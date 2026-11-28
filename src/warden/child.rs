@@ -25,7 +25,19 @@ use reap::kill_unix_process_group;
 #[cfg(target_os = "linux")]
 use reap::{arm_child_subreaper, kill_orphan_descendants};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use reap::{collect_proc_descendants, kill_pids, kill_proc_descendants};
+use reap::{capture_frozen_descendants, kill_process_identities};
+
+/// Freeze, capture, and kill a Unix launch tree in one ordering-safe
+/// best-effort pass: descendants are identity-validated before direct
+/// signals, and the group kill happens only after the capture phase.
+/// macOS shares this helper outside the child module because its
+/// synchronous sandbox child type has the same teardown contract.
+#[cfg(target_os = "macos")]
+pub(super) fn freeze_kill_unix_descendants(root_pid: u32, pgid: u32) {
+    let descendants = capture_frozen_descendants(root_pid, pgid);
+    kill_unix_process_group(pgid);
+    kill_process_identities(&descendants);
+}
 
 /// Unregister a torn-down launch's leader pid — the orphan sweep
 /// skips registered leaders, so a stale entry would shield a
@@ -291,29 +303,37 @@ fn sweep_std_descendants(child: &mut StdChild, wait_mode: bool) {
             }
         }
     }
-    kill_unix_process_group(pid as u32);
+    // Capture and freeze before the first kill on both teardown paths.
+    // When the leader already exited, the zombie still pins its pgid;
+    // ancestry already lost to reparenting remains the documented macOS
+    // residual, but group members are still covered by the signal below.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let descendants = capture_frozen_descendants(pid as u32, pid as u32);
     #[cfg(target_os = "linux")]
-    {
-        if let Some(cg) = &child.lifetime_cgroup {
-            if cg.kill_members() > 0 {
-                tracing::warn!(
-                    "lifetime cgroup still lists workload members after \
-                     the kill sweep — orphaned descendants may outlive \
-                     this teardown"
-                );
-            }
-        } else {
-            // The leader is already gone: children it orphaned are
-            // reparented onto this guard (`PR_SET_CHILD_SUBREAPER`),
-            // where the group-scoped orphan sweep still reaches them.
-            // The root walk stays for anything still parent-linked
-            // below the dead leader's id.
-            kill_proc_descendants(pid as u32);
-            kill_orphan_descendants(pid as u32);
+    if let Some(cg) = &child.lifetime_cgroup {
+        if cg.kill_members() > 0 {
+            tracing::warn!(
+                "lifetime cgroup still lists workload members after \
+                 the kill sweep — orphaned descendants may outlive \
+                 this teardown"
+            );
         }
     }
-    #[cfg(target_os = "macos")]
-    kill_proc_descendants(pid as u32);
+    // Group escalation comes first once capture/freeze has completed:
+    // the leader and same-group members can no longer fork or reparent
+    // new work while the frozen escapees are killed one by one.
+    kill_unix_process_group(pid as u32);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    kill_process_identities(&descendants);
+    #[cfg(target_os = "linux")]
+    if child.lifetime_cgroup.is_none() {
+        // The leader is already gone or dying: children it orphaned are
+        // reparented onto this guard (`PR_SET_CHILD_SUBREAPER`), where
+        // the group-scoped orphan sweep still reaches them. The root
+        // walk above covered anything still parent-linked below the
+        // leader's id.
+        kill_orphan_descendants(pid as u32);
+    }
     // The session's teardown ran: the leader no longer needs the
     // orphan sweep's protection (or its pid could shield a recycled
     // one).
@@ -400,6 +420,11 @@ pub struct RunningChild {
     /// process group — group signaling must stop.
     #[cfg(unix)]
     pub(super) reaped: bool,
+    /// Serializes descendant sweep generations for this launch. Retry
+    /// loops may time out and ask again, but they must never overlap two
+    /// process-table scans/signal passes for the same child.
+    #[cfg(unix)]
+    pub(super) sweep_coordinator: DescendantSweepCoordinator,
     /// Linux only, `Some` only when the spawn armed the seccomp
     /// user-notification stage (`spawn_child_async_unotify`): the
     /// listener fd the child's `pre_exec` handed over. The consumer
@@ -434,24 +459,54 @@ pub(super) enum RunningChildInner {
     Windows(std::sync::Arc<windows_sandbox::WindowsChild>),
 }
 
-/// Owned inputs for one Unix descendant sweep. Moving the sweep onto a
-/// blocking thread lets async teardown await it cooperatively: a `/proc`
-/// walk or cgroup drain can then be cancelled by the caller's deadline
-/// without monopolising the runtime, while the detached sweep still
-/// completes the same kill work in the background.
+/// Owned inputs for one Unix descendant sweep. The sweep runs on a
+/// dedicated detached thread owned by [`DescendantSweepCoordinator`]:
+/// caller cancellation can abandon the wait, but never the capture/kill
+/// work itself.
 #[cfg(unix)]
+#[derive(Clone)]
 struct DescendantSweep {
     leader_pid: Option<u32>,
     pgid: u32,
     reaped: bool,
-    signal_group: bool,
     #[cfg(target_os = "linux")]
     lifetime_cgroup: Option<CgroupView>,
 }
 
 #[cfg(unix)]
 impl DescendantSweep {
+    /// Whether this generation has any signal work. A reaped leader
+    /// forbids process-group/ancestry signaling; on macOS there is then
+    /// no backend left for a retry to act on. Linux may still have the
+    /// authoritative cgroup roster.
+    fn is_noop(&self) -> bool {
+        if !self.reaped {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.lifetime_cgroup.is_none()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            true
+        }
+    }
+
     fn run(self) {
+        // Freeze and snapshot the parent-linked tree *before* any kill
+        // that can end the leader: while the leader is still up a
+        // `setsid`/`setpgid` escapee is still ppid-linked and
+        // collectible. Killing the leader first — the old async
+        // ordering — let it reparent before the detached scan ever ran.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let descendants = if self.reaped {
+            Vec::new()
+        } else {
+            self.leader_pid
+                .map(|pid| capture_frozen_descendants(pid, self.pgid))
+                .unwrap_or_default()
+        };
         #[cfg(target_os = "linux")]
         if let Some(cg) = &self.lifetime_cgroup {
             // cgroup membership cannot be shed by setsid/setpgid or
@@ -469,20 +524,14 @@ impl DescendantSweep {
         if self.reaped {
             return;
         }
-        // Snapshot the tree *before* the group kill: while the leader
-        // is still alive a `setsid`/`setpgid` escapee is still
-        // ppid-linked and collectible — after the kill it reparents
-        // and a post-mortem walk can no longer name it.
+        // The process-group kill is the first non-cgroup escalation:
+        // it ends the leader and same-group members in one syscall while
+        // captured escapees remain stopped. Only then are those escapees
+        // killed individually, each identity-revalidated immediately
+        // before SIGKILL so a recycled pid is never knowingly signaled.
+        kill_unix_process_group(self.pgid);
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let descendants = self
-            .leader_pid
-            .map(collect_proc_descendants)
-            .unwrap_or_default();
-        if self.signal_group {
-            kill_unix_process_group(self.pgid);
-        }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        kill_pids(&descendants);
+        kill_process_identities(&descendants);
         #[cfg(target_os = "linux")]
         if self.lifetime_cgroup.is_none() {
             // Anything orphaned onto this guard (subreaper) before or
@@ -492,6 +541,172 @@ impl DescendantSweep {
             // never touched.
             kill_orphan_descendants(self.pgid);
         }
+    }
+}
+
+/// Shared completion for one active sweep generation. Synchronous
+/// teardown waits on the condvar; async teardown waits on the watch
+/// channel. Neither depends on a Tokio worker staying alive, so a
+/// caller timeout cannot cancel the underlying signal work.
+#[cfg(unix)]
+struct DescendantSweepRun {
+    done: std::sync::Mutex<bool>,
+    condvar: std::sync::Condvar,
+    completion: tokio::sync::watch::Sender<bool>,
+}
+
+#[cfg(unix)]
+impl DescendantSweepRun {
+    fn finish(&self) {
+        {
+            let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+            *done = true;
+        }
+        self.condvar.notify_all();
+        // `send` is a no-op when no receiver currently exists. Completion
+        // must instead be recorded unconditionally: many sweeps finish
+        // before their async caller subscribes (or are only ever observed
+        // synchronously), and a later subscriber still has to see `true`.
+        self.completion.send_replace(true);
+    }
+
+    fn wait_sync(&self) {
+        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            done = self.condvar.wait(done).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    async fn wait_async(&self) {
+        let mut rx = self.completion.subscribe();
+        if *rx.borrow() {
+            return;
+        }
+        // A closed channel can only mean worker teardown after a panic;
+        // treat it as completion of the wait rather than parking forever.
+        let _ = rx.wait_for(|done| *done).await;
+    }
+}
+
+#[cfg(unix)]
+struct DescendantSweepCoordinatorInner {
+    active: Option<std::sync::Arc<DescendantSweepRun>>,
+}
+
+/// Per-child serializer for descendant sweeps. At most one generation
+/// is active: concurrent requests share its completion, while a request
+/// after completion may start a fresh generation. This is what makes
+/// termination retries timeout-independent — a timed-out caller never
+/// leaves overlapping scans racing the retry's signal pass.
+#[cfg(unix)]
+pub(super) struct DescendantSweepCoordinator {
+    inner: std::sync::Arc<std::sync::Mutex<DescendantSweepCoordinatorInner>>,
+}
+
+#[cfg(unix)]
+impl DescendantSweepCoordinator {
+    pub(super) fn new() -> Self {
+        Self {
+            inner: std::sync::Arc::new(std::sync::Mutex::new(DescendantSweepCoordinatorInner {
+                active: None,
+            })),
+        }
+    }
+
+    fn execute(
+        work: Box<dyn FnOnce() + Send>,
+        run: std::sync::Arc<DescendantSweepRun>,
+        inner: std::sync::Arc<std::sync::Mutex<DescendantSweepCoordinatorInner>>,
+    ) {
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+        // The scan/signal work is complete at this point. Clear the
+        // generation before publishing completion so the next caller
+        // cannot join a run that is already finished merely because the
+        // completion/notification ordering raced the registry update.
+        {
+            let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .active
+                .as_ref()
+                .is_some_and(|active| std::sync::Arc::ptr_eq(active, &run))
+            {
+                guard.active = None;
+            }
+        }
+        run.finish();
+        if let Err(payload) = panic {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    /// Start `work` as a new generation unless one is already active.
+    /// The closure parameter keeps the coordinator testable without a
+    /// process-table timing dependency: production passes exactly one
+    /// `DescendantSweep::run` closure, while tests can block and release
+    /// a controlled generation through this same path. `inline` is only
+    /// for a generation already known to contain no signal work (a
+    /// reaped macOS leader); it avoids thread churn in endless cleanup
+    /// retries without weakening deduplication.
+    fn start(
+        &self,
+        work: impl FnOnce() + Send + 'static,
+        inline: bool,
+    ) -> std::sync::Arc<DescendantSweepRun> {
+        let run = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(active) = &guard.active {
+                return active.clone();
+            }
+            let (tx, _rx) = tokio::sync::watch::channel(false);
+            let run = std::sync::Arc::new(DescendantSweepRun {
+                done: std::sync::Mutex::new(false),
+                condvar: std::sync::Condvar::new(),
+                completion: tx,
+            });
+            guard.active = Some(run.clone());
+            run
+        };
+
+        // Keep the closure recoverable if thread creation fails: unlike
+        // `thread::spawn`, `Builder::spawn` returns the error but not the
+        // closure it consumed. There is still only one consumer — either
+        // the detached worker or the inline fallback.
+        let work = std::sync::Arc::new(std::sync::Mutex::new(Some(
+            Box::new(work) as Box<dyn FnOnce() + Send>
+        )));
+        if inline {
+            let work = work.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(work) = work {
+                Self::execute(work, run.clone(), self.inner.clone());
+            }
+            return run;
+        }
+
+        let thread_work = work.clone();
+        let thread_run = run.clone();
+        let thread_inner = self.inner.clone();
+        let spawned = std::thread::Builder::new()
+            .name("mcpw-sweep".to_string())
+            .spawn(move || {
+                let work = thread_work.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(work) = work {
+                    Self::execute(work, thread_run, thread_inner);
+                }
+            });
+        if let Err(error) = spawned {
+            tracing::warn!(
+                "failed to spawn descendant sweep thread ({error}); running the bounded sweep inline"
+            );
+            let work = work.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(work) = work {
+                // Thread creation failure must not skip teardown or wedge
+                // every waiter behind a completion that never arrives. The
+                // syscall sweep itself is bounded, so inline execution is
+                // the fail-closed fallback.
+                Self::execute(work, run.clone(), self.inner.clone());
+            }
+        }
+        run
     }
 }
 
@@ -574,7 +789,7 @@ impl RunningChild {
     /// under `WNOHANG` it returns 0 for both a report and "nothing to
     /// report", so `si_pid` distinguishes the two. EINTR is retried — a
     /// caught signal landing mid-probe is not evidence of state
-    /// (`sweep_group_after_exit`'s blocking probe already retries it).
+    /// (`sweep_group_after_exit`'s poll retries the same transient state).
     /// A probe failure such as ECHILD (the pid is not, or is no longer,
     /// a waitable child) is surfaced as `Err`: it is not evidence of a
     /// still-running leader, and reporting "running" for it would loop
@@ -621,12 +836,11 @@ impl RunningChild {
     /// after the leader was reaped — a reaped leader says nothing
     /// about orphaned members still alive in the cgroup.
     #[cfg(unix)]
-    fn descendant_sweep(&self, signal_group: bool) -> DescendantSweep {
+    fn descendant_sweep(&self) -> DescendantSweep {
         DescendantSweep {
             leader_pid: self.id(),
             pgid: self.pgid,
             reaped: self.reaped,
-            signal_group,
             #[cfg(target_os = "linux")]
             lifetime_cgroup: self.lifetime_cgroup.as_ref().map(|cg| cg.view()),
         }
@@ -634,19 +848,18 @@ impl RunningChild {
 
     #[cfg(unix)]
     fn kill_descendants(&self) {
-        self.descendant_sweep(true).run();
+        self.start_descendant_sweep().wait_sync();
     }
 
-    /// The same sweep as [`Self::kill_descendants`], spawned as blocking
-    /// work rather than performed inside the async caller's poll. If the
-    /// caller's deadline cancels this future, the blocking sweep is already
-    /// owned by the runtime and continues in the background; the caller can
-    /// therefore make progress and hand the child to deferred cleanup
-    /// instead of being trapped inside one synchronous `/proc`/cgroup pass.
+    /// Start this child's sweep generation, or join the one already
+    /// active. The returned completion is independent of Tokio task
+    /// cancellation: a caller deadline can drop the wait future, while
+    /// the detached worker still finishes the capture/kill sequence.
     #[cfg(unix)]
-    fn spawn_descendant_sweep(&self) -> tokio::task::JoinHandle<()> {
-        let sweep = self.descendant_sweep(false);
-        tokio::task::spawn_blocking(move || sweep.run())
+    fn start_descendant_sweep(&self) -> std::sync::Arc<DescendantSweepRun> {
+        let sweep = self.descendant_sweep();
+        let inline = sweep.is_noop();
+        self.sweep_coordinator.start(move || sweep.run(), inline)
     }
 
     pub async fn kill(&mut self) -> std::io::Result<()> {
@@ -658,26 +871,21 @@ impl RunningChild {
         #[cfg(target_os = "linux")]
         self.quiesce_namespaced_proxy().await;
         #[cfg(unix)]
-        let sweep_task = self.spawn_descendant_sweep();
-        #[cfg(unix)]
-        if !self.reaped {
-            // The group signal itself is a single bounded syscall and is
-            // safe while the unreaped leader pins the pgid. Doing it here
-            // lets the slower cgroup/process scans move off the runtime
-            // without ever needing a late `kill(-pgid)` after the reap.
-            kill_unix_process_group(self.pgid);
-        }
+        let sweep_run = self.start_descendant_sweep();
         let result = match &mut self.inner {
             RunningChildInner::Tokio(child) => {
-                // Start the leader's kill without reaping it: the unreaped
-                // pid keeps the process-group id pinned while the detached
-                // descendant sweep runs, so a late group signal cannot hit a
-                // recycled group. A slow `/proc`/cgroup sweep therefore can
-                // never postpone the leader's own termination.
+                // The sweep owns descendant/group signaling. Await its
+                // completion before the direct leader fallback so capture
+                // can never race a leader kill; the group is SIGSTOPped
+                // during that scan, so the leader is not merely left
+                // running while the process table is walked.
                 #[cfg(unix)]
-                match child.start_kill() {
-                    Ok(()) => child.wait().await.map(|_| ()),
-                    Err(e) => Err(e),
+                {
+                    sweep_run.wait_async().await;
+                    match child.start_kill() {
+                        Ok(()) => child.wait().await.map(|_| ()),
+                        Err(e) => Err(e),
+                    }
                 }
                 #[cfg(windows)]
                 child.kill().await
@@ -694,8 +902,6 @@ impl RunningChild {
         if result.is_ok() {
             self.reaped = true;
         }
-        #[cfg(unix)]
-        let _ = sweep_task.await;
         result
     }
 
@@ -825,48 +1031,35 @@ impl RunningChild {
         }
     }
 
-    /// Block (on a blocking thread) until the leader has exited but is
-    /// still an unreaped zombie, then sweep the process group while the
-    /// pid — and the pgid the group kill names — is still reserved. The
-    /// inner `wait` afterwards reaps the leader. An undetectable exit
-    /// (e.g. reaped elsewhere) skips the sweep: a freed pgid must never
-    /// be signaled. If this future is cancelled, the probe thread stays
-    /// parked until the leader exits — bounded by the child's lifetime.
+    /// Poll until the leader has exited but is still an unreaped zombie,
+    /// then sweep the process group while the pid — and the pgid the group
+    /// kill names — is still reserved. The inner `wait` afterwards reaps
+    /// the leader. An undetectable exit (e.g. reaped elsewhere) skips the
+    /// sweep: a freed pgid must never be signaled.
+    ///
+    /// The probe is deliberately a cancellable `WNOHANG` poll rather than
+    /// a blocking `waitid` on a detached thread: cancellation of this
+    /// future must not leave an unowned reaper that can consume the
+    /// leader behind Tokio's back and strand the later `wait`/`kill`
+    /// state machine. The sweep itself still runs on the coordinated
+    /// detached worker; cancelling this future abandons only the join.
     #[cfg(unix)]
     async fn sweep_group_after_exit(&self) {
-        let Some(pid) = self.id() else {
-            return;
-        };
-        let exited = tokio::task::spawn_blocking(move || {
-            loop {
-                // Blocking `waitid` with WNOWAIT: reports the exit while
-                // keeping the zombie, so the pid stays reserved while the
-                // group is signaled. ret == 0 always means a report here
-                // (no WNOHANG), so si_pid needs no inspection.
-                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-                let ret = unsafe {
-                    libc::waitid(
-                        libc::P_PID,
-                        pid as libc::id_t,
-                        &mut info,
-                        libc::WEXITED | libc::WNOWAIT,
-                    )
-                };
-                if ret == 0 {
-                    return true;
-                }
-                if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                    return false;
-                }
+        let mut delay = std::time::Duration::from_millis(5);
+        loop {
+            match self.exited_unreaped() {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(_) => return,
             }
-        })
-        .await
-        .unwrap_or(false);
-        if exited {
-            self.kill_descendants();
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(std::time::Duration::from_millis(250));
         }
+        // This is an async wait path: join the coordinated worker
+        // through the watch channel rather than blocking a Tokio
+        // runtime worker on the condvar. Cancelling this future
+        // abandons only the wait — the sweep thread still completes.
+        self.start_descendant_sweep().wait_async().await;
     }
 
     /// Non-blocking poll for a natural exit (no SIGKILL).
@@ -946,16 +1139,26 @@ impl RunningChild {
     /// SIGKILL. After [`Self::kill`] or when abandoning the child, this keeps
     /// the PID allocated until leftovers are signaled.
     pub async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
-        // Kill leftovers while this PID is still allocated. Signaling after
-        // wait() reaps the child can hit an unrelated process group.
+        // The sweep must finish while the leader's zombie/pid still pins
+        // the pgid: it owns the group signal now, so reaping before its
+        // completion would reopen the recycled-pgid window this ordering
+        // exists to close.
         #[cfg(unix)]
-        let sweep_task = self.spawn_descendant_sweep();
-        #[cfg(unix)]
-        if !self.reaped {
-            kill_unix_process_group(self.pgid);
-        }
+        let sweep_run = self.start_descendant_sweep();
         let status = match &mut self.inner {
-            RunningChildInner::Tokio(child) => child.wait().await,
+            RunningChildInner::Tokio(child) => {
+                #[cfg(unix)]
+                {
+                    sweep_run.wait_async().await;
+                    // The group kill is the primary teardown; this direct
+                    // fallback is safe only because capture and group
+                    // escalation have already completed.
+                    let _ = child.start_kill();
+                    child.wait().await
+                }
+                #[cfg(windows)]
+                child.wait().await
+            }
             #[cfg(target_os = "windows")]
             RunningChildInner::Windows(child) => {
                 let c = child.clone();
@@ -968,8 +1171,6 @@ impl RunningChild {
         if status.is_ok() {
             self.reaped = true;
         }
-        #[cfg(unix)]
-        let _ = sweep_task.await;
         status
     }
 

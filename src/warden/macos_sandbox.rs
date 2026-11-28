@@ -1589,7 +1589,7 @@ impl MacosChild {
         if !self.reaped && self.leader_exited_unreaped(true).unwrap_or(false) {
             // Leader is a zombie still pinning the group — sweep the
             // surviving descendants, then the real wait reaps it below.
-            self.kill_group();
+            self.sweep_group();
         }
         let status = self.child.wait();
         if status.is_ok() {
@@ -1606,23 +1606,21 @@ impl MacosChild {
         exited_unreaped(self.child.id(), blocking)
     }
 
-    /// SIGKILL the process group by the pgid captured at spawn —
-    /// descendants of an exited leader still hold the group and are
-    /// reachable through it. Skipped once the leader has been reaped:
-    /// the freed pgid could then name a recycled, unrelated group.
-    fn kill_group(&self) {
+    /// Freeze/capture descendants, then SIGKILL the process group by
+    /// the pgid captured at spawn. The ordering matters for explicit
+    /// kills: a `setsid` escapee is still parent-linked while the
+    /// leader lives, but becomes unreachable if the leader is killed
+    /// before the scan. Skipped once the leader has been reaped: the
+    /// freed pgid could then name a recycled, unrelated group.
+    fn sweep_group(&self) {
         if self.reaped {
             return;
         }
-        #[cfg(unix)]
-        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        unsafe {
-            let _ = libc_kill(-(self.pgid as i32), SIGKILL);
-        }
+        crate::warden::child::freeze_kill_unix_descendants(self.child.id(), self.pgid);
     }
 
     pub fn kill(&mut self) -> std::io::Result<()> {
-        self.kill_group();
+        self.sweep_group();
         self.child.kill()
     }
 
@@ -1633,7 +1631,7 @@ impl MacosChild {
     /// sweep while the pgid is pinned → reap` is the only order this
     /// method produces. A probe that cannot answer surfaces as `Err`
     /// *without* reaping: letting the inner call reap there could mark
-    /// `reaped` while `kill_group` never ran — stranding the leader's
+    /// `reaped` while the descendant sweep never ran — stranding the leader's
     /// descendants and pinning the sweep behind a flag that says the
     /// group is already gone. A reaped leader delegates to the inner
     /// call so its cached status is preserved.
@@ -1648,7 +1646,7 @@ impl MacosChild {
                 // Leader is a zombie still pinning the group — sweep
                 // the surviving descendants, then the inner call
                 // reaps it.
-                self.kill_group();
+                self.sweep_group();
             }
         }
         let status = self.child.try_wait();
@@ -1681,9 +1679,9 @@ impl Drop for MacosChild {
     fn drop(&mut self) {
         // The group is killed whether or not the leader already exited:
         // descendants it spawned still hold the pgid and must not
-        // outlive the session. `kill_group` skips a reaped leader —
+        // outlive the session. `sweep_group` skips a reaped leader —
         // the freed pgid may have been recycled into another group.
-        self.kill_group();
+        self.sweep_group();
         match self.try_wait() {
             Ok(Some(_)) => {}
             _ => {
@@ -1831,7 +1829,10 @@ pub(super) async fn initial_exit_check(child: &mut tokio::process::Child) -> Spa
         {
             // Leader is a zombie pinning the group — descendants it
             // spawned still hold the pgid and must not outlive the
-            // session. The `try_wait` below then reaps the leader.
+            // session. Their parent links were already lost when the
+            // leader exited, so an ancestry scan cannot recover them
+            // here; the group signal is the only remaining reach. The
+            // `try_wait` below then reaps the leader.
             // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             let _ = unsafe { libc_kill(-(pid as i32), SIGKILL) };
         }

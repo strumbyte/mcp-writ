@@ -851,6 +851,7 @@ impl Warden {
                                     liveness,
                                     Some(macos_sandbox::SpawnLiveness::Exited(_))
                                 ),
+                                sweep_coordinator: child::DescendantSweepCoordinator::new(),
                                 inner: RunningChildInner::Tokio(Box::new(child)),
                                 _tmpdir: Some(tmpdir),
                             },
@@ -1264,6 +1265,8 @@ impl Warden {
                                     pgid: child.id().unwrap_or(0),
                                     #[cfg(unix)]
                                     reaped: false,
+                                    #[cfg(unix)]
+                                    sweep_coordinator: child::DescendantSweepCoordinator::new(),
                                     unotify_listener,
                                     lifetime_cgroup,
                                     namespaced: None,
@@ -1578,6 +1581,8 @@ impl Warden {
                                     stdout: Some(Box::new(stdout)),
                                     pgid: child.id().unwrap_or(0),
                                     reaped: false,
+                                    #[cfg(unix)]
+                                    sweep_coordinator: child::DescendantSweepCoordinator::new(),
                                     unotify_listener: None,
                                     lifetime_cgroup,
                                     namespaced: None,
@@ -1597,6 +1602,8 @@ impl Warden {
                                     pgid: child.id().unwrap_or(0),
                                     #[cfg(unix)]
                                     reaped: false,
+                                    #[cfg(unix)]
+                                    sweep_coordinator: child::DescendantSweepCoordinator::new(),
                                     unotify_listener: None,
                                     inner: RunningChildInner::Tokio(Box::new(child)),
                                     #[cfg(target_os = "macos")]

@@ -401,6 +401,7 @@ pub(crate) async fn spawn_namespaced_attempt(
             stdout: Some(Box::new(stdout)),
             pgid: child_pid as u32,
             reaped: false,
+            sweep_coordinator: crate::warden::child::DescendantSweepCoordinator::new(),
             unotify_listener: None,
             lifetime_cgroup,
             namespaced: Some(Box::new(NamespacedRuntime {

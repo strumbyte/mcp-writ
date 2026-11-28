@@ -19,6 +19,7 @@ fn spawn_sh(script: &str) -> RunningChild {
         inner: RunningChildInner::Tokio(Box::new(child)),
         pgid,
         reaped: false,
+        sweep_coordinator: DescendantSweepCoordinator::new(),
         #[cfg(target_os = "linux")]
         lifetime_cgroup: LifetimeCgroup::try_adopt("test", pgid),
         #[cfg(target_os = "linux")]
@@ -161,4 +162,194 @@ async fn noclwait_inner() -> ! {
     }
     // Timed out with only "still running" answers — no verdict.
     std::process::exit(3)
+}
+
+/// Direct descendant signals must name a process instance, not just a
+/// numeric pid. Signal 0 is the probe here: correct identity resolves,
+/// while a mismatched start timestamp is refused before any signal can
+/// reach a recycled pid.
+#[test]
+fn process_identity_validation_rejects_mismatched_start() {
+    let mut child = std::process::Command::new("sh")
+        .arg("-c")
+        .arg("sleep 30")
+        .spawn()
+        .expect("spawn identity probe");
+    let pid = child.id();
+    let identity = reap::process_identity(pid).expect("process identity");
+    let mismatched = reap::ProcessIdentity {
+        pid,
+        start: identity.start.wrapping_add(1),
+    };
+    let correct_probe = reap::signal_process_identity(identity, 0);
+    let mismatched_probe = reap::signal_process_identity(mismatched, 0);
+    let unchanged = reap::process_identity(pid) == Some(identity);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(correct_probe, "correct identity must be probeable");
+    assert!(!mismatched_probe, "mismatched start must not be signaled");
+    assert!(unchanged, "probes must not alter the live process");
+}
+
+/// While one generation is active, another teardown request must join
+/// it rather than queue a second scan/signal pass; once that generation
+/// completes, a later request starts a fresh one. The controlled work
+/// item runs through the same coordinator path as production but blocks
+/// on a channel, so serialization is deterministic instead of depending
+/// on process-table scan timing.
+#[tokio::test]
+async fn sweep_coordinator_serializes_active_generation() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let coordinator = DescendantSweepCoordinator::new();
+    let runs = std::sync::Arc::new(AtomicUsize::new(0));
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+    let first_runs = runs.clone();
+    let first = coordinator.start(
+        move || {
+            first_runs.fetch_add(1, Ordering::SeqCst);
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+        },
+        false,
+    );
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("first sweep generation did not start");
+
+    let second_runs = runs.clone();
+    let second = coordinator.start(
+        move || {
+            second_runs.fetch_add(1, Ordering::SeqCst);
+        },
+        false,
+    );
+    assert!(
+        std::sync::Arc::ptr_eq(&first, &second),
+        "concurrent request must join the active generation"
+    );
+    release_tx.send(()).expect("release first generation");
+    first.wait_sync();
+    second.wait_sync();
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    // No async receiver existed while this generation finished. Completion
+    // must still be recorded for a subscriber created only afterwards —
+    // `watch::Sender::send` would drop the update in exactly that case.
+    tokio::time::timeout(std::time::Duration::from_secs(1), first.wait_async())
+        .await
+        .expect("late async waiter must observe completion");
+
+    let third_runs = runs.clone();
+    let third = coordinator.start(
+        move || {
+            third_runs.fetch_add(1, Ordering::SeqCst);
+        },
+        false,
+    );
+    assert!(
+        !std::sync::Arc::ptr_eq(&first, &third),
+        "a request after completion must start a new generation"
+    );
+    third.wait_sync();
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+}
+
+/// Best-effort cleanup for the integration escapee when an assertion
+/// fails mid-test. The guard uses the same identity-validated signal as
+/// production, so a recycled pid is never a cleanup target.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct IdentityKillGuard(reap::ProcessIdentity);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for IdentityKillGuard {
+    fn drop(&mut self) {
+        let _ = reap::signal_process_identity(self.0, libc::SIGKILL);
+    }
+}
+
+/// `ps` process state for the zombie-aware exit poll: `None` means the
+/// pid is gone; a state beginning with `Z` means it has exited but not
+/// yet been reaped. Anything else is still a live process.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn process_state(pid: u32) -> Option<String> {
+    let out = std::process::Command::new("ps")
+        .arg("-o")
+        .arg("stat=")
+        .arg("-p")
+        .arg(pid.to_string())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let state = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!state.is_empty()).then_some(state)
+}
+
+/// A group escapee must still be captured through its live parent link
+/// and killed by the real async teardown path. The Python child leaves
+/// the process group with `setsid` but remains the leader's child, so
+/// group escalation alone cannot reach it; only the pre-kill ancestry
+/// capture can.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn kill_captures_setsid_escapee_before_group_escalation() {
+    if std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("skipping: python3 is unavailable");
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pidfile = dir.path().join("escapee.pid");
+    let script = format!(
+        "python3 -c 'import os,sys,time,pathlib; os.setsid(); pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(30)' \"{}\" & wait",
+        pidfile.display()
+    );
+    let mut child = spawn_sh(&script);
+    #[cfg(target_os = "linux")]
+    {
+        child.lifetime_cgroup = None;
+    }
+    let mut escapee_pid = None;
+    for _ in 0..200 {
+        if let Ok(text) = std::fs::read_to_string(&pidfile)
+            && let Ok(pid) = text.trim().parse::<u32>()
+        {
+            escapee_pid = Some(pid);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let escapee_pid = escapee_pid.expect("escapee pid file did not yield a valid u32 pid");
+    let escapee_identity = reap::process_identity(escapee_pid).expect("escapee identity");
+    let _cleanup = IdentityKillGuard(escapee_identity);
+    child.kill().await.expect("kill child tree");
+
+    // Bounded five-second poll. `kill(pid, 0)` alone is not the success
+    // condition: an exited child can remain a zombie until launchd/init
+    // reaps it, and signal-zero on that zombie is not evidence that it
+    // survived SIGKILL. Success is therefore exactly "pid absent" or
+    // "ps reports a zombie state"; every other state is a live escapee.
+    let mut last_state = None;
+    let mut exited = false;
+    for _ in 0..200 {
+        last_state = process_state(escapee_pid);
+        if last_state
+            .as_deref()
+            .is_none_or(|state| state.starts_with('Z'))
+        {
+            exited = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(
+        exited,
+        "setsid escapee pid {escapee_pid} survived teardown (last ps state: {last_state:?})"
+    );
 }

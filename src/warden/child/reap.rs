@@ -30,14 +30,29 @@ pub(super) fn launch_tag() -> u64 {
 }
 
 #[cfg(unix)]
-pub(super) fn kill_unix_process_group(pgid: u32) {
+pub(super) fn signal_unix_process_group(pgid: u32, sig: i32) {
     // `kill(0)` signals *this* process's own group — a pgid that never
     // materialized must not reach the call.
     if pgid == 0 {
         return;
     }
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    let _ = unsafe { libc::kill(-(pgid as i32), libc::SIGKILL) };
+    let _ = unsafe { libc::kill(-(pgid as i32), sig) };
+}
+
+#[cfg(unix)]
+pub(super) fn kill_unix_process_group(pgid: u32) {
+    signal_unix_process_group(pgid, libc::SIGKILL);
+}
+
+/// Best-effort SIGSTOP of the launch's process group. Freezing the
+/// group is what lets an ancestry scan converge before the SIGKILL:
+/// group members can neither fork nor exit underneath the scan. This
+/// is a synchronization primitive only — it is always followed by the
+/// teardown kill, never by SIGCONT.
+#[cfg(unix)]
+pub(super) fn stop_unix_process_group(pgid: u32) {
+    signal_unix_process_group(pgid, libc::SIGSTOP);
 }
 
 /// Arm `PR_SET_CHILD_SUBREAPER` on this guard process: a workload
@@ -59,15 +74,81 @@ pub(super) fn arm_child_subreaper() {
     let _ = unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
 }
 
-/// Live descendants of `root_pid` by ppid links — a snapshot the
-/// caller signals itself. Taken while the leader is still up, a
-/// `setsid`/`setpgid` escapee is still parent-linked and reachable:
-/// the group kill cannot name it and a post-mortem walk finds it
-/// already reparented. Descendants forked *after* this snapshot are
-/// outside the set — `kill_orphan_descendants` is the Linux follow-up
-/// for them.
+/// A process instance, not merely a numeric pid. `pid` can be recycled
+/// after exit; `start` is the kernel-recorded start timestamp used as
+/// the recycle discriminator before any direct pid signal. The unit is
+/// platform-private (Linux clock ticks, macOS microseconds) and only
+/// equality is meaningful.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(super) fn collect_proc_descendants(root_pid: u32) -> Vec<u32> {
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) struct ProcessIdentity {
+    pub pid: u32,
+    pub start: u64,
+}
+
+/// Read the current kernel identity of `pid`. A missing/unreadable
+/// process is `None`, which callers must treat as the safe no-signal
+/// side.
+#[cfg(target_os = "linux")]
+pub(super) fn process_identity(pid: u32) -> Option<ProcessIdentity> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, start) = stat_process_info(&stat)?;
+    Some(ProcessIdentity { pid, start })
+}
+
+/// macOS process identity from `PROC_PIDTBSDINFO` — the same syscall
+/// the process-table scan already uses, so snapshot and validation are
+/// the kernel's same start timestamp.
+#[cfg(target_os = "macos")]
+pub(super) fn process_identity(pid: u32) -> Option<ProcessIdentity> {
+    let raw = libc::pid_t::try_from(pid).ok()?;
+    let info = proc_bsd_info(raw)?;
+    if info.pbi_pid != pid {
+        return None;
+    }
+    Some(ProcessIdentity {
+        pid,
+        start: info
+            .pbi_start_tvsec
+            .saturating_mul(1_000_000)
+            .saturating_add(info.pbi_start_tvusec),
+    })
+}
+
+/// True when the live process at `identity.pid` is still the same
+/// process instance the snapshot captured.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn process_identity_matches(identity: ProcessIdentity) -> bool {
+    process_identity(identity.pid).is_some_and(|current| current.start == identity.start)
+}
+
+/// Signal `identity` only after revalidating that its pid still names
+/// the same process instance. Returns whether the kernel accepted the
+/// signal. This narrow check cannot remove the inherent check-to-signal
+/// TOCTOU window, but signaling only already-frozen teardown members
+/// makes that window small; it never knowingly signals a recycled pid.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn signal_process_identity(identity: ProcessIdentity, sig: i32) -> bool {
+    if !process_identity_matches(identity) {
+        return false;
+    }
+    let Ok(pid) = libc::pid_t::try_from(identity.pid) else {
+        return false;
+    };
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe { libc::kill(pid, sig) == 0 }
+}
+
+/// Live descendants of `root_pid` by ppid links, with the process
+/// instance identity captured in the same table scan. Taken while the
+/// leader is still up, a `setsid`/`setpgid` escapee is still
+/// parent-linked and reachable: the group kill cannot name it and a
+/// post-mortem walk finds it already reparented. Descendants forked
+/// *after* this snapshot are outside the set — the freezing fixed-point
+/// loop in [`capture_frozen_descendants`] is the in-scope narrowing for
+/// them, and `kill_orphan_descendants` is the Linux follow-up.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn collect_proc_descendants(root_pid: u32) -> Vec<ProcessIdentity> {
     let children_of = children_of_all(root_pid);
     let mut out = Vec::new();
     let mut pending = vec![root_pid];
@@ -77,32 +158,62 @@ pub(super) fn collect_proc_descendants(root_pid: u32) -> Vec<u32> {
         };
         for &kid in kids {
             out.push(kid);
-            pending.push(kid);
+            pending.push(kid.pid);
         }
     }
     out
 }
 
-/// Best-effort SIGKILL of each pid in `pids`. Pids that exited between
-/// the snapshot and this call simply fail `ESRCH`.
+/// Capture descendants while narrowing the scan mutation window. The
+/// process group is stopped first; every newly discovered descendant is
+/// then stopped individually. Because a stopped process cannot fork or
+/// exit, rescanning until no new identities appear reaches a practical
+/// fixed point even when a `setsid` escapee forked during the first
+/// scan. The pass bound keeps a pathological fork race finite.
+///
+/// This is still not a macOS lifetime proof: a descendant that exits
+/// before the first scan observes it can already have orphaned children
+/// outside the captured ancestry. That residual is inherent to the
+/// platform's missing descendant boundary and must not be reported as
+/// confirmed cleanup.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(super) fn kill_pids(pids: &[u32]) {
-    for &pid in pids {
-        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        let _ = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+pub(super) fn capture_frozen_descendants(root_pid: u32, pgid: u32) -> Vec<ProcessIdentity> {
+    const FREEZE_SCAN_PASSES: usize = 8;
+    stop_unix_process_group(pgid);
+    let mut captured: Vec<ProcessIdentity> = Vec::new();
+    let mut known = std::collections::HashSet::new();
+    for _ in 0..FREEZE_SCAN_PASSES {
+        let mut added = false;
+        for identity in collect_proc_descendants(root_pid) {
+            if known.contains(&identity) {
+                continue;
+            }
+            if !process_identity_matches(identity) {
+                continue;
+            }
+            // Even when SIGSTOP is refused (for example a credential-
+            // shifted process), keep the identity for the later kill
+            // attempt; omitting it would silently widen the residual.
+            let _ = signal_process_identity(identity, libc::SIGSTOP);
+            known.insert(identity);
+            captured.push(identity);
+            added = true;
+        }
+        if !added {
+            break;
+        }
     }
+    captured
 }
 
-/// Best-effort SIGKILL of every live descendant of `root_pid` —
-/// snapshot + signal in one, for callers running when the leader may
-/// already be gone (processes that escaped the child's process group
-/// via `setpgid`/`setsid` while still parent-linked). On Linux,
-/// descendants orphaned *before* this runs are picked up by the
-/// `kill_orphan_descendants` follow-up; on macOS they remain a
-/// documented residual the group kill is the only reach for.
+/// Best-effort SIGKILL of each captured process instance. Each pid is
+/// revalidated immediately before signaling; pids that exited or were
+/// recycled since the snapshot do not receive the signal.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(super) fn kill_proc_descendants(root_pid: u32) {
-    kill_pids(&collect_proc_descendants(root_pid));
+pub(super) fn kill_process_identities(processes: &[ProcessIdentity]) {
+    for &identity in processes {
+        let _ = signal_process_identity(identity, libc::SIGKILL);
+    }
 }
 
 /// Live launch leaders this guard still supervises, each with the
@@ -222,14 +333,14 @@ pub(super) fn kill_orphan_descendants(root_pgid: u32) {
     // seed below (an untagged `spawn_tag_of` must never equal it).
     let root_tag = live.get(&root_pgid).copied();
     let children_of = children_of_all(own);
-    let seeds: Vec<u32> = children_of
+    let seeds: Vec<ProcessIdentity> = children_of
         .get(&own)
         .into_iter()
         .flatten()
         .copied()
-        .filter(|kid| !live.contains_key(kid) && *kid != root_pgid)
+        .filter(|kid| !live.contains_key(&kid.pid) && kid.pid != root_pgid)
         .filter(|&kid| {
-            let Some(group) = pgrp_of(kid) else {
+            let Some(group) = pgrp_of(kid.pid) else {
                 // Already gone between the map and the read — nothing
                 // to attribute, nothing to kill.
                 return false;
@@ -246,7 +357,7 @@ pub(super) fn kill_orphan_descendants(root_pgid: u32) {
             group != self_pgid
                 && !live.contains_key(&group)
                 && root_tag.is_some()
-                && spawn_tag_of(kid) == root_tag
+                && spawn_tag_of(kid.pid) == root_tag
         })
         .collect();
     // Seeds are attributed residue — kill them plus every descendant
@@ -255,9 +366,8 @@ pub(super) fn kill_orphan_descendants(root_pgid: u32) {
     let mut killed = seeds.clone();
     let mut pending = seeds.clone();
     while let Some(parent) = pending.pop() {
-        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        let _ = unsafe { libc::kill(parent as i32, libc::SIGKILL) };
-        if let Some(kids) = children_of.get(&parent) {
+        let _ = signal_process_identity(parent, libc::SIGKILL);
+        if let Some(kids) = children_of.get(&parent.pid) {
             for &kid in kids {
                 killed.push(kid);
                 pending.push(kid);
@@ -271,7 +381,8 @@ pub(super) fn kill_orphan_descendants(root_pgid: u32) {
     // them near-instantly; the retry bound keeps a credential-shifted
     // (setuid → EPERM) or uninterruptible-sleep seed from hanging
     // teardown — a leftover zombie is reaped by the next sweep.
-    for &pid in &seeds {
+    for &identity in &seeds {
+        let pid = identity.pid;
         for _ in 0..64 {
             // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             let reaped =
@@ -287,14 +398,20 @@ pub(super) fn kill_orphan_descendants(root_pgid: u32) {
     // (subreaper) process — the nonblocking pass reaps those instead
     // of leaving zombies behind. A still-dying descendant is left for
     // the next teardown sweep.
-    for &pid in &killed {
+    for &identity in &killed {
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        let _ = unsafe { libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), libc::WNOHANG) };
+        let _ = unsafe {
+            libc::waitpid(
+                identity.pid as libc::pid_t,
+                std::ptr::null_mut(),
+                libc::WNOHANG,
+            )
+        };
     }
 }
 
 /// `pgrp` out of `/proc/<pid>/stat` — one field past `ppid`, with the
-/// same `comm`-safe tail parse as [`stat_ppid`]. The orphan sweep uses
+/// same `comm`-safe tail parse as [`stat_process_info`]. The orphan sweep uses
 /// it to tell a reparented workload process (foreign group) apart from
 /// a plainly spawned child of this process (our own group).
 #[cfg(target_os = "linux")]
@@ -325,13 +442,14 @@ fn spawn_tag_of(pid: u32) -> Option<u64> {
     None
 }
 
-/// ppid → children map of every live process, via `/proc/*/stat`
+/// ppid → child-identity map of every live process, via `/proc/*/stat`
 /// (skipping `root_pid`'s own entry). The snapshot is taken before any
-/// kill, so mid-sweep reparenting cannot hide a descendant.
+/// kill, and the start timestamp rides each entry so a pid reused after
+/// the scan is never knowingly signaled.
 #[cfg(target_os = "linux")]
-fn children_of_all(root_pid: u32) -> std::collections::HashMap<u32, Vec<u32>> {
+fn children_of_all(root_pid: u32) -> std::collections::HashMap<u32, Vec<ProcessIdentity>> {
     use std::collections::HashMap;
-    let mut children_of: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut children_of: HashMap<u32, Vec<ProcessIdentity>> = HashMap::new();
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return children_of;
     };
@@ -349,20 +467,45 @@ fn children_of_all(root_pid: u32) -> std::collections::HashMap<u32, Vec<u32>> {
         let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
             continue;
         };
-        let Some(ppid) = stat_ppid(&stat) else {
+        let Some((ppid, start)) = stat_process_info(&stat) else {
             continue;
         };
-        children_of.entry(ppid).or_default().push(pid);
+        children_of
+            .entry(ppid)
+            .or_default()
+            .push(ProcessIdentity { pid, start });
     }
     children_of
 }
 
-/// macOS counterpart of the `/proc` walk: `proc_listpids` +
-/// `PROC_PIDTBSDINFO` yields every live pid's ppid. Orphans already
-/// reparented to launchd are missed — the residual the group kill is
-/// the only reach for on this platform.
+/// Fetch Darwin's BSD process info for one pid. `proc_pidinfo` is the
+/// narrow OS boundary already required for process-table enumeration;
+/// keeping it in one helper makes scan and identity validation use the
+/// same kernel representation.
 #[cfg(target_os = "macos")]
-fn children_of_all(root_pid: u32) -> std::collections::HashMap<u32, Vec<u32>> {
+fn proc_bsd_info(raw: i32) -> Option<libc::proc_bsdinfo> {
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    // Safety: `info` is a live, correctly-sized out-buffer.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let sz = unsafe {
+        libc::proc_pidinfo(
+            raw,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            &mut info as *mut libc::proc_bsdinfo as *mut libc::c_void,
+            std::mem::size_of::<libc::proc_bsdinfo>() as i32,
+        )
+    };
+    (sz == std::mem::size_of::<libc::proc_bsdinfo>() as i32).then_some(info)
+}
+
+/// macOS counterpart of the `/proc` walk: `proc_listpids` +
+/// `PROC_PIDTBSDINFO` yields every live pid's ppid and start identity.
+/// Orphans already reparented to launchd are missed — the residual the
+/// group kill is the only reach for on this platform.
+#[cfg(target_os = "macos")]
+fn children_of_all(root_pid: u32) -> std::collections::HashMap<u32, Vec<ProcessIdentity>> {
     use std::collections::HashMap;
     let mut children_of = HashMap::new();
     // One bounded listing — the buffer caps the pid count examined;
@@ -391,34 +534,35 @@ fn children_of_all(root_pid: u32) -> std::collections::HashMap<u32, Vec<u32>> {
         if pid == 0 || pid == root_pid {
             continue;
         }
-        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        // Safety: `info` is a live, correctly-sized out-buffer.
-        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        let sz = unsafe {
-            libc::proc_pidinfo(
-                raw,
-                libc::PROC_PIDTBSDINFO,
-                0,
-                &mut info as *mut libc::proc_bsdinfo as *mut libc::c_void,
-                std::mem::size_of::<libc::proc_bsdinfo>() as i32,
-            )
-        };
-        if sz != std::mem::size_of::<libc::proc_bsdinfo>() as i32 {
+        let Some(info) = proc_bsd_info(raw) else {
             continue;
-        }
-        children_of.entry(info.pbi_ppid).or_default().push(pid);
+        };
+        let start = info
+            .pbi_start_tvsec
+            .saturating_mul(1_000_000)
+            .saturating_add(info.pbi_start_tvusec);
+        children_of
+            .entry(info.pbi_ppid)
+            .or_insert_with(Vec::new)
+            .push(ProcessIdentity { pid, start });
     }
     children_of
 }
 
-/// `ppid` out of `/proc/<pid>/stat`. The real end of `comm` is the last
-/// `)` on the line — no field after `comm` can contain one — so a
-/// crafted `comm` value cannot hide the ancestry fields from this parse.
+/// `(ppid, starttime)` out of `/proc/<pid>/stat`. The real end of
+/// `comm` is the last `)` on the line — no field after `comm` can
+/// contain one — so a crafted `comm` value cannot hide the ancestry or
+/// identity fields from this parse.
 #[cfg(target_os = "linux")]
-fn stat_ppid(stat: &str) -> Option<u32> {
+fn stat_process_info(stat: &str) -> Option<(u32, u64)> {
     let tail = stat.get(stat.rfind(')')? + 1..)?;
     let mut fields = tail.split_whitespace();
     fields.next()?; // state
-    fields.next()?.parse().ok()
+    let ppid = fields.next()?.parse().ok()?;
+    // After state+ppid, field 22 (`starttime`) is 17 positions further
+    // along: pgrp, session, tty_nr, tpgid, flags, minflt, cminflt,
+    // majflt, cmajflt, utime, stime, cutime, cstime, priority, nice,
+    // num_threads, itrealvalue, then starttime.
+    let start = fields.nth(17)?.parse().ok()?;
+    Some((ppid, start))
 }
