@@ -34,6 +34,139 @@ use super::super::{
 };
 use super::{SpawnConfig, policy_memfd, spawn_namespaced_child_tokio};
 
+/// Completion state for one namespaced startup cleanup. Startup cleanup is
+/// process-wide evidence even though it runs before a `RunningChild` exists:
+/// a failing launch may exit only after every detached owner has either
+/// confirmed teardown or explicitly failed.
+struct StartupCleanupEntry {
+    completion: tokio::sync::watch::Receiver<bool>,
+}
+
+static STARTUP_CLEANUPS: std::sync::Mutex<Vec<std::sync::Arc<StartupCleanupEntry>>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn register_startup_cleanup(completion: tokio::sync::watch::Receiver<bool>) {
+    STARTUP_CLEANUPS
+        .lock()
+        .expect("namespaced startup cleanup registry poisoned")
+        .push(std::sync::Arc::new(StartupCleanupEntry { completion }));
+}
+
+/// Wait for every registered namespaced startup cleanup. A closed completion
+/// channel before `true` is a cleanup-owner failure, not confirmation.
+pub(crate) async fn drain_startup_cleanups() -> Result<(), String> {
+    // A detached cleanup owner may legitimately outlive one launch error, but
+    // process-exit evidence cannot wait forever. Expiry is explicit failure;
+    // it is never treated as a confirmed drain, and the owner/root registration
+    // remain in place for a later retry while the process continues.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        drain_startup_cleanups_inner(),
+    )
+    .await
+    .map_err(|_| {
+        "timed out waiting for namespaced startup cleanup confirmation; teardown remains pending"
+            .to_string()
+    })?
+}
+
+async fn drain_startup_cleanups_inner() -> Result<(), String> {
+    loop {
+        let entries: Vec<std::sync::Arc<StartupCleanupEntry>> = STARTUP_CLEANUPS
+            .lock()
+            .expect("namespaced startup cleanup registry poisoned")
+            .clone();
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut failed = false;
+        for entry in &entries {
+            let mut completion = entry.completion.clone();
+            if !*completion.borrow() && completion.wait_for(|done| *done).await.is_err() {
+                failed = true;
+            }
+        }
+        STARTUP_CLEANUPS
+            .lock()
+            .expect("namespaced startup cleanup registry poisoned")
+            .retain(|entry| {
+                let in_snapshot = entries
+                    .iter()
+                    .any(|snap| std::sync::Arc::ptr_eq(snap, entry));
+                !in_snapshot || !*entry.completion.borrow()
+            });
+        if failed {
+            return Err(
+                "a namespaced startup cleanup owner ended without confirming teardown".to_string(),
+            );
+        }
+    }
+}
+
+/// RAII ownership for the half-started namespaced launch while it crosses
+/// blocking workers and oneshot handoffs. Dropping an armed guard starts the
+/// same detached confirmation-based teardown as an explicit refusal; success
+/// disarms it and returns the owned pieces for `RunningChild`.
+struct NamespacedStartupGuard {
+    child: Option<super::NamespacedChildTokio>,
+    lifetime_cgroup: Option<super::super::cgroup::LifetimeCgroup>,
+    proxy: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl NamespacedStartupGuard {
+    fn new(child: super::NamespacedChildTokio) -> Self {
+        Self {
+            child: Some(child),
+            lifetime_cgroup: None,
+            proxy: None,
+        }
+    }
+
+    fn child(&self) -> &super::NamespacedChildTokio {
+        self.child.as_ref().expect("startup child armed")
+    }
+
+    fn child_mut(&mut self) -> &mut super::NamespacedChildTokio {
+        self.child.as_mut().expect("startup child armed")
+    }
+
+    fn disarm(
+        mut self,
+    ) -> (
+        super::NamespacedChildTokio,
+        Option<super::super::cgroup::LifetimeCgroup>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        (
+            self.child.take().expect("startup child armed"),
+            self.lifetime_cgroup.take(),
+            self.proxy.take().expect("startup proxy armed"),
+        )
+    }
+
+    /// Detach the armed contents into the confirmation-based cleanup owner
+    /// without also triggering Drop again.
+    fn start_cleanup(mut self) -> StartupCleanupWait {
+        cleanup_namespaced_child(
+            self.child.take().expect("startup child armed"),
+            self.lifetime_cgroup.take(),
+            self.proxy.take(),
+        )
+    }
+}
+
+impl Drop for NamespacedStartupGuard {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.take() {
+            drop(cleanup_namespaced_child(
+                child,
+                self.lifetime_cgroup.take(),
+                self.proxy.take(),
+            ));
+        }
+    }
+}
+
 /// Dispatch a namespaced launch from the warden's spawn path.
 ///
 /// `program`/`argv`/`opts` are exactly what the native arm would have
@@ -193,28 +326,56 @@ pub(crate) async fn spawn_namespaced_attempt(
         policy_kdl_fd,
         env,
         exec_uncloak_fds: opts.exec_uncloak_fds.clone(),
+        exec_uncloak_fd_owners: opts.exec_uncloak_fd_owners.clone(),
         entry_pin: opts.exec_entry_pin.clone(),
+        entry_pin_owner: opts.exec_entry_pin_owner.clone(),
     };
-    // The spawn + READY handshake is blocking socket work — run it on
-    // the blocking pool rather than stall the async worker.
-    let spawn_res = tokio::task::spawn_blocking(move || spawn_namespaced_child_tokio(&cfg)).await;
-    let mut launched = match spawn_res {
-        Ok(Ok(c)) => c,
-        Ok(Err(detail)) => {
+    // The spawn + READY handshake is blocking socket work. Run it behind
+    // an independent owner task rather than merely dropping a blocking
+    // JoinHandle on cancellation: once init exists, someone must either
+    // transfer it to the caller or prove its teardown. If this future is
+    // canceled, the oneshot send fails and the owner itself kills/reaps
+    // the child instead of leaving a pinned, namespace-init process
+    // without a session owner.
+    enum OwnedSpawn {
+        Child(NamespacedStartupGuard),
+        Detail(String),
+    }
+    let (spawn_tx, spawn_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let spawned = tokio::task::spawn_blocking(move || spawn_namespaced_child_tokio(&cfg)).await;
+        let owned = match spawned {
+            Ok(Ok(child)) => OwnedSpawn::Child(NamespacedStartupGuard::new(child)),
+            Ok(Err(detail)) => OwnedSpawn::Detail(detail),
+            Err(e) => OwnedSpawn::Detail(format!("namespaced spawn task failed: {e}")),
+        };
+        match spawn_tx.send(owned) {
+            Ok(()) => {}
+            Err(OwnedSpawn::Detail(_)) => {}
+            Err(OwnedSpawn::Child(_guard)) => {
+                // Dropping the armed guard starts detached confirmation-based
+                // cleanup; it unregisters the launch root only after reaping.
+            }
+        }
+    });
+    let mut startup_guard = match spawn_rx.await {
+        Ok(OwnedSpawn::Child(c)) => c,
+        Ok(OwnedSpawn::Detail(detail)) => {
             refuse!(controls, grants, spawn_err_msg(&detail));
         }
         Err(e) => {
             refuse!(
                 controls,
                 grants,
-                spawn_err_msg(&format!("namespaced spawn task failed: {e}"))
+                spawn_err_msg(&format!("namespaced spawn owner failed: {e}"))
             );
         }
     };
-    let child_pid = launched.pid();
+    let child_pid = startup_guard.child().pid();
     // Non-escapable descendant boundary — same contract as the native
     // arm's "run" cgroup.
-    let lifetime_cgroup = super::super::cgroup::LifetimeCgroup::try_adopt("run", child_pid as u32);
+    startup_guard.lifetime_cgroup =
+        super::super::cgroup::LifetimeCgroup::try_adopt("run", child_pid as u32);
 
     // 5 — the embedded DNS gate + the shared grant table. No upstream
     // → no gate: port-53 flows then fall to the ordinary evaluator,
@@ -242,19 +403,18 @@ pub(crate) async fn spawn_namespaced_attempt(
     // 6 — start the proxy before GO. A TUN clone failure is a launch
     // failure, not a panic: kill the group exactly like every other
     // refused stage.
-    let proxy_tun = match launched.tun.try_clone() {
+    let proxy_tun = match startup_guard.child().tun.try_clone() {
         Ok(f) => f,
         Err(e) => {
-            kill_init_group(child_pid, &lifetime_cgroup);
-            // `kill()` awaits the reap — the root stays registered
-            // until the child is collected, so a concurrent orphan
-            // sweep can never see it unprotected mid-teardown.
-            let _ = launched.child.kill().await;
-            super::super::child::unregister_launch_root(child_pid as u32);
+            let cleanup = startup_guard.start_cleanup();
+            let confirmed = startup_cleanup_confirmed(cleanup).await;
             refuse!(
                 controls,
                 grants,
-                spawn_err_msg(&format!("tun clone for the proxy failed: {e}"))
+                spawn_err_msg(&teardown_detail(
+                    &format!("tun clone for the proxy failed: {e}"),
+                    confirmed
+                ))
             );
         }
     };
@@ -312,43 +472,77 @@ pub(crate) async fn spawn_namespaced_attempt(
         }
     });
 
+    startup_guard.proxy = Some(proxy_task);
+
     // 7 — GO: init applies the sandbox and execs. The handshake read
     // is bounded by `go()`'s socket timeout; run it on the blocking
     // pool and get `launched` back either way so the refusal path can
     // still kill the group.
-    let go_res = tokio::task::spawn_blocking(move || {
-        let mut l = launched;
-        match l.go() {
-            Ok(()) => Ok(l),
-            // Boxed: `NamespacedChildTokio` outweighs the happy-path
-            // payload this closure returns it alongside.
-            Err(e) => Err((e, Box::new(l))),
-        }
-    })
-    .await;
-    let mut launched = match go_res {
-        Ok(Ok(l)) => l,
-        Ok(Err((detail, mut l))) => {
-            kill_init_group(l.pid(), &lifetime_cgroup);
-            // Await the reap before unregistering — same contract as
-            // the tun-clone arm.
-            let _ = l.child.kill().await;
-            super::super::child::unregister_launch_root(child_pid as u32);
-            proxy_task.abort();
-            refuse!(controls, grants, spawn_err_msg(&detail));
-        }
-        Err(e) => {
-            // The handshake task panicked with the child handle inside —
-            // tear the half-launched session down by pid (group + cgroup
-            // sweep via kill_init_group, proxy task aborted), then drop
-            // the registration once nothing registered-path is left.
-            kill_init_group(child_pid, &lifetime_cgroup);
-            proxy_task.abort();
-            super::super::child::unregister_launch_root(child_pid as u32);
+    enum OwnedGo {
+        Child(NamespacedStartupGuard),
+        Failure(String, Box<NamespacedStartupGuard>),
+        Join(String),
+    }
+    let (go_tx, go_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let go_res = tokio::task::spawn_blocking(move || {
+            let mut guard = startup_guard;
+            match guard.child_mut().go() {
+                Ok(()) => Ok(guard),
+                Err(e) => Err((e, Box::new(guard))),
+            }
+        })
+        .await;
+        let owned = match go_res {
+            Ok(Ok(guard)) => OwnedGo::Child(guard),
+            Ok(Err((detail, guard))) => OwnedGo::Failure(detail, guard),
+            // A panic unwinds the blocking closure. The armed guard drops
+            // there and starts cleanup before the panic reaches this JoinError.
+            Err(e) => OwnedGo::Join(format!("namespaced GO handshake failed: {e}")),
+        };
+        let _ = spawn_tx_send_go(go_tx, owned);
+    });
+    // Helper indirection keeps the send error payload recoverable in one
+    // place (oneshot::Sender::send returns the unsent value).
+    fn spawn_tx_send_go(
+        tx: tokio::sync::oneshot::Sender<OwnedGo>,
+        owned: OwnedGo,
+    ) -> Result<(), OwnedGo> {
+        tx.send(owned)
+    }
+    let (mut launched, lifetime_cgroup, proxy_task) = match go_rx.await {
+        Ok(OwnedGo::Child(guard)) => guard.disarm(),
+        Ok(OwnedGo::Failure(detail, guard)) => {
+            let cleanup = guard.start_cleanup();
+            let confirmed = startup_cleanup_confirmed(cleanup).await;
             refuse!(
                 controls,
                 grants,
-                spawn_err_msg(&format!("namespaced GO handshake failed: {e}"))
+                spawn_err_msg(&teardown_detail(&detail, confirmed))
+            );
+        }
+        Ok(OwnedGo::Join(detail)) => {
+            // The unwound guard already detached confirmation-based cleanup;
+            // no child handle remains here, so this path cannot claim a
+            // confirmed reap or unregister the launch root early.
+            refuse!(
+                controls,
+                grants,
+                spawn_err_msg(&teardown_detail(&detail, false))
+            );
+        }
+        Err(e) => {
+            // A missing owner means the transfer did not complete. Any guard
+            // dropped by that owner has already started cleanup; keep the
+            // original owner failure as the launch error and do not unregister
+            // the launch root without reap evidence.
+            refuse!(
+                controls,
+                grants,
+                spawn_err_msg(&teardown_detail(
+                    &format!("namespaced GO owner failed: {e}"),
+                    false
+                ))
             );
         }
     };
@@ -374,14 +568,15 @@ pub(crate) async fn spawn_namespaced_attempt(
     let (stdin, stdout) = match (stdin, stdout) {
         (Some(s), Some(o)) => (s, o),
         _ => {
-            kill_init_group(child_pid, &lifetime_cgroup);
-            let _ = launched.child.kill().await;
-            super::super::child::unregister_launch_root(child_pid as u32);
-            proxy_task.abort();
+            let cleanup = cleanup_namespaced_child(launched, lifetime_cgroup, Some(proxy_task));
+            let confirmed = startup_cleanup_confirmed(cleanup).await;
             refuse!(
                 controls,
                 grants,
-                spawn_err_msg("failed to capture namespaced child stdin/stdout")
+                spawn_err_msg(&teardown_detail(
+                    "failed to capture namespaced child stdin/stdout",
+                    confirmed
+                ))
             );
         }
     };
@@ -402,12 +597,17 @@ pub(crate) async fn spawn_namespaced_attempt(
             pgid: child_pid as u32,
             reaped: false,
             sweep_coordinator: crate::warden::child::DescendantSweepCoordinator::new(),
+            #[cfg(unix)]
+            post_exit_sweep_first: None,
+            #[cfg(unix)]
+            post_exit_sweep_second: None,
             unotify_listener: None,
             lifetime_cgroup,
             namespaced: Some(Box::new(NamespacedRuntime {
                 proxy: proxy_task,
                 tun: launched.tun,
                 proxy_lost: proxy_lost.clone(),
+                proxy_finished: false,
             })),
             namespaced_report: Some(super::super::child::NamespacedReportSource {
                 stats,
@@ -419,26 +619,128 @@ pub(crate) async fn spawn_namespaced_attempt(
     )
 }
 
-/// SIGKILL the init child's process group and sweep the lifetime
-/// cgroup — the same group-kill contract every refused namespaced
-/// stage uses.
-fn kill_init_group(pid: i32, cg: &Option<super::super::cgroup::LifetimeCgroup>) {
-    // `kill(0)` signals *this* process's own group — a pid that never
-    // materialized must not reach the group call.
+/// A caller-visible teardown may wait only briefly for confirmation. The
+/// cleanup itself is an independent native thread: dropping this receipt on
+/// timeout never cancels that owner. The launch root therefore stays
+/// registered until the detached owner observes the reap.
+struct StartupCleanupWait {
+    completion: tokio::sync::watch::Receiver<bool>,
+}
+
+async fn startup_cleanup_confirmed(wait: StartupCleanupWait) -> bool {
+    let mut completion = wait.completion;
+    matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            completion.wait_for(|done| *done)
+        )
+        .await,
+        Ok(Ok(_))
+    )
+}
+
+fn teardown_detail(detail: &str, confirmed: bool) -> String {
+    if confirmed {
+        detail.to_string()
+    } else {
+        format!("{detail}; child teardown unconfirmed")
+    }
+}
+
+struct NamespacedCleanupWork {
+    launched: super::NamespacedChildTokio,
+    lifetime_cgroup: Option<super::super::cgroup::LifetimeCgroup>,
+    proxy: Option<tokio::task::JoinHandle<()>>,
+    completion: tokio::sync::watch::Sender<bool>,
+}
+
+fn run_namespaced_cleanup(mut work: NamespacedCleanupWork) {
+    let pid = work.launched.pid();
     if pid > 0 {
-        // SAFETY: scalar arguments; the negative pid names the init
-        // child's dedicated process group, and the `pid > 0` guard
-        // keeps a null handle from reaching kill(0).
+        // SAFETY: scalar pid; the negative form names this launch's dedicated
+        // process group, never kill(0).
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe { libc::kill(-pid, libc::SIGKILL) };
     }
-    if let Some(cg) = cg
-        && cg.kill_members() > 0
+    if let Some(cg) = &work.lifetime_cgroup {
+        cg.kill_members();
+    }
+    if let Some(proxy) = &work.proxy {
+        proxy.abort();
+    }
+    let _ = work.launched.child.start_kill();
+    loop {
+        let leader_reaped = matches!(work.launched.child.try_wait(), Ok(Some(_)));
+        let cgroup_empty = work
+            .lifetime_cgroup
+            .as_ref()
+            .map(|cg| matches!(cg.view().subtree_populated(), Ok(false)))
+            // A missing cgroup is absence of descendant evidence, not an
+            // empty subtree: a workload that reached exec can have escaped
+            // the process group, so teardown cannot produce a confirmed
+            // receipt without the independent boundary.
+            .unwrap_or(false);
+        if leader_reaped && cgroup_empty {
+            break;
+        }
+        if !leader_reaped {
+            let _ = work.launched.child.start_kill();
+        }
+        if !cgroup_empty && let Some(cg) = &work.lifetime_cgroup {
+            cg.kill_members();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    super::super::child::unregister_launch_root(pid as u32);
+    // Cgroup drop (and proxy/task final detachment) happen only after leader
+    // reap plus subtree-empty evidence. Completion is then published to the
+    // process-wide startup drain.
+    drop(work.lifetime_cgroup.take());
+    drop(work.proxy.take());
+    work.completion.send_replace(true);
+}
+
+/// Move a half-started namespaced child to an independent cleanup owner. A
+/// native thread owns the blocking try-wait/cgroup sweep, so Tokio runtime
+/// cancellation or shutdown cannot invalidate the cgroup before its sweep.
+fn cleanup_namespaced_child(
+    launched: super::NamespacedChildTokio,
+    lifetime_cgroup: Option<super::super::cgroup::LifetimeCgroup>,
+    proxy: Option<tokio::task::JoinHandle<()>>,
+) -> StartupCleanupWait {
+    let (completion_tx, completion_rx) = tokio::sync::watch::channel(false);
+    register_startup_cleanup(completion_rx.clone());
+    let work = Arc::new(std::sync::Mutex::new(Some(NamespacedCleanupWork {
+        launched,
+        lifetime_cgroup,
+        proxy,
+        completion: completion_tx.clone(),
+    })));
+    let thread_work = Arc::clone(&work);
+    let spawned = std::thread::Builder::new()
+        .name("mcp-writ-ns-cleanup".to_string())
+        .spawn(move || {
+            let work = thread_work
+                .lock()
+                .expect("namespaced cleanup work poisoned")
+                .take();
+            if let Some(work) = work {
+                run_namespaced_cleanup(work);
+            }
+        });
+    if spawned.is_err()
+        && let Some(work) = work
+            .lock()
+            .expect("namespaced cleanup work poisoned")
+            .take()
     {
-        tracing::warn!(
-            "namespaced lifetime cgroup still lists members after the kill \
-             sweep — orphaned descendants may outlive this teardown"
-        );
+        // Thread creation failure must not strand a live init child. Running
+        // inline is unbounded in the worst case, but it is strictly safer than
+        // losing the only owner; normally the detached thread path is used.
+        run_namespaced_cleanup(work);
+    }
+    StartupCleanupWait {
+        completion: completion_rx,
     }
 }
 

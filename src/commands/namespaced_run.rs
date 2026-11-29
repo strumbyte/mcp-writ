@@ -698,10 +698,17 @@ mod imp {
                     .as_ref()
                     .map(|p| p.uncloak_fds())
                     .unwrap_or_default(),
+                exec_uncloak_fd_owners: _held_fd_exec_plan
+                    .as_ref()
+                    .map(|p| p.uncloak_fd_owners())
+                    .unwrap_or_default(),
                 entry_pin: _held_fd_exec_plan
                     .as_ref()
                     .and_then(|p| p.entrypoint_bind_pin())
                     .map(|(fd, p, sha)| (fd, p.to_path_buf(), sha.to_string())),
+                entry_pin_owner: _held_fd_exec_plan
+                    .as_ref()
+                    .and_then(|p| p.entrypoint_bind_pin_owner()),
             };
             tokio::task::spawn_blocking(move || namespaced::spawn_namespaced_child(&cfg))
                 .await

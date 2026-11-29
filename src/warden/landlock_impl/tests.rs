@@ -401,12 +401,20 @@ fn test_net_handle_set_default_and_namespaced() {
 
 #[test]
 fn test_partial_star_is_literal_not_prefix() {
-    // F87: `/a/foo*` names the literal entry `foo*` — it must not
-    // reduce to a base directory the Auditor never authorized.
-    assert_eq!(landlock_base_path("/a/foo*"), None);
-    assert_eq!(landlock_base_path("/a/foo*bar"), None);
+    // F87: `/a/foo*` names the literal entry `foo*` — it must neither
+    // reduce to a base directory the Auditor never authorized nor be
+    // dropped merely because its name contains glob punctuation.
+    assert_eq!(landlock_base_path("/a/foo*"), Some("/a/foo*"));
+    assert_eq!(landlock_base_path("/a/foo*bar"), Some("/a/foo*bar"));
+    assert_eq!(landlock_base_path("/a/foo?"), Some("/a/foo?"));
     assert_eq!(landlock_base_path("/a/*"), Some("/a"));
     assert_eq!(landlock_base_path("/a/**"), Some("/a"));
+}
+
+#[test]
+fn test_whitespace_is_part_of_the_literal_spelling() {
+    assert_eq!(landlock_base_path("/a/ trailing "), Some("/a/ trailing "));
+    assert_ne!(landlock_base_path("/a/ trailing "), Some("/a/ trailing"));
 }
 
 #[test]

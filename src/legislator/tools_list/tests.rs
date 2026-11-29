@@ -1,0 +1,773 @@
+//! tools/list discovery and grant-carving tests.
+
+use std::path::Path;
+use std::time::Instant;
+
+use super::grants::*;
+use super::*;
+
+/// A temp fixture mirroring a payload tree: secrets beside and
+/// below the payload, clean siblings, and the non-secret
+/// `.env.example` / `.aws/config` counterparts.
+struct SecretFixture {
+    root: tempfile::TempDir,
+}
+
+impl SecretFixture {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let r = root.path();
+        std::fs::write(r.join("server.py"), b"print('x')").unwrap();
+        std::fs::create_dir_all(r.join("lib")).unwrap();
+        std::fs::write(r.join("lib").join("util.py"), b"x = 1").unwrap();
+        // Secrets adjacent to the payload and one level deeper.
+        std::fs::write(r.join(".env"), b"KEY=x").unwrap();
+        std::fs::create_dir_all(r.join(".ssh")).unwrap();
+        std::fs::write(r.join(".ssh").join("id_rsa"), b"key").unwrap();
+        std::fs::create_dir_all(r.join(".gnupg")).unwrap();
+        std::fs::create_dir_all(r.join(".aws")).unwrap();
+        std::fs::write(r.join(".aws").join("credentials"), b"aws").unwrap();
+        std::fs::write(r.join(".aws").join("config"), b"region=x").unwrap();
+        std::fs::create_dir_all(r.join("config")).unwrap();
+        std::fs::write(r.join("config").join(".env.local"), b"KEY=x").unwrap();
+        std::fs::write(r.join("config").join("app.toml"), b"x").unwrap();
+        // Deliberately non-secret lookalikes that must stay granted.
+        std::fs::write(r.join(".env.example"), b"KEY=").unwrap();
+        Self { root }
+    }
+
+    fn path(&self, rel: &str) -> PathBuf {
+        self.root.path().join(rel)
+    }
+}
+
+fn grants_cover(grants: &[PathBuf], target: &Path) -> bool {
+    grants.iter().any(|g| {
+        let g = g.to_string_lossy();
+        crate::policy::validator::covers_or_same(&g, &target.to_string_lossy())
+            || target.starts_with(Path::new(g.as_ref()))
+    })
+}
+
+/// P1/F-discovery-secret: carving a payload tree must leave no
+/// grant covering a reserved secret — adjacent or nested — while
+/// keeping the payload and its clean siblings reachable.
+#[test]
+fn carve_leaves_no_reserved_path_covered() {
+    let fx = SecretFixture::new();
+    let mut budget = SECRET_SCAN_MAX_ENTRIES;
+    let (grants, secrets) = carved_grant_paths(fx.root.path(), &mut budget, None).unwrap();
+
+    for reserved in [
+        ".env",
+        ".ssh",
+        ".ssh/id_rsa",
+        ".gnupg",
+        ".aws/credentials",
+        "config/.env.local",
+    ] {
+        let p = fx.path(reserved);
+        assert!(
+            !grants_cover(&grants, &p),
+            "grant must not cover {reserved}: {grants:?}"
+        );
+    }
+    // `.ssh` is reserved as a whole directory — its contents are
+    // never enumerated, so the scan records the dir, not id_rsa.
+    for recorded in [
+        ".env",
+        ".ssh",
+        ".gnupg",
+        ".aws/credentials",
+        "config/.env.local",
+    ] {
+        assert!(
+            secrets.contains(&fx.path(recorded)),
+            "scan must record {recorded}"
+        );
+    }
+    for needed in [
+        "server.py",
+        ".env.example",
+        "config/app.toml",
+        "lib/util.py",
+    ] {
+        let p = fx.path(needed);
+        assert!(
+            grants_cover(&grants, &p),
+            "legitimate path must stay covered: {needed}"
+        );
+    }
+    // `.aws/config` is not reserved — the `.aws` dir is carved only
+    // around `credentials`.
+    let cfg = fx.path(".aws/config");
+    assert!(grants_cover(&grants, &cfg), "non-secret .aws contents stay");
+}
+
+/// A clean tree still expands to exact file grants: a recursive root
+/// would admit a reserved file created after the scan.
+#[test]
+fn clean_tree_expands_to_exact_file_grants() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("server.py"), b"x").unwrap();
+    std::fs::create_dir_all(dir.path().join("lib")).unwrap();
+    std::fs::write(dir.path().join("lib").join("u.py"), b"x").unwrap();
+    let mut budget = SECRET_SCAN_MAX_ENTRIES;
+    let (grants, secrets) = carved_grant_paths(dir.path(), &mut budget, None).unwrap();
+    assert!(secrets.is_empty());
+    let mut actual = grants;
+    let mut expected = vec![
+        dir.path().join("server.py"),
+        dir.path().join("lib").join("u.py"),
+    ];
+    actual.sort();
+    expected.sort();
+    assert_eq!(actual, expected);
+    let grants = actual;
+    assert!(
+        !grants.iter().any(|g| g == dir.path()),
+        "the clean root itself must not become a recursive grant: {grants:?}"
+    );
+}
+
+/// Create a directory symlink/junction — privileges are not always
+/// available (Windows needs SeCreateSymbolicLinkPrivilege or dev
+/// mode), so callers report `Err` through `skip_unless_required`:
+/// a missing prerequisite, never a silent pass, and a failure
+/// under the require gate.
+#[cfg(unix)]
+fn symlink_dir(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+#[cfg(windows)]
+fn symlink_dir(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::windows::fs::symlink_dir(target, link)
+}
+
+/// P1: a symlinked carve root resolves to its real tree — the
+/// spelled grants name the target's paths (never the link, whose
+/// wholesale grant would cover the target's reserved secrets).
+/// Skips when the OS cannot mint the fixture link.
+#[test]
+fn carve_root_symlink_resolves_to_real_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    std::fs::write(real.join("app.py"), b"x").unwrap();
+    std::fs::write(real.join(".env"), b"K=1").unwrap();
+    let link = dir.path().join("link");
+    if symlink_dir(&real, &link).is_err() {
+        crate::testutil::skip_unless_required("symlink fixture unavailable");
+        return;
+    }
+    let mut budget = SECRET_SCAN_MAX_ENTRIES;
+    let (grants, secrets) = carved_grant_paths(&link, &mut budget, None).unwrap();
+    // The link spelling must not survive as a grant — the backend
+    // would resolve it to the target's whole tree, `.env` included.
+    assert!(!grants_cover(&grants, &link.join(".env")));
+    // The real tree is carved instead: `.env` recorded, payload granted.
+    let env = real.join(".env").canonicalize().unwrap();
+    assert!(
+        secrets
+            .iter()
+            .any(|s| resolved_path_covers(s, &env) && resolved_path_covers(&env, s)),
+        "resolved .env must be recorded"
+    );
+    let app = real.join("app.py").canonicalize().unwrap();
+    assert!(
+        grants
+            .iter()
+            .any(|g| resolved_path_covers(g, &app) && resolved_path_covers(&app, g)),
+        "payload file must keep its grant"
+    );
+}
+
+/// P1: a symlink *inside* the tree is never granted — the spelled
+/// grant would resolve wherever the link points.
+#[test]
+fn carve_skips_symlink_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join(".env"), b"K=1").unwrap();
+    let root = dir.path().join("payload");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("app.py"), b"x").unwrap();
+    #[cfg(unix)]
+    {
+        // Unix permits glob punctuation in literal filenames. The carve
+        // must preserve those exact entries instead of dropping them or
+        // folding them into wildcard spellings.
+        std::fs::write(root.join("literal?.txt"), b"x").unwrap();
+        std::fs::write(root.join("star*name"), b"x").unwrap();
+    }
+    std::fs::write(root.join(".env"), b"K=1").unwrap();
+    if symlink_dir(&target, &root.join("link")).is_err() {
+        crate::testutil::skip_unless_required("symlink fixture unavailable");
+        return;
+    }
+    let mut budget = SECRET_SCAN_MAX_ENTRIES;
+    let (grants, secrets) = carved_grant_paths(&root, &mut budget, None).unwrap();
+    // The link itself must never become a grant path — a spelled
+    // grant on the symlink would resolve to whatever it points at
+    // (the wholesale-target hole). A `root` grant over the spelled
+    // tree stays safe: backends cover the tree as spelled, not the
+    // link's target, which lives outside it.
+    assert!(
+        !grants.iter().any(|g| *g == root.join("link")),
+        "symlink must not be granted: {grants:?}"
+    );
+    // The in-tree secret forces replacement grants: exact scanned files
+    // survive, the symlink does not, and the recursive root is not
+    // re-granted (it would admit entries added after the scan).
+    assert!(grants.iter().any(|g| *g == root.join("app.py")));
+    #[cfg(unix)]
+    {
+        assert!(grants.iter().any(|g| *g == root.join("literal?.txt")));
+        assert!(grants.iter().any(|g| *g == root.join("star*name")));
+    }
+    assert!(!grants.iter().any(|g| *g == root));
+    assert!(secrets.contains(&root.join(".env")));
+}
+
+/// P1: a reparse root that cannot be resolved fails closed — its
+/// spelled grant could never be proven secret-free.
+#[test]
+fn carve_unresolvable_reparse_root_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing-target");
+    let link = dir.path().join("dangling");
+    if symlink_dir(&missing, &link).is_err() {
+        crate::testutil::skip_unless_required("symlink fixture unavailable");
+        return;
+    }
+    let mut budget = SECRET_SCAN_MAX_ENTRIES;
+    assert!(carved_grant_paths(&link, &mut budget, None).is_err());
+}
+
+/// P1: `carve_dir` itself refuses a reparse root — `Clean` would
+/// let the caller grant the link wholesale, so the walk must fail
+/// closed even if the node was swapped beneath the resolution.
+#[test]
+fn carve_dir_refuses_reparse_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    let link = dir.path().join("link");
+    if symlink_dir(&real, &link).is_err() {
+        crate::testutil::skip_unless_required("symlink fixture unavailable");
+        return;
+    }
+    let mut budget = SECRET_SCAN_MAX_ENTRIES;
+    let mut secrets = Vec::new();
+    assert!(carve_dir(&link, false, &mut budget, &mut secrets, None).is_err());
+}
+
+/// P1: the scan budget refuses a tree it cannot prove secret-free
+/// — discovery fails closed rather than grant the unexplored rest.
+#[test]
+fn carve_budget_exhaustion_fails_closed() {
+    let fx = SecretFixture::new();
+    let mut budget = 2usize; // far below the fixture's entry count
+    assert!(carved_grant_paths(fx.root.path(), &mut budget, None).is_err());
+}
+
+/// P1: a reserved path a surviving grant still covers lands in
+/// `denied_paths` — every backend refuses on that overlap rather
+/// than silently re-allowing it.
+#[test]
+fn covered_secret_becomes_explicit_deny() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("server.py"), b"x").unwrap();
+    std::fs::write(dir.path().join(".env"), b"K=1").unwrap();
+    let mut policy = crate::policy::Policy::default();
+    // Simulate a runtime grant covering the command tree (e.g. a
+    // payload beneath /usr): the carve cannot reach through it.
+    policy
+        .fs
+        .read_only
+        .push(format!("{}/**", dir.path().display()));
+    // Mimic the probe's spelling so retain() does not drop it.
+    let mut budget = SECRET_SCAN_MAX_ENTRIES;
+    let parent = plain_spelling(&dir.path().canonicalize().unwrap());
+    let (grants, secrets) = carved_grant_paths(&parent, &mut budget, None).unwrap();
+    for g in grants {
+        if !policy
+            .fs
+            .read_only
+            .contains(&g.to_string_lossy().into_owned())
+        {
+            policy.fs.read_only.push(g.to_string_lossy().into_owned());
+        }
+    }
+    deny_covered_secrets(&mut policy, &secrets, None).unwrap();
+    // Secrets are enumerated under a canonicalized parent, so the
+    // deny carries the resolved spelling — canonicalize the
+    // expectation the same way before comparing.
+    let env = dir.path().join(".env").canonicalize().unwrap();
+    assert!(
+        policy.fs.denied_paths.iter().any(|d| {
+            let d = Path::new(d);
+            resolved_path_covers(d, &env) && resolved_path_covers(&env, d)
+        }),
+        "covered secret must become a deny: {:?}",
+        policy.fs.denied_paths
+    );
+}
+
+/// The probe grants a directory argument's *parent* — the carve
+/// must reach that same root or the broad `dir/**` grant survives
+/// beside the carved children, reserved siblings included.
+#[test]
+fn discovery_policy_carves_dir_arg_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let proj = dir.path().join("proj");
+    let work = proj.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(work.join("app.py"), b"x").unwrap();
+    let env = proj.join(".env");
+    std::fs::write(&env, b"K=1").unwrap();
+    let command = vec![
+        "definitely-not-a-resolvable-tool".to_string(),
+        work.to_string_lossy().into_owned(),
+    ];
+    let policy = discovery_policy(&command, dir.path(), false).unwrap();
+    let work_file = work.join("app.py").canonicalize().unwrap();
+    assert!(
+        policy
+            .fs
+            .read_only
+            .iter()
+            .any(|g| grant_covers_secret(g, &work_file)),
+        "carving must retain a non-secret grant covering work: {:?}",
+        policy.fs.read_only
+    );
+    assert!(
+        !policy.fs.read_only.iter().any(|g| {
+            let g = Path::new(g);
+            resolved_path_covers(g, &proj) && resolved_path_covers(&proj, g)
+        }),
+        "the carve must not retain the broad proj root grant: {:?}",
+        policy.fs.read_only
+    );
+}
+
+/// The descendant-lifetime boundary stays required by default and
+/// is waived only by the explicitly armed downgrade — the silent
+/// `require_lifetime_boundary=false` of the old discovery policy
+/// is exactly the gap this flag exists to close.
+#[test]
+fn discovery_policy_lifetime_boundary_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let command = vec!["definitely-not-a-resolvable-tool".to_string()];
+    let strict = discovery_policy(&command, dir.path(), false).unwrap();
+    assert!(
+        strict.sandbox.require_lifetime_boundary,
+        "restricted discovery must require a kernel lifetime boundary by default"
+    );
+    let waived = discovery_policy(&command, dir.path(), true).unwrap();
+    assert!(
+        !waived.sandbox.require_lifetime_boundary,
+        "the armed best-effort downgrade waives the boundary explicitly"
+    );
+}
+
+/// The boundary refusal names a `sandbox.*` dial the caller's
+/// policy cannot reach — the hint must point at the explicit
+/// opt-out flag, appear only for boundary refusals, and never
+/// repeat under the already-armed downgrade.
+#[test]
+fn lifetime_boundary_hint_points_at_the_flag() {
+    let boundary = "sandbox.require_lifetime_boundary: macOS provides no \
+                    kernel-enforced descendant-lifetime boundary";
+    let hint = lifetime_boundary_hint(boundary, false);
+    assert!(hint.contains("--unsafe-discovery-best-effort-lifetime"));
+    assert!(lifetime_boundary_hint(boundary, true).is_empty());
+    assert!(lifetime_boundary_hint("spawn failed: ENOENT", false).is_empty());
+}
+
+/// A bare argument names a file beside the process — the carve
+/// root is the current directory, same as the probe grants, never
+/// an empty path that would fail the walk.
+#[test]
+fn command_parent_dirs_normalizes_bare_args() {
+    let parents = command_parent_dirs(&[
+        "definitely-not-a-resolvable-tool".to_string(),
+        "missing-config.json".to_string(),
+    ]);
+    let cwd = plain_spelling(&std::env::current_dir().unwrap().canonicalize().unwrap());
+    assert!(
+        parents.contains(&cwd),
+        "bare arg must root at the current directory: {parents:?}"
+    );
+    assert!(parents.iter().all(|p| !p.as_os_str().is_empty()));
+}
+
+/// An already-expired deadline fails the walk even where nothing
+/// would be scanned — the grant never outlives its bound.
+#[test]
+fn carve_deadline_expired_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut budget = SECRET_SCAN_MAX_ENTRIES;
+    let past = Instant::now() - Duration::from_secs(1);
+    assert!(carved_grant_paths(dir.path(), &mut budget, Some(past)).is_err());
+    // The clean early-outs gate on the deadline too — a vanished
+    // root still fails closed rather than granting after expiry.
+    let missing = dir.path().join("no-such-dir");
+    assert!(carved_grant_paths(&missing, &mut budget, Some(past)).is_err());
+}
+
+/// The self-test carves argument roots like discovery while every
+/// other grant — the executable-parent `dir/**` the probe needs to
+/// exec its image — survives untouched.
+#[test]
+fn self_test_arg_carve_keeps_non_arg_grants() {
+    let dir = tempfile::tempdir().unwrap();
+    let proj = dir.path().join("proj");
+    let work = proj.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(work.join("app.py"), b"x").unwrap();
+    let env = proj.join(".env");
+    std::fs::write(&env, b"K=1").unwrap();
+    #[cfg(windows)]
+    let exe = "cmd";
+    #[cfg(not(windows))]
+    let exe = "echo";
+    let command = vec![exe.to_string(), work.to_string_lossy().into_owned()];
+    let mut policy = crate::legislator::self_test_warden::prepare_warden_probe_policy(
+        &crate::policy::Policy::default(),
+        dir.path(),
+        &command,
+    );
+    // The executable-parent grant Landlock needs to exec the probe
+    // image — spelled here as `prepare_warden_probe_policy` adds it
+    // on Linux (`push_landlock_dir` drops `\\?\`-verbatim spellings
+    // on Windows, so the test spells the grant itself).
+    let exe_parent = crate::workload::resolve_command_path(exe)
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    policy
+        .fs
+        .read_only
+        .push(format!("{}/**", exe_parent.display()));
+    carve_arg_grants(&mut policy, &command, None).unwrap();
+    let exe_parent = exe_parent.canonicalize().unwrap();
+    assert!(
+        policy
+            .fs
+            .read_only
+            .iter()
+            .any(|g| grant_names_dir(g, &exe_parent)),
+        "executable-parent grant must survive: {:?}",
+        policy.fs.read_only
+    );
+    if policy
+        .fs
+        .read_only
+        .iter()
+        .any(|g| grant_covers_secret(g, &env))
+    {
+        assert!(
+            policy.fs.denied_paths.iter().any(|d| {
+                let d = Path::new(d);
+                resolved_path_covers(d, &env) && resolved_path_covers(&env, d)
+            }),
+            "surviving grant covers .env with no deny: {:?}",
+            policy.fs.denied_paths
+        );
+    }
+}
+
+/// An argument parent that coincides with the executable's own
+/// parent must not delete the access the image launches under: a
+/// `dir/**` grant the probe already spelled stays and its reserved
+/// names are denied, while a platform whose grant filter dropped
+/// the spelling still gets the carved children — the parent keeps
+/// access either way. The stand-in exe lives in a tempdir so no
+/// file beside a real image is touched — nothing execs it, the
+/// path only needs to resolve.
+#[test]
+fn shared_exe_parent_grant_preserved_and_secret_denied() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let exe = dir.join("carve-shared-parent-exe");
+    std::fs::write(&exe, b"probe image").unwrap();
+    let arg_file = dir.join("carve-shared-parent-arg.txt");
+    let env = dir.join(".env");
+    std::fs::write(&arg_file, b"x").unwrap();
+    std::fs::write(&env, b"K=1").unwrap();
+
+    let command = vec![
+        exe.to_string_lossy().into_owned(),
+        arg_file.to_string_lossy().into_owned(),
+    ];
+    let mut policy = crate::legislator::self_test_warden::prepare_warden_probe_policy(
+        &crate::policy::Policy::default(),
+        dir,
+        &command,
+    );
+    carve_arg_grants(&mut policy, &command, None).unwrap();
+
+    // The parent's access survives either as its preserved
+    // `dir/**` (where the spelled grant landed) or as carved
+    // children (where a platform's grant filter dropped it).
+    let dir_canon = dir.canonicalize().unwrap();
+    let arg_canon = arg_file.canonicalize().unwrap();
+    let preserved = policy
+        .fs
+        .read_only
+        .iter()
+        .any(|g| grant_names_dir(g, &dir_canon));
+    let carved_cover = policy.fs.read_only.iter().any(|g| {
+        let g = Path::new(g);
+        resolved_path_covers(g, &arg_canon) && resolved_path_covers(&arg_canon, g)
+    });
+    assert!(
+        preserved || carved_cover,
+        "shared executable parent must keep access: {:?}",
+        policy.fs.read_only
+    );
+    // `.env` is never left covered-but-undenied: under a preserved
+    // `dir/**` it lands in `denied_paths`, under carved grants it
+    // simply has no grant.
+    let env_canon = env.canonicalize().unwrap();
+    if policy
+        .fs
+        .read_only
+        .iter()
+        .any(|g| grant_covers_secret(g, &env_canon))
+    {
+        assert!(
+            policy.fs.denied_paths.iter().any(|d| {
+                let d = Path::new(d);
+                resolved_path_covers(d, &env_canon) && resolved_path_covers(&env_canon, d)
+            }),
+            "secret under the preserved grant must be denied: {:?}",
+            policy.fs.denied_paths
+        );
+    }
+}
+
+/// Option spellings and punctuation-free literals are never
+/// filesystem paths — `--mode` and `stdio` contribute neither a
+/// carve root nor a probe grant.
+#[test]
+fn non_path_args_add_no_grant_or_carve_root() {
+    let command = vec![
+        "definitely-not-a-resolvable-tool".to_string(),
+        "--mode".to_string(),
+        "stdio".to_string(),
+    ];
+    assert!(
+        !Path::new("stdio").exists(),
+        "test operand unexpectedly exists in the working directory"
+    );
+    let parents = command_parent_dirs(&command);
+    assert!(
+        parents.is_empty(),
+        "options and literals must yield no carve root: {parents:?}"
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let policy = crate::legislator::self_test_warden::prepare_warden_probe_policy(
+        &crate::policy::Policy::default(),
+        tmp.path(),
+        &command,
+    );
+    let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+    assert!(
+        !policy.fs.read_only.iter().any(|g| grant_names_dir(g, &cwd)),
+        "non-path args must not grant the current directory: {:?}",
+        policy.fs.read_only
+    );
+}
+
+/// The probe policy itself must spell that same access — a bare
+/// argument's `//`-less parent becomes `./**`, not a dropped
+/// grant.
+#[test]
+fn probe_policy_keeps_cwd_for_bare_args() {
+    let tmp = tempfile::tempdir().unwrap();
+    let command = vec![
+        "definitely-not-a-resolvable-tool".to_string(),
+        "missing-config.json".to_string(),
+    ];
+    let policy = crate::legislator::self_test_warden::prepare_warden_probe_policy(
+        &crate::policy::Policy::default(),
+        tmp.path(),
+        &command,
+    );
+    assert!(
+        policy.fs.read_only.iter().any(|g| g == "./**"),
+        "bare arg must retain current-directory access: {:?}",
+        policy.fs.read_only
+    );
+}
+
+/// F64/F-budget: page-count and per-frame caps alone let fifty
+/// near-limit pages retain hundreds of MiB — the cumulative byte
+/// budget must trip well before `MAX_PAGES`.
+#[test]
+fn page_byte_budget_fails_closed_before_page_limit() {
+    let mut acc = PageAccumulator::new();
+    let fat_page = 512 * 1024; // well under the 10 MiB frame cap
+    let mut charged = 0usize;
+    let mut err = None;
+    for _ in 0..MAX_PAGES {
+        match acc.note_page_bytes(fat_page, "test") {
+            Ok(()) => charged += 1,
+            Err(e) => {
+                err = Some(e);
+                break;
+            }
+        }
+    }
+    let err = err.expect("near-limit pages must trip the aggregate budget");
+    assert!(matches!(err, ToolsListError::PaginationIncomplete(_)));
+    assert!(
+        charged < MAX_PAGES,
+        "budget must trip before the page count limit ({charged} pages charged)"
+    );
+    assert!(charged > 1, "a normal listing is nowhere near the cap");
+}
+
+#[tokio::test]
+async fn test_fetch_tools_list_timeout() {
+    #[cfg(windows)]
+    let cmd = vec![
+        "powershell".to_string(),
+        "-NoProfile".to_string(),
+        "-Command".to_string(),
+        "Start-Sleep -Seconds 10".to_string(),
+    ];
+    #[cfg(not(windows))]
+    let cmd = vec!["sleep".to_string(), "60".to_string()];
+
+    // The timeout path is what is under test — it must reach the
+    // spawn on hosts that cannot provide a kernel descendant
+    // boundary (macOS, cgroup-less Linux), so the probe opts into
+    // best-effort cleanup rather than relying on the secure
+    // default refusing at the policy stage.
+    let result = fetch_tools_list_detailed_with(
+        &cmd,
+        Some(Duration::from_millis(100)),
+        &DiscoveryOptions {
+            restrict_environment: true,
+            allow_best_effort_lifetime: true,
+        },
+    )
+    .await;
+    let err = match result {
+        Err(e) => e,
+        Ok(_) => panic!("a 100ms deadline against a sleeping server must error"),
+    };
+    assert!(
+        matches!(err, ToolsListError::Timeout { .. }),
+        "expected Timeout, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_fetch_tools_list_bad_command() {
+    let result = fetch_tools_list(
+        &["__nonexistent_binary_that_should_not_exist__".to_string()],
+        Some(Duration::from_millis(500)),
+    )
+    .await;
+    assert!(result.is_err());
+    let err = result.unwrap_err();
+    assert!(matches!(err, ToolsListError::ProcessSpawn(_)));
+}
+
+#[test]
+fn pyvenv_home_requires_exact_key_and_regular_file() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("pyvenv.cfg"),
+        "homebrew=/opt/not-a-home\nhome = /opt/python \n",
+    )
+    .unwrap();
+    assert_eq!(
+        pyvenv_home(dir.path()).as_deref(),
+        Some(Path::new("/opt/python"))
+    );
+
+    let cfg = dir.path().join("pyvenv.cfg");
+    std::fs::remove_file(&cfg).unwrap();
+    std::fs::create_dir(&cfg).unwrap();
+    assert_eq!(pyvenv_home(dir.path()), None);
+}
+
+#[test]
+fn aws_context_comes_from_root_ancestors() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join(".aws").join("config");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("credentials"), b"aws").unwrap();
+    std::fs::write(root.join("ok.txt"), b"x").unwrap();
+    let mut budget = SECRET_SCAN_MAX_ENTRIES;
+    let (grants, secrets) = carved_grant_paths(&root, &mut budget, None).unwrap();
+    assert!(secrets.contains(&root.join("credentials")));
+    assert!(grants.iter().any(|g| *g == root.join("ok.txt")));
+
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("credentials"), b"not-aws").unwrap();
+    let mut budget = SECRET_SCAN_MAX_ENTRIES;
+    let (_grants, secrets) = carved_grant_paths(&outside, &mut budget, None).unwrap();
+    assert!(secrets.is_empty());
+}
+
+#[test]
+fn reserved_directory_ancestor_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join(".ssh").join("settings");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("ok.txt"), b"x").unwrap();
+    let mut budget = SECRET_SCAN_MAX_ENTRIES;
+    let (grants, secrets) = carved_grant_paths(&root, &mut budget, None).unwrap();
+    assert!(grants.is_empty());
+    assert!(secrets.contains(&dir.path().join(".ssh")));
+}
+
+#[test]
+fn carve_roots_is_transactional_when_deadline_expires() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().join("payload");
+    std::fs::create_dir_all(&parent).unwrap();
+    std::fs::write(parent.join("app.py"), b"x").unwrap();
+    let spelling = parent.to_string_lossy().into_owned();
+    let mut policy = crate::policy::Policy::default();
+    policy.fs.read_only.push(spelling.clone());
+    let before = policy.clone();
+    let err = carve_roots(
+        &mut policy,
+        std::slice::from_ref(&parent),
+        &[],
+        Some(Instant::now()),
+    )
+    .unwrap_err();
+    assert!(matches!(err, ToolsListError::ProcessSpawn(_)));
+    assert_eq!(policy.fs.read_only, before.fs.read_only);
+    assert_eq!(policy.fs.denied_paths, before.fs.denied_paths);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn carved_non_utf8_paths_fail_closed() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().join("payload");
+    std::fs::create_dir_all(&parent).unwrap();
+    std::fs::write(parent.join(".env"), b"K=1").unwrap();
+    std::fs::write(
+        parent.join(std::ffi::OsString::from_vec(vec![b'a', 0xff])),
+        b"x",
+    )
+    .unwrap();
+    let mut policy = crate::policy::Policy::default();
+    let err = carve_roots(&mut policy, &[parent], &[], None).unwrap_err();
+    assert!(matches!(err, ToolsListError::ProcessSpawn(_)));
+}

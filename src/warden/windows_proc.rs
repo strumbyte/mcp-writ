@@ -574,6 +574,7 @@ fn spawn_inner(
             stdout: Some(stdout),
             _sandbox: None,
             _psec_env: None,
+            kill_lock: std::sync::Mutex::new(()),
         }
     };
 
@@ -605,6 +606,11 @@ pub struct WindowsChild {
     /// after the process handle (the PSEC path carries no AppContainer
     /// profile, so `_sandbox` stays `None`).
     pub(super) _psec_env: Option<super::windows_psec::PsecEnvironment>,
+    /// Serializes Job termination calls shared through cloned Arc handles.
+    /// A retry that arrives while an earlier termination is still queued or
+    /// executing waits for the same critical section instead of issuing an
+    /// overlapping TerminateJobObject for the same Job.
+    kill_lock: std::sync::Mutex<()>,
 }
 
 // Safety: WindowsChild is Send and Sync because:
@@ -665,6 +671,7 @@ impl WindowsChild {
 
     /// Forcefully terminate the process.
     pub fn kill(&self) -> std::io::Result<()> {
+        let _serialized = self.kill_lock.lock().unwrap_or_else(|e| e.into_inner());
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe {
             if !self.job_handle.is_invalid() {

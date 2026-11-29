@@ -1,4 +1,14 @@
+use super::error::FailCtx;
+use super::observations::weakened_os_tokens;
 use super::*;
+use crate::audit_log::AuditLogger;
+use crate::enforcement::{
+    ControlPhase, ControlState, EnforcementObservation, ObservationBasis, SandboxBackend,
+};
+use crate::execution::ExecutionTarget;
+use crate::policy::Policy;
+use crate::verifier::identity::LaunchIdentity;
+use crate::warden::Warden;
 
 fn obs(control: &'static str, state: ControlState) -> EnforcementObservation {
     EnforcementObservation {

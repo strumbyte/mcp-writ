@@ -20,6 +20,10 @@ fn spawn_sh(script: &str) -> RunningChild {
         pgid,
         reaped: false,
         sweep_coordinator: DescendantSweepCoordinator::new(),
+        #[cfg(unix)]
+        post_exit_sweep_first: None,
+        #[cfg(unix)]
+        post_exit_sweep_second: None,
         #[cfg(target_os = "linux")]
         lifetime_cgroup: LifetimeCgroup::try_adopt("test", pgid),
         #[cfg(target_os = "linux")]

@@ -115,11 +115,57 @@ pub(super) fn process_identity(pid: u32) -> Option<ProcessIdentity> {
     })
 }
 
+/// Observation of a captured process identity. Identity absence is not
+/// proof of exit: `/proc` or the process-info syscall can be unreadable
+/// while the process still runs. Only `Exited` and `Recycled` are positive
+/// evidence that the captured process instance is gone.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ProcessIdentityObservation {
+    Same,
+    Exited,
+    Recycled,
+    Unknown,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn observe_process_identity(identity: ProcessIdentity) -> ProcessIdentityObservation {
+    if let Some(current) = process_identity(identity.pid) {
+        return if current.start == identity.start {
+            ProcessIdentityObservation::Same
+        } else {
+            ProcessIdentityObservation::Recycled
+        };
+    }
+    let Ok(pid) = libc::pid_t::try_from(identity.pid) else {
+        return ProcessIdentityObservation::Unknown;
+    };
+    // `kill(pid, 0)` distinguishes an absent pid from a live-but-unreadable
+    // one without signaling it. EPERM is still presence evidence.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return ProcessIdentityObservation::Unknown;
+    }
+    match std::io::Error::last_os_error().raw_os_error() {
+        Some(code) if code == libc::ESRCH => ProcessIdentityObservation::Exited,
+        Some(code) if code == libc::EPERM => ProcessIdentityObservation::Unknown,
+        _ => ProcessIdentityObservation::Unknown,
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn process_identity_definitely_gone(identity: ProcessIdentity) -> bool {
+    matches!(
+        observe_process_identity(identity),
+        ProcessIdentityObservation::Exited | ProcessIdentityObservation::Recycled
+    )
+}
+
 /// True when the live process at `identity.pid` is still the same
 /// process instance the snapshot captured.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn process_identity_matches(identity: ProcessIdentity) -> bool {
-    process_identity(identity.pid).is_some_and(|current| current.start == identity.start)
+    observe_process_identity(identity) == ProcessIdentityObservation::Same
 }
 
 /// Signal `identity` only after revalidating that its pid still names

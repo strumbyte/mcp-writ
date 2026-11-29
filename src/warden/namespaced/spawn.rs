@@ -30,6 +30,9 @@ pub struct SpawnConfig {
     /// re-exec) and listed in `MCP_WRIT_NS_KEEPFDS` so init's fd scrub
     /// keeps them open for the workload exec.
     pub exec_uncloak_fds: Vec<std::os::fd::RawFd>,
+    /// Owners for the raw descriptor numbers above, held inside the
+    /// queued worker's config through the first `pre_exec` use.
+    pub exec_uncloak_fd_owners: Vec<std::sync::Arc<std::fs::File>>,
     /// Entrypoint pin handoff: `(dup fd, resolved payload path,
     /// sha256)` for a payload-bound `entrypoint-hash`. The fd uncloaks
     /// in this spawn's `pre_exec` like the exe pins but is *not*
@@ -39,6 +42,8 @@ pub struct SpawnConfig {
     /// mount holds the pinned content and init's scrub closes the
     /// descriptor before the workload exec.
     pub entry_pin: Option<(std::os::fd::RawFd, std::path::PathBuf, String)>,
+    /// Owner for the entrypoint pin descriptor in `entry_pin`.
+    pub entry_pin_owner: Option<std::sync::Arc<std::fs::File>>,
 }
 
 /// The launched namespaced workload. `sock` is the handshake end —
@@ -344,6 +349,10 @@ fn build_init_command(
     child_sock: RawFd,
     stdio: SpawnStdio,
 ) -> std::process::Command {
+    // These handles are ownership, not data for the command: reading them
+    // here documents that the worker-held `SpawnConfig` keeps the raw fd
+    // numbers valid through `pre_exec` even if the caller future is gone.
+    let _pin_owners = (&cfg.exec_uncloak_fd_owners, &cfg.entry_pin_owner);
     let mut cmd = std::process::Command::new("/proc/self/exe");
     cmd.arg(super::INIT_SUBCOMMAND).arg("--").args(&cfg.argv);
     match stdio {

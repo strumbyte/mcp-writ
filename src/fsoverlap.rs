@@ -211,10 +211,31 @@ pub fn glob_base(spelling: &str) -> Option<&str> {
     // `\\?\Volume{guid}\…` would degrade to a relative path resolved
     // against the cwd. Keeping the prefix lets `canonicalize` resolve
     // the same object the caller pins or mounts.
-    if p.is_empty() || p[verbatim_prefix_len(p)..].contains(['*', '?']) {
+    if p.is_empty() {
         None
     } else {
-        Some(p)
+        // Intra-component `*`/`?` are literal filename characters in
+        // the policy grammar. Only a component that is exactly `*` or
+        // `**` is pattern syntax and makes the base unresolvable. Skip
+        // a Windows verbatim prefix before inspecting components — its
+        // `?` is namespace syntax, never a glob.
+        let skip = verbatim_prefix_len(p);
+        let tail = &p[skip..];
+        let owned;
+        let unified = if crate::execution::TargetOs::host().separates_backslash() {
+            owned = tail.replace('\\', "/");
+            owned.as_str()
+        } else {
+            tail
+        };
+        if unified
+            .split('/')
+            .any(|component| component == "*" || component == "**")
+        {
+            None
+        } else {
+            Some(p)
+        }
     }
 }
 

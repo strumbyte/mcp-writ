@@ -64,7 +64,7 @@ fn fs_grant(
 /// directory (`/**` → its root, ...). `None` for plain paths.
 fn glob_base_reason(path: &str) -> Option<String> {
     landlock_base_path(path)
-        .filter(|base| *base != path.trim())
+        .filter(|base| *base != path)
         .map(|base| format!("glob resolved to base '{base}'"))
 }
 
@@ -1212,7 +1212,10 @@ pub fn apply_landlock(policy: &Policy) -> Result<(), WardenError> {
 /// Returns `None` when the path is empty or still contains wildcards
 /// (e.g. `/home/*/.ssh`).
 fn landlock_base_path(path: &str) -> Option<&str> {
-    let mut p = path.trim();
+    // Policy entries are literal path spellings. Trimming here would
+    // rename a Unix filename whose first or last character is whitespace,
+    // so emptiness is the only input-shape check this resolver may apply.
+    let mut p = path;
     if p.is_empty() {
         return None;
     }
@@ -1231,7 +1234,14 @@ fn landlock_base_path(path: &str) -> Option<&str> {
         }
         break;
     }
-    if p.is_empty() || p.contains(['*', '?']) {
+    if p.is_empty() {
+        None
+    } else if p
+        .split('/')
+        .any(|component| component == "*" || component == "**")
+    {
+        // Whole-component wildcard syntax cannot identify one literal
+        // base object. Intra-component `*`/`?` are filename characters.
         None
     } else {
         Some(p)
@@ -1286,7 +1296,7 @@ fn grant_reason(path: &str, resolved: &std::path::Path) -> Option<String> {
         parts.push(r);
     }
     let resolved_s = resolved.to_string_lossy();
-    if resolved_s != landlock_base_path(path).unwrap_or(path.trim()) {
+    if resolved_s != landlock_base_path(path).unwrap_or(path) {
         parts.push(format!("bound to resolved object '{resolved_s}'"));
     }
     if parts.is_empty() {

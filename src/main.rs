@@ -580,7 +580,9 @@ async fn real_main() {
         // process-wide deferred cleanup registry; do not let
         // `std::process::exit` abandon that owner. When the reap succeeded
         // the registry is empty and this returns immediately.
-        mcp_writ::runtime::launch::wait_for_deferred_cleanups().await;
+        if let Err(e) = mcp_writ::runtime::launch::wait_for_deferred_cleanups().await {
+            eprintln!("cleanup drain failed: {e}");
+        }
         std::process::exit(1);
     }
     let report_target = args

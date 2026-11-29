@@ -58,6 +58,8 @@
 
 mod init;
 pub(crate) mod launch;
+#[allow(unused_imports)]
+pub(crate) use launch::drain_startup_cleanups;
 pub(crate) mod nat;
 mod netlink;
 mod probe;

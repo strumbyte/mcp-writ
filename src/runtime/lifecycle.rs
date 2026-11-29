@@ -359,7 +359,9 @@ pub async fn launch_failed_exit(
     // audit bracket are durable, but before process exit can abandon a live
     // workload or release its entrypoint pins.
     let _ = logger.shutdown().await;
-    crate::runtime::launch::wait_for_deferred_cleanups().await;
+    if let Err(e) = crate::runtime::launch::wait_for_deferred_cleanups().await {
+        eprintln!("cleanup drain failed: {e}");
+    }
     std::process::exit(1);
 }
 

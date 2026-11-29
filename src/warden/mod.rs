@@ -50,6 +50,13 @@ pub struct SpawnOptions {
     /// the parent (a concurrent sibling spawn would inherit them).
     /// Ignored on Windows, where fd paths do not exist.
     pub exec_uncloak_fds: Vec<SpawnFd>,
+    /// Shared owners for `exec_uncloak_fds`. The numbers above are only
+    /// valid while one of these handles lives; namespaced launches move
+    /// the clones into the blocking worker so caller cancellation cannot
+    /// close the descriptors before `pre_exec` uses them. Empty on the
+    /// ordinary path because the launch future itself retains the plan.
+    #[cfg(unix)]
+    pub exec_uncloak_fd_owners: Vec<std::sync::Arc<std::fs::File>>,
     /// Directories whose contents the child may read *and map
     /// executable*: a pin plan's staged snapshot dirs plus the workload's
     /// derived code roots (runtime prefix, linked-dylib package dirs,
@@ -66,6 +73,9 @@ pub struct SpawnOptions {
     /// the pinned content whatever the host later does. Set from
     /// `FdExecPlan::entrypoint_bind_pin`; unused on every other route.
     pub exec_entry_pin: Option<(SpawnFd, PathBuf, String)>,
+    /// Shared owner for the entrypoint descriptor in `exec_entry_pin`.
+    #[cfg(unix)]
+    pub exec_entry_pin_owner: Option<std::sync::Arc<std::fs::File>>,
     /// macOS staged-exe support: when the verified executable is exec'd
     /// through its relocated snapshot path, `LC_RPATH` entries spelled
     /// relative to `@executable_path`/`@loader_path` resolve against the

@@ -431,6 +431,102 @@ method-specific parts.
   digest-pinned Server Core base and the built probe/wrapped image ids,
   and the interactive session id.
 
+
+## Current follow-up checklist — close on a Windows host
+
+The review-driven harness hardening after the recorded PR-22/PR-25 run was
+implemented and compile-checked off-host, but macOS cannot execute the
+Windows/amd64 Docker/Podman paths. Do not treat those changes as validated
+until the next Windows run closes every item below. This list is the
+persistent memo for that run.
+
+Run first:
+
+```powershell
+$env:MCP_WRIT_REQUIRE_HYPERV_TESTS = "1"
+cargo test --locked --test hyperv_vm_e2e -- --nocapture
+```
+
+A full required run also needs Podman installed and able to load a
+Windows/amd64 image into its own store. Without Podman the Docker-backed
+legs still run, but the non-Docker engine-refusal leg is not complete
+coverage.
+
+### Windows-host evidence still required
+
+1. **Podman image import and engine-gate reachability**
+   - Confirm `docker save` → `podman load` can import the Windows/amd64
+     probe image on the certification host and that
+     `podman image inspect <tag>` resolves it.
+   - If either step fails, change the fixture transfer/setup; do not count
+     a missing-image error as evidence for the Hyper-V engine gate.
+   - Confirm the run reaches the explicit refusal naming
+     `engine 'podman' is not the validated configuration`, and that the
+     cleanup owner removes only the newly imported tag (never a pre-existing
+     tag found by the initial inspect).
+
+2. **Late-created run-image containers**
+   - Exercise delayed container creation after handshake/cancellation.
+   - Verify closing stdin really stops the launch and drains pending create
+     requests. If it does not, stop and wait for the `run-image` child
+     before the final scan.
+   - After the child can no longer create containers, confirm no container
+     carrying that invocation's audit-bind mount remains. A scan performed
+     while creation can still race it is not closure.
+
+3. **Process-isolation compatibility pair**
+   - On the recorded Windows 11 25H2 host (build 26200), run the pinned
+     Server Core 2025 image (guest build 26100) with `--isolation=process`
+     and a known-valid guest entrypoint.
+   - Only update the hard-coded 26100/26200 negative-control exception if
+     this run proves the current refusal assumption wrong. An unrelated
+     startup error proves neither compatibility nor incompatibility.
+   - If the pair is confirmed incompatible, keep the negative control; if
+     compatibility is unknown for another host/image pair, record the leg
+     as not applicable rather than evidence.
+
+4. **EOF and container-guard lifecycle**
+   - The EOF tests must leave the container inspectable, read
+     `.State.Status` and `.State.ExitCode` from the same Docker Engine
+     snapshot (`exited` + `0`), and then let `ContainerGuard` remove it.
+   - Confirm no stopped `hyperv-e2e-*` container remains after both success
+     and induced-failure runs. `docker rm -f` failure is acceptable only
+     when a follow-up inspection proves the object is already absent.
+
+5. **Windows path spelling / verbatim-prefix separation**
+   - Compile and exercise the discovery path on Windows. The policy
+     spelling for the original `argv[0]` and the image path passed to the
+     Windows process API must remain separate.
+   - If a `\?\`-preserving enforcement spelling cannot be passed to the
+     process API, implement the split rather than weakening the policy
+     spelling. Validate both the plain-path discovery initialization and
+     the verbatim-prefix conversion case.
+
+6. **Windows Job kill coalescing**
+   - The Windows child now serializes Job termination through `kill_lock`;
+     compile and exercise repeated timeout/cancellation cleanup on Windows
+     so retries cannot issue overlapping `TerminateJobObject` calls for
+     one Job while preserving the cleanup deadline.
+
+7. **DACL effective-access control**
+   - The DACL fixture now treats write-deny ACEs conservatively instead of
+     letting a matching allow ACE alone prove effective write access.
+   - Validate the control on Windows with the real workload token. If the
+     conservative approximation rejects a valid fixture, replace it with
+     an AccessCheck-style effective-access probe or a writable control using
+     the same DACL/token — do not weaken it back to allow-ACE-only evidence.
+
+8. **Container/image inspection semantics**
+   - Confirm container assertions use `docker container inspect`, image
+     assertions use `docker image inspect`, and empty successful fields are
+     treated as inconclusive rather than absence.
+   - In particular, the wrapped-image `Config.Env` and `Config.Entrypoint`
+     assertions must fail visibly if inspection itself fails.
+
+Record the outcome in this document after the run, including exact Windows
+build, Docker/Podman versions, image digest, test count, and any skipped
+leg. A skip caused by a fixture defect is not validation coverage.
+
 ## Teardown (戻し方)
 
 `docker rm -f` any leftover `hyperv-e2e-*` container; `docker rmi
