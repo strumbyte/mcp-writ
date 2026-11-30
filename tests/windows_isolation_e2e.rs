@@ -1295,7 +1295,12 @@ fn winiso_live_product_run() {
     // and its build dir as literal read grants — no env allow-list, no
     // globs, no egress rules.
     let f = |p: &Path| p.to_string_lossy().replace('\\', "/");
-    let policy_path = work.join("policy.kdl");
+    let policy_dir = work_dir("orphan-policy");
+    std::fs::create_dir_all(&policy_dir).expect("orphan policy dir");
+    // The write grant covers only the marker directory. Keeping the policy
+    // outside it preserves the trusted-source rule that a writable grant
+    // may not reach the policy file being launched.
+    let policy_path = policy_dir.join("policy.kdl");
     std::fs::write(
         &policy_path,
         common::sandboxed_policy(
@@ -1514,4 +1519,322 @@ fn winiso_live_product_run() {
             json_escape(stderr.lines().next().unwrap_or(""))
         ),
     );
+}
+
+// ─── RF09 orphan cleanup product leg ───────────────────────────────────────
+//
+// The product path must reap descendants when the direct workload exits
+// first. The fixture proves the ordering inside the sandbox: the child writes
+// `started`, the parent observes that marker, records the child PID, writes
+// `parent-done`, and exits without waiting. The child then sleeps long enough
+// that only product teardown can prevent its `survived` marker.
+
+#[cfg(windows)]
+fn compiled_orphan_fixture() -> Option<PathBuf> {
+    static FIXTURE: OnceLock<Option<PathBuf>> = OnceLock::new();
+    FIXTURE
+        .get_or_init(|| {
+            let src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/windows_isolation/orphan_fixture.rs");
+            let dir = match tempfile::Builder::new()
+                .prefix("mcp_writ_orphan_build_")
+                .tempdir()
+            {
+                Ok(d) => d,
+                Err(e) => {
+                    common::skip_winiso_test(&format!("orphan fixture build tempdir failed: {e}"));
+                    return None;
+                }
+            };
+            let out = dir.path().join("orphan_fixture.exe");
+            let status = std::process::Command::new("rustc")
+                .args(["--edition", "2021", "-O", "-o"])
+                .arg(&out)
+                .arg(&src)
+                .stdout(Stdio::null())
+                .stderr(Stdio::inherit())
+                .status();
+            match status {
+                Ok(s) if s.success() && out.exists() => Some(dir.keep().join("orphan_fixture.exe")),
+                Ok(s) => {
+                    common::skip_winiso_test(&format!("rustc orphan_fixture.rs failed: {s}"));
+                    None
+                }
+                Err(e) => {
+                    common::skip_winiso_test(&format!("rustc unavailable: {e}"));
+                    None
+                }
+            }
+        })
+        .clone()
+}
+
+#[cfg(windows)]
+type RawHandle = *mut core::ffi::c_void;
+
+#[cfg(windows)]
+unsafe extern "system" {
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> RawHandle;
+    fn WaitForSingleObject(handle: RawHandle, milliseconds: u32) -> u32;
+    fn CloseHandle(handle: RawHandle) -> i32;
+    fn GetLastError() -> u32;
+}
+
+/// Whether `pid` is still a live process. ERROR_INVALID_PARAMETER from
+/// OpenProcess is the not-present answer for a PID that no longer names a
+/// process; other errors are inconclusive rather than teardown evidence.
+#[cfg(windows)]
+fn descendant_alive(pid: u32) -> Result<bool, String> {
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_TIMEOUT: u32 = 0x102;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            let gle = GetLastError();
+            if gle == ERROR_INVALID_PARAMETER {
+                return Ok(false);
+            }
+            return Err(format!("OpenProcess({pid}) failed: {gle}"));
+        }
+        let wait = WaitForSingleObject(handle, 0);
+        CloseHandle(handle);
+        match wait {
+            WAIT_OBJECT_0 => Ok(false),
+            WAIT_TIMEOUT => Ok(true),
+            other => Err(format!("WaitForSingleObject({pid}) failed: {other}")),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn remove_stale(path: &Path) {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => panic!("stale artifact {} must be removed: {e}", path.display()),
+    }
+}
+
+#[cfg(windows)]
+struct ProductRunGuard(Option<std::process::Child>);
+
+#[cfg(windows)]
+impl ProductRunGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+#[cfg(windows)]
+impl std::ops::Deref for ProductRunGuard {
+    type Target = std::process::Child;
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("product process guard disarmed")
+    }
+}
+
+#[cfg(windows)]
+impl std::ops::DerefMut for ProductRunGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_mut().expect("product process guard disarmed")
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ProductRunGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            kill_tree(&mut child);
+            let _ = child.wait();
+        }
+    }
+}
+
+/// RF09: the natural-exit path reaps a descendant that outlives the direct
+/// workload. This is the orphan shape `spawn_child` cannot create (its child
+/// is always reaped by the probe itself) and external-kill cannot create (the
+/// workload did not terminate naturally).
+#[cfg(windows)]
+#[test]
+fn winiso_product_orphan_descendant_cleanup() {
+    let Some(fixture) = compiled_orphan_fixture() else {
+        return;
+    };
+    let dir = evidence_dir();
+    let work = work_dir("orphan-cleanup");
+    std::fs::create_dir_all(&work).expect("orphan work dir");
+    let pid_file = work.join("orphan-pid.txt");
+    let started_file = work.join("orphan-started.txt");
+    let survived_file = work.join("orphan-survived.txt");
+    let done_file = work.join("orphan-parent-done.txt");
+    for path in [&pid_file, &started_file, &survived_file, &done_file] {
+        remove_stale(path);
+    }
+
+    let f = |p: &Path| p.to_string_lossy().replace('\\', "/");
+    let policy_dir = work_dir("orphan-cleanup-policy");
+    std::fs::create_dir_all(&policy_dir).expect("orphan policy dir");
+    // The write grant covers only the marker directory. Keeping the policy
+    // outside it preserves the trusted-source rule that a writable grant
+    // may not reach the policy file being launched.
+    let policy_path = policy_dir.join("policy.kdl");
+    std::fs::write(
+        &policy_path,
+        common::sandboxed_policy(
+            &format!(
+                "        allow \"{}\" mode=\"read\"\n        allow \"{}\" mode=\"read\"\n        allow \"{}\" mode=\"write\"\n        allow \"{}/**\" mode=\"write\"\n",
+                f(fixture.parent().unwrap()),
+                f(&fixture),
+                f(&work),
+                f(&work)
+            ),
+            "",
+        ),
+    )
+    .expect("write orphan policy");
+
+    let report_path = policy_dir.join("product-orphan-report.json");
+    let audit_path = dir.join("product-orphan-audit.jsonl");
+    remove_stale(&report_path);
+    remove_stale(&audit_path);
+
+    let sleep_ms = "20000";
+    let proc = Command::new(env!("CARGO_BIN_EXE_mcp-writ"))
+        .arg("run")
+        .arg("--windows-mechanism")
+        .arg("appcontainer")
+        .arg("--policy")
+        .arg(&policy_path)
+        .arg("--report")
+        .arg(&report_path)
+        .arg("--audit-log")
+        .arg(&audit_path)
+        .arg("--")
+        .arg(&fixture)
+        .arg("parent")
+        .arg(&pid_file)
+        .arg(&started_file)
+        .arg(&survived_file)
+        .arg(sleep_ms)
+        .arg(&done_file)
+        .env_remove("MCP_WRIT_SKIP_SANDBOX")
+        .env_remove("MCP_WRIT_WINDOWS_LPAC")
+        .env("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1")
+        // Keep the MCP input pipe open: EOF on the host input must not be the
+        // reason the workload dies — the fixture's own natural exit is.
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn orphan product run");
+    let mut proc = ProductRunGuard(Some(proc));
+    let _held_stdin = proc.stdin.take().unwrap();
+    let out_rx = drain_pipe(proc.stdout.take().unwrap());
+    let err_rx = drain_pipe(proc.stderr.take().unwrap());
+
+    let marker_deadline = Instant::now() + Duration::from_secs(10);
+    while !done_file.exists() {
+        if let Ok(Some(status)) = proc.try_wait() {
+            // The marker can win a narrow race with product-process reaping.
+            // Treat that as completion and let the loop condition observe it;
+            // only a process exit without the marker is an early-exit failure.
+            if !done_file.exists() {
+                let err = err_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap_or_default();
+                panic!(
+                    "product run exited before the orphan fixture completed parent-exit ordering: {status}: {}",
+                    String::from_utf8_lossy(&err)
+                );
+            }
+        }
+        assert!(
+            Instant::now() < marker_deadline,
+            "orphan fixture never reached the parent-exit marker"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let pid: u32 = std::fs::read_to_string(&pid_file)
+        .expect("orphan pid file")
+        .trim()
+        .parse()
+        .expect("orphan pid must be numeric");
+    // `done_file` is written before the parent returns, and product teardown
+    // may already have killed the descendant before the host observes that
+    // marker. This is therefore liveness at marker observation time only, not
+    // proof of post-parent-exit survival; the descendant's long sleep and
+    // `survived_file` contract supply the cleanup oracle.
+    let alive_after_marker_observed = descendant_alive(pid).unwrap_or_else(|e| panic!("{e}"));
+
+    let start = Instant::now();
+    let status = loop {
+        match proc.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() > Duration::from_secs(30) => {
+                kill_tree(&mut proc);
+                panic!("orphan product run exceeded the 30s bound");
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(e) => panic!("orphan product run try_wait failed: {e}"),
+        }
+    };
+    let _ = out_rx.recv_timeout(Duration::from_secs(5));
+    let err = err_rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap_or_default();
+    let stderr = String::from_utf8_lossy(&err).into_owned();
+
+    // Once `mcp-writ` has exited, teardown is complete. The descendant must
+    // already be dead; allow only scheduler slack for the kernel state to be
+    // observable through a fresh OpenProcess.
+    let mut descendant_dead = false;
+    let death_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < death_deadline {
+        match descendant_alive(pid) {
+            Ok(false) => {
+                descendant_dead = true;
+                break;
+            }
+            Ok(true) => std::thread::sleep(Duration::from_millis(25)),
+            Err(e) => panic!("descendant state inconclusive: {e}"),
+        }
+    }
+    let survived_present = survived_file.exists();
+    write_leg(
+        &dir,
+        "product-orphan-cleanup.json",
+        &format!(
+            "{{\"mode\":\"product-orphan-cleanup\",\"pid\":{},\"alive_after_marker_observed\":{},\"descendant_dead\":{},\"survived_present\":{},\"exit_code\":{},\"detail\":\"{}\"}}",
+            pid,
+            alive_after_marker_observed,
+            descendant_dead,
+            survived_present,
+            status
+                .code()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "null".into()),
+            json_escape(stderr.lines().next().unwrap_or(""))
+        ),
+    );
+
+    assert!(started_file.exists(), "descendant must have started");
+    assert!(
+        descendant_dead,
+        "descendant pid {pid} must be dead after product teardown; stderr: {stderr}"
+    );
+    assert!(
+        !survived_present,
+        "descendant survived product teardown and wrote its marker"
+    );
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "orphan product run must record the workload's clean natural exit: {stderr}"
+    );
+    assert_audit_log(&audit_path);
+    proc.disarm();
 }

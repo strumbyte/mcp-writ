@@ -1016,29 +1016,43 @@ async fn hyperv_wrap_image_product_path() {
 /// to match. `Some(true/false)` is evidence from the engine image
 /// metadata plus the host version; `None` means compatibility could not
 /// be determined and the negative control remains necessary.
-async fn process_isolation_compatible(image: &str) -> Option<bool> {
-    let image_version = Command::new("docker")
+async fn process_isolation_compatible(image: &str) -> Result<Option<bool>, String> {
+    let image_out = Command::new("docker")
         .args(["image", "inspect", image, "--format", "{{.OsVersion}}"])
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .output_bounded(30)
         .await
-        .ok()
-        .filter(|out| out.status.success())
-        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())?;
-    let host = Command::new("cmd")
+        .map_err(|e| format!("docker image inspect probe failed: {e}"))?;
+    if !image_out.status.success() {
+        return Err(format!(
+            "docker image inspect probe failed with {}: {}",
+            image_out.status,
+            String::from_utf8_lossy(&image_out.stderr).trim()
+        ));
+    }
+    let image_version = String::from_utf8_lossy(&image_out.stdout)
+        .trim()
+        .to_string();
+    let host_out = Command::new("cmd")
         .args(["/c", "ver"])
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .output_bounded(30)
         .await
-        .ok()
-        .filter(|out| out.status.success())
-        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())?;
+        .map_err(|e| format!("cmd /c ver probe failed: {e}"))?;
+    if !host_out.status.success() {
+        return Err(format!(
+            "cmd /c ver probe failed with {}: {}",
+            host_out.status,
+            String::from_utf8_lossy(&host_out.stderr).trim()
+        ));
+    }
+    let host = String::from_utf8_lossy(&host_out.stdout).trim().to_string();
     let version = |text: &str| -> Option<(u32, u32, u32)> {
-        let start = text.find("10.")?;
+        let start = text.find("10.0.")?;
         let end = text[start..]
             .find(|c: char| !(c.is_ascii_digit() || c == '.'))
             .map(|i| start + i)
@@ -1050,19 +1064,21 @@ async fn process_isolation_compatible(image: &str) -> Option<bool> {
             parts.next()?.parse().ok()?,
         ))
     };
-    let image = version(&image_version)?;
-    let host = version(&host)?;
+    let image = version(&image_version)
+        .ok_or_else(|| format!("image OsVersion probe was not parseable: {image_version}"))?;
+    let host =
+        version(&host).ok_or_else(|| format!("cmd /c ver output was not parseable: {host}"))?;
     if image == host {
-        return Some(true);
+        return Ok(Some(true));
     }
     // The validated negative-control pair is explicit: ltsc2025 guest
     // build 26100 on the recorded Windows 11 25H2 host build 26200.
-    // Other unequal builds are unknown compatibility evidence, not an
-    // automatic mismatch proof.
+    // Other unequal builds are successfully observed unknown compatibility,
+    // not probe failure and not an automatic mismatch proof.
     if image.2 == 26100 && host.2 == 26200 {
-        return Some(false);
+        return Ok(Some(false));
     }
-    None
+    Ok(None)
 }
 
 /// The `--isolation=process` substitution must fail honestly on this
@@ -1085,20 +1101,26 @@ async fn hyperv_process_isolation_refused_for_mismatched_image() {
     let Some(image) = image_or_skip(&runner, &probe).await else {
         return;
     };
-    match process_isolation_compatible(&image).await {
-        Some(false) => {}
-        Some(true) => {
-            common::skip_hyperv_test(
-                "host and pinned image are kernel-compatible; the process-isolation negative control is not applicable",
-            );
-            return;
-        }
-        None => {
-            common::skip_hyperv_test(
-                "host/image compatibility is not the known-incompatible validation pair; the process-isolation negative control is not applicable",
-            );
-            return;
-        }
+    let compatibility = process_isolation_compatible(&image)
+        .await
+        .unwrap_or_else(|e| panic!("process-isolation compatibility probe failed: {e}"));
+    if compatibility != Some(false) {
+        // A kernel-compatible pair (or a host generation for which no
+        // known-incompatible pair is defined) cannot produce the negative
+        // control. That is not an implementation failure: record the leg
+        // explicitly as not applicable instead of letting the required-run
+        // skip guard turn environmental applicability into a red test.
+        let dirs = blocking(session_dirs).await;
+        let reason = if compatibility == Some(true) {
+            "host and pinned image are kernel-compatible"
+        } else {
+            "host/image compatibility is not the known-incompatible validation pair"
+        };
+        let lifecycle = format!(
+            "{{\"tier\":\"vm\",\"test\":\"hyperv_process_isolation_refused_for_mismatched_image\",\"unit_id\":null,\"process_isolation_negative_control\":\"not_applicable\",\"reason\":\"{reason}\"}}"
+        );
+        std::fs::write(dirs._root.path().join("lifecycle.json"), lifecycle).unwrap();
+        return;
     }
     let dirs = blocking(session_dirs).await;
 

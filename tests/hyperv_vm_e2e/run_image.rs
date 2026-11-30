@@ -11,6 +11,18 @@ use tokio::time::{Duration, timeout};
 use crate::common;
 use crate::support::*;
 
+/// Resolve the Podman CLI. The Windows installer can update the machine
+/// PATH after the validation shell was started, so prefer the standard
+/// install location when present and fall back to PATH elsewhere.
+fn podman_program() -> String {
+    let installed = Path::new(r"C:\Program Files\RedHat\Podman\podman.exe");
+    if installed.is_file() {
+        installed.to_string_lossy().into_owned()
+    } else {
+        "podman".to_string()
+    }
+}
+
 // ─── PR-22: the product `run-image --isolation hyperv` path ────────────
 
 /// Spawn the product CLI: `mcp-writ run-image --isolation hyperv` over
@@ -54,6 +66,23 @@ fn spawn_run_image(
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
     .kill_on_drop(true);
+    if engine == "podman" {
+        // The product resolves engines through PATH. A Podman installer
+        // that updated the machine PATH after this validation shell
+        // started is still an installed engine, so give only this child
+        // the installer's standard directory when it exists.
+        let installed_dir = Path::new(r"C:\Program Files\RedHat\Podman");
+        if installed_dir.is_dir() {
+            let mut paths: Vec<PathBuf> =
+                std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
+            if !paths.iter().any(|p| p == installed_dir) {
+                paths.push(installed_dir.to_path_buf());
+            }
+            if let Ok(path) = std::env::join_paths(paths) {
+                cmd.env("PATH", path);
+            }
+        }
+    }
     let mut child = cmd.spawn().expect("mcp-writ run-image failed to spawn");
     // Drain stderr in the background — a full pipe would wedge the run.
     let mut stderr = child.stderr.take().unwrap();
@@ -194,7 +223,12 @@ fn launch_cleanup_guard(image: &str, dirs: &SessionDirs) -> LaunchCleanupGuard {
 /// The single running container id for `image`, if exactly one exists —
 /// the launch's unit id (the cidfile record).
 async fn containers_for_engine(engine: &str, image: &str) -> Result<Vec<String>, String> {
-    let out = Command::new(engine)
+    let program = if engine == "podman" {
+        podman_program()
+    } else {
+        engine.to_string()
+    };
+    let out = Command::new(program)
         .args(["ps", "-a", "-q", "--filter", &format!("ancestor={image}")])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -831,7 +865,7 @@ struct PodmanImportedImageGuard(Option<String>);
 impl Drop for PodmanImportedImageGuard {
     fn drop(&mut self) {
         if let Some(tag) = self.0.take()
-            && let Ok(child) = std::process::Command::new("podman")
+            && let Ok(child) = std::process::Command::new(podman_program())
                 .args(["image", "rm", "-f", &tag])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -847,7 +881,7 @@ impl Drop for PodmanImportedImageGuard {
 /// a missing-image error would masquerade as coverage of the Hyper-V
 /// engine gate.
 async fn prepare_podman_image(image: &str, workdir: &Path) -> PodmanImageState {
-    let probe = Command::new("podman")
+    let probe = Command::new(podman_program())
         .args(["image", "inspect", image])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -866,44 +900,35 @@ async fn prepare_podman_image(image: &str, workdir: &Path) -> PodmanImageState {
             ));
         }
     }
-    let archive = workdir.join("podman-image.tar");
-    let save = Command::new("docker")
-        .args(["save", image, "-o"])
-        .arg(&archive)
+    // Podman machine is a Linux environment and cannot unpack a Windows
+    // container layer archive. That is irrelevant to the engine gate,
+    // which runs before image inspection, but the image reference still
+    // has to exist so a missing-image error cannot masquerade as gate
+    // coverage. Build a tiny scratch image whose metadata names the
+    // Windows/amd64 guest contract, then tag it with the probe image name.
+    let fixture = workdir.join("podman-engine-gate-image");
+    std::fs::create_dir_all(&fixture).expect("create podman fixture dir");
+    std::fs::write(
+        fixture.join("Dockerfile"),
+        "FROM scratch\nENTRYPOINT [\"C:/mcp-secure/mcp-secure-runner.exe\"]\n",
+    )
+    .expect("write podman fixture Dockerfile");
+    let build = Command::new(podman_program())
+        .args(["build", "--os", "windows", "--arch", "amd64", "-t", image])
+        .arg(&fixture)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
-        .output_bounded(300)
+        .output_bounded(180)
         .await;
-    match save {
-        Ok(out) if out.status.success() => {}
-        Ok(out) => {
-            return PodmanImageState::InspectionFailed(format!(
-                "docker save for podman load failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        Err(e) => {
-            return PodmanImageState::InspectionFailed(format!("docker save failed to run: {e}"));
-        }
-    }
-    let load = Command::new("podman")
-        .args(["load", "-i"])
-        .arg(&archive)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .output_bounded(300)
-        .await;
-    let _ = std::fs::remove_file(&archive);
-    match load {
+    match build {
         Ok(out) if out.status.success() => PodmanImageState::Ready { imported: true },
         Ok(out) => PodmanImageState::InspectionFailed(format!(
-            "podman load failed: {}",
+            "podman build for engine-gate fixture failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         )),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => PodmanImageState::NotInstalled,
-        Err(e) => PodmanImageState::InspectionFailed(format!("podman load failed to run: {e}")),
+        Err(e) => PodmanImageState::InspectionFailed(format!("podman build failed to run: {e}")),
     }
 }
 
@@ -929,7 +954,7 @@ async fn run_image_hyperv_refusal_leaves_nothing_running() {
         return;
     };
 
-    let dirs = blocking(session_dirs).await;
+    let dirs = blocking(run_image_session_dirs).await;
     let _podman_import_guard = match prepare_podman_image(&image, dirs._root.path()).await {
         PodmanImageState::Ready { imported } => {
             imported.then(|| PodmanImportedImageGuard(Some(image.to_string())))

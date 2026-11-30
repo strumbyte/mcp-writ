@@ -316,10 +316,14 @@ fn acl_grant_allows_write_and_drop_restores_denial() {
         return;
     }
     std::fs::create_dir_all(&tmp).expect("fixture dir");
+    let nested = tmp.join("nested");
+    std::fs::create_dir_all(&nested).expect("nested fixture dir");
+    let preexisting = nested.join("preexisting.txt");
+    std::fs::write(&preexisting, "original").expect("seed preexisting file");
     let write = |file: &PathBuf| -> String { format!("echo ok > {}", file.display()) };
-    let dacl_text = || {
+    let dacl_text = |path: &std::path::Path| {
         let out = std::process::Command::new("icacls")
-            .arg(&tmp)
+            .arg(path)
             .output()
             .expect("icacls must run on the fixture dir");
         assert!(
@@ -330,12 +334,15 @@ fn acl_grant_allows_write_and_drop_restores_denial() {
         );
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
-    let original_dacl = dacl_text();
+    let original_dacl = dacl_text(&tmp);
+    let original_preexisting_dacl = dacl_text(&preexisting);
 
     // Phase 1 — the policy grant makes the fixture dir writable
     // inside the container (proves the ACE was actually written, not
     // merely that the API reported success).
     let probe_granted = tmp.join("granted.txt");
+    let granted_root_dacl: String;
+    let granted_preexisting_dacl: String;
     {
         let mut policy = default_policy();
         policy
@@ -347,13 +354,18 @@ fn acl_grant_allows_write_and_drop_restores_denial() {
             &policy,
             None,
             "cmd.exe",
-            &["/c".to_string(), write(&probe_granted)],
+            &[
+                "/c".to_string(),
+                format!("{} & {}", write(&probe_granted), write(&preexisting)),
+            ],
             &SpawnOptions::default(),
             &mut grants,
         )
         .map_err(WinSpawnError::into_warden_error)
         .expect("granted-phase spawn must succeed once the probe passed");
         child.wait().expect("the granted child must be waitable");
+        granted_root_dacl = dacl_text(&tmp);
+        granted_preexisting_dacl = dacl_text(&preexisting);
         // The grant must be visible as a verified per-path
         // entry in the apply record.
         assert!(grants.iter().any(|g| {
@@ -365,6 +377,14 @@ fn acl_grant_allows_write_and_drop_restores_denial() {
     assert!(
         probe_granted.exists(),
         "write to a granted path must succeed inside the container"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&preexisting)
+            .expect("read preexisting file")
+            .trim_end()
+            .to_string(),
+        "ok",
+        "the recursive grant must reach a pre-existing descendant file"
     );
 
     // Phase 2 — same spawn without the grant must be denied again:
@@ -378,7 +398,14 @@ fn acl_grant_allows_write_and_drop_restores_denial() {
             &policy,
             None,
             "cmd.exe",
-            &["/c".to_string(), write(&probe_restored)],
+            &[
+                "/c".to_string(),
+                format!(
+                    "{} & echo bad > {}",
+                    write(&probe_restored),
+                    preexisting.display()
+                ),
+            ],
             &SpawnOptions::default(),
             &mut grants,
         )
@@ -387,7 +414,12 @@ fn acl_grant_allows_write_and_drop_restores_denial() {
         child.wait().expect("the deny child must be waitable");
     }
     let leaked = probe_restored.exists();
-    let restored_dacl = dacl_text();
+    let restored_dacl = dacl_text(&tmp);
+    let restored_preexisting_dacl = dacl_text(&preexisting);
+    let preexisting_after = std::fs::read_to_string(&preexisting)
+        .expect("read preexisting file")
+        .trim_end()
+        .to_string();
     let _ = std::fs::remove_dir_all(&tmp);
     assert_eq!(
         restored_dacl, original_dacl,
@@ -397,6 +429,50 @@ fn acl_grant_allows_write_and_drop_restores_denial() {
         !leaked,
         "DACL restore failed — a container without the grant could still write"
     );
+    assert_eq!(
+        preexisting_after, "ok",
+        "DACL restore left a propagated descendant grant behind"
+    );
+    // The explicit grant is inserted before the first inherited ACE while all
+    // pre-existing ACEs keep their relative order. Identify it as the ACE line
+    // present during the grant but absent from the original DACL.
+    let original_root_lines: std::collections::HashSet<&str> = original_dacl.lines().collect();
+    let added_root_line = granted_root_dacl
+        .lines()
+        .find(|line| line.contains(":(") && !original_root_lines.contains(line))
+        .expect("granted root DACL must contain an added ACE line");
+    let added_pos = granted_root_dacl
+        .find(added_root_line)
+        .expect("added ACE position");
+    let first_inherited_pos = granted_root_dacl
+        .find(":(I)(")
+        .expect("inherited ACE position");
+    assert!(
+        added_pos < first_inherited_pos,
+        "explicit sandbox ACE must precede inherited ACEs: {granted_root_dacl}"
+    );
+
+    // Windows inheritance propagation may canonicalize the order of inherited
+    // ACEs on descendants. Exact descendant text equality is therefore too
+    // strong; the security-relevant proof is that every ACE line added during
+    // the first sandbox's grant is absent after that sandbox is dropped. This
+    // cannot be satisfied by denial for the second launch's fresh profile SID.
+    let original_lines: std::collections::HashSet<&str> =
+        original_preexisting_dacl.lines().collect();
+    let added_lines: Vec<&str> = granted_preexisting_dacl
+        .lines()
+        .filter(|line| line.contains(":(I)(") && !original_lines.contains(line))
+        .collect();
+    assert!(
+        !added_lines.is_empty(),
+        "the granted-phase descendant DACL must show newly propagated ACEs"
+    );
+    for line in added_lines {
+        assert!(
+            !restored_preexisting_dacl.contains(line),
+            "propagated ACE from the original profile survived drop: {line}"
+        );
+    }
 }
 
 /// Descendant creation is not blocked by policy: children of an
