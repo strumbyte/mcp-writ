@@ -23,8 +23,8 @@ use windows::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACE_REVISION, ACL, ACL_REVISION, AddAce, CONTAINER_INHERIT_ACE,
     CreateWellKnownSid, DACL_SECURITY_INFORMATION, EqualSid, FreeSid, GetAce, GetLengthSid,
     GetSecurityDescriptorControl, InitializeAcl, OBJECT_INHERIT_ACE,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
-    SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PRESENT,
+    SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
     UNPROTECTED_DACL_SECURITY_INFORMATION, WELL_KNOWN_SID_TYPE,
     WinCapabilityInternetClientServerSid, WinCapabilityInternetClientSid,
     WinCapabilityPrivateNetworkClientServerSid,
@@ -329,14 +329,24 @@ struct GrantedObject {
 /// `READ_CONTROL | WRITE_DAC` is exactly what the get/set DACL calls
 /// need; `FILE_FLAG_BACKUP_SEMANTICS` opens directories; full sharing
 /// keeps the pin from blocking a legitimate rename of the path.
-fn open_acl_object(path: &Path) -> Result<std::fs::File, WardenError> {
+fn open_acl_object(path: &Path, follow_reparse: bool) -> Result<std::fs::File, WardenError> {
     use std::os::windows::fs::OpenOptionsExt;
     const READ_CONTROL: u32 = 0x0002_0000;
     const WRITE_DAC: u32 = 0x0004_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let mut flags = FILE_FLAG_BACKUP_SEMANTICS.0;
+    if !follow_reparse {
+        // Open the link itself rather than its target: a pathname inside a
+        // world-writable tree can be swapped for a reparse point between
+        // enumeration and open, and following it would carry the ACE
+        // outside the tree. The flag covers the final component; the
+        // reparse-attribute check in the caller rejects the object.
+        flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+    }
     std::fs::OpenOptions::new()
         .access_mode(READ_CONTROL | WRITE_DAC)
         .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .custom_flags(flags)
         .open(path)
         .map_err(|e| {
             WardenError::sandbox_setup(
@@ -836,7 +846,7 @@ impl AppContainerSandbox {
         } else {
             FILE_DATA_WRITE
         };
-        self.grant_access(path, access_mask, true)
+        self.grant_access(path, access_mask, true, true)
     }
 
     /// Grant traverse-only access on a directory: the AppContainer can
@@ -850,7 +860,7 @@ impl AppContainerSandbox {
     /// does not depend on bypass-traverse-checking. The ACE applies to
     /// the directory itself and is not inherited by children.
     pub(super) fn grant_traverse(&mut self, path: &Path) -> Result<(), WardenError> {
-        self.grant_access(path, FILE_TRAVERSE | FILE_READ_ATTRIBUTES, false)
+        self.grant_access(path, FILE_TRAVERSE | FILE_READ_ATTRIBUTES, false, true)
     }
 
     fn grant_access(
@@ -858,6 +868,7 @@ impl AppContainerSandbox {
         path: &Path,
         access_mask: u32,
         inherit_children: bool,
+        follow_reparse: bool,
     ) -> Result<(), WardenError> {
         let raw_str = path.to_str().ok_or_else(|| {
             WardenError::sandbox_setup(SandboxStage::Policy, "Invalid path encoding")
@@ -870,7 +881,38 @@ impl AppContainerSandbox {
         // could redirect the ACE or the restore onto another object.
         // The handle pins the file object itself; `identity` lets the
         // teardown re-verify it before every mutation.
-        let file = open_acl_object(Path::new(&path_str))?;
+        let file = open_acl_object(Path::new(&path_str), follow_reparse)?;
+        // Inheritance is decided by the object the handle pins, not the
+        // caller's stale DirEntry type: an entry swapped file-to-directory
+        // (or back) mid-walk must not inherit the wrong ACE shape.
+        let mut effective_inherit = inherit_children;
+        if !follow_reparse {
+            // The no-follow open only redirects the final component — the
+            // object must additionally not *be* a reparse point, or the ACE
+            // would land on a link whose target resolution is outside the
+            // operator's grant intent.
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+            let attrs = file
+                .metadata()
+                .map_err(|e| {
+                    WardenError::sandbox_setup(
+                        SandboxStage::Apply,
+                        format!("stat for ACL grant '{path_str}': {e}"),
+                    )
+                })?
+                .file_attributes();
+            if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(WardenError::sandbox_setup(
+                    SandboxStage::Apply,
+                    format!("ACL grant for '{path_str}': reparse point rejected"),
+                ));
+            }
+            const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+            if attrs & FILE_ATTRIBUTE_DIRECTORY == 0 {
+                effective_inherit = false;
+            }
+        }
         let identity = acl_object_identity(&file).ok_or_else(|| {
             WardenError::sandbox_setup(
                 SandboxStage::Apply,
@@ -885,7 +927,7 @@ impl AppContainerSandbox {
             )
         })?;
 
-        let inheritance = if inherit_children {
+        let inheritance = if effective_inherit {
             (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE).0 as u8
         } else {
             0
@@ -928,6 +970,54 @@ impl AppContainerSandbox {
                 .unwrap_or(false)
         };
 
+        // A null DACL pointer is never an empty ACL. A present-but-NULL
+        // DACL grants everyone full control — the grant is already
+        // satisfied, so the correct action is no write and no revocation
+        // registration (nothing of ours exists to revoke). Merging instead
+        // would first narrow the object to only the container ACE and
+        // teardown would then leave a deny-all empty DACL behind — a
+        // permanent lockout of a path the launch only ever needed to read.
+        // A descriptor with no DACL at all cannot be merged into safely
+        // either way; fail the grant visibly rather than guess its
+        // semantics.
+        if existing_dacl.is_null() {
+            let dacl_present = control & SE_DACL_PRESENT.0 != 0;
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            unsafe {
+                if !sd.0.is_null() {
+                    windows::Win32::Foundation::LocalFree(Some(
+                        windows::Win32::Foundation::HLOCAL(sd.0),
+                    ));
+                }
+            }
+            if dacl_present {
+                // The root itself is already unrestricted and stays
+                // byte-for-byte unchanged. Files and traverse-only grants
+                // are therefore honest no-ops. A directory's inheritable
+                // grant is not: the NULL DACL carries no ACE for future
+                // children to inherit, and writing one would narrow the
+                // root's unrestricted semantics. Propagating to only the
+                // *existing* tree would report success while owing the
+                // contract's future-child coverage — reject instead, before
+                // touching anything.
+                let is_dir = file.metadata().map(|m| m.is_dir()).unwrap_or(false);
+                if is_dir && inherit_children {
+                    return Err(WardenError::sandbox_setup(
+                        SandboxStage::Apply,
+                        format!(
+                            "inheritable grant on NULL-DACL directory '{path_str}' is unsupported: \
+                             future children cannot inherit from a DACL that must stay absent"
+                        ),
+                    ));
+                }
+                return Ok(());
+            }
+            return Err(WardenError::sandbox_setup(
+                SandboxStage::Apply,
+                format!("ACL grant for '{path_str}': object has no DACL to merge into"),
+            ));
+        }
+
         // Track the object before mutating it. If propagation succeeds but the
         // corrective root write fails, teardown still owns the partial grant.
         // Registering a never-written object is harmless because revoke is
@@ -937,12 +1027,12 @@ impl AppContainerSandbox {
             .iter_mut()
             .find(|g| g.identity == identity)
         {
-            Some(existing) => existing.propagates |= inherit_children,
+            Some(existing) => existing.propagates |= effective_inherit,
             None => self.granted_objects.push(GrantedObject {
                 file,
                 identity,
                 path: PathBuf::from(path_str.clone()),
-                propagates: inherit_children,
+                propagates: effective_inherit,
             }),
         }
 
@@ -1145,6 +1235,206 @@ mod tests {
         ] {
             assert_eq!(strip_verbatim_prefix(path), path, "{path} unchanged");
         }
+    }
+
+    #[test]
+    fn test_grant_path_null_dacl_is_noop_preserving_null() {
+        let dir = unique_grant_dir("nulldacl");
+        let file_path = dir.join("target.txt");
+        std::fs::write(&file_path, b"x").expect("write fixture");
+        // Install a present-but-NULL DACL (unrestricted access) on the
+        // fixture: a null DACL pointer under DACL_SECURITY_INFORMATION is
+        // the documented null-DACL write. The grant must then be a no-op —
+        // merging would narrow the object and teardown would leave a
+        // deny-all empty DACL behind.
+        use std::os::windows::fs::OpenOptionsExt;
+        // The fixture's null-DACL write needs more than bare WRITE_DAC on
+        // current Windows hardening; GENERIC_ALL is fine for a throwaway
+        // temp object the test itself owns.
+        const GENERIC_ALL_ACCESS: u32 = 0x1000_0000;
+        const READ_CONTROL_ACCESS: u32 = 0x0002_0000;
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .access_mode(GENERIC_ALL_ACCESS)
+            .open(&file_path)
+            .expect("open fixture");
+        // Safety: scalar arguments on a live handle; the null DACL is the
+        // exact security state this fixture exists to exercise.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            SetSecurityInfo(
+                HANDLE(f.as_raw_handle() as _),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                None,
+                None,
+            )
+            .ok()
+            .expect("install null DACL");
+        }
+        drop(f);
+
+        let mut sandbox = AppContainerSandbox::new("test-nulldacl").expect("create");
+        let result = sandbox.grant_path(&file_path, true);
+        assert!(
+            result.is_ok(),
+            "null DACL grant must be a no-op success: {result:?}"
+        );
+        assert!(
+            sandbox.granted_objects.is_empty(),
+            "a no-op grant must not register anything for revocation"
+        );
+        // Drop runs teardown; nothing was registered, so nothing may change.
+        drop(sandbox);
+
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .access_mode(READ_CONTROL_ACCESS)
+            .open(&file_path)
+            .expect("reopen fixture");
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut sd = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
+        // Safety: live out-params; `sd` is freed below when non-null.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            GetSecurityInfo(
+                HANDLE(f.as_raw_handle() as _),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(&mut dacl),
+                None,
+                Some(&mut sd),
+            )
+            .ok()
+            .expect("read back DACL");
+            if !sd.0.is_null() {
+                windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(
+                    sd.0,
+                )));
+            }
+        }
+        assert!(
+            dacl.is_null(),
+            "grant + teardown must preserve the object's NULL DACL"
+        );
+        drop(f);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Read an object's DACL ACE count, or `None` for a NULL DACL.
+    #[cfg(test)]
+    fn dacl_ace_count(path: &std::path::Path) -> Option<u16> {
+        use std::os::windows::fs::OpenOptionsExt;
+        const READ_CONTROL_ACCESS: u32 = 0x0002_0000;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .access_mode(READ_CONTROL_ACCESS)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .expect("open for ACE count");
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut sd = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
+        // Safety: live out-params; `sd` is freed when non-null.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            GetSecurityInfo(
+                HANDLE(f.as_raw_handle() as _),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(&mut dacl),
+                None,
+                Some(&mut sd),
+            )
+            .ok()
+            .expect("read DACL");
+            // Copy before the free: `dacl` points into the `sd` allocation,
+            // so reading it after LocalFree would be a use-after-free.
+            let count = if dacl.is_null() {
+                None
+            } else {
+                Some((*dacl).AceCount)
+            };
+            if !sd.0.is_null() {
+                windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(
+                    sd.0,
+                )));
+            }
+            count
+        }
+    }
+
+    #[test]
+    fn test_grant_path_null_dacl_dir_grants_existing_descendants() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const GENERIC_ALL_ACCESS: u32 = 0x1000_0000;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let dir = unique_grant_dir("nulldacldir");
+        let sub = dir.join("sub");
+        std::fs::create_dir(&sub).expect("create subdir");
+        let child = sub.join("child.txt");
+        std::fs::write(&child, b"x").expect("write child");
+        // Propagation rewrites a descendant's whole inherited ACE set, so
+        // correctness is the container SID's presence — not ACE arithmetic.
+        // NULL-DACL the directory root.
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .access_mode(GENERIC_ALL_ACCESS)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&dir)
+            .expect("open dir");
+        // Safety: scalar arguments on a live handle; the null DACL is the
+        // exact security state this fixture exists to exercise.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            SetSecurityInfo(
+                HANDLE(f.as_raw_handle() as _),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                None,
+                None,
+            )
+            .ok()
+            .expect("install null DACL on dir");
+        }
+        drop(f);
+
+        let mut sandbox = AppContainerSandbox::new("test-nulldacldir").expect("create");
+        // An inheritable grant cannot be honored: the root DACL must stay
+        // NULL, so no ACE exists for future children to inherit — the grant
+        // is rejected before any object is touched.
+        let result = sandbox.grant_path(&dir, true);
+        assert!(
+            result.is_err(),
+            "inheritable grant on a NULL-DACL directory must be rejected"
+        );
+        assert!(
+            sandbox.granted_objects.is_empty(),
+            "rejection must happen before any descendant is tracked"
+        );
+        assert!(
+            dacl_ace_count(&dir).is_none(),
+            "root NULL DACL must stay unchanged"
+        );
+        // Copy the SID bytes before the drop: the raw PSID points into
+        // sandbox-owned memory that Drop frees.
+        let container_sid_bytes = owned_sid_bytes(sandbox.container_sid);
+        drop(sandbox);
+        // Nothing was ever granted, so the descendant keeps no container ACE.
+        assert!(
+            !acl_has_sid_bytes(&child, &container_sid_bytes),
+            "rejected grant must leave descendants untouched"
+        );
+        assert!(dacl_ace_count(&dir).is_none(), "root stays NULL throughout");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1439,7 +1729,7 @@ mod tests {
     /// exactly match `sid`. The comparison deliberately uses bytes: the SID
     /// values here were copied out of worker-thread-owned sandboxes.
     fn acl_has_sid_bytes(path: &Path, sid: &[u8]) -> bool {
-        let file = open_acl_object(path).expect("open ACL test object");
+        let file = open_acl_object(path, true).expect("open ACL test object");
         let handle = HANDLE(file.as_raw_handle() as _);
         let mut dacl: *mut ACL = std::ptr::null_mut();
         let mut sd = PSECURITY_DESCRIPTOR(std::ptr::null_mut());

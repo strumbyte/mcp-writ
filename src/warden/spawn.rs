@@ -1279,6 +1279,7 @@ impl Warden {
                                     lifetime_cgroup,
                                     namespaced: None,
                                     namespaced_report: None,
+                                    namespaced_lifetime_boundary: false,
                                     inner: RunningChildInner::Tokio(Box::new(child)),
                                 },
                             )
@@ -1599,6 +1600,7 @@ impl Warden {
                                     lifetime_cgroup,
                                     namespaced: None,
                                     namespaced_report: None,
+                                    namespaced_lifetime_boundary: false,
                                     inner: RunningChildInner::Tokio(Box::new(child)),
                                 },
                             )

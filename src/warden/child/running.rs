@@ -132,6 +132,15 @@ pub struct RunningChild {
     /// taking the runtime cannot take the report's evidence with it.
     #[cfg(target_os = "linux")]
     pub(crate) namespaced_report: Option<NamespacedReportSource>,
+    /// Linux only: the descendant-cleanup capability marker for a
+    /// namespaced launch. Unlike `namespaced` — the proxy runtime
+    /// `kill`/`quiesce_namespaced_proxy` take during teardown — this
+    /// flag is retained for the child's whole lifetime: the pid
+    /// namespace boundary does not disappear when the proxy shuts down,
+    /// so `descendant_cleanup_state` must still be able to prove the
+    /// tree empty after the runtime is gone.
+    #[cfg(target_os = "linux")]
+    pub(in crate::warden) namespaced_lifetime_boundary: bool,
     #[cfg(target_os = "macos")]
     pub(in crate::warden) _tmpdir: Option<macos_sandbox::PrivateTmpDir>,
 }
@@ -820,6 +829,27 @@ impl RunningChild {
                     Ok(true) => DescendantCleanupState::Live,
                     Err(_) => DescendantCleanupState::Unconfirmed,
                 },
+                None if self.namespaced_lifetime_boundary => {
+                    // The namespaced route does not need a cgroup for
+                    // descendant evidence: the pid namespace is the hard
+                    // boundary, and the leader's reap starts the pdeathsig
+                    // cascade that ends it. The cascade is asynchronous, so
+                    // the completion witness is the launch's dedicated
+                    // process group draining empty — init never re-arranges
+                    // groups, so the pidns init stays a member, and its death
+                    // is what makes the kernel SIGKILL every namespace member
+                    // (group escapees included). Strict-policy launches are
+                    // admitted on exactly this boundary, so the evidence must
+                    // be modeled here rather than reported as unsupported.
+                    // The capability is the retained flag, not the proxy
+                    // runtime — `kill`/`quiesce` take `namespaced` long
+                    // before this state is consulted.
+                    if self.reaped && super::unix_process_group_empty(self.pgid) {
+                        DescendantCleanupState::ConfirmedEmpty
+                    } else {
+                        DescendantCleanupState::Unconfirmed
+                    }
+                }
                 None => DescendantCleanupState::Unsupported,
             }
         }

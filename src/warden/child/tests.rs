@@ -30,6 +30,8 @@ fn spawn_sh(script: &str) -> RunningChild {
         namespaced: None,
         #[cfg(target_os = "linux")]
         namespaced_report: None,
+        #[cfg(target_os = "linux")]
+        namespaced_lifetime_boundary: false,
         #[cfg(target_os = "macos")]
         _tmpdir: None,
     }

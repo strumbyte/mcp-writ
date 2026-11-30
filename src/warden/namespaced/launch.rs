@@ -614,6 +614,9 @@ pub(crate) async fn spawn_namespaced_attempt(
                 sandbox_applied,
                 proxy_lost,
             }),
+            // Retained past proxy teardown — the pid namespace boundary is
+            // what `descendant_cleanup_state` proves emptiness through.
+            namespaced_lifetime_boundary: true,
             inner: RunningChildInner::Tokio(Box::new(launched.child)),
         },
     )
@@ -675,11 +678,17 @@ fn run_namespaced_cleanup(mut work: NamespacedCleanupWork) {
             .lifetime_cgroup
             .as_ref()
             .map(|cg| matches!(cg.view().subtree_populated(), Ok(false)))
-            // A missing cgroup is absence of descendant evidence, not an
-            // empty subtree: a workload that reached exec can have escaped
-            // the process group, so teardown cannot produce a confirmed
-            // receipt without the independent boundary.
-            .unwrap_or(false);
+            // A missing cgroup does not leave teardown without evidence on
+            // this route — but leader reap alone only *starts* the pdeathsig
+            // cascade (init.rs links 1–3) asynchronously. The witness for its
+            // completion is the launch's process group draining empty: init
+            // never re-arranges groups, so the pidns init stays a member, and
+            // an empty group proves the pidns init died — at which point the
+            // kernel has already SIGKILLed every namespace member, including
+            // process-group escapees, since a process cannot leave its pid
+            // namespace. The cgroup, when present, is the stronger positive
+            // roster covering exactly the dying-but-unreaped tail.
+            .unwrap_or_else(|| super::super::child::unix_process_group_empty(pid as u32));
         if leader_reaped && cgroup_empty {
             break;
         }

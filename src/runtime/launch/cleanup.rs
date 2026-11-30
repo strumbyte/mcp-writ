@@ -10,6 +10,13 @@ use super::SessionKeeps;
 /// records `kill_unconfirmed` rather than `killed`.
 const ABORT_REAP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Total retry budget for pinned sessions whose backend cannot prove
+/// descendant exit (no cgroup, no Job object — e.g. non-Linux Unix). The
+/// evidence can never arrive, so the loop only buys extra best-effort
+/// sweep passes; past the budget the pins are released with an explicit
+/// degradation report instead of hanging the process forever.
+const UNSUPPORTED_SWEEP_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Shared completion state for one deferred child cleanup. Entries stay
 /// visible in the registry while work is pending; a waiter cancellation
 /// therefore cannot make a second waiter believe nothing is outstanding.
@@ -63,11 +70,12 @@ pub(super) fn defer_child_cleanup(
         // `try_wait`/`wait` confirm only the leader's status. Keep retrying
         // bounded termination while a supported backend still reports live
         // descendants or cannot produce its roster. An unsupported backend
-        // is *not* proof of cleanup: unpinned best-effort sessions may end
-        // after the pre-reap safe sweep (nothing depends on the path staying
-        // pinned), while pinned sessions stay owned by this task rather than
-        // widening the verified-entrypoint replace window behind a descendant
-        // the platform cannot account for.
+        // can never answer the question at all: after the waiver-scoped
+        // sweep budget below the pins are released with an explicit error —
+        // an operator who waived `require_lifetime_boundary` has already
+        // accepted best-effort teardown, but the cleanup must never hang
+        // the process forever waiting for evidence that cannot exist.
+        let mut unsupported_deadline: Option<std::time::Instant> = None;
         loop {
             match child.descendant_cleanup_state() {
                 DescendantCleanupState::ConfirmedEmpty => return,
@@ -76,12 +84,34 @@ pub(super) fn defer_child_cleanup(
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
                 DescendantCleanupState::Unsupported if !pins_required => return,
-                // Unsupported can never become `ConfirmedEmpty`. A pinned
-                // session must therefore remain owned rather than release its
-                // path-stability objects behind a descendant the platform
-                // cannot account for; launches depending on such pins are
-                // refused before spawn on backends without this evidence.
                 DescendantCleanupState::Unsupported => {
+                    // Admission invariant: a launch can only reach this arm
+                    // with an explicit waiver. Strict-policy supervised
+                    // launches never do — Linux native requires the cgroup
+                    // adoption before spawn, the namespaced route's pidns
+                    // boundary is modeled as real evidence in
+                    // `descendant_cleanup_state`, Windows spawns carry the
+                    // mandatory Job object, and macOS refuses the supervised
+                    // launch pre-spawn. What remains is
+                    // `sandbox.require_lifetime_boundary=#false` or an
+                    // explicitly unsandboxed (`--dry-run`/skip) launch — the
+                    // operator has already accepted best-effort teardown.
+                    // Unsupported can never become `ConfirmedEmpty`, so the
+                    // retry is pure margin: each pass repeats the best-effort
+                    // process-group sweep for `UNSUPPORTED_SWEEP_BUDGET`, then
+                    // the pins are released with the degradation stated on
+                    // stderr/tracing rather than silently or never.
+                    let deadline = unsupported_deadline.get_or_insert_with(|| {
+                        std::time::Instant::now() + UNSUPPORTED_SWEEP_BUDGET
+                    });
+                    if std::time::Instant::now() >= *deadline {
+                        let msg = "descendant cleanup unconfirmed: this backend cannot prove \
+                                   descendant exit; releasing entrypoint pins after the bounded \
+                                   best-effort sweep (an orphaned descendant may outlive them)";
+                        tracing::error!(target: "mcp_writ::runtime::launch", "{msg}");
+                        eprintln!("cleanup warning: {msg}");
+                        return;
+                    }
                     let _ = tokio::time::timeout(ABORT_REAP_GRACE, child.kill()).await;
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }

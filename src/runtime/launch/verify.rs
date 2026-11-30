@@ -252,33 +252,6 @@ impl<'a> PreparedLaunch<'a> {
             },
             None => None,
         };
-        // macOS/other non-Linux Unix staging keeps the pinned executable
-        // path alive for the whole session. Those platforms have neither a
-        // cgroup/Job descendant accounting boundary nor an equivalent proof
-        // that no spawned descendant remains able to use the staged path;
-        // releasing it after best-effort teardown would reopen the pin
-        // window. Refuse the pin-dependent launch before spawn rather than
-        // pretending deferred cleanup can complete.
-        #[cfg(all(unix, not(target_os = "linux")))]
-        if fd_exec_plan.is_some() && self.sandbox_skip_reason.is_none() {
-            let detail = "hash-pinned executable staging requires descendant-exit evidence, but this backend cannot prove descendant cleanup".to_string();
-            let report = self.fail.fail(
-                self.launch_plan(Some(resolved_exe)),
-                vec![identity_observation_failed(&detail)],
-                code_identity.clone(),
-                detail.clone(),
-            );
-            return Err(self.fail.err(
-                LaunchErrorKind::Spawn {
-                    argv: argv.to_vec(),
-                    source: crate::error::WardenError::sandbox_setup(
-                        crate::error::SandboxStage::Prepare,
-                        detail,
-                    ),
-                },
-                report,
-            ));
-        }
         #[cfg(unix)]
         let (exe, spawn_argv) = match &fd_exec_plan {
             Some(plan) => {
