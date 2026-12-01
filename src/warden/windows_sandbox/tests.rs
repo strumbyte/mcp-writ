@@ -578,7 +578,7 @@ fn bare_discovery_uses_the_pinned_path_image() {
     ) {
         return;
     }
-    let current = std::env::current_exe().unwrap();
+    let current = crate::testutil::current_test_exe();
     let sibling = tempfile::Builder::new()
         .prefix("rf09-image-")
         .suffix(".exe")

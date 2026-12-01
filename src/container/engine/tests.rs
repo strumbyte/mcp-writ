@@ -240,7 +240,7 @@ fn removal_probe_honors_deadline_through_inherited_pipes() {
         "container::engine::tests::removal_probe_honors_deadline_through_inherited_pipes",
         "--nocapture",
     ];
-    let worker = || StdCommand::new(std::env::current_exe().unwrap());
+    let worker = || StdCommand::new(crate::testutil::current_test_exe());
     match std::env::var(CASE).as_deref() {
         Ok("driver") => {
             let _holder = worker()
@@ -306,7 +306,7 @@ fn removal_probe_times_out_with_a_pending_synchronous_stderr_write() {
     if stage.is_err() {
         // A synchronous Windows pipe call has no in-process timeout. Supervise
         // the measuring process independently of both peeks and the writer.
-        let mut measure = StdCommand::new(std::env::current_exe().unwrap())
+        let mut measure = StdCommand::new(crate::testutil::current_test_exe())
             .args(args)
             .env(STAGE, "measure")
             .spawn()
@@ -328,7 +328,7 @@ fn removal_probe_times_out_with_a_pending_synchronous_stderr_write() {
     if let Some(root) = std::env::var_os(ROOT) {
         let root = std::path::PathBuf::from(root);
         if stage.as_deref() == Ok("driver") {
-            let _writer = StdCommand::new(std::env::current_exe().unwrap())
+            let _writer = StdCommand::new(crate::testutil::current_test_exe())
                 .args(args)
                 .env(STAGE, "writer")
                 .stdout(Stdio::null())
@@ -351,7 +351,7 @@ fn removal_probe_times_out_with_a_pending_synchronous_stderr_write() {
     }
     let reaper = ProbeReaper::shared().unwrap();
     let root = tempfile::tempdir().unwrap();
-    let mut child = StdCommand::new(std::env::current_exe().unwrap())
+    let mut child = StdCommand::new(crate::testutil::current_test_exe())
         .args(args)
         .env(ROOT, root.path())
         .env(STAGE, "driver")
@@ -427,7 +427,7 @@ fn probe_reaper_does_not_wait_for_a_child_past_its_deadline() {
     }
     let dir = tempfile::tempdir().unwrap();
     let reaper = ProbeReaper::shared().unwrap();
-    let child = StdCommand::new(std::env::current_exe().unwrap())
+    let child = StdCommand::new(crate::testutil::current_test_exe())
         .args([
             "--exact",
             "container::engine::tests::probe_reaper_does_not_wait_for_a_child_past_its_deadline",
@@ -489,7 +489,7 @@ fn removal_probe_rejects_partial_output_and_expired_deadlines() {
     .unwrap_err();
     assert_eq!(expired.kind(), std::io::ErrorKind::TimedOut);
 
-    let exe = std::env::current_exe().unwrap();
+    let exe = crate::testutil::current_test_exe();
     let probe = |count: usize| {
         let mut cmd = StdCommand::new(&exe);
         cmd.env(PAYLOAD, count.to_string());

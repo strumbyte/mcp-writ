@@ -4,10 +4,11 @@ use super::*;
 use std::fs;
 
 fn make_temp_dir(label: &str) -> PathBuf {
+    // nosemgrep: rust.lang.security.temp-dir.temp-dir
     let dir = std::env::temp_dir().join(format!(
         "mcp_writ_common_test_{label}_{}",
         crate::fspriv::unique_suffix()
-    )); // nosemgrep: rust.lang.security.temp-dir.temp-dir
+    ));
     fs::create_dir_all(&dir).unwrap();
     dir
 }

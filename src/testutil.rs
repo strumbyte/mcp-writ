@@ -2,6 +2,14 @@
 
 use std::path::PathBuf;
 
+/// Path of the test binary Cargo already launched. Re-opening or re-spawning
+/// it does not extend trust beyond the binary Cargo is already executing, and
+/// it is never used to discover production trusted artifacts.
+pub(crate) fn current_test_exe() -> PathBuf {
+    std::env::current_exe() // nosemgrep: rust.lang.security.current-exe.current-exe
+        .expect("current test executable")
+}
+
 /// Run exactly this test with a fresh process-wide registry. In the worker
 /// return false so the caller executes the real assertions.
 pub(crate) fn run_in_isolated_test_process(name: &str) -> bool {
@@ -9,7 +17,7 @@ pub(crate) fn run_in_isolated_test_process(name: &str) -> bool {
     if std::env::var(MARKER).as_deref() == Ok(name) {
         return false;
     }
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
+    let out = std::process::Command::new(current_test_exe())
         .args(["--exact", name, "--nocapture"])
         .env(MARKER, name)
         .output()

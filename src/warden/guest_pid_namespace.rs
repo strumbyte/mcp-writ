@@ -155,9 +155,8 @@ impl GuestPidNamespace {
             }
             // SAFETY: no status buffer requested. Include clone children that
             // use a termination signal other than SIGCHLD (or none).
-            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             let pid =
-                unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG | libc::__WALL) };
+                unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG | libc::__WALL) }; // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             if pid > 0 {
                 continue;
             }

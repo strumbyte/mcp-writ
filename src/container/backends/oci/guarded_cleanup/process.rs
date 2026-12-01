@@ -23,6 +23,7 @@ pub(super) struct OwnerProcess {
 fn in_job(process: HANDLE) -> io::Result<bool> {
     let mut member = BOOL::default();
     // SAFETY: the process and result handles are valid for the call.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     unsafe { IsProcessInJob(process, None, &mut member) }?;
     Ok(member.as_bool())
 }
@@ -56,6 +57,7 @@ impl OwnerProcess {
             let mut pi = PROCESS_INFORMATION::default();
             // SAFETY: the verified binary stays pinned. All pointers are live
             // for CreateProcessW and no parent handle may be inherited.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             unsafe {
                 CreateProcessW(
                     &application,
@@ -71,7 +73,9 @@ impl OwnerProcess {
                 )
             }?;
             // SAFETY: a successful CreateProcessW returns two exclusively owned handles.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             let handle = unsafe { OwnedHandle::from_raw_handle(pi.hProcess.0) };
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             drop(unsafe { OwnedHandle::from_raw_handle(pi.hThread.0) });
             Ok(Self {
                 handle,
@@ -79,6 +83,7 @@ impl OwnerProcess {
             })
         };
         // SAFETY: the current-process pseudo-handle remains valid.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let enclosed = independent && in_job(unsafe { GetCurrentProcess() })?;
         let owner = if enclosed {
             match spawn(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB) {
@@ -110,6 +115,7 @@ impl OwnerProcess {
     pub(super) fn verify_peer(&self, channel: &NamedPipeServer) -> io::Result<()> {
         let mut peer = 0;
         // SAFETY: the server is connected and owns the handle for the entire call.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe { GetNamedPipeClientProcessId(HANDLE(channel.as_raw_handle()), &mut peer) }?;
         if peer != self.id {
             return Err(io::Error::other("unexpected Docker cleanup pipe client"));
@@ -119,10 +125,12 @@ impl OwnerProcess {
 
     pub(super) fn try_wait(&self) -> io::Result<Option<u32>> {
         // SAFETY: the duplicated process handle stays live through both calls.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         match unsafe { WaitForSingleObject(self.raw(), 0) } {
             WAIT_TIMEOUT => Ok(None),
             WAIT_OBJECT_0 => {
                 let mut code = 0;
+                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
                 unsafe { GetExitCodeProcess(self.raw(), &mut code) }?;
                 Ok(Some(code))
             }
@@ -141,6 +149,7 @@ impl OwnerProcess {
 
     pub(super) fn start_kill(&self) -> io::Result<()> {
         // SAFETY: this handle identifies the helper created by launch.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe { TerminateProcess(self.raw(), 1) }?;
         Ok(())
     }
@@ -150,6 +159,7 @@ impl OwnerProcess {
         // Termination is asynchronous. Let Windows close the duplicated pins
         // before returning a definitive no-submit result to a retrying caller.
         // SAFETY: the helper process handle remains owned for this bounded wait.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe { WaitForSingleObject(self.raw(), 1000) };
     }
 }

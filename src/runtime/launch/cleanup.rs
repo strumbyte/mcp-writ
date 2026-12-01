@@ -401,7 +401,7 @@ mod tests {
         if std::env::var_os(CASE).is_none() {
             let out = tokio::time::timeout(std::time::Duration::from_secs(20), tokio::process::Command::new("unshare")
                 .args(["--user", "--map-root-user", "--pid", "--fork", "--mount-proc", "--kill-child=KILL"])
-                .arg(std::env::current_exe().unwrap())
+                .arg(crate::testutil::current_test_exe())
                 .args(["--exact", "runtime::launch::cleanup::tests::guest_pid1_exit_barrier_retains_unconfirmed_cleanup", "--nocapture"])
                 .env(CASE, "1")
                 .env("LC_ALL", "C")

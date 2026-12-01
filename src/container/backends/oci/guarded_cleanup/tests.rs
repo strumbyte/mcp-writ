@@ -153,7 +153,7 @@ async fn non_breakaway_enclosing_job_refuses_before_submitting_any_request() {
         return;
     }
     let root = tempfile::tempdir().unwrap();
-    let exe = std::env::current_exe().unwrap();
+    let exe = crate::testutil::current_test_exe();
     let output = tokio::time::timeout(Duration::from_secs(15),tokio::process::Command::new(exe)
         .args(["--exact","container::backends::oci::guarded_cleanup::tests::non_breakaway_enclosing_job_refuses_before_submitting_any_request"])
         .env(MODE,root.path()).kill_on_drop(true).output()).await.unwrap().unwrap();
@@ -180,6 +180,7 @@ async fn live_owner_does_not_hold_the_captured_frontend_streams_or_ambient_handl
             .unwrap();
         // SAFETY: this dedicated frontend owns the file and intentionally
         // makes the handle inheritable to exercise the native spawn boundary.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe {
             SetHandleInformation(
                 HANDLE(ambient.as_raw_handle()),
@@ -238,7 +239,7 @@ async fn live_owner_does_not_hold_the_captured_frontend_streams_or_ambient_handl
     for file in ["lock", "ambient", "lost-reply"] {
         std::fs::write(dir.join(file), []).unwrap();
     }
-    let mut cli = tokio::process::Command::new(std::env::current_exe().unwrap());
+    let mut cli = tokio::process::Command::new(crate::testutil::current_test_exe());
     cli.args([
         "--exact",
         concat!(

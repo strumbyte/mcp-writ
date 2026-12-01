@@ -285,7 +285,7 @@ async fn guest_pid1_collects_adopted_workers() {
         }
         panic!("private PID namespace prerequisite failed: {error}");
     }
-    let exe = std::env::current_exe().unwrap();
+    let exe = crate::testutil::current_test_exe();
     let test = "warden::child::tests::guest_pid1_collects_adopted_workers";
     for case in [
         "natural",
@@ -446,7 +446,7 @@ async fn try_wait_surfaces_unanswerable_waitid_probe() {
     if std::env::var_os(NOCLDWAIT_INNER_ENV).is_some() {
         noclwait_inner().await;
     }
-    let exe = std::env::current_exe().expect("current test binary"); // nosemgrep: rust.lang.security.current-exe.current-exe
+    let exe = crate::testutil::current_test_exe();
     let out = std::process::Command::new(exe)
         .args([
             "--exact",

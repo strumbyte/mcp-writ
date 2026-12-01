@@ -321,6 +321,13 @@ async fn container_kernel_below_landlock_v4(engine: &str) -> bool {
     }
 }
 
+/// Test-only artifact parent. `tempfile` creates the child atomically with an
+/// unpredictable name, so the shared temp root itself is not a trust decision.
+fn os_temp_parent() -> PathBuf {
+    // nosemgrep: rust.lang.security.temp-dir.temp-dir
+    std::env::temp_dir()
+}
+
 /// Create a temporary directory for test artifacts.
 fn create_temp_dir() -> std::io::Result<PathBuf> {
     // On Windows a user %TEMP% can carry untrusted AppContainer-SID ACEs
@@ -332,12 +339,19 @@ fn create_temp_dir() -> std::io::Result<PathBuf> {
         std::env::var_os("USERPROFILE")
             .map(PathBuf::from)
             .map(|p| p.join(".mcp-writ").join("container-tests"))
-            .unwrap_or_else(std::env::temp_dir)
+            .unwrap_or_else(os_temp_parent)
     } else {
-        std::env::temp_dir()
+        os_temp_parent()
     };
-    let temp_dir = base.join(format!("mcp-writ-test-{}", unique_hex_id())); // nosemgrep: rust.lang.security.temp-dir.temp-dir
-    std::fs::create_dir_all(&temp_dir)?;
+    std::fs::create_dir_all(&base)?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("mcp-writ-test-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let temp_dir = builder.tempdir_in(&base)?.keep();
     Ok(temp_dir)
 }
 

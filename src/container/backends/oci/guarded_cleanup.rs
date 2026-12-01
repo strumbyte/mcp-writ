@@ -124,6 +124,7 @@ impl GuardedOwner {
             let mut duplicate = HANDLE::default();
             // SAFETY: both process and source handles are live. Windows closes
             // each non-inheritable duplicate when this specific owner exits.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             unsafe {
                 DuplicateHandle(
                     GetCurrentProcess(),

@@ -1349,7 +1349,7 @@ fn discovery_profile_remains_owner_readable_with_a_restrictive_umask() {
     if std::env::var_os(CASE).is_none() {
         let output = std::process::Command::new("/bin/sh")
             .args(["-c", "umask 0777; exec \"$@\"", "sh"])
-            .arg(std::env::current_exe().unwrap())
+            .arg(crate::testutil::current_test_exe())
             .args(["--exact", "warden::macos_sandbox::tests::discovery_profile_remains_owner_readable_with_a_restrictive_umask", "--nocapture"])
             .env(CASE, "1")
             .output()

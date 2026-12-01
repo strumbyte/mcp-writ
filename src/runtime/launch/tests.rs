@@ -608,10 +608,10 @@ impl TakeIoCleanupGuard {
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::FromRawFd;
-            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             // libc exposes the pidfd wrappers only on some libcs/targets;
             // the syscall numbers are part of the stable Linux ABI everywhere
             // this test builds.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
             // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             let pidfd = (fd >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as i32) });

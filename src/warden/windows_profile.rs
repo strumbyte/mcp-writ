@@ -1873,7 +1873,7 @@ mod tests {
                 .open(path)
                 .unwrap()
         };
-        let image = open_image(std::env::current_exe().unwrap());
+        let image = open_image(crate::testutil::current_test_exe());
         let other = open_image(crate::trusted_path::system32_path("cmd.exe").unwrap());
         // SAFETY: GetCurrentProcess returns a process-lifetime pseudo handle.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
@@ -2616,6 +2616,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("time")
             .as_nanos();
+        // nosemgrep: rust.lang.security.temp-dir.temp-dir
         let dir = std::env::temp_dir().join(format!(
             "mcp_writ_acl_mutex_{}_{}",
             std::process::id(),
@@ -2623,7 +2624,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("create mutex test dir");
         let marker = |name: &str| dir.join(name);
-        let exe = std::env::current_exe().expect("current test executable");
+        let exe = crate::testutil::current_test_exe();
         let spawn_worker = |suffix: &str| spawn_mutex_worker(&exe, &dir, suffix);
         let wait_path = |path: &Path, timeout: std::time::Duration| {
             let deadline = std::time::Instant::now() + timeout;
@@ -2684,6 +2685,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("time")
             .as_nanos();
+        // nosemgrep: rust.lang.security.temp-dir.temp-dir
         let dir = std::env::temp_dir().join(format!(
             "mcp_writ_acl_timeout_{}_{}",
             std::process::id(),
@@ -2697,7 +2699,7 @@ mod tests {
             std::fs::write(path, b"fixture").expect("create owned file");
             sandbox.grant_path(path, false).expect("apply grant");
         }
-        let exe = std::env::current_exe().expect("current test executable");
+        let exe = crate::testutil::current_test_exe();
         let mut holder = spawn_mutex_worker(&exe, &dir, "holder");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !dir.join("ready-holder").exists() && std::time::Instant::now() < deadline {
@@ -2821,6 +2823,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .expect("time")
             .as_nanos();
+        // nosemgrep: rust.lang.security.temp-dir.temp-dir
         let base = std::env::temp_dir().join(format!(
             "mcp_writ_acl_overlap_{}_{}",
             std::process::id(),

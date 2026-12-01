@@ -390,7 +390,7 @@ mod tests {
         if std::env::var_os(CASE).is_none() {
             // Limit descriptors only in this isolated test process.
             let output = tokio::time::timeout(std::time::Duration::from_secs(15),
-                tokio::process::Command::new(std::env::current_exe().unwrap())
+                tokio::process::Command::new(crate::testutil::current_test_exe())
                     .args(["--exact", "warden::namespaced::lifetime::tests::pre_ready_cleanup_under_sustained_emfile_keeps_the_waitable_leader", "--nocapture"])
                     .env(CASE, "1").kill_on_drop(true).output()).await.unwrap().unwrap();
             assert!(

@@ -38,7 +38,7 @@ async fn pinned_unsandboxed_service_manager_child_cannot_claim_guest_boundary() 
     if std::process::id() == 1 {
         // A container may start the test binary as init. Run the assertion
         // in its service child in that environment too.
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+        let status = std::process::Command::new(crate::testutil::current_test_exe())
             .args(["--exact", "warden::spawn::pinned_unsandboxed_service_manager_child_cannot_claim_guest_boundary"])
             .status().unwrap();
         assert!(status.success());
@@ -1816,9 +1816,8 @@ impl Warden {
                             #[cfg(target_os = "linux")]
                             if pid > 0 {
                                 loop {
-                                    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
                                     let ret =
-                                        unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+                                        unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) }; // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
                                     if ret == pid {
                                         break;
                                     }

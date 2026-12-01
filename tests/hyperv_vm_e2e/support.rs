@@ -870,22 +870,27 @@ pub(crate) fn verify_sid_write_grant(dir: &Path, sddl: &str) {
         {
             continue;
         }
-        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let (ace_type, ace_flags, mask) =
-            unsafe { ((*ace).Header.AceType, (*ace).Header.AceFlags, (*ace).Mask) };
+            unsafe { ((*ace).Header.AceType, (*ace).Header.AceFlags, (*ace).Mask) }; // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         if ace_flags & INHERIT_ONLY_ACE != 0 || mask & FILE_WRITE_DATA_BIT == 0 {
             continue;
         }
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let sid = unsafe { PSID(&raw const (*ace).SidStart as *mut c_void) };
-        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let matching_trustee = if ace_type == ACCESS_ALLOWED_ACE_TYPE {
+            // SAFETY: both SID pointers are live for this bounded DACL scan.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            unsafe { EqualSid(sid, trustee) }.is_ok()
+        } else {
+            false
+        };
         if ace_type == ACCESS_DENIED_ACE_TYPE {
             // A deny ACE anywhere in the DACL can take precedence in the
             // workload token's effective access. The fixture does not model
             // group membership here, so treat any write-deny as invalidating
             // the control rather than letting a matching allow ACE pass alone.
             denied = true;
-        } else if ace_type == ACCESS_ALLOWED_ACE_TYPE && unsafe { EqualSid(sid, trustee) }.is_ok() {
+        } else if matching_trustee {
             granted = true;
         }
     }
