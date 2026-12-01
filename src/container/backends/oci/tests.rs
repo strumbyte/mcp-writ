@@ -5,9 +5,9 @@ use crate::execution::{TargetArch, TargetOs};
 
 #[cfg(windows)]
 #[tokio::test]
-async fn live_vm_waits_for_cidfile_after_attach_without_closing_stdin() {
+async fn cidfile_publication_after_attach_preserves_stdin_and_immutable_id() {
     use std::process::Stdio;
-    use tokio::time::{Duration, Instant};
+    use tokio::time::Duration;
 
     let dir = tempfile::tempdir().unwrap();
     let cidfile = dir.path().join("cid");
@@ -30,14 +30,11 @@ async fn live_vm_waits_for_cidfile_after_attach_without_closing_stdin() {
     // This fixture owns a CLI process only. There is no engine unit to remove.
     handle.cleaned = true;
     assert!(handle.unit_id().is_none());
-    assert!(handle.wait_for_live_unit_id(Instant::now()).await.is_none());
-    let (id, ()) = tokio::join!(
-        handle.wait_for_live_unit_id(Instant::now() + Duration::from_secs(5)),
-        async {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            std::fs::write(&cidfile, "daemon-assigned-id\n").unwrap();
-        }
-    );
+    tokio::join!(handle.wait_for_unit_id(), async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        std::fs::write(&cidfile, "daemon-assigned-id\n").unwrap();
+    });
+    let id = handle.unit_id();
     assert_eq!(id.as_deref(), Some("daemon-assigned-id"));
     std::fs::write(&cidfile, "replacement").unwrap();
     handle.wait_for_unit_id().await;
@@ -51,21 +48,86 @@ async fn live_vm_waits_for_cidfile_after_attach_without_closing_stdin() {
 fn wslc_absence_requires_complete_inventory_and_matches_id_or_name() {
     let id = "a".repeat(64);
     let row = format!(r#"{{"ID":"{id}","Names":"owned"}}"#);
-    assert!(wslc_inventory_omits("", "owned"));
-    assert!(wslc_inventory_omits(&row, "absent"));
-    assert!(!wslc_inventory_omits(&row, "owned"));
-    assert!(!wslc_inventory_omits(&row, &id[..12]));
+    assert_eq!(wslc_inventory_omits("", "owned"), Some(true));
+    assert_eq!(wslc_inventory_omits(&row, "absent"), Some(true));
+    assert_eq!(wslc_inventory_omits(&row, "owned"), Some(false));
+    assert_eq!(wslc_inventory_omits(&row, &id[..12]), Some(false));
     for invalid in [
         "[]",
         "{}",
         "session unavailable",
         r#"{"ID":"abc","Names":"other"}"#,
     ] {
-        assert!(!wslc_inventory_omits(
-            &format!("{row}\n{invalid}"),
-            "absent"
-        ));
+        assert_eq!(
+            wslc_inventory_omits(&format!("{row}\n{invalid}"), "absent"),
+            None
+        );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn docker_absence_probe_ignores_an_image_with_the_same_name() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let cli = dir.path().join("docker");
+    std::fs::write(
+        &cli,
+        r#"#!/bin/sh
+case "$*" in
+  "inspect fixture") echo 'image still present' ;;
+  "container inspect fixture") echo 'No such container: fixture' >&2; exit 1 ;;
+  *) exit 2 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let docker = crate::container::engine::DockerEngine::for_test(cli.to_str().unwrap());
+    assert!(
+        EngineRunHandle::unit_absent_blocking(
+            "fixture",
+            &docker,
+            std::time::Instant::now() + INSPECT_TIMEOUT
+        )
+        .unwrap()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn wslc_worker_allows_inventory_the_remaining_teardown_budget() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let cli = dir.path().join("wslc");
+    std::fs::write(
+        &cli,
+        r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+case "$1" in
+  rm) exit 0 ;;
+  inspect) echo '[]'; exit 1 ;;
+  list) sleep 4; touch listed ;;
+  *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let engine = WslcEngine::for_test(cli.to_str().unwrap());
+    assert!(EngineRunHandle::remove_unit_blocking(
+        &engine,
+        "mcp-writ-test"
+    ));
+    assert!(dir.path().join("listed").exists());
+}
+
+#[test]
+fn pending_unit_removal_has_a_wall_clock_deadline() {
+    let _registration = PendingUnitRemoval::register();
+    let start = std::time::Instant::now();
+    assert!(!drain_removals(std::time::Duration::from_millis(30)));
+    assert!(start.elapsed() < std::time::Duration::from_secs(2));
 }
 
 fn spec(image: &str) -> LaunchSpec {

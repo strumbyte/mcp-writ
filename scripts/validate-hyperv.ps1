@@ -23,14 +23,14 @@ New-Item -ItemType Directory -Path $hvWork, $hvEvidence -Force | Out-Null
 $hvResult = @{ vm_requested = $true; result = 'failed'; started_utc = [DateTime]::UtcNow.ToString('o') }
 Push-Location $hvRepo
 
-function Invoke-HvCargo([string[]]$CargoArgs) {
-    $hvLine = 'cargo ' + ($CargoArgs -join ' ')
+function Invoke-HvCommand([string]$Program, [string[]]$ToolArgs) {
+    $hvLine = $Program + ' ' + ($ToolArgs -join ' ')
     Write-Host $hvLine
     [IO.File]::AppendAllText($hvLog, $hvLine + "`n", $hvUtf8)
     $hvSavedPreference = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        & cargo @CargoArgs 2>&1 | ForEach-Object {
+        & $Program @ToolArgs 2>&1 | ForEach-Object {
             $hvLine = $_.ToString()
             [IO.File]::AppendAllText($hvLog, $hvLine + "`n", $hvUtf8)
             Write-Host $hvLine
@@ -67,7 +67,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed' }
     $hvDrives = @([IO.Path]::GetPathRoot($hvMetadata.target_directory), [IO.Path]::GetPathRoot($env:TEMP)) | Select-Object -Unique
     if (@($hvDrives | Where-Object { ([IO.DriveInfo]::new($_)).AvailableFreeSpace -lt 40GB }).Count -gt 0) {
-        if ((Invoke-HvCargo @('clean')) -ne 0) { throw 'cargo clean failed' }
+        if ((Invoke-HvCommand 'cargo' @('clean')) -ne 0) { throw 'cargo clean failed' }
     }
     foreach ($hvDrive in $hvDrives) {
         $hvFree = ([IO.DriveInfo]::new($hvDrive)).AvailableFreeSpace
@@ -88,13 +88,24 @@ try {
     # ── enumerate the suite — the count gate below compares the run
     #    against the binary's own `--list`, never a hardcoded number
     #    that silently rots when a leg is added ─────────────────────
-    $hvListCode = Invoke-HvCargo @('test', '--locked', '--test', 'hyperv_vm_e2e', '--', '--list')
-    if ($hvListCode -ne 0) { throw "cargo test --list failed (exit $hvListCode); see $hvLog" }
+    # Cargo's test Job disallows independent cleanup children. Build the
+    # exact suite with Cargo and launch its reported artifact from this shell.
+    $hvArtifacts = Join-Path $hvRun 'cargo-artifacts.jsonl'
+    $hvBuild = Join-Path $hvRun 'build-stderr.txt'
+    & cargo test --locked --test hyperv_vm_e2e --no-run --message-format=json-render-diagnostics > $hvArtifacts 2> $hvBuild
+    if ($LASTEXITCODE -ne 0) { throw "cargo test --no-run failed; see $hvBuild" }
+    $hvExecutables = @([IO.File]::ReadLines($hvArtifacts) | ForEach-Object { ConvertFrom-Json -InputObject $_ } |
+        Where-Object { $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.target.name -eq 'hyperv_vm_e2e' -and $_.executable } |
+        ForEach-Object { $_.executable })
+    if ($hvExecutables.Count -ne 1) { throw "expected one Hyper-V test executable in $hvArtifacts" }
+    $hvSuite = $hvExecutables[0]
+    $hvListCode = Invoke-HvCommand $hvSuite @('--list')
+    if ($hvListCode -ne 0) { throw "test enumeration failed (exit $hvListCode); see $hvLog" }
     $hvExpected = @([IO.File]::ReadAllLines($hvLog) | Where-Object { $_ -match '^\S+: test$' }).Count
     if ($hvExpected -lt 1) { throw 'test enumeration listed no tests - the count gate cannot verify a run it cannot count' }
 
     # ── run the gated suite — the env vars make unexecuted legs fail ──
-    $hvCode = Invoke-HvCargo @('test', '--locked', '--test', 'hyperv_vm_e2e', '--', '--nocapture')
+    $hvCode = Invoke-HvCommand $hvSuite @('--nocapture')
     $hvLogText = [IO.File]::ReadAllText($hvLog)
     $hvPassed = 0; $hvFailed = 0; $hvIgnored = 0
     foreach ($hvMatch in [regex]::Matches($hvLogText, 'test result:.*')) {

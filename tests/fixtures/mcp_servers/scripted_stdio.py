@@ -512,17 +512,13 @@ def handle_tools_call(mode: str, msg: dict, v26_mode: bool, pending_s2c: dict) -
         # emits; the auditor must recover the correlation id from the
         # frame's trailing bytes.
         size = 256 * 1024 if mode == "final_reply" else BIG_REPLY_PAD
-        reply(
-            {
-                "jsonrpc": "2.0",
-                "result": {
-                    "content": [{"type": "text", "text": "x" * size}],
-                },
-                "id": mid,
-            }
-        )
+        payload = {"content": [{"type": "text", "text": "x" * size}]}
         if mode == "final_reply":
+            response = result_for(msg, payload, v26_mode)
+            response["id"] = response.pop("id")
+            reply(response)
             sys.exit(0)
+        reply({"jsonrpc": "2.0", "result": payload, "id": mid})
         return
     if mode == "big_reply_ghost" and name == "read_file":
         # An oversized response under a never-registered id — no tracked

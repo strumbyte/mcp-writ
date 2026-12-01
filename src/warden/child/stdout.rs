@@ -42,25 +42,25 @@ impl AsyncRead for ExitReader {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         if let Some(exited) = self.exited.as_mut()
-            && let Poll::Ready(signal) = Pin::new(exited).poll(cx)
+            && Pin::new(exited).poll(cx).is_ready()
         {
             self.exited = None;
-            if signal.is_ok() {
-                let mut available: libc::c_int = 0;
-                // SAFETY: the owned read end is a live pipe and FIONREAD writes one int.
-                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-                if unsafe {
-                    libc::ioctl(
-                        self.pipe.get_ref().as_raw_fd(),
-                        libc::FIONREAD,
-                        &mut available,
-                    )
-                } == -1
-                {
-                    return Poll::Ready(Err(io::Error::last_os_error()));
-                }
-                self.pipe.set_limit(available as u64);
+            // Dropping the session owner must also wake and finish this
+            // reader if a descendant inherited the write end.
+            let mut available: libc::c_int = 0;
+            // SAFETY: the owned read end is a live pipe and FIONREAD writes one int.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            if unsafe {
+                libc::ioctl(
+                    self.pipe.get_ref().as_raw_fd(),
+                    libc::FIONREAD,
+                    &mut available,
+                )
+            } == -1
+            {
+                return Poll::Ready(Err(io::Error::last_os_error()));
             }
+            self.pipe.set_limit(available as u64);
         }
         Pin::new(&mut self.pipe).poll_read(cx, buf)
     }
@@ -104,6 +104,21 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(rest, "inal reply\n");
+    }
+
+    #[tokio::test]
+    async fn cancelled_session_drains_the_final_frame_with_an_open_writer() {
+        let (pipe, mut writer) = pipe();
+        let (mut reader, exited) = session_stdout(pipe, true);
+        let frame = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n";
+        writer.write_all(frame).unwrap();
+        drop(exited);
+        let mut received = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), reader.read_to_end(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received, frame);
     }
 
     #[tokio::test]

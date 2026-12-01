@@ -421,11 +421,7 @@ async fn into_report_reaps_the_take_io_child() {
     let err = fail.err(
         LaunchErrorKind::TakeIo {
             child: Box::new(child),
-            keeps: Box::new(SessionKeeps {
-                _spawn_pin: None,
-                #[cfg(all(unix, not(target_os = "linux")))]
-                _exec_staging: None,
-            }),
+            keeps: Box::default(),
         },
         report,
     );

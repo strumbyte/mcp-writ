@@ -2,6 +2,27 @@
 
 use std::path::PathBuf;
 
+/// Run exactly this test with a fresh process-wide registry. In the worker
+/// return false so the caller executes the real assertions.
+pub(crate) fn run_in_isolated_test_process(name: &str) -> bool {
+    const MARKER: &str = "MCP_WRIT_ISOLATED_LIBTEST";
+    if std::env::var(MARKER).as_deref() == Ok(name) {
+        return false;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(MARKER, name)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+        "{name}: {}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    true
+}
+
 /// Strip the verbatim `\\?\`/`\\?\UNC\` prefix Windows `canonicalize`
 /// adds — device-namespace spellings break `current_dir` and policy
 /// authorization.

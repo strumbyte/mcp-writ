@@ -26,9 +26,9 @@ pub type SpawnFd = i32;
 #[derive(Debug, Clone, Default)]
 #[doc(hidden)]
 pub struct DiscoveryGrants {
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub(crate) files: std::collections::HashSet<PathBuf>,
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub(crate) directories: std::collections::BTreeSet<PathBuf>,
 }
 
@@ -43,7 +43,7 @@ pub struct DiscoveryGrants {
 /// environment without using `--unsafe-unsandboxed-discovery`.
 #[derive(Debug, Clone, Default)]
 pub struct SpawnOptions {
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[doc(hidden)]
     pub discovery_grants: Option<DiscoveryGrants>,
     /// Clear the environment except PATH (and Windows roots) plus TMPDIR and
@@ -311,6 +311,7 @@ fn lifetime_grant(
 #[cfg(target_os = "linux")]
 pub(crate) mod cgroup;
 mod child;
+pub(crate) mod cleanup_executor;
 mod env;
 #[cfg(target_os = "linux")]
 mod guest_pid_namespace;
@@ -390,8 +391,13 @@ mod spawn;
 mod windows_env;
 #[cfg(target_os = "windows")]
 mod windows_proc;
+#[cfg(windows)]
+pub(crate) use windows_proc::build_command_line;
 #[cfg(target_os = "windows")]
 mod windows_profile;
+#[cfg(windows)]
+#[doc(hidden)]
+pub use windows_profile::recover_host_appcontainers;
 #[cfg(target_os = "windows")]
 mod windows_psec;
 #[cfg(target_os = "windows")]

@@ -589,6 +589,7 @@ mod imp {
         // restriction + proxy env injection are part of the launch
         // contract.
         let mut spawn_opts = crate::warden::SpawnOptions {
+            discovery_grants: None,
             restrict_environment: policy.environment.restrict,
             allowed_names: policy.environment.allowed.clone(),
             tmpdir: None,

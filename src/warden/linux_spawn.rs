@@ -365,7 +365,10 @@ pub(super) fn prepare_linux_child_sandbox_for_launch(
     // escapable boundary — so refuse at prepare rather than spawn a
     // child only to tear it down. `allow_degraded` cannot waive this:
     // the flag exists precisely to refuse the gap it tolerates.
-    if policy.sandbox.require_lifetime_boundary && landlock_impl::kernel_abi() < 4 {
+    if policy.sandbox.require_lifetime_boundary
+        && !guest_entrypoint
+        && landlock_impl::kernel_abi() < 4
+    {
         return Err(WardenError::sandbox_setup(
             crate::error::SandboxStage::Policy,
             "sandbox.require_lifetime_boundary: the kernel cannot fully \
@@ -410,7 +413,9 @@ pub(super) fn prepare_linux_child_sandbox_for_launch(
         landlock_ruleset: Some(landlock.ruleset),
         seccomp_program,
         allow_degraded: policy.sandbox.allow_degraded,
-        require_lifetime_boundary: policy.sandbox.require_lifetime_boundary,
+        // Guest preparation may still select its own PID namespace. The
+        // cgroup selection sets this floor before attaching pre_exec.
+        require_lifetime_boundary: policy.sandbox.require_lifetime_boundary && !guest_entrypoint,
         grants,
         requested_rights: landlock.requested_rights,
         record_ptr: 0,
@@ -985,4 +990,4 @@ pub(super) fn attach_linux_pre_exec_tokio(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

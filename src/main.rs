@@ -5,7 +5,27 @@ use mcp_writ::policy::loader::load_policy_or_default_for_target;
 use mcp_writ::runtime::lifecycle::{self, SessionAuditContext};
 use mcp_writ::verifier::fail_on::{FailOn, NONE_STARTUP_WARNING};
 
+fn run_image_exit_status(result: Result<i32, Box<dyn std::error::Error>>) -> i32 {
+    let code = result.unwrap_or_else(|e| {
+        eprintln!("Error: {e}");
+        1
+    });
+    mcp_writ::container::backends::oci::wait_for_pending_unit_removals();
+    code
+}
+
+#[test]
+fn run_image_preserves_workload_and_launch_failure_status_after_drain() {
+    assert_eq!(run_image_exit_status(Ok(23)), 23);
+    assert_eq!(
+        run_image_exit_status(Err("container launch failed".into())),
+        1
+    );
+}
+
 fn main() {
+    #[cfg(windows)]
+    mcp_writ::warden::recover_host_appcontainers();
     // Internal PR-09 helpers — `namespaced-init` (the process that
     // becomes the workload) and `namespaced-probe` (capability probe).
     // Dispatched BEFORE the tokio runtime starts: the runtime's worker
@@ -23,6 +43,9 @@ fn main() {
             }
             Some(mcp_writ::commands::namespaced_run::PROBE_SUBCOMMAND) => {
                 std::process::exit(mcp_writ::commands::namespaced_run::namespaced_probe_entry());
+            }
+            Some(mcp_writ::commands::namespaced_run::CUSTODY_SUBCOMMAND) => {
+                std::process::exit(mcp_writ::commands::namespaced_run::namespaced_custody_entry());
             }
             _ => {}
         }
@@ -47,18 +70,8 @@ async fn real_main() {
             mcp_writ::commands::plan::run_plan(a).await;
         }
         Ok(CliOutput::RunImage(a)) => {
-            let code = match mcp_writ::container::runner::run_image(&RunImageOptions::from(a)).await
-            {
-                // A workload that ran to an outcome exits with its own
-                // code — the same value the launch report records.
-                Ok(code) => code,
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    1
-                }
-            };
-            mcp_writ::container::backends::oci::wait_for_pending_unit_removals();
-            std::process::exit(code);
+            let result = mcp_writ::container::runner::run_image(&RunImageOptions::from(a)).await;
+            std::process::exit(run_image_exit_status(result));
         }
         Ok(CliOutput::WrapImage(a)) => {
             match mcp_writ::container::wrap::wrap_image(&WrapOptions::from(a)).await {
@@ -586,7 +599,9 @@ async fn real_main() {
         if let Err(e) = mcp_writ::runtime::launch::wait_for_deferred_cleanups().await {
             eprintln!("cleanup drain failed: {e}");
         }
-        mcp_writ::runtime::launch::wait_for_retained_pins().await;
+        if let Err(error) = mcp_writ::runtime::launch::wait_for_retained_pins().await {
+            eprintln!("cleanup drain failed: {error}");
+        }
         std::process::exit(1);
     }
     let report_target = args

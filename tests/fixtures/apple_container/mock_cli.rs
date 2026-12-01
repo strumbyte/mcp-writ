@@ -37,6 +37,10 @@ fn main() {
         }
         "inspect" if unit.exists() && args[1] == "owned-unit" => {
             pause_if_requested(dir, "inspect");
+            if dir.join("inspect-unavailable").exists() {
+                eprintln!("service temporarily unavailable");
+                process::exit(1);
+            }
             if dir.join("started").exists() {
                 if fs::remove_file(dir.join("first-inspect-error")).is_ok() {
                     eprintln!("service temporarily unavailable");
@@ -52,7 +56,7 @@ fn main() {
                 && fs::read_to_string(dir.join("pause")).as_deref().ok() == Some("start")
             {
                 r#"{"state":"running"}"#
-            } else if dir.join("started").exists() {
+            } else if dir.join("started").exists() && !dir.join("reloaded").exists() {
                 r#"{"state":"stopped","startedDate":"2026-01-01T00:00:00Z"}"#
             } else {
                 r#"{"state":"stopped"}"#
@@ -85,6 +89,11 @@ fn main() {
             if fs::remove_file(dir.join("rm-error-once")).is_ok() {
                 process::exit(1);
             }
+            if fs::remove_file(dir.join("rm-error-twice")).is_ok() {
+                fs::write(dir.join("inspect-unavailable"), []).unwrap();
+                process::exit(1);
+            }
+            let _ = fs::remove_file(dir.join("inspect-unavailable"));
             pause_if_requested(dir, "rm");
             if unit.exists() {
                 fs::remove_file(unit).unwrap();

@@ -468,7 +468,8 @@ pub fn resolve_backend(
 /// checks would miss is still detected before the session proceeds.
 /// VM-mediated backends re-check at the point their substrate is about
 /// to resolve the spelling (`apple` again immediately before `start`;
-/// `hyperv` passes its path to the remote engine in one launch step).
+/// `hyperv` locks the pinned directory paths across the Windows engine
+/// launch and rechecks the identity before returning the session).
 /// A post-create check cannot prove which object an already-running VM
 /// bound, so it is evidence only while still before startup.
 pub(crate) fn verify_share_pins(spec: &LaunchSpec) -> Result<(), BackendError> {
@@ -793,8 +794,7 @@ where
     let stdio = match handle.take_stdio() {
         Ok(s) => s,
         Err(e) => {
-            let _ = handle.cleanup().await;
-            return Err(e);
+            return Err(cleanup_after_error(handle, e).await);
         }
     };
     let SessionStdio {
@@ -838,22 +838,41 @@ where
             {
                 stdout_task.abort();
             }
-            handle.cleanup().await?;
+            confirm_session_cleanup(handle).await?;
             Ok(SessionEnd::Exited(code))
         }
         Outcome::WaitFailed(e) => {
             stdin_task.abort();
             stdout_task.abort();
-            let _ = handle.cleanup().await;
-            Err(e)
+            Err(cleanup_after_error(handle, e).await)
         }
         Outcome::Interrupted => {
             stdin_task.abort();
             stdout_task.abort();
-            let termination = handle.terminate().await;
-            handle.cleanup().await?;
-            termination?;
+            if let Err(error) = handle.terminate().await {
+                return Err(cleanup_after_error(handle, error).await);
+            }
+            confirm_session_cleanup(handle).await?;
             Ok(SessionEnd::Interrupted)
+        }
+    }
+}
+
+async fn confirm_session_cleanup(handle: &mut dyn IsolationHandle) -> Result<(), BackendError> {
+    handle.cleanup().await.map_err(|error| match error {
+        BackendError::CleanupFailed(_) => error,
+        other => BackendError::CleanupFailed(other.to_string()),
+    })
+}
+
+async fn cleanup_after_error(
+    handle: &mut dyn IsolationHandle,
+    error: BackendError,
+) -> BackendError {
+    match handle.cleanup().await {
+        Ok(()) => error,
+        Err(cleanup) => {
+            BackendError::CleanupFailed(format!("{error}; unit cleanup failed: {cleanup}"))
         }
     }
 }
@@ -1268,7 +1287,39 @@ mod tests {
             })
             .await
             .expect_err("cleanup must be confirmed before reporting completion");
-            assert!(error.to_string().contains("fake cleanup failed"));
+            assert!(matches!(error, BackendError::CleanupFailed(detail)
+                if detail.contains("fake cleanup failed")));
+        }
+    }
+
+    #[tokio::test]
+    async fn stdio_and_wait_failures_report_unconfirmed_cleanup() {
+        for fail_stdio in [true, false] {
+            let (backend, _) = fake_backend(
+                IsolationKind::Container,
+                FakeOpts {
+                    fail_stdio,
+                    fail_wait: !fail_stdio,
+                    ..Default::default()
+                },
+            );
+            let mut handle = backend.handle();
+            handle.fail_cleanup = true;
+            let error = drive_session_io(
+                &mut handle,
+                tokio::io::empty(),
+                Vec::new(),
+                std::future::pending::<()>(),
+            )
+            .await
+            .unwrap_err();
+            let original = if fail_stdio {
+                "fake stdio capture failed"
+            } else {
+                "fake wait failed"
+            };
+            assert!(matches!(error, BackendError::CleanupFailed(detail)
+                if detail.contains("fake cleanup failed") && detail.contains(original)));
         }
     }
 

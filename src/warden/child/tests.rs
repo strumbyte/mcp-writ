@@ -54,6 +54,71 @@ fn spawn_sh_with_cgroup(script: &str, use_cgroup: bool) -> RunningChild {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cgroup_leader_exit_releases_inherited_stdout_and_drains_the_last_frame() {
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    if LifetimeCgroup::create_with_writer("stdout-probe").is_none() {
+        crate::testutil::skip_unless_required("no writable private cgroup for inherited stdout");
+        return;
+    }
+    let mut policy = crate::warden::linux_spawn::tests::true_policy();
+    policy.sandbox.require_lifetime_boundary = true;
+    policy.syscalls.allowed.push("clock_nanosleep".into());
+    let argv = [
+        "/bin/sh".into(),
+        "-c".into(),
+        "sleep 30 & echo $!; read go; printf 'final frame\\n'; exit 23".into(),
+    ];
+    let mut child = crate::warden::Warden::new(policy)
+        .spawn_child_async(&argv)
+        .await
+        .unwrap();
+    assert!(child.stdout_cutoff.is_none());
+    let (mut input, output) = child.take_io().unwrap();
+    let mut output = BufReader::new(output);
+    let mut worker = String::new();
+    tokio::time::timeout(Duration::from_secs(5), output.read_line(&mut worker))
+        .await
+        .unwrap()
+        .unwrap();
+    let worker: u32 = worker.trim().parse().unwrap();
+    let group = child.lifetime_cgroup.as_ref().unwrap();
+    assert!(group.member(worker));
+    // Wait until the background command is really sleeping. A shell child
+    // that failed to exec would otherwise also have joined the cgroup.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let stat = std::fs::read_to_string(format!("/proc/{worker}/stat")).unwrap();
+            if stat.contains(" (sleep) S ") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the stdout-inheriting worker did not enter its sleep");
+    input.write_all(b"go\n").await.unwrap();
+    let mut tail = String::new();
+    let (exit, bytes) = tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(
+            child.wait_for_natural_exit(),
+            output.read_to_string(&mut tail)
+        )
+    })
+    .await
+    .expect("the leader's worker kept stdout open after cleanup");
+    assert!(matches!(exit, NaturalExit::Exited(Ok(status)) if status.code() == Some(23)));
+    assert_eq!(bytes.unwrap(), "final frame\n".len());
+    assert_eq!(tail, "final frame\n");
+    assert_eq!(
+        child.descendant_cleanup_state(),
+        DescendantCleanupState::ConfirmedEmpty
+    );
+}
+
 /// Run each case as PID 1 in a fresh namespace. The leader exits before
 /// teardown; its detached worker is already adopted by the runner. Assert
 /// the worker's removal before the runner exits (kernel namespace shutdown
@@ -64,6 +129,36 @@ async fn guest_pid1_collects_adopted_workers() {
     use crate::warden::guest_pid_namespace::GuestPidNamespace;
     const CASE: &str = "MCP_WRIT_TEST_GUEST_PID1_CASE";
     if let Some(case) = std::env::var_os(CASE) {
+        if case == "pinned-dry-run" || case == "required-cgroup-write" {
+            let mut policy = crate::warden::linux_spawn::tests::true_policy();
+            policy.sandbox.require_lifetime_boundary = true;
+            policy.fs.read_write.push("/sys/fs/cgroup".into());
+            let mut warden = crate::warden::Warden::new(policy);
+            warden.guest_entrypoint = true;
+            warden.pinned_launch = true;
+            let pin = std::sync::Arc::new(crate::verifier::hash::SpawnPin::for_test(
+                tempfile::tempfile().unwrap(),
+            ));
+            let observed = std::sync::Arc::downgrade(&pin);
+            warden.guest_spawn_pin = Some(pin);
+            let argv = ["/bin/true".into()];
+            let mut child = if case == "pinned-dry-run" {
+                warden.spawn_unsandboxed_async(&argv)
+            } else {
+                warden.spawn_child_async(&argv).await
+            }
+            .unwrap();
+            drop(warden);
+            assert!(child.owns_guest_pid_namespace());
+            assert!(child.lifetime_cgroup.is_none());
+            assert!(observed.upgrade().is_some());
+            assert!(
+                matches!(child.wait_for_natural_exit().await, NaturalExit::Exited(Ok(status)) if status.success())
+            );
+            drop(child);
+            assert!(observed.upgrade().is_none());
+            return;
+        }
         let mut existing = std::process::Command::new("true").spawn().unwrap();
         assert!(
             GuestPidNamespace::claim(None).is_err(),
@@ -192,7 +287,15 @@ async fn guest_pid1_collects_adopted_workers() {
     }
     let exe = std::env::current_exe().unwrap();
     let test = "warden::child::tests::guest_pid1_collects_adopted_workers";
-    for case in ["natural", "poll", "resume", "drop", "expired"] {
+    for case in [
+        "natural",
+        "poll",
+        "resume",
+        "drop",
+        "expired",
+        "pinned-dry-run",
+        "required-cgroup-write",
+    ] {
         // A missing kill must fail well before the fixture's own sleep ends.
         // On timeout unshare's parent-death signal also tears down the trial.
         let output = tokio::time::timeout(

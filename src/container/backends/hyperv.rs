@@ -1,12 +1,11 @@
 //! The Hyper-V isolated Windows container backend —
 //! `IsolationKind::HyperV` provided by a Windows docker engine:
-//! `docker run --isolation=hyperv` launches the image inside a
+//! The Windows daemon launches the image inside a
 //! dedicated Hyper-V utility VM, so the isolation unit is a VM running
 //! the image's user-mode OS on a hypervisor-provided kernel — a second
 //! kernel boundary, not the shared host kernel a process-isolated
-//! container would use. The recorded unit id is the container id
-//! (`--cidfile`), so the shared `EngineRunHandle`'s `rm -f` teardown
-//! applies unchanged.
+//! container would use. An independent owner creates the stopped unit,
+//! records its immutable ID, and holds directory locks through cleanup.
 //!
 //! Scope is the single configuration PR-20 validated on real hardware
 //! (`docs/validation/windows-hyperv.md`): a **Windows x86-64 host**,
@@ -23,7 +22,7 @@
 //! isolation or a plain container.
 //!
 //! Requesting Hyper-V is not itself the isolation evidence: the launch
-//! passes `--isolation=hyperv` and then reads the unit's recorded
+//! specifies Hyper-V isolation on create and then reads the unit's recorded
 //! `HostConfig.Isolation` back — a daemon that silently substituted
 //! `process` isolation is refused and the unit removed before the
 //! workload runs. Guest-side OS controls (AppContainer, Job object,
@@ -32,7 +31,9 @@
 //! channel; this backend's evidence is the boundary itself, not the
 //! in-guest layers.
 
-use super::oci::{EngineRunHandle, spec_run_options};
+#[cfg(windows)]
+use super::oci::EngineRunHandle;
+use super::oci::spec_run_options;
 use super::{
     BackendCapabilities, BackendError, IsolationBackend, IsolationCheck, IsolationHandle,
     LaunchSpec,
@@ -74,9 +75,125 @@ const INFO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// as unverifiable, which refuses like an absent one.
 const SC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Booting a Server Core utility VM can hold both cidfile publication and
-/// the daemon's inspect response for several seconds. Bound the two together.
-const VERIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// Docker passes these sources to the Windows runtime by pathname. Hold the
+/// directory entries from root to leaf so a cold VM boot resolves the same
+/// object that we checked. Writes to files inside the directories still work.
+#[cfg(windows)]
+pub(super) fn lock_share_directory(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_READ,
+    };
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err(std::io::Error::other("not an ordinary directory"));
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn lock_share_paths(spec: &LaunchSpec) -> Result<Vec<std::fs::File>, BackendError> {
+    let mut seen = std::collections::HashSet::new();
+    let mut guards = Vec::new();
+    for share in spec.shares.iter().filter(|s| s.pin.is_some()) {
+        if !share.host.is_absolute() {
+            return Err(BackendError::LaunchFailed(
+                "pinned Hyper-V share requires an absolute path".into(),
+            ));
+        }
+        let ancestors: Vec<_> = share.host.ancestors().collect();
+        for path in ancestors.into_iter().rev() {
+            if path.parent().is_none() && path != share.host || !seen.insert(path) {
+                continue;
+            }
+            let file = lock_share_directory(path).map_err(|e| {
+                BackendError::LaunchFailed(format!(
+                    "could not lock Hyper-V share directory '{}': {e}",
+                    path.display()
+                ))
+            })?;
+            guards.push(file);
+        }
+    }
+    Ok(guards)
+}
+
+#[cfg(windows)]
+async fn launch_owned(
+    engine: std::sync::Arc<dyn ContainerEngine>,
+    spec: &LaunchSpec,
+    guards: Vec<std::fs::File>,
+) -> Result<Box<dyn IsolationHandle>, BackendError> {
+    use super::oci::{UnitRemovalWorker, guarded_cleanup::GuardedOwner};
+    use std::{io::Write, process::Stdio};
+    let engine = if engine.guarded_daemon().is_some() {
+        engine
+    } else {
+        engine.bind_hyperv_daemon().await?.into()
+    };
+    let worker = UnitRemovalWorker::shared()?;
+    let token = uuid::Uuid::now_v7().simple().to_string();
+    let name = spec
+        .unit_name
+        .clone()
+        .unwrap_or_else(|| format!("mcp-writ-{token}"));
+    if !guards.is_empty() && spec.unit_id_file.is_none() {
+        return Err(BackendError::LaunchFailed(
+            "Hyper-V creation needs a fresh cidfile".into(),
+        ));
+    }
+    if let Some(path) = &spec.unit_id_file
+        && path.try_exists()?
+    {
+        return Err(BackendError::LaunchFailed(format!(
+            "Docker requires a fresh cidfile: {}",
+            path.display()
+        )));
+    }
+    let mut owner = GuardedOwner::prepare(&*engine, &name, &token, &guards).await?;
+    let id = owner.create(spec, &token).await?;
+    let start = (|| -> Result<_, BackendError> {
+        // The cidfile publishes a confirmed ID; a definite pre-submit failure
+        // leaves the original unused path available for a retry.
+        if let Some(path) = &spec.unit_id_file {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)?
+                .write_all(id.as_bytes())?;
+        }
+        super::verify_share_pins(spec)?;
+        let mut cmd = engine.driver_command()?;
+        cmd.args(["start", "--attach", "--interactive", &id])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true);
+        Ok(cmd.spawn()?)
+    })();
+    let child = match start {
+        Ok(child) => child,
+        Err(error) => {
+            return match owner.cleanup().await {
+                Ok(()) => Err(error),
+                Err(cleanup) => Err(BackendError::CleanupFailed(format!("{error}; {cleanup}"))),
+            };
+        }
+    };
+    let mut handle =
+        EngineRunHandle::attach(child, engine, worker, None, Some(name), Some(id)).await;
+    handle.guarded_owner = Some(owner);
+    if let Err(error) = super::verify_share_pins(spec) {
+        return Err(refuse_unit(&mut handle, error).await);
+    }
+    Ok(Box::new(handle))
+}
 
 /// The hyperv backend's declared capability set: a Windows host only
 /// (the validated dockerd-in-Windows-mode + Hyper-V stack), a Windows
@@ -517,7 +634,8 @@ pub(crate) fn run_options(spec: &LaunchSpec) -> Vec<String> {
 
 /// The isolation the unit record says the engine applied —
 /// `HostConfig.Isolation` on the launched container.
-fn verify_recorded_isolation(recorded: &str, unit_id: &str) -> Result<(), BackendError> {
+#[cfg(any(windows, test))]
+pub(super) fn verify_recorded_isolation(recorded: &str, unit_id: &str) -> Result<(), BackendError> {
     match recorded.trim() {
         "hyperv" => Ok(()),
         "" => Err(BackendError::LaunchFailed(format!(
@@ -531,6 +649,7 @@ fn verify_recorded_isolation(recorded: &str, unit_id: &str) -> Result<(), Backen
     }
 }
 
+#[cfg(any(windows, test))]
 pub(super) async fn refuse_unit(
     handle: &mut dyn IsolationHandle,
     refusal: BackendError,
@@ -615,90 +734,20 @@ impl IsolationBackend for HypervBackend {
         spec: &'a LaunchSpec,
     ) -> BoxFuture<'a, Result<Box<dyn IsolationHandle>, BackendError>> {
         Box::pin(async move {
-            let image = spec.image.as_deref().ok_or_else(|| {
-                BackendError::Unsupported(
-                    "the hyperv backend requires an image-defined workload".to_string(),
-                )
-            })?;
-            super::verify_share_pins(spec)?;
-            let options = run_options(spec);
-            let option_refs: Vec<&str> = options.iter().map(String::as_str).collect();
-            let removal = super::oci::UnitRemovalWorker::shared()?;
-            let child = self.engine.run(image, &option_refs, true).await?;
-            let verify_deadline = tokio::time::Instant::now() + VERIFY_TIMEOUT;
-            let mut handle = EngineRunHandle::attach(
-                child,
-                self.engine.clone(),
-                removal,
-                spec.unit_id_file.clone(),
-                spec.unit_name.clone(),
-                None,
-            )
-            .await;
-            // The unit id is both the cleanup target and the launch-time
-            // proof the daemon applied the requested isolation — a launch
-            // that cannot record one is refused rather than left
-            // unverifiable.
-            let Some(unit_id) = handle.wait_for_live_unit_id(verify_deadline).await else {
-                let refusal = BackendError::LaunchFailed(
-                    "the launch recorded no unit id — the applied isolation \
-                     cannot be verified"
-                        .to_string(),
-                );
-                return Err(refuse_unit(&mut handle, refusal).await);
-            };
-            // `docker inspect` accepts a unit id too — the unit record's
-            // HostConfig.Isolation is the isolation the daemon *applied*,
-            // not merely the one the CLI asked for. A substitution (e.g.
-            // process isolation on an engine that silently ignored the
-            // flag) refuses here, before the workload is trusted.
-            let verify = tokio::time::timeout_at(verify_deadline, async {
-                // The bound, identity-verified driver — never a bare
-                // program spelling — runs the applied-isolation read
-                // that is part of the launch proof.
-                let mut cmd = self.engine.driver_command()?;
-                cmd.args([
-                    "container",
-                    "inspect",
-                    "--format",
-                    "{{.HostConfig.Isolation}}",
-                    &unit_id,
-                ]);
-                crate::container::engine::bounded_cmd_output(&mut cmd, true).await
-            })
-            .await;
-            let applied = match verify {
-                Ok(Ok(out)) if out.status.success() => {
-                    String::from_utf8_lossy(&out.stdout).into_owned()
-                }
-                Ok(Ok(out)) => {
-                    let refusal = BackendError::LaunchFailed(format!(
-                        "could not verify unit {unit_id}'s applied isolation — \
-                         `docker inspect` failed: {}",
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    ));
-                    return Err(refuse_unit(&mut handle, refusal).await);
-                }
-                Ok(Err(e)) => {
-                    let refusal = BackendError::LaunchFailed(format!(
-                        "could not verify unit {unit_id}'s applied isolation — \
-                         `docker inspect` failed: {e}"
-                    ));
-                    return Err(refuse_unit(&mut handle, refusal).await);
-                }
-                Err(_) => {
-                    let refusal = BackendError::LaunchFailed(format!(
-                        "could not verify unit {unit_id}'s applied isolation — \
-                         launch verification exceeded the {}s VM startup deadline",
-                        VERIFY_TIMEOUT.as_secs()
-                    ));
-                    return Err(refuse_unit(&mut handle, refusal).await);
-                }
-            };
-            if let Err(e) = verify_recorded_isolation(&applied, &unit_id) {
-                return Err(refuse_unit(&mut handle, e).await);
+            if spec.image.is_none() {
+                return Err(BackendError::Unsupported(
+                    "the hyperv backend requires an image-defined workload".into(),
+                ));
             }
-            Ok(Box::new(handle) as Box<dyn IsolationHandle>)
+            #[cfg(windows)]
+            if self.engine.name() == VALIDATED_ENGINE {
+                let guards = lock_share_paths(spec)?;
+                super::verify_share_pins(spec)?;
+                return launch_owned(self.engine.clone(), spec, guards).await;
+            }
+            Err(BackendError::Unsupported(
+                "Hyper-V requires a Windows host and a Windows Docker engine".into(),
+            ))
         })
     }
 }
@@ -722,6 +771,26 @@ mod tests {
             unit_id_file: None,
             unit_name: None,
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_share_keeps_guest_handoffs_writable() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap();
+        let pin = crate::fspriv::open_dir_pinned(&path).unwrap().1;
+        let mut spec = spec("windows-fixture");
+        spec.shares.push(crate::container::backends::ShareMount {
+            host: path.clone(),
+            guest: "C:/audit".into(),
+            writable: true,
+            pin: Some(pin),
+        });
+        let guards = lock_share_paths(&spec).unwrap();
+        assert!(!guards.is_empty());
+        crate::container::backends::verify_share_pins(&spec).unwrap();
+        std::fs::write(path.join("report"), b"ready").unwrap();
+        assert_eq!(std::fs::read(path.join("report")).unwrap(), b"ready");
     }
 
     /// A canned docker engine for probe tests: a name plus the

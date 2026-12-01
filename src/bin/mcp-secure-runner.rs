@@ -170,6 +170,9 @@ fn write_early_failure_report(report_dir: Option<&Path>, launch_id: uuid::Uuid, 
 
 #[tokio::main]
 async fn main() {
+    // A guest entrypoint's exit permits the host to destroy the entire guest,
+    // including its LocalAppData and mounted-share namespace. AppContainer
+    // recovery here must retain the live owner until ACL verification finishes.
     // The guest-ABI probe answers before anything else: the probe
     // container mounts this binary as the entrypoint with no policy,
     // no report channel, and no original command to restore. Only a

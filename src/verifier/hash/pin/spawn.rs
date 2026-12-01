@@ -66,6 +66,16 @@ pub struct SpawnPin {
     pub(super) entrypoint: Option<PinnedEntry>,
 }
 
+#[cfg(target_os = "linux")]
+impl SpawnPin {
+    pub(crate) fn retained_fds(&self) -> Vec<std::os::fd::RawFd> {
+        use std::os::fd::AsRawFd;
+        let mut fds = vec![self.exe.as_raw_fd()];
+        fds.extend(self.entrypoint.iter().map(|pin| pin.file.as_raw_fd()));
+        fds
+    }
+}
+
 #[cfg(test)]
 impl SpawnPin {
     /// A bare executable-only pin for tests — production pins are minted

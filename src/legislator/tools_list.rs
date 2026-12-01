@@ -639,7 +639,7 @@ async fn spawn_server_sandboxed(
         )))
     })?;
     let opts = crate::warden::SpawnOptions {
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         discovery_grants: Some(_discovery_grants),
         restrict_environment: true,
         allowed_names: Vec::new(),
@@ -703,26 +703,8 @@ async fn spawn_server_sandboxed(
     }
 }
 
-/// Legacy CLR resolves assemblies relative to its image's Win32 spelling.
-/// Only shorten an image path when ordinary Win32 normalization and a fresh
-/// filesystem lookup both lead back to the exact canonical image.
 #[cfg(windows)]
-fn discovery_image_spelling(resolved: PathBuf) -> PathBuf {
-    use std::os::windows::ffi::OsStrExt;
-    let ordinary = crate::verifier::hash::simplify_verbatim(resolved.clone());
-    if ordinary != resolved
-        && ordinary.as_os_str().encode_wide().count() < 260
-        && ordinary.components().all(|part| {
-            !matches!(part, std::path::Component::Normal(name)
-                if name.to_str().is_none_or(|s| s.ends_with(['.', ' '])))
-        })
-        && ordinary.canonicalize().is_ok_and(|p| p == resolved)
-    {
-        ordinary
-    } else {
-        resolved
-    }
-}
+use crate::verifier::hash::discovery_image_spelling;
 
 /// The hint appended to a discovery spawn refusal: the boundary
 /// messages name the `sandbox.require_lifetime_boundary` dial, but

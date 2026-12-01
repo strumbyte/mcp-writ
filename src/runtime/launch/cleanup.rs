@@ -14,16 +14,13 @@ const ABORT_REAP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 /// may then release a reaped child under its explicit best-effort waiver.
 const DEFERRED_CLEANUP_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// A CLI must keep the process alive for outstanding pins even after an
-/// inconclusive cleanup result has been published. Verified guest PID 1
-/// can exit with its pins held: the kernel then tears down its namespace.
-static RETAINED_PINS: std::sync::LazyLock<tokio::sync::watch::Sender<usize>> =
-    std::sync::LazyLock::new(|| tokio::sync::watch::channel(0).0);
-
 #[doc(hidden)]
-pub async fn wait_for_retained_pins() {
-    let mut pins = RETAINED_PINS.subscribe();
-    let _ = pins.wait_for(|count| *count == 0).await;
+pub async fn wait_for_retained_pins() -> Result<(), &'static str> {
+    #[cfg(target_os = "linux")]
+    let startup = crate::warden::namespaced::launch::wait_for_startup_owners().await;
+    #[cfg(not(target_os = "linux"))]
+    let startup = Ok(());
+    startup.and(crate::warden::cleanup_executor::wait_for_exit_owners().await)
 }
 
 /// Shared completion state for one deferred child cleanup. Entries stay
@@ -58,12 +55,15 @@ async fn release_resources(child: RunningChild, keeps: SessionKeeps) -> Result<(
     let result = child.finish_windows_sandbox().await;
     #[cfg(not(windows))]
     let result = Ok(());
-    tokio::task::spawn_blocking(move || {
+    let release = move || {
         drop(child);
         drop(keeps);
-    })
-    .await
-    .map_err(|e| format!("cleanup resource owner failed: {e}"))?;
+    };
+    #[cfg(windows)]
+    let release = crate::warden::cleanup_executor::owned_work(release);
+    tokio::task::spawn_blocking(release)
+        .await
+        .map_err(|e| format!("cleanup resource owner failed: {e}"))?;
     result
 }
 
@@ -128,34 +128,23 @@ fn defer_child_cleanup_with_budget(
 ) {
     let pins_required = keeps.requires_confirmed_descendants();
     #[cfg(target_os = "linux")]
-    let hold_process = pins_required && !child.owns_guest_pid_namespace();
-    #[cfg(not(target_os = "linux"))]
+    // PID 1 exiting would kill the namespace, but cannot confirm that the
+    // userspace collector has finished before this shutdown barrier returns.
+    let hold_process =
+        pins_required || keeps.require_lifetime_boundary || child.owns_guest_pid_namespace();
+    #[cfg(all(not(target_os = "linux"), not(windows)))]
     let hold_process = pins_required;
-    if hold_process {
-        RETAINED_PINS.send_modify(|count| *count += 1);
-    }
+    // Even an unpinned Windows child can create deferred ACL cleanup while
+    // releasing its profile after the first, bounded cleanup receipt.
+    #[cfg(windows)]
+    let hold_process = true;
+    let exit_owner = hold_process.then(crate::warden::cleanup_executor::ExitOwner::register);
     // A shutdown caller may abandon its runtime after receiving an error.
     // Keep the owner on a process-lifetime executor so its child, backend
     // handles and entrypoint pins survive that cancellation.
-    static OWNERS: std::sync::OnceLock<Result<tokio::runtime::Runtime, std::io::Error>> =
-        std::sync::OnceLock::new();
-    let runtime = match OWNERS.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .thread_name("writ-cleanup")
-            .enable_all()
-            .build()
-    }) {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            // No worker is available to prove exit. Process exit is then the
-            // only safe release point for these OS-owned handles and pins.
-            std::mem::forget((child, keeps));
-            registration.complete(false, Err(format!("cannot start deferred cleanup owner: {error}; resources retained until process exit")));
-            return;
-        }
-    };
+    let runtime = crate::warden::cleanup_executor::handle();
     runtime.spawn(async move {
+        let _exit_owner = exit_owner;
         let mut registration = Some(registration);
         let deadline = tokio::time::Instant::now() + budget;
         let mut leader_reaped = false;
@@ -184,9 +173,6 @@ fn defer_child_cleanup_with_budget(
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         };
         let resources = release_resources(*child, *keeps).await;
-        if hold_process {
-            RETAINED_PINS.send_modify(|count| *count -= 1);
-        }
         let reaped = descendants.is_ok();
         let result = match (descendants, resources) {
             (Err(first), Err(second)) => Err(format!("{first}; resource release failed: {second}")),
@@ -294,6 +280,7 @@ mod tests {
         (
             Box::new(SessionKeeps {
                 _spawn_pin: Some(pin),
+                ..Default::default()
             }),
             observer,
         )
@@ -346,7 +333,224 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    async fn deferred_kill_removes_real_cgroup_member_after_leader_reap() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let Some((group, writer)) =
+            crate::warden::cgroup::LifetimeCgroup::create_with_writer("cleanup-test")
+        else {
+            crate::testutil::skip_unless_required(
+                "need a delegated cgroup v2 for real member signaling",
+            );
+            return;
+        };
+        // Keep an unreaped fast exit in the group: the post-spawn membership
+        // proof must use its actual /proc entry even when cgroup.procs omits it.
+        let mut exit = tokio::process::Command::new("/bin/true");
+        group.attach_join_tokio(&mut exit, writer.try_clone().unwrap(), true);
+        let mut exit = exit.spawn().unwrap();
+        let pid = exit.id().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if std::fs::read_to_string(format!("/proc/{pid}/status"))
+                    .unwrap()
+                    .lines()
+                    .any(|line| line.starts_with("State:\tZ"))
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(group.member(pid));
+        assert!(exit.wait().await.unwrap().success());
+        let mut child = reaped_child().await;
+        let mut member = tokio::process::Command::new("/bin/sleep");
+        member.arg("30").kill_on_drop(true);
+        group.attach_join_tokio(&mut member, writer, true);
+        let mut member = member.spawn().unwrap();
+        assert!(group.member(member.id().unwrap()));
+        child.lifetime_cgroup = Some(group);
+        assert_eq!(
+            child.descendant_cleanup_state(),
+            DescendantCleanupState::Live
+        );
+        let (completion_tx, mut result) = tokio::sync::watch::channel(None);
+        defer_child_cleanup(
+            CleanupRegistration { completion_tx },
+            Box::new(child),
+            Box::default(),
+        );
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            result.wait_for(Option::is_some),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(result.as_ref().unwrap().reaped);
+        assert_eq!(member.wait().await.unwrap().signal(), Some(libc::SIGKILL));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn guest_pid1_exit_barrier_retains_unconfirmed_cleanup() {
+        const CASE: &str = "MCP_WRIT_TEST_GUEST_EXIT_BARRIER";
+        if std::env::var_os(CASE).is_none() {
+            let out = tokio::time::timeout(std::time::Duration::from_secs(20), tokio::process::Command::new("unshare")
+                .args(["--user", "--map-root-user", "--pid", "--fork", "--mount-proc", "--kill-child=KILL"])
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", "runtime::launch::cleanup::tests::guest_pid1_exit_barrier_retains_unconfirmed_cleanup", "--nocapture"])
+                .env(CASE, "1")
+                .env("LC_ALL", "C")
+                .kill_on_drop(true)
+                .output())
+                .await.expect("guest PID 1 exit-barrier test timed out");
+            let out = match out {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    crate::testutil::skip_unless_required("unshare is unavailable");
+                    return;
+                }
+                out => out.unwrap(),
+            };
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if !out.status.success()
+                && stderr.starts_with("unshare: unshare failed:")
+                && (stderr.contains("Operation not permitted")
+                    || stderr.contains("No space left on device"))
+            {
+                crate::testutil::skip_unless_required(&stderr);
+                return;
+            }
+            assert!(
+                out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+                "{stderr}"
+            );
+            return;
+        }
+        assert_eq!(std::process::id(), 1);
+        let (keeps, observer) = test_pin();
+        let mut warden = crate::warden::Warden::new(crate::policy::Policy::default());
+        warden.guest_entrypoint = true;
+        warden.pinned_launch = true;
+        warden.guest_spawn_pin = keeps._spawn_pin.clone();
+        let child = warden
+            .spawn_unsandboxed_async(&["/bin/sleep".into(), "30".into()])
+            .unwrap();
+        drop(warden);
+        assert!(child.owns_guest_pid_namespace());
+        assert_eq!(
+            child.descendant_cleanup_state(),
+            DescendantCleanupState::Unconfirmed
+        );
+
+        // Hold the cleanup executor before its first poll so the observer
+        // can distinguish registration from the eventual namespace teardown.
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        crate::warden::cleanup_executor::handle().spawn(async move {
+            ready.send(()).unwrap();
+            gate.recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+        });
+        started.await.unwrap();
+        defer_child_cleanup(register_cleanup(), Box::new(child), keeps);
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(30),
+                wait_for_retained_pins()
+            )
+            .await
+            .is_err()
+        );
+        assert!(observer.upgrade().is_some());
+        release.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), wait_for_retained_pins())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(observer.upgrade().is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn required_unpinned_cleanup_retains_cli_and_retries_after_leader_exit() {
+        if crate::testutil::run_in_isolated_test_process(
+            "runtime::launch::cleanup::tests::required_unpinned_cleanup_retains_cli_and_retries_after_leader_exit",
+        ) {
+            return;
+        }
+        let warden = crate::warden::Warden::new(crate::policy::Policy::default());
+        let mut child = warden
+            .spawn_unsandboxed_async(&["/bin/sh".into(), "-c".into(), "exit 23".into()])
+            .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        child.lifetime_cgroup = Some(crate::warden::cgroup::LifetimeCgroup {
+            dir: directory.path().to_owned(),
+            fd: std::fs::File::open(directory.path()).unwrap(),
+        });
+        // A missing cgroup.events cannot overwrite the direct child's status.
+        assert!(matches!(child.wait_for_natural_exit().await,
+            crate::warden::NaturalExit::Exited(Ok(status)) if status.code() == Some(23)));
+        assert!(child.finish_linux_descendants().await.is_err());
+        assert_eq!(
+            child.descendant_cleanup_state(),
+            DescendantCleanupState::Unconfirmed
+        );
+        let kill = directory.path().join("cgroup.kill");
+        std::fs::write(&kill, b"").unwrap();
+        let (completion_tx, mut result) = tokio::sync::watch::channel(None);
+        defer_child_cleanup_with_budget(
+            CleanupRegistration { completion_tx },
+            Box::new(child),
+            Box::new(SessionKeeps {
+                require_lifetime_boundary: true,
+                ..Default::default()
+            }),
+            std::time::Duration::ZERO,
+        );
+        assert!(
+            result
+                .wait_for(Option::is_some)
+                .await
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .result
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(20),
+                wait_for_retained_pins()
+            )
+            .await
+            .is_err()
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while std::fs::read(&kill).unwrap() != b"1" {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("deferred kill did not repeat the post-reap cgroup sweep");
+        std::fs::write(directory.path().join("cgroup.events"), b"populated 0\n").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), wait_for_retained_pins())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
     async fn inconclusive_roster_reports_failure_and_retains_pin_until_empty() {
+        if crate::testutil::run_in_isolated_test_process(
+            "runtime::launch::cleanup::tests::inconclusive_roster_reports_failure_and_retains_pin_until_empty",
+        ) {
+            return;
+        }
         let mut child = reaped_child().await;
         let directory = tempfile::tempdir().unwrap();
         // Inject a directory with an unreadable roster, then publish the
@@ -386,6 +590,7 @@ mod tests {
         std::fs::write(directory.path().join("cgroup.events"), b"populated 0\n").unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(10), wait_for_retained_pins())
             .await
+            .unwrap()
             .unwrap();
         assert!(pin.upgrade().is_none());
     }

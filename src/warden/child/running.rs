@@ -489,14 +489,17 @@ impl RunningChild {
             #[cfg(target_os = "windows")]
             RunningChildInner::Windows(child) => {
                 let c = child.clone();
-                tokio::task::spawn_blocking(move || c.kill())
-                    .await
-                    .map_err(|e| std::io::Error::other(e.to_string()))?
+                tokio::task::spawn_blocking(super::super::cleanup_executor::owned_work(move || {
+                    c.kill()
+                }))
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))?
             }
         };
         #[cfg(unix)]
         if result.is_ok() {
             self.reaped = true;
+            self.finish_session_stdout();
             #[cfg(target_os = "linux")]
             self.collect_linux_descendants().await?;
         }
@@ -601,9 +604,10 @@ impl RunningChild {
         #[cfg(unix)]
         if let NaturalExit::Exited(Ok(_)) = result {
             self.reaped = true;
+            self.finish_session_stdout();
             #[cfg(target_os = "linux")]
             if let Err(e) = self.collect_linux_descendants().await {
-                return NaturalExit::Exited(Err(e));
+                tracing::warn!("descendant collection after leader exit: {e}");
             }
         }
         result
@@ -708,14 +712,16 @@ impl RunningChild {
             #[cfg(target_os = "windows")]
             RunningChildInner::Windows(child) => {
                 let c = child.clone();
-                match tokio::task::spawn_blocking(move || {
-                    let status = c.wait()?;
-                    // Descendants may still hold the workload's stdout.
-                    // Terminating them lets the relay read buffered bytes to
-                    // EOF while preserving the leader's own exit code.
-                    c.finish_job().map_err(std::io::Error::other)?;
-                    Ok(status)
-                })
+                match tokio::task::spawn_blocking(super::super::cleanup_executor::owned_work(
+                    move || {
+                        let status = c.wait()?;
+                        // Descendants may still hold the workload's stdout.
+                        // Terminating them lets the relay read buffered bytes to
+                        // EOF while preserving the leader's own exit code.
+                        c.finish_job().map_err(std::io::Error::other)?;
+                        Ok(status)
+                    },
+                ))
                 .await
                 {
                     Ok(status) => status,
@@ -899,12 +905,15 @@ impl RunningChild {
         #[cfg(unix)]
         if matches!(status, Ok(Some(_))) {
             self.reaped = true;
+            self.finish_session_stdout();
             #[cfg(target_os = "linux")]
-            if !self.collect_linux_descendants_once(
+            match self.collect_linux_descendants_once(
                 std::time::Instant::now() + std::time::Duration::from_millis(10),
-            )? {
+            ) {
                 // Tokio retains the leader's exit status for the next poll.
-                return Ok(None);
+                Ok(false) => return Ok(None),
+                Ok(true) => {}
+                Err(e) => tracing::warn!("descendant collection after leader exit: {e}"),
             }
         }
         status
@@ -939,14 +948,17 @@ impl RunningChild {
             #[cfg(target_os = "windows")]
             RunningChildInner::Windows(child) => {
                 let c = child.clone();
-                tokio::task::spawn_blocking(move || c.wait())
-                    .await
-                    .map_err(|e| std::io::Error::other(e.to_string()))?
+                tokio::task::spawn_blocking(super::super::cleanup_executor::owned_work(move || {
+                    c.wait()
+                }))
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))?
             }
         };
         #[cfg(unix)]
         if status.is_ok() {
             self.reaped = true;
+            self.finish_session_stdout();
             #[cfg(target_os = "linux")]
             self.collect_linux_descendants().await?;
         }

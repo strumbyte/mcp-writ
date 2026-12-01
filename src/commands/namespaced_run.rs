@@ -42,6 +42,14 @@ pub const INIT_SUBCOMMAND: &str = "namespaced-init";
 #[cfg(target_os = "linux")]
 pub const PROBE_SUBCOMMAND: &str = "namespaced-probe";
 
+#[cfg(target_os = "linux")]
+pub const CUSTODY_SUBCOMMAND: &str = crate::warden::namespaced::CUSTODY_SUBCOMMAND;
+
+#[cfg(target_os = "linux")]
+pub fn namespaced_custody_entry() -> i32 {
+    crate::warden::namespaced::owner_entry()
+}
+
 #[cfg(not(target_os = "linux"))]
 mod imp {
     use super::NamespacedArgs;
@@ -732,6 +740,9 @@ mod imp {
                     Some(&detail),
                 );
                 let _ = audit_logger.shutdown().await;
+                if let Err(error) = crate::runtime::launch::wait_for_retained_pins().await {
+                    eprintln!("cleanup drain failed: {error}");
+                }
                 std::process::exit(1);
             }
         };
@@ -774,15 +785,9 @@ mod imp {
             Ok(f) => f,
             Err(e) => {
                 let detail = format!("tun clone for the proxy failed: {e}");
+                let detail =
+                    abort_startup(&mut launched, child_pid, lifetime_view.as_ref(), detail);
                 eprintln!("Error: {detail}");
-                kill_group(child_pid, lifetime_view.as_ref());
-                launched.lifetime.terminate();
-                if launched.child.wait().is_ok()
-                    && let Err(e) = launched.lifetime.collect_blocking()
-                {
-                    eprintln!("namespaced helper cleanup failed: {e}");
-                }
-                drop(lifetime_cgroup);
                 write_report(
                     "failed",
                     Some(&detail),
@@ -797,6 +802,11 @@ mod imp {
                     Some(&detail),
                 );
                 let _ = audit_logger.shutdown().await;
+                if let Err(e) = launched
+                    .finish_startup_abort(lifetime_cgroup, (_held_spawn_pin, _held_fd_exec_plan))
+                {
+                    eprintln!("namespace cleanup unconfirmed: {e}");
+                }
                 std::process::exit(1);
             }
         };
@@ -817,16 +827,8 @@ mod imp {
         });
 
         if let Err(detail) = launched.go() {
+            let detail = abort_startup(&mut launched, child_pid, lifetime_view.as_ref(), detail);
             eprintln!("Error: {detail}");
-            kill_group(child_pid, lifetime_view.as_ref());
-            // The group is dead; the reap is bounded.
-            launched.lifetime.terminate();
-            if launched.child.wait().is_ok()
-                && let Err(e) = launched.lifetime.collect_blocking()
-            {
-                eprintln!("namespaced helper cleanup failed: {e}");
-            }
-            drop(lifetime_cgroup);
             proxy_task.abort();
             write_report(
                 "failed",
@@ -842,6 +844,11 @@ mod imp {
                 Some(&detail),
             );
             let _ = audit_logger.shutdown().await;
+            if let Err(e) = launched
+                .finish_startup_abort(lifetime_cgroup, (_held_spawn_pin, _held_fd_exec_plan))
+            {
+                eprintln!("namespace cleanup unconfirmed: {e}");
+            }
             std::process::exit(1);
         }
         *sandbox_state.lock().unwrap() = launched.sandbox_applied.get();
@@ -1061,6 +1068,62 @@ mod imp {
         (code, state, reason)
     }
 
+    fn abort_startup(
+        launched: &mut crate::warden::namespaced::NamespacedChild,
+        pid: i32,
+        cgroup: Option<&crate::warden::cgroup::CgroupView>,
+        reason: String,
+    ) -> String {
+        // The cgroup sweep and confirmation can be retried after the launch
+        // report is published. The leader still reserves this group here.
+        kill_group(pid, None);
+        launched.lifetime.terminate();
+        startup_abort_reason(
+            reason,
+            Duration::from_secs(1),
+            || launched.child.try_wait().map(|status| status.is_some()),
+            || {
+                if !launched.lifetime.finished()? {
+                    return Ok(false);
+                }
+                cgroup.map_or(Ok(true), |cg| cg.subtree_populated().map(|live| !live))
+            },
+        )
+    }
+
+    fn startup_abort_reason(
+        reason: String,
+        budget: Duration,
+        mut try_reap: impl FnMut() -> std::io::Result<bool>,
+        mut inspect: impl FnMut() -> std::io::Result<bool>,
+    ) -> String {
+        let deadline = std::time::Instant::now() + budget;
+        loop {
+            let reaped = match try_reap() {
+                Ok(done) => done,
+                Err(e) if e.raw_os_error() == Some(libc::ECHILD) => true,
+                Err(e) => {
+                    return format!(
+                        "{reason}; namespace cleanup unconfirmed: child wait failed: {e}"
+                    );
+                }
+            };
+            if reaped {
+                // The adopted helpers need their leader to have been reaped.
+                match inspect() {
+                    Ok(true) => return reason,
+                    Ok(false) => {}
+                    Err(e) => return format!("{reason}; namespace cleanup unconfirmed: {e}"),
+                }
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return format!("{reason}; namespace cleanup unconfirmed: deadline expired");
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(10)));
+        }
+    }
+
     /// SIGKILL the workload's process group — init was spawned with
     /// `process_group(0)`, so `-pid` reaches the group — then sweep the
     /// private cgroup when one is armed: members that escaped the group
@@ -1087,6 +1150,49 @@ mod imp {
 
     #[cfg(test)]
     mod tests {
+        #[test]
+        fn startup_abort_preserves_the_cause_and_bounds_wait_and_collection() {
+            let cause = "GO handshake failed";
+            assert_eq!(
+                super::startup_abort_reason(cause.into(), Duration::ZERO, || Ok(true), || Ok(true)),
+                cause
+            );
+            let wait_error = super::startup_abort_reason(
+                cause.into(),
+                Duration::ZERO,
+                || Err(std::io::Error::other("wait error")),
+                || panic!("helper adoption is unconfirmed"),
+            );
+            assert_eq!(
+                wait_error,
+                "GO handshake failed; namespace cleanup unconfirmed: child wait failed: wait error"
+            );
+            for reaped in [false, true] {
+                let detail = super::startup_abort_reason(
+                    cause.into(),
+                    Duration::from_millis(10),
+                    || Ok(reaped),
+                    || {
+                        assert!(reaped);
+                        Ok(false)
+                    },
+                );
+                assert_eq!(
+                    detail,
+                    "GO handshake failed; namespace cleanup unconfirmed: deadline expired"
+                );
+            }
+            let helper_error = super::startup_abort_reason(
+                cause.into(),
+                Duration::ZERO,
+                || Err(std::io::Error::from_raw_os_error(libc::ECHILD)),
+                || Err(std::io::Error::other("collection error")),
+            );
+            assert_eq!(
+                helper_error,
+                "GO handshake failed; namespace cleanup unconfirmed: collection error"
+            );
+        }
         use super::*;
         use std::os::unix::process::ExitStatusExt;
         use std::process::ExitStatus;

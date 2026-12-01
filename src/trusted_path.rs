@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 #[cfg(windows)]
 mod wsb_store;
 #[cfg(windows)]
-pub(crate) use wsb_store::bind_wsb_store_driver;
+pub(crate) use wsb_store::{bind_acl_checked_wsb_package, bind_wsb_store_driver};
 
 /// Unsafe development opt-out: `MCP_WRIT_ALLOW_REPLACEABLE_DRIVERS=1`
 /// downgrades driver resolution to the `Caller` class — a driver found
@@ -768,7 +768,12 @@ impl BoundDriver {
     fn driver_command(&self) -> std::io::Result<std::process::Command> {
         self.verify()?;
         let (program, exec_fd) = self.exec_program()?;
-        Ok(self.finish_command(std::process::Command::new(program), exec_fd))
+        let cmd = self.finish_command(std::process::Command::new(program), exec_fd);
+        #[cfg(windows)]
+        if let Some(package) = &self.store_package {
+            return package.prepare_command(cmd);
+        }
+        Ok(cmd)
     }
 
     /// `verify`, then build the spawnable async command on the bound

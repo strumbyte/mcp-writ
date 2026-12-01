@@ -316,8 +316,8 @@ pub(super) fn grant_intents(
     for (list, access, read_only) in [
         (&policy.fs.read_only, FsAccess::Read, true),
         (&policy.fs.read_write, FsAccess::ReadWrite, false),
-        // Windows gates exec by readability — an exec-mode path lands
-        // as a read-only ACE and is reported with Execute access.
+        // The read-only ACE includes execution. Existing permissions on a
+        // carved target must independently satisfy the reported access.
         (&policy.fs.executable, FsAccess::Execute, true),
     ] {
         for path_str in list {
@@ -496,7 +496,14 @@ pub(super) fn grant_intents(
         });
         let subject = GrantSubject::FsPath {
             path: exe.to_string_lossy().into_owned(),
-            access: FsAccess::Read,
+            // Windows can create a suspended AppContainer process using
+            // the host's image access. Check the carved image with the
+            // launch token before allowing its primary thread to resume.
+            access: if use_carved_image {
+                FsAccess::Execute
+            } else {
+                FsAccess::Read
+            },
         };
         if deny_covered_grant(policy, &exe.to_string_lossy()) {
             // Deny-wins trims the image grant too — the launch then
@@ -726,8 +733,23 @@ pub fn spawn_sandboxed(
         err
     })?;
 
+    // Bind the same PATH selection to the grant and to lpApplicationName.
+    // CreateProcessW's implicit executable search has a different order.
+    let resolved;
+    let program = if program.is_none() && opts.discovery_grants.is_some() {
+        resolved = crate::workload::resolve_command_path(command)
+            .map(crate::verifier::hash::discovery_image_spelling)
+            .map_err(|error| WinSpawnError {
+                stage: WinStage::Grants,
+                source: WardenError::ProcessSpawn(error),
+            })?;
+        Some(resolved.as_path())
+    } else {
+        program
+    };
     let intents = grant_intents(policy, program, command, opts);
     let mut pending: Vec<ProcessGrant> = Vec::with_capacity(intents.len());
+    let mut existing_access = Vec::new();
     let mut intents = intents.into_iter();
     for (mut grant, apply) in intents.by_ref() {
         let Some(apply) = apply else {
@@ -744,7 +766,21 @@ pub fn spawn_sandboxed(
                 sandbox.grant_path(path, *read_only).map(|_| true)
             }
             WinApply::Traverse(path) => sandbox.grant_traverse(path).map(|_| true),
-            WinApply::CarvedFile(path) => sandbox.grant_carved_file(path),
+            WinApply::CarvedFile(path) => {
+                let executable = matches!(
+                    grant.subject,
+                    GrantSubject::FsPath {
+                        access: FsAccess::Execute,
+                        ..
+                    }
+                );
+                let bound = if executable && grant.origin == GrantOrigin::Runtime {
+                    sandbox.bind_runtime_image(path)
+                } else {
+                    Ok(())
+                };
+                bound.and_then(|()| sandbox.grant_carved_file(path, executable))
+            }
             WinApply::ListDirectory(path) => sandbox.grant_directory_list(path),
             WinApply::Loopback => sandbox.enable_loopback(),
         };
@@ -753,8 +789,11 @@ pub fn spawn_sandboxed(
                 if applied {
                     grant.state = ControlState::Verified;
                 } else if matches!(apply, WinApply::CarvedFile(_) | WinApply::ListDirectory(_)) {
+                    existing_access.push(grants_out.len() + pending.len());
                     grant.state = ControlState::Skipped;
-                    grant.reason = Some("Windows denied WRITE_DAC; the scanned object retains its existing permissions".to_string());
+                    grant.reason = Some(
+                        "WRITE_DAC denied; the suspended-token access check did not run".into(),
+                    );
                 } else {
                     grant.state = ControlState::Unknown;
                     grant.reason = Some("loopback exemption was not confirmed".to_string());
@@ -823,7 +862,27 @@ pub fn spawn_sandboxed(
     // Spawn the sandboxed process. A spawn error carries its pipeline
     // stage; `AppContainerSandbox::drop` still restores the granted DACLs
     // and deletes the profile on the way out.
-    let mut child = match sandbox.spawn(program, command, args, opts) {
+    let spawned = sandbox.spawn(program, command, args, opts);
+    for (index, result) in existing_access
+        .into_iter()
+        .zip(sandbox.existing_access_results())
+    {
+        match result {
+            Some(Ok(())) => {
+                grants_out[index].state = ControlState::Verified;
+                grants_out[index].reason = Some(
+                    "existing permissions verified with the AppContainer token before execution"
+                        .into(),
+                );
+            }
+            Some(Err(e)) => {
+                grants_out[index].state = ControlState::Failed;
+                grants_out[index].reason = Some(e.clone());
+            }
+            None => {}
+        }
+    }
+    let mut child = match spawned {
         Ok(child) => child,
         Err(e) => {
             tracing::warn!(
@@ -838,7 +897,7 @@ pub fn spawn_sandboxed(
     // Transfer sandbox ownership to the child so the AppContainer profile
     // stays alive for the lifetime of the child process. The profile is
     // deleted when WindowsChild is dropped (after the process exits).
-    *child.sandbox.get_mut().unwrap_or_else(|e| e.into_inner()) = Some(sandbox);
+    *child.sandbox.get_mut().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(sandbox));
 
     Ok(child)
 }

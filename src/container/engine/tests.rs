@@ -287,6 +287,130 @@ fn removal_probe_honors_deadline_through_inherited_pipes() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn removal_probe_times_out_with_a_pending_synchronous_stderr_write() {
+    use std::io::Write;
+    use std::os::windows::io::AsHandle;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    const ROOT: &str = "MCP_WRIT_SYNC_PIPE_ROOT";
+    const STAGE: &str = "MCP_WRIT_SYNC_PIPE_STAGE";
+    let args = [
+        "--exact",
+        "container::engine::tests::removal_probe_times_out_with_a_pending_synchronous_stderr_write",
+        "--nocapture",
+    ];
+    let stage = std::env::var(STAGE);
+    if stage.is_err() {
+        // A synchronous Windows pipe call has no in-process timeout. Supervise
+        // the measuring process independently of both peeks and the writer.
+        let mut measure = StdCommand::new(std::env::current_exe().unwrap())
+            .args(args)
+            .env(STAGE, "measure")
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            if let Some(status) = measure.try_wait().unwrap() {
+                assert!(status.success(), "pipe measurement failed: {status}");
+                return;
+            }
+            if Instant::now() >= deadline {
+                let _ = measure.kill();
+                let _ = measure.wait();
+                panic!("pipe measurement exceeded the external watchdog deadline");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    if let Some(root) = std::env::var_os(ROOT) {
+        let root = std::path::PathBuf::from(root);
+        if stage.as_deref() == Ok("driver") {
+            let _writer = StdCommand::new(std::env::current_exe().unwrap())
+                .args(args)
+                .env(STAGE, "writer")
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            // The driver's exit is the condition under test; its descendant
+            // owns stderr until the parent releases the last reader.
+            std::process::exit(0);
+        } else {
+            // The large synchronous write cannot complete before a reader
+            // drains the pipe. Abort this fixture if the probe itself stalls.
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_secs(10));
+                std::process::exit(2);
+            });
+            let _ = std::io::stderr().lock().write_all(&vec![b'w'; 1024 * 1024]);
+            std::fs::write(root.join("write-returned"), []).unwrap();
+        }
+        std::process::exit(0);
+    }
+    let reaper = ProbeReaper::shared().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut child = StdCommand::new(std::env::current_exe().unwrap())
+        .args(args)
+        .env(ROOT, root.path())
+        .env(STAGE, "driver")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pipe = child.stderr.as_ref().unwrap();
+    // Keep the read end alive after collection returns. Closing this handle
+    // below releases the pending write, independently of the probe deadline.
+    let held_reader = pipe.as_handle().try_clone_to_owned().unwrap();
+    let setup = Instant::now();
+    let setup_deadline = setup + Duration::from_secs(5);
+    let mut max_peek = Duration::ZERO;
+    loop {
+        let peek = Instant::now();
+        let available = ready_pipe_bytes(pipe, 1).unwrap();
+        max_peek = max_peek.max(peek.elapsed());
+        if available == Some(1) {
+            break;
+        }
+        assert!(
+            Instant::now() < setup_deadline,
+            "writer never entered the pipe"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        max_peek < Duration::from_secs(1),
+        "setup peek: {max_peek:?}"
+    );
+    let setup_elapsed = setup.elapsed();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success(), "driver failed: {status}");
+            break;
+        }
+        assert!(Instant::now() < setup_deadline, "driver did not exit");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!root.path().join("write-returned").exists());
+    let start = Instant::now();
+    let result = collect_removal_output(child, start + Duration::from_millis(20), reaper);
+    let elapsed = start.elapsed();
+    eprintln!("setup {setup_elapsed:?}, longest setup peek {max_peek:?}, collection {elapsed:?}");
+    let still_pending = !root.path().join("write-returned").exists();
+    drop(held_reader);
+    let end = Instant::now() + Duration::from_secs(3);
+    while !root.path().join("write-returned").exists() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(still_pending && root.path().join("write-returned").exists());
+    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "deadline was extended: {elapsed:?}"
+    );
+}
+
 #[test]
 fn probe_reaper_does_not_wait_for_a_child_past_its_deadline() {
     use std::time::{Duration, Instant};
@@ -302,6 +426,7 @@ fn probe_reaper_does_not_wait_for_a_child_past_its_deadline() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
+    let reaper = ProbeReaper::shared().unwrap();
     let child = StdCommand::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -319,12 +444,27 @@ fn probe_reaper_does_not_wait_for_a_child_past_its_deadline() {
         }
     };
     wait_for("ready");
+    let pid = child.id();
+    let pending = || {
+        reaper
+            .children
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|child| child.id() == pid)
+    };
     let start = Instant::now();
-    reap_by(child, start + Duration::from_millis(30));
+    reaper.reap_by(child, start + Duration::from_millis(30));
     let elapsed = start.elapsed();
     assert!(!dir.path().join("done").exists());
+    assert!(pending(), "the reaper still owns the live child");
     std::fs::write(dir.path().join("release"), []).unwrap();
     wait_for("done");
+    let limit = Instant::now() + Duration::from_secs(5);
+    while pending() {
+        assert!(Instant::now() < limit, "the exited child was not reaped");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert!(elapsed < Duration::from_secs(1), "reap took {elapsed:?}");
 }
 

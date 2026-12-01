@@ -131,6 +131,41 @@ async fn discovery_starts_protected_windows_powershell() {
     assert_eq!(response.trim(), "discovery-powershell-ok");
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn best_effort_discovery_lists_and_loads_a_sibling_module() {
+    use tokio::io::AsyncReadExt;
+    let project = tempfile::tempdir().unwrap();
+    let script = project.path().join("server.sh");
+    std::fs::write(
+        &script,
+        r#"set -eu
+for module in "${0%/*}"/*.inc; do . "$module"; done
+printf '%s\n' "$module_result"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        project.path().join("sibling.inc"),
+        "module_result=sibling-loaded\n",
+    )
+    .unwrap();
+    let command = vec!["/bin/sh".into(), script.to_str().unwrap().into()];
+    let (mut child, tmp) = spawn_server_sandboxed(&command, true).await.unwrap();
+    let (stdin, mut stdout) = child.take_io().unwrap();
+    drop(stdin);
+    let mut output = String::new();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        stdout.read_to_string(&mut output).await.unwrap();
+        child.wait().await.unwrap()
+    })
+    .await;
+    drop(child);
+    remove_discovery_tmpdir(Some(tmp));
+    assert!(result.unwrap().success());
+    assert_eq!(output.trim_end(), "sibling-loaded");
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn discovery_appcontainer_lists_scanned_directory_without_inheriting_file_reads() {
@@ -667,16 +702,10 @@ fn self_test_arg_carve_keeps_non_arg_grants() {
     }
 }
 
-/// An argument parent that coincides with the executable's own
-/// parent must not delete the access the image launches under: a
-/// `dir/**` grant the probe already spelled stays and its reserved
-/// names are denied, while a platform whose grant filter dropped
-/// the spelling still gets the carved children — the parent keeps
-/// access either way. The stand-in exe lives in a tempdir so no
-/// file beside a real image is touched — nothing execs it, the
-/// path only needs to resolve.
+/// A shared executable/argument directory must still supply both files
+/// after carving. Linux grants the files individually with Landlock.
 #[test]
-fn shared_exe_parent_grant_preserved_and_secret_denied() {
+fn shared_executable_and_argument_remain_readable_after_carving() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let exe = dir.join("carve-shared-parent-exe");
@@ -695,7 +724,11 @@ fn shared_exe_parent_grant_preserved_and_secret_denied() {
         dir,
         &command,
     );
-    carve_arg_grants(&mut policy, &command, None).unwrap();
+    let _scopes = carve_arg_grants(&mut policy, &command, None).unwrap();
+    #[cfg(target_os = "linux")]
+    for scanned in [&exe, &arg_file] {
+        assert!(_scopes.files.contains(&scanned.canonicalize().unwrap()));
+    }
 
     // The parent's access survives either as its preserved
     // `dir/**` (where the spelled grant landed) or as carved
@@ -711,6 +744,11 @@ fn shared_exe_parent_grant_preserved_and_secret_denied() {
         let g = Path::new(g);
         resolved_path_covers(g, &arg_canon) && resolved_path_covers(&arg_canon, g)
     });
+    #[cfg(target_os = "linux")]
+    assert!(
+        !preserved && carved_cover,
+        "Linux must grant the scanned files individually"
+    );
     assert!(
         preserved || carved_cover,
         "shared executable parent must keep access: {:?}",

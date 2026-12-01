@@ -24,6 +24,15 @@ fn pad() -> String {
 /// on the client pipe. The guard must deliver the entire audited frame.
 #[tokio::test]
 async fn natural_exit_drains_the_final_response_before_audit_shutdown() {
+    final_response(false).await;
+}
+
+#[tokio::test]
+async fn natural_exit_drains_the_negotiated_2026_final_response() {
+    final_response(true).await;
+}
+
+async fn final_response(modern: bool) {
     use tokio::io::AsyncReadExt;
     let dir = make_test_dir("final_response");
     let audit_log = dir.path().join("audit.jsonl");
@@ -34,13 +43,23 @@ async fn natural_exit_drains_the_final_response_before_audit_shutdown() {
     let mut guard = ChildGuard(spawn_guard(
         &policy,
         false,
-        common::scripted_stdio_argv("final_reply"),
+        if modern {
+            common::scripted_stdio_argv_v26("final_reply")
+        } else {
+            common::scripted_stdio_argv("final_reply")
+        },
         &audit_log,
     ));
     let mut stdin = guard.0.stdin.take().unwrap();
     let mut reader = BufReader::new(guard.0.stdout.take().unwrap()).lines();
-    handshake_2025(&mut stdin, &mut reader).await;
-    send_notify(&mut stdin, &call("read_file", 53)).await;
+    let request = if modern {
+        publish_list_2026(&mut stdin, &mut reader, 1, common::META_2026).await;
+        call_2026("read_file", 53, common::META_2026)
+    } else {
+        handshake_2025(&mut stdin, &mut reader).await;
+        call("read_file", 53)
+    };
+    send_notify(&mut stdin, &request).await;
     // The first byte reaches the client only once the relay has read and
     // parsed the complete frame. Hold back the rest while the server exits.
     let mut reader = reader.into_inner();
@@ -69,8 +88,33 @@ async fn natural_exit_drains_the_final_response_before_audit_shutdown() {
         "truncated final response ({} bytes)",
         frame.len()
     );
+    if modern {
+        let json = nojson::RawJson::parse(frame.trim()).unwrap();
+        let result = json
+            .value()
+            .to_member("result")
+            .unwrap()
+            .required()
+            .unwrap();
+        for (key, expected) in [
+            ("resultType", r#""complete""#),
+            ("ttlMs", "60000"),
+            ("cacheScope", r#""private""#),
+        ] {
+            assert_eq!(
+                result
+                    .to_member(key)
+                    .unwrap()
+                    .required()
+                    .unwrap()
+                    .as_raw_str(),
+                expected
+            );
+        }
+    }
     assert!(frame.contains(&"x".repeat(262_144)));
-    drop(stdin);
+    // The client can keep stdin open after receiving the final response.
+    // Server EOF alone must resolve both relay directions.
     assert!(
         timeout(Duration::from_secs(TIMEOUT_SECS), guard.0.wait())
             .await
@@ -78,6 +122,7 @@ async fn natural_exit_drains_the_final_response_before_audit_shutdown() {
             .unwrap()
             .success()
     );
+    drop(stdin);
     let audit = std::fs::read_to_string(audit_log).unwrap();
     assert!(audit.contains("reason=child_exited"));
     let last_response = audit_lines(&audit, "mcp_message.allowed")

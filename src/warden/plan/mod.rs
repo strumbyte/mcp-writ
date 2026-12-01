@@ -391,6 +391,8 @@ pub(super) fn base_limitations(policy: &Policy) -> Vec<String> {
          never as an access grant."
             .to_string(),
     ];
+    #[cfg(target_os = "linux")]
+    v.push("Pinned Linux launches require confirmed descendant teardown, including dry-run and sandbox-skip launches.".into());
     if policy
         .tools
         .iter()
@@ -497,7 +499,7 @@ pub(super) fn build_plan(
              Windows the mandatory job object; \
              platforms with no such mechanism refuse. `=#false` is the explicit \
              waiver, and unsandboxed launches (dry-run/skip) are outside the \
-             flag's scope. Pinned Linux launches still require confirmed descendant teardown"
+             flag's scope."
                 .to_string(),
         );
     }

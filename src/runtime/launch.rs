@@ -147,6 +147,8 @@ pub struct Launched {
 /// pin so cancellation during a launch retains it through namespace teardown.
 #[derive(Default)]
 pub struct SessionKeeps {
+    #[cfg(target_os = "linux")]
+    require_lifetime_boundary: bool,
     /// The verified workload objects (executable + any payload-bound
     /// entrypoint script), held open for the session. On Windows the
     /// `FILE_SHARE_READ`-only share mode is load-bearing for the whole

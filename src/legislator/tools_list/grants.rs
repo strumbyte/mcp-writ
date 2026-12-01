@@ -58,7 +58,7 @@ pub(super) const SECRET_SCAN_MAX_ENTRIES: usize = 262_144;
 pub(super) const SECRET_CARVE_MAX_GRANTS: usize = 4_096;
 
 /// Total new exact-file and directory-list grants across all roots. Windows
-/// keeps an ACL restore handle per object and macOS passes the profile in argv.
+/// keeps an ACL restore handle per object.
 /// Scanning an already granted runtime tree does not consume this budget.
 // A full Windows CPython installation can require over 17,000 objects.
 // Preserve that supported workload while bounding pinned ACL restore handles.
@@ -441,7 +441,7 @@ pub(super) fn is_reparse(meta: &std::fs::Metadata) -> bool {
 pub(super) struct CarvedTree {
     pub(super) files: Vec<PathBuf>,
     pub(super) secrets: Vec<PathBuf>,
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     directories: Vec<PathBuf>,
 }
 
@@ -489,7 +489,7 @@ pub(super) fn carve_dir(
     if expired() {
         return Err("carve deadline expired".to_string());
     }
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     tree.directories.push(dir.to_path_buf());
     for entry in entries {
         if expired() {
@@ -687,7 +687,7 @@ pub(super) fn grant_covers_secret(grant: &str, secret: &Path) -> bool {
 /// The resolved executable's parent, normalized the way `push`
 /// normalizes carve roots — an argument root that lands here doubles
 /// as the executable-parent grant and must be preserved, not carved.
-#[cfg(any(not(windows), test))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub(super) fn exe_parent_dir(command: &[String]) -> Option<PathBuf> {
     let resolved = crate::workload::resolve_command_path(command.first()?).ok()?;
     let parent = resolved.parent()?;
@@ -700,7 +700,7 @@ pub(super) fn exe_parent_dir(command: &[String]) -> Option<PathBuf> {
 /// Argument roots that coincide with the executable's own parent —
 /// preserving them keeps the `dir/**` grant the image needs while
 /// their reserved names still feed `denied_paths`.
-#[cfg(any(not(windows), test))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub(super) fn shared_exe_roots(command: &[String], arg_roots: &[PathBuf]) -> Vec<PathBuf> {
     let Some(exe_parent) = exe_parent_dir(command) else {
         return Vec::new();
@@ -716,11 +716,11 @@ pub(super) fn carve_command_grants(
     policy: &mut crate::policy::Policy,
     command: &[String],
 ) -> Result<DiscoveryGrants, ToolsListError> {
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     let preserve = shared_exe_roots(command, &arg_parent_dirs(command));
     // The AppContainer can grant execution on the exact image, even when
     // a payload lives alongside it. A parent ACE would admit future files.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let preserve = [];
     let mut parents = command_parent_dirs(command);
     // `prepare_warden_probe_policy` emits these as recursive runtime
@@ -736,8 +736,8 @@ pub(super) fn carve_command_grants(
 /// The self-test side of the carve: the probe's argument-parent
 /// `dir/**` grants leave the same secrets reachable a discovery grant
 /// would, so they are carved identically — while its
-/// executable-parent grant (which Landlock needs to exec the probe
-/// image at all) stays untouched. `deadline` bounds the walk itself:
+/// executable-parent grant is retained when it is a separate root.
+/// A shared root supplies exact executable and argument files. `deadline` bounds the walk:
 /// a caller that times out an in-flight scan still stops.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn carve_arg_grants(
@@ -746,8 +746,7 @@ pub(crate) fn carve_arg_grants(
     deadline: Option<Instant>,
 ) -> Result<DiscoveryGrants, ToolsListError> {
     let args = arg_parent_dirs(command);
-    let preserve = shared_exe_roots(command, &args);
-    carve_roots(policy, &args, &preserve, deadline)
+    carve_roots(policy, &args, &[], deadline)
 }
 
 pub(super) fn carve_roots(
@@ -795,9 +794,9 @@ pub(super) fn carve_roots_with_limit(
         })?;
         Ok(())
     };
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     let mut scopes = DiscoveryGrants::default();
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     let scopes = DiscoveryGrants::default();
     for parent in parents {
         let tree = carved_grant_paths(parent, &mut budget, deadline)
@@ -805,7 +804,7 @@ pub(super) fn carve_roots_with_limit(
         let keep_parent = preserve.contains(parent)
             && next.fs.read_only.iter().any(|g| grant_names_dir(g, parent));
         if !keep_parent {
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             for directory in tree.directories {
                 exact_policy_path(&directory).map_err(|detail| error(parent, detail))?;
                 if scopes.directories.insert(directory) {
@@ -814,7 +813,7 @@ pub(super) fn carve_roots_with_limit(
             }
             for grant in tree.files {
                 let s = exact_policy_path(&grant).map_err(|detail| error(parent, detail))?;
-                #[cfg(any(windows, target_os = "linux"))]
+                #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
                 scopes.files.insert(grant);
                 if seen.insert(s.clone()) {
                     count_grant(parent)?;

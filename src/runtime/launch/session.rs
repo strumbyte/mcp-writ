@@ -40,6 +40,9 @@ impl<'a> PreparedLaunch<'a> {
             mut observations,
             env_contract,
         } = spawned;
+        #[cfg(target_os = "linux")]
+        let require_lifetime_boundary =
+            self.policy.sandbox.require_lifetime_boundary && self.sandbox_skip_reason.is_none();
         let (child_stdin, child_stdout) = match child.take_io() {
             Some(io) => io,
             None => {
@@ -57,6 +60,8 @@ impl<'a> PreparedLaunch<'a> {
                         child: Box::new(child),
                         keeps: Box::new(SessionKeeps {
                             _spawn_pin: self.spawn_pin,
+                            #[cfg(target_os = "linux")]
+                            require_lifetime_boundary,
                             #[cfg(all(unix, not(target_os = "linux")))]
                             _exec_staging: exec.fd_exec,
                         }),
@@ -279,6 +284,8 @@ impl<'a> PreparedLaunch<'a> {
             session_audit,
             keeps: SessionKeeps {
                 _spawn_pin: self.spawn_pin,
+                #[cfg(target_os = "linux")]
+                require_lifetime_boundary,
                 #[cfg(all(unix, not(target_os = "linux")))]
                 _exec_staging: exec.fd_exec,
             },

@@ -24,10 +24,16 @@ pub(crate) fn bind_wsb_store_driver(
 ) -> Result<BoundDriver, String> {
     let program_files = program_files_dir().ok_or("cannot locate the system Program Files")?;
     let store = program_files.join("WindowsApps");
-    if Path::new(full_name).file_name() != Some(OsStr::new(full_name))
-        || install_dir != store.join(full_name)
+    if !install_dir.is_absolute()
+        || Path::new(full_name).file_name() != Some(OsStr::new(full_name))
+        || install_dir.file_name() != Some(OsStr::new(full_name))
     {
-        return Err("registered Windows Sandbox path is outside the system package store".into());
+        return Err(
+            "Windows Sandbox install directory does not match the registered package".into(),
+        );
+    }
+    if install_dir != store.join(full_name) {
+        return bind_acl_checked_wsb_package(install_dir);
     }
     let bind = || -> io::Result<BoundDriver> {
         for ancestor in program_files.ancestors() {
@@ -36,11 +42,6 @@ pub(crate) fn bind_wsb_store_driver(
         check_store_acl(&store)?;
         let package = pin_package_directory(install_dir)?;
         require_admin_directory(install_dir)?;
-        if fspriv::handle_dacl_grants_file_write(&package, false)? {
-            return Err(io::Error::other(
-                "package directory grants untrusted write access",
-            ));
-        }
         let cli = install_dir.join("wsb.exe");
         let (file, identity) = open_driver_pin(&cli)?;
         let md = file.metadata()?;
@@ -56,10 +57,7 @@ pub(crate) fn bind_wsb_store_driver(
         let resolved = fspriv::real_path_of(&file)?;
         let mut driver =
             bound_from_open_file(resolved, file, identity, md).map_err(io::Error::other)?;
-        driver.store_package = Some(PackagePin {
-            modified: package.metadata()?.modified()?,
-            dir: package,
-        });
+        driver.store_package = Some(PackagePin::new(package)?);
         Ok(driver)
     };
     bind().map_err(|e| {
@@ -68,6 +66,15 @@ pub(crate) fn bind_wsb_store_driver(
             install_dir.display()
         )
     })
+}
+
+/// Older packages and alternate volumes require full administrator ACL
+/// provenance. Pin the package and prepare the same restricted environment.
+pub(crate) fn bind_acl_checked_wsb_package(install_dir: &Path) -> Result<BoundDriver, String> {
+    let dir = pin_package_directory(install_dir).map_err(|e| e.to_string())?;
+    let mut driver = super::bind_driver(&install_dir.join("wsb.exe"), super::DriverTrust::Admin)?;
+    driver.store_package = Some(PackagePin::new(dir).map_err(|e| e.to_string())?);
+    Ok(driver)
 }
 
 fn require_admin_directory(path: &Path) -> io::Result<()> {
@@ -138,8 +145,24 @@ pub(super) struct PackagePin {
 }
 
 impl PackagePin {
+    fn new(dir: File) -> io::Result<Self> {
+        // Ordinary driver binding protects the existing executable. Its
+        // package must also exclude untrusted writes to sibling entries.
+        if fspriv::handle_dacl_grants_file_write(&dir, false)? {
+            return Err(io::Error::other(
+                "package directory grants untrusted write access",
+            ));
+        }
+        Ok(Self {
+            modified: dir.metadata()?.modified()?,
+            dir,
+        })
+    }
+
     /// A hard link could match the pinned executable in a different directory.
-    /// Prove its sibling files still resolve inside the bound package as well.
+    /// Validate its parent against the installed package. Windows deployment
+    /// protects the signed package contents and its registered dependencies;
+    /// the directory timestamp alone cannot authenticate individual DLLs.
     pub(super) fn verify(&self, path: &Path) -> io::Result<()> {
         let current = pin_package_directory(path)?;
         if fspriv::file_identity(&current)? != fspriv::file_identity(&self.dir)?
@@ -150,6 +173,32 @@ impl PackagePin {
             ));
         }
         Ok(())
+    }
+
+    /// wsb.exe hosts the packaged .NET runtime. In addition to the protected
+    /// install and system directories, Windows DLL searches can consult the
+    /// working directory and PATH. The runtime can also use startup hooks and
+    /// profilers from its environment. Supply only the management CLI's paths.
+    pub(super) fn prepare_command(
+        &self,
+        mut cmd: std::process::Command,
+    ) -> io::Result<std::process::Command> {
+        let system =
+            super::system_dir().ok_or_else(|| io::Error::other("cannot locate System32"))?;
+        let windows = system
+            .parent()
+            .ok_or_else(|| io::Error::other("cannot locate the Windows directory"))?;
+        cmd.current_dir(fspriv::real_path_of(&self.dir)?)
+            .env_clear()
+            .env("SystemRoot", windows)
+            .env("WINDIR", windows)
+            .env("PATH", &system);
+        for name in ["TMP", "TEMP"] {
+            if let Some(value) = std::env::var_os(name) {
+                cmd.env(name, value);
+            }
+        }
+        Ok(cmd)
     }
 }
 
@@ -183,6 +232,20 @@ mod tests {
     }
 
     #[test]
+    fn package_pin_rejects_an_add_only_directory_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::testutil::set_dacl_from_sddl(dir.path(), "D:P(A;;FA;;;OW)(A;;FA;;;SY)");
+        PackagePin::new(pin_package_directory(dir.path()).unwrap()).unwrap();
+        crate::testutil::set_dacl_from_sddl(
+            dir.path(),
+            "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;0x2;;;S-1-5-12)",
+        );
+        assert!(!fspriv::dir_dacl_grants_replace_rights(dir.path(), false).unwrap());
+        let error = PackagePin::new(pin_package_directory(dir.path()).unwrap()).unwrap_err();
+        assert!(error.to_string().contains("untrusted write access"));
+    }
+
+    #[test]
     fn package_pin_prevents_renaming_until_released() {
         let root = tempfile::tempdir().unwrap();
         let package = root.path().join("package");
@@ -204,6 +267,42 @@ mod tests {
             dir,
         };
         pin.verify(actual.path()).unwrap();
+        pin.verify(&actual.path().canonicalize().unwrap()).unwrap();
         assert!(pin.verify(alternate.path()).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires the installed Windows Sandbox Store package"]
+    fn registered_store_cli_verifies_and_runs_as_current_user() {
+        use windows::Management::Deployment::{PackageManager, PackageTypes};
+        let family = HSTRING::from("MicrosoftWindows.WindowsSandbox_cw5n1h2txyewy");
+        let packages = PackageManager::new()
+            .unwrap()
+            .FindPackagesByUserSecurityIdPackageFamilyNameWithPackageTypes(
+                &HSTRING::new(),
+                &family,
+                PackageTypes::Main,
+            )
+            .unwrap();
+        let package = packages.First().unwrap().Current().unwrap();
+        let location = std::path::PathBuf::from(package.InstalledPath().unwrap().to_os_string());
+        let full_name = package.Id().unwrap().FullName().unwrap().to_string();
+        let bound = bind_wsb_store_driver(&location, &full_name).unwrap();
+        let mut cmd = bound.std_command().unwrap();
+        assert_eq!(
+            cmd.get_current_dir(),
+            Some(location.canonicalize().unwrap().as_path())
+        );
+        assert!(cmd.get_envs().all(|(key, _)| matches!(
+            key.to_str(),
+            Some("SystemRoot" | "WINDIR" | "PATH" | "TMP" | "TEMP")
+        )));
+        let out = cmd.args(["list", "--raw"]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .contains("WindowsSandboxEnvironments")
+        );
     }
 }

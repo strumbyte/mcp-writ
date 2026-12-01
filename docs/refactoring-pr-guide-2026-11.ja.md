@@ -512,30 +512,28 @@ M8は製品性能M1〜M7と別集計にする。空の専用`CARGO_TARGET_DIR`�
 
 - [x] `LaunchConfig`・`LaunchError`・launch結果の全呼出元を一覧化する。host、guest、選択されたnative機構、container／VM adapterのどこまでが同じ経路を使うかを図または表で示す。
 - [x] resolve、verify、bind、直前reverify、sandbox準備、spawn、stdio取得、auditor開始、report公開、待機・終了の各段階を表にする。各失敗で子が起動したか、stdio公開済みか、audit／report、pin・ACL・子孫・一時物の所有者と回収者を記録する。
-- [ ] 最初のコミットは段階ごとの関数抽出に限定し、順序と入出力を保つ。次に準備済みpolicy・既存VerifiedWorkload・spawn後リソース・sessionの所有権を移す。差分が大きければPRを分けるが、各PRでhost／guest全呼出元をビルド・検証可能にする。（初回コミット `52e192e` には所有権変更と実機fixture変更も含まれた。）
-  - [x] 起動準備を `PreparedLaunch` にまとめ、spawn後のpinと実行用一時ファイルを `Launched` の `SessionKeeps` に移した。
+- [ ] 最初のコミットは段階ごとの関数抽出に限定し、順序と入出力を保つ。次に準備済みpolicy・既存VerifiedWorkload・spawn後リソース・sessionの所有権を移す。差分が大きければPRを分けるが、各PRでhost／guest全呼出元をビルド・検証可能にする。（初回コミット `52e192e` には所有権変更と実機fixture変更も含まれた。）起動準備を `PreparedLaunch` にまとめ、spawn後のpinと実行用一時ファイルを `Launched` の `SessionKeeps` に移した。
 - [x] spawn境界の直前再検証とpin保持を実行経路へ結び付ける。型名で検証済みと呼ぶだけで確認を省略せず、Windowsではspawn後も必要な期間pinを保持する。
 - [x] 共通の失敗report生成とcleanupを集約する。監査失敗、report書込失敗、stdio取得失敗のときに、既に起動した子を成功状態で残したり、二重にwait／releaseしたりしない。report書込の完了条件は**最終publication**に限定する: 起動直後の`write_guest_report`はhostが早期状態を読むbest-effort snapshotで、rename失敗はそのsnapshotが公開されなかったことを示すだけであり、最終report不在を意味しない。sessionはpinを所有する`wait_for_session_shutdown`へ進み、`ReportTarget::finish`が最終reportを公開できる。`finish`は最終reportのwrite失敗時にexit codeを1へ引き上げ、renameしない直接write経路で成功を返さない。launch error経路では`into_report`の失敗reportを`write_guest_report`できなくても`launch_failed_exit`が非零終了し、host側はreport不在＋非零を失敗として扱う。
 - [ ] Linux内部helperがruntimeのworker生成前に単一スレッドで起動する順序、hostとcontainer PID1のsignal処理差、ACL復元・Job／cgroup・ハンドル寿命を維持する。プロセス管理方式とsandbox選択アルゴリズムは変更しない。（本ブランチはUnixの子孫回収方式も変更した。対象OSでの検証状況は下記に記す。）
-  - [x] WSL2 Ubuntu x86-64で一般ユーザーとcgroup v2を使うrootの双方で、正常終了とproxy喪失時の強制終了を確認した。`run`・`namespaced-run` は、子・中継プロセス・PID 1が所属した専用cgroupを終了後に削除した。
-  - [x] Windows実機で複数grantのACL復元を確認した。親の終了コード0を取得した時点で同じWarden Jobの子孫が生存し、製品の終了処理後にJob内のプロセス数が0になることを独立に10回確認した。
-  - [x] Windowsで、親の標準出力を継承した子孫が残ると監査リレーがEOFを受け取れず5秒で失敗する条件を再現した。親終了後にJob内の子孫を終了してから残った応答を読み切る修正で、製品終了コード0・子孫消滅を確認した。必須の隔離試験23/23、MCP通信試験66/66が成功した。
-- [ ] 段階表の失敗箇所を代表ケースで発生させ、旧新で外部結果と残存物を比較する。RF-T02の有効なprobeと子孫回収検証を使い、単にcargoの成功件数で保証しない。（Windows実機で `winiso_product_orphan_descendant_cleanup` を追加・実行し、製品teardown後に子孫が消えたこと（`descendant_dead=true`）、生存markerが残らなかったこと（`survived_present=false`）、exit code 0を確認した。`alive_after_marker_observed` は `done_file` が親return前に書かれるため marker観測時点の参考値であり、post-exit生存証拠ではない。`windows_isolation_e2e` 全体は23/23 pass。修正前のHyper-V 17/17 runには `run_image_hyperv_external_kill_cleans_up` の成功を含む。auditor relay起動失敗とstdio取得失敗は安全に誘発手段がないため、完了条件どおりRF-T06へ引き継ぐ未検証扱いで件数に含めない）
-  - [x] 11月22日のWindows旧新版比較では、resolve・verify・spawn失敗と起動前後のreport書込失敗で、終了コード・監査イベント・reportの状態が一致し、残存子はなかった。
-  - [x] RF-T02のHyper-V試験で子probeの起動に成功した。同じ起動IDでAppContainer token・Warden Jobへの所属、ホスト側の試験で検査したファイル書込拒否（OSエラー5）・通信拒否（10013）を記録した。
-  - [ ] auditor relay起動失敗と実際のstdio取得失敗をRF-T06で誘発する。現時点では両方とも未検証（レビュー確認のみ）。
-- [ ] 共通経路を使う変更対象backendの実機結果を揃える。未検証backendを残したまま共有経路の移行完了としない。変更対象はcontainer、Windows Sandbox、WSLC、Kata、Apple container、Hyper-V等のtest matrixで確認する。（修正前の記録: Hyper-V 17/17・WSLC capability map・container_e2e 16/16（Docker Desktop Linux engine・実Landlock経路）・windows_isolation_e2e 23/23・windows_probe_e2e 22/22・Windows Sandbox mswsb/AppContainer leg・VM tier・Kata・native LinuxはWindows/Linux実機で確認済み。macOSはnative platform-test相当27 target/560 passed・macos_proxy_e2e 25/25、Apple container validation 19/19・session metrics 2・lifecycle 4を確認。12月1日の修正後の結果は以下のとおり）
-  - [x] Windows x86-64の `windows_isolation_e2e` は23/23、`windows_probe_e2e` は22/22成功した。WSL2 Ubuntu x86-64の必須ゲート付き関連試験は7ターゲットで210件成功した。
-  - [x] WSLC 3.0.5.0実機で必須ゲートを有効にして26/26成功した（WSLC試験17件・共通KDL試験9件）。製品起動でMCP初期化・ツール一覧・ファイル読み取り・終了コード0を確認し、外部SIGINT後のコンテナ回収も確認した。
-  - [x] UbuntuのDocker Linux engineで `container_e2e` 16/16、`containerize_e2e` 24/24、`wrap_image_e2e` 28/28。Kata VMの必須試験は14/14成功した。子プロセス一覧を提供しないguestカーネルでも、PID 1による子孫回収とSIGINT後のコンテナ・QEMU消滅を確認した。
-  - [x] WindowsのHyper-V必須試験は17/17成功した。VM起動中のコンテナID公開と隔離方式の照会を合計60秒の上限内で待つように修正し、製品のstdioと外部停止を確認した。検証スクリプトも同じ起動IDのホスト・guest reportを照合した。
-  - [x] Windows Sandbox（Store版0.8.114.0、通常ユーザー）の必須VM試験は30/30成功した。以前失敗した製品起動4件もすべて成功し、正常起動・再起動、異常終了・外部停止、監査ログ欠落、MCP v2通信とレポート欠落を検証した。試験後の所有VMは0件。実行記録は `.local/wsb-validation/20261201-042613-4aae9d739f1d4ac5bb540fc4ae6985e7/`。
-    - ホストではWindowsのパッケージ登録で署名と配置を確認し、実行ファイルとパッケージディレクトリを固定する。ゲストではホストIPから中継用TCPポートへの受信を許可する。3回の新規VMでMCP初回応答は10.28～11.02秒、RPCのp95は10.48～12.95ミリ秒だった。
-    - 監査ログ欠落試験は、ゲストの正常終了とログハンドルの解放後にファイルを移動する。ゲスト終了コード0、ホスト終了コード1、診断 `required guest audit file is missing`、VM回収完了を同じ起動IDで確認した。
-  - [ ] Linux AArch64、macOS native、Apple container VMで修正後の実機経路を確認する。
+- [ ] 段階表の失敗箇所を代表ケースで発生させ、旧新で外部結果と残存物を比較する。RF-T02の有効なprobeと子孫回収検証を使い、単にcargoの成功件数で保証しない。auditor relay起動失敗と実際のstdio取得失敗をRF-T06で誘発する。現時点では両方とも未検証（レビュー確認のみ）。
+- [ ] 共通経路を使う変更対象backendの実機結果を揃える。未検証backendを残したまま共有経路の移行完了としない。変更対象はcontainer、Windows Sandbox、WSLC、Kata、Apple container、Hyper-V等のtest matrixで確認する。修正後のLinux AArch64、macOS native、Apple container VMの実機結果は未確認。
 
-**レビュー指摘修正後の検証（2026-12-01）**
+**レビュー指摘修正後の検証（2026-12-02更新）**
 
+12月2日の追加レビュー28件の判定は `.local/refactoring/RF09/review-28-20261202/review-results.ja.md` に記録した。Windows Sandboxは必須VM試験32/32、最終版の製品起動4/4が成功し、終了後のVMは0件だった。途中の並行実行ではRPCのp95が47.697 msで1件失敗した。他のビルド・VM試験を終えて同じ20 ms未満の基準で再測定した3回は9.643、8.464、8.302 msだった。Windows isolationは24/24、Hyper-Vは17/17、WSLCは26/26、WSL2 Ubuntu x86-64の起動・回収関連は88/88、OCIは68/68、Kata VMは14/14成功した。Windows・Linuxの全ターゲット・全機能Clippyも成功した。
+
+Windows Dockerでは、作成クライアント終了後に2回不在だったコンテナが約0.74秒後に見つかった。作成結果が不明な間は独立プロセスが共有ロックを保持し、元のデーモンで所有対象の削除を確認する。Windowsホストでは、ローカルNTFSのACLを期限内に復元できないとき、保護した記録を次回起動で読み、同じファイルIDの復元を再試行する。記録を保存できない場合やゲストでは元の所有者が回収を継続する。
+
+Linuxの `namespaced-run` では、通常起動の条件を維持するため、起動失敗後に終了を確認できない場合にだけ回収プロセスを起動し、pin・pidfd・cgroupを引き渡す方式を採用する。終了確認と回収プロセスへの引き渡しがともに永久に失敗する場合、CLIはこれらの資源を保持して再試行を続ける。この条件でのCLI終了期限は未解決とする。
+
+追加レビュー36件の判定と再実行記録は `.local/refactoring/RF09/review-36/review-results.ja.md` にまとめた。Windows Sandboxの必須VM試験は32/32、最終版での製品起動再試験は4/4成功した。Windows isolationは24/24、Hyper-Vは17/17、WSLCは26/26、WSL2 UbuntuのOCIは68/68、Kataは14/14成功した。指摘27は未解決。Windowsのディレクトリ共有では、実行中に作成したファイルにも起動ごとのアクセス許可が継承される。許可中にファイルが同一ボリュームの共有外へ移動すると、終了時に移動先のACLからSIDが消えたことを確認できない。既存の共有動作を維持し、この条件はACL復元の検証済み範囲に含めない。
+
+直近の検証ではWindows isolation 24/24、Hyper-V 17/17、WSLC 26/26、WSL2 UbuntuのOCI統合68/68、Kata VM 14/14が成功した。過去のレビュー40件・66件と直近の27件の判定・実行記録は、それぞれ `.local/refactoring/RF09/review-followup-40/review-results.ja.md`、`.local/refactoring/RF09/review-66/review-results.ja.md`、`.local/refactoring/RF09/review-next-24/review-results.ja.md` にある。
+
+- Windows Sandbox（Store版0.8.114.0、通常ユーザー）の必須VM試験は32/32成功した。以前失敗した製品起動4件もすべて成功し、正常起動・再起動、異常終了・外部停止、監査ログ欠落、MCP v2通信とレポート欠落を検証した。試験後の所有VMは0件。実行記録は `.local/wsb-validation/20261201-094220-4b3333431280449c83629006220fd64f/`。
+  - ホストではWindowsのパッケージ登録で署名と配置を確認し、実行ファイルとパッケージディレクトリを固定する。ゲストではホストIPから中継用TCPポートへの受信を許可する。製品試験の新規VM 3回で、最終版のRPCのp95は10.691、8.633、8.451ミリ秒だった。別の並行実行では58.054ミリ秒で20ミリ秒未満の基準を超え、製品の計測を他の実機試験と分けて再測定した。実機の中継試験でも製品版リレーのCOMルール登録とホストのハンドシェイクを確認した。
+  - 監査ログ欠落試験は、実際のVM停止後、試験用アダプターが監査ファイルを移動してから停止コマンドをホストに返す。ゲスト終了コード0、ホスト終了コード1、診断 `required guest audit file is missing`、VM回収完了を同じ起動IDで確認した。
 - Windows x86-64 でAppContainer／Jobに関する単体試験46件と必須ゲート付き `windows_isolation_e2e` 23件が成功した。ACLの対象ハンドル、複数grantの復元、wait中に残った参照があってもACL・profileを回収する経路を確認した。discoveryの単体試験30件では、4097件の通常ファイルを持つディレクトリ、既存ファイルの読み取り、起動後に追加した `.env` の読み取り拒否（OSエラー5）を確認した。実際のCPythonを起動する必須ゲート付き `protocol_versions` は14/14、専用CPython fixtureを使う `environment_e2e` は16/16、`policy_check_e2e` は43/43成功した。
 - Windowsで必須ゲート付き結合テスト17ターゲットを再実行し、327件が成功した（`audit_reopen_e2e` はWindows非対象のため0件）。WindowsのT-BASEでは `cargo fmt`、workspaceとfuzz packageのClippy（警告をエラー扱い）、rustdoc（警告をエラー扱い）、`module_layering`・`docs_check`・`capability_matrix`・`manifest_fixtures` の計52件が成功した。必須ゲートを有効にした `--lib --bins --features fuzzing` は前回の追加レビュー（24件）修正後に2645件成功した（Windowsの一時領域をDドライブに設定）。WSLでもworkspaceとfuzz packageのClippyが成功した。最終版ではWindows・WSLの双方でベンチとfuzzを含む `cargo clippy --locked --workspace --all-targets -- -D warnings` も成功した。
 - WSL2 Ubuntu x86-64 で関連単体試験18件が成功した。一般ユーザーと書込可能なcgroup v2を持つrootの双方で、必須ゲート付きの正常起動・proxy喪失時の強制終了が各2件成功した。通常の `run` と `namespaced-run` の双方で、直接の子・中継プロセス・namespace PID 1が同じ専用cgroupに所属し、終了後に削除されたことを確認した。子孫回収中に呼出側の待機を取り消しても同じ回収処理を待ち直せること、その間は親PIDを再利用させず終了コード23を維持することを回帰試験に追加した。最終版で子プロセス管理9件・待機2件、書込可能なcgroup v2での起動・proxy喪失試験2件が成功した。Linux機構別試験の外部IPv6疎通は、このホストにグローバルIPv6アドレスがなく未検証。
@@ -543,26 +541,19 @@ M8は製品性能M1〜M7と別集計にする。空の専用`CARGO_TARGET_DIR`�
 - Windowsの `windows_probe_e2e` は22/22成功。WSLC 3.0.5.0ではcgroupfsが読み取り専用で、新しいPID名前空間も作成できず、当初の前提検査とguest起動は失敗した。修正後の `product::wslc_product_run_image` は必須ゲート下で成功した。MCPの初期化、ツール一覧取得、ファイル読み取り、終了コード0を確認し、guest reportの `process_lifetime` に専用PID名前空間が `verified` として記録された。ホスト側は停止済みのものを含むWSLCの一覧でコンテナの削除を確認した。
 - 前回の追加レビュー（24件）後のWSLC実機検証は `MCP_WRIT_REQUIRE_WSLC_TESTS=1` で26/26成功（WSLC試験17件・共通KDL試験9件、180.82秒）。停止済みコンテナを完全IDと名前でそれぞれ検索でき、削除後は両方の検索結果が空になることを確認した。外部SIGINTで同じ起動IDのコンテナを停止して回収する試験も成功した。子の自然終了時に最後の応答と監査記録を書き終える回帰試験を含む `mcp_wire_e2e` はWindows・WSLで各66/66成功した。
 - Linux用PATHとLinuxファイルシステム上のfixtureを使ったWSLの必須ゲート試験は、`workload_hash_e2e` 15、`plan_report_e2e` 37、`integration` 21、`protocol_versions` 15、`mcp_wire_e2e` 65、`tool_enforcement_e2e` 41、`environment_e2e` 16の計210件が成功した。WindowsのGo fixtureは3件、直接・sandbox経由でMCP 2 revisionを試した4ケースも成功した。
-- 修正後のLinux AArch64、macOS・Apple VMの実機結果は未確認。Windows Sandbox VMの再検証結果は上のチェックリストに記録した。Hyper-V検証スクリプトの空き40 GiB要件はCargo出力先とTEMPのドライブに適用される。今回は両方をDドライブに置いた。auditor開始失敗とstdio取得失敗の故障注入はRF-T06に残す。
+- 修正後のLinux AArch64、macOS・Apple VMの実機結果は未確認。Hyper-V検証スクリプトの空き40 GiB要件はCargo出力先とTEMPのドライブに適用される。今回は両方をDドライブに置いた。auditor開始失敗とstdio取得失敗の故障注入はRF-T06に残す。
 - 検証後、Windows Dockerのプロジェクト中間イメージ9件と未起動のビルドコンテナ1件、Ubuntu Dockerのイメージ17件（今回取得したベース4件を含む）とビルドキャッシュ311件、WSLCの試験用イメージ15件を削除した。Docker DesktopのLinuxエンジンは0件。元のWindowsエンジンへの復帰と、既存の共有Windows Server Core 1件・WSLCのUbuntu 3件の保持を確認した。追加レビュー後の再検証で作成したWSLCイメージ3件も削除した。
+- Linuxでは、ピン付きの非サンドボックス起動をホストで拒否し、読み取り専用cgroupを使うguest PID 1では検証済みの実行ファイルを起動できた。子孫の終了を証明できないUnix経路では、親終了時点でパイプに残った応答を読み切り、子孫が書込端を保持していても終了できることを実パイプで確認した。
+- discoveryで新規に付与する権限数を全ルートの合計で制限した（Windows 32,768件、他のOS 8,192件）。Windowsの実CPythonを使うハッシュ検証は通常のfixtureで成功し、同じfixtureに32,769ファイルを追加すると、権限数超過を報告して起動前に終了コード1を返した。
+- Hyper-V実機で、許可プロセスの接続とacceptに成功した同じゲスト内のTCP宛先に対し、AppContainer内の親・子はともにOSエラー10013となった。起動ID・ポート・許可時の結果を同じ試験の記録に保存した（RF-T02）。
 
 **検証・計測:** T-BASE、T-LAUNCH、T-REPORT、T-AUDIT、T-PROTOCOL。native Linux x86-64／AArch64、Windows、macOSと変更対象backend、Go fixtureの互換性を確認する。M5で準備・初回応答・停止・残存リソースを比較する。
 
-- [x] Windows・WSLでworkspaceとfuzz packageのClippyが成功した。自然終了時の最終応答と監査記録を含む `mcp_wire_e2e` は各66/66成功した。WindowsのGo fixtureもMCP 2 revisionで互換性を確認した。
-- [x] 追加レビュー24件を照合し、17件を修正した。WindowsではJob終了時のロック競合と実行ファイルのACL付与、LinuxではLandlockによる空ディレクトリの列挙と個別ファイルの読み取り、名前空間内の子孫回収を回帰試験で確認した。ハッシュを起動時に固定するLinux経路は、子孫の終了を確認できる隔離手段がない場合に起動前に拒否し、書き込み可能なcgroupでは `workload_hash_e2e` が15/15成功した。
-- [x] WSLの `protocol_versions` は、Dドライブのマウント（DrvFS）上でPython fixtureのアクセスが4件拒否され、同じソースをUbuntuのext4上で実行して15/15成功した。
-- [x] 追加レビュー40件を現行実装・対応バージョン・実行結果と照合し、26件を修正した。残る14件は現行動作が指摘の条件を満たすことを確認した。番号別の判定理由は `.local/refactoring/RF09/review-followup-40/review-results.ja.md` に記録した。
-- [x] Linuxでは、ピン付きの非サンドボックス起動をホストで拒否し、読み取り専用cgroupを使うguest PID 1では検証済みの実行ファイルを起動できた。子孫の終了を証明できないUnix経路では、親終了時点でパイプに残った応答を読み切り、子孫が書込端を保持していても終了できることを実パイプで確認した。
-- [x] discoveryで新規に付与する権限数を全ルートの合計で制限した（Windows 32,768件、他のOS 8,192件）。Windowsの実CPythonを使うハッシュ検証は通常のfixtureで成功し、同じfixtureに32,769ファイルを追加すると、権限数超過を報告して起動前に終了コード1を返した。
-- [x] Hyper-V実機で、許可プロセスの接続とacceptに成功した同じゲスト内のTCP宛先に対し、AppContainer内の親・子はともにOSエラー10013となった。起動ID・ポート・許可時の結果を同じ試験の記録に保存した（RF-T02）。
-- [x] 40件の照合後に、WindowsとWSL2 Ubuntu x86-64でworkspace全ターゲットのClippy（警告をエラー扱い）が成功した。Windowsは単体試験2,649件、関連9ターゲット211件、必須のWindows隔離試験23/23が成功した。Ubuntuは書き込み可能なcgroup v2とext4上のfixtureで関連11ターゲット256件が成功した。Linux機構別の21件を含むが、外部IPv6通信はこのホストで未検証。
-- [x] Hyper-Vの必須試験17/17、WSLC 3.0.5.0の必須試験26/26が成功した。検証後のWindows Dockerは既存のServer Coreイメージ1件・コンテナ0件、WSLCは既存のUbuntuイメージ3件・停止コンテナ5件で、試験前のIDと一致した。Cドライブに作った今回の試験専用ディレクトリ6件も回収した。
-- [x] Apple containerの模擬CLI試験はWindows・WSLで各20/20成功し、macOS x86-64・AArch64向けの全ターゲットがクロスコンパイルの型検査を通過した。
-- [x] Windows x86-64とWSL2 Ubuntu x86-64で、RF09の親版 `7e258dd` と追加レビュー修正前の版を同じ `--release --locked` 条件で比較した。spawn前の準備、MCP初回応答、停止、ピークメモリ、残存資源を記録した。guest runnerは直接起動し、runnerのプロセス開始から終了までを計測した。元データと集計は `.local/refactoring/RF09/m5-20261201/` に保存した。
+- Windows x86-64とWSL2 Ubuntu x86-64で、RF09の親版 `7e258dd` と追加レビュー修正前の版を同じ `--release --locked` 条件で比較した。spawn前の準備、MCP初回応答、停止、ピークメモリ、残存資源を記録した。guest runnerは直接起動し、runnerのプロセス開始から終了までを計測した。元データと集計は `.local/refactoring/RF09/m5-20261201/` に保存した。
   - Windowsでは旧新版の比較（A/B）1,312回、親版同士の比較（A/A）2,592回。pin付きnative hostの準備は20.46 → 20.57 ms、初回応答は49.62 → 51.87 ms、停止は38.90 → 39.26 msだった。値は各版8回の平均を1組とした10組の中央値。
   - WSLでは子孫回収の通知を待つ修正後、host・guestの6ケースでA/B 984回、A/A 1,944回。pin付きLandlock hostの準備は12.87 → 12.76 ms、初回応答は29.94 → 30.49 ms、停止は20.11 → 20.45 ms。pin付きguestの停止は14.76 → 14.96 msで、修正前に観測した8〜18 msの停止遅延は再現しなかった。
   - 監督付き起動はA/Aを含めてWindows 2,440回、WSL 2,928回。観測対象の残存プロセス・一時ファイル、WindowsのAppContainer profileと検査対象ACLに残ったSID、Linuxの専用cgroup、監査イベントの欠落はいずれも0件だった。
-  - [ ] 全指標の性能非後退の判定は保留。旧新版の対応する組の比の中央値はWindowsの26指標・WSLの24指標すべてで調査開始帯域内だった。CPUを固定し反復数を増やしても、親版同士の揺れが10%を超えた指標がWindowsで11件（最大33.9%）、WSLで14件（最大30.0%）残った。
+  - 全指標の性能非後退の判定は保留。旧新版の対応する組の比の中央値はWindowsの26指標・WSLの24指標すべてで調査開始帯域内だった。CPUを固定し反復数を増やしても、親版同士の揺れが10%を超えた指標がWindowsで11件（最大33.9%）、WSLで14件（最大30.0%）残った。
 
 **完了条件:** 呼出側の前提と重複した失敗処理が減り、各資源の所有者と回収経路が説明できる。全変更経路の機能・セキュリティを維持し、性能が後退しない。速度向上自体は採用条件にしない。失敗段階表の各行は、本PRの検証範囲で自然に誘発できるものを実行して結果を記録する。auditor relay起動失敗とstdio取得失敗は安全に誘発する手段がないため「未検証（レビュー確認のみ）」と明記し、検証済み件数には数えない——この2件の実行検証はRF-T06の完了条件に引き継ぐ。
 

@@ -122,6 +122,21 @@ pub trait ContainerEngine: Send + Sync {
         Ok(StdCommand::new(self.program()))
     }
 
+    /// Freeze the Windows Docker endpoint that will receive this guarded
+    /// launch. Every unit command and cleanup owner must use that endpoint.
+    #[cfg(windows)]
+    fn bind_hyperv_daemon(&self) -> BoxFuture<'_, Result<Box<dyn ContainerEngine>, EngineError>> {
+        Box::pin(async {
+            Err(EngineError::Unsupported(
+                "Hyper-V requires a bound Docker daemon".into(),
+            ))
+        })
+    }
+
+    fn guarded_daemon(&self) -> Option<(&str, &str)> {
+        None
+    }
+
     /// The unit-level signal this substrate prefers for Ctrl-C
     /// teardown before the CLI client is killed —
     /// `<engine> kill -s <signal> <unit>` runs first so the workload's
@@ -366,7 +381,7 @@ pub(crate) fn container_run_args_ext(
 
 /// Shared implementation for `ContainerEngine::run` used by Docker and Podman.
 fn spawn_container_run<'a>(
-    driver: &'a crate::trusted_path::BoundDriver,
+    engine: &'a dyn ContainerEngine,
     image: &'a str,
     options: &'a [&'a str],
     stdin_pipe: bool,
@@ -377,7 +392,7 @@ fn spawn_container_run<'a>(
         // `tokio_command` re-verifies the bound identity at spawn — a
         // driver swapped since resolution refuses instead of launching
         // the workload under a substituted binary.
-        let mut cmd = driver.tokio_command()?;
+        let mut cmd = engine.driver_command()?;
         cmd.args(&args);
         if stdin_pipe {
             cmd.stdin(std::process::Stdio::piped());
@@ -640,7 +655,10 @@ use std::os::windows::io::AsRawHandle as PipeHandle;
 /// The next read must not block: a driver descendant may still own the
 /// write end after the CLI exits. Only this probe consumes the read end.
 #[cfg(windows)]
-fn ready_pipe_bytes(pipe: &impl PipeHandle, limit: usize) -> std::io::Result<Option<usize>> {
+pub(super) fn ready_pipe_bytes(
+    pipe: &impl PipeHandle,
+    limit: usize,
+) -> std::io::Result<Option<usize>> {
     use windows::Win32::Foundation::{ERROR_BROKEN_PIPE, HANDLE};
     use windows::Win32::System::Pipes::PeekNamedPipe;
     let mut available = 0;
@@ -724,31 +742,37 @@ pub(crate) fn removal_cli_output(
     args: &[&str],
     deadline: std::time::Instant,
 ) -> std::io::Result<std::process::Output> {
-    let timeout = || {
-        std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "removal probe deadline elapsed",
-        )
-    };
     if std::time::Instant::now() >= deadline {
-        return Err(timeout());
+        return Err(std::io::ErrorKind::TimedOut.into());
     }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
-    let mut child = cmd
+    let reaper = ProbeReaper::shared()?;
+    let child = cmd
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()?;
+    collect_removal_output(child, deadline, reaper)
+}
+
+fn collect_removal_output(
+    mut child: std::process::Child,
+    deadline: std::time::Instant,
+    reaper: &ProbeReaper,
+) -> std::io::Result<std::process::Output> {
     let (mut out, mut err) = (child.stdout.take(), child.stderr.take());
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let result = (|| loop {
         if std::time::Instant::now() >= deadline {
-            return Err(timeout());
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "removal probe deadline elapsed",
+            ));
         }
         collect_ready_bytes(&mut out, &mut stdout)?;
         collect_ready_bytes(&mut err, &mut stderr)?;
@@ -769,33 +793,80 @@ pub(crate) fn removal_cli_output(
         );
     })();
     if result.is_err() {
-        kill_and_reap_by(child, deadline);
+        reaper.kill_and_reap_by(child, deadline);
     }
     result
 }
 
 /// A kill request need not make the child immediately waitable. Keep ownership
 /// for a later reap without extending the caller's deadline.
-pub(super) fn kill_and_reap_by(mut child: std::process::Child, deadline: std::time::Instant) {
-    let _ = child.kill();
-    reap_by(child, deadline);
+pub(super) struct ProbeReaper {
+    children: std::sync::Mutex<Vec<std::process::Child>>,
+    ready: std::sync::Condvar,
 }
 
-fn reap_by(mut child: std::process::Child, deadline: std::time::Instant) {
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return,
-            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(
-                deadline
-                    .saturating_duration_since(std::time::Instant::now())
-                    .min(std::time::Duration::from_millis(5)),
-            ),
-            _ => break,
+impl ProbeReaper {
+    pub(super) fn shared() -> std::io::Result<&'static Self> {
+        static REAPER: ProbeReaper = ProbeReaper {
+            children: std::sync::Mutex::new(Vec::new()),
+            ready: std::sync::Condvar::new(),
+        };
+        static STARTED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+        let mut started = STARTED.lock().unwrap_or_else(|e| e.into_inner());
+        if !*started {
+            std::thread::Builder::new()
+                .name("container-probe-reaper".into())
+                .spawn(|| REAPER.run())?;
+            *started = true;
+        }
+        Ok(&REAPER)
+    }
+
+    fn run(&self) {
+        let mut children = self.children.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            children = self
+                .ready
+                .wait_while(children, |v| v.is_empty())
+                .unwrap_or_else(|e| e.into_inner());
+            children.retain_mut(|child| !matches!(child.try_wait(), Ok(Some(_))));
+            if !children.is_empty() {
+                children = self
+                    .ready
+                    .wait_timeout(children, std::time::Duration::from_millis(25))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
         }
     }
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
+
+    pub(super) fn kill_and_reap_by(
+        &self,
+        mut child: std::process::Child,
+        deadline: std::time::Instant,
+    ) {
+        let _ = child.kill();
+        self.reap_by(child, deadline);
+    }
+
+    fn reap_by(&self, mut child: std::process::Child, deadline: std::time::Instant) {
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(
+                    deadline
+                        .saturating_duration_since(std::time::Instant::now())
+                        .min(std::time::Duration::from_millis(5)),
+                ),
+                _ => break,
+            }
+        }
+        self.children
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(child);
+        self.ready.notify_one();
+    }
 }
 
 /// Drain a piped child stream on a reader thread — the synchronous

@@ -13,6 +13,7 @@ mod trusted_path;
 // port and peer restrictions through the disposable guest's netsh CLI.
 mod firewall {
     pub(super) fn allow(port: u16, peers: &[String]) -> Result<(), String> {
+        crate::relay_protocol::validate_firewall_peers(port, peers)?;
         let netsh = crate::trusted_path::system32_exe("netsh.exe").ok_or("netsh.exe missing")?;
         let out = crate::container::engine::bounded_driver_output(
             &netsh,

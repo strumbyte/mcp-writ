@@ -555,9 +555,13 @@ fn discovery_grants_the_scanned_image_for_both_program_spellings() {
             relative.to_str().unwrap(),
             &opts,
         );
-        assert!(intents.iter().any(
-            |(_, apply)| matches!(apply, Some(WinApply::CarvedFile(path)) if path == &canonical)
-        ));
+        assert!(intents.iter().any(|(grant, apply)| matches!(
+            &grant.subject,
+            GrantSubject::FsPath {
+                access: FsAccess::Execute,
+                ..
+            }
+        ) && matches!(apply, Some(WinApply::CarvedFile(path)) if path == &canonical)));
     }
     let unscanned = SpawnOptions {
         discovery_grants: Some(Default::default()),
@@ -565,4 +569,134 @@ fn discovery_grants_the_scanned_image_for_both_program_spellings() {
     };
     let intents = grant_intents(&Policy::default(), Some(relative), "", &unscanned);
     assert!(intents.iter().any(|(_, apply)| matches!(apply, Some(WinApply::GrantPath { path, read_only: true }) if path == relative)));
+}
+
+#[test]
+fn bare_discovery_uses_the_pinned_path_image() {
+    if crate::testutil::run_in_isolated_test_process(
+        "warden::windows_sandbox::tests::bare_discovery_uses_the_pinned_path_image",
+    ) {
+        return;
+    }
+    let current = std::env::current_exe().unwrap();
+    let sibling = tempfile::Builder::new()
+        .prefix("rf09-image-")
+        .suffix(".exe")
+        .tempfile_in(current.parent().unwrap())
+        .unwrap()
+        .into_temp_path();
+    let fixture = tempfile::tempdir().unwrap();
+    let name = sibling.file_name().unwrap().to_str().unwrap();
+    let image = fixture.path().join(name);
+    let command = crate::trusted_path::system32_path("cmd.exe").unwrap();
+    std::fs::write(&sibling, b"controlled, inert application-directory fixture").unwrap();
+    std::fs::copy(&command, &image).unwrap();
+    let prior = std::env::var_os("PATH").unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(fixture.path().to_owned()).chain(std::env::split_paths(&prior)),
+    )
+    .unwrap();
+    // SAFETY: this test runs alone in a private Windows test process.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe { std::env::set_var("PATH", path) };
+    let canonical = image.canonicalize().unwrap();
+    assert_eq!(
+        crate::workload::resolve_command_path(name).unwrap(),
+        canonical
+    );
+    let mut scopes = crate::warden::DiscoveryGrants::default();
+    scopes.files.insert(canonical);
+    let opts = SpawnOptions {
+        discovery_grants: Some(scopes),
+        ..Default::default()
+    };
+    let mut grants = Vec::new();
+    let child = spawn_sandboxed(
+        &Policy::default(),
+        None,
+        name,
+        &["/d".into(), "/c".into(), "exit 23".into()],
+        &opts,
+        &mut grants,
+    )
+    .map_err(|e| e.to_string())
+    .unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(23));
+    assert!(
+        grants
+            .iter()
+            .any(|grant| grant.origin == GrantOrigin::Runtime
+                && matches!(
+                    grant.subject,
+                    GrantSubject::FsPath {
+                        access: FsAccess::Execute,
+                        ..
+                    }
+                )
+                && grant.state == ControlState::Verified)
+    );
+}
+
+#[test]
+fn access_check_abort_records_each_carved_grant() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let files = ["readable", "denied", "unreached"].map(|name| root.join(name));
+    let mut policy = Policy::default();
+    let mut scopes = crate::warden::DiscoveryGrants::default();
+    for (i, file) in files.iter().enumerate() {
+        std::fs::write(file, b"fixture").unwrap();
+        let packages = if i == 1 {
+            ""
+        } else {
+            "(A;;GR;;;AC)(A;;GR;;;S-1-15-2-2)"
+        };
+        crate::testutil::set_dacl_from_sddl(
+            file,
+            &format!("D:P(D;;WD;;;OW)(A;;FA;;;WD){packages}"),
+        );
+        policy.fs.read_only.push(file.to_str().unwrap().into());
+        scopes.files.insert(file.clone());
+    }
+    let opts = SpawnOptions {
+        discovery_grants: Some(scopes),
+        ..Default::default()
+    };
+    let cmd = crate::trusted_path::system32_path("cmd.exe").unwrap();
+    for (image, expected) in [
+        (
+            cmd,
+            [
+                ControlState::Verified,
+                ControlState::Failed,
+                ControlState::Skipped,
+            ],
+        ),
+        (root.join("missing.exe"), [ControlState::Skipped; 3]),
+    ] {
+        let mut grants = Vec::new();
+        assert!(
+            spawn_sandboxed(
+                &policy,
+                Some(&image),
+                image.to_str().unwrap(),
+                &[],
+                &opts,
+                &mut grants
+            )
+            .is_err()
+        );
+        for (path, expected) in files.iter().zip(expected) {
+            let grant = grants.iter().find(|grant| matches!(&grant.subject, GrantSubject::FsPath {path: p, access: FsAccess::Read} if p == path.to_str().unwrap())).unwrap();
+            assert_eq!(grant.state, expected, "{grant:?}");
+            let reason = grant.reason.as_ref().unwrap();
+            match expected {
+                ControlState::Skipped => assert!(reason.contains("did not run"), "{reason}"),
+                ControlState::Failed => {
+                    assert!(reason.contains(path.to_str().unwrap()), "{reason}")
+                }
+                _ => {}
+            }
+        }
+    }
 }

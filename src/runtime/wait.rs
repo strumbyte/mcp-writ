@@ -227,7 +227,17 @@ async fn settle_outcome(
         None if child.leader_has_exited().unwrap_or(false) => {
             // The deadline may have elapsed during the sweep of an already
             // exited leader. Reap it without discarding its original status.
-            match child.wait().await {
+            let natural_exit = child.wait_for_natural_exit().await;
+            #[cfg(not(target_os = "linux"))]
+            let crate::warden::NaturalExit::Exited(status) = natural_exit;
+            #[cfg(target_os = "linux")]
+            let status = match natural_exit {
+                crate::warden::NaturalExit::Exited(status) => status,
+                crate::warden::NaturalExit::SupervisionLost(reason) => {
+                    Err(std::io::Error::other(reason))
+                }
+            };
+            match status {
                 Ok(status) => Some(status),
                 Err(e) => {
                     return (
@@ -278,6 +288,11 @@ async fn settle_outcome(
             exit_code: Some(relay_code),
         },
     )
+}
+
+async fn settle_relay_exit(child: &mut RunningChild, relay_code: i32) -> (i32, LaunchOutcome) {
+    let settled = settled_exit_status(child).await;
+    settle_outcome(child, relay_code, settled).await
 }
 
 /// Resolve when the audit writer fails durably — the wake comes from
@@ -375,6 +390,9 @@ async fn finish_session(
         Err(error) => {
             let detail = match outcome.detail {
                 Some(detail) => format!("{detail}; {error}"),
+                None if outcome.status == "exited" => {
+                    format!("workload exited with code {code}; {error}")
+                }
                 None => error,
             };
             eprintln!("{detail}");
@@ -673,7 +691,12 @@ pub async fn wait_for_session_shutdown(
             .await
         }
     };
-    crate::runtime::launch::wait_for_retained_pins().await;
+    let producers = crate::runtime::launch::wait_for_deferred_cleanups().await;
+    let owners = crate::runtime::launch::wait_for_retained_pins().await;
+    if let Err(e) = producers.and(owners.map_err(str::to_owned)) {
+        eprintln!("cleanup drain failed: {e}");
+        std::process::exit(1);
+    }
     std::process::exit(code);
 }
 
@@ -694,9 +717,7 @@ async fn wait_interruptible(
             // Keep the interrupt monitored through the settle window —
             // the relay's win must not swallow a concurrent ctrl_c.
             tokio::select! {
-                settled = settled_exit_status(&mut child) => {
-                    let (code, outcome) =
-                        settle_outcome(&mut child, relay_code, settled).await;
+                (code, outcome) = settle_relay_exit(&mut child, relay_code) => {
                     child.quiesce_namespaced_proxy().await;
                     finish_session(child, &audit_logger, session, "auditor_closed", report, outcome, code).await
                 }
@@ -767,9 +788,7 @@ async fn wait_pid1_unix(
             // the relay's win must not swallow a concurrent SIGTERM/
             // SIGINT; they take the same forward-and-report path.
             tokio::select! {
-                settled = settled_exit_status(&mut child) => {
-                    let (code, outcome) =
-                        settle_outcome(&mut child, relay_code, settled).await;
+                (code, outcome) = settle_relay_exit(&mut child, relay_code) => {
                     child.quiesce_namespaced_proxy().await;
                     finish_session(child, &audit_logger, session, "auditor_closed", report, outcome, code).await
                 }

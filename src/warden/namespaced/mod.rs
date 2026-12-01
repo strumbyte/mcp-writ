@@ -56,6 +56,7 @@
 // note stating the invariant the block relies on.
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+mod custody;
 mod init;
 mod lifetime;
 pub(crate) use lifetime::NamespaceLifetime;
@@ -84,6 +85,9 @@ pub(crate) use stack::{ProxyConfig, ProxyStats, run_proxy};
 /// the normal CLI parse so they never appear in `--help`.
 pub(crate) const INIT_SUBCOMMAND: &str = "namespaced-init";
 pub(crate) const PROBE_SUBCOMMAND: &str = "namespaced-probe";
+
+pub(crate) const CUSTODY_SUBCOMMAND: &str = "namespaced-cleanup-owner";
+pub(crate) use custody::owner_entry;
 
 /// Entry point for the internal `namespaced-init` helper — never
 /// returns on success (it execs the workload).

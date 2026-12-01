@@ -42,6 +42,9 @@ use windows::core::HSTRING;
 use crate::error::{SandboxStage, WardenError};
 use crate::policy::Policy;
 
+mod recovery;
+pub use recovery::recover_host_appcontainers;
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants
 // ─────────────────────────────────────────────────────────────────────────────
@@ -645,6 +648,236 @@ fn revoke_granted_aces(
     result
 }
 
+/// Reopen an explicitly granted root for enumeration, checking its identity
+/// against the pinned ACL object before consuming any directory entries.
+fn open_verification_directory(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(path)
+}
+
+fn next_verification_entry(
+    dir: &std::fs::File,
+    buffer: &mut [u64],
+) -> std::io::Result<Option<std::ffi::OsString>> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Wdk::Storage::FileSystem::{
+        FILE_NAMES_INFORMATION, FileNamesInformation, NtQueryDirectoryFile,
+    };
+    use windows::Win32::Foundation::{RtlNtStatusToDosError, STATUS_NO_MORE_FILES};
+    use windows::Win32::System::IO::IO_STATUS_BLOCK;
+    loop {
+        let mut info = IO_STATUS_BLOCK::default();
+        // SAFETY: this synchronous handle owns the enumeration cursor. The
+        // aligned buffer outlives the call; its returned name is bounds checked.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            let status = NtQueryDirectoryFile(
+                HANDLE(dir.as_raw_handle()),
+                None,
+                None,
+                None,
+                &mut info,
+                buffer.as_mut_ptr().cast(),
+                size_of_val(buffer) as u32,
+                FileNamesInformation,
+                true,
+                None,
+                false,
+            );
+            if status == STATUS_NO_MORE_FILES {
+                return Ok(None);
+            }
+            if !status.is_ok() {
+                return Err(std::io::Error::from_raw_os_error(
+                    RtlNtStatusToDosError(status) as i32,
+                ));
+            }
+            let offset = std::mem::offset_of!(FILE_NAMES_INFORMATION, FileName);
+            if info.Information < offset || info.Information > size_of_val(buffer) {
+                return Err(std::io::Error::other("incomplete Windows directory entry"));
+            }
+            let entry = buffer.as_ptr().cast::<FILE_NAMES_INFORMATION>();
+            let bytes = (*entry).FileNameLength as usize;
+            if bytes == 0 || !bytes.is_multiple_of(2) || bytes > info.Information - offset {
+                return Err(std::io::Error::other(
+                    "invalid Windows directory entry length",
+                ));
+            }
+            let units = std::slice::from_raw_parts(
+                std::ptr::addr_of!((*entry).FileName).cast::<u16>(),
+                bytes / 2,
+            );
+            let name = std::ffi::OsString::from_wide(units);
+            if name == "." || name == ".." {
+                continue;
+            }
+            if Path::new(&name).file_name() != Some(name.as_os_str()) {
+                return Err(std::io::Error::other(
+                    "invalid Windows directory entry name",
+                ));
+            }
+            return Ok(Some(name));
+        }
+    }
+}
+
+fn open_verification_entry(
+    dir: &std::fs::File,
+    name: &std::ffi::OsStr,
+    enumerate: bool,
+) -> std::io::Result<std::fs::File> {
+    use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
+    use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use windows::Wdk::Storage::FileSystem::{
+        FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NtOpenFile,
+    };
+    use windows::Win32::Foundation::{RtlNtStatusToDosError, UNICODE_STRING};
+    use windows::Win32::Storage::FileSystem::READ_CONTROL;
+    use windows::Win32::System::IO::IO_STATUS_BLOCK;
+    let mut units: Vec<u16> = name.encode_wide().collect();
+    let len = u16::try_from(units.len() * 2).map_err(std::io::Error::other)?;
+    let name = UNICODE_STRING {
+        Length: len,
+        MaximumLength: len,
+        Buffer: windows::core::PWSTR(units.as_mut_ptr()),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: HANDLE(dir.as_raw_handle()),
+        ObjectName: &name,
+        ..Default::default()
+    };
+    let mut opened = HANDLE::default();
+    // SAFETY: the single name is relative to the live directory; the final
+    // reparse point is opened itself. All inputs outlive the native call.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        let status = NtOpenFile(
+            &mut opened,
+            READ_CONTROL.0
+                | FILE_READ_ATTRIBUTES
+                | SYNCHRONIZE
+                | if enumerate { FILE_LIST_DIRECTORY } else { 0 },
+            &attributes,
+            &mut IO_STATUS_BLOCK::default(),
+            (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0,
+            FILE_OPEN_REPARSE_POINT.0 | FILE_SYNCHRONOUS_IO_NONALERT.0,
+        );
+        if !status.is_ok() {
+            return Err(std::io::Error::from_raw_os_error(
+                RtlNtStatusToDosError(status) as i32,
+            ));
+        }
+        Ok(std::fs::File::from_raw_handle(opened.0))
+    }
+}
+
+/// Inspect each child's ACL relative to its pinned parent. A directory
+/// reparse point is inspected as an object and never traversed.
+fn verify_propagated_revoke(grant: &GrantedObject, sid: PSID) -> Result<(), String> {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Security::INHERITED_ACE;
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    if !grant.propagates || !grant.file.metadata().map_err(|e| e.to_string())?.is_dir() {
+        return Ok(());
+    }
+    let open_directory = |path: PathBuf,
+                          file: &std::fs::File,
+                          opened: std::io::Result<std::fs::File>|
+     -> Result<_, String> {
+        let dir = opened.map_err(|e| format!("open directory {}: {e}", path.display()))?;
+        if acl_object_identity(file).is_none_or(|id| acl_object_identity(&dir) != Some(id)) {
+            return Err(format!(
+                "directory identity changed during ACL cleanup: {}",
+                path.display()
+            ));
+        }
+        Ok((path, dir))
+    };
+    let root = crate::fspriv::real_path_of(&grant.file).map_err(|e| e.to_string())?;
+    let mut directories = vec![open_directory(
+        root.clone(),
+        &grant.file,
+        open_verification_directory(&root),
+    )?];
+    let mut buffer = vec![0_u64; 8192];
+    while let Some((parent, dir)) = directories.last() {
+        let Some(name) = next_verification_entry(dir, &mut buffer)
+            .map_err(|e| format!("enumerate {}: {e}", parent.display()))?
+        else {
+            directories.pop();
+            continue;
+        };
+        let path = parent.join(&name);
+        let file = match open_verification_entry(dir, &name, false) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("inspect {}: {e}", path.display())),
+        };
+        let md = file.metadata().map_err(|e| e.to_string())?;
+        let mut dacl = std::ptr::null_mut();
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: the handle pins this child. ACE pointers remain valid
+        // until the returned descriptor is freed after the inspection.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let inherited = unsafe {
+            GetSecurityInfo(
+                HANDLE(file.as_raw_handle()),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(&mut dacl),
+                None,
+                Some(&mut sd),
+            )
+            .ok()
+            .map_err(|e| format!("inspect DACL {}: {e}", path.display()))?;
+            let found =
+                (0..dacl.as_ref().map_or(0, |acl| acl.AceCount)).try_fold(false, |found, i| {
+                    let mut ace = std::ptr::null_mut();
+                    GetAce(dacl, u32::from(i), &mut ace)?;
+                    Ok::<_, windows::core::Error>(
+                        found
+                            || ((*(ace as *const ACE_HEADER)).AceFlags & INHERITED_ACE.0 as u8
+                                != 0
+                                && ace_names_sid(ace, sid)),
+                    )
+                });
+            LocalFree(Some(HLOCAL(sd.0)));
+            found.map_err(|e| e.to_string())?
+        };
+        if inherited {
+            return Err(format!(
+                "{} retains the inherited AppContainer ACE",
+                path.display()
+            ));
+        }
+        if md.is_dir() && md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
+            let directory = open_directory(path, &file, open_verification_entry(dir, &name, true))?;
+            if directory
+                .1
+                .metadata()
+                .map_err(|e| e.to_string())?
+                .file_attributes()
+                & FILE_ATTRIBUTE_REPARSE_POINT.0
+                != 0
+            {
+                return Err(format!(
+                    "directory became a reparse point during ACL cleanup: {}",
+                    directory.0.display()
+                ));
+            }
+            directories.push(directory);
+        }
+    }
+    Ok(())
+}
+
 /// Windows AppContainer sandbox (regular AppContainer by default; LPAC when
 /// `MCP_WRIT_WINDOWS_LPAC=1` — see `windows_sandbox.rs`).
 ///
@@ -674,13 +907,75 @@ pub struct AppContainerSandbox {
     /// Preserve reverse grant order for teardown while deduplicating another
     /// spelling or hard link to an already pinned object in constant time.
     grant_indices: std::collections::HashMap<(u64, u64), usize>,
+    /// Discovery targets on which only the existing permissions can be used.
+    /// The suspended child's token must be able to open the pinned object.
+    existing_access: Vec<ExistingAccess>,
+    runtime_image: Option<std::fs::File>,
+}
+
+/// Ask the kernel whether the suspended process's image section came from
+/// this FILE_EXECUTE handle. A path string could already name another file.
+fn verify_process_image(process: HANDLE, expected: &std::fs::File) -> std::io::Result<()> {
+    use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessImageFileMapping};
+    use windows::Win32::Foundation::RtlNtStatusToDosError;
+    let mut file = HANDLE(expected.as_raw_handle());
+    // SAFETY: ProcessImageFileMapping consumes the live input file handle.
+    // The process is still suspended and both handles live through the query.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        let status = NtQueryInformationProcess(
+            process,
+            ProcessImageFileMapping,
+            (&mut file as *mut HANDLE).cast(),
+            size_of::<HANDLE>() as u32,
+            std::ptr::null_mut(),
+        );
+        if status.is_ok() {
+            Ok(())
+        } else {
+            Err(std::io::Error::from_raw_os_error(
+                RtlNtStatusToDosError(status) as i32,
+            ))
+        }
+    }
+}
+
+struct ExistingAccess {
+    path: PathBuf,
+    file: std::fs::File,
+    required: u32,
+    checked: Option<Result<(), String>>,
+}
+
+impl ExistingAccess {
+    /// Called only on the dedicated thread impersonating the launch token.
+    fn verify(&self) -> Result<(), WardenError> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+
+        let error = |detail| WardenError::sandbox_setup(SandboxStage::Apply, detail);
+        let path = self.path.display();
+        let checked = std::fs::OpenOptions::new()
+            .access_mode(self.required)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(&self.path)
+            .map_err(|e| error(format!("AppContainer access to '{path}': {e}")))?;
+        let identity = acl_object_identity(&self.file)
+            .ok_or_else(|| error(format!("cannot identify pinned discovery grant '{path}'")))?;
+        if acl_object_identity(&checked) != Some(identity) {
+            return Err(error(format!(
+                "discovery grant '{path}' changed before launch"
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
 enum GrantTarget {
     PolicyPath,
     Traverse,
-    CarvedFile,
+    CarvedFile { executable: bool },
     ScannedDirectory,
 }
 
@@ -700,6 +995,12 @@ impl AppContainerSandbox {
     /// Only profiles this call actually creates are ever cleaned up
     /// (on Drop).
     pub fn new(name: &str) -> Result<Self, WardenError> {
+        super::cleanup_executor::prepare().map_err(|e| {
+            WardenError::sandbox_setup(
+                SandboxStage::Prepare,
+                format!("prepare Windows cleanup: {e}"),
+            )
+        })?;
         // `mcp-writ-` + name + `-` + 12 hex chars must stay under the
         // documented 50-char AppContainer name bound. The suffix takes
         // the UUIDv7's final hex chars — its random bits, not the
@@ -760,6 +1061,8 @@ impl AppContainerSandbox {
             is_lpac: lpac_enabled(),
             granted_objects: Vec::new(),
             grant_indices: Default::default(),
+            existing_access: Vec::new(),
+            runtime_image: None,
         })
     }
 
@@ -814,11 +1117,15 @@ impl AppContainerSandbox {
         .map(|_| ())
     }
 
-    pub(super) fn grant_carved_file(&mut self, path: &Path) -> Result<bool, WardenError> {
+    pub(super) fn grant_carved_file(
+        &mut self,
+        path: &Path,
+        executable: bool,
+    ) -> Result<bool, WardenError> {
         self.grant_access(
             path,
             GENERIC_READ | GENERIC_EXECUTE,
-            GrantTarget::CarvedFile,
+            GrantTarget::CarvedFile { executable },
         )
     }
 
@@ -911,8 +1218,19 @@ impl AppContainerSandbox {
             }
         }
         if !writable_acl {
-            // The pinned object passed the discovery checks. No ACL write
-            // was attempted; effective access remains the OS's decision.
+            let required = match target {
+                GrantTarget::CarvedFile { executable: true } => {
+                    GENERIC_READ | windows::Win32::Storage::FileSystem::FILE_EXECUTE.0
+                }
+                GrantTarget::CarvedFile { executable: false } => GENERIC_READ,
+                _ => access_mask,
+            };
+            self.existing_access.push(ExistingAccess {
+                path: path.to_owned(),
+                file,
+                required,
+                checked: None,
+            });
             return Ok(false);
         }
         let identity = acl_object_identity(&file).ok_or_else(|| {
@@ -1072,40 +1390,117 @@ impl AppContainerSandbox {
         Ok(true)
     }
 
-    /// Acquire the cross-process lock once for the entire teardown. The
-    /// wait is bounded; time spent actually restoring a large subtree cannot
-    /// exhaust a later grant's allowance. Failed objects remain pinned so a
-    /// caller receiving an error (and the Drop fallback) can retry.
+    /// Serialize each object's read/modify/write separately so other launches
+    /// can make progress between grants. Failed and unvisited objects stay
+    /// pinned for a retry, including when the mutex wait expires.
     pub(super) fn revoke_filesystem_grants(&mut self) -> Result<(), String> {
         self.revoke_filesystem_grants_with_timeout(ACL_REVOKE_LOCK_TIMEOUT_MS)
     }
 
+    pub(super) fn bind_runtime_image(&mut self, path: &Path) -> Result<(), WardenError> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_EXECUTE;
+        self.runtime_image = Some(
+            std::fs::OpenOptions::new()
+                .access_mode(FILE_EXECUTE.0 | FILE_READ_ATTRIBUTES)
+                .share_mode(FILE_SHARE_READ.0)
+                .open(path)
+                .map_err(|e| {
+                    WardenError::sandbox_setup(
+                        SandboxStage::Apply,
+                        format!("pin discovery image '{}': {e}", path.display()),
+                    )
+                })?,
+        );
+        Ok(())
+    }
+
+    pub(super) fn existing_access_results(
+        &self,
+    ) -> impl Iterator<Item = Option<&Result<(), String>>> {
+        self.existing_access
+            .iter()
+            .map(|target| target.checked.as_ref())
+    }
+
+    /// Use the actual launch token (including LPAC and capabilities) to
+    /// open every required object for which WRITE_DAC was unavailable.
+    pub(super) fn check_existing_access(&mut self, process: HANDLE) -> Result<(), WardenError> {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        use windows::Win32::Security::{ImpersonateLoggedOnUser, TOKEN_DUPLICATE, TOKEN_QUERY};
+        use windows::Win32::System::Threading::OpenProcessToken;
+
+        let image = self.runtime_image.take();
+        if let Some(image) = &image {
+            verify_process_image(process, image).map_err(|e| {
+                WardenError::sandbox_setup(
+                    SandboxStage::Apply,
+                    format!("verify suspended discovery image: {e}"),
+                )
+            })?;
+        }
+        let targets = &mut self.existing_access;
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let error = |detail| WardenError::sandbox_setup(SandboxStage::Apply, detail);
+        let mut token = HANDLE::default();
+        // SAFETY: process is the suspended child, and the owned handle closes
+        // the token after the verification thread terminates.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let token = unsafe {
+            OpenProcessToken(process, TOKEN_DUPLICATE | TOKEN_QUERY, &mut token)
+                .map_err(|e| error(format!("open suspended AppContainer token: {e}")))?;
+            OwnedHandle::from_raw_handle(token.0)
+        };
+        std::thread::scope(|scope| {
+            let worker = std::thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    // SAFETY: only this fresh thread impersonates. Its termination
+                    // discards its token, including on error or unwinding.
+                    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+                    unsafe { ImpersonateLoggedOnUser(HANDLE(token.as_raw_handle())) }
+                        .map_err(|e| error(format!("use suspended AppContainer token: {e}")))?;
+                    for target in targets {
+                        let result = target.verify();
+                        target.checked =
+                            Some(result.as_ref().map(|_| ()).map_err(ToString::to_string));
+                        result?;
+                    }
+                    Ok(())
+                })
+                .map_err(|e| error(format!("start AppContainer access check: {e}")))?;
+            worker
+                .join()
+                .map_err(|_| error("AppContainer access check stopped".to_owned()))?
+        })
+    }
+
     pub(super) fn delete_profile(&mut self) -> Result<(), String> {
         if !self.profile_deleted {
-            // Safety: this sandbox owns the uniquely named profile.
-            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-            unsafe { DeleteAppContainerProfile(&HSTRING::from(&self.profile_name)) }
-                .map_err(|e| format!("DeleteAppContainerProfile('{}'): {e}", self.profile_name))?;
+            delete_owned_profile(&self.profile_name)?;
             self.profile_deleted = true;
         }
         Ok(())
     }
 
+    fn take_profile_owner(&mut self) -> DeferredProfile {
+        DeferredProfile {
+            name: std::mem::take(&mut self.profile_name),
+            sid: std::mem::take(&mut self.container_sid),
+            grants: std::mem::take(&mut self.granted_objects),
+        }
+    }
+
+    /// Transfer the profile to an owner that is already waiting for a
+    /// suspended process. Keep the access-check results here for its report.
+    pub(super) fn take_deferred_cleanup(&mut self) -> impl FnOnce() + Send + 'static {
+        let owner = self.take_profile_owner();
+        move || owner.finish(None)
+    }
+
     fn revoke_filesystem_grants_with_timeout(&mut self, timeout_ms: u32) -> Result<(), String> {
-        if self.granted_objects.is_empty() {
-            return Ok(());
-        }
-        let lock = lock_acl_with_timeout(timeout_ms)?;
-        let mut remaining = Vec::new();
-        let mut errors = Vec::new();
-        while let Some(grant) = self.granted_objects.pop() {
-            if let Err(e) = revoke_granted_aces(&grant, self.container_sid, &lock) {
-                errors.push(format!("{}: {e}", grant.path.display()));
-                remaining.push(grant);
-            }
-        }
-        remaining.reverse();
-        self.granted_objects = remaining;
+        let result = revoke_objects(&mut self.granted_objects, self.container_sid, timeout_ms);
         self.grant_indices.clear();
         self.grant_indices.extend(
             self.granted_objects
@@ -1113,11 +1508,7 @@ impl AppContainerSandbox {
                 .enumerate()
                 .map(|(i, g)| (g.identity, i)),
         );
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors.join(", "))
-        }
+        result
     }
 
     /// Enable loopback network access for the AppContainer.
@@ -1201,18 +1592,143 @@ impl AppContainerSandbox {
     }
 }
 
-impl Drop for AppContainerSandbox {
-    fn drop(&mut self) {
-        if let Err(e) = self.revoke_filesystem_grants() {
-            tracing::error!(
-                "AppContainer '{}' ACL cleanup failed: {e}",
-                self.profile_name
+fn revoke_objects(
+    grants: &mut Vec<GrantedObject>,
+    sid: PSID,
+    timeout_ms: u32,
+) -> Result<(), String> {
+    let mut revoked = vec![false; grants.len()];
+    let mut errors = Vec::new();
+    for (grant, removed) in grants.iter().zip(&mut revoked).rev() {
+        let lock = match lock_acl_with_timeout(timeout_ms) {
+            Ok(lock) => lock,
+            Err(e) => {
+                errors.push(format!("{}: {e}", grant.path.display()));
+                break;
+            }
+        };
+        match revoke_granted_aces(grant, sid, &lock) {
+            Ok(()) => *removed = true,
+            Err(e) => {
+                errors.push(format!("{}: {e}", grant.path.display()));
+            }
+        }
+    }
+    // An overlapping explicit grant may legitimately supply inherited ACEs
+    // below another grant. Verify only after removing all own explicit ACEs.
+    let mut revoked = revoked.into_iter();
+    grants.retain(|grant| {
+        if !revoked.next().expect("one revoke result per grant") {
+            return true;
+        }
+        if let Err(e) = verify_propagated_revoke(grant, sid) {
+            errors.push(format!("{}: {e}", grant.path.display()));
+            return true;
+        }
+        false
+    });
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join(", "))
+    }
+}
+
+/// Owns the original allocation and pinned objects after synchronous cleanup
+/// encounters an obstruction. Only the cleanup worker can access them.
+struct DeferredProfile {
+    name: String,
+    sid: PSID,
+    grants: Vec<GrantedObject>,
+}
+
+// SAFETY: the SID is uniquely owned, immutable, and has no thread affinity.
+// nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+unsafe impl Send for DeferredProfile {}
+
+fn delete_owned_profile(name: &str) -> Result<(), String> {
+    // Windows also returns success for a profile that is already absent.
+    // Every failure leaves its status undetermined and requires another try.
+    // SAFETY: the name identifies this launch's uniquely owned profile.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe { DeleteAppContainerProfile(&HSTRING::from(name)) }
+        .map_err(|e| format!("DeleteAppContainerProfile('{name}'): {e}"))
+}
+
+impl DeferredProfile {
+    fn release_or_defer(self, foreground_wait: std::time::Duration) {
+        let label = self.name.clone();
+        let (first, observed) = std::sync::mpsc::channel();
+        super::cleanup_executor::defer_windows_cleanup(move || self.finish(Some(first)));
+        if matches!(
+            observed.recv_timeout(foreground_wait),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ) {
+            tracing::warn!(
+                "AppContainer '{label}' cleanup still pending after {foreground_wait:?}"
             );
         }
+    }
 
-        if let Err(e) = self.delete_profile() {
-            tracing::warn!("{e}");
+    fn finish(mut self, mut receipt: Option<std::sync::mpsc::Sender<()>>) {
+        let mut previous = None;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut storage_error = None;
+        loop {
+            let result = revoke_objects(&mut self.grants, self.sid, 250)
+                .and_then(|()| delete_owned_profile(&self.name));
+            let Err(error) = result else { break };
+            if previous.as_ref() != Some(&error) {
+                tracing::error!("AppContainer '{}' cleanup deferred: {error}", self.name);
+                previous = Some(error);
+            }
+            // A reported failure returns control to the caller. This worker
+            // and its exit registration retain the SID and remaining grants.
+            drop(receipt.take());
+            if std::time::Instant::now() >= deadline && recovery::host_cli() {
+                match recovery::record(&self) {
+                    Ok(path) => {
+                        eprintln!(
+                            "AppContainer '{}' cleanup is unresolved and recorded for the next host invocation in {}",
+                            self.name,
+                            path.display()
+                        );
+                        super::cleanup_executor::record_durable_recovery();
+                        break;
+                    }
+                    Err(e) => {
+                        let error = e.to_string();
+                        if storage_error.as_ref() != Some(&error) {
+                            eprintln!(
+                                "AppContainer '{}' cleanup must stay in this process: {error}",
+                                self.name
+                            );
+                            storage_error = Some(error);
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
         }
+        // SAFETY: the creator transferred its unique profile name and SID.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            let _ = FreeSid(self.sid);
+        }
+    }
+}
+
+impl Drop for AppContainerSandbox {
+    fn drop(&mut self) {
+        if self.container_sid.0.is_null() {
+            return;
+        }
+        if !self.profile_deleted || !self.granted_objects.is_empty() {
+            self.take_profile_owner()
+                .release_or_defer(std::time::Duration::from_secs(5));
+            return;
+        }
+
         // Safety: FreeSid releases the SID allocated by CreateAppContainerProfile.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe {
@@ -1227,6 +1743,385 @@ impl Drop for AppContainerSandbox {
 mod tests {
     use super::*;
     use crate::policy::default_policy;
+
+    #[test]
+    fn discovery_checks_existing_permissions_before_resuming_workload() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().canonicalize().unwrap();
+        let command = crate::trusted_path::system32_path("cmd.exe").unwrap();
+        for (name, extra_ace, execute, expected) in [
+            ("readable", "(A;;GR;;;AC)", false, true),
+            ("read-only-exec", "(A;;GR;;;AC)", true, false),
+            ("executable", "(A;;GRGX;;;AC)", true, true),
+            ("host-only", "", false, false),
+        ] {
+            let path = root.join(name);
+            std::fs::write(&path, b"dependency").unwrap();
+            // OW removes the owner's implicit WRITE_DAC while retaining
+            // ordinary host access (including DELETE for fixture cleanup).
+            crate::testutil::set_dacl_from_sddl(
+                &path,
+                &format!("D:P(D;;WD;;;OW)(A;;FA;;;WD){extra_ace}"),
+            );
+            let mut sandbox = AppContainerSandbox::new("existing-access").unwrap();
+            sandbox.is_lpac = false;
+            let _ = sandbox.grant_traverse(&root);
+            assert!(!sandbox.grant_carved_file(&path, execute).unwrap());
+            let result = sandbox.spawn(
+                Some(&command),
+                command.to_str().unwrap(),
+                &["/d".into(), "/c".into(), "exit 0".into()],
+                &Default::default(),
+            );
+            if expected {
+                let child = result.map_err(|e| e.to_string()).unwrap();
+                assert!(child.wait().unwrap().success());
+            } else {
+                let err = result.err().expect("host-only dependency must stop launch");
+                assert_eq!(err.stage.label(), "grant-application");
+                assert!(err.to_string().contains(name), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn teardown_preserves_unverified_propagation_for_retry() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let branch = root.join("held");
+        std::fs::create_dir(&branch).unwrap();
+        let child = branch.join("child");
+        std::fs::write(&child, b"owned fixture").unwrap();
+        let mut sandbox = AppContainerSandbox::new("propagation-check").unwrap();
+        sandbox.grant_path(&root, true).unwrap();
+        let grant = &sandbox.granted_objects[0];
+        let sid = owned_sid_bytes(sandbox.container_sid);
+        assert!(acl_has_sid_bytes(&child, &sid));
+        assert!(verify_propagated_revoke(grant, sandbox.container_sid).is_err());
+        let held = std::fs::OpenOptions::new()
+            .access_mode(FILE_LIST_DIRECTORY)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(&branch)
+            .unwrap();
+        let mut sizes = Vec::new();
+        for _ in 0..4 {
+            let error = sandbox.revoke_filesystem_grants().unwrap_err();
+            assert!(error.contains(branch.to_string_lossy().as_ref()), "{error}");
+            assert!(!acl_has_sid_bytes(&root, &sid));
+            assert_eq!(sandbox.granted_objects.len(), 1);
+            sizes.push(acl_sizes(&sandbox.granted_objects[0].file));
+        }
+        drop(held);
+        assert!(
+            acl_has_sid_bytes(&child, &sid),
+            "exclusive branch did not retain the inherited ACE"
+        );
+        sandbox.revoke_filesystem_grants().unwrap();
+        assert!(!acl_has_sid_bytes(&child, &sid));
+        assert!(sandbox.granted_objects.is_empty());
+        eprintln!("Root ACL (size, bytes in use) over blocked retries: {sizes:?}");
+        assert!(sizes.windows(2).all(|pairs| pairs[0] == pairs[1]));
+    }
+
+    fn acl_sizes(file: &std::fs::File) -> (u16, u32) {
+        use windows::Win32::Security::{
+            ACL_SIZE_INFORMATION, AclSizeInformation, GetAclInformation,
+        };
+        let mut dacl = std::ptr::null_mut();
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: the returned descriptor owns the ACL until LocalFree; size
+        // information is copied out into the initialized structure.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            GetSecurityInfo(
+                HANDLE(file.as_raw_handle()),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(&mut dacl),
+                None,
+                Some(&mut sd),
+            )
+            .ok()
+            .unwrap();
+            let mut info = ACL_SIZE_INFORMATION::default();
+            GetAclInformation(
+                dacl,
+                (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
+                size_of_val(&info) as u32,
+                AclSizeInformation,
+            )
+            .unwrap();
+            let sizes = ((*dacl).AclSize, info.AclBytesInUse);
+            LocalFree(Some(HLOCAL(sd.0)));
+            sizes
+        }
+    }
+
+    #[test]
+    fn kernel_checks_the_actual_process_image_object() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_EXECUTE;
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        let open_image = |path| {
+            std::fs::OpenOptions::new()
+                .access_mode(FILE_EXECUTE.0)
+                .share_mode(FILE_SHARE_READ.0)
+                .open(path)
+                .unwrap()
+        };
+        let image = open_image(std::env::current_exe().unwrap());
+        let other = open_image(crate::trusted_path::system32_path("cmd.exe").unwrap());
+        // SAFETY: GetCurrentProcess returns a process-lifetime pseudo handle.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let process = unsafe { GetCurrentProcess() };
+        verify_process_image(process, &image).unwrap();
+        assert!(verify_process_image(process, &other).is_err());
+    }
+
+    #[test]
+    fn read_only_runtime_image_requires_execute_before_resume() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let image = root.join("runtime.exe");
+        std::fs::copy(
+            crate::trusted_path::system32_path("cmd.exe").unwrap(),
+            &image,
+        )
+        .unwrap();
+        crate::testutil::set_dacl_from_sddl(&image, "D:P(D;;WD;;;OW)(A;;FA;;;WD)(A;;GR;;;AC)");
+        let mut sandbox = AppContainerSandbox::new("runtime-image-access").unwrap();
+        sandbox.is_lpac = false;
+        sandbox.grant_traverse(&root).unwrap();
+        assert!(!sandbox.grant_carved_file(&image, true).unwrap());
+        let error = sandbox
+            .spawn(
+                Some(&image),
+                image.to_str().unwrap(),
+                &["/d".into(), "/c".into(), "exit 0".into()],
+                &Default::default(),
+            )
+            .err()
+            .expect("read-only AppContainer image must not resume");
+        eprintln!(
+            "Read-only image refused at {}: {error}",
+            error.stage.label()
+        );
+        assert!(matches!(
+            error.stage.label(),
+            "grant-application" | "create-process"
+        ));
+    }
+
+    #[test]
+    fn overlapping_roots_revoke_before_verifying_inherited_aces() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let nested = root.join("inner");
+        std::fs::create_dir(&nested).unwrap();
+        let file = nested.join("data");
+        std::fs::write(&file, b"fixture").unwrap();
+        let mut sandbox = AppContainerSandbox::new("overlap-revoke").unwrap();
+        let sid = owned_sid_bytes(sandbox.container_sid);
+        sandbox.grant_path(&root, true).unwrap();
+        sandbox.grant_path(&nested, false).unwrap();
+        assert!(acl_has_sid_bytes(&file, &sid));
+        sandbox.revoke_filesystem_grants().unwrap();
+        for path in [&root, &nested, &file] {
+            assert!(!acl_has_sid_bytes(path, &sid));
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_startup_keeps_profile_until_grants_can_be_verified() {
+        if crate::testutil::run_in_isolated_test_process(
+            "warden::windows_profile::tests::failed_startup_keeps_profile_until_grants_can_be_verified",
+        ) {
+            return;
+        }
+        recover_host_appcontainers();
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap().join("granted");
+        std::fs::create_dir(&root).unwrap();
+        let blocked = root.join("unreadable-acl");
+        std::fs::write(&blocked, b"fixture").unwrap();
+        let mut sandbox = AppContainerSandbox::new("startup-retry").unwrap();
+        let package = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
+            .join("Packages")
+            .join(&sandbox.profile_name);
+        assert!(package.is_dir());
+        let sid = owned_sid_bytes(sandbox.container_sid);
+        sandbox.grant_path(&root, true).unwrap();
+        crate::testutil::set_dacl_from_sddl(&blocked, "D:P(D;;RC;;;OW)(A;;FA;;;WD)");
+        let absent = root.join("missing.exe");
+        assert!(
+            sandbox
+                .spawn(
+                    Some(&absent),
+                    absent.to_str().unwrap(),
+                    &[],
+                    &Default::default()
+                )
+                .is_err()
+        );
+        drop(sandbox);
+        assert!(package.is_dir(), "profile must survive failed verification");
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(12),
+            super::super::cleanup_executor::wait_for_exit_owners(),
+        )
+        .await
+        .expect("bounded ACL exit drain");
+        assert!(outcome.unwrap_err().contains("durably recorded"));
+        assert!(
+            package.is_dir(),
+            "the inaccessible child has not been verified"
+        );
+        std::fs::remove_file(blocked).unwrap();
+        let moved = root.with_file_name("renamed");
+        std::fs::rename(&root, &moved).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        recover_host_appcontainers();
+        assert!(!package.try_exists().unwrap());
+        assert!(!acl_has_sid_bytes(&moved, &sid));
+    }
+
+    #[test]
+    fn profile_storage_obstruction_can_be_retried_after_release() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let mut sandbox = AppContainerSandbox::new("profile-delete-retry").unwrap();
+        let package = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
+            .join("Packages")
+            .join(&sandbox.profile_name);
+        let name = sandbox.profile_name.clone();
+        let held = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .share_mode(0)
+            .open(package.join("cleanup-fixture.txt"))
+            .unwrap();
+        let first = sandbox.delete_profile();
+        eprintln!(
+            "Profile deletion with storage held: {first:?}, exists={:?}",
+            package.try_exists()
+        );
+        if first.is_err() {
+            assert!(!sandbox.profile_deleted);
+            drop(sandbox);
+            assert!(package.is_dir());
+            drop(held);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            while package.try_exists().unwrap() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "profile deletion did not recover"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        } else {
+            drop(held);
+            drop(sandbox);
+            assert!(
+                !package.exists(),
+                "successful deletion left the profile storage behind"
+            );
+        }
+        delete_owned_profile(&name).unwrap();
+    }
+
+    #[test]
+    fn bounded_foreground_wait_keeps_the_blocked_profile_and_its_grant() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut sandbox = AppContainerSandbox::new("profile-foreground-bound").unwrap();
+        let package = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
+            .join("Packages")
+            .join(&sandbox.profile_name);
+        let sid = owned_sid_bytes(sandbox.container_sid);
+        sandbox.grant_path(directory.path(), true).unwrap();
+        let lock = lock_acl_with_timeout(ACL_LOCK_WAIT_TIMEOUT_MS).unwrap();
+        let started = std::time::Instant::now();
+        sandbox
+            .take_profile_owner()
+            .release_or_defer(std::time::Duration::from_millis(40));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(package.is_dir());
+        assert!(acl_has_sid_bytes(directory.path(), &sid));
+        drop(lock);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while package.try_exists().unwrap() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        assert!(!acl_has_sid_bytes(directory.path(), &sid));
+    }
+
+    #[test]
+    fn revoke_verifies_directory_while_share_compatible_writer_is_open() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let subdir = root.join("writer");
+        std::fs::create_dir(&subdir).unwrap();
+        let child = subdir.join("data");
+        std::fs::write(&child, b"owned fixture").unwrap();
+        let mut sandbox = AppContainerSandbox::new("verify-writer").unwrap();
+        let sid = owned_sid_bytes(sandbox.container_sid);
+        sandbox.grant_path(&root, true).unwrap();
+        assert!(acl_has_sid_bytes(&child, &sid));
+        let grant = &sandbox.granted_objects[0];
+        let check = GrantedObject {
+            file: grant.file.try_clone().unwrap(),
+            path: grant.path.clone(),
+            identity: grant.identity,
+            propagates: true,
+        };
+        let open_writer = |path, access| {
+            std::fs::OpenOptions::new()
+                .access_mode(access)
+                .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+                .open(path)
+                .unwrap()
+        };
+        let _child_writer = open_writer(&subdir, FILE_WRITE_DATA);
+        sandbox.revoke_filesystem_grants().unwrap();
+        assert!(!acl_has_sid_bytes(&child, &sid));
+        assert!(sandbox.granted_objects.is_empty());
+        // Windows propagation may skip descendants while the root or a
+        // descendant is open for DELETE. The verification cursor can
+        // inspect both handles and must accept the already-clean subtree.
+        let _root_writer = open_writer(&root, FILE_WRITE_DATA | DELETE);
+        let _delete_writer = open_writer(&subdir, FILE_WRITE_DATA | DELETE);
+        verify_propagated_revoke(&check, sandbox.container_sid).unwrap();
+    }
+
+    #[test]
+    fn verifier_directory_handle_allows_other_profiles_to_propagate() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let subdir = root.join("held");
+        std::fs::create_dir(&subdir).unwrap();
+        let file = subdir.join("data");
+        std::fs::write(&file, b"fixture").unwrap();
+        let mut a = AppContainerSandbox::new("verify-share-a").unwrap();
+        let mut b = AppContainerSandbox::new("verify-share-b").unwrap();
+        a.grant_path(&root, true).unwrap();
+        let _held = open_verification_directory(&subdir).unwrap();
+        b.grant_path(&root, true).unwrap();
+        let sid = owned_sid_bytes(b.container_sid);
+        for path in [&subdir, &file] {
+            assert!(
+                acl_has_sid_bytes(path, &sid),
+                "missing inherited ACE at {}",
+                path.display()
+            );
+        }
+        b.revoke_filesystem_grants().unwrap();
+    }
 
     /// A unique directory under TEMP for DACL-grant tests. Tests run in
     /// parallel, and granting TEMP itself would let one test's Drop
@@ -1246,8 +2141,16 @@ mod tests {
         let file = root.join("file");
         std::fs::create_dir(&directory).unwrap();
         std::fs::write(&file, b"contents").unwrap();
+        let metadata_only = "D:P(D;;WD;;;OW)(A;;FA;;;WD)";
+        crate::testutil::set_dacl_from_sddl(&directory, metadata_only);
+        assert_eq!(
+            open_acl_object(&directory, false, true)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(5)
+        );
         let mut sandbox = AppContainerSandbox::new("carved-types").unwrap();
-        assert!(sandbox.grant_carved_file(&directory).is_err());
+        assert!(sandbox.grant_carved_file(&directory, false).is_err());
         assert!(sandbox.grant_directory_list(&file).is_err());
 
         let junction = root.join("junction");
@@ -1257,9 +2160,10 @@ mod tests {
         }
         assert!(sandbox.grant_directory_list(&junction).is_err());
         std::fs::write(directory.join("other.txt"), b"other").unwrap();
+        crate::testutil::set_dacl_from_sddl(&directory.join("other.txt"), metadata_only);
         assert!(
             sandbox
-                .grant_carved_file(&junction.join("other.txt"))
+                .grant_carved_file(&junction.join("other.txt"), false)
                 .is_err()
         );
         assert!(sandbox.granted_objects.is_empty());

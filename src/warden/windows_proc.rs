@@ -6,8 +6,12 @@
 //! Drop). The call order is fixed: pipes → attribute list → `CREATE_SUSPENDED`
 //! → Job assign → `ResumeThread`.
 
+mod history;
+
 use std::ffi::c_void;
+use std::mem::size_of_val;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 
 use windows::Win32::Foundation::{
@@ -23,7 +27,7 @@ use windows::Win32::System::JobObjects::{
 };
 use windows::Win32::System::Threading::{
     CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, GetProcessId, INFINITE,
+    EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, GetProcessId,
     InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
     ResumeThread, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess, UpdateProcThreadAttribute,
     WaitForSingleObject,
@@ -139,7 +143,7 @@ impl AppContainerSandbox {
     /// verified path differs from the caller's `argv[0]` spelling; the
     /// command line's first token always keeps `command`.
     pub(super) fn spawn(
-        &self,
+        &mut self,
         program: Option<&Path>,
         command: &str,
         args: &[String],
@@ -147,6 +151,40 @@ impl AppContainerSandbox {
     ) -> Result<WindowsChild, WinSpawnError> {
         spawn_inner(Some(self), None, program, command, args, Some(opts))
     }
+}
+
+/// Retain the original process object until Windows confirms termination.
+fn terminate_suspended_child<F: FnOnce() + Send + 'static>(
+    process: OwnedHandle,
+    take_cleanup: impl FnOnce() -> F,
+) -> std::io::Result<()> {
+    fn terminate_and_wait(process: &OwnedHandle) -> std::io::Result<()> {
+        let handle = HANDLE(process.as_raw_handle());
+        // SAFETY: the original CreateProcess handle is owned for both calls.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            if WaitForSingleObject(handle, 0) == WAIT_OBJECT_0 {
+                return Ok(());
+            }
+            TerminateProcess(handle, 1).map_err(win32_to_io)?;
+            match WaitForSingleObject(handle, 5_000) {
+                WAIT_OBJECT_0 => Ok(()),
+                WAIT_TIMEOUT => Err(std::io::ErrorKind::TimedOut.into()),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        }
+    }
+    if let Err(error) = terminate_and_wait(&process) {
+        let cleanup = take_cleanup();
+        super::cleanup_executor::defer_windows_cleanup(move || {
+            while terminate_and_wait(&process).is_err() {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+            cleanup();
+        });
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Spawn a process inside a PSEC security environment — the
@@ -193,7 +231,7 @@ pub(super) fn spawn_unsandboxed(
 /// constructed child (suspended process, Job, pipes) is always torn
 /// down before `Err` returns.
 fn spawn_inner(
-    sandbox: Option<&AppContainerSandbox>,
+    sandbox: Option<&mut AppContainerSandbox>,
     security_env: Option<HANDLE>,
     program: Option<&Path>,
     command: &str,
@@ -224,8 +262,10 @@ fn spawn_inner(
 
     // Build SECURITY_CAPABILITIES
     let mut cap_attrs = Vec::new();
-    let sec_caps = sandbox.map(|s| s.build_security_capabilities(&mut cap_attrs));
-    let is_lpac = sandbox.is_some_and(|s| s.is_lpac);
+    let sec_caps = sandbox
+        .as_deref()
+        .map(|s| s.build_security_capabilities(&mut cap_attrs));
+    let is_lpac = sandbox.as_deref().is_some_and(|s| s.is_lpac);
 
     // Create pipes first so PROC_THREAD_ATTRIBUTE_HANDLE_LIST can name them.
     let (stdin_read, stdin_write) = create_pipe().map_err(at(WinStage::ProcessSetup))?;
@@ -493,7 +533,31 @@ fn spawn_inner(
         }
     })?;
 
-    let job = create_kill_on_close_job()
+    // Check existing permissions using the launch token before user code
+    // (including DLL initialization) can execute on the suspended thread.
+    if let Some(profile) = sandbox
+        && let Err(source) = profile.check_existing_access(pi.hProcess)
+    {
+        // SAFETY: CreateProcess succeeded and the primary thread is suspended.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let process = unsafe {
+            let _ = CloseHandle(pi.hThread);
+            OwnedHandle::from_raw_handle(pi.hProcess.0)
+        };
+        let source = match terminate_suspended_child(process, || profile.take_deferred_cleanup()) {
+            Ok(()) => source,
+            Err(cleanup) => WardenError::sandbox_setup(
+                crate::error::SandboxStage::Apply,
+                format!("{source}; suspended child cleanup deferred: {cleanup}"),
+            ),
+        };
+        return Err(WinSpawnError {
+            stage: WinStage::Grants,
+            source,
+        });
+    }
+
+    let (job, events) = create_kill_on_close_job()
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         .inspect_err(|_e| unsafe {
             let _ = TerminateProcess(pi.hProcess, 1);
@@ -570,11 +634,12 @@ fn spawn_inner(
         WindowsChild {
             process_handle: pi.hProcess,
             job_handle: job,
+            events,
             stdin: Some(stdin),
             stdout: Some(stdout),
             sandbox: std::sync::Mutex::new(None),
             _psec_env: None,
-            kill_lock: std::sync::Mutex::new(()),
+            kill_lock: Default::default(),
         }
     };
 
@@ -596,11 +661,12 @@ fn spawn_inner(
 pub struct WindowsChild {
     process_handle: HANDLE,
     job_handle: HANDLE,
+    events: OwnedHandle,
     pub stdin: Option<std::fs::File>,
     pub stdout: Option<std::fs::File>,
     /// Keeps the AppContainer sandbox profile alive until the child exits.
     /// The profile is deleted when this field is dropped.
-    pub(super) sandbox: std::sync::Mutex<Option<AppContainerSandbox>>,
+    pub(super) sandbox: std::sync::Mutex<Option<Box<AppContainerSandbox>>>,
     /// Keeps the PSEC environment handle alive until the child exits —
     /// the environment must outlive process creation and is closed only
     /// after the process handle (the PSEC path carries no AppContainer
@@ -610,7 +676,40 @@ pub struct WindowsChild {
     /// A retry that arrives while an earlier termination is still queued or
     /// executing observes an in-progress termination without tying up
     /// another blocking worker on the same Job.
-    kill_lock: std::sync::Mutex<()>,
+    kill_lock: std::sync::Mutex<JobTermination>,
+}
+
+#[derive(Default)]
+struct JobTermination {
+    history: history::History,
+    roster_obtained: bool,
+    terminated: bool,
+    sealed_termination: bool,
+    pending: Vec<u32>,
+    members: std::collections::BTreeMap<u32, OwnedHandle>,
+}
+
+impl JobTermination {
+    /// Keep successful pins even when another process cannot yet be opened.
+    fn pin_pending(
+        &mut self,
+        mut pin: impl FnMut(u32) -> std::io::Result<Option<OwnedHandle>>,
+    ) -> std::io::Result<()> {
+        let mut result = Ok(());
+        self.pending.retain(|&pid| match pin(pid) {
+            Ok(handle) => {
+                if let Some(handle) = handle {
+                    self.members.insert(pid, handle);
+                }
+                false
+            }
+            Err(error) => {
+                result = Err(error);
+                true
+            }
+        });
+        result
+    }
 }
 
 // Safety: WindowsChild is Send and Sync because:
@@ -622,15 +721,54 @@ unsafe impl Send for WindowsChild {}
 unsafe impl Sync for WindowsChild {}
 
 impl WindowsChild {
+    /// Consume membership packets during long sessions. Forget a departed PID
+    /// only after an independent handle wait or a confirmed disappearance.
+    fn observe_running_members(&self) {
+        let Ok(mut state) = self.kill_lock.try_lock() else {
+            return;
+        };
+        if state.terminated {
+            return;
+        }
+        let Some(leader) = self.id() else { return };
+        if state.history.observe(&self.events, leader).is_err() {
+            return;
+        }
+        let JobTermination {
+            history, members, ..
+        } = &mut *state;
+        members.retain(|_, member| !Self::member_signaled(member).unwrap_or(false));
+        history.processes.retain(|&pid, exited| {
+            if members.contains_key(&pid) {
+                return false;
+            }
+            match self.pin_job_member(pid, *exited) {
+                Ok(Some(handle)) => {
+                    if !Self::member_signaled(&handle).unwrap_or(false) {
+                        members.insert(pid, handle);
+                    }
+                    false
+                }
+                Ok(None) => false,
+                Err(_) => true,
+            }
+        });
+    }
+
     /// Wait for the process to exit and return its exit status.
     pub fn wait(&self) -> std::io::Result<std::process::ExitStatus> {
         use std::os::windows::process::ExitStatusExt;
 
         // Safety: process_handle is a valid handle from CreateProcessW.
-        // INFINITE (0xFFFF_FFFF) means wait until the process exits.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe {
-            let wait_result = WaitForSingleObject(self.process_handle, INFINITE);
+            let wait_result = loop {
+                let status = WaitForSingleObject(self.process_handle, 1000);
+                if status != WAIT_TIMEOUT {
+                    break status;
+                }
+                self.observe_running_members();
+            };
             // WAIT_FAILED: the wait call itself failed (e.g. invalid handle).
             // Without this check, GetExitCodeProcess could return an inaccurate exit code.
             if wait_result == WAIT_FAILED {
@@ -661,7 +799,10 @@ impl WindowsChild {
                         .map_err(|e| std::io::Error::other(e.to_string()))?;
                     Ok(Some(std::process::ExitStatus::from_raw(exit_code)))
                 }
-                r if r == WAIT_TIMEOUT => Ok(None),
+                r if r == WAIT_TIMEOUT => {
+                    self.observe_running_members();
+                    Ok(None)
+                }
                 // WAIT_FAILED and any abandoned/unexpected state surface
                 // as errors — a failed wait is not "still running".
                 _ => Err(std::io::Error::last_os_error()),
@@ -680,7 +821,7 @@ impl WindowsChild {
     }
 
     fn try_kill(&self) -> std::io::Result<()> {
-        let _serialized = match self.kill_lock.try_lock() {
+        let mut terminated = match self.kill_lock.try_lock() {
             Ok(guard) => guard,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => {
@@ -690,13 +831,20 @@ impl WindowsChild {
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe {
             if !self.job_handle.is_invalid() {
-                // The Job teardown kills every process in the job —
-                // including the direct child and its descendants — so a
-                // following TerminateProcess would only race the dead
-                // process handle and report ACCESS_DENIED for a kill
-                // that actually succeeded.
-                return TerminateJobObject(self.job_handle, 1)
-                    .map_err(|e| std::io::Error::other(e.to_string()));
+                let inspected = self.prepare_termination(&mut terminated);
+                // A failed snapshot must not leave the workload running. If the
+                // first termination preceded the seal, request it again afterwards.
+                if !terminated.terminated
+                    || (terminated.roster_obtained && !terminated.sealed_termination)
+                {
+                    let kill = TerminateJobObject(self.job_handle, 1).map_err(win32_to_io);
+                    if kill.is_ok() {
+                        terminated.terminated = true;
+                        terminated.sealed_termination = terminated.roster_obtained;
+                    }
+                    return inspected.and(kill);
+                }
+                return inspected;
             }
             TerminateProcess(self.process_handle, 1)
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
@@ -704,11 +852,177 @@ impl WindowsChild {
         Ok(())
     }
 
-    /// Active process count in this launch's Job, including nested child
-    /// jobs. Job membership is authoritative for descendants on the supported
-    /// launch because breakaway is not permitted; `0` is therefore the
-    /// backend's proof that no Job descendant can still execute the workload.
-    pub fn active_job_processes(&self) -> std::io::Result<u32> {
+    fn prepare_termination(&self, state: &mut JobTermination) -> std::io::Result<()> {
+        let leader = self.id().ok_or_else(std::io::Error::last_os_error)?;
+        if !state.roster_obtained {
+            self.close_job_admission()?;
+            state.pending = self.job_member_ids()?;
+            state.pending.retain(|&pid| pid != leader);
+            state.roster_obtained = true;
+        }
+        state.history.observe(&self.events, leader)?;
+        // Merge new arrivals, including associations in flight when admission
+        // closed and members that left the Job's current PID list naturally.
+        state.pending.extend(
+            state
+                .history
+                .processes
+                .keys()
+                .filter(|pid| !state.members.contains_key(pid))
+                .copied(),
+        );
+        state.pending.retain(|pid| !state.members.contains_key(pid));
+        state.pending.sort_unstable();
+        state.pending.dedup();
+        let observations = std::mem::take(&mut state.history.processes);
+        let terminated = state.sealed_termination;
+        let result = state.pin_pending(|pid| {
+            self.pin_job_member(pid, terminated || observations.get(&pid) == Some(&true))
+        });
+        // Preserve exit evidence for any member that is still inaccessible.
+        state.history.processes.extend(
+            state
+                .pending
+                .iter()
+                .filter_map(|pid| observations.get(pid).map(|exited| (*pid, *exited))),
+        );
+        result
+    }
+
+    fn close_job_admission(&self) -> std::io::Result<()> {
+        use windows::Win32::System::JobObjects::JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+        // Keep admission closed even if the last counted parent exits while
+        // another association is in flight. Lowering the limit leaves current
+        // members intact for the snapshot below.
+        info.BasicLimitInformation.ActiveProcessLimit = 0;
+        // SAFETY: the Job is owned for this call and info is initialized.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            SetInformationJobObject(
+                self.job_handle,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                size_of_val(&info) as u32,
+            )
+            .map_err(win32_to_io)
+        }
+    }
+
+    fn job_member_ids(&self) -> std::io::Result<Vec<u32>> {
+        use windows::Win32::Foundation::ERROR_MORE_DATA;
+        use windows::Win32::System::JobObjects::{
+            JOBOBJECT_BASIC_PROCESS_ID_LIST, JobObjectBasicProcessIdList,
+        };
+        // JOBOBJECT_BASIC_PROCESS_ID_LIST is two DWORDs then ULONG_PTR IDs.
+        let mut list = vec![0usize; 32];
+        loop {
+            let bytes = u32::try_from(size_of_val(&list[..])).map_err(std::io::Error::other)?;
+            // SAFETY: usize storage is aligned for both the DWORD header and IDs.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            let query = unsafe {
+                QueryInformationJobObject(
+                    Some(self.job_handle),
+                    JobObjectBasicProcessIdList,
+                    list.as_mut_ptr().cast(),
+                    bytes,
+                    None,
+                )
+            };
+            match query {
+                Ok(()) => {
+                    // SAFETY: a successful query initialized the fixed header.
+                    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+                    let info = unsafe { &*list.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() };
+                    let start =
+                        std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList)
+                            / size_of::<usize>();
+                    let count = info.NumberOfProcessIdsInList as usize;
+                    let assigned = info.NumberOfAssignedProcesses as usize;
+                    if count == assigned && count <= list.len() - start {
+                        return Ok(list[start..start + count]
+                            .iter()
+                            .map(|&pid| pid as u32)
+                            .collect());
+                    }
+                    if assigned <= list.len() - start {
+                        return Err(std::io::ErrorKind::WouldBlock.into());
+                    }
+                }
+                Err(e) if e.code() == windows::core::HRESULT::from_win32(ERROR_MORE_DATA.0) => {}
+                Err(e) => return Err(win32_to_io(e)),
+            }
+            list.resize(list.len() * 2, 0);
+        }
+    }
+
+    fn pin_job_member(
+        &self,
+        pid: u32,
+        termination_observed: bool,
+    ) -> std::io::Result<Option<OwnedHandle>> {
+        use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER};
+        use windows::Win32::System::JobObjects::IsProcessInJob;
+        use windows::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        };
+        // SAFETY: retain the opened object through its membership check.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            let handle = match OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                false,
+                pid,
+            ) {
+                Ok(handle) => handle,
+                Err(e)
+                    if (e.code()
+                        == windows::core::HRESULT::from_win32(ERROR_INVALID_PARAMETER.0)
+                        || (termination_observed
+                            && e.code()
+                                == windows::core::HRESULT::from_win32(ERROR_ACCESS_DENIED.0)))
+                        && !Self::system_contains_pid(pid)?
+                        && !self.job_member_ids()?.contains(&pid) =>
+                {
+                    return Ok(None);
+                }
+                Err(e) => return Err(win32_to_io(e)),
+            };
+            let owned = OwnedHandle::from_raw_handle(handle.0);
+            let mut member = windows::core::BOOL::default();
+            IsProcessInJob(handle, Some(self.job_handle), &mut member).map_err(win32_to_io)?;
+            Ok(member.as_bool().then_some(owned))
+        }
+    }
+
+    /// A failed open alone cannot distinguish a departed process from an
+    /// inspection error. Confirm disappearance independently of Job accounting.
+    fn system_contains_pid(pid: u32) -> std::io::Result<bool> {
+        use windows::Win32::System::ProcessStatus::K32EnumProcesses;
+        let mut ids = vec![0u32; 1024];
+        loop {
+            let bytes = u32::try_from(size_of_val(&ids[..])).map_err(std::io::Error::other)?;
+            let mut used = 0;
+            // SAFETY: ids has space for bytes and used is writable.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            unsafe { K32EnumProcesses(ids.as_mut_ptr(), bytes, &mut used) }
+                .ok()
+                .map_err(win32_to_io)?;
+            if used < bytes {
+                return Ok(ids[..used as usize / size_of::<u32>()].contains(&pid));
+            }
+            ids.resize(ids.len() * 2, 0);
+        }
+    }
+
+    #[cfg(test)]
+    fn job_accounting_count(&self) -> std::io::Result<u32> {
+        self.job_accounting().map(|info| info.ActiveProcesses)
+    }
+
+    fn job_accounting(&self) -> std::io::Result<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION> {
         if self.job_handle.is_invalid() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -727,7 +1041,59 @@ impl WindowsChild {
             )
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         }
-        Ok(info.ActiveProcesses)
+        Ok(info)
+    }
+
+    fn member_signaled(member: &OwnedHandle) -> std::io::Result<bool> {
+        // SAFETY: the borrowed, retained handle stays valid during the wait.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        match unsafe { WaitForSingleObject(HANDLE(member.as_raw_handle()), 0) } {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            _ => Err(std::io::Error::last_os_error()),
+        }
+    }
+
+    /// Require both empty accounting and signaled handles for members
+    /// observed before termination. Windows can decrement accounting first.
+    pub fn active_job_processes(&self) -> std::io::Result<u32> {
+        let terminated = match self.kill_lock.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+        };
+        // A natural leader exit can also be observed by accounting before
+        // its retained process handle signals.
+        let leader_unsignaled = u32::from(self.try_wait()?.is_none());
+        let mut unsignaled = terminated.pending.len() as u32;
+        for member in terminated.members.values() {
+            unsignaled += u32::from(!Self::member_signaled(member)?);
+        }
+        // Sample under the same lock as admission, after the process waits.
+        let accounting = self.job_accounting()?;
+        let remaining = accounting
+            .ActiveProcesses
+            .max(unsignaled)
+            .max(leader_unsignaled);
+        // The independent session cleanup check can run after a failed
+        // finish_job. Empty accounting cannot complete a still-open Job.
+        // Job packets can be lost. Do not infer that every member was seen
+        // from a zero active count or from a quiet completion port.
+        let known = terminated.history.births
+            + terminated
+                .history
+                .rejected
+                .min(u64::from(accounting.TotalTerminatedProcesses));
+        if remaining == 0
+            && (!terminated.sealed_termination
+                || !terminated.history.processes.is_empty()
+                || known != u64::from(accounting.TotalProcesses))
+        {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        Ok(remaining)
     }
 
     /// Get the OS-assigned process ID, if the process is still running.
@@ -752,9 +1118,11 @@ impl crate::warden::RunningChild {
         };
         async move {
             let Some(child) = child else { return Ok(()) };
-            tokio::task::spawn_blocking(move || child.finish_sandbox())
-                .await
-                .map_err(|e| format!("join Windows sandbox cleanup: {e}"))?
+            tokio::task::spawn_blocking(super::cleanup_executor::owned_work(move || {
+                child.finish_sandbox()
+            }))
+            .await
+            .map_err(|e| format!("join Windows sandbox cleanup: {e}"))?
         }
     }
 }
@@ -763,29 +1131,23 @@ impl WindowsChild {
     /// Confirm the Job is empty while retaining the handles and filesystem
     /// grants owned by the session until it finishes relaying output.
     pub(in crate::warden) fn finish_job(&self) -> Result<(), String> {
-        let active = || {
-            self.active_job_processes()
-                .map_err(|e| format!("query Windows Job: {e}"))
-        };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let mut terminated = false;
-        while active()? != 0 {
-            if std::time::Instant::now() >= deadline {
-                return Err("Windows Job still has active processes at cleanup deadline".into());
+        loop {
+            // Close admission before accepting even an initially empty Job.
+            let sample = self.try_kill().and_then(|()| self.active_job_processes());
+            if matches!(sample, Ok(0)) {
+                return Ok(());
             }
-            if !terminated {
-                match self.try_kill() {
-                    Ok(()) => {
-                        terminated = true;
-                        continue;
+            if std::time::Instant::now() >= deadline {
+                return Err(match sample {
+                    Err(e) => format!("finish Windows Job at cleanup deadline: {e}"),
+                    Ok(n) => {
+                        format!("Windows Job still has {n} active processes at cleanup deadline")
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                    Err(e) => return Err(format!("terminate Windows Job: {e}")),
-                }
+                });
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        Ok(())
     }
 
     fn finish_sandbox(&self) -> Result<(), String> {
@@ -834,7 +1196,7 @@ impl Drop for WindowsChild {
 ///
 /// Windows CreateProcessW expects a single mutable UTF-16 string containing
 /// the full command line. Arguments with spaces are quoted.
-fn build_command_line(command: &str, args: &[String]) -> Vec<u16> {
+pub(crate) fn build_command_line(command: &str, args: &[String]) -> Vec<u16> {
     let mut cmdline = String::new();
 
     // Quote the command if it contains spaces
@@ -921,7 +1283,7 @@ fn create_pipe() -> Result<(HANDLE, HANDLE), WardenError> {
     Ok((read_handle, write_handle))
 }
 
-fn create_kill_on_close_job() -> Result<HANDLE, WardenError> {
+fn create_kill_on_close_job() -> Result<(HANDLE, OwnedHandle), WardenError> {
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let job = unsafe {
         CreateJobObjectW(None, None).map_err(|e| {
@@ -949,7 +1311,18 @@ fn create_kill_on_close_job() -> Result<HANDLE, WardenError> {
             )
         })?;
     }
-    Ok(job)
+    let port = history::associate(job).map_err(|e| {
+        // SAFETY: no process has been assigned to this newly created Job.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            let _ = CloseHandle(job);
+        }
+        WardenError::sandbox_setup(
+            crate::error::SandboxStage::Prepare,
+            format!("associate Job completion port: {e}"),
+        )
+    })?;
+    Ok((job, port))
 }
 
 /// Mark a handle as inheritable by child processes.
@@ -973,6 +1346,575 @@ fn set_handle_inheritable(handle: HANDLE) -> Result<(), WardenError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suspended_cleanup_signals_independent_handle_before_return() {
+        use std::os::windows::io::AsHandle;
+        use std::os::windows::process::CommandExt;
+        let cmd = crate::trusted_path::system32_path("cmd.exe").unwrap();
+        let mut child = std::process::Command::new(cmd)
+            .args(["/d", "/c", "exit", "0"])
+            .creation_flags(CREATE_SUSPENDED.0)
+            .spawn()
+            .unwrap();
+        let owned = child.as_handle().try_clone_to_owned().unwrap();
+        terminate_suspended_child(owned, || || {}).unwrap();
+        assert_eq!(
+            child.try_wait().unwrap().expect("must be signaled").code(),
+            Some(1)
+        );
+    }
+
+    #[tokio::test]
+    async fn suspended_cleanup_failure_defers_cli_exit_until_the_process_signals() {
+        use std::os::windows::process::CommandExt;
+        use std::time::Duration;
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+
+        // The exit barrier is deliberately process-wide. Exercise it without
+        // inheriting registrations created by other parallel libtest cases.
+        if crate::testutil::run_in_isolated_test_process(
+            "warden::windows_proc::tests::suspended_cleanup_failure_defers_cli_exit_until_the_process_signals",
+        ) {
+            return;
+        }
+        super::super::cleanup_executor::prepare().unwrap();
+        let cmd = crate::trusted_path::system32_path("cmd.exe").unwrap();
+        let mut child = std::process::Command::new(cmd)
+            .args(["/d", "/c", "exit", "0"])
+            .creation_flags(CREATE_SUSPENDED.0)
+            .spawn()
+            .unwrap();
+        // SAFETY: the test owns the suspended child and limits this second
+        // handle to waiting, reliably injecting a termination failure.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let wait_only = unsafe {
+            OwnedHandle::from_raw_handle(
+                OpenProcess(PROCESS_SYNCHRONIZE, false, child.id())
+                    .unwrap()
+                    .0,
+            )
+        };
+        let (restored, receipt) = std::sync::mpsc::channel();
+        let result = terminate_suspended_child(wait_only, || move || restored.send(()).unwrap());
+        let pending = tokio::time::timeout(
+            Duration::from_millis(100),
+            super::super::cleanup_executor::wait_for_exit_owners(),
+        )
+        .await;
+        assert!(matches!(
+            receipt.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(5));
+        assert!(
+            pending.is_err(),
+            "CLI exit must retain the suspended process object"
+        );
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            super::super::cleanup_executor::wait_for_exit_owners(),
+        )
+        .await
+        .expect("signaled process must release the exit barrier")
+        .unwrap();
+        receipt
+            .try_recv()
+            .expect("cleanup must finish before CLI exit");
+    }
+
+    fn deny_reopening_fixture_process(process: HANDLE) {
+        use windows::Win32::Security::Authorization::{SE_KERNEL_OBJECT, SetSecurityInfo};
+        use windows::Win32::Security::{
+            ACL, ACL_REVISION, DACL_SECURITY_INFORMATION, InitializeAcl,
+        };
+        let mut acl = ACL::default();
+        // SAFETY: set an empty DACL only on the fixture process started above.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            InitializeAcl(&mut acl, size_of::<ACL>() as u32, ACL_REVISION).unwrap();
+            SetSecurityInfo(
+                process,
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(&acl),
+                None,
+            )
+            .ok()
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn finish_job_uses_owned_leader_when_its_dacl_denies_reopen() {
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+        let sort = crate::trusted_path::system32_path("sort.exe").unwrap();
+        let child = spawn_unsandboxed(
+            Some(&sort),
+            sort.to_str().unwrap(),
+            &[],
+            &Default::default(),
+        )
+        .unwrap();
+        deny_reopening_fixture_process(child.process_handle);
+        // SAFETY: only query the fixture process.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            let result = OpenProcess(PROCESS_SYNCHRONIZE, false, child.id().unwrap());
+            assert_eq!(
+                result.unwrap_err().code(),
+                windows::core::HRESULT::from_win32(5)
+            );
+        }
+        child.finish_sandbox().unwrap();
+        assert!(child.try_wait().unwrap().is_some());
+        assert_eq!(child.job_accounting_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn finish_job_confirms_associations_racing_the_last_parent_exit() {
+        use std::os::windows::io::AsHandle;
+        use std::os::windows::process::CommandExt;
+        use std::sync::{Barrier, mpsc::sync_channel};
+        let sort = crate::trusted_path::system32_path("sort.exe").unwrap();
+        let mut admitted = 0;
+        for round in 0..24 {
+            let mut leader = spawn_unsandboxed(
+                Some(&sort),
+                sort.to_str().unwrap(),
+                &[],
+                &Default::default(),
+            )
+            .unwrap();
+            // Keep the original handle only while admission is still possible.
+            // A suspended candidate cannot exit naturally and mask early success.
+            let candidate = std::process::Command::new(&sort)
+                .creation_flags(CREATE_SUSPENDED.0)
+                .spawn()
+                .unwrap();
+            let candidate_pid = candidate.id();
+            let independent = candidate.as_handle().try_clone_to_owned().unwrap();
+            let candidate = std::sync::Mutex::new(Some(candidate));
+            let start = Barrier::new(2);
+            let (tx, rx) = sync_channel(1);
+            let (late, release) = sync_channel(1);
+            let input = leader.stdin.take();
+            let (associated, finished, observed, leader_exit) = std::thread::scope(|scope| {
+                let job = &leader;
+                let start_ref = &start;
+                let candidate_ref = &candidate;
+                let assignment = scope.spawn(move || {
+                    start_ref.wait();
+                    if round == 23 {
+                        release.recv().unwrap();
+                    }
+                    // SAFETY: both fixture handles stay owned through assignment.
+                    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+                    let result = unsafe {
+                        AssignProcessToJobObject(
+                            job.job_handle,
+                            HANDLE(independent.as_raw_handle()),
+                        )
+                    };
+                    drop(independent);
+                    if result.is_err() {
+                        let mut rejected = candidate_ref.lock().unwrap().take().unwrap();
+                        let _ = rejected.kill();
+                        rejected.wait().unwrap();
+                        drop(rejected);
+                    }
+                    tx.send(()).unwrap();
+                    result
+                });
+                start.wait();
+                if round == 0 {
+                    rx.recv().unwrap();
+                }
+                drop(input);
+                let leader_exit = (round == 23).then(|| job.wait());
+                let finished = job.finish_job();
+                let observed = candidate
+                    .lock()
+                    .unwrap()
+                    .as_mut()
+                    .map(std::process::Child::try_wait)
+                    .transpose();
+                if round == 23 {
+                    late.send(()).unwrap();
+                }
+                (assignment.join().unwrap(), finished, observed, leader_exit)
+            });
+            // Release even a rejected suspended fixture before asserting on
+            // the result, so a regression cannot strand the test process.
+            if let Some(mut candidate) = candidate.into_inner().unwrap() {
+                let _ = candidate.kill();
+                candidate.wait().unwrap();
+            }
+            if let Some(status) = leader_exit {
+                assert!(status.unwrap().success());
+            }
+            finished.unwrap();
+            let signaled = observed.unwrap().flatten().is_some();
+            match associated {
+                Ok(()) => {
+                    admitted += 1;
+                    assert!(
+                        leader
+                            .kill_lock
+                            .lock()
+                            .unwrap()
+                            .members
+                            .contains_key(&candidate_pid),
+                        "admitted PID missing from sealed Job snapshot, round {round}"
+                    );
+                    assert!(
+                        signaled,
+                        "admitted candidate still running after first success, round {round}"
+                    );
+                }
+                Err(e) => {
+                    assert_ne!(round, 0, "initial association failed: {e}");
+                    assert!(
+                        matches!(win32_to_io(e).raw_os_error(), Some(5 | 1816)),
+                        "unexpected association error"
+                    );
+                }
+            }
+        }
+        assert!(
+            (1..24).contains(&admitted),
+            "must observe both admitted and rejected associations"
+        );
+        eprintln!(
+            "racing Job association: {admitted} admitted and signaled, {} rejected",
+            24 - admitted
+        );
+    }
+
+    #[test]
+    fn natural_descendant_exit_signals_before_first_finish_job_success() {
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("orphan.exe");
+        crate::testutil::compile_windows_fixture("windows_isolation/orphan_fixture.rs", &image);
+        let mut unsignaled_at_zero = 0usize;
+        let mut absent_while_unsignaled = 0usize;
+        for round in 0..24 {
+            let pid_file = dir.path().join("pid");
+            let started = dir.path().join("started");
+            let child = spawn_unsandboxed(
+                Some(&image),
+                image.to_str().unwrap(),
+                &[
+                    "parent".into(),
+                    pid_file.to_str().unwrap().into(),
+                    started.to_str().unwrap().into(),
+                    dir.path().join("exited").to_str().unwrap().into(),
+                    "while-started".into(),
+                    dir.path().join("parent-done").to_str().unwrap().into(),
+                ],
+                &Default::default(),
+            )
+            .unwrap();
+            assert!(child.wait().unwrap().success());
+            let pid = std::fs::read_to_string(&pid_file).unwrap().parse().unwrap();
+            // SAFETY: the live fixture stays blocked until its marker is removed.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            let handle = unsafe {
+                OwnedHandle::from_raw_handle(
+                    OpenProcess(PROCESS_SYNCHRONIZE, false, pid).unwrap().0,
+                )
+            };
+            std::fs::remove_file(&started).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while child.job_accounting_count().unwrap() != 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "natural exit timed out"
+                );
+                std::thread::yield_now();
+            }
+            // SAFETY: this process object is pinned independently of the Job.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            let before = unsafe { WaitForSingleObject(HANDLE(handle.as_raw_handle()), 0) };
+            let roster = child.job_member_ids().unwrap();
+            // A second wait brackets the roster sample, since exit can race the query.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            let after = unsafe { WaitForSingleObject(HANDLE(handle.as_raw_handle()), 0) };
+            assert!(matches!(before, WAIT_TIMEOUT | WAIT_OBJECT_0));
+            assert!(matches!(after, WAIT_TIMEOUT | WAIT_OBJECT_0));
+            unsignaled_at_zero += usize::from(before == WAIT_TIMEOUT);
+            absent_while_unsignaled += usize::from(!roster.contains(&pid) && after == WAIT_TIMEOUT);
+            child.finish_job().unwrap();
+            // SAFETY: this independently held handle identifies that same child.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            assert_eq!(
+                unsafe { WaitForSingleObject(HANDLE(handle.as_raw_handle()), 0) },
+                WAIT_OBJECT_0
+            );
+            eprintln!(
+                "natural exit {round}: descendant={pid} accounting=0 roster={roster:?} wait_before={before:?} wait_after={after:?}"
+            );
+        }
+        if unsignaled_at_zero == 0 {
+            eprintln!(
+                "zero-accounting/unsignaled natural-exit window not observed; PID-list ordering inconclusive"
+            );
+        }
+        eprintln!(
+            "24 natural descendant exits: {unsignaled_at_zero} unsignaled at zero accounting, {absent_while_unsignaled} absent while unsignaled, all signaled at first successful finish"
+        );
+    }
+
+    #[test]
+    fn failed_admission_inspection_still_terminates_without_confirming_the_job() {
+        use windows::Win32::Foundation::{DUPLICATE_HANDLE_OPTIONS, DuplicateHandle};
+        use windows::Win32::System::SystemServices::JOB_OBJECT_TERMINATE;
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        let sort = crate::trusted_path::system32_path("sort.exe").unwrap();
+        let mut job = spawn_unsandboxed(
+            Some(&sort),
+            sort.to_str().unwrap(),
+            &[],
+            &Default::default(),
+        )
+        .unwrap();
+        let original = job.job_handle;
+        let mut restricted = HANDLE::default();
+        // SAFETY: both Job handles remain owned in this fixture. The restricted
+        // duplicate permits termination but cannot seal admission or query it.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                original,
+                GetCurrentProcess(),
+                &mut restricted,
+                JOB_OBJECT_TERMINATE,
+                false,
+                DUPLICATE_HANDLE_OPTIONS(0),
+            )
+        }
+        .unwrap();
+        job.job_handle = restricted;
+        let inspection = job.try_kill();
+        job.job_handle = original;
+        // SAFETY: the Job no longer refers to the restricted duplicate.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe { CloseHandle(restricted) }.unwrap();
+        assert_eq!(
+            inspection.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        // SAFETY: the original process object stays owned through this wait.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        assert_eq!(
+            unsafe { WaitForSingleObject(job.process_handle, 5000) },
+            WAIT_OBJECT_0
+        );
+        assert_eq!(
+            job.active_job_processes().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        job.finish_job().unwrap();
+    }
+
+    #[test]
+    fn job_birth_identifies_a_member_omitted_from_the_first_roster() {
+        use std::os::windows::process::CommandExt;
+        use windows::Win32::Foundation::CompareObjectHandles;
+        let sort = crate::trusted_path::system32_path("sort.exe").unwrap();
+        let job = spawn_unsandboxed(
+            Some(&sort),
+            sort.to_str().unwrap(),
+            &[],
+            &Default::default(),
+        )
+        .unwrap();
+        let mut descendant = std::process::Command::new(&sort)
+            .creation_flags(CREATE_SUSPENDED.0)
+            .spawn()
+            .unwrap();
+        let original = HANDLE(descendant.as_raw_handle());
+        // SAFETY: the fixture owns this suspended process and the Job.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe { AssignProcessToJobObject(job.job_handle, original) }.unwrap();
+        job.close_job_admission().unwrap();
+        // Inject an empty first roster. The membership packet from the real
+        // assignment must still pin this particular unsignaled process object.
+        job.kill_lock.lock().unwrap().roster_obtained = true;
+        job.finish_job().unwrap();
+        let mut state = job.kill_lock.lock().unwrap();
+        let retained = &state.members[&descendant.id()];
+        // SAFETY: both independent handles remain live for comparison and wait.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            assert!(CompareObjectHandles(original, HANDLE(retained.as_raw_handle())).as_bool());
+            assert_eq!(WaitForSingleObject(original, 0), WAIT_OBJECT_0);
+        }
+        // A partial completion-port read can leave a birth counted, but its
+        // PID still waiting to be matched to an independent process object.
+        state.members.remove(&descendant.id()).unwrap();
+        state.history.processes.insert(descendant.id(), false);
+        drop(state);
+        assert_eq!(
+            job.active_job_processes().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        job.finish_job().unwrap();
+        descendant.wait().unwrap();
+    }
+
+    #[test]
+    fn empty_accounting_before_sealed_termination_does_not_confirm_cleanup() {
+        let cmd = crate::trusted_path::system32_path("cmd.exe").unwrap();
+        let job = spawn_unsandboxed(
+            Some(&cmd),
+            cmd.to_str().unwrap(),
+            &["/d".into(), "/c".into(), "exit".into(), "0".into()],
+            &Default::default(),
+        )
+        .unwrap();
+        assert!(job.wait().unwrap().success());
+        assert_eq!(job.job_accounting_count().unwrap(), 0);
+        assert_eq!(
+            job.active_job_processes().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        job.finish_job().unwrap();
+        assert_eq!(job.active_job_processes().unwrap(), 0);
+        // Even a sealed, empty Job cannot vouch for a missing lifetime record.
+        job.kill_lock.lock().unwrap().history.births -= 1;
+        assert_eq!(
+            job.active_job_processes().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn finish_job_recovers_after_a_member_handle_was_inaccessible() {
+        use std::os::windows::process::CommandExt;
+        let sort = crate::trusted_path::system32_path("sort.exe").unwrap();
+        let job = spawn_unsandboxed(
+            Some(&sort),
+            sort.to_str().unwrap(),
+            &[],
+            &Default::default(),
+        )
+        .unwrap();
+        let mut candidate = std::process::Command::new(&sort)
+            .creation_flags(CREATE_SUSPENDED.0)
+            .spawn()
+            .unwrap();
+        let handle = HANDLE(candidate.as_raw_handle());
+        // SAFETY: both handles are held through assignment by their fixture owners.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe { AssignProcessToJobObject(job.job_handle, handle) }.unwrap();
+        deny_reopening_fixture_process(handle);
+        let status = job.try_kill();
+        {
+            let state = job.kill_lock.lock().unwrap();
+            assert!(state.terminated);
+            assert_eq!(state.pending, [candidate.id()]);
+        }
+        assert_eq!(
+            status.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert!(job.active_job_processes().unwrap() > 0);
+        candidate.wait().unwrap();
+        {
+            let mut state = job.kill_lock.lock().unwrap();
+            state
+                .history
+                .observe(&job.events, job.id().unwrap())
+                .unwrap();
+            eprintln!(
+                "held signaled PID {} system_present={} accounting={} current_roster={:?} notifications={:?}",
+                candidate.id(),
+                WindowsChild::system_contains_pid(candidate.id()).unwrap(),
+                job.job_accounting_count().unwrap(),
+                job.job_member_ids().unwrap(),
+                state.history.processes
+            );
+        }
+        job.finish_sandbox().unwrap();
+        drop(candidate);
+        assert!(job.kill_lock.lock().unwrap().pending.is_empty());
+        assert_eq!(job.active_job_processes().unwrap(), 0);
+    }
+
+    #[test]
+    fn partial_job_snapshot_retains_pins_and_retries_only_unresolved_members() {
+        let mut state = JobTermination {
+            pending: vec![1, 2],
+            ..Default::default()
+        };
+        let pin: OwnedHandle = tempfile::tempfile().unwrap().into();
+        let result = state.pin_pending(|pid| {
+            if pid == 1 {
+                Ok(Some(pin.try_clone()?))
+            } else {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+        });
+        assert!(result.is_err());
+        assert_eq!(state.pending, [2]);
+        assert!(state.members.contains_key(&1));
+        state
+            .pin_pending(|pid| {
+                assert_eq!(pid, 2);
+                Ok(None)
+            })
+            .unwrap();
+        assert!(state.pending.is_empty());
+        assert!(state.members.contains_key(&1));
+    }
+
+    #[test]
+    fn termination_pins_parent_and_child_already_in_the_job() {
+        let cmd = crate::trusted_path::system32_path("cmd.exe").unwrap();
+        let sort = crate::trusted_path::system32_path("sort.exe").unwrap();
+        // sort waits for EOF on the still-open stdin. cmd waits for sort.
+        let child = spawn_unsandboxed(
+            Some(&cmd),
+            cmd.to_str().unwrap(),
+            &["/d".into(), "/c".into(), sort.to_str().unwrap().into()],
+            &Default::default(),
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while child.active_job_processes().unwrap() < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "both Job members must start"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        child.kill().unwrap();
+        let active = child.job_accounting_count().unwrap();
+        // SAFETY: the child owns this Job and the retained member handles.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            let state = child.kill_lock.lock().unwrap();
+            let members = &state.members;
+            assert!(!members.is_empty(), "must pin the descendant separately");
+            let waiting = members
+                .values()
+                .filter(|h| WaitForSingleObject(HANDLE(h.as_raw_handle()), 0) == WAIT_TIMEOUT)
+                .count();
+            eprintln!(
+                "after TerminateJobObject: ActiveProcesses={active} retained={} unsignaled={waiting}",
+                members.len()
+            );
+        }
+        child.finish_job().unwrap();
+        assert_eq!(child.active_job_processes().unwrap(), 0);
+    }
 
     #[test]
     fn concurrent_kill_waits_for_job_termination() {
@@ -1133,14 +2075,16 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(80));
         });
         held.recv().unwrap();
-        session
-            .finish_windows_sandbox()
-            .await
-            .expect("product Job teardown");
+        let (first, retry) = tokio::join!(
+            session.finish_windows_sandbox(),
+            session.finish_windows_sandbox()
+        );
+        first.expect("product Job teardown");
+        retry.expect("concurrent teardown reuses the termination request");
         holder.join().unwrap();
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         assert_eq!(
-            unsafe { WaitForSingleObject(handle, 5_000) },
+            unsafe { WaitForSingleObject(handle, 0) },
             WAIT_OBJECT_0,
             "the terminated descendant must signal its process handle"
         );

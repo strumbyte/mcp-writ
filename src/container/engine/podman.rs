@@ -119,7 +119,7 @@ impl ContainerEngine for PodmanEngine {
         args: &'a [&'a str],
         stdin_pipe: bool,
     ) -> BoxFuture<'a, Result<tokio::process::Child, EngineError>> {
-        spawn_container_run(&self.exe, image, args, stdin_pipe)
+        spawn_container_run(self, image, args, stdin_pipe)
     }
 
     fn is_available(&self) -> bool {

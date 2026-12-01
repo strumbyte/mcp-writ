@@ -20,15 +20,27 @@ pub fn image_ref_is_digest_pinned(image: &str) -> bool {
 
 /// Private temp dir carrying every host-side handoff artifact for one
 /// launch — the exported policy, the guest report mount, and the
-/// container id file. `Drop` removes the whole tree on every path.
+/// container id file. A unit whose removal failed may still use this tree.
 struct TempLaunchDir {
     dir: PathBuf,
+    retain: bool,
 }
 
 impl TempLaunchDir {
     fn new() -> Result<Self, std::io::Error> {
         let dir = crate::fspriv::create_private_tempdir("run-launch")?;
-        Ok(Self { dir })
+        Ok(Self { dir, retain: false })
+    }
+
+    fn backend_error(&mut self, error: backends::BackendError) -> String {
+        if matches!(error, backends::BackendError::CleanupFailed(_)) {
+            self.retain = true;
+            return format!(
+                "{error}; staged launch files retained at {}",
+                self.dir.display()
+            );
+        }
+        error.to_string()
     }
 
     /// Directory the exported policy is written into. Windows
@@ -66,7 +78,9 @@ impl TempLaunchDir {
 
 impl Drop for TempLaunchDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        if !self.retain {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
     }
 }
 
@@ -410,6 +424,20 @@ async fn run_image_inner(
                 Some(format!("no usable launch driver: {e}")),
             );
         })?;
+    #[cfg(windows)]
+    let engine = if rec.isolation.configured == IsolationKind::HyperV && engine.name() == "docker" {
+        engine.bind_hyperv_daemon().await.inspect_err(|e| {
+            rec.observe(
+                "launch.engine",
+                ControlState::Failed,
+                ObservationBasis::MechanismResult,
+                ControlPhase::Build,
+                Some(format!("cannot bind Windows Docker daemon: {e}")),
+            )
+        })?
+    } else {
+        engine
+    };
     let engine_name = engine.name().to_string();
     rec.target.engine = crate::execution::EngineName::from_name(&engine_name);
     if let Ok(Ok(info)) =
@@ -870,8 +898,8 @@ async fn run_image_inner(
     );
 
     // One private temp dir carries the exported policy, the guest
-    // report mount, and the container id file — dropped on every path.
-    let temp_dir =
+    // report mount, and the container id file.
+    let mut temp_dir =
         TempLaunchDir::new().map_err(|e| format!("failed to create temp dir for policy: {e}"))?;
     let temp_policy_dir = temp_dir.policy_dir();
     std::fs::create_dir(&temp_policy_dir)
@@ -1282,6 +1310,7 @@ async fn run_image_inner(
         })?;
     }
     let mut handle = backend.launch(&spec).await.map_err(|e| {
+        let e = temp_dir.backend_error(e);
         rec.observe(
             "launch.container",
             ControlState::Failed,
@@ -1340,7 +1369,9 @@ async fn run_image_inner(
             rec.interrupted = true;
             return Err("interrupted by SIGINT".into());
         }
-        Err(e) => return Err(format!("container session failed: {e}").into()),
+        Err(e) => {
+            return Err(format!("container session failed: {}", temp_dir.backend_error(e)).into());
+        }
     };
 
     // 7. Collect the guest's own launch report through the dedicated

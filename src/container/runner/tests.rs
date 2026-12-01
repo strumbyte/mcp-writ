@@ -1,5 +1,39 @@
 use super::*;
 
+#[test]
+fn unconfirmed_cleanup_retains_the_staged_launch_tree() {
+    for (error, retained) in [
+        (
+            backends::BackendError::LaunchFailed("refused".into()),
+            false,
+        ),
+        (
+            backends::BackendError::CleanupFailed("unit still present".into()),
+            true,
+        ),
+    ] {
+        let mut stage = TempLaunchDir::new().unwrap();
+        let path = stage.dir.clone();
+        for dir in [stage.policy_dir(), stage.runner_dir(), stage.report_dir()] {
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("handoff"), b"payload").unwrap();
+        }
+        let detail = stage.backend_error(error);
+        drop(stage);
+        assert_eq!(path.exists(), retained);
+        if retained {
+            assert!(detail.contains(path.to_str().unwrap()));
+            for dir in ["policy", "runner", "report"] {
+                assert_eq!(
+                    std::fs::read(path.join(dir).join("handoff")).unwrap(),
+                    b"payload"
+                );
+            }
+            std::fs::remove_dir_all(path).unwrap();
+        }
+    }
+}
+
 /// Resolve a path to an absolute path, using the current directory as base.
 fn resolve_path(path: &str) -> std::io::Result<PathBuf> {
     let p = PathBuf::from(path);

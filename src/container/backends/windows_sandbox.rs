@@ -20,6 +20,8 @@ pub mod agent;
 mod firewall;
 mod management;
 mod owned_job;
+#[cfg(all(windows, test))]
+pub(super) use owned_job::contain_current_process;
 pub mod relay_protocol;
 #[cfg(windows)]
 mod store_package;

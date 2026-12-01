@@ -34,6 +34,27 @@ async fn pinned_unsandboxed_host_refuses_before_spawn() {
 
 #[cfg(all(test, target_os = "linux"))]
 #[tokio::test]
+async fn pinned_unsandboxed_service_manager_child_cannot_claim_guest_boundary() {
+    if std::process::id() == 1 {
+        // A container may start the test binary as init. Run the assertion
+        // in its service child in that environment too.
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "warden::spawn::pinned_unsandboxed_service_manager_child_cannot_claim_guest_boundary"])
+            .status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    let mut warden = Warden::new(crate::policy::Policy::default());
+    warden.pinned_launch = true;
+    warden.guest_entrypoint = true;
+    let Err(error) = warden.spawn_unsandboxed_async(&["/bin/true".into()]) else {
+        panic!("unverified guest entrypoint accepted");
+    };
+    assert!(error.to_string().contains("guest runner is not PID 1"));
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
 async fn required_host_boundary_reports_conflicting_grant() {
     if landlock_impl::kernel_abi() < 4
         || !Path::new(cgroup::CGROUP_ROOT)
@@ -576,6 +597,20 @@ impl Warden {
         // A mechanism that does not exist on this host refuses — it must
         // never silently run the platform default under a different
         // guarantee set.
+        if let Err(error) = super::cleanup_executor::prepare() {
+            let reason = "deferred cleanup executor unavailable";
+            let report = WardenReport {
+                plan: self.enforcement_plan(program, command, opts, Some(reason), dry_run),
+                observations: Vec::new(),
+            };
+            return SpawnAttempt::err(
+                report,
+                WardenError::sandbox_setup(
+                    crate::error::SandboxStage::Prepare,
+                    format!("{reason}: {error}"),
+                ),
+            );
+        }
         if let Some(reason) = self.mechanism_unavailable_reason() {
             let report = WardenReport {
                 plan: self.enforcement_plan(program, command, opts, Some(reason), dry_run),
@@ -725,7 +760,7 @@ impl Warden {
                 (
                     PathBuf,
                     macos_sandbox::PrivateTmpDir,
-                    String,
+                    (&'static str, std::ffi::OsString),
                     Vec<crate::enforcement::ProcessGrant>,
                 ),
                 (&'static str, WardenError),
@@ -751,12 +786,17 @@ impl Warden {
                     .map_err(|e| ("sandbox-exec helper validation failed", e))?;
                 let tmpdir = macos_sandbox::create_private_tmpdir()
                     .map_err(|e| ("private tmpdir creation failed", e))?;
-                let (sbpl, mut grants) = macos_sandbox::sbpl_profile(
+                let (sbpl, mut grants) = macos_sandbox::sbpl_profile_for_spawn(
                     &self.policy,
                     tmpdir.path().to_string_lossy().as_ref(),
+                    macos_sandbox::EgressProfile::Native,
                     &opts.exec_map_dirs,
+                    opts.discovery_grants.as_ref(),
                 )
                 .map_err(|e| ("profile build failed", e))?;
+                let profile = tmpdir
+                    .profile_argument(sbpl, opts.discovery_grants.is_some())
+                    .map_err(|e| ("profile staging failed", e))?;
                 // The private directory now exists on disk — the creation
                 // half of this grant is verified (its sandbox coverage is
                 // part of the unobservable profile acceptance).
@@ -765,9 +805,9 @@ impl Warden {
                         g.state = ControlState::Verified;
                     }
                 }
-                Ok((helper, tmpdir, sbpl, grants))
+                Ok((helper, tmpdir, profile, grants))
             })();
-            let (helper, tmpdir, sbpl, grants) = match prepared {
+            let (helper, tmpdir, (profile_flag, profile_arg), grants) = match prepared {
                 Ok(v) => {
                     observations.push(plan::macos_prepare_observation(None));
                     v
@@ -793,7 +833,7 @@ impl Warden {
                 }
             };
             let mut cmd = tokio::process::Command::new(&helper);
-            cmd.arg("-p").arg(&sbpl).arg("--");
+            cmd.arg(profile_flag).arg(profile_arg).arg("--");
             // sandbox-exec re-execs the given path with argv[0] equal to
             // that path, so a distinct verified executable goes through
             // bash `exec -a` — `apply_exec_a_wrapper` keeps the wrapper
@@ -1139,10 +1179,18 @@ impl Warden {
             // decides.
             // A conflicting write grant rules out this cgroup. A guest may
             // still satisfy a required boundary with its own PID namespace.
-            let boundary_conflict = cgroup::cgroup_write_grant_conflict(
+            let mut boundary_conflict = cgroup::cgroup_write_grant_conflict(
                 self.policy.write_grant_spellings(),
                 "escape the descendant-lifetime boundary",
             );
+            if self.guest_entrypoint
+                && (self.policy.sandbox.require_lifetime_boundary || self.pinned_launch)
+                && boundary_conflict.is_none()
+                && landlock_impl::kernel_abi() < 4
+            {
+                boundary_conflict =
+                    Some("the Landlock ABI cannot confine a cgroup boundary".into());
+            }
             let mut grant_mode = LifetimeGrantMode::Confined;
             let lifetime_cgroup = match &boundary_conflict {
                 Some(_) => {
@@ -1186,9 +1234,15 @@ impl Warden {
                     return SpawnAttempt::err(report, source);
                 }
             };
+            let must_confirm_cgroup = sandbox_bits.require_lifetime_boundary;
             let apply_record = linux_spawn::attach_linux_pre_exec_tokio(&mut cmd, sandbox_bits);
-            let spawned =
-                child::spawn_and_register(|| cmd.spawn(), |c| c.id().unwrap_or(0), launch_tag);
+            let spawned = if must_confirm_cgroup && apply_record.is_none() {
+                Err(std::io::Error::other(
+                    "cannot verify the required cgroup confinement without the child apply record",
+                ))
+            } else {
+                child::spawn_and_register(|| cmd.spawn(), |c| c.id().unwrap_or(0), launch_tag)
+            };
             // The pre-exec child's own apply record — readable now that
             // spawn returned, unforgeable by the exec'd workload.
             let apply_snapshot = apply_record.as_ref().map(|r| r.snapshot());
@@ -1305,15 +1359,14 @@ impl Warden {
                                 Some(boundary) => boundary.grant(),
                                 None => lifetime_grant(&lifetime_cgroup, grant_mode),
                             };
-                            let needs_stdout_cutoff =
-                                grant.state != crate::enforcement::ControlState::Verified;
+                            let verified_boundary =
+                                grant.state == crate::enforcement::ControlState::Verified;
                             report.plan.grants.push(grant);
                             // A cgroup selected before spawn must also prove
                             // membership afterwards. The guest PID namespace,
                             // when selected, was already claimed before spawn.
                             if (self.policy.sandbox.require_lifetime_boundary || self.pinned_launch)
-                                && lifetime_cgroup.is_none()
-                                && guest_pid_namespace.is_none()
+                                && !verified_boundary
                             {
                                 let pid = child.id().unwrap_or(0) as libc::pid_t;
                                 if pid > 0 {
@@ -1337,7 +1390,7 @@ impl Warden {
                                 );
                             }
                             let (stdout, stdout_cutoff) =
-                                child::session_stdout(stdout, needs_stdout_cutoff);
+                                child::session_stdout(stdout, !verified_boundary);
                             SpawnAttempt::ok(
                                 report,
                                 RunningChild {
@@ -1509,6 +1562,15 @@ impl Warden {
             );
         }
         tracing::info!("Warden: sandbox skipped ({skip_reason})");
+        if let Err(error) = super::cleanup_executor::prepare() {
+            return SpawnAttempt::err(
+                plan_report(),
+                WardenError::sandbox_setup(
+                    crate::error::SandboxStage::Prepare,
+                    format!("deferred cleanup executor unavailable: {error}"),
+                ),
+            );
+        }
 
         // Windows: keep the verified image (lpApplicationName) separate
         // from the caller's argv[0], exactly like the sandboxed path —

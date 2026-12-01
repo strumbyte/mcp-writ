@@ -1654,6 +1654,146 @@ impl Drop for ProductRunGuard {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn winiso_product_failed_launch_waits_for_pending_acl_cleanup() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY};
+
+    let work = tempfile::tempdir().unwrap();
+    let granted = work.path().join("granted");
+    let blocked = granted.join("held");
+    std::fs::create_dir_all(&blocked).unwrap();
+    let name = format!("acl{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+    let image = work.path().join(format!("{name}.exe"));
+    std::fs::write(&image, b"not a Windows executable").unwrap();
+    let policy = work.path().join("policy.kdl");
+    std::fs::write(
+        &policy,
+        common::sandboxed_policy(
+            &format!(
+                "        allow \"{}\" mode=\"read\"\n",
+                granted.to_string_lossy().replace('\\', "/")
+            ),
+            "",
+        ),
+    )
+    .unwrap();
+    let report = work.path().join("failure.json");
+    let audit = work.path().join("audit.jsonl");
+    let held = std::fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY.0)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(&blocked)
+        .unwrap();
+    let process = Command::new(env!("CARGO_BIN_EXE_mcp-writ"))
+        .args(["run", "--windows-mechanism", "appcontainer", "--policy"])
+        .arg(policy)
+        .arg("--report")
+        .arg(&report)
+        .arg("--audit-log")
+        .arg(&audit)
+        .arg("--")
+        .arg(image)
+        .env_remove("MCP_WRIT_SKIP_SANDBOX")
+        .env("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut proc = ProductRunGuard(Some(process));
+    let stderr_pipe = proc.stderr.take().unwrap();
+    let (begin_tx, begin_rx) = std::sync::mpsc::channel();
+    let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+    let (output_tx, stderr) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        let mut reader = std::io::BufReader::new(stderr_pipe);
+        let mut output = Vec::new();
+        loop {
+            let start = output.len();
+            if reader.read_until(b'\n', &mut output).unwrap() == 0 {
+                break;
+            }
+            let line = String::from_utf8_lossy(&output[start..]);
+            if line.contains("CLI exit is waiting for pending cleanup owners") {
+                let _ = begin_tx.send(());
+            } else if line.contains("CLI exit finished waiting for cleanup owners") {
+                let _ = finish_tx.send(());
+            }
+        }
+        let _ = output_tx.send(output);
+    });
+    begin_rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("CLI entered its exit drain with an outstanding ACL owner");
+    let reported = std::fs::read_to_string(&report).unwrap_or_default();
+    let audited = std::fs::read_to_string(&audit).unwrap_or_default();
+    // Read the SID for this run while its profile mapping still exists.
+    // The executable's unique basename isolates this lookup from other runs.
+    let query = |script: &str| {
+        let shell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        let out = Command::new(shell)
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .env("PROBE_MONIKER", format!("mcp-writ-{name}_exe-*"))
+            .env("PROBE_ROOT", &granted)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let sid = query(
+        r"Get-ChildItem 'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings' -ErrorAction Stop | Where-Object { $_.GetValue('Moniker') -like $env:PROBE_MONIKER } | ForEach-Object { $_.PSChildName }",
+    );
+    assert!(
+        matches!(
+            finish_rx.recv_timeout(Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ),
+        "exit drain completed while the ACL verifier was blocked"
+    );
+    let running_before_release = proc.try_wait().unwrap().is_none();
+    drop(held);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = proc.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "CLI did not finish after releasing the directory"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    finish_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("CLI confirmed ACL cleanup after releasing the obstruction");
+    proc.disarm();
+    let stderr = stderr.recv_timeout(Duration::from_secs(2)).unwrap();
+    let stderr = String::from_utf8_lossy(&stderr);
+    assert!(reported.contains("create-process"), "{reported}\n{stderr}");
+    assert!(audited.contains("guard.stopped"), "{audited}\n{stderr}");
+    assert!(
+        running_before_release,
+        "CLI abandoned its blocked ACL verifier: {stderr}"
+    );
+    assert_eq!(status.code(), Some(1));
+    assert!(
+        sid.starts_with("S-1-15-2-") && sid.lines().count() == 1,
+        "{sid:?}"
+    );
+    let root_acl = query(
+        "[IO.Directory]::GetAccessControl($env:PROBE_ROOT).GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access)",
+    );
+    assert!(
+        !root_acl.is_empty() && !root_acl.contains(&sid),
+        "{sid}: {root_acl}"
+    );
+}
+
 /// RF09: the natural-exit path reaps a descendant that outlives the direct
 /// workload. This is the orphan shape `spawn_child` cannot create (its child
 /// is always reaped by the probe itself) and external-kill cannot create (the

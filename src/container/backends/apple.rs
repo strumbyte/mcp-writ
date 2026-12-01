@@ -190,7 +190,9 @@ fn was_started(record: &[u8]) -> Option<bool> {
     static START_DATE: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
         regex_lite::Regex::new(r"^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]Z$").unwrap()
     });
-    Some(START_DATE.is_match(&started.to_unquoted_string_str().ok()?))
+    START_DATE
+        .is_match(&started.to_unquoted_string_str().ok()?)
+        .then_some(true)
 }
 
 /// Distinguish an attached client that failed to start the stopped unit from
@@ -199,7 +201,7 @@ async fn confirm_attached_start(
     engine: &dyn ContainerEngine,
     unit: &str,
     child: &mut tokio::process::Child,
-) -> Result<(), BackendError> {
+) -> Result<Option<u8>, BackendError> {
     // Start may include a cold VM boot. A failing client is re-inspected
     // after exit so a read racing the final state transition cannot reject
     // a legitimate short-lived workload.
@@ -212,8 +214,8 @@ async fn confirm_attached_start(
         if now >= deadline {
             return Err(timeout());
         }
-        let exited = child.try_wait()?.is_some();
-        if exited {
+        let exit = child.try_wait()?;
+        if exit.is_some() {
             // A transient service error can outlast the attached process.
             // Leave its pipes untouched until the retained record answers.
             deadline = deadline.min(now + Duration::from_secs(10));
@@ -222,9 +224,26 @@ async fn confirm_attached_start(
             .await
             .map_err(|_| timeout())?
         {
-            Ok(Some(bytes)) => match was_started(&bytes) {
-                Some(true) => return Ok(()),
-                Some(false) if exited => {
+            Ok(Some(bytes)) => match (was_started(&bytes), exit) {
+                (Some(true), _) => return Ok(None),
+                (Some(false), Some(status)) => {
+                    // A service restart reloads stopped snapshots without a
+                    // start date. Attached start returns success only after
+                    // waiting for init. Its progress and errors go to stderr,
+                    // so a workload byte is also positive startup evidence.
+                    if status.success() {
+                        return Ok(None);
+                    }
+                    if let Some(stdout) = child.stdout.as_mut() {
+                        use tokio::io::AsyncReadExt;
+                        let mut byte = [0];
+                        if matches!(
+                            timeout_at(deadline, stdout.read(&mut byte)).await,
+                            Ok(Ok(1))
+                        ) {
+                            return Ok(Some(byte[0]));
+                        }
+                    }
                     return Err(BackendError::LaunchFailed(
                         "attached container start exited before guest startup was confirmed: unit did not record a start".into()
                     ));
@@ -953,13 +972,17 @@ impl IsolationBackend for AppleContainerBackend {
                 Ok(child) => child,
                 Err(e) => return Err(unit.fail(e.into()).await),
             };
-            if let Err(e) = confirm_attached_start(&*unit.engine, &unit.id, &mut child).await {
-                drop(child);
-                return Err(unit.fail(e).await);
-            }
+            let stdout_prefix =
+                match confirm_attached_start(&*unit.engine, &unit.id, &mut child).await {
+                    Ok(prefix) => prefix,
+                    Err(e) => {
+                        drop(child);
+                        return Err(unit.fail(e).await);
+                    }
+                };
             // The CLI is attached. Its stdout and exit code belong to the
             // session even when the workload exits immediately.
-            let handle = EngineRunHandle::attach(
+            let mut handle = EngineRunHandle::attach(
                 child,
                 // The shared engine — the handle's lifecycle
                 // commands (`kill`/`rm`/`inspect`) spawn through
@@ -972,6 +995,7 @@ impl IsolationBackend for AppleContainerBackend {
                 Some(unit.id.clone()),
             )
             .await;
+            handle.stdout_prefix = stdout_prefix;
             unit.owned = false;
             Ok(Box::new(handle) as Box<dyn IsolationHandle>)
         })

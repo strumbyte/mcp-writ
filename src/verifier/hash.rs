@@ -18,6 +18,27 @@ pub use pin::{
     SpawnPin, VerifiedWorkload, bind_launched_workload, reverify_immediately_before_spawn,
 };
 
+/// Legacy CLR resolves assemblies relative to its image's Win32 spelling.
+/// Only shorten an image path when ordinary Win32 normalization and a fresh
+/// filesystem lookup both lead back to the exact canonical image.
+#[cfg(windows)]
+pub(crate) fn discovery_image_spelling(resolved: std::path::PathBuf) -> std::path::PathBuf {
+    use std::os::windows::ffi::OsStrExt;
+    let ordinary = simplify_verbatim(resolved.clone());
+    if ordinary != resolved
+        && ordinary.as_os_str().encode_wide().count() < 260
+        && ordinary.components().all(|part| {
+            !matches!(part, std::path::Component::Normal(name)
+                if name.to_str().is_none_or(|s| s.ends_with(['.', ' '])))
+        })
+        && ordinary.canonicalize().is_ok_and(|p| p == resolved)
+    {
+        ordinary
+    } else {
+        resolved
+    }
+}
+
 const BUFFER_SIZE: usize = 8192;
 
 /// Hash an already-open file from its start — the digest covers the

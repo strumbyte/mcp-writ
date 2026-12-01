@@ -614,19 +614,76 @@ pub(crate) fn probe_main() -> i32 {
 /// Spawning itself never blocks long — the helper does a handful of
 /// syscalls and exits.
 pub fn run_probe() -> Result<ProbeReport, String> {
-    let out = std::process::Command::new("/proc/self/exe")
+    let child = std::process::Command::new("/proc/self/exe")
         .arg(super::PROBE_SUBCOMMAND)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .output()
+        .spawn()
         .map_err(|e| format!("probe spawn failed: {e}"))?;
+    // Exercise P_PIDFD in the actual supervisor, with an eligible child.
+    // WNOWAIT leaves the status for wait_with_output, even on a quick exit.
+    let observation = observe_supervisor_pidfd(child.id());
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("probe wait failed: {e}"))?;
     let body = String::from_utf8_lossy(&out.stdout);
-    parse_report(body.trim()).ok_or_else(|| format!("probe output parse failed (raw: {body})"))
+    let mut report = parse_report(body.trim())
+        .ok_or_else(|| format!("probe output parse failed (raw: {body})"))?;
+    if let Err(e) = observation {
+        report.pidfd_open = false;
+        if report.failed_stage.is_none() {
+            report.failed_stage = Some("supervisor-pidfd".into());
+            report.detail = Some(format!("supervisor pidfd_open/waitid(P_PIDFD): {e}"));
+        }
+    }
+    Ok(report)
+}
+
+fn observe_supervisor_pidfd(pid: u32) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let fd = super::lifetime::open_pidfd(pid)?;
+    loop {
+        // SAFETY: fd is owned. Linux permits a null siginfo pointer;
+        // WNOHANG and WNOWAIT leave the child's actual waiter undisturbed.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        if unsafe {
+            libc::waitid(
+                libc::P_PIDFD,
+                fd.as_raw_fd() as _,
+                std::ptr::null_mut(),
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        } == 0
+        {
+            return Ok(());
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn supervisor_requires_waitable_pidfd_and_preserves_direct_wait() {
+        if !super::super::lifetime::pidfd_lifecycle_supported() {
+            return;
+        }
+        let mut child = std::process::Command::new("/bin/true").spawn().unwrap();
+        let observed = super::observe_supervisor_pidfd(child.id());
+        assert!(child.wait().unwrap().success());
+        observed.expect("observe a direct child before reaping its status");
+        // Our own pidfd opens, but cannot be observed as our child.
+        assert_eq!(
+            super::observe_supervisor_pidfd(std::process::id())
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
     use super::*;
 
     fn report(all_ok: bool) -> ProbeReport {

@@ -11,7 +11,6 @@ pub(super) fn allow(port: u16, peers: &[String]) -> Result<(), String> {
 
 #[cfg(windows)]
 mod native {
-    use std::net::IpAddr;
 
     use windows::Win32::Foundation::{E_INVALIDARG, RPC_E_CHANGED_MODE, VARIANT_TRUE};
     use windows::Win32::NetworkManagement::WindowsFirewall::{
@@ -64,16 +63,8 @@ mod native {
     }
 
     fn rule(port: u16, peers: &[String]) -> Result<INetFwRule> {
-        if port == 0 || peers.is_empty() {
-            return Err(Error::new(
-                E_INVALIDARG,
-                "missing relay port or host addresses",
-            ));
-        }
-        for peer in peers {
-            peer.parse::<IpAddr>()
-                .map_err(|_| Error::new(E_INVALIDARG, "relay peer must be a single IP address"))?;
-        }
+        super::super::relay_protocol::validate_firewall_peers(port, peers)
+            .map_err(|detail| Error::new(E_INVALIDARG, detail))?;
         // SAFETY: COM is initialized and each BSTR is valid for its setter call.
         // Configure an unattached rule completely before it can affect traffic.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage

@@ -40,7 +40,18 @@ async fn short_lived_workloads_relay_stdout_and_actual_exit_code() {
     let (backend, mut launch) = launch_fixture(dir.path());
     let cidfile = dir.path().join("cid");
     launch.unit_id_file = Some(cidfile.clone());
-    for (code, expected) in [(0, "workload output"), (7, "workload output"), (1, "")] {
+    for (code, expected, reloaded) in [
+        (0, "workload output", false),
+        (7, "workload output", true),
+        (0, "", true),
+        (1, "", false),
+    ] {
+        let reload_marker = dir.path().join("reloaded");
+        if reloaded {
+            std::fs::write(&reload_marker, []).unwrap();
+        } else {
+            let _ = std::fs::remove_file(reload_marker);
+        }
         if code == 7 {
             for marker in ["first-inspect-error", "second-inspect-error"] {
                 std::fs::write(dir.path().join(marker), []).unwrap();
@@ -153,6 +164,7 @@ async fn dropping_a_live_attached_session_closes_the_cli_and_removes_the_unit() 
     assert!(!dir.path().join("unit").exists());
 
     let mut interrupted = backend.launch(&launch).await.unwrap();
+    assert!(!dir.path().join("absence-confirmed").exists());
     let end = super::super::drive_session_io(
         interrupted.as_mut(),
         tokio::io::empty(),
@@ -181,6 +193,7 @@ fn refused_attached_start_reports_failure_and_cleanup_outlives_the_runtime() {
     let marker = |name| dir.path().join(name);
     std::fs::write(marker("start-error"), []).unwrap();
     std::fs::write(marker("rm-error-once"), []).unwrap();
+    std::fs::write(marker("rm-error-twice"), []).unwrap();
     std::fs::write(marker("pause"), "rm").unwrap();
     let (result, recv) = std::sync::mpsc::channel();
     let launched = std::thread::spawn(move || {
@@ -193,27 +206,21 @@ fn refused_attached_start_reports_failure_and_cleanup_outlives_the_runtime() {
         result.send(outcome.err()).unwrap();
     });
     let failure = recv.recv_timeout(std::time::Duration::from_secs(5));
-    let (done, drain) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        super::super::oci::wait_for_pending_unit_removals();
-        done.send(()).unwrap();
-    });
-    let pending = drain.recv_timeout(std::time::Duration::from_millis(100));
-    // Release a paused fallback even if the drop path blocked the caller.
-    std::fs::remove_file(marker("pause")).unwrap();
-    assert_eq!(pending, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
-    drain
-        .recv_timeout(std::time::Duration::from_secs(15))
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
         .unwrap();
+    rt.block_on(wait_for_marker(&marker("paused")));
+    assert_eq!(std::fs::read_to_string(marker("paused")).unwrap(), "rm");
+    assert!(marker("unit").exists());
+    assert!(!marker("removed").exists());
+    assert!(!marker("rm-error-twice").exists());
+    std::fs::remove_file(marker("pause")).unwrap();
     launched.join().unwrap();
     assert!(
         matches!(failure.unwrap(), Some(BackendError::CleanupFailed(s))
         if s.contains("before guest startup") && s.contains("could not be proven gone"))
     );
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
     rt.block_on(wait_for_marker(&marker("absence-confirmed")));
     assert!(!marker("started").exists());
     assert!(!marker("unit").exists());
