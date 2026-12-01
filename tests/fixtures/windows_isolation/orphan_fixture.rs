@@ -5,7 +5,9 @@
 //!
 //! Modes:
 //!   orphan_fixture parent <pid-file> <started-file> <survived-file> <sleep-ms> <parent-done-file>
-//!   orphan_fixture child  <started-file> <survived-file> <sleep-ms>
+//!   orphan_fixture child  <started-file> <survived-file> <sleep-ms|while-started>
+//! In the dedicated Job test, `while-started` keeps the child alive until
+//! teardown. Removing the started marker releases it if the test unwinds.
 
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -28,11 +30,11 @@ fn parent(args: &[String]) {
         .arg(&args[1])
         .arg(&args[2])
         .arg(&args[3])
-        // Pipes avoid the NUL device (denied under some AppContainer
-        // profiles). The child writes nothing to them; dropping the parent
-        // process closes the parent's ends without waiting on the child.
+        // Keep the real workload stdout open after the parent exits. The
+        // relay can receive EOF only after the Job collects this descendant.
+        // Separate pipes avoid NUL, which some AppContainer profiles deny.
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::inherit())
         .stderr(Stdio::piped());
     let child = match cmd.spawn() {
         Ok(c) => c,
@@ -64,8 +66,19 @@ fn child(args: &[String]) {
         std::process::exit(2);
     }
     write(&args[0], "started");
-    let ms: u64 = args[2].parse().unwrap_or(20_000);
-    std::thread::sleep(Duration::from_millis(ms));
+    if args[2] == "while-started" {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while std::path::Path::new(&args[0]).exists() {
+            if Instant::now() >= deadline {
+                // Last-resort fixture cleanup if the test host crashed.
+                std::process::exit(4);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    } else {
+        let ms: u64 = args[2].parse().expect("sleep duration");
+        std::thread::sleep(Duration::from_millis(ms));
+    }
     write(&args[1], "survived");
 }
 

@@ -3,6 +3,71 @@ use crate::container::backends::ShareMount;
 use crate::container::engine::{BuildahEngine, ContainerEngine, WslcEngine, container_run_args};
 use crate::execution::{TargetArch, TargetOs};
 
+#[cfg(windows)]
+#[tokio::test]
+async fn live_vm_waits_for_cidfile_after_attach_without_closing_stdin() {
+    use std::process::Stdio;
+    use tokio::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cidfile = dir.path().join("cid");
+    let client = tokio::process::Command::new("cmd.exe")
+        .args(["/d", "/q"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut handle = EngineRunHandle::attach(
+        client,
+        oci().engine,
+        UnitRemovalWorker::shared().unwrap(),
+        Some(cidfile.clone()),
+        Some("requested-name".into()),
+        None,
+    )
+    .await;
+    // This fixture owns a CLI process only. There is no engine unit to remove.
+    handle.cleaned = true;
+    assert!(handle.unit_id().is_none());
+    assert!(handle.wait_for_live_unit_id(Instant::now()).await.is_none());
+    let (id, ()) = tokio::join!(
+        handle.wait_for_live_unit_id(Instant::now() + Duration::from_secs(5)),
+        async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            std::fs::write(&cidfile, "daemon-assigned-id\n").unwrap();
+        }
+    );
+    assert_eq!(id.as_deref(), Some("daemon-assigned-id"));
+    std::fs::write(&cidfile, "replacement").unwrap();
+    handle.wait_for_unit_id().await;
+    assert_eq!(handle.unit_identity(), id);
+    assert!(handle.child.stdin.is_some());
+    assert!(handle.child.try_wait().unwrap().is_none());
+    handle.child.kill().await.unwrap();
+}
+
+#[test]
+fn wslc_absence_requires_complete_inventory_and_matches_id_or_name() {
+    let id = "a".repeat(64);
+    let row = format!(r#"{{"ID":"{id}","Names":"owned"}}"#);
+    assert!(wslc_inventory_omits("", "owned"));
+    assert!(wslc_inventory_omits(&row, "absent"));
+    assert!(!wslc_inventory_omits(&row, "owned"));
+    assert!(!wslc_inventory_omits(&row, &id[..12]));
+    for invalid in [
+        "[]",
+        "{}",
+        "session unavailable",
+        r#"{"ID":"abc","Names":"other"}"#,
+    ] {
+        assert!(!wslc_inventory_omits(
+            &format!("{row}\n{invalid}"),
+            "absent"
+        ));
+    }
+}
+
 fn spec(image: &str) -> LaunchSpec {
     LaunchSpec {
         isolation: IsolationKind::Container,

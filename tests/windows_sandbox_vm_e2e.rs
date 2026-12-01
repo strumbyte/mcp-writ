@@ -149,8 +149,10 @@ fn product_wsb_resolvable() -> Option<String> {
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            "(Get-AppxPackage -Name 'Microsoft.WindowsSandbox*' | \
-             Select-Object -First 1).InstallLocation",
+            &format!(
+                "({}).InstallLocation",
+                mcp_writ::container::windows_probe::WSB_STORE_PACKAGE_QUERY
+            ),
         ])
         .stdin(Stdio::null())
         .stderr(Stdio::null())

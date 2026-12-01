@@ -20,6 +20,10 @@ mod descendant;
 #[cfg(unix)]
 mod reap;
 mod running;
+#[cfg(unix)]
+mod stdout;
+#[cfg(unix)]
+pub(super) use stdout::session_stdout;
 #[cfg(all(unix, test))]
 mod tests;
 
@@ -57,25 +61,6 @@ pub(super) fn freeze_kill_unix_descendants(root_pid: u32, pgid: u32) {
 #[cfg(target_os = "linux")]
 pub(crate) fn unregister_launch_root(pid: u32) {
     reap::unregister_launch_root(pid);
-}
-
-/// Signal-0 probe for a dedicated launch process group: `true` only when
-/// the kernel answers ESRCH — no live or zombie member remains. EPERM or
-/// any other answer means the group may still be populated. Used as the
-/// namespace-teardown cascade witness on the namespaced route: init never
-/// re-arranges process groups, so the supervisor/pidns-init tree stays in
-/// the launch group; once the group is empty the pidns init is dead and
-/// the kernel has already SIGKILLed every namespaced escapee with it.
-#[cfg(target_os = "linux")]
-pub(crate) fn unix_process_group_empty(pgid: u32) -> bool {
-    if pgid == 0 {
-        return false;
-    }
-    // SAFETY: scalar arguments; signal 0 probes existence only, and the
-    // `pgid != 0` guard keeps a null handle from reaching kill(0).
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    let ret = unsafe { libc::kill(-(pgid as i32), 0) };
-    ret != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
 /// `Command::spawn` + launch-root registration under the orphan-sweep
@@ -340,14 +325,14 @@ fn sweep_std_descendants(child: &mut StdChild, wait_mode: bool) {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let descendants = capture_frozen_descendants(pid as u32, pid as u32);
     #[cfg(target_os = "linux")]
-    if let Some(cg) = &child.lifetime_cgroup {
-        if cg.kill_members() > 0 {
-            tracing::warn!(
-                "lifetime cgroup still lists workload members after \
+    if let Some(cg) = &child.lifetime_cgroup
+        && cg.kill_members() > 0
+    {
+        tracing::warn!(
+            "lifetime cgroup still lists workload members after \
                  the kill sweep — orphaned descendants may outlive \
                  this teardown"
-            );
-        }
+        );
     }
     // Group escalation comes first once capture/freeze has completed:
     // the leader and same-group members can no longer fork or reparent

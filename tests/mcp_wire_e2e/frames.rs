@@ -20,6 +20,76 @@ fn pad() -> String {
     "x".repeat(1_500_000)
 }
 
+/// Child EOF can arrive while the final response is still backpressured
+/// on the client pipe. The guard must deliver the entire audited frame.
+#[tokio::test]
+async fn natural_exit_drains_the_final_response_before_audit_shutdown() {
+    use tokio::io::AsyncReadExt;
+    let dir = make_test_dir("final_response");
+    let audit_log = dir.path().join("audit.jsonl");
+    let policy = write_policy(
+        dir.path(),
+        &WIRE_POLICY.replace("fail_closed=#false", "fail_closed=#true"),
+    );
+    let mut guard = ChildGuard(spawn_guard(
+        &policy,
+        false,
+        common::scripted_stdio_argv("final_reply"),
+        &audit_log,
+    ));
+    let mut stdin = guard.0.stdin.take().unwrap();
+    let mut reader = BufReader::new(guard.0.stdout.take().unwrap()).lines();
+    handshake_2025(&mut stdin, &mut reader).await;
+    send_notify(&mut stdin, &call("read_file", 53)).await;
+    // The first byte reaches the client only once the relay has read and
+    // parsed the complete frame. Hold back the rest while the server exits.
+    let mut reader = reader.into_inner();
+    let mut frame = vec![0];
+    timeout(
+        Duration::from_secs(TIMEOUT_SECS),
+        reader.read_exact(&mut frame),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    // The guard emits this line only on entering the child-first drain.
+    // Leave the client pipe backpressured until that branch has won.
+    let mut diagnostics = BufReader::new(guard.0.stderr.take().unwrap()).lines();
+    stderr_line_containing(&mut diagnostics, "MCP server exited with code 0").await;
+    timeout(
+        Duration::from_secs(TIMEOUT_SECS),
+        reader.read_until(b'\n', &mut frame),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let frame = std::str::from_utf8(&frame).unwrap();
+    assert!(
+        has_result(frame) && json_id(frame).as_deref() == Some("53"),
+        "truncated final response ({} bytes)",
+        frame.len()
+    );
+    assert!(frame.contains(&"x".repeat(262_144)));
+    drop(stdin);
+    assert!(
+        timeout(Duration::from_secs(TIMEOUT_SECS), guard.0.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    let audit = std::fs::read_to_string(audit_log).unwrap();
+    assert!(audit.contains("reason=child_exited"));
+    let last_response = audit_lines(&audit, "mcp_message.allowed")
+        .into_iter()
+        .rfind(|l| l.contains("\"request_id\":\"53\"") && l.contains("dir=s2c"))
+        .expect("final response audit");
+    assert!(
+        audit.find(last_response).unwrap()
+            < audit.find("\"event_type\":\"guard.stopped\"").unwrap()
+    );
+}
+
 /// A ~2 MiB response (`id` serialized last, the TS-SDK layout) crosses a
 /// 1 MiB cap: the recovered `id` lands in the disjoint tail window,
 /// which cannot *prove* it is a top-level member — a nested

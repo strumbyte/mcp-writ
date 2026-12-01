@@ -632,6 +632,172 @@ const CLI_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2)
 /// answer is a line; anything past this is a flood, not a fact.
 const CLI_PROBE_OUTPUT_CAP: u64 = 64 * 1024;
 
+#[cfg(unix)]
+use std::os::fd::AsRawFd as PipeHandle;
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle as PipeHandle;
+
+/// The next read must not block: a driver descendant may still own the
+/// write end after the CLI exits. Only this probe consumes the read end.
+#[cfg(windows)]
+fn ready_pipe_bytes(pipe: &impl PipeHandle, limit: usize) -> std::io::Result<Option<usize>> {
+    use windows::Win32::Foundation::{ERROR_BROKEN_PIPE, HANDLE};
+    use windows::Win32::System::Pipes::PeekNamedPipe;
+    let mut available = 0;
+    // SAFETY: pipe owns the live read handle and available is writable.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    match unsafe {
+        PeekNamedPipe(
+            HANDLE(pipe.as_raw_handle()),
+            None,
+            0,
+            None,
+            Some(&mut available),
+            None,
+        )
+    } {
+        Ok(()) => Ok((available > 0).then(|| limit.min(available as usize))),
+        Err(e) if e.code() == windows::core::HRESULT::from_win32(ERROR_BROKEN_PIPE.0) => {
+            Ok(Some(0))
+        }
+        Err(e) => Err(std::io::Error::other(e)),
+    }
+}
+
+#[cfg(unix)]
+fn ready_pipe_bytes(pipe: &impl PipeHandle, limit: usize) -> std::io::Result<Option<usize>> {
+    let mut poll = libc::pollfd {
+        fd: pipe.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: poll receives exactly one initialized pollfd and a zero timeout.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    match unsafe { libc::poll(&mut poll, 1, 0) } {
+        -1 => {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                Ok(None)
+            } else {
+                Err(e)
+            }
+        }
+        0 => Ok(None),
+        _ => Ok(Some(limit)),
+    }
+}
+
+fn collect_ready_bytes<T: PipeHandle + std::io::Read>(
+    pipe: &mut Option<T>,
+    output: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    let Some(reader) = pipe.as_mut() else {
+        return Ok(());
+    };
+    let mut buf = [0; 8192];
+    let Some(limit) = ready_pipe_bytes(reader, buf.len())? else {
+        return Ok(());
+    };
+    if limit == 0 {
+        *pipe = None;
+        return Ok(());
+    }
+    match reader.read(&mut buf[..limit]) {
+        Ok(0) => *pipe = None,
+        Ok(n) if output.len() + n >= CLI_PROBE_OUTPUT_CAP as usize => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "CLI output reached its verification limit",
+            ));
+        }
+        Ok(n) => output.extend_from_slice(&buf[..n]),
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+        Err(e) => return Err(e),
+    }
+    Ok(())
+}
+
+/// Collect complete output under the existing lifecycle deadline, including
+/// pipe EOF. No reader thread is left waiting for inherited handles.
+pub(crate) fn removal_cli_output(
+    mut cmd: StdCommand,
+    args: &[&str],
+    deadline: std::time::Instant,
+) -> std::io::Result<std::process::Output> {
+    let timeout = || {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "removal probe deadline elapsed",
+        )
+    };
+    if std::time::Instant::now() >= deadline {
+        return Err(timeout());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    let mut child = cmd
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let (mut out, mut err) = (child.stdout.take(), child.stderr.take());
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let result = (|| loop {
+        if std::time::Instant::now() >= deadline {
+            return Err(timeout());
+        }
+        collect_ready_bytes(&mut out, &mut stdout)?;
+        collect_ready_bytes(&mut err, &mut stderr)?;
+        if let Some(status) = child.try_wait()?
+            && out.is_none()
+            && err.is_none()
+        {
+            return Ok(std::process::Output {
+                status,
+                stdout,
+                stderr,
+            });
+        }
+        std::thread::sleep(
+            deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .min(std::time::Duration::from_millis(5)),
+        );
+    })();
+    if result.is_err() {
+        kill_and_reap_by(child, deadline);
+    }
+    result
+}
+
+/// A kill request need not make the child immediately waitable. Keep ownership
+/// for a later reap without extending the caller's deadline.
+pub(super) fn kill_and_reap_by(mut child: std::process::Child, deadline: std::time::Instant) {
+    let _ = child.kill();
+    reap_by(child, deadline);
+}
+
+fn reap_by(mut child: std::process::Child, deadline: std::time::Instant) {
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(
+                deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .min(std::time::Duration::from_millis(5)),
+            ),
+            _ => break,
+        }
+    }
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+}
+
 /// Drain a piped child stream on a reader thread — the synchronous
 /// counterpart of `run_probe`'s joined read futures. The collected
 /// bytes arrive on the returned channel once the pipe hits EOF (or the

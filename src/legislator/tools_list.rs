@@ -32,7 +32,7 @@ pub(crate) use grants::carve_arg_grants;
 #[cfg(target_os = "macos")]
 use grants::path_dir_roots;
 pub(crate) use grants::runtime_grant_dirs;
-use grants::{discovery_policy, needs_inherited_cwd, plain_spelling};
+use grants::{discovery_policy, needs_inherited_cwd};
 
 /// Default timeout for each request on the real child (5 seconds).
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -614,7 +614,7 @@ async fn spawn_server_sandboxed(
     // large command tree would stall the Tokio worker, so the policy
     // build runs on the blocking pool. A panicking or cancelled task
     // fails the spawn exactly like a policy error does.
-    let policy = match tokio::task::spawn_blocking({
+    let (policy, _discovery_grants) = match tokio::task::spawn_blocking({
         let command = command.to_vec();
         let tmp = tmp.clone();
         move || discovery_policy(&command, &tmp, allow_best_effort_lifetime)
@@ -639,6 +639,8 @@ async fn spawn_server_sandboxed(
         )))
     })?;
     let opts = crate::warden::SpawnOptions {
+        #[cfg(any(windows, target_os = "linux"))]
+        discovery_grants: Some(_discovery_grants),
         restrict_environment: true,
         allowed_names: Vec::new(),
         tmpdir: Some(tmp.clone()),
@@ -682,7 +684,10 @@ async fn spawn_server_sandboxed(
     // whether as argv[0] or as the image name — leaves CLR children
     // (powershell.exe, any .NET server) unable to load assemblies, so
     // the program is handed over in plain spelling.
-    let program = plain_spelling(&resolved);
+    #[cfg(windows)]
+    let program = discovery_image_spelling(resolved);
+    #[cfg(not(windows))]
+    let program = resolved;
     match crate::warden::Warden::new(policy)
         .spawn_child_async_exe_with(&program, command, &opts)
         .await
@@ -695,6 +700,27 @@ async fn spawn_server_sandboxed(
                 lifetime_boundary_hint(&e.to_string(), allow_best_effort_lifetime)
             ))))
         }
+    }
+}
+
+/// Legacy CLR resolves assemblies relative to its image's Win32 spelling.
+/// Only shorten an image path when ordinary Win32 normalization and a fresh
+/// filesystem lookup both lead back to the exact canonical image.
+#[cfg(windows)]
+fn discovery_image_spelling(resolved: PathBuf) -> PathBuf {
+    use std::os::windows::ffi::OsStrExt;
+    let ordinary = crate::verifier::hash::simplify_verbatim(resolved.clone());
+    if ordinary != resolved
+        && ordinary.as_os_str().encode_wide().count() < 260
+        && ordinary.components().all(|part| {
+            !matches!(part, std::path::Component::Normal(name)
+                if name.to_str().is_none_or(|s| s.ends_with(['.', ' '])))
+        })
+        && ordinary.canonicalize().is_ok_and(|p| p == resolved)
+    {
+        ordinary
+    } else {
+        resolved
     }
 }
 

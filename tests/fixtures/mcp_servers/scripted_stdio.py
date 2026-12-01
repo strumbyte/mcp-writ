@@ -81,6 +81,7 @@ negotiated-version pin:
                         serialized LAST (TS-SDK layout); exercises the
                         auditor's oversized-frame refusal + tail-window
                         id recovery
+  final_reply         — write a 256 KiB result and exit immediately
   big_reply_ghost     — before answering tools/call, emits an oversized
                         response under a never-registered id (an
                         uncorrelatable drop must not end the session)
@@ -506,19 +507,22 @@ def handle_tools_call(mode: str, msg: dict, v26_mode: bool, pending_s2c: dict) -
         )
         reply(result_for(msg, {"ok": True}, v26_mode))
         return
-    if mode == "big_reply" and name == "read_file":
+    if mode in ("big_reply", "final_reply") and name == "read_file":
         # `id` serialized as the LAST member — the layout the TS SDK
         # emits; the auditor must recover the correlation id from the
         # frame's trailing bytes.
+        size = 256 * 1024 if mode == "final_reply" else BIG_REPLY_PAD
         reply(
             {
                 "jsonrpc": "2.0",
                 "result": {
-                    "content": [{"type": "text", "text": "x" * BIG_REPLY_PAD}],
+                    "content": [{"type": "text", "text": "x" * size}],
                 },
                 "id": mid,
             }
         )
+        if mode == "final_reply":
+            sys.exit(0)
         return
     if mode == "big_reply_ghost" and name == "read_file":
         # An oversized response under a never-registered id — no tracked

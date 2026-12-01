@@ -7,8 +7,9 @@
 //! are piped through unchanged — to the workload this is an ordinary
 //! stdio MCP session; only its network sits inside the namespace.
 
+use super::NamespaceLifetime;
 use std::io;
-use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 /// Inputs the parent prepares before spawning the init helper.
 pub struct SpawnConfig {
@@ -52,6 +53,8 @@ pub struct SpawnConfig {
 /// remaining meaning is "init died without execing".
 pub struct NamespacedChild {
     pub child: std::process::Child,
+    pub(crate) lifetime: NamespaceLifetime,
+    pub(crate) cgroup: Option<super::super::cgroup::LifetimeCgroup>,
     /// The TUN device inside the child's netns — the proxy's only
     /// window into workload egress. Owned by the parent: if the proxy
     /// dies the fd closes and the workload's packets have nowhere to
@@ -68,6 +71,8 @@ pub struct NamespacedChild {
 /// (socketpair handshake, TUN ownership, GO protocol) is identical.
 pub struct NamespacedChildTokio {
     pub child: tokio::process::Child,
+    pub(super) lifetime: NamespaceLifetime,
+    pub(super) cgroup: Option<super::super::cgroup::LifetimeCgroup>,
     /// The TUN device inside the child's netns — the proxy's only
     /// window into workload egress.
     pub tun: std::fs::File,
@@ -238,18 +243,18 @@ impl NamespacedChildTokio {
 /// Blocking handshake read: returns on `READY` (fd attached),
 /// `ERR <stage>` (init refused), EOF, or timeout — all non-READY
 /// outcomes are launch failures.
-fn await_ready(sock: &mut std::fs::File) -> Result<std::fs::File, String> {
+fn await_ready(sock: &mut std::fs::File) -> Result<(std::fs::File, NamespaceLifetime), String> {
     set_sock_timeout(sock.as_raw_fd(), 15).map_err(|e| format!("handshake timeout setup: {e}"))?;
     let mut data = [0u8; 512];
     let mut iov = libc::iovec {
         iov_base: data.as_mut_ptr() as *mut _,
         iov_len: data.len(),
     };
-    let fd_size = std::mem::size_of::<RawFd>();
-    // SAFETY: CMSG_SPACE is pure size arithmetic on the length argument
-    // — it dereferences nothing.
+    // cmsghdr alignment is required by the ancillary accessors. Three
+    // headers fit the three descriptors on 32- and 64-bit Linux.
+    // SAFETY: a zeroed cmsghdr is valid control-buffer storage.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    let mut cmsg = vec![0u8; unsafe { libc::CMSG_SPACE(fd_size as u32) } as usize];
+    let mut cmsg: [libc::cmsghdr; 3] = unsafe { std::mem::zeroed() };
     // SAFETY: `msghdr` is a POD struct of pointers and scalars, so the
     // all-zero bit pattern is the valid "unset" value; the fields the
     // kernel reads are assigned immediately below.
@@ -260,12 +265,12 @@ fn await_ready(sock: &mut std::fs::File) -> Result<std::fs::File, String> {
     msg.msg_control = cmsg.as_mut_ptr() as *mut _;
     // `msg_controllen` is `size_t` on glibc and `socklen_t` on musl —
     // `as _` lands the field's own width on either ABI.
-    msg.msg_controllen = cmsg.len() as _;
+    msg.msg_controllen = std::mem::size_of_val(&cmsg) as _;
     // SAFETY: `msg` is fully initialized — `iov` names the writable
     // 512-byte `data` and msg_control the CMSG_SPACE-sized `cmsg` — so
     // recvmsg writes stay inside live buffers.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    let n = unsafe { libc::recvmsg(sock.as_raw_fd(), &mut msg, 0) };
+    let n = unsafe { libc::recvmsg(sock.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC) };
     if n < 0 {
         return Err(format!(
             "handshake recvmsg failed: {}",
@@ -275,60 +280,57 @@ fn await_ready(sock: &mut std::fs::File) -> Result<std::fs::File, String> {
     if n == 0 {
         return Err("init exited before READY (no message)".to_string());
     }
-    let line = String::from_utf8_lossy(&data[..n as usize]).to_string();
+    // Own every delivered descriptor before validating the message. A
+    // truncated or unexpected packet may still contain valid SCM_RIGHTS.
+    let mut fds = Vec::new();
+    // SAFETY: recvmsg populated the aligned, live control buffer; the
+    // CMSG accessors bound each header and DATA by the kernel's length.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        let mut hdr = libc::CMSG_FIRSTHDR(&msg);
+        while !hdr.is_null() {
+            if (*hdr).cmsg_level == libc::SOL_SOCKET && (*hdr).cmsg_type == libc::SCM_RIGHTS {
+                let bytes = (*hdr).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
+                for i in 0..bytes / std::mem::size_of::<RawFd>() {
+                    let fd = libc::CMSG_DATA(hdr).cast::<RawFd>().add(i).read_unaligned();
+                    fds.push(OwnedFd::from_raw_fd(fd));
+                }
+            }
+            hdr = libc::CMSG_NXTHDR(&msg, hdr);
+        }
+    }
+    let line = String::from_utf8_lossy(&data[..n as usize]);
     if line.starts_with("ERR ") {
         return Err(format!("init refused: {}", annotate_init_err(&line)));
     }
-    if !line.starts_with("READY") {
-        return Err(format!("unexpected init message: {}", line.trim()));
+    if line != "READY" || msg.msg_flags & (libc::MSG_CTRUNC | libc::MSG_TRUNC) != 0 {
+        return Err(format!(
+            "unexpected or truncated init message: {}",
+            line.trim()
+        ));
     }
-    // A truncated control message means the fd did not survive the
-    // handoff — refuse rather than trust a partial cmsg parse.
-    if msg.msg_flags & libc::MSG_CTRUNC != 0 {
-        return Err("READY ancillary data truncated — TUN fd not received".to_string());
-    }
-    // SAFETY: `msg` still describes the message just received (control
-    // buffer and controllen updated by the kernel); a null return is
-    // handled on the next line, and MSG_CTRUNC was refused above.
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    let cmsg_hdr = unsafe { libc::CMSG_FIRSTHDR(&msg) };
-    if cmsg_hdr.is_null() {
-        return Err("READY arrived without the TUN fd".to_string());
-    }
-    // SAFETY: `cmsg_hdr` is the non-null first header inside the live
-    // `cmsg` buffer — CMSG_FIRSTHDR only returns non-null when
-    // msg_controllen covers a full cmsghdr, so the read is in-bounds;
-    // read_unaligned covers the alignment Vec<u8> cannot guarantee.
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    let hdr = unsafe { std::ptr::read_unaligned(cmsg_hdr) };
-    // Refuse anything but a complete SCM_RIGHTS fd pass: a wrong
-    // level/type, a payload shorter than RawFd, or a declared length
-    // beyond what the kernel delivered would read unwritten bytes
-    // where the descriptor sits.
-    // SAFETY: CMSG_LEN is pure size arithmetic on the length argument
-    // — it dereferences nothing.
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    let fd_payload = unsafe { libc::CMSG_LEN(fd_size as u32) } as usize;
-    // `cmsg_len`/`msg_controllen` are `size_t` on glibc and `socklen_t`
-    // on musl — compare in u64, where either width fits.
-    if hdr.cmsg_level != libc::SOL_SOCKET
-        || hdr.cmsg_type != libc::SCM_RIGHTS
-        || (hdr.cmsg_len as u64) < fd_payload as u64
-        || (hdr.cmsg_len as u64) > msg.msg_controllen as u64
-    {
-        return Err("READY ancillary data is not a complete SCM_RIGHTS fd".to_string());
-    }
-    // SAFETY: the header just validated declares a full-RawFd payload
-    // inside the received control region, so CMSG_DATA names readable
-    // bytes; read_unaligned covers the Vec<u8> buffer's alignment 1.
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    let fd = unsafe { std::ptr::read_unaligned(libc::CMSG_DATA(cmsg_hdr) as *const RawFd) };
-    // SAFETY: `fd` is the descriptor SCM_RIGHTS just delivered — a new
-    // fd owned by this process, wrapped into File exactly once.
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    let tun = unsafe { std::fs::File::from_raw_fd(fd) };
+    let [tun, forwarder, init]: [OwnedFd; 3] = fds.try_into().map_err(|_| {
+        "READY requires the TUN and both namespace lifetime descriptors".to_string()
+    })?;
+    let tun = std::fs::File::from(tun);
     set_nonblocking(tun.as_raw_fd()).map_err(|e| format!("tun nonblocking failed: {e}"))?;
-    Ok(tun)
+    Ok((tun, NamespaceLifetime { forwarder, init }))
+}
+
+fn ready_failure(detail: String, cleanup: io::Result<()>) -> String {
+    match cleanup {
+        Ok(()) => detail,
+        Err(e) => format!("{detail}; namespaced helper cleanup unconfirmed: {e}"),
+    }
+}
+
+fn arm_cgroup(
+    cmd: &mut std::process::Command,
+    tag: &str,
+) -> Option<super::super::cgroup::LifetimeCgroup> {
+    let (cg, writer) = super::super::cgroup::LifetimeCgroup::create_with_writer(tag)?;
+    cg.attach_join(cmd, writer, false);
+    Some(cg)
 }
 
 /// Stdio wiring for the init child — `Inherit` keeps the
@@ -474,6 +476,7 @@ pub fn spawn_namespaced_child(cfg: &SpawnConfig) -> Result<NamespacedChild, Stri
     // The lineage tag is bound beside the spawn so registration can
     // attribute this session's orphaned escapees by marker value.
     let launch_tag = super::super::child::apply_unix_process_group(&mut cmd);
+    let cgroup = arm_cgroup(&mut cmd, "ns");
     // The child end must survive the exec into the init binary.
     let child =
         match super::super::child::spawn_and_register(|| cmd.spawn(), |c| c.id(), launch_tag) {
@@ -506,31 +509,40 @@ pub fn spawn_namespaced_child(cfg: &SpawnConfig) -> Result<NamespacedChild, Stri
     let mut sock = unsafe { std::fs::File::from_raw_fd(parent_sock) };
 
     match await_ready(&mut sock) {
-        Ok(tun) => Ok(NamespacedChild {
+        Ok((tun, lifetime)) => Ok(NamespacedChild {
+            lifetime,
+            cgroup: cgroup.filter(|cg| cg.member(child.id())),
             child,
             tun,
             sock,
             sandbox_applied: std::cell::Cell::new(None),
         }),
         Err(e) => {
-            // `kill(0)` signals *this* process's own group — a pid that
-            // never materialized must not reach the group call.
-            let pid = child.id() as i32;
-            if pid > 0 {
-                // SAFETY: scalar arguments; the negative pid names the
-                // child's dedicated process group
-                // (`apply_unix_process_group`), and the `pid > 0` guard
-                // keeps a null handle from reaching kill(0).
-                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-                unsafe { libc::kill(-pid, libc::SIGKILL) };
-            }
             drop(sock);
+            let pid = child.id();
+            let cleanup = super::lifetime::terminate_before_ready(pid);
             let mut child = child;
-            let _ = child.wait();
+            let reap = child.wait().map(|_| ());
             // The launch never left the spawn boundary — a stale
             // registration would shield a recycled pid.
-            super::super::child::unregister_launch_root(pid as u32);
-            Err(e)
+            super::super::child::unregister_launch_root(pid);
+            Err(ready_failure(e, cleanup.and(reap)))
+        }
+    }
+}
+
+/// A refusal before spawn, or after confirmed teardown, carries no outstanding
+/// resources. The blocking owner reports an unconfirmed cleanup separately.
+pub(super) struct StartupFailure {
+    pub(super) detail: String,
+    pub(super) cleanup_confirmed: bool,
+}
+
+impl From<String> for StartupFailure {
+    fn from(detail: String) -> Self {
+        Self {
+            detail,
+            cleanup_confirmed: true,
         }
     }
 }
@@ -545,9 +557,11 @@ pub fn spawn_namespaced_child(cfg: &SpawnConfig) -> Result<NamespacedChild, Stri
 /// READY read) — callers run it inside `tokio::task::spawn_blocking`
 /// or accept the bounded stall; the parent `READY` wait is capped at
 /// 15s by `await_ready`'s socket timeout.
-pub fn spawn_namespaced_child_tokio(cfg: &SpawnConfig) -> Result<NamespacedChildTokio, String> {
+pub(super) fn spawn_namespaced_child_tokio(
+    cfg: &SpawnConfig,
+) -> Result<NamespacedChildTokio, StartupFailure> {
     if cfg.argv.is_empty() {
-        return Err("empty workload argv".to_string());
+        return Err("empty workload argv".to_string().into());
     }
     let (parent_sock, child_sock) = socketpair()?;
 
@@ -560,12 +574,15 @@ pub fn spawn_namespaced_child_tokio(cfg: &SpawnConfig) -> Result<NamespacedChild
     // Stamped on the std builder before the tokio conversion — the env
     // contract carries over unchanged.
     let launch_tag = super::super::child::apply_unix_process_group(&mut cmd);
+    // The init helper forks before READY. Its descendants inherit the
+    // cgroup only if it joins before its first instruction.
+    let cgroup = arm_cgroup(&mut cmd, "run");
     let mut cmd = tokio::process::Command::from(cmd);
     // The registration pid, captured under the registration lock — the
     // failure arm below names this (a completed tokio child's `id()`
     // can already be `None`).
     let mut registered_pid = 0u32;
-    let mut child = match super::super::child::spawn_and_register(
+    let child = match super::super::child::spawn_and_register(
         || cmd.spawn(),
         |c| {
             registered_pid = c.id().unwrap_or(0);
@@ -589,7 +606,7 @@ pub fn spawn_namespaced_child_tokio(cfg: &SpawnConfig) -> Result<NamespacedChild
             // end, closed once on this error path.
             // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             unsafe { libc::close(parent_sock) };
-            return Err(format!("init spawn failed: {e}"));
+            return Err(format!("init spawn failed: {e}").into());
         }
     };
     // SAFETY: the spawned child holds `child_sock` through its inherited
@@ -602,28 +619,18 @@ pub fn spawn_namespaced_child_tokio(cfg: &SpawnConfig) -> Result<NamespacedChild
     let mut sock = unsafe { std::fs::File::from_raw_fd(parent_sock) };
 
     match await_ready(&mut sock) {
-        Ok(tun) => Ok(NamespacedChildTokio {
+        Ok((tun, lifetime)) => Ok(NamespacedChildTokio {
+            lifetime,
+            cgroup: cgroup.filter(|cg| cg.member(registered_pid)),
             child,
             tun,
             sock,
             sandbox_applied: std::cell::Cell::new(None),
         }),
         Err(e) => {
-            // The pid pinned at registration — a completed tokio
-            // child's `id()` may already be `None`, and `kill(-0)`
-            // (`kill(0)`) would SIGKILL *this* process's own group, so
-            // the group signal needs a real pid. `start_kill` below
-            // still reaches the child itself.
-            let pid = registered_pid as i32;
-            if pid > 0 {
-                // SAFETY: scalar arguments; the negative pid names the
-                // child's dedicated process group, and the `pid > 0`
-                // guard keeps a null handle from reaching kill(0).
-                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-                unsafe { libc::kill(-pid, libc::SIGKILL) };
-            }
             drop(sock);
-            let _ = child.start_kill();
+            let pid = registered_pid as i32;
+            let cleanup = super::lifetime::terminate_before_ready(registered_pid);
             // Sync context (spawn_blocking): reap via a raw blocking
             // waitpid — the child is ours and was just SIGKILL'd.
             // EINTR is retried (a caught signal mid-wait is not a reap
@@ -633,39 +640,36 @@ pub fn spawn_namespaced_child_tokio(cfg: &SpawnConfig) -> Result<NamespacedChild
             // orphan sweep sees it unprotected mid-teardown.
             // SAFETY: scalar pid guarded > 0; a null status pointer is
             // allowed; only ever our own child.
-            if pid > 0 {
+            let reap = if pid > 0 {
                 loop {
                     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
                     // SAFETY: scalar pid guarded > 0; a null status
                     // pointer is allowed; only ever our own child.
                     let ret = unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
                     if ret == pid {
-                        break;
+                        break Ok(());
                     }
                     let err = std::io::Error::last_os_error().raw_os_error();
                     if err == Some(libc::EINTR) {
                         continue;
                     }
-                    if err != Some(libc::ECHILD) {
-                        // Neither a reap nor "already collected" — a
-                        // persistent wait failure leaves the child
-                        // state unknown; the registration drops anyway
-                        // because a stale entry would shield a recycled
-                        // pid while a later orphan sweep can still
-                        // collect the zombie as unattributed residue.
-                        tracing::warn!(
-                            pid,
-                            ?err,
-                            "namespaced spawn teardown could not reap the init child"
-                        );
-                    }
-                    break;
+                    break if err == Some(libc::ECHILD) {
+                        Ok(())
+                    } else {
+                        Err(io::Error::last_os_error())
+                    };
                 }
-            }
+            } else {
+                Err(io::Error::other("namespaced helper has no PID"))
+            };
             // Same contract as the sync arm — the launch never left the
             // spawn boundary, so its registration must not outlive it.
             super::super::child::unregister_launch_root(registered_pid);
-            Err(e)
+            let cleanup = cleanup.and(reap);
+            Err(StartupFailure {
+                cleanup_confirmed: cleanup.is_ok(),
+                detail: ready_failure(e, cleanup),
+            })
         }
     }
 }

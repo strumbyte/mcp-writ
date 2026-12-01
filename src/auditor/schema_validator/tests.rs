@@ -246,9 +246,7 @@ fn resolve_file_nonexistent_rejected() {
 
 #[test]
 fn resolve_file_outside_cwd_rejected() {
-    // A file inside an isolated tempdir is outside cwd; the TempDir
-    // guard removes it on drop even when the assertion fails.
-    let temp_dir = tempfile::tempdir().unwrap();
+    let temp_dir = crate::testutil::tempdir_outside_cwd();
     let test_file = temp_dir.path().join("schema.json");
     std::fs::write(&test_file, r#"{"type":"object"}"#).unwrap();
 

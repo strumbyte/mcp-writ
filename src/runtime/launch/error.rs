@@ -13,7 +13,7 @@ use crate::execution::ExecutionTarget;
 use crate::verifier::hash::VerifyError;
 use crate::warden::RunningChild;
 
-use super::cleanup::{defer_child_cleanup, reaped_within_grace, register_cleanup};
+use super::cleanup::{finish_or_defer, register_cleanup};
 use super::{Emitter, SessionKeeps};
 
 /// Which stage of [`super::launch()`] failed, with that stage's payload.
@@ -179,23 +179,21 @@ impl LaunchError {
             let mut report = report;
             let cleanup_registration = register_cleanup();
             let cleanup = tokio::spawn(async move {
-                let mut child = child;
-                let reaped =
-                    reaped_within_grace(&mut child, keeps.requires_confirmed_descendants()).await;
-                if reaped {
-                    drop(child);
-                    drop(keeps);
-                    cleanup_registration.complete();
-                } else {
-                    defer_child_cleanup(cleanup_registration, child, keeps);
-                }
-                if !reaped && let Some(result) = report.result.as_mut() {
+                let (reaped, released) = finish_or_defer(child, keeps).await;
+                let issue = match &released {
+                    Err(e) if !reaped => Some(format!("child cleanup kill_unconfirmed; {e}")),
+                    Err(e) => Some(format!("resource cleanup failed: {e}")),
+                    Ok(()) if !reaped => Some("child cleanup kill_unconfirmed".to_owned()),
+                    Ok(()) => None,
+                };
+                if let (Some(result), Some(issue)) = (report.result.as_mut(), issue) {
                     let detail = result.detail.take().unwrap_or_default();
-                    result.detail = Some(format!("{detail}; child cleanup kill_unconfirmed"));
+                    result.detail = Some(format!("{detail}; {issue}"));
                 }
                 if let Some(audit) = failure_audit {
                     audit.emit(&report);
                 }
+                cleanup_registration.complete(reaped, released);
                 report
             });
             return cleanup.await.unwrap_or(fallback_report);

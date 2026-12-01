@@ -22,6 +22,16 @@ pub type SpawnFd = std::os::fd::RawFd;
 #[cfg(not(unix))]
 pub type SpawnFd = i32;
 
+/// Files and directory-listing scopes produced by the discovery tree walk.
+#[derive(Debug, Clone, Default)]
+#[doc(hidden)]
+pub struct DiscoveryGrants {
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) files: std::collections::HashSet<PathBuf>,
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) directories: std::collections::BTreeSet<PathBuf>,
+}
+
 /// Options for child spawn. `run` builds them from the policy's
 /// `defaults.environment` (restriction + allow list); `EnvironmentPolicy`
 /// defaults to `restrict: true`, so the child gets the restricted base
@@ -33,6 +43,9 @@ pub type SpawnFd = i32;
 /// environment without using `--unsafe-unsandboxed-discovery`.
 #[derive(Debug, Clone, Default)]
 pub struct SpawnOptions {
+    #[cfg(any(windows, target_os = "linux"))]
+    #[doc(hidden)]
+    pub discovery_grants: Option<DiscoveryGrants>,
     /// Clear the environment except PATH (and Windows roots) plus TMPDIR and
     /// each `allowed_names` entry found in the parent environment.
     pub restrict_environment: bool,
@@ -299,6 +312,8 @@ fn lifetime_grant(
 pub(crate) mod cgroup;
 mod child;
 mod env;
+#[cfg(target_os = "linux")]
+mod guest_pid_namespace;
 // OS-agnostic verdict core shared by the user-space egress proxies —
 // compiled only where a consumer exists (Linux unotify/namespaced,
 // macOS CONNECT proxy).
@@ -437,6 +452,16 @@ pub struct Warden {
     /// None`) never reaches a spawn: the launch layer refuses first.
     #[cfg(target_os = "linux")]
     linux_selection: Option<select::LinuxSelection>,
+    /// Only the single-workload guest entrypoint may offer its own PID
+    /// namespace. The spawn path verifies kernel ownership before using it.
+    #[cfg(target_os = "linux")]
+    pub(crate) guest_entrypoint: bool,
+    /// The launch owns a spawn pin that teardown must keep until it can
+    /// confirm descendant exit. It must acquire a lifetime handle before exec.
+    #[cfg(target_os = "linux")]
+    pub(crate) pinned_launch: bool,
+    #[cfg(target_os = "linux")]
+    pub(crate) guest_spawn_pin: Option<std::sync::Arc<crate::verifier::hash::SpawnPin>>,
     /// PR-33 — the allowlist snapshot the launch bound via
     /// [`Self::set_env_contract`], keyed by the restriction it was
     /// read under: the `launch.env` observation the spawn paths
@@ -476,6 +501,12 @@ impl Warden {
             windows_mechanism: mechanism,
             #[cfg(target_os = "linux")]
             linux_selection: None,
+            #[cfg(target_os = "linux")]
+            guest_entrypoint: false,
+            #[cfg(target_os = "linux")]
+            pinned_launch: false,
+            #[cfg(target_os = "linux")]
+            guest_spawn_pin: None,
             env_contract: None,
         }
     }

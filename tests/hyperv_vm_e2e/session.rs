@@ -3,7 +3,7 @@
 use std::process::Stdio;
 use std::time::Instant;
 
-use tokio::io::BufReader;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::time::{Duration, timeout};
 
@@ -169,6 +169,36 @@ async fn hyperv_vm_stdio_session() {
     // Every fs-restricted tool must carry a `path` argument the RPC layer
     // can authorize (a missing path is itself an RPC-layer deny — it must
     // not mask the kernel/capability leg it stands in front of).
+    // The control process has the VM's network permissions. It publishes
+    // its loopback address only after connecting to and accepting on it.
+    let mut control = Command::new("docker")
+        .args([
+            "exec",
+            "-i",
+            &name,
+            "C:/probe/hyperv-probe.exe",
+            "--loopback-control",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start permitted loopback control in the test VM");
+    let mut control_lines = BufReader::new(control.stdout.take().unwrap()).lines();
+    let endpoint: std::net::SocketAddr =
+        timeout(Duration::from_secs(30), control_lines.next_line())
+            .await
+            .expect("loopback control readiness timed out")
+            .unwrap()
+            .expect("positive TCP control did not complete")
+            .parse()
+            .unwrap();
+    assert_eq!(endpoint.ip(), std::net::Ipv4Addr::LOCALHOST);
+    assert_ne!(endpoint.port(), 0);
+    let spawn_args = format!(
+        r#"{{"path":"C:/workspace","loopback_port":"{}"}}"#,
+        endpoint.port()
+    );
     let legs: &[(i64, &str, &str)] = &[
         (2, "vm_identity", "{\"path\":\"C:/workspace\"}"),
         (
@@ -199,7 +229,7 @@ async fn hyperv_vm_stdio_session() {
         // refused by the auditor before the capability check can engage.
         (8, "net_probe", "{\"path\":\"C:/workspace\"}"),
         // Descendant creation under the warden's launch conditions.
-        (9, "spawn_child", "{\"path\":\"C:/workspace\"}"),
+        (9, "spawn_child", &spawn_args),
         (10, "env_probe", "{\"path\":\"C:/workspace\"}"),
         // Auditor tool gate.
         (11, "exec_shell", "{\"cmd\":\"id\"}"),
@@ -227,6 +257,18 @@ async fn hyperv_vm_stdio_session() {
         got.insert(*id, line);
     }
     let last_response_s = t0.elapsed().as_secs_f64();
+    assert!(
+        control.try_wait().unwrap().is_none(),
+        "loopback listener exited before the probes completed"
+    );
+    drop(control.stdin.take());
+    assert!(
+        timeout(Duration::from_secs(30), control.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
     // Read while the utility VM is still alive — it exits on stdin EOF.
     let mem_mib = docker_mem_mib(&name).await;
 
@@ -428,13 +470,14 @@ async fn hyperv_vm_stdio_session() {
              capability deny (WSAEACCES/10013) — any other result \
              means TCP left unconfined: {spawn_leg}"
         );
-        // The loopback target is a *listening* endpoint (the parent's
-        // bind succeeded), so the child's posture there must equal the
-        // parent's own control verdict — inherited rights, not escape.
+        assert!(
+            spawn_leg.contains(&format!("comm_endpoint={endpoint} ")),
+            "the workload must probe the positively tested endpoint: {spawn_leg}"
+        );
         if spawn_leg.contains("comm_control=ok") {
             assert!(
                 spawn_leg.contains("child_net_loop=ok"),
-                "intra-package loopback worked for the workload — its \
+                "loopback worked for the workload — its \
                  descendant must reach it too: {spawn_leg}"
             );
         } else if spawn_leg.contains("comm_control=fail:10013") {
@@ -444,17 +487,25 @@ async fn hyperv_vm_stdio_session() {
                 "a 10013 loopback control denial must carry the same denial \
                  code into the descendant: {spawn_leg}"
             );
-        } else if !spawn_leg.contains("comm_control=unavailable") {
+        } else {
             panic!(
                 "loopback control failed in a non-permission way — the \
                  comparison is inconclusive, not containment evidence: {spawn_leg}"
             );
         }
-        // `comm_control=unavailable` — the endpoint itself could not
-        // be created; the loopback check is unverifiable there and the
-        // outbound deny above is the comm evidence (it fires
-        // pre-route, so it stays meaningful without a live endpoint).
     }
+    // Record the fixture's own observations together with this run's launch
+    // ID. Retain only the containment verdicts, not the raw RPC body.
+    let descendant = tool_response_text(&spawn_leg);
+    let verdicts = descendant
+        .split_ascii_whitespace()
+        .filter(|field| field.starts_with("child_") || field.starts_with("comm_control="))
+        .collect::<Vec<_>>();
+    eprintln!(
+        "Hyper-V descendant {launch_id}: permitted_connect=ok endpoint={endpoint} {}",
+        verdicts.join(" ")
+    );
+
     // The probe lists every `MCP_*` variable in its own environment —
     // an empty list checks the whole surface, not just the two sentinel
     // names a substring check would cover.
@@ -532,7 +583,7 @@ async fn hyperv_vm_stdio_session() {
          last_response={last_response_s:.2}s exit_after_eof={exit_s:.2}s"
     );
     let metrics = format!(
-        "{{\"tier\":\"vm\",\"test\":\"hyperv_vm_stdio_session\",\"first_response_s\":{first_response_s:.3},\"last_response_s\":{last_response_s:.3},\"exit_s\":{exit_s:.3},\"memory_mib\":{}}}",
+        "{{\"tier\":\"vm\",\"test\":\"hyperv_vm_stdio_session\",\"launch_id\":\"{launch_id}\",\"loopback_endpoint\":\"{endpoint}\",\"permitted_connect\":true,\"first_response_s\":{first_response_s:.3},\"last_response_s\":{last_response_s:.3},\"exit_s\":{exit_s:.3},\"memory_mib\":{}}}",
         common::json_num(mem_mib)
     );
     std::fs::write(dirs._root.path().join("metrics.json"), metrics).unwrap();
@@ -1006,8 +1057,12 @@ async fn hyperv_wrap_image_product_path() {
     )
     .expect("wrapped session's guest report must validate");
 
+    let wrapped_image = inspect_image_field_result(wrapped_tag, "{{.Id}}")
+        .await
+        .expect("inspect the wrapped image before its guard releases it")
+        .expect("wrapped image missing");
     let lifecycle = format!(
-        "{{\"tier\":\"vm\",\"test\":\"hyperv_wrap_image_product_path\",\"unit_id\":\"{name}\",\"wrapped\":true,\"isolation_recorded\":{iso}}}"
+        "{{\"tier\":\"vm\",\"test\":\"hyperv_wrap_image_product_path\",\"unit_id\":\"{name}\",\"image_id\":\"{wrapped_image}\",\"wrapped\":true,\"isolation_recorded\":{iso}}}"
     );
     std::fs::write(dirs._root.path().join("lifecycle.json"), lifecycle).unwrap();
 }

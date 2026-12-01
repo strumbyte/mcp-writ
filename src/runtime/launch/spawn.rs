@@ -84,6 +84,13 @@ impl<'a> PreparedLaunch<'a> {
                 .fail
                 .err(LaunchErrorKind::ReverifyBeforeSpawn { source }, report));
         }
+        #[cfg(target_os = "linux")]
+        {
+            self.warden.pinned_launch = self.spawn_pin.is_some();
+            if self.warden.guest_entrypoint {
+                self.warden.guest_spawn_pin = self.spawn_pin.clone();
+            }
+        }
         let attempt = match self.sandbox_skip_reason {
             Some(reason) => self.warden.spawn_unsandboxed_async_exe_with_report(
                 &exec.exe,

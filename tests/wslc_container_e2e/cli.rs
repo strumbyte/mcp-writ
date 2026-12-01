@@ -6,6 +6,85 @@ use mcp_writ::execution::{TargetArch, TargetOs};
 use crate::common;
 use crate::support::*;
 
+#[tokio::test]
+async fn wslc_removal_filters_include_stopped_units() {
+    if let Some(reason) = blocking(check_prereqs).await {
+        common::skip_wslc_test(&reason);
+        return;
+    }
+    let _g = SESSION_LOCK.lock().await;
+    if blocking(ensure_base_pulled).await.is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir_in(test_root()).unwrap();
+    let cidfile = dir.path().join("container.id");
+    let name = format!("mcp-writ-{}", uuid::Uuid::now_v7().simple());
+    let _unit = UnitGuard(name.clone());
+    let out = wslc_bounded(
+        &[
+            "run",
+            "--cidfile",
+            cidfile.to_str().unwrap(),
+            "--name",
+            &name,
+            BASE_IMAGE,
+            "true",
+        ],
+        SESSION_TIMEOUT_SECS,
+    )
+    .await
+    .expect("run stopped inventory fixture");
+    assert!(out.status.success(), "{}", decode_cli(&out.stderr));
+    let id = std::fs::read_to_string(cidfile).unwrap();
+    let id = id.trim();
+    assert!(id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit()));
+    for removed in [false, true] {
+        if removed {
+            assert!(unit_rm(&name).await, "remove the stopped fixture");
+        }
+        for filter in [format!("id={id}"), format!("name={name}")] {
+            let out = wslc(&[
+                "list",
+                "--all",
+                "--no-trunc",
+                "--format",
+                "json",
+                "--filter",
+                &filter,
+            ])
+            .await
+            .expect("query the complete inventory");
+            assert!(
+                out.status.success() && out.stderr.trim_ascii().is_empty(),
+                "{filter}: {}",
+                decode_cli(&out.stderr)
+            );
+            if removed {
+                assert!(
+                    out.stdout.trim_ascii().is_empty(),
+                    "{filter} found the removed fixture"
+                );
+            } else {
+                let row =
+                    nojson::RawJson::parse(std::str::from_utf8(&out.stdout).unwrap()).unwrap();
+                for (field, expected) in [("ID", id), ("Names", name.as_str()), ("State", "exited")]
+                {
+                    assert_eq!(
+                        row.value()
+                            .to_member(field)
+                            .unwrap()
+                            .required()
+                            .unwrap()
+                            .to_unquoted_string_str()
+                            .unwrap(),
+                        expected
+                    );
+                }
+            }
+        }
+    }
+}
+
 // ─── environment record ──────────────────────────────────────────────
 
 /// Record the exact environment — versions, sessions, distros, the

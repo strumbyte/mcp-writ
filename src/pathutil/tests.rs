@@ -241,7 +241,7 @@ fn windows_case_insensitive_segments() {
 
 #[test]
 fn posix_absolute_does_not_pick_up_windows_drive() {
-    // Anchor on the temp tree's filesystem root so the outcome does
+    // Anchor on the system volume on Windows so the outcome does
     // not depend on the process drive's DACL — a broad-writable
     // data volume makes root-level resolution fail closed.
     let anchor = PathBuf::from(temp_root_abs("/"));
@@ -551,7 +551,7 @@ fn root_relative_path_qualifies_to_current_drive() {
     );
     // The full authorization resolve walks the qualified path's
     // ancestors — including the drive root — so anchor the cwd on
-    // the temp tree's root instead of the process drive, whose DACL
+    // the system volume instead of the process drive, whose DACL
     // may legitimately refuse a root-level entry (fail-closed) and
     // silently skip the deny-match contract.
     let anchor = PathBuf::from(temp_root_abs("/"));

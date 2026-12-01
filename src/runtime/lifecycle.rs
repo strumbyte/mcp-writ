@@ -362,6 +362,7 @@ pub async fn launch_failed_exit(
     if let Err(e) = crate::runtime::launch::wait_for_deferred_cleanups().await {
         eprintln!("cleanup drain failed: {e}");
     }
+    crate::runtime::launch::wait_for_retained_pins().await;
     std::process::exit(1);
 }
 

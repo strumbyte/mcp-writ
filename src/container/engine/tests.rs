@@ -228,6 +228,148 @@ fn bounded_cli_output_reads_the_answer() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("wslc 3.0.1.0"));
 }
 
+/// The driver exits after spawning a process that retains stderr. A
+/// partial (even empty) inventory must not be accepted at the deadline.
+#[test]
+fn removal_probe_honors_deadline_through_inherited_pipes() {
+    use std::time::{Duration, Instant};
+    const CASE: &str = "MCP_WRIT_TEST_REMOVAL_PIPE_CASE";
+    const ROOT: &str = "MCP_WRIT_TEST_REMOVAL_PIPE_ROOT";
+    let args = [
+        "--exact",
+        "container::engine::tests::removal_probe_honors_deadline_through_inherited_pipes",
+        "--nocapture",
+    ];
+    let worker = || StdCommand::new(std::env::current_exe().unwrap());
+    match std::env::var(CASE).as_deref() {
+        Ok("driver") => {
+            let _holder = worker()
+                .args(args)
+                .env(CASE, "hold")
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            std::process::exit(0);
+        }
+        Ok("hold") => {
+            let root = std::path::PathBuf::from(std::env::var_os(ROOT).unwrap());
+            std::fs::write(root.join("ready"), "").unwrap();
+            let limit = Instant::now() + Duration::from_secs(10);
+            while !root.join("release").is_file() && Instant::now() < limit {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::fs::write(root.join("done"), "").unwrap();
+            // The parent closed the pipes; do not let the test harness print to them.
+            std::process::exit(0);
+        }
+        _ => {}
+    }
+    let root = tempfile::tempdir().unwrap();
+    let mut cmd = worker();
+    cmd.env(CASE, "driver").env(ROOT, root.path());
+    let start = Instant::now();
+    let result = removal_cli_output(cmd, &args, start + Duration::from_secs(2));
+    let elapsed = start.elapsed();
+    let held = root.path().join("ready").is_file() && !root.path().join("done").exists();
+    std::fs::write(root.path().join("release"), "").unwrap();
+    let limit = Instant::now() + Duration::from_secs(5);
+    while held && !root.path().join("done").is_file() && Instant::now() < limit {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        held && root.path().join("done").is_file(),
+        "holder ran and stopped"
+    );
+    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "deadline was extended: {elapsed:?}"
+    );
+}
+
+#[test]
+fn probe_reaper_does_not_wait_for_a_child_past_its_deadline() {
+    use std::time::{Duration, Instant};
+    const ROOT: &str = "MCP_WRIT_TEST_DELAYED_REAP";
+    if let Some(root) = std::env::var_os(ROOT) {
+        let root = std::path::PathBuf::from(root);
+        std::fs::write(root.join("ready"), []).unwrap();
+        let limit = Instant::now() + Duration::from_secs(10);
+        while !root.join("release").exists() && Instant::now() < limit {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::fs::write(root.join("done"), []).unwrap();
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let child = StdCommand::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "container::engine::tests::probe_reaper_does_not_wait_for_a_child_past_its_deadline",
+        ])
+        .env(ROOT, dir.path())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let wait_for = |name: &str| {
+        let limit = Instant::now() + Duration::from_secs(5);
+        while !dir.path().join(name).exists() {
+            assert!(Instant::now() < limit, "fixture did not reach {name}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait_for("ready");
+    let start = Instant::now();
+    reap_by(child, start + Duration::from_millis(30));
+    let elapsed = start.elapsed();
+    assert!(!dir.path().join("done").exists());
+    std::fs::write(dir.path().join("release"), []).unwrap();
+    wait_for("done");
+    assert!(elapsed < Duration::from_secs(1), "reap took {elapsed:?}");
+}
+
+#[test]
+fn removal_probe_rejects_partial_output_and_expired_deadlines() {
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+    const PAYLOAD: &str = "MCP_WRIT_TEST_REMOVAL_PROBE_BYTES";
+    if let Some(bytes) = std::env::var_os(PAYLOAD) {
+        let count: usize = bytes.to_str().unwrap().parse().unwrap();
+        std::io::stderr()
+            .lock()
+            .write_all(&vec![b'x'; count])
+            .unwrap();
+        std::process::exit(0);
+    }
+    let expired = removal_cli_output(
+        StdCommand::new("missing-mcp-writ-removal-probe"),
+        &[],
+        Instant::now(),
+    )
+    .unwrap_err();
+    assert_eq!(expired.kind(), std::io::ErrorKind::TimedOut);
+
+    let exe = std::env::current_exe().unwrap();
+    let probe = |count: usize| {
+        let mut cmd = StdCommand::new(&exe);
+        cmd.env(PAYLOAD, count.to_string());
+        removal_cli_output(
+            cmd,
+            &[
+                "--exact",
+                "container::engine::tests::removal_probe_rejects_partial_output_and_expired_deadlines",
+                "--nocapture",
+            ],
+            Instant::now() + Duration::from_secs(5),
+        )
+    };
+    let out = probe(65_535).unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stderr, vec![b'x'; 65_535]);
+    let overflow = probe(65_536).unwrap_err();
+    assert_eq!(overflow.kind(), std::io::ErrorKind::InvalidData);
+}
+
 /// A stub `wslc` CLI answering `--version` with `wslc <ver>` —
 /// the fixture ignores every argument.
 fn wslc_stub(version: &str) -> std::path::PathBuf {

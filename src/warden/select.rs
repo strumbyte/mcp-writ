@@ -351,6 +351,7 @@ impl LinuxSelection {
                 netns: p.netns,
                 mountns: p.mountns,
                 pidns: p.pidns,
+                pidfd_open: p.pidfd_open,
                 id_map: p.id_map,
                 proc_mount: p.proc_mount,
                 tun: p.tun,

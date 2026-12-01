@@ -78,7 +78,14 @@ fn glob_base_reason(path: &str) -> Option<String> {
 /// are permanently constrained. The restrictions cannot be removed, only
 /// tightened further.
 pub fn create_landlock_ruleset(policy: &Policy) -> Result<LandlockBuild, WardenError> {
-    create_landlock_ruleset_inner(policy, NetMode::Default)
+    create_landlock_ruleset_for_launch(policy, None)
+}
+
+pub(super) fn create_landlock_ruleset_for_launch(
+    policy: &Policy,
+    discovery: Option<&super::DiscoveryGrants>,
+) -> Result<LandlockBuild, WardenError> {
+    create_landlock_ruleset_inner(policy, NetMode::Default, discovery)
 }
 
 /// PR-10 variant for `ebpf-run`: only the `ConnectTcp` handling is
@@ -91,7 +98,7 @@ pub fn create_landlock_ruleset(policy: &Policy) -> Result<LandlockBuild, WardenE
 /// deny-all-bind posture the other routes enforce. Filesystem handling
 /// is unchanged.
 pub fn create_landlock_ruleset_ebpf(policy: &Policy) -> Result<LandlockBuild, WardenError> {
-    create_landlock_ruleset_inner(policy, NetMode::Ebpf)
+    create_landlock_ruleset_inner(policy, NetMode::Ebpf, None)
 }
 
 /// Which route the ruleset is being built for — controls which
@@ -123,7 +130,7 @@ enum NetMode {
 /// such an unqualified allow: it is not an `egress_rules` entry, so
 /// it is seeded into the check rather than collected from rules.
 pub fn create_landlock_ruleset_namespaced(policy: &Policy) -> Result<LandlockBuild, WardenError> {
-    create_landlock_ruleset_inner(policy, NetMode::Namespaced)
+    create_landlock_ruleset_inner(policy, NetMode::Namespaced, None)
 }
 
 /// The namespaced `ConnectTcp` plan: `Some(ports)` only when the port
@@ -183,6 +190,7 @@ fn net_handle_set(
 fn create_landlock_ruleset_inner(
     policy: &Policy,
     net_mode: NetMode,
+    discovery: Option<&super::DiscoveryGrants>,
 ) -> Result<LandlockBuild, WardenError> {
     let mut grants = Vec::new();
     let read_access = AccessFs::from_read(ABI::V3);
@@ -366,6 +374,39 @@ fn create_landlock_ruleset_inner(
         }
     }
 
+    if let Some(scopes) = discovery {
+        for dir in &scopes.directories {
+            let spelling = dir.to_string_lossy();
+            // A READ_DIR rule includes subdirectories. An explicit nested
+            // deny takes precedence even when it was spelled via an alias.
+            if deny_covers_grant(policy.fs.denied_paths.iter(), &spelling)
+                || policy
+                    .fs
+                    .denied_paths
+                    .iter()
+                    .any(|d| resolved_covers(&spelling, d))
+            {
+                continue;
+            }
+            let fd = open_discovery_object(dir, true)?;
+            ruleset = ruleset
+                .add_rule(PathBeneath::new(fd, AccessFs::ReadDir))
+                .map_err(|e| {
+                    WardenError::sandbox_setup(
+                        SandboxStage::Prepare,
+                        format!("Landlock: list '{spelling}': {e}"),
+                    )
+                })?;
+            grants.push(fs_grant(
+                &spelling,
+                FsAccess::Traverse,
+                GrantOrigin::Runtime,
+                ControlState::Planned,
+                Some("enumerate discovery directories (READ_DIR)".into()),
+            ));
+        }
+    }
+
     // Allow read-only access to specified paths (denied paths excluded).
     // `mode="exec"` entries ride the same rule — Landlock's read access
     // set already carries EXECUTE, so they land as read+execute grants.
@@ -389,6 +430,29 @@ fn create_landlock_ruleset_inner(
                 GrantOrigin::Policy,
                 ControlState::Skipped,
                 Some("denied by a policy deny rule".to_string()),
+            ));
+            continue;
+        }
+        let literal = std::path::Path::new(path);
+        if discovery.is_some_and(|scopes| scopes.files.contains(literal)) {
+            let fd = open_discovery_object(literal, false)?;
+            ruleset = ruleset
+                .add_rule(PathBeneath::new(
+                    fd,
+                    read_access & AccessFs::from_file(ABI::V3),
+                ))
+                .map_err(|e| {
+                    WardenError::sandbox_setup(
+                        SandboxStage::Prepare,
+                        format!("Landlock: grant scanned file '{path}': {e}"),
+                    )
+                })?;
+            grants.push(fs_grant(
+                path,
+                access,
+                GrantOrigin::Policy,
+                ControlState::Planned,
+                None,
             ));
             continue;
         }
@@ -1285,6 +1349,37 @@ fn open_landlock_path(path: &str) -> Result<(PathFd, PathBuf), String> {
     PathFd::new(&resolved)
         .map(|fd| (fd, resolved))
         .map_err(|e| format!("{e}"))
+}
+
+/// Pin the literal scanned path and check its type before adding a rule.
+/// A scanned file replaced by a directory must never receive READ_FILE.
+fn open_discovery_object(
+    path: &std::path::Path,
+    directory: bool,
+) -> Result<std::fs::File, WardenError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let error = |e: std::io::Error| {
+        WardenError::sandbox_setup(
+            SandboxStage::Prepare,
+            format!("Landlock: open scanned path '{}': {e}", path.display()),
+        )
+    };
+    let fd = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(error)?;
+    let kind = fd.metadata().map_err(error)?.file_type();
+    if kind.is_symlink()
+        || kind.is_dir() != directory
+        || crate::fspriv::real_path_of(&fd).map_err(error)? != path
+    {
+        return Err(WardenError::sandbox_setup(
+            SandboxStage::Prepare,
+            format!("Landlock: scanned path '{}' changed", path.display()),
+        ));
+    }
+    Ok(fd)
 }
 
 /// Grant-record reason: the glob-base reduction plus the resolved

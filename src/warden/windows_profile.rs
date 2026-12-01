@@ -57,6 +57,7 @@ const GENERIC_READ: u32 = 0x8000_0000;
 #[allow(dead_code)]
 const GENERIC_WRITE: u32 = 0x4000_0000;
 const GENERIC_EXECUTE: u32 = 0x2000_0000;
+const FILE_LIST_DIRECTORY: u32 = 0x0000_0001;
 const FILE_TRAVERSE: u32 = 0x0000_0020;
 const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
 const FILE_WRITE_DATA: u32 = 0x0000_0002;
@@ -126,40 +127,6 @@ pub(super) fn capabilities_for_policy(policy: &Policy) -> Vec<&'static str> {
 
     caps
 }
-
-/// Strip a `\\?\` verbatim prefix where a regular spelling exists:
-/// `\\?\C:\…` becomes `C:\…` and `\\?\UNC\…` becomes `\\…`.
-///
-/// `std::fs::canonicalize` returns verbatim paths on Windows, so a verified
-/// executable arrives in that spelling. The ACL-grant open and the
-/// diagnostics both want the regular spelling.
-///
-/// Only the drive-letter and UNC forms have a non-verbatim equivalent.
-/// Other `\\?\` namespaces — `\\?\Volume{guid}\…`, `\\?\GLOBALROOT\…` —
-/// name device-namespace objects with no regular spelling; stripping the
-/// prefix would produce a path that resolves differently, so they pass
-/// through unchanged.
-fn strip_verbatim_prefix(path: &str) -> String {
-    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
-        return format!(r"\\{rest}");
-    }
-    let Some(rest) = path.strip_prefix(r"\\?\") else {
-        return path.to_string();
-    };
-    let mut chars = rest.chars();
-    let is_drive_path = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
-        && chars.next() == Some(':')
-        && chars.next() == Some('\\');
-    if is_drive_path {
-        rest.to_string()
-    } else {
-        path.to_string()
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Owned SID buffer
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// A heap-allocated SID buffer whose lifetime is managed by Rust.
 ///
@@ -232,16 +199,9 @@ struct AclObjectLock(HANDLE);
 /// performed outside mutex ownership.
 const ACL_LOCK_WAIT_TIMEOUT_MS: u32 = 30_000;
 const ACL_LOCK_TIMEOUT_MESSAGE: &str = "ACL mutex wait timed out";
-const ACL_REVOKE_RECOVERY_BUDGET: std::time::Duration = std::time::Duration::from_secs(45);
+const ACL_REVOKE_LOCK_TIMEOUT_MS: u32 = 45_000;
 
-fn lock_acl_object(identity: (u64, u64)) -> Result<AclObjectLock, String> {
-    lock_acl_object_with_timeout(identity, ACL_LOCK_WAIT_TIMEOUT_MS)
-}
-
-fn lock_acl_object_with_timeout(
-    _identity: (u64, u64),
-    timeout_ms: u32,
-) -> Result<AclObjectLock, String> {
+fn lock_acl_with_timeout(timeout_ms: u32) -> Result<AclObjectLock, String> {
     // Only the rights acquisition needs: SYNCHRONIZE for waiting and
     // MUTEX_MODIFY_STATE for release. Authenticated Users can synchronize
     // across sessions, but cannot rewrite the mutex's own security descriptor.
@@ -253,9 +213,11 @@ fn lock_acl_object_with_timeout(
         ConvertStringSecurityDescriptorToSecurityDescriptorW(&sddl, 1, &mut sd, None)
             .map_err(|e| format!("ACL mutex security descriptor: {e}"))?;
     }
-    let mut attrs = SECURITY_ATTRIBUTES::default();
-    attrs.nLength = std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32;
-    attrs.lpSecurityDescriptor = sd.0;
+    let attrs = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0,
+        ..Default::default()
+    };
     let name = HSTRING::from("Global\\mcp-writ-acl-dacl-v1");
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     unsafe {
@@ -329,7 +291,11 @@ struct GrantedObject {
 /// `READ_CONTROL | WRITE_DAC` is exactly what the get/set DACL calls
 /// need; `FILE_FLAG_BACKUP_SEMANTICS` opens directories; full sharing
 /// keeps the pin from blocking a legitimate rename of the path.
-fn open_acl_object(path: &Path, follow_reparse: bool) -> Result<std::fs::File, WardenError> {
+fn open_acl_object(
+    path: &Path,
+    follow_reparse: bool,
+    writable_acl: bool,
+) -> std::io::Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
     const READ_CONTROL: u32 = 0x0002_0000;
     const WRITE_DAC: u32 = 0x0004_0000;
@@ -344,16 +310,20 @@ fn open_acl_object(path: &Path, follow_reparse: bool) -> Result<std::fs::File, W
         flags |= FILE_FLAG_OPEN_REPARSE_POINT;
     }
     std::fs::OpenOptions::new()
-        .access_mode(READ_CONTROL | WRITE_DAC)
+        .access_mode(
+            (if writable_acl {
+                READ_CONTROL | WRITE_DAC
+            } else {
+                0
+            }) | if follow_reparse {
+                0
+            } else {
+                FILE_READ_ATTRIBUTES
+            },
+        )
         .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
         .custom_flags(flags)
         .open(path)
-        .map_err(|e| {
-            WardenError::sandbox_setup(
-                SandboxStage::Apply,
-                format!("open for ACL grant '{}': {e}", path.display()),
-            )
-        })
 }
 
 /// Write `new_dacl` onto the object `handle` pins without touching
@@ -551,18 +521,19 @@ fn ordered_acl_copy(
                 continue;
             }
             let header = ace as *const ACE_HEADER;
-            if !appended && (*header).AceFlags & INHERITED_ACE != 0 {
-                if let Some(raw) = append_ace {
-                    AddAce(
-                        out,
-                        ACE_REVISION(revision as u32),
-                        u32::MAX,
-                        raw.as_ptr() as *const c_void,
-                        raw.len() as u32,
-                    )
-                    .map_err(|e| format!("AddAce grant: {e}"))?;
-                    appended = true;
-                }
+            if !appended
+                && (*header).AceFlags & INHERITED_ACE != 0
+                && let Some(raw) = append_ace
+            {
+                AddAce(
+                    out,
+                    ACE_REVISION(revision as u32),
+                    u32::MAX,
+                    raw.as_ptr() as *const c_void,
+                    raw.len() as u32,
+                )
+                .map_err(|e| format!("AddAce grant: {e}"))?;
+                appended = true;
             }
             let size = (*header).AceSize;
             if size as usize <= std::mem::size_of::<ACE_HEADER>() {
@@ -577,17 +548,15 @@ fn ordered_acl_copy(
             )
             .map_err(|e| format!("AddAce copy: {e}"))?;
         }
-        if !appended {
-            if let Some(raw) = append_ace {
-                AddAce(
-                    out,
-                    ACE_REVISION(revision as u32),
-                    u32::MAX,
-                    raw.as_ptr() as *const c_void,
-                    raw.len() as u32,
-                )
-                .map_err(|e| format!("AddAce grant: {e}"))?;
-            }
+        if !appended && let Some(raw) = append_ace {
+            AddAce(
+                out,
+                ACE_REVISION(revision as u32),
+                u32::MAX,
+                raw.as_ptr() as *const c_void,
+                raw.len() as u32,
+            )
+            .map_err(|e| format!("AddAce grant: {e}"))?;
         }
         Ok(backing)
     }
@@ -610,14 +579,13 @@ fn acl_object_identity(file: &std::fs::File) -> Option<(u64, u64)> {
 /// ACL edits survive teardown.
 /// The object's identity is re-verified first: a handle whose identity
 /// changed is left untouched (and reported) rather than mutated.
-fn revoke_granted_aces_with_lock_timeout(
+fn revoke_granted_aces(
     grant: &GrantedObject,
     sid: PSID,
-    lock_timeout_ms: u32,
+    _lock: &AclObjectLock,
 ) -> Result<(), String> {
     use windows::Win32::Foundation::{HLOCAL, LocalFree};
 
-    let _acl_op = lock_acl_object_with_timeout(grant.identity, lock_timeout_ms)?;
     let now = acl_object_identity(&grant.file)
         .ok_or_else(|| "GetFileInformationByHandle failed".to_string())?;
     if now != grant.identity {
@@ -677,43 +645,6 @@ fn revoke_granted_aces_with_lock_timeout(
     result
 }
 
-/// Retry only lock-acquisition timeouts inside a single bounded teardown
-/// budget. Every attempt still performs the DACL mutation exclusively under
-/// mutex ownership; a timeout never falls back to an unserialized write. The
-/// shared deadline is supplied by `Drop`, so one contended object cannot make
-/// teardown of an arbitrarily large grant set unbounded.
-fn revoke_granted_aces_with_recovery(
-    grant: &GrantedObject,
-    sid: PSID,
-    deadline: std::time::Instant,
-) -> Result<(), String> {
-    let mut last_timeout = None;
-    loop {
-        let now = std::time::Instant::now();
-        if now >= deadline {
-            return Err(format!(
-                "ACL cleanup recovery budget exhausted{}",
-                last_timeout.map_or_else(String::new, |e| format!("; last timeout: {e}"))
-            ));
-        }
-        let remaining = deadline.saturating_duration_since(now);
-        let timeout_ms = remaining
-            .as_millis()
-            .max(1)
-            .min(ACL_LOCK_WAIT_TIMEOUT_MS as u128) as u32;
-        match revoke_granted_aces_with_lock_timeout(grant, sid, timeout_ms) {
-            Err(e) if e.contains(ACL_LOCK_TIMEOUT_MESSAGE) => {
-                last_timeout = Some(e);
-                std::thread::sleep(
-                    std::time::Duration::from_millis(100)
-                        .min(deadline.saturating_duration_since(std::time::Instant::now())),
-                );
-            }
-            result => return result,
-        }
-    }
-}
-
 /// Windows AppContainer sandbox (regular AppContainer by default; LPAC when
 /// `MCP_WRIT_WINDOWS_LPAC=1` — see `windows_sandbox.rs`).
 ///
@@ -727,6 +658,7 @@ fn revoke_granted_aces_with_recovery(
 pub struct AppContainerSandbox {
     /// Unique profile name (used for identification and cleanup).
     profile_name: String,
+    profile_deleted: bool,
     /// Container SID allocated by Windows. Must be freed with `FreeSid`.
     container_sid: PSID,
     /// Capability SIDs (owned memory, freed on drop).
@@ -739,6 +671,17 @@ pub struct AppContainerSandbox {
     /// whole-DACL snapshot that could erase a concurrent session's
     /// grant or an unrelated ACL edit.
     granted_objects: Vec<GrantedObject>,
+    /// Preserve reverse grant order for teardown while deduplicating another
+    /// spelling or hard link to an already pinned object in constant time.
+    grant_indices: std::collections::HashMap<(u64, u64), usize>,
+}
+
+#[derive(Clone, Copy)]
+enum GrantTarget {
+    PolicyPath,
+    Traverse,
+    CarvedFile,
+    ScannedDirectory,
 }
 
 impl AppContainerSandbox {
@@ -802,6 +745,7 @@ impl AppContainerSandbox {
 
         Ok(AppContainerSandbox {
             profile_name,
+            profile_deleted: false,
             container_sid,
             capability_sids: Vec::new(),
             // Regular AppContainer by default. LPAC (opting out of
@@ -815,6 +759,7 @@ impl AppContainerSandbox {
             // for experimentation with LPAC-only workloads.
             is_lpac: lpac_enabled(),
             granted_objects: Vec::new(),
+            grant_indices: Default::default(),
         })
     }
 
@@ -846,7 +791,8 @@ impl AppContainerSandbox {
         } else {
             FILE_DATA_WRITE
         };
-        self.grant_access(path, access_mask, true, true)
+        self.grant_access(path, access_mask, GrantTarget::PolicyPath)
+            .map(|_| ())
     }
 
     /// Grant traverse-only access on a directory: the AppContainer can
@@ -860,20 +806,39 @@ impl AppContainerSandbox {
     /// does not depend on bypass-traverse-checking. The ACE applies to
     /// the directory itself and is not inherited by children.
     pub(super) fn grant_traverse(&mut self, path: &Path) -> Result<(), WardenError> {
-        self.grant_access(path, FILE_TRAVERSE | FILE_READ_ATTRIBUTES, false, true)
+        self.grant_access(
+            path,
+            FILE_TRAVERSE | FILE_READ_ATTRIBUTES,
+            GrantTarget::Traverse,
+        )
+        .map(|_| ())
+    }
+
+    pub(super) fn grant_carved_file(&mut self, path: &Path) -> Result<bool, WardenError> {
+        self.grant_access(
+            path,
+            GENERIC_READ | GENERIC_EXECUTE,
+            GrantTarget::CarvedFile,
+        )
+    }
+
+    pub(super) fn grant_directory_list(&mut self, path: &Path) -> Result<bool, WardenError> {
+        self.grant_access(
+            path,
+            FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            GrantTarget::ScannedDirectory,
+        )
     }
 
     fn grant_access(
         &mut self,
         path: &Path,
         access_mask: u32,
-        inherit_children: bool,
-        follow_reparse: bool,
-    ) -> Result<(), WardenError> {
-        let raw_str = path.to_str().ok_or_else(|| {
+        target: GrantTarget,
+    ) -> Result<bool, WardenError> {
+        let path_str = path.to_str().ok_or_else(|| {
             WardenError::sandbox_setup(SandboxStage::Policy, "Invalid path encoding")
         })?;
-        let path_str = strip_verbatim_prefix(raw_str);
 
         // Pin the object by handle — pathname-based security calls
         // re-resolve the name on each use, so an actor replacing the
@@ -881,11 +846,23 @@ impl AppContainerSandbox {
         // could redirect the ACE or the restore onto another object.
         // The handle pins the file object itself; `identity` lets the
         // teardown re-verify it before every mutation.
-        let file = open_acl_object(Path::new(&path_str), follow_reparse)?;
-        // Inheritance is decided by the object the handle pins, not the
-        // caller's stale DirEntry type: an entry swapped file-to-directory
-        // (or back) mid-walk must not inherit the wrong ACE shape.
-        let mut effective_inherit = inherit_children;
+        let inherit_children = matches!(target, GrantTarget::PolicyPath);
+        let follow_reparse = matches!(target, GrantTarget::PolicyPath | GrantTarget::Traverse);
+        let open_error = |e: std::io::Error| {
+            WardenError::sandbox_setup(
+                SandboxStage::Apply,
+                format!("open for ACL grant '{path_str}': {e}"),
+            )
+        };
+        let (file, writable_acl) = match open_acl_object(path, follow_reparse, true) {
+            // OS-owned program files can already be readable by every
+            // package while WRITE_DAC is reserved to TrustedInstaller.
+            Err(e) if !follow_reparse && e.raw_os_error() == Some(5) => (
+                open_acl_object(path, false, false).map_err(open_error)?,
+                false,
+            ),
+            result => (result.map_err(open_error)?, true),
+        };
         if !follow_reparse {
             // The no-follow open only redirects the final component — the
             // object must additionally not *be* a reparse point, or the ACE
@@ -909,9 +886,34 @@ impl AppContainerSandbox {
                 ));
             }
             const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
-            if attrs & FILE_ATTRIBUTE_DIRECTORY == 0 {
-                effective_inherit = false;
+            if (attrs & FILE_ATTRIBUTE_DIRECTORY != 0)
+                != matches!(target, GrantTarget::ScannedDirectory)
+            {
+                return Err(WardenError::sandbox_setup(
+                    SandboxStage::Apply,
+                    format!("ACL grant for '{path_str}': object type changed since discovery"),
+                ));
             }
+            // OPEN_REPARSE_POINT checks the final component. Guard intermediate
+            // junction replacements too by comparing the pinned object's actual
+            // path with the canonical spelling recorded by the scan.
+            let pinned = crate::fspriv::real_path_of(&file).map_err(|e| {
+                WardenError::sandbox_setup(
+                    SandboxStage::Apply,
+                    format!("resolve pinned ACL target '{path_str}': {e}"),
+                )
+            })?;
+            if pinned != path && crate::verifier::hash::simplify_verbatim(pinned) != path {
+                return Err(WardenError::sandbox_setup(
+                    SandboxStage::Apply,
+                    format!("ACL grant for '{path_str}': resolved path changed since discovery"),
+                ));
+            }
+        }
+        if !writable_acl {
+            // The pinned object passed the discovery checks. No ACL write
+            // was attempted; effective access remains the OS's decision.
+            return Ok(false);
         }
         let identity = acl_object_identity(&file).ok_or_else(|| {
             WardenError::sandbox_setup(
@@ -920,14 +922,14 @@ impl AppContainerSandbox {
             )
         })?;
         let handle = HANDLE(file.as_raw_handle() as _);
-        let _acl_op = lock_acl_object(identity).map_err(|e| {
+        let _acl_op = lock_acl_with_timeout(ACL_LOCK_WAIT_TIMEOUT_MS).map_err(|e| {
             WardenError::sandbox_setup(
                 SandboxStage::Apply,
                 format!("ACL operation lock for '{path_str}': {e}"),
             )
         })?;
 
-        let inheritance = if effective_inherit {
+        let inheritance = if inherit_children {
             (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE).0 as u8
         } else {
             0
@@ -1010,7 +1012,7 @@ impl AppContainerSandbox {
                         ),
                     ));
                 }
-                return Ok(());
+                return Ok(true);
             }
             return Err(WardenError::sandbox_setup(
                 SandboxStage::Apply,
@@ -1022,18 +1024,19 @@ impl AppContainerSandbox {
         // corrective root write fails, teardown still owns the partial grant.
         // Registering a never-written object is harmless because revoke is
         // trustee-scoped and therefore a no-op when the SID is absent.
-        match self
-            .granted_objects
-            .iter_mut()
-            .find(|g| g.identity == identity)
-        {
-            Some(existing) => existing.propagates |= effective_inherit,
-            None => self.granted_objects.push(GrantedObject {
-                file,
-                identity,
-                path: PathBuf::from(path_str.clone()),
-                propagates: effective_inherit,
-            }),
+        match self.grant_indices.entry(identity) {
+            std::collections::hash_map::Entry::Occupied(index) => {
+                self.granted_objects[*index.get()].propagates |= inherit_children;
+            }
+            std::collections::hash_map::Entry::Vacant(index) => {
+                index.insert(self.granted_objects.len());
+                self.granted_objects.push(GrantedObject {
+                    file,
+                    identity,
+                    path: path.to_path_buf(),
+                    propagates: inherit_children,
+                });
+            }
         }
 
         // Append this profile's ACE without reordering the pre-existing
@@ -1066,7 +1069,55 @@ impl AppContainerSandbox {
             )
         })?;
 
+        Ok(true)
+    }
+
+    /// Acquire the cross-process lock once for the entire teardown. The
+    /// wait is bounded; time spent actually restoring a large subtree cannot
+    /// exhaust a later grant's allowance. Failed objects remain pinned so a
+    /// caller receiving an error (and the Drop fallback) can retry.
+    pub(super) fn revoke_filesystem_grants(&mut self) -> Result<(), String> {
+        self.revoke_filesystem_grants_with_timeout(ACL_REVOKE_LOCK_TIMEOUT_MS)
+    }
+
+    pub(super) fn delete_profile(&mut self) -> Result<(), String> {
+        if !self.profile_deleted {
+            // Safety: this sandbox owns the uniquely named profile.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            unsafe { DeleteAppContainerProfile(&HSTRING::from(&self.profile_name)) }
+                .map_err(|e| format!("DeleteAppContainerProfile('{}'): {e}", self.profile_name))?;
+            self.profile_deleted = true;
+        }
         Ok(())
+    }
+
+    fn revoke_filesystem_grants_with_timeout(&mut self, timeout_ms: u32) -> Result<(), String> {
+        if self.granted_objects.is_empty() {
+            return Ok(());
+        }
+        let lock = lock_acl_with_timeout(timeout_ms)?;
+        let mut remaining = Vec::new();
+        let mut errors = Vec::new();
+        while let Some(grant) = self.granted_objects.pop() {
+            if let Err(e) = revoke_granted_aces(&grant, self.container_sid, &lock) {
+                errors.push(format!("{}: {e}", grant.path.display()));
+                remaining.push(grant);
+            }
+        }
+        remaining.reverse();
+        self.granted_objects = remaining;
+        self.grant_indices.clear();
+        self.grant_indices.extend(
+            self.granted_objects
+                .iter()
+                .enumerate()
+                .map(|(i, g)| (g.identity, i)),
+        );
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join(", "))
+        }
     }
 
     /// Enable loopback network access for the AppContainer.
@@ -1152,41 +1203,19 @@ impl AppContainerSandbox {
 
 impl Drop for AppContainerSandbox {
     fn drop(&mut self) {
-        // Teardown removes only this profile's ACEs from each object's
-        // current DACL — a whole-snapshot restore would rewind a
-        // concurrent launch's grant or an unrelated ACL edit. Every
-        // mutation runs on the retained handle (no path re-resolution)
-        // after re-verifying the object's identity.
-        let cleanup_deadline = std::time::Instant::now() + ACL_REVOKE_RECOVERY_BUDGET;
-        while let Some(grant) = self.granted_objects.pop() {
-            if let Err(e) =
-                revoke_granted_aces_with_recovery(&grant, self.container_sid, cleanup_deadline)
-            {
-                // Drop cannot propagate — surface the failure instead of
-                // silently leaving a stale grant in place.
-                tracing::warn!(
-                    "AppContainer ACL revoke for '{}' failed: {e} — \
-                     this profile's ACE may be left behind",
-                    grant.path.display()
-                );
-            }
+        if let Err(e) = self.revoke_filesystem_grants() {
+            tracing::error!(
+                "AppContainer '{}' ACL cleanup failed: {e}",
+                self.profile_name
+            );
         }
 
-        let h_name = HSTRING::from(&self.profile_name);
-
-        // Safety: DeleteAppContainerProfile removes the container profile.
-        // FreeSid releases the SID allocated by CreateAppContainerProfile.
-        // A failed delete leaves a stale profile behind — `Drop` cannot
-        // propagate, so the failure is recorded, not silently ignored.
+        if let Err(e) = self.delete_profile() {
+            tracing::warn!("{e}");
+        }
+        // Safety: FreeSid releases the SID allocated by CreateAppContainerProfile.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe {
-            if let Err(e) = DeleteAppContainerProfile(&h_name) {
-                tracing::warn!(
-                    "DeleteAppContainerProfile('{}') failed: {e} — \
-                     sandbox profile may be left behind",
-                    self.profile_name
-                );
-            }
             if !self.container_sid.0.is_null() {
                 let _ = FreeSid(self.container_sid);
             }
@@ -1210,37 +1239,108 @@ mod tests {
     }
 
     #[test]
-    fn test_strip_verbatim_prefix() {
-        assert_eq!(
-            strip_verbatim_prefix(r"\\?\C:\dir\file.exe"),
-            r"C:\dir\file.exe"
-        );
-        assert_eq!(
-            strip_verbatim_prefix(r"\\?\d:\lowercase.exe"),
-            r"d:\lowercase.exe"
-        );
-        assert_eq!(
-            strip_verbatim_prefix(r"\\?\UNC\server\share\f"),
-            r"\\server\share\f"
-        );
-        assert_eq!(strip_verbatim_prefix(r"C:\plain\path"), r"C:\plain\path");
-        assert_eq!(strip_verbatim_prefix(r"\\server\share"), r"\\server\share");
-        // Non-drive/UNC verbatim namespaces have no regular spelling —
-        // stripping would corrupt the object they name.
-        for path in [
-            r"\\?\Volume{26a21bda-a627-11d7-9931-806e6f6e6963}\dir\f",
-            r"\\?\GLOBALROOT\Device\HarddiskVolume3\dir\f",
-            r"\\?\C:",    // drive without a rooted path
-            r"\\?\C:rel", // drive-relative spelling
-        ] {
-            assert_eq!(strip_verbatim_prefix(path), path, "{path} unchanged");
+    fn carved_grants_reject_replaced_files_directories_and_reparse_points() {
+        let fixture = crate::testutil::real_tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let directory = root.join("directory");
+        let file = root.join("file");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(&file, b"contents").unwrap();
+        let mut sandbox = AppContainerSandbox::new("carved-types").unwrap();
+        assert!(sandbox.grant_carved_file(&directory).is_err());
+        assert!(sandbox.grant_directory_list(&file).is_err());
+
+        let junction = root.join("junction");
+        if std::os::windows::fs::symlink_dir(&directory, &junction).is_err() {
+            crate::testutil::skip_unless_required("directory symlink prerequisite unavailable");
+            return;
         }
+        assert!(sandbox.grant_directory_list(&junction).is_err());
+        std::fs::write(directory.join("other.txt"), b"other").unwrap();
+        assert!(
+            sandbox
+                .grant_carved_file(&junction.join("other.txt"))
+                .is_err()
+        );
+        assert!(sandbox.granted_objects.is_empty());
+    }
+
+    #[test]
+    fn verbatim_grants_use_the_exact_filesystem_object() {
+        let dir = tempfile::tempdir().expect("create isolated ACL fixture");
+        let root = dir.path().canonicalize().expect("verbatim root");
+        let plain = root.join("data");
+        let dotted = root.join("data.");
+        std::fs::write(&plain, b"plain").expect("plain sibling");
+        std::fs::write(&dotted, b"dotted").expect("verbatim sibling");
+        let mut sandbox = AppContainerSandbox::new("verbatim-object").expect("create profile");
+        let sid = owned_sid_bytes(sandbox.container_sid);
+        sandbox
+            .grant_path(&dotted, true)
+            .expect("grant dotted sibling");
+        assert!(acl_has_sid_bytes(&dotted, &sid));
+        assert!(!acl_has_sid_bytes(&plain, &sid));
+        sandbox.revoke_filesystem_grants().expect("revoke grant");
+        assert!(!acl_has_sid_bytes(&dotted, &sid));
+    }
+
+    #[tokio::test]
+    async fn session_finish_revokes_grants_while_another_handle_owner_exists() {
+        use crate::warden::child::RunningChildInner;
+        use crate::warden::windows_sandbox::{WinSpawnError, spawn_sandboxed};
+        use crate::warden::{RunningChild, SpawnOptions};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().expect("create isolated grant target");
+        let mut policy = default_policy();
+        policy
+            .fs
+            .read_write
+            .push(dir.path().to_string_lossy().into_owned());
+        let child = Arc::new(
+            spawn_sandboxed(
+                &policy,
+                None,
+                "cmd.exe",
+                &["/c".into(), "exit 0".into()],
+                &SpawnOptions::default(),
+                &mut Vec::new(),
+            )
+            .map_err(WinSpawnError::into_warden_error)
+            .expect("spawn sandboxed fixture"),
+        );
+        let sid = owned_sid_bytes(
+            child
+                .sandbox
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .container_sid,
+        );
+        assert!(child.wait().expect("wait for fixture").success());
+        assert!(acl_has_sid_bytes(dir.path(), &sid));
+        let session_child = RunningChild {
+            stdin: None,
+            stdout: None,
+            unotify_listener: None,
+            inner: RunningChildInner::Windows(child.clone()),
+        };
+        session_child
+            .finish_windows_sandbox()
+            .await
+            .expect("release sandbox");
+        assert!(!acl_has_sid_bytes(dir.path(), &sid));
+        assert!(child.sandbox.lock().unwrap().is_none());
     }
 
     #[test]
     fn test_grant_path_null_dacl_is_noop_preserving_null() {
-        let dir = unique_grant_dir("nulldacl");
-        let file_path = dir.join("target.txt");
+        let Some(fixture) = crate::testutil::restricted_tempdir() else {
+            crate::testutil::skip_unless_required("no protected parent for a NULL-DACL fixture");
+            return;
+        };
+        let file_path = fixture.path().join("target.txt");
         std::fs::write(&file_path, b"x").expect("write fixture");
         // Install a present-but-NULL DACL (unrestricted access) on the
         // fixture: a null DACL pointer under DACL_SECURITY_INFORMATION is
@@ -1322,7 +1422,6 @@ mod tests {
             "grant + teardown must preserve the object's NULL DACL"
         );
         drop(f);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Read an object's DACL ACE count, or `None` for a NULL DACL.
@@ -1375,7 +1474,12 @@ mod tests {
         use std::os::windows::fs::OpenOptionsExt;
         const GENERIC_ALL_ACCESS: u32 = 0x1000_0000;
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-        let dir = unique_grant_dir("nulldacldir");
+        let Some(fixture) = crate::testutil::restricted_tempdir() else {
+            crate::testutil::skip_unless_required("no protected parent for a NULL-DACL fixture");
+            return;
+        };
+        let dir = fixture.path().join("target");
+        std::fs::create_dir(&dir).unwrap();
         let sub = dir.join("sub");
         std::fs::create_dir(&sub).expect("create subdir");
         let child = sub.join("child.txt");
@@ -1434,7 +1538,6 @@ mod tests {
             "rejected grant must leave descendants untouched"
         );
         assert!(dacl_ace_count(&dir).is_none(), "root stays NULL throughout");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1459,9 +1562,8 @@ mod tests {
         let dir = unique_grant_dir("dedupe");
         let mut sandbox = AppContainerSandbox::new("test-dedupe").expect("create");
         let verbatim = std::fs::canonicalize(&dir).expect("canonicalize");
-        let stripped = PathBuf::from(strip_verbatim_prefix(&verbatim.to_string_lossy()));
         sandbox.grant_path(&verbatim, true).expect("verbatim grant");
-        sandbox.grant_path(&stripped, true).expect("stripped grant");
+        sandbox.grant_path(&dir, true).expect("stripped grant");
         assert_eq!(
             sandbox.granted_objects.len(),
             1,
@@ -1490,7 +1592,8 @@ mod tests {
         let ready = PathBuf::from(std::env::var("MCP_WRIT_ACL_MUTEX_READY").unwrap());
         let release = PathBuf::from(std::env::var("MCP_WRIT_ACL_MUTEX_RELEASE").unwrap());
         std::fs::write(&started, "started").expect("write mutex worker started marker");
-        let lock = lock_acl_object((0xaced, 0x5eed)).expect("worker acquires ACL mutex");
+        let lock =
+            lock_acl_with_timeout(ACL_LOCK_WAIT_TIMEOUT_MS).expect("worker acquires ACL mutex");
         std::fs::write(&ready, "acquired").expect("write mutex worker ready marker");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while !release.exists() {
@@ -1683,6 +1786,13 @@ mod tests {
             nonce
         ));
         std::fs::create_dir_all(&dir).expect("create mutex timeout test dir");
+        let targets = [dir.join("one.txt"), dir.join("two.txt")];
+        let mut sandbox = AppContainerSandbox::new("cleanup-timeout").expect("create profile");
+        let sid = owned_sid_bytes(sandbox.container_sid);
+        for path in &targets {
+            std::fs::write(path, b"fixture").expect("create owned file");
+            sandbox.grant_path(path, false).expect("apply grant");
+        }
         let exe = std::env::current_exe().expect("current test executable");
         let mut holder = spawn_mutex_worker(&exe, &dir, "holder");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -1692,15 +1802,32 @@ mod tests {
         assert!(dir.join("ready-holder").exists(), "holder never acquired");
 
         let start = std::time::Instant::now();
-        let err = match lock_acl_object_with_timeout((0xaced, 0x5eed), 100) {
-            Ok(_) => panic!("contending ACL mutex wait unexpectedly acquired the mutex"),
-            Err(e) => e,
-        };
+        let err = sandbox
+            .revoke_filesystem_grants_with_timeout(100)
+            .expect_err("contended lock");
         let elapsed = start.elapsed();
         holder.write_release();
         let status = holder
             .reap_after_release(std::time::Duration::from_secs(5))
             .expect("holder was not reaped");
+        assert_eq!(
+            sandbox.granted_objects.len(),
+            targets.len(),
+            "timeout must keep each grant pinned"
+        );
+        for path in &targets {
+            assert!(
+                acl_has_sid_bytes(path, &sid),
+                "grant must still be tracked for retry"
+            );
+        }
+        sandbox.revoke_filesystem_grants().expect("retry cleanup");
+        for path in &targets {
+            assert!(
+                !acl_has_sid_bytes(path, &sid),
+                "retry must restore both DACLs"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
 
         assert!(
@@ -1729,7 +1856,7 @@ mod tests {
     /// exactly match `sid`. The comparison deliberately uses bytes: the SID
     /// values here were copied out of worker-thread-owned sandboxes.
     fn acl_has_sid_bytes(path: &Path, sid: &[u8]) -> bool {
-        let file = open_acl_object(path, true).expect("open ACL test object");
+        let file = open_acl_object(path, true, true).expect("open ACL test object");
         let handle = HANDLE(file.as_raw_handle() as _);
         let mut dacl: *mut ACL = std::ptr::null_mut();
         let mut sd = PSECURITY_DESCRIPTOR(std::ptr::null_mut());

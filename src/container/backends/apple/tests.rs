@@ -5,6 +5,220 @@ use super::prereq::{
 };
 use super::*;
 
+// Exercise the real create/inspect/start commands and session driver on every
+// host. The fixture only manages a marker in this test's temporary directory.
+fn launch_fixture(dir: &std::path::Path) -> (AppleContainerBackend, LaunchSpec) {
+    let exe = dir.join(format!("container{}", std::env::consts::EXE_SUFFIX));
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/apple_container/mock_cli.rs");
+    let compiler = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let output = std::process::Command::new(compiler)
+        .arg("--edition=2024")
+        .arg(source)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .expect("compile mock Apple CLI");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let engine = AppleContainerEngine {
+        exe: crate::trusted_path::BoundDriver::for_test(exe.to_str().unwrap()),
+    };
+    let mut launch = spec("local-image");
+    launch.authorized_image_digest = Some(format!("sha256:{}", "a".repeat(64)));
+    launch.unit_name = Some("owned-unit".into());
+    (AppleContainerBackend::new(Box::new(engine)), launch)
+}
+
+#[tokio::test]
+async fn short_lived_workloads_relay_stdout_and_actual_exit_code() {
+    use tokio::io::AsyncReadExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, mut launch) = launch_fixture(dir.path());
+    let cidfile = dir.path().join("cid");
+    launch.unit_id_file = Some(cidfile.clone());
+    for (code, expected) in [(0, "workload output"), (7, "workload output"), (1, "")] {
+        if code == 7 {
+            for marker in ["first-inspect-error", "second-inspect-error"] {
+                std::fs::write(dir.path().join(marker), []).unwrap();
+            }
+        }
+        if expected.is_empty() {
+            std::fs::write(dir.path().join("silent"), []).unwrap();
+        }
+        std::fs::write(dir.path().join("exit-code"), code.to_string()).unwrap();
+        let mut handle = backend
+            .launch(&launch)
+            .await
+            .expect("launch attached workload");
+        // The verified id remains authoritative if the cidfile later changes.
+        std::fs::write(&cidfile, "another-unit").unwrap();
+        let (out, mut captured) = tokio::io::duplex(128);
+        let result = super::super::drive_session_io(
+            handle.as_mut(),
+            tokio::io::empty(),
+            out,
+            std::future::pending::<()>(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, super::super::SessionEnd::Exited(code));
+        let mut text = String::new();
+        captured.read_to_string(&mut text).await.unwrap();
+        assert_eq!(text.trim_end(), expected);
+        assert!(!dir.path().join("second-inspect-error").exists());
+        assert!(!dir.path().join("unit").exists());
+    }
+    std::fs::write(dir.path().join("start-error"), []).unwrap();
+    assert!(
+        matches!(backend.launch(&launch).await, Err(BackendError::LaunchFailed(s))
+        if s.contains("before guest startup"))
+    );
+    assert!(!dir.path().join("unit").exists());
+}
+
+async fn wait_for_marker(path: &std::path::Path) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !path.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("mock Apple CLI reached the expected stage");
+}
+
+#[tokio::test]
+async fn cancelling_create_or_verification_removes_the_unit_without_starting_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, launch) = launch_fixture(dir.path());
+    let backend = std::sync::Arc::new(backend);
+    let launch = std::sync::Arc::new(launch);
+    for stage in ["create", "inspect"] {
+        std::fs::write(dir.path().join("pause"), stage).unwrap();
+        let task = tokio::spawn({
+            let backend = backend.clone();
+            let launch = launch.clone();
+            async move { backend.launch(&launch).await }
+        });
+        wait_for_marker(&dir.path().join("paused")).await;
+        task.abort();
+        assert!(matches!(task.await, Err(e) if e.is_cancelled()));
+        let mut drain =
+            tokio::task::spawn_blocking(super::super::oci::wait_for_pending_unit_removals);
+        if stage == "create" {
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(100), &mut drain)
+                    .await
+                    .is_err()
+            );
+        }
+        std::fs::remove_file(dir.path().join("pause")).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(15), drain)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(dir.path().join("absence-confirmed").exists());
+        assert!(dir.path().join("removed").exists());
+        assert!(!dir.path().join("unit").exists());
+        assert!(!dir.path().join("started").exists());
+        std::fs::remove_file(dir.path().join("paused")).unwrap();
+        std::fs::remove_file(dir.path().join("removed")).unwrap();
+        std::fs::remove_file(dir.path().join("absence-confirmed")).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn dropping_a_live_attached_session_closes_the_cli_and_removes_the_unit() {
+    use tokio::io::AsyncReadExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, launch) = launch_fixture(dir.path());
+    std::fs::write(dir.path().join("pause"), "start").unwrap();
+    let mut handle = backend.launch(&launch).await.unwrap();
+    let mut stdio = handle.take_stdio().unwrap();
+    wait_for_marker(&dir.path().join("paused")).await;
+    drop(handle);
+    let mut text = String::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        stdio.stdout.read_to_string(&mut text),
+    )
+    .await
+    .expect("dropping the handle must end the attached client")
+    .unwrap();
+    assert_eq!(text.trim_end(), "workload output");
+    wait_for_marker(&dir.path().join("absence-confirmed")).await;
+    assert!(!dir.path().join("unit").exists());
+
+    let mut interrupted = backend.launch(&launch).await.unwrap();
+    let end = super::super::drive_session_io(
+        interrupted.as_mut(),
+        tokio::io::empty(),
+        tokio::io::sink(),
+        std::future::ready(()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(end, super::super::SessionEnd::Interrupted);
+    assert!(dir.path().join("absence-confirmed").exists());
+    assert!(!dir.path().join("unit").exists());
+}
+
+#[test]
+fn stopped_unit_requires_a_recorded_start_date() {
+    for invalid in ["null", "true", "3", r#""""#, r#""invalid""#] {
+        let record = format!(r#"[{{"status":{{"state":"stopped","startedDate":{invalid}}}}}]"#);
+        assert_ne!(was_started(record.as_bytes()), Some(true));
+    }
+}
+
+#[test]
+fn refused_attached_start_reports_failure_and_cleanup_outlives_the_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let (backend, launch) = launch_fixture(dir.path());
+    let marker = |name| dir.path().join(name);
+    std::fs::write(marker("start-error"), []).unwrap();
+    std::fs::write(marker("rm-error-once"), []).unwrap();
+    std::fs::write(marker("pause"), "rm").unwrap();
+    let (result, recv) = std::sync::mpsc::channel();
+    let launched = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let outcome = rt.block_on(backend.launch(&launch));
+        drop(rt);
+        result.send(outcome.err()).unwrap();
+    });
+    let failure = recv.recv_timeout(std::time::Duration::from_secs(5));
+    let (done, drain) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        super::super::oci::wait_for_pending_unit_removals();
+        done.send(()).unwrap();
+    });
+    let pending = drain.recv_timeout(std::time::Duration::from_millis(100));
+    // Release a paused fallback even if the drop path blocked the caller.
+    std::fs::remove_file(marker("pause")).unwrap();
+    assert_eq!(pending, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+    drain
+        .recv_timeout(std::time::Duration::from_secs(15))
+        .unwrap();
+    launched.join().unwrap();
+    assert!(
+        matches!(failure.unwrap(), Some(BackendError::CleanupFailed(s))
+        if s.contains("before guest startup") && s.contains("could not be proven gone"))
+    );
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(wait_for_marker(&marker("absence-confirmed")));
+    assert!(!marker("started").exists());
+    assert!(!marker("unit").exists());
+}
+
 fn spec(image: &str) -> LaunchSpec {
     LaunchSpec {
         isolation: IsolationKind::AppleContainer,

@@ -507,8 +507,17 @@ fn tool_big_text(args: &J) -> String {
     format!("{body}BIGEND")
 }
 
-fn tools_list() -> &'static str {
-    "{\"tools\":[{\"name\":\"read_file\"},{\"name\":\"create_file\"},{\"name\":\"chmod_666\"},{\"name\":\"vm_identity\"},{\"name\":\"net_probe\"},{\"name\":\"mrtr_probe\"},{\"name\":\"slow_echo\"},{\"name\":\"big_text\"}]}"
+fn complete_result_fields(params: Option<&J>) -> &'static str {
+    if params
+        .and_then(|p| p.get("_meta"))
+        .and_then(|m| m.get("io.modelcontextprotocol/protocolVersion"))
+        .and_then(J::as_str)
+        == Some("2026-07-28")
+    {
+        "\"resultType\":\"complete\",\"ttlMs\":60000,\"cacheScope\":\"private\","
+    } else {
+        ""
+    }
 }
 
 // ─── MCP main loop ───────────────────────────────────────────────────
@@ -545,11 +554,12 @@ fn mcp_loop() {
                 .ok();
             }
             "tools/list" => {
+                let fields = complete_result_fields(req.get("params"));
+                let tools = r#"[{"name":"read_file"},{"name":"create_file"},{"name":"chmod_666"},{"name":"vm_identity"},{"name":"net_probe"},{"name":"mrtr_probe"},{"name":"slow_echo"},{"name":"big_text"}]"#;
                 writeln!(
                     stdout.lock(),
-                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{list}}}",
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{{fields}\"tools\":{tools}}}}}",
                     id = id_raw,
-                    list = tools_list()
                 )
                 .ok();
             }
@@ -588,19 +598,7 @@ fn mcp_loop() {
                     "big_text" => (tool_big_text(&args), false),
                     _ => (format!("unknown tool '{name}'"), true),
                 };
-                // A 2026-07-28 result MUST declare `resultType` — the
-                // proxy denies an absent member on that wire. The
-                // request's params._meta pins the wire version.
-                let rt = if params
-                    .and_then(|p| p.get("_meta"))
-                    .and_then(|m| m.get("io.modelcontextprotocol/protocolVersion"))
-                    .and_then(J::as_str)
-                    == Some("2026-07-28")
-                {
-                    "\"resultType\":\"complete\","
-                } else {
-                    ""
-                };
+                let rt = complete_result_fields(params);
                 writeln!(stdout.lock(), "{}", text_result(id_raw, out.0, out.1, rt)).ok();
             }
             m if m.starts_with("notifications/") => {}

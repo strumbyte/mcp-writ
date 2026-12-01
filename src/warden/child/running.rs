@@ -81,6 +81,8 @@ pub(crate) enum DescendantCleanupState {
 pub struct RunningChild {
     pub stdin: Option<Box<dyn tokio::io::AsyncWrite + Unpin + Send>>,
     pub stdout: Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>>,
+    #[cfg(unix)]
+    pub(in crate::warden) stdout_cutoff: Option<tokio::sync::oneshot::Sender<()>>,
     pub(in crate::warden) inner: RunningChildInner,
     /// Process group id captured at spawn — `process_group(0)` makes it
     /// equal to the child pid, and the group outlives its leader while
@@ -132,15 +134,16 @@ pub struct RunningChild {
     /// taking the runtime cannot take the report's evidence with it.
     #[cfg(target_os = "linux")]
     pub(crate) namespaced_report: Option<NamespacedReportSource>,
-    /// Linux only: the descendant-cleanup capability marker for a
-    /// namespaced launch. Unlike `namespaced` — the proxy runtime
-    /// `kill`/`quiesce_namespaced_proxy` take during teardown — this
-    /// flag is retained for the child's whole lifetime: the pid
-    /// namespace boundary does not disappear when the proxy shuts down,
-    /// so `descendant_cleanup_state` must still be able to prove the
-    /// tree empty after the runtime is gone.
+    /// The trusted forwarder and namespace PID 1, retained even after the
+    /// egress proxy stops. Their pidfds allow scoped termination and reaping.
     #[cfg(target_os = "linux")]
-    pub(in crate::warden) namespaced_lifetime_boundary: bool,
+    pub(in crate::warden) namespaced_lifetime_boundary:
+        Option<super::super::namespaced::NamespaceLifetime>,
+    /// Present only in the verified guest PID 1 that supervises a single
+    /// workload. Its kernel child roster includes even detached adoptees.
+    #[cfg(target_os = "linux")]
+    pub(in crate::warden) guest_pid_namespace:
+        Option<super::super::guest_pid_namespace::GuestPidNamespace>,
     #[cfg(target_os = "macos")]
     pub(in crate::warden) _tmpdir: Option<macos_sandbox::PrivateTmpDir>,
 }
@@ -261,6 +264,15 @@ async fn linux_wait_inner_natural_fields(
 }
 
 impl RunningChild {
+    /// Once the leader exits, a session without a kernel lifetime boundary
+    /// can drain the remaining pipe bytes even if another writer stays open.
+    pub(crate) fn finish_session_stdout(&mut self) {
+        #[cfg(unix)]
+        if let Some(cutoff) = self.stdout_cutoff.take() {
+            let _ = cutoff.send(());
+        }
+    }
+
     pub fn take_io(
         &mut self,
     ) -> Option<(
@@ -367,6 +379,19 @@ impl RunningChild {
         }
     }
 
+    /// A pending descendant sweep can mask the leader's already available
+    /// status in `try_wait`. Observe that fact before forcing shutdown.
+    pub(crate) fn leader_has_exited(&mut self) -> std::io::Result<bool> {
+        #[cfg(unix)]
+        {
+            Ok(self.reaped || self.exited_unreaped()?)
+        }
+        #[cfg(not(unix))]
+        {
+            self.try_wait().map(|status| status.is_some())
+        }
+    }
+
     /// SIGKILL the child's whole process group by the pgid captured at
     /// spawn, then sweep descendants that escaped the group via
     /// `setpgid`/`setsid` while their ancestry is still inspectable.
@@ -415,6 +440,10 @@ impl RunningChild {
         // still be mid-commit when the audit sink's teardown runs.
         #[cfg(target_os = "linux")]
         self.quiesce_namespaced_proxy().await;
+        #[cfg(target_os = "linux")]
+        if let Some(lifetime) = &self.namespaced_lifetime_boundary {
+            lifetime.terminate();
+        }
         #[cfg(unix)]
         let result = {
             let sweep_run = self.start_descendant_sweep();
@@ -423,11 +452,17 @@ impl RunningChild {
             // `wait` reap it; reaping earlier would free the pid/pgid while
             // descendants still needed signaling.
             sweep_run.wait_async().await;
+            // A completed Tokio child keeps its cached status but no longer
+            // has a PID for waitid. The remaining cgroup sweep above is still
+            // meaningful after a reap.
+            if self.reaped {
+                #[cfg(target_os = "linux")]
+                self.collect_linux_descendants().await?;
+                return Ok(());
+            }
             {
                 let RunningChildInner::Tokio(child) = &mut self.inner;
-                if let Err(e) = child.start_kill() {
-                    return Err(e);
-                }
+                child.start_kill()?;
             }
             let mut delay = std::time::Duration::from_millis(5);
             loop {
@@ -462,8 +497,82 @@ impl RunningChild {
         #[cfg(unix)]
         if result.is_ok() {
             self.reaped = true;
+            #[cfg(target_os = "linux")]
+            self.collect_linux_descendants().await?;
         }
         result
+    }
+
+    #[cfg(target_os = "linux")]
+    fn collect_linux_descendants_once(
+        &self,
+        deadline: std::time::Instant,
+    ) -> std::io::Result<bool> {
+        if let Some(lifetime) = &self.namespaced_lifetime_boundary {
+            lifetime.terminate();
+            match lifetime.finished() {
+                Ok(false) => return Ok(false),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Ok(false),
+                Ok(true) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if let Some(boundary) = &self.guest_pid_namespace
+            && !boundary.collect_before(deadline)?
+        {
+            return Ok(false);
+        }
+        match &self.lifetime_cgroup {
+            Some(group) => group.view().subtree_populated().map(|live| !live),
+            None => Ok(true),
+        }
+    }
+
+    /// The leader must have been reaped through its Tokio handle first.
+    /// Keep the boundary on the child across awaits so a cancelled wait can
+    /// resume collecting the same adopted descendants with the pins held.
+    #[cfg(target_os = "linux")]
+    async fn collect_linux_descendants(&mut self) -> std::io::Result<()> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !self.collect_linux_descendants_once(deadline)? {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "descendant cleanup unconfirmed at deadline",
+                ));
+            }
+            tokio::time::sleep(remaining.min(std::time::Duration::from_millis(10))).await;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn finish_linux_descendants(&mut self) -> std::io::Result<()> {
+        if self.reaped {
+            // The leader's wait already ran its bounded collection. Publish
+            // the result now and let the independent owner continue retrying.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(10);
+            if !self.collect_linux_descendants_once(deadline)? {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "descendant cleanup still unconfirmed after leader reap",
+                ));
+            }
+        } else if self.guest_pid_namespace.is_some()
+            || self.namespaced_lifetime_boundary.is_some()
+            || self.lifetime_cgroup.is_some()
+        {
+            // A wait error can reach final publication before a status was
+            // cached. The direct child's handle must remain its only reaper.
+            return self.kill().await;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn owns_guest_pid_namespace(&self) -> bool {
+        self.guest_pid_namespace.is_some()
     }
 
     /// Wait for the child to exit without sending SIGKILL first.
@@ -488,6 +597,19 @@ impl RunningChild {
     /// `NaturalExit::SupervisionLost` so the caller kills the tree
     /// rather than leave it without an egress enforcement point.
     pub async fn wait_for_natural_exit(&mut self) -> NaturalExit {
+        let result = self.wait_for_leader_exit().await;
+        #[cfg(unix)]
+        if let NaturalExit::Exited(Ok(_)) = result {
+            self.reaped = true;
+            #[cfg(target_os = "linux")]
+            if let Err(e) = self.collect_linux_descendants().await {
+                return NaturalExit::Exited(Err(e));
+            }
+        }
+        result
+    }
+
+    async fn wait_for_leader_exit(&mut self) -> NaturalExit {
         // Namespaced launches poll the egress proxy alongside the
         // leader's exit — the proxy poll wraps the entire wait
         // (including the WNOWAIT sweep), so a dead proxy is observed
@@ -495,17 +617,13 @@ impl RunningChild {
         // the select arm's borrow does not conflict with the inner
         // wait's.
         #[cfg(target_os = "linux")]
-        if self.namespaced.is_some() {
+        if let Some(ns) = self.namespaced.as_mut() {
             enum NsWait {
                 Status(std::io::Result<std::process::ExitStatus>),
                 Lost,
             }
-            if self.namespaced.as_ref().is_some_and(|ns| ns.proxy_finished) {
-                if self
-                    .namespaced
-                    .as_ref()
-                    .is_some_and(|ns| ns.proxy_lost.load(std::sync::atomic::Ordering::Relaxed))
-                {
+            if ns.proxy_finished {
+                if ns.proxy_lost.load(std::sync::atomic::Ordering::Relaxed) {
                     return NaturalExit::SupervisionLost(
                         "egress proxy task ended while the workload was still \
                          running (fail-closed)",
@@ -523,13 +641,9 @@ impl RunningChild {
                     &self.sweep_coordinator,
                 )
                 .await;
-                if status.is_ok() {
-                    self.reaped = true;
-                }
                 return NaturalExit::Exited(status);
             }
             let outcome = {
-                let ns = self.namespaced.as_mut().expect("checked above");
                 tokio::select! {
                     status = linux_wait_inner_natural_fields(
                         &mut self.inner,
@@ -560,9 +674,6 @@ impl RunningChild {
                             &self.sweep_coordinator,
                         )
                         .await;
-                        if status.is_ok() {
-                            self.reaped = true;
-                        }
                         return NaturalExit::Exited(status);
                     }
                     if let Some(ns) = self.namespaced.as_ref() {
@@ -574,12 +685,7 @@ impl RunningChild {
                          running (fail-closed)",
                     );
                 }
-                NsWait::Status(status) => {
-                    if status.is_ok() {
-                        self.reaped = true;
-                    }
-                    return NaturalExit::Exited(status);
-                }
+                NsWait::Status(status) => return NaturalExit::Exited(status),
             }
         }
         #[cfg(target_os = "linux")]
@@ -602,16 +708,21 @@ impl RunningChild {
             #[cfg(target_os = "windows")]
             RunningChildInner::Windows(child) => {
                 let c = child.clone();
-                match tokio::task::spawn_blocking(move || c.wait()).await {
+                match tokio::task::spawn_blocking(move || {
+                    let status = c.wait()?;
+                    // Descendants may still hold the workload's stdout.
+                    // Terminating them lets the relay read buffered bytes to
+                    // EOF while preserving the leader's own exit code.
+                    c.finish_job().map_err(std::io::Error::other)?;
+                    Ok(status)
+                })
+                .await
+                {
                     Ok(status) => status,
                     Err(e) => Err(std::io::Error::other(e.to_string())),
                 }
             }
         };
-        #[cfg(unix)]
-        if status.is_ok() {
-            self.reaped = true;
-        }
         NaturalExit::Exited(status)
     }
 
@@ -733,6 +844,25 @@ impl RunningChild {
         self.try_wait_inner()
     }
 
+    /// After a pending poll, wake as soon as the observed zombie's sweep
+    /// finishes. An already-finished generation can be polled immediately;
+    /// a live leader or a guest still collecting adoptees needs a timed poll.
+    #[cfg(unix)]
+    pub(crate) fn polled_exit_sweep(&self) -> Option<impl Future<Output = ()> + Send + use<>> {
+        if self.reaped || !matches!(self.exited_unreaped(), Ok(true)) {
+            return None;
+        }
+        let run = self
+            .sweep_coordinator
+            .active_run()
+            .or_else(|| self.post_exit_sweep_first.clone());
+        Some(async move {
+            if let Some(run) = run {
+                run.wait_async().await;
+            }
+        })
+    }
+
     /// Cleanup-path variant of [`Self::try_wait`] used when the caller is
     /// about to release session pins. On Unix the leader's unreaped zombie
     /// still pins the process-group id, so retry the descendant sweep before
@@ -769,6 +899,13 @@ impl RunningChild {
         #[cfg(unix)]
         if matches!(status, Ok(Some(_))) {
             self.reaped = true;
+            #[cfg(target_os = "linux")]
+            if !self.collect_linux_descendants_once(
+                std::time::Instant::now() + std::time::Duration::from_millis(10),
+            )? {
+                // Tokio retains the leader's exit status for the next poll.
+                return Ok(None);
+            }
         }
         status
     }
@@ -810,6 +947,8 @@ impl RunningChild {
         #[cfg(unix)]
         if status.is_ok() {
             self.reaped = true;
+            #[cfg(target_os = "linux")]
+            self.collect_linux_descendants().await?;
         }
         status
     }
@@ -823,46 +962,49 @@ impl RunningChild {
     pub(crate) fn descendant_cleanup_state(&self) -> DescendantCleanupState {
         #[cfg(target_os = "linux")]
         {
+            if let Some(boundary) = &self.guest_pid_namespace {
+                if !self.reaped {
+                    return DescendantCleanupState::Unconfirmed;
+                }
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(10);
+                return match boundary.collect_before(deadline) {
+                    Ok(true) => DescendantCleanupState::ConfirmedEmpty,
+                    Ok(false) => DescendantCleanupState::Live,
+                    Err(_) => DescendantCleanupState::Unconfirmed,
+                };
+            }
+            if let Some(lifetime) = &self.namespaced_lifetime_boundary {
+                if !self.reaped {
+                    return DescendantCleanupState::Unconfirmed;
+                }
+                match lifetime.finished() {
+                    Ok(true) => {}
+                    Ok(false) => return DescendantCleanupState::Live,
+                    Err(_) => return DescendantCleanupState::Unconfirmed,
+                }
+            }
             match &self.lifetime_cgroup {
                 Some(cg) => match cg.view().subtree_populated() {
                     Ok(false) => DescendantCleanupState::ConfirmedEmpty,
                     Ok(true) => DescendantCleanupState::Live,
                     Err(_) => DescendantCleanupState::Unconfirmed,
                 },
-                None if self.namespaced_lifetime_boundary => {
-                    // The namespaced route does not need a cgroup for
-                    // descendant evidence: the pid namespace is the hard
-                    // boundary, and the leader's reap starts the pdeathsig
-                    // cascade that ends it. The cascade is asynchronous, so
-                    // the completion witness is the launch's dedicated
-                    // process group draining empty — init never re-arranges
-                    // groups, so the pidns init stays a member, and its death
-                    // is what makes the kernel SIGKILL every namespace member
-                    // (group escapees included). Strict-policy launches are
-                    // admitted on exactly this boundary, so the evidence must
-                    // be modeled here rather than reported as unsupported.
-                    // The capability is the retained flag, not the proxy
-                    // runtime — `kill`/`quiesce` take `namespaced` long
-                    // before this state is consulted.
-                    if self.reaped && super::unix_process_group_empty(self.pgid) {
-                        DescendantCleanupState::ConfirmedEmpty
-                    } else {
-                        DescendantCleanupState::Unconfirmed
-                    }
+                None if self.namespaced_lifetime_boundary.is_some() => {
+                    DescendantCleanupState::ConfirmedEmpty
                 }
                 None => DescendantCleanupState::Unsupported,
             }
         }
         #[cfg(target_os = "windows")]
         {
-            return match &self.inner {
+            match &self.inner {
                 RunningChildInner::Windows(child) => match child.active_job_processes() {
                     Ok(0) => DescendantCleanupState::ConfirmedEmpty,
                     Ok(_) => DescendantCleanupState::Live,
                     Err(_) => DescendantCleanupState::Unconfirmed,
                 },
                 RunningChildInner::Tokio(_) => DescendantCleanupState::Unsupported,
-            };
+            }
         }
         #[cfg(all(unix, not(target_os = "linux")))]
         {
@@ -934,5 +1076,12 @@ impl Drop for RunningChild {
                 let _ = child.kill();
             }
         }
+        #[cfg(target_os = "linux")]
+        if let Some(lifetime) = self.namespaced_lifetime_boundary.take() {
+            lifetime.collect_on_drop();
+        }
+        // The Tokio child field drops before guest_pid_namespace. Its last
+        // signal therefore runs while the leader is still pinned. The guest
+        // token's Drop then reaps remaining children even on cancellation.
     }
 }

@@ -34,6 +34,35 @@ pub fn python3_script_argv(relative_script: &str) -> Vec<String> {
     argv
 }
 
+/// Stage real CPython and its pure-Python stdlib under a private test directory.
+/// AppContainer then needs grants only on the fixture's files.
+#[cfg(windows)]
+pub fn stage_windows_python(fixture_dir: &std::path::Path) -> Option<String> {
+    let runtime = fixture_dir.join("python");
+    let staging_script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/mcp_servers/stage_windows_python.py");
+    let available = Command::new("py")
+        .args(["-3", "-I", "-S", "-c", "pass"])
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if !available {
+        skip_e2e_test("Windows Python 3 runtime unavailable");
+        return None;
+    }
+    let output = Command::new("py")
+        .args(["-3", "-I", "-S"])
+        .arg(staging_script)
+        .arg(&runtime)
+        .output()
+        .expect("start Python runtime staging");
+    assert!(
+        output.status.success(),
+        "stage private Python interpreter: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Some(runtime.join("python.exe").to_string_lossy().into_owned())
+}
+
 /// Windows fixture interpreter prefix. `py -3` resolves the user's
 /// install through the per-user registry hive, which an AppContainer
 /// token cannot see — so fixtures that may spawn inside the OS

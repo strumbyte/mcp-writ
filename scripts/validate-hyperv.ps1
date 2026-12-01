@@ -80,7 +80,8 @@ try {
     $env:MCP_WRIT_HYPERV_TEST_ROOT = $hvWork
     $env:MCP_WRIT_HYPERV_EVIDENCE_DIR = $hvEvidence
     $hvResult.source_hashes = @(
-        Get-Item -LiteralPath 'tests/hyperv_vm_e2e.rs', 'scripts/validate-hyperv.ps1', 'src/container/backends/hyperv.rs', 'src/bin/mcp-secure-runner.rs'
+        Get-ChildItem -LiteralPath 'tests/hyperv_vm_e2e' -Filter '*.rs' -File
+        Get-Item -LiteralPath 'scripts/validate-hyperv.ps1', 'src/container/backends/hyperv.rs', 'src/bin/mcp-secure-runner.rs'
         Get-ChildItem -LiteralPath 'tests/fixtures/hyperv' -File
     ) | Get-FileHash -Algorithm SHA256 | Select-Object Path, Hash
 
@@ -108,27 +109,36 @@ try {
     # ── evidence completeness — a pass without its record is not a pass ──
     $hvMetrics = @(Get-ChildItem -LiteralPath $hvEvidence -Filter 'metrics.json' -Recurse -File)
     if ($hvMetrics.Count -ne 2) { throw "expected 2 session metrics records, got $($hvMetrics.Count)" }
-    foreach ($hvMetric in $hvMetrics) {
-        foreach ($hvFile in @('report\report.json', 'logs\audit.jsonl')) {
-            if (-not (Test-Path -LiteralPath (Join-Path $hvMetric.DirectoryName $hvFile) -PathType Leaf)) { throw "Evidence missing: $hvFile" }
-        }
+    $hvTiers = foreach ($hvMetric in $hvMetrics) {
+        if (-not (Test-Path -LiteralPath (Join-Path $hvMetric.DirectoryName 'logs\audit.jsonl') -PathType Leaf)) { throw 'Evidence missing: audit log' }
         $hvTier = (Get-Content -LiteralPath $hvMetric.FullName -Raw -Encoding UTF8 | ConvertFrom-Json).tier
         if ($hvTier -eq 'product') {
-            foreach ($hvFile in @('host-identity.json', 'report\host-launch-report.json')) {
-                if (-not (Test-Path -LiteralPath (Join-Path $hvMetric.DirectoryName $hvFile) -PathType Leaf)) { throw "Product evidence missing: $hvFile" }
+            $hvHost = Get-Content -LiteralPath (Join-Path $hvMetric.DirectoryName 'report\host-launch-report.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+            if (-not $hvHost.launch_id -or $hvHost.guest.state -ne 'received' -or $hvHost.guest.report.launch_id -ne $hvHost.launch_id) {
+                throw 'Product host report lacks a correlated guest report'
             }
+            $hvIdentity = Get-Content -LiteralPath (Join-Path $hvMetric.DirectoryName 'host-identity.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+        } elseif ($hvTier -eq 'vm') {
+            if (-not (Test-Path -LiteralPath (Join-Path $hvMetric.DirectoryName 'report\report.json') -PathType Leaf)) { throw 'VM evidence missing: guest report' }
+        } else {
+            throw "Unexpected session metrics tier: $hvTier"
         }
+        $hvTier
     }
+    if ('vm' -notin $hvTiers -or 'product' -notin $hvTiers) { throw 'Expected one direct VM session and one product session' }
     $hvLifecycle = @(Get-ChildItem -LiteralPath $hvEvidence -Filter 'lifecycle.json' -Recurse -File)
     if ($hvLifecycle.Count -ne 6) { throw "expected 6 lifecycle records, got $($hvLifecycle.Count)" }
     $hvResult.evidence = @{ metrics = $hvMetrics.Count; lifecycle = $hvLifecycle.Count; dir = $hvEvidence }
 
     # ── image + guest versions for the record ────────────────────────
-    $hvBase = (Select-String -LiteralPath 'tests\hyperv_vm_e2e.rs' -Pattern 'windows/servercore@sha256:[a-f0-9]+').Matches.Value | Select-Object -First 1
+    $hvBase = (Select-String -LiteralPath 'tests\hyperv_vm_e2e\support.rs' -Pattern 'mcr\.microsoft\.com/windows/servercore@sha256:[a-f0-9]{64}').Matches.Value | Select-Object -First 1
+    $hvWrapped = @($hvLifecycle | ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw -Encoding UTF8 | ConvertFrom-Json } | Where-Object test -eq 'hyperv_wrap_image_product_path')
+    if (-not $hvBase -or $hvIdentity.image_id -notmatch '^sha256:[0-9a-f]{64}$' -or
+        $hvWrapped.Count -ne 1 -or $hvWrapped[0].image_id -notmatch '^sha256:[0-9a-f]{64}$') { throw 'Missing image identity evidence' }
     $hvResult.images = @{
         base    = $hvBase
-        probe   = (& docker image inspect 'mcp-writ-hyperv-probe:test' --format '{{.Id}}' 2>$null)
-        wrapped = (& docker image inspect 'mcp-writ-hyperv-wrapped:test' --format '{{.Id}}' 2>$null)
+        probe   = $hvIdentity.image_id
+        wrapped = $hvWrapped[0].image_id
     }
 
     $hvResult.result = 'vm-tests-passed'

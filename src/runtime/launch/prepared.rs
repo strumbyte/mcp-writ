@@ -89,7 +89,7 @@ pub(super) struct PreparedLaunch<'a> {
     pub(super) max_frame_bytes: usize,
     /// The reverify stage's held pins — `Some` once `verify_and_bind`
     /// mints them; moved into `SessionKeeps` at session start.
-    pub(super) spawn_pin: Option<hash::SpawnPin>,
+    pub(super) spawn_pin: Option<std::sync::Arc<hash::SpawnPin>>,
     /// `--linux-mechanism` request — kept for the legacy dead-policy
     /// gate; the selection itself lives on the Warden.
     #[cfg(target_os = "linux")]
@@ -148,6 +148,10 @@ impl<'a> PreparedLaunch<'a> {
         #[allow(unused_mut)] // only the Linux `set_linux_selection` below mutates it
         let mut warden =
             Warden::with_windows_mechanism(policy.clone(), windows_mechanism.unwrap_or_default());
+        #[cfg(target_os = "linux")]
+        {
+            warden.guest_entrypoint = matches!(component, super::Emitter::Guest);
+        }
         let sandbox_skip_reason: Option<&'static str> = if skip_sandbox {
             Some(skip_reason.unwrap_or("unspecified"))
         } else {

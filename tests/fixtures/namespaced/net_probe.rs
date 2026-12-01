@@ -17,6 +17,7 @@
 //!                             dropped ("UDP-DENIED-OK") — exit 0 when
 //!                             both behave, 3/4 when the expectation
 //!                             flips
+//!   udp-two-after <ok> <deny> <gate>   await the observer before udp-two
 //!   udp-loop <ip:port> <tag>  one datagram every ~60ms forever, with a
 //!                             `NETPROBE-HB <tag> seq=N replies=M`
 //!                             heartbeat on stderr every 20 sends —
@@ -94,7 +95,11 @@ mod libc {
 /// to a v6 peer and `[::]` dual-stack-binds on Linux, but pinning the
 /// family keeps an accidental spelling flip from passing silently.
 fn udp_bind_for(dest: &SocketAddr) -> &'static str {
-    if dest.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" }
+    if dest.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    }
 }
 
 fn udp_echo(dest: &str) -> ! {
@@ -398,6 +403,7 @@ fn main() {
         eprintln!(
             "usage: {} <udp-echo|udp6-echo|tcp-echo|tcp6-echo|dns-aaaa|dns6-flow> <ip:port|name[:port]> | \
              <udp-two|udp6-two|tcp-two|tcp6-two> <ok-ip:port> <deny-ip:port> | \
+             <udp-two-after> <ok-ip:port> <deny-ip:port> <gate> | \
              <udp-loop|udp6-loop> <ip:port> <tag>",
             args.first().map(String::as_str).unwrap_or("net_probe")
         );
@@ -412,6 +418,7 @@ fn main() {
     let need = match mode {
         "udp-echo" | "udp6-echo" | "tcp-echo" | "tcp6-echo" | "dns-aaaa" | "dns6-flow" => 1,
         "udp-two" | "udp6-two" | "tcp-two" | "tcp6-two" | "udp-loop" | "udp6-loop" => 2,
+        "udp-two-after" => 3,
         other => {
             eprintln!("net_probe: unknown mode '{other}'");
             usage(&args)
@@ -428,6 +435,25 @@ fn main() {
     match mode {
         "udp-echo" | "udp6-echo" => udp_echo(&rest[0]),
         "udp-two" | "udp6-two" => udp_two(&rest[0], &rest[1]),
+        "udp-two-after" => {
+            let started = std::time::Instant::now();
+            loop {
+                match std::fs::File::open(&rest[2]) {
+                    Ok(_) => break,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::NotFound
+                            && started.elapsed() < Duration::from_secs(30) =>
+                    {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(e) => {
+                        eprintln!("net_probe: waiting for cgroup observer: {e}");
+                        exit(2);
+                    }
+                }
+            }
+            udp_two(&rest[0], &rest[1])
+        }
         "udp-loop" | "udp6-loop" => udp_loop(&rest[0], &rest[1]),
         "tcp-two" | "tcp6-two" => tcp_two(&rest[0], &rest[1]),
         "tcp-echo" | "tcp6-echo" => tcp_echo(&rest[0]),

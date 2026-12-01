@@ -56,7 +56,11 @@ fn grants_cover(grants: &[PathBuf], target: &Path) -> bool {
 fn carve_leaves_no_reserved_path_covered() {
     let fx = SecretFixture::new();
     let mut budget = SECRET_SCAN_MAX_ENTRIES;
-    let (grants, secrets) = carved_grant_paths(fx.root.path(), &mut budget, None).unwrap();
+    let CarvedTree {
+        files: grants,
+        secrets,
+        ..
+    } = carved_grant_paths(fx.root.path(), &mut budget, None).unwrap();
 
     for reserved in [
         ".env",
@@ -104,6 +108,59 @@ fn carve_leaves_no_reserved_path_covered() {
     assert!(grants_cover(&grants, &cfg), "non-secret .aws contents stay");
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn discovery_starts_protected_windows_powershell() {
+    use tokio::io::AsyncReadExt;
+    let command = vec![
+        "powershell.exe".into(),
+        "-NoProfile".into(),
+        "-NonInteractive".into(),
+        "-Command".into(),
+        "Write-Output discovery-powershell-ok".into(),
+    ];
+    let (mut child, tmp) = spawn_server_sandboxed(&command, false).await.unwrap();
+    let (stdin, mut stdout) = child.take_io().unwrap();
+    drop(stdin);
+    let mut response = String::new();
+    stdout.read_to_string(&mut response).await.unwrap();
+    let status = child.wait().await.unwrap();
+    drop(child);
+    remove_discovery_tmpdir(Some(tmp));
+    assert!(status.success(), "{status}: {response}");
+    assert_eq!(response.trim(), "discovery-powershell-ok");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn discovery_appcontainer_lists_scanned_directory_without_inheriting_file_reads() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let fixture = crate::testutil::real_tempdir().unwrap();
+    let image = fixture.path().join("probe.exe");
+    crate::testutil::compile_windows_fixture("windows_discovery_acl.rs", &image);
+    let allowed = fixture.path().join("allowed.txt");
+    std::fs::write(&allowed, b"allowed").unwrap();
+    let command = [image, allowed].map(|p| p.into_os_string().into_string().unwrap());
+    let (mut child, tmp) = spawn_server_sandboxed(&command, false).await.unwrap();
+    let (mut stdin, mut stdout) = child.take_io().unwrap();
+    // This file did not exist when the directory was scanned or when the
+    // AppContainer ACLs were applied.
+    std::fs::write(fixture.path().join(".env"), b"private").unwrap();
+    stdin.write_all(b"!").await.unwrap();
+    drop(stdin);
+    let mut response = String::new();
+    stdout.read_to_string(&mut response).await.unwrap();
+    let status = child.wait().await.unwrap();
+    drop(child);
+    remove_discovery_tmpdir(Some(tmp));
+    assert!(status.success(), "{status}: {response}");
+    assert_eq!(
+        response.trim(),
+        "listed directory, read scanned file, denied later file"
+    );
+}
+
 /// A clean tree still expands to exact file grants: a recursive root
 /// would admit a reserved file created after the scan.
 #[test]
@@ -113,7 +170,11 @@ fn clean_tree_expands_to_exact_file_grants() {
     std::fs::create_dir_all(dir.path().join("lib")).unwrap();
     std::fs::write(dir.path().join("lib").join("u.py"), b"x").unwrap();
     let mut budget = SECRET_SCAN_MAX_ENTRIES;
-    let (grants, secrets) = carved_grant_paths(dir.path(), &mut budget, None).unwrap();
+    let CarvedTree {
+        files: grants,
+        secrets,
+        ..
+    } = carved_grant_paths(dir.path(), &mut budget, None).unwrap();
     assert!(secrets.is_empty());
     let mut actual = grants;
     let mut expected = vec![
@@ -128,6 +189,95 @@ fn clean_tree_expands_to_exact_file_grants() {
         !grants.iter().any(|g| g == dir.path()),
         "the clean root itself must not become a recursive grant: {grants:?}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unrepresentable_wildcard_component_refuses_the_carve() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("*")).unwrap();
+    std::fs::write(root.join("*").join("module"), b"").unwrap();
+    std::fs::write(root.join("**"), b"").unwrap();
+    let mut policy = crate::policy::Policy::default();
+    let original = policy.clone();
+    assert!(carve_roots(&mut policy, std::slice::from_ref(&root), &[], None).is_err());
+    assert_eq!(policy, original);
+    std::fs::remove_file(root.join("**")).unwrap();
+    std::fs::remove_dir_all(root.join("*")).unwrap();
+    std::fs::write(root.join("ordinary*name"), b"").unwrap();
+    carve_roots(&mut policy, std::slice::from_ref(&root), &[], None).unwrap();
+    assert!(
+        policy
+            .fs
+            .read_only
+            .contains(&root.join("ordinary*name").to_str().unwrap().to_owned())
+    );
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn directory_list_grants_stay_within_enumerated_discovery_scopes() {
+    let fixture = SecretFixture::new();
+    let root = fixture.root.path().canonicalize().unwrap();
+    let empty = root.join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    let mut policy = crate::policy::Policy::default();
+    let grants = carve_roots(&mut policy, std::slice::from_ref(&root), &[], None).unwrap();
+    // Linux READ_DIR is inherited and this root contains reserved directories.
+    assert_eq!(grants.directories.contains(&root), cfg!(windows));
+    assert!(grants.directories.contains(&empty));
+    assert!(!grants.directories.contains(root.parent().unwrap()));
+    assert!(!grants.directories.contains(&root.join(".ssh")));
+    assert!(!grants.files.contains(&root.join(".env")));
+    let ordinary = crate::warden::SpawnOptions::default();
+    assert!(ordinary.discovery_grants.is_none());
+}
+
+#[test]
+fn large_clean_dependency_tree_retains_exact_grants() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for n in 0..=SECRET_CARVE_MAX_GRANTS {
+        std::fs::File::create(root.join(n.to_string())).unwrap();
+    }
+    let mut policy = crate::policy::Policy::default();
+    policy.fs.read_only = vec![root.to_str().unwrap().to_owned()];
+    carve_roots(&mut policy, std::slice::from_ref(&root), &[], None).unwrap();
+    assert_eq!(policy.fs.read_only.len(), SECRET_CARVE_MAX_GRANTS + 1);
+    assert!(policy.fs.read_only.iter().all(|p| Path::new(p).is_file()));
+    assert!(
+        policy
+            .fs
+            .read_only
+            .contains(&root.join("4096").to_str().unwrap().to_owned())
+    );
+
+    // The launch budget spans roots, including unique listing grants on
+    // systems that emit them. Refusing one more file must be transactional.
+    let other = tempfile::tempdir().unwrap();
+    let other = other.path().canonicalize().unwrap();
+    let listing_grants = if cfg!(any(windows, target_os = "linux")) {
+        2
+    } else {
+        0
+    };
+    std::fs::File::create(other.join("last")).unwrap();
+    let limit = policy.fs.read_only.len() + 1 + listing_grants;
+    let roots = [root, other.clone()];
+    let mut baseline = crate::policy::Policy::default();
+    baseline.fs.read_only = roots
+        .iter()
+        .map(|p| p.to_str().unwrap().to_owned())
+        .collect();
+    let mut at_limit = baseline.clone();
+    carve_roots_with_limit(&mut at_limit, &roots, &[], None, limit).unwrap();
+    assert_eq!(at_limit.fs.read_only.len() + listing_grants, limit);
+    std::fs::File::create(other.join("one-more")).unwrap();
+    let mut over_limit = baseline.clone();
+    let err = carve_roots_with_limit(&mut over_limit, &roots, &[], None, limit).unwrap_err();
+    assert!(err.to_string().contains("filesystem grants"), "{err}");
+    assert_eq!(over_limit.fs.read_only, baseline.fs.read_only);
 }
 
 /// Create a directory symlink/junction — privileges are not always
@@ -161,7 +311,11 @@ fn carve_root_symlink_resolves_to_real_tree() {
         return;
     }
     let mut budget = SECRET_SCAN_MAX_ENTRIES;
-    let (grants, secrets) = carved_grant_paths(&link, &mut budget, None).unwrap();
+    let CarvedTree {
+        files: grants,
+        secrets,
+        ..
+    } = carved_grant_paths(&link, &mut budget, None).unwrap();
     // The link spelling must not survive as a grant — the backend
     // would resolve it to the target's whole tree, `.env` included.
     assert!(!grants_cover(&grants, &link.join(".env")));
@@ -207,7 +361,11 @@ fn carve_skips_symlink_entries() {
         return;
     }
     let mut budget = SECRET_SCAN_MAX_ENTRIES;
-    let (grants, secrets) = carved_grant_paths(&root, &mut budget, None).unwrap();
+    let CarvedTree {
+        files: grants,
+        secrets,
+        ..
+    } = carved_grant_paths(&root, &mut budget, None).unwrap();
     // The link itself must never become a grant path — a spelled
     // grant on the symlink would resolve to whatever it points at
     // (the wholesale-target hole). A `root` grant over the spelled
@@ -226,7 +384,7 @@ fn carve_skips_symlink_entries() {
         assert!(grants.iter().any(|g| *g == root.join("literal?.txt")));
         assert!(grants.iter().any(|g| *g == root.join("star*name")));
     }
-    assert!(!grants.iter().any(|g| *g == root));
+    assert!(!grants.contains(&root));
     assert!(secrets.contains(&root.join(".env")));
 }
 
@@ -259,8 +417,8 @@ fn carve_dir_refuses_reparse_root() {
         return;
     }
     let mut budget = SECRET_SCAN_MAX_ENTRIES;
-    let mut secrets = Vec::new();
-    assert!(carve_dir(&link, false, &mut budget, &mut secrets, None).is_err());
+    let mut tree = CarvedTree::default();
+    assert!(carve_dir(&link, false, &mut budget, &mut tree, None).is_err());
 }
 
 /// P1: the scan budget refuses a tree it cannot prove secret-free
@@ -289,8 +447,12 @@ fn covered_secret_becomes_explicit_deny() {
         .push(format!("{}/**", dir.path().display()));
     // Mimic the probe's spelling so retain() does not drop it.
     let mut budget = SECRET_SCAN_MAX_ENTRIES;
-    let parent = plain_spelling(&dir.path().canonicalize().unwrap());
-    let (grants, secrets) = carved_grant_paths(&parent, &mut budget, None).unwrap();
+    let parent = dir.path().canonicalize().unwrap();
+    let CarvedTree {
+        files: grants,
+        secrets,
+        ..
+    } = carved_grant_paths(&parent, &mut budget, None).unwrap();
     for g in grants {
         if !policy
             .fs
@@ -331,7 +493,7 @@ fn discovery_policy_carves_dir_arg_parent() {
         "definitely-not-a-resolvable-tool".to_string(),
         work.to_string_lossy().into_owned(),
     ];
-    let policy = discovery_policy(&command, dir.path(), false).unwrap();
+    let (policy, _) = discovery_policy(&command, dir.path(), false).unwrap();
     let work_file = work.join("app.py").canonicalize().unwrap();
     assert!(
         policy
@@ -352,6 +514,31 @@ fn discovery_policy_carves_dir_arg_parent() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn discovery_image_preserves_verbatim_only_components() {
+    let root = tempfile::tempdir().unwrap();
+    let canonical_root = root.path().canonicalize().unwrap();
+    let literal = canonical_root.join("server.exe.");
+    let ordinary = canonical_root.join("server.exe");
+    std::fs::write(&literal, b"literal").unwrap();
+    std::fs::write(&ordinary, b"ordinary").unwrap();
+    assert_eq!(discovery_image_spelling(literal.clone()), literal);
+    assert_eq!(
+        discovery_image_spelling(ordinary.clone()),
+        crate::verifier::hash::simplify_verbatim(ordinary)
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn ambient_windows_path_does_not_add_filesystem_grants() {
+    // An unresolved command has no install tree or arguments of its own.
+    // Its caller's PATH must not grant ACLs anywhere, including System32.
+    let argv = vec!["definitely-not-a-resolvable-tool".to_owned()];
+    assert!(runtime_grant_dirs(&argv).is_empty());
+}
+
 /// The descendant-lifetime boundary stays required by default and
 /// is waived only by the explicitly armed downgrade — the silent
 /// `require_lifetime_boundary=false` of the old discovery policy
@@ -360,12 +547,12 @@ fn discovery_policy_carves_dir_arg_parent() {
 fn discovery_policy_lifetime_boundary_flag() {
     let dir = tempfile::tempdir().unwrap();
     let command = vec!["definitely-not-a-resolvable-tool".to_string()];
-    let strict = discovery_policy(&command, dir.path(), false).unwrap();
+    let (strict, _) = discovery_policy(&command, dir.path(), false).unwrap();
     assert!(
         strict.sandbox.require_lifetime_boundary,
         "restricted discovery must require a kernel lifetime boundary by default"
     );
-    let waived = discovery_policy(&command, dir.path(), true).unwrap();
+    let (waived, _) = discovery_policy(&command, dir.path(), true).unwrap();
     assert!(
         !waived.sandbox.require_lifetime_boundary,
         "the armed best-effort downgrade waives the boundary explicitly"
@@ -395,7 +582,7 @@ fn command_parent_dirs_normalizes_bare_args() {
         "definitely-not-a-resolvable-tool".to_string(),
         "missing-config.json".to_string(),
     ]);
-    let cwd = plain_spelling(&std::env::current_dir().unwrap().canonicalize().unwrap());
+    let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
     assert!(
         parents.contains(&cwd),
         "bare arg must root at the current directory: {parents:?}"
@@ -707,7 +894,11 @@ fn aws_context_comes_from_root_ancestors() {
     std::fs::write(root.join("credentials"), b"aws").unwrap();
     std::fs::write(root.join("ok.txt"), b"x").unwrap();
     let mut budget = SECRET_SCAN_MAX_ENTRIES;
-    let (grants, secrets) = carved_grant_paths(&root, &mut budget, None).unwrap();
+    let CarvedTree {
+        files: grants,
+        secrets,
+        ..
+    } = carved_grant_paths(&root, &mut budget, None).unwrap();
     assert!(secrets.contains(&root.join("credentials")));
     assert!(grants.iter().any(|g| *g == root.join("ok.txt")));
 
@@ -715,7 +906,7 @@ fn aws_context_comes_from_root_ancestors() {
     std::fs::create_dir_all(&outside).unwrap();
     std::fs::write(outside.join("credentials"), b"not-aws").unwrap();
     let mut budget = SECRET_SCAN_MAX_ENTRIES;
-    let (_grants, secrets) = carved_grant_paths(&outside, &mut budget, None).unwrap();
+    let CarvedTree { secrets, .. } = carved_grant_paths(&outside, &mut budget, None).unwrap();
     assert!(secrets.is_empty());
 }
 
@@ -726,7 +917,11 @@ fn reserved_directory_ancestor_fails_closed() {
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("ok.txt"), b"x").unwrap();
     let mut budget = SECRET_SCAN_MAX_ENTRIES;
-    let (grants, secrets) = carved_grant_paths(&root, &mut budget, None).unwrap();
+    let CarvedTree {
+        files: grants,
+        secrets,
+        ..
+    } = carved_grant_paths(&root, &mut budget, None).unwrap();
     assert!(grants.is_empty());
     assert!(secrets.contains(&dir.path().join(".ssh")));
 }

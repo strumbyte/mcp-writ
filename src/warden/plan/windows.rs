@@ -701,7 +701,7 @@ pub(crate) fn os_plan_grants(
         };
     }
     // Intents only — no profile is created and nothing is applied.
-    super::super::windows_sandbox::grant_intents(policy, program, command, opts.tmpdir.as_deref())
+    super::super::windows_sandbox::grant_intents(policy, program, command, opts)
         .into_iter()
         .map(|(grant, _)| grant)
         .collect()

@@ -136,7 +136,7 @@ fn schema_file_traversal_is_validation_not_target() {
     // An `args_schema = "@path"` resolving outside the working
     // directory is a genuine `validation.path_traversal` — tagged by
     // the loader, not by matching the reason text.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::testutil::tempdir_outside_cwd();
     let schema_file = dir.path().join("schema.json");
     std::fs::write(&schema_file, r#"{"type":"object"}"#).unwrap();
     let mut policy = schema_policy();

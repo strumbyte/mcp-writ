@@ -71,7 +71,7 @@ mod imp {
     /// How the supervised run ended — the select arm that fired.
     enum RunExit {
         /// The workload exited on its own.
-        Child(std::io::Result<std::process::ExitStatus>),
+        Child,
         /// SIGINT/SIGTERM/SIGHUP/SIGQUIT arrived — forwarded to the
         /// namespaced tree.
         Signal { signo: i32, code: i32 },
@@ -736,14 +736,8 @@ mod imp {
             }
         };
         let child_pid = launched.pid();
-        // Non-escapable descendant boundary: the whole workload tree
-        // (init's re-exec'd children included — cgroup membership
-        // inherits through namespace re-exec) is adopted into a private
-        // cgroup so teardown can kill what a setsid'd member would
-        // otherwise shed. `None` (v2 hierarchy absent/unwritable) falls
-        // back to the process-group kill.
-        let lifetime_cgroup =
-            crate::warden::cgroup::LifetimeCgroup::try_adopt("ns", child_pid as u32);
+        // Joined by the direct helper before its first fork.
+        let lifetime_cgroup = launched.cgroup.take();
         let lifetime_view = lifetime_cgroup.as_ref().map(|c| c.view());
 
         // Build the embedded DNS gate + the shared grant table the
@@ -782,7 +776,13 @@ mod imp {
                 let detail = format!("tun clone for the proxy failed: {e}");
                 eprintln!("Error: {detail}");
                 kill_group(child_pid, lifetime_view.as_ref());
-                let _ = launched.child.wait();
+                launched.lifetime.terminate();
+                if launched.child.wait().is_ok()
+                    && let Err(e) = launched.lifetime.collect_blocking()
+                {
+                    eprintln!("namespaced helper cleanup failed: {e}");
+                }
+                drop(lifetime_cgroup);
                 write_report(
                     "failed",
                     Some(&detail),
@@ -820,7 +820,13 @@ mod imp {
             eprintln!("Error: {detail}");
             kill_group(child_pid, lifetime_view.as_ref());
             // The group is dead; the reap is bounded.
-            let _ = launched.child.wait();
+            launched.lifetime.terminate();
+            if launched.child.wait().is_ok()
+                && let Err(e) = launched.lifetime.collect_blocking()
+            {
+                eprintln!("namespaced helper cleanup failed: {e}");
+            }
+            drop(lifetime_cgroup);
             proxy_task.abort();
             write_report(
                 "failed",
@@ -843,49 +849,30 @@ mod imp {
 
         // Wait on: workload exit | signal | audit-sink failure | proxy
         // loss. The failure arms kill the namespaced tree.
-        let mut wait_task = tokio::task::spawn_blocking({
-            let mut child = launched.child;
-            let cg = lifetime_view.clone();
-            move || {
-                // Observe the natural exit without reaping — WNOWAIT
-                // leaves the zombie so the pid (and the pgid the group
-                // kill names) stays reserved — then sweep the group and
-                // cgroup descendants *before* the real wait consumes the
-                // leader. A detached member that left the group and
-                // reparented survives `kill(-pgid)` but not the cgroup
-                // subtree kill.
-                let pid = child.id() as libc::pid_t;
-                let exited = loop {
-                    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-                    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-                    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-                    let ret = unsafe {
-                        libc::waitid(
-                            libc::P_PID,
-                            pid as libc::id_t,
-                            &mut info,
-                            libc::WEXITED | libc::WNOWAIT,
-                        )
-                    };
-                    if ret == 0 {
-                        break true;
-                    }
-                    if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                        break false;
-                    }
-                };
-                if exited && pid > 0 {
-                    // The zombie still reserves pid/pgid — the sweep is
-                    // safe; a freed pgid must never be signaled.
-                    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-                    unsafe { libc::kill(-pid, libc::SIGKILL) };
+        // The observer never reaps or signals. The supervisor owns the child and
+        // may still address its group until the single final wait below.
+        let mut wait_task = tokio::task::spawn_blocking(move || {
+            loop {
+                // SAFETY: waitid initializes the output; WNOWAIT reserves the leader.
+                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                // SAFETY: child_pid identifies the owned, unreaped direct child.
+                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+                if unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        child_pid as libc::id_t,
+                        &mut info,
+                        libc::WEXITED | libc::WNOWAIT,
+                    )
+                } == 0
+                {
+                    return Ok(());
                 }
-                if let Some(cg) = &cg {
-                    // cgroup membership is pid-recycle-safe — sweep it
-                    // even when the exit could not be observed.
-                    let _ = cg.kill_members();
+                let e = std::io::Error::last_os_error();
+                if e.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(e);
                 }
-                child.wait()
             }
         });
         let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -895,13 +882,11 @@ mod imp {
         let mut sigquit = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::quit())
             .expect("SIGQUIT handler");
         let audit_watch = audit_logger.clone();
+        let mut observed = None;
         let outcome = tokio::select! {
-            res = &mut wait_task => match res {
-                Ok(st) => RunExit::Child(st),
-                Err(_) => RunExit::Signal {
-                    signo: -1,
-                    code: 1,
-                },
+            res = &mut wait_task => {
+                observed = Some(res);
+                RunExit::Child
             },
             _ = tokio::signal::ctrl_c() => RunExit::Signal { signo: libc::SIGINT, code: 130 },
             _ = sigterm.recv() => RunExit::Signal { signo: libc::SIGTERM, code: 143 },
@@ -921,55 +906,65 @@ mod imp {
             _ = &mut proxy_task => RunExit::ProxyLost,
         };
 
-        let (exit_code, final_state, reason) = match outcome {
-            RunExit::Child(Ok(status)) => {
-                use std::os::unix::process::ExitStatusExt;
-                let code = status
-                    .code()
-                    .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
-                let state = if status.success() {
-                    "stopped"
-                } else {
-                    "failed"
-                };
-                let reason = status.signal().map(|s| format!("terminated by signal {s}"));
-                (code, state, reason)
-            }
-            RunExit::Child(Err(e)) => (1, "failed", Some(format!("child wait failed: {e}"))),
-            RunExit::Signal { signo, code } => {
-                if signo > 0 {
-                    // Forward to the workload's process group, give it
-                    // a moment, then hard-kill. A pid that never
-                    // materialized must not reach `kill(0)` — that
-                    // would signal *this* process's own group.
-                    if child_pid > 0 {
-                        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-                        unsafe { libc::kill(-child_pid, signo) };
-                    }
-                    if (tokio::time::timeout(Duration::from_secs(5), &mut wait_task).await).is_err()
-                    {
-                        kill_group(child_pid, lifetime_view.as_ref());
-                        let _ = wait_task.await;
-                    }
-                    (code, "stopped", Some(format!("signal {signo} forwarded")))
-                } else {
-                    (1, "failed", Some("child wait task failed".to_string()))
+        match outcome {
+            RunExit::Child => {}
+            RunExit::Signal { signo, .. } => {
+                // No other owner can reap the leader during this grace period.
+                if child_pid > 0 {
+                    // SAFETY: the unreaped leader reserves this dedicated group.
+                    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+                    unsafe { libc::kill(-child_pid, signo) };
                 }
+                observed = tokio::time::timeout(Duration::from_secs(5), &mut wait_task)
+                    .await
+                    .ok();
             }
-            RunExit::AuditFailed => {
+            RunExit::AuditFailed | RunExit::ProxyLost => {}
+        }
+        let observation = match observed {
+            Some(result) => result,
+            None => {
                 kill_group(child_pid, lifetime_view.as_ref());
-                let _ = wait_task.await;
-                (
-                    1,
-                    "failed",
-                    Some("fail-closed audit sink failed".to_string()),
-                )
+                launched.lifetime.terminate();
+                // This command owns the spawn pin and the only reaping handle.
+                // SIGKILL delivery can precede exit (e.g. uninterruptible I/O).
+                // Keep both until the real exit; there is no detached session
+                // owner to take them at the end of the signal-forwarding grace.
+                wait_task.await
             }
-            RunExit::ProxyLost => {
-                kill_group(child_pid, lifetime_view.as_ref());
-                let _ = wait_task.await;
-                (1, "failed", Some("egress proxy task ended".to_string()))
-            }
+        };
+        let teardown = tokio::task::spawn_blocking(move || {
+            // Only a successful WNOWAIT observation proves that the numeric
+            // group is still reserved. The cgroup and pidfds remain valid
+            // even if observation failed or the leader has since been reaped.
+            kill_group(
+                if matches!(observation, Ok(Ok(()))) {
+                    child_pid
+                } else {
+                    0
+                },
+                lifetime_view.as_ref(),
+            );
+            launched.lifetime.terminate();
+            let status = launched.child.wait();
+            let collected = match &status {
+                Err(e) if e.raw_os_error() != Some(libc::ECHILD) => Err(std::io::Error::other(
+                    "helper adoption could not be confirmed after the leader wait error",
+                )),
+                _ => launched.lifetime.collect_blocking(),
+            };
+            (status, collected)
+        })
+        .await;
+        let (exit_code, final_state, reason) = match teardown {
+            Ok((status, cleanup)) => final_outcome(outcome, status, cleanup),
+            Err(e) => final_outcome(
+                outcome,
+                Err(std::io::Error::other(format!(
+                    "child teardown task failed: {e}"
+                ))),
+                Err(std::io::Error::other("cleanup worker returned no result")),
+            ),
         };
 
         // Dropping the tun fd ends the proxy's reader; abort to be
@@ -1004,7 +999,66 @@ mod imp {
             }
             Ok(()) => final_code,
         };
+        drop(lifetime_cgroup);
         std::process::exit(final_code);
+    }
+
+    fn final_outcome(
+        outcome: RunExit,
+        status: std::io::Result<std::process::ExitStatus>,
+        cleanup: std::io::Result<()>,
+    ) -> (i32, &'static str, Option<String>) {
+        use std::os::unix::process::ExitStatusExt;
+        let (mut code, mut state, mut reason) = match outcome {
+            RunExit::Child => match &status {
+                Ok(status) => (
+                    status
+                        .code()
+                        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)),
+                    if status.success() {
+                        "stopped"
+                    } else {
+                        "failed"
+                    },
+                    status.signal().map(|s| format!("terminated by signal {s}")),
+                ),
+                Err(_) => (1, "failed", None),
+            },
+            RunExit::Signal { signo, code } => {
+                (code, "stopped", Some(format!("signal {signo} forwarded")))
+            }
+            RunExit::AuditFailed => (
+                1,
+                "failed",
+                Some("fail-closed audit sink failed".to_string()),
+            ),
+            RunExit::ProxyLost => (1, "failed", Some("egress proxy task ended".to_string())),
+        };
+        let mut append_failure = |detail: String| {
+            if let Some(reason) = &mut reason {
+                reason.push_str("; ");
+                reason.push_str(&detail);
+            } else {
+                reason = Some(detail);
+            }
+            if code == 0 {
+                code = 1;
+            }
+            state = "failed";
+        };
+        if let Err(e) = &status {
+            append_failure(format!("child wait failed: {e}"));
+        }
+        if let Err(e) = cleanup {
+            let observed = status
+                .ok()
+                .map(|s| format!("child {s}; "))
+                .unwrap_or_default();
+            append_failure(format!(
+                "{observed}namespaced helper cleanup unconfirmed: {e}"
+            ));
+        }
+        (code, state, reason)
     }
 
     /// SIGKILL the workload's process group — init was spawned with
@@ -1028,6 +1082,48 @@ mod imp {
                  the kill sweep — orphaned descendants may outlive \
                  this teardown"
             );
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::ExitStatus;
+
+        #[test]
+        fn unconfirmed_cleanup_keeps_the_shutdown_trigger() {
+            for (outcome, primary) in [
+                (RunExit::AuditFailed, "fail-closed audit sink failed"),
+                (RunExit::ProxyLost, "egress proxy task ended"),
+            ] {
+                let (code, state, reason) = final_outcome(
+                    outcome,
+                    Ok(ExitStatus::from_raw(23 << 8)),
+                    Err(std::io::Error::other("pidfd inspection failed")),
+                );
+                assert_eq!((code, state), (1, "failed"));
+                let reason = reason.unwrap();
+                assert!(reason.starts_with(primary) && reason.contains("cleanup unconfirmed"));
+            }
+        }
+
+        #[test]
+        fn unconfirmed_cleanup_preserves_the_waited_child_status() {
+            for (code, expected) in [(0, 1), (23, 23)] {
+                let status = ExitStatus::from_raw(code << 8);
+                let (exit, state, reason) = final_outcome(
+                    RunExit::Child,
+                    Ok(status),
+                    Err(std::io::Error::other("pidfd inspection failed")),
+                );
+                assert_eq!((exit, state), (expected, "failed"));
+                let reason = reason.unwrap();
+                assert!(
+                    reason.contains(&status.to_string()) && reason.contains("cleanup unconfirmed")
+                );
+                assert!(!reason.contains("child wait failed"));
+            }
         }
     }
 }

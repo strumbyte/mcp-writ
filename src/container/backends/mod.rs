@@ -1272,6 +1272,26 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn hyperv_refusal_reports_unconfirmed_cleanup_with_its_cause() {
+        for fail_cleanup in [false, true] {
+            let (backend, events) = fake_backend(IsolationKind::HyperV, FakeOpts::default());
+            let mut handle = backend.handle();
+            handle.fail_cleanup = fail_cleanup;
+            let refusal = BackendError::LaunchFailed("applied isolation unavailable".into());
+            let result = hyperv::refuse_unit(&mut handle, refusal).await;
+            assert_eq!(*events.lock().unwrap(), ["terminate", "cleanup"]);
+            if fail_cleanup {
+                assert!(matches!(result, BackendError::CleanupFailed(s)
+                    if s.contains("applied isolation unavailable") && s.contains("fake cleanup failed")));
+            } else {
+                assert!(
+                    matches!(result, BackendError::LaunchFailed(s) if s == "applied isolation unavailable")
+                );
+            }
+        }
+    }
+
     // -- contract: repeated termination / cleanup is tolerated ---------
 
     /// `terminate`/`cleanup` after a session already ended must not

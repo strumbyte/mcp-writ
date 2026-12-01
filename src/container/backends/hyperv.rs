@@ -74,9 +74,9 @@ const INFO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// as unverifiable, which refuses like an absent one.
 const SC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Bound on the post-spawn `docker inspect` that re-verifies the unit's
-/// recorded isolation.
-const VERIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Booting a Server Core utility VM can hold both cidfile publication and
+/// the daemon's inspect response for several seconds. Bound the two together.
+const VERIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The hyperv backend's declared capability set: a Windows host only
 /// (the validated dockerd-in-Windows-mode + Hyper-V stack), a Windows
@@ -531,6 +531,19 @@ fn verify_recorded_isolation(recorded: &str, unit_id: &str) -> Result<(), Backen
     }
 }
 
+pub(super) async fn refuse_unit(
+    handle: &mut dyn IsolationHandle,
+    refusal: BackendError,
+) -> BackendError {
+    let _ = handle.terminate().await;
+    match handle.cleanup().await {
+        Ok(()) => refusal,
+        Err(e) => BackendError::CleanupFailed(format!(
+            "{refusal}; the refused unit could not be proven gone: {e}"
+        )),
+    }
+}
+
 impl IsolationBackend for HypervBackend {
     fn kind(&self) -> IsolationKind {
         IsolationKind::HyperV
@@ -610,10 +623,13 @@ impl IsolationBackend for HypervBackend {
             super::verify_share_pins(spec)?;
             let options = run_options(spec);
             let option_refs: Vec<&str> = options.iter().map(String::as_str).collect();
+            let removal = super::oci::UnitRemovalWorker::shared()?;
             let child = self.engine.run(image, &option_refs, true).await?;
+            let verify_deadline = tokio::time::Instant::now() + VERIFY_TIMEOUT;
             let mut handle = EngineRunHandle::attach(
                 child,
                 self.engine.clone(),
+                removal,
                 spec.unit_id_file.clone(),
                 spec.unit_name.clone(),
                 None,
@@ -623,26 +639,31 @@ impl IsolationBackend for HypervBackend {
             // proof the daemon applied the requested isolation — a launch
             // that cannot record one is refused rather than left
             // unverifiable.
-            let Some(unit_id) = handle.unit_id() else {
-                let _ = handle.terminate().await;
-                let _ = handle.cleanup().await;
-                return Err(BackendError::LaunchFailed(
+            let Some(unit_id) = handle.wait_for_live_unit_id(verify_deadline).await else {
+                let refusal = BackendError::LaunchFailed(
                     "the launch recorded no unit id — the applied isolation \
                      cannot be verified"
                         .to_string(),
-                ));
+                );
+                return Err(refuse_unit(&mut handle, refusal).await);
             };
             // `docker inspect` accepts a unit id too — the unit record's
             // HostConfig.Isolation is the isolation the daemon *applied*,
             // not merely the one the CLI asked for. A substitution (e.g.
             // process isolation on an engine that silently ignored the
             // flag) refuses here, before the workload is trusted.
-            let verify = tokio::time::timeout(VERIFY_TIMEOUT, async {
+            let verify = tokio::time::timeout_at(verify_deadline, async {
                 // The bound, identity-verified driver — never a bare
                 // program spelling — runs the applied-isolation read
                 // that is part of the launch proof.
                 let mut cmd = self.engine.driver_command()?;
-                cmd.args(["inspect", "--format", "{{.HostConfig.Isolation}}", &unit_id]);
+                cmd.args([
+                    "container",
+                    "inspect",
+                    "--format",
+                    "{{.HostConfig.Isolation}}",
+                    &unit_id,
+                ]);
                 crate::container::engine::bounded_cmd_output(&mut cmd, true).await
             })
             .await;
@@ -651,36 +672,31 @@ impl IsolationBackend for HypervBackend {
                     String::from_utf8_lossy(&out.stdout).into_owned()
                 }
                 Ok(Ok(out)) => {
-                    let _ = handle.terminate().await;
-                    let _ = handle.cleanup().await;
-                    return Err(BackendError::LaunchFailed(format!(
+                    let refusal = BackendError::LaunchFailed(format!(
                         "could not verify unit {unit_id}'s applied isolation — \
                          `docker inspect` failed: {}",
                         String::from_utf8_lossy(&out.stderr).trim()
-                    )));
+                    ));
+                    return Err(refuse_unit(&mut handle, refusal).await);
                 }
                 Ok(Err(e)) => {
-                    let _ = handle.terminate().await;
-                    let _ = handle.cleanup().await;
-                    return Err(BackendError::LaunchFailed(format!(
+                    let refusal = BackendError::LaunchFailed(format!(
                         "could not verify unit {unit_id}'s applied isolation — \
                          `docker inspect` failed: {e}"
-                    )));
+                    ));
+                    return Err(refuse_unit(&mut handle, refusal).await);
                 }
                 Err(_) => {
-                    let _ = handle.terminate().await;
-                    let _ = handle.cleanup().await;
-                    return Err(BackendError::LaunchFailed(format!(
+                    let refusal = BackendError::LaunchFailed(format!(
                         "could not verify unit {unit_id}'s applied isolation — \
-                         `docker inspect` did not answer within {}s",
+                         launch verification exceeded the {}s VM startup deadline",
                         VERIFY_TIMEOUT.as_secs()
-                    )));
+                    ));
+                    return Err(refuse_unit(&mut handle, refusal).await);
                 }
             };
             if let Err(e) = verify_recorded_isolation(&applied, &unit_id) {
-                let _ = handle.terminate().await;
-                let _ = handle.cleanup().await;
-                return Err(e);
+                return Err(refuse_unit(&mut handle, e).await);
             }
             Ok(Box::new(handle) as Box<dyn IsolationHandle>)
         })

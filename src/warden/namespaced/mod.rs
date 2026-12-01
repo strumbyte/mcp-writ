@@ -57,6 +57,9 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 mod init;
+mod lifetime;
+pub(crate) use lifetime::NamespaceLifetime;
+pub(super) use lifetime::open_pidfd;
 pub(crate) mod launch;
 #[allow(unused_imports)]
 pub(crate) use launch::drain_startup_cleanups;
@@ -68,9 +71,7 @@ mod spawn;
 pub(crate) mod stack;
 
 pub(crate) use probe::{ProbeReport, run_probe};
-pub(crate) use spawn::{
-    SpawnConfig, policy_memfd, spawn_namespaced_child, spawn_namespaced_child_tokio,
-};
+pub(crate) use spawn::{SpawnConfig, policy_memfd, spawn_namespaced_child};
 // `NamespacedChild`/`NamespacedChildTokio` are the spawn result types —
 // callers hold them by inference, so the names stay in `spawn`
 // (private module).

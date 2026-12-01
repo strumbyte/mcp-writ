@@ -34,18 +34,13 @@ pub(crate) trait CommandOutputBounded {
 }
 
 impl CommandOutputBounded for Command {
-    fn output_bounded(
-        &mut self,
-        secs: u64,
-    ) -> impl std::future::Future<Output = std::io::Result<std::process::Output>> + Send + '_ {
-        async move {
-            match timeout(Duration::from_secs(secs), self.output()).await {
-                Ok(result) => result,
-                Err(_) => Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!("command timed out after {secs}s"),
-                )),
-            }
+    async fn output_bounded(&mut self, secs: u64) -> std::io::Result<std::process::Output> {
+        match timeout(Duration::from_secs(secs), self.output()).await {
+            Ok(result) => result,
+            Err(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("command timed out after {secs}s"),
+            )),
         }
     }
 }
@@ -60,6 +55,35 @@ impl CommandOutputBounded for Command {
 /// 26200 — which is exactly what Hyper-V isolation is for (process
 /// isolation would refuse the mismatch).
 pub(crate) const BASE_IMAGE_PINNED: &str = "mcr.microsoft.com/windows/servercore@sha256:e18a49cbc074dfaa8e106296d51cebd62bbf6effb999f134a5c48eed1c2334e1";
+
+/// Decode the first text content item of a raw JSON-RPC tool response.
+/// Assertions must compare this decoded text, not the JSON spelling, so
+/// escaping in the wire encoding cannot hide a successful read.
+pub(crate) fn tool_response_text(line: &str) -> String {
+    let json = nojson::RawJson::parse(line).expect("tool response is valid JSON");
+    let result = json
+        .value()
+        .to_member("result")
+        .expect("result member")
+        .required()
+        .expect("result present");
+    let mut content = result
+        .to_member("content")
+        .expect("content member")
+        .required()
+        .expect("content present")
+        .to_array()
+        .expect("content array");
+    let first = content.next().expect("first content item");
+    first
+        .to_member("text")
+        .expect("text member")
+        .required()
+        .expect("text present")
+        .to_unquoted_string_str()
+        .expect("text string")
+        .into_owned()
+}
 
 pub(crate) fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hyperv")
@@ -861,10 +885,8 @@ pub(crate) fn verify_sid_write_grant(dir: &Path, sddl: &str) {
             // group membership here, so treat any write-deny as invalidating
             // the control rather than letting a matching allow ACE pass alone.
             denied = true;
-        } else if unsafe { EqualSid(sid, trustee) }.is_ok() {
-            if ace_type == ACCESS_ALLOWED_ACE_TYPE {
-                granted = true;
-            }
+        } else if ace_type == ACCESS_ALLOWED_ACE_TYPE && unsafe { EqualSid(sid, trustee) }.is_ok() {
+            granted = true;
         }
     }
     assert!(

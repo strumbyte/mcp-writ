@@ -112,11 +112,12 @@ substrate mounts files, its holding dir at `/etc/mcp-secure` otherwise
 fully apply Landlock/seccomp makes the runner refuse launch (no
 `allow_degraded` in the fixture policy) — that refusal is itself the
 adoption-relevant finding, recorded in the session's report evidence.
-A substrate that cannot arm a descendant-lifetime boundary at all —
-the container's cgroupfs is read-only with no delegated subtree and no
-PID-namespace route — is reported through the prerequisite gate
-(`substrate_boundary_gap`, measured directly on the base image), which
-still fails closed under `MCP_WRIT_REQUIRE_WSLC_TESTS=1`.
+With a read-only cgroupfs, the single-workload runner can use the
+container's existing private PID namespace. It must verify that it is
+PID 1 and can signal and reap adopted children. The prerequisite gate
+(`substrate_boundary_gap`) probes the base image. The product leg also
+checks for a verified `process_lifetime` grant in the guest report.
+Missing prerequisites fail under `MCP_WRIT_REQUIRE_WSLC_TESTS=1`.
 
 ## Owned-resource / cleanup contract
 
@@ -317,23 +318,26 @@ the affected host class, not a reason to guess compatibility.
 **3.0.3** (2026-11-05, same host class) a container's `/sys/fs/cgroup`
 is mounted **read-only** with no delegated subtree and no PID-namespace
 route (`unshare --pid` → EPERM), and `wslc run` exposes no delegation
-flag — `require_lifetime_boundary` therefore refuses the launch inside
+flag — the runner tested in November therefore refused the launch inside
 the guest (`cgroup v2 hierarchy unavailable or unwritable`). Exactly the
 five runner-launch legs (`wslc_stdio_session`,
 `wslc_mrtr_and_wire_stress`, `wslc_stop_terminates_and_cleans_up`,
 `wslc_product_run_image`, `wslc_product_external_sigint_ends_session`)
-fail closed on such a substrate — the designed finding, not a product
-regression; the other 20 legs pass. Whether this is a 3.0.1→3.0.3
+failed closed on that run; the other 20 legs passed. Whether this is a 3.0.1→3.0.3
 mount-policy change or host configuration is unproven; a gated re-run
 on the reference host settles it. Following this observation the five
-legs were re-gated on `substrate_boundary_gap`, which probes the same
-mechanisms the runner needs (cgroup mkdir, the namespaced route's
-combined `unshare(CLONE_NEWUSER|CLONE_NEWNET|CLONE_NEWNS|CLONE_NEWPID)`)
-directly on the base image — on a substrate that cannot arm either, the
-legs skip
-(or fail closed under `MCP_WRIT_REQUIRE_WSLC_TESTS=1`) instead of
-re-launching a refused runner; on a substrate that can arm one, they
-still launch and a runner-side refusal keeps failing them.
+legs were re-gated on `substrate_boundary_gap`. That version probed
+cgroup creation and combined user/network/mount/PID namespace creation.
+It did not check the guest PID namespace WSLC had already created.
+
+On 2026-12-01, WSLC **3.0.5.0** passed all 26 tests with
+`MCP_WRIT_REQUIRE_WSLC_TESTS=1` (17 WSLC cases and 9 shared KDL tests).
+The guest cgroupfs was still read-only. The product initialized MCP, listed
+tools, read a file, and exited with code 0. Its guest report recorded a
+verified `process_lifetime` grant named `guest PID namespace`. The external
+SIGINT case identified the unit for its own launch and confirmed removal.
+Filtering by full ID and by generated name each found the stopped unit and
+returned empty output after removal.
 
 ### Unverified / not-exercised (explicitly, on this host)
 

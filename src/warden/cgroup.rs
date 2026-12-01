@@ -14,10 +14,11 @@
 //! Creating the subtree needs write access to the v2 hierarchy (a
 //! delegated subtree or privilege); [`LifetimeCgroup::create_with_writer`]
 //! returns `None` when the hierarchy is absent or unwritable, and the
-//! caller falls back to the process-group + `/proc` sweep. Adoption
+//! caller chooses the fallback. Namespaced launches retain the verified PID
+//! namespace and helper pidfds even without a cgroup writer. Adoption
 //! happens *in the child*: a `pre_exec` hook writes the child's own
 //! pid into `cgroup.procs` before `execve` — membership can never be
-//! outrun by an early `fork`, which the post-spawn `try_adopt` write
+//! outrun by an early `fork`, which a post-spawn membership write
 //! allowed. The parent verifies the join via `/proc/<pid>/cgroup`
 //! ([`LifetimeCgroup::member`]); a failed best-effort join degrades to
 //! the fallback with an honest `skipped` grant, while
@@ -160,23 +161,18 @@ impl LifetimeCgroup {
         }
     }
 
-    /// Move `pid` into this cgroup via a parent-side `cgroup.procs`
-    /// write. Membership then covers the whole descendant tree — no
-    /// pre_exec cooperation needed.
-    pub(crate) fn adopt(&self, pid: u32) -> io::Result<()> {
-        std::fs::write(self.dir.join("cgroup.procs"), pid.to_string())
-    }
-
     /// Create the private cgroup *before* spawn and return it with a
     /// pre-opened `cgroup.procs` write fd — the hand-off for in-child
     /// adoption (see [`Self::attach_join`] / `cgroup_procs` in
-    /// `linux_spawn`). `None` when the v2 hierarchy is absent or
-    /// unwritable: the caller falls back to the best-effort sweep.
+    /// `linux_spawn`). `None` means no cgroup writer is available. The
+    /// caller chooses the fallback according to its lifetime requirements;
+    /// namespaced launches still own the verified PID namespace via pidfds.
     ///
-    /// This closes the window the parent-side [`Self::try_adopt`]
+    /// This closes the window a parent-side membership write
     /// leaves open: a child writes its own pid in `pre_exec`, before
-    /// `execve` runs the workload's first instruction, so no descendant
-    /// can ever exist outside the subtree.
+    /// `execve` runs the workload's first instruction. Descendants inherit
+    /// membership at fork. Continued containment requires the workload to
+    /// lack permission to migrate a process to another cgroup.
     pub(crate) fn create_with_writer(tag: &str) -> Option<(Self, File)> {
         if !Path::new(CGROUP_ROOT).join("cgroup.controllers").exists() {
             return None;
@@ -256,24 +252,6 @@ impl LifetimeCgroup {
                     _ => Ok(()),
                 },
             );
-        }
-    }
-
-    /// Create a private cgroup and move `pid` into it, or `None` when
-    /// the v2 hierarchy is absent, unwritable, or rejects the join —
-    /// the caller falls back to the process-group sweep and reports
-    /// the lifetime boundary as unarmed rather than pretending it
-    /// exists.
-    pub(crate) fn try_adopt(tag: &str, pid: u32) -> Option<Self> {
-        if !Path::new(CGROUP_ROOT).join("cgroup.controllers").exists() {
-            return None;
-        }
-        let cg = Self::create(tag).ok()?;
-        if cg.adopt(pid).is_ok() {
-            Some(cg)
-        } else {
-            // Nothing joined — the drop-side rmdir removes the dir.
-            None
         }
     }
 

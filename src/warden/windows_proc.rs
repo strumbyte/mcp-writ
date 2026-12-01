@@ -572,7 +572,7 @@ fn spawn_inner(
             job_handle: job,
             stdin: Some(stdin),
             stdout: Some(stdout),
-            _sandbox: None,
+            sandbox: std::sync::Mutex::new(None),
             _psec_env: None,
             kill_lock: std::sync::Mutex::new(()),
         }
@@ -600,16 +600,16 @@ pub struct WindowsChild {
     pub stdout: Option<std::fs::File>,
     /// Keeps the AppContainer sandbox profile alive until the child exits.
     /// The profile is deleted when this field is dropped.
-    pub(super) _sandbox: Option<AppContainerSandbox>,
+    pub(super) sandbox: std::sync::Mutex<Option<AppContainerSandbox>>,
     /// Keeps the PSEC environment handle alive until the child exits —
     /// the environment must outlive process creation and is closed only
     /// after the process handle (the PSEC path carries no AppContainer
-    /// profile, so `_sandbox` stays `None`).
+    /// profile, so the sandbox slot stays empty).
     pub(super) _psec_env: Option<super::windows_psec::PsecEnvironment>,
     /// Serializes Job termination calls shared through cloned Arc handles.
     /// A retry that arrives while an earlier termination is still queued or
-    /// executing waits for the same critical section instead of issuing an
-    /// overlapping TerminateJobObject for the same Job.
+    /// executing observes an in-progress termination without tying up
+    /// another blocking worker on the same Job.
     kill_lock: std::sync::Mutex<()>,
 }
 
@@ -671,7 +671,22 @@ impl WindowsChild {
 
     /// Forcefully terminate the process.
     pub fn kill(&self) -> std::io::Result<()> {
-        let _serialized = self.kill_lock.lock().unwrap_or_else(|e| e.into_inner());
+        match self.try_kill() {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                self.finish_job().map_err(std::io::Error::other)
+            }
+            result => result,
+        }
+    }
+
+    fn try_kill(&self) -> std::io::Result<()> {
+        let _serialized = match self.kill_lock.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+            }
+        };
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe {
             if !self.job_handle.is_invalid() {
@@ -724,6 +739,67 @@ impl WindowsChild {
     }
 }
 
+impl crate::warden::RunningChild {
+    /// Finish the Windows Job and restore filesystem grants before publishing
+    /// the session's final result. A cancelled wait can still own an Arc to
+    /// WindowsChild; cleanup cannot depend on that Arc being the last one.
+    pub(crate) fn finish_windows_sandbox(
+        &self,
+    ) -> impl Future<Output = Result<(), String>> + Send + use<> {
+        let child = match &self.inner {
+            super::child::RunningChildInner::Windows(child) => Some(child.clone()),
+            super::child::RunningChildInner::Tokio(_) => None,
+        };
+        async move {
+            let Some(child) = child else { return Ok(()) };
+            tokio::task::spawn_blocking(move || child.finish_sandbox())
+                .await
+                .map_err(|e| format!("join Windows sandbox cleanup: {e}"))?
+        }
+    }
+}
+
+impl WindowsChild {
+    /// Confirm the Job is empty while retaining the handles and filesystem
+    /// grants owned by the session until it finishes relaying output.
+    pub(in crate::warden) fn finish_job(&self) -> Result<(), String> {
+        let active = || {
+            self.active_job_processes()
+                .map_err(|e| format!("query Windows Job: {e}"))
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut terminated = false;
+        while active()? != 0 {
+            if std::time::Instant::now() >= deadline {
+                return Err("Windows Job still has active processes at cleanup deadline".into());
+            }
+            if !terminated {
+                match self.try_kill() {
+                    Ok(()) => {
+                        terminated = true;
+                        continue;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(format!("terminate Windows Job: {e}")),
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Ok(())
+    }
+
+    fn finish_sandbox(&self) -> Result<(), String> {
+        self.finish_job()?;
+        let mut sandbox = self.sandbox.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(profile) = sandbox.as_mut() {
+            profile.revoke_filesystem_grants()?;
+            profile.delete_profile()?;
+        }
+        drop(sandbox.take());
+        Ok(())
+    }
+}
+
 impl Drop for WindowsChild {
     fn drop(&mut self) {
         self.stdin.take();
@@ -737,7 +813,12 @@ impl Drop for WindowsChild {
             let _ = TerminateProcess(self.process_handle, 1);
             let _ = CloseHandle(self.process_handle);
         }
-        drop(self._sandbox.take());
+        drop(
+            self.sandbox
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .take(),
+        );
         // The PSEC environment closes only after the process and job
         // handles — a security environment must outlive the children it
         // produced.
@@ -892,6 +973,187 @@ fn set_handle_inheritable(handle: HANDLE) -> Result<(), WardenError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_kill_waits_for_job_termination() {
+        use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("orphan.exe");
+        crate::testutil::compile_windows_fixture("windows_isolation/orphan_fixture.rs", &image);
+        let started = dir.path().join("started");
+        let survived = dir.path().join("survived");
+        let child = spawn_unsandboxed(
+            Some(&image),
+            image.to_str().unwrap(),
+            &[
+                "child".into(),
+                started.to_str().unwrap().into(),
+                survived.to_str().unwrap().into(),
+                "while-started".into(),
+            ],
+            &SpawnOptions::default(),
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !started.try_exists().unwrap() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "child did not reach its wait"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(child.active_job_processes().unwrap(), 1);
+        let held = child.kill_lock.lock().unwrap();
+        std::thread::scope(|scope| {
+            let (started_tx, started) = sync_channel(0);
+            let (done_tx, done) = sync_channel(1);
+            let child = &child;
+            scope.spawn(move || {
+                started_tx.send(()).unwrap();
+                done_tx.send(child.kill()).unwrap();
+            });
+            started.recv().unwrap();
+            assert!(matches!(
+                done.recv_timeout(Duration::from_millis(80)),
+                Err(RecvTimeoutError::Timeout)
+            ));
+            drop(held);
+            done.recv_timeout(Duration::from_secs(6))
+                .expect("Job kill deadline")
+                .unwrap();
+        });
+        assert_eq!(child.wait().unwrap().code(), Some(1));
+        assert_eq!(child.active_job_processes().unwrap(), 0);
+    }
+
+    /// Observe the completed parent and its live Job descendant before
+    /// invoking the same finalizer the CLI uses. Keeping the Job owner alive
+    /// here makes this ordering independent of host/CLI scheduling.
+    #[tokio::test]
+    async fn finished_workload_leaves_a_live_descendant_for_job_teardown() {
+        use crate::warden::child::RunningChildInner;
+        use crate::warden::windows_sandbox::spawn_sandboxed;
+        use crate::warden::{RunningChild, SpawnOptions};
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        use std::sync::Arc;
+        use windows::Win32::System::JobObjects::IsProcessInJob;
+        use windows::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        };
+        use windows::core::BOOL;
+
+        let bin = tempfile::tempdir().expect("binary directory");
+        let work = tempfile::tempdir().expect("marker directory");
+        let image = bin.path().join("orphan.exe");
+        crate::testutil::compile_windows_fixture("windows_isolation/orphan_fixture.rs", &image);
+        let mut policy = crate::policy::default_policy();
+        policy
+            .fs
+            .read_only
+            .push(bin.path().to_string_lossy().into_owned());
+        policy
+            .fs
+            .read_write
+            .push(work.path().to_string_lossy().into_owned());
+        let marker = |name| work.path().join(name).to_str().unwrap().to_owned();
+        let pid_file = marker("descendant");
+        let args = [
+            "parent".into(),
+            pid_file.clone(),
+            marker("started"),
+            marker("survived"),
+            "while-started".into(),
+            marker("parent-done"),
+        ];
+        let native = Arc::new(
+            spawn_sandboxed(
+                &policy,
+                Some(&image),
+                image.to_str().unwrap(),
+                &args,
+                &SpawnOptions::default(),
+                &mut Vec::new(),
+            )
+            .map_err(WinSpawnError::into_warden_error)
+            .expect("launch real AppContainer fixture"),
+        );
+        // The owning handle pins this exact parent process across all checks.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        assert_eq!(
+            unsafe { WaitForSingleObject(native.process_handle, 15_000) },
+            WAIT_OBJECT_0
+        );
+        assert!(
+            native.try_wait().unwrap().unwrap().success(),
+            "fixture parent must exit cleanly"
+        );
+        let pid = std::fs::read_to_string(&pid_file)
+            .expect("descendant PID")
+            .parse::<u32>()
+            .unwrap();
+        // Use the same process handle before and after teardown. The exact
+        // Job check also rules out PID reuse between the marker and this open.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                false,
+                pid,
+            )
+        }
+        .expect("open fixture descendant");
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let _descendant = unsafe { OwnedHandle::from_raw_handle(handle.0) };
+        let mut in_job = BOOL::default();
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe { IsProcessInJob(handle, Some(native.job_handle), &mut in_job) }
+            .expect("query exact Job");
+        assert!(in_job.as_bool());
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        assert_eq!(
+            unsafe { WaitForSingleObject(handle, 0) },
+            WAIT_TIMEOUT,
+            "descendant must still run after parent exit"
+        );
+        let session = RunningChild {
+            stdin: None,
+            stdout: None,
+            unotify_listener: None,
+            inner: RunningChildInner::Windows(native.clone()),
+        };
+        // The competing owner releases the lock without terminating the Job.
+        // Finalization must retry and then observe the descendant exit.
+        let contender = native.clone();
+        let (ready, held) = std::sync::mpsc::sync_channel(0);
+        let holder = std::thread::spawn(move || {
+            let _lock = contender.kill_lock.lock().unwrap();
+            ready.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        });
+        held.recv().unwrap();
+        session
+            .finish_windows_sandbox()
+            .await
+            .expect("product Job teardown");
+        holder.join().unwrap();
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        assert_eq!(
+            unsafe { WaitForSingleObject(handle, 5_000) },
+            WAIT_OBJECT_0,
+            "the terminated descendant must signal its process handle"
+        );
+        let mut code = 0;
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe { GetExitCodeProcess(handle, &mut code) }.expect("descendant exit status");
+        assert_eq!(code, 1, "expected the Warden Job termination code");
+        assert_eq!(native.active_job_processes().unwrap(), 0);
+        assert!(!work.path().join("survived").exists());
+        eprintln!(
+            "orphan pid={pid} parent_exit=0 alive_after_parent_exit=true in_warden_job=true descendant_exit={code} active_job_processes=0"
+        );
+    }
 
     #[test]
     fn test_build_command_line_simple() {

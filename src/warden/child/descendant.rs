@@ -180,6 +180,9 @@ pub(in crate::warden) struct DescendantSweepCoordinator {
     inner: std::sync::Arc<std::sync::Mutex<DescendantSweepCoordinatorInner>>,
 }
 
+#[cfg(unix)]
+type SweepWork = std::sync::Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
 /// Executes its queued sweep if Tokio drops a `spawn_blocking` closure
 /// without running it (documented runtime-shutdown behavior in Tokio: the
 /// returned JoinHandle can remain unresolved). The worker disarms the guard
@@ -187,7 +190,7 @@ pub(in crate::warden) struct DescendantSweepCoordinator {
 /// once, while closure destruction itself becomes the fallback owner.
 #[cfg(unix)]
 struct BlockingDropFallback {
-    work: std::sync::Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+    work: SweepWork,
     run: std::sync::Arc<DescendantSweepRun>,
     inner: std::sync::Arc<std::sync::Mutex<DescendantSweepCoordinatorInner>>,
     armed: std::sync::atomic::AtomicBool,

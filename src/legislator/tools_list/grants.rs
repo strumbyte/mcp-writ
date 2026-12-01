@@ -5,18 +5,17 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use super::ToolsListError;
+use crate::warden::DiscoveryGrants;
 
-/// answering the protocol handshake.
+/// Build the filesystem policy for the discovery handshake.
 ///
 /// Command-tree grants are carved around reserved secret names
 /// (`.env`, `.env.*`, `.ssh`, `.gnupg`, `.aws/credentials`): the
 /// overlay itself is an Auditor RPC check a discovery child never
 /// passes through, and no supported backend can subtract a child from
 /// a recursive parent grant — additive Landlock rules and DACL ACEs
-/// only widen access. A tree holding a reserved name therefore expands
-/// to per-entry grants for everything except the reserved paths
-/// (recursively, so deeper secrets carve too); a clean tree keeps its
-/// single root grant. A secret still covered by a grant the carve does
+/// only widen access. Even a clean tree gets exact file grants so later
+/// additions cannot inherit access. A secret covered by a grant the carve does
 /// not own — e.g. a command parent beneath a runtime directory —
 /// becomes an explicit `denied_paths` entry, which every backend
 /// refuses rather than silently re-allow.
@@ -24,13 +23,13 @@ pub(super) fn discovery_policy(
     command: &[String],
     tmpdir: &Path,
     allow_best_effort_lifetime: bool,
-) -> Result<crate::policy::Policy, ToolsListError> {
+) -> Result<(crate::policy::Policy, DiscoveryGrants), ToolsListError> {
     let mut policy = crate::legislator::self_test_warden::prepare_warden_probe_policy(
         &crate::policy::Policy::default(),
         tmpdir,
         command,
     );
-    carve_command_grants(&mut policy, command)?;
+    let scopes = carve_command_grants(&mut policy, command)?;
     // `prepare_warden_probe_policy` waives the secrets overlay for the
     // self-test control file — a discovery server gets no such pass.
     policy.fs.secret_overlay = true;
@@ -46,7 +45,7 @@ pub(super) fn discovery_policy(
     // cannot provide the boundary (macOS, or a Linux launch without a
     // writable cgroup v2) refuse rather than downgrade silently.
     policy.sandbox.require_lifetime_boundary = !allow_best_effort_lifetime;
-    Ok(policy)
+    Ok((policy, scopes))
 }
 
 /// Directory entries the secret scan may touch across all command-tree
@@ -55,34 +54,24 @@ pub(super) fn discovery_policy(
 /// surface.
 pub(super) const SECRET_SCAN_MAX_ENTRIES: usize = 262_144;
 
-/// Grants one command-tree root may produce when it carves around
-/// reserved names — a pathological sibling count beside a secret still
-/// keeps the ruleset bounded, and over the cap the spawn refuses.
+/// Grants one command-tree root containing reserved names may produce.
 pub(super) const SECRET_CARVE_MAX_GRANTS: usize = 4_096;
 
-/// A plain spelling for a policy-bound path: `canonicalize` returns
-/// `\\?\`-verbatim paths on Windows, and every downstream comparison
-/// is spelled — the LPAC/deny coverage checks compare literal strings,
-/// while `resolve_grant_spelling` skips the prefix when scanning for
-/// wildcards (the `?` there is namespace syntax, not a glob). The
-/// carve emits only paths reachable beneath the parent, so stripping
-/// the prefix keeps the object identity while restoring the form the
-/// backends compare.
-pub(super) fn plain_spelling(path: &Path) -> PathBuf {
-    // Keep the filesystem/enforcement spelling verbatim. Windows `\?\`
-    // prefixes are valid path spellings and removing them can shorten or
-    // reparse a long/verbatim path; comparison code folds spelling forms
-    // into separate keys instead of mutating the path used for policy or I/O.
-    path.to_path_buf()
-}
+/// Total new exact-file and directory-list grants across all roots. Windows
+/// keeps an ACL restore handle per object and macOS passes the profile in argv.
+/// Scanning an already granted runtime tree does not consume this budget.
+// A full Windows CPython installation can require over 17,000 objects.
+// Preserve that supported workload while bounding pinned ACL restore handles.
+#[cfg(windows)]
+pub(super) const DISCOVERY_MAX_GRANTS: usize = 32_768;
+#[cfg(not(windows))]
+pub(super) const DISCOVERY_MAX_GRANTS: usize = 8_192;
 
 /// The directories the probe walk grants for a discovery command — the
 /// executable's parent plus the parent of every path-valued argument
 /// (the workload's own tree), and any interpreter install prefix the
-/// base grants do not already cover. Canonicalized so the probe's
-/// `dir/**` spellings and literal parents compare equal through links,
-/// then stripped of verbatim prefixes so carved children stay in the
-/// spelled form the backends compare.
+/// base grants do not already cover. Keep the canonical spelling so verbatim
+/// components on Windows keep naming the same object during enforcement.
 pub(super) fn command_parent_dirs(command: &[String]) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(argv0) = command.first()
@@ -275,10 +264,9 @@ pub(super) fn node_modules_roots(command: &[String]) -> Vec<PathBuf> {
     dirs
 }
 
-/// One canonical, verbatim-stripped carve root into `dirs`, deduped.
+/// One canonical carve root into `dirs`, deduped.
 pub(super) fn push(list: &mut Vec<PathBuf>, dir: &Path) {
     let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-    let dir = plain_spelling(&dir);
     if !list.contains(&dir) {
         list.push(dir);
     }
@@ -355,6 +343,7 @@ pub(crate) fn arg_parent_dirs(command: &[String]) -> Vec<PathBuf> {
 /// mappable). Entries already beneath the probe's base grants are
 /// skipped; a root covering the probe path keeps the deny evidence
 /// and is skipped too.
+#[cfg(not(windows))]
 pub(super) fn path_dir_roots() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let Some(path) = std::env::var_os("PATH") else {
@@ -388,6 +377,10 @@ pub(crate) fn runtime_grant_dirs(command: &[String]) -> Vec<PathBuf> {
     for dir in node_modules_roots(command) {
         push(&mut dirs, &dir);
     }
+    // Windows PATH lookup uses the child token's existing access. Never add
+    // DACLs to every installation or OS directory in the parent's PATH.
+    // The selected executable, interpreter, and argument trees are granted above.
+    #[cfg(not(windows))]
     for dir in path_dir_roots() {
         push(&mut dirs, &dir);
     }
@@ -443,52 +436,28 @@ pub(super) fn is_reparse(meta: &std::fs::Metadata) -> bool {
     }
 }
 
-/// One directory's carve outcome. `Clean` records only that no reserved
-/// name was found; callers must still not turn it into a recursive grant,
-/// because a reserved file could be created after the scan. `Grants`
-/// carries the exact-file replacement surface.
-pub(super) enum Carve {
-    Grants(Vec<PathBuf>),
+/// Exact files, reserved names, and directories eligible for listing.
+#[derive(Debug, Default)]
+pub(super) struct CarvedTree {
+    pub(super) files: Vec<PathBuf>,
+    pub(super) secrets: Vec<PathBuf>,
+    #[cfg(any(windows, target_os = "linux"))]
+    directories: Vec<PathBuf>,
 }
 
-/// Enumerate `dir` recursively and decide which of its entries may be
-/// granted. Reserved names are never granted (skipped outright, like
-/// symlinks and junctions found *inside* the tree — their targets were
-/// never beneath the spelled grant anyway); everything else keeps a
-/// literal grant. A reparse point *as the walked root* is an error:
-/// the spelled grant would resolve to an unproven target. `secrets`
-/// collects every reserved path seen so the caller can deny whatever
-/// some other grant still covers.
-struct ScanOutcome {
-    clean: bool,
-    /// Exact non-directory entries encountered by the scan. These are
-    /// the only replacement grants a dirty tree may emit: a directory
-    /// grant is recursive on every backend and would silently admit a
-    /// file added after the scan.
-    file_grants: Vec<PathBuf>,
-}
-
-/// Recursive scan implementation behind [`carve_dir`]. Even clean
-/// subtrees are fully enumerated so that, if any sibling turns out to
-/// be reserved, the replacement surface consists only of the exact
-/// files present during the scan. Newly created files beneath formerly
-/// clean directories then have no grant at all.
-fn scan_dir(
+pub(super) fn carve_dir(
     dir: &Path,
     inside_aws: bool,
     budget: &mut usize,
-    secrets: &mut Vec<PathBuf>,
+    tree: &mut CarvedTree,
     deadline: Option<Instant>,
-) -> Result<ScanOutcome, String> {
+) -> Result<(), String> {
     let expired = || deadline.is_some_and(|d| Instant::now() >= d);
     let empty_or_expired = |expired: bool| {
         if expired {
             Err("carve deadline expired".to_string())
         } else {
-            Ok(ScanOutcome {
-                clean: true,
-                file_grants: Vec::new(),
-            })
+            Ok(())
         }
     };
     if expired() {
@@ -520,8 +489,8 @@ fn scan_dir(
     if expired() {
         return Err("carve deadline expired".to_string());
     }
-    let mut file_grants: Vec<PathBuf> = Vec::new();
-    let mut clean = true;
+    #[cfg(any(windows, target_os = "linux"))]
+    tree.directories.push(dir.to_path_buf());
     for entry in entries {
         if expired() {
             return Err("carve deadline expired".to_string());
@@ -533,8 +502,7 @@ fn scan_dir(
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
         if is_reserved_entry_name(&name, inside_aws) {
-            clean = false;
-            secrets.push(path);
+            tree.secrets.push(path);
             continue;
         }
         let meta = match entry.path().symlink_metadata() {
@@ -544,17 +512,9 @@ fn scan_dir(
             Err(_) => continue,
         };
         if meta.is_dir() && !is_reparse(&meta) {
-            let child = scan_dir(
-                &path,
-                inside_aws || name == ".aws",
-                budget,
-                secrets,
-                deadline,
-            )?;
-            clean &= child.clean;
-            file_grants.extend(child.file_grants);
+            carve_dir(&path, inside_aws || name == ".aws", budget, tree, deadline)?;
         } else if !meta.is_dir() && !is_reparse(&meta) {
-            file_grants.push(path);
+            tree.files.push(path);
         }
         // Reparse points and links fall through ungranted — their
         // targets never were beneath the parent grant.
@@ -562,31 +522,7 @@ fn scan_dir(
     if expired() {
         return Err("carve deadline expired".to_string());
     }
-    Ok(ScanOutcome { clean, file_grants })
-}
-
-/// Enumerate `dir` recursively and decide which of its entries may be
-/// granted. Reserved names are never granted (skipped outright, like
-/// symlinks and junctions found *inside* the tree — their targets were
-/// never beneath the spelled grant anyway); everything else keeps a
-/// literal grant. A reparse point *as the walked root* is an error:
-/// the spelled grant would resolve to an unproven target. `secrets`
-/// collects every reserved path seen so the caller can deny whatever
-/// some other grant still covers.
-pub(super) fn carve_dir(
-    dir: &Path,
-    inside_aws: bool,
-    budget: &mut usize,
-    secrets: &mut Vec<PathBuf>,
-    deadline: Option<Instant>,
-) -> Result<Carve, String> {
-    let scanned = scan_dir(dir, inside_aws, budget, secrets, deadline)?;
-    // Non-recursive exact entries only — even when the scan was clean.
-    // Granting a scanned-clean directory would be recursive under
-    // Landlock/SBPL/DACLs and would admit files created after this scan
-    // proved nothing about them.
-    let _clean_evidence_only = scanned.clean;
-    Ok(Carve::Grants(scanned.file_grants))
+    Ok(())
 }
 
 /// The nearest `.ssh`/`.gnupg` ancestor that reserves `path` as part
@@ -624,7 +560,7 @@ pub(super) fn carved_grant_paths(
     root: &Path,
     budget: &mut usize,
     deadline: Option<Instant>,
-) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
+) -> Result<CarvedTree, String> {
     if deadline.is_some_and(|d| Instant::now() >= d) {
         return Err("secret-scan deadline expired".to_string());
     }
@@ -636,15 +572,12 @@ pub(super) fn carved_grant_paths(
     // walk). A root that vanished between listing and walk keeps the
     // spelled grant — nothing exists for it to hide.
     let root = match std::fs::symlink_metadata(root) {
-        Ok(meta) if is_reparse(&meta) => {
-            let resolved = root.canonicalize().map_err(|e| {
-                format!(
-                    "cannot resolve reparse-point grant root '{}': {e}",
-                    root.display()
-                )
-            })?;
-            plain_spelling(&resolved)
-        }
+        Ok(meta) if is_reparse(&meta) => root.canonicalize().map_err(|e| {
+            format!(
+                "cannot resolve reparse-point grant root '{}': {e}",
+                root.display()
+            )
+        })?,
         _ => root.to_path_buf(),
     };
     let root = root.as_path();
@@ -658,28 +591,32 @@ pub(super) fn carved_grant_paths(
             inside_aws_context(root.parent().unwrap_or(root)),
         )
     }) {
-        return Ok((Vec::new(), vec![root.to_path_buf()]));
+        return Ok(CarvedTree {
+            secrets: vec![root.to_path_buf()],
+            ..Default::default()
+        });
     }
     // A root already inside a directory reserved as a whole cannot be
     // carved back into shape: `.ssh/settings` is still part of `.ssh`.
     // Record the reserved ancestor itself so the deny pass can catch a
     // surviving policy grant that covers the whole directory.
     if let Some(reserved) = reserved_dir_ancestor(root) {
-        return Ok((Vec::new(), vec![reserved]));
+        return Ok(CarvedTree {
+            secrets: vec![reserved],
+            ..Default::default()
+        });
     }
-    let mut secrets = Vec::new();
+    let mut tree = CarvedTree::default();
     let inside_aws = inside_aws_context(root);
-    let grants = match carve_dir(root, inside_aws, budget, &mut secrets, deadline)? {
-        Carve::Grants(g) => g,
-    };
-    if grants.len() > SECRET_CARVE_MAX_GRANTS {
+    carve_dir(root, inside_aws, budget, &mut tree, deadline)?;
+    if !tree.secrets.is_empty() && tree.files.len() > SECRET_CARVE_MAX_GRANTS {
         return Err(format!(
             "carving '{}' produces {} grants — the tree is too irregular to prove secret-free",
             root.display(),
-            grants.len()
+            tree.files.len()
         ));
     }
-    Ok((grants, secrets))
+    Ok(tree)
 }
 
 /// Component-wise coverage for resolved paths. `path_covers` compares
@@ -750,18 +687,20 @@ pub(super) fn grant_covers_secret(grant: &str, secret: &Path) -> bool {
 /// The resolved executable's parent, normalized the way `push`
 /// normalizes carve roots — an argument root that lands here doubles
 /// as the executable-parent grant and must be preserved, not carved.
+#[cfg(any(not(windows), test))]
 pub(super) fn exe_parent_dir(command: &[String]) -> Option<PathBuf> {
     let resolved = crate::workload::resolve_command_path(command.first()?).ok()?;
     let parent = resolved.parent()?;
     let canonical = parent
         .canonicalize()
         .unwrap_or_else(|_| parent.to_path_buf());
-    Some(plain_spelling(&canonical))
+    Some(canonical)
 }
 
 /// Argument roots that coincide with the executable's own parent —
 /// preserving them keeps the `dir/**` grant the image needs while
 /// their reserved names still feed `denied_paths`.
+#[cfg(any(not(windows), test))]
 pub(super) fn shared_exe_roots(command: &[String], arg_roots: &[PathBuf]) -> Vec<PathBuf> {
     let Some(exe_parent) = exe_parent_dir(command) else {
         return Vec::new();
@@ -776,9 +715,13 @@ pub(super) fn shared_exe_roots(command: &[String], arg_roots: &[PathBuf]) -> Vec
 pub(super) fn carve_command_grants(
     policy: &mut crate::policy::Policy,
     command: &[String],
-) -> Result<(), ToolsListError> {
-    let args = arg_parent_dirs(command);
-    let preserve = shared_exe_roots(command, &args);
+) -> Result<DiscoveryGrants, ToolsListError> {
+    #[cfg(not(windows))]
+    let preserve = shared_exe_roots(command, &arg_parent_dirs(command));
+    // The AppContainer can grant execution on the exact image, even when
+    // a payload lives alongside it. A parent ACE would admit future files.
+    #[cfg(windows)]
+    let preserve = [];
     let mut parents = command_parent_dirs(command);
     // `prepare_warden_probe_policy` emits these as recursive runtime
     // grants. They are part of the discovery child's attack surface just
@@ -801,7 +744,7 @@ pub(crate) fn carve_arg_grants(
     policy: &mut crate::policy::Policy,
     command: &[String],
     deadline: Option<Instant>,
-) -> Result<(), ToolsListError> {
+) -> Result<DiscoveryGrants, ToolsListError> {
     let args = arg_parent_dirs(command);
     let preserve = shared_exe_roots(command, &args);
     carve_roots(policy, &args, &preserve, deadline)
@@ -812,7 +755,17 @@ pub(super) fn carve_roots(
     parents: &[PathBuf],
     preserve: &[PathBuf],
     deadline: Option<Instant>,
-) -> Result<(), ToolsListError> {
+) -> Result<DiscoveryGrants, ToolsListError> {
+    carve_roots_with_limit(policy, parents, preserve, deadline, DISCOVERY_MAX_GRANTS)
+}
+
+pub(super) fn carve_roots_with_limit(
+    policy: &mut crate::policy::Policy,
+    parents: &[PathBuf],
+    preserve: &[PathBuf],
+    deadline: Option<Instant>,
+    grant_limit: usize,
+) -> Result<DiscoveryGrants, ToolsListError> {
     // Transactional by construction: the scan may time out or fail after
     // several roots were processed, and a partially carved policy must
     // never be reusable by a retry. Build the complete replacement first;
@@ -831,20 +784,58 @@ pub(super) fn carve_roots(
             parent.display()
         )))
     };
+    let mut seen: std::collections::HashSet<String> = next.fs.read_only.iter().cloned().collect();
+    let mut grants_left = grant_limit;
+    let mut count_grant = |parent: &Path| -> Result<(), ToolsListError> {
+        grants_left = grants_left.checked_sub(1).ok_or_else(|| {
+            error(
+                parent,
+                format!("discovery requires more than {grant_limit} filesystem grants"),
+            )
+        })?;
+        Ok(())
+    };
+    #[cfg(any(windows, target_os = "linux"))]
+    let mut scopes = DiscoveryGrants::default();
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let scopes = DiscoveryGrants::default();
     for parent in parents {
-        let (grants, found) = carved_grant_paths(parent, &mut budget, deadline)
+        let tree = carved_grant_paths(parent, &mut budget, deadline)
             .map_err(|detail| error(parent, detail))?;
         let keep_parent = preserve.contains(parent)
             && next.fs.read_only.iter().any(|g| grant_names_dir(g, parent));
         if !keep_parent {
-            for grant in grants {
+            #[cfg(any(windows, target_os = "linux"))]
+            for directory in tree.directories {
+                exact_policy_path(&directory).map_err(|detail| error(parent, detail))?;
+                if scopes.directories.insert(directory) {
+                    count_grant(parent)?;
+                }
+            }
+            for grant in tree.files {
                 let s = exact_policy_path(&grant).map_err(|detail| error(parent, detail))?;
-                if !next.fs.read_only.contains(&s) {
+                #[cfg(any(windows, target_os = "linux"))]
+                scopes.files.insert(grant);
+                if seen.insert(s.clone()) {
+                    count_grant(parent)?;
                     next.fs.read_only.push(s);
                 }
             }
         }
-        secrets.extend(found);
+        secrets.extend(tree.secrets);
+    }
+    // Linux READ_DIR is inherited. Keep clean siblings listable without
+    // granting enumeration through an ancestor of a reserved directory.
+    #[cfg(target_os = "linux")]
+    for secret in &secrets {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(error(secret, "carve deadline expired".to_owned()));
+        }
+        if !secret.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
+            for parent in secret.ancestors() {
+                scopes.directories.remove(parent);
+            }
+        }
     }
     deny_covered_secrets(&mut next, &secrets, deadline).map_err(|detail| {
         ToolsListError::ProcessSpawn(io::Error::other(format!(
@@ -852,7 +843,7 @@ pub(super) fn carve_roots(
         )))
     })?;
     *policy = next;
-    Ok(())
+    Ok(scopes)
 }
 
 /// Exact conversion of a carved native path into the UTF-8 string
@@ -861,12 +852,18 @@ pub(super) fn carve_roots(
 /// string policy cannot represent non-Unicode Unix/Windows names, so
 /// their presence fails the carve closed instead.
 fn exact_policy_path(path: &Path) -> Result<String, String> {
-    path.to_str().map(str::to_owned).ok_or_else(|| {
+    let text = path.to_str().ok_or_else(|| {
         format!(
             "path '{}' is not representable exactly as UTF-8 policy text",
             path.display()
         )
-    })
+    })?;
+    if crate::fsoverlap::glob_base(text) != Some(text) {
+        return Err(format!(
+            "path '{text}' contains a policy wildcard component"
+        ));
+    }
+    Ok(text.to_owned())
 }
 
 #[derive(Default)]
@@ -1002,7 +999,6 @@ impl SecretGrantIndex {
                 index.spelled.insert(&spelling_components(&normalized));
             }
             if let Some(resolved) = crate::fsoverlap::resolve_grant_spelling(grant) {
-                let resolved = plain_spelling(&resolved);
                 if let Some(spelling) = resolved.to_str() {
                     index.resolved.insert(&spelling_components(spelling));
                 } else {
@@ -1026,7 +1022,6 @@ impl SecretGrantIndex {
         let resolved = secret
             .canonicalize()
             .unwrap_or_else(|_| secret.to_path_buf());
-        let resolved = plain_spelling(&resolved);
         if resolved
             .to_str()
             .is_some_and(|spelling| self.resolved.covers(&spelling_components(spelling)))
@@ -1047,7 +1042,6 @@ impl SecretGrantIndex {
         let resolved = secret
             .canonicalize()
             .unwrap_or_else(|_| secret.to_path_buf());
-        let resolved = plain_spelling(&resolved);
         if resolved.to_str().is_some_and(|spelling| {
             self.resolved
                 .has_descendant_terminal(&spelling_components(spelling))
@@ -1091,6 +1085,9 @@ pub(super) fn deny_covered_secrets(
     secrets: &[PathBuf],
     deadline: Option<Instant>,
 ) -> Result<(), String> {
+    if secrets.is_empty() {
+        return Ok(());
+    }
     let index = SecretGrantIndex::build(
         policy
             .fs

@@ -64,7 +64,7 @@
 //!    an `execvp` failure still has the fd to send `ERR exec`.
 
 use std::ffi::CString;
-use std::os::unix::io::{FromRawFd, RawFd};
+use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 
 const STAGE_UNSHARE: &str = "unshare";
 const STAGE_IDMAP: &str = "idmap";
@@ -101,8 +101,8 @@ fn send_err(sock: RawFd, stage: &str, e: i32) {
     send(sock, format!("ERR {stage} errno={e}").as_bytes());
 }
 
-/// Send `READY` with `fd` attached via SCM_RIGHTS.
-fn send_ready_with_fd(sock: RawFd, fd: RawFd) -> std::io::Result<()> {
+/// Send the TUN, forwarder pidfd, and namespace PID 1 pidfd in one packet.
+fn send_ready(sock: RawFd, fds: [RawFd; 3]) -> std::io::Result<()> {
     let mut iov = libc::iovec {
         iov_base: b"READY".as_ptr() as *mut _,
         iov_len: 5,
@@ -112,14 +112,14 @@ fn send_ready_with_fd(sock: RawFd, fd: RawFd) -> std::io::Result<()> {
     // storage as a `cmsghdr` (which embeds a `size_t`), so the header
     // writes below would be a misaligned reference. An array of
     // `cmsghdr` carries the required alignment in its element type;
-    // two headers always cover `CMSG_SPACE(sizeof(RawFd))` on both
+    // three headers cover the SCM_RIGHTS payload of three descriptors on both
     // 32- and 64-bit.
     // SAFETY: `cmsghdr`/`msghdr` carry private padding fields on musl,
     // so a literal cannot name every member portably — the all-zero
     // bit pattern is the valid "unset" value on either ABI and every
     // field the kernel reads is assigned explicitly below.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    let mut cmsg_buf: [libc::cmsghdr; 2] = unsafe { std::mem::zeroed() };
+    let mut cmsg_buf: [libc::cmsghdr; 3] = unsafe { std::mem::zeroed() };
     // SAFETY: same reasoning as `cmsg_buf` — all-zero is a valid
     // "unset" `msghdr`, and the pointer fields are bound to live
     // locals immediately below before any use.
@@ -132,23 +132,22 @@ fn send_ready_with_fd(sock: RawFd, fd: RawFd) -> std::io::Result<()> {
     // `as _` lands the field's own width on either ABI.
     msg.msg_controllen = std::mem::size_of_val(&cmsg_buf) as _;
     // SAFETY: `msg` is an initialized msghdr whose msg_control names the
-    // two-cmsghdr `cmsg_buf`, so msg_controllen ≥ sizeof(cmsghdr) and
+    // aligned `cmsg_buf`, so msg_controllen ≥ sizeof(cmsghdr) and
     // CMSG_FIRSTHDR returns an in-bounds, aligned, non-null header.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
     // SAFETY: `cmsg` points into the live `cmsg_buf` per above; the
-    // CMSG_LEN(sizeof(RawFd)) payload fits the control storage, so
-    // CMSG_DATA is in-bounds for the copy, and `&fd` is a readable
-    // sizeof(RawFd)-byte source.
+    // three-descriptor payload fits the control storage, and fds lives
+    // through the copy.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     unsafe {
         (*cmsg).cmsg_level = libc::SOL_SOCKET;
         (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of_val(&fds) as u32) as _;
         std::ptr::copy_nonoverlapping(
-            &fd as *const RawFd as *const u8,
+            fds.as_ptr().cast::<u8>(),
             libc::CMSG_DATA(cmsg),
-            std::mem::size_of::<RawFd>(),
+            std::mem::size_of_val(&fds),
         );
     }
     // SAFETY: `cmsg` still points at the header in `cmsg_buf` initialized
@@ -996,25 +995,11 @@ pub(crate) fn init_main() -> i32 {
         bail!(STAGE_MOUNT, e.raw_os_error().unwrap_or(-1));
     }
 
-    if let Err(e) = send_ready_with_fd(sock, tun) {
-        send_err(sock, STAGE_TUN, e.raw_os_error().unwrap_or(-1));
-        return 97;
-    }
-    // SAFETY: `tun` is still owned by this process — SCM_RIGHTS handed
-    // the parent a duplicate — so it is closed exactly once here.
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    unsafe { libc::close(tun) };
-
-    // Wait for GO — the parent only sends it once the proxy task is
-    // running, so a dead parent means no egress anyway (fail-closed).
-    let mut go = [0u8; 1];
-    // SAFETY: `go` is a writable 1-byte buffer that outlives the call
-    // and `sock` is the live handshake descriptor.
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    let n = unsafe { libc::recv(sock, go.as_mut_ptr() as *mut _, 1, 0) };
-    if n != 1 || go[0] != b'G' {
-        return 97;
-    }
+    // Keep a stable handle to this exit-status forwarder across the fork.
+    let forwarder_pidfd = match super::lifetime::open_pidfd(std::process::id()) {
+        Ok(fd) => fd,
+        Err(e) => bail!("forwarder-pidfd", e.raw_os_error().unwrap_or(-1)),
+    };
 
     c_argv.shrink_to_fit();
 
@@ -1059,8 +1044,36 @@ pub(crate) fn init_main() -> i32 {
             send_err(sock, "proc-mount", errno());
             return 97;
         }
+        let init_pidfd = match super::lifetime::open_pidfd(std::process::id()) {
+            Ok(fd) => fd,
+            Err(e) => bail!("init-pidfd", e.raw_os_error().unwrap_or(-1)),
+        };
+        if let Err(e) = send_ready(
+            sock,
+            [tun, forwarder_pidfd.as_raw_fd(), init_pidfd.as_raw_fd()],
+        ) {
+            bail!(STAGE_TUN, e.raw_os_error().unwrap_or(-1));
+        }
+        drop(forwarder_pidfd);
+        drop(init_pidfd);
+        // SAFETY: SCM_RIGHTS duplicated the TUN for the supervisor.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe { libc::close(tun) };
+        // The workload cannot exec until its proxy and lifetime handles
+        // are installed in the supervisor.
+        let mut go = [0u8; 1];
+        // SAFETY: go is writable for one byte and sock is the handshake fd.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let n = unsafe { libc::recv(sock, go.as_mut_ptr().cast(), 1, 0) };
+        if n != 1 || go[0] != b'G' {
+            return 97;
+        }
         finish_with_sandbox(sock, &resolved, &c_argv);
     }
+    drop(forwarder_pidfd);
+    // SAFETY: this process owns its fork-inherited copy of the TUN.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe { libc::close(tun) };
     // SAFETY: `sock` is owned by this (grandchild) process — the pidns
     // child's copy diverged at fork — so it is closed exactly once.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage

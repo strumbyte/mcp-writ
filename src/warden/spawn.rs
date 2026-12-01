@@ -1,6 +1,100 @@
 use super::*;
 
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn pinned_lifetime_cannot_waive_its_cleanup_handle() {
+    let mut warden = Warden::new(crate::policy::Policy::default());
+    assert!(
+        warden
+            .guest_lifetime_fallback(None, false, None)
+            .unwrap()
+            .is_none()
+    );
+    warden.pinned_launch = true;
+    assert!(
+        warden
+            .guest_lifetime_fallback(None, false, None)
+            .err()
+            .expect("pinned workload must require a lifetime boundary")
+            .to_string()
+            .contains("pinned workload")
+    );
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn pinned_unsandboxed_host_refuses_before_spawn() {
+    let mut warden = Warden::new(crate::policy::Policy::default());
+    warden.pinned_launch = true;
+    let Err(error) = warden.spawn_unsandboxed_async(&["/bin/true".into()]) else {
+        panic!("unconfined cgroup accepted for a pinned host launch");
+    };
+    assert!(error.to_string().contains("an unconfined cgroup"));
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn required_host_boundary_reports_conflicting_grant() {
+    if landlock_impl::kernel_abi() < 4
+        || !Path::new(cgroup::CGROUP_ROOT)
+            .join("cgroup.controllers")
+            .is_file()
+    {
+        crate::testutil::skip_unless_required(
+            "host case needs Landlock ABI 4 and a mounted cgroup v2",
+        );
+        return;
+    }
+    let mut policy = crate::policy::Policy::default();
+    policy.sandbox.require_lifetime_boundary = true;
+    policy.syscalls.allowed.push("execve".into());
+    policy.fs.read_write.push("/sys/fs/cgroup".into());
+    let warden = Warden::new(policy);
+    let Err(error) = warden.spawn_child_async(&["/bin/true".into()]).await else {
+        panic!("host launch accepted with conflicting cgroup write grant");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("overlaps the cgroup v2 hierarchy"),
+        "{error}"
+    );
+}
+
 impl Warden {
+    #[cfg(target_os = "linux")]
+    fn guest_lifetime_fallback(
+        &self,
+        cgroup: Option<&cgroup::LifetimeCgroup>,
+        required_by_policy: bool,
+        cgroup_obstacle: Option<&str>,
+    ) -> Result<Option<guest_pid_namespace::GuestPidNamespace>, WardenError> {
+        if (!required_by_policy && !self.pinned_launch) || cgroup.is_some() {
+            return Ok(None);
+        }
+        let reason = if self.guest_entrypoint {
+            match guest_pid_namespace::GuestPidNamespace::claim(self.guest_spawn_pin.clone()) {
+                Ok(boundary) => return Ok(Some(boundary)),
+                Err(e) => format!("; single-workload guest PID namespace unavailable: {e}"),
+            }
+        } else {
+            String::new()
+        };
+        let requirement = if self.pinned_launch {
+            "pinned workload"
+        } else {
+            "sandbox.require_lifetime_boundary"
+        };
+        let cgroup_obstacle =
+            cgroup_obstacle.unwrap_or("cgroup v2 hierarchy unavailable or unwritable");
+        Err(WardenError::sandbox_setup(
+            crate::error::SandboxStage::Policy,
+            format!(
+                "{requirement}: {cgroup_obstacle}{reason} — no kernel-enforced descendant-lifetime boundary is available for this launch, so it is refused"
+            ),
+        ))
+    }
+
     /// Spawn a child process with the sandbox applied to the child.
     ///
     /// - Linux: Landlock + seccomp applied in `pre_exec` (does not break parent proxy)
@@ -833,12 +927,14 @@ impl Warden {
                     if let Some(err) = child.stderr.take() {
                         crate::termutil::relay_child_stderr(err);
                     }
+                    let stdout = stdout.map(|pipe| child::session_stdout(pipe, true));
                     match (stdin, stdout) {
-                        (Ok(stdin), Ok(stdout)) => SpawnAttempt::ok(
+                        (Ok(stdin), Ok((stdout, stdout_cutoff))) => SpawnAttempt::ok(
                             report,
                             RunningChild {
                                 stdin: Some(Box::new(stdin)),
-                                stdout: Some(Box::new(stdout)),
+                                stdout: Some(stdout),
+                                stdout_cutoff,
                                 unotify_listener: None,
                                 #[cfg(unix)]
                                 pgid: spawned_pid,
@@ -947,7 +1043,11 @@ impl Warden {
             let mut limitations = plan::base_limitations(&self.policy);
             plan::os_limitations(&self.policy, &mut limitations, self.windows_mechanism);
 
-            let mut sandbox_bits = match linux_spawn::prepare_linux_child_sandbox(&self.policy) {
+            let mut sandbox_bits = match linux_spawn::prepare_linux_child_sandbox_for_launch(
+                &self.policy,
+                self.guest_entrypoint,
+                opts.discovery_grants.as_ref(),
+            ) {
                 Ok(bits) => bits,
                 Err(source) => {
                     plan::fail_os_controls(&mut controls, "rule build failed", &source);
@@ -1037,22 +1137,38 @@ impl Warden {
             // through the apply pipeline (hard-fail); otherwise a
             // best-effort hook does it and the membership check below
             // decides.
-            // A write grant covering the cgroup hierarchy makes any
-            // armed boundary escapable by policy, not only by residual
-            // — under `require_lifetime_boundary` that refuses; off it,
-            // adoption is skipped and the grant reports the conflict.
+            // A conflicting write grant rules out this cgroup. A guest may
+            // still satisfy a required boundary with its own PID namespace.
             let boundary_conflict = cgroup::cgroup_write_grant_conflict(
                 self.policy.write_grant_spellings(),
                 "escape the descendant-lifetime boundary",
             );
             let mut grant_mode = LifetimeGrantMode::Confined;
             let lifetime_cgroup = match &boundary_conflict {
-                Some(conflict) if self.policy.sandbox.require_lifetime_boundary => {
-                    let source = WardenError::sandbox_setup(
-                        crate::error::SandboxStage::Policy,
-                        format!("sandbox.require_lifetime_boundary: {conflict}"),
-                    );
-                    plan::fail_os_controls(&mut controls, "lifetime boundary refused", &source);
+                Some(_) => {
+                    grant_mode = LifetimeGrantMode::GrantConflict;
+                    None
+                }
+                None => cgroup::LifetimeCgroup::create_with_writer("run").map(|(cg, writer)| {
+                    if self.policy.sandbox.require_lifetime_boundary || self.pinned_launch {
+                        // A pinned cgroup must restrain migration even when the policy
+                        // otherwise accepts a degraded Landlock ruleset.
+                        sandbox_bits.require_lifetime_boundary = true;
+                        sandbox_bits.cgroup_procs = Some(writer);
+                    } else {
+                        cg.attach_join_tokio(&mut cmd, writer, false);
+                    }
+                    cg
+                }),
+            };
+            let guest_pid_namespace = match self.guest_lifetime_fallback(
+                lifetime_cgroup.as_ref(),
+                self.policy.sandbox.require_lifetime_boundary,
+                boundary_conflict.as_deref(),
+            ) {
+                Ok(boundary) => boundary,
+                Err(source) => {
+                    plan::fail_os_controls(&mut controls, "lifetime boundary unavailable", &source);
                     let report = WardenReport {
                         plan: EnforcementPlan {
                             mechanism: self.mechanism_record(),
@@ -1069,47 +1185,7 @@ impl Warden {
                     };
                     return SpawnAttempt::err(report, source);
                 }
-                Some(_) => {
-                    grant_mode = LifetimeGrantMode::GrantConflict;
-                    None
-                }
-                None => cgroup::LifetimeCgroup::create_with_writer("run").map(|(cg, writer)| {
-                    if self.policy.sandbox.require_lifetime_boundary {
-                        sandbox_bits.cgroup_procs = Some(writer);
-                    } else {
-                        cg.attach_join_tokio(&mut cmd, writer, false);
-                    }
-                    cg
-                }),
             };
-            // `require_lifetime_boundary` with no writable hierarchy
-            // cannot be satisfied by any join — refuse before spawn,
-            // reporting the policy refusal like the neighboring arms.
-            if self.policy.sandbox.require_lifetime_boundary && lifetime_cgroup.is_none() {
-                let source = WardenError::sandbox_setup(
-                    crate::error::SandboxStage::Policy,
-                    "sandbox.require_lifetime_boundary: cgroup v2 hierarchy \
-                     unavailable or unwritable — no kernel-enforced \
-                     descendant-lifetime boundary is available for this \
-                     launch, so it is refused",
-                );
-                plan::fail_os_controls(&mut controls, "lifetime boundary unavailable", &source);
-                let report = WardenReport {
-                    plan: EnforcementPlan {
-                        mechanism: self.mechanism_record(),
-                        controls,
-                        grants,
-                        tools: plan::tools_table(&self.policy),
-                        limitations,
-                        egress_layers: Some(plan::egress_layers_plan(
-                            &self.policy,
-                            self.windows_mechanism,
-                        )),
-                    },
-                    observations: Vec::new(),
-                };
-                return SpawnAttempt::err(report, source);
-            }
             let apply_record = linux_spawn::attach_linux_pre_exec_tokio(&mut cmd, sandbox_bits);
             let spawned =
                 child::spawn_and_register(|| cmd.spawn(), |c| c.id().unwrap_or(0), launch_tag);
@@ -1225,18 +1301,19 @@ impl Warden {
                                 }
                                 m => m,
                             };
-                            report
-                                .plan
-                                .grants
-                                .push(lifetime_grant(&lifetime_cgroup, grant_mode));
-                            // `require_lifetime_boundary`: without the
-                            // cgroup subtree the fallback sweep cannot
-                            // prove descendant containment — refuse the
-                            // launch (group-killed and reaped like any
-                            // post-spawn failure) instead of running it
-                            // unbounded.
-                            if self.policy.sandbox.require_lifetime_boundary
+                            let grant = match &guest_pid_namespace {
+                                Some(boundary) => boundary.grant(),
+                                None => lifetime_grant(&lifetime_cgroup, grant_mode),
+                            };
+                            let needs_stdout_cutoff =
+                                grant.state != crate::enforcement::ControlState::Verified;
+                            report.plan.grants.push(grant);
+                            // A cgroup selected before spawn must also prove
+                            // membership afterwards. The guest PID namespace,
+                            // when selected, was already claimed before spawn.
+                            if (self.policy.sandbox.require_lifetime_boundary || self.pinned_launch)
                                 && lifetime_cgroup.is_none()
+                                && guest_pid_namespace.is_none()
                             {
                                 let pid = child.id().unwrap_or(0) as libc::pid_t;
                                 if pid > 0 {
@@ -1252,19 +1329,21 @@ impl Warden {
                                     report,
                                     WardenError::sandbox_setup(
                                         crate::error::SandboxStage::Policy,
-                                        "sandbox.require_lifetime_boundary: \
-                                         private cgroup v2 adoption failed — \
+                                        "required private cgroup v2 adoption failed — \
                                          no kernel-enforced descendant-lifetime \
                                          boundary is available for this launch, \
                                          so it is refused",
                                     ),
                                 );
                             }
+                            let (stdout, stdout_cutoff) =
+                                child::session_stdout(stdout, needs_stdout_cutoff);
                             SpawnAttempt::ok(
                                 report,
                                 RunningChild {
                                     stdin: Some(Box::new(stdin)),
-                                    stdout: Some(Box::new(stdout)),
+                                    stdout: Some(stdout),
+                                    stdout_cutoff,
                                     #[cfg(unix)]
                                     pgid: child.id().unwrap_or(0),
                                     #[cfg(unix)]
@@ -1277,9 +1356,10 @@ impl Warden {
                                     post_exit_sweep_second: None,
                                     unotify_listener,
                                     lifetime_cgroup,
+                                    guest_pid_namespace,
                                     namespaced: None,
                                     namespaced_report: None,
-                                    namespaced_lifetime_boundary: false,
+                                    namespaced_lifetime_boundary: None,
                                     inner: RunningChildInner::Tokio(Box::new(child)),
                                 },
                             )
@@ -1485,11 +1565,8 @@ impl Warden {
             };
         }
 
-        // Every route reaching this point spawns a plain `Command`
-        // child with no kernel-enforced descendant-lifetime boundary —
-        // but `require_lifetime_boundary` does not gate it: an
-        // explicitly unsandboxed launch already waived every other
-        // enforcement, so the flag's scope is supervised launches only.
+        // An explicitly unsandboxed launch waives supervised sandbox policy.
+        // A pinned executable still needs an independent cleanup owner.
         let mut cmd = match program {
             Some(p) => {
                 #[allow(unused_mut)]
@@ -1519,20 +1596,27 @@ impl Warden {
         // `spawn_and_register` consumes the tag only on unix — the
         // underscore keeps the unused binding quiet off unix.
         let _launch_tag = apply_unix_process_group_tokio(&mut cmd);
-        // Same pre-spawn cgroup contract as the sync arm: the writer
-        // fd must exist before the hygiene snapshot so the child copy
-        // is sealed (dies at `execve`), and the join write runs in
-        // `pre_exec` — before the workload can fork — so no descendant
-        // is ever outside the subtree.
+        // This child inherits the launcher's credentials and can write any
+        // cgroup files writable by the launcher. Only an independent guest
+        // PID namespace can certify teardown for a pinned unsandboxed run.
         #[cfg(target_os = "linux")]
-        let lifetime_cgroup =
+        let lifetime_cgroup = if self.pinned_launch {
+            None
+        } else {
             cgroup::LifetimeCgroup::create_with_writer("run").map(|(cg, writer)| {
-                // Same scope as the sync arm: the flag does not gate
-                // unsandboxed launches, so the join is best-effort —
-                // a failed write degrades to the lineage sweep.
                 cg.attach_join_tokio(&mut cmd, writer, false);
                 cg
-            });
+            })
+        };
+        #[cfg(target_os = "linux")]
+        let guest_pid_namespace = match self.guest_lifetime_fallback(
+            lifetime_cgroup.as_ref(),
+            false,
+            Some("an unconfined cgroup cannot certify descendant termination"),
+        ) {
+            Ok(boundary) => boundary,
+            Err(e) => return SpawnAttempt::err(plan_report(), e),
+        };
         // fd hygiene + fd-exec handoff on the unsandboxed arm: no
         // sandbox does not mean the launcher's ambient descriptors
         // should leak — the child seals everything above stdio except
@@ -1573,21 +1657,22 @@ impl Warden {
                     (Ok(stdin), Ok(stdout)) => {
                         #[cfg(target_os = "linux")]
                         {
-                            // The pre-exec join already ran — verify
-                            // membership rather than trusting the hook;
-                            // a failed best-effort write reports
-                            // `skipped`, not a boundary that is absent.
                             let lifetime_cgroup =
                                 lifetime_cgroup.filter(|cg| cg.member(child.id().unwrap_or(0)));
-                            report.plan.grants.push(lifetime_grant(
-                                &lifetime_cgroup,
-                                LifetimeGrantMode::Unconfined,
-                            ));
+                            report.plan.grants.push(match &guest_pid_namespace {
+                                Some(boundary) => boundary.grant(),
+                                None => {
+                                    lifetime_grant(&lifetime_cgroup, LifetimeGrantMode::Unconfined)
+                                }
+                            });
+                            let (stdout, stdout_cutoff) =
+                                child::session_stdout(stdout, guest_pid_namespace.is_none());
                             SpawnAttempt::ok(
                                 report,
                                 RunningChild {
                                     stdin: Some(Box::new(stdin)),
-                                    stdout: Some(Box::new(stdout)),
+                                    stdout: Some(stdout),
+                                    stdout_cutoff,
                                     pgid: child.id().unwrap_or(0),
                                     reaped: false,
                                     #[cfg(unix)]
@@ -1598,20 +1683,27 @@ impl Warden {
                                     post_exit_sweep_second: None,
                                     unotify_listener: None,
                                     lifetime_cgroup,
+                                    guest_pid_namespace,
                                     namespaced: None,
                                     namespaced_report: None,
-                                    namespaced_lifetime_boundary: false,
+                                    namespaced_lifetime_boundary: None,
                                     inner: RunningChildInner::Tokio(Box::new(child)),
                                 },
                             )
                         }
                         #[cfg(not(target_os = "linux"))]
                         {
+                            #[cfg(unix)]
+                            let (stdout, stdout_cutoff) = child::session_stdout(stdout, true);
+                            #[cfg(not(unix))]
+                            let stdout = Box::new(stdout);
                             SpawnAttempt::ok(
                                 report,
                                 RunningChild {
                                     stdin: Some(Box::new(stdin)),
-                                    stdout: Some(Box::new(stdout)),
+                                    stdout: Some(stdout),
+                                    #[cfg(unix)]
+                                    stdout_cutoff,
                                     #[cfg(unix)]
                                     pgid: child.id().unwrap_or(0),
                                     #[cfg(unix)]

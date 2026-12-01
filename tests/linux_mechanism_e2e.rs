@@ -423,6 +423,7 @@ fn launch(
         workload_args,
         fixture().expect("fixture checked"),
         &[],
+        |_| {},
     )
 }
 
@@ -439,6 +440,7 @@ fn launch_env(
     workload_args: &[String],
     workload_exe: PathBuf,
     extra_env: &[(&str, &str)],
+    observe: impl FnMut(u32),
 ) -> Run {
     let audit = dir.join("audit.jsonl");
     let report = dir.join("report.json");
@@ -469,10 +471,10 @@ fn launch_env(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .current_dir(dir);
-    run_with_timeout(&mut cmd, TEST_TIMEOUT)
+    run_with_timeout(&mut cmd, TEST_TIMEOUT, observe)
 }
 
-fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Run {
+fn run_with_timeout(cmd: &mut Command, timeout: Duration, mut observe: impl FnMut(u32)) -> Run {
     fn drain(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
         std::thread::spawn(move || {
             let mut s = String::new();
@@ -492,6 +494,7 @@ fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Run {
         if let Some(status) = child.try_wait().expect("try_wait") {
             break status;
         }
+        observe(child.id());
         if start.elapsed() >= timeout {
             // Reap before panicking — an orphaned child keeps the
             // listener/pipe fds alive and can outlive the test.
@@ -653,6 +656,51 @@ fn audit_matching(dir: &Path, event: &str, needle: &str) -> Vec<String> {
 
 // ─── tests ───────────────────────────────────────────────────────────
 
+/// Observe this launch's cgroup while the UDP fixture is running as namespace PID 1.
+/// Verify the whole host-side parent chain against one read of cgroup.procs.
+fn live_namespaced_cgroup(supervisor: u32) -> Option<PathBuf> {
+    fn status_field<'a>(status: &'a str, field: &str) -> Option<&'a str> {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(field))
+            .map(str::trim)
+    }
+    let prefix = format!("mcp-writ-run-{supervisor}-");
+    let group = std::fs::read_dir("/sys/fs/cgroup")
+        .ok()?
+        .flatten()
+        .find(|entry| {
+            entry
+                .file_name()
+                .as_encoded_bytes()
+                .starts_with(prefix.as_bytes())
+        })?
+        .path();
+    let procs = std::fs::read_to_string(group.join("cgroup.procs")).ok()?;
+    let members: Vec<u32> = procs
+        .split_whitespace()
+        .filter_map(|pid| pid.parse().ok())
+        .collect();
+    let proc_status = |pid: u32| std::fs::read_to_string(format!("/proc/{pid}/status")).ok();
+    for &pid in &members {
+        let status = proc_status(pid)?;
+        if status_field(&status, "Name:") != Some("net_probe")
+            || status_field(&status, "NSpid:")?.split_whitespace().last() != Some("1")
+        {
+            continue;
+        }
+        let forwarder: u32 = status_field(&status, "PPid:")?.parse().ok()?;
+        let leader: u32 = status_field(&proc_status(forwarder)?, "PPid:")?
+            .parse()
+            .ok()?;
+        let parent: u32 = status_field(&proc_status(leader)?, "PPid:")?.parse().ok()?;
+        if parent == supervisor && members.contains(&forwarder) && members.contains(&leader) {
+            return Some(group);
+        }
+    }
+    None
+}
+
 /// `auto` + a destination-scoped UDP allow: only the namespaced route
 /// can express it (native Landlock net rules bind a port, never a
 /// destination or the datagram family), so selection must land there.
@@ -667,25 +715,60 @@ fn auto_selects_namespaced_for_udp_policy() {
     let Some(srv) = start_echo_servers() else {
         return;
     };
-    if fixture().is_none() {
-        return;
-    }
+    let Some(executable) = fixture() else { return };
     let dir = common::real_tempdir();
     let deny = denied_port(srv.udp_port);
     let policy = write_policy(dir.path(), "", &allow_deny_rules(ip, "udp", srv.udp_port));
-    let run = launch(
+    let cgroup_writable = !common::linux_cgroup_v2_unwritable();
+    // The workload sees this directory even when init masks /tmp.
+    let release_dir =
+        cgroup_writable.then(|| tempfile::tempdir_in(executable.parent().unwrap()).unwrap());
+    let release = release_dir.as_ref().map(|dir| dir.path().join("release"));
+    let mut args = vec![
+        if release.is_some() {
+            "udp-two-after"
+        } else {
+            "udp-two"
+        }
+        .to_owned(),
+        format!("{ip}:{}", srv.udp_port),
+        format!("{ip}:{deny}"),
+    ];
+    if let Some(path) = &release {
+        args.push(path.to_str().unwrap().into());
+    }
+    let mut live_group = None;
+    let run = launch_env(
         dir.path(),
         &policy,
         Some("auto"),
         None,
         None,
-        &[
-            "udp-two".to_string(),
-            format!("{ip}:{}", srv.udp_port),
-            format!("{ip}:{deny}"),
-        ],
+        &args,
+        executable,
+        &[],
+        |supervisor| {
+            if let Some(path) = &release
+                && live_group.is_none()
+                && let Some(group) = live_namespaced_cgroup(supervisor)
+            {
+                live_group = Some(group);
+                std::fs::write(path, b"").expect("release observed fixture");
+            }
+        },
     );
     assert_eq!(run.code, 0, "stderr: {}", run.stderr);
+    if cgroup_writable {
+        let group = live_group.expect(
+            "private cgroup must contain the leader, forwarder and workload PID 1 together",
+        );
+        assert!(
+            !group
+                .try_exists()
+                .unwrap_or_else(|e| panic!("checking {group:?}: {e}")),
+            "private cgroup remained after the workload exited: {group:?}"
+        );
+    }
     let report = read_report(dir.path());
     assert_eq!(report.requested.as_deref(), Some("auto"));
     assert_eq!(report.selected.as_deref(), Some("linux-namespaced"));
@@ -1001,6 +1084,7 @@ fn masked_tmp_workload_is_screened_before_spawn() {
         &["tcp-echo".to_string(), format!("{ip}:{}", srv.tcp_port)],
         masked_exe.clone(),
         force,
+        |_| {},
     );
     assert_ne!(
         run.code, 0,
@@ -1047,6 +1131,7 @@ fn masked_tmp_workload_is_screened_before_spawn() {
         &["tcp-echo".to_string(), format!("{ip}:{}", srv.tcp_port)],
         masked_exe.clone(),
         force,
+        |_| {},
     );
     let report = read_report(dir.path());
     assert_eq!(report.requested.as_deref(), Some("auto"));

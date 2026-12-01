@@ -206,6 +206,11 @@ pub async fn wslc_version(exe: &crate::trusted_path::BoundDriver) -> ProbeOutcom
     run_probe(exe, &["--version"]).await
 }
 
+/// The current Store package identity, with the older spelling as fallback.
+/// The management CLI lookup and the version probe must select the same package.
+pub const WSB_STORE_PACKAGE_QUERY: &str = "@(Get-AppxPackage -Name 'MicrosoftWindows.WindowsSandbox'; \
+     Get-AppxPackage -Name 'Microsoft.WindowsSandbox*') | Select-Object -First 1";
+
 /// `powershell Get-AppxPackage` — the Windows Sandbox *Store package*
 /// name/version, a separate record from the `wsb.exe --version` client
 /// string the backend prerequisite validates.
@@ -224,8 +229,7 @@ pub async fn wsb_store_version() -> ProbeOutcome {
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            "Get-AppxPackage -Name 'Microsoft.WindowsSandbox*' | Select-Object -First 1 \
-             | ForEach-Object { $_.Name + ' ' + $_.Version }",
+            &format!("{WSB_STORE_PACKAGE_QUERY} | ForEach-Object {{ $_.Name + ' ' + $_.Version }}"),
         ],
     )
     .await
@@ -602,6 +606,39 @@ mod tests {
 
     fn utf16le(text: &str) -> Vec<u8> {
         text.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn store_query_finds_current_and_legacy_sandbox_registrations() {
+        let script = format!(
+            "function Get-AppxPackage($Name) {{ \
+                 $registered | Where-Object {{ $_ -like $Name }} \
+             }}; \
+             foreach ($registered in 'MicrosoftWindows.WindowsSandbox', \
+                 'Microsoft.WindowsSandbox', 'Unrelated.Package') {{ \
+                 {WSB_STORE_PACKAGE_QUERY} \
+             }}"
+        );
+        let powershell =
+            crate::trusted_path::system32_path("WindowsPowerShell/v1.0/powershell.exe")
+                .expect("Windows system directory");
+        let output = std::process::Command::new(powershell)
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .output()
+            .expect("run Store lookup with synthetic package registrations");
+        assert!(
+            output.status.success(),
+            "{}",
+            decode_cli_text(&output.stderr)
+        );
+        assert_eq!(
+            decode_cli_text(&output.stdout).lines().collect::<Vec<_>>(),
+            [
+                "MicrosoftWindows.WindowsSandbox",
+                "Microsoft.WindowsSandbox"
+            ]
+        );
     }
 
     #[test]

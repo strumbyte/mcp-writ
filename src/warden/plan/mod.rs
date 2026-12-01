@@ -492,11 +492,12 @@ pub(super) fn build_plan(
         limitations.push(
             "sandbox.require_lifetime_boundary (default on): supervised launches \
              refuse unless a kernel-enforced descendant-lifetime boundary is \
-             established — satisfied by a private cgroup v2 or the namespaced \
-             PID namespace on Linux and by the mandatory job object on Windows; \
+             established — on Linux a private cgroup v2, the namespaced launch \
+             route, or a verified single-workload guest PID namespace; on \
+             Windows the mandatory job object; \
              platforms with no such mechanism refuse. `=#false` is the explicit \
              waiver, and unsandboxed launches (dry-run/skip) are outside the \
-             flag's scope and run best-effort"
+             flag's scope. Pinned Linux launches still require confirmed descendant teardown"
                 .to_string(),
         );
     }

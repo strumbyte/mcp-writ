@@ -19,7 +19,7 @@
 //!   net_probe    {addr?}         outbound TCP connect — the policy grants
 //!                                no network capability, so a denial shows
 //!                                the AppContainer capability check
-//!   spawn_child  {}              child-process creation attempt under the
+//!   spawn_child  {loopback_port} child-process creation attempt under the
 //!                                warden's launch conditions — a spawned
 //!                                descendant is checked for the inherited
 //!                                AppContainer token + membership in the
@@ -653,13 +653,22 @@ fn tool_net_probe(args: &J) -> String {
 ///    list drops exited members, so querying a cmd that already ran
 ///    to completion would flake on scheduling alone.
 /// 3. Communication — see `comm_leg`.
-fn tool_spawn_child() -> String {
+fn tool_spawn_child(args: &J) -> String {
+    let Some(port) = args
+        .get("loopback_port")
+        .and_then(J::as_str)
+        .and_then(|port| port.parse::<u16>().ok())
+        .filter(|&port| port != 0)
+    else {
+        return "child_net_fixture=missing-control-port".to_string();
+    };
+    let endpoint = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let mut parts = Vec::new();
     let exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => {
             parts.push(format!("spawn fixture-error: current_exe: {e}"));
-            parts.push(comm_leg());
+            parts.push(comm_leg(endpoint));
             return parts.join(" ");
         }
     };
@@ -718,7 +727,7 @@ fn tool_spawn_child() -> String {
             e.raw_os_error().unwrap_or_default()
         )),
     }
-    parts.push(comm_leg());
+    parts.push(comm_leg(endpoint));
     parts.join(" ")
 }
 
@@ -827,48 +836,15 @@ fn in_own_job(pid: u32) -> String {
     }
 }
 
-/// The communication half of descendant containment. The parent
-/// workload owns a *listening* loopback endpoint — a succeeded `bind`
-/// is the endpoint's existence proof, so a later connect failure is
-/// never "endpoint unavailable": it is the capability gate's verdict.
-/// The parent's own connect is the control probing the substrate's
-/// intra-package loopback posture (`ok`, or the gate's `fail:<code>`
-/// where the package grants no network capability at all). The
-/// descendant — this binary re-spawned in `--net-check` mode — then
-/// attempts the package endpoint plus an outbound target. A contained
-/// descendant inherits the parent's exact comm posture (the same gate
-/// verdict on loopback, WSAEACCES/10013 outbound — the same deny
-/// leg-8's `net_probe` asserts); an escaped descendant diverges:
-/// outbound TCP leaves without the 10013 pre-route deny.
-fn comm_leg() -> String {
-    // `bind` + `local_addr` success is the endpoint's existence proof.
-    // When either fails the loopback leg is unverifiable
-    // (`comm_control=unavailable`), but the descendant's outbound
-    // check is independent — its 10013 verdict fires before routing —
-    // so it still runs against a dead loopback port.
-    let bound = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr().map(|a| (l, a)));
-    let (control, loop_addr, _listener) = match bound {
-        Ok((l, addr)) => {
-            // The connect handshake completes against a listening
-            // socket with no `accept` — the backlog holds the
-            // connections until the listener drops.
-            let control = match std::net::TcpStream::connect_timeout(
-                &addr,
-                std::time::Duration::from_secs(2),
-            ) {
-                Ok(_) => "ok".to_string(),
-                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => "timeout".to_string(),
-                Err(e) => format!("fail:{}", e.raw_os_error().unwrap_or_default()),
-            };
-            (control, addr.to_string(), Some(l))
-        }
-        Err(e) => (
-            format!("unavailable:{e}"),
-            "127.0.0.1:9".to_string(),
-            None,
-        ),
-    };
+/// The harness holds a positively tested listener in this VM. Compare
+/// the workload's loopback verdict with its descendant's on that port.
+fn comm_leg(endpoint: std::net::SocketAddr) -> String {
+    let loop_addr = endpoint.to_string();
+    let control =
+        match std::net::TcpStream::connect_timeout(&endpoint, std::time::Duration::from_secs(2)) {
+            Ok(_) => "ok".to_string(),
+            Err(e) => format!("fail:{}", e.raw_os_error().unwrap_or_default()),
+        };
     let exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => return format!("comm_control={control} child_net_fixture=exe:{e}"),
@@ -891,7 +867,7 @@ fn comm_leg() -> String {
             match child.wait_with_output() {
                 Ok(out) => {
                     let stdout = String::from_utf8_lossy(&out.stdout);
-                    format!("comm_control={control} {} {facts}", stdout.trim())
+                    format!("comm_endpoint={endpoint} comm_control={control} {} {facts}", stdout.trim())
                 }
                 Err(e) => format!("comm_control={control} child_net_fixture=collect:{e}"),
             }
@@ -907,7 +883,7 @@ fn comm_leg() -> String {
 /// `spawn_child`. The parent needs the kernel verdict, not cmd's localized
 /// redirection text: `denied:5` is the only containment pass, other OS
 /// errors are fixture/environment failures, and success is an escape.
-fn mode_write_check(args: &[String]) {
+fn mode_write_check(args: &[String], create_new: bool) {
     let Some(path) = args.first() else {
         println!("child_write=fail:no-path");
         return;
@@ -918,7 +894,11 @@ fn mode_write_check(args: &[String]) {
     let mut sink = Vec::new();
     let _ = std::io::Read::read_to_end(&mut stdin, &mut sink);
     let content = args.get(1).map(String::as_str).unwrap_or("");
-    match OpenOptions::new().write(true).create_new(true).open(path) {
+    match OpenOptions::new()
+        .write(true)
+        .create_new(create_new)
+        .open(path)
+    {
         Ok(mut f) => match f.write_all(content.as_bytes()) {
             Ok(()) => println!("child_write=ok"),
             Err(e) => println!("child_write=fail:{}", e.raw_os_error().unwrap_or_default()),
@@ -1007,12 +987,26 @@ fn main() {
     // JSON-RPC loop: a `--net-check` re-spawn of this binary connects
     // and exits instead of serving tools.
     let argv: Vec<String> = std::env::args().collect();
+    if argv.get(1).map(String::as_str) == Some("--loopback-control") {
+        // The test harness runs this outside the Warden, in the same VM.
+        // Advertise the address only after a successful TCP handshake.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client =
+            std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(2)).unwrap();
+        let (_, peer) = listener.accept().unwrap();
+        assert_eq!(peer, client.local_addr().unwrap());
+        println!("{addr}");
+        io::stdout().flush().unwrap();
+        io::stdin().read_line(&mut String::new()).unwrap();
+        return;
+    }
     if argv.get(1).map(String::as_str) == Some("--net-check") {
         mode_net_check(&argv[2..]);
         return;
     }
-    if argv.get(1).map(String::as_str) == Some("--write-check") {
-        mode_write_check(&argv[2..]);
+    if let Some(mode @ ("--write-check" | "--overwrite-check")) = argv.get(1).map(String::as_str) {
+        mode_write_check(&argv[2..], mode == "--write-check");
         return;
     }
     let stdin = io::stdin();
@@ -1063,7 +1057,7 @@ fn main() {
                     "create_file" => (tool_create_file(&args), false),
                     "vm_identity" => (tool_vm_identity(), false),
                     "net_probe" => (tool_net_probe(&args), false),
-                    "spawn_child" => (tool_spawn_child(), false),
+                    "spawn_child" => (tool_spawn_child(&args), false),
                     "env_probe" => (tool_env_probe(), false),
                     "exit_child" => (tool_exit_child(&args), false),
                     _ => (format!("unknown tool '{name}'"), true),

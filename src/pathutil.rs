@@ -89,6 +89,20 @@ pub fn resolve_for_authorization_with_cwd(path: &str, cwd: &Path) -> Result<Stri
     Ok(to_match_string(&resolved))
 }
 
+/// The Windows system volume anchors synthetic policy paths. The temp and
+/// checkout volumes may allow other users to replace a root-level path.
+/// These literal paths are checked without writing anything to that volume.
+#[cfg(test)]
+pub(crate) fn temp_root_abs(posix: &str) -> String {
+    #[cfg(windows)]
+    {
+        let drive = std::env::var("SystemDrive").expect("Windows system drive");
+        format!("{drive}{posix}")
+    }
+    #[cfg(not(windows))]
+    posix.to_owned()
+}
+
 /// The operator opt-out for the replaceable-ancestor refusal above:
 /// `MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1` restores pre-hardening behavior
 /// — authorization binds a resolved *spelling* that a group- or
@@ -98,25 +112,7 @@ pub fn resolve_for_authorization_with_cwd(path: &str, cwd: &Path) -> Result<Stri
 /// then carries the swap race. The symlink-component check
 /// (`reject_replaceable_components`) is not covered — a retargetable
 /// link is refused either way.
-/// Spell `posix` (a `/`-rooted test path) anchored on the temp tree's
-/// filesystem root — `C:/x` on Windows, `/x` on unix — so resolution
-/// always hangs off a write-restricted root. A bare `/x` qualifies to
-/// the *process* drive on Windows, and a broad-writable root (a data
-/// volume's `Authenticated Users: Modify`) makes
-/// [`resolve_for_authorization`] fail closed — the refusal is correct,
-/// but it makes a POSIX-literal test machine-dependent.
-#[cfg(test)]
-pub(crate) fn temp_root_abs(posix: &str) -> String {
-    let anchor = std::env::temp_dir() // nosemgrep: rust.lang.security.temp-dir.temp-dir
-        .ancestors()
-        .last()
-        .expect("temp dir has a filesystem root")
-        .to_string_lossy()
-        .replace('\\', "/");
-    let anchor = anchor.strip_prefix("//?/").unwrap_or(&anchor);
-    format!("{}{posix}", anchor.trim_end_matches('/'))
-}
-
+///
 /// `crate::fspriv::pinned::replaceable_paths_permitted` re-bound — kept
 /// next to the authorization code that established the opt-out so the
 /// env spelling stays in one place.

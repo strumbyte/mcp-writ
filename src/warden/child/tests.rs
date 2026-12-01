@@ -1,11 +1,25 @@
 use super::*;
 
 fn spawn_sh(script: &str) -> RunningChild {
+    spawn_sh_with_cgroup(script, true)
+}
+
+fn spawn_sh_with_cgroup(script: &str, use_cgroup: bool) -> RunningChild {
     let mut cmd = tokio::process::Command::new("sh");
     cmd.arg("-c").arg(script);
     // `let _` off Linux — the tag only matters to the Linux orphan
     // sweep, which attributes this session's escapees by marker value.
     let _launch_tag = apply_unix_process_group_tokio(&mut cmd);
+    #[cfg(target_os = "linux")]
+    let cgroup = use_cgroup
+        .then(|| LifetimeCgroup::create_with_writer("test"))
+        .flatten()
+        .map(|(cg, writer)| {
+            cg.attach_join_tokio(&mut cmd, writer, false);
+            cg
+        });
+    #[cfg(not(target_os = "linux"))]
+    let _ = use_cgroup;
     let child = cmd.spawn().expect("spawn sh");
     let pgid = child.id().unwrap_or(0);
     // Mirror the production spawn path: a supervised leader is
@@ -15,6 +29,7 @@ fn spawn_sh(script: &str) -> RunningChild {
     RunningChild {
         stdin: None,
         stdout: None,
+        stdout_cutoff: None,
         unotify_listener: None,
         inner: RunningChildInner::Tokio(Box::new(child)),
         pgid,
@@ -25,15 +40,181 @@ fn spawn_sh(script: &str) -> RunningChild {
         #[cfg(unix)]
         post_exit_sweep_second: None,
         #[cfg(target_os = "linux")]
-        lifetime_cgroup: LifetimeCgroup::try_adopt("test", pgid),
+        lifetime_cgroup: cgroup.filter(|cg| cg.member(pgid)),
         #[cfg(target_os = "linux")]
         namespaced: None,
         #[cfg(target_os = "linux")]
         namespaced_report: None,
         #[cfg(target_os = "linux")]
-        namespaced_lifetime_boundary: false,
+        namespaced_lifetime_boundary: None,
+        #[cfg(target_os = "linux")]
+        guest_pid_namespace: None,
         #[cfg(target_os = "macos")]
         _tmpdir: None,
+    }
+}
+
+/// Run each case as PID 1 in a fresh namespace. The leader exits before
+/// teardown; its detached worker is already adopted by the runner. Assert
+/// the worker's removal before the runner exits (kernel namespace shutdown
+/// would otherwise conceal a missed cleanup).
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn guest_pid1_collects_adopted_workers() {
+    use crate::warden::guest_pid_namespace::GuestPidNamespace;
+    const CASE: &str = "MCP_WRIT_TEST_GUEST_PID1_CASE";
+    if let Some(case) = std::env::var_os(CASE) {
+        let mut existing = std::process::Command::new("true").spawn().unwrap();
+        assert!(
+            GuestPidNamespace::claim(None).is_err(),
+            "an existing child belongs to its original waiter"
+        );
+        assert!(existing.wait().unwrap().success());
+        let held = std::sync::Arc::new(crate::verifier::hash::SpawnPin::for_test(
+            tempfile::tempfile().unwrap(),
+        ));
+        let pin = std::sync::Arc::downgrade(&held);
+        let mut boundary =
+            GuestPidNamespace::claim(Some(held)).expect("kernel-verified guest PID 1");
+        assert!(
+            GuestPidNamespace::claim(None).is_err(),
+            "a second launch cannot share this namespace"
+        );
+        if case == "expired" {
+            let mut child = std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap();
+            boundary.finish_before(std::time::Instant::now());
+            assert!(child.try_wait().unwrap().is_none());
+            child.kill().unwrap();
+            child.wait().unwrap();
+            drop(boundary);
+            assert!(
+                pin.upgrade().is_some(),
+                "the timed-out owner must leave its pin with PID 1"
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // Pass the scratch path as positional data; the fixture creates it
+        // through a private tempdir and uses no external filesystem paths.
+        let pid_path = dir.path().join("worker.pid");
+        let path = pid_path.to_str().unwrap().replace('\'', "'\\''");
+        let mut child = spawn_sh_with_cgroup(
+            &format!(
+                "env -i PATH=/usr/bin:/bin setsid sh -c 'echo $$ > \"$1\"; exec sleep 30' sh '{path}' \
+                 </dev/null >/dev/null 2>&1 & exit 23"
+            ),
+            false,
+        );
+        child.guest_pid_namespace = Some(boundary);
+        let pid = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Ok(pid) = std::fs::read_to_string(&pid_path)
+                    && let Ok(pid) = pid.trim().parse::<u32>()
+                    && let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status"))
+                    && status.lines().any(|line| line == "PPid:\t1")
+                {
+                    break pid;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("expected live worker adopted by namespace PID 1");
+        if case == "natural" {
+            let NaturalExit::Exited(status) = child.wait_for_natural_exit().await else {
+                panic!("lost guest supervision");
+            };
+            assert_eq!(status.unwrap().code(), Some(23));
+        } else if case == "poll" || case == "resume" {
+            if case == "resume" {
+                // Cancel the collector just after the leader has been reaped.
+                // The still-live adoptee makes the first collection poll yield.
+                let RunningChildInner::Tokio(leader) = &mut child.inner;
+                assert_eq!(leader.wait().await.unwrap().code(), Some(23));
+                child.reaped = true;
+                tokio::select! {
+                    biased;
+                    _ = child.wait_for_natural_exit() => panic!("returned before collecting the worker"),
+                    _ = std::future::ready(()) => {}
+                }
+            }
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    assert_eq!(status.code(), Some(23));
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        } else {
+            assert_eq!(case, "drop");
+            drop(child);
+        }
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}"))
+                .try_exists()
+                .unwrap(),
+            "adopted worker still present before namespace shutdown"
+        );
+        return;
+    }
+
+    let flags = [
+        "--user",
+        "--map-root-user",
+        "--pid",
+        "--fork",
+        "--mount-proc",
+    ];
+    let probe = std::process::Command::new("unshare")
+        .env("LC_ALL", "C")
+        .args(flags)
+        .arg("true")
+        .output();
+    let probe = match probe {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            crate::testutil::skip_unless_required("unshare utility unavailable");
+            return;
+        }
+        other => other.expect("run private PID namespace prerequisite"),
+    };
+    if !probe.status.success() {
+        let error = String::from_utf8_lossy(&probe.stderr);
+        if error.contains("Operation not permitted") || error.contains("No space left on device") {
+            crate::testutil::skip_unless_required(&format!(
+                "private PID namespace unavailable: {error}"
+            ));
+            return;
+        }
+        panic!("private PID namespace prerequisite failed: {error}");
+    }
+    let exe = std::env::current_exe().unwrap();
+    let test = "warden::child::tests::guest_pid1_collects_adopted_workers";
+    for case in ["natural", "poll", "resume", "drop", "expired"] {
+        // A missing kill must fail well before the fixture's own sleep ends.
+        // On timeout unshare's parent-death signal also tears down the trial.
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            tokio::process::Command::new("unshare")
+                .args(flags)
+                .arg("--kill-child=KILL")
+                .arg(&exe)
+                .args(["--exact", test, "--nocapture"])
+                .env(CASE, case)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .expect("guest left an adopted worker alive")
+        .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{case}: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }
 
@@ -56,6 +237,10 @@ async fn natural_exit(child: &mut RunningChild) -> std::process::ExitStatus {
 async fn group_signaling_stops_after_natural_exit() {
     let mut child = spawn_sh("exit 0");
     natural_exit(&mut child).await;
+    tokio::time::timeout(std::time::Duration::from_secs(2), child.kill())
+        .await
+        .expect("kill must finish after the leader was reaped")
+        .expect("repeated teardown");
     assert!(child.process_group_id().is_none());
     assert_eq!(
         child.signal(libc::SIGTERM).unwrap_err().kind(),
@@ -74,11 +259,59 @@ async fn group_signaling_stops_after_try_wait() {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     };
     assert!(status.success());
+    tokio::time::timeout(std::time::Duration::from_secs(2), child.kill())
+        .await
+        .expect("kill must finish after try_wait reaped the leader")
+        .expect("repeated teardown");
     assert!(child.process_group_id().is_none());
     assert_eq!(
         child.signal(libc::SIGTERM).unwrap_err().kind(),
         std::io::ErrorKind::NotFound
     );
+}
+
+#[tokio::test]
+async fn settling_an_exited_leader_waits_for_its_sweep() {
+    let mut child = spawn_sh_with_cgroup("exit 23", false);
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let run = child.sweep_coordinator.start(
+        move || {
+            let _ = gate.recv();
+        },
+        false,
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some(sweep) = child.polled_exit_sweep() {
+                // Cancel a subscribed waiter as a signal or deadline could.
+                tokio::select! {
+                    biased;
+                    _ = sweep => panic!("sweep must still be pending"),
+                    _ = std::future::ready(()) => {}
+                }
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("leader did not exit");
+    assert!(child.try_wait().unwrap().is_none());
+    assert!(!run.is_done());
+    release.send(()).unwrap();
+    let status = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        child.polled_exit_sweep().unwrap().await;
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            child.polled_exit_sweep().unwrap().await;
+        }
+    })
+    .await
+    .expect("released descendant sweep did not complete");
+    assert_eq!(status.code(), Some(23));
+    assert!(child.polled_exit_sweep().is_none());
 }
 
 /// While the leader is still alive the group must stay signalable —

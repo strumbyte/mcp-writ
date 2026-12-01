@@ -15,10 +15,10 @@ mod spawn;
 mod verify;
 
 #[doc(hidden)]
-pub use cleanup::wait_for_deferred_cleanups;
+pub use cleanup::{wait_for_deferred_cleanups, wait_for_retained_pins};
 pub use error::{LaunchError, LaunchErrorKind};
 
-use cleanup::{defer_child_cleanup, reaped_within_grace, register_cleanup};
+use cleanup::{finish_or_defer, register_cleanup};
 use prepared::PreparedLaunch;
 
 /// The binary a launch's records are emitted by. Selects both the
@@ -143,9 +143,9 @@ pub struct Launched {
 }
 
 /// Post-spawn resources a session holds but never reads: dropping them
-/// releases the guarantee they carry, so they live exactly as long as
-/// `Launched` and are reclaimed with it. The single owner of the
-/// spawn-boundary pins — no other handle may outlive the session.
+/// releases their guarantee. A verified guest PID 1 also holds the spawn
+/// pin so cancellation during a launch retains it through namespace teardown.
+#[derive(Default)]
 pub struct SessionKeeps {
     /// The verified workload objects (executable + any payload-bound
     /// entrypoint script), held open for the session. On Windows the
@@ -155,7 +155,7 @@ pub struct SessionKeeps {
     /// what keeps that path naming the verified object; dropping it at
     /// spawn-return reopens the replace window. On Unix the held
     /// handles remain the identity anchors `verify_spawn_path` checked.
-    _spawn_pin: Option<hash::SpawnPin>,
+    _spawn_pin: Option<std::sync::Arc<hash::SpawnPin>>,
     /// Non-Linux Unix: the exec plan's exe spelling is the staged
     /// copy's path — it must resolve at the child's `execve`, which
     /// runs after `spawn()` returns on the fork+pre_exec path, so the
@@ -179,6 +179,15 @@ impl SessionKeeps {
     }
 }
 
+#[cfg(any(target_os = "linux", windows))]
+pub(super) async fn drain_unconfirmed_child(
+    child: RunningChild,
+    keeps: SessionKeeps,
+) -> Result<(), String> {
+    cleanup::defer_child_cleanup(register_cleanup(), Box::new(child), Box::new(keeps));
+    wait_for_deferred_cleanups().await
+}
+
 impl Launched {
     /// Kill the running child, abort the Auditor relay, and close the
     /// audit bracket under `outcome` — the shared post-launch abort for
@@ -194,34 +203,24 @@ impl Launched {
         // into an independent owner before its first await; awaiting that
         // owner is only a convenience for the uncancelled caller.
         let audit_logger = audit_logger.clone();
+        let cleanup_registration = register_cleanup();
         let teardown = tokio::spawn(async move {
-            let mut child = self.child;
-            // `reason` records `killed` only once the reap is confirmed — a
-            // timed-out or failed kill leaves Drop's best-effort `start_kill`
-            // and the bracket cannot claim a dead workload that may still
-            // run.
-            let cleanup_registration = register_cleanup();
-            let reaped =
-                reaped_within_grace(&mut child, self.keeps.requires_confirmed_descendants()).await;
-            if reaped {
-                drop(child);
-                cleanup_registration.complete();
-            } else {
-                defer_child_cleanup(cleanup_registration, Box::new(child), Box::new(self.keeps));
-            }
+            let (reaped, released) =
+                finish_or_defer(Box::new(self.child), Box::new(self.keeps)).await;
             self.auditor_handle.abort();
             // Await the aborted task — `abort()` only schedules the stop,
             // and the audit bracket below must not close while the relay
             // could still emit session events into it. An already-finished
             // task resolves immediately with its own result.
             let _ = self.auditor_handle.await;
-            let _ = crate::runtime::lifecycle::teardown(
+            let audit = crate::runtime::lifecycle::teardown(
                 &audit_logger,
                 &self.session_audit,
                 if reaped { "killed" } else { "kill_unconfirmed" },
                 &outcome,
             )
             .await;
+            cleanup_registration.complete(reaped, released.and(audit.map_err(|e| e.to_string())));
         });
         let _ = teardown.await;
     }

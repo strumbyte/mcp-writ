@@ -114,6 +114,38 @@ fn sandbox_backend_matches_platform_dispatch() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn only_the_guest_emitter_can_claim_pid1_on_legacy_dispatch() {
+    let logger = AuditLogger::to_tracing();
+    for (component, guest) in [(Emitter::Guest, true), (Emitter::Host, false)] {
+        let mut policy = Policy::default();
+        policy.sandbox.require_lifetime_boundary = true;
+        let prepared = PreparedLaunch::new(
+            LaunchConfig {
+                argv: vec!["/bin/true".to_owned()],
+                policy,
+                fail_on: FailOn::None,
+                dry_run: false,
+                skip_sandbox: false,
+                skip_reason: None,
+                spawned_log_label: "test",
+                policy_context: None,
+                launch_id: None,
+                workload_tmpdir: None,
+                windows_mechanism: None,
+                linux_mechanism: None,
+                dns_upstream: None,
+                component,
+                max_frame_bytes: crate::framing::DEFAULT_MAX_FRAME_BYTES,
+            },
+            &logger,
+        );
+        assert!(!prepared.has_hashes);
+        assert_eq!(prepared.warden.guest_entrypoint, guest);
+    }
+}
+
 /// PR-26 — the legacy dispatch (`linux_mechanism: None`, the
 /// in-guest runner's contract) must refuse a UDP-covered allow
 /// under deny-all before spawn: the native route's socket pin

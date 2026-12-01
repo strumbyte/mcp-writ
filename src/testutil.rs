@@ -34,6 +34,42 @@ pub(crate) fn real_tempdir() -> std::io::Result<tempfile::TempDir> {
     tempfile::Builder::new().tempdir_in(real_temp_base())
 }
 
+/// A real schema file must be outside the caller's cwd for traversal
+/// tests. A checkout-local TMPDIR instead needs a sibling of the checkout.
+pub(crate) fn tempdir_outside_cwd() -> tempfile::TempDir {
+    let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+    let temp = std::env::temp_dir().canonicalize().unwrap(); // nosemgrep: rust.lang.security.temp-dir.temp-dir
+    let base = if temp.starts_with(&cwd) {
+        cwd.parent().expect("fixture needs a location outside cwd")
+    } else {
+        &temp
+    };
+    tempfile::Builder::new()
+        .prefix("mcp-writ-schema-")
+        .tempdir_in(base)
+        .expect("create an out-of-tree schema fixture")
+}
+
+#[cfg(windows)]
+pub(crate) fn compile_windows_fixture(source: &str, output: &std::path::Path) {
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(source);
+    let build =
+        std::process::Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+            .arg("--edition=2021")
+            .arg(source)
+            .arg("-o")
+            .arg(output)
+            .output()
+            .expect("compile Windows fixture");
+    assert!(
+        build.status.success(),
+        "compile Windows fixture: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+}
+
 /// Report a skipped test — `SKIP:` on stderr, like
 /// `tests/common::skip_e2e_test` — or fail it outright when the
 /// verification job marks unexecuted tests as failures

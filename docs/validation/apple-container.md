@@ -386,6 +386,17 @@ Product-path evidence: the `run_image_apple_*` legs of
 `apple_container_vm_e2e.rs` (10 tests total on this host), the
 `plan` run and the run-log rows in `docs/test-matrix.md`.
 
+**RF09 product startup.** The product creates a stopped unit, verifies the
+authorized image digest, then runs `container start -a -i`. It keeps the
+unit record until explicit removal so `container inspect` can confirm a
+running init process or a recorded start date after a fast exit. The session
+relays the workload's output and exit status and removes the unit by its
+verified identity. Cancellation hands removal to a worker that survives
+shutdown of the caller's async runtime. If the host product receives SIGKILL
+before removal, a stopped unit record can persist. Use `container inspect`
+to check the recorded unit ID and `container rm <unit-id>` to remove it.
+The raw `container run` validation still uses `--rm`.
+
 ## Teardown (戻し方)
 
 All resources this validation created are stopped or deleted; macOS

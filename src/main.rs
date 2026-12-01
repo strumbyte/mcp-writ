@@ -47,15 +47,18 @@ async fn real_main() {
             mcp_writ::commands::plan::run_plan(a).await;
         }
         Ok(CliOutput::RunImage(a)) => {
-            match mcp_writ::container::runner::run_image(&RunImageOptions::from(a)).await {
+            let code = match mcp_writ::container::runner::run_image(&RunImageOptions::from(a)).await
+            {
                 // A workload that ran to an outcome exits with its own
                 // code — the same value the launch report records.
-                Ok(code) => std::process::exit(code),
+                Ok(code) => code,
                 Err(e) => {
                     eprintln!("Error: {e}");
-                    std::process::exit(1);
+                    1
                 }
-            }
+            };
+            mcp_writ::container::backends::oci::wait_for_pending_unit_removals();
+            std::process::exit(code);
         }
         Ok(CliOutput::WrapImage(a)) => {
             match mcp_writ::container::wrap::wrap_image(&WrapOptions::from(a)).await {
@@ -583,6 +586,7 @@ async fn real_main() {
         if let Err(e) = mcp_writ::runtime::launch::wait_for_deferred_cleanups().await {
             eprintln!("cleanup drain failed: {e}");
         }
+        mcp_writ::runtime::launch::wait_for_retained_pins().await;
         std::process::exit(1);
     }
     let report_target = args
@@ -599,21 +603,21 @@ async fn real_main() {
     // path. The binding is a per-binary opt-in ahead of the shared wait
     // loop, not part of it: a command that never asks for rotation keeps
     // USR1's default terminate disposition. The listener is detached —
-    // every `wait_for_shutdown` exit arm ends in `std::process::exit`,
-    // which reaps it.
+    // process exit ends it after the session releases its resources.
     #[cfg(unix)]
     mcp_writ::runtime::wait::spawn_audit_reopen_listener(&audit_logger, &launched.session_audit);
 
     // 7. Wait for child exit, auditor completion, or SIGINT. The wait
     //    loop closes the audit bracket (server.disconnected →
     //    session.ended → guard.stopped) on every exit path.
-    mcp_writ::runtime::wait::wait_for_shutdown(
+    mcp_writ::runtime::wait::wait_for_session_shutdown(
         mcp_writ::runtime::wait::ShutdownPolicy::Host,
         launched.child,
         launched.auditor_handle,
         audit_logger,
         launched.session_audit,
         report_target,
+        launched.keeps,
     )
     .await
 }

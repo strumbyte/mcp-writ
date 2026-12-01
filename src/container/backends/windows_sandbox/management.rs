@@ -11,8 +11,9 @@ const OUTPUT_CAP: u64 = 64 * 1024;
 
 /// The `wsb.exe` management CLI resolved to a *bound* trusted path —
 /// the fixture override, `System32`, then the Windows Sandbox Store
-/// package's `InstallLocation` (queried through System32 PowerShell,
-/// bounded). Never PATH: a shadow `wsb.exe` found through
+/// package registered for this user. Older package layouts still use
+/// the bounded System32 PowerShell lookup and full ACL checks. Never
+/// PATH: a shadow `wsb.exe` found through
 /// caller-mutable search order would drive environment start/stop with
 /// the launcher's host authority before any sandbox exists. The
 /// returned [`BoundDriver`] pins the validated object's file identity —
@@ -37,6 +38,20 @@ pub(super) async fn cli() -> Result<crate::trusted_path::BoundDriver, String> {
     if let Some(bound) = crate::trusted_path::system32_exe("wsb.exe") {
         return Ok(bound);
     }
+    #[cfg(windows)]
+    if let Some((install_dir, full_name)) = super::store_package::installed().await? {
+        let exe = install_dir.join("wsb.exe");
+        // Ordinary admin provenance also covers installations on other
+        // volumes. Only a signed registration for the official family can
+        // supply the alternative proof at the system package store.
+        return crate::trusted_path::bind_driver(&exe, trust).or_else(|acl_error| {
+            crate::trusted_path::bind_wsb_store_driver(&install_dir, &full_name).map_err(
+                |store_error| {
+                    format!("wsb.exe package binding: {store_error} (ACL check: {acl_error})")
+                },
+            )
+        });
+    }
     let Some(ps) = crate::trusted_path::system32_exe("WindowsPowerShell/v1.0/powershell.exe")
     else {
         return Err(
@@ -51,8 +66,10 @@ pub(super) async fn cli() -> Result<crate::trusted_path::BoundDriver, String> {
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            "(Get-AppxPackage -Name 'Microsoft.WindowsSandbox*' | Select-Object \
-             -First 1).InstallLocation",
+            &format!(
+                "({}).InstallLocation",
+                crate::container::windows_probe::WSB_STORE_PACKAGE_QUERY
+            ),
         ],
     )
     .await;

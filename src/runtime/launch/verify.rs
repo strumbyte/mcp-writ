@@ -188,7 +188,7 @@ impl<'a> PreparedLaunch<'a> {
             entrypoint_mount_handoff,
             Some(&mut verified),
         ) {
-            Ok(pin) => self.spawn_pin = Some(pin),
+            Ok(pin) => self.spawn_pin = Some(std::sync::Arc::new(pin)),
             Err(source) => {
                 let detail = format!("supply chain verification failed at spawn: {source}");
                 let report = self.fail.fail(

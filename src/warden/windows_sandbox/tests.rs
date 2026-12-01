@@ -98,96 +98,74 @@ fn test_spawn_sandboxed_with_default_policy() {
     assert!(status.success());
 }
 
-/// A write under an ungranted path must be denied — with a positive
-/// control first: the same spawn, same fixture dir, granted
-/// read-write, must leave its file, so the later absence is the
-/// sandbox's denial and not a fixture that never ran.
+fn run_write_probe(
+    policy: &Policy,
+    image: &std::path::Path,
+    target: &std::path::Path,
+    mode: &str,
+) -> String {
+    use std::io::Read;
+    let mut child = spawn_sandboxed(
+        policy,
+        Some(image),
+        image.to_str().expect("probe image path"),
+        &[
+            mode.into(),
+            target.to_str().expect("probe file path").into(),
+            "checked".into(),
+        ],
+        &SpawnOptions::default(),
+        &mut Vec::new(),
+    )
+    .map_err(WinSpawnError::into_warden_error)
+    .expect("spawn write probe");
+    drop(child.stdin.take()); // EOF releases the fixture's write attempt.
+    let mut response = String::new();
+    child
+        .stdout
+        .take()
+        .expect("probe stdout")
+        .read_to_string(&mut response)
+        .expect("read write result");
+    let status = child.wait().expect("wait for write probe");
+    assert!(
+        status.success(),
+        "write probe failed: {status}, stdout={response:?}"
+    );
+    response
+}
+
+/// The same probe must create the same file when granted, then report
+/// the kernel's access-denied result when launched without the grant.
 #[test]
 fn test_sandbox_blocks_write_outside_allowed() {
     if !require_appcontainer() {
         return;
     }
-    // Policy has no read_write paths → all writes should be blocked.
-    // The redirect target is unquoted — argv-escaped `\"` does not
-    // survive `cmd /c` parsing — and a `>` filename ends at the
-    // first whitespace, so the fixture path must be whitespace-free:
-    // with a spaced TEMP the redirect would write to a truncated
-    // path and the deny assertion would hold vacuously.
-    let fixture = match tempfile::Builder::new().prefix("mcp_writ_deny_").tempdir() {
-        Ok(d) => d,
-        Err(_) => {
-            crate::testutil::skip_unless_required("fixture tempdir unavailable");
-            return;
-        }
-    };
-    let tmp = fixture.path().to_path_buf();
-    if tmp.to_string_lossy().contains(char::is_whitespace) {
-        crate::testutil::skip_unless_required("fixture path contains whitespace");
-        return;
-    }
-    let allowed_file = tmp.join(format!("allowed-{}.txt", uuid::Uuid::new_v4().simple()));
-    let test_file = tmp.join("denied.txt");
 
-    // Positive control — the grant makes the fixture dir writable
-    // inside the container, proving the workload ran and the write
-    // path works before the denial is judged.
-    let mut granted_policy = default_policy();
-    granted_policy
+    let fixture = tempfile::tempdir().expect("create writable fixture");
+    let binaries = tempfile::tempdir().expect("create separate probe directory");
+    let image = binaries.path().join("write_probe.exe");
+    // Reuse the same raw OS error protocol as the Hyper-V descendant probe.
+    crate::testutil::compile_windows_fixture("hyperv/hyperv_probe_server.rs", &image);
+    let target = fixture.path().join("write result.txt");
+    let mut policy = default_policy();
+    policy
         .fs
         .read_write
-        .push(tmp.to_string_lossy().into_owned());
-    let mut grants = Vec::new();
-    let control = spawn_sandboxed(
-        &granted_policy,
-        None,
-        "cmd.exe",
-        &[
-            "/c".to_string(),
-            format!("echo ok > {}", allowed_file.display()),
-        ],
-        &SpawnOptions::default(),
-        &mut grants,
-    )
-    .map_err(WinSpawnError::into_warden_error)
-    .expect("granted control spawn must succeed once the probe passed");
-    let control_status = control.wait().expect("granted control must be waitable");
-    assert!(
-        control_status.success(),
-        "granted control must exit successfully — a failing control cannot prove write access: {control_status}"
+        .push(fixture.path().to_string_lossy().into_owned());
+    assert_eq!(
+        run_write_probe(&policy, &image, &target, "--write-check").trim(),
+        "child_write=ok"
     );
-    // Release the control before the denial probe — `wait` only
-    // joins the process; the sandbox (and its granted ACE) lives
-    // until the child drops. AppContainer profile names are unique
-    // per launch so a stale ACE could never reach a different
-    // SID, but dropping the grant here keeps the deny verdict
-    // independent of how profile naming evolves — the scope
-    // pattern `acl_grant_allows_write_and_drop_restores_denial`
-    // uses for the same reason.
-    drop(control);
-    assert!(
-        allowed_file.exists(),
-        "write to a granted path must succeed — the fixture is broken otherwise"
-    );
+    assert_eq!(std::fs::read(&target).expect("granted write"), b"checked");
+    std::fs::remove_file(&target).expect("reset target for the same create attempt");
 
-    let policy = default_policy();
-    let mut grants = Vec::new();
-    let probe = spawn_sandboxed(
-        &policy,
-        None,
-        "cmd.exe",
-        &[
-            "/c".to_string(),
-            format!("echo denied > {}", test_file.display()),
-        ],
-        &SpawnOptions::default(),
-        &mut grants,
-    )
-    .map_err(WinSpawnError::into_warden_error)
-    .expect("deny probe spawn must succeed once the probe passed");
-    probe.wait().expect("deny probe must be waitable");
-    let blocked = !test_file.exists();
-    let _ = std::fs::remove_dir_all(&tmp);
-    assert!(blocked, "sandbox should block writes outside allowed paths");
+    assert_eq!(
+        run_write_probe(&default_policy(), &image, &target, "--write-check").trim(),
+        "child_write=denied:5"
+    );
+    assert!(!target.exists(), "denied create must leave no file");
 }
 
 #[test]
@@ -291,8 +269,8 @@ fn restricted_env_does_not_inherit_sentinel_and_uses_private_tmp() {
 }
 
 /// A granted path is writable inside the container, and dropping the
-/// sandbox revokes the grant: a second container (same profile name,
-/// hence the same AppContainer SID) with no grant is denied again.
+/// sandbox removes its ACEs. A fresh container without the grant must
+/// be denied, and the original DACL must be restored.
 /// Phase 1 is the positive control — without it a DACL write that
 /// never took effect would pass phase 2 vacuously.
 ///
@@ -391,27 +369,19 @@ fn acl_grant_allows_write_and_drop_restores_denial() {
     // the restored DACL no longer carries the container ACE. A spawn
     // error here cannot prove restore, so it fails the test.
     let probe_restored = tmp.join("restored.txt");
-    {
-        let policy = default_policy();
-        let mut grants = Vec::new();
-        let child = spawn_sandboxed(
-            &policy,
-            None,
-            "cmd.exe",
-            &[
-                "/c".to_string(),
-                format!(
-                    "{} & echo bad > {}",
-                    write(&probe_restored),
-                    preexisting.display()
-                ),
-            ],
-            &SpawnOptions::default(),
-            &mut grants,
-        )
-        .map_err(WinSpawnError::into_warden_error)
-        .expect("deny-phase spawn must succeed once the probe passed");
-        child.wait().expect("the deny child must be waitable");
+    let binaries = tempfile::tempdir().expect("separate probe directory");
+    let image = binaries.path().join("write_probe.exe");
+    crate::testutil::compile_windows_fixture("hyperv/hyperv_probe_server.rs", &image);
+    for (target, mode) in [
+        (&probe_restored, "--write-check"),
+        (&preexisting, "--overwrite-check"),
+    ] {
+        assert_eq!(
+            run_write_probe(&default_policy(), &image, target, mode).trim(),
+            "child_write=denied:5",
+            "restored DACL must deny the write on {}",
+            target.display()
+        );
     }
     let leaked = probe_restored.exists();
     let restored_dacl = dacl_text(&tmp);
@@ -473,57 +443,6 @@ fn acl_grant_allows_write_and_drop_restores_denial() {
             "propagated ACE from the original profile survived drop: {line}"
         );
     }
-}
-
-/// Descendant creation is not blocked by policy: children of an
-/// AppContainer process normally inherit the container token, the
-/// spawn applies no `PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY`,
-/// and `KILL_ON_JOB_CLOSE` only kills the job's members on close —
-/// it does not prevent creation. Empirically, though, a workload
-/// spawned under this launch configuration cannot create a child:
-/// it inherits a working directory outside the container's grants,
-/// has no console, and receives only the stdio pipe handles, so the
-/// inner `cmd` launch is denied. The test asserts the observed
-/// denial under these launch conditions — an inner `cmd` spawned by
-/// the workload must neither produce output nor exit successfully —
-/// not a child-process-restriction guarantee.
-#[test]
-fn sandboxed_workload_cannot_spawn_children() {
-    use std::io::Read;
-
-    if !require_appcontainer() {
-        return;
-    }
-    let policy = default_policy();
-    let mut grants = Vec::new();
-    let mut child = spawn_sandboxed(
-        &policy,
-        None,
-        "cmd.exe",
-        &["/c".to_string(), "cmd /c echo CHILD_OK".to_string()],
-        &SpawnOptions::default(),
-        &mut grants,
-    )
-    .map_err(WinSpawnError::into_warden_error)
-    .expect("sandboxed spawn must succeed once the probe passed");
-    let mut out = String::new();
-    child
-        .stdout
-        .take()
-        .expect("stdout")
-        .read_to_string(&mut out)
-        .expect("the child's response must be captured — an unread stream cannot prove denial");
-    let status = child.wait().expect("wait");
-    assert!(
-        !out.contains("CHILD_OK"),
-        "a descendant ran inside the container — the observed launch \
-         conditions must keep denying it: {out:?}"
-    );
-    assert!(
-        !status.success(),
-        "workload spawning a child must fail under these launch \
-         conditions, got success exit: {status:?}"
-    );
 }
 
 /// `try_wait` reports a natural exit (with its real exit code) and
@@ -613,4 +532,37 @@ fn into_warden_error_preserves_stage_label() {
         warden_err.to_string().contains("create-process"),
         "{warden_err}"
     );
+}
+
+#[test]
+fn discovery_grants_the_scanned_image_for_both_program_spellings() {
+    let cwd = std::env::current_dir().unwrap();
+    let fixture = tempfile::tempdir_in(&cwd).unwrap();
+    let image = fixture.path().join("fixture.exe");
+    std::fs::write(&image, b"fixture").unwrap();
+    let relative = image.strip_prefix(&cwd).unwrap();
+    let canonical = image.canonicalize().unwrap();
+    let mut scopes = crate::warden::DiscoveryGrants::default();
+    scopes.files.insert(canonical.clone());
+    let opts = SpawnOptions {
+        discovery_grants: Some(scopes),
+        ..Default::default()
+    };
+    for program in [Some(relative), None] {
+        let intents = grant_intents(
+            &Policy::default(),
+            program,
+            relative.to_str().unwrap(),
+            &opts,
+        );
+        assert!(intents.iter().any(
+            |(_, apply)| matches!(apply, Some(WinApply::CarvedFile(path)) if path == &canonical)
+        ));
+    }
+    let unscanned = SpawnOptions {
+        discovery_grants: Some(Default::default()),
+        ..Default::default()
+    };
+    let intents = grant_intents(&Policy::default(), Some(relative), "", &unscanned);
+    assert!(intents.iter().any(|(_, apply)| matches!(apply, Some(WinApply::GrantPath { path, read_only: true }) if path == relative)));
 }

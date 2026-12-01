@@ -498,6 +498,41 @@ fn test_symlinked_allow_covers_denied_real_child() {
     ));
 }
 
+#[test]
+fn discovery_read_dir_lists_empty_directories_and_preserves_exact_file_access() {
+    if kernel_abi() < 4 {
+        crate::testutil::skip_unless_required("Landlock ABI 4 is unavailable");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let empty = root.join("empty");
+    let file = root.join("module");
+    let sibling = root.join("other");
+    std::fs::create_dir(&empty).unwrap();
+    std::fs::write(&file, b"module").unwrap();
+    std::fs::write(&sibling, b"other").unwrap();
+    let mut policy = Policy::default();
+    policy.fs.read_only = vec![file.to_str().unwrap().to_owned()];
+    let mut scopes = crate::warden::DiscoveryGrants::default();
+    scopes.directories.extend([root.clone(), empty.clone()]);
+    scopes.files.insert(file.clone());
+    let build = create_landlock_ruleset_for_launch(&policy, Some(&scopes)).unwrap();
+    // Apply only to this fresh thread; the test thread retains cleanup access.
+    std::thread::spawn(move || {
+        enforcement_gate(&restrict_self_observed(build.ruleset).unwrap(), false).unwrap();
+        assert_eq!(std::fs::read_dir(root).unwrap().count(), 3);
+        assert!(std::fs::read_dir(empty).unwrap().next().is_none());
+        assert_eq!(std::fs::read(file).unwrap(), b"module");
+        assert_eq!(
+            std::fs::read(sibling).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    })
+    .join()
+    .unwrap();
+}
+
 // -- PR-18 (D-2): `allow unix=` opt-ins ---------------------------------
 
 /// `unix="*"` supersedes a path-bound opt-in declared beside it: the

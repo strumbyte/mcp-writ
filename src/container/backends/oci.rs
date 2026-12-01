@@ -138,10 +138,12 @@ impl IsolationBackend for OciBackend {
             super::verify_share_pins(spec)?;
             let options = spec_run_options(spec);
             let option_refs: Vec<&str> = options.iter().map(String::as_str).collect();
+            let removal = UnitRemovalWorker::shared()?;
             let child = self.engine.run(image, &option_refs, true).await?;
             let mut handle = EngineRunHandle::attach(
                 child,
                 self.engine.clone(),
+                removal,
                 spec.unit_id_file.clone(),
                 spec.unit_name.clone(),
                 None,
@@ -283,6 +285,7 @@ pub(crate) struct EngineRunHandle {
     /// through the bound driver's identity re-verification rather than
     /// reopening a stale program spelling.
     engine: std::sync::Arc<dyn ContainerEngine>,
+    removal: &'static UnitRemovalWorker,
     cid_path: Option<PathBuf>,
     unit_id: Option<String>,
     /// The caller-generated `--name` — known before launch, so teardown
@@ -311,6 +314,7 @@ impl EngineRunHandle {
     pub(crate) async fn attach(
         child: tokio::process::Child,
         engine: std::sync::Arc<dyn ContainerEngine>,
+        removal: &'static UnitRemovalWorker,
         cid_path: Option<PathBuf>,
         unit_name: Option<String>,
         verified_unit_id: Option<String>,
@@ -319,7 +323,10 @@ impl EngineRunHandle {
         let mut handle = Self {
             child,
             engine,
-            cid_path,
+            removal,
+            // An inspected id stays authoritative through cleanup, including
+            // if the substrate later rewrites or removes the cidfile.
+            cid_path: if verified { None } else { cid_path },
             unit_id: verified_unit_id,
             unit_name,
             graceful_signal: None,
@@ -339,6 +346,9 @@ impl EngineRunHandle {
     /// appears when the container is created, which races the spawn
     /// return. A substrate that never writes one yields `None`.
     async fn wait_for_unit_id(&mut self) {
+        if self.unit_id.is_some() {
+            return;
+        }
         let Some(path) = &self.cid_path else {
             return;
         };
@@ -367,6 +377,30 @@ impl EngineRunHandle {
         })
     }
 
+    /// A VM backend must verify the daemon-assigned id before exposing stdio.
+    /// The initial attach poll is only a fast path. Keep waiting while the
+    /// run client is alive, without closing its stdin during VM startup.
+    pub(super) async fn wait_for_live_unit_id(
+        &mut self,
+        deadline: tokio::time::Instant,
+    ) -> Option<String> {
+        loop {
+            if let Some(id) = self.recorded_unit_id() {
+                self.unit_id = Some(id.clone());
+                return Some(id);
+            }
+            if self.cid_path.is_none()
+                || tokio::time::Instant::now() >= deadline
+                || self.child.try_wait().ok()?.is_some()
+            {
+                self.unit_id = self.recorded_unit_id();
+                return self.unit_id.clone();
+            }
+            let next_poll = tokio::time::Instant::now() + std::time::Duration::from_millis(25);
+            tokio::time::sleep_until(next_poll.min(deadline)).await;
+        }
+    }
+
     /// The identity lifecycle commands name the unit by: the recorded
     /// substrate id when known, else the caller-generated `--name`.
     /// `kill`, `rm`, and `inspect` all resolve an owned name the same
@@ -380,47 +414,36 @@ impl EngineRunHandle {
     /// `rm` returning is not removal — a timed-out CLI keeps the
     /// deletion in flight, and an engine that accepted the request can
     /// still leave the unit resolvable. Removal is only confirmed once
-    /// `inspect` answers that the id does not exist; every engine this
-    /// handle wraps prints a not-found marker for an absent unit
-    /// (verified on wslc 3.0.1.0, where an unknown id answers
-    /// `WSLC_E_CONTAINER_NOT_FOUND`). Any other inspect outcome — the
-    /// unit still resolving, or a failure that cannot distinguish
-    /// absent from unreachable — leaves removal unconfirmed.
+    /// the engine confirms the id is absent. Most engines return an
+    /// explicit not-found marker. WSLC can return an empty inspect array
+    /// and localized stderr; a second query checks its stopped and
+    /// running units. An unreachable engine leaves removal unconfirmed.
     async fn confirm_removed(&self, id: &str) -> Result<(), BackendError> {
         let deadline = std::time::Instant::now() + REMOVAL_CONFIRM_TIMEOUT;
         loop {
-            let unconfirmed = match self.engine.driver_command() {
-                // A driver whose identity no longer verifies cannot
-                // answer inspect at all — the unit stays unconfirmed.
-                Err(e) => Some(format!("inspect failed to run: {e}")),
-                Ok(mut cmd) => {
-                    cmd.args(["inspect", id]);
-                    let inspect = crate::container::engine::bounded_cmd_output(&mut cmd, false);
-                    match tokio::time::timeout(INSPECT_TIMEOUT, inspect).await {
-                        // Only a not-found answer proves the unit is gone.
-                        Ok(Ok(out))
-                            if !out.status.success()
-                                && crate::container::common::inspect_error_is_absent(
-                                    &String::from_utf8_lossy(&out.stderr),
-                                ) =>
-                        {
-                            return Ok(());
-                        }
-                        Ok(Ok(out)) if !out.status.success() => {
-                            let stderr = String::from_utf8_lossy(&out.stderr);
-                            let stderr = stderr.trim();
-                            Some(if stderr.is_empty() {
-                                "inspect exited non-zero".to_string()
-                            } else {
-                                stderr.to_string()
-                            })
-                        }
-                        // Still resolvable — removal has not landed yet.
-                        Ok(Ok(_)) => None,
-                        Ok(Err(e)) => Some(format!("inspect failed to run: {e}")),
-                        Err(_) => Some("inspect timed out".to_string()),
+            let observation = if self.engine.name() == "wslc" {
+                let engine = self.engine.clone();
+                let id = id.to_owned();
+                let mut probe = tokio::task::spawn_blocking(move || {
+                    Self::wslc_unit_absent(&*engine, &id, deadline)
+                });
+                match tokio::time::timeout_at(deadline.into(), &mut probe).await {
+                    Ok(Ok(result)) => result,
+                    Ok(Err(e)) => Err(format!("inspect task failed: {e}")),
+                    Err(_) => {
+                        // Cancel if queued. An already-running probe closes both
+                        // pipes and reaps its CLI under the same absolute deadline.
+                        probe.abort();
+                        Err("inspect timed out".to_string())
                     }
                 }
+            } else {
+                self.inspect_absence(id).await
+            };
+            let unconfirmed = match observation {
+                Ok(true) => return Ok(()),
+                Ok(false) => None,
+                Err(msg) => Some(msg),
             };
             if std::time::Instant::now() >= deadline {
                 return Err(BackendError::CleanupFailed(match unconfirmed {
@@ -430,7 +453,46 @@ impl EngineRunHandle {
                     None => format!("container unit {id} still resolvable after `rm -f`"),
                 }));
             }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            tokio::time::sleep(
+                (deadline - std::time::Instant::now()).min(std::time::Duration::from_millis(50)),
+            )
+            .await;
+        }
+    }
+
+    async fn inspect_absence(&self, id: &str) -> Result<bool, String> {
+        match self.engine.driver_command() {
+            // A driver whose identity no longer verifies cannot
+            // answer inspect at all — the unit stays unconfirmed.
+            Err(e) => Err(format!("inspect failed to run: {e}")),
+            Ok(mut cmd) => {
+                cmd.args(["inspect", id]);
+                let inspect = crate::container::engine::bounded_cmd_output(&mut cmd, false);
+                match tokio::time::timeout(INSPECT_TIMEOUT, inspect).await {
+                    // Only a not-found answer proves the unit is gone.
+                    Ok(Ok(out))
+                        if !out.status.success()
+                            && crate::container::common::inspect_error_is_absent(
+                                &String::from_utf8_lossy(&out.stderr),
+                            ) =>
+                    {
+                        Ok(true)
+                    }
+                    Ok(Ok(out)) if !out.status.success() => {
+                        let stderr = String::from_utf8_lossy(&out.stderr);
+                        let stderr = stderr.trim();
+                        Err(if stderr.is_empty() {
+                            "inspect exited non-zero".to_string()
+                        } else {
+                            stderr.to_string()
+                        })
+                    }
+                    // Still resolvable — removal has not landed yet.
+                    Ok(Ok(_)) => Ok(false),
+                    Ok(Err(e)) => Err(format!("inspect failed to run: {e}")),
+                    Err(_) => Err("inspect timed out".to_string()),
+                }
+            }
         }
     }
 
@@ -464,8 +526,7 @@ impl EngineRunHandle {
                     return status.success();
                 }
                 Ok(None) if std::time::Instant::now() >= deadline => {
-                    let _ = inspect.kill();
-                    let _ = inspect.wait();
+                    crate::container::engine::kill_and_reap_by(inspect, deadline);
                     return false;
                 }
                 Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
@@ -479,48 +540,78 @@ impl EngineRunHandle {
     /// "still present" (conservative — the dropped handle reports the
     /// leak rather than claiming teardown).
     fn unit_resolvable_blocking(id: &str, engine: &dyn ContainerEngine) -> bool {
-        // An unverifiable or unspawnable driver proves nothing — the
-        // conservative answer is "still present".
-        let Ok(mut cmd) = engine.driver_std_command() else {
-            return true;
-        };
-        let Ok(mut inspect) = cmd
-            .args(["inspect", id])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-        else {
-            return true;
-        };
-        let deadline = std::time::Instant::now() + INSPECT_TIMEOUT;
-        loop {
-            match inspect.try_wait() {
-                Ok(Some(status)) => {
-                    if status.success() {
-                        return true;
-                    }
-                    // Only an explicit not-found answer proves absence —
-                    // any other failure leaves the unit's fate unknown.
-                    let absent = inspect
-                        .wait_with_output()
-                        .map(|o| {
-                            crate::container::common::inspect_error_is_absent(
-                                &String::from_utf8_lossy(&o.stderr),
-                            )
-                        })
-                        .unwrap_or(false);
-                    return !absent;
-                }
-                Ok(None) if std::time::Instant::now() >= deadline => {
-                    let _ = inspect.kill();
-                    let _ = inspect.wait();
-                    return true;
-                }
-                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
-                Err(_) => return true,
-            }
+        if engine.name() == "wslc" {
+            let deadline = std::time::Instant::now() + INSPECT_TIMEOUT;
+            return !Self::wslc_unit_absent(engine, id, deadline).unwrap_or(false);
         }
+        let deadline = std::time::Instant::now() + INSPECT_TIMEOUT;
+        let out = engine.driver_std_command().and_then(|cmd| {
+            crate::container::engine::removal_cli_output(cmd, &["inspect", id], deadline)
+        });
+        // Only a complete not-found answer proves absence. The worker must
+        // not wait for a descendant that inherited the inspection pipes.
+        !out.is_ok_and(|out| {
+            !out.status.success()
+                && crate::container::common::inspect_error_is_absent(&String::from_utf8_lossy(
+                    &out.stderr,
+                ))
+        })
+    }
+
+    /// WSLC 3.0.5 returns exit 1, an empty JSON array, and localized
+    /// diagnostics for an absent unit. Confirm the identity against a
+    /// separate inventory before accepting that ambiguous inspect result.
+    fn wslc_unit_absent(
+        engine: &dyn ContainerEngine,
+        id: &str,
+        deadline: std::time::Instant,
+    ) -> Result<bool, String> {
+        let cmd = engine.driver_std_command().map_err(|e| e.to_string())?;
+        let inspect_deadline = deadline.min(std::time::Instant::now() + INSPECT_TIMEOUT);
+        let out =
+            crate::container::engine::removal_cli_output(cmd, &["inspect", id], inspect_deadline)
+                .map_err(|e| format!("inspect failed: {e}"))?;
+        if out.status.success() {
+            return Ok(false);
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if crate::container::common::inspect_error_is_absent(&stderr) {
+            return Ok(true);
+        }
+        if out.status.code() != Some(1) || out.stdout.trim_ascii() != b"[]" {
+            return Err(format!("inspect exited {}: {}", out.status, stderr.trim()));
+        }
+        // The cidfile supplies a full ID; the other supported identity is
+        // the generated --name. Bound inventory size even on a busy session.
+        let filter = if id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit()) {
+            format!("id={id}")
+        } else if id.starts_with("mcp-writ-") {
+            format!("name={id}")
+        } else {
+            return Err("unknown unit identity".into());
+        };
+        let out = crate::container::engine::removal_cli_output(
+            engine.driver_std_command().map_err(|e| e.to_string())?,
+            &[
+                "list",
+                "--all",
+                "--no-trunc",
+                "--format",
+                "json",
+                "--filter",
+                &filter,
+            ],
+            deadline,
+        )
+        .map_err(|e| format!("inventory failed: {e}"))?;
+        if !out.status.success() || !out.stderr.trim_ascii().is_empty() {
+            return Err(format!(
+                "inventory exited {}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(std::str::from_utf8(&out.stdout).is_ok_and(|rows| wslc_inventory_omits(rows, id)))
     }
 }
 
@@ -543,7 +634,7 @@ impl IsolationHandle for EngineRunHandle {
         // A spec with no unit identity at all can never produce the
         // signal — refuse upfront; a cidfile-only spec still can (the
         // daemon may publish it inside this window), so it polls on.
-        if self.cid_path.is_none() && self.unit_name.is_none() {
+        if self.unit_id.is_none() && self.cid_path.is_none() && self.unit_name.is_none() {
             return Err(BackendError::LaunchFailed(
                 "container unit has no trackable identity — its mount cannot be proven resolved"
                     .into(),
@@ -670,22 +761,13 @@ impl IsolationHandle for EngineRunHandle {
     }
 }
 
-/// A dropped live handle still releases the unit — a session future
-/// cancelled mid-flight must not leave a container running. Blocking
-/// teardown is acceptable here: it is the last resort path, not the
-/// normal `cleanup` the driver runs. The wait is bounded — [`RM_TIMEOUT`]
-/// on the `rm` plus four [`INSPECT_TIMEOUT`]-capped probes, ~22s worst
-/// case — so a wedged engine CLI cannot pin the dropping thread
-/// indefinitely. The bound is still a long stall on an executor thread
-/// when a cancelled session future drops the handle inside async
-/// context; callers should let `cleanup` run first (it sets `cleaned`,
-/// making `Drop` return early) instead of relying on `Drop` there.
+/// Cancellation hands the bound engine and unit identity to a worker
+/// independent of the runtime which drove the session.
 impl Drop for EngineRunHandle {
     fn drop(&mut self) {
         if self.cleaned {
             return;
         }
-        self.cleaned = true;
         let _ = self.child.start_kill();
         // Recheck the cidfile once the client is stopped — the id can
         // land after launch's bounded poll; the caller-known `--name`
@@ -698,53 +780,189 @@ impl Drop for EngineRunHandle {
             );
         }
         if let Some(id) = id {
-            let mut rm = match self.engine.driver_std_command().and_then(|mut c| {
-                c.args(["rm", "-f", &id])
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null());
-                c.spawn()
-            }) {
-                Ok(rm) => rm,
-                // A failed bound-driver verification means the resolved
-                // executable no longer names the validated object — the
-                // unit leaks, but retrying through an unverified
-                // spelling would run a substituted binary instead.
-                Err(e) => {
-                    tracing::warn!(
-                        "container unit {id} teardown skipped — driver \
-                         command failed verification or spawn: {e}"
-                    );
-                    return;
-                }
-            };
-            let deadline = std::time::Instant::now() + RM_TIMEOUT;
-            loop {
-                match rm.try_wait() {
-                    Ok(Some(_)) | Err(_) => break,
-                    Ok(None) if std::time::Instant::now() >= deadline => {
-                        let _ = rm.kill();
-                        let _ = rm.wait();
-                        break;
-                    }
-                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
-                }
-            }
-            // `Drop` cannot propagate a failure — a still-resolvable
-            // unit is the resource leak the caller was trying to avoid,
-            // so surface it rather than claiming silent success.
-            for _ in 0..4 {
-                if !Self::unit_resolvable_blocking(&id, &*self.engine) {
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            tracing::warn!(
-                "container unit {id} still resolvable after `rm -f` — \
-                 teardown may have leaked an isolated unit"
-            );
+            self.removal.schedule(self.engine.clone(), id);
         }
     }
+}
+
+/// Process-owned queue: a cancelled owner can hand off its unit even
+/// during launch runtime shutdown. I/O runs outside the queue lock.
+pub(crate) struct UnitRemovalWorker {
+    jobs: std::sync::Mutex<std::collections::VecDeque<UnitRemoval>>,
+    ready: std::sync::Condvar,
+}
+
+static PENDING_REMOVALS: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+static REMOVALS_COMPLETE: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Includes jobs already dequeued by the worker and detached Apple creates
+/// that can still hand off a removal after their caller was cancelled.
+pub fn wait_for_pending_unit_removals() {
+    let count = PENDING_REMOVALS.lock().unwrap_or_else(|e| e.into_inner());
+    drop(
+        REMOVALS_COMPLETE
+            .wait_while(count, |n| *n != 0)
+            .unwrap_or_else(|e| e.into_inner()),
+    );
+}
+
+pub(super) struct PendingUnitRemoval(());
+
+impl PendingUnitRemoval {
+    pub(super) fn register() -> Self {
+        *PENDING_REMOVALS.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        Self(())
+    }
+}
+
+impl Drop for PendingUnitRemoval {
+    fn drop(&mut self) {
+        let mut count = PENDING_REMOVALS.lock().unwrap_or_else(|e| e.into_inner());
+        *count -= 1;
+        if *count == 0 {
+            REMOVALS_COMPLETE.notify_all();
+        }
+    }
+}
+
+struct UnitRemoval {
+    engine: std::sync::Arc<dyn ContainerEngine>,
+    id: String,
+    _pending: PendingUnitRemoval,
+}
+
+impl UnitRemovalWorker {
+    pub(super) fn shared() -> std::io::Result<&'static Self> {
+        static WORKER: UnitRemovalWorker = UnitRemovalWorker {
+            jobs: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            ready: std::sync::Condvar::new(),
+        };
+        static STARTED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+        let mut started = STARTED.lock().unwrap_or_else(|e| e.into_inner());
+        if !*started {
+            std::thread::Builder::new()
+                .name("container-unit-removal".into())
+                .spawn(|| WORKER.run())?;
+            *started = true;
+        }
+        Ok(&WORKER)
+    }
+
+    pub(super) fn schedule(&self, engine: std::sync::Arc<dyn ContainerEngine>, id: String) {
+        self.jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(UnitRemoval {
+                engine,
+                id,
+                _pending: PendingUnitRemoval::register(),
+            });
+        self.ready.notify_one();
+    }
+
+    fn run(&self) {
+        loop {
+            let job = {
+                let jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                let mut jobs = self
+                    .ready
+                    .wait_while(jobs, |jobs| jobs.is_empty())
+                    .unwrap_or_else(|e| e.into_inner());
+                jobs.pop_front()
+                    .expect("the queue is nonempty under the lock")
+            };
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                EngineRunHandle::remove_unit_blocking(&*job.engine, &job.id);
+            }))
+            .is_err()
+            {
+                tracing::error!("container unit {} removal worker panicked", job.id);
+            }
+        }
+    }
+}
+
+impl EngineRunHandle {
+    /// Bounded synchronous removal for an owner dropped during an async
+    /// operation, both before and after the unit has an attached CLI.
+    fn remove_unit_blocking(engine: &dyn ContainerEngine, id: &str) {
+        let mut rm = match engine.driver_std_command().and_then(|mut c| {
+            c.args(["rm", "-f", id])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            c.spawn()
+        }) {
+            Ok(rm) => rm,
+            // A failed bound-driver verification means the resolved
+            // executable no longer names the validated object — the
+            // unit leaks, but retrying through an unverified
+            // spelling would run a substituted binary instead.
+            Err(e) => {
+                tracing::warn!(
+                    "container unit {id} teardown skipped — driver \
+                         command failed verification or spawn: {e}"
+                );
+                return;
+            }
+        };
+        let deadline = std::time::Instant::now() + RM_TIMEOUT;
+        loop {
+            match rm.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) if std::time::Instant::now() >= deadline => {
+                    crate::container::engine::kill_and_reap_by(rm, deadline);
+                    break;
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
+            }
+        }
+        // `Drop` cannot propagate a failure — a still-resolvable
+        // unit is the resource leak the caller was trying to avoid,
+        // so surface it rather than claiming silent success.
+        for _ in 0..4 {
+            if !Self::unit_resolvable_blocking(id, engine) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        tracing::warn!(
+            "container unit {id} still resolvable after `rm -f` — \
+                 teardown may have leaked an isolated unit"
+        );
+    }
+}
+
+/// WSLC emits one JSON object per container and no records for an empty
+/// session. Both columns must be present on every row, including stopped units.
+fn wslc_inventory_omits(rows: &str, unit: &str) -> bool {
+    !unit.is_empty()
+        && rows.lines().all(|row| {
+            let Ok(record) = nojson::RawJson::parse(row) else {
+                return false;
+            };
+            let field = |key| {
+                record
+                    .value()
+                    .to_member(key)
+                    .ok()?
+                    .optional()?
+                    .to_unquoted_string_str()
+                    .ok()
+            };
+            match (field("ID"), field("Names")) {
+                (Some(id), Some(names)) => {
+                    id.len() == 64
+                        && id.bytes().all(|c| c.is_ascii_hexdigit())
+                        && !id.starts_with(unit)
+                        && names.split(',').all(|name| {
+                            let name = name.trim().trim_start_matches('/');
+                            !name.is_empty() && name != unit
+                        })
+                }
+                _ => false,
+            }
+        })
 }
 
 #[cfg(test)]

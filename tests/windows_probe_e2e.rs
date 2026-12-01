@@ -417,7 +417,7 @@ async fn wslc_plan_records_environment_and_refuses_launch() {
     assert_eq!(check_status(&json, "engine.resolve"), "fail");
     if cfg!(windows) {
         assert!(
-            check_detail(&json, "engine.resolve").contains("unrecognized"),
+            check_detail(&json, "engine.resolve").contains("wslc 0.1.0 is outside the validated"),
             "engine.resolve: {}",
             check_detail(&json, "engine.resolve")
         );

@@ -19,7 +19,7 @@
 //! launched under Rosetta translation: translation is emulation, not
 //! the validated boundary.
 
-use super::oci::EngineRunHandle;
+use super::oci::{EngineRunHandle, PendingUnitRemoval, UnitRemovalWorker};
 use super::{
     BackendCapabilities, BackendError, IsolationBackend, IsolationCheck, IsolationHandle,
     LaunchSpec,
@@ -64,12 +64,6 @@ const MIN_MACOS_MAJOR: u64 = 26;
 /// must not stall `check`/`plan` indefinitely.
 const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Attached-start settle window. A healthy `container start -a -i` stays
-/// alive while the VM boot/workload session runs; a CLI that exits inside
-/// this window never established the session and is a launch failure, not
-/// a successful empty session.
-const START_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
-
 /// The apple backend's declared capability set: a macOS host only (the
 /// Virtualization.framework substrate is Apple-only), the same Linux
 /// guest contract as the OCI path (`mcp-secure-runner` is a Linux ELF),
@@ -113,29 +107,26 @@ pub struct AppleContainerEngine {
     exe: crate::trusted_path::BoundDriver,
 }
 
-/// Inspect `unit` after a removal attempt and return `Ok(true)` only when
-/// the substrate's error positively says the identity is absent. A still-
-/// resolvable unit is `Ok(false)`; every spawn/timeout/ambiguous answer is
-/// an error because it proves nothing either way.
-async fn unit_confirmed_absent(engine: &dyn ContainerEngine, unit: &str) -> Result<bool, String> {
+/// A missing record requires an explicit absence answer from the bound CLI.
+async fn inspect_unit(engine: &dyn ContainerEngine, unit: &str) -> Result<Option<Vec<u8>>, String> {
     let mut inspect = engine
         .driver_command()
-        .map_err(|e| format!("cannot build the unit-removal inspection command: {e}"))?;
+        .map_err(|e| format!("cannot build the unit inspection command: {e}"))?;
     inspect.args(["inspect", unit]);
     let check = bounded_cmd_output(&mut inspect, true);
     let check = tokio::time::timeout(std::time::Duration::from_secs(5), check)
         .await
-        .map_err(|_| "unit-removal confirmation timed out".to_string())?
-        .map_err(|e| format!("unit-removal confirmation failed: {e}"))?;
+        .map_err(|_| "unit inspection timed out".to_string())?
+        .map_err(|e| format!("unit inspection failed: {e}"))?;
     if check.status.success() {
-        return Ok(false);
+        return Ok(Some(check.stdout));
     }
     if crate::container::common::inspect_error_is_absent(&String::from_utf8_lossy(&check.stderr)) {
-        return Ok(true);
+        return Ok(None);
     }
     let stderr = String::from_utf8_lossy(&check.stderr);
     Err(format!(
-        "unit-removal inspection did not prove absence: {}",
+        "unit inspection did not prove absence: {}",
         stderr.trim()
     ))
 }
@@ -159,7 +150,7 @@ async fn remove_created_unit(engine: &dyn ContainerEngine, unit: &str) -> Result
         // inspect-shaped absence answer proves that fact. Otherwise preserve
         // the removal failure rather than treating an unanswerable cleanup as
         // success.
-        if matches!(unit_confirmed_absent(engine, unit).await, Ok(true)) {
+        if matches!(inspect_unit(engine, unit).await, Ok(None)) {
             return Ok(());
         }
         return Err(format!(
@@ -167,21 +158,149 @@ async fn remove_created_unit(engine: &dyn ContainerEngine, unit: &str) -> Result
             String::from_utf8_lossy(&rm.stderr)
         ));
     }
-    match unit_confirmed_absent(engine, unit).await? {
-        true => Ok(()),
-        false => Err("the unit still resolves after removal".to_string()),
+    match inspect_unit(engine, unit).await? {
+        None => Ok(()),
+        Some(_) => Err("the unit still resolves after removal".to_string()),
     }
 }
 
-/// Preserve the launch-stage error when the pre-handle unit cleanup is
-/// confirmed; when cleanup cannot prove absence, cleanup is the failure the
-/// caller must see because a created unit may still exist.
-fn cleanup_then_error(cleanup: Result<(), String>, primary: BackendError) -> BackendError {
-    match cleanup {
-        Ok(()) => primary,
-        Err(e) => BackendError::CleanupFailed(format!(
-            "{primary}; the created unit could not be proven gone: {e}"
-        )),
+/// Apple's freshly created unit is already inspectable but stopped. Its
+/// start date is set after the init process starts and survives normal stop.
+fn was_started(record: &[u8]) -> Option<bool> {
+    let json = nojson::RawJson::parse(std::str::from_utf8(record).ok()?).ok()?;
+    let unit = json.value().to_array().ok()?.next()?;
+    let status = unit.to_member("status").ok()?.required().ok()?;
+    let state = status
+        .to_member("state")
+        .ok()?
+        .required()
+        .ok()?
+        .to_unquoted_string_str()
+        .ok()?;
+    if state == "running" {
+        return Some(true);
+    }
+    if state != "stopped" {
+        return None;
+    }
+    let Some(started) = status.to_member("startedDate").ok()?.optional() else {
+        return Some(false);
+    };
+    // Apple's inspect encoder uses ISO 8601 UTC, with seconds precision.
+    static START_DATE: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
+        regex_lite::Regex::new(r"^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]Z$").unwrap()
+    });
+    Some(START_DATE.is_match(&started.to_unquoted_string_str().ok()?))
+}
+
+/// Distinguish an attached client that failed to start the stopped unit from
+/// a workload whose output and exit code are already waiting in the pipes.
+async fn confirm_attached_start(
+    engine: &dyn ContainerEngine,
+    unit: &str,
+    child: &mut tokio::process::Child,
+) -> Result<(), BackendError> {
+    // Start may include a cold VM boot. A failing client is re-inspected
+    // after exit so a read racing the final state transition cannot reject
+    // a legitimate short-lived workload.
+    use tokio::time::{Duration, Instant, sleep_until, timeout_at};
+    let mut deadline = Instant::now() + Duration::from_secs(120);
+    let timeout =
+        || BackendError::LaunchFailed("timed out confirming attached container startup".into());
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(timeout());
+        }
+        let exited = child.try_wait()?.is_some();
+        if exited {
+            // A transient service error can outlast the attached process.
+            // Leave its pipes untouched until the retained record answers.
+            deadline = deadline.min(now + Duration::from_secs(10));
+        }
+        match timeout_at(deadline, inspect_unit(engine, unit))
+            .await
+            .map_err(|_| timeout())?
+        {
+            Ok(Some(bytes)) => match was_started(&bytes) {
+                Some(true) => return Ok(()),
+                Some(false) if exited => {
+                    return Err(BackendError::LaunchFailed(
+                        "attached container start exited before guest startup was confirmed: unit did not record a start".into()
+                    ));
+                }
+                _ => {}
+            },
+            Ok(None) => {
+                return Err(BackendError::LaunchFailed(format!(
+                    "created unit {unit} disappeared before guest startup was confirmed"
+                )));
+            }
+            Err(_) => {}
+        }
+        sleep_until(deadline.min(Instant::now() + Duration::from_millis(50))).await;
+    }
+}
+
+/// Owns the stopped unit until its attached session takes over teardown.
+struct CreatedUnit {
+    engine: std::sync::Arc<dyn ContainerEngine>,
+    removal: &'static UnitRemovalWorker,
+    id: String,
+    owned: bool,
+    _pending: PendingUnitRemoval,
+}
+
+impl CreatedUnit {
+    async fn create(
+        engine: std::sync::Arc<dyn ContainerEngine>,
+        image: String,
+        options: Vec<String>,
+    ) -> Result<Self, BackendError> {
+        // Registration can complete at the service after the caller cancels.
+        // Let create settle (including its deadline/partial-registration
+        // cleanup) and return an owner, even if nobody still awaits its id.
+        // A blocking task with its own I/O driver can finish this work while
+        // the caller's runtime shuts down. No workload is started here.
+        let removal = UnitRemovalWorker::shared()?;
+        let pending = PendingUnitRemoval::register();
+        tokio::task::spawn_blocking(move || -> Result<Self, EngineError> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let options: Vec<&str> = options.iter().map(String::as_str).collect();
+            let id = runtime.block_on(engine.create_unit(&image, &options))?;
+            Ok(Self {
+                engine,
+                removal,
+                id,
+                owned: true,
+                _pending: pending,
+            })
+        })
+        .await
+        .map_err(|e| BackendError::LaunchFailed(format!("container create task failed: {e}")))?
+        .map_err(Into::into)
+    }
+
+    async fn fail(mut self, primary: BackendError) -> BackendError {
+        match remove_created_unit(&*self.engine, &self.id).await {
+            Ok(()) => {
+                self.owned = false;
+                primary
+            }
+            Err(e) => BackendError::CleanupFailed(format!(
+                "{primary}; the created unit could not be proven gone: {e}"
+            )),
+        }
+    }
+}
+
+impl Drop for CreatedUnit {
+    fn drop(&mut self) {
+        if self.owned {
+            self.removal.schedule(self.engine.clone(), self.id.clone());
+        }
     }
 }
 
@@ -214,10 +333,12 @@ pub(crate) fn resolve_engine() -> Result<Box<dyn ContainerEngine>, EngineError> 
 /// blindly, and no docker-only hardening flag is silently skipped
 /// without reason: Apple's CLI has no healthcheck concept to disable.
 pub(crate) fn apple_run_args(options: &[String], image: &str) -> Vec<String> {
-    let mut args = vec![
-        "run".to_string(),
-        "-i".to_string(),
-        "--rm".to_string(),
+    apple_args(&["run", "-i", "--rm"], options, image)
+}
+
+fn apple_args(prefix: &[&str], options: &[String], image: &str) -> Vec<String> {
+    let mut args: Vec<String> = prefix.iter().map(|s| (*s).to_owned()).collect();
+    args.extend([
         // No `--entrypoint` here — the spec options carry the guest
         // contract's runner path (`backends::oci::spec_run_options`).
         "-e".to_string(),
@@ -250,7 +371,7 @@ pub(crate) fn apple_run_args(options: &[String], image: &str) -> Vec<String> {
         // bound is the host launch's `options` value, not the image's.
         "-e".to_string(),
         "MCP_WRIT_MAX_FRAME_BYTES=".to_string(),
-    ];
+    ]);
     // Same reasoning as `container_run_args`: the channel path vars must
     // not survive into the workload's environment from a baked image ENV.
     // The downgrade/boundary knobs are cleared the same way — only the
@@ -272,12 +393,10 @@ pub(crate) fn apple_run_args(options: &[String], image: &str) -> Vec<String> {
 
 /// `container create` arguments for the same launch. Apple's CLI accepts
 /// the run contract's process/resource/management flags on `create` too;
-/// only the subcommand changes. The unit is created stopped, so `--rm`
-/// cannot drop it before its recorded image digest is verified.
+/// Keep the inspected unit record until explicit teardown. A guest that
+/// exits before the first status poll still leaves its recorded start date.
 pub(crate) fn apple_create_args(options: &[String], image: &str) -> Vec<String> {
-    let mut args = apple_run_args(options, image);
-    args[0] = "create".to_string();
-    args
+    apple_args(&["create", "-i"], options, image)
 }
 
 /// `container run` options for an apple launch: the `--platform` pin
@@ -382,7 +501,7 @@ impl AppleContainerEngine {
                     }
                     cleanup_failures.clear();
                     for unit in units {
-                        if matches!(unit_confirmed_absent(self, &unit).await, Ok(true)) {
+                        if matches!(inspect_unit(self, &unit).await, Ok(None)) {
                             continue;
                         }
                         if let Err(cleanup) = remove_created_unit(self, &unit).await {
@@ -513,7 +632,8 @@ impl AppleContainerEngine {
         // visible and a piped-but-undrained stderr cannot deadlock the
         // session. The attached workload stderr is multiplexed by the
         // CLI's own stdio protocol, not this process-level stream.
-        cmd.stderr(std::process::Stdio::inherit());
+        cmd.stderr(std::process::Stdio::inherit())
+            .kill_on_drop(true);
         Ok(cmd.spawn()?)
     }
 }
@@ -787,7 +907,6 @@ impl IsolationBackend for AppleContainerBackend {
                 options.push(name.clone());
             }
             let unit_name = spec.unit_name.clone().or(generated_name);
-            let option_refs: Vec<&str> = options.iter().map(String::as_str).collect();
             let expected_digest = spec
                 .authorized_image_digest
                 .as_deref()
@@ -797,33 +916,30 @@ impl IsolationBackend for AppleContainerBackend {
                         "the launch spec carries no authorized image descriptor digest".to_string(),
                     )
                 })?;
-            let unit = self.engine.create_unit(image, &option_refs).await?;
+            let mut unit =
+                CreatedUnit::create(self.engine.clone(), image.to_owned(), options).await?;
             if let Some(name) = &unit_name
-                && name != &unit
+                && name != &unit.id
             {
-                let cleanup = remove_created_unit(&*self.engine, &unit).await;
-                return Err(cleanup_then_error(
-                    cleanup,
-                    BackendError::LaunchFailed(format!(
-                        "container create returned unit '{unit}' instead of the requested '{name}'"
-                    )),
+                let error = BackendError::LaunchFailed(format!(
+                    "container create returned unit '{}' instead of the requested '{name}'",
+                    unit.id
                 ));
+                return Err(unit.fail(error).await);
             }
             // Verify the created unit itself while it is still stopped:
-            // `--rm` cannot auto-remove it before this inspection, and
             // `start` below launches the same unit record rather than
             // re-resolving the mutable tag. The digest is the one the
             // caller's initial policy check authorized — never a fresh
             // inspect of that tag at launch time.
-            if !self.engine.unit_image_matches(&unit, expected_digest).await {
-                let cleanup = remove_created_unit(&*self.engine, &unit).await;
-                return Err(cleanup_then_error(
-                    cleanup,
-                    BackendError::LaunchFailed(
-                        "container unit image does not match the authorized digest — refusing the substituted image"
-                            .into(),
-                    ),
-                ));
+            if !self
+                .engine
+                .unit_image_matches(&unit.id, expected_digest)
+                .await
+            {
+                return Err(unit.fail(BackendError::LaunchFailed(
+                    "container unit image does not match the authorized digest — refusing the substituted image".into()
+                )).await);
             }
             // Apple stores mount spellings in the stopped unit and the
             // VM resolves them as startup binds the shares. Re-open and
@@ -831,43 +947,18 @@ impl IsolationBackend for AppleContainerBackend {
             // replaced after create must not be mounted under the pinned
             // share's identity.
             if let Err(e) = super::verify_share_pins(spec) {
-                let cleanup = remove_created_unit(&*self.engine, &unit).await;
-                return Err(cleanup_then_error(cleanup, e));
+                return Err(unit.fail(e).await);
             }
-            let mut child = match self.engine.start_unit(&unit).await {
+            let mut child = match self.engine.start_unit(&unit.id).await {
                 Ok(child) => child,
-                Err(e) => {
-                    let cleanup = remove_created_unit(&*self.engine, &unit).await;
-                    return Err(cleanup_then_error(cleanup, e.into()));
-                }
+                Err(e) => return Err(unit.fail(e.into()).await),
             };
-            // `start` returns a child as soon as the CLI is spawned. A CLI
-            // that exits in the settle window never established the
-            // attached workload session; report that as a failed launch and
-            // remove the stopped unit instead of handing stdio pipes for a
-            // dead substrate client to the session driver.
-            tokio::time::sleep(START_SETTLE).await;
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    let cleanup = remove_created_unit(&*self.engine, &unit).await;
-                    return Err(cleanup_then_error(
-                        cleanup,
-                        BackendError::LaunchFailed(format!(
-                            "container start exited before the workload session started ({status})"
-                        )),
-                    ));
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    let cleanup = remove_created_unit(&*self.engine, &unit).await;
-                    return Err(cleanup_then_error(
-                        cleanup,
-                        BackendError::LaunchFailed(format!(
-                            "container start status could not be probed: {e}"
-                        )),
-                    ));
-                }
+            if let Err(e) = confirm_attached_start(&*unit.engine, &unit.id, &mut child).await {
+                drop(child);
+                return Err(unit.fail(e).await);
             }
+            // The CLI is attached. Its stdout and exit code belong to the
+            // session even when the workload exits immediately.
             let handle = EngineRunHandle::attach(
                 child,
                 // The shared engine — the handle's lifecycle
@@ -875,11 +966,13 @@ impl IsolationBackend for AppleContainerBackend {
                 // the bound, identity-verified driver, so a CLI
                 // replaced after launch can never answer teardown.
                 self.engine.clone(),
+                unit.removal,
                 spec.unit_id_file.clone(),
                 unit_name,
-                Some(unit.clone()),
+                Some(unit.id.clone()),
             )
             .await;
+            unit.owned = false;
             Ok(Box::new(handle) as Box<dyn IsolationHandle>)
         })
     }

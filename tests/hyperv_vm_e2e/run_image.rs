@@ -173,15 +173,13 @@ fn cleanup_launch_containers_scan_once(image: &str, audit_source: &Path, deadlin
         }
         if mount_source(&mounts, "C:\\var\\log\\mcp-secure")
             .is_some_and(|source| same_host_path(&source, audit_source))
-        {
-            if let Ok(removal) = std::process::Command::new("docker")
+            && let Ok(removal) = std::process::Command::new("docker")
                 .args(["rm", "-f", id])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
-            {
-                let _ = sync_output_bounded(removal, STOP_TIMEOUT_SECS);
-            }
+        {
+            let _ = sync_output_bounded(removal, STOP_TIMEOUT_SECS);
         }
     }
 }
@@ -343,35 +341,6 @@ fn tool_response_has_create_denied(line: &str, code: u32) -> bool {
             .next()
             .is_none_or(|c| !c.is_ascii_digit())
     })
-}
-
-/// Decode the first text content item of a raw JSON-RPC tool response.
-/// Assertions must compare this decoded text, not the JSON spelling, so
-/// escaping in the wire encoding cannot hide a successful read.
-fn tool_response_text(line: &str) -> String {
-    let json = nojson::RawJson::parse(line).expect("tool response is valid JSON");
-    let result = json
-        .value()
-        .to_member("result")
-        .expect("result member")
-        .required()
-        .expect("result present");
-    let mut content = result
-        .to_member("content")
-        .expect("content member")
-        .required()
-        .expect("content present")
-        .to_array()
-        .expect("content array");
-    let first = content.next().expect("first content item");
-    first
-        .to_member("text")
-        .expect("text member")
-        .required()
-        .expect("text present")
-        .to_unquoted_string_str()
-        .expect("text string")
-        .into_owned()
 }
 
 /// `run-image --isolation hyperv` must serve the same stdio contract as
@@ -646,8 +615,12 @@ async fn run_image_hyperv_stdio_session() {
     );
     let last_response_s = t0.elapsed().as_secs_f64();
     let mem_mib = docker_mem_mib(&cid).await;
+    let image_id = inspect_field_result(&cid, "{{.Image}}")
+        .await
+        .expect("inspect the running product unit's image ID")
+        .expect("product unit must exist before stdin EOF");
     let identity = format!(
-        "{{\"tier\":\"product\",\"unit_id\":\"{cid}\",\"engine_runtime\":\"hyperv\",\"verified\":\"hyperv\"}}"
+        "{{\"tier\":\"product\",\"unit_id\":\"{cid}\",\"image_id\":\"{image_id}\",\"engine_runtime\":\"hyperv\",\"verified\":\"hyperv\"}}"
     );
     std::fs::write(dirs._root.path().join("host-identity.json"), identity).unwrap();
 

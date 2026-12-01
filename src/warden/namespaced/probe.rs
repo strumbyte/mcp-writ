@@ -23,6 +23,8 @@ pub struct ProbeReport {
     /// rather than the report claiming the namespace unconditionally.
     /// Lands in `missing` as `pidns`, the catalog's requires id.
     pub pidns: bool,
+    /// Helper pidfds open and reliably distinguish a reaped namespace process.
+    pub pidfd_open: bool,
     pub id_map: bool,
     /// The `/proc` remount init's pidns-init child performs succeeded
     /// from a fresh pidns under this mountns (PR-35 / D-10). `false`
@@ -84,6 +86,9 @@ impl ProbeReport {
         if !self.pidns {
             v.push("pidns");
         }
+        if !self.pidfd_open {
+            v.push("pidfd_open");
+        }
         if !self.id_map {
             v.push("uid_gid_map");
         }
@@ -118,11 +123,12 @@ impl ProbeReport {
 
 fn report_text(r: &ProbeReport) -> String {
     format!(
-        "userns={}\nnetns={}\nmountns={}\npidns={}\nid_map={}\nproc_mount={}\ntun={}\nloopback_up={}\nroute={}\nipv6_stack={}\nipv6={}\nfailed_stage={}\ndetail={}\n",
+        "userns={}\nnetns={}\nmountns={}\npidns={}\npidfd_open={}\nid_map={}\nproc_mount={}\ntun={}\nloopback_up={}\nroute={}\nipv6_stack={}\nipv6={}\nfailed_stage={}\ndetail={}\n",
         r.userns,
         r.netns,
         r.mountns,
         r.pidns,
+        r.pidfd_open,
         r.id_map,
         r.proc_mount,
         r.tun,
@@ -149,6 +155,7 @@ fn parse_report(body: &str) -> Option<ProbeReport> {
             "netns" => report.netns = truthy,
             "mountns" => report.mountns = truthy,
             "pidns" => report.pidns = truthy,
+            "pidfd_open" => report.pidfd_open = truthy,
             "id_map" => report.id_map = truthy,
             "proc_mount" => report.proc_mount = truthy,
             "tun" => report.tun = truthy,
@@ -298,8 +305,20 @@ fn probe_grandchild(sync_r: i32, sync_w: i32, report_fd: i32) -> ! {
     // EPERM). Testing after the network stages keeps a refusal honest:
     // `missing` then names `proc_mount` alone instead of every stage
     // the early exit would have left untested.
+    if let Err(e) = super::lifetime::open_pidfd(std::process::id()) {
+        fail!("forwarder-pidfd", e);
+    }
     match probe_proc_mount() {
-        Ok(()) => r.proc_mount = true,
+        Ok(pidfd_open) => {
+            r.proc_mount = true;
+            if !pidfd_open {
+                fail!(
+                    "init-pidfd",
+                    "namespace helper pidfds could not be opened or did not confirm reaping"
+                );
+            }
+            r.pidfd_open = true;
+        }
         // `failed_stage` names init's `ERR proc-mount` stage — the
         // catalog/`missing` token stays `proc_mount` (the bool field).
         Err(e) => fail!("proc-mount", e),
@@ -329,7 +348,12 @@ fn probe_grandchild(sync_r: i32, sync_w: i32, report_fd: i32) -> ! {
 /// private mountns, so the host's `/proc` is untouched, and a
 /// successful attempt umounts right back so no later stage sees the
 /// over-mounted view.
-fn probe_proc_mount() -> std::io::Result<()> {
+/// On a successful mount the boolean reports whether PID 1 could open its
+/// own pidfd and the parent could confirm reaping through its pidfd.
+/// Reserve a distinct child exit code for the child-side probe;
+/// kernel mount errno values occupy the lower range.
+fn probe_proc_mount() -> std::io::Result<bool> {
+    const PIDFD_FAILED: i32 = 255;
     // SAFETY: the probe helper is single-threaded here — the child
     // inherits no foreign-held lock, and it `_exit`s without unwinding.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
@@ -354,7 +378,7 @@ fn probe_proc_mount() -> std::io::Result<()> {
                 )
             } < 0
             {
-                return errno_code();
+                return errno_code().clamp(1, PIDFD_FAILED - 1);
             }
             // SAFETY: static C strings; proc takes no mount data.
             // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
@@ -368,19 +392,23 @@ fn probe_proc_mount() -> std::io::Result<()> {
                 )
             } < 0
             {
-                return errno_code();
+                return errno_code().clamp(1, PIDFD_FAILED - 1);
             }
+            let pidfd = super::lifetime::open_pidfd(std::process::id());
             // Restore the inherited /proc view for the remaining
             // stages — MNT_DETACH drops the over-mount immediately.
             // SAFETY: static C string; umount2 takes no mount data.
             // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             unsafe { libc::umount2(c"/proc".as_ptr(), libc::MNT_DETACH) };
-            0
+            if pidfd.is_ok() { 0 } else { PIDFD_FAILED }
         })();
         // SAFETY: terminates the forked child — `_exit` never returns.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe { libc::_exit(code.clamp(0, 255)) };
     }
+    // Open while the child is still waitable, even if it has already exited.
+    // Always reap it before reporting a failed pidfd capability.
+    let fd = super::lifetime::open_pidfd(pid as u32);
     let mut status = 0i32;
     loop {
         // SAFETY: `&mut status` is a valid, writable c_int and `pid`
@@ -398,10 +426,13 @@ fn probe_proc_mount() -> std::io::Result<()> {
     }
     if libc::WIFEXITED(status) {
         let code = libc::WEXITSTATUS(status);
-        if code == 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::from_raw_os_error(code))
+        match code {
+            0 => Ok(matches!(
+                fd.and_then(|fd| super::lifetime::reap_exited(&fd)),
+                Ok(true)
+            )),
+            PIDFD_FAILED => Ok(false),
+            errno => Err(std::io::Error::from_raw_os_error(errno)),
         }
     } else {
         Err(std::io::Error::other(
@@ -604,6 +635,7 @@ mod tests {
             netns: all_ok,
             mountns: all_ok,
             pidns: all_ok,
+            pidfd_open: all_ok,
             id_map: all_ok,
             proc_mount: all_ok,
             tun: all_ok,
@@ -631,6 +663,7 @@ mod tests {
             "netns",
             "mountns",
             "pidns",
+            "pidfd_open",
             "id_map",
             "proc_mount",
             "tun",
@@ -644,6 +677,7 @@ mod tests {
                 "netns" => r.netns = false,
                 "mountns" => r.mountns = false,
                 "pidns" => r.pidns = false,
+                "pidfd_open" => r.pidfd_open = false,
                 "id_map" => r.id_map = false,
                 "proc_mount" => r.proc_mount = false,
                 "tun" => r.tun = false,
@@ -679,6 +713,7 @@ mod tests {
                 "loopback_up",
                 "mountns",
                 "netns",
+                "pidfd_open",
                 "pidns",
                 "proc_mount",
                 "tun",

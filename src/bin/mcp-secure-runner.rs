@@ -645,7 +645,7 @@ async fn main() {
     };
 
     // The guest report is finalized on every exit path (child exit,
-    // signals, auditor failure) by wait_for_shutdown.
+    // signals, auditor failure) by the session shutdown handler.
     let mut report = launched.report;
     report.guest_runner = Some(runner_identity());
     write_guest_report(report_dir.as_deref(), &report);
@@ -669,13 +669,14 @@ async fn main() {
     let shutdown_policy = mcp_writ::runtime::wait::ShutdownPolicy::Pid1Unix;
     #[cfg(not(unix))]
     let shutdown_policy = mcp_writ::runtime::wait::ShutdownPolicy::Pid1NonUnix;
-    mcp_writ::runtime::wait::wait_for_shutdown(
+    mcp_writ::runtime::wait::wait_for_session_shutdown(
         shutdown_policy,
         launched.child,
         launched.auditor_handle,
         audit_logger,
         launched.session_audit,
         report_target,
+        launched.keeps,
     )
     .await;
 }

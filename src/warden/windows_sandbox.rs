@@ -163,6 +163,8 @@ impl WinSpawnError {
 pub(super) enum WinApply {
     Capability(&'static str),
     GrantPath { path: PathBuf, read_only: bool },
+    CarvedFile(PathBuf),
+    ListDirectory(PathBuf),
     Traverse(PathBuf),
     Loopback,
 }
@@ -232,7 +234,7 @@ pub(super) fn grant_intents(
     policy: &Policy,
     program: Option<&Path>,
     command: &str,
-    tmpdir: Option<&Path>,
+    opts: &SpawnOptions,
 ) -> Vec<(ProcessGrant, Option<WinApply>)> {
     let mut out: Vec<(ProcessGrant, Option<WinApply>)> = Vec::new();
     let mut push = |subject: GrantSubject,
@@ -338,7 +340,20 @@ pub(super) fn grant_intents(
                 );
                 continue;
             }
-            if path.exists() {
+            if read_only
+                && opts
+                    .discovery_grants
+                    .as_ref()
+                    .is_some_and(|g| g.files.contains(path))
+            {
+                push(
+                    subject,
+                    GrantOrigin::Policy,
+                    ControlState::Planned,
+                    Some("exact file from the discovery scan".to_string()),
+                    Some(WinApply::CarvedFile(path.to_path_buf())),
+                );
+            } else if path.exists() {
                 push(
                     subject,
                     GrantOrigin::Policy,
@@ -367,7 +382,26 @@ pub(super) fn grant_intents(
             }
         }
     }
-    if let Some(tmp) = tmpdir {
+    if let Some(scopes) = &opts.discovery_grants {
+        for directory in &scopes.directories {
+            if !deny_covered_grant(policy, &directory.to_string_lossy()) {
+                push(
+                    GrantSubject::FsPath {
+                        path: directory.to_string_lossy().into_owned(),
+                        access: FsAccess::Traverse,
+                    },
+                    GrantOrigin::Runtime,
+                    ControlState::Planned,
+                    Some(
+                        "enumerate this scanned discovery directory without inheritable access"
+                            .to_string(),
+                    ),
+                    Some(WinApply::ListDirectory(directory.clone())),
+                );
+            }
+        }
+    }
+    if let Some(tmp) = opts.tmpdir.as_deref() {
         let subject = GrantSubject::FsPath {
             path: tmp.to_string_lossy().into_owned(),
             access: FsAccess::ReadWrite,
@@ -434,7 +468,32 @@ pub(super) fn grant_intents(
             }
         },
     };
-    if let Some(exe) = exe {
+    if let Some(mut exe) = exe {
+        // PATH resolution can fall back to the selected spelling (including a
+        // relative PATH entry). Use a canonical spelling only if the discovery
+        // scan actually recorded it. A scanned image in ordinary Win32
+        // spelling must keep its handle check even if a component changes.
+        let use_carved_image = opts.discovery_grants.as_ref().is_some_and(|scopes| {
+            if exe.is_absolute() && scopes.files.contains(&exe) {
+                return true;
+            }
+            if let Ok(canonical) = exe.canonicalize()
+                && scopes.files.contains(&canonical)
+            {
+                exe = canonical;
+                return true;
+            }
+            if exe.is_absolute()
+                && let Some(scanned) = scopes
+                    .files
+                    .iter()
+                    .find(|p| crate::verifier::hash::simplify_verbatim((*p).clone()) == exe)
+            {
+                exe = scanned.clone();
+                return true;
+            }
+            false
+        });
         let subject = GrantSubject::FsPath {
             path: exe.to_string_lossy().into_owned(),
             access: FsAccess::Read,
@@ -459,9 +518,13 @@ pub(super) fn grant_intents(
                 GrantOrigin::Runtime,
                 ControlState::Planned,
                 Some("executable image".to_string()),
-                Some(WinApply::GrantPath {
-                    path: exe.clone(),
-                    read_only: true,
+                Some(if use_carved_image {
+                    WinApply::CarvedFile(exe.clone())
+                } else {
+                    WinApply::GrantPath {
+                        path: exe.clone(),
+                        read_only: true,
+                    }
                 }),
             );
             if let Some(parent) = exe.parent().filter(|p| p.is_dir()) {
@@ -535,22 +598,28 @@ pub(super) fn grant_intents(
     let mut seen: std::collections::HashSet<PathBuf> = out
         .iter()
         .filter_map(|(_, apply)| match apply {
-            Some(WinApply::GrantPath { path, .. }) | Some(WinApply::Traverse(path)) => {
-                Some(path.clone())
-            }
+            Some(
+                WinApply::GrantPath { path, .. }
+                | WinApply::Traverse(path)
+                | WinApply::CarvedFile(path)
+                | WinApply::ListDirectory(path),
+            ) => Some(path.clone()),
             _ => None,
         })
         .collect();
     let mut ancestors: Vec<PathBuf> = Vec::new();
     for (_, apply) in &out {
-        let Some(WinApply::GrantPath { path, .. }) = apply else {
+        let Some(
+            WinApply::GrantPath { path, .. }
+            | WinApply::CarvedFile(path)
+            | WinApply::ListDirectory(path),
+        ) = apply
+        else {
             continue;
         };
         for ancestor in path.ancestors().skip(1) {
-            if !ancestor.as_os_str().is_empty()
-                && ancestor.is_dir()
-                && seen.insert(ancestor.to_path_buf())
-            {
+            if !ancestor.as_os_str().is_empty() && !seen.contains(ancestor) && ancestor.is_dir() {
+                seen.insert(ancestor.to_path_buf());
                 ancestors.push(ancestor.to_path_buf());
             }
         }
@@ -657,7 +726,7 @@ pub fn spawn_sandboxed(
         err
     })?;
 
-    let intents = grant_intents(policy, program, command, opts.tmpdir.as_deref());
+    let intents = grant_intents(policy, program, command, opts);
     let mut pending: Vec<ProcessGrant> = Vec::with_capacity(intents.len());
     let mut intents = intents.into_iter();
     for (mut grant, apply) in intents.by_ref() {
@@ -675,12 +744,17 @@ pub fn spawn_sandboxed(
                 sandbox.grant_path(path, *read_only).map(|_| true)
             }
             WinApply::Traverse(path) => sandbox.grant_traverse(path).map(|_| true),
+            WinApply::CarvedFile(path) => sandbox.grant_carved_file(path),
+            WinApply::ListDirectory(path) => sandbox.grant_directory_list(path),
             WinApply::Loopback => sandbox.enable_loopback(),
         };
         match result {
             Ok(applied) => {
                 if applied {
                     grant.state = ControlState::Verified;
+                } else if matches!(apply, WinApply::CarvedFile(_) | WinApply::ListDirectory(_)) {
+                    grant.state = ControlState::Skipped;
+                    grant.reason = Some("Windows denied WRITE_DAC; the scanned object retains its existing permissions".to_string());
                 } else {
                     grant.state = ControlState::Unknown;
                     grant.reason = Some("loopback exemption was not confirmed".to_string());
@@ -692,11 +766,13 @@ pub fn spawn_sandboxed(
                 grant.reason = Some(e.to_string());
                 pending.push(grant);
                 match apply {
-                    // Capability and loopback failures abort the spawn
-                    // (unchanged behavior — they are fail-closed). The
-                    // already-applied DACL writes are restored by
-                    // `AppContainerSandbox::drop` on the way out.
-                    WinApply::Capability(_) | WinApply::Loopback => {
+                    // Discovery must refuse changed types and reparse targets
+                    // before launch. Drop also revokes preceding grants on
+                    // every other mandatory-stage failure.
+                    WinApply::Capability(_)
+                    | WinApply::Loopback
+                    | WinApply::ListDirectory(_)
+                    | WinApply::CarvedFile(_) => {
                         // Record the intents the abort leaves unreached —
                         // they were planned but never applied, which the
                         // report must distinguish from intents that never
@@ -762,7 +838,7 @@ pub fn spawn_sandboxed(
     // Transfer sandbox ownership to the child so the AppContainer profile
     // stays alive for the lifetime of the child process. The profile is
     // deleted when WindowsChild is dropped (after the process exits).
-    child._sandbox = Some(sandbox);
+    *child.sandbox.get_mut().unwrap_or_else(|e| e.into_inner()) = Some(sandbox);
 
     Ok(child)
 }

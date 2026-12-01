@@ -483,8 +483,8 @@ pub fn ensure_base_pulled() -> Option<()> {
 /// `require_lifetime_boundary` then has no route and the runner refuses
 /// every launch, which is the substrate's recorded answer rather than
 /// something the runner legs can assert on. Measured directly on the
-/// base image, mirroring the two mechanisms the warden offers the
-/// flag: a writable cgroup subtree, or the namespaced route's
+/// base image: a writable cgroup subtree, the dedicated guest PID
+/// namespace, or the namespaced route's
 /// `unshare(CLONE_NEWUSER|CLONE_NEWNET|CLONE_NEWNS|CLONE_NEWPID)`
 /// (`namespaced::init` — the user namespace is what grants the
 /// capabilities the PID-namespace arm needs, so a bare
@@ -499,7 +499,7 @@ pub fn substrate_boundary_gap() -> Option<String> {
     GAP.get_or_init(|| {
         // The probe marks each armable route with BOUNDARY_OK and ends
         // with BOUNDARY_PROBE_DONE unconditionally — only output that
-        // ran to completion *without* an OK proves both routes closed.
+        // ran to completion *without* an OK proves every route closed.
         // A wedged spawn, a launch failure, or a timeout leaves no
         // marker: that is a broken probe — a test failure, not a skip.
         // The namespace route is probed through the same combined
@@ -512,6 +512,9 @@ pub fn substrate_boundary_gap() -> Option<String> {
         let probe = "mkdir /sys/fs/cgroup/.wslc-boundary-probe 2>/dev/null \
                      && rmdir /sys/fs/cgroup/.wslc-boundary-probe 2>/dev/null \
                      && echo BOUNDARY_OK; \
+                     if [ \"$$\" = 1 ] && [ -r /proc/1/task/1/children ] \
+                     && [ \"$(stat -Lc %i /proc/1/ns/pid)\" -ge 4026531840 ]; then \
+                     echo BOUNDARY_OK; fi; \
                      command -v unshare >/dev/null 2>&1 \
                      || echo UNSHARE_TOOL_MISSING; \
                      unshare --user --net --mount --pid --fork true \
@@ -539,8 +542,8 @@ pub fn substrate_boundary_gap() -> Option<String> {
              is unproven rather than measured: {stdout}"
         );
         Some(
-            "wslc mounts the container cgroupfs read-only with no delegated \
-             subtree and grants no user/PID-namespace route — \
+            "wslc provides no writable cgroup, dedicated guest PID 1, \
+             or user/PID-namespace route — \
              require_lifetime_boundary cannot arm on this substrate"
                 .into(),
         )
@@ -656,6 +659,7 @@ pub async fn shared_images(runner: &Path, probe: &Path) -> Result<(String, Strin
 
 pub struct SessionDirs {
     pub _root: tempfile::TempDir,
+    private_product_inputs: Option<tempfile::TempDir>,
     pub workspace: PathBuf,
     pub logs: PathBuf,
     pub report: PathBuf,
@@ -687,6 +691,18 @@ pub const SESSION_EVIDENCE: &[&str] = &[
 
 impl Drop for SessionDirs {
     fn drop(&mut self) {
+        if self.private_product_inputs.is_some() {
+            for (source, destination) in [
+                (self.report.join("report.json"), "report/report.json"),
+                (self.logs.join("audit.jsonl"), "logs/audit.jsonl"),
+            ] {
+                if source.is_file()
+                    && let Err(e) = std::fs::copy(source, self._root.path().join(destination))
+                {
+                    eprintln!("copy WSLC {destination} for evidence: {e}");
+                }
+            }
+        }
         common::copy_session_evidence(
             "MCP_WRIT_WSLC_EVIDENCE_DIR",
             self._root.path(),
@@ -782,12 +798,40 @@ pub fn session_dirs() -> SessionDirs {
     std::fs::copy(fixtures_dir().join("policy.kdl"), &policy).expect("copy policy");
     SessionDirs {
         _root: root,
+        private_product_inputs: None,
         workspace,
         logs,
         report,
         policy_dir,
         policy,
     }
+}
+
+/// The product verifies host policy and report paths. Keep everything in
+/// the requested test root when it is trusted. On a shared volume stage
+/// only policy, audit, and report under a verified private ancestor.
+pub fn product_session_dirs() -> Option<SessionDirs> {
+    let mut dirs = session_dirs();
+    if mcp_writ::fspriv::require_parent_write_restricted(&dirs.policy).is_ok()
+        && mcp_writ::fspriv::require_parent_write_restricted(&dirs.report.join("report.json"))
+            .is_ok()
+    {
+        return Some(dirs);
+    }
+    let Some(private) = common::restricted_tempdir() else {
+        common::skip_wslc_test("no write-restricted directory for host policy and report");
+        return None;
+    };
+    dirs.policy_dir = private.path().join("policy");
+    dirs.policy = dirs.policy_dir.join("policy.kdl");
+    dirs.report = private.path().join("report");
+    dirs.logs = private.path().join("logs");
+    std::fs::create_dir(&dirs.policy_dir).expect("private policy directory");
+    std::fs::create_dir(&dirs.report).expect("private report directory");
+    std::fs::create_dir(&dirs.logs).expect("private audit directory");
+    std::fs::copy(fixtures_dir().join("policy.kdl"), &dirs.policy).expect("stage private policy");
+    dirs.private_product_inputs = Some(private);
+    Some(dirs)
 }
 
 // ─── wslc unit / session helpers ─────────────────────────────────────
@@ -1130,6 +1174,20 @@ pub fn session_run_args(
             true,
         ));
     }
+    // Match the product launcher's trusted share declaration. Only these
+    // host-provided bind mounts are stable guest roots.
+    v.extend([
+        "-e".into(),
+        format!(
+            "MCP_WRIT_SHARE_ROOTS={};/workspace;/var/log/mcp-secure;{}",
+            if contract.file_mounts {
+                "/etc/mcp-secure/policy.kdl"
+            } else {
+                "/etc/mcp-secure"
+            },
+            guest_report::GUEST_REPORT_MOUNT_PATH
+        ),
+    ]);
     v.extend(mount_args(contract, &dirs.workspace, "/workspace", false));
     v.extend(mount_args(
         contract,
@@ -1156,6 +1214,18 @@ pub struct Wire {
 }
 
 impl Wire {
+    pub async fn publish_tools(&mut self, params: &str, expected: &str) {
+        self.send(&request(1, "tools/list", params)).await;
+        let list = self
+            .wait_id(1, SESSION_TIMEOUT_SECS)
+            .await
+            .expect("tools/list response");
+        assert!(
+            list.contains("\"result\"") && list.contains(expected),
+            "tools/list must publish {expected}: {list}"
+        );
+    }
+
     pub async fn send(&mut self, line: &str) {
         let w = self.writer.as_mut().expect("stdin is still open");
         w.write_all(line.as_bytes()).await.expect("write request");

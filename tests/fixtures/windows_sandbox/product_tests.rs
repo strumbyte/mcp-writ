@@ -391,14 +391,56 @@ fn wsb_product_missing_audit_fails_closed() {
         return;
     };
     p.initialize();
-    // The guest logger owns this file while running; rename tests the final
-    // required-channel check without changing policy or bypassing Warden.
-    let audit = p.session_dir().join("rw/logs/audit.jsonl");
-    std::fs::rename(&audit, audit.with_extension("moved")).unwrap();
+    let rw = p.session_dir().join("rw");
+    let guest_report = rw.join("report/report.json");
+    let audit = rw.join("logs/audit.jsonl");
+    // An active guest logger denies delete sharing. Close MCP stdin and wait
+    // for the runner's final report while the host is still stopping the VM.
+    drop(p.input.take());
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let final_guest_report = loop {
+        if let Ok(text) = std::fs::read_to_string(&guest_report) {
+            let json = nojson::RawJson::parse(&text).unwrap();
+            let result = json
+                .value()
+                .to_member("result")
+                .unwrap()
+                .required()
+                .unwrap();
+            let field = |key| {
+                result
+                    .to_member(key)
+                    .unwrap()
+                    .required()
+                    .unwrap()
+                    .as_raw_str()
+            };
+            if field("status") == r#""exited""# && field("exit_code") == "0" {
+                break text;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no successful final guest report"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    // The mapped share can retain the writer briefly after publication.
+    loop {
+        match std::fs::rename(&audit, audit.with_extension("moved")) {
+            Ok(()) => break,
+            Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("could not move the completed guest audit: {e}"),
+        }
+    }
     assert_ne!(p.finish(), 0);
     let report = std::fs::read_to_string(p.dirs.rw.join("host-report.json")).unwrap();
     assert!(
-        report.contains("required guest audit file is missing"),
+        report.contains("required guest audit file is missing")
+            && report.contains("cleanup confirmed")
+            && report.contains(final_guest_report.trim()),
         "{report}"
     );
 }
