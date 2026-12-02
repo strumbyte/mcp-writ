@@ -408,6 +408,7 @@ impl SwapEngine {
                 "#!/bin/sh\n\
                  if [ \"$1\" = \"rm\" ]; then touch \"{0}/unit-gone\"; exit 0; fi\n\
                  if [ \"$1\" = \"inspect\" ] && [ ! -f \"{0}/unit-gone\" ]; then exit 0; fi\n\
+                 if [ \"$1\" = \"container\" ] && [ \"$2\" = \"inspect\" ] && [ ! -f \"{0}/unit-gone\" ]; then exit 0; fi\n\
                  echo 'Error: No such object: fake' >&2\n\
                  exit 1\n",
                 stage.display()

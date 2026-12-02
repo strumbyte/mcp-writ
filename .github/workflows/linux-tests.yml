@@ -76,6 +76,18 @@ jobs:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --locked --no-deps
 
+      # Ubuntu 24.04+ gates unprivileged user namespaces behind an
+      # AppArmor restriction. The guest-PID1 unit tests must run the real
+      # userns+pidns path under MCP_WRIT_REQUIRE_E2E_TESTS=1, so lift the
+      # restriction on this disposable runner and probe the exact unshare
+      # shape immediately before the test legs that need it.
+      - name: Enable user namespaces for guest PID tests
+        run: |
+          if test -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          unshare --user --map-root-user --pid --fork --mount-proc --kill-child=KILL true
+
       # --features fuzzing: the `fuzz` façade module is gated behind
       # the non-default `fuzzing` feature — its unit tests only exist
       # when the feature is on.
@@ -108,19 +120,17 @@ jobs:
           --test dns_gate_e2e --test unotify_e2e
           --test denial_audit_e2e --test policy_check_e2e
 
-      - name: Namespaced e2e prerequisites (x86_64)
+      - name: Namespaced e2e TUN prerequisite (x86_64)
         # linux_mechanism_e2e drives the real userns+netns+TUN path and
         # runs under MCP_WRIT_REQUIRE_E2E_TESTS=1, so a capability skip
-        # fails the job. Unprivileged GA runners deny user namespaces
-        # through Ubuntu's AppArmor restriction and may lack /dev/net/tun
-        # until the module is loaded — configure both here. The
-        # namespaced route is adopted on Linux x86-64 only (capability
-        # matrix), so the ARM leg does not carry this target — the
-        # runner.arch pin keeps that true even if the 'ubuntu-latest'
+        # fails the job. User namespaces are enabled before the unit-test
+        # leg above; /dev/net/tun can still be absent until the module is
+        # loaded. The namespaced route is adopted on Linux x86-64 only
+        # (capability matrix), so the ARM leg does not carry this target —
+        # the runner.arch pin keeps that true even if the 'ubuntu-latest'
         # label is ever re-pointed at ARM hardware.
         if: matrix.os == 'ubuntu-latest' && runner.arch == 'X64'
         run: |
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           sudo modprobe tun
           test -c /dev/net/tun
 

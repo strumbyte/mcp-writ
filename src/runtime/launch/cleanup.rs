@@ -417,7 +417,7 @@ mod tests {
             };
             let stderr = String::from_utf8_lossy(&out.stderr);
             if !out.status.success()
-                && stderr.starts_with("unshare: unshare failed:")
+                && stderr.starts_with("unshare: ")
                 && (stderr.contains("Operation not permitted")
                     || stderr.contains("No space left on device"))
             {
