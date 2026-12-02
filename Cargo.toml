@@ -14,6 +14,7 @@ license = "MIT"
 # failure for anyone running `cargo test` on the packaged crate.
 exclude = [
     "/.local/**",
+    "/tests/.local/**",
     "/.github/**",
     "/tests/docs_check.rs",
     "/tests/fixtures/real_servers/node/node_modules/**",

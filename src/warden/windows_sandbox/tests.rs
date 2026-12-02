@@ -265,6 +265,9 @@ fn restricted_env_does_not_inherit_sentinel_and_uses_private_tmp() {
         exact_tmp || container_tmp,
         "child TEMP must equal the supplied private tmpdir {tmp_s} or be a complete              AppContainer package path ending in AC\\Temp, got TEMP={temp:?} in {buf:?}"
     );
+    // The sandbox still pins `tmp`; its revoke cannot be verified once the
+    // directory is gone, so release it before removing the directory.
+    drop(child);
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -414,13 +417,14 @@ fn acl_grant_allows_write_and_drop_restores_denial() {
     let added_pos = granted_root_dacl
         .find(added_root_line)
         .expect("added ACE position");
-    let first_inherited_pos = granted_root_dacl
-        .find(":(I)(")
-        .expect("inherited ACE position");
-    assert!(
-        added_pos < first_inherited_pos,
-        "explicit sandbox ACE must precede inherited ACEs: {granted_root_dacl}"
-    );
+    // A fixture created under a parent without SE_DACL_AUTO_INHERITED stores
+    // plain copies of the parent's ACEs and has no inherited ACE to precede.
+    if let Some(first_inherited_pos) = granted_root_dacl.find(":(I)(") {
+        assert!(
+            added_pos < first_inherited_pos,
+            "explicit sandbox ACE must precede inherited ACEs: {granted_root_dacl}"
+        );
+    }
 
     // Windows inheritance propagation may canonicalize the order of inherited
     // ACEs on descendants. Exact descendant text equality is therefore too

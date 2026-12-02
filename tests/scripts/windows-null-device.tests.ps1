@@ -35,6 +35,21 @@ function Get-DaclBytes([string]$Path) {
     }
 }
 
+function Get-StoredSddl([string]$Path) {
+    # The descriptor as the directory stores it. GetSecurityInfo reports a
+    # converted view once AutoInherited is gone, so it cannot show that loss.
+    $type = [McpWrit.Ci.NullDeviceAccess]
+    $flags = [System.Reflection.BindingFlags]'NonPublic,Static'
+    $openArgs = [object[]]@($Path, [uint32]0x20000, [uint32]3,
+        [IntPtr]::Zero, [uint32]3, [uint32]0x02000000, [IntPtr]::Zero)
+    $handle = $type.GetMethod('CreateFileW', $flags).Invoke($null, $openArgs)
+    if ($handle.IsInvalid) { throw "Cannot read stored DACL: $Path" }
+    try {
+        [byte[]]$bytes = $type.GetMethod('ReadStoredDescriptor', $flags).Invoke($null, @($handle))
+        return [System.Security.AccessControl.RawSecurityDescriptor]::new($bytes, 0).GetSddlForm('Access')
+    } finally { $handle.Dispose() }
+}
+
 function Assert-Restored([string]$Path, [byte[]]$Before) {
     $after = Get-DaclBytes $Path
     if ([Convert]::ToBase64String($after) -cne [Convert]::ToBase64String($Before)) {
@@ -69,6 +84,11 @@ try {
     $null = New-Item -ItemType Directory -Path $directory
     [IO.File]::WriteAllText($child, 'must not inherit the grant', [Text.UTF8Encoding]::new($false))
     try {
+        # Give the fixture an auto-inherited DACL whatever the temp directory's
+        # own state is, so a dropped AutoInherited bit is visible below.
+        & icacls $directory /reset /Q | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "icacls /reset failed: $directory" }
+        $directoryStored = Get-StoredSddl $directory
         $directoryBefore = Get-DaclBytes $directory
         $childBefore = Get-DaclBytes $child
         $access = [McpWrit.Ci.NullDeviceAccess]::GrantDirectoryMetadata($directory)
@@ -83,6 +103,10 @@ try {
         } finally { $access.Dispose() }
         Assert-Restored $directory $directoryBefore
         Assert-Restored $child $childBefore
+        $directoryAfter = Get-StoredSddl $directory
+        if ($directoryAfter -cne $directoryStored) {
+            throw "Stored directory descriptor was not restored exactly: $directory`n$directoryStored`n$directoryAfter"
+        }
         Write-Output 'PASS: directory metadata grant does not propagate; exact DACL restore'
     } finally {
         Remove-Item -LiteralPath $child -Force

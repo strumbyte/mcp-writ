@@ -36,6 +36,10 @@ namespace McpWrit.Ci {
         [DllImport("advapi32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         static extern bool SetKernelObjectSecurity(SafeFileHandle handle, uint info, byte[] descriptor);
+        [DllImport("advapi32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool GetKernelObjectSecurity(SafeFileHandle handle, uint info,
+            byte[] descriptor, uint length, out uint needed);
 
         static void Check(uint error, string operation) {
             if (error != 0) throw new Win32Exception((int)error, operation);
@@ -56,14 +60,17 @@ namespace McpWrit.Ci {
         static void WriteDirectoryDacl(SafeFileHandle handle, RawAcl dacl, ControlFlags flags) {
             // SetSecurityInfo can walk descendants even with a non-inherited
             // new ACE. Never propagate a host-prerequisite change down a drive.
-            // A fresh descriptor avoids carrying auto-inheritance request
-            // flags from the original descriptor into this single-object write,
-            // but keeps the object's own DACL state bits — dropping
-            // AutoInherited would make later parent-side propagation treat
-            // the preserved inherited ACEs as hand-written.
+            // A fresh descriptor keeps the object's own DACL state bits —
+            // dropping AutoInherited would make later reads and parent-side
+            // propagation treat the preserved inherited ACEs as hand-written.
+            // The kernel stores AutoInherited only when the written descriptor
+            // pairs it with AutoInheritRequired; this single-object write
+            // propagates nothing either way.
             var stored = ControlFlags.DiscretionaryAclPresent
                 | (flags & (ControlFlags.DiscretionaryAclAutoInherited
                           | ControlFlags.DiscretionaryAclProtected));
+            if ((flags & ControlFlags.DiscretionaryAclAutoInherited) != 0)
+                stored |= ControlFlags.DiscretionaryAclAutoInheritRequired;
             var sd = new RawSecurityDescriptor(stored, null, null, null, dacl);
             var bytes = new byte[sd.BinaryLength];
             sd.GetBinaryForm(bytes, 0);
@@ -72,6 +79,20 @@ namespace McpWrit.Ci {
                     ? 0x80000000u : 0x20000000u);
             if (!SetKernelObjectSecurity(handle, info, bytes))
                 throw new Win32Exception(Marshal.GetLastWin32Error(), "Write directory metadata DACL");
+        }
+
+        // The descriptor exactly as the directory stores it. GetSecurityInfo
+        // returns a converted view for a descriptor without AutoInherited:
+        // ACEs matching the parent's inheritable ACEs come back flagged
+        // inherited and Protected is cleared. Restoring from that view would
+        // rewrite the directory's inheritance state.
+        static byte[] ReadStoredDescriptor(SafeFileHandle handle) {
+            uint needed;
+            GetKernelObjectSecurity(handle, DaclInformation, null, 0, out needed);
+            var bytes = new byte[needed];
+            if (!GetKernelObjectSecurity(handle, DaclInformation, bytes, needed, out needed))
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "Read stored directory DACL");
+            return bytes;
         }
 
         static NullDeviceAccess GrantObject(string path, int mask, bool directory) {
@@ -93,6 +114,7 @@ namespace McpWrit.Ci {
                     throw new InvalidOperationException("Refusing to replace a null DACL");
                 var bytes = new byte[GetSecurityDescriptorLength(access.descriptor)];
                 Marshal.Copy(access.descriptor, bytes, 0, bytes.Length);
+                if (directory) bytes = ReadStoredDescriptor(access.handle);
                 if (directory) access.directoryBefore = new RawSecurityDescriptor(bytes, 0);
                 byte[] acl;
                 if (directory) {

@@ -2,6 +2,7 @@
 /target/
 # CARGO_TARGET_DIR scratch dirs (e.g. WSL/mangled-path accidents)
 mcp-writ-target/
+mw-target/
 target-linux/
 
 # Crash inputs recorded by the boundary fuzz targets (crash-dir is
@@ -13,6 +14,7 @@ target-linux/
 
 # Local publication backups and private working notes
 /.local/
+/tests/.local/
 
 # Runtime audit logs
 *.jsonl

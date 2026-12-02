@@ -23,7 +23,7 @@ use windows::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACE_REVISION, ACL, ACL_REVISION, AddAce, CONTAINER_INHERIT_ACE,
     CreateWellKnownSid, DACL_SECURITY_INFORMATION, EqualSid, FreeSid, GetAce, GetLengthSid,
     GetSecurityDescriptorControl, InitializeAcl, OBJECT_INHERIT_ACE,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PRESENT,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_AUTO_INHERITED,
     SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
     UNPROTECTED_DACL_SECURITY_INFORMATION, WELL_KNOWN_SID_TYPE,
     WinCapabilityInternetClientServerSid, WinCapabilityInternetClientSid,
@@ -329,6 +329,89 @@ fn open_acl_object(
         .open(path)
 }
 
+/// The DACL state bits of the descriptor an object itself stores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DaclState {
+    protected: bool,
+    auto_inherited: bool,
+}
+
+/// An object's DACL exactly as stored, read through the pinned handle.
+///
+/// `GetSecurityInfo` must not be the source of a DACL this module writes
+/// back. For a descriptor without `SE_DACL_AUTO_INHERITED` it returns a
+/// converted view: ACEs matching the parent's inheritable ACEs come back
+/// flagged inherited and `SE_DACL_PROTECTED` is cleared. Writing that
+/// view back removes the protection of a directory whose inheritance was
+/// disabled by copying the inherited ACEs, and every later parent-side
+/// grant then propagates into it.
+struct StoredDacl {
+    /// `usize` backing keeps the self-relative descriptor aligned.
+    _descriptor: Vec<usize>,
+    /// Points into `_descriptor`; null for a NULL or absent DACL.
+    dacl: *mut ACL,
+    /// Whether the descriptor has a DACL at all (`dacl` may still be null).
+    present: bool,
+    state: DaclState,
+}
+
+fn read_stored_dacl(handle: HANDLE) -> Result<StoredDacl, String> {
+    use windows::Win32::Security::{GetKernelObjectSecurity, GetSecurityDescriptorDacl};
+
+    let mut needed = 0u32;
+    // Safety: a sizing call — no buffer is written, `needed` is a live
+    // out-parameter.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        let _ = GetKernelObjectSecurity(handle, DACL_SECURITY_INFORMATION.0, None, 0, &mut needed);
+    }
+    // The descriptor can grow between the sizing call and the read.
+    for _ in 0..4 {
+        if needed == 0 {
+            return Err("GetKernelObjectSecurity reported no descriptor".to_string());
+        }
+        let mut descriptor = vec![0usize; (needed as usize).div_ceil(size_of::<usize>())];
+        let capacity = (descriptor.len() * size_of::<usize>()) as u32;
+        let sd = PSECURITY_DESCRIPTOR(descriptor.as_mut_ptr() as *mut c_void);
+        // Safety: `sd` addresses `capacity` writable bytes that outlive
+        // every call below; the remaining arguments are live out-parameters.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            if let Err(e) = GetKernelObjectSecurity(
+                handle,
+                DACL_SECURITY_INFORMATION.0,
+                Some(sd),
+                capacity,
+                &mut needed,
+            ) {
+                if needed > capacity {
+                    continue;
+                }
+                return Err(format!("GetKernelObjectSecurity: {e}"));
+            }
+            let mut control = 0u16;
+            let mut revision = 0u32;
+            GetSecurityDescriptorControl(sd, &mut control, &mut revision)
+                .map_err(|e| format!("GetSecurityDescriptorControl: {e}"))?;
+            let mut present = windows::core::BOOL::default();
+            let mut defaulted = windows::core::BOOL::default();
+            let mut dacl: *mut ACL = std::ptr::null_mut();
+            GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted)
+                .map_err(|e| format!("GetSecurityDescriptorDacl: {e}"))?;
+            return Ok(StoredDacl {
+                _descriptor: descriptor,
+                dacl,
+                present: present.as_bool(),
+                state: DaclState {
+                    protected: control & SE_DACL_PROTECTED.0 != 0,
+                    auto_inherited: control & SE_DACL_AUTO_INHERITED.0 != 0,
+                },
+            });
+        }
+    }
+    Err("GetKernelObjectSecurity: the descriptor kept growing".to_string())
+}
+
 /// Write `new_dacl` onto the object `handle` pins without touching
 /// descendants. `SetSecurityInfo` walks the whole subtree re-applying
 /// every inheritable ACE in the written DACL — the right behavior when
@@ -336,26 +419,36 @@ fn open_acl_object(
 /// (and a failure surface on huge or restricted trees) when the ACE
 /// being written is not inherited by anything. Non-inherited ACEs
 /// therefore go through `SetKernelObjectSecurity`, which mutates only
-/// the object the handle pins.
+/// the object the handle pins and stores the ACL verbatim.
 ///
-/// `dacl_protected` re-applies the object's `SE_DACL_PROTECTED` state:
-/// the descriptor built here is fresh, so the flag travels on the
-/// `SecurityInformation` parameter instead.
-fn write_object_dacl(
-    handle: HANDLE,
-    new_dacl: *mut ACL,
-    dacl_protected: bool,
-) -> Result<(), String> {
+/// `state` re-applies the stored descriptor's own DACL bits; the
+/// descriptor built here is fresh and would otherwise carry neither.
+/// The kernel keeps `SE_DACL_AUTO_INHERITED` only when the written
+/// descriptor pairs it with `SE_DACL_AUTO_INHERIT_REQ`; without the
+/// pair the flag is dropped and the object reads as a pre-inheritance
+/// descriptor from then on (see [`StoredDacl`]).
+fn write_object_dacl(handle: HANDLE, new_dacl: *mut ACL, state: DaclState) -> Result<(), String> {
     // A NULL DACL means unrestricted access — never write one; an
     // empty-but-present ACL is the fail-closed spelling.
     if new_dacl.is_null() {
         return Err("merged DACL is null".to_string());
     }
     use windows::Win32::Security::{
-        InitializeSecurityDescriptor, MakeSelfRelativeSD, SECURITY_DESCRIPTOR,
-        SetKernelObjectSecurity, SetSecurityDescriptorDacl,
+        InitializeSecurityDescriptor, MakeSelfRelativeSD, SE_DACL_AUTO_INHERIT_REQ,
+        SECURITY_DESCRIPTOR, SECURITY_DESCRIPTOR_CONTROL, SetKernelObjectSecurity,
+        SetSecurityDescriptorControl, SetSecurityDescriptorDacl,
     };
     const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
+
+    let mut bits = 0u16;
+    if state.protected {
+        bits |= SE_DACL_PROTECTED.0;
+    }
+    if state.auto_inherited {
+        bits |= SE_DACL_AUTO_INHERITED.0 | SE_DACL_AUTO_INHERIT_REQ.0;
+    }
+    let bits_of_interest =
+        SE_DACL_PROTECTED.0 | SE_DACL_AUTO_INHERITED.0 | SE_DACL_AUTO_INHERIT_REQ.0;
 
     // Safety: `abs` is initialized before use; `new_dacl` is a live
     // ACL built by the ordered copy; `buf` outlives the kernel call.
@@ -367,6 +460,12 @@ fn write_object_dacl(
             .map_err(|e| format!("InitializeSecurityDescriptor: {e}"))?;
         SetSecurityDescriptorDacl(abs_ptr, true, Some(new_dacl), false)
             .map_err(|e| format!("SetSecurityDescriptorDacl: {e}"))?;
+        SetSecurityDescriptorControl(
+            abs_ptr,
+            SECURITY_DESCRIPTOR_CONTROL(bits_of_interest),
+            SECURITY_DESCRIPTOR_CONTROL(bits),
+        )
+        .map_err(|e| format!("SetSecurityDescriptorControl: {e}"))?;
         let mut size = 0u32;
         let _ = MakeSelfRelativeSD(abs_ptr, None, &mut size);
         let mut buf = vec![0u8; size as usize];
@@ -377,7 +476,7 @@ fn write_object_dacl(
         )
         .map_err(|e| format!("MakeSelfRelativeSD: {e}"))?;
         let mut info = DACL_SECURITY_INFORMATION;
-        info |= if dacl_protected {
+        info |= if state.protected {
             PROTECTED_DACL_SECURITY_INFORMATION
         } else {
             UNPROTECTED_DACL_SECURITY_INFORMATION
@@ -394,17 +493,18 @@ fn write_object_dacl(
 /// (including protected subtree boundaries), but that same pass also
 /// refreshes parent-inherited ACEs on the root and can reorder or add
 /// entries that were present before the grant. The second object-local
-/// write restores exactly the DACL this module computed for the root;
+/// write restores exactly the DACL this module computed for the root,
+/// with the DACL state bits the root stored before the call;
 /// descendant copies made by the propagation pass remain in place.
 fn write_dacl_with_optional_propagation(
     handle: HANDLE,
     new_dacl: *mut ACL,
-    dacl_protected: bool,
+    state: DaclState,
     propagate: bool,
 ) -> Result<(), String> {
     if propagate {
         let mut info = DACL_SECURITY_INFORMATION;
-        info |= if dacl_protected {
+        info |= if state.protected {
             PROTECTED_DACL_SECURITY_INFORMATION
         } else {
             UNPROTECTED_DACL_SECURITY_INFORMATION
@@ -428,7 +528,7 @@ fn write_dacl_with_optional_propagation(
             .map_err(|e| format!("SetSecurityInfo propagation: {e}"))?;
         }
     }
-    write_object_dacl(handle, new_dacl, dacl_protected)
+    write_object_dacl(handle, new_dacl, state)
 }
 
 /// `ACCESS_ALLOWED` ace type. The grant only ever writes this simple
@@ -491,8 +591,8 @@ fn ordered_acl_copy(
     remove_sid: Option<PSID>,
     append_ace: Option<&[u8]>,
 ) -> Result<Vec<usize>, String> {
-    // Safety: `existing` is the DACL pointer returned by GetSecurityInfo
-    // (or null for a NULL DACL); every ACE pointer is bounded by the ACL's
+    // Safety: `existing` is the object's stored DACL, kept alive by the
+    // caller (or null for a NULL DACL); every ACE pointer is bounded by the ACL's
     // own AceCount/AceSize metadata before being copied.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     unsafe {
@@ -587,8 +687,6 @@ fn revoke_granted_aces(
     sid: PSID,
     _lock: &AclObjectLock,
 ) -> Result<(), String> {
-    use windows::Win32::Foundation::{HLOCAL, LocalFree};
-
     let now = acl_object_identity(&grant.file)
         .ok_or_else(|| "GetFileInformationByHandle failed".to_string())?;
     if now != grant.identity {
@@ -599,53 +697,21 @@ fn revoke_granted_aces(
     }
     let handle = HANDLE(grant.file.as_raw_handle() as _);
 
-    let mut dacl: *mut ACL = std::ptr::null_mut();
-    let mut sd = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
-    // Safety: `dacl`/`sd` are live out-parameters; `sd` is LocalFree'd below.
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    unsafe {
-        GetSecurityInfo(
-            handle,
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            None,
-            None,
-            Some(&mut dacl),
-            None,
-            Some(&mut sd),
-        )
-        .ok()
-        .map_err(|e| format!("GetSecurityInfo: {e}"))?;
-    }
-    if sd.0.is_null() || dacl.is_null() {
-        // A present-but-null DACL grants everyone — nothing of ours to
-        // revoke; an absent descriptor means nothing was readable.
-        if !sd.0.is_null() {
-            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-            unsafe { LocalFree(Some(HLOCAL(sd.0))) };
-        }
+    let stored = read_stored_dacl(handle)?;
+    if stored.dacl.is_null() {
+        // A present-but-null DACL grants everyone and an absent one holds
+        // no ACE — either way nothing of ours is there to revoke.
         return Ok(());
     }
-    // Preserve the DACL's protection bit across the rewrite.
-    let mut control = 0u16;
-    let mut revision = 0u32;
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    unsafe {
-        let _ = GetSecurityDescriptorControl(sd, &mut control, &mut revision);
-    }
-    let result = ordered_acl_copy(dacl, Some(sid), None).and_then(|mut acl| {
-        write_dacl_with_optional_propagation(
-            handle,
-            acl.as_mut_ptr() as *mut ACL,
-            control & SE_DACL_PROTECTED.0 != 0,
-            grant.propagates,
-        )
-    });
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    unsafe {
-        LocalFree(Some(HLOCAL(sd.0)));
-    }
-    result
+    // The stored protection and auto-inheritance bits travel with the
+    // rewrite, so the object keeps the DACL state it had.
+    let mut acl = ordered_acl_copy(stored.dacl, Some(sid), None)?;
+    write_dacl_with_optional_propagation(
+        handle,
+        acl.as_mut_ptr() as *mut ACL,
+        stored.state,
+        grant.propagates,
+    )
 }
 
 /// Reopen an explicitly granted root for enumeration, checking its identity
@@ -1253,42 +1319,13 @@ impl AppContainerSandbox {
             0
         };
 
-        // Read the current DACL on the pinned handle.
-        let mut existing_dacl: *mut ACL = std::ptr::null_mut();
-        let mut sd: PSECURITY_DESCRIPTOR = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
-        // Safety: `existing_dacl`/`sd` are live out-parameters; `sd` is
-        // LocalFree'd on every path below.
-        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        unsafe {
-            if let Err(e) = GetSecurityInfo(
-                handle,
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                None,
-                None,
-                Some(&mut existing_dacl),
-                None,
-                Some(&mut sd),
+        // Read the DACL the object itself stores, on the pinned handle.
+        let stored = read_stored_dacl(handle).map_err(|e| {
+            WardenError::sandbox_setup(
+                SandboxStage::Apply,
+                format!("read stored DACL of '{path_str}': {e}"),
             )
-            .ok()
-            {
-                return Err(WardenError::sandbox_setup(
-                    SandboxStage::Apply,
-                    format!("GetSecurityInfo for '{path_str}': {e}"),
-                ));
-            }
-        }
-
-        let mut control = 0u16;
-        let mut revision = 0u32;
-        // Safety: `sd` is the object's live descriptor until the free
-        // below; `control`/`revision` are live out-params.
-        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        let dacl_protected = unsafe {
-            GetSecurityDescriptorControl(sd, &mut control, &mut revision)
-                .map(|()| control & SE_DACL_PROTECTED.0 != 0)
-                .unwrap_or(false)
-        };
+        })?;
 
         // A null DACL pointer is never an empty ACL. A present-but-NULL
         // DACL grants everyone full control — the grant is already
@@ -1300,17 +1337,8 @@ impl AppContainerSandbox {
         // A descriptor with no DACL at all cannot be merged into safely
         // either way; fail the grant visibly rather than guess its
         // semantics.
-        if existing_dacl.is_null() {
-            let dacl_present = control & SE_DACL_PRESENT.0 != 0;
-            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-            unsafe {
-                if !sd.0.is_null() {
-                    windows::Win32::Foundation::LocalFree(Some(
-                        windows::Win32::Foundation::HLOCAL(sd.0),
-                    ));
-                }
-            }
-            if dacl_present {
+        if stored.dacl.is_null() {
+            if stored.present {
                 // The root itself is already unrestricted and stays
                 // byte-for-byte unchanged. Files and traverse-only grants
                 // are therefore honest no-ops. A directory's inheritable
@@ -1362,24 +1390,15 @@ impl AppContainerSandbox {
         // descendant copies, then the corrective object-local write in
         // `write_dacl_with_optional_propagation` restores this root DACL.
         let applied = access_allowed_ace_bytes(self.container_sid, access_mask, inheritance)
-            .and_then(|ace| ordered_acl_copy(existing_dacl, None, Some(&ace)))
+            .and_then(|ace| ordered_acl_copy(stored.dacl, None, Some(&ace)))
             .and_then(|mut acl| {
                 write_dacl_with_optional_propagation(
                     handle,
                     acl.as_mut_ptr() as *mut ACL,
-                    dacl_protected,
+                    stored.state,
                     inherit_children,
                 )
             });
-
-        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        unsafe {
-            if !sd.0.is_null() {
-                windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(
-                    sd.0,
-                )));
-            }
-        }
         applied.map_err(|e| {
             WardenError::sandbox_setup(
                 SandboxStage::Apply,
@@ -1933,6 +1952,152 @@ mod tests {
         for path in [&root, &nested, &file] {
             assert!(!acl_has_sid_bytes(path, &sid));
         }
+    }
+
+    /// The DACL exactly as the file system stores it, as SDDL.
+    /// `GetSecurityInfo` cannot serve here: it reports a converted view
+    /// for descriptors without `SE_DACL_AUTO_INHERITED`.
+    fn stored_dacl_sddl(path: &Path) -> String {
+        use windows::Win32::Security::Authorization::{
+            ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        use windows::Win32::Security::GetFileSecurityW;
+        let name = HSTRING::from(path.as_os_str());
+        let mut needed = 0u32;
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            let _ = GetFileSecurityW(&name, DACL_SECURITY_INFORMATION.0, None, 0, &mut needed);
+            let mut buf = vec![0usize; (needed as usize).div_ceil(size_of::<usize>())];
+            let sd = PSECURITY_DESCRIPTOR(buf.as_mut_ptr() as *mut c_void);
+            GetFileSecurityW(
+                &name,
+                DACL_SECURITY_INFORMATION.0,
+                Some(sd),
+                (buf.len() * size_of::<usize>()) as u32,
+                &mut needed,
+            )
+            .ok()
+            .expect("read stored descriptor");
+            let mut text = windows::core::PWSTR::null();
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                sd,
+                SDDL_REVISION_1,
+                DACL_SECURITY_INFORMATION,
+                &mut text,
+                None,
+            )
+            .expect("format stored descriptor");
+            let sddl = text.to_string().expect("SDDL is UTF-16");
+            LocalFree(Some(HLOCAL(text.0.cast())));
+            sddl
+        }
+    }
+
+    /// A fixture root whose stored DACL is `D:PAI(A;OICI;FA;;;WD)`, so the
+    /// descriptors of its children do not depend on the host's temp directory.
+    fn auto_inherit_fixture() -> (tempfile::TempDir, PathBuf) {
+        let fixture = crate::testutil::real_tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        crate::testutil::set_dacl_from_sddl(&root, "D:P(A;OICI;FA;;;WD)");
+        assert_eq!(stored_dacl_sddl(&root), "D:PAI(A;OICI;FA;;;WD)");
+        (fixture, root)
+    }
+
+    /// Disabling inheritance by copying leaves a protected DACL whose ACEs
+    /// equal the parent's inheritable ACEs. Per-object grants and their
+    /// revoke must hand that descriptor back unchanged, and an inheritable
+    /// grant on the parent must stay outside it afterwards.
+    #[test]
+    fn per_object_grants_keep_a_copied_protected_dacl() {
+        let (_fixture, root) = auto_inherit_fixture();
+        let protected = root.join("protected");
+        std::fs::create_dir(&protected).unwrap();
+        let file = protected.join("data");
+        std::fs::write(&file, b"fixture").unwrap();
+        crate::testutil::set_dacl_from_sddl(&protected, "D:P(A;OICI;FA;;;WD)");
+        {
+            let object = open_acl_object(&protected, true, true).unwrap();
+            let handle = HANDLE(object.as_raw_handle() as _);
+            let stored = read_stored_dacl(handle).unwrap();
+            let mut acl = ordered_acl_copy(stored.dacl, None, None).unwrap();
+            let copied_protected = DaclState {
+                auto_inherited: false,
+                ..stored.state
+            };
+            write_object_dacl(handle, acl.as_mut_ptr() as *mut ACL, copied_protected).unwrap();
+        }
+        let before = stored_dacl_sddl(&protected);
+        assert_eq!(before, "D:P(A;OICI;FA;;;WD)");
+
+        let mut listing = AppContainerSandbox::new("protected-listing").unwrap();
+        assert!(listing.grant_directory_list(&protected).unwrap());
+        assert!(listing.grant_carved_file(&file, false).unwrap());
+        assert!(stored_dacl_sddl(&protected).starts_with("D:P("));
+        listing.revoke_filesystem_grants().unwrap();
+        assert_eq!(stored_dacl_sddl(&protected), before);
+
+        let mut launch = AppContainerSandbox::new("protected-parent").unwrap();
+        let sid = owned_sid_bytes(launch.container_sid);
+        launch.grant_path(&root, true).unwrap();
+        for path in [&protected, &file] {
+            assert!(
+                !acl_has_sid_bytes(path, &sid),
+                "the grant on the parent reached {}",
+                path.display()
+            );
+        }
+        assert_eq!(stored_dacl_sddl(&protected), before);
+        launch.revoke_filesystem_grants().unwrap();
+        assert_eq!(stored_dacl_sddl(&protected), before);
+    }
+
+    /// An object-local write must keep `SE_DACL_AUTO_INHERITED`: without it
+    /// the object reads as a pre-inheritance descriptor from then on.
+    #[test]
+    fn object_local_grant_keeps_auto_inheritance() {
+        let (_fixture, root) = auto_inherit_fixture();
+        let inner = root.join("inner");
+        std::fs::create_dir(&inner).unwrap();
+        let before = stored_dacl_sddl(&inner);
+        assert_eq!(before, "D:AI(A;OICIID;FA;;;WD)");
+
+        let mut sandbox = AppContainerSandbox::new("local-auto-inherit").unwrap();
+        sandbox.grant_traverse(&inner).unwrap();
+        assert!(stored_dacl_sddl(&inner).starts_with("D:AI("));
+        sandbox.revoke_filesystem_grants().unwrap();
+        assert_eq!(stored_dacl_sddl(&inner), before);
+    }
+
+    /// A directory created under a parent without `SE_DACL_AUTO_INHERITED`
+    /// stores plain copies of the parent's ACEs. An inheritable grant and
+    /// its revoke must restore that descriptor, not the converted view in
+    /// which the copies are flagged inherited.
+    #[test]
+    fn inheritable_grant_restores_a_pre_inheritance_descriptor() {
+        let (_fixture, root) = auto_inherit_fixture();
+        {
+            let file = open_acl_object(&root, true, true).unwrap();
+            let handle = HANDLE(file.as_raw_handle() as _);
+            let stored = read_stored_dacl(handle).unwrap();
+            let mut acl = ordered_acl_copy(stored.dacl, None, None).unwrap();
+            let pre_inheritance = DaclState {
+                auto_inherited: false,
+                ..stored.state
+            };
+            write_object_dacl(handle, acl.as_mut_ptr() as *mut ACL, pre_inheritance).unwrap();
+        }
+        assert_eq!(stored_dacl_sddl(&root), "D:P(A;OICI;FA;;;WD)");
+        let plain = root.join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        let before = stored_dacl_sddl(&plain);
+        assert_eq!(before, "D:(A;OICI;FA;;;WD)");
+
+        let mut sandbox = AppContainerSandbox::new("pre-inheritance").unwrap();
+        let sid = owned_sid_bytes(sandbox.container_sid);
+        sandbox.grant_path(&plain, false).unwrap();
+        assert!(acl_has_sid_bytes(&plain, &sid));
+        sandbox.revoke_filesystem_grants().unwrap();
+        assert_eq!(stored_dacl_sddl(&plain), before);
     }
 
     #[tokio::test]

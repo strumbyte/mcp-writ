@@ -838,6 +838,15 @@ async fn shutdown_child(child: &mut DiscoveryChild) {
                 tokio::time::timeout(Duration::from_millis(200), c.wait_for_natural_exit()).await;
             let _ = c.kill().await;
             let _ = c.wait().await;
+            // The sandbox pins the private TMPDIR it holds an inheritable
+            // grant on. Revoke the grants and delete the profile while that
+            // directory still exists — the caller removes it right after,
+            // and a revoke cannot be verified on a directory that is gone.
+            // A failure here stays with the child's own drop-time cleanup.
+            #[cfg(windows)]
+            if let Err(e) = c.finish_windows_sandbox().await {
+                tracing::warn!("discovery sandbox cleanup: {e}");
+            }
         }
         DiscoveryChild::Plain(c) => {
             drop(c.stdin.take());

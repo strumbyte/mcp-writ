@@ -196,6 +196,66 @@ async fn discovery_appcontainer_lists_scanned_directory_without_inheriting_file_
     );
 }
 
+/// Discovery must release its sandbox before it removes the private
+/// TMPDIR. The sandbox holds an inheritable grant on that directory, and
+/// the revoke cannot be verified once the directory is gone — the profile
+/// would stay registered behind a cleanup that never completes.
+#[cfg(windows)]
+#[tokio::test]
+async fn discovery_releases_its_appcontainer_profile_before_exit() {
+    // The exit barrier is process-wide. Observe it without registrations
+    // from parallel libtest cases.
+    if crate::testutil::run_in_isolated_test_process(
+        "legislator::tools_list::tests::discovery_releases_its_appcontainer_profile_before_exit",
+    ) {
+        return;
+    }
+    let fixture = crate::testutil::real_tempdir().unwrap();
+    // An image name of its own gives this test's profiles a prefix no
+    // other launch shares.
+    let stem = format!("idle{}", std::process::id());
+    let image = fixture.path().join(format!("{stem}.exe"));
+    crate::testutil::compile_windows_fixture("windows_discovery_idle.rs", &image);
+    let packages = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("Packages");
+    let prefix = format!("mcp-writ-{stem}_exe-");
+    let registered = || -> std::collections::BTreeSet<String> {
+        std::fs::read_dir(&packages)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(&prefix))
+            .collect()
+    };
+    let before = registered();
+
+    // The fixture never answers: the version probe and the fetch each
+    // start one sandboxed child and give up at the deadline.
+    let command = [image.into_os_string().into_string().unwrap()];
+    let result = fetch_tools_list_detailed_with(
+        &command,
+        Some(Duration::from_millis(200)),
+        &DiscoveryOptions::default(),
+    )
+    .await;
+    let error = match result {
+        Err(e) => e,
+        Ok(_) => panic!("an idle server cannot answer tools/list"),
+    };
+    assert!(matches!(error, ToolsListError::Timeout { .. }), "{error:?}");
+
+    let left: Vec<_> = registered().difference(&before).cloned().collect();
+    assert!(
+        left.is_empty(),
+        "discovery left its AppContainer profile registered: {left:?}"
+    );
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        crate::warden::cleanup_executor::wait_for_exit_owners(),
+    )
+    .await
+    .expect("discovery left an AppContainer cleanup pending")
+    .expect("discovery cleanup");
+}
+
 /// A clean tree still expands to exact file grants: a recursive root
 /// would admit a reserved file created after the scan.
 #[test]
