@@ -386,12 +386,15 @@ impl IsolationBackend for KataBackend {
             super::verify_share_pins(spec)?;
             let options = run_options(spec);
             let option_refs: Vec<&str> = options.iter().map(String::as_str).collect();
+            let removal = super::oci::UnitRemovalWorker::shared()?;
             let child = self.engine.run(image, &option_refs, true).await?;
             let mut handle = EngineRunHandle::attach(
                 child,
                 self.engine.clone(),
+                removal,
                 spec.unit_id_file.clone(),
                 spec.unit_name.clone(),
+                None,
             )
             .await;
             // The runtime resolves the share spelling host-side before
@@ -421,6 +424,7 @@ mod tests {
         LaunchSpec {
             isolation: IsolationKind::Kata,
             image: Some(image.to_string()),
+            authorized_image_digest: None,
             command: None,
             guest_os: TargetOs::Linux,
             guest_arch: TargetArch::host(),

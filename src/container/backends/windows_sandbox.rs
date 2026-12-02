@@ -17,9 +17,14 @@ use crate::container::engine::BoxFuture;
 use crate::execution::{IsolationKind, IsolationUnit, TargetArch, TargetOs};
 
 pub mod agent;
+mod firewall;
 mod management;
 mod owned_job;
+#[cfg(all(windows, test))]
+pub(super) use owned_job::contain_current_process;
 pub mod relay_protocol;
+#[cfg(windows)]
+mod store_package;
 pub use management::prerequisites;
 
 /// Host-side channel key carrying the Default Switch IPv4 that

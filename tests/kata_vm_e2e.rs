@@ -403,7 +403,6 @@ const SESSION_EVIDENCE: &[&str] = &[
     "report/host-launch-report.json",
     "report/host-interrupt-report.json",
     "report/host-refusal-report.json",
-    "logs/audit.jsonl",
 ];
 
 impl Drop for SessionDirs {
@@ -413,7 +412,68 @@ impl Drop for SessionDirs {
             self._root.path(),
             SESSION_EVIDENCE,
         );
+        let readback = self._root.path().join("readback");
+        let source = if readback.is_dir() {
+            &readback
+        } else {
+            self._root.path()
+        };
+        common::copy_evidence_files(
+            "MCP_WRIT_KATA_EVIDENCE_DIR",
+            self._root.path().file_name().unwrap().to_str().unwrap(),
+            source,
+            &["logs/audit.jsonl"],
+        );
     }
+}
+
+/// virtiofs leaves the guest root's private 0600 sink unreadable to the
+/// unprivileged Docker user. Read only the finished sink through a read-only
+/// bind and retain those exact bytes outside the guest shares for evidence.
+async fn read_guest_audit(dirs: &SessionDirs) -> String {
+    let path = dirs.logs.join("audit.jsonl");
+    assert!(std::fs::symlink_metadata(&dirs.logs).unwrap().is_dir());
+    assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+    let output = timeout(
+        Duration::from_secs(STOP_TIMEOUT_SECS),
+        Command::new("docker")
+            .args([
+                "run",
+                "--rm",
+                "--runtime",
+                "runc",
+                "--network",
+                "none",
+                "--read-only",
+                "--cap-drop",
+                "ALL",
+                "-v",
+                &format!("{}:/logs:ro", dirs.logs.display()),
+                BASE_IMAGE_PINNED,
+                "dd",
+                "if=/logs/audit.jsonl",
+                "iflag=nofollow,nonblock",
+                "status=none",
+            ])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("audit readback timed out")
+    .expect("audit readback failed to launch");
+    assert!(
+        output.status.success(),
+        "audit readback failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if std::env::var_os("MCP_WRIT_KATA_EVIDENCE_DIR").is_some() {
+        let dir = dirs._root.path().join("readback/logs");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut snapshot = tempfile::NamedTempFile::new_in(&dir).unwrap();
+        std::io::Write::write_all(&mut snapshot, &output.stdout).unwrap();
+        snapshot.persist_noclobber(dir.join("audit.jsonl")).unwrap();
+    }
+    String::from_utf8(output.stdout).expect("audit log is not UTF-8")
 }
 
 /// Scratch root: the validation job's `MCP_WRIT_KATA_TEST_ROOT`, else
@@ -440,7 +500,20 @@ fn session_dirs() -> SessionDirs {
         std::fs::create_dir_all(d).expect("session dir");
     }
     let policy = root.path().join("policy.kdl");
-    std::fs::copy(fixtures_dir().join("policy.kdl"), &policy).expect("copy policy");
+    let mut policy_options = std::fs::OpenOptions::new();
+    policy_options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A Windows checkout mounted under WSL can report fixture mode 0777.
+        // The host validates this file before handing it to the guest.
+        policy_options.mode(0o600);
+    }
+    std::io::Write::write_all(
+        &mut policy_options.open(&policy).expect("create private policy"),
+        include_bytes!("fixtures/kata/policy.kdl"),
+    )
+    .expect("write policy");
     SessionDirs {
         _root: root,
         workspace,
@@ -471,6 +544,8 @@ fn spawn_kata_session(image: &str, dirs: &SessionDirs, launch_id: &str) -> tokio
         "MCP_WRIT_SKIP_SANDBOX=",
         "-e",
         "MCP_WRIT_SERVER=kata-probe",
+        "-e",
+        "MCP_WRIT_SHARE_ROOTS=/workspace",
         "-e",
         &format!("MCP_WRIT_LAUNCH_ID={launch_id}"),
         "-e",
@@ -797,49 +872,7 @@ async fn kata_vm_stdio_session() {
         );
     }
 
-    let audit_path = dirs.logs.join("audit.jsonl");
-    let audit = match std::fs::read_to_string(&audit_path) {
-        Ok(text) => text,
-        // The runner tightens the sink to 0600 and the guest's virtiofs
-        // write lands owned by the mapped (root) uid — the host test
-        // user cannot open it. Read the same directory back through a
-        // scratch runc container, where the daemon's root bypasses the
-        // mode bits.
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            let out = timeout(
-                Duration::from_secs(STOP_TIMEOUT_SECS),
-                Command::new("docker")
-                    .args([
-                        "run",
-                        "--rm",
-                        "--runtime",
-                        "runc",
-                        "-v",
-                        &format!("{}:/logs:ro", dirs.logs.display()),
-                        BASE_IMAGE_PINNED,
-                        "cat",
-                        "/logs/audit.jsonl",
-                    ])
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    // A dropped future must kill the CLI — the same
-                    // pattern as `docker_build` — so a stalled daemon
-                    // cannot hang the test on a detached readback.
-                    .kill_on_drop(true)
-                    .output(),
-            )
-            .await
-            .expect("docker run for the audit readback timed out")
-            .expect("docker run for the audit readback failed");
-            assert!(
-                out.status.success(),
-                "audit readback container failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            String::from_utf8(out.stdout).expect("audit log is not utf-8")
-        }
-        Err(e) => panic!("audit log missing at {}: {e}", audit_path.display()),
-    };
+    let audit = read_guest_audit(&dirs).await;
     assert!(
         audit.contains("tool_call.denied") && audit.contains("mcp_message.allowed"),
         "audit log must record allows and denies"
@@ -1026,6 +1059,8 @@ async fn kata_vm_sigint_terminates_and_cleans_up() {
         "-e",
         "MCP_WRIT_SERVER=kata-probe",
         "-e",
+        "MCP_WRIT_SHARE_ROOTS=/workspace",
+        "-e",
         &format!("MCP_WRIT_LAUNCH_ID={launch_id}"),
         "-e",
         &format!(
@@ -1127,6 +1162,9 @@ async fn kata_vm_sigint_terminates_and_cleans_up() {
         stop_t.elapsed().as_secs_f64()
     );
     std::fs::write(dirs._root.path().join("lifecycle.json"), lifecycle).unwrap();
+    if std::env::var_os("MCP_WRIT_KATA_EVIDENCE_DIR").is_some() {
+        read_guest_audit(&dirs).await;
+    }
 }
 
 // ─── the product path: `run-image --isolation kata` ────────────────────
@@ -1452,8 +1490,18 @@ async fn run_image_kata_stdio_session() {
         json_str(&root, "launch_id"),
         "guest report launch_id must correlate with the host launch"
     );
+    let plan = guest_report.to_member("plan").unwrap().required().unwrap();
+    let grants = plan.to_member("grants").unwrap().required().unwrap();
+    assert!(
+        grants.to_array().unwrap().any(|grant| {
+            let subject = grant.to_member("subject").unwrap().required().unwrap();
+            json_str(&subject, "kind") == "process_lifetime"
+                && json_str(&grant, "state") == "verified"
+        }),
+        "the launched Kata guest must verify its descendant-lifetime boundary"
+    );
 
-    let audit = std::fs::read_to_string(dirs.logs.join("audit.jsonl")).expect("audit log missing");
+    let audit = read_guest_audit(&dirs).await;
     assert!(
         audit.contains("tool_call.denied"),
         "the kata-mounted audit log must record the auditor's denies"
@@ -1580,6 +1628,9 @@ async fn run_image_kata_sigint_interrupts_and_cleans_up() {
         stop_t.elapsed().as_secs_f64()
     );
     std::fs::write(dirs._root.path().join("lifecycle.json"), lifecycle).unwrap();
+    if std::env::var_os("MCP_WRIT_KATA_EVIDENCE_DIR").is_some() {
+        read_guest_audit(&dirs).await;
+    }
 }
 
 /// `--isolation kata` through a non-docker engine must refuse — the

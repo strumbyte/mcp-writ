@@ -589,6 +589,7 @@ mod imp {
         // restriction + proxy env injection are part of the launch
         // contract.
         let mut spawn_opts = crate::warden::SpawnOptions {
+            discovery_grants: None,
             restrict_environment: policy.environment.restrict,
             allowed_names: policy.environment.allowed.clone(),
             tmpdir: None,
@@ -596,6 +597,7 @@ mod imp {
                 .as_ref()
                 .map(|p| p.uncloak_fds())
                 .unwrap_or_default(),
+            exec_uncloak_fd_owners: Vec::new(),
             // macOS execs the staged exe copy by path — the sandbox
             // profile must grant each staging dir.
             exec_map_dirs: _held_fd_exec_plan
@@ -604,6 +606,7 @@ mod imp {
                 .unwrap_or_default(),
             // The bind-mount handoff exists only on Linux.
             exec_entry_pin: None,
+            exec_entry_pin_owner: None,
             // The staged exe's `@executable_path`-relative rpaths
             // resolve against the staging dir — restore the real
             // install prefix as dyld's fallback so shared builds

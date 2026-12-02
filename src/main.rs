@@ -5,7 +5,27 @@ use mcp_writ::policy::loader::load_policy_or_default_for_target;
 use mcp_writ::runtime::lifecycle::{self, SessionAuditContext};
 use mcp_writ::verifier::fail_on::{FailOn, NONE_STARTUP_WARNING};
 
+fn run_image_exit_status(result: Result<i32, Box<dyn std::error::Error>>) -> i32 {
+    let code = result.unwrap_or_else(|e| {
+        eprintln!("Error: {e}");
+        1
+    });
+    mcp_writ::container::backends::oci::wait_for_pending_unit_removals();
+    code
+}
+
+#[test]
+fn run_image_preserves_workload_and_launch_failure_status_after_drain() {
+    assert_eq!(run_image_exit_status(Ok(23)), 23);
+    assert_eq!(
+        run_image_exit_status(Err("container launch failed".into())),
+        1
+    );
+}
+
 fn main() {
+    #[cfg(windows)]
+    mcp_writ::warden::recover_host_appcontainers();
     // Internal PR-09 helpers — `namespaced-init` (the process that
     // becomes the workload) and `namespaced-probe` (capability probe).
     // Dispatched BEFORE the tokio runtime starts: the runtime's worker
@@ -23,6 +43,9 @@ fn main() {
             }
             Some(mcp_writ::commands::namespaced_run::PROBE_SUBCOMMAND) => {
                 std::process::exit(mcp_writ::commands::namespaced_run::namespaced_probe_entry());
+            }
+            Some(mcp_writ::commands::namespaced_run::CUSTODY_SUBCOMMAND) => {
+                std::process::exit(mcp_writ::commands::namespaced_run::namespaced_custody_entry());
             }
             _ => {}
         }
@@ -47,15 +70,8 @@ async fn real_main() {
             mcp_writ::commands::plan::run_plan(a).await;
         }
         Ok(CliOutput::RunImage(a)) => {
-            match mcp_writ::container::runner::run_image(&RunImageOptions::from(a)).await {
-                // A workload that ran to an outcome exits with its own
-                // code — the same value the launch report records.
-                Ok(code) => std::process::exit(code),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    std::process::exit(1);
-                }
-            }
+            let result = mcp_writ::container::runner::run_image(&RunImageOptions::from(a)).await;
+            std::process::exit(run_image_exit_status(result));
         }
         Ok(CliOutput::WrapImage(a)) => {
             match mcp_writ::container::wrap::wrap_image(&WrapOptions::from(a)).await {
@@ -519,7 +535,7 @@ async fn real_main() {
                 .linux_mechanism
                 .or(Some(mcp_writ::execution::LinuxMechanismRequest::Auto)),
             dns_upstream: args.dns_upstream,
-            component: "mcp-writ",
+            component: mcp_writ::runtime::launch::Emitter::Host,
             max_frame_bytes: args
                 .max_frame_bytes
                 .unwrap_or(mcp_writ::framing::DEFAULT_MAX_FRAME_BYTES),
@@ -530,53 +546,12 @@ async fn real_main() {
     {
         Ok(l) => l,
         Err(e) => {
-            use mcp_writ::runtime::launch::LaunchError;
             // Every launch failure carries the plan plus a `failed`
             // result — a `--report` write records exactly that, never an
             // empty success. The same report goes to stderr for every
             // variant, so a failure is diagnosable without --report too.
-            let report = match e {
-                LaunchError::ResolveCommand {
-                    command,
-                    source,
-                    report,
-                } => {
-                    eprintln!("Error: cannot resolve command '{command}': {source}");
-                    report
-                }
-                LaunchError::VerifyServerHashes {
-                    server_name,
-                    source,
-                    report,
-                } => {
-                    eprintln!("Supply chain verification failed for '{server_name}': {source}");
-                    report
-                }
-                LaunchError::BindLaunchedWorkload { source, report } => {
-                    eprintln!("Supply chain verification failed: {source}");
-                    report
-                }
-                LaunchError::ReverifyBeforeSpawn { source, report } => {
-                    eprintln!("Supply chain verification failed at spawn: {source}");
-                    report
-                }
-                LaunchError::Spawn {
-                    argv,
-                    source,
-                    report,
-                } => {
-                    let command_name = argv.first().map(String::as_str).unwrap_or("(empty)");
-                    eprintln!("Error: failed to spawn MCP server '{command_name}': {source}");
-                    report
-                }
-                LaunchError::TakeIo { mut child, report } => {
-                    eprintln!("Error: failed to capture child process stdin/stdout");
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    drop(child);
-                    report
-                }
-            };
+            eprintln!("{}", e.describe());
+            let report = e.into_report().await;
             eprintln!("launch report: {}", report.to_json());
             if let Some(path) = &args.report {
                 match report.write_to(path) {
@@ -591,17 +566,7 @@ async fn real_main() {
             }
             // The launch already emitted `server.error`; close the guard
             // bracket with the same failed outcome the report carries.
-            lifecycle::guard_stopped(
-                &audit_logger,
-                &session_audit,
-                "failed",
-                Some(1),
-                report.result.as_ref().and_then(|r| r.detail.as_deref()),
-            );
-            // The launch already failed — a terminal audit fault cannot
-            // lower the result further.
-            let _ = audit_logger.shutdown().await;
-            std::process::exit(1);
+            lifecycle::launch_failed_exit(&audit_logger, &session_audit, &report).await;
         }
     };
 
@@ -616,18 +581,27 @@ async fn real_main() {
         );
         // A session whose report cannot be recorded must not exit
         // successfully — kill the just-spawned child and fail now.
-        let mut child = launched.child;
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        drop(child);
-        launched.auditor_handle.abort();
-        let outcome = mcp_writ::enforcement::LaunchOutcome {
-            status: "failed",
-            detail: Some(format!("failed to write launch report: {e}")),
-            exit_code: Some(1),
-        };
-        let _ =
-            lifecycle::teardown(&audit_logger, &launched.session_audit, "killed", &outcome).await;
+        launched
+            .abort(
+                &audit_logger,
+                mcp_writ::enforcement::LaunchOutcome {
+                    status: "failed",
+                    detail: Some(format!("failed to write launch report: {e}")),
+                    exit_code: Some(1),
+                },
+            )
+            .await;
+        // `abort` closes this audit bracket itself. If the initial reap
+        // could not confirm termination, its child+pins moved to the
+        // process-wide deferred cleanup registry; do not let
+        // `std::process::exit` abandon that owner. When the reap succeeded
+        // the registry is empty and this returns immediately.
+        if let Err(e) = mcp_writ::runtime::launch::wait_for_deferred_cleanups().await {
+            eprintln!("cleanup drain failed: {e}");
+        }
+        if let Err(error) = mcp_writ::runtime::launch::wait_for_retained_pins().await {
+            eprintln!("cleanup drain failed: {error}");
+        }
         std::process::exit(1);
     }
     let report_target = args
@@ -644,21 +618,21 @@ async fn real_main() {
     // path. The binding is a per-binary opt-in ahead of the shared wait
     // loop, not part of it: a command that never asks for rotation keeps
     // USR1's default terminate disposition. The listener is detached —
-    // every `wait_for_shutdown` exit arm ends in `std::process::exit`,
-    // which reaps it.
+    // process exit ends it after the session releases its resources.
     #[cfg(unix)]
     mcp_writ::runtime::wait::spawn_audit_reopen_listener(&audit_logger, &launched.session_audit);
 
     // 7. Wait for child exit, auditor completion, or SIGINT. The wait
     //    loop closes the audit bracket (server.disconnected →
     //    session.ended → guard.stopped) on every exit path.
-    mcp_writ::runtime::wait::wait_for_shutdown(
+    mcp_writ::runtime::wait::wait_for_session_shutdown(
         mcp_writ::runtime::wait::ShutdownPolicy::Host,
         launched.child,
         launched.auditor_handle,
         audit_logger,
         launched.session_audit,
         report_target,
+        launched.keeps,
     )
     .await
 }

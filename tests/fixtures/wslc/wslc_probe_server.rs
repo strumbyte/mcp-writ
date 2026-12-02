@@ -47,6 +47,10 @@
 //!                         `-p` publish evidence
 //!     sleep <secs>        install SIGINT/SIGTERM handlers, sleep, print
 //!                         `SIGNAL=<n>` when signalled — stop/kill delivery
+//!     cap-check <name>    `CAP:<name>=0|1` from /proc/self/status CapEff —
+//!                         whether a `--cap-add` grant actually reached the
+//!                         container's effective set (a silently-accepted
+//!                         flag leaves the bit clear)
 //!
 //! MCP tools (runner-wrapped mode — same names/semantics as the shared
 //! kata probe so deny legs attribute identically):
@@ -503,8 +507,17 @@ fn tool_big_text(args: &J) -> String {
     format!("{body}BIGEND")
 }
 
-fn tools_list() -> &'static str {
-    "{\"tools\":[{\"name\":\"read_file\"},{\"name\":\"create_file\"},{\"name\":\"chmod_666\"},{\"name\":\"vm_identity\"},{\"name\":\"net_probe\"},{\"name\":\"mrtr_probe\"},{\"name\":\"slow_echo\"},{\"name\":\"big_text\"}]}"
+fn complete_result_fields(params: Option<&J>) -> &'static str {
+    if params
+        .and_then(|p| p.get("_meta"))
+        .and_then(|m| m.get("io.modelcontextprotocol/protocolVersion"))
+        .and_then(J::as_str)
+        == Some("2026-07-28")
+    {
+        "\"resultType\":\"complete\",\"ttlMs\":60000,\"cacheScope\":\"private\","
+    } else {
+        ""
+    }
 }
 
 // ─── MCP main loop ───────────────────────────────────────────────────
@@ -541,11 +554,12 @@ fn mcp_loop() {
                 .ok();
             }
             "tools/list" => {
+                let fields = complete_result_fields(req.get("params"));
+                let tools = r#"[{"name":"read_file"},{"name":"create_file"},{"name":"chmod_666"},{"name":"vm_identity"},{"name":"net_probe"},{"name":"mrtr_probe"},{"name":"slow_echo"},{"name":"big_text"}]"#;
                 writeln!(
                     stdout.lock(),
-                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{list}}}",
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{{fields}\"tools\":{tools}}}}}",
                     id = id_raw,
-                    list = tools_list()
                 )
                 .ok();
             }
@@ -584,19 +598,7 @@ fn mcp_loop() {
                     "big_text" => (tool_big_text(&args), false),
                     _ => (format!("unknown tool '{name}'"), true),
                 };
-                // A 2026-07-28 result MUST declare `resultType` — the
-                // proxy denies an absent member on that wire. The
-                // request's params._meta pins the wire version.
-                let rt = if params
-                    .and_then(|p| p.get("_meta"))
-                    .and_then(|m| m.get("io.modelcontextprotocol/protocolVersion"))
-                    .and_then(J::as_str)
-                    == Some("2026-07-28")
-                {
-                    "\"resultType\":\"complete\","
-                } else {
-                    ""
-                };
+                let rt = complete_result_fields(params);
                 writeln!(stdout.lock(), "{}", text_result(id_raw, out.0, out.1, rt)).ok();
             }
             m if m.starts_with("notifications/") => {}
@@ -1021,6 +1023,30 @@ fn cmd_mem_probe() -> i32 {
     0
 }
 
+/// `/proc/self/status` `CapEff` bit test — proves whether a `--cap-add`
+/// grant actually reached the container's effective capability set. The
+/// CLI's exit code cannot distinguish "flag honored" from "flag silently
+/// accepted and dropped"; the bit can.
+fn cmd_cap_check(name: &str) -> i32 {
+    let bit: u64 = match name {
+        "sys_admin" => 21,
+        other => {
+            eprintln!("unknown capability: {other}");
+            return 2;
+        }
+    };
+    match u64::from_str_radix(status_field("CapEff").trim_start_matches("0x"), 16) {
+        Ok(eff) => {
+            println!("CAP:{name}={}", u8::from(eff & (1 << bit) != 0));
+            0
+        }
+        Err(_) => {
+            println!("CAP:{name}=unreadable");
+            1
+        }
+    }
+}
+
 fn run_argv(cmd: &str, args: &[String]) -> i32 {
     match cmd {
         "stdio-echo" => cmd_stdio_echo(),
@@ -1048,6 +1074,7 @@ fn run_argv(cmd: &str, args: &[String]) -> i32 {
         "net-listen" => cmd_net_listen(args.first().map(|s| s.as_str()).unwrap_or("8080")),
         "sleep" => cmd_sleep(args.first().map(|s| s.as_str()).unwrap_or("300")),
         "mem-probe" => cmd_mem_probe(),
+        "cap-check" => cmd_cap_check(args.first().map(|s| s.as_str()).unwrap_or("")),
         other => {
             eprintln!("unknown probe command: {other}");
             2

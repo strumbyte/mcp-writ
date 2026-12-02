@@ -56,8 +56,14 @@
 // note stating the invariant the block relies on.
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+mod custody;
 mod init;
+mod lifetime;
+pub(crate) use lifetime::NamespaceLifetime;
+pub(super) use lifetime::open_pidfd;
 pub(crate) mod launch;
+#[allow(unused_imports)]
+pub(crate) use launch::drain_startup_cleanups;
 pub(crate) mod nat;
 mod netlink;
 mod probe;
@@ -66,9 +72,7 @@ mod spawn;
 pub(crate) mod stack;
 
 pub(crate) use probe::{ProbeReport, run_probe};
-pub(crate) use spawn::{
-    SpawnConfig, policy_memfd, spawn_namespaced_child, spawn_namespaced_child_tokio,
-};
+pub(crate) use spawn::{SpawnConfig, policy_memfd, spawn_namespaced_child};
 // `NamespacedChild`/`NamespacedChildTokio` are the spawn result types —
 // callers hold them by inference, so the names stay in `spawn`
 // (private module).
@@ -81,6 +85,9 @@ pub(crate) use stack::{ProxyConfig, ProxyStats, run_proxy};
 /// the normal CLI parse so they never appear in `--help`.
 pub(crate) const INIT_SUBCOMMAND: &str = "namespaced-init";
 pub(crate) const PROBE_SUBCOMMAND: &str = "namespaced-probe";
+
+pub(crate) const CUSTODY_SUBCOMMAND: &str = "namespaced-cleanup-owner";
+pub(crate) use custody::owner_entry;
 
 /// Entry point for the internal `namespaced-init` helper — never
 /// returns on success (it execs the workload).

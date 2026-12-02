@@ -32,6 +32,11 @@ pub enum EngineError {
     CommandFailed { engine: String, message: String },
     /// The requested operation is not supported by this engine.
     Unsupported(String),
+    /// A unit/resource the operation created could not be proven removed.
+    /// This stays distinct from the operation's own failure so backend
+    /// callers can propagate their cleanup-failure contract instead of
+    /// releasing session resources as though the refusal were ordinary.
+    CleanupFailed(String),
     /// No container engine was found on PATH.
     NotFound,
     /// The engine kind string could not be parsed.
@@ -49,9 +54,10 @@ impl fmt::Display for EngineError {
                 write!(f, "{engine} command failed: {message}")
             }
             Self::Unsupported(msg) => write!(f, "unsupported operation: {msg}"),
+            Self::CleanupFailed(msg) => write!(f, "cleanup failed: {msg}"),
             Self::NotFound => write!(f, "no container engine found on PATH"),
             Self::UnknownKind(s) => write!(f, "unknown engine kind: {s}"),
-            Self::NotAvailable(name) => write!(f, "engine not available on PATH: {name}"),
+            Self::NotAvailable(name) => write!(f, "engine not available on PATH: '{name}'"),
             Self::Io(e) => write!(f, "IO error: {e}"),
         }
     }
@@ -116,6 +122,21 @@ pub trait ContainerEngine: Send + Sync {
         Ok(StdCommand::new(self.program()))
     }
 
+    /// Freeze the Windows Docker endpoint that will receive this guarded
+    /// launch. Every unit command and cleanup owner must use that endpoint.
+    #[cfg(windows)]
+    fn bind_hyperv_daemon(&self) -> BoxFuture<'_, Result<Box<dyn ContainerEngine>, EngineError>> {
+        Box::pin(async {
+            Err(EngineError::Unsupported(
+                "Hyper-V requires a bound Docker daemon".into(),
+            ))
+        })
+    }
+
+    fn guarded_daemon(&self) -> Option<(&str, &str)> {
+        None
+    }
+
     /// The unit-level signal this substrate prefers for Ctrl-C
     /// teardown before the CLI client is killed —
     /// `<engine> kill -s <signal> <unit>` runs first so the workload's
@@ -174,6 +195,49 @@ pub trait ContainerEngine: Send + Sync {
         args: &'a [&'a str],
         stdin_pipe: bool,
     ) -> BoxFuture<'a, Result<tokio::process::Child, EngineError>>;
+
+    /// Create a unit without starting its init process, returning the
+    /// substrate's unit id. Engines whose CLI has no create/start split
+    /// keep the default refusal; the attached `run` path remains their
+    /// contract.
+    fn create_unit<'a>(
+        &'a self,
+        _image: &'a str,
+        _args: &'a [&'a str],
+    ) -> BoxFuture<'a, Result<String, EngineError>> {
+        Box::pin(async move {
+            Err(EngineError::Unsupported(
+                "this engine has no create-without-start launch step".to_string(),
+            ))
+        })
+    }
+
+    /// Start a previously created unit with attached stdin/stdout.
+    fn start_unit<'a>(
+        &'a self,
+        _unit: &'a str,
+    ) -> BoxFuture<'a, Result<tokio::process::Child, EngineError>> {
+        Box::pin(async move {
+            Err(EngineError::Unsupported(
+                "this engine has no attached start step for a created unit".to_string(),
+            ))
+        })
+    }
+
+    /// Whether a created unit's recorded image descriptor matches the
+    /// digest inspected before launch. Substrates that cannot launch by
+    /// a local digest spelling use this post-create fact as the binding
+    /// check; engines that launch digest spellings directly leave the
+    /// default fail-closed answer unused. The probe is asynchronous and
+    /// deadline-bound by the implementation — launch must never block an
+    /// executor thread inside a synchronous inspect.
+    fn unit_image_matches<'a>(
+        &'a self,
+        _unit: &'a str,
+        _expected_digest: &'a str,
+    ) -> BoxFuture<'a, bool> {
+        Box::pin(async move { false })
+    }
 
     /// Check whether the engine CLI binary exists on PATH.
     fn is_available(&self) -> bool;
@@ -317,7 +381,7 @@ pub(crate) fn container_run_args_ext(
 
 /// Shared implementation for `ContainerEngine::run` used by Docker and Podman.
 fn spawn_container_run<'a>(
-    driver: &'a crate::trusted_path::BoundDriver,
+    engine: &'a dyn ContainerEngine,
     image: &'a str,
     options: &'a [&'a str],
     stdin_pipe: bool,
@@ -328,7 +392,7 @@ fn spawn_container_run<'a>(
         // `tokio_command` re-verifies the bound identity at spawn — a
         // driver swapped since resolution refuses instead of launching
         // the workload under a substituted binary.
-        let mut cmd = driver.tokio_command()?;
+        let mut cmd = engine.driver_command()?;
         cmd.args(&args);
         if stdin_pipe {
             cmd.stdin(std::process::Stdio::piped());
@@ -582,6 +646,228 @@ const CLI_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2)
 /// Per-stream output cap for a synchronous probe — a `--version`
 /// answer is a line; anything past this is a flood, not a fact.
 const CLI_PROBE_OUTPUT_CAP: u64 = 64 * 1024;
+
+#[cfg(unix)]
+use std::os::fd::AsRawFd as PipeHandle;
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle as PipeHandle;
+
+/// The next read must not block: a driver descendant may still own the
+/// write end after the CLI exits. Only this probe consumes the read end.
+#[cfg(windows)]
+pub(super) fn ready_pipe_bytes(
+    pipe: &impl PipeHandle,
+    limit: usize,
+) -> std::io::Result<Option<usize>> {
+    use windows::Win32::Foundation::{ERROR_BROKEN_PIPE, HANDLE};
+    use windows::Win32::System::Pipes::PeekNamedPipe;
+    let mut available = 0;
+    // SAFETY: pipe owns the live read handle and available is writable.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    match unsafe {
+        PeekNamedPipe(
+            HANDLE(pipe.as_raw_handle()),
+            None,
+            0,
+            None,
+            Some(&mut available),
+            None,
+        )
+    } {
+        Ok(()) => Ok((available > 0).then(|| limit.min(available as usize))),
+        Err(e) if e.code() == windows::core::HRESULT::from_win32(ERROR_BROKEN_PIPE.0) => {
+            Ok(Some(0))
+        }
+        Err(e) => Err(std::io::Error::other(e)),
+    }
+}
+
+#[cfg(unix)]
+fn ready_pipe_bytes(pipe: &impl PipeHandle, limit: usize) -> std::io::Result<Option<usize>> {
+    let mut poll = libc::pollfd {
+        fd: pipe.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: poll receives exactly one initialized pollfd and a zero timeout.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    match unsafe { libc::poll(&mut poll, 1, 0) } {
+        -1 => {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                Ok(None)
+            } else {
+                Err(e)
+            }
+        }
+        0 => Ok(None),
+        _ => Ok(Some(limit)),
+    }
+}
+
+fn collect_ready_bytes<T: PipeHandle + std::io::Read>(
+    pipe: &mut Option<T>,
+    output: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    let Some(reader) = pipe.as_mut() else {
+        return Ok(());
+    };
+    let mut buf = [0; 8192];
+    let Some(limit) = ready_pipe_bytes(reader, buf.len())? else {
+        return Ok(());
+    };
+    if limit == 0 {
+        *pipe = None;
+        return Ok(());
+    }
+    match reader.read(&mut buf[..limit]) {
+        Ok(0) => *pipe = None,
+        Ok(n) if output.len() + n >= CLI_PROBE_OUTPUT_CAP as usize => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "CLI output reached its verification limit",
+            ));
+        }
+        Ok(n) => output.extend_from_slice(&buf[..n]),
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+        Err(e) => return Err(e),
+    }
+    Ok(())
+}
+
+/// Collect complete output under the existing lifecycle deadline, including
+/// pipe EOF. No reader thread is left waiting for inherited handles.
+pub(crate) fn removal_cli_output(
+    mut cmd: StdCommand,
+    args: &[&str],
+    deadline: std::time::Instant,
+) -> std::io::Result<std::process::Output> {
+    if std::time::Instant::now() >= deadline {
+        return Err(std::io::ErrorKind::TimedOut.into());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    let reaper = ProbeReaper::shared()?;
+    let child = cmd
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    collect_removal_output(child, deadline, reaper)
+}
+
+fn collect_removal_output(
+    mut child: std::process::Child,
+    deadline: std::time::Instant,
+    reaper: &ProbeReaper,
+) -> std::io::Result<std::process::Output> {
+    let (mut out, mut err) = (child.stdout.take(), child.stderr.take());
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let result = (|| loop {
+        if std::time::Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "removal probe deadline elapsed",
+            ));
+        }
+        collect_ready_bytes(&mut out, &mut stdout)?;
+        collect_ready_bytes(&mut err, &mut stderr)?;
+        if let Some(status) = child.try_wait()?
+            && out.is_none()
+            && err.is_none()
+        {
+            return Ok(std::process::Output {
+                status,
+                stdout,
+                stderr,
+            });
+        }
+        std::thread::sleep(
+            deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .min(std::time::Duration::from_millis(5)),
+        );
+    })();
+    if result.is_err() {
+        reaper.kill_and_reap_by(child, deadline);
+    }
+    result
+}
+
+/// A kill request need not make the child immediately waitable. Keep ownership
+/// for a later reap without extending the caller's deadline.
+pub(super) struct ProbeReaper {
+    children: std::sync::Mutex<Vec<std::process::Child>>,
+    ready: std::sync::Condvar,
+}
+
+impl ProbeReaper {
+    pub(super) fn shared() -> std::io::Result<&'static Self> {
+        static REAPER: ProbeReaper = ProbeReaper {
+            children: std::sync::Mutex::new(Vec::new()),
+            ready: std::sync::Condvar::new(),
+        };
+        static STARTED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+        let mut started = STARTED.lock().unwrap_or_else(|e| e.into_inner());
+        if !*started {
+            std::thread::Builder::new()
+                .name("container-probe-reaper".into())
+                .spawn(|| REAPER.run())?;
+            *started = true;
+        }
+        Ok(&REAPER)
+    }
+
+    fn run(&self) {
+        let mut children = self.children.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            children = self
+                .ready
+                .wait_while(children, |v| v.is_empty())
+                .unwrap_or_else(|e| e.into_inner());
+            children.retain_mut(|child| !matches!(child.try_wait(), Ok(Some(_))));
+            if !children.is_empty() {
+                children = self
+                    .ready
+                    .wait_timeout(children, std::time::Duration::from_millis(25))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+        }
+    }
+
+    pub(super) fn kill_and_reap_by(
+        &self,
+        mut child: std::process::Child,
+        deadline: std::time::Instant,
+    ) {
+        let _ = child.kill();
+        self.reap_by(child, deadline);
+    }
+
+    fn reap_by(&self, mut child: std::process::Child, deadline: std::time::Instant) {
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(
+                    deadline
+                        .saturating_duration_since(std::time::Instant::now())
+                        .min(std::time::Duration::from_millis(5)),
+                ),
+                _ => break,
+            }
+        }
+        self.children
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(child);
+        self.ready.notify_one();
+    }
+}
 
 /// Drain a piped child stream on a reader thread — the synchronous
 /// counterpart of `run_probe`'s joined read futures. The collected

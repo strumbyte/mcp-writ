@@ -144,7 +144,7 @@ pub(super) async fn wsb_store_check() -> PlanCheck {
                     id: "wsb.store",
                     status: PlanCheckStatus::Warn,
                     detail: Some(
-                        "no 'Microsoft.WindowsSandbox' Store package registered for \
+                        "no Windows Sandbox Store package registered for \
                          this user — the wsb.exe client version remains the backend \
                          gate (isolation.backend)"
                             .to_string(),

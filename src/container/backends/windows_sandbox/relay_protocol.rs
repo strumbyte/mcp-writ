@@ -5,6 +5,27 @@ use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
+pub fn validate_firewall_peers(port: u16, peers: &[String]) -> Result<(), &'static str> {
+    if port == 0 || peers.is_empty() {
+        return Err("missing relay port or host addresses");
+    }
+    if peers.iter().any(|p| p.parse::<std::net::IpAddr>().is_err()) {
+        return Err("relay peer must be a single IP address");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn firewall_scope_accepts_only_ip_literals() {
+    for peer in ["LocalSubnet", "10.0.0.0/8", "*", "example.test", ""] {
+        assert!(validate_firewall_peers(8080, &[peer.to_owned()]).is_err());
+    }
+    assert!(validate_firewall_peers(0, &["::1".into()]).is_err());
+    assert!(validate_firewall_peers(8080, &[]).is_err());
+    assert!(validate_firewall_peers(8080, &["::1".into(), "127.0.0.1".into()]).is_ok());
+}
+
 pub const F_HELLO: u8 = 1;
 pub const F_HELLO_ACK: u8 = 2;
 pub const F_STDIN: u8 = 3;

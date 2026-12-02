@@ -279,7 +279,7 @@ pub(super) struct LinuxSandboxBits {
     /// member's own `cgroup.procs` writes are restrained, so anything
     /// short of `FullyEnforced` aborts the spawn even when
     /// `allow_degraded` would otherwise tolerate the gap.
-    require_lifetime_boundary: bool,
+    pub(super) require_lifetime_boundary: bool,
     /// Grant entries produced by the same rule build that produced
     /// `landlock_ruleset`/`seccomp_program` — the launch report reads
     /// these so it never recomputes a separate permission table.
@@ -347,6 +347,14 @@ pub(crate) struct CredDrop {
 pub(super) fn prepare_linux_child_sandbox(
     policy: &Policy,
 ) -> Result<LinuxSandboxBits, WardenError> {
+    prepare_linux_child_sandbox_for_launch(policy, false, None)
+}
+
+pub(super) fn prepare_linux_child_sandbox_for_launch(
+    policy: &Policy,
+    guest_entrypoint: bool,
+    discovery: Option<&super::DiscoveryGrants>,
+) -> Result<LinuxSandboxBits, WardenError> {
     seccomp_impl::require_execve_allowance(policy)?;
     // `require_lifetime_boundary` needs the fs boundary *enforced*,
     // not merely requested: the private cgroup holds a member only
@@ -357,7 +365,10 @@ pub(super) fn prepare_linux_child_sandbox(
     // escapable boundary — so refuse at prepare rather than spawn a
     // child only to tear it down. `allow_degraded` cannot waive this:
     // the flag exists precisely to refuse the gap it tolerates.
-    if policy.sandbox.require_lifetime_boundary && landlock_impl::kernel_abi() < 4 {
+    if policy.sandbox.require_lifetime_boundary
+        && !guest_entrypoint
+        && landlock_impl::kernel_abi() < 4
+    {
         return Err(WardenError::sandbox_setup(
             crate::error::SandboxStage::Policy,
             "sandbox.require_lifetime_boundary: the kernel cannot fully \
@@ -368,12 +379,11 @@ pub(super) fn prepare_linux_child_sandbox(
              boundary, refusing",
         ));
     }
-    // The private cgroup itself must also be creatable: without a
-    // mounted v2 hierarchy there is nothing to arm. Refusing here —
-    // before the mechanism is selected — lets the launcher fall back
-    // to the namespaced route, whose PID namespace satisfies the flag
-    // without a cgroup at all.
+    // Native selection needs a mounted hierarchy for this route and can
+    // otherwise select the namespaced helper. The guest entrypoint checks
+    // its own private PID namespace at spawn if it cannot acquire a cgroup.
     if policy.sandbox.require_lifetime_boundary
+        && !guest_entrypoint
         && !std::path::Path::new(cgroup::CGROUP_ROOT)
             .join("cgroup.controllers")
             .exists()
@@ -386,7 +396,7 @@ pub(super) fn prepare_linux_child_sandbox(
              boundary",
         ));
     }
-    let landlock = landlock_impl::create_landlock_ruleset(policy)?;
+    let landlock = landlock_impl::create_landlock_ruleset_for_launch(policy, discovery)?;
     let allows_execve = seccomp_impl::policy_allows_execve(policy);
     let seccomp_program = if allows_execve {
         seccomp_impl::compile_seccomp(policy)?
@@ -403,7 +413,9 @@ pub(super) fn prepare_linux_child_sandbox(
         landlock_ruleset: Some(landlock.ruleset),
         seccomp_program,
         allow_degraded: policy.sandbox.allow_degraded,
-        require_lifetime_boundary: policy.sandbox.require_lifetime_boundary,
+        // Guest preparation may still select its own PID namespace. The
+        // cgroup selection sets this floor before attaching pre_exec.
+        require_lifetime_boundary: policy.sandbox.require_lifetime_boundary && !guest_entrypoint,
         grants,
         requested_rights: landlock.requested_rights,
         record_ptr: 0,
@@ -978,4 +990,4 @@ pub(super) fn attach_linux_pre_exec_tokio(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

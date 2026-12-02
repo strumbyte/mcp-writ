@@ -14,10 +14,11 @@
 //! Creating the subtree needs write access to the v2 hierarchy (a
 //! delegated subtree or privilege); [`LifetimeCgroup::create_with_writer`]
 //! returns `None` when the hierarchy is absent or unwritable, and the
-//! caller falls back to the process-group + `/proc` sweep. Adoption
+//! caller chooses the fallback. Namespaced launches retain the verified PID
+//! namespace and helper pidfds even without a cgroup writer. Adoption
 //! happens *in the child*: a `pre_exec` hook writes the child's own
 //! pid into `cgroup.procs` before `execve` — membership can never be
-//! outrun by an early `fork`, which the post-spawn `try_adopt` write
+//! outrun by an early `fork`, which a post-spawn membership write
 //! allowed. The parent verifies the join via `/proc/<pid>/cgroup`
 //! ([`LifetimeCgroup::member`]); a failed best-effort join degrades to
 //! the fallback with an honest `skipped` grant, while
@@ -160,23 +161,18 @@ impl LifetimeCgroup {
         }
     }
 
-    /// Move `pid` into this cgroup via a parent-side `cgroup.procs`
-    /// write. Membership then covers the whole descendant tree — no
-    /// pre_exec cooperation needed.
-    pub(crate) fn adopt(&self, pid: u32) -> io::Result<()> {
-        std::fs::write(self.dir.join("cgroup.procs"), pid.to_string())
-    }
-
     /// Create the private cgroup *before* spawn and return it with a
     /// pre-opened `cgroup.procs` write fd — the hand-off for in-child
     /// adoption (see [`Self::attach_join`] / `cgroup_procs` in
-    /// `linux_spawn`). `None` when the v2 hierarchy is absent or
-    /// unwritable: the caller falls back to the best-effort sweep.
+    /// `linux_spawn`). `None` means no cgroup writer is available. The
+    /// caller chooses the fallback according to its lifetime requirements;
+    /// namespaced launches still own the verified PID namespace via pidfds.
     ///
-    /// This closes the window the parent-side [`Self::try_adopt`]
+    /// This closes the window a parent-side membership write
     /// leaves open: a child writes its own pid in `pre_exec`, before
-    /// `execve` runs the workload's first instruction, so no descendant
-    /// can ever exist outside the subtree.
+    /// `execve` runs the workload's first instruction. Descendants inherit
+    /// membership at fork. Continued containment requires the workload to
+    /// lack permission to migrate a process to another cgroup.
     pub(crate) fn create_with_writer(tag: &str) -> Option<(Self, File)> {
         if !Path::new(CGROUP_ROOT).join("cgroup.controllers").exists() {
             return None;
@@ -259,33 +255,11 @@ impl LifetimeCgroup {
         }
     }
 
-    /// Create a private cgroup and move `pid` into it, or `None` when
-    /// the v2 hierarchy is absent, unwritable, or rejects the join —
-    /// the caller falls back to the process-group sweep and reports
-    /// the lifetime boundary as unarmed rather than pretending it
-    /// exists.
-    pub(crate) fn try_adopt(tag: &str, pid: u32) -> Option<Self> {
-        if !Path::new(CGROUP_ROOT).join("cgroup.controllers").exists() {
-            return None;
-        }
-        let cg = Self::create(tag).ok()?;
-        if cg.adopt(pid).is_ok() {
-            Some(cg)
-        } else {
-            // Nothing joined — the drop-side rmdir removes the dir.
-            None
-        }
-    }
-
     /// A cloneable sweep handle for the same subtree.
     pub(crate) fn view(&self) -> CgroupView {
         CgroupView {
             dir: self.dir.clone(),
         }
-    }
-
-    pub(crate) fn member_pids(&self) -> Vec<i32> {
-        self.view().member_pids()
     }
 
     /// See [`CgroupView::kill_members`].
@@ -298,27 +272,65 @@ impl CgroupView {
     /// Every pid listed by `cgroup.procs` under `dir`, recursing into
     /// descendant cgroups (a workload with write access could have
     /// created sub-cgroups and moved into one — enforcement applies
-    /// to the subtree, so the sweep must too).
-    fn collect_pids(dir: &Path, out: &mut Vec<i32>, depth: usize) {
+    /// to the subtree, so the sweep must too). The roster read is
+    /// fallible: an unreadable or disappearing node is *unknown*, never
+    /// the same fact as a successfully read empty roster.
+    fn collect_pids(dir: &Path, out: &mut Vec<i32>, depth: usize) -> bool {
         if depth > 16 {
-            return;
+            return false;
         }
-        if let Ok(body) = std::fs::read_to_string(dir.join("cgroup.procs")) {
-            out.extend(body.lines().filter_map(|l| l.trim().parse::<i32>().ok()));
+        let mut complete = true;
+        match std::fs::read_to_string(dir.join("cgroup.procs")) {
+            Ok(body) => out.extend(body.lines().filter_map(|l| l.trim().parse::<i32>().ok())),
+            Err(_) => complete = false,
         }
-        if let Ok(rd) = std::fs::read_dir(dir) {
-            for e in rd.flatten() {
-                if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                    Self::collect_pids(&e.path(), out, depth + 1);
+        match std::fs::read_dir(dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    match entry {
+                        Ok(entry) if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) => {
+                            complete &= Self::collect_pids(&entry.path(), out, depth + 1);
+                        }
+                        Ok(_) => {}
+                        Err(_) => complete = false,
+                    }
                 }
             }
+            Err(_) => complete = false,
         }
+        complete
     }
 
-    pub(crate) fn member_pids(&self) -> Vec<i32> {
+    /// The kernel's recursive populated bit. `Ok(true)` means live
+    /// processes remain somewhere in the subtree; `Ok(false)` is the only
+    /// empty evidence. An unreadable/missing events file is unknown.
+    pub(crate) fn subtree_populated(&self) -> io::Result<bool> {
+        let body = std::fs::read_to_string(self.dir.join("cgroup.events"))?;
+        body.lines()
+            .find_map(|line| line.strip_prefix("populated "))
+            .and_then(|v| match v.trim() {
+                "0" => Some(false),
+                "1" => Some(true),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "cgroup.events lacks populated")
+            })
+    }
+
+    /// Best-effort member roster plus completeness. Partially collected
+    /// pids remain useful for targeting fallback signals, but incomplete
+    /// is never empty evidence.
+    pub(crate) fn member_roster(&self) -> (Vec<i32>, bool) {
         let mut v = Vec::new();
-        Self::collect_pids(&self.dir, &mut v, 0);
-        v
+        let complete = Self::collect_pids(&self.dir, &mut v, 0);
+        (v, complete)
+    }
+
+    /// Whether the subtree is proven empty. Read failure is deliberately
+    /// not empty.
+    fn known_empty(&self) -> bool {
+        matches!(self.subtree_populated(), Ok(false))
     }
 
     /// Whether `pid` still sits inside this cgroup subtree — checked
@@ -355,7 +367,7 @@ impl CgroupView {
     /// either alive or zombies mid-reap; the caller must not detach
     /// beneath either.
     pub(crate) fn kill_members(&self) -> usize {
-        if self.member_pids().is_empty() {
+        if self.known_empty() {
             return 0;
         }
         let cgroup_kill = std::fs::write(self.dir.join("cgroup.kill"), b"1").is_ok();
@@ -367,7 +379,7 @@ impl CgroupView {
                 // below lets the roster drain.
                 let freeze = self.dir.join("cgroup.freeze");
                 let frozen = std::fs::write(&freeze, b"1").is_ok();
-                for pid in self.member_pids() {
+                for pid in self.member_roster().0 {
                     // Safety: signal by pid; membership is re-verified
                     // so a recycled pid cannot hit an unrelated
                     // process, and ESRCH on an exited member is the
@@ -385,16 +397,23 @@ impl CgroupView {
             // roster so the rmdir below does not lose to a reaping
             // delay.
             for _ in 0..100 {
-                if self.member_pids().is_empty() {
+                if self.known_empty() {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            if self.member_pids().is_empty() {
+            if self.known_empty() {
                 break;
             }
         }
-        self.member_pids().len()
+        if self.known_empty() {
+            return 0;
+        }
+        let (pids, complete) = self.member_roster();
+        // Populated/unknown evidence is conservative residue even when the
+        // pid roster is empty or partial; the roster is for targeting, not
+        // proof of emptiness.
+        pids.len().max(1) + usize::from(!complete)
     }
 }
 
@@ -408,7 +427,7 @@ impl Drop for LifetimeCgroup {
             if std::fs::remove_dir(&self.dir).is_ok() {
                 return;
             }
-            if !self.member_pids().is_empty() {
+            if !self.view().known_empty() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));

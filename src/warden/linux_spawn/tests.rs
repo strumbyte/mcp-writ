@@ -5,7 +5,7 @@ use crate::policy::Policy;
 /// spawn filter must let the dynamic loader and the exit path run.
 /// The assertion only reads the apply record, so a missing runtime
 /// syscall degrades the child, not the test.
-fn true_policy() -> Policy {
+pub(in crate::warden) fn true_policy() -> Policy {
     let mut policy = Policy::default();
     // Tolerate partial/absent Landlock so the spawn proceeds on
     // kernels without full support — the record still reports the

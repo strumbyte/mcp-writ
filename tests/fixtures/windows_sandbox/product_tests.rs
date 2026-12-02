@@ -2,6 +2,78 @@
 use super::*;
 use std::io::{BufRead, BufReader};
 
+#[cfg(windows)]
+#[test]
+fn stop_barrier_forwards_status_and_cancellation_to_the_cli() {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+
+    let Some(wrapper) = compiled_fixture("wsb_stop_barrier.rs", "wsb-stop-barrier.exe") else {
+        return;
+    };
+    let dir = tempfile::tempdir_in(test_root()).unwrap();
+    let marker = dir.path().join("cli.pid");
+    let shell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let script = "[IO.File]::WriteAllText($env:WSB_FIXTURE_READY, [string]$PID); \
+                  [Console]::ReadLine() | Out-Null; exit 23";
+    for cancel in [false, true] {
+        let child = Command::new(&wrapper)
+            .env("WSB_FIXTURE_REAL_CLI", &shell)
+            .env("WSB_FIXTURE_READY", &marker)
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut adapter = ProcGuard(child);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let pid = loop {
+            if let Some(pid) = std::fs::read_to_string(&marker)
+                .ok()
+                .and_then(|s| s.parse().ok())
+            {
+                break pid;
+            }
+            assert!(
+                adapter.0.try_wait().unwrap().is_none() && Instant::now() < deadline,
+                "real CLI did not publish its PID"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        // SAFETY: acquire a new, non-inheritable handle to this live fixture
+        // process. OwnedHandle closes it after the final wait.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let cli = unsafe {
+            OwnedHandle::from_raw_handle(OpenProcess(PROCESS_SYNCHRONIZE, false, pid).unwrap().0)
+        };
+        // SAFETY: the closure borrows the live SYNCHRONIZE handle.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let wait = |millis| unsafe { WaitForSingleObject(HANDLE(cli.as_raw_handle()), millis) };
+        assert_eq!(wait(0), WAIT_TIMEOUT);
+        if cancel {
+            adapter.0.kill().unwrap();
+        } else {
+            drop(adapter.0.stdin.take());
+        }
+        assert_eq!(wait(5_000), WAIT_OBJECT_0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = adapter.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "adapter did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        if !cancel {
+            assert_eq!(status.code(), Some(23));
+        }
+        std::fs::remove_file(&marker).unwrap();
+    }
+}
+
 struct Product {
     child: ProcGuard,
     input: Option<std::process::ChildStdin>,
@@ -16,6 +88,9 @@ impl Product {
         Self::launch_policy(sandbox_policy())
     }
     fn launch_policy(policy_text: String) -> Option<Self> {
+        Self::launch_with_cli(policy_text, None)
+    }
+    fn launch_with_cli(policy_text: String, stop_barrier: Option<&Path>) -> Option<Self> {
         if let Some(reason) = check_sandbox_prereqs() {
             common::skip_wsb_test(&reason);
             return None;
@@ -33,7 +108,13 @@ impl Product {
         std::fs::create_dir(&state).unwrap();
         host_memory_snapshot(&dirs.rw, "before");
         let started = Instant::now();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_mcp-writ"))
+        let mut host = Command::new(env!("CARGO_BIN_EXE_mcp-writ"));
+        if let Some(cli) = stop_barrier {
+            host.env("MCP_WRIT_WSB_EXE", cli)
+                .env("WSB_FIXTURE_REAL_CLI", wsb_cli())
+                .env("WSB_FIXTURE_SESSION_ROOT", &state);
+        }
+        let mut child = host
             .args(["run", "--isolation", "windows-sandbox", "--sandbox-payload"])
             .arg(&dirs.ro)
             .arg("--sandbox-state")
@@ -387,18 +468,60 @@ fn wsb_product_abnormal_exit_and_external_stop() {
 #[test]
 fn wsb_product_missing_audit_fails_closed() {
     let _lock = VM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(mut p) = Product::launch() else {
+    if let Some(reason) = check_sandbox_prereqs() {
+        common::skip_wsb_test(&reason);
+        return;
+    }
+    let Some(wrapper) = compiled_fixture("wsb_stop_barrier.rs", "wsb-stop-barrier.exe") else {
+        return;
+    };
+    // The explicit CLI binding requires caller-trusted ancestors. Shared
+    // build trees can be writable by other users, so stage just this tiny
+    // executable under the user's profile and remove it with the TempDir.
+    let trusted = tempfile::Builder::new()
+        .prefix("mcp-writ-wsb-test-")
+        .tempdir_in(std::env::var_os("USERPROFILE").expect("Windows user profile"))
+        .unwrap();
+    let cli = trusted.path().join("stop-barrier.exe");
+    std::fs::copy(wrapper, &cli).unwrap();
+    let Some(mut p) = Product::launch_with_cli(sandbox_policy(), Some(&cli)) else {
         return;
     };
     p.initialize();
-    // The guest logger owns this file while running; rename tests the final
-    // required-channel check without changing policy or bypassing Warden.
-    let audit = p.session_dir().join("rw/logs/audit.jsonl");
-    std::fs::rename(&audit, audit.with_extension("moved")).unwrap();
+    let rw = p.session_dir().join("rw");
     assert_ne!(p.finish(), 0);
+    assert!(rw.join("logs/audit.moved").is_file());
+    let final_guest_report = std::fs::read_to_string(rw.join("report/report.json")).unwrap();
+    let final_json = nojson::RawJson::parse(&final_guest_report).unwrap();
+    let result = final_json
+        .value()
+        .to_member("result")
+        .unwrap()
+        .required()
+        .unwrap();
+    assert_eq!(
+        result
+            .to_member("exit_code")
+            .unwrap()
+            .required()
+            .unwrap()
+            .as_raw_str(),
+        "0"
+    );
+    assert_eq!(
+        result
+            .to_member("status")
+            .unwrap()
+            .required()
+            .unwrap()
+            .as_raw_str(),
+        r#""exited""#
+    );
     let report = std::fs::read_to_string(p.dirs.rw.join("host-report.json")).unwrap();
     assert!(
-        report.contains("required guest audit file is missing"),
+        report.contains("required guest audit file is missing")
+            && report.contains("cleanup confirmed")
+            && report.contains(final_guest_report.trim()),
         "{report}"
     );
 }

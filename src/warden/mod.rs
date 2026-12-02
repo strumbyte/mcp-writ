@@ -22,6 +22,16 @@ pub type SpawnFd = std::os::fd::RawFd;
 #[cfg(not(unix))]
 pub type SpawnFd = i32;
 
+/// Files and directory-listing scopes produced by the discovery tree walk.
+#[derive(Debug, Clone, Default)]
+#[doc(hidden)]
+pub struct DiscoveryGrants {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    pub(crate) files: std::collections::HashSet<PathBuf>,
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    pub(crate) directories: std::collections::BTreeSet<PathBuf>,
+}
+
 /// Options for child spawn. `run` builds them from the policy's
 /// `defaults.environment` (restriction + allow list); `EnvironmentPolicy`
 /// defaults to `restrict: true`, so the child gets the restricted base
@@ -33,6 +43,9 @@ pub type SpawnFd = i32;
 /// environment without using `--unsafe-unsandboxed-discovery`.
 #[derive(Debug, Clone, Default)]
 pub struct SpawnOptions {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[doc(hidden)]
+    pub discovery_grants: Option<DiscoveryGrants>,
     /// Clear the environment except PATH (and Windows roots) plus TMPDIR and
     /// each `allowed_names` entry found in the parent environment.
     pub restrict_environment: bool,
@@ -50,6 +63,13 @@ pub struct SpawnOptions {
     /// the parent (a concurrent sibling spawn would inherit them).
     /// Ignored on Windows, where fd paths do not exist.
     pub exec_uncloak_fds: Vec<SpawnFd>,
+    /// Shared owners for `exec_uncloak_fds`. The numbers above are only
+    /// valid while one of these handles lives; namespaced launches move
+    /// the clones into the blocking worker so caller cancellation cannot
+    /// close the descriptors before `pre_exec` uses them. Empty on the
+    /// ordinary path because the launch future itself retains the plan.
+    #[cfg(unix)]
+    pub exec_uncloak_fd_owners: Vec<std::sync::Arc<std::fs::File>>,
     /// Directories whose contents the child may read *and map
     /// executable*: a pin plan's staged snapshot dirs plus the workload's
     /// derived code roots (runtime prefix, linked-dylib package dirs,
@@ -66,6 +86,9 @@ pub struct SpawnOptions {
     /// the pinned content whatever the host later does. Set from
     /// `FdExecPlan::entrypoint_bind_pin`; unused on every other route.
     pub exec_entry_pin: Option<(SpawnFd, PathBuf, String)>,
+    /// Shared owner for the entrypoint descriptor in `exec_entry_pin`.
+    #[cfg(unix)]
+    pub exec_entry_pin_owner: Option<std::sync::Arc<std::fs::File>>,
     /// macOS staged-exe support: when the verified executable is exec'd
     /// through its relocated snapshot path, `LC_RPATH` entries spelled
     /// relative to `@executable_path`/`@loader_path` resolve against the
@@ -288,7 +311,10 @@ fn lifetime_grant(
 #[cfg(target_os = "linux")]
 pub(crate) mod cgroup;
 mod child;
+pub(crate) mod cleanup_executor;
 mod env;
+#[cfg(target_os = "linux")]
+mod guest_pid_namespace;
 // OS-agnostic verdict core shared by the user-space egress proxies —
 // compiled only where a consumer exists (Linux unotify/namespaced,
 // macOS CONNECT proxy).
@@ -365,8 +391,13 @@ mod spawn;
 mod windows_env;
 #[cfg(target_os = "windows")]
 mod windows_proc;
+#[cfg(windows)]
+pub(crate) use windows_proc::build_command_line;
 #[cfg(target_os = "windows")]
 mod windows_profile;
+#[cfg(windows)]
+#[doc(hidden)]
+pub use windows_profile::recover_host_appcontainers;
 #[cfg(target_os = "windows")]
 mod windows_psec;
 #[cfg(target_os = "windows")]
@@ -377,6 +408,7 @@ pub use child::{
 };
 pub use plan::{SpawnAttempt, WardenReport};
 
+pub(crate) use child::DescendantCleanupState;
 use child::{RunningChildInner, apply_unix_process_group, apply_unix_process_group_tokio};
 use env::apply_spawn_env;
 
@@ -397,7 +429,7 @@ pub(crate) use env::spawn_env_pairs;
 /// returns the snapshot so `launch` reuses it for the audit details.
 /// `env_block_applies` is the cheap `Option` predicate behind
 /// `spawn_env_pairs`. Ungated: both are called on every target.
-pub(crate) use env::{env_block_applies, warn_env_allowlist_gaps};
+pub(crate) use env::{EnvContractReport, env_block_applies, warn_env_allowlist_gaps};
 
 pub struct Warden {
     policy: Policy,
@@ -426,6 +458,16 @@ pub struct Warden {
     /// None`) never reaches a spawn: the launch layer refuses first.
     #[cfg(target_os = "linux")]
     linux_selection: Option<select::LinuxSelection>,
+    /// Only the single-workload guest entrypoint may offer its own PID
+    /// namespace. The spawn path verifies kernel ownership before using it.
+    #[cfg(target_os = "linux")]
+    pub(crate) guest_entrypoint: bool,
+    /// The launch owns a spawn pin that teardown must keep until it can
+    /// confirm descendant exit. It must acquire a lifetime handle before exec.
+    #[cfg(target_os = "linux")]
+    pub(crate) pinned_launch: bool,
+    #[cfg(target_os = "linux")]
+    pub(crate) guest_spawn_pin: Option<std::sync::Arc<crate::verifier::hash::SpawnPin>>,
     /// PR-33 — the allowlist snapshot the launch bound via
     /// [`Self::set_env_contract`], keyed by the restriction it was
     /// read under: the `launch.env` observation the spawn paths
@@ -465,6 +507,12 @@ impl Warden {
             windows_mechanism: mechanism,
             #[cfg(target_os = "linux")]
             linux_selection: None,
+            #[cfg(target_os = "linux")]
+            guest_entrypoint: false,
+            #[cfg(target_os = "linux")]
+            pinned_launch: false,
+            #[cfg(target_os = "linux")]
+            guest_spawn_pin: None,
             env_contract: None,
         }
     }

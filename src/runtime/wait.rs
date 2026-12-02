@@ -202,6 +202,11 @@ async fn settled_exit_status(child: &mut RunningChild) -> Option<std::process::E
         if std::time::Instant::now() >= deadline {
             return None;
         }
+        #[cfg(unix)]
+        if let Some(sweep) = child.polled_exit_sweep() {
+            tokio::time::timeout_at(deadline.into(), sweep).await.ok()?;
+            continue;
+        }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 }
@@ -218,6 +223,36 @@ async fn settle_outcome(
     relay_code: i32,
     settled: Option<std::process::ExitStatus>,
 ) -> (i32, LaunchOutcome) {
+    let settled = match settled {
+        None if child.leader_has_exited().unwrap_or(false) => {
+            // The deadline may have elapsed during the sweep of an already
+            // exited leader. Reap it without discarding its original status.
+            let natural_exit = child.wait_for_natural_exit().await;
+            #[cfg(not(target_os = "linux"))]
+            let crate::warden::NaturalExit::Exited(status) = natural_exit;
+            #[cfg(target_os = "linux")]
+            let status = match natural_exit {
+                crate::warden::NaturalExit::Exited(status) => status,
+                crate::warden::NaturalExit::SupervisionLost(reason) => {
+                    Err(std::io::Error::other(reason))
+                }
+            };
+            match status {
+                Ok(status) => Some(status),
+                Err(e) => {
+                    return (
+                        1,
+                        LaunchOutcome {
+                            status: "failed",
+                            detail: Some(format!("cleanup of exited workload unconfirmed: {e}")),
+                            exit_code: Some(1),
+                        },
+                    );
+                }
+            }
+        }
+        status => status,
+    };
     if let Some(status) = settled {
         let child_code = observed_exit_code(&status);
         if relay_code == 0 {
@@ -253,6 +288,11 @@ async fn settle_outcome(
             exit_code: Some(relay_code),
         },
     )
+}
+
+async fn settle_relay_exit(child: &mut RunningChild, relay_code: i32) -> (i32, LaunchOutcome) {
+    let settled = settled_exit_status(child).await;
+    settle_outcome(child, relay_code, settled).await
 }
 
 /// Resolve when the audit writer fails durably — the wake comes from
@@ -315,15 +355,85 @@ fn fold_audit_shutdown(
     }
 }
 
+struct ShutdownSession {
+    audit: SessionAuditContext,
+    keeps: crate::runtime::launch::SessionKeeps,
+}
+
+/// Finalize the session while its child and resource owners are still live.
+async fn finish_session(
+    mut child: RunningChild,
+    audit_logger: &AuditLogger,
+    session: ShutdownSession,
+    reason: &'static str,
+    report: Option<ReportTarget>,
+    outcome: LaunchOutcome,
+    code: i32,
+) -> i32 {
+    #[cfg(target_os = "linux")]
+    let cleanup = child
+        .finish_linux_descendants()
+        .await
+        .map_err(|e| format!("descendant cleanup failed: {e}"));
+    #[cfg(windows)]
+    let cleanup = child
+        .finish_windows_sandbox()
+        .await
+        .map_err(|e| format!("Windows sandbox cleanup failed: {e}"));
+    #[cfg(any(target_os = "linux", windows))]
+    let retry_cleanup = cleanup.is_err()
+        && child.descendant_cleanup_state()
+            != crate::warden::DescendantCleanupState::ConfirmedEmpty;
+    #[cfg(any(target_os = "linux", windows))]
+    let (outcome, code) = match cleanup {
+        Ok(()) => (outcome, code),
+        Err(error) => {
+            let detail = match outcome.detail {
+                Some(detail) => format!("{detail}; {error}"),
+                None if outcome.status == "exited" => {
+                    format!("workload exited with code {code}; {error}")
+                }
+                None => error,
+            };
+            eprintln!("{detail}");
+            (
+                LaunchOutcome {
+                    status: "failed",
+                    detail: Some(detail),
+                    exit_code: Some(1),
+                },
+                1,
+            )
+        }
+    };
+    let audit = lifecycle::teardown(audit_logger, &session.audit, reason, &outcome).await;
+    let (code, outcome) = fold_audit_shutdown(outcome, code, audit);
+    let code = finalize_report(report, outcome, code, &mut child);
+    #[cfg(any(target_os = "linux", windows))]
+    if retry_cleanup {
+        // Publish the failure with its pins held. The independent owner
+        // retains them if the backend still cannot confirm termination.
+        if let Err(e) = crate::runtime::launch::drain_unconfirmed_child(child, session.keeps).await
+        {
+            eprintln!("child cleanup failed: {e}");
+        }
+        return code;
+    }
+    drop(child);
+    drop(session.keeps);
+    code
+}
+
 /// Fail-closed audit loss during a live session: kill the workload and
 /// exit nonzero. A session that cannot record its traffic must not
 /// keep running unrecorded.
 async fn audit_failed_exit(
     mut child: RunningChild,
+    relay: &mut JoinHandle<Result<(), AuditorError>>,
     audit_logger: AuditLogger,
-    session: &SessionAuditContext,
+    session: ShutdownSession,
     report: Option<ReportTarget>,
-) -> ! {
+) -> i32 {
     eprintln!("Error: audit sink failed while the session was live (fail-closed): workload killed");
     let _ = child.kill().await;
     let _ = child.wait().await;
@@ -332,11 +442,17 @@ async fn audit_failed_exit(
         detail: Some("audit writer failed during live session".to_string()),
         exit_code: Some(1),
     };
-    let audit = lifecycle::teardown(&audit_logger, session, "audit_failed", &outcome).await;
-    let (code, outcome) = fold_audit_shutdown(outcome, 1, audit);
-    let code = finalize_report(report, outcome, code, &mut child);
-    drop(child);
-    std::process::exit(code);
+    abort_relay(relay).await;
+    finish_session(
+        child,
+        &audit_logger,
+        session,
+        "audit_failed",
+        report,
+        outcome,
+        1,
+    )
+    .await
 }
 
 /// PR-16 — a namespaced launch's egress proxy ending while the
@@ -347,11 +463,12 @@ async fn audit_failed_exit(
 #[cfg(target_os = "linux")]
 async fn supervision_lost_exit(
     mut child: RunningChild,
+    relay: &mut JoinHandle<Result<(), AuditorError>>,
     audit_logger: AuditLogger,
-    session: &SessionAuditContext,
+    session: ShutdownSession,
     report: Option<ReportTarget>,
     reason: &'static str,
-) -> ! {
+) -> i32 {
     eprintln!("Error: {reason} — workload killed");
     let _ = child.kill().await;
     let outcome = LaunchOutcome {
@@ -359,11 +476,17 @@ async fn supervision_lost_exit(
         detail: Some(reason.to_string()),
         exit_code: Some(1),
     };
-    let audit = lifecycle::teardown(&audit_logger, session, "supervision_lost", &outcome).await;
-    let (code, outcome) = fold_audit_shutdown(outcome, 1, audit);
-    let code = finalize_report(report, outcome, code, &mut child);
-    drop(child);
-    std::process::exit(code);
+    abort_relay(relay).await;
+    finish_session(
+        child,
+        &audit_logger,
+        session,
+        "supervision_lost",
+        report,
+        outcome,
+        1,
+    )
+    .await
 }
 
 /// SIGUSR1 → reopen the file audit sink, so an external rotator
@@ -431,11 +554,12 @@ pub fn spawn_audit_reopen_listener(audit_logger: &AuditLogger, session: &Session
 /// the interrupt).
 async fn interrupt_exit(
     mut child: RunningChild,
+    relay: &mut JoinHandle<Result<(), AuditorError>>,
     audit_logger: AuditLogger,
     labels: &WaitLabels,
-    session: &SessionAuditContext,
+    session: ShutdownSession,
     report: Option<ReportTarget>,
-) -> ! {
+) -> i32 {
     if let Some(msg) = labels.interrupt {
         tracing::info!("{msg}");
     }
@@ -445,11 +569,17 @@ async fn interrupt_exit(
         detail: Some("SIGINT".to_string()),
         exit_code: Some(130),
     };
-    let audit = lifecycle::teardown(&audit_logger, session, "sigint", &outcome).await;
-    let (code, outcome) = fold_audit_shutdown(outcome, 130, audit);
-    let code = finalize_report(report, outcome, code, &mut child);
-    drop(child);
-    std::process::exit(code);
+    abort_relay(relay).await;
+    finish_session(
+        child,
+        &audit_logger,
+        session,
+        "sigint",
+        report,
+        outcome,
+        130,
+    )
+    .await
 }
 
 /// Per-binary stderr/tracing wording for the shared wait loop.
@@ -506,21 +636,48 @@ pub async fn wait_for_shutdown(
     session: SessionAuditContext,
     report: Option<ReportTarget>,
 ) -> ! {
-    match policy {
+    wait_for_session_shutdown(
+        policy,
+        child,
+        auditor_handle,
+        audit_logger,
+        session,
+        report,
+        Default::default(),
+    )
+    .await
+}
+
+/// Keep the launch pins until shutdown has closed the workload, then release
+/// staging files before exiting (process::exit skips Rust destructors).
+pub async fn wait_for_session_shutdown(
+    policy: ShutdownPolicy,
+    child: RunningChild,
+    auditor_handle: JoinHandle<Result<(), AuditorError>>,
+    audit_logger: AuditLogger,
+    session: SessionAuditContext,
+    report: Option<ReportTarget>,
+    keeps: crate::runtime::launch::SessionKeeps,
+) -> ! {
+    let session = ShutdownSession {
+        audit: session,
+        keeps,
+    };
+    let code = match policy {
         ShutdownPolicy::Host => {
             wait_interruptible(
                 child,
                 auditor_handle,
                 audit_logger,
                 &HOST_LABELS,
-                &session,
+                session,
                 report,
             )
             .await
         }
         #[cfg(unix)]
         ShutdownPolicy::Pid1Unix => {
-            wait_pid1_unix(child, auditor_handle, audit_logger, &session, report).await
+            wait_pid1_unix(child, auditor_handle, audit_logger, session, report).await
         }
         ShutdownPolicy::Pid1NonUnix => {
             wait_interruptible(
@@ -528,94 +685,81 @@ pub async fn wait_for_shutdown(
                 auditor_handle,
                 audit_logger,
                 &PID1_LABELS,
-                &session,
+                session,
                 report,
             )
             .await
         }
+    };
+    let producers = crate::runtime::launch::wait_for_deferred_cleanups().await;
+    let owners = crate::runtime::launch::wait_for_retained_pins().await;
+    if let Err(e) = producers.and(owners.map_err(str::to_owned)) {
+        eprintln!("cleanup drain failed: {e}");
+        std::process::exit(1);
     }
+    std::process::exit(code);
 }
 
 /// Host / non-Unix PID1 wait: auditor, natural child exit, or ctrl_c.
 async fn wait_interruptible(
     mut child: RunningChild,
-    auditor_handle: JoinHandle<Result<(), AuditorError>>,
+    mut auditor_handle: JoinHandle<Result<(), AuditorError>>,
     audit_logger: AuditLogger,
     labels: &WaitLabels,
-    session: &SessionAuditContext,
+    session: ShutdownSession,
     report: Option<ReportTarget>,
-) -> ! {
+) -> i32 {
     let mut fail_watch = audit_logger.failure_watch();
     let audit_watch = audit_logger.clone();
     tokio::select! {
-        result = auditor_handle => {
+        result = &mut auditor_handle => {
             let relay_code = auditor_exit_code(result, labels.auditor_finished);
             // Keep the interrupt monitored through the settle window —
             // the relay's win must not swallow a concurrent ctrl_c.
             tokio::select! {
-                settled = settled_exit_status(&mut child) => {
-                    let (code, outcome) =
-                        settle_outcome(&mut child, relay_code, settled).await;
+                (code, outcome) = settle_relay_exit(&mut child, relay_code) => {
                     child.quiesce_namespaced_proxy().await;
-                    let audit =
-                        lifecycle::teardown(&audit_logger, session, "auditor_closed", &outcome)
-                            .await;
-                    let (code, outcome) = fold_audit_shutdown(outcome, code, audit);
-                    let code = finalize_report(report, outcome, code, &mut child);
-                    drop(child);
-                    std::process::exit(code);
+                    finish_session(child, &audit_logger, session, "auditor_closed", report, outcome, code).await
                 }
                 _ = tokio::signal::ctrl_c() => {
-                    interrupt_exit(child, audit_logger, labels, session, report).await;
+                    interrupt_exit(child, &mut auditor_handle, audit_logger, labels, session, report).await
                 }
             }
         }
         status = child.wait_for_natural_exit() => {
             match status {
                 crate::warden::NaturalExit::Exited(Ok(s)) => {
-                    let code = observed_exit_code(&s);
-                    if let Some(label) = labels.child_exited {
-                        tracing::info!("{label} with code {code}");
-                    }
-                    let outcome = LaunchOutcome {
-                        status: "exited",
-                        detail: None,
-                        exit_code: Some(code),
-                    };
                     child.quiesce_namespaced_proxy().await;
-                    let audit =
-                        lifecycle::teardown(&audit_logger, session, "child_exited", &outcome).await;
-                    let (code, outcome) = fold_audit_shutdown(outcome, code, audit);
-                    let code = finalize_report(report, outcome, code, &mut child);
-                    drop(child);
-                    std::process::exit(code);
+                    let (code, outcome) = tokio::select! {
+                        result = drain_after_child_exit(&mut auditor_handle, &mut child, s, labels.child_exited) => result,
+                        _ = tokio::signal::ctrl_c() => {
+                            return interrupt_exit(child, &mut auditor_handle, audit_logger, labels, session, report).await;
+                        }
+                    };
+                    finish_session(child, &audit_logger, session, "child_exited", report, outcome, code).await
                 }
                 crate::warden::NaturalExit::Exited(Err(e)) => {
                     eprintln!("{}: {e}", labels.wait_error);
+                    abort_relay(&mut auditor_handle).await;
                     let outcome = LaunchOutcome {
                         status: "failed",
                         detail: Some(format!("error waiting for child: {e}")),
                         exit_code: Some(1),
                     };
                     child.quiesce_namespaced_proxy().await;
-                    let audit =
-                        lifecycle::teardown(&audit_logger, session, "wait_error", &outcome).await;
-                    let (code, outcome) = fold_audit_shutdown(outcome, 1, audit);
-                    let code = finalize_report(report, outcome, code, &mut child);
-                    drop(child);
-                    std::process::exit(code);
+                    finish_session(child, &audit_logger, session, "wait_error", report, outcome, 1).await
                 }
                 #[cfg(target_os = "linux")]
                 crate::warden::NaturalExit::SupervisionLost(reason) => {
-                    supervision_lost_exit(child, audit_logger, session, report, reason).await;
+                    supervision_lost_exit(child, &mut auditor_handle, audit_logger, session, report, reason).await
                 }
             }
         }
         _ = tokio::signal::ctrl_c() => {
-            interrupt_exit(child, audit_logger, labels, session, report).await;
+            interrupt_exit(child, &mut auditor_handle, audit_logger, labels, session, report).await
         }
         _ = audit_failure_wakes(&audit_watch, &mut fail_watch) => {
-            audit_failed_exit(child, audit_logger, session, report).await;
+            audit_failed_exit(child, &mut auditor_handle, audit_logger, session, report).await
         }
     }
 }
@@ -625,11 +769,11 @@ async fn wait_interruptible(
 #[cfg(unix)]
 async fn wait_pid1_unix(
     mut child: RunningChild,
-    auditor_handle: JoinHandle<Result<(), AuditorError>>,
+    mut auditor_handle: JoinHandle<Result<(), AuditorError>>,
     audit_logger: AuditLogger,
-    session: &SessionAuditContext,
+    session: ShutdownSession,
     report: Option<ReportTarget>,
-) -> ! {
+) -> i32 {
     use tokio::signal::unix::{SignalKind, signal};
 
     let mut sigterm = signal(SignalKind::terminate()).expect("failed to register SIGTERM handler");
@@ -638,85 +782,116 @@ async fn wait_pid1_unix(
     let audit_watch = audit_logger.clone();
 
     tokio::select! {
-        result = auditor_handle => {
+        result = &mut auditor_handle => {
             let relay_code = auditor_exit_code(result, PID1_UNIX_LABELS.auditor_finished);
             // Keep both signals monitored through the settle window —
             // the relay's win must not swallow a concurrent SIGTERM/
             // SIGINT; they take the same forward-and-report path.
             tokio::select! {
-                settled = settled_exit_status(&mut child) => {
-                    let (code, outcome) =
-                        settle_outcome(&mut child, relay_code, settled).await;
+                (code, outcome) = settle_relay_exit(&mut child, relay_code) => {
                     child.quiesce_namespaced_proxy().await;
-                    let audit =
-                        lifecycle::teardown(&audit_logger, session, "auditor_closed", &outcome)
-                            .await;
-                    let (code, outcome) = fold_audit_shutdown(outcome, code, audit);
-                    let code = finalize_report(report, outcome, code, &mut child);
-                    drop(child);
-                    std::process::exit(code);
+                    finish_session(child, &audit_logger, session, "auditor_closed", report, outcome, code).await
                 }
                 _ = sigterm.recv() => {
-                    signal_forward_exit(child, libc::SIGTERM, "SIGTERM", audit_logger, session, report)
-                        .await;
+                    signal_forward_exit(child, &mut auditor_handle, libc::SIGTERM, "SIGTERM", audit_logger, session, report)
+                        .await
                 }
                 _ = sigint.recv() => {
-                    signal_forward_exit(child, libc::SIGINT, "SIGINT", audit_logger, session, report)
-                        .await;
+                    signal_forward_exit(child, &mut auditor_handle, libc::SIGINT, "SIGINT", audit_logger, session, report)
+                        .await
                 }
             }
         }
         status = child.wait_for_natural_exit() => {
             match status {
                 crate::warden::NaturalExit::Exited(Ok(s)) => {
-                    let code = observed_exit_code(&s);
-                    if let Some(label) = PID1_UNIX_LABELS.child_exited {
-                        tracing::info!("{label} with code {code}");
-                    }
-                    let outcome = LaunchOutcome {
-                        status: "exited",
-                        detail: None,
-                        exit_code: Some(code),
-                    };
                     child.quiesce_namespaced_proxy().await;
-                    let audit =
-                        lifecycle::teardown(&audit_logger, session, "child_exited", &outcome).await;
-                    let (code, outcome) = fold_audit_shutdown(outcome, code, audit);
-                    let code = finalize_report(report, outcome, code, &mut child);
-                    drop(child);
-                    std::process::exit(code);
+                    let (code, outcome) = tokio::select! {
+                        result = drain_after_child_exit(&mut auditor_handle, &mut child, s, PID1_UNIX_LABELS.child_exited) => result,
+                        _ = sigterm.recv() => {
+                            return signal_forward_exit(child, &mut auditor_handle, libc::SIGTERM, "SIGTERM", audit_logger, session, report).await;
+                        }
+                        _ = sigint.recv() => {
+                            return signal_forward_exit(child, &mut auditor_handle, libc::SIGINT, "SIGINT", audit_logger, session, report).await;
+                        }
+                    };
+                    finish_session(child, &audit_logger, session, "child_exited", report, outcome, code).await
                 }
                 crate::warden::NaturalExit::Exited(Err(e)) => {
                     eprintln!("{}: {e}", PID1_UNIX_LABELS.wait_error);
+                    abort_relay(&mut auditor_handle).await;
                     let outcome = LaunchOutcome {
                         status: "failed",
                         detail: Some(format!("error waiting for child: {e}")),
                         exit_code: Some(1),
                     };
                     child.quiesce_namespaced_proxy().await;
-                    let audit =
-                        lifecycle::teardown(&audit_logger, session, "wait_error", &outcome).await;
-                    let (code, outcome) = fold_audit_shutdown(outcome, 1, audit);
-                    let code = finalize_report(report, outcome, code, &mut child);
-                    drop(child);
-                    std::process::exit(code);
+                    finish_session(child, &audit_logger, session, "wait_error", report, outcome, 1).await
                 }
                 #[cfg(target_os = "linux")]
                 crate::warden::NaturalExit::SupervisionLost(reason) => {
-                    supervision_lost_exit(child, audit_logger, session, report, reason).await;
+                    supervision_lost_exit(child, &mut auditor_handle, audit_logger, session, report, reason).await
                 }
             }
         }
         _ = sigterm.recv() => {
-            signal_forward_exit(child, libc::SIGTERM, "SIGTERM", audit_logger, session, report).await;
+            signal_forward_exit(child, &mut auditor_handle, libc::SIGTERM, "SIGTERM", audit_logger, session, report).await
         }
         _ = sigint.recv() => {
-            signal_forward_exit(child, libc::SIGINT, "SIGINT", audit_logger, session, report).await;
+            signal_forward_exit(child, &mut auditor_handle, libc::SIGINT, "SIGINT", audit_logger, session, report).await
         }
         _ = audit_failure_wakes(&audit_watch, &mut fail_watch) => {
-            audit_failed_exit(child, audit_logger, session, report).await;
+            audit_failed_exit(child, &mut auditor_handle, audit_logger, session, report).await
         }
     }
+}
+
+async fn abort_relay(relay: &mut JoinHandle<Result<(), AuditorError>>) {
+    // The auditor-first arm may already have consumed this JoinHandle.
+    if !relay.is_finished() {
+        relay.abort();
+        let _ = relay.await;
+    }
+}
+
+/// A workload can exit while its final response is still buffered in the
+/// pipe. Let the relay deliver and audit it before closing the audit sink.
+/// A client that never reads must not keep a dead workload's guard forever.
+async fn drain_after_child_exit(
+    relay: &mut JoinHandle<Result<(), AuditorError>>,
+    child: &mut RunningChild,
+    status: std::process::ExitStatus,
+    label: Option<&str>,
+) -> (i32, LaunchOutcome) {
+    child.finish_session_stdout();
+    let child_code = observed_exit_code(&status);
+    if let Some(label) = label {
+        tracing::info!("{label} with code {child_code}");
+    }
+    let failure = match tokio::time::timeout(std::time::Duration::from_secs(5), &mut *relay).await {
+        Ok(Ok(Ok(()))) => None,
+        Ok(result) => {
+            auditor_exit_code(result, false);
+            Some("auditor relay failed after workload exit")
+        }
+        Err(_) => {
+            abort_relay(relay).await;
+            Some("timed out draining the auditor relay after workload exit")
+        }
+    };
+    let code = if failure.is_some() { 1 } else { child_code };
+    (
+        code,
+        LaunchOutcome {
+            status: if failure.is_some() {
+                "failed"
+            } else {
+                "exited"
+            },
+            detail: failure.map(|reason| format!("{reason} (workload exit code {child_code})")),
+            exit_code: Some(code),
+        },
+    )
 }
 
 /// Shared signal-forward shutdown for the PID1 loop — used both when
@@ -725,12 +900,13 @@ async fn wait_pid1_unix(
 #[cfg(unix)]
 async fn signal_forward_exit(
     mut child: RunningChild,
+    relay: &mut JoinHandle<Result<(), AuditorError>>,
     sig: i32,
     sig_name: &'static str,
     audit_logger: AuditLogger,
-    session: &SessionAuditContext,
+    session: ShutdownSession,
     report: Option<ReportTarget>,
-) -> ! {
+) -> i32 {
     let (status, natural) = forward_signal_with_grace(&mut child, sig, sig_name).await;
     // A grace-expired SIGKILL reports the signal's policy code —
     // never the observed 137 the kill itself produced.
@@ -750,11 +926,8 @@ async fn signal_forward_exit(
     } else {
         "sigint"
     };
-    let audit = lifecycle::teardown(&audit_logger, session, reason, &outcome).await;
-    let (code, outcome) = fold_audit_shutdown(outcome, code, audit);
-    let code = finalize_report(report, outcome, code, &mut child);
-    drop(child);
-    std::process::exit(code);
+    abort_relay(relay).await;
+    finish_session(child, &audit_logger, session, reason, report, outcome, code).await
 }
 
 /// Exit code reflecting what was actually observed for a naturally exited
@@ -834,6 +1007,43 @@ async fn forward_signal_with_grace(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn expired_settle_recovers_the_exited_leaders_status() {
+        let warden = crate::warden::Warden::new(crate::policy::Policy::default());
+        let mut child = warden
+            .spawn_unsandboxed_async(&["/bin/sh".into(), "-c".into(), "exit 23".into()])
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !child.leader_has_exited().unwrap() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let (code, outcome) = super::settle_outcome(&mut child, 0, None).await;
+        assert_eq!(
+            (code, outcome.status, outcome.exit_code),
+            (23, "exited", Some(23))
+        );
+    }
+
+    #[tokio::test]
+    async fn abnormal_exit_joins_pending_or_already_consumed_relay() {
+        let (held, released) = tokio::sync::oneshot::channel::<()>();
+        let mut task = tokio::spawn(async move {
+            let _held = held;
+            std::future::pending().await
+        });
+        super::abort_relay(&mut task).await;
+        assert!(task.is_finished());
+        assert!(released.await.is_err());
+
+        let mut completed = tokio::spawn(async { Ok(()) });
+        (&mut completed).await.unwrap().unwrap();
+        super::abort_relay(&mut completed).await;
+    }
+
     /// `observed_exit_code` must report the observed signal as `128 + sig`,
     /// not collapse a signal death to exit code 1.
     #[cfg(unix)]

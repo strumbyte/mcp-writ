@@ -324,42 +324,6 @@ fn copy_payload(
     Ok(())
 }
 
-/// Best-effort inbound allow for the listen port inside the disposable
-/// guest — never on the host. The result lands in `agent.log` either way.
-fn open_guest_firewall(port: u16, log: &mut Log) {
-    // Guest-side helper bound by its System32 spelling — the
-    // disposable VM's own system directory, never the guest PATH; the
-    // same identity-verified spawn contract the host drivers get.
-    let Some(netsh) = crate::trusted_path::system32_exe("netsh.exe") else {
-        log.detail("netsh.exe not found in the guest System32");
-        return;
-    };
-    let port_spec = format!("localport={port}");
-    let out = crate::container::engine::bounded_driver_output(
-        &netsh,
-        &[
-            "advfirewall",
-            "firewall",
-            "add",
-            "rule",
-            "name=mcp-writ wsb relay",
-            "dir=in",
-            "action=allow",
-            "protocol=TCP",
-            &port_spec,
-        ],
-    );
-    match out {
-        Ok(o) => log.detail(&format!(
-            "netsh firewall rule: status={} out={} err={}",
-            o.status,
-            String::from_utf8_lossy(&o.stdout).trim(),
-            String::from_utf8_lossy(&o.stderr).trim()
-        )),
-        Err(e) => log.detail(&format!("netsh firewall rule failed to run: {e}")),
-    }
-}
-
 /// The guest's egress IPv4 on the sandbox NAT — a UDP "connect" chooses
 /// the source address without sending a packet.
 fn egress_ip() -> Option<String> {
@@ -836,7 +800,14 @@ fn run(cfg: &Cfg, log: &mut Log) -> Result<Option<i32>, String> {
         if std::env::var("USERNAME").unwrap_or_default().to_lowercase() != "wdagutilityaccount" {
             return Err("guest firewall setup requires WDAGUtilityAccount".into());
         }
-        open_guest_firewall(cfg.listen_port, log);
+        match super::firewall::allow(cfg.listen_port, &cfg.allowed_peers) {
+            Ok(()) => log.detail(&format!(
+                "guest firewall allows TCP port {} from {}",
+                cfg.listen_port,
+                cfg.allowed_peers.join(",")
+            )),
+            Err(e) => log.detail(&format!("guest firewall rule failed: {e}")),
+        }
         // Probe mapping enforcement as the unconfined agent as well: a Warden
         // denial alone cannot establish that the RO mapping itself works.
         let ro_write = fs::OpenOptions::new()

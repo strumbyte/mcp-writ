@@ -6,6 +6,85 @@ use mcp_writ::execution::{TargetArch, TargetOs};
 use crate::common;
 use crate::support::*;
 
+#[tokio::test]
+async fn wslc_removal_filters_include_stopped_units() {
+    if let Some(reason) = blocking(check_prereqs).await {
+        common::skip_wslc_test(&reason);
+        return;
+    }
+    let _g = SESSION_LOCK.lock().await;
+    if blocking(ensure_base_pulled).await.is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir_in(test_root()).unwrap();
+    let cidfile = dir.path().join("container.id");
+    let name = format!("mcp-writ-{}", uuid::Uuid::now_v7().simple());
+    let _unit = UnitGuard(name.clone());
+    let out = wslc_bounded(
+        &[
+            "run",
+            "--cidfile",
+            cidfile.to_str().unwrap(),
+            "--name",
+            &name,
+            BASE_IMAGE,
+            "true",
+        ],
+        SESSION_TIMEOUT_SECS,
+    )
+    .await
+    .expect("run stopped inventory fixture");
+    assert!(out.status.success(), "{}", decode_cli(&out.stderr));
+    let id = std::fs::read_to_string(cidfile).unwrap();
+    let id = id.trim();
+    assert!(id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit()));
+    for removed in [false, true] {
+        if removed {
+            assert!(unit_rm(&name).await, "remove the stopped fixture");
+        }
+        for filter in [format!("id={id}"), format!("name={name}")] {
+            let out = wslc(&[
+                "list",
+                "--all",
+                "--no-trunc",
+                "--format",
+                "json",
+                "--filter",
+                &filter,
+            ])
+            .await
+            .expect("query the complete inventory");
+            assert!(
+                out.status.success() && out.stderr.trim_ascii().is_empty(),
+                "{filter}: {}",
+                decode_cli(&out.stderr)
+            );
+            if removed {
+                assert!(
+                    out.stdout.trim_ascii().is_empty(),
+                    "{filter} found the removed fixture"
+                );
+            } else {
+                let row =
+                    nojson::RawJson::parse(std::str::from_utf8(&out.stdout).unwrap()).unwrap();
+                for (field, expected) in [("ID", id), ("Names", name.as_str()), ("State", "exited")]
+                {
+                    assert_eq!(
+                        row.value()
+                            .to_member(field)
+                            .unwrap()
+                            .required()
+                            .unwrap()
+                            .to_unquoted_string_str()
+                            .unwrap(),
+                        expected
+                    );
+                }
+            }
+        }
+    }
+}
+
 // ─── environment record ──────────────────────────────────────────────
 
 /// Record the exact environment — versions, sessions, distros, the
@@ -247,13 +326,49 @@ async fn wslc_cli_capability_map() {
             false,
             true,
         ),
+        // wslc ≥3.0.5 accepts `--cap-add` and functionally applies it
+        // (measured: CapEff gains bit 21 = CAP_SYS_ADMIN). The contract
+        // is "refused outright OR granted for real" — a silently
+        // accepted flag that never reaches the capability set is the
+        // failure this must catch. The product's validated line starts
+        // at 3.0.1, so versions where the flag does not exist are in
+        // scope: below 3.0.5 the leg keeps the prior contract — the
+        // flag must be *refused*, which an unnoticed acceptance would
+        // violate. An unparsable version gets the refusal expectation
+        // too: a newer wslc that accepts would then fail loudly rather
+        // than drift past the record.
+        if mcp_writ::container::windows_probe::parse_wslc_version(&wslc_version_text())
+            .is_some_and(|v| v >= (3, 0, 5))
+        {
+            mk(
+                "cap-add-sysadmin",
+                &["--cap-add", "SYS_ADMIN"],
+                &["cap-check", "sys_admin"],
+                "CAP:sys_admin=1",
+                true,
+                false,
+            )
+        } else {
+            mk(
+                "refuse-cap-add",
+                &["--cap-add", "SYS_ADMIN"],
+                &["exit-code", "0"],
+                "",
+                false,
+                true,
+            )
+        },
+        // Baseline for the leg above: without the flag the bit must be
+        // clear, otherwise `CAP:sys_admin=1` proves nothing about
+        // `--cap-add`. Also `required` — a default-granted SYS_ADMIN is
+        // a security-relevant substrate change.
         mk(
-            "refuse-cap-add",
-            &["--cap-add", "SYS_ADMIN"],
-            &["exit-code", "0"],
-            "",
-            false,
+            "cap-default-no-sysadmin",
+            &[],
+            &["cap-check", "sys_admin"],
+            "CAP:sys_admin=0",
             true,
+            false,
         ),
         mk(
             "refuse-device",
@@ -279,8 +394,12 @@ async fn wslc_cli_capability_map() {
             false,
             true,
         ),
+        // `--restart` became a real wslc option (≥3.0.5), but `probe_run`
+        // always passes `--rm` and wslc refuses the conflict — which is
+        // exactly the product guarantee: a launch built on `--rm` can
+        // never carry a restart policy. The leg still must refuse.
         mk(
-            "refuse-restart",
+            "refuse-restart-with-rm",
             &["--restart", "always"],
             &["exit-code", "0"],
             "",

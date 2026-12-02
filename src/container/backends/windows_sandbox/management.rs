@@ -11,8 +11,9 @@ const OUTPUT_CAP: u64 = 64 * 1024;
 
 /// The `wsb.exe` management CLI resolved to a *bound* trusted path —
 /// the fixture override, `System32`, then the Windows Sandbox Store
-/// package's `InstallLocation` (queried through System32 PowerShell,
-/// bounded). Never PATH: a shadow `wsb.exe` found through
+/// package registered for this user. Older package layouts still use
+/// the bounded System32 PowerShell lookup and full ACL checks. Never
+/// PATH: a shadow `wsb.exe` found through
 /// caller-mutable search order would drive environment start/stop with
 /// the launcher's host authority before any sandbox exists. The
 /// returned [`BoundDriver`] pins the validated object's file identity —
@@ -20,8 +21,34 @@ const OUTPUT_CAP: u64 = 64 * 1024;
 /// `wsb.exe` swapped mid-session fails closed instead of driving the
 /// environment as a substitute.
 pub(super) async fn cli() -> Result<crate::trusted_path::BoundDriver, String> {
-    if let Some(raw) = std::env::var_os("MCP_WRIT_WSB_EXE") {
-        let path = PathBuf::from(raw);
+    cli_with_override(std::env::var_os("MCP_WRIT_WSB_EXE").map(PathBuf::from)).await
+}
+
+async fn cli_with_override(
+    path: Option<PathBuf>,
+) -> Result<crate::trusted_path::BoundDriver, String> {
+    if let Some(path) = path {
+        #[cfg(windows)]
+        if path.is_absolute()
+            && let Ok(exe) = path.canonicalize()
+            && exe
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("wsb.exe"))
+            && let Some(dir) = exe.parent()
+            && dir
+                .parent()
+                .and_then(|p| p.file_name())
+                .is_some_and(|n| n.eq_ignore_ascii_case("WindowsApps"))
+        {
+            if let Some((registered, name)) = super::store_package::installed().await?
+                && registered
+                    .canonicalize()
+                    .is_ok_and(|p| p.as_os_str().eq_ignore_ascii_case(dir.as_os_str()))
+            {
+                return crate::trusted_path::bind_wsb_store_driver(&registered, &name);
+            }
+            return crate::trusted_path::bind_acl_checked_wsb_package(dir);
+        }
         // The override substitutes the trusted-path resolution — bound
         // under the caller class (a fixture spelling), so an
         // env-planted path a different principal could replace refuses.
@@ -33,9 +60,12 @@ pub(super) async fn cli() -> Result<crate::trusted_path::BoundDriver, String> {
             )
         });
     }
-    let trust = crate::trusted_path::driver_trust(None);
     if let Some(bound) = crate::trusted_path::system32_exe("wsb.exe") {
         return Ok(bound);
+    }
+    #[cfg(windows)]
+    if let Some((install_dir, full_name)) = super::store_package::installed().await? {
+        return crate::trusted_path::bind_wsb_store_driver(&install_dir, &full_name);
     }
     let Some(ps) = crate::trusted_path::system32_exe("WindowsPowerShell/v1.0/powershell.exe")
     else {
@@ -51,8 +81,10 @@ pub(super) async fn cli() -> Result<crate::trusted_path::BoundDriver, String> {
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            "(Get-AppxPackage -Name 'Microsoft.WindowsSandbox*' | Select-Object \
-             -First 1).InstallLocation",
+            &format!(
+                "({}).InstallLocation",
+                crate::container::windows_probe::WSB_STORE_PACKAGE_QUERY
+            ),
         ],
     )
     .await;
@@ -74,7 +106,12 @@ pub(super) async fn cli() -> Result<crate::trusted_path::BoundDriver, String> {
                 // satisfy administrator provenance, not the caller
                 // class an explicit fixture override uses. Binding
                 // validates and pins the object in one step.
-                crate::trusted_path::bind_driver(&loc, trust).map_err(|e| {
+                #[cfg(windows)]
+                let bound = crate::trusted_path::bind_acl_checked_wsb_package(&install_dir);
+                #[cfg(not(windows))]
+                let bound =
+                    crate::trusted_path::bind_driver(&loc, crate::trusted_path::driver_trust(None));
+                bound.map_err(|e| {
                     format!(
                         "wsb.exe at package location '{}' is not a trusted executable: {e}",
                         crate::termutil::sanitize_for_terminal(&loc.display().to_string())
@@ -422,6 +459,41 @@ impl Drop for OwnedSandbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires the installed Windows Sandbox Store package"]
+    async fn registered_store_resolution_prepares_the_package_command() {
+        let (dir, _) = super::super::store_package::installed()
+            .await
+            .unwrap()
+            .unwrap();
+        let location = dir.canonicalize().unwrap();
+        let mut candidates = vec![Some(dir.join("wsb.exe"))];
+        if crate::trusted_path::system32_exe("wsb.exe").is_none() {
+            candidates.push(None);
+        }
+        for path in candidates {
+            let bound = cli_with_override(path).await.unwrap();
+            let cmd = bound.std_command().unwrap();
+            assert_eq!(cmd.get_current_dir(), Some(location.as_path()));
+            let system = crate::trusted_path::system32_exe("cmd.exe").unwrap();
+            let system_cmd = system.std_command().unwrap();
+            let system_dir = std::path::Path::new(system_cmd.get_program())
+                .parent()
+                .unwrap();
+            let search = cmd
+                .get_envs()
+                .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+                .unwrap()
+                .1
+                .unwrap();
+            assert_eq!(
+                std::path::Path::new(search).canonicalize().unwrap(),
+                system_dir.canonicalize().unwrap()
+            );
+        }
+    }
 
     #[test]
     fn list_parser_uses_only_instance_ids_and_rejects_unknown_shapes() {

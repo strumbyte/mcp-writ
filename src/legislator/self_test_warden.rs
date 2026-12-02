@@ -108,7 +108,7 @@ pub(crate) async fn collect_warden_evidence(
         // refuses the spawn.
         let (draft_owned, command_owned, tmpdir_owned) =
             (draft.clone(), command.to_vec(), tmpdir.to_path_buf());
-        let prepared = match tokio::time::timeout_at(
+        let (prepared, discovery_grants) = match tokio::time::timeout_at(
             deadline,
             tokio::task::spawn_blocking(move || {
                 let mut p =
@@ -118,7 +118,7 @@ pub(crate) async fn collect_warden_evidence(
                     &command_owned,
                     Some(carve_deadline),
                 )
-                .map(|()| p)
+                .map(|grants| (p, grants))
             }),
         )
         .await
@@ -154,7 +154,7 @@ pub(crate) async fn collect_warden_evidence(
         };
         match tokio::time::timeout_at(
             deadline,
-            run_warden_os_deny_probe(&prepared, command, tmpdir),
+            run_warden_os_deny_probe(&prepared, command, tmpdir, discovery_grants),
         )
         .await
         {
@@ -525,6 +525,7 @@ async fn run_warden_os_deny_probe(
     policy: &Policy,
     command: &[String],
     tmpdir: &Path,
+    discovery_grants: crate::warden::DiscoveryGrants,
 ) -> Result<(WardenVerdict, String, SpawnStatus), String> {
     let Some(tool) = file_reading_tool(policy) else {
         eprintln!("self-test: warden OS-deny probe skipped (no file-reading tool)");
@@ -570,6 +571,7 @@ async fn run_warden_os_deny_probe(
     };
     let warden = Warden::new(policy.clone());
     let opts = SpawnOptions {
+        discovery_grants: Some(discovery_grants),
         restrict_environment: true,
         allowed_names: Vec::new(),
         tmpdir: Some(tmpdir.to_path_buf()),

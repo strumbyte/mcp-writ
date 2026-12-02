@@ -20,15 +20,27 @@ pub fn image_ref_is_digest_pinned(image: &str) -> bool {
 
 /// Private temp dir carrying every host-side handoff artifact for one
 /// launch — the exported policy, the guest report mount, and the
-/// container id file. `Drop` removes the whole tree on every path.
+/// container id file. A unit whose removal failed may still use this tree.
 struct TempLaunchDir {
     dir: PathBuf,
+    retain: bool,
 }
 
 impl TempLaunchDir {
     fn new() -> Result<Self, std::io::Error> {
         let dir = crate::fspriv::create_private_tempdir("run-launch")?;
-        Ok(Self { dir })
+        Ok(Self { dir, retain: false })
+    }
+
+    fn backend_error(&mut self, error: backends::BackendError) -> String {
+        if matches!(error, backends::BackendError::CleanupFailed(_)) {
+            self.retain = true;
+            return format!(
+                "{error}; staged launch files retained at {}",
+                self.dir.display()
+            );
+        }
+        error.to_string()
     }
 
     /// Directory the exported policy is written into. Windows
@@ -66,7 +78,9 @@ impl TempLaunchDir {
 
 impl Drop for TempLaunchDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        if !self.retain {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
     }
 }
 
@@ -410,6 +424,20 @@ async fn run_image_inner(
                 Some(format!("no usable launch driver: {e}")),
             );
         })?;
+    #[cfg(windows)]
+    let engine = if rec.isolation.configured == IsolationKind::HyperV && engine.name() == "docker" {
+        engine.bind_hyperv_daemon().await.inspect_err(|e| {
+            rec.observe(
+                "launch.engine",
+                ControlState::Failed,
+                ObservationBasis::MechanismResult,
+                ControlPhase::Build,
+                Some(format!("cannot bind Windows Docker daemon: {e}")),
+            )
+        })?
+    } else {
+        engine
+    };
     let engine_name = engine.name().to_string();
     rec.target.engine = crate::execution::EngineName::from_name(&engine_name);
     if let Ok(Ok(info)) =
@@ -676,20 +704,50 @@ async fn run_image_inner(
     // image id for a digest-less store entry; a launch that can form
     // neither refuses rather than letting a re-resolvable name through.
     rec.stage = "bind image identity";
-    let launch_image = match crate::container::image_ref::immutable_image_ref(&options.image, &meta)
+    // Apple Container 1.5.0 cannot resolve a synthesized `repo@digest`
+    // for a locally-built tagged image without contacting the registry
+    // (verified: inspect/create of `mcp-writ-apple-secure@sha256:…` tries
+    // docker.io and fails unauthenticated). It does accept a digest spelling
+    // when that spelling is the local image's stored name — the distroless
+    // fixture — but not as a generic immutable re-spelling. Apple therefore
+    // keeps the exact inspected local spelling; every other engine uses the
+    // immutable reference. The Apple digest requirement remains because the
+    // stopped unit is verified against the inspected descriptor digest.
+    let launch_image = if rec.isolation.configured
+        == crate::execution::IsolationKind::AppleContainer
     {
-        Some(reference) => reference,
-        None => {
+        if meta
+            .digest
+            .as_deref()
+            .is_none_or(|d| !crate::container::image_ref::is_sha256_digest(d))
+        {
             rec.observe(
                 "launch.image",
                 ControlState::Failed,
                 ObservationBasis::MechanismResult,
                 ControlPhase::Build,
-                Some("no immutable image binding (digest or image id)".to_string()),
+                Some("apple image inspect reported no descriptor digest".to_string()),
             );
-            return Err("cannot bind the launch to an immutable image reference — \
-                 inspect reported neither a repo digest nor an image id"
-                .into());
+            return Err(
+                "cannot verify the apple launch image — inspect reported no descriptor digest"
+                    .into(),
+            );
+        }
+        options.image.clone()
+    } else {
+        match crate::container::image_ref::immutable_image_ref(&options.image, &meta) {
+            Some(reference) => reference,
+            None => {
+                rec.observe(
+                    "launch.image",
+                    ControlState::Failed,
+                    ObservationBasis::MechanismResult,
+                    ControlPhase::Build,
+                    Some("no immutable image binding (digest or image id)".to_string()),
+                );
+                return Err("cannot bind the launch to an immutable image reference —                  inspect reported neither a repo digest nor an image id"
+                        .into());
+            }
         }
     };
     if launch_image != options.image && options.verbose {
@@ -840,8 +898,8 @@ async fn run_image_inner(
     );
 
     // One private temp dir carries the exported policy, the guest
-    // report mount, and the container id file — dropped on every path.
-    let temp_dir =
+    // report mount, and the container id file.
+    let mut temp_dir =
         TempLaunchDir::new().map_err(|e| format!("failed to create temp dir for policy: {e}"))?;
     let temp_policy_dir = temp_dir.policy_dir();
     std::fs::create_dir(&temp_policy_dir)
@@ -921,6 +979,10 @@ async fn run_image_inner(
             // form is walked ancestor-by-ancestor, so a configured path
             // that reaches its object through a symlink inside the
             // share refuses even when the resolved target sits outside.
+            // `canonicalize` spells the dir `\\?\`-verbatim on Windows;
+            // `resolve_grant_spelling` keeps that spelling intact — the
+            // prefix's `?` is namespace syntax, not a glob — so the
+            // resolved form names the same object the pin holds.
             let Some(log_resolved) =
                 crate::fsoverlap::resolve_grant_spelling(&canonical.to_string_lossy())
             else {
@@ -1003,6 +1065,10 @@ async fn run_image_inner(
     let mut spec = LaunchSpec {
         isolation: rec.isolation.configured,
         image: Some(launch_image),
+        // The digest the initial inspect/policy check authorized. The
+        // apple backend cannot spell a local image by digest and verifies
+        // the created unit against this exact value before starting it.
+        authorized_image_digest: meta.digest.clone(),
         command: None,
         guest_os: rec.target.workload_os,
         guest_arch: rec.target.workload_arch.clone(),
@@ -1244,6 +1310,7 @@ async fn run_image_inner(
         })?;
     }
     let mut handle = backend.launch(&spec).await.map_err(|e| {
+        let e = temp_dir.backend_error(e);
         rec.observe(
             "launch.container",
             ControlState::Failed,
@@ -1302,7 +1369,9 @@ async fn run_image_inner(
             rec.interrupted = true;
             return Err("interrupted by SIGINT".into());
         }
-        Err(e) => return Err(format!("container session failed: {e}").into()),
+        Err(e) => {
+            return Err(format!("container session failed: {}", temp_dir.backend_error(e)).into());
+        }
     };
 
     // 7. Collect the guest's own launch report through the dedicated

@@ -170,6 +170,7 @@ pub fn report_json(
                         // reports `false` rather than claiming the
                         // namespace unconditionally.
                         n.member("pidns", probe.pidns)?;
+                        n.member("pidfd_open", probe.pidfd_open)?;
                         n.member("uid_gid_map", probe.id_map)?;
                         n.member("proc_mount", probe.proc_mount)?;
                         n.member("tun", probe.tun)?;
@@ -373,6 +374,7 @@ mod tests {
             netns: false,
             mountns: false,
             pidns: false,
+            pidfd_open: false,
             id_map: false,
             proc_mount: false,
             tun: false,
@@ -397,7 +399,7 @@ mod tests {
             None,
         );
         assert!(
-            report.contains("\"missing\":[\"userns\",\"netns\",\"mountns\",\"pidns\",\"uid_gid_map\",\"proc_mount\",\"tun\",\"loopback_up\",\"default_route_via_tun\",\"ipv6_route_via_tun\"]"),
+            report.contains("\"missing\":[\"userns\",\"netns\",\"mountns\",\"pidns\",\"pidfd_open\",\"uid_gid_map\",\"proc_mount\",\"tun\",\"loopback_up\",\"default_route_via_tun\",\"ipv6_route_via_tun\"]"),
             "a failed probe must name the unmet requirements: {report}"
         );
     }

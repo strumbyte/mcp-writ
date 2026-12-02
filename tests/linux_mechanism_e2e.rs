@@ -423,6 +423,7 @@ fn launch(
         workload_args,
         fixture().expect("fixture checked"),
         &[],
+        |_| Ok(()),
     )
 }
 
@@ -439,6 +440,7 @@ fn launch_env(
     workload_args: &[String],
     workload_exe: PathBuf,
     extra_env: &[(&str, &str)],
+    observe: impl FnMut(u32) -> std::io::Result<()>,
 ) -> Run {
     let audit = dir.join("audit.jsonl");
     let report = dir.join("report.json");
@@ -469,10 +471,14 @@ fn launch_env(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .current_dir(dir);
-    run_with_timeout(&mut cmd, TEST_TIMEOUT)
+    run_with_timeout(&mut cmd, TEST_TIMEOUT, observe)
 }
 
-fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Run {
+fn run_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+    mut observe: impl FnMut(u32) -> std::io::Result<()>,
+) -> Run {
     fn drain(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
         std::thread::spawn(move || {
             let mut s = String::new();
@@ -482,7 +488,7 @@ fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Run {
     }
     let mut child = cmd.spawn().expect("spawn mcp-writ");
     // Keep the stdin pipe open for the run's whole life — see `launch`.
-    let _stdin = child.stdin.take();
+    let stdin = child.stdin.take();
     // Drain stdout/stderr on threads — a full pipe would block the
     // child's next write, wedge it alive, and trip a false timeout.
     let stdout_thr = drain(child.stdout.take().unwrap());
@@ -492,13 +498,49 @@ fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Run {
         if let Some(status) = child.try_wait().expect("try_wait") {
             break status;
         }
-        if start.elapsed() >= timeout {
-            // Reap before panicking — an orphaned child keeps the
-            // listener/pipe fds alive and can outlive the test.
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = stdout_thr.join();
-            let _ = stderr_thr.join();
+        let observation = observe(child.id());
+        if observation.is_err() || start.elapsed() >= timeout {
+            // Closing the client side requests normal supervisor shutdown.
+            // EOF remains pending if the workload reaches the gate before
+            // the relay starts polling; an early signal could kill the
+            // supervisor before it installs its handler or reaps its cgroup.
+            drop(stdin);
+            let grace = std::time::Instant::now();
+            let mut interrupted = false;
+            while child
+                .try_wait()
+                .expect("polling supervisor after client EOF")
+                .is_none()
+            {
+                // A workload waiting on the release file can hold the relay
+                // open after EOF. Interrupt once the host wait loop has
+                // installed its handler; only that handler reaps the cgroup.
+                if !interrupted && catches_sigint(child.id()) {
+                    // SAFETY: the polled child remains ours until reaped.
+                    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+                    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
+                    interrupted = true;
+                }
+                if grace.elapsed() >= Duration::from_secs(5) {
+                    child.kill().expect("killing unresponsive supervisor");
+                    child.wait().expect("reaping killed supervisor");
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // A remaining writer must fail the test within a bound. Join
+            // only after both drainers have actually observed EOF.
+            let drain_start = std::time::Instant::now();
+            while !stdout_thr.is_finished() || !stderr_thr.is_finished() {
+                assert!(
+                    drain_start.elapsed() < Duration::from_secs(3),
+                    "supervised workload retained stdout or stderr after shutdown"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            stdout_thr.join().expect("draining supervisor stdout");
+            stderr_thr.join().expect("draining supervisor stderr");
+            observation.expect("observing supervised workload");
             panic!("mcp-writ run exceeded {timeout:?}");
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -508,6 +550,35 @@ fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Run {
         stdout: stdout_thr.join().unwrap_or_default(),
         stderr: stderr_thr.join().unwrap_or_default(),
     }
+}
+
+fn catches_sigint(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find_map(|line| u64::from_str_radix(line.strip_prefix("SigCgt:")?.trim(), 16).ok())
+        })
+        .is_some_and(|mask| mask & (1 << (libc::SIGINT - 1)) != 0)
+}
+
+#[test]
+fn observation_error_reaps_the_supervisor_before_failing() {
+    let mut pid = None;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("60")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        run_with_timeout(&mut cmd, Duration::from_secs(5), |id| {
+            pid = Some(id);
+            Err(std::io::Error::other("release failed"))
+        })
+    }));
+    assert!(result.is_err());
+    assert!(!Path::new(&format!("/proc/{}", pid.unwrap())).exists());
 }
 
 // ─── report / audit assertions ───────────────────────────────────────
@@ -653,6 +724,138 @@ fn audit_matching(dir: &Path, event: &str, needle: &str) -> Vec<String> {
 
 // ─── tests ───────────────────────────────────────────────────────────
 
+/// Observe this launch's cgroup while the UDP fixture is running as namespace PID 1.
+/// Verify the whole host-side parent chain against one read of cgroup.procs.
+fn live_namespaced_cgroup(supervisor: u32) -> Option<PathBuf> {
+    fn status_field<'a>(status: &'a str, field: &str) -> Option<&'a str> {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(field))
+            .map(str::trim)
+    }
+    let prefix = format!("mcp-writ-run-{supervisor}-");
+    let group = std::fs::read_dir("/sys/fs/cgroup")
+        .ok()?
+        .flatten()
+        .find(|entry| {
+            entry
+                .file_name()
+                .as_encoded_bytes()
+                .starts_with(prefix.as_bytes())
+        })?
+        .path();
+    let procs = std::fs::read_to_string(group.join("cgroup.procs")).ok()?;
+    let members: Vec<u32> = procs
+        .split_whitespace()
+        .filter_map(|pid| pid.parse().ok())
+        .collect();
+    let proc_status = |pid: u32| std::fs::read_to_string(format!("/proc/{pid}/status")).ok();
+    for &pid in &members {
+        let status = proc_status(pid)?;
+        if status_field(&status, "Name:") != Some("net_probe")
+            || status_field(&status, "NSpid:")?.split_whitespace().last() != Some("1")
+        {
+            continue;
+        }
+        let forwarder: u32 = status_field(&status, "PPid:")?.parse().ok()?;
+        let leader: u32 = status_field(&proc_status(forwarder)?, "PPid:")?
+            .parse()
+            .ok()?;
+        let parent: u32 = status_field(&proc_status(leader)?, "PPid:")?.parse().ok()?;
+        if parent == supervisor && members.contains(&forwarder) && members.contains(&leader) {
+            return Some(group);
+        }
+    }
+    None
+}
+
+#[test]
+fn failed_release_write_reaps_the_live_namespaced_workload_and_supervisor() {
+    if !namespaced_capable() {
+        return;
+    }
+    if common::linux_cgroup_v2_unwritable() {
+        common::skip_e2e_test("observing the namespaced workload requires a writable cgroup v2");
+        return;
+    }
+    let Some(executable) = fixture() else { return };
+    let dir = common::real_tempdir();
+    let policy = write_policy(
+        dir.path(),
+        "",
+        &allow_deny_rules(Ipv4Addr::LOCALHOST, "udp", 9),
+    );
+    let gate_dir = tempfile::tempdir_in(executable.parent().unwrap()).unwrap();
+    // The workload waits on ENOENT. The host cannot release it because
+    // the intermediate directory is absent, even when tests run as root.
+    let gate = gate_dir.path().join("missing").join("release");
+    let args = [
+        "udp-two-after".into(),
+        "127.0.0.1:9".into(),
+        "127.0.0.1:10".into(),
+        gate.to_str().unwrap().into(),
+    ];
+    let mut live = None;
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        launch_env(
+            dir.path(),
+            &policy,
+            Some("namespaced"),
+            None,
+            None,
+            &args,
+            executable,
+            &[],
+            |supervisor| {
+                if let Some(group) = live_namespaced_cgroup(supervisor) {
+                    let members = std::fs::read_to_string(group.join("cgroup.procs"))?
+                        .split_whitespace()
+                        .map(|s| s.parse::<u32>().unwrap())
+                        .collect::<Vec<_>>();
+                    let write = std::fs::write(&gate, b"");
+                    live = Some((
+                        supervisor,
+                        group,
+                        members,
+                        write.as_ref().err().map(std::io::Error::kind),
+                        std::time::Instant::now(),
+                    ));
+                    return write;
+                }
+                Ok(())
+            },
+        )
+    }));
+    let (supervisor, group, members, error_kind, failed_at) =
+        live.expect("workload must reach the release gate");
+    assert_eq!(error_kind, Some(std::io::ErrorKind::NotFound));
+    let panic = failure
+        .err()
+        .expect("observer must report the failed release write");
+    assert!(
+        panic
+            .downcast_ref::<String>()
+            .is_some_and(|s| s.contains("observing supervised workload")),
+        "unexpected failure: {panic:?}"
+    );
+    assert!(
+        failed_at.elapsed() < Duration::from_secs(10),
+        "failed release must finish before the fixture's 30-second timeout"
+    );
+    assert!(
+        !group.try_exists().unwrap(),
+        "private cgroup remained: {group:?}, events: {:?}, report: {:?}",
+        std::fs::read_to_string(group.join("cgroup.events")),
+        std::fs::read_to_string(dir.path().join("report.json"))
+    );
+    for pid in std::iter::once(supervisor).chain(members) {
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).try_exists().unwrap(),
+            "process {pid} remained after the failed release"
+        );
+    }
+}
+
 /// `auto` + a destination-scoped UDP allow: only the namespaced route
 /// can express it (native Landlock net rules bind a port, never a
 /// destination or the datagram family), so selection must land there.
@@ -667,25 +870,61 @@ fn auto_selects_namespaced_for_udp_policy() {
     let Some(srv) = start_echo_servers() else {
         return;
     };
-    if fixture().is_none() {
-        return;
-    }
+    let Some(executable) = fixture() else { return };
     let dir = common::real_tempdir();
     let deny = denied_port(srv.udp_port);
     let policy = write_policy(dir.path(), "", &allow_deny_rules(ip, "udp", srv.udp_port));
-    let run = launch(
+    let cgroup_writable = !common::linux_cgroup_v2_unwritable();
+    // The workload sees this directory even when init masks /tmp.
+    let release_dir =
+        cgroup_writable.then(|| tempfile::tempdir_in(executable.parent().unwrap()).unwrap());
+    let release = release_dir.as_ref().map(|dir| dir.path().join("release"));
+    let mut args = vec![
+        if release.is_some() {
+            "udp-two-after"
+        } else {
+            "udp-two"
+        }
+        .to_owned(),
+        format!("{ip}:{}", srv.udp_port),
+        format!("{ip}:{deny}"),
+    ];
+    if let Some(path) = &release {
+        args.push(path.to_str().unwrap().into());
+    }
+    let mut live_group = None;
+    let run = launch_env(
         dir.path(),
         &policy,
         Some("auto"),
         None,
         None,
-        &[
-            "udp-two".to_string(),
-            format!("{ip}:{}", srv.udp_port),
-            format!("{ip}:{deny}"),
-        ],
+        &args,
+        executable,
+        &[],
+        |supervisor| {
+            if let Some(path) = &release
+                && live_group.is_none()
+                && let Some(group) = live_namespaced_cgroup(supervisor)
+            {
+                live_group = Some(group);
+                std::fs::write(path, b"")?;
+            }
+            Ok(())
+        },
     );
     assert_eq!(run.code, 0, "stderr: {}", run.stderr);
+    if cgroup_writable {
+        let group = live_group.expect(
+            "private cgroup must contain the leader, forwarder and workload PID 1 together",
+        );
+        assert!(
+            !group
+                .try_exists()
+                .unwrap_or_else(|e| panic!("checking {group:?}: {e}")),
+            "private cgroup remained after the workload exited: {group:?}"
+        );
+    }
     let report = read_report(dir.path());
     assert_eq!(report.requested.as_deref(), Some("auto"));
     assert_eq!(report.selected.as_deref(), Some("linux-namespaced"));
@@ -1001,6 +1240,7 @@ fn masked_tmp_workload_is_screened_before_spawn() {
         &["tcp-echo".to_string(), format!("{ip}:{}", srv.tcp_port)],
         masked_exe.clone(),
         force,
+        |_| Ok(()),
     );
     assert_ne!(
         run.code, 0,
@@ -1047,6 +1287,7 @@ fn masked_tmp_workload_is_screened_before_spawn() {
         &["tcp-echo".to_string(), format!("{ip}:{}", srv.tcp_port)],
         masked_exe.clone(),
         force,
+        |_| Ok(()),
     );
     let report = read_report(dir.path());
     assert_eq!(report.requested.as_deref(), Some("auto"));

@@ -11,16 +11,33 @@ mod pin;
 
 #[cfg(unix)]
 pub use pin::FdExecPlan;
-/// The payload-path normalization `warden::select` mirrors for its
-/// masked-tree screen (PR-05) — the same spelling the pin's
-/// `PinnedEntry.path` records. `select` is Linux-only, so the
-/// re-export is gated to it: any wider Unix scope would be an unused
-/// import there.
-#[cfg(target_os = "linux")]
+/// Shared with Linux masked-tree selection and Windows discovery image resolution.
+#[cfg(any(target_os = "linux", windows))]
 pub(crate) use pin::simplify_verbatim;
 pub use pin::{
     SpawnPin, VerifiedWorkload, bind_launched_workload, reverify_immediately_before_spawn,
 };
+
+/// Legacy CLR resolves assemblies relative to its image's Win32 spelling.
+/// Only shorten an image path when ordinary Win32 normalization and a fresh
+/// filesystem lookup both lead back to the exact canonical image.
+#[cfg(windows)]
+pub(crate) fn discovery_image_spelling(resolved: std::path::PathBuf) -> std::path::PathBuf {
+    use std::os::windows::ffi::OsStrExt;
+    let ordinary = simplify_verbatim(resolved.clone());
+    if ordinary != resolved
+        && ordinary.as_os_str().encode_wide().count() < 260
+        && ordinary.components().all(|part| {
+            !matches!(part, std::path::Component::Normal(name)
+                if name.to_str().is_none_or(|s| s.ends_with(['.', ' '])))
+        })
+        && ordinary.canonicalize().is_ok_and(|p| p == resolved)
+    {
+        ordinary
+    } else {
+        resolved
+    }
+}
 
 const BUFFER_SIZE: usize = 8192;
 

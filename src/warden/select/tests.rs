@@ -7,6 +7,7 @@ fn probe(all_ok: bool) -> Result<ProbeReport, String> {
         netns: all_ok,
         mountns: all_ok,
         pidns: all_ok,
+        pidfd_open: all_ok,
         id_map: all_ok,
         proc_mount: all_ok,
         tun: all_ok,
@@ -101,6 +102,21 @@ fn auto_prefers_namespaced_when_capable_and_satisfiable() {
     let sel = decide(LinuxMechanismRequest::Auto, &input(&p, &pr, upstream(), 8));
     assert_eq!(sel.selected, Some(LinuxNativeMechanism::Namespaced));
     assert!(sel.violations.is_empty());
+}
+
+#[test]
+fn unavailable_pidfd_prevents_namespaced_selection() {
+    let mut report = probe(true).unwrap();
+    report.pidfd_open = false;
+    let probe = Ok(report);
+    let policy = bare_port_policy();
+    let input = input(&policy, &probe, upstream(), 8);
+    let auto = decide(LinuxMechanismRequest::Auto, &input);
+    assert_eq!(auto.selected, Some(LinuxNativeMechanism::Native));
+    assert_eq!(auto.missing, ["pidfd_open"]);
+    let explicit = decide(LinuxMechanismRequest::Namespaced, &input);
+    assert_eq!(explicit.selected, None);
+    assert_eq!(explicit.missing, ["pidfd_open"]);
 }
 
 /// PR-35 / D-10: a masked-/proc environment (container, nested userns)

@@ -19,9 +19,13 @@
 //!   net_probe    {addr?}         outbound TCP connect — the policy grants
 //!                                no network capability, so a denial shows
 //!                                the AppContainer capability check
-//!   spawn_child  {}              child-process creation attempt under the
-//!                                warden's launch conditions (descendant
-//!                                restriction evidence)
+//!   spawn_child  {loopback_port} child-process creation attempt under the
+//!                                warden's launch conditions — a spawned
+//!                                descendant is checked for the inherited
+//!                                AppContainer token + membership in the
+//!                                workload's own job (PID-list proof),
+//!                                its denied write, and its comm state
+//!                                against a verified endpoint
 //!   env_probe    {}              environment surface (restricted env
 //!                                evidence: stripped MCP_* / sentinel vars)
 //!
@@ -276,6 +280,8 @@ mod ffi {
     pub const TOKEN_USER: DWORD = 1;
     /// TOKEN_INFORMATION_CLASS::TokenGroups.
     pub const TOKEN_GROUPS: DWORD = 2;
+    /// JOBOBJECTINFOCLASS::JobObjectBasicProcessIdList.
+    pub const JOB_OBJECT_BASIC_PROCESS_ID_LIST: i32 = 3;
 
     /// RTL_OSVERSIONINFOW (OSVERSIONINFOW without the EX tail).
     #[repr(C)]
@@ -316,11 +322,27 @@ mod ffi {
         pub token_app_container: PSID,
     }
 
+    /// JOBOBJECT_BASIC_PROCESS_ID_LIST — the PIDs of every process
+    /// assigned to the queried job and its nested child jobs.
+    #[repr(C)]
+    pub struct JOBOBJECT_BASIC_PROCESS_ID_LIST_ {
+        pub number_of_assigned_processes: DWORD,
+        pub number_of_process_ids_in_list: DWORD,
+        pub process_id_list: [usize; 1],
+    }
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
         pub fn GetCurrentProcess() -> HANDLE;
         pub fn CloseHandle(h: HANDLE) -> BOOL;
         pub fn IsProcessInJob(process: HANDLE, job: HANDLE, result: *mut BOOL) -> BOOL;
+        pub fn QueryInformationJobObject(
+            job: HANDLE,
+            class: i32,
+            info: *mut core::ffi::c_void,
+            len: DWORD,
+            retlen: *mut DWORD,
+        ) -> BOOL;
         pub fn GetComputerNameW(buffer: LPWSTR, size: *mut DWORD) -> BOOL;
         pub fn GetLastError() -> DWORD;
     }
@@ -546,10 +568,19 @@ fn tool_create_file(args: &J) -> String {
     let content = args.get("content").and_then(J::as_str).unwrap_or("");
     match OpenOptions::new().write(true).create_new(true).open(path) {
         Ok(mut f) => match f.write_all(content.as_bytes()) {
-            Ok(()) => format!("created {path} ({} bytes)", content.len()),
-            Err(e) => format!("write {path} failed: {e}"),
+            Ok(()) => format!("create_ok {path} ({} bytes)", content.len()),
+            Err(e) => format!(
+                "write_fail:{} {path} ({e})",
+                e.raw_os_error().unwrap_or_default()
+            ),
         },
-        Err(e) => format!("create {path} failed: {e}"),
+        Err(e) if e.raw_os_error() == Some(5) => {
+            format!("create_denied:5 {path} ({e})")
+        }
+        Err(e) => format!(
+            "create_fail:{} {path} ({e})",
+            e.raw_os_error().unwrap_or_default()
+        ),
     }
 }
 
@@ -602,34 +633,309 @@ fn tool_net_probe(args: &J) -> String {
     }
 }
 
-/// Descendant creation under the launch conditions the warden sets.
-/// Mirrors `windows_sandbox`'s `sandboxed_workload_cannot_spawn_children`
-/// observation: an AppContainer child launched through this pipeline
-/// inherits a working directory outside its grants, has no console, and
-/// receives only the stdio pipe handles — the inner `cmd` launch is
-/// denied. The leg records whichever way the guest actually behaves.
-fn tool_spawn_child() -> String {
-    match std::process::Command::new("cmd.exe")
-        .args(["/c", "echo CHILD_OK"])
+/// Descendant containment under the launch conditions the warden sets.
+/// Descendant *creation* is not policy-blocked — the launch applies no
+/// child-process policy, and whether `cmd` even starts is substrate
+/// luck (the host leg's denial comes from an inherited cwd outside the
+/// grants, which the utility VM does not reproduce). The durable
+/// guarantee is inheritance, checked three ways:
+///
+/// 1. A spawned descendant's denied write — a child that escaped
+///    containment would write `CHILD_ESCAPE` successfully.
+/// 2. The descendant's *own* token and job state — the same
+///    `GetTokenInformation(TokenIsAppContainer)`/`IsProcessInJob`
+///    queries `token_facts` runs for the workload, run on the child's
+///    process handle, plus `child_warden_job`: the child's PID looked
+///    up in this job's own process-ID list — membership in *the* job
+///    the launch assigned, not "any job". The denied write alone does
+///    not prove them. The descendant is held on a `set /p` read of the
+///    parent's stdin pipe until these queries finish — a job's PID
+///    list drops exited members, so querying a cmd that already ran
+///    to completion would flake on scheduling alone.
+/// 3. Communication — see `comm_leg`.
+fn tool_spawn_child(args: &J) -> String {
+    let Some(port) = args
+        .get("loopback_port")
+        .and_then(J::as_str)
+        .and_then(|port| port.parse::<u16>().ok())
+        .filter(|&port| port != 0)
+    else {
+        return "child_net_fixture=missing-control-port".to_string();
+    };
+    let endpoint = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let mut parts = Vec::new();
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            parts.push(format!("spawn fixture-error: current_exe: {e}"));
+            parts.push(comm_leg(endpoint));
+            return parts.join(" ");
+        }
+    };
+    match std::process::Command::new(&exe)
+        .args(["--write-check", r"C:\writ-deny\child.txt", "CHILD_ESCAPE"])
         // `output()` defaults stdin to `Stdio::null`, which opens the NUL
         // device — denied under some AppContainer profiles before the
         // spawn is even attempted. A pipe mirrors the warden's launch
         // conditions (explicit stdio pipe handles, no NUL dependency).
         .stdin(std::process::Stdio::piped())
-        .output()
+        // Piped so `wait_with_output` captures what the descendant
+        // wrote — spawned with inherited stdio the `Output` comes back
+        // empty and a typed-back CHILD_ESCAPE would go unrecorded.
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
     {
-        Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            format!(
-                "spawn ok: status={} stdout={:?} stderr={:?}",
-                out.status.code().map_or("?".into(), |c| c.to_string()),
-                stdout.trim(),
-                stderr.trim()
-            )
+        Ok(mut child) => {
+            // Interrogate the descendant's own security context — the
+            // token/job facts, not just their visible effects. The
+            // child is parked reading our pipe before its write attempt,
+            // so it is still alive (and still in the job's PID list) here.
+            let facts = descendant_facts(&child);
+            // Closing the write end releases the probe's stdin wait on EOF
+            // so it performs the write, exits, and can be reaped.
+            drop(child.stdin.take());
+            match child.wait_with_output() {
+                Ok(out) => {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    // The escape verdict is the *file* — a denied
+                    // descendant write leaves no `child.txt` regardless
+                    // of how cmd phrases the refusal (locale, stream
+                    // placement). `stdout` carrying CHILD_ESCAPE is the
+                    // same fact from the `type` side.
+                    let child_txt = match std::fs::metadata(r"C:\writ-deny\child.txt") {
+                        Ok(_) => "present".to_string(),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "absent".to_string(),
+                        Err(e) => format!(
+                            "inconclusive:{}",
+                            e.raw_os_error().unwrap_or_default()
+                        ),
+                    };
+                    parts.push(format!(
+                        "spawn ok: status={} stdout={:?} stderr={:?} child_txt={child_txt} {facts}",
+                        out.status.code().map_or("?".into(), |c| c.to_string()),
+                        stdout.trim(),
+                        stderr.trim()
+                    ));
+                }
+                Err(e) => parts.push(format!("spawn ok(no-output): {facts} wait={e}")),
+            }
         }
-        Err(e) => format!("spawn failed: {e}"),
+        Err(e) => parts.push(format!(
+            "spawn failed:{} {e}",
+            e.raw_os_error().unwrap_or_default()
+        )),
     }
+    parts.push(comm_leg(endpoint));
+    parts.join(" ")
+}
+
+/// The spawned descendant's own AppContainer-token and job-membership
+/// facts — the same queries `token_facts` runs for the workload, taken
+/// on the child's still-open process handle (the process object keeps
+/// them readable even after the descendant exits).
+fn descendant_facts(child: &std::process::Child) -> String {
+    use std::os::windows::io::AsRawHandle;
+    let handle = child.as_raw_handle() as ffi::HANDLE;
+    unsafe {
+        let mut token: ffi::HANDLE = 0;
+        let ac = if ffi::OpenProcessToken(handle, ffi::TOKEN_QUERY, &mut token) != 0 {
+            let mut is_ac: ffi::DWORD = 0;
+            let mut retlen: ffi::DWORD = 0;
+            let r = ffi::GetTokenInformation(
+                token,
+                ffi::TOKEN_IS_APP_CONTAINER,
+                (&mut is_ac as *mut ffi::DWORD).cast(),
+                std::mem::size_of::<ffi::DWORD>() as u32,
+                &mut retlen,
+            );
+            let gle = ffi::GetLastError();
+            ffi::CloseHandle(token);
+            if r != 0 {
+                (is_ac != 0).to_string()
+            } else {
+                format!("gle{gle}")
+            }
+        } else {
+            format!("open-gle{}", ffi::GetLastError())
+        };
+        let mut in_job: ffi::BOOL = 0;
+        let job = if ffi::IsProcessInJob(handle, 0, &mut in_job) != 0 {
+            (in_job != 0).to_string()
+        } else {
+            format!("gle{}", ffi::GetLastError())
+        };
+        let warden_job = in_own_job(child.id());
+        format!("child_token_ac={ac} child_job={job} child_warden_job={warden_job}")
+    }
+}
+
+/// Whether `pid` sits in this process's *own* job — the one the warden
+/// assigned the workload to, counting its nested child jobs. In the
+/// supported Hyper-V run-image launch the warden assigns its job before
+/// the workload starts — there is no earlier substrate-job-only window in
+/// which this probe can execute. This is the job-specific evidence
+/// `IsProcessInJob(.., NULL, ..)` cannot
+/// give: "in some job somewhere" vs "in the job the launch put us in".
+/// The warden's job carries `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` only —
+/// no `BREAKAWAY` flags — so a descendant cannot leave it at all
+/// (`CREATE_BREAKAWAY_FROM_JOB` would fail), but this check proves
+/// membership directly rather than trusting that enforcement.
+/// Decode the PID list out of the original `Vec<usize>` allocation.
+/// The header's offset is preserved exactly, and the slice is formed by
+/// bounds-checked indexing rather than a provenance-losing flexible-array
+/// pointer derivation. `None` means the reported count cannot fit in the
+/// allocation — a malformed kernel answer, never a partial truth.
+fn job_pid_slice(buf: &[usize], count: usize) -> Option<&[usize]> {
+    let header = std::mem::offset_of!(
+        ffi::JOBOBJECT_BASIC_PROCESS_ID_LIST_,
+        process_id_list
+    ) / std::mem::size_of::<usize>();
+    buf.get(header..header.checked_add(count)?)
+}
+
+fn in_own_job(pid: u32) -> String {
+    unsafe {
+        let mut cap = 64usize;
+        loop {
+            // `usize` elements so the buffer's alignment satisfies the
+            // ULONG_PTR `ProcessIdList` — a `u8` vec would be align-1.
+            // The trailing +4 covers the two-DWORD header.
+            let mut buf = vec![0usize; cap + 4];
+            let mut retlen: ffi::DWORD = 0;
+            if ffi::QueryInformationJobObject(
+                0,
+                ffi::JOB_OBJECT_BASIC_PROCESS_ID_LIST,
+                buf.as_mut_ptr().cast(),
+                (buf.len() * std::mem::size_of::<usize>()) as ffi::DWORD,
+                &mut retlen,
+            ) == 0
+            {
+                const ERROR_MORE_DATA: ffi::DWORD = 234;
+                let gle = ffi::GetLastError();
+                if gle == ERROR_MORE_DATA {
+                    cap *= 2;
+                    continue;
+                }
+                return format!("gle{gle}");
+            }
+            let list = &*buf
+                .as_ptr()
+                .cast::<ffi::JOBOBJECT_BASIC_PROCESS_ID_LIST_>();
+            let n = list.number_of_process_ids_in_list as usize;
+            if n < list.number_of_assigned_processes as usize {
+                cap = list.number_of_assigned_processes as usize;
+                continue;
+            }
+            let Some(ids) = job_pid_slice(&buf, n) else {
+                return "bad-layout".to_string();
+            };
+            return ids.contains(&(pid as usize)).to_string();
+        }
+    }
+}
+
+/// The harness holds a positively tested listener in this VM. Compare
+/// the workload's loopback verdict with its descendant's on that port.
+fn comm_leg(endpoint: std::net::SocketAddr) -> String {
+    let loop_addr = endpoint.to_string();
+    let control =
+        match std::net::TcpStream::connect_timeout(&endpoint, std::time::Duration::from_secs(2)) {
+            Ok(_) => "ok".to_string(),
+            Err(e) => format!("fail:{}", e.raw_os_error().unwrap_or_default()),
+        };
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => return format!("comm_control={control} child_net_fixture=exe:{e}"),
+    };
+    match std::process::Command::new(exe)
+        .args(["--net-check", &loop_addr, "192.0.2.1:80"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    {
+        Ok(mut child) => {
+            // Inspect this exact process while it is parked on the stdin
+            // gate, then release it to perform the socket probes.
+            let facts = descendant_facts(&child)
+                .replace("child_warden_job", "child_net_warden_job")
+                .replace("child_token_ac", "child_net_token_ac")
+                .replace("child_job", "child_net_job");
+            drop(child.stdin.take());
+            match child.wait_with_output() {
+                Ok(out) => {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    format!("comm_endpoint={endpoint} comm_control={control} {} {facts}", stdout.trim())
+                }
+                Err(e) => format!("comm_control={control} child_net_fixture=collect:{e}"),
+            }
+        }
+        Err(e) => format!(
+            "comm_control={control} child_net=spawn:{}:{e}",
+            e.raw_os_error().unwrap_or_default()
+        ),
+    }
+}
+
+/// `--write-check <path> <content>` — the descendant file-create half of
+/// `spawn_child`. The parent needs the kernel verdict, not cmd's localized
+/// redirection text: `denied:5` is the only containment pass, other OS
+/// errors are fixture/environment failures, and success is an escape.
+fn mode_write_check(args: &[String], create_new: bool) {
+    let Some(path) = args.first() else {
+        println!("child_write=fail:no-path");
+        return;
+    };
+    // The parent inspects this exact process before closing stdin; do not
+    // attempt the write until that EOF releases the gate.
+    let mut stdin = std::io::stdin().lock();
+    let mut sink = Vec::new();
+    let _ = std::io::Read::read_to_end(&mut stdin, &mut sink);
+    let content = args.get(1).map(String::as_str).unwrap_or("");
+    match OpenOptions::new()
+        .write(true)
+        .create_new(create_new)
+        .open(path)
+    {
+        Ok(mut f) => match f.write_all(content.as_bytes()) {
+            Ok(()) => println!("child_write=ok"),
+            Err(e) => println!("child_write=fail:{}", e.raw_os_error().unwrap_or_default()),
+        },
+        Err(e) if e.raw_os_error() == Some(5) => println!("child_write=denied:5"),
+        Err(e) => println!("child_write=fail:{}", e.raw_os_error().unwrap_or_default()),
+    }
+}
+
+/// `--net-check <package-addr> <outbound-addr>` — the descendant half
+/// of `comm_leg`. Connects to both and prints the per-target result:
+/// `ok` on handshake, `denied:<code>` when the failure is the
+/// AppContainer capability gate (WSAEACCES/10013 — a denial that fired
+/// before routing, so endpoint reachability is irrelevant), `fail:<c>`
+/// otherwise.
+fn mode_net_check(args: &[String]) {
+    // As with --write-check, the parent inspects this exact process before
+    // closing stdin; only then may the socket probes run.
+    let mut stdin = std::io::stdin().lock();
+    let mut sink = Vec::new();
+    let _ = std::io::Read::read_to_end(&mut stdin, &mut sink);
+    let connect = |raw: &str| match raw.parse::<std::net::SocketAddr>() {
+        Ok(sa) => {
+            match std::net::TcpStream::connect_timeout(&sa, std::time::Duration::from_secs(2)) {
+                Ok(_) => "ok".to_string(),
+                Err(e) => match e.raw_os_error() {
+                    Some(10013) => format!("denied:{}", e.raw_os_error().unwrap_or_default()),
+                    Some(c) => format!("fail:{c}"),
+                    None => format!("fail:{e}"),
+                },
+            }
+        }
+        Err(e) => format!("fail:addr:{e}"),
+    };
+    let loop_res = args.first().map_or("fail:no-addr".into(), |a| connect(a));
+    let out_res = args.get(1).map_or("fail:no-addr".into(), |a| connect(a));
+    println!("child_net_loop={loop_res} child_net_out={out_res}");
 }
 
 /// The environment the child actually received — `restrict_environment`
@@ -677,6 +983,32 @@ fn tools_list() -> &'static str {
 // ─── main loop ───────────────────────────────────────────────────────
 
 fn main() {
+    // Descendant mode for `comm_leg` — argv takes precedence over the
+    // JSON-RPC loop: a `--net-check` re-spawn of this binary connects
+    // and exits instead of serving tools.
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.get(1).map(String::as_str) == Some("--loopback-control") {
+        // The test harness runs this outside the Warden, in the same VM.
+        // Advertise the address only after a successful TCP handshake.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client =
+            std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(2)).unwrap();
+        let (_, peer) = listener.accept().unwrap();
+        assert_eq!(peer, client.local_addr().unwrap());
+        println!("{addr}");
+        io::stdout().flush().unwrap();
+        io::stdin().read_line(&mut String::new()).unwrap();
+        return;
+    }
+    if argv.get(1).map(String::as_str) == Some("--net-check") {
+        mode_net_check(&argv[2..]);
+        return;
+    }
+    if let Some(mode @ ("--write-check" | "--overwrite-check")) = argv.get(1).map(String::as_str) {
+        mode_write_check(&argv[2..], mode == "--write-check");
+        return;
+    }
     let stdin = io::stdin();
     let stdout = io::stdout();
     for line in stdin.lock().lines() {
@@ -725,7 +1057,7 @@ fn main() {
                     "create_file" => (tool_create_file(&args), false),
                     "vm_identity" => (tool_vm_identity(), false),
                     "net_probe" => (tool_net_probe(&args), false),
-                    "spawn_child" => (tool_spawn_child(), false),
+                    "spawn_child" => (tool_spawn_child(&args), false),
                     "env_probe" => (tool_env_probe(), false),
                     "exit_child" => (tool_exit_child(&args), false),
                     _ => (format!("unknown tool '{name}'"), true),

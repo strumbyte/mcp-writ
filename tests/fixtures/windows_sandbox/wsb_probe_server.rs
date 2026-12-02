@@ -659,11 +659,8 @@ fn tool_net_probe(args: &J) -> String {
 }
 
 /// Descendant creation under the launch conditions the warden sets.
-/// Mirrors `windows_sandbox`'s `sandboxed_workload_cannot_spawn_children`
-/// observation: an AppContainer child launched through this pipeline
-/// inherits a working directory outside its grants, has no console, and
-/// receives only the stdio pipe handles — the inner `cmd` launch is
-/// denied. The leg records whichever way the guest actually behaves.
+/// The inherited working directory and stdio handles can affect whether
+/// the inner `cmd` starts. Record the guest's observed outcome.
 fn tool_spawn_child() -> String {
     match std::process::Command::new("cmd.exe")
         .args(["/c", "echo CHILD_OK"])

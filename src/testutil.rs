@@ -2,6 +2,35 @@
 
 use std::path::PathBuf;
 
+/// Path of the test binary Cargo already launched. Re-opening or re-spawning
+/// it does not extend trust beyond the binary Cargo is already executing, and
+/// it is never used to discover production trusted artifacts.
+pub(crate) fn current_test_exe() -> PathBuf {
+    std::env::current_exe() // nosemgrep: rust.lang.security.current-exe.current-exe
+        .expect("current test executable")
+}
+
+/// Run exactly this test with a fresh process-wide registry. In the worker
+/// return false so the caller executes the real assertions.
+pub(crate) fn run_in_isolated_test_process(name: &str) -> bool {
+    const MARKER: &str = "MCP_WRIT_ISOLATED_LIBTEST";
+    if std::env::var(MARKER).as_deref() == Ok(name) {
+        return false;
+    }
+    let out = std::process::Command::new(current_test_exe())
+        .args(["--exact", name, "--nocapture"])
+        .env(MARKER, name)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+        "{name}: {}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    true
+}
+
 /// Strip the verbatim `\\?\`/`\\?\UNC\` prefix Windows `canonicalize`
 /// adds — device-namespace spellings break `current_dir` and policy
 /// authorization.
@@ -32,6 +61,42 @@ pub(crate) fn real_temp_base() -> PathBuf {
 /// `tempfile::tempdir()` rooted at [`real_temp_base`].
 pub(crate) fn real_tempdir() -> std::io::Result<tempfile::TempDir> {
     tempfile::Builder::new().tempdir_in(real_temp_base())
+}
+
+/// A real schema file must be outside the caller's cwd for traversal
+/// tests. A checkout-local TMPDIR instead needs a sibling of the checkout.
+pub(crate) fn tempdir_outside_cwd() -> tempfile::TempDir {
+    let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+    let temp = std::env::temp_dir().canonicalize().unwrap(); // nosemgrep: rust.lang.security.temp-dir.temp-dir
+    let base = if temp.starts_with(&cwd) {
+        cwd.parent().expect("fixture needs a location outside cwd")
+    } else {
+        &temp
+    };
+    tempfile::Builder::new()
+        .prefix("mcp-writ-schema-")
+        .tempdir_in(base)
+        .expect("create an out-of-tree schema fixture")
+}
+
+#[cfg(windows)]
+pub(crate) fn compile_windows_fixture(source: &str, output: &std::path::Path) {
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(source);
+    let build =
+        std::process::Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+            .arg("--edition=2021")
+            .arg(source)
+            .arg("-o")
+            .arg(output)
+            .output()
+            .expect("compile Windows fixture");
+    assert!(
+        build.status.success(),
+        "compile Windows fixture: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
 }
 
 /// Report a skipped test — `SKIP:` on stderr, like

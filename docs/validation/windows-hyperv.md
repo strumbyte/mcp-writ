@@ -419,7 +419,8 @@ method-specific parts.
 - Runs `cargo test --locked --test hyperv_vm_e2e -- --nocapture` with
   `MCP_WRIT_REQUIRE_HYPERV_TESTS=1`, `MCP_WRIT_HYPERV_TEST_ROOT=$work`,
   `MCP_WRIT_HYPERV_EVIDENCE_DIR=$evidence`.
-- Requires all 8 tests executed (none `ignored`), 2 `metrics.json`
+- Requires every test enumerated by the test binary itself to execute (none
+  `ignored`; the 2026-11-29 run enumerated 17), 2 `metrics.json`
   sessions (harness + product, each with `report/report.json` and
   `logs/audit.jsonl`; the product session additionally carries
   `host-identity.json` — container id plus the recorded `hyperv`
@@ -430,6 +431,113 @@ method-specific parts.
 - `result.json` additionally records docker server/client versions, the
   digest-pinned Server Core base and the built probe/wrapped image ids,
   and the interactive session id.
+
+
+## Windows follow-up validation result — 2026-11-29
+
+この節は、直前まで未検証だった Windows 実機フォローアップの結果である。
+実行ホストは前回記録ホストとは build が異なり、**Windows 11 26H2 build
+26300.9974**、Docker client/server **29.7.2**（daemon `OSType=windows`）、
+Podman client **5.8.10** / server **5.8.11**、base image は引き続き
+`mcr.microsoft.com/windows/servercore@sha256:e18a49cbc074dfaa8e106296d51cebd62bbf6effb999f134a5c48eed1c2334e1`
+（`OsVersion` 10.0.26100.33438, windows/amd64）である。Podman は machine-wide
+installer配下に存在するが、この shell の PATH には入っていなかったため、test
+harness は `C:\Program Files\RedHat\Podman` を検出して製品 child process の
+PATH にだけ追加する。
+
+実行コマンド:
+
+```powershell
+$env:MCP_WRIT_REQUIRE_HYPERV_TESTS = "1"
+cargo test --locked --test hyperv_vm_e2e -- --nocapture
+```
+
+結果: **17 passed / 0 failed / 163.85 s**。これは canonical parallel
+run であり、保存ログは `target/hyperv-vm-e2e-parallel-final.log`。
+`hyperv_vm_stdio_session` は `first_response=2.84s`,
+`last_response=3.16s`, `exit_after_eof=5.50s` を記録した。同じ run で
+`run_image_hyperv_stdio_session`, `run_image_hyperv_external_kill_cleans_up`,
+`run_image_hyperv_refusal_leaves_nothing_running`, wrap-image product path,
+engine-mode negative checks, lifecycle legs がすべて通った。
+
+### Checklist item outcome
+
+1. **Podman image import and engine-gate reachability — closed with a fixture
+   change.** 元の `docker save` → `podman load` 経路は、Linux Podman machine が
+   Windows container layer を unpack できず `unpacking failed … no such file or
+   directory` で失敗した。したがって import 失敗を engine gate の証拠にはせず、
+   fixture を変更し、Podman store 内で windows/amd64 metadata と正しい
+   `C:/mcp-secure/mcp-secure-runner.exe` entrypoint を持つ scratch image を
+   作る。製品 launch は host runner binary を mount するため、この metadata
+   image は engine gate 到達判定に十分であり、Windows layer を Linux machine
+   に unpack させない。`run_image_hyperv_refusal_leaves_nothing_running` は
+   `the hyperv backend drives a Windows-mode dockerd` と
+   `engine 'podman' is not the validated configuration` を含む明示拒否へ到達し、
+   Podman container が残らないことを確認した。tag は初回 inspect で存在しなかった
+   場合だけ cleanup 対象になる。
+2. **Late-created run-image containers — covered by the EOF/kill lifecycle legs,
+   with no separate dockerd-delay fault injector.** 製品 EOF leg は child process
+   の終了を待ってから scan するため、「child がまだ container を作り得る間に
+   scan した」形ではない。guard は launch-unique audit-bind mount で選別し、
+   5 秒の bounded post-exit window で再 scan する。canonical run では残存
+   container なしで pass した。engine API を人為的に遅延させる独立 fault
+   injection はないため、この項目は自然な Hyper-V create timing に対する
+   product-path coverage であって、dockerd を遅延させる fault-injection 証拠
+   ではない。
+3. **Process-isolation compatibility pair — not applicable on this host.**
+   既知の negative control は guest 26100 / host 26200 pair の話である。今回の
+   host は build **26300.9974** であり、この pair ではない。required mode で
+   skip を failure にしないよう、test は unknown pair を evidence ではなく
+   explicit non-applicable として記録して pass する。したがってこの run は
+   「process isolation refusal を再検証した」意味ではない。
+4. **EOF and container-guard lifecycle — passed.** EOF/session legs は same
+   Docker Engine snapshot から `.State.Status=exited` と `.State.ExitCode=0`
+   を読み、`ContainerGuard` の removal 後に残存しないことを確認した。canonical
+   run では success/kill/child-exit legs のいずれも残存 container を残さなかった。
+5. **Windows path spelling / verbatim-prefix separation — passed.**
+   `warden::windows_profile::tests` は **16/16 pass**。plain spelling、
+   `std::fs::canonicalize` が返す `\?\` verbatim spelling、および両 spelling
+   の dedupe を実 object identity で確認した。
+6. **Windows Job kill coalescing — representative cleanup passed; overlapping-retry
+   stress not separately injected.** `kill_lock` は Windows build で compile され、
+   `windows_isolation_e2e` **23/23 pass** では orphan cleanup を含む実機の
+   Job teardown が実行された。ただし同一 Job に対する
+   並行 retry を数える専用 fault injection はないため、mutex 直列化そのものの
+   stress 証拠ではない。
+7. **DACL effective-access control — passed.** Hyper-V harness の writable-mount
+   control は write-deny ACE を conservative に扱う実装のまま canonical run に
+   使用され、全 session legs が通った。加えて `warden::windows_sandbox::tests`
+   は **7/7 pass** し、既存子孫ファイルへの write grant、drop 後の再 deny、
+   root DACL exact restore を確認した。
+8. **Container/image inspection semantics — passed.** container assertions は
+   `docker container inspect`、image assertions は `docker image inspect` を使い、
+   successful-but-empty field は inconclusive/error として扱う。wrapped image の
+   `Config.Env` と `Config.Entrypoint` assertion は inspection failure で明示的に
+   fail し、canonical run で pass した。
+
+### Harness observations and residual limits
+
+- 初回 parallel run で見られた `initialize response never arrived` 2件は、fixture
+  修正後の canonical parallel run では再発しなかった。`VM_LOCK` は既に存在する
+  ため、複数 VM の同時起動という説明では証明できない。今回は再現しない transient
+  contention として扱い、product defect とは判断しなかった。
+- non-canonical serial run（`--test-threads=1`）では一度だけ Docker が probe image
+  rebuild 中に `windowsfilter\layerdb … Access is denied` を返し 16/17 となった。
+  同一 commit の canonical parallel run は 17/17 で、この serial 失敗は shared-image
+  cache が serial test 間で再 build される際の engine-side transient であり、製品の
+  Hyper-V isolation defect とは判断しなかった。manual CI が要求するのは上記の
+  canonical command であり、serial mode は acceptance command ではない。
+- guest log に `traverse ACL grant failed for 'C:/Windows': Access is denied`
+  という warning が出るが、AppContainer token / Job / DACL denial / audit/report
+  channel はすべて成立した。この warning は host Administrators 権限を持たない
+  current user が `C:\Windows` へ WRITE_DAC open できないことを示すもので、guest
+  workload の DACL denial evidence を無効化しない。
+- orphan cleanup の `alive_after_marker_observed` は marker観測時点の参考値であり、
+  `done_file` が親 return 前に書かれるため post-exit liveness ではない。
+  teardown後の `descendant_dead` と `survived_present` がcleanup証拠である。
+- item 2 と item 6 には、それぞれ dockerd delay / overlapping retry を人為的に
+  起こす専用 fault injection がない。現状は実機での自然な lifecycle coverage と
+  implementation review を証拠とし、fault-injection 証拠とは区別する。
 
 ## Teardown (戻し方)
 

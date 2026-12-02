@@ -240,15 +240,7 @@ async fn wslc_stdio_session() {
     // tools/list revalidation must settle before tool calls.
     wire.send("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
         .await;
-    wire.send(&request(1, "tools/list", "{}")).await;
-    let list = wire
-        .wait_id(1, 60)
-        .await
-        .expect("tools/list response never arrived");
-    assert!(
-        list.contains("\"result\"") && list.contains("net_probe"),
-        "tools/list must return the probe's tool inventory, got: {list}"
-    );
+    wire.publish_tools("{}", "net_probe").await;
 
     // Probe legs — identical set to kata/apple: each deny attributes to
     // a specific control layer.
@@ -496,6 +488,9 @@ async fn wslc_mrtr_and_wire_stress() {
         reader: BufReader::new(child.stdout.take().unwrap()),
         writer: Some(child.stdin.take().unwrap()),
     };
+
+    wire.publish_tools(&format!("{{{META_2026_ELICIT}}}"), "mrtr_probe")
+        .await;
 
     // MRTR allow path — the interim result must reach the client.
     wire.send(&format!(

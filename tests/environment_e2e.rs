@@ -547,34 +547,13 @@ async fn environment_applies_in_dry_run() {
     drop(stdin);
 }
 
-/// The interpreter the sandboxed run launches: on Windows `py` delegates to
-/// a real `python.exe` whose tree the policy grants must name, so resolve
-/// the delegate; elsewhere `python3` resolves through PATH.
+#[cfg(not(windows))]
 fn sandboxed_python_argv0() -> Option<String> {
-    if cfg!(windows) {
-        let out = std::process::Command::new("py")
-            .args(["-3", "-c", "import sys; print(sys.executable)"])
-            .output();
-        let exe = match out {
-            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
-            _ => {
-                common::skip_e2e_test("py -3 cannot resolve a python.exe");
-                return None;
-            }
-        };
-        if Path::new(&exe).is_file() {
-            Some(exe)
-        } else {
-            common::skip_e2e_test(&format!("resolved python is not a file: {exe}"));
+    match mcp_writ::workload::resolve_command_path("python3") {
+        Ok(p) => Some(p.to_string_lossy().into_owned()),
+        Err(_) => {
+            common::skip_e2e_test("python3 not on PATH");
             None
-        }
-    } else {
-        match mcp_writ::workload::resolve_command_path("python3") {
-            Ok(p) => Some(p.to_string_lossy().into_owned()),
-            Err(_) => {
-                common::skip_e2e_test("python3 not on PATH");
-                None
-            }
         }
     }
 }
@@ -597,15 +576,18 @@ async fn skip_sandbox_unavailable(
     common::skip_e2e_test(&format!("{detail}; stderr: {buf}"));
 }
 
-/// Restricted environment under a real OS sandbox: same policy shape as the
-/// real-server tests (`host_defaults_kdl` covers the interpreter), plus an
-/// `environment` allowlist. Requires a working sandboxed spawn — when the
-/// host cannot provide one the test skips (fail under
-/// `MCP_WRIT_REQUIRE_E2E_TESTS=1`).
+/// Restricted environment under a real OS sandbox: grant the paths needed
+/// by the interpreter and script and apply the environment allowlist.
+/// When the host cannot spawn the sandbox, the test skips or fails under
+/// `MCP_WRIT_REQUIRE_E2E_TESTS=1`.
 #[tokio::test]
 async fn environment_applies_under_sandbox() {
     let dir = make_test_dir("sandboxed");
-    let Some(py) = sandboxed_python_argv0() else {
+    #[cfg(windows)]
+    let interpreter = common::stage_windows_python(dir.path());
+    #[cfg(not(windows))]
+    let interpreter = sandboxed_python_argv0();
+    let Some(py) = interpreter else {
         return;
     };
     // Stage the fixture into the test tempdir: the sandboxed child opens it
@@ -624,9 +606,11 @@ async fn environment_applies_under_sandbox() {
     std::fs::create_dir_all(&scratch).expect("mkdir scratch");
 
     let f = |p: &Path| common::policy_path_str(p);
+    #[cfg(windows)]
+    let mut defaults = "defaults {\n    filesystem {\n    }\n}\n".to_string();
+    #[cfg(not(windows))]
     let mut defaults = common::host_defaults_kdl(&py);
-    // Filesystem grants: the fixture script's directory (plus the file
-    // itself on Windows, where ACEs are per-object) and the scratch cwd.
+    // On Windows the fixture directory also contains the staged interpreter.
     {
         let at =
             common::kdl_named_insert_pos(&defaults, "filesystem", 0).expect("filesystem block");
@@ -651,8 +635,7 @@ async fn environment_applies_under_sandbox() {
             "    environment {\n        allow \"MCP_WRIT_TEST_KEEP\" \"MCP_WRIT_TEST_MISSING\"\n    }\n",
         );
     }
-    // `defaults.filesystem` is populated by host_defaults_kdl, so env_probe
-    // would inherit a filesystem restriction that demands a path argument.
+    // env_probe would inherit a filesystem restriction that demands a path argument.
     // `allow none=#true` + `require-path #false` is the documented opt-out.
     #[allow(unused_mut)]
     let mut policy_text = format!(
@@ -695,70 +678,30 @@ async fn environment_applies_under_sandbox() {
         .expect("write initialized");
     stdin.flush().await.expect("flush initialized");
 
-    // Publish a verified tools/list before the first call — the
-    // generation gate denies `tools/call` until a client listing
-    // completes. A listing that never answers is the same
-    // sandbox-unavailable contract as a silent env_probe.
-    let Some(list) = send_and_recv(
+    // Initialization already proved the sandboxed server can answer. The
+    // subsequent tool listing and environment call must both succeed.
+    let list = send_and_recv(
         &mut stdin,
         &mut reader,
         r#"{"jsonrpc":"2.0","id":"env-list","method":"tools/list","params":{}}"#,
     )
     .await
-    else {
-        skip_sandbox_unavailable(
-            &mut guard.0,
-            &mut stderr,
-            "sandboxed spawn produced no tools/list response",
-        )
-        .await;
-        return;
-    };
+    .expect("sandboxed tools/list must answer after initialize");
     assert!(
         !list.contains("\"error\""),
         "tools/list must verify and emit under sandbox: {list}"
     );
-
-    let inner = probe_env(
-        &mut stdin,
-        &mut reader,
-        1,
-        &["MCP_WRIT_TEST_KEEP", "MCP_WRIT_TEST_DROP", "PATH"],
-    )
-    .await;
-    let Some(inner) = inner else {
-        skip_sandbox_unavailable(
-            &mut guard.0,
-            &mut stderr,
-            "sandboxed spawn produced no result",
-        )
-        .await;
-        return;
-    };
-
-    assert!(
-        inner_value_is(&inner, "MCP_WRIT_TEST_KEEP", Some("keep")),
-        "sandboxed: allowlisted var must reach the child: {inner}"
-    );
-    assert!(
-        inner_value_is(&inner, "MCP_WRIT_TEST_DROP", None),
-        "sandboxed: unlisted parent var must not reach the child: {inner}"
-    );
-    let path_is_set = {
-        let json = nojson::RawJson::parse(&inner).expect("payload JSON");
-        json.value()
-            .to_member("PATH")
-            .ok()
-            .and_then(|m| m.optional())
-            .and_then(|v| v.to_unquoted_string_str().ok().map(|s| s.into_owned()))
-            .is_some_and(|p| !p.is_empty())
-    };
-    assert!(
-        path_is_set,
-        "sandboxed: baseline PATH must survive: {inner}"
-    );
+    assert_restricted_env(&mut stdin, &mut reader, "sandboxed").await;
 
     drop(stdin);
+    let status = timeout(Duration::from_secs(TIMEOUT_SECS), guard.0.wait())
+        .await
+        .expect("environment probe teardown timed out")
+        .expect("wait for environment probe teardown");
+    assert!(
+        status.success(),
+        "environment probe teardown failed: {status}"
+    );
 }
 
 /// `environment` beneath a tool is not a per-tool category — the policy is

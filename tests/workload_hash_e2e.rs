@@ -11,7 +11,8 @@
 //!                draft carries the reason as a REVIEW comment, and running
 //!                an inline-eval argv against a pinned binary fails closed.
 //!
-//! Warden is skipped via `--dry-run` / `MCP_WRIT_SKIP_SANDBOX` (same contract
+//! Linux pinned sessions use the native sandbox and its cgroup boundary.
+//! On other hosts Warden is skipped via `--dry-run` / `MCP_WRIT_SKIP_SANDBOX` (same contract
 //! as `tests/tool_enforcement_e2e.rs`); hash verification runs before spawn
 //! regardless of dry-run.
 
@@ -32,12 +33,18 @@ mod common;
 /// genuine hang; `early_eof_detail` then reports status + stderr.
 const TIMEOUT_SECS: u64 = 30;
 
-struct ChildGuard(tokio::process::Child);
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.start_kill();
-    }
+// The handshake helpers close the client pipe when they return. Give the
+// supervisor time to finish teardown and its final report before reading it.
+async fn wait_for_session_exit(child: tokio::process::Child) {
+    let out = timeout(Duration::from_secs(TIMEOUT_SECS), child.wait_with_output())
+        .await
+        .expect("session exited after client EOF")
+        .expect("wait on mcp-writ");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 fn make_test_dir(label: &str) -> TempDir {
@@ -96,11 +103,7 @@ fn write_policy(dir: &Path, content: &str) -> PathBuf {
     path
 }
 
-fn spawn_guard_args(
-    policy_path: &Path,
-    child_argv: &[String],
-    extra: &[&str],
-) -> tokio::process::Child {
+fn guard_command(policy_path: &Path, child_argv: &[String], extra: &[&str]) -> Command {
     let mut cmd = Command::new(mcp_writ());
     cmd.args([
         "run",
@@ -112,12 +115,15 @@ fn spawn_guard_args(
         common::next_audit_log_path()
             .to_str()
             .expect("audit log path is utf-8"),
-        "--dry-run",
     ]);
+    #[cfg(target_os = "linux")]
+    cmd.args(["--linux-mechanism", "native"])
+        .env_remove("MCP_WRIT_SKIP_SANDBOX");
+    #[cfg(not(target_os = "linux"))]
+    cmd.arg("--dry-run").env("MCP_WRIT_SKIP_SANDBOX", "1");
     cmd.args(extra);
     cmd.arg("--");
     cmd.args(child_argv);
-    cmd.env("MCP_WRIT_SKIP_SANDBOX", "1");
     // Fixture policy/report paths under %TEMP% can fail the
     // replaceable-ancestry gate on hosts whose temp ACL grants another
     // principal replace access — host-ACL dependent, not what these
@@ -129,7 +135,16 @@ fn spawn_guard_args(
     cmd.kill_on_drop(true);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd
+}
+
+fn spawn_guard_args(
+    policy_path: &Path,
+    child_argv: &[String],
+    extra: &[&str],
+) -> tokio::process::Child {
+    guard_command(policy_path, child_argv, extra)
         .spawn()
         .expect("failed to spawn mcp-writ binary - did you run `cargo build`?")
 }
@@ -150,6 +165,17 @@ fn spawn_guard_report(
         child_argv,
         &["--report", report_path.to_str().expect("report path utf-8")],
     )
+}
+
+fn pinned_session_supported() -> bool {
+    #[cfg(target_os = "linux")]
+    if common::linux_cgroup_v2_unwritable() || common::linux_below_landlock_v4() {
+        common::skip_e2e_test(
+            "pinned native launch requires a writable cgroup v2 hierarchy and enforceable Landlock rules",
+        );
+        return false;
+    }
+    true
 }
 
 const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"workload-hash-e2e","version":"0.0.0"}}}"#;
@@ -179,64 +205,68 @@ async fn early_eof_detail(child: &mut tokio::process::Child) -> String {
     format!("{status}; stderr: {}", stderr.trim())
 }
 
-/// Drive one `initialize` over the child's pipes; the response must be a
-/// JSON-RPC result (the server answered through the Auditor relay).
-async fn drive_handshake(child: &mut tokio::process::Child) {
+/// Complete initialization and a client tools/list before closing stdin.
+/// The Auditor issues its own listing after initialize; the client listing
+/// is a round trip confirming that work finished before EOF.
+async fn drive_handshake(child: &mut tokio::process::Child) -> String {
     let mut stdin = child.stdin.take().expect("stdin");
     let stdout = child.stdout.take().expect("stdout");
     let mut reader = BufReader::new(stdout).lines();
-
-    stdin
-        .write_all(format!("{INITIALIZE}\n").as_bytes())
-        .await
-        .expect("write initialize");
-    stdin.flush().await.expect("flush initialize");
-
-    let line = match timeout(Duration::from_secs(TIMEOUT_SECS), async {
-        loop {
-            match reader
-                .next_line()
-                .await
-                .expect("IO error reading mcp-writ stdout")
-            {
-                Some(line) if line.starts_with("{\"jsonrpc\"") => return line,
-                Some(_) => continue,
-                None => panic!(
-                    "unexpected EOF on mcp-writ stdout - child may have exited: {}",
-                    early_eof_detail(child).await
+    let responses = timeout(Duration::from_secs(TIMEOUT_SECS), async {
+        let mut response = String::new();
+        for (request, id) in [
+            (INITIALIZE, "\"id\":1"),
+            (
+                concat!(
+                    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+                    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}"
                 ),
+                "\"id\":2",
+            ),
+        ] {
+            stdin
+                .write_all(format!("{request}\n").as_bytes())
+                .await
+                .expect("write request");
+            stdin.flush().await.expect("flush request");
+            loop {
+                let Some(line) = reader.next_line().await.expect("read mcp-writ stdout") else {
+                    panic!("EOF before {id}: {}", early_eof_detail(child).await);
+                };
+                if line.starts_with("{\"jsonrpc\"") && line.contains(id) {
+                    let json = nojson::RawJson::parse(&line).expect("response is JSON");
+                    assert!(
+                        json.value()
+                            .to_member("result")
+                            .unwrap()
+                            .optional()
+                            .is_some(),
+                        "expected result for {id}: {line}"
+                    );
+                    response = line;
+                    break;
+                }
             }
         }
+        response
     })
-    .await
-    {
-        Ok(line) => line,
+    .await;
+    match responses {
+        Ok(listing) => listing,
         Err(_) => panic!(
-            "timeout waiting for initialize response: {}",
+            "timed out waiting for initialize and tools/list: {}",
             early_eof_detail(child).await
         ),
-    };
-
-    let json = nojson::RawJson::parse(&line).expect("response is JSON");
-    assert!(
-        json.value()
-            .to_member("result")
-            .ok()
-            .and_then(|m| m.optional())
-            .is_some(),
-        "initialize must return a result, got: {line}"
-    );
+    }
 }
 
 /// Launch `run` under the draft policy and drive one `initialize`; the
 /// response must be a JSON-RPC result (the server answered through the
 /// Auditor relay).
 async fn assert_handshake_ok(policy_path: &Path, child_argv: &[String]) {
-    let mut child = ChildGuard(spawn_guard(policy_path, child_argv));
-    drive_handshake(&mut child.0).await;
-    // Wait for the kill to complete — Windows keeps the exe image locked
-    // until the process actually exits.
-    child.0.kill().await.expect("kill guard");
+    let mut child = spawn_guard(policy_path, child_argv);
+    drive_handshake(&mut child).await;
+    wait_for_session_exit(child).await;
 }
 
 /// Spawn `run` and wait for it to exit on its own (verification failure
@@ -269,6 +299,85 @@ fn hash_entry(
 fn load_draft(dir: &Path, draft: &str) -> mcp_writ::policy::Policy {
     let path = write_policy(dir, draft);
     mcp_writ::policy::kdl_loader::load_kdl_policy(&path).expect("draft loads as policy")
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn pinned_native_shutdown_removes_its_staged_executable() {
+    let Some(fixture) = common::compiled_open_path_fixture() else {
+        return;
+    };
+    let dir = make_test_dir("staging_cleanup");
+    let exe = dir.path().join("server");
+    std::fs::copy(fixture, &exe).unwrap();
+    let argv = vec![exe.to_str().unwrap().to_owned()];
+    let (draft, _) = generate_policy(&argv, &["--static-only"]).await;
+    assert!(draft.contains("binary-hash"));
+    let policy_path = write_policy(dir.path(), &draft);
+    let mut child = guard_command(&policy_path, &argv, &[])
+        .env("TMPDIR", dir.path())
+        .spawn()
+        .expect("spawn pinned session");
+    let snapshots = || {
+        std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| {
+                let name = entry.unwrap().file_name();
+                name.to_string_lossy()
+                    .starts_with("mcp-writ-exec-snapshot-")
+                    .then_some(name)
+            })
+            .count()
+    };
+    timeout(Duration::from_secs(TIMEOUT_SECS), async {
+        while snapshots() == 0 {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "guard exited before staging"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("pinned session created an executable snapshot");
+    drive_handshake(&mut child).await;
+    let out = timeout(Duration::from_secs(TIMEOUT_SECS), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        snapshots(),
+        0,
+        "guard exited with staged executable still present"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn pinned_unsandboxed_host_refuses_without_executing() {
+    let dir = make_test_dir("unconfined");
+    let marker = dir.path().join("ran");
+    let argv = vec!["/usr/bin/touch".into(), marker.to_str().unwrap().into()];
+    let (draft, _) = generate_policy(&argv, &["--static-only"]).await;
+    assert!(draft.contains("binary-hash"));
+    let policy = write_policy(dir.path(), &draft);
+    let mut cmd = guard_command(&policy, &argv, &["--dry-run"]);
+    let out = timeout(
+        Duration::from_secs(TIMEOUT_SECS),
+        cmd.env("MCP_WRIT_SKIP_SANDBOX", "1").output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("an unconfined cgroup"), "{stderr}");
+    assert!(!marker.try_exists().unwrap());
 }
 
 #[tokio::test]
@@ -304,8 +413,23 @@ async fn native_binary_hash_binds_and_tamper_fails() {
         "binary-hash target must be the launched file"
     );
 
+    // Static analysis of the fixture's own instructions cannot enumerate
+    // loader/libc startup. Run the generated hash with its tested OS grants.
+    #[cfg(target_os = "linux")]
+    let draft = {
+        let mut policy = policy;
+        let fs = common::sandbox_fs_allows(&[], &[], &exe);
+        let fixture =
+            mcp_writ::policy::kdl_loader::parse_kdl_policy(&common::sandboxed_policy(&fs, ""))
+                .unwrap();
+        policy.fs = fixture.fs;
+        policy.syscalls = fixture.syscalls;
+        policy.to_kdl()
+    };
     let policy_path = write_policy(dir.path(), &draft);
-    assert_handshake_ok(&policy_path, &argv).await;
+    if pinned_session_supported() {
+        assert_handshake_ok(&policy_path, &argv).await;
+    }
 
     // Tamper with the pinned file: the launch must fail closed. The
     // grandchild server exits on stdin EOF after the guard dies; on Windows
@@ -353,94 +477,6 @@ fn node_or_skip(test: &str) -> bool {
     true
 }
 
-/// `initialize` + `notifications/initialized` + `tools/list` — the full
-/// prelude a real client drives. The pinned entry's relative import must
-/// resolve for the sibling's `echo_tool` to appear in the listing.
-async fn drive_handshake_and_list(child: &mut tokio::process::Child) {
-    let mut stdin = child.stdin.take().expect("stdin");
-    let stdout = child.stdout.take().expect("stdout");
-    let mut reader = BufReader::new(stdout).lines();
-
-    // Step-wise like a real client: the proxy denies `tools/list` with
-    // init-order while `initialize` is still in flight, so the listing
-    // request must wait for the init result to come back first.
-    stdin
-        .write_all(format!("{INITIALIZE}\n").as_bytes())
-        .await
-        .expect("write initialize");
-    stdin.flush().await.expect("flush initialize");
-
-    let mut saw_init = false;
-    let mut saw_tools = false;
-    timeout(Duration::from_secs(TIMEOUT_SECS), async {
-        while !saw_init {
-            let line = match reader
-                .next_line()
-                .await
-                .expect("IO error reading mcp-writ stdout")
-            {
-                Some(line) => line,
-                None => panic!(
-                    "unexpected EOF on mcp-writ stdout - child may have exited: {}",
-                    early_eof_detail(child).await
-                ),
-            };
-            if !line.starts_with("{\"jsonrpc\"") || !line.contains("\"id\":1") {
-                continue;
-            }
-            let json = nojson::RawJson::parse(&line).expect("response is JSON");
-            saw_init = json
-                .value()
-                .to_member("result")
-                .ok()
-                .and_then(|m| m.optional())
-                .is_some();
-        }
-
-        stdin
-            .write_all(
-                b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n\
-                  {\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n"
-                    .as_slice(),
-            )
-            .await
-            .expect("write initialized + tools/list");
-        stdin.flush().await.expect("flush tools/list");
-
-        while !saw_tools {
-            let line = match reader
-                .next_line()
-                .await
-                .expect("IO error reading mcp-writ stdout")
-            {
-                Some(line) => line,
-                None => panic!(
-                    "unexpected EOF on mcp-writ stdout - child may have exited: {}",
-                    early_eof_detail(child).await
-                ),
-            };
-            if !line.starts_with("{\"jsonrpc\"") || !line.contains("\"id\":2") {
-                continue;
-            }
-            saw_tools = line.contains("echo_tool");
-        }
-    })
-    .await
-    .ok();
-
-    if !saw_init || !saw_tools {
-        panic!(
-            "timeout waiting for initialize + tools/list: {}",
-            early_eof_detail(child).await
-        );
-    }
-    assert!(
-        saw_tools,
-        "tools/list must return the sibling module's echo_tool — the relative \
-         import resolved, which only a real-path entrypoint launch can carry"
-    );
-}
-
 #[tokio::test]
 async fn interpreted_entrypoint_hash_binds_and_tamper_fails() {
     let Some(interp) = interpreter_or_skip("interpreted") else {
@@ -484,7 +520,9 @@ async fn interpreted_entrypoint_hash_binds_and_tamper_fails() {
     );
 
     let policy_path = write_policy(dir.path(), &draft);
-    assert_handshake_ok(&policy_path, &argv).await;
+    if pinned_session_supported() {
+        assert_handshake_ok(&policy_path, &argv).await;
+    }
 
     // Tamper with the script: verify_server_hashes catches the mismatch
     // before the process is even spawned. Retry briefly — Windows keeps a
@@ -520,6 +558,9 @@ async fn interpreted_entrypoint_hash_binds_and_tamper_fails() {
 /// imports are outside the pin scope by design.
 #[tokio::test]
 async fn interpreted_entrypoint_hash_multifile_esm() {
+    if !pinned_session_supported() {
+        return;
+    }
     if !node_or_skip("multifile-esm") {
         return;
     }
@@ -546,10 +587,22 @@ async fn interpreted_entrypoint_hash_multifile_esm() {
         "esm draft must pin the entry script: {draft}"
     );
 
+    // Static discovery cannot see the sibling module's tool. The enforced
+    // session needs the fixture's known tool in its published allowlist.
+    #[cfg(target_os = "linux")]
+    let draft = draft.replacen(
+        "server \"auto-generated\" {",
+        "server \"auto-generated\" {\n    tool \"echo_tool\"",
+        1,
+    );
     let policy_path = write_policy(dir.path(), &draft);
-    let mut child = ChildGuard(spawn_guard(&policy_path, &argv));
-    drive_handshake_and_list(&mut child.0).await;
-    child.0.kill().await.expect("kill guard");
+    let mut child = spawn_guard(&policy_path, &argv);
+    let tools = drive_handshake(&mut child).await;
+    assert!(
+        tools.contains("echo_tool"),
+        "sibling tool was absent from tools/list: {tools}"
+    );
+    wait_for_session_exit(child).await;
 }
 
 /// The same pinned launch on a single-file CJS server — the baseline
@@ -575,7 +628,9 @@ async fn interpreted_entrypoint_hash_single_file_cjs() {
     );
 
     let policy_path = write_policy(dir.path(), &draft);
-    assert_handshake_ok(&policy_path, &argv).await;
+    if pinned_session_supported() {
+        assert_handshake_ok(&policy_path, &argv).await;
+    }
 }
 
 #[tokio::test]
@@ -679,6 +734,9 @@ fn checks_of(pin: nojson::RawJsonValue<'_, '_>) -> Vec<String> {
 /// and what stays mutable.
 #[tokio::test]
 async fn report_records_code_identity_checkpoints() {
+    if !pinned_session_supported() {
+        return;
+    }
     let Some(interp) = interpreter_or_skip("code-identity") else {
         return;
     };
@@ -711,9 +769,9 @@ async fn report_records_code_identity_checkpoints() {
     // both pins — initial verification, binding, and the pre-spawn
     // re-verify each ran and passed.
     {
-        let mut child = ChildGuard(spawn_guard_report(&policy_path, &argv, &report_path));
-        drive_handshake(&mut child.0).await;
-        child.0.kill().await.expect("kill guard");
+        let mut child = spawn_guard_report(&policy_path, &argv, &report_path);
+        drive_handshake(&mut child).await;
+        wait_for_session_exit(child).await;
     }
     let report = read_report(&report_path);
     let ci = member(report.value(), "code_identity");

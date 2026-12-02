@@ -2296,7 +2296,9 @@ native launch that cannot arm the private subtree. Explicitly
 unsandboxed launches (`--dry-run`, `MCP_WRIT_SKIP_SANDBOX`) are outside
 the flag's scope: that route already waived every other enforcement, so
 it runs best-effort and the report records it honestly (`partially-applied`
-when a cgroup armed, `skipped` when not).
+when a cgroup armed, `skipped` when not). Pinned unsandboxed Linux
+launches require an independently verified, single-workload guest PID
+namespace. A host launch refuses before executing the workload.
 
 `require_lifetime_boundary=#false` is the explicit waiver that restores
 the accepted-residual posture: the Linux fallback becomes the

@@ -8,6 +8,8 @@
 mod copy;
 mod file_io;
 mod handle;
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) use handle::real_path_of;
 mod pinned;
 mod tempdir;
 #[cfg(windows)]

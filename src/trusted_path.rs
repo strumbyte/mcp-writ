@@ -26,6 +26,11 @@
 
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
+mod wsb_store;
+#[cfg(windows)]
+pub(crate) use wsb_store::{bind_acl_checked_wsb_package, bind_wsb_store_driver};
+
 /// Unsafe development opt-out: `MCP_WRIT_ALLOW_REPLACEABLE_DRIVERS=1`
 /// downgrades driver resolution to the `Caller` class — a driver found
 /// in a caller-managed `PATH` entry then validates. It exists for
@@ -508,6 +513,10 @@ pub struct BoundDriver {
     spelling: String,
     /// `None` only in test constructs ([`for_test`](Self::for_test)).
     pin: Option<DriverPin>,
+    /// The signed Windows Sandbox package directory, opened without
+    /// write/delete sharing for the entire management session.
+    #[cfg(windows)]
+    store_package: Option<wsb_store::PackagePin>,
 }
 
 /// The pin state captured when a driver binds.
@@ -570,6 +579,13 @@ impl BoundDriver {
         let Some(pin) = &self.pin else {
             return Ok(());
         };
+        #[cfg(windows)]
+        if let Some(package) = &self.store_package {
+            let dir = self.path.parent().ok_or_else(|| {
+                std::io::Error::other("bound Windows Sandbox CLI has no package directory")
+            })?;
+            package.verify(dir)?;
+        }
         let (file, identity) = open_driver_pin(&self.path).map_err(|e| {
             std::io::Error::new(
                 e.kind(),
@@ -752,7 +768,12 @@ impl BoundDriver {
     fn driver_command(&self) -> std::io::Result<std::process::Command> {
         self.verify()?;
         let (program, exec_fd) = self.exec_program()?;
-        Ok(self.finish_command(std::process::Command::new(program), exec_fd))
+        let cmd = self.finish_command(std::process::Command::new(program), exec_fd);
+        #[cfg(windows)]
+        if let Some(package) = &self.store_package {
+            return package.prepare_command(cmd);
+        }
+        Ok(cmd)
     }
 
     /// `verify`, then build the spawnable async command on the bound
@@ -775,6 +796,8 @@ impl BoundDriver {
             path: PathBuf::from(spelling),
             spelling: spelling.to_string(),
             pin: None,
+            #[cfg(windows)]
+            store_package: None,
         }
     }
 
@@ -790,27 +813,7 @@ impl BoundDriver {
         let md = file
             .metadata()
             .map_err(|e| format!("'{}' cannot be inspected: {e}", canon.display()))?;
-        let modified = md
-            .modified()
-            .map_err(|e| format!("'{}' has no mtime: {e}", canon.display()))?;
-        #[cfg(target_os = "linux")]
-        let (dir_handle, leaf_name) = script_dir_pin(&canon, &file)?;
-        Ok(Self {
-            spelling: canon.to_string_lossy().into_owned(),
-            path: canon.clone(),
-            pin: Some(DriverPin {
-                identity,
-                len: md.len(),
-                modified,
-                #[cfg(unix)]
-                changed: pin_change_time(&md),
-                #[cfg(target_os = "linux")]
-                dir_handle,
-                #[cfg(target_os = "linux")]
-                leaf_name,
-                _handle: file,
-            }),
-        })
+        bound_from_open_file(canon, file, identity, md)
     }
 }
 
@@ -992,6 +995,15 @@ pub(crate) fn bind_driver(path: &Path, trust: DriverTrust) -> Result<BoundDriver
         .metadata()
         .map_err(|e| format!("'{}' cannot be inspected: {e}", canon.display()))?;
     check_driver_candidate(&canon, Some(&file), &md, trust)?;
+    bound_from_open_file(canon, file, identity, md)
+}
+
+fn bound_from_open_file(
+    canon: PathBuf,
+    file: std::fs::File,
+    identity: crate::fspriv::FileIdentity,
+    md: std::fs::Metadata,
+) -> Result<BoundDriver, String> {
     let modified = md
         .modified()
         .map_err(|e| format!("'{}' has no mtime: {e}", canon.display()))?;
@@ -999,7 +1011,9 @@ pub(crate) fn bind_driver(path: &Path, trust: DriverTrust) -> Result<BoundDriver
     let (dir_handle, leaf_name) = script_dir_pin(&canon, &file)?;
     Ok(BoundDriver {
         spelling: canon.to_string_lossy().into_owned(),
-        path: canon.clone(),
+        path: canon,
+        #[cfg(windows)]
+        store_package: None,
         pin: Some(DriverPin {
             identity,
             len: md.len(),
@@ -1139,7 +1153,7 @@ pub(crate) fn wsl_install_dir() -> Option<PathBuf> {
 /// `SHGetKnownFolderPath` answers the admin-writable install root the
 /// shell itself reports, so a poisoned environment cannot retarget the
 /// resolution.
-#[cfg(all(windows, not(test)))]
+#[cfg(windows)]
 fn program_files_dir() -> Option<PathBuf> {
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath};

@@ -156,7 +156,7 @@ fn canonicalize_deep(path: &Path) -> PathBuf {
 /// `None` — fail-closed consumers may skip the former but must keep
 /// refusing the latter.
 pub fn reduces_to_empty_base(spelling: &str) -> bool {
-    let mut p = spelling.trim();
+    let mut p = spelling;
     if p.is_empty() {
         return false;
     }
@@ -182,7 +182,10 @@ pub fn reduces_to_empty_base(spelling: &str) -> bool {
 /// reduce to a base directory); callers treat `None` as "cannot be
 /// proven disjoint".
 pub fn glob_base(spelling: &str) -> Option<&str> {
-    let mut p = spelling.trim();
+    // The spelling is literal path content: trimming here would make a
+    // trailing-space component indistinguishable from its unspaced sibling
+    // (significant on Unix and inside a Windows `\?\` verbatim path).
+    let mut p = spelling;
     if p.is_empty() {
         return None;
     }
@@ -200,9 +203,54 @@ pub fn glob_base(spelling: &str) -> Option<&str> {
         }
         break;
     }
-    if p.is_empty() || p.contains(['*', '?']) {
+    // The wildcard scan skips a Windows `\\?\` verbatim prefix: its `?`
+    // is namespace syntax, never a glob component. The spelled form is
+    // kept whole rather than re-spelled without the prefix — a stripped
+    // `\\?\…\audit.` would resolve to the *different* object `…\audit`
+    // (non-verbatim resolution normalizes the trailing dot), and
+    // `\\?\Volume{guid}\…` would degrade to a relative path resolved
+    // against the cwd. Keeping the prefix lets `canonicalize` resolve
+    // the same object the caller pins or mounts.
+    if p.is_empty() {
         None
     } else {
-        Some(p)
+        // Intra-component `*`/`?` are literal filename characters in
+        // the policy grammar. Only a component that is exactly `*` or
+        // `**` is pattern syntax and makes the base unresolvable. Skip
+        // a Windows verbatim prefix before inspecting components — its
+        // `?` is namespace syntax, never a glob.
+        let skip = verbatim_prefix_len(p);
+        let tail = &p[skip..];
+        let owned;
+        let unified = if crate::execution::TargetOs::host().separates_backslash() {
+            owned = tail.replace('\\', "/");
+            owned.as_str()
+        } else {
+            tail
+        };
+        if unified
+            .split('/')
+            .any(|component| component == "*" || component == "**")
+        {
+            None
+        } else {
+            Some(p)
+        }
     }
+}
+
+/// Byte length of a `\\?\` verbatim prefix, or 0 — only the NT
+/// backslash form (`canonicalize`'s output spelling and the form the
+/// Win32/NT object manager treats as verbatim) is skipped; a `/`-spelled
+/// variant keeps its components visible to the wildcard check.
+/// `\\?\UNC\…` is covered by the `\\?\` form: the `UNC\server\share`
+/// body still names literal components.
+#[cfg(target_os = "windows")]
+fn verbatim_prefix_len(s: &str) -> usize {
+    usize::from(s.starts_with(r"\\?\")) * 4
+}
+
+#[cfg(not(target_os = "windows"))]
+fn verbatim_prefix_len(_s: &str) -> usize {
+    0
 }

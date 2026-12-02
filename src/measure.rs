@@ -78,6 +78,9 @@ pub fn incr(c: &'static Counter, n: u64) {
     record_in_count_window(c.name, n);
 }
 
+#[cfg(test)]
+type WindowCounts = std::rc::Rc<std::cell::RefCell<std::collections::HashMap<&'static str, u64>>>;
+
 /// Per-thread counting window for tests. While a `CountWindow` is open
 /// on the current thread, [`incr`] also records into it — [`CountWindow::count`]
 /// then reads back only what *this thread* measured, so increments from
@@ -89,14 +92,12 @@ pub fn incr(c: &'static Counter, n: u64) {
 /// `incr` calls are unchanged either way.
 #[cfg(test)]
 pub struct CountWindow {
-    counts: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<&'static str, u64>>>,
+    counts: WindowCounts,
 }
 
 #[cfg(test)]
 std::thread_local! {
-    static COUNT_WINDOW: std::cell::RefCell<
-        Option<std::rc::Rc<std::cell::RefCell<std::collections::HashMap<&'static str, u64>>>>,
-    > = const { std::cell::RefCell::new(None) };
+    static COUNT_WINDOW: std::cell::RefCell<Option<WindowCounts>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -300,7 +301,7 @@ pub static AUDIT_CONTROL_WAIT_NS: Timing = Timing::new("audit.control_wait.ns");
 
 /// Stop delay from intake closure to writer completion — the
 /// queued-commit drain plus `drain_finish`'s final flush + `sync_all`
-/// + directory sync + visibility proof. In-flight OS I/O cannot be
+/// followed by directory sync and visibility proof. In-flight OS I/O cannot be
 /// interrupted, so this is the window a shutdown actually waits out:
 /// the RF06 figure reported to the shutdown side instead of a cut-off
 /// drain.

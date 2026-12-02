@@ -271,6 +271,10 @@ pub const LINUX_NAMESPACED: MechanismCapability = MechanismCapability {
                      probe measures — a failed unshare refuses",
         },
         Requirement {
+            id: "pidfd_open",
+            detail: "pidfd_open binds namespace helpers to stable kernel identities; waitid(P_PIDFD) and post-reap pidfd evidence confirm collection",
+        },
+        Requirement {
             id: "uid_gid_map",
             detail: "setgroups=deny + uid_map/gid_map writes map the launcher's \
                      euid to namespace-root",

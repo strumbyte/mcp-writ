@@ -228,6 +228,288 @@ fn bounded_cli_output_reads_the_answer() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("wslc 3.0.1.0"));
 }
 
+/// The driver exits after spawning a process that retains stderr. A
+/// partial (even empty) inventory must not be accepted at the deadline.
+#[test]
+fn removal_probe_honors_deadline_through_inherited_pipes() {
+    use std::time::{Duration, Instant};
+    const CASE: &str = "MCP_WRIT_TEST_REMOVAL_PIPE_CASE";
+    const ROOT: &str = "MCP_WRIT_TEST_REMOVAL_PIPE_ROOT";
+    let args = [
+        "--exact",
+        "container::engine::tests::removal_probe_honors_deadline_through_inherited_pipes",
+        "--nocapture",
+    ];
+    let worker = || StdCommand::new(crate::testutil::current_test_exe());
+    match std::env::var(CASE).as_deref() {
+        Ok("driver") => {
+            let _holder = worker()
+                .args(args)
+                .env(CASE, "hold")
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            std::process::exit(0);
+        }
+        Ok("hold") => {
+            let root = std::path::PathBuf::from(std::env::var_os(ROOT).unwrap());
+            std::fs::write(root.join("ready"), "").unwrap();
+            let limit = Instant::now() + Duration::from_secs(10);
+            while !root.join("release").is_file() && Instant::now() < limit {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::fs::write(root.join("done"), "").unwrap();
+            // The parent closed the pipes; do not let the test harness print to them.
+            std::process::exit(0);
+        }
+        _ => {}
+    }
+    let root = tempfile::tempdir().unwrap();
+    let mut cmd = worker();
+    cmd.env(CASE, "driver").env(ROOT, root.path());
+    let start = Instant::now();
+    let result = removal_cli_output(cmd, &args, start + Duration::from_secs(2));
+    let elapsed = start.elapsed();
+    let held = root.path().join("ready").is_file() && !root.path().join("done").exists();
+    std::fs::write(root.path().join("release"), "").unwrap();
+    let limit = Instant::now() + Duration::from_secs(5);
+    while held && !root.path().join("done").is_file() && Instant::now() < limit {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        held && root.path().join("done").is_file(),
+        "holder ran and stopped"
+    );
+    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "deadline was extended: {elapsed:?}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn removal_probe_times_out_with_a_pending_synchronous_stderr_write() {
+    use std::io::Write;
+    use std::os::windows::io::AsHandle;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    const ROOT: &str = "MCP_WRIT_SYNC_PIPE_ROOT";
+    const STAGE: &str = "MCP_WRIT_SYNC_PIPE_STAGE";
+    let args = [
+        "--exact",
+        "container::engine::tests::removal_probe_times_out_with_a_pending_synchronous_stderr_write",
+        "--nocapture",
+    ];
+    let stage = std::env::var(STAGE);
+    if stage.is_err() {
+        // A synchronous Windows pipe call has no in-process timeout. Supervise
+        // the measuring process independently of both peeks and the writer.
+        let mut measure = StdCommand::new(crate::testutil::current_test_exe())
+            .args(args)
+            .env(STAGE, "measure")
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            if let Some(status) = measure.try_wait().unwrap() {
+                assert!(status.success(), "pipe measurement failed: {status}");
+                return;
+            }
+            if Instant::now() >= deadline {
+                let _ = measure.kill();
+                let _ = measure.wait();
+                panic!("pipe measurement exceeded the external watchdog deadline");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    if let Some(root) = std::env::var_os(ROOT) {
+        let root = std::path::PathBuf::from(root);
+        if stage.as_deref() == Ok("driver") {
+            let _writer = StdCommand::new(crate::testutil::current_test_exe())
+                .args(args)
+                .env(STAGE, "writer")
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            // The driver's exit is the condition under test; its descendant
+            // owns stderr until the parent releases the last reader.
+            std::process::exit(0);
+        } else {
+            // The large synchronous write cannot complete before a reader
+            // drains the pipe. Abort this fixture if the probe itself stalls.
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_secs(10));
+                std::process::exit(2);
+            });
+            let _ = std::io::stderr().lock().write_all(&vec![b'w'; 1024 * 1024]);
+            std::fs::write(root.join("write-returned"), []).unwrap();
+        }
+        std::process::exit(0);
+    }
+    let reaper = ProbeReaper::shared().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut child = StdCommand::new(crate::testutil::current_test_exe())
+        .args(args)
+        .env(ROOT, root.path())
+        .env(STAGE, "driver")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pipe = child.stderr.as_ref().unwrap();
+    // Keep the read end alive after collection returns. Closing this handle
+    // below releases the pending write, independently of the probe deadline.
+    let held_reader = pipe.as_handle().try_clone_to_owned().unwrap();
+    let setup = Instant::now();
+    let setup_deadline = setup + Duration::from_secs(5);
+    let mut max_peek = Duration::ZERO;
+    loop {
+        let peek = Instant::now();
+        let available = ready_pipe_bytes(pipe, 1).unwrap();
+        max_peek = max_peek.max(peek.elapsed());
+        if available == Some(1) {
+            break;
+        }
+        assert!(
+            Instant::now() < setup_deadline,
+            "writer never entered the pipe"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        max_peek < Duration::from_secs(1),
+        "setup peek: {max_peek:?}"
+    );
+    let setup_elapsed = setup.elapsed();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success(), "driver failed: {status}");
+            break;
+        }
+        assert!(Instant::now() < setup_deadline, "driver did not exit");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!root.path().join("write-returned").exists());
+    let start = Instant::now();
+    let result = collect_removal_output(child, start + Duration::from_millis(20), reaper);
+    let elapsed = start.elapsed();
+    eprintln!("setup {setup_elapsed:?}, longest setup peek {max_peek:?}, collection {elapsed:?}");
+    let still_pending = !root.path().join("write-returned").exists();
+    drop(held_reader);
+    let end = Instant::now() + Duration::from_secs(3);
+    while !root.path().join("write-returned").exists() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(still_pending && root.path().join("write-returned").exists());
+    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "deadline was extended: {elapsed:?}"
+    );
+}
+
+#[test]
+fn probe_reaper_does_not_wait_for_a_child_past_its_deadline() {
+    use std::time::{Duration, Instant};
+    const ROOT: &str = "MCP_WRIT_TEST_DELAYED_REAP";
+    if let Some(root) = std::env::var_os(ROOT) {
+        let root = std::path::PathBuf::from(root);
+        std::fs::write(root.join("ready"), []).unwrap();
+        let limit = Instant::now() + Duration::from_secs(10);
+        while !root.join("release").exists() && Instant::now() < limit {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::fs::write(root.join("done"), []).unwrap();
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let reaper = ProbeReaper::shared().unwrap();
+    let child = StdCommand::new(crate::testutil::current_test_exe())
+        .args([
+            "--exact",
+            "container::engine::tests::probe_reaper_does_not_wait_for_a_child_past_its_deadline",
+        ])
+        .env(ROOT, dir.path())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let wait_for = |name: &str| {
+        let limit = Instant::now() + Duration::from_secs(5);
+        while !dir.path().join(name).exists() {
+            assert!(Instant::now() < limit, "fixture did not reach {name}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait_for("ready");
+    let pid = child.id();
+    let pending = || {
+        reaper
+            .children
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|child| child.id() == pid)
+    };
+    let start = Instant::now();
+    reaper.reap_by(child, start + Duration::from_millis(30));
+    let elapsed = start.elapsed();
+    assert!(!dir.path().join("done").exists());
+    assert!(pending(), "the reaper still owns the live child");
+    std::fs::write(dir.path().join("release"), []).unwrap();
+    wait_for("done");
+    let limit = Instant::now() + Duration::from_secs(5);
+    while pending() {
+        assert!(Instant::now() < limit, "the exited child was not reaped");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(elapsed < Duration::from_secs(1), "reap took {elapsed:?}");
+}
+
+#[test]
+fn removal_probe_rejects_partial_output_and_expired_deadlines() {
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+    const PAYLOAD: &str = "MCP_WRIT_TEST_REMOVAL_PROBE_BYTES";
+    if let Some(bytes) = std::env::var_os(PAYLOAD) {
+        let count: usize = bytes.to_str().unwrap().parse().unwrap();
+        std::io::stderr()
+            .lock()
+            .write_all(&vec![b'x'; count])
+            .unwrap();
+        std::process::exit(0);
+    }
+    let expired = removal_cli_output(
+        StdCommand::new("missing-mcp-writ-removal-probe"),
+        &[],
+        Instant::now(),
+    )
+    .unwrap_err();
+    assert_eq!(expired.kind(), std::io::ErrorKind::TimedOut);
+
+    let exe = crate::testutil::current_test_exe();
+    let probe = |count: usize| {
+        let mut cmd = StdCommand::new(&exe);
+        cmd.env(PAYLOAD, count.to_string());
+        removal_cli_output(
+            cmd,
+            &[
+                "--exact",
+                "container::engine::tests::removal_probe_rejects_partial_output_and_expired_deadlines",
+                "--nocapture",
+            ],
+            Instant::now() + Duration::from_secs(5),
+        )
+    };
+    let out = probe(65_535).unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stderr, vec![b'x'; 65_535]);
+    let overflow = probe(65_536).unwrap_err();
+    assert_eq!(overflow.kind(), std::io::ErrorKind::InvalidData);
+}
+
 /// A stub `wslc` CLI answering `--version` with `wslc <ver>` —
 /// the fixture ignores every argument.
 fn wslc_stub(version: &str) -> std::path::PathBuf {

@@ -78,6 +78,7 @@ pub(crate) fn real_path_of(file: &fs::File) -> io::Result<PathBuf> {
 
 #[cfg(windows)]
 pub(crate) fn real_path_of(file: &fs::File) -> io::Result<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Storage::FileSystem::{
         FILE_NAME_NORMALIZED, GETFINALPATHNAMEBYHANDLE_FLAGS, GetFinalPathNameByHandleW,
@@ -100,7 +101,7 @@ pub(crate) fn real_path_of(file: &fs::File) -> io::Result<PathBuf> {
     if len == 0 || len as usize >= buf.len() {
         return Err(io::Error::last_os_error());
     }
-    Ok(PathBuf::from(String::from_utf16_lossy(
+    Ok(PathBuf::from(std::ffi::OsString::from_wide(
         &buf[..len as usize],
     )))
 }

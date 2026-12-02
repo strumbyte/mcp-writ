@@ -163,6 +163,8 @@ impl WinSpawnError {
 pub(super) enum WinApply {
     Capability(&'static str),
     GrantPath { path: PathBuf, read_only: bool },
+    CarvedFile(PathBuf),
+    ListDirectory(PathBuf),
     Traverse(PathBuf),
     Loopback,
 }
@@ -232,7 +234,7 @@ pub(super) fn grant_intents(
     policy: &Policy,
     program: Option<&Path>,
     command: &str,
-    tmpdir: Option<&Path>,
+    opts: &SpawnOptions,
 ) -> Vec<(ProcessGrant, Option<WinApply>)> {
     let mut out: Vec<(ProcessGrant, Option<WinApply>)> = Vec::new();
     let mut push = |subject: GrantSubject,
@@ -314,8 +316,8 @@ pub(super) fn grant_intents(
     for (list, access, read_only) in [
         (&policy.fs.read_only, FsAccess::Read, true),
         (&policy.fs.read_write, FsAccess::ReadWrite, false),
-        // Windows gates exec by readability — an exec-mode path lands
-        // as a read-only ACE and is reported with Execute access.
+        // The read-only ACE includes execution. Existing permissions on a
+        // carved target must independently satisfy the reported access.
         (&policy.fs.executable, FsAccess::Execute, true),
     ] {
         for path_str in list {
@@ -338,7 +340,20 @@ pub(super) fn grant_intents(
                 );
                 continue;
             }
-            if path.exists() {
+            if read_only
+                && opts
+                    .discovery_grants
+                    .as_ref()
+                    .is_some_and(|g| g.files.contains(path))
+            {
+                push(
+                    subject,
+                    GrantOrigin::Policy,
+                    ControlState::Planned,
+                    Some("exact file from the discovery scan".to_string()),
+                    Some(WinApply::CarvedFile(path.to_path_buf())),
+                );
+            } else if path.exists() {
                 push(
                     subject,
                     GrantOrigin::Policy,
@@ -367,7 +382,26 @@ pub(super) fn grant_intents(
             }
         }
     }
-    if let Some(tmp) = tmpdir {
+    if let Some(scopes) = &opts.discovery_grants {
+        for directory in &scopes.directories {
+            if !deny_covered_grant(policy, &directory.to_string_lossy()) {
+                push(
+                    GrantSubject::FsPath {
+                        path: directory.to_string_lossy().into_owned(),
+                        access: FsAccess::Traverse,
+                    },
+                    GrantOrigin::Runtime,
+                    ControlState::Planned,
+                    Some(
+                        "enumerate this scanned discovery directory without inheritable access"
+                            .to_string(),
+                    ),
+                    Some(WinApply::ListDirectory(directory.clone())),
+                );
+            }
+        }
+    }
+    if let Some(tmp) = opts.tmpdir.as_deref() {
         let subject = GrantSubject::FsPath {
             path: tmp.to_string_lossy().into_owned(),
             access: FsAccess::ReadWrite,
@@ -434,10 +468,42 @@ pub(super) fn grant_intents(
             }
         },
     };
-    if let Some(exe) = exe {
+    if let Some(mut exe) = exe {
+        // PATH resolution can fall back to the selected spelling (including a
+        // relative PATH entry). Use a canonical spelling only if the discovery
+        // scan actually recorded it. A scanned image in ordinary Win32
+        // spelling must keep its handle check even if a component changes.
+        let use_carved_image = opts.discovery_grants.as_ref().is_some_and(|scopes| {
+            if exe.is_absolute() && scopes.files.contains(&exe) {
+                return true;
+            }
+            if let Ok(canonical) = exe.canonicalize()
+                && scopes.files.contains(&canonical)
+            {
+                exe = canonical;
+                return true;
+            }
+            if exe.is_absolute()
+                && let Some(scanned) = scopes
+                    .files
+                    .iter()
+                    .find(|p| crate::verifier::hash::simplify_verbatim((*p).clone()) == exe)
+            {
+                exe = scanned.clone();
+                return true;
+            }
+            false
+        });
         let subject = GrantSubject::FsPath {
             path: exe.to_string_lossy().into_owned(),
-            access: FsAccess::Read,
+            // Windows can create a suspended AppContainer process using
+            // the host's image access. Check the carved image with the
+            // launch token before allowing its primary thread to resume.
+            access: if use_carved_image {
+                FsAccess::Execute
+            } else {
+                FsAccess::Read
+            },
         };
         if deny_covered_grant(policy, &exe.to_string_lossy()) {
             // Deny-wins trims the image grant too — the launch then
@@ -459,9 +525,13 @@ pub(super) fn grant_intents(
                 GrantOrigin::Runtime,
                 ControlState::Planned,
                 Some("executable image".to_string()),
-                Some(WinApply::GrantPath {
-                    path: exe.clone(),
-                    read_only: true,
+                Some(if use_carved_image {
+                    WinApply::CarvedFile(exe.clone())
+                } else {
+                    WinApply::GrantPath {
+                        path: exe.clone(),
+                        read_only: true,
+                    }
                 }),
             );
             if let Some(parent) = exe.parent().filter(|p| p.is_dir()) {
@@ -535,22 +605,28 @@ pub(super) fn grant_intents(
     let mut seen: std::collections::HashSet<PathBuf> = out
         .iter()
         .filter_map(|(_, apply)| match apply {
-            Some(WinApply::GrantPath { path, .. }) | Some(WinApply::Traverse(path)) => {
-                Some(path.clone())
-            }
+            Some(
+                WinApply::GrantPath { path, .. }
+                | WinApply::Traverse(path)
+                | WinApply::CarvedFile(path)
+                | WinApply::ListDirectory(path),
+            ) => Some(path.clone()),
             _ => None,
         })
         .collect();
     let mut ancestors: Vec<PathBuf> = Vec::new();
     for (_, apply) in &out {
-        let Some(WinApply::GrantPath { path, .. }) = apply else {
+        let Some(
+            WinApply::GrantPath { path, .. }
+            | WinApply::CarvedFile(path)
+            | WinApply::ListDirectory(path),
+        ) = apply
+        else {
             continue;
         };
         for ancestor in path.ancestors().skip(1) {
-            if !ancestor.as_os_str().is_empty()
-                && ancestor.is_dir()
-                && seen.insert(ancestor.to_path_buf())
-            {
+            if !ancestor.as_os_str().is_empty() && !seen.contains(ancestor) && ancestor.is_dir() {
+                seen.insert(ancestor.to_path_buf());
                 ancestors.push(ancestor.to_path_buf());
             }
         }
@@ -637,7 +713,12 @@ pub fn spawn_sandboxed(
         .next()
         .unwrap_or(command)
         .replace('.', "_");
-    let sandbox_name = format!("{sanitized_cmd}-{}", std::process::id());
+    // Concurrent launches in one process share its pid, and a stale profile
+    // can survive a crashed earlier process — pid-only naming is neither
+    // isolated nor cleanup-safe. A random per-launch suffix keeps each
+    // profile owned by exactly this launch.
+    let unique = uuid::Uuid::new_v4().simple().to_string();
+    let sandbox_name = format!("{sanitized_cmd}-{}", &unique[..12]);
 
     let mut sandbox = AppContainerSandbox::new(&sandbox_name).map_err(|e| {
         let err = WinSpawnError {
@@ -652,8 +733,23 @@ pub fn spawn_sandboxed(
         err
     })?;
 
-    let intents = grant_intents(policy, program, command, opts.tmpdir.as_deref());
+    // Bind the same PATH selection to the grant and to lpApplicationName.
+    // CreateProcessW's implicit executable search has a different order.
+    let resolved;
+    let program = if program.is_none() && opts.discovery_grants.is_some() {
+        resolved = crate::workload::resolve_command_path(command)
+            .map(crate::verifier::hash::discovery_image_spelling)
+            .map_err(|error| WinSpawnError {
+                stage: WinStage::Grants,
+                source: WardenError::ProcessSpawn(error),
+            })?;
+        Some(resolved.as_path())
+    } else {
+        program
+    };
+    let intents = grant_intents(policy, program, command, opts);
     let mut pending: Vec<ProcessGrant> = Vec::with_capacity(intents.len());
+    let mut existing_access = Vec::new();
     let mut intents = intents.into_iter();
     for (mut grant, apply) in intents.by_ref() {
         let Some(apply) = apply else {
@@ -670,12 +766,34 @@ pub fn spawn_sandboxed(
                 sandbox.grant_path(path, *read_only).map(|_| true)
             }
             WinApply::Traverse(path) => sandbox.grant_traverse(path).map(|_| true),
+            WinApply::CarvedFile(path) => {
+                let executable = matches!(
+                    grant.subject,
+                    GrantSubject::FsPath {
+                        access: FsAccess::Execute,
+                        ..
+                    }
+                );
+                let bound = if executable && grant.origin == GrantOrigin::Runtime {
+                    sandbox.bind_runtime_image(path)
+                } else {
+                    Ok(())
+                };
+                bound.and_then(|()| sandbox.grant_carved_file(path, executable))
+            }
+            WinApply::ListDirectory(path) => sandbox.grant_directory_list(path),
             WinApply::Loopback => sandbox.enable_loopback(),
         };
         match result {
             Ok(applied) => {
                 if applied {
                     grant.state = ControlState::Verified;
+                } else if matches!(apply, WinApply::CarvedFile(_) | WinApply::ListDirectory(_)) {
+                    existing_access.push(grants_out.len() + pending.len());
+                    grant.state = ControlState::Skipped;
+                    grant.reason = Some(
+                        "WRITE_DAC denied; the suspended-token access check did not run".into(),
+                    );
                 } else {
                     grant.state = ControlState::Unknown;
                     grant.reason = Some("loopback exemption was not confirmed".to_string());
@@ -687,11 +805,13 @@ pub fn spawn_sandboxed(
                 grant.reason = Some(e.to_string());
                 pending.push(grant);
                 match apply {
-                    // Capability and loopback failures abort the spawn
-                    // (unchanged behavior — they are fail-closed). The
-                    // already-applied DACL writes are restored by
-                    // `AppContainerSandbox::drop` on the way out.
-                    WinApply::Capability(_) | WinApply::Loopback => {
+                    // Discovery must refuse changed types and reparse targets
+                    // before launch. Drop also revokes preceding grants on
+                    // every other mandatory-stage failure.
+                    WinApply::Capability(_)
+                    | WinApply::Loopback
+                    | WinApply::ListDirectory(_)
+                    | WinApply::CarvedFile(_) => {
                         // Record the intents the abort leaves unreached —
                         // they were planned but never applied, which the
                         // report must distinguish from intents that never
@@ -742,7 +862,27 @@ pub fn spawn_sandboxed(
     // Spawn the sandboxed process. A spawn error carries its pipeline
     // stage; `AppContainerSandbox::drop` still restores the granted DACLs
     // and deletes the profile on the way out.
-    let mut child = match sandbox.spawn(program, command, args, opts) {
+    let spawned = sandbox.spawn(program, command, args, opts);
+    for (index, result) in existing_access
+        .into_iter()
+        .zip(sandbox.existing_access_results())
+    {
+        match result {
+            Some(Ok(())) => {
+                grants_out[index].state = ControlState::Verified;
+                grants_out[index].reason = Some(
+                    "existing permissions verified with the AppContainer token before execution"
+                        .into(),
+                );
+            }
+            Some(Err(e)) => {
+                grants_out[index].state = ControlState::Failed;
+                grants_out[index].reason = Some(e.clone());
+            }
+            None => {}
+        }
+    }
+    let mut child = match spawned {
         Ok(child) => child,
         Err(e) => {
             tracing::warn!(
@@ -757,7 +897,7 @@ pub fn spawn_sandboxed(
     // Transfer sandbox ownership to the child so the AppContainer profile
     // stays alive for the lifetime of the child process. The profile is
     // deleted when WindowsChild is dropped (after the process exits).
-    child._sandbox = Some(sandbox);
+    *child.sandbox.get_mut().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(sandbox));
 
     Ok(child)
 }
@@ -767,358 +907,4 @@ pub fn spawn_sandboxed(
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::policy::default_policy;
-
-    #[test]
-    fn test_spawn_sandboxed_with_default_policy() {
-        let policy = default_policy();
-        let mut grants = Vec::new();
-        let result = spawn_sandboxed(
-            &policy,
-            None,
-            "cmd.exe",
-            &["/c".to_string(), "echo hello".to_string()],
-            &SpawnOptions::default(),
-            &mut grants,
-        );
-        match result {
-            Ok(child) => {
-                let status = child.wait().expect("should wait");
-                // Process ran successfully inside the sandbox
-                assert!(status.success());
-            }
-            Err(e) => {
-                // On some Windows versions, sandbox creation may require elevation
-                eprintln!("Sandbox spawn failed (may need elevation): {e}");
-            }
-        }
-    }
-
-    #[test]
-    fn test_sandbox_blocks_write_outside_allowed() {
-        let policy = default_policy();
-        // Policy has no read_write paths → all writes should be blocked.
-        // The redirect target is unquoted — argv-escaped `\"` does not
-        // survive `cmd /c` parsing — and a `>` filename ends at the
-        // first whitespace, so the fixture path must be whitespace-free:
-        // with a spaced TEMP the redirect would write to a truncated
-        // path and the deny assertion would hold vacuously.
-        let tmp = std::env::temp_dir().join(format!("mcp_writ_deny_{}", std::process::id())); // nosemgrep: rust.lang.security.temp-dir.temp-dir
-        if tmp.to_string_lossy().contains(char::is_whitespace) {
-            eprintln!("fixture path contains whitespace; skipping");
-            return;
-        }
-        std::fs::create_dir_all(&tmp).expect("fixture dir");
-        let test_file = tmp.join("denied.txt");
-
-        let mut grants = Vec::new();
-        if let Ok(child) = spawn_sandboxed(
-            &policy,
-            None,
-            "cmd.exe",
-            &[
-                "/c".to_string(),
-                format!("echo denied > {}", test_file.display()),
-            ],
-            &SpawnOptions::default(),
-            &mut grants,
-        ) {
-            let _ = child.wait();
-            let blocked = !test_file.exists();
-            let _ = std::fs::remove_dir_all(&tmp);
-            assert!(blocked, "sandbox should block writes outside allowed paths");
-        } else {
-            let _ = std::fs::remove_dir_all(&tmp);
-        }
-    }
-
-    #[test]
-    fn restricted_env_does_not_inherit_sentinel_and_uses_private_tmp() {
-        use std::io::Read;
-
-        let _env = crate::warden::env::lock_process_env();
-        let sentinel_key = "MCP_WRIT_R04_SENTINEL";
-        // Safety: test-only process env; unique key unused by product code.
-        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        unsafe {
-            std::env::set_var(sentinel_key, "inherited");
-        }
-        let tmp = std::env::temp_dir().join(format!("mcp_writ_r04_tmp_{}", std::process::id())); // nosemgrep: rust.lang.security.temp-dir.temp-dir
-        let _ = std::fs::create_dir_all(&tmp);
-        let opts = SpawnOptions {
-            restrict_environment: true,
-            allowed_names: Vec::new(),
-            tmpdir: Some(tmp.clone()),
-            ..Default::default()
-        };
-        let policy = default_policy();
-        let mut grants = Vec::new();
-        let result = spawn_sandboxed(
-            &policy,
-            None,
-            "cmd.exe",
-            &[
-                "/c".to_string(),
-                format!("echo SENTINEL=%{sentinel_key}%& echo TEMP=%TEMP%"),
-            ],
-            &opts,
-            &mut grants,
-        );
-        match result {
-            Ok(mut child) => {
-                drop(child.stdin.take());
-                let mut stdout = child.stdout.take().expect("stdout");
-                let _ = child.wait();
-                let mut buf = String::new();
-                let _ = stdout.read_to_string(&mut buf);
-                let lower = buf.to_ascii_lowercase();
-                assert!(
-                    !lower.contains("inherited"),
-                    "restricted env must not inherit sentinel, got {buf:?}"
-                );
-                // Two private-temp outcomes are both correct: our TMP/TEMP
-                // override points at `tmp`, but once LOCALAPPDATA is in the
-                // block (required for AppContainer spawn) CreateProcessW
-                // remaps TMP/TEMP to the container-private `Packages\<name>\
-                // AC\Temp` — a private temp directory managed by the OS.
-                let tmp_s = tmp.to_string_lossy().to_ascii_lowercase();
-                let container_tmp = buf
-                    .to_ascii_lowercase()
-                    .contains("\\appdata\\local\\packages\\mcp-writ-cmd_exe-");
-                assert!(
-                    lower.contains(&tmp_s)
-                        || buf.contains(&*tmp.to_string_lossy())
-                        || container_tmp,
-                    "child TEMP must be a private tmpdir {tmp_s} or the AppContainer AC\\Temp, got {buf:?}"
-                );
-            }
-            Err(e) => {
-                eprintln!("Sandbox spawn failed (may need elevation): {e}");
-            }
-        }
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    /// A granted path is writable inside the container, and dropping the
-    /// sandbox revokes the grant: a second container (same profile name,
-    /// hence the same AppContainer SID) with no grant is denied again.
-    /// Phase 1 is the positive control — without it a DACL write that
-    /// never took effect would pass phase 2 vacuously.
-    ///
-    /// The redirect target is passed unquoted (a `>` filename ends at
-    /// the first whitespace) — argv-escaped `\"` inside `/c` tails does
-    /// not round-trip, so a quoted path would fail on a syntax error,
-    /// not on the ACL. The fixture path must be whitespace-free; the
-    /// test skips when TEMP is not.
-    #[test]
-    fn acl_grant_allows_write_and_drop_restores_denial() {
-        let tmp = std::env::temp_dir().join(format!("mcp_writ_acl_{}", std::process::id())); // nosemgrep: rust.lang.security.temp-dir.temp-dir
-        if tmp.to_string_lossy().contains(char::is_whitespace) {
-            eprintln!("fixture path contains whitespace; skipping");
-            return;
-        }
-        std::fs::create_dir_all(&tmp).expect("fixture dir");
-        let write = |file: &PathBuf| -> String { format!("echo ok > {}", file.display()) };
-
-        // Phase 1 — the policy grant makes the fixture dir writable
-        // inside the container (proves the ACE was actually written, not
-        // merely that the API reported success).
-        let probe_granted = tmp.join("granted.txt");
-        {
-            let mut policy = default_policy();
-            policy
-                .fs
-                .read_write
-                .push(tmp.to_string_lossy().into_owned());
-            let mut grants = Vec::new();
-            match spawn_sandboxed(
-                &policy,
-                None,
-                "cmd.exe",
-                &["/c".to_string(), write(&probe_granted)],
-                &SpawnOptions::default(),
-                &mut grants,
-            ) {
-                Ok(child) => {
-                    let _ = child.wait();
-                    // The grant must be visible as a verified per-path
-                    // entry in the apply record.
-                    assert!(grants.iter().any(|g| {
-                        matches!(&g.subject, GrantSubject::FsPath { path, .. }
-                            if path == &tmp.to_string_lossy())
-                            && g.state == ControlState::Verified
-                    }));
-                }
-                Err(e) => {
-                    let _ = std::fs::remove_dir_all(&tmp);
-                    eprintln!("Sandbox spawn failed (may need elevation): {e}");
-                    return;
-                }
-            }
-        }
-        assert!(
-            probe_granted.exists(),
-            "write to a granted path must succeed inside the container"
-        );
-
-        // Phase 2 — same spawn without the grant must be denied again:
-        // the restored DACL no longer carries the container ACE.
-        let probe_restored = tmp.join("restored.txt");
-        {
-            let policy = default_policy();
-            let mut grants = Vec::new();
-            if let Ok(child) = spawn_sandboxed(
-                &policy,
-                None,
-                "cmd.exe",
-                &["/c".to_string(), write(&probe_restored)],
-                &SpawnOptions::default(),
-                &mut grants,
-            ) {
-                let _ = child.wait();
-            }
-        }
-        let leaked = probe_restored.exists();
-        let _ = std::fs::remove_dir_all(&tmp);
-        assert!(
-            !leaked,
-            "DACL restore failed — a container without the grant could still write"
-        );
-    }
-
-    /// Descendant creation is not blocked by policy: children of an
-    /// AppContainer process normally inherit the container token, the
-    /// spawn applies no `PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY`,
-    /// and `KILL_ON_JOB_CLOSE` only kills the job's members on close —
-    /// it does not prevent creation. Empirically, though, a workload
-    /// spawned under this launch configuration cannot create a child:
-    /// it inherits a working directory outside the container's grants,
-    /// has no console, and receives only the stdio pipe handles, so the
-    /// inner `cmd` launch is denied. The test asserts the observed
-    /// denial under these launch conditions — an inner `cmd` spawned by
-    /// the workload must neither produce output nor exit successfully —
-    /// not a child-process-restriction guarantee.
-    #[test]
-    fn sandboxed_workload_cannot_spawn_children() {
-        use std::io::Read;
-
-        let policy = default_policy();
-        let mut grants = Vec::new();
-        let Ok(mut child) = spawn_sandboxed(
-            &policy,
-            None,
-            "cmd.exe",
-            &["/c".to_string(), "cmd /c echo CHILD_OK".to_string()],
-            &SpawnOptions::default(),
-            &mut grants,
-        ) else {
-            eprintln!("Sandbox spawn failed (may need elevation); skipping spawn-denial check");
-            return;
-        };
-        let mut out = String::new();
-        let _ = child
-            .stdout
-            .take()
-            .expect("stdout")
-            .read_to_string(&mut out);
-        let status = child.wait().expect("wait");
-        assert!(
-            !out.contains("CHILD_OK"),
-            "a descendant ran inside the container — the observed launch \
-             conditions must keep denying it: {out:?}"
-        );
-        assert!(
-            !status.success(),
-            "workload spawning a child must fail under these launch \
-             conditions, got success exit: {status:?}"
-        );
-    }
-
-    /// `try_wait` reports a natural exit (with its real exit code) and
-    /// `None` while the process still runs — without forcing a kill.
-    #[test]
-    fn try_wait_reports_running_and_natural_exit() {
-        let policy = default_policy();
-        let mut grants = Vec::new();
-        let Ok(child) = spawn_sandboxed(
-            &policy,
-            None,
-            "cmd.exe",
-            &["/c".to_string(), "exit /b 7".to_string()],
-            &SpawnOptions::default(),
-            &mut grants,
-        ) else {
-            eprintln!("Sandbox spawn failed (may need elevation); skipping try_wait check");
-            return;
-        };
-        let mut status = None;
-        for _ in 0..100 {
-            match child.try_wait() {
-                Ok(Some(s)) => {
-                    status = Some(s);
-                    break;
-                }
-                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
-                Err(e) => panic!("try_wait failed: {e}"),
-            }
-        }
-        assert_eq!(status.and_then(|s| s.code()), Some(7));
-
-        // A `cmd` blocked reading our stdin pipe reports None until it
-        // is killed — deterministic, unlike timer-based sleepers that
-        // die early inside a container without console input.
-        let mut grants = Vec::new();
-        if let Ok(running) = spawn_sandboxed(
-            &policy,
-            None,
-            "cmd.exe",
-            &["/q".to_string()],
-            &SpawnOptions::default(),
-            &mut grants,
-        ) {
-            assert!(running.try_wait().expect("try_wait").is_none());
-            running.kill().expect("kill");
-            let mut observed = false;
-            for _ in 0..100 {
-                if matches!(running.try_wait(), Ok(Some(_))) {
-                    observed = true;
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            assert!(observed, "killed child never reported an exit status");
-        }
-    }
-
-    /// The `WardenError` a caller receives keeps the fine-grained
-    /// pipeline stage label in its text — the coarse `SandboxStage`
-    /// alone would not name the abort site.
-    #[test]
-    fn into_warden_error_preserves_stage_label() {
-        let err = WinSpawnError {
-            stage: WinStage::Job,
-            source: WardenError::sandbox_setup(
-                crate::error::SandboxStage::Apply,
-                "AssignProcessToJobObject".to_string(),
-            ),
-        };
-        let WardenError::SandboxSetup { detail, .. } = err.into_warden_error() else {
-            panic!("expected SandboxSetup");
-        };
-        assert!(detail.contains("job-assignment"), "{detail}");
-
-        // `ProcessSpawn` has no detail field — the label is folded into
-        // the wrapped io::Error message.
-        let err = WinSpawnError {
-            stage: WinStage::CreateProcess,
-            source: WardenError::ProcessSpawn(std::io::Error::from_raw_os_error(2)),
-        };
-        let warden_err = err.into_warden_error();
-        assert!(
-            warden_err.to_string().contains("create-process"),
-            "{warden_err}"
-        );
-    }
-}
+mod tests;

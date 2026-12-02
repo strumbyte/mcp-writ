@@ -975,6 +975,12 @@ fn test_sandbox_allows_tmp_write() {
         )
         .expect("sandbox-exec should spawn");
 
+    let tmpdir = child._tmpdir.path();
+    assert_eq!(
+        tmpdir,
+        tmpdir.canonicalize().expect("resolve sandbox TMPDIR")
+    );
+
     let mut output = String::new();
     child
         .stdout
@@ -1334,4 +1340,111 @@ fn test_udp_only_localhost_rule_never_widens_to_tcp() {
                 .unwrap_or_else(|| panic!("{label} mode must record the udp rule"));
         assert_eq!(skipped.state, ControlState::Skipped);
     }
+}
+#[test]
+fn discovery_profile_remains_owner_readable_with_a_restrictive_umask() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const CASE: &str = "MCP_WRIT_TEST_DISCOVERY_UMASK";
+    if std::env::var_os(CASE).is_none() {
+        let output = std::process::Command::new("/bin/sh")
+            .args(["-c", "umask 0777; exec \"$@\"", "sh"])
+            .arg(crate::testutil::current_test_exe())
+            .args(["--exact", "warden::macos_sandbox::tests::discovery_profile_remains_owner_readable_with_a_restrictive_umask", "--nocapture"])
+            .env(CASE, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let temp = create_private_tmpdir().unwrap();
+    let profile = "(version 1)\n(deny default)\n";
+    let (flag, path) = temp.profile_argument(profile.into(), true).unwrap();
+    assert_eq!(flag, "-f");
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), profile);
+}
+
+#[test]
+fn discovery_lists_only_scanned_directories_and_transports_large_profiles_by_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = create_private_tmpdir().unwrap();
+    let render_tmpdir = "/private/tmp/mcp-writ-profile-fixture";
+    let root = PathBuf::from("/opt/discovery-fixture").join("m".repeat(180));
+    let mut discovery = super::super::DiscoveryGrants::default();
+    discovery.directories.insert(root.clone());
+    let mut policy = crate::policy::Policy::default();
+    for i in 0..6_000 {
+        let file = root.join(format!("module_{i:04}.py"));
+        policy.fs.read_only.push(file.to_str().unwrap().to_owned());
+        discovery.files.insert(file);
+    }
+    let maps = [root.clone(), root.parent().unwrap().to_owned()];
+    let (old, _) =
+        sbpl_profile_with_egress(&policy, render_tmpdir, EgressProfile::Native, &maps).unwrap();
+    let (profile, _) = sbpl_profile_for_spawn(
+        &policy,
+        render_tmpdir,
+        EgressProfile::Native,
+        &maps,
+        Some(&discovery),
+    )
+    .unwrap();
+    assert!(profile.contains(&format!(
+        "(allow file-read* (require-all (literal \"{}\") (vnode-type DIRECTORY)))",
+        root.display()
+    )));
+    assert!(profile.contains(&format!("(allow file-read* file-map-executable (require-all (literal \"{}/module_0000.py\") (vnode-type REGULAR-FILE)))", root.display())));
+    assert!(!profile.contains(&format!(
+        "(allow file-read* file-map-executable (subpath \"{}\"))",
+        root.display()
+    )));
+    assert!(profile.contains(&format!(
+        "(require-all (subpath \"/opt/discovery-fixture\") (require-not (subpath \"{}\")))",
+        root.display()
+    )));
+
+    let argv_bytes = |flag: &str, arg: &std::ffi::OsStr| {
+        let mut cmd = tokio::process::Command::new("/usr/bin/sandbox-exec");
+        cmd.arg(flag).arg(arg).arg("--");
+        apply_exec_a_wrapper(
+            &mut cmd,
+            Some(Path::new("/usr/bin/python3")),
+            "python3",
+            &[root.join("module_0000.py").to_str().unwrap().to_owned()],
+            &SpawnOptions::default(),
+        );
+        let cmd = cmd.as_std();
+        std::iter::once(cmd.get_program())
+            .chain(cmd.get_args())
+            .map(|arg| arg.as_encoded_bytes().len() + 1)
+            .sum::<usize>()
+    };
+    let (inline_flag, inline) = temp.profile_argument(old, false).unwrap();
+    let old_bytes = argv_bytes(inline_flag, &inline);
+    let (file_flag, file) = temp.profile_argument(profile.clone(), true).unwrap();
+    let new_bytes = argv_bytes(file_flag, &file);
+    assert_eq!((inline_flag, file_flag), ("-p", "-f"));
+    assert!(old_bytes > 1024 * 1024);
+    assert!(new_bytes < 4096);
+    eprintln!(
+        "6000 files, complete argv including NUL: old={old_bytes}, staged={new_bytes}, staged profile={} bytes",
+        profile.len()
+    );
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), profile);
+    drop(temp);
+    assert!(!Path::new(&file).exists());
 }

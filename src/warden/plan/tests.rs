@@ -264,6 +264,33 @@ fn egress_layers_guest_plan_names_the_guest_report() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn linux_skipped_plan_keeps_pinned_requirement_with_policy_waiver() {
+    let mut policy = policy_with_tools();
+    policy.sandbox.require_lifetime_boundary = false;
+    let plan = build_plan(
+        &policy,
+        None,
+        "child",
+        &SpawnOptions::default(),
+        Some("dry-run"),
+        true,
+        WindowsNativeMechanism::AppContainer,
+    );
+    assert!(
+        plan.limitations
+            .iter()
+            .any(|s| s.contains("Pinned Linux launches require confirmed descendant teardown"))
+    );
+    assert!(
+        !plan
+            .limitations
+            .iter()
+            .any(|s| s.contains("sandbox.require_lifetime_boundary (default on)"))
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn linux_plan_grants_come_from_the_same_build() {
     let mut policy = policy_with_tools();
     policy.fs.read_only = vec!["/tmp".to_string()];

@@ -149,8 +149,10 @@ fn product_wsb_resolvable() -> Option<String> {
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            "(Get-AppxPackage -Name 'Microsoft.WindowsSandbox*' | \
-             Select-Object -First 1).InstallLocation",
+            &format!(
+                "({}).InstallLocation",
+                mcp_writ::container::windows_probe::WSB_STORE_PACKAGE_QUERY
+            ),
         ])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -1886,9 +1888,7 @@ fn wsb_relay_stdio_session() {
         return;
     };
     let _vm_guard = VM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(agent) = compiled_agent() else {
-        return;
-    };
+    let agent = Path::new(env!("CARGO_BIN_EXE_mcp-writ-wsb-relay"));
     let Some(probe) = compiled_probe() else {
         return;
     };
@@ -1904,7 +1904,7 @@ fn wsb_relay_stdio_session() {
     stage_ro_dir(
         &dirs,
         &runner,
-        &agent,
+        agent,
         &probe,
         &sandbox_policy(),
         &sandbox_config(&launch_id, &token, port, &host_ip),
@@ -1923,6 +1923,13 @@ fn wsb_relay_stdio_session() {
          {}s — see {} / agent-*.log on the RW share",
         SANDBOX_BOOT_SECS,
         dirs.rw.display()
+    );
+    let firewall_log = std::fs::read_to_string(dirs.rw.join("agent.log")).unwrap();
+    assert!(
+        firewall_log.contains(&format!(
+            "guest firewall allows TCP port {port} from {host_ip}"
+        )),
+        "guest did not install the native firewall rule: {firewall_log}"
     );
     let addr = read_relay_hello(&hello_path).expect("relay-hello.txt has no ip/port");
     eprintln!("sandbox agent listening at {addr} (host default-switch ip {host_ip})");

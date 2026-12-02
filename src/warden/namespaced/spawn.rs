@@ -7,8 +7,9 @@
 //! are piped through unchanged — to the workload this is an ordinary
 //! stdio MCP session; only its network sits inside the namespace.
 
+use super::NamespaceLifetime;
 use std::io;
-use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 /// Inputs the parent prepares before spawning the init helper.
 pub struct SpawnConfig {
@@ -30,6 +31,9 @@ pub struct SpawnConfig {
     /// re-exec) and listed in `MCP_WRIT_NS_KEEPFDS` so init's fd scrub
     /// keeps them open for the workload exec.
     pub exec_uncloak_fds: Vec<std::os::fd::RawFd>,
+    /// Owners for the raw descriptor numbers above, held inside the
+    /// queued worker's config through the first `pre_exec` use.
+    pub exec_uncloak_fd_owners: Vec<std::sync::Arc<std::fs::File>>,
     /// Entrypoint pin handoff: `(dup fd, resolved payload path,
     /// sha256)` for a payload-bound `entrypoint-hash`. The fd uncloaks
     /// in this spawn's `pre_exec` like the exe pins but is *not*
@@ -39,6 +43,8 @@ pub struct SpawnConfig {
     /// mount holds the pinned content and init's scrub closes the
     /// descriptor before the workload exec.
     pub entry_pin: Option<(std::os::fd::RawFd, std::path::PathBuf, String)>,
+    /// Owner for the entrypoint pin descriptor in `entry_pin`.
+    pub entry_pin_owner: Option<std::sync::Arc<std::fs::File>>,
 }
 
 /// The launched namespaced workload. `sock` is the handshake end —
@@ -46,7 +52,10 @@ pub struct SpawnConfig {
 /// `ERR exec` on failure), so once `go` returns the socket's only
 /// remaining meaning is "init died without execing".
 pub struct NamespacedChild {
+    cleanup_worker: super::launch::StartupCleanupWorker,
     pub child: std::process::Child,
+    pub(crate) lifetime: NamespaceLifetime,
+    pub(crate) cgroup: Option<super::super::cgroup::LifetimeCgroup>,
     /// The TUN device inside the child's netns — the proxy's only
     /// window into workload egress. Owned by the parent: if the proxy
     /// dies the fd closes and the workload's packets have nowhere to
@@ -62,7 +71,10 @@ pub struct NamespacedChild {
 /// route needs piped stdio and an async-reaped child, everything else
 /// (socketpair handshake, TUN ownership, GO protocol) is identical.
 pub struct NamespacedChildTokio {
+    pub(super) cleanup_worker: super::launch::StartupCleanupWorker,
     pub child: tokio::process::Child,
+    pub(super) lifetime: NamespaceLifetime,
+    pub(super) cgroup: Option<super::super::cgroup::LifetimeCgroup>,
     /// The TUN device inside the child's netns — the proxy's only
     /// window into workload egress.
     pub tun: std::fs::File,
@@ -209,6 +221,94 @@ impl NamespacedChild {
         go_handshake(&self.sock, &self.sandbox_applied)
     }
 
+    /// The receipt is bounded. Its independent owner holds the original
+    /// child, pins and cgroup until the full boundary confirms teardown.
+    pub(crate) fn finish_startup_abort<Pins: super::custody::PinHandles + Send + 'static>(
+        mut self,
+        cgroup: Option<super::super::cgroup::LifetimeCgroup>,
+        launch_pins: Pins,
+    ) -> io::Result<()> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut warned = false;
+        // The CLI will exit after its bounded receipt. If an inspection is
+        // still inconclusive, a thread in that CLI cannot be the last owner.
+        let (mut guardian, contact) = loop {
+            if matches!(self.inspect_abort(cgroup.as_ref()), Ok(true)) {
+                return Ok(());
+            }
+            let transfer = (|| {
+                let leader = match self.child.try_wait() {
+                    Ok(Some(_)) => None,
+                    Err(e) if e.raw_os_error() == Some(libc::ECHILD) => None,
+                    Ok(None) => Some(super::open_pidfd(self.child.id())?),
+                    Err(e) => return Err(e),
+                };
+                let mut pids = vec![
+                    self.lifetime.forwarder.as_raw_fd(),
+                    self.lifetime.init.as_raw_fd(),
+                ];
+                pids.extend(leader.as_ref().map(AsRawFd::as_raw_fd));
+                super::custody::transfer(
+                    &pids,
+                    cgroup.as_ref().map(|g| g.fd.as_raw_fd()),
+                    &launch_pins,
+                )
+            })();
+            match transfer {
+                Ok(owner) => break owner,
+                Err(e) => {
+                    if !warned {
+                        eprintln!(
+                            "cannot transfer namespace cleanup custody: {e}; retaining original handles until confirmation or handoff"
+                        );
+                        warned = true;
+                    }
+                    if let Some(group) = &cgroup {
+                        group.kill_members();
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+        };
+        let worker = self.cleanup_worker.clone();
+        super::launch::registered_startup_cleanup(
+            worker,
+            move || {
+                super::launch::recover_startup_cleanup(self.pid(), || {
+                    if let Some(group) = &cgroup {
+                        group.kill_members();
+                    }
+                    self.inspect_abort(cgroup.as_ref())
+                });
+                drop(launch_pins);
+                drop(contact);
+                let _ = guardian.wait();
+            },
+            deadline.saturating_duration_since(std::time::Instant::now()),
+        )
+    }
+
+    fn inspect_abort(
+        &mut self,
+        cgroup: Option<&super::super::cgroup::LifetimeCgroup>,
+    ) -> io::Result<bool> {
+        self.lifetime.terminate();
+        match self.child.try_wait() {
+            Ok(None) => {
+                self.child.kill()?;
+                return Ok(false);
+            }
+            Err(e) if e.raw_os_error() != Some(libc::ECHILD) => return Err(e),
+            _ => {}
+        }
+        if !self.lifetime.finished()? {
+            return Ok(false);
+        }
+        cgroup.map_or(Ok(true), |group| {
+            group.view().subtree_populated().map(|live| !live)
+        })
+    }
+
     /// The child's pid, for process-group teardown.
     pub fn pid(&self) -> i32 {
         self.child.id() as i32
@@ -233,18 +333,18 @@ impl NamespacedChildTokio {
 /// Blocking handshake read: returns on `READY` (fd attached),
 /// `ERR <stage>` (init refused), EOF, or timeout — all non-READY
 /// outcomes are launch failures.
-fn await_ready(sock: &mut std::fs::File) -> Result<std::fs::File, String> {
+fn await_ready(sock: &mut std::fs::File) -> Result<(std::fs::File, NamespaceLifetime), String> {
     set_sock_timeout(sock.as_raw_fd(), 15).map_err(|e| format!("handshake timeout setup: {e}"))?;
     let mut data = [0u8; 512];
     let mut iov = libc::iovec {
         iov_base: data.as_mut_ptr() as *mut _,
         iov_len: data.len(),
     };
-    let fd_size = std::mem::size_of::<RawFd>();
-    // SAFETY: CMSG_SPACE is pure size arithmetic on the length argument
-    // — it dereferences nothing.
+    // cmsghdr alignment is required by the ancillary accessors. Three
+    // headers fit the three descriptors on 32- and 64-bit Linux.
+    // SAFETY: a zeroed cmsghdr is valid control-buffer storage.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    let mut cmsg = vec![0u8; unsafe { libc::CMSG_SPACE(fd_size as u32) } as usize];
+    let mut cmsg: [libc::cmsghdr; 3] = unsafe { std::mem::zeroed() };
     // SAFETY: `msghdr` is a POD struct of pointers and scalars, so the
     // all-zero bit pattern is the valid "unset" value; the fields the
     // kernel reads are assigned immediately below.
@@ -255,12 +355,12 @@ fn await_ready(sock: &mut std::fs::File) -> Result<std::fs::File, String> {
     msg.msg_control = cmsg.as_mut_ptr() as *mut _;
     // `msg_controllen` is `size_t` on glibc and `socklen_t` on musl —
     // `as _` lands the field's own width on either ABI.
-    msg.msg_controllen = cmsg.len() as _;
+    msg.msg_controllen = std::mem::size_of_val(&cmsg) as _;
     // SAFETY: `msg` is fully initialized — `iov` names the writable
     // 512-byte `data` and msg_control the CMSG_SPACE-sized `cmsg` — so
     // recvmsg writes stay inside live buffers.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    let n = unsafe { libc::recvmsg(sock.as_raw_fd(), &mut msg, 0) };
+    let n = unsafe { libc::recvmsg(sock.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC) };
     if n < 0 {
         return Err(format!(
             "handshake recvmsg failed: {}",
@@ -270,60 +370,81 @@ fn await_ready(sock: &mut std::fs::File) -> Result<std::fs::File, String> {
     if n == 0 {
         return Err("init exited before READY (no message)".to_string());
     }
-    let line = String::from_utf8_lossy(&data[..n as usize]).to_string();
+    // Own every delivered descriptor before validating the message. A
+    // truncated or unexpected packet may still contain valid SCM_RIGHTS.
+    let mut fds = Vec::new();
+    // SAFETY: recvmsg populated the aligned, live control buffer; the
+    // CMSG accessors bound each header and DATA by the kernel's length.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        let mut hdr = libc::CMSG_FIRSTHDR(&msg);
+        while !hdr.is_null() {
+            if (*hdr).cmsg_level == libc::SOL_SOCKET && (*hdr).cmsg_type == libc::SCM_RIGHTS {
+                let bytes = (*hdr).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
+                for i in 0..bytes / std::mem::size_of::<RawFd>() {
+                    let fd = libc::CMSG_DATA(hdr).cast::<RawFd>().add(i).read_unaligned();
+                    fds.push(OwnedFd::from_raw_fd(fd));
+                }
+            }
+            hdr = libc::CMSG_NXTHDR(&msg, hdr);
+        }
+    }
+    let line = String::from_utf8_lossy(&data[..n as usize]);
     if line.starts_with("ERR ") {
         return Err(format!("init refused: {}", annotate_init_err(&line)));
     }
-    if !line.starts_with("READY") {
-        return Err(format!("unexpected init message: {}", line.trim()));
+    if line != "READY" || msg.msg_flags & (libc::MSG_CTRUNC | libc::MSG_TRUNC) != 0 {
+        return Err(format!(
+            "unexpected or truncated init message: {}",
+            line.trim()
+        ));
     }
-    // A truncated control message means the fd did not survive the
-    // handoff — refuse rather than trust a partial cmsg parse.
-    if msg.msg_flags & libc::MSG_CTRUNC != 0 {
-        return Err("READY ancillary data truncated — TUN fd not received".to_string());
-    }
-    // SAFETY: `msg` still describes the message just received (control
-    // buffer and controllen updated by the kernel); a null return is
-    // handled on the next line, and MSG_CTRUNC was refused above.
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    let cmsg_hdr = unsafe { libc::CMSG_FIRSTHDR(&msg) };
-    if cmsg_hdr.is_null() {
-        return Err("READY arrived without the TUN fd".to_string());
-    }
-    // SAFETY: `cmsg_hdr` is the non-null first header inside the live
-    // `cmsg` buffer — CMSG_FIRSTHDR only returns non-null when
-    // msg_controllen covers a full cmsghdr, so the read is in-bounds;
-    // read_unaligned covers the alignment Vec<u8> cannot guarantee.
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    let hdr = unsafe { std::ptr::read_unaligned(cmsg_hdr) };
-    // Refuse anything but a complete SCM_RIGHTS fd pass: a wrong
-    // level/type, a payload shorter than RawFd, or a declared length
-    // beyond what the kernel delivered would read unwritten bytes
-    // where the descriptor sits.
-    // SAFETY: CMSG_LEN is pure size arithmetic on the length argument
-    // — it dereferences nothing.
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    let fd_payload = unsafe { libc::CMSG_LEN(fd_size as u32) } as usize;
-    // `cmsg_len`/`msg_controllen` are `size_t` on glibc and `socklen_t`
-    // on musl — compare in u64, where either width fits.
-    if hdr.cmsg_level != libc::SOL_SOCKET
-        || hdr.cmsg_type != libc::SCM_RIGHTS
-        || (hdr.cmsg_len as u64) < fd_payload as u64
-        || (hdr.cmsg_len as u64) > msg.msg_controllen as u64
-    {
-        return Err("READY ancillary data is not a complete SCM_RIGHTS fd".to_string());
-    }
-    // SAFETY: the header just validated declares a full-RawFd payload
-    // inside the received control region, so CMSG_DATA names readable
-    // bytes; read_unaligned covers the Vec<u8> buffer's alignment 1.
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    let fd = unsafe { std::ptr::read_unaligned(libc::CMSG_DATA(cmsg_hdr) as *const RawFd) };
-    // SAFETY: `fd` is the descriptor SCM_RIGHTS just delivered — a new
-    // fd owned by this process, wrapped into File exactly once.
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    let tun = unsafe { std::fs::File::from_raw_fd(fd) };
+    let [tun, forwarder, init]: [OwnedFd; 3] = fds.try_into().map_err(|_| {
+        "READY requires the TUN and both namespace lifetime descriptors".to_string()
+    })?;
+    let tun = std::fs::File::from(tun);
     set_nonblocking(tun.as_raw_fd()).map_err(|e| format!("tun nonblocking failed: {e}"))?;
-    Ok(tun)
+    Ok((tun, NamespaceLifetime { forwarder, init }))
+}
+
+fn ready_failure(
+    detail: String,
+    worker: super::launch::StartupCleanupWorker,
+    pid: u32,
+    cgroup: Option<super::super::cgroup::LifetimeCgroup>,
+    reap: impl FnMut() -> io::Result<bool> + Send + 'static,
+) -> String {
+    let cleanup = super::launch::registered_startup_cleanup(
+        worker,
+        move || {
+            let leader = pid as libc::pid_t;
+            super::launch::recover_startup_cleanup(leader, || {
+                super::lifetime::terminate_before_ready(pid).map(|()| true)
+            });
+            super::launch::recover_startup_cleanup(leader, reap);
+            if let Some(group) = cgroup {
+                super::launch::recover_startup_cleanup(leader, || {
+                    group.kill_members();
+                    group.view().subtree_populated().map(|live| !live)
+                });
+            }
+            super::super::child::unregister_launch_root(pid);
+        },
+        std::time::Duration::from_secs(5),
+    );
+    match cleanup {
+        Ok(()) => detail,
+        Err(e) => format!("{detail}; namespaced helper cleanup unconfirmed: {e}"),
+    }
+}
+
+fn arm_cgroup(
+    cmd: &mut std::process::Command,
+    tag: &str,
+) -> Option<super::super::cgroup::LifetimeCgroup> {
+    let (cg, writer) = super::super::cgroup::LifetimeCgroup::create_with_writer(tag)?;
+    cg.attach_join(cmd, writer, false);
+    Some(cg)
 }
 
 /// Stdio wiring for the init child — `Inherit` keeps the
@@ -344,6 +465,10 @@ fn build_init_command(
     child_sock: RawFd,
     stdio: SpawnStdio,
 ) -> std::process::Command {
+    // These handles are ownership, not data for the command: reading them
+    // here documents that the worker-held `SpawnConfig` keeps the raw fd
+    // numbers valid through `pre_exec` even if the caller future is gone.
+    let _pin_owners = (&cfg.exec_uncloak_fd_owners, &cfg.entry_pin_owner);
     let mut cmd = std::process::Command::new("/proc/self/exe");
     cmd.arg(super::INIT_SUBCOMMAND).arg("--").args(&cfg.argv);
     match stdio {
@@ -454,6 +579,7 @@ pub fn spawn_namespaced_child(cfg: &SpawnConfig) -> Result<NamespacedChild, Stri
     if cfg.argv.is_empty() {
         return Err("empty workload argv".to_string());
     }
+    let cleanup_worker = super::launch::StartupCleanupWorker::reserve()?;
     let (parent_sock, child_sock) = socketpair()?;
 
     // The policy memfd must survive the exec into init — the caller
@@ -465,6 +591,7 @@ pub fn spawn_namespaced_child(cfg: &SpawnConfig) -> Result<NamespacedChild, Stri
     // The lineage tag is bound beside the spawn so registration can
     // attribute this session's orphaned escapees by marker value.
     let launch_tag = super::super::child::apply_unix_process_group(&mut cmd);
+    let cgroup = arm_cgroup(&mut cmd, "ns");
     // The child end must survive the exec into the init binary.
     let child =
         match super::super::child::spawn_and_register(|| cmd.spawn(), |c| c.id(), launch_tag) {
@@ -497,31 +624,22 @@ pub fn spawn_namespaced_child(cfg: &SpawnConfig) -> Result<NamespacedChild, Stri
     let mut sock = unsafe { std::fs::File::from_raw_fd(parent_sock) };
 
     match await_ready(&mut sock) {
-        Ok(tun) => Ok(NamespacedChild {
+        Ok((tun, lifetime)) => Ok(NamespacedChild {
+            cleanup_worker,
+            lifetime,
+            cgroup: cgroup.filter(|cg| cg.member(child.id())),
             child,
             tun,
             sock,
             sandbox_applied: std::cell::Cell::new(None),
         }),
         Err(e) => {
-            // `kill(0)` signals *this* process's own group — a pid that
-            // never materialized must not reach the group call.
-            let pid = child.id() as i32;
-            if pid > 0 {
-                // SAFETY: scalar arguments; the negative pid names the
-                // child's dedicated process group
-                // (`apply_unix_process_group`), and the `pid > 0` guard
-                // keeps a null handle from reaching kill(0).
-                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-                unsafe { libc::kill(-pid, libc::SIGKILL) };
-            }
             drop(sock);
+            let pid = child.id();
             let mut child = child;
-            let _ = child.wait();
-            // The launch never left the spawn boundary — a stale
-            // registration would shield a recycled pid.
-            super::super::child::unregister_launch_root(pid as u32);
-            Err(e)
+            Err(ready_failure(e, cleanup_worker, pid, cgroup, move || {
+                child.try_wait().map(|s| s.is_some())
+            }))
         }
     }
 }
@@ -536,10 +654,13 @@ pub fn spawn_namespaced_child(cfg: &SpawnConfig) -> Result<NamespacedChild, Stri
 /// READY read) — callers run it inside `tokio::task::spawn_blocking`
 /// or accept the bounded stall; the parent `READY` wait is capped at
 /// 15s by `await_ready`'s socket timeout.
-pub fn spawn_namespaced_child_tokio(cfg: &SpawnConfig) -> Result<NamespacedChildTokio, String> {
+pub(super) fn spawn_namespaced_child_tokio(
+    cfg: &SpawnConfig,
+) -> Result<NamespacedChildTokio, String> {
     if cfg.argv.is_empty() {
         return Err("empty workload argv".to_string());
     }
+    let cleanup_worker = super::launch::StartupCleanupWorker::reserve()?;
     let (parent_sock, child_sock) = socketpair()?;
 
     let policy_fd_num = cfg.policy_kdl_fd.as_raw_fd();
@@ -551,6 +672,9 @@ pub fn spawn_namespaced_child_tokio(cfg: &SpawnConfig) -> Result<NamespacedChild
     // Stamped on the std builder before the tokio conversion — the env
     // contract carries over unchanged.
     let launch_tag = super::super::child::apply_unix_process_group(&mut cmd);
+    // The init helper forks before READY. Its descendants inherit the
+    // cgroup only if it joins before its first instruction.
+    let cgroup = arm_cgroup(&mut cmd, "run");
     let mut cmd = tokio::process::Command::from(cmd);
     // The registration pid, captured under the registration lock — the
     // failure arm below names this (a completed tokio child's `id()`
@@ -593,70 +717,24 @@ pub fn spawn_namespaced_child_tokio(cfg: &SpawnConfig) -> Result<NamespacedChild
     let mut sock = unsafe { std::fs::File::from_raw_fd(parent_sock) };
 
     match await_ready(&mut sock) {
-        Ok(tun) => Ok(NamespacedChildTokio {
+        Ok((tun, lifetime)) => Ok(NamespacedChildTokio {
+            cleanup_worker,
+            lifetime,
+            cgroup: cgroup.filter(|cg| cg.member(registered_pid)),
             child,
             tun,
             sock,
             sandbox_applied: std::cell::Cell::new(None),
         }),
         Err(e) => {
-            // The pid pinned at registration — a completed tokio
-            // child's `id()` may already be `None`, and `kill(-0)`
-            // (`kill(0)`) would SIGKILL *this* process's own group, so
-            // the group signal needs a real pid. `start_kill` below
-            // still reaches the child itself.
-            let pid = registered_pid as i32;
-            if pid > 0 {
-                // SAFETY: scalar arguments; the negative pid names the
-                // child's dedicated process group, and the `pid > 0`
-                // guard keeps a null handle from reaching kill(0).
-                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-                unsafe { libc::kill(-pid, libc::SIGKILL) };
-            }
             drop(sock);
-            let _ = child.start_kill();
-            // Sync context (spawn_blocking): reap via a raw blocking
-            // waitpid — the child is ours and was just SIGKILL'd.
-            // EINTR is retried (a caught signal mid-wait is not a reap
-            // report); ECHILD means tokio's reaper collected it first —
-            // either way the registration only drops once the reap is
-            // confirmed. The root stays registered until then, so no
-            // orphan sweep sees it unprotected mid-teardown.
-            // SAFETY: scalar pid guarded > 0; a null status pointer is
-            // allowed; only ever our own child.
-            if pid > 0 {
-                loop {
-                    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-                    // SAFETY: scalar pid guarded > 0; a null status
-                    // pointer is allowed; only ever our own child.
-                    let ret = unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
-                    if ret == pid {
-                        break;
-                    }
-                    let err = std::io::Error::last_os_error().raw_os_error();
-                    if err == Some(libc::EINTR) {
-                        continue;
-                    }
-                    if err != Some(libc::ECHILD) {
-                        // Neither a reap nor "already collected" — a
-                        // persistent wait failure leaves the child
-                        // state unknown; the registration drops anyway
-                        // because a stale entry would shield a recycled
-                        // pid while a later orphan sweep can still
-                        // collect the zombie as unattributed residue.
-                        tracing::warn!(
-                            pid,
-                            ?err,
-                            "namespaced spawn teardown could not reap the init child"
-                        );
-                    }
-                    break;
-                }
-            }
-            // Same contract as the sync arm — the launch never left the
-            // spawn boundary, so its registration must not outlive it.
-            super::super::child::unregister_launch_root(registered_pid);
-            Err(e)
+            Err(ready_failure(
+                e,
+                cleanup_worker,
+                registered_pid,
+                cgroup,
+                move || child.try_wait().map(|s| s.is_some()),
+            ))
         }
     }
 }
@@ -773,6 +851,195 @@ fn set_sock_timeout(fd: RawFd, secs: u64) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::annotate_init_err;
+
+    #[tokio::test]
+    async fn startup_owner_retains_cgroup_after_terminal_inspection_error() {
+        use std::os::fd::AsRawFd;
+        if !super::super::lifetime::pidfd_lifecycle_supported() {
+            return;
+        }
+        let mut cmd = tokio::process::Command::new("/bin/true");
+        let tag = crate::warden::child::apply_unix_process_group_tokio(&mut cmd);
+        let mut child =
+            crate::warden::child::spawn_and_register(|| cmd.spawn(), |c| c.id().unwrap(), tag)
+                .unwrap();
+        // Another direct waiter has already consumed this leader's status.
+        // ECHILD must still lead to inspecting both pidfds and the cgroup.
+        let leader = child.id().unwrap() as libc::pid_t;
+        // SAFETY: positive PID of the fixture's direct child, no status buffer.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let reaped = unsafe { libc::waitpid(leader, std::ptr::null_mut(), 0) };
+        assert_eq!(reaped, leader);
+        assert_eq!(
+            child.try_wait().unwrap_err().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        let helper = || {
+            std::process::Command::new("/bin/sleep")
+                .arg("10")
+                .spawn()
+                .unwrap()
+        };
+        let mut forwarder = helper();
+        let mut init = helper();
+        let launched = super::NamespacedChildTokio {
+            cleanup_worker: super::super::launch::StartupCleanupWorker::reserve().unwrap(),
+            lifetime: super::NamespaceLifetime {
+                forwarder: super::super::lifetime::open_pidfd(forwarder.id()).unwrap(),
+                init: super::super::lifetime::open_pidfd(init.id()).unwrap(),
+            },
+            child,
+            cgroup: None,
+            tun: std::fs::File::open("/dev/null").unwrap(),
+            sock: std::fs::File::open("/dev/null").unwrap(),
+            sandbox_applied: Default::default(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let group = crate::warden::cgroup::LifetimeCgroup {
+            dir: dir.path().to_owned(),
+            fd: std::fs::File::open(dir.path()).unwrap(),
+        };
+        let fd = format!("/proc/self/fd/{}", group.fd.as_raw_fd());
+        let mut completion = super::super::launch::startup_cleanup_receipt(launched, group);
+        let deadline = std::time::Duration::from_secs(5);
+        // The missing cgroup.events produces ENOENT even after both pidfds
+        // have confirmed the helpers' exit. The directory owner must survive.
+        tokio::time::timeout(deadline, async {
+            while std::path::Path::new(&format!("/proc/{}", init.id())).exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(30),
+                completion.wait_for(|done| *done)
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(std::fs::read_link(&fd).unwrap(), dir.path());
+        std::fs::write(dir.path().join("cgroup.events"), "populated 0\n").unwrap();
+        tokio::time::timeout(deadline, completion.wait_for(|done| *done))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(std::fs::read_link(fd).ok().as_deref(), Some(dir.path()));
+        assert_eq!(
+            forwarder.wait().unwrap_err().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        assert_eq!(init.wait().unwrap_err().raw_os_error(), Some(libc::ECHILD));
+    }
+
+    #[test]
+    fn standalone_abort_retains_launch_pins_after_an_inspection_error() {
+        if !super::super::lifetime::pidfd_lifecycle_supported() {
+            return;
+        }
+        let mut forwarder = std::process::Command::new("sleep")
+            .arg("10")
+            .spawn()
+            .unwrap();
+        let mut init = std::process::Command::new("sleep")
+            .arg("10")
+            .spawn()
+            .unwrap();
+        let child = super::NamespacedChild {
+            cleanup_worker: super::super::launch::StartupCleanupWorker::reserve().unwrap(),
+            lifetime: super::NamespaceLifetime {
+                forwarder: super::super::lifetime::open_pidfd(forwarder.id()).unwrap(),
+                init: super::super::lifetime::open_pidfd(init.id()).unwrap(),
+            },
+            child: std::process::Command::new("true").spawn().unwrap(),
+            cgroup: None,
+            tun: std::fs::File::open("/dev/null").unwrap(),
+            sock: std::fs::File::open("/dev/null").unwrap(),
+            sandbox_applied: Default::default(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let group = crate::warden::cgroup::LifetimeCgroup {
+            dir: dir.path().to_owned(),
+            fd: std::fs::File::open(dir.path()).unwrap(),
+        };
+        let pin = std::sync::Arc::new(std::fs::File::open("/dev/null").unwrap());
+        let held = std::sync::Arc::downgrade(&pin);
+        struct DelayedTransfer {
+            pin: std::sync::Arc<std::fs::File>,
+            allowed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+            attempted: std::sync::mpsc::Sender<()>,
+        }
+        impl super::super::custody::PinHandles for DelayedTransfer {
+            fn retained_fds(&self) -> Vec<std::os::fd::RawFd> {
+                use std::os::fd::AsRawFd;
+                if self.allowed.load(std::sync::atomic::Ordering::Acquire) {
+                    vec![self.pin.as_raw_fd()]
+                } else {
+                    let _ = self.attempted.send(());
+                    vec![-1]
+                }
+            }
+        }
+        let allowed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (attempted, rejected) = std::sync::mpsc::channel();
+        let pin = DelayedTransfer {
+            pin,
+            allowed: allowed.clone(),
+            attempted,
+        };
+        let (done, receipt) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            done.send(child.finish_startup_abort(Some(group), pin))
+                .unwrap();
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::path::Path::new(&format!("/proc/{}", init.id())).exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "namespace init was not reaped"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // The pidfds are done but the missing cgroup.events still leaves
+        // teardown unconfirmed. The CLI may not release its launch pin.
+        assert!(matches!(
+            receipt.recv_timeout(std::time::Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        rejected
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        assert!(held.upgrade().is_some());
+        allowed.store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(
+            receipt
+                .recv_timeout(std::time::Duration::from_secs(7))
+                .unwrap()
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        worker.join().unwrap();
+        assert!(
+            held.upgrade().is_some(),
+            "returning an unconfirmed receipt released the pin"
+        );
+        std::fs::write(dir.path().join("cgroup.events"), "populated 0\n").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while held.upgrade().is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the recovery owner did not release the pin after confirmation"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            forwarder.wait().unwrap_err().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        assert_eq!(init.wait().unwrap_err().raw_os_error(), Some(libc::ECHILD));
+    }
 
     #[test]
     fn proc_mount_eperm_gets_the_environment_hint() {

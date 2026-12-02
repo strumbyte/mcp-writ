@@ -16,16 +16,43 @@ use super::macos_sandbox;
 use super::windows_sandbox;
 
 #[cfg(unix)]
+mod descendant;
+#[cfg(unix)]
 mod reap;
+mod running;
+#[cfg(unix)]
+mod stdout;
+#[cfg(unix)]
+pub(super) use stdout::session_stdout;
 #[cfg(all(unix, test))]
 mod tests;
 
+#[cfg(unix)]
+pub(in crate::warden) use descendant::DescendantSweepCoordinator;
 #[cfg(unix)]
 use reap::kill_unix_process_group;
 #[cfg(target_os = "linux")]
 use reap::{arm_child_subreaper, kill_orphan_descendants};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use reap::{collect_proc_descendants, kill_pids, kill_proc_descendants};
+use reap::{capture_frozen_descendants, kill_process_identities};
+
+pub(crate) use running::DescendantCleanupState;
+pub(in crate::warden) use running::RunningChildInner;
+pub use running::{NamespacedLaunchCtx, NaturalExit, RunningChild};
+#[cfg(target_os = "linux")]
+pub(crate) use running::{NamespacedReportSource, NamespacedRuntime};
+
+/// Freeze, capture, and kill a Unix launch tree in one ordering-safe
+/// best-effort pass: descendants are identity-validated before direct
+/// signals, and the group kill happens only after the capture phase.
+/// macOS shares this helper outside the child module because its
+/// synchronous sandbox child type has the same teardown contract.
+#[cfg(target_os = "macos")]
+pub(super) fn freeze_kill_unix_descendants(root_pid: u32, pgid: u32) {
+    let descendants = capture_frozen_descendants(root_pid, pgid);
+    kill_unix_process_group(pgid);
+    kill_process_identities(&descendants);
+}
 
 /// Unregister a torn-down launch's leader pid — the orphan sweep
 /// skips registered leaders, so a stale entry would shield a
@@ -291,633 +318,42 @@ fn sweep_std_descendants(child: &mut StdChild, wait_mode: bool) {
             }
         }
     }
-    kill_unix_process_group(pid as u32);
+    // Capture and freeze before the first kill on both teardown paths.
+    // When the leader already exited, the zombie still pins its pgid;
+    // ancestry already lost to reparenting remains the documented macOS
+    // residual, but group members are still covered by the signal below.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let descendants = capture_frozen_descendants(pid as u32, pid as u32);
     #[cfg(target_os = "linux")]
+    if let Some(cg) = &child.lifetime_cgroup
+        && cg.kill_members() > 0
     {
-        if let Some(cg) = &child.lifetime_cgroup {
-            if cg.kill_members() > 0 {
-                tracing::warn!(
-                    "lifetime cgroup still lists workload members after \
-                     the kill sweep — orphaned descendants may outlive \
-                     this teardown"
-                );
-            }
-        } else {
-            // The leader is already gone: children it orphaned are
-            // reparented onto this guard (`PR_SET_CHILD_SUBREAPER`),
-            // where the group-scoped orphan sweep still reaches them.
-            // The root walk stays for anything still parent-linked
-            // below the dead leader's id.
-            kill_proc_descendants(pid as u32);
-            kill_orphan_descendants(pid as u32);
-        }
+        tracing::warn!(
+            "lifetime cgroup still lists workload members after \
+                 the kill sweep — orphaned descendants may outlive \
+                 this teardown"
+        );
     }
-    #[cfg(target_os = "macos")]
-    kill_proc_descendants(pid as u32);
+    // Group escalation comes first once capture/freeze has completed:
+    // the leader and same-group members can no longer fork or reparent
+    // new work while the frozen escapees are killed one by one.
+    kill_unix_process_group(pid as u32);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    kill_process_identities(&descendants);
+    #[cfg(target_os = "linux")]
+    if child.lifetime_cgroup.is_none() {
+        // The leader is already gone or dying: children it orphaned are
+        // reparented onto this guard (`PR_SET_CHILD_SUBREAPER`), where
+        // the group-scoped orphan sweep still reaches them. The root
+        // walk above covered anything still parent-linked below the
+        // leader's id.
+        kill_orphan_descendants(pid as u32);
+    }
     // The session's teardown ran: the leader no longer needs the
     // orphan sweep's protection (or its pid could shield a recycled
     // one).
     #[cfg(target_os = "linux")]
     unregister_launch_root(pid as u32);
-}
-
-/// PR-16 — the supervision state a namespaced launch owns beside the
-/// child itself. The workload's *only* egress path is the TUN fd the
-/// proxy reads, so the proxy task is a hard dependency of the launch:
-/// its end while the leader still runs is a fail-closed loss
-/// (`wait_for_natural_exit` reports `NaturalExit::SupervisionLost`),
-/// never a silent degradation.
-#[cfg(target_os = "linux")]
-pub(crate) struct NamespacedRuntime {
-    /// The egress proxy task (TUN readers + TCP/UDP/DNS pipeline).
-    /// Polled by `wait_for_natural_exit`; aborted on kill/drop.
-    pub proxy: tokio::task::JoinHandle<()>,
-    /// The parent's TUN handle — closing it ends the proxy's reader;
-    /// kept so `kill`/`drop` closes the device even when the abort
-    /// raced it.
-    pub tun: std::fs::File,
-    /// Set when the wait loop observed the proxy's completion while
-    /// the leader still ran — the report's failure detail reads it.
-    /// Shared (`Arc`) so a report source cloned before the flag was
-    /// set still sees it once the supervision loss lands.
-    pub proxy_lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
-}
-
-/// PR-16 — the session facts a namespaced launch needs beside the
-/// spawn config: the audit sink + correlation the proxy/DNS gate share
-/// with the session's own records, and the resolved DNS upstream.
-/// Platform-neutral so `Warden`'s spawn signatures need no `cfg`ed
-/// parameter; it is only ever populated on Linux.
-pub struct NamespacedLaunchCtx {
-    /// The launch's correlation id — the proxy's `network_*` and the
-    /// gate's `dns_*` records carry the same id the session's
-    /// `server.*`/`guard.*` records do.
-    pub launch_id: uuid::Uuid,
-    /// The DNS upstream the embedded gate forwards to — the resolved
-    /// `--dns-upstream`/resolv.conf value the selection recorded.
-    /// `None` runs the route without the gate: port-53 flows then fall
-    /// to the ordinary IP-layer evaluator (deny-all still refuses
-    /// them), which is only reachable when the policy declares no
-    /// name-bound rule — the selection flags a needed-but-missing
-    /// upstream as a violation before this point.
-    pub upstream: Option<std::net::SocketAddr>,
-    /// The session audit logger — the same sink `server.*` records
-    /// write, so a fail-closed audit loss kills the workload under the
-    /// same watch as every other route.
-    pub audit: crate::audit_log::AuditLogger,
-    /// The bound-policy audit context the gate/proxy records carry.
-    pub policy_ctx: Option<crate::audit_log::PolicyAuditContext>,
-}
-
-/// A running child process wrapped for asynchronous proxying.
-pub struct RunningChild {
-    pub stdin: Option<Box<dyn tokio::io::AsyncWrite + Unpin + Send>>,
-    pub stdout: Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>>,
-    pub(super) inner: RunningChildInner,
-    /// Process group id captured at spawn — `process_group(0)` makes it
-    /// equal to the child pid, and the group outlives its leader while
-    /// any descendant still belongs to it. Kept separately because a
-    /// fresh `id()` read is tied to the live (unreaped) handle: a leader
-    /// that exited naturally may no longer resolve, yet its descendants
-    /// are still killable through the group it left behind.
-    #[cfg(unix)]
-    pub(super) pgid: u32,
-    /// Whether the leader has been reaped by `wait`/`try_wait`. Once
-    /// reaped, the freed pid/pgid may name a recycled, unrelated
-    /// process group — group signaling must stop.
-    #[cfg(unix)]
-    pub(super) reaped: bool,
-    /// Linux only, `Some` only when the spawn armed the seccomp
-    /// user-notification stage (`spawn_child_async_unotify`): the
-    /// listener fd the child's `pre_exec` handed over. The consumer
-    /// takes it and answers the notifications it reports — leaving it
-    /// makes the kernel fail every watched syscall `ENOSYS`.
-    pub(crate) unotify_listener: Option<std::fs::File>,
-    /// Linux only: the private cgroup v2 subtree this launch's leader
-    /// was adopted into — the non-escapable descendant boundary
-    /// (`cgroup.kill` covers setsid'd daemons and reparented orphans
-    /// that `kill(-pgid)` cannot reach). `None` when the v2 hierarchy
-    /// was absent or unwritable — teardown then relies on the
-    /// group + `/proc` sweep, and the launch report's
-    /// `process_lifetime` grant entry records the fallback.
-    #[cfg(target_os = "linux")]
-    pub(crate) lifetime_cgroup: Option<LifetimeCgroup>,
-    /// Linux only: the namespaced launch's supervision side-channel —
-    /// `Some` only for `linux-namespaced` spawns.
-    #[cfg(target_os = "linux")]
-    pub(crate) namespaced: Option<Box<NamespacedRuntime>>,
-    /// Linux only: the report-facing handle on the namespaced session
-    /// — cloned Arcs held separately from `namespaced` so `kill`/`drop`
-    /// taking the runtime cannot take the report's evidence with it.
-    #[cfg(target_os = "linux")]
-    pub(crate) namespaced_report: Option<NamespacedReportSource>,
-    #[cfg(target_os = "macos")]
-    pub(super) _tmpdir: Option<macos_sandbox::PrivateTmpDir>,
-}
-
-pub(super) enum RunningChildInner {
-    Tokio(Box<tokio::process::Child>),
-    #[cfg(target_os = "windows")]
-    Windows(std::sync::Arc<windows_sandbox::WindowsChild>),
-}
-
-/// The result of [`RunningChild::wait_for_natural_exit`] — a natural
-/// exit, or a supervision-channel loss that demands the same teardown
-/// (a namespaced launch whose egress proxy ended while the workload
-/// still runs must be killed, not left unenforced).
-pub enum NaturalExit {
-    /// The leader's own exit (or a wait error).
-    Exited(std::io::Result<std::process::ExitStatus>),
-    /// A hard supervision dependency ended while the workload was
-    /// still alive — the string names the channel for the report.
-    #[cfg(target_os = "linux")]
-    SupervisionLost(&'static str),
-}
-
-impl RunningChild {
-    pub fn take_io(
-        &mut self,
-    ) -> Option<(
-        Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
-        Box<dyn tokio::io::AsyncRead + Unpin + Send>,
-    )> {
-        if self.stdin.is_none() || self.stdout.is_none() {
-            return None;
-        }
-        let stdin = self.stdin.take()?;
-        let stdout = self.stdout.take()?;
-        Some((stdin, stdout))
-    }
-
-    /// Take the seccomp user-notification listener this spawn armed
-    /// (Linux `spawn_child_async_unotify` only — `None` everywhere
-    /// else). The taker owns answering the notifications.
-    pub fn take_unotify_listener(&mut self) -> Option<std::fs::File> {
-        self.unotify_listener.take()
-    }
-
-    /// The namespaced session's report source (`Some` only for a
-    /// `linux-namespaced` spawn) — cloned Arcs, so the caller's handle
-    /// reads the live counters until the proxy exits. Refreshes the
-    /// `proxy_lost` flag from the proxy handle first, so exit paths
-    /// that did not go through `wait_for_natural_exit` still report a
-    /// supervision loss.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn namespaced_report_source(&mut self) -> Option<NamespacedReportSource> {
-        self.refresh_proxy_state();
-        self.namespaced_report.clone()
-    }
-
-    /// Refresh `self`'s `proxy_lost` flag from the (possibly already
-    /// finalized) proxy handle — used by exit paths that did not go
-    /// through `wait_for_natural_exit`.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn refresh_proxy_state(&mut self) {
-        if let Some(ns) = self.namespaced.as_mut()
-            && ns.proxy.is_finished()
-        {
-            ns.proxy_lost
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
-    /// Process group id captured at spawn (`process_group(0)` ⇒ pgid ==
-    /// child pid). Unlike a fresh `id()` read, this stays a valid group
-    /// target after the leader has exited: the group persists while any
-    /// descendant still belongs to it. A reaped leader yields `None`:
-    /// the freed pid/pgid may have been recycled into an unrelated
-    /// process group that must not be signaled.
-    #[cfg(unix)]
-    fn process_group_id(&self) -> Option<u32> {
-        (self.pgid != 0 && !self.reaped).then_some(self.pgid)
-    }
-
-    /// True when the leader has exited but not yet been reaped. The
-    /// `WNOWAIT` probe reports the exit while keeping the zombie, so the
-    /// pid — and the process-group id the sweep names — stays reserved
-    /// until a real wait consumes it. `waitid` is the call where
-    /// `WNOWAIT` is specified (its effect on `waitpid` is unspecified);
-    /// under `WNOHANG` it returns 0 for both a report and "nothing to
-    /// report", so `si_pid` distinguishes the two. EINTR is retried — a
-    /// caught signal landing mid-probe is not evidence of state
-    /// (`sweep_group_after_exit`'s blocking probe already retries it).
-    /// A probe failure such as ECHILD (the pid is not, or is no longer,
-    /// a waitable child) is surfaced as `Err`: it is not evidence of a
-    /// still-running leader, and reporting "running" for it would loop
-    /// a dead launch forever.
-    #[cfg(unix)]
-    fn exited_unreaped(&self) -> std::io::Result<bool> {
-        let Some(pid) = self.id() else {
-            return Ok(false);
-        };
-        loop {
-            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-            let ret = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    pid as libc::id_t,
-                    &mut info,
-                    libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
-                )
-            };
-            if ret == 0 {
-                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-                return Ok(unsafe { info.si_pid() } == pid as libc::pid_t);
-            }
-            let e = std::io::Error::last_os_error();
-            if e.raw_os_error() != Some(libc::EINTR) {
-                return Err(e);
-            }
-        }
-    }
-
-    /// SIGKILL the child's whole process group by the pgid captured at
-    /// spawn, then sweep descendants that escaped the group via
-    /// `setpgid`/`setsid` while their ancestry is still inspectable.
-    /// Harmless once the group is empty — the group kill is skipped
-    /// once the leader has been reaped, since the freed pid/pgid could
-    /// by then name a recycled group belonging to someone else.
-    ///
-    /// The lifetime cgroup is different: its member list is the
-    /// authoritative, pid-recycle-safe record of this launch's
-    /// descendants (`cgroup.kill` is atomic over the subtree, and the
-    /// fallback re-verifies membership per pid). It is swept even
-    /// after the leader was reaped — a reaped leader says nothing
-    /// about orphaned members still alive in the cgroup.
-    #[cfg(unix)]
-    fn kill_descendants(&self) {
-        #[cfg(target_os = "linux")]
-        if let Some(cg) = &self.lifetime_cgroup {
-            // cgroup membership cannot be shed by setsid/setpgid or
-            // reparenting — this is the authoritative descendant sweep.
-            // A residue means members outlived the bounded drain: warn
-            // rather than let teardown read as clean.
-            if cg.kill_members() > 0 {
-                tracing::warn!(
-                    "lifetime cgroup still lists workload members after \
-                     the kill sweep — orphaned descendants may outlive \
-                     this teardown"
-                );
-            }
-        }
-        if self.reaped {
-            return;
-        }
-        // Snapshot the tree *before* the group kill: while the leader
-        // is still alive a `setsid`/`setpgid` escapee is still
-        // ppid-linked and collectible — after the kill it reparents
-        // and a post-mortem walk can no longer name it.
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let descendants = self.id().map(collect_proc_descendants).unwrap_or_default();
-        if let Some(pgid) = self.process_group_id() {
-            kill_unix_process_group(pgid);
-        }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        kill_pids(&descendants);
-        #[cfg(target_os = "linux")]
-        if self.lifetime_cgroup.is_none() {
-            // Anything orphaned onto this guard (subreaper) before or
-            // during the kill, plus descendants forked between the
-            // snapshot and the group kill — scoped to foreign-group
-            // children so a plainly spawned child of this process is
-            // never touched.
-            kill_orphan_descendants(self.pgid);
-        }
-    }
-
-    pub async fn kill(&mut self) -> std::io::Result<()> {
-        // Namespaced supervision ends with the kill decision: abort the
-        // proxy and close the TUN now — not at Drop — so a killed
-        // workload's egress device dies with the kill rather than at
-        // report-write time. The abort is awaited so the task cannot
-        // still be mid-commit when the audit sink's teardown runs.
-        #[cfg(target_os = "linux")]
-        self.quiesce_namespaced_proxy().await;
-        #[cfg(unix)]
-        self.kill_descendants();
-        let result = match &mut self.inner {
-            RunningChildInner::Tokio(child) => child.kill().await,
-            #[cfg(target_os = "windows")]
-            RunningChildInner::Windows(child) => {
-                let c = child.clone();
-                tokio::task::spawn_blocking(move || c.kill())
-                    .await
-                    .map_err(|e| std::io::Error::other(e.to_string()))?
-            }
-        };
-        #[cfg(unix)]
-        if result.is_ok() {
-            self.reaped = true;
-        }
-        result
-    }
-
-    /// Wait for the child to exit without sending SIGKILL first.
-    ///
-    /// Use this whenever the caller must observe the child's own lifetime
-    /// (`mcp-writ run` / `mcp-secure-runner` select, self-test EACCES/SIGSYS,
-    /// SIGTERM/SIGINT grace). [`Self::wait`] tears down the process group and
-    /// must not be polled as "wait until the MCP server exits".
-    ///
-    /// After a natural exit is observed the process group is still torn
-    /// down: descendants the exited leader spawned (direct children,
-    /// detached grandchildren) must not outlive the session. The exit is
-    /// detected without reaping (`WNOWAIT` leaves the zombie) so the
-    /// retained pgid still names the live group when it is signaled —
-    /// the leader is reaped only afterwards. `reaped` is marked only
-    /// after this sweep so no later path can signal a recycled
-    /// process-group id.
-    ///
-    /// On a namespaced launch the wait additionally polls the egress
-    /// proxy task: its completion while the leader still runs is a
-    /// fail-closed supervision loss — reported as
-    /// `NaturalExit::SupervisionLost` so the caller kills the tree
-    /// rather than leave it without an egress enforcement point.
-    pub async fn wait_for_natural_exit(&mut self) -> NaturalExit {
-        // Namespaced launches poll the egress proxy alongside the
-        // leader's exit — the proxy poll wraps the entire wait
-        // (including the WNOWAIT sweep), so a dead proxy is observed
-        // even while the leader lives. `ns` is taken out of `self` so
-        // the select arm's borrow does not conflict with the inner
-        // wait's.
-        #[cfg(target_os = "linux")]
-        if self.namespaced.is_some() {
-            let mut ns = self.namespaced.take().expect("checked above");
-            enum NsWait {
-                Status(std::io::Result<std::process::ExitStatus>),
-                Lost,
-            }
-            let outcome = tokio::select! {
-                status = self.wait_inner_natural() => NsWait::Status(status),
-                _ = &mut ns.proxy => NsWait::Lost,
-            };
-            match outcome {
-                NsWait::Lost => {
-                    ns.proxy_lost
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
-                    self.namespaced = Some(ns);
-                    return NaturalExit::SupervisionLost(
-                        "egress proxy task ended while the workload was still \
-                         running (fail-closed)",
-                    );
-                }
-                NsWait::Status(status) => {
-                    self.namespaced = Some(ns);
-                    #[cfg(unix)]
-                    if status.is_ok() {
-                        self.reaped = true;
-                    }
-                    return NaturalExit::Exited(status);
-                }
-            }
-        }
-        #[cfg(unix)]
-        if !self.reaped {
-            self.sweep_group_after_exit().await;
-        }
-        let status = match &mut self.inner {
-            RunningChildInner::Tokio(child) => child.wait().await,
-            #[cfg(target_os = "windows")]
-            RunningChildInner::Windows(child) => {
-                let c = child.clone();
-                match tokio::task::spawn_blocking(move || c.wait()).await {
-                    Ok(status) => status,
-                    Err(e) => Err(std::io::Error::other(e.to_string())),
-                }
-            }
-        };
-        #[cfg(unix)]
-        if status.is_ok() {
-            self.reaped = true;
-        }
-        NaturalExit::Exited(status)
-    }
-
-    /// Stop a namespaced launch's egress proxy deterministically:
-    /// abort the task and await its cancellation, then close the
-    /// parent's TUN handle. Wait paths call this before audit-sink
-    /// teardown so a late proxy commit cannot race the channel close
-    /// (a `channel_closed` commit error would read as an audit fault
-    /// when it is really teardown ordering). No-op on non-Linux,
-    /// non-namespaced launches, and after a previous `kill`/`quiesce`
-    /// already took the runtime.
-    pub(crate) async fn quiesce_namespaced_proxy(&mut self) {
-        #[cfg(target_os = "linux")]
-        if let Some(ns) = self.namespaced.take() {
-            let mut proxy = ns.proxy;
-            // A finished task is already quiesced — aborting it would
-            // only re-poll a completed JoinHandle. The abort cascades:
-            // `run_proxy`'s JoinSets drop with its frame, aborting the
-            // reader/writer/gate/udp tasks and every backend pump, so
-            // no sub-task or cloned TUN fd outlives the proxy.
-            if !proxy.is_finished() {
-                proxy.abort();
-                let _ = (&mut proxy).await;
-            }
-            drop(ns.tun);
-        }
-    }
-
-    /// The WNOWAIT sweep + inner wait shared by [`Self::wait_for_natural_exit`]'s
-    /// namespaced-select arm — identical semantics to the plain path.
-    #[cfg(target_os = "linux")]
-    async fn wait_inner_natural(&mut self) -> std::io::Result<std::process::ExitStatus> {
-        #[cfg(unix)]
-        if !self.reaped {
-            self.sweep_group_after_exit().await;
-        }
-        match &mut self.inner {
-            RunningChildInner::Tokio(child) => child.wait().await,
-            #[cfg(target_os = "windows")]
-            RunningChildInner::Windows(child) => {
-                let c = child.clone();
-                tokio::task::spawn_blocking(move || c.wait())
-                    .await
-                    .map_err(|e| std::io::Error::other(e.to_string()))?
-            }
-        }
-    }
-
-    /// Block (on a blocking thread) until the leader has exited but is
-    /// still an unreaped zombie, then sweep the process group while the
-    /// pid — and the pgid the group kill names — is still reserved. The
-    /// inner `wait` afterwards reaps the leader. An undetectable exit
-    /// (e.g. reaped elsewhere) skips the sweep: a freed pgid must never
-    /// be signaled. If this future is cancelled, the probe thread stays
-    /// parked until the leader exits — bounded by the child's lifetime.
-    #[cfg(unix)]
-    async fn sweep_group_after_exit(&self) {
-        let Some(pid) = self.id() else {
-            return;
-        };
-        let exited = tokio::task::spawn_blocking(move || {
-            loop {
-                // Blocking `waitid` with WNOWAIT: reports the exit while
-                // keeping the zombie, so the pid stays reserved while the
-                // group is signaled. ret == 0 always means a report here
-                // (no WNOHANG), so si_pid needs no inspection.
-                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-                let ret = unsafe {
-                    libc::waitid(
-                        libc::P_PID,
-                        pid as libc::id_t,
-                        &mut info,
-                        libc::WEXITED | libc::WNOWAIT,
-                    )
-                };
-                if ret == 0 {
-                    return true;
-                }
-                if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                    return false;
-                }
-            }
-        })
-        .await
-        .unwrap_or(false);
-        if exited {
-            self.kill_descendants();
-        }
-    }
-
-    /// Non-blocking poll for a natural exit (no SIGKILL).
-    ///
-    /// On Unix the `WNOWAIT` probe is authoritative and the inner
-    /// `try_wait` runs only when it reports the leader *exited*: a
-    /// leader that exits between a "still running" probe and an
-    /// unconditional inner reap would free its pid — and the pgid the
-    /// sweep names — while no descendant sweep ever ran, letting
-    /// detached descendants outlive the session. The probe keeps the
-    /// zombie (`WNOWAIT`), so an exit that lands after the probe is
-    /// reported by the next poll instead: `exited → sweep while the
-    /// pgid is still pinned → reap` is the only order this method
-    /// produces.
-    pub fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
-        #[cfg(unix)]
-        if !self.reaped {
-            if !self.exited_unreaped()? {
-                // Leader alive at probe time: report "still running"
-                // rather than let the inner call reap an exit that
-                // landed after the probe. The zombie the next poll
-                // sees keeps the pgid reserved for the sweep. A probe
-                // that could not answer at all surfaces as `Err`
-                // above — it is not proof of life.
-                return Ok(None);
-            }
-            // The zombie pins its pid — and the pgid the group kill
-            // names — so the sweep provably targets this launch's
-            // descendants; the inner call reaps only after it ran.
-            self.kill_descendants();
-        }
-        let status = match &mut self.inner {
-            RunningChildInner::Tokio(child) => child.try_wait(),
-            #[cfg(target_os = "windows")]
-            RunningChildInner::Windows(child) => child.try_wait(),
-        };
-        #[cfg(unix)]
-        if matches!(status, Ok(Some(_))) {
-            self.reaped = true;
-        }
-        status
-    }
-
-    /// Tear down the process group, then reap.
-    ///
-    /// Do not use this to observe a live MCP server: the first poll sends
-    /// SIGKILL. After [`Self::kill`] or when abandoning the child, this keeps
-    /// the PID allocated until leftovers are signaled.
-    pub async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
-        // Kill leftovers while this PID is still allocated. Signaling after
-        // wait() reaps the child can hit an unrelated process group.
-        #[cfg(unix)]
-        self.kill_descendants();
-        let status = match &mut self.inner {
-            RunningChildInner::Tokio(child) => child.wait().await,
-            #[cfg(target_os = "windows")]
-            RunningChildInner::Windows(child) => {
-                let c = child.clone();
-                tokio::task::spawn_blocking(move || c.wait())
-                    .await
-                    .map_err(|e| std::io::Error::other(e.to_string()))?
-            }
-        };
-        #[cfg(unix)]
-        if status.is_ok() {
-            self.reaped = true;
-        }
-        status
-    }
-
-    pub fn id(&self) -> Option<u32> {
-        match &self.inner {
-            RunningChildInner::Tokio(child) => child.id(),
-            #[cfg(target_os = "windows")]
-            RunningChildInner::Windows(child) => child.id(),
-        }
-    }
-
-    #[cfg(unix)]
-    pub fn signal(&self, sig: i32) -> std::io::Result<()> {
-        if let Some(pgid) = self.process_group_id() {
-            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-            let ret = unsafe { libc::kill(-(pgid as i32), sig) };
-            if ret != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        } else {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "child already reaped or has no process group",
-            ))
-        }
-    }
-}
-
-/// The namespaced session facts the launch report finalizes with —
-/// `ProxyStats` and `proxy_lost` are `Arc`-shared, so cloning the
-/// handle keeps reading the live values through report-write time.
-#[cfg(target_os = "linux")]
-#[derive(Clone)]
-pub struct NamespacedReportSource {
-    pub stats: super::namespaced::ProxyStats,
-    pub sandbox_applied: Option<bool>,
-    /// Shared flag — `wait_for_natural_exit`/`refresh_proxy_state` set
-    /// it when the proxy ended while the workload still ran.
-    pub proxy_lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl Drop for RunningChild {
-    fn drop(&mut self) {
-        // A namespaced launch's supervision ends with the child: abort
-        // the proxy task and close the TUN — the abort cascades through
-        // `run_proxy`'s JoinSets to every sub-task (reader, writer,
-        // gate, udp, backend pumps), so no detached task keeps the
-        // cloned TUN fd (or its netns pin) alive. The workload's egress
-        // is never left attached to an unwatched fd.
-        #[cfg(target_os = "linux")]
-        if let Some(ns) = self.namespaced.take() {
-            ns.proxy.abort();
-            drop(ns.tun);
-        }
-        #[cfg(unix)]
-        self.kill_descendants();
-        #[cfg(target_os = "linux")]
-        unregister_launch_root(self.pgid);
-        match &mut self.inner {
-            RunningChildInner::Tokio(child) => {
-                let _ = child.start_kill();
-            }
-            #[cfg(target_os = "windows")]
-            RunningChildInner::Windows(child) => {
-                let _ = child.kill();
-            }
-        }
-    }
 }
 
 /// Put the child in its own process group and, on Linux, stamp the

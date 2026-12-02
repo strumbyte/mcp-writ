@@ -224,12 +224,30 @@ async fn check_tools_list_pin_without_command_is_unverified() {
 async fn check_tools_list_match_and_mismatch() {
     // The fixture serves one `read_file` tool over MCP 2025-11-25; the
     // in-test fetch computes the digest `check` must reproduce.
-    let name = if cfg!(windows) { "py" } else { "python3" };
-    if mcp_writ::workload::resolve_command_path(name).is_err() {
-        common::skip_e2e_test("check_tools_list: interpreter not on PATH");
-        return;
-    }
-    let argv = common::python3_script_argv("tests/fixtures/mcp_servers/mcp_2025_11_25.py");
+    const SCRIPT: &str = "tests/fixtures/mcp_servers/mcp_2025_11_25.py";
+    #[cfg(windows)]
+    let fixture = common::real_tempdir();
+    #[cfg(windows)]
+    let argv = {
+        let Some(python) = common::stage_windows_python(fixture.path()) else {
+            return;
+        };
+        let script = fixture.path().join("mcp_2025_11_25.py");
+        std::fs::copy(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(SCRIPT),
+            &script,
+        )
+        .expect("stage tools/list fixture");
+        vec![python, script.to_string_lossy().into_owned()]
+    };
+    #[cfg(not(windows))]
+    let argv = {
+        if mcp_writ::workload::resolve_command_path("python3").is_err() {
+            common::skip_e2e_test("check_tools_list: interpreter not on PATH");
+            return;
+        }
+        common::python3_script_argv(SCRIPT)
+    };
     // Fixture fetches waive the descendant-lifetime boundary so hosts
     // without a writable cgroup v2 hierarchy (or macOS) still exercise
     // the fetch — the production default stays strict.

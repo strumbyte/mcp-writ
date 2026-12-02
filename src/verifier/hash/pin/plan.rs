@@ -97,7 +97,7 @@ impl SpawnPin {
             })?;
             (
                 PathBuf::from(format!("{dir}/{}", dup.as_raw_fd())),
-                vec![dup],
+                vec![std::sync::Arc::new(dup)],
             )
         } else {
             let (snap_dir, object) = staging.ok_or(VerifyError::FileError {
@@ -126,15 +126,13 @@ impl SpawnPin {
         // spawn never uncloaks it; other Unixes have no consumer.
         let entrypoint_fd = if cfg!(target_os = "linux") {
             match &self.entrypoint {
-                Some(e) => {
-                    Some(
-                        dup_inheritable(&e.file).map_err(|error| VerifyError::FileError {
-                            hash_type: HashType::Entrypoint,
-                            target: e.path.display().to_string(),
-                            error,
-                        })?,
-                    )
-                }
+                Some(e) => Some(std::sync::Arc::new(dup_inheritable(&e.file).map_err(
+                    |error| VerifyError::FileError {
+                        hash_type: HashType::Entrypoint,
+                        target: e.path.display().to_string(),
+                        error,
+                    },
+                )?)),
                 None => None,
             }
         } else {
@@ -339,11 +337,11 @@ pub struct FdExecPlan {
     /// number travels by env, not `uncloak_fds`, because only the
     /// init spawn uncloaks it — every other spawn path must leave the
     /// flag alone.
-    entrypoint_fd: Option<std::fs::File>,
+    entrypoint_fd: Option<std::sync::Arc<std::fs::File>>,
     /// The duplicated `CLOEXEC` handles keeping the fd spellings
     /// resolvable until the child uncloaks and inherits them (Linux
     /// only — a path-spelled exec holds no descriptors).
-    _held: Vec<std::fs::File>,
+    _held: Vec<std::sync::Arc<std::fs::File>>,
     /// Owner-only staging directories holding non-memfd snapshots.
     /// On Linux removal after `spawn()` returns is safe — the inherited
     /// fds name the objects, not the paths. On fd-exec-less Unix the
@@ -426,6 +424,22 @@ impl FdExecPlan {
     pub fn uncloak_fds(&self) -> Vec<std::os::fd::RawFd> {
         use std::os::unix::io::AsRawFd;
         self._held.iter().map(|f| f.as_raw_fd()).collect()
+    }
+
+    /// Shared ownership of the executable pin descriptors. Callers that
+    /// queue a blocking spawn keep these clones in the worker-owned spawn
+    /// config, so cancellation of the launch future cannot close the raw
+    /// descriptor numbers before the worker's first use.
+    #[cfg(target_os = "linux")]
+    pub fn uncloak_fd_owners(&self) -> Vec<std::sync::Arc<std::fs::File>> {
+        self._held.clone()
+    }
+
+    /// Shared ownership of the entrypoint pin descriptor for the same
+    /// queued-worker lifetime contract.
+    #[cfg(target_os = "linux")]
+    pub fn entrypoint_bind_pin_owner(&self) -> Option<std::sync::Arc<std::fs::File>> {
+        self.entrypoint_fd.clone()
     }
 
     /// `(fd, real path, sha256)` for the namespaced entrypoint

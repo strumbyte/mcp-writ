@@ -162,11 +162,16 @@ pub const WSLC_VALIDATED_PATCH: u64 = 1;
 /// a fourth (build) component is ignored. `None` on any other shape —
 /// an unrecognized answer never yields a guessed version.
 pub fn parse_wslc_version(text: &str) -> Option<(u64, u64, u64)> {
+    fn component(part: &str) -> Option<u64> {
+        // `wslc --version` uses semver-shaped answers on some builds
+        // (`3.0.5+abc123`). Build metadata / prerelease suffixes are not
+        // part of the numeric release triple the capability gate compares.
+        let end = part.find(['+', '-']).unwrap_or(part.len());
+        part[..end].parse::<u64>().ok()
+    }
     text.split_whitespace().find_map(|tok| {
         let mut parts = tok.split('.');
-        let triple: Option<Vec<u64>> = (0..3)
-            .map(|_| parts.next().and_then(|p| p.parse::<u64>().ok()))
-            .collect();
+        let triple: Option<Vec<u64>> = (0..3).map(|_| parts.next().and_then(component)).collect();
         let v = triple?;
         Some((v[0], v[1], v[2]))
     })
@@ -201,6 +206,11 @@ pub async fn wslc_version(exe: &crate::trusted_path::BoundDriver) -> ProbeOutcom
     run_probe(exe, &["--version"]).await
 }
 
+/// The current Store package identity, with the older spelling as fallback.
+/// The management CLI lookup and the version probe must select the same package.
+pub const WSB_STORE_PACKAGE_QUERY: &str = "@(Get-AppxPackage -Name 'MicrosoftWindows.WindowsSandbox'; \
+     Get-AppxPackage -Name 'Microsoft.WindowsSandbox*') | Select-Object -First 1";
+
 /// `powershell Get-AppxPackage` — the Windows Sandbox *Store package*
 /// name/version, a separate record from the `wsb.exe --version` client
 /// string the backend prerequisite validates.
@@ -219,8 +229,7 @@ pub async fn wsb_store_version() -> ProbeOutcome {
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            "Get-AppxPackage -Name 'Microsoft.WindowsSandbox*' | Select-Object -First 1 \
-             | ForEach-Object { $_.Name + ' ' + $_.Version }",
+            &format!("{WSB_STORE_PACKAGE_QUERY} | ForEach-Object {{ $_.Name + ' ' + $_.Version }}"),
         ],
     )
     .await
@@ -599,6 +608,39 @@ mod tests {
         text.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn store_query_finds_current_and_legacy_sandbox_registrations() {
+        let script = format!(
+            "function Get-AppxPackage($Name) {{ \
+                 $registered | Where-Object {{ $_ -like $Name }} \
+             }}; \
+             foreach ($registered in 'MicrosoftWindows.WindowsSandbox', \
+                 'Microsoft.WindowsSandbox', 'Unrelated.Package') {{ \
+                 {WSB_STORE_PACKAGE_QUERY} \
+             }}"
+        );
+        let powershell =
+            crate::trusted_path::system32_path("WindowsPowerShell/v1.0/powershell.exe")
+                .expect("Windows system directory");
+        let output = std::process::Command::new(powershell)
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .output()
+            .expect("run Store lookup with synthetic package registrations");
+        assert!(
+            output.status.success(),
+            "{}",
+            decode_cli_text(&output.stderr)
+        );
+        assert_eq!(
+            decode_cli_text(&output.stdout).lines().collect::<Vec<_>>(),
+            [
+                "MicrosoftWindows.WindowsSandbox",
+                "Microsoft.WindowsSandbox"
+            ]
+        );
+    }
+
     #[test]
     fn decode_cli_text_handles_utf8_and_utf16() {
         assert_eq!(
@@ -704,6 +746,10 @@ mod tests {
         assert_eq!(parse_wslc_version("wslc 3.0.1.0"), Some((3, 0, 1)));
         assert_eq!(parse_wslc_version("wslc 2.4.12.0"), Some((2, 4, 12)));
         assert_eq!(parse_wslc_version("wslc: 3.0.1"), Some((3, 0, 1)));
+        assert_eq!(
+            parse_wslc_version("wslc version 3.0.5+abc1234"),
+            Some((3, 0, 5))
+        );
         // A leading token that is not numeric is skipped for the one
         // that is.
         assert_eq!(

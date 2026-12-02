@@ -22,12 +22,9 @@ fn product() -> &'static str {
     env!("CARGO_BIN_EXE_mcp-writ")
 }
 
-/// The unit name a product launch owns — `mcp-writ-wslc-<12 hex>` set
-/// by `WslcEngine::run`. `list -a --no-trunc` rows also carry the
-/// image reference (`mcp-writ-wslc-probe-secure:test`), and the
-/// session warm-up is `wslc system session run` — no unit — so the
-/// match is the exact unit-name shape, not the prefix alone.
-async fn product_unit_name() -> Option<String> {
+/// Match this launch's exact engine name, even when other product sessions
+/// share the same WSLC service. An unavailable inventory cannot prove absence.
+async fn product_unit_listed(name: &str) -> bool {
     let out = wslc_any(&[
         vec!["list".into(), "-a".into(), "--no-trunc".into()],
         vec![
@@ -37,14 +34,27 @@ async fn product_unit_name() -> Option<String> {
             "--no-trunc".into(),
         ],
     ])
-    .await?;
+    .await
+    .expect("could not list WSLC units");
     decode_cli(&out.stdout)
-        .split_whitespace()
-        .find(|t| {
-            t.strip_prefix("mcp-writ-wslc-")
-                .is_some_and(|s| s.len() == 12 && s.chars().all(|c| c.is_ascii_hexdigit()))
-        })
-        .map(str::to_string)
+        .lines()
+        .any(|line| line.split_whitespace().last() == Some(name))
+}
+
+fn unit_from_record(record: &str, key: &str) -> Option<String> {
+    let json = nojson::RawJson::parse(record).ok()?;
+    let id = json
+        .value()
+        .to_member(key)
+        .ok()?
+        .required()
+        .ok()?
+        .to_unquoted_string_str()
+        .ok()?;
+    Some(format!(
+        "mcp-writ-{}",
+        uuid::Uuid::parse_str(&id).ok()?.simple()
+    ))
 }
 
 /// Build the `run-image` argv shared by the product legs: explicit
@@ -66,6 +76,8 @@ fn run_image_args(dirs: &SessionDirs, report: &Path, image: &str, runner: &Path)
         runner.display().to_string(),
         "--report".into(),
         report.display().to_string(),
+        "--log-dir".into(),
+        dirs.logs.display().to_string(),
         image.into(),
     ]
 }
@@ -103,7 +115,9 @@ async fn wslc_product_run_image() {
             return;
         }
     };
-    let dirs = blocking(session_dirs).await;
+    let Some(dirs) = blocking(product_session_dirs).await else {
+        return;
+    };
     let report = dirs.report.join("report.json");
 
     let mut child = Command::new(product())
@@ -133,17 +147,23 @@ async fn wslc_product_run_image() {
         init.contains("\"result\""),
         "initialize must return a result: {init}"
     );
+    wire.send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+        .await;
+    wire.publish_tools("{}", "read_file").await;
     wire.send(&request(
-        1,
+        2,
         "tools/call",
         "{\"name\":\"read_file\",\"arguments\":{\"path\":\"/etc/os-release\"}}",
     ))
     .await;
     let call = wire
-        .wait_id(1, SESSION_TIMEOUT_SECS)
+        .wait_id(2, SESSION_TIMEOUT_SECS)
         .await
         .expect("tools/call never answered");
-    assert!(call.contains("os-release"), "read_file: {call}");
+    assert!(
+        call.contains("\"isError\":false") && call.contains("opened /etc/os-release:"),
+        "the probe must successfully open the requested file: {call}"
+    );
 
     // stdin EOF ends the session — the runner unwinds and the unit is
     // reaped by the handle's cleanup, same as any other engine.
@@ -167,20 +187,46 @@ async fn wslc_product_run_image() {
     ] {
         assert!(report_json.contains(needle), "report missing {needle}");
     }
-
-    // No mcp-writ-wslc-* unit survives the session.
-    let listed = product_unit_name().await;
+    // Require a verified lifetime grant in the *guest* result from the
+    // actual launch. Either route can be available on another WSLC host.
+    let json = nojson::RawJson::parse(&report_json).expect("parse host report");
+    let mut grants = json.value();
+    for name in ["guest", "report", "plan", "grants"] {
+        grants = grants.to_member(name).unwrap().required().unwrap();
+    }
     assert!(
-        listed.is_none(),
-        "unit leaked after normal exit: {listed:?}"
+        grants.to_array().unwrap().any(|grant| {
+            let subject = grant.to_member("subject").unwrap().required().unwrap();
+            let kind = subject
+                .to_member("kind")
+                .unwrap()
+                .required()
+                .unwrap()
+                .to_unquoted_string_str()
+                .unwrap();
+            let state = grant
+                .to_member("state")
+                .unwrap()
+                .required()
+                .unwrap()
+                .to_unquoted_string_str()
+                .unwrap();
+            kind == "process_lifetime" && state == "verified"
+        }),
+        "the guest did not verify its lifetime boundary"
+    );
+
+    let unit = unit_from_record(&report_json, "launch_id").expect("host launch id");
+    assert!(
+        !product_unit_listed(&unit).await,
+        "unit leaked after normal exit: {unit}"
     );
 
     std::fs::write(
         dirs._root.path().join("product.json"),
         format!(
-            "{{\"test\":\"wslc_product_run_image\",\"exit\":{},\"unit\":{}}}",
+            "{{\"test\":\"wslc_product_run_image\",\"exit\":{},\"unit\":null}}",
             status.code().unwrap_or(-1),
-            listed.map_or("null".into(), |u| json_str(&u)),
         ),
     )
     .unwrap();
@@ -212,7 +258,9 @@ async fn wslc_product_refuses_unwrapped_image() {
             return;
         }
     };
-    let dirs = blocking(session_dirs).await;
+    let Some(dirs) = blocking(product_session_dirs).await else {
+        return;
+    };
     let report = dirs.report.join("report.json");
 
     let out = bounded_cli(
@@ -237,8 +285,9 @@ async fn wslc_product_refuses_unwrapped_image() {
         report_json.contains("\"engine\":\"wslc\""),
         "refusal report must record the requested engine"
     );
+    let unit = unit_from_record(&report_json, "launch_id").expect("host launch id");
     assert!(
-        product_unit_name().await.is_none(),
+        !product_unit_listed(&unit).await,
         "a refused launch leaves no unit"
     );
 }
@@ -274,7 +323,9 @@ async fn wslc_product_external_sigint_ends_session() {
             return;
         }
     };
-    let dirs = blocking(session_dirs).await;
+    let Some(dirs) = blocking(product_session_dirs).await else {
+        return;
+    };
     let report = dirs.report.join("report.json");
 
     let mut child = Command::new(product())
@@ -300,17 +351,23 @@ async fn wslc_product_external_sigint_ends_session() {
         .await
         .expect("initialize never answered");
 
-    // The owned unit name surfaces on `wslc list`.
+    // The guest audit is in this test's private log directory. Its correlation
+    // id is the host's launch id, used to name the exact unit we may signal.
     let unit = {
         let mut name = None;
         for _ in 0..120 {
-            if let Some(n) = product_unit_name().await {
+            if let Ok(log) = std::fs::read_to_string(dirs.logs.join("audit.jsonl"))
+                && let Some(n) = log
+                    .lines()
+                    .find_map(|l| unit_from_record(l, "correlation_id"))
+                && product_unit_listed(&n).await
+            {
                 name = Some(n);
                 break;
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
-        name.expect("the launch's mcp-writ-wslc-* unit never listed")
+        name.expect("the unit identified by this launch's audit never listed")
     };
     assert!(
         unit_kill(&unit, "SIGINT").await,
@@ -326,7 +383,7 @@ async fn wslc_product_external_sigint_ends_session() {
     // The unit is gone and the session still serves other workloads.
     let reaped = poll(30, 500, || {
         let unit = unit.clone();
-        async move { !unit_listed(&unit).await }
+        async move { !product_unit_listed(&unit).await }
     })
     .await;
     assert!(reaped, "unit {unit} still listed after the kill");
@@ -364,7 +421,9 @@ async fn wslc_product_plan_diagnostics() {
             return;
         }
     };
-    let dirs = blocking(session_dirs).await;
+    let Some(dirs) = blocking(product_session_dirs).await else {
+        return;
+    };
     let out = bounded_cli(
         product(),
         &[

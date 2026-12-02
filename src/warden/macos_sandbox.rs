@@ -1,7 +1,8 @@
 //! macOS sandbox implementation using `sandbox-exec` and SBPL.
 //!
 //! Generates deny-default SBPL profiles from the existing [`Policy`] struct
-//! and spawns child processes via `sandbox-exec -p <profile> -- <command>`.
+//! and spawns child processes via `sandbox-exec`. Discovery uses a private
+//! profile file because an expanded exact-path policy can exceed Darwin's ARG_MAX.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -9,8 +10,6 @@ use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use libc::{SIGKILL, kill as libc_kill};
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
@@ -658,6 +657,16 @@ pub(super) fn sbpl_profile_with_egress(
     egress: EgressProfile,
     exec_map_dirs: &[PathBuf],
 ) -> Result<(String, Vec<ProcessGrant>), WardenError> {
+    sbpl_profile_for_spawn(policy, tmpdir, egress, exec_map_dirs, None)
+}
+
+pub(super) fn sbpl_profile_for_spawn(
+    policy: &Policy,
+    tmpdir: &str,
+    egress: EgressProfile,
+    exec_map_dirs: &[PathBuf],
+    discovery: Option<&super::DiscoveryGrants>,
+) -> Result<(String, Vec<ProcessGrant>), WardenError> {
     let mut p = String::with_capacity(2048);
     let mut grants: Vec<ProcessGrant> = Vec::new();
 
@@ -964,12 +973,53 @@ pub(super) fn sbpl_profile_with_egress(
     // of exec-map coverage below, after every allow lands.
     let mut writable_carves: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
 
+    let map_dirs: std::collections::BTreeMap<_, _> = exec_map_dirs
+        .iter()
+        .map(|d| {
+            let path = d.to_string_lossy();
+            let canon = canonical_grant_path(&path);
+            (path.into_owned(), canon)
+        })
+        .collect();
+    let mut carved_roots = Vec::new();
+    if let Some(scopes) = discovery {
+        for dir in &scopes.directories {
+            if dir.parent().is_none_or(|p| !scopes.directories.contains(p)) {
+                carved_roots.push(dir.to_str().ok_or_else(|| {
+                    WardenError::sandbox_setup(
+                        SandboxStage::Policy,
+                        "non-UTF-8 discovery directory",
+                    )
+                })?);
+            }
+        }
+    }
+
     // --- Policy: read-only paths ---
     for path in &policy.fs.read_only {
-        let canon = canonical_grant_path(path);
+        let exact = discovery.is_some_and(|g| g.files.contains(Path::new(path)));
+        // Carved paths already name the scanned canonical tree. Re-resolving
+        // them here could grant a different target after a link change.
+        let canon = if exact {
+            path.clone()
+        } else {
+            canonical_grant_path(path)
+        };
         reject_denied_grant(path, &canon, &denied_canon)?;
         let escaped = escape_sbpl_path(&canon)?;
-        p.push_str(&format!("(allow file-read* (subpath \"{escaped}\"))\n"));
+        let map = exact && map_dirs.values().any(|d| Path::new(&canon).starts_with(d));
+        if exact {
+            let ops = if map {
+                "file-read* file-map-executable"
+            } else {
+                "file-read*"
+            };
+            p.push_str(&format!(
+                "(allow {ops} (require-all (literal \"{escaped}\") (vnode-type REGULAR-FILE)))\n"
+            ));
+        } else {
+            p.push_str(&format!("(allow file-read* (subpath \"{escaped}\"))\n"));
+        }
         // Record the canonical path the SBPL line actually grants; keep the
         // spelled form in the reason when canonicalization rewrote it, and
         // feed the spelled form to the ancestor/symlink walk — the spelled
@@ -978,11 +1028,41 @@ pub(super) fn sbpl_profile_with_egress(
         fs_grant(
             &mut grants,
             &canon,
-            FsAccess::Read,
+            if map {
+                FsAccess::Execute
+            } else {
+                FsAccess::Read
+            },
             GrantOrigin::Policy,
             reason.as_deref(),
         );
         walk_inputs.push(path.clone());
+    }
+
+    if let Some(discovery) = discovery {
+        for dir in &discovery.directories {
+            let path = dir.to_str().ok_or_else(|| {
+                WardenError::sandbox_setup(SandboxStage::Policy, "non-UTF-8 discovery directory")
+            })?;
+            if denied_canon
+                .iter()
+                .any(|denied| covers_or_same_for(denied, path, TargetOs::MacOs))
+            {
+                continue;
+            }
+            let escaped = escape_sbpl_path(path)?;
+            p.push_str(&format!(
+                "(allow file-read* (require-all (literal \"{escaped}\") (vnode-type DIRECTORY)))\n"
+            ));
+            fs_grant(
+                &mut grants,
+                path,
+                FsAccess::Traverse,
+                GrantOrigin::Runtime,
+                Some("discovery directory listing"),
+            );
+            walk_inputs.push(path.to_owned());
+        }
     }
 
     // --- Policy: read-write paths ---
@@ -1033,28 +1113,43 @@ pub(super) fn sbpl_profile_with_egress(
     //     spelling) and derived workload code roots (runtime prefixes,
     //     dylib package dirs, payload dirs). Read + executable-map but
     //     no write — the child can never turn one into a drop-and-run
-    //     channel, matching the private-TMPDIR posture. BTreeSet dedups
-    //     overlapping derivations and keeps the profile text sorted.
-    for staged in {
-        let mut set = std::collections::BTreeSet::new();
-        for d in exec_map_dirs {
-            set.insert(d.to_string_lossy().into_owned());
-        }
-        set
-    } {
-        let canon = canonical_grant_path(&staged);
+    //     channel, matching the private-TMPDIR posture.
+    for (staged, canon) in map_dirs {
         reject_denied_grant(&staged, &canon, &denied_canon)?;
         reject_exec_in_writable(&staged, &canon, &writable_canon, &mut writable_carves)?;
+        // Runtime-derived code roots can overlap a carved payload. Keep the
+        // original mapping permission on its listed files only.
+        if carved_roots
+            .iter()
+            .any(|root| Path::new(&canon).starts_with(root))
+        {
+            continue;
+        }
         let escaped = escape_sbpl_path(&canon)?;
+        let mut exclusions = String::new();
+        for root in carved_roots
+            .iter()
+            .filter(|root| Path::new(root).starts_with(&canon))
+        {
+            exclusions.push_str(&format!(
+                " (require-not (subpath \"{}\"))",
+                escape_sbpl_path(root)?
+            ));
+        }
+        let filter = if exclusions.is_empty() {
+            format!("(subpath \"{escaped}\")")
+        } else {
+            format!("(require-all (subpath \"{escaped}\"){exclusions})")
+        };
         p.push_str(&format!(
-            "(allow file-read* file-map-executable (subpath \"{escaped}\"))\n"
+            "(allow file-read* file-map-executable {filter})\n"
         ));
         fs_grant(
             &mut grants,
             &canon,
             FsAccess::Execute,
             GrantOrigin::Runtime,
-            None,
+            (!exclusions.is_empty()).then_some("excludes carved discovery trees"),
         );
         walk_inputs.push(staged);
     }
@@ -1522,6 +1617,34 @@ pub struct PrivateTmpDir {
 }
 
 impl PrivateTmpDir {
+    pub(super) fn profile_argument(
+        &self,
+        profile: String,
+        discovery: bool,
+    ) -> Result<(&'static str, std::ffi::OsString), WardenError> {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        if !discovery {
+            return Ok(("-p", profile.into()));
+        }
+        let path = self.path.join("discovery.sb");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .and_then(|mut file| {
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+                file.write_all(profile.as_bytes())
+            })
+            .map_err(|e| {
+                WardenError::sandbox_setup(
+                    SandboxStage::Prepare,
+                    format!("writing discovery profile: {e}"),
+                )
+            })?;
+        Ok(("-f", path.into_os_string()))
+    }
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -1535,34 +1658,14 @@ impl Drop for PrivateTmpDir {
 
 /// Create a per-launch private directory used as TMPDIR inside the sandbox.
 pub fn create_private_tmpdir() -> Result<PrivateTmpDir, WardenError> {
-    let dir = std::env::temp_dir() // nosemgrep: rust.lang.security.temp-dir.temp-dir
-        .join(format!("mcp-writ-sbx-{}", crate::fspriv::unique_suffix()));
-    std::fs::create_dir_all(&dir).map_err(|e| {
-        WardenError::sandbox_setup(
-            crate::error::SandboxStage::Prepare,
-            format!("failed to create private TMPDIR: {e}"),
-        )
-    })?;
-    #[cfg(unix)]
-    {
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| {
-            let _ = std::fs::remove_dir_all(&dir);
+    crate::fspriv::create_private_tempdir("sbx")
+        .map(|path| PrivateTmpDir { path })
+        .map_err(|e| {
             WardenError::sandbox_setup(
-                crate::error::SandboxStage::Prepare,
-                format!("failed to restrict private TMPDIR permissions: {e}"),
+                SandboxStage::Prepare,
+                format!("creating private TMPDIR: {e}"),
             )
-        })?;
-    }
-    // SBPL matches the real path. On macOS, /var/folders is reached
-    // through /private/var/folders, so retain the canonical private path.
-    let canonical = dir.canonicalize().map_err(|e| {
-        let _ = std::fs::remove_dir(&dir);
-        WardenError::sandbox_setup(
-            crate::error::SandboxStage::Prepare,
-            format!("failed to resolve private TMPDIR: {e}"),
-        )
-    })?;
-    Ok(PrivateTmpDir { path: canonical })
+        })
 }
 
 /// Child process plus the private TMPDIR that must outlive it.
@@ -1589,7 +1692,7 @@ impl MacosChild {
         if !self.reaped && self.leader_exited_unreaped(true).unwrap_or(false) {
             // Leader is a zombie still pinning the group — sweep the
             // surviving descendants, then the real wait reaps it below.
-            self.kill_group();
+            self.sweep_group();
         }
         let status = self.child.wait();
         if status.is_ok() {
@@ -1606,23 +1709,21 @@ impl MacosChild {
         exited_unreaped(self.child.id(), blocking)
     }
 
-    /// SIGKILL the process group by the pgid captured at spawn —
-    /// descendants of an exited leader still hold the group and are
-    /// reachable through it. Skipped once the leader has been reaped:
-    /// the freed pgid could then name a recycled, unrelated group.
-    fn kill_group(&self) {
+    /// Freeze/capture descendants, then SIGKILL the process group by
+    /// the pgid captured at spawn. The ordering matters for explicit
+    /// kills: a `setsid` escapee is still parent-linked while the
+    /// leader lives, but becomes unreachable if the leader is killed
+    /// before the scan. Skipped once the leader has been reaped: the
+    /// freed pgid could then name a recycled, unrelated group.
+    fn sweep_group(&self) {
         if self.reaped {
             return;
         }
-        #[cfg(unix)]
-        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        unsafe {
-            let _ = libc_kill(-(self.pgid as i32), SIGKILL);
-        }
+        crate::warden::child::freeze_kill_unix_descendants(self.child.id(), self.pgid);
     }
 
     pub fn kill(&mut self) -> std::io::Result<()> {
-        self.kill_group();
+        self.sweep_group();
         self.child.kill()
     }
 
@@ -1633,7 +1734,7 @@ impl MacosChild {
     /// sweep while the pgid is pinned → reap` is the only order this
     /// method produces. A probe that cannot answer surfaces as `Err`
     /// *without* reaping: letting the inner call reap there could mark
-    /// `reaped` while `kill_group` never ran — stranding the leader's
+    /// `reaped` while the descendant sweep never ran — stranding the leader's
     /// descendants and pinning the sweep behind a flag that says the
     /// group is already gone. A reaped leader delegates to the inner
     /// call so its cached status is preserved.
@@ -1648,7 +1749,7 @@ impl MacosChild {
                 // Leader is a zombie still pinning the group — sweep
                 // the surviving descendants, then the inner call
                 // reaps it.
-                self.kill_group();
+                self.sweep_group();
             }
         }
         let status = self.child.try_wait();
@@ -1681,9 +1782,9 @@ impl Drop for MacosChild {
     fn drop(&mut self) {
         // The group is killed whether or not the leader already exited:
         // descendants it spawned still hold the pgid and must not
-        // outlive the session. `kill_group` skips a reaped leader —
+        // outlive the session. `sweep_group` skips a reaped leader —
         // the freed pgid may have been recycled into another group.
-        self.kill_group();
+        self.sweep_group();
         match self.try_wait() {
             Ok(Some(_)) => {}
             _ => {
@@ -1831,7 +1932,10 @@ pub(super) async fn initial_exit_check(child: &mut tokio::process::Child) -> Spa
         {
             // Leader is a zombie pinning the group — descendants it
             // spawned still hold the pgid and must not outlive the
-            // session. The `try_wait` below then reaps the leader.
+            // session. Their parent links were already lost when the
+            // leader exited, so an ancestry scan cannot recover them
+            // here; the group signal is the only remaining reach. The
+            // `try_wait` below then reaps the leader.
             // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             let _ = unsafe { libc_kill(-(pid as i32), SIGKILL) };
         }

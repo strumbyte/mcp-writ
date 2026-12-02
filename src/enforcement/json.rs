@@ -475,6 +475,7 @@ fn write_mechanism(
                 f.member("netns", p.netns)?;
                 f.member("mountns", p.mountns)?;
                 f.member("pidns", p.pidns)?;
+                f.member("pidfd_open", p.pidfd_open)?;
                 f.member("id_map", p.id_map)?;
                 f.member("proc_mount", p.proc_mount)?;
                 f.member("tun", p.tun)?;

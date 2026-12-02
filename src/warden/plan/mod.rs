@@ -391,6 +391,8 @@ pub(super) fn base_limitations(policy: &Policy) -> Vec<String> {
          never as an access grant."
             .to_string(),
     ];
+    #[cfg(target_os = "linux")]
+    v.push("Pinned Linux launches require confirmed descendant teardown, including dry-run and sandbox-skip launches.".into());
     if policy
         .tools
         .iter()
@@ -492,11 +494,12 @@ pub(super) fn build_plan(
         limitations.push(
             "sandbox.require_lifetime_boundary (default on): supervised launches \
              refuse unless a kernel-enforced descendant-lifetime boundary is \
-             established — satisfied by a private cgroup v2 or the namespaced \
-             PID namespace on Linux and by the mandatory job object on Windows; \
+             established — on Linux a private cgroup v2, the namespaced launch \
+             route, or a verified single-workload guest PID namespace; on \
+             Windows the mandatory job object; \
              platforms with no such mechanism refuse. `=#false` is the explicit \
              waiver, and unsandboxed launches (dry-run/skip) are outside the \
-             flag's scope and run best-effort"
+             flag's scope."
                 .to_string(),
         );
     }
