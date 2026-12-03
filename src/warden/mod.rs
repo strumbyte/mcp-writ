@@ -404,7 +404,8 @@ mod windows_psec;
 mod windows_sandbox;
 
 pub use child::{
-    ChildProcess, ChildStdin, ChildStdout, NamespacedLaunchCtx, NaturalExit, RunningChild, StdChild,
+    ChildProcess, ChildStdin, ChildStdout, ExitObserved, NamespacedLaunchCtx, NaturalExit,
+    RunningChild, StdChild,
 };
 pub use plan::{SpawnAttempt, WardenReport};
 

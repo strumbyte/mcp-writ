@@ -235,6 +235,258 @@ async fn run_audit_lifecycle_brackets_session() {
     }
 }
 
+/// A workload that writes the moment it starts must not get its first
+/// relay record ahead of the session bracket: `session.started` and
+/// `server.connected` are queued before the relay begins to read.
+#[tokio::test]
+async fn relay_records_stay_inside_the_session_bracket() {
+    let argv: Vec<String> = if cfg!(windows) {
+        vec!["cmd".into(), "/c".into(), "echo not-json".into()]
+    } else {
+        vec!["sh".into(), "-c".into(), "echo not-json".into()]
+    };
+    // The ordering was a race, so one pass proves little: repeat it.
+    for round in 0..5 {
+        let dir = common::real_tempdir();
+        let policy = write_policy(&dir);
+        let audit_log = dir.path().join("audit.jsonl");
+        let mut args: Vec<String> = vec![
+            "--dry-run".into(),
+            "--policy".into(),
+            policy.to_string_lossy().into_owned(),
+            "--audit-log".into(),
+            audit_log.to_string_lossy().into_owned(),
+            "--".into(),
+        ];
+        args.extend(argv.iter().cloned());
+
+        let mut child = Command::new(bin())
+            .arg("run")
+            .args(&args)
+            .env_remove("MCP_WRIT_SKIP_SANDBOX")
+            .env("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn mcp-writ");
+        // The client stays connected: the workload's own exit ends the run.
+        let stdin = child.stdin.take().expect("stdin");
+        let out = timeout(Duration::from_secs(TIMEOUT_SECS), child.wait_with_output())
+            .await
+            .expect("run timed out")
+            .expect("wait mcp-writ");
+        drop(stdin);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "round {round} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let types = audit_event_types(&audit_log);
+        let index = |t: &str| {
+            type_index(&types, t)
+                .unwrap_or_else(|| panic!("round {round}: audit log missing {t}: {types:?}"))
+        };
+        let started = index("session.started");
+        let connected = index("server.connected");
+        let first_relay = types
+            .iter()
+            .position(|t| t.starts_with("mcp_message."))
+            .unwrap_or_else(|| {
+                panic!("round {round}: the workload's line must reach the relay: {types:?}")
+            });
+        assert!(
+            started < connected && connected < first_relay,
+            "round {round}: relay record ahead of the session bracket: {types:?}"
+        );
+    }
+}
+
+/// A workload whose leader exits while a child of its still holds the
+/// stdout pipe ended on its own. The relay can reach EOF only because the
+/// guard then ends that child, so the relay's end is not what closed the
+/// session: the disconnect names the child's exit, with the leader's code
+/// and no relay detail — whether the leader goes at once or after the guard
+/// has been waiting for a while.
+#[tokio::test]
+async fn leader_exit_with_a_stdout_holding_child_is_a_child_exit() {
+    let scripts: [&str; 2] = if cfg!(windows) {
+        [
+            r"start /b C:\Windows\System32\PING.EXE -n 60 127.0.0.1 & exit 3",
+            r"start /b C:\Windows\System32\PING.EXE -n 60 127.0.0.1 & C:\Windows\System32\PING.EXE -n 2 127.0.0.1 >NUL & exit 3",
+        ]
+    } else {
+        ["sleep 60 & exit 3", "sleep 60 & sleep 1; exit 3"]
+    };
+    for script in scripts {
+        let dir = common::real_tempdir();
+        let policy = write_policy(&dir);
+        let audit_log = dir.path().join("audit.jsonl");
+        let report = dir.path().join("report.json");
+        let mut child = Command::new(bin())
+            .arg("run")
+            .args(["--dry-run", "--policy"])
+            .arg(&policy)
+            .arg("--audit-log")
+            .arg(&audit_log)
+            .arg("--report")
+            .arg(&report)
+            .arg("--")
+            .args(if cfg!(windows) {
+                ["cmd", "/c"]
+            } else {
+                ["sh", "-c"]
+            })
+            .arg(script)
+            .env_remove("MCP_WRIT_SKIP_SANDBOX")
+            .env("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn mcp-writ");
+        // The client stays connected: the workload's own exit ends the run.
+        let stdin = child.stdin.take().expect("stdin");
+        let out = timeout(Duration::from_secs(TIMEOUT_SECS), child.wait_with_output())
+            .await
+            .expect("run timed out")
+            .expect("wait mcp-writ");
+        drop(stdin);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(3), "`{script}` stderr: {stderr}");
+
+        let disconnected = lifecycle_lines(&audit_log)
+            .into_iter()
+            .find(|l| l.contains("\"event_type\":\"server.disconnected\""))
+            .unwrap_or_else(|| panic!("`{script}`: no server.disconnected record"));
+        assert!(
+            disconnected.contains("reason=child_exited") && disconnected.contains("exit_code=3"),
+            "`{script}`: {disconnected}\nstderr: {stderr}"
+        );
+        let json = read_report(&report);
+        let result = member(json.value(), "result");
+        assert_eq!(member(result, "status").as_string_str().unwrap(), "exited");
+        assert_eq!(member(result, "exit_code").as_integer_str().unwrap(), "3");
+        assert_eq!(
+            member(result, "detail").as_raw_str(),
+            "null",
+            "`{script}`: the report must not blame the relay"
+        );
+    }
+}
+
+/// Whether the process has a SIGINT handler installed. Before that the
+/// signal would end the guard by its default disposition, with no
+/// teardown at all.
+#[cfg(target_os = "linux")]
+fn catches_sigint(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find_map(|line| u64::from_str_radix(line.strip_prefix("SigCgt:")?.trim(), 16).ok())
+        })
+        .is_some_and(|mask| mask & (1 << (libc::SIGINT - 1)) != 0)
+}
+
+/// Whether `pid` still names a process that can run. An entry that is gone,
+/// or that only records an exit nobody has collected yet (`Z`, or `X` while
+/// the kernel releases it), does not.
+#[cfg(target_os = "linux")]
+fn still_running(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| {
+            let (_, tail) = stat.rsplit_once(')')?;
+            Some(!matches!(tail.split_whitespace().next()?, "Z" | "X"))
+        })
+        .unwrap_or(false)
+}
+
+/// Interrupting a session whose leader has a child ends the whole tree,
+/// and says nothing else about it: a killed child that is merely waiting
+/// to be reaped must not be reported as a descendant that survived the
+/// teardown sweep.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn interrupted_session_reports_no_surviving_descendant() {
+    let dir = common::real_tempdir();
+    let policy = write_policy(&dir);
+    let audit_log = dir.path().join("audit.jsonl");
+    let pidfile = dir.path().join("workload-child.pid");
+    let mut child = Command::new(bin())
+        .arg("run")
+        .args(["--dry-run", "--policy"])
+        .arg(&policy)
+        .arg("--audit-log")
+        .arg(&audit_log)
+        .args(["--", "sh", "-c", "sleep 30 & echo $! > \"$1\"; wait", "sh"])
+        .arg(&pidfile)
+        .env_remove("MCP_WRIT_SKIP_SANDBOX")
+        .env("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mcp-writ");
+    let guard = child.id().expect("guard pid");
+    // The client stays connected: only the signal ends the run.
+    let stdin = child.stdin.take().expect("stdin");
+
+    // The workload's child is running and the guard can take the signal.
+    let mut workload_child = None;
+    for _ in 0..(TIMEOUT_SECS * 100) {
+        workload_child = std::fs::read_to_string(&pidfile)
+            .ok()
+            .and_then(|text| text.trim().parse::<u32>().ok());
+        if workload_child.is_some() && catches_sigint(guard) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let workload_child = workload_child.expect("the workload did not record its child");
+    assert!(
+        catches_sigint(guard),
+        "the guard never installed its SIGINT handler"
+    );
+    // SAFETY: `guard` is our own child and has not been waited for yet.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let sent = unsafe { libc::kill(guard as libc::pid_t, libc::SIGINT) };
+    assert_eq!(sent, 0, "SIGINT to the guard failed");
+
+    let out = timeout(Duration::from_secs(TIMEOUT_SECS), child.wait_with_output())
+        .await
+        .expect("run timed out")
+        .expect("wait mcp-writ");
+    drop(stdin);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(130), "stderr: {stderr}");
+
+    // The child was killed with the tree. Its table entry can outlive the
+    // guard as a zombie until whoever inherits it waits for it — and a
+    // container whose PID 1 never reaps keeps it for good — so the proof is
+    // that it no longer runs, not that the entry is gone.
+    let mut child_stopped = false;
+    for _ in 0..500 {
+        if !still_running(workload_child) {
+            child_stopped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        child_stopped,
+        "the workload's child {workload_child} outlived the interrupted session"
+    );
+    assert!(
+        !stderr.contains("captured descendant identity remains"),
+        "a killed child was reported as surviving the teardown sweep: {stderr}"
+    );
+}
+
 /// A refused policy load still brackets the audit stream —
 /// `guard.started` → `policy.error` → `guard.stopped` — under the same
 /// launch_id the failed report carries.

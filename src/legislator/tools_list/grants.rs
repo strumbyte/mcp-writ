@@ -60,12 +60,11 @@ pub(super) const SECRET_CARVE_MAX_GRANTS: usize = 4_096;
 /// Total new exact-file and directory-list grants across all roots. Windows
 /// keeps an ACL restore handle per object.
 /// Scanning an already granted runtime tree does not consume this budget.
-// A full Windows CPython installation can require over 17,000 objects.
-// Preserve that supported workload while bounding pinned ACL restore handles.
-#[cfg(windows)]
+// A full CPython installation with a server's virtual environment needs
+// about 18,000 objects on Windows and 14,000 in the Linux tool-cache layout;
+// Node.js with its `node_modules` needs about 11,000 there. Preserve those
+// supported workloads while bounding pinned ACL restore handles.
 pub(super) const DISCOVERY_MAX_GRANTS: usize = 32_768;
-#[cfg(not(windows))]
-pub(super) const DISCOVERY_MAX_GRANTS: usize = 8_192;
 
 /// The directories the probe walk grants for a discovery command — the
 /// executable's parent plus the parent of every path-valued argument

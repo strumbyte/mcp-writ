@@ -166,6 +166,42 @@ pub enum NaturalExit {
     SupervisionLost(&'static str),
 }
 
+/// Set by [`RunningChild::wait_for_natural_exit_observing`] as soon as that
+/// wait has seen the leader's own exit — before it ends the descendants that
+/// may still hold the workload's stdout. A caller racing the wait against
+/// the relay reads it to tell "the workload exited and the relay closed as
+/// the exit was being handled" from "the relay closed first".
+#[derive(Default)]
+pub struct ExitObserved {
+    seen: std::sync::atomic::AtomicBool,
+    /// Cuts the wait's pause between two exit probes short.
+    probe: tokio::sync::Notify,
+}
+
+impl ExitObserved {
+    pub fn get(&self) -> bool {
+        self.seen.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn set(&self) {
+        self.seen.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Have the wait probe the leader now rather than when its poll
+    /// interval ends. For the caller that found the leader exited while the
+    /// wait — the only one that reaps it — is still pausing between probes.
+    pub(crate) fn request_probe(&self) {
+        self.probe.notify_one();
+    }
+
+    /// The pause between two exit probes: `delay`, or until
+    /// [`Self::request_probe`] — a request made before the pause counts.
+    #[cfg(unix)]
+    pub(crate) async fn next_probe(&self, delay: std::time::Duration) {
+        let _ = tokio::time::timeout(delay, self.probe.notified()).await;
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn linux_inner_child_id(inner: &RunningChildInner) -> Option<u32> {
     match inner {
@@ -173,11 +209,10 @@ fn linux_inner_child_id(inner: &RunningChildInner) -> Option<u32> {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn linux_exited_unreaped(inner: &RunningChildInner) -> std::io::Result<bool> {
-    let Some(pid) = linux_inner_child_id(inner) else {
-        return Ok(false);
-    };
+/// The non-reaping exit probe behind [`RunningChild::exited_unreaped`],
+/// by pid — see that method for the `waitid` flags and the error contract.
+#[cfg(unix)]
+fn pid_exited_unreaped(pid: u32) -> std::io::Result<bool> {
     loop {
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -198,6 +233,84 @@ fn linux_exited_unreaped(inner: &RunningChildInner) -> std::io::Result<bool> {
         if e.raw_os_error() != Some(libc::EINTR) {
             return Err(e);
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_exited_unreaped(inner: &RunningChildInner) -> std::io::Result<bool> {
+    let Some(pid) = linux_inner_child_id(inner) else {
+        return Ok(false);
+    };
+    pid_exited_unreaped(pid)
+}
+
+/// Readiness of the leader's pidfd: ends the pause between two exit probes
+/// when the leader exits, so a leader whose descendants keep its stdout open
+/// is not noticed only at the next poll interval. It is a wake-up and nothing
+/// more — the `waitid` probe still decides, and nothing is reaped. Without a
+/// pidfd (a kernel before 5.3, no free descriptor) the timed poll remains.
+#[cfg(target_os = "linux")]
+pub(super) struct LeaderExitWake(Option<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>>);
+
+#[cfg(target_os = "linux")]
+impl LeaderExitWake {
+    pub(super) fn open(leader_pid: Option<u32>) -> Self {
+        Self(leader_pid.and_then(|pid| {
+            let fd = super::super::namespaced::open_pidfd(pid).ok()?;
+            tokio::io::unix::AsyncFd::with_interest(fd, tokio::io::Interest::READABLE).ok()
+        }))
+    }
+
+    #[cfg(test)]
+    pub(super) fn armed(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// Resolves once, when the kernel reports the leader's exit. Pending
+    /// from then on and when there is no pidfd.
+    pub(super) async fn exited(&mut self) {
+        if let Some(fd) = &self.0 {
+            let _ = fd.readable().await;
+            // The pidfd of an exited process stays readable: disarm, so a
+            // probe that does not see the exit yet falls back to the timer
+            // instead of spinning.
+            self.0 = None;
+            return;
+        }
+        std::future::pending().await
+    }
+}
+
+/// Where the leader has no pidfd — Unix other than Linux — Tokio's `SIGCHLD`
+/// stream ends the pause between two exit probes instead. Tokio installs
+/// that handler itself when it spawns a child there, so listening adds a
+/// receiver and no handler. The signal says only that some child of this
+/// process changed state: the `waitid` probe still decides, and nothing is
+/// reaped. Without the stream the timed poll remains.
+#[cfg(all(unix, not(target_os = "linux")))]
+pub(super) struct ChildExitSignal(Option<tokio::signal::unix::Signal>);
+
+#[cfg(all(unix, not(target_os = "linux")))]
+impl ChildExitSignal {
+    pub(super) fn open() -> Self {
+        Self(tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child()).ok())
+    }
+
+    #[cfg(test)]
+    pub(super) fn armed(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// Resolves at each `SIGCHLD` delivered since the last one it reported.
+    /// Pending without a stream, and once the stream has ended.
+    pub(super) async fn signalled(&mut self) {
+        if let Some(signal) = &mut self.0 {
+            if signal.recv().await.is_some() {
+                return;
+            }
+            self.0 = None;
+        }
+        std::future::pending().await
     }
 }
 
@@ -226,17 +339,26 @@ async fn linux_sweep_group_after_exit(
     reaped: bool,
     lifetime_cgroup: &Option<LifetimeCgroup>,
     sweep_coordinator: &DescendantSweepCoordinator,
+    exit_observed: &ExitObserved,
 ) {
     let mut delay = std::time::Duration::from_millis(5);
+    // Armed before the first probe: an exit after a probe always wakes it.
+    let mut exit_wake = LeaderExitWake::open(linux_inner_child_id(inner));
     loop {
         match linux_exited_unreaped(inner) {
             Ok(true) => break,
             Ok(false) => {}
             Err(_) => return,
         }
-        tokio::time::sleep(delay).await;
+        tokio::select! {
+            () = exit_observed.next_probe(delay) => {}
+            () = exit_wake.exited() => {}
+        }
         delay = (delay * 2).min(std::time::Duration::from_millis(250));
     }
+    // Publish before the sweep: killing the descendants is what lets the
+    // relay reach EOF, and that EOF must not read as the relay closing first.
+    exit_observed.set();
     linux_start_descendant_sweep(inner, pgid, reaped, lifetime_cgroup, sweep_coordinator)
         .wait_async()
         .await;
@@ -253,10 +375,18 @@ async fn linux_wait_inner_natural_fields(
     reaped: &mut bool,
     lifetime_cgroup: &Option<LifetimeCgroup>,
     sweep_coordinator: &DescendantSweepCoordinator,
+    exit_observed: &ExitObserved,
 ) -> std::io::Result<std::process::ExitStatus> {
     if !*reaped {
-        linux_sweep_group_after_exit(inner, pgid, *reaped, lifetime_cgroup, sweep_coordinator)
-            .await;
+        linux_sweep_group_after_exit(
+            inner,
+            pgid,
+            *reaped,
+            lifetime_cgroup,
+            sweep_coordinator,
+            exit_observed,
+        )
+        .await;
     }
     match inner {
         RunningChildInner::Tokio(child) => child.wait().await,
@@ -356,25 +486,26 @@ impl RunningChild {
         let Some(pid) = self.id() else {
             return Ok(false);
         };
-        loop {
-            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-            let ret = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    pid as libc::id_t,
-                    &mut info,
-                    libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
-                )
-            };
-            if ret == 0 {
-                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-                return Ok(unsafe { info.si_pid() } == pid as libc::pid_t);
+        pid_exited_unreaped(pid)
+    }
+
+    /// "Has the leader exited?" for a caller that cannot borrow the child
+    /// because a wait future holds it — the wait loop asks it when the relay
+    /// ends before [`ExitObserved`] is set. The pid is only probed while
+    /// that flag is unset, i.e. before the wait reaps the leader and frees
+    /// the pid. Unix only: elsewhere the probe answers `false` and the
+    /// flag alone decides.
+    pub(crate) fn leader_exit_probe(&self) -> impl Fn() -> bool + Send + use<> {
+        #[cfg(unix)]
+        let pid = if self.reaped { None } else { self.id() };
+        move || {
+            #[cfg(unix)]
+            {
+                pid.is_some_and(|pid| matches!(pid_exited_unreaped(pid), Ok(true)))
             }
-            let e = std::io::Error::last_os_error();
-            if e.raw_os_error() != Some(libc::EINTR) {
-                return Err(e);
+            #[cfg(not(unix))]
+            {
+                false
             }
         }
     }
@@ -600,9 +731,24 @@ impl RunningChild {
     /// `NaturalExit::SupervisionLost` so the caller kills the tree
     /// rather than leave it without an egress enforcement point.
     pub async fn wait_for_natural_exit(&mut self) -> NaturalExit {
-        let result = self.wait_for_leader_exit().await;
+        let exit_observed = ExitObserved::default();
+        self.wait_for_natural_exit_observing(&exit_observed).await
+    }
+
+    /// [`Self::wait_for_natural_exit`] for a caller that races this wait
+    /// against the relay. `exit_observed` is set once the leader's own exit
+    /// has been seen, which is before the teardown below it: ending the
+    /// descendants closes the workload's stdout, so the relay can finish
+    /// while this future is still collecting them.
+    pub async fn wait_for_natural_exit_observing(
+        &mut self,
+        exit_observed: &ExitObserved,
+    ) -> NaturalExit {
+        let result = self.wait_for_leader_exit(exit_observed).await;
         #[cfg(unix)]
         if let NaturalExit::Exited(Ok(_)) = result {
+            // Also covers a leader whose exit no pre-reap probe reported.
+            exit_observed.set();
             self.reaped = true;
             self.finish_session_stdout();
             #[cfg(target_os = "linux")]
@@ -613,7 +759,7 @@ impl RunningChild {
         result
     }
 
-    async fn wait_for_leader_exit(&mut self) -> NaturalExit {
+    async fn wait_for_leader_exit(&mut self, exit_observed: &ExitObserved) -> NaturalExit {
         // Namespaced launches poll the egress proxy alongside the
         // leader's exit — the proxy poll wraps the entire wait
         // (including the WNOWAIT sweep), so a dead proxy is observed
@@ -643,6 +789,7 @@ impl RunningChild {
                     &mut self.reaped,
                     &self.lifetime_cgroup,
                     &self.sweep_coordinator,
+                    exit_observed,
                 )
                 .await;
                 return NaturalExit::Exited(status);
@@ -655,6 +802,7 @@ impl RunningChild {
                         &mut self.reaped,
                         &self.lifetime_cgroup,
                         &self.sweep_coordinator,
+                        exit_observed,
                     ) => NsWait::Status(status),
                     _ = &mut ns.proxy => NsWait::Lost,
                 }
@@ -676,6 +824,7 @@ impl RunningChild {
                             &mut self.reaped,
                             &self.lifetime_cgroup,
                             &self.sweep_coordinator,
+                            exit_observed,
                         )
                         .await;
                         return NaturalExit::Exited(status);
@@ -700,32 +849,42 @@ impl RunningChild {
                 self.reaped,
                 &self.lifetime_cgroup,
                 &self.sweep_coordinator,
+                exit_observed,
             )
             .await;
         }
         #[cfg(all(unix, not(target_os = "linux")))]
         if !self.reaped {
-            self.sweep_group_after_exit().await;
+            self.sweep_group_after_exit(exit_observed).await;
         }
         let status = match &mut self.inner {
             RunningChildInner::Tokio(child) => child.wait().await,
             #[cfg(target_os = "windows")]
             RunningChildInner::Windows(child) => {
                 let c = child.clone();
-                match tokio::task::spawn_blocking(super::super::cleanup_executor::owned_work(
-                    move || {
-                        let status = c.wait()?;
+                let exited = tokio::task::spawn_blocking(
+                    super::super::cleanup_executor::owned_work(move || c.wait()),
+                )
+                .await
+                .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
+                match exited {
+                    Ok(status) => {
+                        // Publish before the Job is finished: ending the
+                        // descendants is what lets the relay reach EOF, and
+                        // that EOF must not read as the relay closing first.
+                        exit_observed.set();
+                        let c = child.clone();
                         // Descendants may still hold the workload's stdout.
                         // Terminating them lets the relay read buffered bytes to
                         // EOF while preserving the leader's own exit code.
-                        c.finish_job().map_err(std::io::Error::other)?;
-                        Ok(status)
-                    },
-                ))
-                .await
-                {
-                    Ok(status) => status,
-                    Err(e) => Err(std::io::Error::other(e.to_string())),
+                        tokio::task::spawn_blocking(super::super::cleanup_executor::owned_work(
+                            move || c.finish_job().map_err(std::io::Error::other),
+                        ))
+                        .await
+                        .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())))
+                        .map(|()| status)
+                    }
+                    Err(e) => Err(e),
                 }
             }
         };
@@ -770,17 +929,26 @@ impl RunningChild {
     /// state machine. The sweep itself still runs on the coordinated
     /// detached worker; cancelling this future abandons only the join.
     #[cfg(all(unix, not(target_os = "linux")))]
-    async fn sweep_group_after_exit(&self) {
+    async fn sweep_group_after_exit(&self, exit_observed: &ExitObserved) {
         let mut delay = std::time::Duration::from_millis(5);
+        // Listening before the first probe: an exit after a probe always
+        // signals.
+        let mut child_signal = ChildExitSignal::open();
         loop {
             match self.exited_unreaped() {
                 Ok(true) => break,
                 Ok(false) => {}
                 Err(_) => return,
             }
-            tokio::time::sleep(delay).await;
+            tokio::select! {
+                () = exit_observed.next_probe(delay) => {}
+                () = child_signal.signalled() => {}
+            }
             delay = (delay * 2).min(std::time::Duration::from_millis(250));
         }
+        // Publish before the sweep: killing the descendants is what lets the
+        // relay reach EOF, and that EOF must not read as the relay closing first.
+        exit_observed.set();
         // This is an async wait path: join the coordinated worker
         // through the watch channel rather than blocking a Tokio
         // runtime worker on the condvar. Cancelling this future

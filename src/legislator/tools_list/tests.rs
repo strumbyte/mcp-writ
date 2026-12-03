@@ -219,8 +219,17 @@ async fn discovery_releases_its_appcontainer_profile_before_exit() {
     let packages = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("Packages");
     let prefix = format!("mcp-writ-{stem}_exe-");
     let registered = || -> std::collections::BTreeSet<String> {
-        std::fs::read_dir(&packages)
-            .unwrap()
+        let entries = match std::fs::read_dir(&packages) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return std::collections::BTreeSet::new();
+            }
+            Err(error) => panic!(
+                "failed to read the AppContainer package directory {}: {error}",
+                packages.display()
+            ),
+        };
+        entries
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .filter(|name| name.starts_with(&prefix))
             .collect()
@@ -352,7 +361,7 @@ fn large_clean_dependency_tree_retains_exact_grants() {
     // systems that emit them. Refusing one more file must be transactional.
     let other = tempfile::tempdir().unwrap();
     let other = other.path().canonicalize().unwrap();
-    let listing_grants = if cfg!(any(windows, target_os = "linux")) {
+    let listing_grants = if cfg!(any(windows, target_os = "linux", target_os = "macos")) {
         2
     } else {
         0

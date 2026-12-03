@@ -85,8 +85,6 @@ impl<'a> PreparedLaunch<'a> {
             .with_fail_on(self.fail_on)
             .with_max_frame_bytes(self.max_frame_bytes);
         let call_tally = auditor.call_tally();
-        let auditor_handle =
-            tokio::spawn(async move { auditor.run(child_stdin, child_stdout).await });
 
         // Observations only the launch path can take: the pre-spawn identity
         // checks (Build phase — inserted ahead of the spawn-phase entries)
@@ -276,6 +274,12 @@ impl<'a> PreparedLaunch<'a> {
             .to_json(),
         );
         self.fail.audit_logger.log(event);
+
+        // The relay starts only after both opening records are queued: a
+        // workload that writes at once must not get its first
+        // `mcp_message.*` record ahead of the bracket that contains it.
+        let auditor_handle =
+            tokio::spawn(async move { auditor.run(child_stdin, child_stdout).await });
 
         Ok(Launched {
             child,

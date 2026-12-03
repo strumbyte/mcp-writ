@@ -38,7 +38,7 @@ use reap::{capture_frozen_descendants, kill_process_identities};
 
 pub(crate) use running::DescendantCleanupState;
 pub(in crate::warden) use running::RunningChildInner;
-pub use running::{NamespacedLaunchCtx, NaturalExit, RunningChild};
+pub use running::{ExitObserved, NamespacedLaunchCtx, NaturalExit, RunningChild};
 #[cfg(target_os = "linux")]
 pub(crate) use running::{NamespacedReportSource, NamespacedRuntime};
 

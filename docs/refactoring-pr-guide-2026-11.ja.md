@@ -516,8 +516,8 @@ M8は製品性能M1〜M7と別集計にする。空の専用`CARGO_TARGET_DIR`�
 - [x] spawn境界の直前再検証とpin保持を実行経路へ結び付ける。型名で検証済みと呼ぶだけで確認を省略せず、Windowsではspawn後も必要な期間pinを保持する。
 - [x] 共通の失敗report生成とcleanupを集約する。監査失敗、report書込失敗、stdio取得失敗のときに、既に起動した子を成功状態で残したり、二重にwait／releaseしたりしない。report書込の完了条件は**最終publication**に限定する: 起動直後の`write_guest_report`はhostが早期状態を読むbest-effort snapshotで、rename失敗はそのsnapshotが公開されなかったことを示すだけであり、最終report不在を意味しない。sessionはpinを所有する`wait_for_session_shutdown`へ進み、`ReportTarget::finish`が最終reportを公開できる。`finish`は最終reportのwrite失敗時にexit codeを1へ引き上げ、renameしない直接write経路で成功を返さない。launch error経路では`into_report`の失敗reportを`write_guest_report`できなくても`launch_failed_exit`が非零終了し、host側はreport不在＋非零を失敗として扱う。
 - [ ] Linux内部helperがruntimeのworker生成前に単一スレッドで起動する順序、hostとcontainer PID1のsignal処理差、ACL復元・Job／cgroup・ハンドル寿命を維持する。プロセス管理方式とsandbox選択アルゴリズムは変更しない。（本ブランチはUnixの子孫回収方式も変更した。対象OSでの検証状況は下記に記す。）
-- [ ] 段階表の失敗箇所を代表ケースで発生させ、旧新で外部結果と残存物を比較する。RF-T02の有効なprobeと子孫回収検証を使い、単にcargoの成功件数で保証しない。auditor relay起動失敗と実際のstdio取得失敗をRF-T06で誘発する。現時点では両方とも未検証（レビュー確認のみ）。
-- [ ] 共通経路を使う変更対象backendの実機結果を揃える。未検証backendを残したまま共有経路の移行完了としない。変更対象はcontainer、Windows Sandbox、WSLC、Kata、Apple container、Hyper-V等のtest matrixで確認する。修正後のLinux AArch64、macOS native、Apple container VMの実機結果は未確認。
+- [ ] 段階表の失敗箇所を代表ケースで発生させ、旧新で外部結果と残存物を比較する。RF-T02の有効なprobeと子孫回収検証を使い、単にcargoの成功件数で保証しない。auditor relay起動失敗と実際のstdio取得失敗をRF-T06で誘発する。現時点では両方とも未検証（レビュー確認のみ）。12月2日のRound 2で、Windows x86-64の17ケースとLinux x86-64の25ケースを親版 `7e258dd` と比較した（下記）。macOSでの比較は未実施。
+- [ ] 共通経路を使う変更対象backendの実機結果を揃える。未検証backendを残したまま共有経路の移行完了としない。変更対象はcontainer、Windows Sandbox、WSLC、Kata、Apple container、Hyper-V等のtest matrixで確認する。修正後のmacOS native、Apple container VMの実機結果は未確認。Linux AArch64では、`50f0389` のCI（実機）の成功は最終修正前のコミットの結果で、Round 2の仮想マシン確認も `server.disconnected` の `reason` 修正とLinux終了検出修正を入れる前のツリーだった。これらを入れた最終ツリーはAArch64で実行していない（下記）。
 
 **レビュー指摘修正後の検証（2026-12-02更新）**
 
@@ -541,11 +541,34 @@ Linuxの `namespaced-run` では、通常起動の条件を維持するため、
 - Windowsの `windows_probe_e2e` は22/22成功。WSLC 3.0.5.0ではcgroupfsが読み取り専用で、新しいPID名前空間も作成できず、当初の前提検査とguest起動は失敗した。修正後の `product::wslc_product_run_image` は必須ゲート下で成功した。MCPの初期化、ツール一覧取得、ファイル読み取り、終了コード0を確認し、guest reportの `process_lifetime` に専用PID名前空間が `verified` として記録された。ホスト側は停止済みのものを含むWSLCの一覧でコンテナの削除を確認した。
 - 前回の追加レビュー（24件）後のWSLC実機検証は `MCP_WRIT_REQUIRE_WSLC_TESTS=1` で26/26成功（WSLC試験17件・共通KDL試験9件、180.82秒）。停止済みコンテナを完全IDと名前でそれぞれ検索でき、削除後は両方の検索結果が空になることを確認した。外部SIGINTで同じ起動IDのコンテナを停止して回収する試験も成功した。子の自然終了時に最後の応答と監査記録を書き終える回帰試験を含む `mcp_wire_e2e` はWindows・WSLで各66/66成功した。
 - Linux用PATHとLinuxファイルシステム上のfixtureを使ったWSLの必須ゲート試験は、`workload_hash_e2e` 15、`plan_report_e2e` 37、`integration` 21、`protocol_versions` 15、`mcp_wire_e2e` 65、`tool_enforcement_e2e` 41、`environment_e2e` 16の計210件が成功した。WindowsのGo fixtureは3件、直接・sandbox経由でMCP 2 revisionを試した4ケースも成功した。
-- 修正後のLinux AArch64、macOS・Apple VMの実機結果は未確認。Hyper-V検証スクリプトの空き40 GiB要件はCargo出力先とTEMPのドライブに適用される。今回は両方をDドライブに置いた。auditor開始失敗とstdio取得失敗の故障注入はRF-T06に残す。
+- 修正後のmacOS・Apple VMの実機結果は未確認。Linux AArch64は下記のRound 2に記す。Hyper-V検証スクリプトの空き40 GiB要件はCargo出力先とTEMPのドライブに適用される。今回は両方をDドライブに置いた。auditor開始失敗とstdio取得失敗の故障注入はRF-T06に残す。
 - 検証後、Windows Dockerのプロジェクト中間イメージ9件と未起動のビルドコンテナ1件、Ubuntu Dockerのイメージ17件（今回取得したベース4件を含む）とビルドキャッシュ311件、WSLCの試験用イメージ15件を削除した。Docker DesktopのLinuxエンジンは0件。元のWindowsエンジンへの復帰と、既存の共有Windows Server Core 1件・WSLCのUbuntu 3件の保持を確認した。追加レビュー後の再検証で作成したWSLCイメージ3件も削除した。
 - Linuxでは、ピン付きの非サンドボックス起動をホストで拒否し、読み取り専用cgroupを使うguest PID 1では検証済みの実行ファイルを起動できた。子孫の終了を証明できないUnix経路では、親終了時点でパイプに残った応答を読み切り、子孫が書込端を保持していても終了できることを実パイプで確認した。
-- discoveryで新規に付与する権限数を全ルートの合計で制限した（Windows 32,768件、他のOS 8,192件）。Windowsの実CPythonを使うハッシュ検証は通常のfixtureで成功し、同じfixtureに32,769ファイルを追加すると、権限数超過を報告して起動前に終了コード1を返した。
+- discoveryで新規に付与する権限数を全ルートの合計で制限した（全OSで32,768件。Windows以外は当初8,192件で、12月2日のRound 2で統一した）。Windowsの実CPythonを使うハッシュ検証は通常のfixtureで成功し、同じfixtureに32,769ファイルを追加すると、権限数超過を報告して起動前に終了コード1を返した。
 - Hyper-V実機で、許可プロセスの接続とacceptに成功した同じゲスト内のTCP宛先に対し、AppContainer内の親・子はともにOSエラー10013となった。起動ID・ポート・許可時の結果を同じ試験の記録に保存した（RF-T02）。
+
+**Round 2の検証（2026-12-02）**
+
+対象は `50ff4e8` と未コミットの作業ツリー。記録は `.local/refactoring/RF09/round2-20261202/round2-results.ja.md` にある。
+
+- マージ済み `50f0389` のCIは、Linux tests（x86-64、AArch64実機）、CI、Container tests、Go MCP runtime compatibilityが成功し、Platform tests（macOS・Windows）とMCP server verification（3 OS）が失敗した。
+  - Linux・macOSの実サーバー試験6件は、標準的なNode・CPythonの導入先がdiscoveryの権限数上限（8,192件）を超えたことが原因だった。上限を全OSで32,768件に統一した。WSLにCIと同じ導入先を作り、修正前は11成功／6失敗、修正後は16成功／1失敗を確認した。残る `filesystem_stages` stage3は親版 `7e258dd` でも失敗する。
+  - Windows単体のJob回収試験2件は、昇格環境で `SeDebugPrivilege` が有効なために失敗した。Hyper-V分離コンテナとWindows Sandboxのゲストで再現した。試験を子プロセスへ隔離して特権を外す修正後は、Windows Sandboxの同じ条件で2件とも成功した。
+  - macOS単体1件は試験の期待値を修正した（macOSでは未実行）。Windows単体 `discovery_starts_protected_windows_powershell` と実サーバー `git_stages` stage5の原因は未特定で、CIの再実行が必要。
+- 段階表の代表ケースを親版と比較した。Windows x86-64の17ケースは終了コードと残存物がすべて一致した。Linux x86-64の25ケースは、意図して拒否に変えたピン付きdry-runのホスト起動（終了コード0 → 1）を除いて一致した。
+  - 新版では、起動直後に出力するワークロードの `mcp_message.*` が `session.started` より前に記録されることがあった（Linuxで20回中5回）。Auditorリレーの起動を `session.started`・`server.connected` の記録後へ移し、回帰試験を追加した。修正後はLinuxの3ケース各20回、Windowsの3ケース各10回とも0回だった。
+  - 新版のLinuxでは、リーダーに生きた子孫があるセッションを止めると、回収確認の警告 `captured descendant identity remains present or unreadable after the teardown sweep` が出た（サンドボックス付きセッションのSIGINT停止で10回中9回、旧版は0回、残存プロセスはどちらも0）。SIGKILL後の子孫は、ガードが回収するまでゾンビとして `/proc` に残り、回収確認はこれを生存と判定していた。Linuxでは、スレッドが残っていないゾンビを終了済みと判定するように修正し、単体3件と結合1件の回帰試験を追加した。修正後は、SIGINT停止の4ケース各20回（無負荷とCPU負荷下）と段階表の同じケース10回とも0回だった。macOSの判定は変えていない。
+  - 新版では、ワークロードが自分で終了したセッションの `server.disconnected` の `reason` が、常に `auditor_closed` になっていた。旧版の値は実行ごとに変わり、多くは `child_exited` だった（Linuxで、クライアントの切断後に終了するワークロードは20回中17〜18回、4秒後に終了するdry-runのワークロードは10回中5回）。新版の自然終了待ちは、リーダーの終了を確認した後、子孫の回収を終えてから戻る。その前に、パイプが閉じてリレーが終わっていた。自然終了待ちがリーダーの終了を確認した時点で印を付け、待機中に終わったリレーは、リーダーが終了済みならワークロードの終了として扱うように修正した。待機の開始前に終わっていたリレーは、従来どおり `auditor_closed` とする。単体6件（うち3件はUnixのみ）と結合1件の回帰試験を追加した。修正後のLinux x86-64では、旧版が `child_exited` を記録した13ケースの計220回がすべて `child_exited` で、すぐ終了する3ケースは旧新とも `auditor_closed` だった。Windowsは8ケース各10回で旧版と一致した。macOSとLinux AArch64では実行していない。
+  - 新版のLinuxでは、dry-runで子孫がstdoutを持ったままリーダーが終了すると、旧版より終了が遅かった（`mcp-writ run` 全体の中央値で、0.3秒後に終了する場合は385 → 409〜432 ms、1.2秒後に終了する場合は1281 → 1415 ms）。新版はリーダーの終了を定期確認（間隔は最大250 ms）で検出し、子孫がパイプを持っている間は、確認を早めるものがなかった。Linuxでは、リーダーのpidfdが終了を知らせた時点で確認するように修正した。終了の判定は従来の確認のままで、pidfdを使えない環境では定期確認だけになる。単体試験2件を追加した（1件はUnix共通、1件はLinuxのみ）。修正後のLinux x86-64は旧版と同じ速さになった（同じ2ケースの中央値は、旧版390・1289 ms、修正前432・1440 ms、修正後386・1291 ms）。サンドボックス付きのセッションと、子孫を残さない終了には、もともと差がない。macOSなど、Linux以外のUnixの自然終了待ちには、SIGCHLDの通知で確認する処理を入れた。tokioがそれらのOSで子プロセスの起動時に登録するハンドラの通知を受けるだけで、新しいシグナルハンドラは増えない。この処理はmacOSで実行していない。WSLでのクロスClippyで型検査だけを行った。macOSに同じ遅れがあったかどうかも計測していない。
+  - ホストやWSLに負荷がある状態では、`reason` の修正後も、自分で終了したワークロードが `auditor_closed` と記録されることがあった（4つの計測の合計で、pidfdの修正前は1,110回中7回、修正後は1,110回中8回。旧版は360回中32回）。旧版にもある競合で、回数は旧版より少ない。pidfdの修正の前後で差は見られない。これ以上減らすかは未決。
+  - hostの `mcp-writ run` はSIGTERMを処理せず、`mcp-secure-runner` はhostでもnamespaceのPID 1でも子へ転送する。この差は旧新で同じだった。
+- Windows x86-64の最終ツリーでは、`cargo fmt`、Clippy、rustdoc、doctestが成功した。単体は2705件成功／1件失敗（この機械のAppData ACLに起因する既知の失敗）、構造試験は52件、結合27ターゲットは533件が成功した。Windows isolationは24/24、WSLCは26/26、Hyper-Vは17/17、Windows Sandboxの必須VM試験は32/32成功した（製品起動3回のRPCのp95は11.868、9.208、11.936 ms）。
+  - Hyper-Vの最初の実行は、離脱を許さないWindows Jobの中から起動したため、ホストのディレクトリを保護する2件が起動前に拒否された（仕様どおり）。Jobの外から再実行して17/17となった。
+  - ここに挙げた結果は、Linuxの終了検出の修正まで入れたツリーで取り直した。それより前のツリーでの結果は、追加した試験の分（単体3件、結合1件）を除いて同じだった（停止時の警告を修正した後の結合の1回目だけ、`denial_audit_e2e` の1件が試験用のポートを選べずに失敗し、再実行では成功した）。macOS向けの通知を入れた後は、バックエンド4種以外を取り直し、同じ結果だった（このときも結合の1回目に同じ1件が同じ理由で失敗し、その対象だけの再実行では11件とも成功した）。
+- WSL2 Ubuntu x86-64の最終ツリーでは、`cargo fmt`、Clippy、rustdoc、doctest、`linux_mechanism_e2e` 23/23、OCI 68/68、Kata VM 14/14が成功した。単体は2969件成功／3件失敗、結合26ターゲットは566件成功／5件失敗だった。macOS向けの通知を入れた後は、OCIとKata VM以外を取り直し、同じ結果だった。失敗8件はいずれもunotifyの `process_vm_readv` で、親版でも同じ8件が失敗する。このWSLカーネル（6.18.58.1）固有で、原因は未特定。
+- Linux AArch64は、QEMUの仮想マシン（Ubuntu 24.04.5、kernel 6.8）で確認した。単体2965件が成功し、結合26ターゲットは569件成功／1件失敗だった。失敗は `unotify_e2e::sigterm_terminates_supervised_child` で、エミュレーション下ではSIGTERMハンドラの設置（0.83〜0.89秒）が試験の固定待ち800 msを超える。設置後のSIGTERMは10回とも終了コード143だった。実機の結果ではない。この結果は `reason` と終了検出の修正を入れる前のツリーのもので、修正後のツリーはLinux AArch64で実行していない（macOS上の仮想マシンで確認する）。
+- `aarch64-apple-darwin`・`x86_64-apple-darwin`・`aarch64-unknown-linux-gnu` のクロスClippyは成功した。macOS nativeとApple container VMは未実行。M5の性能比較は再計測していない。
+- RF09で追加したdiscovery用プロセスのイメージ検証は、WindowsコンテナとWindows Sandboxのゲスト内でOSエラー31になる。ホストでは発生しない。扱いは未決。
 
 **検証・計測:** T-BASE、T-LAUNCH、T-REPORT、T-AUDIT、T-PROTOCOL。native Linux x86-64／AArch64、Windows、macOSと変更対象backend、Go fixtureの互換性を確認する。M5で準備・初回応答・停止・残存リソースを比較する。
 
