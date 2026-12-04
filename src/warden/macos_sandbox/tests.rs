@@ -445,6 +445,60 @@ fn test_sbpl_exec_map_dirs_emit() {
 }
 
 #[test]
+fn test_collapsed_tree_exec_maps_only_the_code_root_intersection() {
+    // A collapsed scan tree overlapping a code root must not exec-map
+    // the whole tree: only the intersection is a code source. A code
+    // root inside the tree intersects as just that root; a tree inside
+    // the code root intersects in full.
+    let mut policy = crate::policy::Policy::default();
+    policy.fs.read_only = vec!["/opt/scanned".to_string()];
+    let mut discovery = super::super::DiscoveryGrants::default();
+    discovery.collapsed.insert(PathBuf::from("/opt/scanned"));
+    let maps = [PathBuf::from("/opt/scanned/lib")];
+    let (sbpl, _) = sbpl_profile_for_spawn(
+        &policy,
+        "/private/tmp/mcp-writ-unused",
+        EgressProfile::Native,
+        &maps,
+        Some(&discovery),
+    )
+    .unwrap();
+    assert!(
+        sbpl.contains("(allow file-read* (subpath \"/opt/scanned\"))"),
+        "the collapsed tree keeps its recursive read: {sbpl}"
+    );
+    assert!(
+        sbpl.contains("(allow file-map-executable (subpath \"/opt/scanned/lib\"))"),
+        "the intersection is the exec-mapped scope: {sbpl}"
+    );
+    assert!(
+        !sbpl.contains("file-map-executable (subpath \"/opt/scanned\")"),
+        "the whole tree must not become executable-mapped: {sbpl}"
+    );
+
+    // Full containment the other way: the collapsed tree inside the
+    // code root maps as a whole — the intersection *is* the tree.
+    let mut discovery = super::super::DiscoveryGrants::default();
+    discovery
+        .collapsed
+        .insert(PathBuf::from("/opt/scanned/lib"));
+    policy.fs.read_only = vec!["/opt/scanned/lib".to_string()];
+    let maps = [PathBuf::from("/opt/scanned")];
+    let (sbpl, _) = sbpl_profile_for_spawn(
+        &policy,
+        "/private/tmp/mcp-writ-unused",
+        EgressProfile::Native,
+        &maps,
+        Some(&discovery),
+    )
+    .unwrap();
+    assert!(
+        sbpl.contains("(allow file-map-executable (subpath \"/opt/scanned/lib\"))"),
+        "a tree inside the code root keeps full-subtree mapping: {sbpl}"
+    );
+}
+
+#[test]
 fn test_exec_map_dir_denied_overlap_rejected() {
     // A derived/staged dir that canonicalizes into a denied subtree
     // must not reopen it — the same guard policy paths get.
@@ -1382,8 +1436,11 @@ fn discovery_lists_only_scanned_directories_and_transports_large_profiles_by_fil
     let root = PathBuf::from("/opt/discovery-fixture").join("m".repeat(180));
     let mut discovery = super::super::DiscoveryGrants::default();
     discovery.directories.insert(root.clone());
+    // The file count keeps the generated profile inside the seatbelt
+    // compiler ceiling the builder now enforces — anything past it is
+    // not a transportable profile at all but a guaranteed hang.
     let mut policy = crate::policy::Policy::default();
-    for i in 0..6_000 {
+    for i in 0..1_500 {
         let file = root.join(format!("module_{i:04}.py"));
         policy.fs.read_only.push(file.to_str().unwrap().to_owned());
         discovery.files.insert(file);
@@ -1434,10 +1491,14 @@ fn discovery_lists_only_scanned_directories_and_transports_large_profiles_by_fil
     let (file_flag, file) = temp.profile_argument(profile.clone(), true).unwrap();
     let new_bytes = argv_bytes(file_flag, &file);
     assert_eq!((inline_flag, file_flag), ("-p", "-f"));
-    assert!(old_bytes > 1024 * 1024);
+    // Inline transport puts the entire profile text on the command
+    // line — a quarter of a megabyte here — while the staged file keeps
+    // the whole argv in the low single-digit KB no matter how large the
+    // profile grows.
+    assert!(old_bytes > 256 * 1024);
     assert!(new_bytes < 4096);
     eprintln!(
-        "6000 files, complete argv including NUL: old={old_bytes}, staged={new_bytes}, staged profile={} bytes",
+        "1500 files, complete argv including NUL: old={old_bytes}, staged={new_bytes}, staged profile={} bytes",
         profile.len()
     );
     assert_eq!(

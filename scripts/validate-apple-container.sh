@@ -82,13 +82,26 @@ rustc --version >/dev/null 2>&1 || fail "rustc is not on PATH (probe compile)"
 commit=$(git -C "$repo" rev-parse HEAD 2>/dev/null || echo unknown)
 
 # ── disk headroom (AGENTS.md): <40 GiB → cargo clean, then still fail ──
+# The 40 GiB floor is the conservative post-incident margin; the run
+# itself consumes a cargo rebuild plus the VM images (single-digit GiB).
+# MCP_WRIT_MIN_FREE_KB overrides the floor for a host the operator has
+# sized by hand — the cargo-clean-first ordering is unchanged either way.
+min_free_kb=${MCP_WRIT_MIN_FREE_KB:-41943040}
+# A non-numeric override must not silently disable the gate — `[ -lt ]`
+# with a non-integer operand errors out of both comparisons below,
+# which reads as "enough space" and skips even the cargo clean.
+case "$min_free_kb" in
+    ''|*[!0-9]*)
+        fail "MCP_WRIT_MIN_FREE_KB must be a decimal integer in KiB (e.g. 8388608), got '$min_free_kb'"
+        ;;
+esac
 target_dir=$(cargo metadata --locked --no-deps --format-version 1 2>/dev/null \
     | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
 low_space=false
 for d in "$target_dir" "$work"; do
     [ -n "$d" ] || continue
     avail=$(df -k "$d" 2>/dev/null | tail -1 | awk '{print $4}' | tr -d ' ')
-    [ -n "$avail" ] && [ "$avail" -lt 41943040 ] && low_space=true
+    [ -n "$avail" ] && [ "$avail" -lt "$min_free_kb" ] && low_space=true
 done
 if $low_space; then
     (cd "$repo" && cargo clean)
@@ -96,8 +109,8 @@ fi
 for d in "$target_dir" "$work"; do
     [ -n "$d" ] || continue
     avail=$(df -k "$d" 2>/dev/null | tail -1 | awk '{print $4}' | tr -d ' ')
-    if [ -n "$avail" ] && [ "$avail" -lt 41943040 ]; then
-        fail "$d has less than 40 GiB free after cargo clean"
+    if [ -n "$avail" ] && [ "$avail" -lt "$min_free_kb" ]; then
+        fail "$d has less than $((min_free_kb / 1024 / 1024)) GiB free after cargo clean"
     fi
 done
 

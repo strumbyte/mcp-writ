@@ -456,6 +456,25 @@ fn create_landlock_ruleset_inner(
             ));
             continue;
         }
+        if discovery.is_some_and(|scopes| scopes.collapsed.contains(literal)) {
+            let fd = open_discovery_object(literal, true)?;
+            ruleset = ruleset
+                .add_rule(PathBeneath::new(fd, read_access))
+                .map_err(|e| {
+                    WardenError::sandbox_setup(
+                        SandboxStage::Prepare,
+                        format!("Landlock: grant collapsed directory '{path}': {e}"),
+                    )
+                })?;
+            grants.push(fs_grant(
+                path,
+                access,
+                GrantOrigin::Policy,
+                ControlState::Planned,
+                None,
+            ));
+            continue;
+        }
         match open_landlock_path(path) {
             Ok((fd, resolved)) => {
                 ruleset = ruleset

@@ -1154,8 +1154,30 @@ impl WindowsChild {
         self.finish_job()?;
         let mut sandbox = self.sandbox.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(profile) = sandbox.as_mut() {
-            profile.revoke_filesystem_grants()?;
-            profile.delete_profile()?;
+            // The revoke and the profile deletion are independent
+            // teardowns: a grant whose verification fails — the private
+            // TMPDIR removed out from under cleanup, say — must not
+            // skip deleting the AppContainer profile, and a deletion
+            // failure must not skip reporting the revoke state. Attempt
+            // both, then report every failure. Verification itself
+            // stays strict: a missing directory is never treated as
+            // proof its grant was revoked — `revoke_objects` keeps the
+            // unverified grant in the list and the error propagates.
+            let revoke = profile.revoke_filesystem_grants();
+            let delete = profile.delete_profile();
+            match (revoke, delete) {
+                (Ok(()), Ok(())) => {}
+                (revoke, delete) => {
+                    let mut details = Vec::new();
+                    if let Err(e) = revoke {
+                        details.push(format!("revoke filesystem grants: {e}"));
+                    }
+                    if let Err(e) = delete {
+                        details.push(format!("delete profile: {e}"));
+                    }
+                    return Err(details.join("; "));
+                }
+            }
         }
         drop(sandbox.take());
         Ok(())

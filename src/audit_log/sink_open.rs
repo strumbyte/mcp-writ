@@ -144,7 +144,54 @@ pub(crate) fn open_audit_sink(path: &Path) -> io::Result<OpenedSink> {
     // The per-component `O_NOFOLLOW`/reparse open below pins the path
     // it resolved; this proves the resolved path was worth pinning.
     crate::fspriv::require_unreplaceable_ancestry(path)?;
-    open_audit_sink_impl(path)
+    let resolved = resolve_sink_spelling(path);
+    if let Some(resolved) = &resolved {
+        // The resolved chain is what the pinned walk actually opens —
+        // prove *its* ancestry write-restricted too, so a link in the
+        // spelling cannot route the sink beneath a replaceable tree the
+        // spelled chain never entered. This mirrors the trusted-source
+        // contract (`require_trusted_source_file` checks both the
+        // spelling and the canonical object).
+        crate::fspriv::require_unreplaceable_ancestry(resolved)?;
+    }
+    open_audit_sink_impl(resolved.as_deref().unwrap_or(path))
+}
+
+/// Canonicalize the sink's parent chain and re-attach the leaf, so a
+/// spelling that traverses a platform link — macOS `/var` →
+/// `/private/var`, `/tmp` → `/private/tmp`, the shape of every `$TMPDIR`
+/// on that OS — names the object the operator actually means instead of
+/// failing the strict link walk. The leaf itself is *not* resolved: a
+/// link at the sink path stays refused by the `O_NOFOLLOW` leaf open.
+/// Security posture is unchanged for the chains the trust boundary
+/// covers: the spelled ancestry is proven write-restricted before
+/// resolution, the resolved ancestry after it, and the fd-pinning walk
+/// re-proves the resolved chain link-free as it opens — so following
+/// the spelling's links cannot redirect the sink anywhere a
+/// lower-trust principal controls. `None` (the caller falls back to
+/// the strict walk on the spelling, which errors on its own terms)
+/// when the path carries no usable leaf or the parent cannot be
+/// resolved — a missing parent fails the walk either way. Unix-only:
+/// the Windows walk is reparse-refusing by contract, and verbatim
+/// canonical spellings would need re-mapping through its own path
+/// rules.
+#[cfg(unix)]
+fn resolve_sink_spelling(path: &Path) -> Option<std::path::PathBuf> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let leaf = path.file_name()?;
+    let canonical = fs::canonicalize(parent).ok()?;
+    if canonical == parent {
+        return None;
+    }
+    Some(canonical.join(leaf))
+}
+
+#[cfg(not(unix))]
+fn resolve_sink_spelling(_path: &Path) -> Option<std::path::PathBuf> {
+    None
 }
 
 #[cfg(unix)]

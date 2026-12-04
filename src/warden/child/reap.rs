@@ -98,17 +98,41 @@ pub(super) fn process_identity(pid: u32) -> Option<ProcessIdentity> {
 
 /// Whether the process currently holding `pid` has already terminated and
 /// only awaits its parent's wait (see [`stat_reports_terminated`]). An
-/// unreadable entry is `false`: absence of evidence, not termination.
+/// unreadable first entry is `false`: absence of evidence, not termination.
 ///
 /// This is a second read after the identity check, and it needs no
 /// consistency with the first: a pid names one process at a time, so a
 /// terminated process at `pid` is either the instance the caller matched
 /// or a later one that could only take the pid after that instance was
 /// reaped. Both mean the matched instance is over.
+///
+/// A single `/proc/<pid>/stat` line is not a coherent snapshot: the kernel
+/// samples `state` before taking the sighand lock and `num_threads` inside
+/// it. During a non-leader thread's `execve`, `de_thread` moves the tgid to
+/// the exec-ing thread and releases the old leader; a read that already
+/// resolved the old leader can pair its `Z`/`X` state with the replacement
+/// group's post-transfer thread count. That transient line must not retire
+/// a live process identity. Termination evidence is therefore confirmed by
+/// an independent stat read: a real zombie persists, while the exec-ing
+/// replacement answers as the live process it is. Disappearance between the
+/// two reads is confirmation too — the terminated entry that the first read
+/// just observed has finished being released.
 #[cfg(target_os = "linux")]
 fn process_terminated(pid: u32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat"))
-        .is_ok_and(|stat| stat_reports_terminated(&stat))
+    let path = format!("/proc/{pid}/stat");
+    let Ok(first) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    if !stat_reports_terminated(&first) {
+        return false;
+    }
+    match std::fs::read_to_string(&path) {
+        Ok(second) => stat_reports_terminated(&second),
+        Err(e) => match e.raw_os_error() {
+            Some(code) if code == libc::ENOENT || code == libc::ESRCH => true,
+            _ => false,
+        },
+    }
 }
 
 /// No termination state is read on macOS: a matching identity stays

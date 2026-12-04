@@ -188,52 +188,118 @@ impl PinnedDir {
 /// Unix only — the Windows check inspects the parent DACL instead.
 #[cfg(unix)]
 pub fn require_parent_write_restricted(dir: &Path) -> io::Result<()> {
-    use std::os::unix::fs::MetadataExt;
     // Every ancestor matters, not just the immediate parent: renaming a
     // grandparent's child re-resolves the whole path to a different
     // object. `/` and other sticky/root-owned levels pass through.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let euid = unsafe { libc::geteuid() };
-    let mut ancestor = dir.parent();
-    while let Some(parent) = ancestor {
-        let meta = match fs::metadata(parent) {
-            Ok(m) => m,
-            // A not-yet-created level cannot be replaced — its parent's
-            // restriction is what matters and is checked on the way up.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                ancestor = parent.parent();
-                continue;
+    let mut visited = std::collections::HashSet::new();
+    if let Some(parent) = dir.parent() {
+        check_restricted_ancestor(parent, dir, euid, &mut visited, 0)?;
+    }
+    Ok(())
+}
+
+/// One ancestor level of [`require_parent_write_restricted`], recursing
+/// up the lexical chain and — for a symlink component — into every hop
+/// of the target chain too. Following the link is how resolution
+/// actually traverses the path, so a writable intermediate directory
+/// that only exists beneath the target side (never in the spelled
+/// chain) is exactly where a lower-trust principal would retarget the
+/// link — checking only the visible chain and the final destination
+/// would miss it. `visited` dedupes the expansion and breaks link
+/// cycles; the depth bound mirrors the kernel's ELOOP limit.
+#[cfg(unix)]
+fn check_restricted_ancestor(
+    path: &Path,
+    origin: &Path,
+    euid: u32,
+    visited: &mut std::collections::HashSet<PathBuf>,
+    depth: u32,
+) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if path.as_os_str().is_empty() || !visited.insert(path.to_path_buf()) {
+        return Ok(());
+    }
+    if depth > 40 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing '{}': too many symlink hops in the ancestor chain",
+                origin.display()
+            ),
+        ));
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            // A foreign-owned link is itself a controlled component: in a
+            // shared writable directory only its owner can replace it, and
+            // that owner is exactly the untrusted principal — a retarget
+            // after validation reroutes every use-time open that still
+            // traverses the spelling. Root-owned platform links (macOS
+            // `/var` → `/private/var`) and the operator's own pass.
+            if meta.uid() != 0 && meta.uid() != euid {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing '{}': ancestor link '{}' is owned by a foreign principal — \
+                         that principal can retarget it after validation",
+                        origin.display(),
+                        path.display()
+                    ),
+                ));
             }
-            Err(e) => return Err(e),
-        };
-        // A foreign uid owns the entry's slot in its parent — that
-        // principal can rename or rewrite it regardless of mode bits.
-        if meta.uid() != 0 && meta.uid() != euid {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "refusing '{}': ancestor '{}' is owned by a foreign principal — \
-                     another user could replace the directory",
-                    dir.display(),
-                    parent.display()
-                ),
-            ));
+            // Resolution passes through the target chain, so every hop
+            // there must meet the same standard. A relative target
+            // resolves against the link's own directory, the same rule
+            // the kernel applies.
+            let target = fs::read_link(path)?;
+            let resolved = if target.is_absolute() {
+                target
+            } else {
+                match path.parent() {
+                    Some(base) if !base.as_os_str().is_empty() => base.join(&target),
+                    _ => target,
+                }
+            };
+            check_restricted_ancestor(&resolved, origin, euid, visited, depth + 1)?;
         }
-        let mode = meta.mode() & 0o1777;
-        let shared_write = mode & 0o022 != 0;
-        let sticky = mode & 0o1000 != 0;
-        if shared_write && !sticky {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "refusing '{}': ancestor '{}' is group/world-writable without the \
-                     sticky bit — another principal could replace the directory",
-                    dir.display(),
-                    parent.display()
-                ),
-            ));
+        Ok(meta) => {
+            // A foreign uid owns the entry's slot in its parent — that
+            // principal can rename or rewrite it regardless of mode bits.
+            if meta.uid() != 0 && meta.uid() != euid {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing '{}': ancestor '{}' is owned by a foreign principal — \
+                         another user could replace the directory",
+                        origin.display(),
+                        path.display()
+                    ),
+                ));
+            }
+            let mode = meta.mode() & 0o1777;
+            let shared_write = mode & 0o022 != 0;
+            let sticky = mode & 0o1000 != 0;
+            if shared_write && !sticky {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing '{}': ancestor '{}' is group/world-writable without the \
+                         sticky bit — another principal could replace the directory",
+                        origin.display(),
+                        path.display()
+                    ),
+                ));
+            }
         }
-        ancestor = parent.parent();
+        // A not-yet-created level cannot be replaced — its parent's
+        // restriction is what matters and is checked on the way up.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    if let Some(parent) = path.parent() {
+        check_restricted_ancestor(parent, origin, euid, visited, depth)?;
     }
     Ok(())
 }

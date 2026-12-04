@@ -312,6 +312,39 @@ fn parent_write_restriction() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// Resolution follows the link into the target chain, so a writable
+/// intermediate directory that only exists on the target side is
+/// exactly where a lower-trust principal retargets the tree — the
+/// walk must reject it even though every spelled ancestor and the
+/// final canonical destination are individually protected.
+#[cfg(unix)]
+#[test]
+fn parent_write_restriction_covers_symlink_target_chain() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = create_private_tempdir("parent-link-chain").unwrap();
+    let other = root.join("other");
+    fs::create_dir(&other).unwrap();
+    fs::set_permissions(&other, fs::Permissions::from_mode(0o777)).unwrap();
+    let target = other.join("target");
+    fs::create_dir(&target).unwrap();
+    let sub = target.join("sub");
+    fs::create_dir(&sub).unwrap();
+    let link = root.join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let spelled = link.join("sub");
+    assert!(
+        require_parent_write_restricted(&spelled).is_err(),
+        "writable intermediate on the target side must refuse"
+    );
+
+    fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        require_parent_write_restricted(&spelled).is_ok(),
+        "restricted target chain passes"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
 /// The Windows counterpart of `parent_write_restriction`: the
 /// ancestor walk reads DACLs instead of mode bits. A parent whose
 /// DACL hands Everyone replace rights lets any principal rename the

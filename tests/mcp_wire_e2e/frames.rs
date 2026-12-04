@@ -35,7 +35,10 @@ async fn natural_exit_drains_the_negotiated_2026_final_response() {
 async fn final_response(modern: bool) {
     use tokio::io::AsyncReadExt;
     let dir = make_test_dir("final_response");
-    let audit_log = dir.path().join("audit.jsonl");
+    // The audit sink refuses spellings that traverse a platform link
+    // (macOS `/var` → `/private/var`); use the canonicalized shared audit
+    // dir like the other wire tests instead of the raw tempdir spelling.
+    let audit_log = common::next_audit_log_path();
     let policy = write_policy(
         dir.path(),
         &WIRE_POLICY.replace("fail_closed=#false", "fail_closed=#true"),

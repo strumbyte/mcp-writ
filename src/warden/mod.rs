@@ -30,6 +30,17 @@ pub struct DiscoveryGrants {
     pub(crate) files: std::collections::HashSet<PathBuf>,
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub(crate) directories: std::collections::BTreeSet<PathBuf>,
+    /// Scanned directories the carve collapsed into recursive grants
+    /// under budget pressure — each one was proven secret-free down to
+    /// its deepest entry, so exact-file semantics is traded for a
+    /// single subtree grant the platform's profile format can afford
+    /// (the macOS seatbelt compiler cannot physically compile thousands
+    /// of literal rules). Membership tells a backend the entry already
+    /// names the scanned canonical tree — re-resolving it could grant
+    /// a different target after a link swap, exactly like the exact
+    /// files above.
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    pub(crate) collapsed: std::collections::HashSet<PathBuf>,
 }
 
 /// Options for child spawn. `run` builds them from the policy's

@@ -165,6 +165,7 @@ pub(super) enum WinApply {
     GrantPath { path: PathBuf, read_only: bool },
     CarvedFile(PathBuf),
     ListDirectory(PathBuf),
+    CollapsedDirectory(PathBuf),
     Traverse(PathBuf),
     Loopback,
 }
@@ -352,6 +353,19 @@ pub(super) fn grant_intents(
                     ControlState::Planned,
                     Some("exact file from the discovery scan".to_string()),
                     Some(WinApply::CarvedFile(path.to_path_buf())),
+                );
+            } else if read_only
+                && opts
+                    .discovery_grants
+                    .as_ref()
+                    .is_some_and(|g| g.collapsed.contains(path))
+            {
+                push(
+                    subject,
+                    GrantOrigin::Policy,
+                    ControlState::Planned,
+                    Some("collapsed recursive directory from the discovery scan".to_string()),
+                    Some(WinApply::CollapsedDirectory(path.to_path_buf())),
                 );
             } else if path.exists() {
                 push(
@@ -609,7 +623,8 @@ pub(super) fn grant_intents(
                 WinApply::GrantPath { path, .. }
                 | WinApply::Traverse(path)
                 | WinApply::CarvedFile(path)
-                | WinApply::ListDirectory(path),
+                | WinApply::ListDirectory(path)
+                | WinApply::CollapsedDirectory(path),
             ) => Some(path.clone()),
             _ => None,
         })
@@ -619,7 +634,8 @@ pub(super) fn grant_intents(
         let Some(
             WinApply::GrantPath { path, .. }
             | WinApply::CarvedFile(path)
-            | WinApply::ListDirectory(path),
+            | WinApply::ListDirectory(path)
+            | WinApply::CollapsedDirectory(path),
         ) = apply
         else {
             continue;
@@ -782,6 +798,7 @@ pub fn spawn_sandboxed(
                 bound.and_then(|()| sandbox.grant_carved_file(path, executable))
             }
             WinApply::ListDirectory(path) => sandbox.grant_directory_list(path),
+            WinApply::CollapsedDirectory(path) => sandbox.grant_collapsed_directory(path),
             WinApply::Loopback => sandbox.enable_loopback(),
         };
         match result {
@@ -811,6 +828,7 @@ pub fn spawn_sandboxed(
                     WinApply::Capability(_)
                     | WinApply::Loopback
                     | WinApply::ListDirectory(_)
+                    | WinApply::CollapsedDirectory(_)
                     | WinApply::CarvedFile(_) => {
                         // Record the intents the abort leaves unreached —
                         // they were planned but never applied, which the

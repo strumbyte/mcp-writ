@@ -345,9 +345,19 @@ fn large_clean_dependency_tree_retains_exact_grants() {
     for n in 0..=SECRET_CARVE_MAX_GRANTS {
         std::fs::File::create(root.join(n.to_string())).unwrap();
     }
+    // Exactness is the contract while the tree fits the budget — spell
+    // one well past it so no platform's collapse pressure applies.
+    let generous = SECRET_CARVE_MAX_GRANTS + 100;
     let mut policy = crate::policy::Policy::default();
     policy.fs.read_only = vec![root.to_str().unwrap().to_owned()];
-    carve_roots(&mut policy, std::slice::from_ref(&root), &[], None).unwrap();
+    carve_roots_with_limit(
+        &mut policy,
+        std::slice::from_ref(&root),
+        &[],
+        None,
+        generous,
+    )
+    .unwrap();
     assert_eq!(policy.fs.read_only.len(), SECRET_CARVE_MAX_GRANTS + 1);
     assert!(policy.fs.read_only.iter().all(|p| Path::new(p).is_file()));
     assert!(
@@ -358,7 +368,8 @@ fn large_clean_dependency_tree_retains_exact_grants() {
     );
 
     // The launch budget spans roots, including unique listing grants on
-    // systems that emit them. Refusing one more file must be transactional.
+    // systems that emit them. A clean tree at exactly its cost still
+    // collapses nothing — pressure starts one grant past the budget.
     let other = tempfile::tempdir().unwrap();
     let other = other.path().canonicalize().unwrap();
     let listing_grants = if cfg!(any(windows, target_os = "linux", target_os = "macos")) {
@@ -377,11 +388,651 @@ fn large_clean_dependency_tree_retains_exact_grants() {
     let mut at_limit = baseline.clone();
     carve_roots_with_limit(&mut at_limit, &roots, &[], None, limit).unwrap();
     assert_eq!(at_limit.fs.read_only.len() + listing_grants, limit);
-    std::fs::File::create(other.join("one-more")).unwrap();
-    let mut over_limit = baseline.clone();
-    let err = carve_roots_with_limit(&mut over_limit, &roots, &[], None, limit).unwrap_err();
+}
+
+/// The budget refusal is what an uncollapsible tree produces: a reserved
+/// name at the root seals every recursive spelling, the exact carve
+/// cannot shrink, and crossing the budget must refuse transactionally —
+/// the half-planned policy is never reusable by a retry.
+#[test]
+fn over_budget_uncollapsible_tree_refuses_transactionally() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    // `.env` at the root seals the only directory the flat files could
+    // ever collapse into — nothing in this tree is collapsible.
+    std::fs::write(root.join(".env"), b"K=1").unwrap();
+    for n in 0..8 {
+        std::fs::File::create(root.join(format!("module_{n}"))).unwrap();
+    }
+    let listing_grants = if cfg!(any(windows, target_os = "linux", target_os = "macos")) {
+        1
+    } else {
+        0
+    };
+    // Exact cost: 8 files + the root's own listing grant.
+    let full_cost = 8 + listing_grants;
+    let mut fits = crate::policy::Policy::default();
+    fits.fs.read_only = vec![root.to_str().unwrap().to_owned()];
+    carve_roots_with_limit(&mut fits, std::slice::from_ref(&root), &[], None, full_cost).unwrap();
+    assert!(
+        fits.fs
+            .read_only
+            .contains(&root.join("module_0").to_str().unwrap().to_owned()),
+        "an exact carve within budget keeps its files: {:?}",
+        fits.fs.read_only
+    );
+    let mut over = crate::policy::Policy::default();
+    over.fs.read_only = vec![root.to_str().unwrap().to_owned()];
+    let err = carve_roots_with_limit(
+        &mut over,
+        std::slice::from_ref(&root),
+        &[],
+        None,
+        full_cost - 1,
+    )
+    .unwrap_err();
     assert!(err.to_string().contains("filesystem grants"), "{err}");
-    assert_eq!(over_limit.fs.read_only, baseline.fs.read_only);
+    assert_eq!(over.fs.read_only, vec![root.to_str().unwrap().to_owned()]);
+}
+
+/// Budget pressure collapses a large secret-free tree into one recursive
+/// grant instead of thousands of literals — the only way a full
+/// interpreter tree fits the macOS seatbelt profile compiler. Savings
+/// grow monotonically with containment, so the largest-first greedy
+/// always takes a clean scan root whole before any subtree of it, and
+/// the collapsed grant spells the directory itself, never a `/**`
+/// respelling.
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn clean_tree_collapses_secret_free_subtrees_under_budget_pressure() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let nested = root.join("lib").join("deep");
+    std::fs::create_dir_all(&nested).unwrap();
+    for n in 0..6 {
+        std::fs::File::create(nested.join(format!("mod_{n}.py"))).unwrap();
+    }
+    std::fs::File::create(root.join("top.py")).unwrap();
+    // Cost without collapse: 7 files + 3 listings (root, lib, deep) = 10.
+    // A budget of 5 forces the pressure; collapsing the clean root whole
+    // saves 8 (7 files + 2 strict-descendant listings − the recursive
+    // entry), landing the plan at 2 grants.
+    let mut policy = crate::policy::Policy::default();
+    policy.fs.read_only = vec![format!("{}/**", root.to_str().unwrap())];
+    let grants =
+        carve_roots_with_limit(&mut policy, std::slice::from_ref(&root), &[], None, 5).unwrap();
+    let collapsed_entry = root.to_str().unwrap().to_owned();
+    assert!(
+        policy.fs.read_only.contains(&collapsed_entry),
+        "collapsed root must spell its plain recursive grant: {:?}",
+        policy.fs.read_only
+    );
+    assert!(
+        !policy.fs.read_only.iter().any(|g| g.contains("**")),
+        "the recursive grant is the plain scanned path, not a glob: {:?}",
+        policy.fs.read_only
+    );
+    assert!(grants.collapsed.contains(&root));
+    assert!(!grants.collapsed.contains(&nested));
+    // Files beneath it no longer carry exact grants — the recursive
+    // entry covers them all.
+    for file in std::iter::once(root.join("top.py"))
+        .chain((0..6).map(|n| nested.join(format!("mod_{n}.py"))))
+    {
+        assert!(
+            !policy
+                .fs
+                .read_only
+                .contains(&file.to_str().unwrap().to_owned()),
+            "collapsed-away file must lose its exact entry: {file:?}"
+        );
+        assert!(!grants.files.contains(&file));
+    }
+    // Strict-descendant listings fold into the recursive grant; the
+    // collapsed root itself stays listed.
+    assert!(grants.directories.contains(&root));
+    assert!(!grants.directories.contains(&nested));
+    assert!(!grants.directories.contains(&root.join("lib")));
+    // But its files are still covered — by the recursive entry.
+    let lib_file = nested.join("mod_0.py");
+    assert!(
+        policy
+            .fs
+            .read_only
+            .iter()
+            .any(|g| grant_covers_secret(g, &lib_file)),
+        "collapsed subtree must still reach its files: {:?}",
+        policy.fs.read_only
+    );
+
+    // The same tree under a generous budget collapses nothing.
+    let mut exact = crate::policy::Policy::default();
+    exact.fs.read_only = vec![format!("{}/**", root.to_str().unwrap())];
+    let grants =
+        carve_roots_with_limit(&mut exact, std::slice::from_ref(&root), &[], None, 100).unwrap();
+    assert!(grants.collapsed.is_empty());
+    assert!(
+        exact
+            .fs
+            .read_only
+            .contains(&nested.join("mod_0.py").to_str().unwrap().to_owned()),
+        "no budget pressure must keep exact-file semantics: {:?}",
+        exact.fs.read_only
+    );
+}
+
+/// A deny naming a leaf that does not exist yet must seal the same
+/// collapse candidate it would if created: the recursive grant covers
+/// post-scan additions, so the forward-looking deny is exactly the one
+/// collapse must not overrun. Resolution strips the missing suffix,
+/// canonicalizes the deepest existing ancestor, and reattaches it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn missing_leaf_deny_seals_the_same_collapse_candidate() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let root_a = base.join("root_a");
+    let protected = root_a.join("protected");
+    let nested_a = root_a.join("nested");
+    std::fs::create_dir_all(&protected).unwrap();
+    std::fs::create_dir_all(&nested_a).unwrap();
+    for n in 0..8 {
+        std::fs::File::create(nested_a.join(format!("a_{n}.py"))).unwrap();
+    }
+    let root_b = base.join("root_b");
+    let nested_b = root_b.join("lib").join("deep");
+    std::fs::create_dir_all(&nested_b).unwrap();
+    for n in 0..6 {
+        std::fs::File::create(nested_b.join(format!("mod_{n}.py"))).unwrap();
+    }
+    std::fs::File::create(root_b.join("top.py")).unwrap();
+    // `future` does not exist — the deny is forward-looking — and the
+    // spelling reaches it through a symlinked ancestor, so neither a
+    // plain comparison nor a whole-path canonicalize can place it
+    // inside the scanned tree without deepest-ancestor reconstruction.
+    let link = base.join("link");
+    std::os::unix::fs::symlink(&base, &link).unwrap();
+    let spelled_deny = link
+        .join("root_a")
+        .join("protected")
+        .join("future")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(!protected.join("future").exists());
+    assert_ne!(spelled_deny, protected.join("future").to_str().unwrap());
+    let mut policy = crate::policy::Policy::default();
+    policy.fs.read_only = vec![
+        format!("{}/**", root_a.to_str().unwrap()),
+        format!("{}/**", root_b.to_str().unwrap()),
+    ];
+    policy.fs.denied_paths = vec![spelled_deny];
+    let grants = carve_roots_with_limit(
+        &mut policy,
+        &[root_a.clone(), root_b.clone()],
+        &[],
+        None,
+        14,
+    )
+    .unwrap();
+    assert!(
+        !grants.collapsed.contains(&root_a),
+        "the forward-looking deny must seal root_a against collapse: {:?}",
+        grants.collapsed
+    );
+    assert!(
+        grants.collapsed.contains(&root_b),
+        "the clean sibling is where the budget pressure lands: {:?}",
+        grants.collapsed
+    );
+}
+
+/// A deny spelled through a symlinked ancestor must seal the same
+/// collapse candidate its canonical spelling would: scanned paths are
+/// canonical, so comparing the spelled deny verbatim would never match
+/// and the recursive grant would silently re-allow the denied subtree.
+/// Here the larger saver is sealed by the symlinked deny, so budget
+/// pressure must fall through to the clean sibling instead.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn symlinked_deny_spelling_seals_the_same_collapse_candidate() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let root_a = base.join("root_a");
+    let protected = root_a.join("protected");
+    let nested_a = root_a.join("nested");
+    std::fs::create_dir_all(&protected).unwrap();
+    std::fs::create_dir_all(&nested_a).unwrap();
+    std::fs::File::create(protected.join("x.py")).unwrap();
+    for n in 0..8 {
+        std::fs::File::create(nested_a.join(format!("a_{n}.py"))).unwrap();
+    }
+    let root_b = base.join("root_b");
+    let nested_b = root_b.join("lib").join("deep");
+    std::fs::create_dir_all(&nested_b).unwrap();
+    for n in 0..6 {
+        std::fs::File::create(nested_b.join(format!("mod_{n}.py"))).unwrap();
+    }
+    std::fs::File::create(root_b.join("top.py")).unwrap();
+    // The deny names the protected subtree through a symlinked spelling
+    // of the scan root's parent — canonicalizing it lands back inside
+    // root_a exactly where the scan walks.
+    let link = base.join("link");
+    std::os::unix::fs::symlink(&base, &link).unwrap();
+    let spelled_deny = link
+        .join("root_a")
+        .join("protected")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(
+        spelled_deny,
+        protected.to_str().unwrap(),
+        "the deny must be spelled through the link, not canonically"
+    );
+    let mut policy = crate::policy::Policy::default();
+    policy.fs.read_only = vec![
+        format!("{}/**", root_a.to_str().unwrap()),
+        format!("{}/**", root_b.to_str().unwrap()),
+    ];
+    policy.fs.denied_paths = vec![spelled_deny];
+    // Cost: 16 files + 6 listings = 22. root_a would save 10, root_b 8 —
+    // a budget of 14 fits exactly one collapse, so the selection order
+    // decides which tree collapses.
+    let grants = carve_roots_with_limit(
+        &mut policy,
+        &[root_a.clone(), root_b.clone()],
+        &[],
+        None,
+        14,
+    )
+    .unwrap();
+    assert!(
+        !grants.collapsed.contains(&root_a),
+        "the symlinked deny must seal root_a against collapse: {:?}",
+        grants.collapsed
+    );
+    assert!(
+        grants.collapsed.contains(&root_b),
+        "the clean sibling is where the budget pressure lands: {:?}",
+        grants.collapsed
+    );
+}
+
+/// The count budget is only a proxy for the seatbelt compiler's byte
+/// ceiling: deep unshared ancestor chains cost directory and metadata
+/// lines far beyond what their entry count suggests. A count-compliant
+/// plan whose rendered shape is over the ceiling must keep collapsing
+/// clean subtrees instead of reaching the backend's hard refusal.
+#[cfg(target_os = "macos")]
+#[test]
+fn byte_over_budget_clean_tree_collapses_even_when_count_fits() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for chain in 0..60 {
+        let mut cursor = root.join(format!("chain_{chain:02}"));
+        std::fs::create_dir(&cursor).unwrap();
+        for depth in 0..30 {
+            cursor = cursor.join(format!("segment_{depth:02}_abcdefghijkl"));
+            std::fs::create_dir(&cursor).unwrap();
+        }
+        std::fs::File::create(cursor.join("module.py")).unwrap();
+    }
+    // 1,861 directory listings + 60 exact files = 1,921 grants, inside
+    // the macOS count budget of 2,048 — yet the deep, mostly unshared
+    // path text renders far past the 640 KiB SBPL compile ceiling.
+    let mut policy = crate::policy::Policy::default();
+    policy.fs.read_only = vec![format!("{}/**", root.to_str().unwrap())];
+    let grants =
+        carve_roots_with_limit(&mut policy, std::slice::from_ref(&root), &[], None, 2_048).unwrap();
+    assert!(
+        grants.collapsed.contains(&root),
+        "byte pressure must collapse the clean scan root even though the count fits: {:?}",
+        grants.collapsed
+    );
+    assert!(grants.files.is_empty());
+}
+
+/// When every byte-reducing candidate is sealed, the carve must not
+/// invent a new legislator-side refusal: it keeps the exact plan and
+/// leaves the backend's existing oversize-profile refusal as the final
+/// fail-closed gate — which the real spawn-side renderer must then
+/// actually raise.
+#[cfg(target_os = "macos")]
+#[test]
+fn byte_over_budget_uncollapsible_tree_keeps_backend_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::write(root.join(".env"), b"K=1").unwrap();
+    // Filename length is what must carry the profile over the ceiling:
+    // 252 bytes of name (four short of the filesystem's 255-byte limit)
+    // make every exact-file rule at least 72 + 253 = 325 bytes even with
+    // a zero-length scan root, so 2,040 files render past 640 KiB no
+    // matter how short the host's tempdir chain happens to be.
+    let padding = "x".repeat(240);
+    for n in 0..2_040 {
+        std::fs::File::create(root.join(format!("module_{n:04}_{padding}"))).unwrap();
+    }
+    // 2,040 exact files + the root listing = 2,041 grants, still inside
+    // the count budget. The root is sealed by `.env`, so no safe collapse
+    // remains even though the long literal paths render over the ceiling.
+    let mut policy = crate::policy::Policy::default();
+    policy.fs.read_only = vec![format!("{}/**", root.to_str().unwrap())];
+    let grants =
+        carve_roots_with_limit(&mut policy, std::slice::from_ref(&root), &[], None, 2_048).unwrap();
+    assert!(grants.collapsed.is_empty());
+    assert!(
+        policy
+            .fs
+            .read_only
+            .iter()
+            .any(|g| { g.starts_with(root.join("module_0000_").to_str().unwrap()) }),
+        "the exact plan must remain for the backend to judge: {:?}",
+        policy.fs.read_only.first()
+    );
+    // The backend gate the carve defers to is real: rendered through the
+    // spawn-side builder with these discovery scopes, the exact plan is
+    // refused at the compile ceiling rather than compiled into a hang.
+    let err = crate::warden::macos_sandbox::generate_sbpl_for_spawn(
+        &policy,
+        "/private/tmp/mcp-writ-byte-ceiling-test",
+        &[],
+        Some(&grants),
+    )
+    .expect_err("the real renderer must refuse the oversize profile");
+    assert!(
+        err.to_string().contains("compile ceiling"),
+        "the refusal must be the byte-ceiling gate, not another failure: {err}"
+    );
+}
+
+/// A mid-path glob deny intersects every collapse candidate whose tree
+/// can contain a match. `<root>/*/private` never prefix-matches `pkg`
+/// literally, but a recursive `pkg` grant would cover exactly the private
+/// subtree the pattern denies — so `pkg` stays exact while the disjoint
+/// clean subtree still satisfies the count budget.
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn glob_deny_seals_intersecting_collapse_candidates() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let root = base.join("root");
+    let pkg = root.join("pkg");
+    let disjoint = base.join("disjoint");
+    std::fs::create_dir_all(pkg.join("private")).unwrap();
+    std::fs::create_dir_all(&disjoint).unwrap();
+    for n in 0..8 {
+        std::fs::File::create(pkg.join(format!("payload_{n}.py"))).unwrap();
+    }
+    for n in 0..6 {
+        std::fs::File::create(disjoint.join(format!("mod_{n}.py"))).unwrap();
+    }
+    let mut policy = crate::policy::Policy::default();
+    policy.fs.read_only = vec![
+        format!("{}/**", root.to_str().unwrap()),
+        format!("{}/**", disjoint.to_str().unwrap()),
+    ];
+    policy.fs.denied_paths = vec![root.join("*").join("private").to_str().unwrap().to_owned()];
+    // Cost: 14 files + 4 listings = 18. The intersecting pkg tree would
+    // save 8; once sealed, the truly disjoint sibling root saves exactly
+    // 5 and lands the merged plan on the budget of 13. (Another child of
+    // `root` would not be disjoint at all: `<root>/*/private` can match
+    // beneath it too.)
+    let grants = carve_roots_with_limit(
+        &mut policy,
+        &[root.clone(), disjoint.clone()],
+        &[],
+        None,
+        13,
+    )
+    .unwrap();
+    assert!(
+        !grants.collapsed.contains(&pkg),
+        "the glob-denied tree must stay exact: {:?}",
+        grants.collapsed
+    );
+    assert!(
+        grants.collapsed.contains(&disjoint),
+        "the disjoint clean tree must still absorb the budget pressure: {:?}",
+        grants.collapsed
+    );
+}
+
+/// Component-aware intersection: `<root>/*/private` matches exactly one
+/// component deep, so a match can exist beneath `pkg` (`pkg/private` is
+/// one) but never beneath `pkg/docs` — a path there carries at least
+/// `<root>/pkg/docs/…` and the literal `private` component can never sit
+/// in the pattern's third position. The disjoint deeper tree must stay
+/// collapsible while every candidate that can contain a match — `root`,
+/// `pkg`, and the denied `private` dir itself — stays exact.
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn glob_deny_seals_only_genuinely_intersecting_candidates() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let root = base.join("root");
+    let pkg = root.join("pkg");
+    let docs = pkg.join("docs");
+    std::fs::create_dir_all(pkg.join("private")).unwrap();
+    std::fs::create_dir_all(&docs).unwrap();
+    for n in 0..8 {
+        std::fs::File::create(pkg.join(format!("payload_{n}.py"))).unwrap();
+    }
+    for n in 0..6 {
+        std::fs::File::create(docs.join(format!("doc_{n}.py"))).unwrap();
+    }
+    let mut policy = crate::policy::Policy::default();
+    policy.fs.read_only = vec![format!("{}/**", root.to_str().unwrap())];
+    policy.fs.denied_paths = vec![root.join("*").join("private").to_str().unwrap().to_owned()];
+    // Cost: 14 files + 4 listings (root, pkg, private, docs) = 18. The
+    // only unsealed positive-saving candidate is `docs`: collapsing it
+    // saves its 6 files minus the recursive entry — exactly 5 — landing
+    // the plan on the budget of 13.
+    let grants =
+        carve_roots_with_limit(&mut policy, std::slice::from_ref(&root), &[], None, 13).unwrap();
+    assert!(
+        grants.collapsed.contains(&docs),
+        "the genuinely disjoint deeper tree must collapse: {:?}",
+        grants.collapsed
+    );
+    for sealed in [&root, &pkg, &pkg.join("private")] {
+        assert!(
+            !grants.collapsed.contains(sealed),
+            "a candidate that can contain a match must stay exact: {sealed:?} in {:?}",
+            grants.collapsed
+        );
+    }
+    // The exact payload grants survive the pressure — the carve never
+    // widened over the denied shape to fit the budget.
+    assert!(
+        policy
+            .fs
+            .read_only
+            .contains(&pkg.join("payload_0.py").to_str().unwrap().to_owned()),
+        "pkg payload files keep exact grants: {:?}",
+        policy.fs.read_only
+    );
+}
+
+/// Renderer/planner alignment for the disjoint shape above: the same
+/// policy and discovery scopes must pass through the spawn-side SBPL
+/// builder. SBPL file denies are not emitted for `denied_paths` at all —
+/// the profile is deny-default and overlapping allows are refused — so a
+/// genuinely disjoint recursive allow needs no deny interaction to remain
+/// safe. Pin both halves: rendering succeeds, and no rule mentions the
+/// statically impossible private subtree.
+#[cfg(target_os = "macos")]
+#[test]
+fn glob_deny_disjoint_collapse_renders_without_overlap() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let root = base.join("root");
+    let pkg = root.join("pkg");
+    let docs = pkg.join("docs");
+    std::fs::create_dir_all(pkg.join("private")).unwrap();
+    std::fs::create_dir_all(&docs).unwrap();
+    for n in 0..8 {
+        std::fs::File::create(pkg.join(format!("payload_{n}.py"))).unwrap();
+    }
+    for n in 0..6 {
+        std::fs::File::create(docs.join(format!("doc_{n}.py"))).unwrap();
+    }
+    let mut policy = crate::policy::Policy::default();
+    policy.fs.read_only = vec![format!("{}/**", root.to_str().unwrap())];
+    policy.fs.denied_paths = vec![root.join("*").join("private").to_str().unwrap().to_owned()];
+    let grants =
+        carve_roots_with_limit(&mut policy, std::slice::from_ref(&root), &[], None, 13).unwrap();
+    assert!(grants.collapsed.contains(&docs));
+
+    let sbpl = crate::warden::macos_sandbox::generate_sbpl_for_spawn(
+        &policy,
+        "/private/tmp/mcp-writ-glob-disjoint-test",
+        &[],
+        Some(&grants),
+    )
+    .expect("a genuinely disjoint collapse must render");
+    let collapsed_rule = format!("(allow file-read* (subpath \"{}\"))", docs.display());
+    assert!(
+        sbpl.contains(&collapsed_rule),
+        "the collapsed docs tree must be the recursive allow: {collapsed_rule}\n{sbpl}"
+    );
+    let exact_rule = format!(
+        "(allow file-read* (require-all (literal \"{}\") (vnode-type REGULAR-FILE)))",
+        pkg.join("payload_0.py").display()
+    );
+    assert!(
+        sbpl.contains(&exact_rule),
+        "the intersecting pkg tree must stay exact: {exact_rule}\n{sbpl}"
+    );
+    let deny_lines: Vec<_> = sbpl
+        .lines()
+        .filter(|line| line.starts_with("(deny"))
+        .collect();
+    assert_eq!(
+        deny_lines,
+        vec!["(deny default)"],
+        "denied_paths are enforced by deny-default plus overlap refusal, not emitted file denies"
+    );
+    let private = pkg.join("private");
+    assert!(
+        !sbpl.contains(private.to_string_lossy().as_ref()),
+        "no allow or ancestor rule may mention the impossible private subtree: {private:?}\n{sbpl}"
+    );
+}
+
+/// Direct component-level checks of the glob-intersection machine:
+/// sealing is exact in both directions — a match inside the candidate's
+/// recursive tree, or the pattern matching at-or-above the candidate —
+/// and everything genuinely disjoint stays collapsible.
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn glob_intersection_matches_only_possible_shapes() {
+    fn comps(spelling: &str) -> Vec<String> {
+        overlap_components(Path::new(spelling))
+    }
+    fn seals(candidate: &str, pattern: &str) -> bool {
+        glob_pattern_seals_candidate(&comps(candidate), &comps(pattern))
+    }
+    // The finding's canonical shapes: exactly-one-component-deep matches.
+    assert!(seals("/root/pkg", "/root/*/private"));
+    assert!(!seals("/root/pkg/docs", "/root/*/private"));
+    // Exact match at the candidate, and a match above the candidate —
+    // both cover the collapsed subtree.
+    assert!(seals("/root/pkg/private", "/root/*/private"));
+    assert!(seals("/root/pkg/private/deep", "/root/*/private"));
+    // The shallow ancestors can contain a match; disjoint trees cannot.
+    assert!(seals("/root", "/root/*/private"));
+    assert!(seals("/", "/root/*/private"));
+    assert!(!seals("/other", "/root/*/private"));
+    assert!(!seals("/roota", "/root/*/private"));
+    // `**` absorbs any depth, so every tree beneath the literal prefix
+    // intersects — and only those.
+    assert!(seals("/root/a/b/c", "/root/**/private"));
+    assert!(seals("/root", "/root/**/private"));
+    assert!(!seals("/elsewhere/a", "/root/**/private"));
+    // A trailing shape the candidate already contains in full.
+    assert!(seals("/a/b/c", "/a/*/c"));
+    assert!(!seals("/a/b/d", "/a/*/c"));
+    // A leading `*` matches exactly one component: two-component shapes
+    // only, never deeper trees.
+    assert!(seals("/x", "/*/private"));
+    assert!(!seals("/x/y", "/*/private"));
+    // Non-glob patterns are exact paths — the ancestor pass owns them.
+    assert!(!seals("/root/pkg", "/root/pkg/private"));
+}
+
+/// The collapse never trades away the scan-time secret exclusion — the
+/// invariant the whole carve exists for. A `.env` seals its ancestor
+/// chain, so the root keeps exact-file siblings while the clean subtree
+/// still collapses, and no spelled grant covers the secret.
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn collapse_preserves_exact_secret_exclusion() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let secreted = root.join("config");
+    let clean = root.join("lib");
+    std::fs::create_dir_all(&secreted).unwrap();
+    std::fs::create_dir_all(&clean).unwrap();
+    std::fs::write(secreted.join(".env"), b"K=1").unwrap();
+    std::fs::write(secreted.join("app.toml"), b"x").unwrap();
+    for n in 0..6 {
+        std::fs::File::create(clean.join(format!("mod_{n}.py"))).unwrap();
+    }
+    std::fs::File::create(root.join("server.py")).unwrap();
+    let mut policy = crate::policy::Policy::default();
+    policy.fs.read_only = vec![root.to_str().unwrap().to_owned()];
+    // Cost without collapse: 8 files + 3 listings = 11. Collapsing the
+    // clean `lib` subtree saves exactly its 6 files minus the recursive
+    // entry — the plan lands at the budget of 6 and no further.
+    let grants =
+        carve_roots_with_limit(&mut policy, std::slice::from_ref(&root), &[], None, 6).unwrap();
+    // The clean subtree collapses; the sealed root and the secret's own
+    // directory never do.
+    assert!(grants.collapsed.contains(&clean));
+    assert!(!grants.collapsed.contains(&root));
+    assert!(!grants.collapsed.contains(&secreted));
+    assert!(
+        !policy
+            .fs
+            .read_only
+            .contains(&root.to_str().unwrap().to_owned()),
+        "the sealed root must never become a recursive grant: {:?}",
+        policy.fs.read_only
+    );
+    // Exact siblings of the secret survive beside it.
+    assert!(
+        policy
+            .fs
+            .read_only
+            .contains(&secreted.join("app.toml").to_str().unwrap().to_owned()),
+        "non-secret sibling keeps its exact grant: {:?}",
+        policy.fs.read_only
+    );
+    // No grant — exact, recursive, or pre-existing — covers the secret.
+    let env = secreted.join(".env");
+    assert!(
+        !policy
+            .fs
+            .read_only
+            .iter()
+            .any(|g| grant_covers_secret(g, &env)),
+        "no grant may cover the secret: {:?}",
+        policy.fs.read_only
+    );
+    assert!(!grants.files.contains(&env));
+    // And the exclusion reaches the files the collapse itself granted:
+    // a lib file is covered by the recursive entry, the secret is not.
+    let lib_file = clean.join("mod_0.py");
+    assert!(
+        policy
+            .fs
+            .read_only
+            .iter()
+            .any(|g| grant_covers_secret(g, &lib_file)),
+        "collapsed subtree must still reach its files: {:?}",
+        policy.fs.read_only
+    );
 }
 
 /// Create a directory symlink/junction — privileges are not always
@@ -597,7 +1248,7 @@ fn discovery_policy_carves_dir_arg_parent() {
         "definitely-not-a-resolvable-tool".to_string(),
         work.to_string_lossy().into_owned(),
     ];
-    let (policy, _) = discovery_policy(&command, dir.path(), false).unwrap();
+    let (policy, _, _) = discovery_policy(&command, dir.path(), false, None).unwrap();
     let work_file = work.join("app.py").canonicalize().unwrap();
     assert!(
         policy
@@ -614,6 +1265,180 @@ fn discovery_policy_carves_dir_arg_parent() {
             resolved_path_covers(g, &proj) && resolved_path_covers(&proj, g)
         }),
         "the carve must not retain the broad proj root grant: {:?}",
+        policy.fs.read_only
+    );
+}
+
+/// The launch resolves its image once and then plans the sandbox on a
+/// blocking worker. If PATH or a shim points somewhere else by the time
+/// that worker runs, read-root planning must still use the retained image:
+/// the freshly resolving tree is not the interpreter the child will exec.
+/// The fixture models that race directly — PATH now resolves image B while
+/// `resolved_image` carries image A — and the retained install's stdlib
+/// must be the one the policy reaches.
+#[test]
+fn discovery_read_roots_use_retained_image_resolution() {
+    let _env = crate::warden::lock_process_env();
+    let fixture = tempfile::tempdir().unwrap();
+    let base = fixture.path();
+    let argv0 = "mcpwrit-retained-resolution-probe";
+    let exe_name = if cfg!(windows) {
+        format!("{argv0}.exe")
+    } else {
+        argv0.to_owned()
+    };
+    let mut image_paths = Vec::new();
+    for install in ["retained", "current"] {
+        let root = base.join(install);
+        let bin = root.join("bin");
+        let lib = root.join("lib");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&lib).unwrap();
+        let image = bin.join(&exe_name);
+        std::fs::write(&image, b"image").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(lib.join("stdlib.py"), b"# runtime\n").unwrap();
+        image_paths.push(image);
+    }
+    let retained_image = image_paths[0].canonicalize().unwrap();
+    let current_image = image_paths[1].canonicalize().unwrap();
+    let current_bin = current_image.parent().unwrap().to_path_buf();
+    let old_path = std::env::var_os("PATH").unwrap_or_default();
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        std::env::set_var("PATH", current_bin.as_os_str());
+    }
+    let command = vec![argv0.to_owned()];
+    assert_eq!(
+        crate::workload::resolve_command_path(argv0).unwrap(),
+        current_image,
+        "the fixture must model a later resolution landing on image B"
+    );
+    let planned = discovery_policy(&command, fixture.path(), false, Some(&retained_image));
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        std::env::set_var("PATH", &old_path);
+    }
+    let (policy, _, _) = planned.unwrap();
+
+    let retained_stdlib = base
+        .join("retained")
+        .join("lib")
+        .join("stdlib.py")
+        .canonicalize()
+        .unwrap();
+    assert!(
+        policy
+            .fs
+            .read_only
+            .iter()
+            .any(|grant| grant_covers_secret(grant, &retained_stdlib)),
+        "the retained image's install tree must be readable: {:?}",
+        policy.fs.read_only
+    );
+    let current_stdlib = base
+        .join("current")
+        .join("lib")
+        .join("stdlib.py")
+        .canonicalize()
+        .unwrap();
+    assert!(
+        !policy
+            .fs
+            .read_only
+            .iter()
+            .any(|grant| grant_covers_secret(grant, &current_stdlib)),
+        "the later resolution's install tree must not be planned for image A: {:?}",
+        policy.fs.read_only
+    );
+}
+
+/// Discovery deliberately builds its probe skeleton with an empty argv so
+/// the builder cannot re-resolve the launch image. That skeleton must be
+/// empty of the ambient PATH surface too: when PATH is part of a real
+/// discovery plan, `command_discovery_roots` emits and carves it itself.
+/// This keeps a stale skeleton grant from surviving beside the carve if the
+/// process environment changes between the two reads.
+#[cfg(not(windows))]
+#[test]
+fn empty_probe_skeleton_leaves_path_surface_to_discovery_carve() {
+    // PATH is process-global; run the mutation in a private libtest
+    // process rather than racing unrelated tests that resolve commands.
+    if crate::testutil::run_in_isolated_test_process(
+        "legislator::tools_list::tests::empty_probe_skeleton_leaves_path_surface_to_discovery_carve",
+    ) {
+        return;
+    }
+    let _env = crate::warden::lock_process_env();
+    let path_fixture = tempfile::tempdir().unwrap();
+    let probe_tmp = tempfile::tempdir().unwrap();
+    let path_dir = path_fixture.path().join("path-bin");
+    std::fs::create_dir(&path_dir).unwrap();
+    let helper = path_dir.join("helper");
+    std::fs::write(&helper, b"helper").unwrap();
+    let secret = path_dir.join(".env");
+    std::fs::write(&secret, b"K=1").unwrap();
+
+    let old_path = std::env::var_os("PATH").unwrap_or_default();
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        std::env::set_var("PATH", path_dir.as_os_str());
+    }
+    let skeleton = crate::legislator::self_test_warden::prepare_warden_probe_policy(
+        &crate::policy::Policy::default(),
+        probe_tmp.path(),
+        &[],
+    );
+    let command = vec!["definitely-not-a-resolvable-tool".to_string()];
+    let planned = discovery_policy(&command, probe_tmp.path(), false, None);
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        std::env::set_var("PATH", &old_path);
+    }
+
+    let helper = helper.canonicalize().unwrap();
+    assert!(
+        !skeleton
+            .fs
+            .read_only
+            .iter()
+            .any(|grant| grant_covers_secret(grant, &helper)),
+        "the empty probe skeleton must not import PATH as a runtime grant: {:?}",
+        skeleton.fs.read_only
+    );
+
+    let (policy, _, _) = planned.unwrap();
+    assert!(
+        policy
+            .fs
+            .read_only
+            .iter()
+            .any(|grant| grant_covers_secret(grant, &helper)),
+        "discovery's own plan must still reach the PATH helper surface: {:?}",
+        policy.fs.read_only
+    );
+    let secret = secret.canonicalize().unwrap();
+    assert!(
+        !policy
+            .fs
+            .read_only
+            .iter()
+            .any(|grant| grant_covers_secret(grant, &secret)),
+        "the PATH surface must be carved around its reserved names: {:?}",
+        policy.fs.read_only
+    );
+    let path_dir = path_dir.canonicalize().unwrap();
+    assert!(
+        !policy
+            .fs
+            .read_only
+            .iter()
+            .any(|grant| grant_names_dir(grant, &path_dir)),
+        "no uncarved broad PATH-root grant may survive: {:?}",
         policy.fs.read_only
     );
 }
@@ -651,12 +1476,12 @@ fn ambient_windows_path_does_not_add_filesystem_grants() {
 fn discovery_policy_lifetime_boundary_flag() {
     let dir = tempfile::tempdir().unwrap();
     let command = vec!["definitely-not-a-resolvable-tool".to_string()];
-    let (strict, _) = discovery_policy(&command, dir.path(), false).unwrap();
+    let (strict, _, _) = discovery_policy(&command, dir.path(), false, None).unwrap();
     assert!(
         strict.sandbox.require_lifetime_boundary,
         "restricted discovery must require a kernel lifetime boundary by default"
     );
-    let (waived, _) = discovery_policy(&command, dir.path(), true).unwrap();
+    let (waived, _, _) = discovery_policy(&command, dir.path(), true, None).unwrap();
     assert!(
         !waived.sandbox.require_lifetime_boundary,
         "the armed best-effort downgrade waives the boundary explicitly"

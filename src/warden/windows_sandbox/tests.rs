@@ -576,6 +576,40 @@ fn discovery_grants_the_scanned_image_for_both_program_spellings() {
 }
 
 #[test]
+fn collapsed_discovery_directory_uses_the_identity_checked_recursive_grant() {
+    let fixture = tempfile::tempdir().unwrap();
+    let collapsed = fixture.path().join("tree");
+    std::fs::create_dir(&collapsed).unwrap();
+    let collapsed = collapsed.canonicalize().unwrap();
+    let collapsed_text = collapsed.to_string_lossy().into_owned();
+    let mut policy = Policy::default();
+    policy.fs.read_only.push(collapsed_text.clone());
+    let mut scopes = crate::warden::DiscoveryGrants::default();
+    scopes.collapsed.insert(collapsed.clone());
+    // A post-scan disappearance must still reach the identity-checked
+    // discovery path — falling through to `path.exists()` would turn the
+    // race into a silent missing-path skip instead of a launch refusal.
+    std::fs::remove_dir(&collapsed).unwrap();
+    let opts = SpawnOptions {
+        discovery_grants: Some(scopes),
+        ..Default::default()
+    };
+    let intents = grant_intents(&policy, None, "", &opts);
+    assert!(intents.iter().any(|(grant, apply)| {
+        matches!(
+            &grant.subject,
+            GrantSubject::FsPath {
+                path,
+                access: FsAccess::Read,
+            } if path == &collapsed_text
+        ) && matches!(apply, Some(WinApply::CollapsedDirectory(path)) if path == &collapsed)
+    }));
+    assert!(!intents.iter().any(|(_, apply)| {
+        matches!(apply, Some(WinApply::GrantPath { path, .. }) if path == &collapsed)
+    }));
+}
+
+#[test]
 fn bare_discovery_uses_the_pinned_path_image() {
     if crate::testutil::run_in_isolated_test_process(
         "warden::windows_sandbox::tests::bare_discovery_uses_the_pinned_path_image",

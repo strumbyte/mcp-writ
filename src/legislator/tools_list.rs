@@ -29,8 +29,6 @@ mod grants;
 
 #[cfg(any(target_os = "linux", test))]
 pub(crate) use grants::carve_arg_grants;
-#[cfg(target_os = "macos")]
-use grants::path_dir_roots;
 pub(crate) use grants::runtime_grant_dirs;
 use grants::{discovery_policy, needs_inherited_cwd};
 
@@ -609,15 +607,28 @@ async fn spawn_server_sandboxed(
             );
         }
     }
+    // Resolve the executable image exactly once for the whole launch:
+    // the policy worker derives the exec-map surface from this same
+    // resolution, so byte planning, the derived code-map grants, and the
+    // image the child execs can never diverge through a re-resolution
+    // that observes a different filesystem state (a swapped PATH symlink
+    // would otherwise plan one toolchain's roots while spawning another).
+    let resolved = crate::workload::resolve_command_path(&command[0]).map_err(|e| {
+        ToolsListError::ProcessSpawn(io::Error::other(format!(
+            "cannot resolve '{}': {e}",
+            command[0]
+        )))
+    })?;
     let tmp = create_discovery_tmpdir()?;
     // The secret-scan carve is synchronous filesystem traversal — a
     // large command tree would stall the Tokio worker, so the policy
     // build runs on the blocking pool. A panicking or cancelled task
     // fails the spawn exactly like a policy error does.
-    let (policy, _discovery_grants) = match tokio::task::spawn_blocking({
+    let (policy, _discovery_grants, _discovery_exec_map_dirs) = match tokio::task::spawn_blocking({
         let command = command.to_vec();
         let tmp = tmp.clone();
-        move || discovery_policy(&command, &tmp, allow_best_effort_lifetime)
+        let resolved = resolved.clone();
+        move || discovery_policy(&command, &tmp, allow_best_effort_lifetime, Some(&resolved))
     })
     .await
     {
@@ -631,13 +642,6 @@ async fn spawn_server_sandboxed(
             ))));
         }
     };
-    let resolved = crate::workload::resolve_command_path(&command[0]).map_err(|e| {
-        let _ = std::fs::remove_dir_all(&tmp);
-        ToolsListError::ProcessSpawn(io::Error::other(format!(
-            "cannot resolve '{}': {e}",
-            command[0]
-        )))
-    })?;
     let opts = crate::warden::SpawnOptions {
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         discovery_grants: Some(_discovery_grants),
@@ -659,23 +663,14 @@ async fn spawn_server_sandboxed(
         },
         ..Default::default()
     };
-    // A discovery workload is a real spawn: dyld needs the same
-    // derived code-map grants a `run` launch computes (argv[0] is
-    // resolved).
+    // A discovery workload is a real spawn: dyld needs the same derived
+    // code-map grants a `run` launch computes. Reuse the vector the
+    // policy worker derived for byte planning rather than walking Mach-O
+    // dependencies a second time and risking a different snapshot.
     #[cfg(target_os = "macos")]
     let opts = {
         let mut o = opts;
-        o.exec_map_dirs = crate::warden::macos_sandbox::code_map_dirs(&resolved, command);
-        // Helpers the server may exec mid-discovery — `git` for
-        // mcp-server-git, `sh` for subprocess machinery — sit outside
-        // the command tree, and the profile grants the standard exec
-        // dirs read but not file-map-executable.
-        for d in ["/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/libexec"] {
-            o.exec_map_dirs.push(PathBuf::from(d));
-        }
-        for d in path_dir_roots() {
-            o.exec_map_dirs.push(d);
-        }
+        o.exec_map_dirs = _discovery_exec_map_dirs;
         o
     };
     // The verified image rides `lpApplicationName`; the child's argv[0]

@@ -89,10 +89,22 @@ namespace McpWrit.Ci {
         static byte[] ReadStoredDescriptor(SafeFileHandle handle) {
             uint needed;
             GetKernelObjectSecurity(handle, DaclInformation, null, 0, out needed);
-            var bytes = new byte[needed];
-            if (!GetKernelObjectSecurity(handle, DaclInformation, bytes, needed, out needed))
+            // The descriptor can grow between the sizing call and the
+            // read — reallocate with the updated requirement and retry,
+            // bounded, the same contract read_stored_dacl follows.
+            for (int attempt = 0; attempt < 4; attempt++) {
+                if (needed == 0)
+                    throw new InvalidOperationException(
+                        "GetKernelObjectSecurity reported no descriptor");
+                var bytes = new byte[needed];
+                if (GetKernelObjectSecurity(handle, DaclInformation, bytes, needed, out needed))
+                    return bytes;
+                if (needed > bytes.Length)
+                    continue;
                 throw new Win32Exception(Marshal.GetLastWin32Error(), "Read stored directory DACL");
-            return bytes;
+            }
+            throw new InvalidOperationException(
+                "Stored directory DACL kept growing past 4 read attempts");
         }
 
         static NullDeviceAccess GrantObject(string path, int mask, bool directory) {

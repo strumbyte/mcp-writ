@@ -610,6 +610,28 @@ pub fn generate_sbpl_with_tmpdir(policy: &Policy, tmpdir: &str) -> Result<String
     Ok(sbpl_profile(policy, tmpdir, &[])?.0)
 }
 
+/// Generate the profile through the spawn-side builder a real launch
+/// uses — discovery scopes deciding the exact-file classifications,
+/// directory listings, and collapsed-tree intersections — so tests
+/// measuring the compile ceiling exercise the authoritative byte shape
+/// rather than the policy-only approximation above.
+#[cfg(test)]
+pub fn generate_sbpl_for_spawn(
+    policy: &Policy,
+    tmpdir: &str,
+    exec_map_dirs: &[PathBuf],
+    discovery: Option<&super::DiscoveryGrants>,
+) -> Result<String, WardenError> {
+    Ok(sbpl_profile_for_spawn(
+        policy,
+        tmpdir,
+        EgressProfile::Native,
+        exec_map_dirs,
+        discovery,
+    )?
+    .0)
+}
+
 /// How the profile's network section is built.
 ///
 /// `Native` is the historical behavior: under `deny_all_others` only
@@ -659,6 +681,14 @@ pub(super) fn sbpl_profile_with_egress(
 ) -> Result<(String, Vec<ProcessGrant>), WardenError> {
     sbpl_profile_for_spawn(policy, tmpdir, egress, exec_map_dirs, None)
 }
+
+/// Largest SBPL text handed to `sandbox-exec`. The compiler stall was
+/// measured on macOS 26 at roughly 700 KB — ~716 KB of literal rules
+/// still compiles, ~740 KB hangs `sandbox-exec` forever with the child
+/// never starting. 640 KiB keeps a wide margin under the measured
+/// compile-side of that boundary; a profile this large is refused with
+/// a bounded error rather than discovered as an infinite hang.
+pub(crate) const SBPL_COMPILE_CEILING_BYTES: usize = 640 * 1024;
 
 pub(super) fn sbpl_profile_for_spawn(
     policy: &Policy,
@@ -998,16 +1028,41 @@ pub(super) fn sbpl_profile_for_spawn(
     // --- Policy: read-only paths ---
     for path in &policy.fs.read_only {
         let exact = discovery.is_some_and(|g| g.files.contains(Path::new(path)));
+        let collapsed = discovery.is_some_and(|g| g.collapsed.contains(Path::new(path)));
         // Carved paths already name the scanned canonical tree. Re-resolving
         // them here could grant a different target after a link change.
-        let canon = if exact {
+        let canon = if exact || collapsed {
             path.clone()
         } else {
             canonical_grant_path(path)
         };
         reject_denied_grant(path, &canon, &denied_canon)?;
         let escaped = escape_sbpl_path(&canon)?;
-        let map = exact && map_dirs.values().any(|d| Path::new(&canon).starts_with(d));
+        let map = if exact {
+            map_dirs.values().any(|d| Path::new(&canon).starts_with(d))
+        } else {
+            false
+        };
+        // A collapsed subtree's exec-map scope is the intersection with
+        // each code root, never the whole tree on any overlap: the scan
+        // proved the tree secret-free, not code-bearing — only the
+        // region a derived code root actually covers needed the
+        // per-file exec-map the exact carve carried. A collapsed tree
+        // inside a code root intersects in full (the whole subtree maps,
+        // the same posture the collapse accepted for reads); a code
+        // root inside the tree intersects as just that root.
+        let mut exec_intersections: std::collections::BTreeSet<String> = Default::default();
+        if collapsed {
+            let canon_path = Path::new(&canon);
+            for d in map_dirs.values() {
+                let map_dir = Path::new(d);
+                if canon_path.starts_with(map_dir) {
+                    exec_intersections.insert(canon.clone());
+                } else if map_dir.starts_with(canon_path) {
+                    exec_intersections.insert(d.clone());
+                }
+            }
+        }
         if exact {
             let ops = if map {
                 "file-read* file-map-executable"
@@ -1019,6 +1074,25 @@ pub(super) fn sbpl_profile_for_spawn(
             ));
         } else {
             p.push_str(&format!("(allow file-read* (subpath \"{escaped}\"))\n"));
+        }
+        for intersection in &exec_intersections {
+            reject_exec_in_writable(
+                intersection,
+                intersection,
+                &writable_canon,
+                &mut writable_carves,
+            )?;
+            let escaped_exec = escape_sbpl_path(intersection)?;
+            p.push_str(&format!(
+                "(allow file-map-executable (subpath \"{escaped_exec}\"))\n"
+            ));
+            fs_grant(
+                &mut grants,
+                intersection,
+                FsAccess::Execute,
+                GrantOrigin::Policy,
+                Some("code root inside a collapsed discovery tree"),
+            );
         }
         // Record the canonical path the SBPL line actually grants; keep the
         // spelled form in the reason when canonicalization rewrote it, and
@@ -1522,6 +1596,27 @@ pub(super) fn sbpl_profile_for_spawn(
             "com.apple.mDNSResponder",
             GrantOrigin::OsImplementation,
         );
+    }
+
+    // The seatbelt compiler stalls — `sandbox-exec` hangs forever with
+    // no error and no exec — past roughly 700 KB of SBPL text (measured
+    // on macOS 26: ~716 KB compiles, ~740 KB never starts the child).
+    // Grant budgets are counted in entries, but path length and the
+    // ancestor-metadata lines decide the byte total, so the count alone
+    // cannot promise a compilable profile. Refuse oversize text here,
+    // where the failure is a bounded error instead of an infinite hang.
+    if p.len() > SBPL_COMPILE_CEILING_BYTES {
+        return Err(WardenError::sandbox_setup(
+            SandboxStage::Policy,
+            format!(
+                "sandbox profile is {} bytes, over the {}-byte compile ceiling — the \
+                 macOS seatbelt compiler cannot reliably compile profiles past \
+                 roughly 700 KB and hangs forever instead of failing; narrow the \
+                 filesystem grants",
+                p.len(),
+                SBPL_COMPILE_CEILING_BYTES
+            ),
+        ));
     }
 
     Ok((p, grants))
