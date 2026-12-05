@@ -2,20 +2,96 @@ use super::*;
 use crate::policy::default_policy;
 
 fn rule_grants_op_on_path(sbpl: &str, op: &str, path: &str) -> bool {
-    let target = format!("(subpath \"{path}\")");
+    fn unescape_sbpl(escaped: &str) -> String {
+        let mut out = String::new();
+        let mut chars = escaped.chars();
+        while let Some(ch) = chars.next() {
+            if ch != '\\' {
+                out.push(ch);
+                continue;
+            }
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some(other) => out.push(other),
+                None => out.push('\\'),
+            }
+        }
+        out
+    }
+
+    let target = std::path::Path::new(path);
     sbpl.lines().any(|line| {
         let Some(rest) = line.strip_prefix("(allow ") else {
             return false;
         };
         let filter_start = rest.find('(').unwrap_or(rest.len());
-        rest[..filter_start].split_whitespace().any(|candidate| {
+        let op_matches = rest[..filter_start].split_whitespace().any(|candidate| {
             if let Some(prefix) = op.strip_suffix('*') {
                 candidate.starts_with(prefix)
             } else {
                 candidate == op
             }
-        }) && line.contains(&target)
+        });
+        if !op_matches {
+            return false;
+        }
+        let mut positive = false;
+        let mut excluded = false;
+        for (start, _) in line.match_indices("(subpath \"") {
+            let escaped = &line[start + "(subpath \"".len()..];
+            let Some(end) = escaped.find("\")") else {
+                continue;
+            };
+            let selector = unescape_sbpl(&escaped[..end]);
+            if !target.starts_with(std::path::Path::new(&selector)) {
+                continue;
+            }
+            // `(require-not (subpath ...))` narrows only the rule containing
+            // it. Independent `(allow ...)` lines are separate grants, so
+            // their positive selectors are evaluated on their own line.
+            if line[..start].trim_end().ends_with("(require-not") {
+                excluded = true;
+            } else {
+                positive = true;
+            }
+        }
+        positive && !excluded
     })
+}
+
+#[test]
+fn test_rule_grants_op_on_path_includes_ancestor_selectors() {
+    let sbpl = "(allow file-map-executable (subpath \"/opt/scanned\"))\n";
+    assert!(rule_grants_op_on_path(
+        sbpl,
+        "file-map-executable",
+        "/opt/scanned/bin/tool"
+    ));
+    assert!(!rule_grants_op_on_path(
+        sbpl,
+        "file-map-executable",
+        "/opt/scanned-other/tool"
+    ));
+    let carved = "(allow file-read* file-map-executable (require-all (subpath \"/opt\") (require-not (subpath \"/opt/denied\"))))\n";
+    assert!(rule_grants_op_on_path(
+        carved,
+        "file-map-executable",
+        "/opt/allowed/tool"
+    ));
+    assert!(!rule_grants_op_on_path(
+        carved,
+        "file-map-executable",
+        "/opt/denied/tool"
+    ));
+    let independent =
+        format!("{carved}(allow file-map-executable (subpath \"/opt/denied/tool\"))\n");
+    assert!(rule_grants_op_on_path(
+        &independent,
+        "file-map-executable",
+        "/opt/denied/tool"
+    ));
 }
 
 // ---------------------------------------------------------------
@@ -514,8 +590,8 @@ fn test_collapsed_tree_exec_maps_only_the_code_root_intersection() {
         "the intersection is the exec-mapped scope: {sbpl}"
     );
     assert!(
-        !rule_grants_op_on_path(&sbpl, "file-map-executable", "/opt/scanned"),
-        "the whole tree must not become executable-mapped: {sbpl}"
+        !rule_grants_op_on_path(&sbpl, "file-map-executable", "/opt/scanned/bin"),
+        "a sibling of the mapped intersection must not become executable-mapped: {sbpl}"
     );
 
     // Full containment the other way: the collapsed tree inside the
@@ -543,8 +619,8 @@ fn test_collapsed_tree_exec_maps_only_the_code_root_intersection() {
         "a tree inside the code root keeps full-subtree mapping: {sbpl}"
     );
     assert!(
-        !rule_grants_op_on_path(&sbpl, "file-map-executable", "/opt/scanned"),
-        "the broader code root must not gain executable-map access by any rule shape: {sbpl}"
+        !rule_grants_op_on_path(&sbpl, "file-map-executable", "/opt/scanned/bin"),
+        "an unmapped sibling in the broader code root must not gain executable-map access by any rule shape: {sbpl}"
     );
     assert!(
         !rule_grants_op_on_path(&sbpl, "file-read*", "/opt/scanned"),

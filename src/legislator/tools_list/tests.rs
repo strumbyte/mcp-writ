@@ -2077,6 +2077,20 @@ fn discovery_scan_mode_records_a_missing_root_as_unscanned_evidence() {
     assert!(legacy.unscanned.is_empty());
 }
 
+#[test]
+fn discovery_scan_mode_records_a_non_directory_root_as_unscanned_evidence() {
+    let fixture = tempfile::tempdir().unwrap();
+    let file = fixture.path().join("not-a-directory");
+    std::fs::write(&file, b"payload").unwrap();
+    let mut discovery_budget = SECRET_SCAN_MAX_ENTRIES;
+    let discovery = carved_grant_paths_for_discovery(&file, &mut discovery_budget, None).unwrap();
+    assert!(discovery.unscanned.contains(&file));
+
+    let mut legacy_budget = SECRET_SCAN_MAX_ENTRIES;
+    let legacy = carved_grant_paths(&file, &mut legacy_budget, None).unwrap();
+    assert!(legacy.unscanned.is_empty());
+}
+
 #[cfg(unix)]
 #[test]
 fn permission_denied_child_is_unscanned_and_siblings_still_scan() {
@@ -2090,7 +2104,7 @@ fn permission_denied_child_is_unscanned_and_siblings_still_scan() {
     let denied = root.join("denied");
     std::fs::create_dir(&denied).unwrap();
     std::fs::write(root.join("readable.txt"), b"payload").unwrap();
-    std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0)).unwrap();
+    std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0o0)).unwrap();
     let scan = {
         let mut budget = SECRET_SCAN_MAX_ENTRIES;
         carved_grant_paths_for_discovery(&root, &mut budget, None)

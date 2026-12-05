@@ -22,7 +22,7 @@ use windows::Win32::Security::Isolation::{CreateAppContainerProfile, DeleteAppCo
 use windows::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACE_REVISION, ACL, ACL_REVISION, AddAce, CONTAINER_INHERIT_ACE,
     CreateWellKnownSid, DACL_SECURITY_INFORMATION, EqualSid, FreeSid, GetAce, GetLengthSid,
-    GetSecurityDescriptorControl, InitializeAcl, OBJECT_INHERIT_ACE,
+    GetSecurityDescriptorControl, InitializeAcl, IsValidAcl, OBJECT_INHERIT_ACE,
     PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_AUTO_INHERITED,
     SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
     UNPROTECTED_DACL_SECURITY_INFORMATION, WELL_KNOWN_SID_TYPE,
@@ -626,14 +626,80 @@ fn access_allowed_ace_bytes(sid: PSID, mask: u32, flags: u8) -> Result<Vec<u8>, 
     }
 }
 
+/// An ACL whose kernel memory shape has been accepted by `IsValidAcl`.
+/// The raw pointer is still borrowed memory: values must be used only while
+/// the descriptor that owns the ACL remains alive.
+struct ValidatedAcl {
+    acl: *const ACL,
+    count: u16,
+    revision: u8,
+    #[cfg(test)]
+    size: u16,
+}
+
+fn validate_acl(acl: *const ACL) -> Result<ValidatedAcl, String> {
+    if acl.is_null() {
+        return Err("ACL is null".to_string());
+    }
+    // Safety: the caller keeps the descriptor that owns `acl` alive. Windows
+    // validates the ACL header and ACE chain before any ACE is dereferenced.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    if !unsafe { IsValidAcl(acl) }.as_bool() {
+        return Err("ACL failed Windows structural validation".to_string());
+    }
+    // Safety: validation succeeded, so the ACL header itself is readable.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let (count, revision) = unsafe { ((*acl).AceCount, (*acl).AclRevision) };
+    #[cfg(test)]
+    let size = unsafe { (*acl).AclSize };
+    Ok(ValidatedAcl {
+        acl,
+        count,
+        revision,
+        #[cfg(test)]
+        size,
+    })
+}
+
+impl ValidatedAcl {
+    fn count(&self) -> u16 {
+        self.count
+    }
+
+    fn revision(&self) -> u8 {
+        self.revision
+    }
+
+    #[cfg(test)]
+    fn size(&self) -> u16 {
+        self.size
+    }
+
+    fn ace(&self, index: u16) -> Result<std::ptr::NonNull<c_void>, String> {
+        if index >= self.count {
+            return Err(format!("ACE index {index} is outside the ACL"));
+        }
+        let mut ace = std::ptr::null_mut();
+        // Safety: `acl` passed structural validation and remains alive for
+        // this call. The returned pointer is converted to NonNull here, so a
+        // nullable out-value never reaches a dereference.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe { GetAce(self.acl, u32::from(index), &mut ace) }
+            .map_err(|e| format!("GetAce: {e}"))?;
+        std::ptr::NonNull::new(ace).ok_or_else(|| "GetAce returned null".to_string())
+    }
+}
+
 /// Whether `ace` is a simple access-allowed ACE naming `sid`. Other ACE
 /// types are never treated as ours — callback/object-specific ACEs are
 /// preserved verbatim rather than decoded approximately.
-fn ace_names_sid(ace: *mut c_void, sid: PSID) -> bool {
-    // Safety: `ace` is a live ACE pointer returned by GetAce; the simple
-    // ACCESS_ALLOWED layout is read only after the type byte matches it.
+fn ace_names_sid(ace: std::ptr::NonNull<c_void>, sid: PSID) -> bool {
+    // Safety: `ace` is a non-null live ACE pointer returned for a validated
+    // ACL; the simple ACCESS_ALLOWED layout is read only after the type byte
+    // matches it.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     unsafe {
+        let ace = ace.as_ptr();
         let header = ace as *const ACE_HEADER;
         if (*header).AceType != ACCESS_ALLOWED_ACE_TYPE {
             return false;
@@ -659,11 +725,15 @@ fn ordered_acl_copy(
     // own AceCount/AceSize metadata before being copied.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     unsafe {
-        let (count, revision) = if existing.is_null() {
-            (0u16, ACL_REVISION.0 as u8)
+        let validated = if existing.is_null() {
+            None
         } else {
-            ((*existing).AceCount, (*existing).AclRevision)
+            Some(validate_acl(existing)?)
         };
+        let count = validated.as_ref().map_or(0, ValidatedAcl::count);
+        let revision = validated
+            .as_ref()
+            .map_or(ACL_REVISION.0 as u8, ValidatedAcl::revision);
         // Size from the bytes the copy actually retains, not the stored
         // `AclSize`: the stored allocation can carry padding past
         // `AclBytesInUse`, and copying that forward would re-emit the
@@ -680,15 +750,14 @@ fn ordered_acl_copy(
         };
         let mut required = std::mem::size_of::<ACL>();
         for index in 0..count {
-            let mut ace: *mut c_void = std::ptr::null_mut();
-            GetAce(existing, index as u32, &mut ace).map_err(|e| format!("GetAce: {e}"))?;
-            if ace.is_null() {
-                return Err("GetAce returned null".to_string());
-            }
+            let ace = validated
+                .as_ref()
+                .expect("a nonzero ACE count implies a validated ACL")
+                .ace(index)?;
             if remove_sid.is_some_and(|sid| ace_names_sid(ace, sid)) {
                 continue;
             }
-            let size = (*(ace as *const ACE_HEADER)).AceSize as usize;
+            let size = (*(ace.as_ptr() as *const ACE_HEADER)).AceSize as usize;
             if size <= std::mem::size_of::<ACE_HEADER>() {
                 return Err(format!("malformed ACE size {size}"));
             }
@@ -718,15 +787,14 @@ fn ordered_acl_copy(
         const INHERITED_ACE: u8 = 0x10;
         let mut appended = false;
         for index in 0..count {
-            let mut ace: *mut c_void = std::ptr::null_mut();
-            GetAce(existing, index as u32, &mut ace).map_err(|e| format!("GetAce: {e}"))?;
-            if ace.is_null() {
-                return Err("GetAce returned null".to_string());
-            }
+            let ace = validated
+                .as_ref()
+                .expect("a nonzero ACE count implies a validated ACL")
+                .ace(index)?;
             if remove_sid.is_some_and(|sid| ace_names_sid(ace, sid)) {
                 continue;
             }
-            let header = ace as *const ACE_HEADER;
+            let header = ace.as_ptr() as *const ACE_HEADER;
             if !appended
                 && (*header).AceFlags & INHERITED_ACE != 0
                 && let Some(raw) = append_ace
@@ -749,7 +817,7 @@ fn ordered_acl_copy(
                 out,
                 ACE_REVISION(revision as u32),
                 u32::MAX,
-                ace as *const c_void,
+                ace.as_ptr() as *const c_void,
                 size as u32,
             )
             .map_err(|e| format!("AddAce copy: {e}"))?;
@@ -1004,6 +1072,24 @@ fn verify_tree_access(root_file: &std::fs::File, required_access: u32) -> Result
     walk_tree_objects_impl(root_file, required_access, |_, _| Ok(()))
 }
 
+/// Windows image dependencies inside a collapsed tree. NT ACLs do not
+/// carry a Unix-style execute bit, so the scan cannot infer executability
+/// from metadata; the dependency surface this backend must preserve is
+/// the native image surface (`*.exe` plus DLLs/COM executables). Data
+/// files keep the exact-carve read-only semantics and do not require
+/// FILE_EXECUTE.
+fn requires_execute_for_collapsed_image(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("exe")
+                || ext.eq_ignore_ascii_case("dll")
+                || ext.eq_ignore_ascii_case("com")
+                || ext.eq_ignore_ascii_case("pyd")
+                || ext.eq_ignore_ascii_case("node")
+        })
+}
+
 fn walk_tree_objects_impl(
     root_file: &std::fs::File,
     required_access: u32,
@@ -1027,12 +1113,53 @@ fn walk_tree_objects_impl(
             continue;
         };
         let path = parent.join(&name);
-        let file = match open_verification_entry_with_access(dir, &name, false, required_access) {
+        let probe = match open_verification_entry_with_access(dir, &name, false, 0) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(format!("inspect {}: {e}", path.display())),
         };
-        let md = file.metadata().map_err(|e| e.to_string())?;
+        let md = probe.metadata().map_err(|e| e.to_string())?;
+        // Directory access includes traversal. A read-only discovery file
+        // does not: the exact grant form never requires FILE_EXECUTE, and a
+        // collapsed tree must not become stricter than the scan it replaces.
+        let object_required_access = if md.is_dir() || requires_execute_for_collapsed_image(&path) {
+            required_access
+        } else {
+            required_access & !GENERIC_EXECUTE & !FILE_TRAVERSE
+        };
+        let file = if object_required_access == 0 {
+            probe
+        } else {
+            let expected_identity = acl_object_identity(&probe);
+            let verified = match open_verification_entry_with_access(
+                dir,
+                &name,
+                false,
+                object_required_access,
+            ) {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("inspect {}: {e}", path.display())),
+            };
+            if acl_object_identity(&verified) != expected_identity {
+                return Err(format!(
+                    "object changed during access verification: {}",
+                    path.display()
+                ));
+            }
+            let verified_md = verified.metadata().map_err(|e| e.to_string())?;
+            if verified_md.is_dir() != md.is_dir()
+                || (verified_md.file_attributes() ^ md.file_attributes())
+                    & FILE_ATTRIBUTE_REPARSE_POINT.0
+                    != 0
+            {
+                return Err(format!(
+                    "object type changed during access verification: {}",
+                    path.display()
+                ));
+            }
+            verified
+        };
         visit(&path, &file)?;
         if md.is_dir() && md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
             let opened = open_verification_entry_with_access(dir, &name, true, required_access);
@@ -1085,19 +1212,25 @@ fn verify_propagated_revoke(grant: &GrantedObject, sid: PSID) -> Result<(), Stri
             )
             .ok()
             .map_err(|e| format!("inspect DACL {}: {e}", path.display()))?;
-            let found =
-                (0..dacl.as_ref().map_or(0, |acl| acl.AceCount)).try_fold(false, |found, i| {
-                    let mut ace = std::ptr::null_mut();
-                    GetAce(dacl, u32::from(i), &mut ace)?;
-                    Ok::<_, windows::core::Error>(
-                        found
-                            || ((*(ace as *const ACE_HEADER)).AceFlags & INHERITED_ACE.0 as u8
-                                != 0
-                                && ace_names_sid(ace, sid)),
-                    )
-                });
+            let found = if dacl.is_null() {
+                Ok(false)
+            } else {
+                (|| {
+                    let validated = validate_acl(dacl)?;
+                    (0..validated.count()).try_fold(false, |found, index| {
+                        let ace = validated.ace(index)?;
+                        Ok::<_, String>(
+                            found
+                                || ((*(ace.as_ptr() as *const ACE_HEADER)).AceFlags
+                                    & INHERITED_ACE.0 as u8
+                                    != 0
+                                    && ace_names_sid(ace, sid)),
+                        )
+                    })
+                })()
+            };
             LocalFree(Some(HLOCAL(sd.0)));
-            found.map_err(|e| e.to_string())?
+            found?
         };
         if inherited {
             return Err(format!(
@@ -1126,6 +1259,12 @@ fn read_inheritance_barrier(path: &Path, file: &std::fs::File) -> Result<StoredD
     if stored.state.protected {
         return Err(format!(
             "{} has SE_DACL_PROTECTED; inheritable propagation cannot cover it",
+            path.display()
+        ));
+    }
+    if !stored.state.auto_inherited {
+        return Err(format!(
+            "{} is not converted to automatic inheritance; propagation would change that state irreversibly",
             path.display()
         ));
     }
@@ -1168,15 +1307,16 @@ fn verify_collapsed_tree_propagation(root_file: &std::fs::File, sid: PSID) -> Re
         // inspected; every ACE pointer comes from GetAce's own index walk.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let inherited = unsafe {
-            (0..(*stored.dacl).AceCount).try_fold(false, |found, index| {
-                let mut ace: *mut c_void = std::ptr::null_mut();
-                GetAce(stored.dacl, index as u32, &mut ace).map_err(|e| e.to_string())?;
-                if ace.is_null() {
-                    return Err("GetAce returned null".to_string());
-                }
-                Ok(found
-                    || ((*(ace as *const ACE_HEADER)).AceFlags & INHERITED_ACE.0 as u8 != 0
-                        && ace_names_sid(ace, sid)))
+            let validated = validate_acl(stored.dacl)?;
+            (0..validated.count()).try_fold(false, |found, index| {
+                let ace = validated.ace(index)?;
+                Ok::<_, String>(
+                    found
+                        || ((*(ace.as_ptr() as *const ACE_HEADER)).AceFlags
+                            & INHERITED_ACE.0 as u8
+                            != 0
+                            && ace_names_sid(ace, sid)),
+                )
             })?
         };
         if !inherited {
@@ -1199,7 +1339,14 @@ fn verify_collapsed_tree_propagation(root_file: &std::fs::File, sid: PSID) -> Re
 /// - Loopback exemption for HTTP transport
 /// - Process spawning with SECURITY_CAPABILITIES
 /// - Cleanup via `DeleteAppContainerProfile` + `FreeSid` on Drop
-pub(super) const MAX_RETAINED_GRANT_RESOURCES: usize = 32_768;
+pub(crate) const MAX_RETAINED_GRANT_RESOURCES: usize = 32_768;
+
+/// Share of the retained-resource bound reserved for launch setup outside
+/// the discovery plan itself: the runtime-image pin, image/tmpdir/traverse
+/// grants, and their small shared-ancestor chain. The discovery planner may
+/// spend only the remainder; together the two budgets use the same 32,768
+/// retained-resource accounting rule the backend enforces.
+pub(crate) const WINDOWS_DISCOVERY_SETUP_GRANT_RESERVE: usize = 1_024;
 
 pub struct AppContainerSandbox {
     /// Unique profile name (used for identification and cleanup).
@@ -1715,10 +1862,30 @@ impl AppContainerSandbox {
                     format!("ACL grant for '{path_str}': recursive tree preflight: {e}"),
                 )
             })?;
+            // A collapsed root consumes two retained resources when it is
+            // applied: the pinned ACL grant and the second handle used by the
+            // pre-resume recursive access check. Admit the root only when both
+            // fit before any ACL write; a later slot check cannot unwrite the
+            // propagation it would reject.
+            let grant_slot = usize::from(!self.grant_indices.contains_key(&identity));
+            self.ensure_retained_grant_capacity(
+                grant_slot + 1,
+                "the collapsed recursive grant and access check",
+            )?;
             if preflight_only {
                 return Ok(true);
             }
         }
+        let recursive_access_file = if matches!(target, GrantTarget::CollapsedDirectory) {
+            Some(file.try_clone().map_err(|e| {
+                WardenError::sandbox_setup(
+                    SandboxStage::Apply,
+                    format!("ACL grant for '{path_str}': pin recursive access verification: {e}"),
+                )
+            })?)
+        } else {
+            None
+        };
         let handle = HANDLE(file.as_raw_handle() as _);
         let _acl_op = lock_acl_with_timeout(ACL_LOCK_WAIT_TIMEOUT_MS).map_err(|e| {
             WardenError::sandbox_setup(
@@ -1885,17 +2052,12 @@ impl AppContainerSandbox {
             // at grant time, so retain a second root handle and perform the
             // read-only open check after CreateProcessW has produced that
             // token and before the primary thread can resume.
-            let file = self.granted_objects[grant_index]
-                .file
-                .try_clone()
-                .map_err(|e| {
-                    WardenError::sandbox_setup(
-                        SandboxStage::Apply,
-                        format!(
-                            "ACL grant for '{path_str}': pin recursive access verification: {e}"
-                        ),
-                    )
-                })?;
+            let file = recursive_access_file.ok_or_else(|| {
+                WardenError::sandbox_setup(
+                    SandboxStage::Apply,
+                    format!("ACL grant for '{path_str}': recursive access pin missing"),
+                )
+            })?;
             self.ensure_retained_grant_capacity(1, "the recursive access check")?;
             self.collapsed_access.push(CollapsedAccess {
                 path: path.to_owned(),
@@ -2431,7 +2593,8 @@ mod tests {
                 AclSizeInformation,
             )
             .unwrap();
-            let sizes = ((*dacl).AclSize, info.AclBytesInUse);
+            let validated = validate_acl(dacl).expect("fixture ACL is valid");
+            let sizes = (validated.size(), info.AclBytesInUse);
             LocalFree(Some(HLOCAL(sd.0)));
             sizes
         }
@@ -2468,9 +2631,10 @@ mod tests {
                 AclSizeInformation,
             )
             .unwrap();
-            assert_eq!((*acl).AclSize as u32, info.AclBytesInUse);
-            assert_eq!((*acl).AclSize % 4, 0);
-            assert!((*acl).AclSize as usize <= MAX_DWORD_ALIGNED_ACL_SIZE);
+            let validated = validate_acl(acl).expect("copied ACL is valid");
+            assert_eq!(validated.size() as u32, info.AclBytesInUse);
+            assert_eq!(validated.size() % 4, 0);
+            assert!((validated.size() as usize) <= MAX_DWORD_ALIGNED_ACL_SIZE);
         }
     }
 
@@ -2993,10 +3157,7 @@ mod tests {
 
     #[test]
     fn collapsed_directory_grant_propagates_inheritable_access() {
-        let fixture = crate::testutil::real_tempdir().unwrap();
-        let root = fixture.path().canonicalize().unwrap();
-        let tree = root.join("tree");
-        std::fs::create_dir(&tree).unwrap();
+        let (_fixture, tree) = auto_inherit_fixture();
         let child = tree.join("child.txt");
         std::fs::write(&child, b"contents").unwrap();
         let tree_before = stored_dacl_sddl(&tree);
@@ -3121,6 +3282,18 @@ mod tests {
     /// the collapsed-grant preflight rejects; these tests need inheritance to
     /// remain enabled while an explicit deny entry exercises effective access.
     fn install_unprotected_dacl(path: &Path, sddl: &str) {
+        install_unprotected_dacl_with_auto_inheritance(path, sddl, false);
+    }
+
+    fn install_unprotected_auto_inherited_dacl(path: &Path, sddl: &str) {
+        install_unprotected_dacl_with_auto_inheritance(path, sddl, true);
+    }
+
+    fn install_unprotected_dacl_with_auto_inheritance(
+        path: &Path,
+        sddl: &str,
+        auto_inherited: bool,
+    ) {
         use windows::Win32::Security::GetSecurityDescriptorDacl;
 
         let mut sd = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
@@ -3148,7 +3321,7 @@ mod tests {
             dacl,
             DaclState {
                 protected: false,
-                auto_inherited: false,
+                auto_inherited,
             },
         );
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
@@ -3175,14 +3348,13 @@ mod tests {
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe {
             let mut found = false;
-            for index in 0..(*stored.dacl).AceCount {
-                let mut ace: *mut c_void = std::ptr::null_mut();
-                GetAce(stored.dacl, index as u32, &mut ace).expect("read fixture ACE");
-                assert!(!ace.is_null(), "GetAce returned null");
-                let header = ace as *const ACE_HEADER;
+            let validated = validate_acl(stored.dacl).expect("fixture ACL is valid");
+            for index in 0..validated.count() {
+                let ace = validated.ace(index).expect("read fixture ACE");
+                let header = ace.as_ptr() as *const ACE_HEADER;
                 if (*header).AceType == ACCESS_DENIED_ACE_TYPE
                     && (*header).AceFlags & INHERITED_ACE.0 as u8 == 0
-                    && (*(ace as *const ACCESS_DENIED_ACE)).Mask == mask
+                    && (*(ace.as_ptr() as *const ACCESS_DENIED_ACE)).Mask == mask
                 {
                     found = true;
                 }
@@ -3221,6 +3393,50 @@ mod tests {
         assert!(acl_has_explicit_deny_mask(&child, DENY_READ_EXECUTE_MASK));
     }
 
+    #[test]
+    fn collapsed_tree_access_check_does_not_require_execute_on_read_only_files() {
+        let fixture = crate::testutil::real_tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let tree = root.join("tree");
+        std::fs::create_dir(&tree).unwrap();
+        let child = tree.join("data.txt");
+        std::fs::write(&child, b"contents").unwrap();
+        // Deny FILE_EXECUTE (0x20) only. GENERIC_READ on a read-only discovery
+        // file must not include that bit; directories in the same walk still
+        // receive the traversal half of the collapsed grant's access mask.
+        install_unprotected_dacl(&child, "D:(D;;0x20;;;WD)(A;;FA;;;WD)");
+        let pinned_root = open_acl_object(&tree, true, true).unwrap();
+
+        verify_tree_access(&pinned_root, GENERIC_READ | GENERIC_EXECUTE)
+            .expect("execute-only denial must not reject a read-only discovery file");
+    }
+
+    #[test]
+    fn collapsed_tree_access_check_requires_execute_on_native_images() {
+        assert!(requires_execute_for_collapsed_image(Path::new(
+            "helper.exe"
+        )));
+        assert!(requires_execute_for_collapsed_image(Path::new(
+            "extension.pyd"
+        )));
+        assert!(requires_execute_for_collapsed_image(Path::new(
+            "addon.node"
+        )));
+        assert!(!requires_execute_for_collapsed_image(Path::new("data.txt")));
+        let fixture = crate::testutil::real_tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let tree = root.join("tree");
+        std::fs::create_dir(&tree).unwrap();
+        let child = tree.join("helper.exe");
+        std::fs::write(&child, b"image").unwrap();
+        install_unprotected_dacl(&child, "D:(D;;0x20;;;WD)(A;;FA;;;WD)");
+        let pinned_root = open_acl_object(&tree, true, true).unwrap();
+
+        let error = verify_tree_access(&pinned_root, GENERIC_READ | GENERIC_EXECUTE)
+            .expect_err("an execute-only denial must reject a native image dependency");
+        assert!(error.contains("helper.exe"), "{error}");
+    }
+
     /// Regression for the collapsed-postflight gap: propagation can install
     /// the inherited allow ACE on a descendant while an explicit deny for a
     /// group the launch token carries still makes the required open fail.
@@ -3228,22 +3444,25 @@ mod tests {
     /// leave that pre-existing deny ACE untouched.
     #[test]
     fn collapsed_directory_launch_check_rejects_explicit_deny_without_rewriting_it() {
-        let fixture = crate::testutil::real_tempdir().unwrap();
-        let root = fixture.path().canonicalize().unwrap();
-        let tree = root.join("tree");
-        std::fs::create_dir(&tree).unwrap();
+        let (_fixture, tree) = auto_inherit_fixture();
         let child = tree.join("child.txt");
         std::fs::write(&child, b"contents").unwrap();
-        install_unprotected_dacl(&child, "D:(D;;0x21;;;AC)(A;;FA;;;WD)");
+        let inherited = stored_dacl_sddl(&child);
+        let first_ace = inherited.find('(').expect("fixture DACL has ACEs");
+        let denied = format!(
+            "{}(D;;0x21;;;WD){}",
+            &inherited[..first_ace],
+            &inherited[first_ace..]
+        );
+        install_unprotected_auto_inherited_dacl(&child, &denied);
 
         let mut sandbox = AppContainerSandbox::new("collapsed-deny-access").expect("create");
-        // The deny names ALL_APPLICATION_PACKAGES rather than Everyone: the
-        // host thread is outside that group, so the launch can fail only if
-        // verification really runs under the AppContainer token.
+        // Deny Everyone so the same explicit ACE is effective for the
+        // AppContainer token regardless of the host's package-group membership.
         sandbox.is_lpac = false;
         let sid = owned_sid_bytes(sandbox.container_sid);
         sandbox
-            .grant_traverse(&root)
+            .grant_traverse(tree.parent().expect("fixture root has a parent"))
             .expect("grant fixture traverse");
         assert!(
             sandbox
@@ -3469,7 +3688,7 @@ mod tests {
             let count = if dacl.is_null() {
                 None
             } else {
-                Some((*dacl).AceCount)
+                Some(validate_acl(dacl).expect("stored DACL is valid").count())
             };
             if !sd.0.is_null() {
                 windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(
@@ -3889,12 +4108,10 @@ mod tests {
             .expect("read ACL test object");
             let mut found = false;
             if !dacl.is_null() {
-                for index in 0..(*dacl).AceCount {
-                    let mut ace: *mut c_void = std::ptr::null_mut();
-                    if GetAce(dacl, index as u32, &mut ace).is_err() || ace.is_null() {
-                        continue;
-                    }
-                    let header = ace as *const ACE_HEADER;
+                let validated = validate_acl(dacl).expect("ACL test object is valid");
+                for index in 0..validated.count() {
+                    let ace = validated.ace(index).expect("read ACL test ACE");
+                    let header = ace.as_ptr() as *const ACE_HEADER;
                     if (*header).AceType != ACCESS_ALLOWED_ACE_TYPE {
                         continue;
                     }
@@ -3902,7 +4119,8 @@ mod tests {
                     if ace_len < 8 + sid.len() {
                         continue;
                     }
-                    let ace_sid = std::slice::from_raw_parts((ace as *const u8).add(8), sid.len());
+                    let ace_sid =
+                        std::slice::from_raw_parts((ace.as_ptr() as *const u8).add(8), sid.len());
                     if ace_sid == sid {
                         found = true;
                         break;

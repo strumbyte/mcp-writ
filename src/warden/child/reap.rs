@@ -129,10 +129,10 @@ fn process_terminated_after_first(pid: u32, first: &str) -> bool {
     }
     match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
         Ok(second) => stat_reports_terminated(&second),
-        Err(e) => match e.raw_os_error() {
-            Some(code) if code == libc::ENOENT || code == libc::ESRCH => true,
-            _ => false,
-        },
+        Err(e) => matches!(
+            e.raw_os_error(),
+            Some(code) if code == libc::ENOENT || code == libc::ESRCH
+        ),
     }
 }
 

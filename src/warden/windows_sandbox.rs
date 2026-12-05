@@ -691,6 +691,58 @@ pub(super) fn grant_intents(
     out
 }
 
+type ExactFallbackOutcome = (PathBuf, bool, Result<bool, String>);
+
+fn exact_fallback_grant(
+    path: &Path,
+    is_directory: bool,
+    outcome: &Result<bool, String>,
+    aborted: bool,
+) -> ProcessGrant {
+    let access = if is_directory {
+        FsAccess::Traverse
+    } else {
+        FsAccess::Read
+    };
+    let (state, reason) = match outcome {
+        Ok(true) if aborted => (
+            ControlState::Verified,
+            "exact scan grant was written before the abort; teardown revokes its ACL".to_string(),
+        ),
+        Ok(true) => (
+            ControlState::Verified,
+            "exact scan grant applied as the recursive-collapse fallback".to_string(),
+        ),
+        Ok(false) if aborted => (
+            ControlState::Skipped,
+            "WRITE_DAC denied in exact fallback; the launch aborted before the suspended-token access check".to_string(),
+        ),
+        Ok(false) => (
+            ControlState::Skipped,
+            "WRITE_DAC denied in exact fallback; existing permissions require the suspended-token access check".to_string(),
+        ),
+        Err(error) => (ControlState::Failed, error.clone()),
+    };
+    ProcessGrant {
+        subject: GrantSubject::FsPath {
+            path: path.to_string_lossy().into_owned(),
+            access,
+        },
+        origin: GrantOrigin::Runtime,
+        state,
+        reason: Some(reason),
+    }
+}
+
+fn push_aborted_exact_fallback(
+    pending: &mut Vec<ProcessGrant>,
+    exact_fallback: &mut Vec<ExactFallbackOutcome>,
+) {
+    for (path, is_directory, outcome) in exact_fallback.drain(..) {
+        pending.push(exact_fallback_grant(&path, is_directory, &outcome, true));
+    }
+}
+
 /// Create and configure a sandboxed child process from a Policy.
 ///
 /// This is the primary entry point called from `Warden::spawn_child()`.
@@ -861,21 +913,43 @@ pub fn spawn_sandboxed(
                     let exact = (|| -> Result<bool, WardenError> {
                         let mut complete = true;
                         for directory in directories {
-                            let applied = sandbox.grant_directory_list(directory)?;
-                            complete &= applied;
-                            exact_fallback.push((directory.clone(), true, applied));
+                            match sandbox.grant_directory_list(directory) {
+                                Ok(applied) => {
+                                    complete &= applied;
+                                    exact_fallback.push((directory.clone(), true, Ok(applied)));
+                                }
+                                Err(error) => {
+                                    exact_fallback.push((
+                                        directory.clone(),
+                                        true,
+                                        Err(error.to_string()),
+                                    ));
+                                    return Err(error);
+                                }
+                            }
                         }
                         for file in files {
-                            let applied = sandbox.grant_carved_file(file, false)?;
-                            complete &= applied;
-                            exact_fallback.push((file.clone(), false, applied));
+                            match sandbox.grant_carved_file(file, false) {
+                                Ok(applied) => {
+                                    complete &= applied;
+                                    exact_fallback.push((file.clone(), false, Ok(applied)));
+                                }
+                                Err(error) => {
+                                    exact_fallback.push((
+                                        file.clone(),
+                                        false,
+                                        Err(error.to_string()),
+                                    ));
+                                    return Err(error);
+                                }
+                            }
                         }
                         Ok(complete)
                     })();
                     match exact {
                         Ok(applied) if root_identity_matches() => Ok(applied),
                         Ok(_) => {
-                            exact_fallback.clear();
+                            push_aborted_exact_fallback(&mut pending, &mut exact_fallback);
                             Err(WardenError::sandbox_setup(
                                 SandboxStage::Apply,
                                 format!(
@@ -885,7 +959,7 @@ pub fn spawn_sandboxed(
                             ))
                         }
                         Err(exact_error) => {
-                            exact_fallback.clear();
+                            push_aborted_exact_fallback(&mut pending, &mut exact_fallback);
                             Err(exact_error)
                         }
                     }
@@ -904,34 +978,12 @@ pub fn spawn_sandboxed(
                             .into(),
                     );
                     pending.push(grant);
-                    for (path, is_directory, exact_applied) in exact_fallback.drain(..) {
+                    for (path, is_directory, outcome) in exact_fallback.drain(..) {
                         let index = grants_out.len() + pending.len();
-                        let access = if is_directory {
-                            FsAccess::Traverse
-                        } else {
-                            FsAccess::Read
-                        };
-                        let mut exact = ProcessGrant {
-                            subject: GrantSubject::FsPath {
-                                path: path.to_string_lossy().into_owned(),
-                                access,
-                            },
-                            origin: GrantOrigin::Runtime,
-                            state: ControlState::Verified,
-                            reason: Some(
-                                "exact scan grant applied as the recursive-collapse fallback"
-                                    .into(),
-                            ),
-                        };
-                        if !exact_applied {
-                            exact.state = ControlState::Skipped;
-                            exact.reason = Some(
-                                "WRITE_DAC denied in exact fallback; existing permissions require the suspended-token access check"
-                                    .into(),
-                            );
+                        if matches!(outcome, Ok(false)) {
                             existing_access.push(index);
                         }
-                        pending.push(exact);
+                        pending.push(exact_fallback_grant(&path, is_directory, &outcome, false));
                     }
                     continue;
                 }

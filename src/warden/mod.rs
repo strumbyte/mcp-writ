@@ -421,6 +421,10 @@ mod windows_profile;
 #[cfg(windows)]
 #[doc(hidden)]
 pub use windows_profile::recover_host_appcontainers;
+#[cfg(windows)]
+pub(crate) use windows_profile::{
+    MAX_RETAINED_GRANT_RESOURCES, WINDOWS_DISCOVERY_SETUP_GRANT_RESERVE,
+};
 #[cfg(target_os = "windows")]
 mod windows_psec;
 #[cfg(target_os = "windows")]

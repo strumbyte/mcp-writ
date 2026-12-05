@@ -112,7 +112,10 @@ pub(super) const SECRET_SCAN_MAX_ENTRIES: usize = 262_144;
 pub(super) const SECRET_CARVE_MAX_GRANTS: usize = 4_096;
 
 /// Total new exact-file and directory-list grants across all roots. Windows
-/// keeps an ACL restore handle per object.
+/// keeps an ACL restore handle per object and a second handle for every
+/// collapsed recursive tree, so the Windows planner spends the backend's
+/// retained-resource budget in the same units and leaves the shared setup
+/// reserve to the runtime image pin and launch setup grants.
 /// Scanning an already granted runtime tree does not consume this budget.
 /// macOS keys its budget off the seatbelt profile-compiler ceiling instead
 /// (see below), so this constant is meaningful only off-macOS.
@@ -120,8 +123,11 @@ pub(super) const SECRET_CARVE_MAX_GRANTS: usize = 4_096;
 // about 18,000 objects on Windows and 14,000 in the Linux tool-cache layout;
 // Node.js with its `node_modules` needs about 11,000 there. Preserve those
 // supported workloads while bounding pinned ACL restore handles.
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(windows)))]
 pub(super) const DISCOVERY_MAX_GRANTS: usize = 32_768;
+#[cfg(windows)]
+pub(super) const DISCOVERY_MAX_GRANTS: usize = crate::warden::MAX_RETAINED_GRANT_RESOURCES
+    - crate::warden::WINDOWS_DISCOVERY_SETUP_GRANT_RESERVE;
 
 /// The exact-grant budget above which the carve collapses secret-free
 /// subtrees into recursive directory grants. Landlock rule tables and
@@ -780,6 +786,9 @@ fn carve_dir_missing(
         ));
     }
     if !meta.is_dir() {
+        if !missing_is_clean {
+            tree.unscanned.push(dir.to_path_buf());
+        }
         return empty_or_expired(expired());
     }
     let expected_identity = std_metadata_identity(&meta);
@@ -2017,9 +2026,9 @@ fn estimate_discovery_sbpl_bytes(
         // ancestor byte is exact for this host's TMPDIR. Charge that upper
         // shape rather than hiding a variable-depth chain in the fixed
         // skeleton margin.
-        let tmpdir_upper = canonicalize_deepest(
-            &std::env::temp_dir().join(format!("mcp-writ-sbx-{}", "9".repeat(96))),
-        );
+        let host_tmpdir = std::env::temp_dir(); // nosemgrep: rust.lang.security.temp-dir.temp-dir
+        let tmpdir_upper =
+            canonicalize_deepest(&host_tmpdir.join(format!("mcp-writ-sbx-{}", "9".repeat(96))));
         len = len.saturating_add(
             crate::warden::macos_sandbox::sbpl_read_write_subpath_rule(&sbpl_path_escaped(
                 &tmpdir_upper,
@@ -2437,7 +2446,7 @@ fn apply_collapses(plan: &mut CarvePlan, collapses: &[PathBuf]) {
 /// Savings are exact: collapsing `dir` removes its strict-descendant
 /// listings and every exact file beneath it, and costs one recursive
 /// grant, so a lone file in a flat directory never "collapses" — the
-/// recursive spelling would cost the same line while widening later
+/// recursive spelling would cost the same resource while widening later
 /// additions for nothing.
 #[cfg(target_os = "macos")]
 fn collapse_has_replaceable_ancestry(dir: &Path) -> bool {
@@ -2463,8 +2472,10 @@ fn select_collapses(
     mut total: usize,
     grant_limit: usize,
     costed: &dyn Fn(&Path) -> bool,
+    recursive_cost: usize,
+    preexisting_recursive_cost: usize,
 ) -> Vec<PathBuf> {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::{BTreeSet, HashMap, HashSet};
     // Upward attribution: every entry charges each of its ancestors in
     // the scanned set, so `savings` reads directly off the maps. Scan
     // paths share canonical prefix trees, so ancestor membership is
@@ -2498,11 +2509,16 @@ fn select_collapses(
             let savings = files_beneath.get(dir).copied().unwrap_or(0)
                 + dirs_beneath.get(dir).copied().unwrap_or(0);
             // The recursive entry replacing those listings + files costs
-            // one grant itself — nothing when the policy already spells
-            // it — so net savings is their sum minus that cost. A
+            // this platform's recursive replacement resources — nothing
+            // when the policy already spells it — so net savings is their
+            // sum minus that cost. A
             // collapse that cannot lower the real total is rejected:
             // widening later additions for nothing is never a trade.
-            let entry_cost = usize::from(costed(dir));
+            let entry_cost = if costed(dir) {
+                recursive_cost
+            } else {
+                preexisting_recursive_cost
+            };
             savings
                 .checked_sub(entry_cost)
                 .filter(|s| *s > 0)
@@ -2513,22 +2529,29 @@ fn select_collapses(
     candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     let mut accepted: Vec<PathBuf> = Vec::new();
     let mut accepted_set: HashSet<PathBuf> = HashSet::new();
+    // Path ordering is component-wise, so a directory's descendants are
+    // contiguous in this set. That makes an already accepted collapse
+    // inside a later containing candidate cheap to find.
+    let mut accepted_order: BTreeSet<PathBuf> = BTreeSet::new();
     for (savings, dir) in candidates {
         if total <= grant_limit {
             break;
         }
-        // Savings are monotonic in containment (a parent's subtree
-        // strictly includes its child's), and ties order ancestors first
-        // — so a containing candidate is always evaluated before its
-        // contents, and skipping anything beneath an accepted collapse is
-        // the exact no-double-count rule: nested or disjoint is the only
-        // shape directory trees come in. Ancestor membership in the
-        // accepted set is the same test without rescanning every prior
-        // selection per candidate.
-        if dir.ancestors().skip(1).any(|a| accepted_set.contains(a)) {
+        // Candidates beneath an accepted collapse are already covered.
+        // A child can sort before its parent when their replacement costs
+        // differ; the parent's initial savings then double-count entries
+        // the child already removed. Reject that containing candidate
+        // rather than widening the tree on overlapping savings. Disjoint
+        // candidates remain independent and eligible.
+        let contains_accepted = accepted_order
+            .range(dir.clone()..)
+            .next()
+            .is_some_and(|accepted| accepted.starts_with(&dir));
+        if contains_accepted || dir.ancestors().skip(1).any(|a| accepted_set.contains(a)) {
             continue;
         }
         accepted_set.insert(dir.clone());
+        accepted_order.insert(dir.clone());
         accepted.push(dir);
         total = total.saturating_sub(savings);
     }
@@ -2761,10 +2784,30 @@ fn carve_roots_with_limit_and_exec_map(
         // streaming emission applied.
         let seen: std::collections::HashSet<String> = next.fs.read_only.iter().cloned().collect();
         let uncosted = |path: &Path| exact_policy_path(path).is_ok_and(|s| seen.contains(&s));
+        // Windows retains both the ACL object and its recursive access
+        // verification handle for a collapsed tree. Other backends spend
+        // one rule for the same plan entry.
+        let collapsed_cost = if cfg!(windows) { 2 } else { 1 };
+        // A collapsed spelling already present in policy is not free on
+        // Windows: without collapse it would have been one ordinary ACL
+        // grant, while the recursive form adds the pre-resume verification
+        // handle. Charge only that marginal handle here; the ACL grant
+        // itself was already part of the non-discovery policy surface.
+        let uncosted_collapsed_cost = if cfg!(windows) { 1 } else { 0 };
         let cost = |plan: &CarvePlan| -> usize {
             plan.directories.len()
                 + plan.files.iter().filter(|f| !uncosted(f)).count()
-                + plan.collapsed.iter().filter(|c| !uncosted(c)).count()
+                + plan
+                    .collapsed
+                    .iter()
+                    .map(|c| {
+                        if uncosted(c) {
+                            uncosted_collapsed_cost
+                        } else {
+                            collapsed_cost
+                        }
+                    })
+                    .sum::<usize>()
         };
         // Blocked paths: the merged secret evidence plus every deny
         // the policy already carries — a recursive grant covering
@@ -2797,7 +2840,15 @@ fn carve_roots_with_limit_and_exec_map(
         }
         if total > grant_limit {
             let costed = |path: &Path| !uncosted(path);
-            let collapses = select_collapses(&plan, &blocked, total, grant_limit, &costed);
+            let collapses = select_collapses(
+                &plan,
+                &blocked,
+                total,
+                grant_limit,
+                &costed,
+                collapsed_cost,
+                uncosted_collapsed_cost,
+            );
             apply_collapses(&mut plan, &collapses);
             total = cost(&plan);
             if total > grant_limit {
@@ -2948,6 +2999,19 @@ fn carve_roots_with_limit_and_exec_map(
             for parent in secret.ancestors() {
                 scopes.directories.remove(parent);
             }
+        }
+    }
+    // An unscanned entry may itself be a directory whose contents were never
+    // proven. Treat it like a reserved directory: Landlock READ_DIR inherits
+    // beneath the grant, so its ancestors cannot stay listable. Entries in
+    // disjoint scanned subtrees keep their own listing grants.
+    #[cfg(target_os = "linux")]
+    for path in &unscanned {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(error(path, "carve deadline expired".to_owned()));
+        }
+        for parent in path.ancestors() {
+            scopes.directories.remove(parent);
         }
     }
     deny_covered_secrets(&mut next, &secrets, deadline).map_err(|detail| {
@@ -3264,6 +3328,132 @@ mod identity_merge_tests {
             "unexpected error: {err}"
         );
         assert_eq!(merged.get(&directory), Some(&first));
+    }
+
+    #[test]
+    fn collapse_selection_uses_the_platform_recursive_replacement_cost() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let plan = CarvePlan {
+            files: [root.join("a.txt"), root.join("b.txt")]
+                .into_iter()
+                .collect(),
+            directories: [root.clone()].into_iter().collect(),
+            collapsed: Vec::new(),
+            #[cfg(windows)]
+            collapsed_exact: std::collections::HashMap::new(),
+        };
+        let costed = |_: &Path| true;
+
+        assert!(
+            select_collapses(&plan, &[], 3, 2, &costed, 1, 0).contains(&root),
+            "a one-resource recursive grant saves one entry here"
+        );
+        assert!(
+            select_collapses(&plan, &[], 3, 2, &costed, 2, 1).is_empty(),
+            "a two-resource recursive grant only ties the two exact files"
+        );
+    }
+
+    fn collapse_fixture_files(dir: &Path, stem: &str, count: usize) -> Vec<PathBuf> {
+        std::fs::create_dir_all(dir).unwrap();
+        (0..count)
+            .map(|index| {
+                let file = dir.join(format!("{stem}-{index}.txt"));
+                std::fs::write(&file, b"x").unwrap();
+                file
+            })
+            .collect()
+    }
+
+    #[test]
+    fn collapse_selection_charges_a_free_child_consistently_when_choosing_its_parent() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let child = root.join("child");
+        let child_files = collapse_fixture_files(&child, "child", 4);
+        let plan = CarvePlan {
+            files: child_files.into_iter().collect(),
+            directories: [root.clone(), child.clone()].into_iter().collect(),
+            collapsed: Vec::new(),
+            #[cfg(windows)]
+            collapsed_exact: std::collections::HashMap::new(),
+        };
+        let costed = |path: &Path| path != child;
+
+        let collapses = select_collapses(&plan, &[], 100, 0, &costed, 2, 1);
+        assert_eq!(collapses, vec![root]);
+    }
+
+    #[test]
+    fn collapse_selection_accepts_a_parent_before_its_contents() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let child = root.join("child");
+        let mut files = collapse_fixture_files(&child, "child", 4);
+        files.extend(collapse_fixture_files(&root, "root", 3));
+        let plan = CarvePlan {
+            files: files.into_iter().collect(),
+            directories: [root.clone(), child.clone()].into_iter().collect(),
+            collapsed: Vec::new(),
+            #[cfg(windows)]
+            collapsed_exact: std::collections::HashMap::new(),
+        };
+        let costed = |path: &Path| path != child;
+
+        let collapses = select_collapses(&plan, &[], 100, 0, &costed, 2, 1);
+        assert_eq!(collapses, vec![root]);
+    }
+
+    #[test]
+    fn collapse_selection_keeps_disjoint_candidates_eligible() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let first = root.join("first");
+        let second = root.join("first-sibling");
+        let mut files = collapse_fixture_files(&first, "first", 3);
+        files.extend(collapse_fixture_files(&second, "second", 3));
+        let plan = CarvePlan {
+            files: files.into_iter().collect(),
+            directories: [first.clone(), second.clone()].into_iter().collect(),
+            collapsed: Vec::new(),
+            #[cfg(windows)]
+            collapsed_exact: std::collections::HashMap::new(),
+        };
+        let costed = |_: &Path| true;
+
+        let collapses = select_collapses(&plan, &[], 100, 0, &costed, 2, 1);
+        assert_eq!(collapses.len(), 2);
+        assert!(collapses.contains(&first));
+        assert!(collapses.contains(&second));
+    }
+
+    #[test]
+    fn collapse_selection_charges_preexisting_replacement_cost() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let first = root.join("first");
+        let second = root.join("second");
+        let mut files = collapse_fixture_files(&first, "first", 3);
+        files.extend(collapse_fixture_files(&second, "second", 3));
+        let plan = CarvePlan {
+            files: files.into_iter().collect(),
+            directories: [first.clone(), second.clone()].into_iter().collect(),
+            collapsed: Vec::new(),
+            #[cfg(windows)]
+            collapsed_exact: std::collections::HashMap::new(),
+        };
+        let costed = |path: &Path| path != first && path != second;
+
+        // Each pre-existing root still adds the one Windows verification
+        // handle, so the correct saving is two entries per collapse. With
+        // total 4 and limit 1, selection must continue to the second
+        // disjoint collapse instead of stopping after an uncharged first
+        // replacement appears to fit.
+        let collapses = select_collapses(&plan, &[], 4, 1, &costed, 2, 1);
+        assert_eq!(collapses.len(), 2);
+        assert!(collapses.contains(&first));
+        assert!(collapses.contains(&second));
     }
 
     #[test]
