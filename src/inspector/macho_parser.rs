@@ -330,8 +330,8 @@ pub(crate) fn symbol_profile(macho: &MachO) -> (SymbolProfile, Option<String>) {
 /// Returns `Err` only when section iteration itself fails; out-of-range or
 /// empty sections are skipped so one bad section cannot mask the rest.
 pub(crate) fn string_findings(macho: &MachO) -> Result<StringFindings, InspectorError> {
-    let mut raw = Vec::new();
-    let mut truncated = false;
+    let mut classifier = strings::StringClassifier::new(false);
+    let mut raw_count = 0usize;
     // Bounds on the *scan*, not just the findings: every matching
     // section is rescanned in full, so a table of overlapping
     // `__cstring` declarations pointing at one large string-free region
@@ -359,21 +359,31 @@ pub(crate) fn string_findings(macho: &MachO) -> Result<StringFindings, Inspector
             if seen_ranges.len() > MAX_SECTION_CANDIDATES
                 || scanned_bytes + data.len() as u64 > MAX_STRING_SCAN_BYTES
             {
-                truncated = true;
+                classifier.mark_truncated();
                 break 'outer;
             }
             scanned_bytes += data.len() as u64;
-            let (extracted, buf_truncated) = strings::extract_strings_from_bytes(data);
-            truncated |= buf_truncated;
-            raw.extend(extracted);
-            if raw.len() >= strings::MAX_RAW_STRINGS {
-                raw.truncate(strings::MAX_RAW_STRINGS);
-                truncated = true;
+            let buf_truncated = strings::scan_strings_from_bytes(data, |s| {
+                if raw_count < strings::MAX_RAW_STRINGS {
+                    raw_count += 1;
+                    classifier.push(s);
+                } else {
+                    classifier.mark_truncated();
+                }
+                if raw_count >= strings::MAX_RAW_STRINGS {
+                    classifier.mark_truncated();
+                }
+            });
+            if buf_truncated {
+                classifier.mark_truncated();
+            }
+            if raw_count >= strings::MAX_RAW_STRINGS {
+                classifier.mark_truncated();
                 break 'outer;
             }
         }
     }
-    Ok(strings::classify_strings(&raw, truncated))
+    Ok(classifier.finish())
 }
 
 /// Target platform from `LC_BUILD_VERSION` or the `LC_VERSION_MIN_*`

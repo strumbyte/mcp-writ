@@ -21,11 +21,61 @@ pub struct StringFindings {
 /// Reads `.rodata` and `.data` sections via goblin, extracts NULL-terminated
 /// and UTF-8 strings (minimum 4 bytes), then classifies them using regex patterns.
 pub fn extract_strings(elf_bytes: &[u8]) -> Result<StringFindings, InspectorError> {
+    #[cfg(feature = "measure")]
+    crate::measure::incr(&crate::measure::INSPECT_ELF_PARSE_CALLS, 1);
     let elf = goblin::elf::Elf::parse(elf_bytes)
         .map_err(|e| InspectorError::ParseError(format!("{e}")))?;
+    Ok(extract_strings_from_elf(elf_bytes, &elf))
+}
 
-    let (raw_strings, input_truncated) = extract_raw_strings_from_sections(elf_bytes, &elf);
-    Ok(classify_strings(&raw_strings, input_truncated))
+/// Extract string findings from an already parsed ELF. The integrated
+/// analyzer owns the shared parse; this view keeps all section/name
+/// lifetimes tied to the same input bytes without reparsing them.
+pub(crate) fn extract_strings_from_elf(
+    elf_bytes: &[u8],
+    elf: &goblin::elf::Elf<'_>,
+) -> StringFindings {
+    let mut classifier = StringClassifier::new(false);
+    let mut raw_count = 0usize;
+
+    for section in &elf.section_headers {
+        let name = match elf.shdr_strtab.get_at(section.sh_name) {
+            Some(n) => n,
+            None => continue,
+        };
+
+        if !STRING_SECTIONS.contains(&name) {
+            continue;
+        }
+
+        let offset = section.sh_offset;
+        let size = section.sh_size;
+        let Ok(section_data) = text_section::section_bytes(elf_bytes, offset, size) else {
+            continue;
+        };
+        let buf_truncated = scan_strings_from_bytes(section_data, |s| {
+            if raw_count < MAX_RAW_STRINGS {
+                raw_count += 1;
+                classifier.push(s);
+            } else {
+                classifier.mark_truncated();
+            }
+            if raw_count >= MAX_RAW_STRINGS {
+                // Reaching the aggregate bound is itself Partial, even
+                // when the input ended exactly at it — the batch
+                // implementation used the same `>=` rule.
+                classifier.mark_truncated();
+            }
+        });
+        if buf_truncated {
+            classifier.mark_truncated();
+        }
+        if raw_count >= MAX_RAW_STRINGS {
+            break;
+        }
+    }
+
+    classifier.finish()
 }
 
 /// Section names that contain interesting string data.
@@ -47,51 +97,6 @@ const MAX_STRING_BYTES: usize = 8 * 1024;
 /// Bound on retained findings per kind.
 const MAX_FINDINGS_PER_KIND: usize = 20_000;
 
-/// Extract raw strings from relevant ELF sections.
-///
-/// Returns the strings plus whether an aggregate bound cut the walk
-/// short — the caller must not report a truncated collection as a
-/// complete analysis.
-fn extract_raw_strings_from_sections(
-    data: &[u8],
-    elf: &goblin::elf::Elf<'_>,
-) -> (Vec<String>, bool) {
-    let mut all_strings = Vec::new();
-    let mut truncated = false;
-
-    for section in &elf.section_headers {
-        let name = match elf.shdr_strtab.get_at(section.sh_name) {
-            Some(n) => n,
-            None => continue,
-        };
-
-        if !STRING_SECTIONS.contains(&name) {
-            continue;
-        }
-
-        let offset = section.sh_offset;
-        let size = section.sh_size;
-        let Ok(section_data) = text_section::section_bytes(data, offset, size) else {
-            continue;
-        };
-        let (extracted, buf_truncated) = extract_strings_from_bytes(section_data);
-        truncated |= buf_truncated;
-        let remaining = MAX_RAW_STRINGS.saturating_sub(all_strings.len());
-        if extracted.len() > remaining {
-            all_strings.extend(extracted.into_iter().take(remaining));
-            truncated = true;
-        } else {
-            all_strings.extend(extracted);
-        }
-        if all_strings.len() >= MAX_RAW_STRINGS {
-            truncated = true;
-            break;
-        }
-    }
-
-    (all_strings, truncated)
-}
-
 /// Minimum string length for extraction.
 const MIN_STRING_LEN: usize = 4;
 
@@ -103,14 +108,30 @@ const MIN_STRING_LEN: usize = 4;
 /// aggregate-limit state and never report a subset as a complete
 /// analysis.
 pub fn extract_strings_from_bytes(data: &[u8]) -> (Vec<String>, bool) {
-    fn flush(
-        results: &mut Vec<String>,
+    let mut results = Vec::new();
+    let truncated = scan_strings_from_bytes(data, |s| results.push(s.to_string()));
+    (results, truncated)
+}
+
+/// Scan printable NULL-terminated strings and emit each valid UTF-8
+/// string as soon as it is complete. The scan rules are the extraction
+/// contract shared by ELF and Mach-O; callers choose whether to collect
+/// the strings or classify them incrementally.
+pub(crate) fn scan_strings_from_bytes<F>(data: &[u8], mut emit: F) -> bool
+where
+    F: FnMut(&str),
+{
+    fn flush<F>(
+        count: &mut usize,
         current: &mut Vec<u8>,
         run_capped: &mut bool,
         truncated: &mut bool,
-    ) {
+        emit: &mut F,
+    ) where
+        F: FnMut(&str),
+    {
         if current.len() >= MIN_STRING_LEN {
-            if results.len() < MAX_STRINGS_PER_BUFFER {
+            if *count < MAX_STRINGS_PER_BUFFER {
                 // A byte-capped run can end mid UTF-8 sequence — back up
                 // to the last valid boundary and keep the prefix rather
                 // than dropping the whole string.
@@ -121,7 +142,8 @@ pub fn extract_strings_from_bytes(data: &[u8]) -> (Vec<String>, bool) {
                 if bytes.len() >= MIN_STRING_LEN
                     && let Ok(s) = std::str::from_utf8(bytes)
                 {
-                    results.push(s.to_string());
+                    emit(s);
+                    *count += 1;
                 }
             } else {
                 *truncated = true;
@@ -134,18 +156,24 @@ pub fn extract_strings_from_bytes(data: &[u8]) -> (Vec<String>, bool) {
         current.clear();
     }
 
-    let mut results = Vec::new();
+    let mut count = 0usize;
     let mut truncated = false;
     let mut run_capped = false;
     let mut current = Vec::new();
 
     for &byte in data {
-        if results.len() >= MAX_STRINGS_PER_BUFFER {
+        if count >= MAX_STRINGS_PER_BUFFER {
             truncated = true;
             break;
         }
         if byte == 0 {
-            flush(&mut results, &mut current, &mut run_capped, &mut truncated);
+            flush(
+                &mut count,
+                &mut current,
+                &mut run_capped,
+                &mut truncated,
+                &mut emit,
+            );
         } else if byte.is_ascii_graphic() || byte == b' ' || byte >= 0x80 {
             // Graphic ASCII, space, and potential UTF-8 multi-byte lead/
             // continuation bytes accumulate; the run itself is bounded.
@@ -157,14 +185,26 @@ pub fn extract_strings_from_bytes(data: &[u8]) -> (Vec<String>, bool) {
             }
         } else {
             // Non-printable ASCII control character — end the current string.
-            flush(&mut results, &mut current, &mut run_capped, &mut truncated);
+            flush(
+                &mut count,
+                &mut current,
+                &mut run_capped,
+                &mut truncated,
+                &mut emit,
+            );
         }
     }
 
     // Handle data that doesn't end with NULL.
-    flush(&mut results, &mut current, &mut run_capped, &mut truncated);
+    flush(
+        &mut count,
+        &mut current,
+        &mut run_capped,
+        &mut truncated,
+        &mut emit,
+    );
 
-    (results, truncated)
+    truncated
 }
 
 /// Compiler / linker artifact prefixes to filter out.
@@ -214,37 +254,49 @@ static PATH_RE: LazyLock<Regex> =
 static ENV_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Z][A-Z0-9_]{2,}$").expect("valid regex"));
 
-/// Classify extracted strings into URLs, paths, and environment variable names.
-///
-/// `input_truncated` records that the raw collection was already cut by
-/// an aggregate bound; each findings vector is itself bounded at
-/// `MAX_FINDINGS_PER_KIND` — either bound marks the result
-/// `truncated` so consumers cannot read a subset as complete analysis.
-pub fn classify_strings(raw: &[String], input_truncated: bool) -> StringFindings {
-    let mut urls = Vec::new();
-    let mut seen_urls = HashSet::new();
-    let mut paths = Vec::new();
-    let mut seen_paths = HashSet::new();
-    let mut env_vars = Vec::new();
-    let mut seen_env = HashSet::new();
-    let mut truncated = input_truncated;
+/// Incremental classifier state for extracted strings. Feeding strings
+/// as they are scanned avoids materializing the attacker-sized raw
+/// collection while preserving the batch classifier's ordering,
+/// deduplication, and cap semantics.
+pub(crate) struct StringClassifier {
+    urls: Vec<String>,
+    seen_urls: HashSet<String>,
+    paths: Vec<String>,
+    seen_paths: HashSet<String>,
+    env_vars: Vec<String>,
+    seen_env: HashSet<String>,
+    truncated: bool,
+}
 
-    for s in raw {
+impl StringClassifier {
+    pub(crate) fn new(input_truncated: bool) -> Self {
+        Self {
+            urls: Vec::new(),
+            seen_urls: HashSet::new(),
+            paths: Vec::new(),
+            seen_paths: HashSet::new(),
+            env_vars: Vec::new(),
+            seen_env: HashSet::new(),
+            truncated: input_truncated,
+        }
+    }
+
+    pub(crate) fn push(&mut self, s: &str) {
         if is_noise(s) {
-            continue;
+            return;
         }
 
         // URL extraction: find all URL patterns in the string.
         for m in URL_RE.find_iter(s) {
             let url_str = m.as_str();
-            if !seen_urls.contains(url_str) {
-                if urls.len() >= MAX_FINDINGS_PER_KIND {
-                    truncated = true;
+            if !self.seen_urls.contains(url_str) {
+                if self.urls.len() >= MAX_FINDINGS_PER_KIND {
+                    self.truncated = true;
                     break;
                 }
                 let url = url_str.to_string();
-                seen_urls.insert(url.clone());
-                urls.push(url);
+                self.seen_urls.insert(url.clone());
+                self.urls.push(url);
             }
         }
 
@@ -252,36 +304,56 @@ pub fn classify_strings(raw: &[String], input_truncated: bool) -> StringFindings
         if !URL_RE.is_match(s) {
             for m in PATH_RE.find_iter(s) {
                 let p = m.as_str();
-                if p.len() >= 3 && !is_noise(p) && !seen_paths.contains(p) {
-                    if paths.len() >= MAX_FINDINGS_PER_KIND {
-                        truncated = true;
+                if p.len() >= 3 && !is_noise(p) && !self.seen_paths.contains(p) {
+                    if self.paths.len() >= MAX_FINDINGS_PER_KIND {
+                        self.truncated = true;
                         break;
                     }
                     let p_owned = p.to_string();
-                    seen_paths.insert(p_owned.clone());
-                    paths.push(p_owned);
+                    self.seen_paths.insert(p_owned.clone());
+                    self.paths.push(p_owned);
                 }
             }
         }
 
         // Environment variable name: must be the entire string.
-        if ENV_RE.is_match(s) && !is_noise(s) && !seen_env.contains(s.as_str()) {
-            if env_vars.len() >= MAX_FINDINGS_PER_KIND {
-                truncated = true;
-                continue;
+        if ENV_RE.is_match(s) && !is_noise(s) && !self.seen_env.contains(s) {
+            if self.env_vars.len() >= MAX_FINDINGS_PER_KIND {
+                self.truncated = true;
+                return;
             }
             let e = s.to_string();
-            seen_env.insert(e.clone());
-            env_vars.push(e);
+            self.seen_env.insert(e.clone());
+            self.env_vars.push(e);
         }
     }
 
-    StringFindings {
-        urls,
-        paths,
-        env_vars,
-        truncated,
+    pub(crate) fn mark_truncated(&mut self) {
+        self.truncated = true;
     }
+
+    pub(crate) fn finish(self) -> StringFindings {
+        StringFindings {
+            urls: self.urls,
+            paths: self.paths,
+            env_vars: self.env_vars,
+            truncated: self.truncated,
+        }
+    }
+}
+
+/// Classify extracted strings into URLs, paths, and environment variable names.
+///
+/// `input_truncated` records that the raw collection was already cut by
+/// an aggregate bound; each findings vector is itself bounded at
+/// `MAX_FINDINGS_PER_KIND` — either bound marks the result
+/// `truncated` so consumers cannot read a subset as complete analysis.
+pub fn classify_strings(raw: &[String], input_truncated: bool) -> StringFindings {
+    let mut classifier = StringClassifier::new(input_truncated);
+    for s in raw {
+        classifier.push(s);
+    }
+    classifier.finish()
 }
 
 /// Check whether a string is compiler/linker noise.

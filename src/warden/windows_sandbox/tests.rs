@@ -957,6 +957,14 @@ fn collapsed_exact_fallback_refuses_a_replaced_root() {
 fn collapsed_recursive_grant_is_verified_by_the_suspended_token_check() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().canonicalize().unwrap();
+    // Pin the fixture's inheritance shape instead of inheriting the host
+    // temp tree's: descendants must be auto-inherited for the recursive
+    // grant preflight, and a data-drive temp root whose DACL never went
+    // through automatic inheritance would otherwise force the exact-grant
+    // fallback this test exists to stay off. `WD` does not cover an
+    // AppContainer token, so the suspended-token check still proves the
+    // propagated container ACE.
+    crate::testutil::set_dacl_from_sddl(&root, "D:P(A;OICI;FA;;;WD)");
     let nested = root.join("nested");
     std::fs::create_dir(&nested).unwrap();
     std::fs::write(nested.join("payload.txt"), b"recursive").unwrap();

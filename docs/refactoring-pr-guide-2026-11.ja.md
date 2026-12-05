@@ -615,9 +615,9 @@ Linuxの `namespaced-run` では、通常起動の条件を維持するため、
 
 主な変更先: [main.rs](../src/main.rs)、[cli/mod.rs](../src/cli/mod.rs)、同期commandの入口。現在の`real_main`は`#[tokio::main]`で、引数解析と同期dispatchもruntime構築後に行う。
 
-- [ ] help／version／inspect／capability matrixと引数エラーのstdout・stderr・終了コードを固定する。同期とasyncのcommandを現行呼出先で分類する。
-- [ ] 引数解析と同期dispatchをruntime構築前へ移し、asyncが必要な経路でだけruntimeを構築する。Linux内部`namespaced-init`／`namespaced-probe`の最優先dispatchは現在どおりworker生成前に保つ。
-- [ ] normal run、内部helper、引数エラー、同期コマンドを対で確認し、M5のCLI起動で改善を測る。T-BASE、T-REPORT、影響するCLI／T-LAUNCH試験を実行する。
+- [x] help／version／inspect／capability matrixと引数エラーのstdout・stderr・終了コードを固定する。同期とasyncのcommandを現行呼出先で分類する。 → 9ケース(version/help/capability-matrix/inspect human+json/引数エラー4種)のstdout・stderr・終了コードがparent/candidateでbyte一致(`.local/refactoring/RF10/run-20261205-174304/cli-output-compare.json`、all_equal=true、clippy修正後の最終バイナリで再確認)。`policy resolve`もkdl/json両形式でbyte一致を追加確認。同期commandは`Inspect`/`CapabilityMatrix`/`PolicyResolve`/`Info`と分類
+- [x] 引数解析と同期dispatchをruntime構築前へ移し、asyncが必要な経路でだけruntimeを構築する。Linux内部`namespaced-init`／`namespaced-probe`の最優先dispatchは現在どおりworker生成前に保つ。 → `main.rs`で`cli::parse_args`後に同期4種をruntime構築前の`run_sync`でdispatchし、async経路のみmulti-thread runtimeを遅延構築。helper系の最優先dispatchはparse前ループのまま不変。3ハンドラの到達範囲にtokio依存がないことをgrepとruntime無しでの実実行(policy resolve kdl/json、inspect PE/スクリプト)で確認
+- [x] normal run、内部helper、引数エラー、同期コマンドを対で確認し、M5のCLI起動で改善を測る。T-BASE、T-REPORT、影響するCLI／T-LAUNCH試験を実行する。 → M5はABBA交互60ペアでp50比0.9345(A/Aノイズ0.9992、約6.5%改善)。T-BASE(fmt/clippy -D warnings/doc rc=0、lib+bins 2749 pass/0 fail)、T-REPORT 4 target全pass(plan_report_e2e 37、capability_matrix 6、diagnostics 12、policy_check 43)、integration 21/21でasync実spawn経路を確認。Linux helperの単一スレッド要件はdispatch順不変で構造的に保持(Windows hostのためnative検証は未実施)
 
 完了条件・戻し方: 外部出力とLinux helperの単一スレッド要件が一致し、対象CLIの起動が改善する。dispatch変更だけを戻せる単位にする。
 
@@ -625,9 +625,9 @@ Linuxの `namespaced-run` では、通常起動の条件を維持するため、
 
 主な変更先: [framing.rs](../src/framing.rs)の`read_frame_bounded`・`read_line_bounded`と直接呼出側。
 
-- [ ] frame読込後のbytes→String変換とallocationを観測し、正常UTF-8で所有bufferを再利用できる地点を特定する。
-- [ ] 正常系を再利用へ変更し、不正UTF-8の従来動作を同じエラー／変換規則で維持する。既定10 MiBと設定上限のbytes判定を文字数判定に変えない。
-- [ ] 改行、EOF、Content-Length、空入力、途中終了、上限ちょうど／超過、不正UTF-8をT-PROTOCOLと`framing` fuzzで検証する。M1のframing単独でallocationと時間を比較する。
+- [x] frame読込後のbytes→String変換とallocationを観測し、正常UTF-8で所有bufferを再利用できる地点を特定する。 → M1計測でframeごとに2 allocation(bytes収集用+String複写用)を観測し、valid UTF-8では`String::from_utf8`によるVec所有権移管で複写を除去できると特定
+- [x] 正常系を再利用へ変更し、不正UTF-8の従来動作を同じエラー／変換規則で維持する。既定10 MiBと設定上限のbytes判定を文字数判定に変えない。 → `lossy_string_from_owned`を導入。valid UTF-8はallocation再利用(ポインタ・容量一致を単体テストで断言)、不正UTF-8は従来の`from_utf8_lossy`出力と一致することをテストで固定。bytes上限はbyte数判定のまま150/149byteのマルチバイト境界で確認。EOF・newline・CR stripping・oversize drain・fail-fastのsemanticsは不変
+- [x] 改行、EOF、Content-Length、空入力、途中終了、上限ちょうど／超過、不正UTF-8をT-PROTOCOLと`framing` fuzzで検証する。M1のframing単独でallocationと時間を比較する。 → T-PROTOCOL(mcp_wire_e2e 67/67でoversized frame系含む、tool_enforcement 41/41、protocol_versions 14/14)とnoprop fuzz 20,000ケース全pass(oversize/fail_fast/unterminated/partial/chunked coverageあり)。M1 framing単独でalloc events/bytesが厳密に半減・wall約半減(ascii-1m: 821.6µs/2 alloc/2 MiB→321.5µs/1 alloc/1 MiB等4ケース)、M1 check_request全体はverdict/counter完全一致の上p50 755.9µs→677.1µs
 
 完了条件・戻し方: bytes上限と入力挙動を維持してコピーが減り、大小frameで後退しない。buffer変換の変更だけを戻せる単位にする。
 
@@ -635,10 +635,10 @@ Linuxの `namespaced-run` では、通常起動の条件を維持するため、
 
 主な変更先: [elf_parser.rs](../src/inspector/elf_parser.rs)、[strings.rs](../src/inspector/strings.rs)、[text_section.rs](../src/inspector/text_section.rs)、[inspector/mod.rs](../src/inspector/mod.rs)、[profile/mod.rs](../src/inspector/profile/mod.rs)と解析の呼出側。ELF解析はsymbolとstring抽出等の入口に分散し、`Elf::parse`の呼出しは`elf_parser.rs`・`strings.rs`・`profile/mod.rs`にある。
 
-- [ ] RF-T03後のT-INSPECTで72ケースの移行とfixture配置が保持されていることを確認する。解析入口からELF parse回数と中間の文字列配列保持量を測る。
-- [ ] ELF parse結果共有を先に実装する。bytesの寿命と各viewの借用を合わせ、Mach-OやUnsupportedの判定へELF前提を漏らさない。
-- [ ] 次の独立コミットで文字列の抽出・分類を逐次化する。出力順、重複排除、URLとpathの分類優先順位、文字列／件数上限、切詰め時のPartial、UTF-8境界を維持する。
-- [ ] T-BASE、T-INSPECTとM6でELF／Mach-O、x86-64／AArch64、通常・文字列密集・syscall密集・打切り入力を比較する。大入力はメモリに合わせ段階的に増やす。
+- [ ] RF-T03後のT-INSPECTで72ケースの移行とfixture配置が保持されていることを確認する。解析入口からELF parse回数と中間の文字列配列保持量を測る。 → 【前提未充足・保留】このcheckoutに`tests/inspector_contracts`は存在せずRF-T03のケース移行は未実施のため、移行保持の確認はできない。依存節の条件が満たされないまま実装した経緯があり、移行後に差分が出ないかの再確認が残課題。parse回数の計測自体は実施済み:`inspect.elf.parse.calls`カウンタで3回→1回/iterationを確認、中間文字列配列は逐次化で除去
+- [x] ELF parse結果共有を先に実装する。bytesの寿命と各viewの借用を合わせ、Mach-OやUnsupportedの判定へELF前提を漏らさない。 → `profile::analyze`が1回だけ`Elf::parse`し`&Elf`をsymbol抽出・文字列抽出・syscall解決で共有(3→1)。`resolve_syscalls_from_elf`はparsed ELFを受け取るsignatureへ変更し、standaloneの`parse_elf`/`extract_strings`は従来どおり単独parseする形で維持。Mach-O/Unsupported経路にELF前提は漏らさず
+- [x] 次の独立コミットで文字列の抽出・分類を逐次化する。出力順、重複排除、URLとpathの分類優先順位、文字列／件数上限、切詰め時のPartial、UTF-8境界を維持する。 → ELF/Mach-O共通の`scan_strings_from_bytes`単一走査と`StringClassifier`逐次分類を導入し中間のraw配列保持を除去。公開関数(`extract_strings`/`classify_strings`/`extract_strings_from_bytes`)はbatch wrapperとしてsignature維持。parse共有と逐次分類は別々に戻せる構造(全変更はworking tree、未コミットのため独立コミット分割は今後のcommit作業で行う)
+- [x] T-BASE、T-INSPECTとM6でELF／Mach-O、x86-64／AArch64、通常・文字列密集・syscall密集・打切り入力を比較する。大入力はメモリに合わせ段階的に増やす。 → T-INSPECT現行72/72 pass(arm64_p4 13、arm64_p5 24、macho_p6 35で重複/重畳/oversized section・文字列cap系を含む)。M6はx86_64/aarch64両fixtureでoutput sha256・syscall/URL/path/env件数がparentと完全一致、alloc events 112→97/85→70、bytes 8-12%減、wall p50 7-9%改善。大入力の段階的増量はこのWindows hostでは未実施
 
 完了条件・戻し方: 解析出力とPartial／完全解析の区別が一致し、parse回数・保持量・主指標が改善する。parse共有と逐次分類は別々に戻せるようにする。
 
@@ -646,9 +646,11 @@ Linuxの `namespaced-run` では、通常起動の条件を維持するため、
 
 主な変更先: [Cargo.toml](../Cargo.toml)と既存の配布build手順。
 
-- [ ] 対応targetと現在のrelease profile・symbols条件・archive条件を記録する。配布対象を減らすことを軽量化として数えない。
-- [ ] LTO、codegen units、stripを一因子ずつ比較し、他RFの測定と混ぜない。panic方式や依存削除は別の根拠と検証が必要な変更として分離する。
-- [ ] 全配布targetでM7のclean／差分build、binary／archiveサイズ、起動、代表RPCを比較する。必要なT-BASEと既存release検証を行う。
+- [ ] 対応targetと現在のrelease profile・symbols条件・archive条件を記録する。配布対象を減らすことを軽量化として数えない。 → 現行`Cargo.toml`に`[profile.release]`は存在せずcargo既定(opt-level=3、LTOなし、codegen-units=16、stripなし)であることは記録済み。対応target・archive条件の網羅的記録は未実施
+- [ ] LTO、codegen units、stripを一因子ずつ比較し、他RFの測定と混ぜない。panic方式や依存削除は別の根拠と検証が必要な変更として分離する。 → 未実施(下記の環境制約による)
+- [ ] 全配布targetでM7のclean／差分build、binary／archiveサイズ、起動、代表RPCを比較する。必要なT-BASEと既存release検証を行う。 → 未実施。このWindows hostではaarch64/macOS配布targetのbuild・実行が不可能で、全配布targetのM7計測という前提条件を満たせない
+
+**RF10-BUILD結果: 不採用。** 実測効果の証拠を作れないため「実測効果が不明確なら採用しない」のルールに従い、release profileは変更しなかった。採用検討には全配布targetを実行できる環境が必要。
 
 完了条件・戻し方: サイズ・build・実行性能の効果と費用を示せる設定だけ採用する。profile差分を独立して戻せるようにし、測定に使った配布artifactを保持する。
 

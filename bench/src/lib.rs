@@ -263,6 +263,10 @@ pub mod counting {
     pub static OUTSTANDING: AtomicU64 = AtomicU64::new(0);
     /// High-water mark of [`OUTSTANDING`].
     pub static PEAK: AtomicU64 = AtomicU64::new(0);
+    /// Successful allocation/reallocation events inside the window.
+    pub static ALLOC_EVENTS: AtomicU64 = AtomicU64::new(0);
+    /// Sum of requested allocation sizes; a realloc counts its new size.
+    pub static ALLOC_BYTES: AtomicU64 = AtomicU64::new(0);
 
     impl Counting {
         /// `OUTSTANDING` += `size` with `PEAK` raised to the new mark —
@@ -272,6 +276,15 @@ pub mod counting {
         fn note_growth(size: u64) {
             let now = OUTSTANDING.fetch_add(size, Ordering::Relaxed) + size;
             PEAK.fetch_max(now, Ordering::Relaxed);
+        }
+
+        /// Account for one successful allocator request. `realloc`
+        /// counts as an event at its new size even when the backend can
+        /// grow in place; the comparison is the allocation workload the
+        /// implementation submits, not backend-specific copy behavior.
+        fn note_request(size: u64) {
+            ALLOC_EVENTS.fetch_add(1, Ordering::Relaxed);
+            ALLOC_BYTES.fetch_add(size, Ordering::Relaxed);
         }
     }
 
@@ -289,6 +302,7 @@ pub mod counting {
             let p = unsafe { System.alloc(layout) };
             if !p.is_null() && COUNTING.load(Ordering::Relaxed) {
                 Self::note_growth(layout.size() as u64);
+                Self::note_request(layout.size() as u64);
             }
             p
         }
@@ -300,6 +314,7 @@ pub mod counting {
             let p = unsafe { System.alloc_zeroed(layout) };
             if !p.is_null() && COUNTING.load(Ordering::Relaxed) {
                 Self::note_growth(layout.size() as u64);
+                Self::note_request(layout.size() as u64);
             }
             p
         }
@@ -316,6 +331,7 @@ pub mod counting {
             if !q.is_null() && COUNTING.load(Ordering::Relaxed) {
                 let old = layout.size() as u64;
                 let new = new_size as u64;
+                Self::note_request(new);
                 if new > old {
                     Self::note_growth(new - old);
                 } else {
@@ -344,6 +360,20 @@ pub mod counting {
     /// `PEAK` — the window's high-water mark.
     pub fn peak() -> u64 {
         PEAK.load(Ordering::Relaxed)
+    }
+
+    /// Zero the cumulative request counters at the start of a window.
+    pub fn reset_requests() {
+        ALLOC_EVENTS.store(0, Ordering::Relaxed);
+        ALLOC_BYTES.store(0, Ordering::Relaxed);
+    }
+
+    /// `(event count, requested-byte total)` inside the window.
+    pub fn requests() -> (u64, u64) {
+        (
+            ALLOC_EVENTS.load(Ordering::Relaxed),
+            ALLOC_BYTES.load(Ordering::Relaxed),
+        )
     }
 }
 

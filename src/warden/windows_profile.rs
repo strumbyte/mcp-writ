@@ -3212,14 +3212,12 @@ mod tests {
     /// Install the present-but-NULL DACL whose propagation irreversibility a
     /// collapsed grant must refuse to disturb.
     fn install_null_dacl(path: &Path) {
-        use std::os::windows::fs::OpenOptionsExt;
-        const GENERIC_ALL_ACCESS: u32 = 0x1000_0000;
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .access_mode(GENERIC_ALL_ACCESS)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
-            .open(path)
-            .expect("open NULL-DACL fixture");
+        // WRITE_DAC (through the same open helper the grants use) is all
+        // SetSecurityInfo needs, and the creator's implicit owner access
+        // covers it even where the inherited DACL stops at Modify — a
+        // GENERIC_ALL open additionally demands WRITE_OWNER and full data
+        // access, which data-drive temp trees do not grant.
+        let file = open_acl_object(path, true, true).expect("open NULL-DACL fixture");
         // Safety: scalar arguments on a live handle; the null DACL is the
         // exact security state this fixture exists to exercise.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
