@@ -2906,7 +2906,7 @@ fn carve_roots_with_limit_and_exec_map(
                 let Some(collapse) = collapse else {
                     break;
                 };
-                apply_collapses(&mut plan, &[collapse.to_path_buf()]);
+                apply_collapses(&mut plan, std::slice::from_ref(&collapse));
                 total = cost(&plan);
                 profile_bytes = estimate_discovery_sbpl_bytes(
                     &next,

@@ -1,5 +1,5 @@
-//! RF10 inspector measurement: fixed ELF inputs, output hash, ELF
-//! parse count, wall time, and allocator traffic.
+//! RF10 inspector measurement: fixed ELF/Mach-O inputs, output hash,
+//! ELF parse count, wall time, and allocator traffic.
 
 use std::hint::black_box;
 use std::sync::atomic::Ordering;
@@ -17,15 +17,34 @@ fn main() {
     let Args {
         iterations,
         warmup,
+        fixture,
         out,
         seed,
         ..
     } = parse_args("m6_inspector", 50);
     let root = fixture_root().join("../inspector");
-    let inputs = [
-        ("x86_64-linux", root.join("x86_64_linux_syscalls.elf")),
-        ("aarch64-linux", root.join("aarch64_linux_syscalls.elf")),
-    ];
+    let inputs: Vec<(String, std::path::PathBuf)> = if let Some(path) = fixture {
+        let name = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "custom".to_string());
+        vec![(name, path)]
+    } else {
+        vec![
+            (
+                "x86_64-linux".to_string(),
+                root.join("x86_64_linux_syscalls.elf"),
+            ),
+            (
+                "aarch64-linux".to_string(),
+                root.join("aarch64_linux_syscalls.elf"),
+            ),
+            (
+                "aarch64-macos".to_string(),
+                root.join("aarch64_macos_syscalls.macho"),
+            ),
+        ]
+    };
     let mut case_json = Vec::new();
     for (name, path) in inputs {
         let data = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
@@ -60,7 +79,7 @@ fn main() {
 
         case_json.push(format!(
             "{{\"name\":{},\"input_bytes\":{},\"output_sha256\":{},\"syscalls\":{},\"urls\":{},\"paths\":{},\"env_vars\":{},\"wall_ns\":{},\"alloc_events\":{},\"alloc_bytes\":{},\"peak_bytes\":{},\"measure\":{}}}",
-            json_str(name),
+            json_str(&name),
             data.len(),
             json_str(&output_sha),
             profile.syscalls.len(),
