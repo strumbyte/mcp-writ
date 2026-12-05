@@ -1087,6 +1087,7 @@ fn requires_execute_for_collapsed_image(path: &Path) -> bool {
                 || ext.eq_ignore_ascii_case("com")
                 || ext.eq_ignore_ascii_case("pyd")
                 || ext.eq_ignore_ascii_case("node")
+                || ext.eq_ignore_ascii_case("ocx")
         })
 }
 
@@ -3421,6 +3422,9 @@ mod tests {
         )));
         assert!(requires_execute_for_collapsed_image(Path::new(
             "addon.node"
+        )));
+        assert!(requires_execute_for_collapsed_image(Path::new(
+            "control.OCX"
         )));
         assert!(!requires_execute_for_collapsed_image(Path::new("data.txt")));
         let fixture = crate::testutil::real_tempdir().unwrap();

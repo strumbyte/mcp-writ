@@ -2465,6 +2465,24 @@ fn collapse_has_replaceable_ancestry(_dir: &Path) -> bool {
     false
 }
 
+/// Backend-aligned cost of one collapsed entry. Windows retains one
+/// pre-resume verification handle for every collapsed tree. Its pinned ACL
+/// object costs another resource only when neither a pre-existing policy
+/// spelling nor the tree's scan-time directory listing already pins that
+/// same object. Other backends spend one rule for a new spelling and
+/// nothing for a spelling the policy already had.
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+fn collapsed_replacement_cost(
+    windows_accounting: bool,
+    preexisting: bool,
+    listing_shares_acl_object: bool,
+) -> usize {
+    if !windows_accounting {
+        return usize::from(!preexisting);
+    }
+    1 + usize::from(!preexisting && !listing_shares_acl_object)
+}
+
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn select_collapses(
     plan: &CarvePlan,
@@ -2472,8 +2490,7 @@ fn select_collapses(
     mut total: usize,
     grant_limit: usize,
     costed: &dyn Fn(&Path) -> bool,
-    recursive_cost: usize,
-    preexisting_recursive_cost: usize,
+    windows_accounting: bool,
 ) -> Vec<PathBuf> {
     use std::collections::{BTreeSet, HashMap, HashSet};
     // Upward attribution: every entry charges each of its ancestors in
@@ -2514,11 +2531,11 @@ fn select_collapses(
             // sum minus that cost. A
             // collapse that cannot lower the real total is rejected:
             // widening later additions for nothing is never a trade.
-            let entry_cost = if costed(dir) {
-                recursive_cost
-            } else {
-                preexisting_recursive_cost
-            };
+            let entry_cost = collapsed_replacement_cost(
+                windows_accounting,
+                !costed(dir),
+                plan.directories.contains(dir),
+            );
             savings
                 .checked_sub(entry_cost)
                 .filter(|s| *s > 0)
@@ -2777,23 +2794,13 @@ fn carve_roots_with_limit_and_exec_map(
         filter_unscanned_plan(&mut plan, &unscanned, deadline)
             .map_err(|detail| error(parent, detail))?;
 
-        // The grant count the plan costs: one per distinct directory
-        // listing, one per exact file the policy does not already spell,
-        // plus one per collapsed subtree's recursive entry. Files already
-        // covered by a pre-existing grant cost nothing — same rule the
-        // streaming emission applied.
+        // The backend resource count the plan costs: one per distinct
+        // directory listing, one per exact file the policy does not already
+        // spell, plus each collapsed subtree's backend-specific replacement
+        // resources. Files already covered by a pre-existing grant cost
+        // nothing — same rule the streaming emission applied.
         let seen: std::collections::HashSet<String> = next.fs.read_only.iter().cloned().collect();
         let uncosted = |path: &Path| exact_policy_path(path).is_ok_and(|s| seen.contains(&s));
-        // Windows retains both the ACL object and its recursive access
-        // verification handle for a collapsed tree. Other backends spend
-        // one rule for the same plan entry.
-        let collapsed_cost = if cfg!(windows) { 2 } else { 1 };
-        // A collapsed spelling already present in policy is not free on
-        // Windows: without collapse it would have been one ordinary ACL
-        // grant, while the recursive form adds the pre-resume verification
-        // handle. Charge only that marginal handle here; the ACL grant
-        // itself was already part of the non-discovery policy surface.
-        let uncosted_collapsed_cost = if cfg!(windows) { 1 } else { 0 };
         let cost = |plan: &CarvePlan| -> usize {
             plan.directories.len()
                 + plan.files.iter().filter(|f| !uncosted(f)).count()
@@ -2801,11 +2808,11 @@ fn carve_roots_with_limit_and_exec_map(
                     .collapsed
                     .iter()
                     .map(|c| {
-                        if uncosted(c) {
-                            uncosted_collapsed_cost
-                        } else {
-                            collapsed_cost
-                        }
+                        collapsed_replacement_cost(
+                            cfg!(windows),
+                            uncosted(c),
+                            plan.directories.contains(c),
+                        )
                     })
                     .sum::<usize>()
         };
@@ -2840,15 +2847,8 @@ fn carve_roots_with_limit_and_exec_map(
         }
         if total > grant_limit {
             let costed = |path: &Path| !uncosted(path);
-            let collapses = select_collapses(
-                &plan,
-                &blocked,
-                total,
-                grant_limit,
-                &costed,
-                collapsed_cost,
-                uncosted_collapsed_cost,
-            );
+            let collapses =
+                select_collapses(&plan, &blocked, total, grant_limit, &costed, cfg!(windows));
             apply_collapses(&mut plan, &collapses);
             total = cost(&plan);
             if total > grant_limit {
@@ -3331,28 +3331,12 @@ mod identity_merge_tests {
     }
 
     #[test]
-    fn collapse_selection_uses_the_platform_recursive_replacement_cost() {
-        let fixture = tempfile::tempdir().unwrap();
-        let root = fixture.path().canonicalize().unwrap();
-        let plan = CarvePlan {
-            files: [root.join("a.txt"), root.join("b.txt")]
-                .into_iter()
-                .collect(),
-            directories: [root.clone()].into_iter().collect(),
-            collapsed: Vec::new(),
-            #[cfg(windows)]
-            collapsed_exact: std::collections::HashMap::new(),
-        };
-        let costed = |_: &Path| true;
-
-        assert!(
-            select_collapses(&plan, &[], 3, 2, &costed, 1, 0).contains(&root),
-            "a one-resource recursive grant saves one entry here"
-        );
-        assert!(
-            select_collapses(&plan, &[], 3, 2, &costed, 2, 1).is_empty(),
-            "a two-resource recursive grant only ties the two exact files"
-        );
+    fn collapsed_replacement_cost_matches_backend_resource_sharing() {
+        assert_eq!(collapsed_replacement_cost(true, false, false), 2);
+        assert_eq!(collapsed_replacement_cost(true, false, true), 1);
+        assert_eq!(collapsed_replacement_cost(true, true, false), 1);
+        assert_eq!(collapsed_replacement_cost(false, false, false), 1);
+        assert_eq!(collapsed_replacement_cost(false, true, false), 0);
     }
 
     fn collapse_fixture_files(dir: &Path, stem: &str, count: usize) -> Vec<PathBuf> {
@@ -3381,7 +3365,7 @@ mod identity_merge_tests {
         };
         let costed = |path: &Path| path != child;
 
-        let collapses = select_collapses(&plan, &[], 100, 0, &costed, 2, 1);
+        let collapses = select_collapses(&plan, &[], 100, 0, &costed, true);
         assert_eq!(collapses, vec![root]);
     }
 
@@ -3401,7 +3385,7 @@ mod identity_merge_tests {
         };
         let costed = |path: &Path| path != child;
 
-        let collapses = select_collapses(&plan, &[], 100, 0, &costed, 2, 1);
+        let collapses = select_collapses(&plan, &[], 100, 0, &costed, true);
         assert_eq!(collapses, vec![root]);
     }
 
@@ -3422,7 +3406,7 @@ mod identity_merge_tests {
         };
         let costed = |_: &Path| true;
 
-        let collapses = select_collapses(&plan, &[], 100, 0, &costed, 2, 1);
+        let collapses = select_collapses(&plan, &[], 100, 0, &costed, true);
         assert_eq!(collapses.len(), 2);
         assert!(collapses.contains(&first));
         assert!(collapses.contains(&second));
@@ -3450,7 +3434,7 @@ mod identity_merge_tests {
         // total 4 and limit 1, selection must continue to the second
         // disjoint collapse instead of stopping after an uncharged first
         // replacement appears to fit.
-        let collapses = select_collapses(&plan, &[], 4, 1, &costed, 2, 1);
+        let collapses = select_collapses(&plan, &[], 4, 1, &costed, true);
         assert_eq!(collapses.len(), 2);
         assert!(collapses.contains(&first));
         assert!(collapses.contains(&second));

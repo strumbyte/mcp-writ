@@ -269,23 +269,24 @@ fn restricted_env_does_not_inherit_sentinel_and_uses_private_tmp() {
         "child TEMP must equal the supplied private tmpdir {tmp_s} or be a complete              AppContainer package path ending in AC\\Temp, got TEMP={temp:?} in {buf:?}"
     );
     // The sandbox still pins `tmp`; its revoke cannot be verified once the
-    // directory is gone. Dropping the child may transfer that revoke to the
-    // deferred cleanup executor, so wait for those owners while the fixture is
-    // still alive before allowing `tempdir` removal to run.
-    drop(child);
-    // The registry is process-wide rather than child-scoped. Bound the
-    // test-side wait so an unrelated stuck owner cannot block the test
-    // indefinitely; a timeout fails before the fixture is removed.
-    crate::warden::cleanup_executor::handle()
+    // directory is gone. Finish this child's own sandbox instead of waiting
+    // on the process-wide owner registry: unrelated tests may legitimately
+    // have pending or failed owners. The timeout covers only this child.
+    let (cleanup, child) = crate::warden::cleanup_executor::handle()
         .block_on(async {
             tokio::time::timeout(
                 std::time::Duration::from_secs(10),
-                crate::warden::cleanup_executor::wait_for_exit_owners(),
+                tokio::task::spawn_blocking(move || {
+                    let result = child.finish_sandbox();
+                    (result, child)
+                }),
             )
             .await
         })
-        .expect("timed out waiting for fixture ACL cleanup")
-        .expect("fixture ACL cleanup completes before the temporary tree is removed");
+        .expect("timed out waiting for this child's sandbox cleanup")
+        .expect("join this child's sandbox cleanup");
+    cleanup.expect("fixture ACL cleanup completes before the temporary tree is removed");
+    drop(child);
     drop(fixture);
 }
 

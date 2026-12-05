@@ -1150,7 +1150,7 @@ impl WindowsChild {
         }
     }
 
-    fn finish_sandbox(&self) -> Result<(), String> {
+    pub(in crate::warden) fn finish_sandbox(&self) -> Result<(), String> {
         self.finish_job()?;
         let mut sandbox = self.sandbox.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(profile) = sandbox.as_mut() {
