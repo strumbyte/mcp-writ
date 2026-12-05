@@ -5,8 +5,19 @@ fn spawn_sh(script: &str) -> RunningChild {
 }
 
 fn spawn_sh_with_cgroup(script: &str, use_cgroup: bool) -> RunningChild {
+    spawn_sh_with_stdout(script, use_cgroup, None)
+}
+
+fn spawn_sh_with_stdout(
+    script: &str,
+    use_cgroup: bool,
+    stdout: Option<std::process::Stdio>,
+) -> RunningChild {
     let mut cmd = tokio::process::Command::new("sh");
     cmd.arg("-c").arg(script);
+    if let Some(stdout) = stdout {
+        cmd.stdout(stdout);
+    }
     // `let _` off Linux — the tag only matters to the Linux orphan
     // sweep, which attributes this session's escapees by marker value.
     let _launch_tag = apply_unix_process_group_tokio(&mut cmd);
@@ -533,6 +544,178 @@ fn process_identity_validation_rejects_mismatched_start() {
     assert!(unchanged, "probes must not alter the live process");
 }
 
+/// One `/proc/<pid>/stat` line in the kernel's layout, with the three
+/// fields the termination check depends on left to the caller.
+#[cfg(target_os = "linux")]
+fn stat_line(comm: &str, state: &str, threads: &str) -> String {
+    format!(
+        "4242 ({comm}) {state} 1 4242 4242 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 {threads} 0 25148375 0 0"
+    )
+}
+
+/// Termination evidence is a zombie with no thread left, or a task the
+/// kernel is releasing — nothing else, and never a line that does not
+/// parse. `comm` is workload-controlled, so a name imitating the fields
+/// behind it must not move the parse.
+#[cfg(target_os = "linux")]
+#[test]
+fn stat_termination_requires_a_fully_exited_thread_group() {
+    assert!(reap::stat_reports_terminated(&stat_line("sleep", "Z", "1")));
+    assert!(reap::stat_reports_terminated(&stat_line("sleep", "X", "0")));
+    // A leader that ended with `pthread_exit` while another thread runs.
+    assert!(!reap::stat_reports_terminated(&stat_line(
+        "python3", "Z", "2"
+    )));
+    for state in ["R", "S", "D", "T", "t", "I"] {
+        assert!(
+            !reap::stat_reports_terminated(&stat_line("sleep", state, "1")),
+            "state {state} is a live process"
+        );
+    }
+    let forged = stat_line("x) Z 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 1 (y", "S", "1");
+    assert!(!reap::stat_reports_terminated(&forged));
+    assert!(!reap::stat_reports_terminated("4242 (sleep) Z 1 4242"));
+    assert!(!reap::stat_reports_terminated("4242 (sleep) X 1 4242"));
+    assert!(!reap::stat_reports_terminated(&stat_line(
+        "sleep", "Z", "many"
+    )));
+    assert!(!reap::stat_reports_terminated(&stat_line(
+        "sleep", "X", "many"
+    )));
+    assert!(!reap::stat_reports_terminated("no comm on this line"));
+}
+
+/// Block until `pid`, a child of this process, has exited, and leave it
+/// unreaped: `WNOWAIT` reports the exit without consuming the zombie.
+#[cfg(target_os = "linux")]
+fn wait_until_zombie(pid: u32) {
+    loop {
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is a live out-buffer and `pid` is our own child.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let ret = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if ret == 0 {
+            return;
+        }
+        let error = std::io::Error::last_os_error();
+        assert_eq!(
+            error.raw_os_error(),
+            Some(libc::EINTR),
+            "waitid for the zombie probe failed: {error}"
+        );
+    }
+}
+
+/// A killed process that nobody has waited for keeps its `/proc` entry and
+/// start timestamp, but it is over. The teardown probe must read it as
+/// exit evidence: a descendant orphaned onto this guard stays in exactly
+/// this state until the guard's own wait, so reading it as a live identity
+/// reported every such descendant as surviving the sweep. Nor may a signal
+/// still be aimed at it.
+#[cfg(target_os = "linux")]
+#[test]
+fn unreaped_zombie_is_exit_evidence_not_a_live_identity() {
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn zombie probe");
+    let pid = child.id();
+    let identity = reap::process_identity(pid).expect("process identity");
+    let running = reap::observe_process_identity(identity);
+    child.kill().expect("kill zombie probe");
+    wait_until_zombie(pid);
+    let still_listed = reap::process_identity(pid) == Some(identity);
+    let zombie = reap::observe_process_identity(identity);
+    let zombie_gone = reap::process_identity_definitely_gone(identity);
+    let zombie_signaled = reap::signal_process_identity(identity, 0);
+    child.wait().expect("reap zombie probe");
+    assert_eq!(running, reap::ProcessIdentityObservation::Same);
+    assert!(still_listed, "an unreaped zombie keeps its /proc identity");
+    assert_eq!(zombie, reap::ProcessIdentityObservation::Exited);
+    assert!(zombie_gone, "a zombie is positive evidence of exit");
+    assert!(!zombie_signaled, "a terminated instance is not signaled");
+    assert!(
+        reap::process_identity_definitely_gone(identity),
+        "the reaped pid must stay gone"
+    );
+}
+
+/// `Z` is only the state of the thread-group leader. A process whose main
+/// thread ended with `pthread_exit` shows it while its other threads keep
+/// running, and that process must never read as gone — the teardown probe
+/// would then pass over a live descendant. Python builds such a process
+/// without a helper binary.
+#[cfg(target_os = "linux")]
+#[test]
+fn zombie_leader_with_a_running_thread_is_not_exit_evidence() {
+    use std::io::BufRead;
+
+    if std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        crate::testutil::skip_unless_required("python3 is unavailable");
+        return;
+    }
+    let mut child = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(
+            "import ctypes, threading, time\n\
+             threading.Thread(target=time.sleep, args=(30,)).start()\n\
+             print('ready', flush=True)\n\
+             ctypes.CDLL(None).pthread_exit(None)\n",
+        )
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn zombie-leader probe");
+    let pid = child.id();
+    let identity = reap::process_identity(pid).expect("process identity");
+    let mut ready = String::new();
+    let _ =
+        std::io::BufReader::new(child.stdout.take().expect("probe stdout")).read_line(&mut ready);
+    // The leader thread exits right after the line; give it five seconds.
+    let mut leader_stat = String::new();
+    for _ in 0..200 {
+        leader_stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        let state = leader_stat
+            .rsplit_once(')')
+            .and_then(|(_, tail)| tail.split_whitespace().next());
+        if state == Some("Z") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let threads_alive = std::fs::read_dir(format!("/proc/{pid}/task"))
+        .map(|tasks| tasks.count())
+        .unwrap_or(0);
+    let observed = reap::observe_process_identity(identity);
+    let gone = reap::process_identity_definitely_gone(identity);
+    let _ = child.kill();
+    let _ = child.wait();
+    if ready.trim() != "ready" || !leader_stat.contains(") Z ") || threads_alive < 2 {
+        crate::testutil::skip_unless_required(&format!(
+            "this python3 did not produce a zombie leader with a live thread \
+             (ready={ready:?}, tasks={threads_alive}, stat={leader_stat:?})"
+        ));
+        return;
+    }
+    assert!(
+        !reap::stat_reports_terminated(&leader_stat),
+        "a zombie leader with live threads is not terminated: {leader_stat}"
+    );
+    assert_eq!(observed, reap::ProcessIdentityObservation::Same);
+    assert!(!gone, "live threads must keep the identity present");
+}
+
 /// While one generation is active, another teardown request must join
 /// it rather than queue a second scan/signal pass; once that generation
 /// completes, a later request starts a fresh one. The controlled work
@@ -694,4 +877,216 @@ async fn kill_captures_setsid_escapee_before_group_escalation() {
         exited,
         "setsid escapee pid {escapee_pid} survived teardown (last ps state: {last_state:?})"
     );
+}
+
+/// The wait publishes the leader's exit before the sweep is allowed to
+/// send its first termination signal. EOF on the workload stdout remains
+/// part of the assertion: the teardown that releases the pipe must not
+/// make that EOF look like a relay-first close.
+#[tokio::test]
+async fn natural_exit_is_published_before_descendants_release_stdout() {
+    const NAME: &str =
+        "warden::child::tests::natural_exit_is_published_before_descendants_release_stdout";
+    if crate::testutil::run_in_isolated_test_process(NAME) {
+        return;
+    }
+    use std::io::Read;
+    use std::time::Duration;
+
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    let mut child = spawn_sh_with_stdout("sleep 30 & exit 5", true, Some(writer.into()));
+    let observed = std::sync::Arc::new(ExitObserved::default());
+    assert!(!observed.get());
+    let eof = tokio::task::spawn_blocking(move || {
+        let mut sink = Vec::new();
+        reader.read_to_end(&mut sink).unwrap();
+    });
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    super::descendant::install_before_sweep_hook(entered_tx, release_rx);
+    let before_first_signal = {
+        let observed = observed.clone();
+        tokio::task::spawn_blocking(move || {
+            entered_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the descendant sweep did not reach its first-signal boundary");
+            observed.get()
+        })
+    };
+    let wait = child.wait_for_natural_exit_observing(&observed);
+    tokio::pin!(wait);
+    tokio::pin!(before_first_signal);
+    let published = tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(10), &mut before_first_signal) => {
+            result
+                .expect("the first-signal boundary task did not finish")
+                .expect("the first-signal boundary task panicked")
+        }
+        _exit = &mut wait => {
+            panic!("the natural-exit wait finished before the sweep's first-signal boundary");
+        }
+    };
+    assert!(
+        published,
+        "the sweep reached its first-signal boundary before the leader exit was published"
+    );
+    release_tx.send(()).unwrap();
+    let exit = tokio::time::timeout(Duration::from_secs(10), &mut wait)
+        .await
+        .expect("the natural-exit wait did not return");
+    assert!(matches!(exit, NaturalExit::Exited(Ok(status)) if status.code() == Some(5)));
+    tokio::time::timeout(Duration::from_secs(10), eof)
+        .await
+        .expect("the leader's child kept stdout open after the wait")
+        .unwrap();
+}
+
+/// A requested probe ends the pause between two exit probes — whether the
+/// request came before the pause or during it — so the wait does not sit
+/// out its poll interval after the relay loop found the leader gone.
+#[tokio::test]
+async fn requested_probe_cuts_the_poll_interval_short() {
+    use std::time::{Duration, Instant};
+
+    let observed = running::ExitObserved::default();
+    observed.request_probe();
+    let started = Instant::now();
+    observed.next_probe(Duration::from_secs(60)).await;
+    tokio::join!(observed.next_probe(Duration::from_secs(60)), async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        observed.request_probe();
+    });
+    let waited = started.elapsed();
+    assert!(
+        waited < Duration::from_secs(20),
+        "the pauses ran to their intervals: {waited:?}"
+    );
+    // Without a request the pause is the interval.
+    let started = Instant::now();
+    observed.next_probe(Duration::from_millis(100)).await;
+    assert!(started.elapsed() >= Duration::from_millis(100));
+}
+
+/// The detached probe answers for the leader without borrowing the child:
+/// `false` while it runs, `true` once it has exited and is not yet reaped.
+#[tokio::test]
+async fn leader_exit_probe_follows_the_unreaped_leader() {
+    use std::time::Duration;
+
+    let mut child = spawn_sh("sleep 30");
+    let exited = child.leader_exit_probe();
+    assert!(!exited(), "a running leader was reported as exited");
+    // SAFETY: the pid is this test's own unreaped child.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let sent = unsafe { libc::kill(child.id().unwrap() as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(sent, 0);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !exited() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the probe never saw the leader's exit");
+    assert!(child.leader_has_exited().unwrap());
+    let exit = child.wait_for_natural_exit().await;
+    assert!(matches!(exit, NaturalExit::Exited(Ok(status)) if !status.success()));
+    // Reaped: the pid may be reused, and the probe is not consulted again.
+}
+
+/// The leader's exit ends the pause between two exit probes. The fallback
+/// timer is held pending under the test's control, so completion can come
+/// only from the leader's pidfd on Linux or `SIGCHLD` elsewhere; the outer
+/// timeout merely bounds a broken wait.
+#[cfg(unix)]
+#[tokio::test]
+async fn leader_exit_is_noticed_before_the_poll_interval_ends() {
+    use std::time::Duration;
+
+    let mut child = spawn_sh("exec sleep 30");
+    let pid = child.id().unwrap();
+    #[cfg(target_os = "linux")]
+    let armed = running::LeaderExitWake::open(Some(pid)).armed();
+    #[cfg(not(target_os = "linux"))]
+    let armed = running::ChildExitSignal::open().armed();
+    if !armed {
+        crate::testutil::skip_unless_required("no wake-up for the leader's exit");
+        return;
+    }
+    let observed = ExitObserved::default();
+    observed.hold_timed_probes();
+    let wait = child.wait_for_natural_exit_observing(&observed);
+    tokio::pin!(wait);
+    let probe_wait_started = observed.probe_wait_started();
+    tokio::pin!(probe_wait_started);
+    tokio::select! {
+        () = &mut probe_wait_started => {}
+        _result = tokio::time::timeout(Duration::from_secs(10), &mut wait) => {
+            panic!("the wait finished before entering its held probe pause");
+        }
+    }
+    // SAFETY: the pid is this test's own unreaped child.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let sent = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+    assert_eq!(sent, 0);
+    let exit = tokio::time::timeout(Duration::from_secs(10), &mut wait)
+        .await
+        .expect("the natural-exit wait did not return without its fallback timer");
+    assert!(
+        observed.get(),
+        "the wait completed without publishing the leader's exit"
+    );
+    assert!(matches!(exit, NaturalExit::Exited(Ok(status)) if !status.success()));
+}
+
+/// The wake-up fires once for an exited leader, which it leaves unreaped,
+/// and is silent from then on — as it always is without a pidfd, where the
+/// timed poll alone ends a pause.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn leader_exit_wake_fires_once_and_not_without_a_pidfd() {
+    use std::time::Duration;
+
+    let mut unarmed = running::LeaderExitWake::open(None);
+    assert!(!unarmed.armed());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), unarmed.exited())
+            .await
+            .is_err(),
+        "a wake-up without a pidfd fired"
+    );
+
+    let mut child = spawn_sh("exec sleep 30");
+    let pid = child.id().unwrap();
+    let mut wake = running::LeaderExitWake::open(Some(pid));
+    if !wake.armed() {
+        crate::testutil::skip_unless_required("no pidfd for the leader's exit wake-up");
+        return;
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), wake.exited())
+            .await
+            .is_err(),
+        "the wake-up fired for a running leader"
+    );
+    // A pause that ended some other way leaves it armed for the next one.
+    assert!(wake.armed());
+    // SAFETY: the pid is this test's own unreaped child.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let sent = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+    assert_eq!(sent, 0);
+    tokio::time::timeout(Duration::from_secs(10), wake.exited())
+        .await
+        .expect("the leader's exit did not end the pause");
+    // The probe the wake-up leads to sees the exit.
+    assert!(child.leader_has_exited().unwrap());
+    assert!(!wake.armed());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), wake.exited())
+            .await
+            .is_err(),
+        "the wake-up fired a second time"
+    );
+    let exit = child.wait_for_natural_exit().await;
+    assert!(matches!(exit, NaturalExit::Exited(Ok(status)) if !status.success()));
 }

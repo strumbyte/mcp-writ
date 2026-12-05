@@ -1,6 +1,99 @@
 use super::*;
 use crate::policy::default_policy;
 
+fn rule_grants_op_on_path(sbpl: &str, op: &str, path: &str) -> bool {
+    fn unescape_sbpl(escaped: &str) -> String {
+        let mut out = String::new();
+        let mut chars = escaped.chars();
+        while let Some(ch) = chars.next() {
+            if ch != '\\' {
+                out.push(ch);
+                continue;
+            }
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some(other) => out.push(other),
+                None => out.push('\\'),
+            }
+        }
+        out
+    }
+
+    let target = std::path::Path::new(path);
+    sbpl.lines().any(|line| {
+        let Some(rest) = line.strip_prefix("(allow ") else {
+            return false;
+        };
+        let filter_start = rest.find('(').unwrap_or(rest.len());
+        let op_matches = rest[..filter_start].split_whitespace().any(|candidate| {
+            if let Some(prefix) = op.strip_suffix('*') {
+                candidate.starts_with(prefix)
+            } else {
+                candidate == op
+            }
+        });
+        if !op_matches {
+            return false;
+        }
+        let mut positive = false;
+        let mut excluded = false;
+        for (start, _) in line.match_indices("(subpath \"") {
+            let escaped = &line[start + "(subpath \"".len()..];
+            let Some(end) = escaped.find("\")") else {
+                continue;
+            };
+            let selector = unescape_sbpl(&escaped[..end]);
+            if !target.starts_with(std::path::Path::new(&selector)) {
+                continue;
+            }
+            // `(require-not (subpath ...))` narrows only the rule containing
+            // it. Independent `(allow ...)` lines are separate grants, so
+            // their positive selectors are evaluated on their own line.
+            if line[..start].trim_end().ends_with("(require-not") {
+                excluded = true;
+            } else {
+                positive = true;
+            }
+        }
+        positive && !excluded
+    })
+}
+
+#[test]
+fn test_rule_grants_op_on_path_includes_ancestor_selectors() {
+    let sbpl = "(allow file-map-executable (subpath \"/opt/scanned\"))\n";
+    assert!(rule_grants_op_on_path(
+        sbpl,
+        "file-map-executable",
+        "/opt/scanned/bin/tool"
+    ));
+    assert!(!rule_grants_op_on_path(
+        sbpl,
+        "file-map-executable",
+        "/opt/scanned-other/tool"
+    ));
+    let carved = "(allow file-read* file-map-executable (require-all (subpath \"/opt\") (require-not (subpath \"/opt/denied\"))))\n";
+    assert!(rule_grants_op_on_path(
+        carved,
+        "file-map-executable",
+        "/opt/allowed/tool"
+    ));
+    assert!(!rule_grants_op_on_path(
+        carved,
+        "file-map-executable",
+        "/opt/denied/tool"
+    ));
+    let independent =
+        format!("{carved}(allow file-map-executable (subpath \"/opt/denied/tool\"))\n");
+    assert!(rule_grants_op_on_path(
+        &independent,
+        "file-map-executable",
+        "/opt/denied/tool"
+    ));
+}
+
 // ---------------------------------------------------------------
 // extract_port
 // ---------------------------------------------------------------
@@ -442,6 +535,97 @@ fn test_sbpl_exec_map_dirs_emit() {
             .unwrap_or_else(|| panic!("missing grant for {}", d.display()));
         assert_eq!(grant.origin, GrantOrigin::Runtime);
     }
+}
+
+#[test]
+fn test_collapsed_tree_exec_maps_only_the_code_root_intersection() {
+    // A collapsed scan tree overlapping a code root must not exec-map
+    // the whole tree: only the intersection is a code source. A code
+    // root inside the tree intersects as just that root; a tree inside
+    // the code root intersects in full.
+    let mut policy = crate::policy::Policy::default();
+    policy.fs.read_only = vec!["/opt/scanned".to_string()];
+    let mut discovery = super::super::DiscoveryGrants::default();
+    discovery.collapsed.insert(PathBuf::from("/opt/scanned"));
+    let maps = [PathBuf::from("/opt/scanned/lib")];
+    let (sbpl, _) = sbpl_profile_for_spawn(
+        &policy,
+        "/private/tmp/mcp-writ-unused",
+        EgressProfile::Native,
+        &maps,
+        Some(&discovery),
+    )
+    .unwrap();
+    assert!(
+        sbpl.contains(
+            "(allow file-read* (require-all (subpath \"/opt/scanned\") (vnode-type REGULAR-FILE)))"
+        ),
+        "the collapsed tree keeps regular-file reads without naming other vnode types: {sbpl}"
+    );
+    assert!(
+        sbpl.contains(
+            "(allow file-read* (require-all (subpath \"/opt/scanned\") (vnode-type DIRECTORY)))"
+        ),
+        "the collapsed tree keeps directory listings: {sbpl}"
+    );
+    let collapsed_read_rules: Vec<&str> = sbpl
+        .lines()
+        .filter(|line| rule_grants_op_on_path(line, "file-read*", "/opt/scanned"))
+        .collect();
+    assert_eq!(
+        collapsed_read_rules.len(),
+        2,
+        "the collapsed tree must use exactly the two vnode-filtered recursive read rules: {sbpl}"
+    );
+    assert!(
+        collapsed_read_rules.iter().all(|line| {
+            line.contains("(require-all")
+                && (line.contains("(vnode-type REGULAR-FILE)")
+                    || line.contains("(vnode-type DIRECTORY)"))
+        }),
+        "every recursive read allowance for the collapsed root must carry a vnode-type restriction: {sbpl}"
+    );
+    assert!(
+        sbpl.contains("(allow file-map-executable (subpath \"/opt/scanned/lib\"))"),
+        "the intersection is the exec-mapped scope: {sbpl}"
+    );
+    assert!(
+        !rule_grants_op_on_path(&sbpl, "file-map-executable", "/opt/scanned/bin"),
+        "a sibling of the mapped intersection must not become executable-mapped: {sbpl}"
+    );
+
+    // Full containment the other way: the collapsed tree inside the
+    // code root maps as a whole — the intersection *is* the tree.
+    let mut discovery = super::super::DiscoveryGrants::default();
+    discovery
+        .collapsed
+        .insert(PathBuf::from("/opt/scanned/lib"));
+    discovery.directories.insert(PathBuf::from("/opt/scanned"));
+    discovery
+        .directories
+        .insert(PathBuf::from("/opt/scanned/lib"));
+    policy.fs.read_only = vec!["/opt/scanned/lib".to_string()];
+    let maps = [PathBuf::from("/opt/scanned")];
+    let (sbpl, _) = sbpl_profile_for_spawn(
+        &policy,
+        "/private/tmp/mcp-writ-unused",
+        EgressProfile::Native,
+        &maps,
+        Some(&discovery),
+    )
+    .unwrap();
+    assert!(
+        sbpl.contains("(allow file-map-executable (subpath \"/opt/scanned/lib\"))"),
+        "a tree inside the code root keeps full-subtree mapping: {sbpl}"
+    );
+    assert!(
+        !rule_grants_op_on_path(&sbpl, "file-map-executable", "/opt/scanned/bin"),
+        "an unmapped sibling in the broader code root must not gain executable-map access by any rule shape: {sbpl}"
+    );
+    assert!(
+        !rule_grants_op_on_path(&sbpl, "file-read*", "/opt/scanned"),
+        "the broader code root must not gain recursive read access by any rule shape: {sbpl}"
+    );
 }
 
 #[test]
@@ -1382,8 +1566,11 @@ fn discovery_lists_only_scanned_directories_and_transports_large_profiles_by_fil
     let root = PathBuf::from("/opt/discovery-fixture").join("m".repeat(180));
     let mut discovery = super::super::DiscoveryGrants::default();
     discovery.directories.insert(root.clone());
+    // The file count keeps the generated profile inside the seatbelt
+    // compiler ceiling the builder now enforces — anything past it is
+    // not a transportable profile at all but a guaranteed hang.
     let mut policy = crate::policy::Policy::default();
-    for i in 0..6_000 {
+    for i in 0..1_500 {
         let file = root.join(format!("module_{i:04}.py"));
         policy.fs.read_only.push(file.to_str().unwrap().to_owned());
         discovery.files.insert(file);
@@ -1434,10 +1621,14 @@ fn discovery_lists_only_scanned_directories_and_transports_large_profiles_by_fil
     let (file_flag, file) = temp.profile_argument(profile.clone(), true).unwrap();
     let new_bytes = argv_bytes(file_flag, &file);
     assert_eq!((inline_flag, file_flag), ("-p", "-f"));
-    assert!(old_bytes > 1024 * 1024);
+    // Inline transport puts the entire profile text on the command
+    // line — a quarter of a megabyte here — while the staged file keeps
+    // the whole argv in the low single-digit KB no matter how large the
+    // profile grows.
+    assert!(old_bytes > 256 * 1024);
     assert!(new_bytes < 4096);
     eprintln!(
-        "6000 files, complete argv including NUL: old={old_bytes}, staged={new_bytes}, staged profile={} bytes",
+        "1500 files, complete argv including NUL: old={old_bytes}, staged={new_bytes}, staged profile={} bytes",
         profile.len()
     );
     assert_eq!(

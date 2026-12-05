@@ -6,7 +6,7 @@ use crate::audit_log::AuditLogger;
 use crate::enforcement::{LaunchOutcome, LaunchReport};
 use crate::error::AuditorError;
 use crate::runtime::lifecycle::{self, SessionAuditContext};
-use crate::warden::RunningChild;
+use crate::warden::{ExitObserved, RunningChild};
 
 /// How [`wait_for_shutdown`] reacts to termination signals.
 pub enum ShutdownPolicy {
@@ -291,8 +291,29 @@ async fn settle_outcome(
 }
 
 async fn settle_relay_exit(child: &mut RunningChild, relay_code: i32) -> (i32, LaunchOutcome) {
+    #[cfg(target_os = "linux")]
+    if namespaced_proxy_lost(child) {
+        return supervision_lost_settlement();
+    }
     let settled = settled_exit_status(child).await;
-    settle_outcome(child, relay_code, settled).await
+    let settled_result = settle_outcome(child, relay_code, settled).await;
+    #[cfg(target_os = "linux")]
+    if namespaced_proxy_lost(child) {
+        return supervision_lost_settlement();
+    }
+    settled_result
+}
+
+#[cfg(target_os = "linux")]
+fn supervision_lost_settlement() -> (i32, LaunchOutcome) {
+    (
+        1,
+        LaunchOutcome {
+            status: "failed",
+            detail: Some(NAMESPACED_PROXY_LOST.to_string()),
+            exit_code: Some(1),
+        },
+    )
 }
 
 /// Resolve when the audit writer fails durably — the wake comes from
@@ -460,6 +481,17 @@ async fn audit_failed_exit(
 /// (fail-closed), record the session outcome, exit nonzero. There is
 /// no degraded mode to continue under — the TUN is the workload's
 /// only egress and its evaluator is gone.
+#[cfg(target_os = "linux")]
+const NAMESPACED_PROXY_LOST: &str = "egress proxy task ended while the workload was still \
+                                     running (fail-closed)";
+
+#[cfg(target_os = "linux")]
+fn namespaced_proxy_lost(child: &mut RunningChild) -> bool {
+    child
+        .namespaced_report_source()
+        .is_some_and(|source| source.proxy_lost.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 #[cfg(target_os = "linux")]
 async fn supervision_lost_exit(
     mut child: RunningChild,
@@ -700,6 +732,94 @@ pub async fn wait_for_session_shutdown(
     std::process::exit(code);
 }
 
+type RelayResult = Result<Result<(), AuditorError>, tokio::task::JoinError>;
+
+/// A relay result consumed by the wait's arbitration while the leader's
+/// exit takes precedence. A Tokio `JoinHandle` panics when polled again
+/// after yielding its result, so the child-first arm's drain must receive
+/// that result here instead of polling the finished handle a second time.
+#[derive(Default)]
+struct WithheldRelayResult(std::sync::Mutex<Option<RelayResult>>);
+
+impl WithheldRelayResult {
+    fn put(&self, result: RelayResult) {
+        *self.0.lock().unwrap() = Some(result);
+    }
+
+    fn take(&self) -> Option<RelayResult> {
+        self.0.lock().unwrap().take()
+    }
+
+    fn is_withheld(&self) -> bool {
+        self.0.lock().unwrap().is_some()
+    }
+}
+
+/// The relay's result for the wait loop's `select!`, withheld while the
+/// workload's own exit is what ends the session:
+///
+/// - the natural-exit wait has already seen the exit (`exit_observed`). The
+///   child-first arm then owns the session's end: it ends the descendants —
+///   which is what closes the relay's stream — and drains the relay itself;
+/// - or the relay ended during the wait and `leader_exited` reports the
+///   leader gone. The natural-exit wait is asked to probe for that same exit
+///   now instead of at its next poll interval, and the relay's end is left
+///   for it to drain.
+///
+/// Letting the relay's completion win in either case would report a workload
+/// that exited on its own as `auditor_closed`.
+///
+/// The leader probe runs once more after the handle poll as well: the relay
+/// task runs on another worker and can complete between the pre-poll
+/// `is_finished` check and the poll that then returns its output. A result
+/// consumed in that window is stored in `withheld` for the child-first arm;
+/// the handle itself cannot be polled for it again.
+///
+/// The wait loops poll this first (`biased`), and a relay that had already
+/// finished when the wait began keeps its arm: a session that was over
+/// before the guard started waiting reports the relay's end, with the
+/// workload's code in `detail`. "When the wait began" is exactly the
+/// first poll's `is_finished` observation — a completion that lands
+/// between that check and the poll consuming it is arbitrated as an
+/// in-flight completion (withheld when the leader is gone), since the
+/// leader's exit is by then a confirmed fact and the relay's end is
+/// almost certainly its consequence rather than an independent close.
+fn relay_unless_exit_observed<'a>(
+    relay: &'a mut JoinHandle<Result<(), AuditorError>>,
+    exit_observed: &'a ExitObserved,
+    withheld: &'a WithheldRelayResult,
+    leader_exited: impl Fn() -> bool + 'a,
+) -> impl Future<Output = RelayResult> + 'a {
+    let mut waiting = false;
+    std::future::poll_fn(move |cx| {
+        if exit_observed.get() || withheld.is_withheld() {
+            return std::task::Poll::Pending;
+        }
+        let first_poll = !waiting;
+        waiting = true;
+        let finished_before_poll = relay.is_finished();
+        if !first_poll && finished_before_poll && leader_exited() {
+            // No waker is registered for the relay here: the wait's own
+            // completion is what ends the `select!` from now on.
+            exit_observed.request_probe();
+            return std::task::Poll::Pending;
+        }
+        let result = std::pin::Pin::new(&mut *relay).poll(cx);
+        let std::task::Poll::Ready(result) = result else {
+            return std::task::Poll::Pending;
+        };
+        if !(first_poll && finished_before_poll) && leader_exited() {
+            // Same deliberate no-waker case as the pre-poll arbitration,
+            // except the output has already been consumed and must be
+            // retained for the child-first drain.
+            withheld.put(result);
+            exit_observed.request_probe();
+            return std::task::Poll::Pending;
+        }
+        std::task::Poll::Ready(result)
+    })
+}
+
 /// Host / non-Unix PID1 wait: auditor, natural child exit, or ctrl_c.
 async fn wait_interruptible(
     mut child: RunningChild,
@@ -711,8 +831,34 @@ async fn wait_interruptible(
 ) -> i32 {
     let mut fail_watch = audit_logger.failure_watch();
     let audit_watch = audit_logger.clone();
+    let exit_observed = ExitObserved::default();
+    let withheld_relay = WithheldRelayResult::default();
+    let leader_exited = child.leader_exit_probe();
     tokio::select! {
-        result = &mut auditor_handle => {
+        // The relay is polled first — see `relay_unless_exit_observed`.
+        biased;
+        result = relay_unless_exit_observed(
+            &mut auditor_handle,
+            &exit_observed,
+            &withheld_relay,
+            leader_exited,
+        ) => {
+            #[cfg(target_os = "linux")]
+            if namespaced_proxy_lost(&mut child) {
+                return supervision_lost_exit(
+                    child,
+                    &mut auditor_handle,
+                    audit_logger,
+                    session,
+                    report,
+                    NAMESPACED_PROXY_LOST,
+                )
+                .await;
+            }
+            if audit_logger.is_failed() {
+                return audit_failed_exit(child, &mut auditor_handle, audit_logger, session, report)
+                    .await;
+            }
             let relay_code = auditor_exit_code(result, labels.auditor_finished);
             // Keep the interrupt monitored through the settle window —
             // the relay's win must not swallow a concurrent ctrl_c.
@@ -726,12 +872,18 @@ async fn wait_interruptible(
                 }
             }
         }
-        status = child.wait_for_natural_exit() => {
+        status = child.wait_for_natural_exit_observing(&exit_observed) => {
             match status {
                 crate::warden::NaturalExit::Exited(Ok(s)) => {
                     child.quiesce_namespaced_proxy().await;
                     let (code, outcome) = tokio::select! {
-                        result = drain_after_child_exit(&mut auditor_handle, &mut child, s, labels.child_exited) => result,
+                        result = drain_after_child_exit(
+                            &mut auditor_handle,
+                            &withheld_relay,
+                            &mut child,
+                            s,
+                            labels.child_exited,
+                        ) => result,
                         _ = tokio::signal::ctrl_c() => {
                             return interrupt_exit(child, &mut auditor_handle, audit_logger, labels, session, report).await;
                         }
@@ -780,9 +932,35 @@ async fn wait_pid1_unix(
     let mut sigint = signal(SignalKind::interrupt()).expect("failed to register SIGINT handler");
     let mut fail_watch = audit_logger.failure_watch();
     let audit_watch = audit_logger.clone();
+    let exit_observed = ExitObserved::default();
+    let withheld_relay = WithheldRelayResult::default();
+    let leader_exited = child.leader_exit_probe();
 
     tokio::select! {
-        result = &mut auditor_handle => {
+        // The relay is polled first — see `relay_unless_exit_observed`.
+        biased;
+        result = relay_unless_exit_observed(
+            &mut auditor_handle,
+            &exit_observed,
+            &withheld_relay,
+            leader_exited,
+        ) => {
+            #[cfg(target_os = "linux")]
+            if namespaced_proxy_lost(&mut child) {
+                return supervision_lost_exit(
+                    child,
+                    &mut auditor_handle,
+                    audit_logger,
+                    session,
+                    report,
+                    NAMESPACED_PROXY_LOST,
+                )
+                .await;
+            }
+            if audit_logger.is_failed() {
+                return audit_failed_exit(child, &mut auditor_handle, audit_logger, session, report)
+                    .await;
+            }
             let relay_code = auditor_exit_code(result, PID1_UNIX_LABELS.auditor_finished);
             // Keep both signals monitored through the settle window —
             // the relay's win must not swallow a concurrent SIGTERM/
@@ -802,12 +980,18 @@ async fn wait_pid1_unix(
                 }
             }
         }
-        status = child.wait_for_natural_exit() => {
+        status = child.wait_for_natural_exit_observing(&exit_observed) => {
             match status {
                 crate::warden::NaturalExit::Exited(Ok(s)) => {
                     child.quiesce_namespaced_proxy().await;
                     let (code, outcome) = tokio::select! {
-                        result = drain_after_child_exit(&mut auditor_handle, &mut child, s, PID1_UNIX_LABELS.child_exited) => result,
+                        result = drain_after_child_exit(
+                            &mut auditor_handle,
+                            &withheld_relay,
+                            &mut child,
+                            s,
+                            PID1_UNIX_LABELS.child_exited,
+                        ) => result,
                         _ = sigterm.recv() => {
                             return signal_forward_exit(child, &mut auditor_handle, libc::SIGTERM, "SIGTERM", audit_logger, session, report).await;
                         }
@@ -859,6 +1043,7 @@ async fn abort_relay(relay: &mut JoinHandle<Result<(), AuditorError>>) {
 /// A client that never reads must not keep a dead workload's guard forever.
 async fn drain_after_child_exit(
     relay: &mut JoinHandle<Result<(), AuditorError>>,
+    withheld: &WithheldRelayResult,
     child: &mut RunningChild,
     status: std::process::ExitStatus,
     label: Option<&str>,
@@ -868,16 +1053,31 @@ async fn drain_after_child_exit(
     if let Some(label) = label {
         tracing::info!("{label} with code {child_code}");
     }
-    let failure = match tokio::time::timeout(std::time::Duration::from_secs(5), &mut *relay).await {
-        Ok(Ok(Ok(()))) => None,
-        Ok(result) => {
-            auditor_exit_code(result, false);
-            Some("auditor relay failed after workload exit")
+    let drained = match withheld.take() {
+        // Arbitration may already have consumed the completed handle while
+        // yielding the session end to this child-first arm.
+        Some(result) => Some(result),
+        None => match tokio::time::timeout(std::time::Duration::from_secs(5), &mut *relay).await {
+            Ok(result) => Some(result),
+            Err(_) => {
+                abort_relay(relay).await;
+                None
+            }
+        },
+    };
+    let failure = match drained {
+        Some(Ok(Ok(()))) => None,
+        Some(Ok(Err(error))) => {
+            tracing::error!("Auditor error after workload exit: {error}");
+            Some(format!("auditor relay failed after workload exit: {error}"))
         }
-        Err(_) => {
-            abort_relay(relay).await;
-            Some("timed out draining the auditor relay after workload exit")
+        Some(Err(error)) => {
+            tracing::error!("Auditor task panicked after workload exit: {error}");
+            Some(format!(
+                "auditor relay task failed after workload exit: {error}"
+            ))
         }
+        None => Some("timed out draining the auditor relay after workload exit".to_string()),
     };
     let code = if failure.is_some() { 1 } else { child_code };
     (
@@ -1026,6 +1226,204 @@ mod tests {
             (code, outcome.status, outcome.exit_code),
             (23, "exited", Some(23))
         );
+    }
+
+    /// Poll `future` once without registering a real waker.
+    fn poll_once<F: Future>(future: std::pin::Pin<&mut F>) -> std::task::Poll<F::Output> {
+        future.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+    }
+
+    async fn finished_relay() -> tokio::task::JoinHandle<Result<(), crate::error::AuditorError>> {
+        let relay = tokio::spawn(async { Ok(()) });
+        while !relay.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        relay
+    }
+
+    /// A relay that was already over when the wait began is reported as
+    /// such, even though the workload has exited by then as well.
+    #[tokio::test]
+    async fn relay_finished_before_the_wait_keeps_its_arm() {
+        let mut relay = finished_relay().await;
+        let observed = crate::warden::ExitObserved::default();
+        let withheld = super::WithheldRelayResult::default();
+        let mut first = std::pin::pin!(super::relay_unless_exit_observed(
+            &mut relay,
+            &observed,
+            &withheld,
+            || true
+        ));
+        assert!(matches!(
+            poll_once(first.as_mut()),
+            std::task::Poll::Ready(Ok(Ok(())))
+        ));
+    }
+
+    /// Once the wait is under way, a relay that ends after the leader has
+    /// exited is left to the child-first arm; one that ends while the
+    /// workload still runs is the relay closing first.
+    #[tokio::test]
+    async fn relay_ending_during_the_wait_yields_only_while_the_leader_runs() {
+        for leader_exited in [true, false] {
+            let (release, held) = tokio::sync::oneshot::channel::<()>();
+            let mut relay = tokio::spawn(async move {
+                let _ = held.await;
+                Ok(())
+            });
+            let task = relay.abort_handle();
+            let observed = crate::warden::ExitObserved::default();
+            let withheld = super::WithheldRelayResult::default();
+            {
+                let mut first = std::pin::pin!(super::relay_unless_exit_observed(
+                    &mut relay,
+                    &observed,
+                    &withheld,
+                    move || leader_exited
+                ));
+                assert!(poll_once(first.as_mut()).is_pending());
+                release.send(()).unwrap();
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    while !task.is_finished() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("the relay task never finished");
+                match poll_once(first.as_mut()) {
+                    std::task::Poll::Pending => {
+                        assert!(leader_exited, "a relay that closed first was withheld")
+                    }
+                    std::task::Poll::Ready(result) => {
+                        assert!(!leader_exited, "the relay's end hid the workload's exit");
+                        result.unwrap().unwrap();
+                    }
+                }
+            }
+            // Withholding the relay hands the session's end to the wait, so
+            // the wait is told to look for the exit now; a relay that closed
+            // first asks for nothing.
+            #[cfg(unix)]
+            if leader_exited {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(20),
+                    observed.next_probe(std::time::Duration::from_secs(3600)),
+                )
+                .await
+                .expect("the wait was not asked to probe");
+            } else {
+                let pause = std::time::Duration::from_millis(100);
+                let started = std::time::Instant::now();
+                observed.next_probe(pause).await;
+                assert!(
+                    started.elapsed() >= pause,
+                    "a probe was requested for a running leader"
+                );
+            }
+            if leader_exited {
+                // Withheld, not consumed: the child-first arm still drains it.
+                (&mut relay).await.unwrap().unwrap();
+            }
+        }
+    }
+
+    /// A leader exit landing between the pre-poll probe and the handle's
+    /// Ready result still takes precedence. That Ready output is consumed by
+    /// the same poll, so it must be retained for the drain instead of being
+    /// left in a handle Tokio would panic on polling again.
+    #[tokio::test]
+    async fn relay_ready_is_arbitrated_again_after_the_poll() {
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        let mut relay = tokio::spawn(async move {
+            let _ = held.await;
+            Ok(())
+        });
+        let task = relay.abort_handle();
+        let observed = crate::warden::ExitObserved::default();
+        let withheld = super::WithheldRelayResult::default();
+        let probes = std::sync::atomic::AtomicUsize::new(0);
+        {
+            let mut first = std::pin::pin!(super::relay_unless_exit_observed(
+                &mut relay,
+                &observed,
+                &withheld,
+                || probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst) != 0
+            ));
+            assert!(poll_once(first.as_mut()).is_pending());
+            release.send(()).unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !task.is_finished() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the relay task never finished");
+            // The first leader probe below is the pre-poll check and answers
+            // "running"; the post-poll arbitration probe answers "exited".
+            assert!(poll_once(first.as_mut()).is_pending());
+        }
+        assert_eq!(probes.load(std::sync::atomic::Ordering::SeqCst), 2);
+        withheld
+            .take()
+            .expect("the consumed relay result was not retained")
+            .unwrap()
+            .unwrap();
+    }
+
+    /// The child-first drain must use a result arbitration already consumed;
+    /// re-polling the completed Tokio handle is not a valid fallback.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn drain_prefers_the_withheld_relay_result() {
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        let mut relay = tokio::spawn(async move {
+            let _ = held.await;
+            Ok(())
+        });
+        let withheld = super::WithheldRelayResult::default();
+        withheld.put(Ok(Ok(())));
+        let warden = crate::warden::Warden::new(crate::policy::Policy::default());
+        let mut child = warden
+            .spawn_unsandboxed_async(&["/bin/sh".into(), "-c".into(), "sleep 30".into()])
+            .unwrap();
+        let status = std::process::Command::new("sh")
+            .args(["-c", "exit 19"])
+            .status()
+            .expect("spawn status donor");
+        let drained = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            super::drain_after_child_exit(&mut relay, &withheld, &mut child, status, None),
+        )
+        .await;
+        let _ = child.kill().await;
+        release.send(()).unwrap();
+        (&mut relay).await.unwrap().unwrap();
+        let (code, outcome) = drained.expect("the withheld relay result was not drained");
+        assert_eq!(
+            (code, outcome.status, outcome.exit_code),
+            (19, "exited", Some(19))
+        );
+    }
+
+    /// After the natural-exit wait has seen the leader's exit the relay's
+    /// result stays with the child-first arm, whatever the probe answers.
+    #[tokio::test]
+    async fn relay_result_is_withheld_once_the_exit_was_observed() {
+        let mut relay = finished_relay().await;
+        let observed = crate::warden::ExitObserved::default();
+        let withheld = super::WithheldRelayResult::default();
+        observed.set();
+        {
+            let mut first = std::pin::pin!(super::relay_unless_exit_observed(
+                &mut relay,
+                &observed,
+                &withheld,
+                || false
+            ));
+            assert!(poll_once(first.as_mut()).is_pending());
+            assert!(poll_once(first.as_mut()).is_pending());
+        }
+        (&mut relay).await.unwrap().unwrap();
     }
 
     #[tokio::test]

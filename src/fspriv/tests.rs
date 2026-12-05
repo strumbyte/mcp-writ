@@ -312,6 +312,164 @@ fn parent_write_restriction() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// Resolution follows the link into the target chain, so a writable
+/// intermediate directory that only exists on the target side is
+/// exactly where a lower-trust principal retargets the tree — the
+/// walk must reject it even though every spelled ancestor and the
+/// final canonical destination are individually protected.
+#[cfg(unix)]
+#[test]
+fn parent_write_restriction_covers_symlink_target_chain() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = create_private_tempdir("parent-link-chain").unwrap();
+    let other = root.join("other");
+    fs::create_dir(&other).unwrap();
+    fs::set_permissions(&other, fs::Permissions::from_mode(0o777)).unwrap();
+    let target = other.join("target");
+    fs::create_dir(&target).unwrap();
+    let sub = target.join("sub");
+    fs::create_dir(&sub).unwrap();
+    let link = root.join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let spelled = link.join("sub");
+    assert!(
+        require_parent_write_restricted(&spelled).is_err(),
+        "writable intermediate on the target side must refuse"
+    );
+
+    fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        require_parent_write_restricted(&spelled).is_ok(),
+        "restricted target chain passes"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// The walk itself is iterative: a lexical chain hundreds of
+/// components deep — and a symlink hop carrying a second deep chain —
+/// must validate to completion rather than recurse the validator into
+/// a stack overflow. Every level is restricted explicitly so the pass
+/// does not depend on the host umask.
+#[cfg(unix)]
+#[test]
+fn parent_write_restriction_handles_deeply_nested_chains() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = create_private_tempdir("parent-deep-chain").unwrap();
+    let mut deep = root.clone();
+    for n in 0..200 {
+        deep = deep.join(format!("d{n:02x}"));
+    }
+    fs::create_dir_all(&deep).unwrap();
+    for ancestor in deep.ancestors() {
+        if ancestor == root {
+            break;
+        }
+        fs::set_permissions(ancestor, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert!(
+        require_parent_write_restricted(&deep).is_ok(),
+        "a restricted 200-deep lexical chain must validate"
+    );
+
+    // A symlink hop whose target chain is itself deep: the worklist
+    // absorbs both expansions without compounding stack depth.
+    let link = root.join("deep-link");
+    std::os::unix::fs::symlink(&deep, &link).unwrap();
+    let through_link = link.join("leaf");
+    assert!(
+        require_parent_write_restricted(&through_link).is_ok(),
+        "a deep chain reached through a symlink hop must validate"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// The hop bound survives the iterative walk: a chain of symlinks
+/// longer than the kernel's ELOOP limit is refused rather than
+/// walked forever, and the error names the hop limit.
+#[cfg(unix)]
+#[test]
+fn parent_write_restriction_bounds_symlink_hops() {
+    let root = create_private_tempdir("parent-hop-chain").unwrap();
+    let target = root.join("target");
+    fs::create_dir(&target).unwrap();
+    // l0 → target, l1 → l0, … — spelled through the last link, every
+    // hop is owned by the caller and individually passes restriction,
+    // so only the hop count can refuse it.
+    let mut previous = target.clone();
+    for n in 0..45 {
+        let link = root.join(format!("l{n:02}"));
+        std::os::unix::fs::symlink(&previous, &link).unwrap();
+        previous = link;
+    }
+    let spelled = previous.join("sub");
+    let err = require_parent_write_restricted(&spelled)
+        .expect_err("a 45-hop symlink chain must hit the hop bound");
+    assert!(
+        err.to_string().contains("symlink hops"),
+        "the refusal must name the hop limit: {err}"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn parent_write_restriction_hop_limit_precedes_visited_shortcut() {
+    let root = create_private_tempdir("parent-hop-exact").unwrap();
+    let target = root.join("target");
+    fs::create_dir(&target).unwrap();
+    let mut previous = target;
+    for n in 0..40 {
+        let link = root.join(format!("a{n:02}"));
+        std::os::unix::fs::symlink(&previous, &link).unwrap();
+        previous = link;
+    }
+    assert!(
+        require_parent_write_restricted(&previous.join("sub")).is_ok(),
+        "a 40-hop chain remains valid"
+    );
+
+    let mut previous = root.clone();
+    for n in 0..41 {
+        let link = root.join(format!("v{n:02}"));
+        std::os::unix::fs::symlink(&previous, &link).unwrap();
+        previous = link;
+    }
+    let err = require_parent_write_restricted(&previous.join("sub"))
+        .expect_err("a 41st hop to an already-visited ancestor must hit the hop bound");
+    assert!(
+        err.to_string().contains("symlink hops"),
+        "the refusal must name the hop limit: {err}"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn parent_write_restriction_expands_separator_masked_symlink_target() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = create_private_tempdir("parent-link-separator").unwrap();
+    let loose = root.join("loose");
+    fs::create_dir(&loose).unwrap();
+    fs::set_permissions(&loose, fs::Permissions::from_mode(0o777)).unwrap();
+    let real = loose.join("real");
+    fs::create_dir(&real).unwrap();
+    fs::create_dir(real.join("sub")).unwrap();
+    let target_link = root.join("target-link");
+    std::os::unix::fs::symlink(&real, &target_link).unwrap();
+
+    for (name, suffix) in [("slash-link", "/"), ("dot-link", "/.")] {
+        let link = root.join(name);
+        let mut target = target_link.to_string_lossy().into_owned();
+        target.push_str(suffix);
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        assert!(
+            require_parent_write_restricted(&link.join("sub")).is_err(),
+            "{suffix} must not hide the target-link hop or its writable chain"
+        );
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
 /// The Windows counterpart of `parent_write_restriction`: the
 /// ancestor walk reads DACLs instead of mode bits. A parent whose
 /// DACL hands Everyone replace rights lets any principal rename the

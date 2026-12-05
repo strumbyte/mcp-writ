@@ -90,10 +90,57 @@ pub(super) struct ProcessIdentity {
 /// process is `None`, which callers must treat as the safe no-signal
 /// side.
 #[cfg(target_os = "linux")]
-pub(super) fn process_identity(pid: u32) -> Option<ProcessIdentity> {
+fn process_identity_and_stat(pid: u32) -> Option<(ProcessIdentity, String)> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let (_, start) = stat_process_info(&stat)?;
-    Some(ProcessIdentity { pid, start })
+    Some((ProcessIdentity { pid, start }, stat))
+}
+
+#[cfg(all(target_os = "linux", test))]
+pub(super) fn process_identity(pid: u32) -> Option<ProcessIdentity> {
+    process_identity_and_stat(pid).map(|(identity, _)| identity)
+}
+
+/// Whether the process currently holding `pid` has already terminated and
+/// only awaits its parent's wait (see [`stat_reports_terminated`]). An
+/// unreadable first entry is `false`: absence of evidence, not termination.
+///
+/// This is a second read after the identity check, and it needs no
+/// consistency with the first: a pid names one process at a time, so a
+/// terminated process at `pid` is either the instance the caller matched
+/// or a later one that could only take the pid after that instance was
+/// reaped. Both mean the matched instance is over.
+///
+/// A single `/proc/<pid>/stat` line is not a coherent snapshot: the kernel
+/// samples `state` before taking the sighand lock and `num_threads` inside
+/// it. During a non-leader thread's `execve`, `de_thread` moves the tgid to
+/// the exec-ing thread and releases the old leader; a read that already
+/// resolved the old leader can pair its `Z`/`X` state with the replacement
+/// group's post-transfer thread count. That transient line must not retire
+/// a live process identity. Termination evidence is therefore confirmed by
+/// an independent stat read: a real zombie persists, while the exec-ing
+/// replacement answers as the live process it is. Disappearance between the
+/// two reads is confirmation too — the terminated entry that the first read
+/// just observed has finished being released.
+#[cfg(target_os = "linux")]
+fn process_terminated_after_first(pid: u32, first: &str) -> bool {
+    if !stat_reports_terminated(first) {
+        return false;
+    }
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(second) => stat_reports_terminated(&second),
+        Err(e) => matches!(
+            e.raw_os_error(),
+            Some(code) if code == libc::ENOENT || code == libc::ESRCH
+        ),
+    }
+}
+
+/// No termination state is read on macOS: a matching identity stays
+/// `Same` there, exactly as before the Linux zombie check existed.
+#[cfg(target_os = "macos")]
+fn process_terminated(_pid: u32) -> bool {
+    false
 }
 
 /// macOS process identity from `PROC_PIDTBSDINFO` — the same syscall
@@ -119,6 +166,13 @@ pub(super) fn process_identity(pid: u32) -> Option<ProcessIdentity> {
 /// proof of exit: `/proc` or the process-info syscall can be unreadable
 /// while the process still runs. Only `Exited` and `Recycled` are positive
 /// evidence that the captured process instance is gone.
+///
+/// On Linux `Exited` includes a zombie: the same pid and start timestamp
+/// whose whole thread group has terminated and whose table entry only
+/// awaits its parent's wait. Such an entry stays readable until that wait
+/// — which, for an orphan this guard adopted as subreaper, is the guard's
+/// own — so reading it as `Same` would report a killed descendant as
+/// still present, and no amount of waiting could change the answer.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ProcessIdentityObservation {
@@ -130,11 +184,24 @@ pub(super) enum ProcessIdentityObservation {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn observe_process_identity(identity: ProcessIdentity) -> ProcessIdentityObservation {
-    if let Some(current) = process_identity(identity.pid) {
-        return if current.start == identity.start {
-            ProcessIdentityObservation::Same
-        } else {
+    #[cfg(target_os = "linux")]
+    if let Some((current, first_stat)) = process_identity_and_stat(identity.pid) {
+        return if current.start != identity.start {
             ProcessIdentityObservation::Recycled
+        } else if process_terminated_after_first(identity.pid, &first_stat) {
+            ProcessIdentityObservation::Exited
+        } else {
+            ProcessIdentityObservation::Same
+        };
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(current) = process_identity(identity.pid) {
+        return if current.start != identity.start {
+            ProcessIdentityObservation::Recycled
+        } else if process_terminated(identity.pid) {
+            ProcessIdentityObservation::Exited
+        } else {
+            ProcessIdentityObservation::Same
         };
     }
     let Ok(pid) = libc::pid_t::try_from(identity.pid) else {
@@ -611,4 +678,35 @@ fn stat_process_info(stat: &str) -> Option<(u32, u64)> {
     // num_threads, itrealvalue, then starttime.
     let start = fields.nth(17)?.parse().ok()?;
     Some((ppid, start))
+}
+
+/// Whether a `/proc/<pid>/stat` line describes a process instance that has
+/// already terminated: a zombie (`Z`) with no thread left, or a task the
+/// kernel is releasing (`X`). It can no longer run or fork; only its table
+/// entry remains until the parent waits.
+///
+/// `Z` alone is not enough. It is the state of the thread-group *leader*,
+/// and a leader that ended with `pthread_exit` shows `Z` while its other
+/// threads keep running. Those threads are still counted in `num_threads`,
+/// so only a count of at most one proves the whole process is gone. A line
+/// that cannot be parsed is never termination evidence.
+#[cfg(target_os = "linux")]
+pub(super) fn stat_reports_terminated(stat: &str) -> bool {
+    let Some(tail) = stat.rfind(')').and_then(|end| stat.get(end + 1..)) else {
+        return false;
+    };
+    let mut fields = tail.split_whitespace();
+    let state = fields.next();
+    // After `state`, `num_threads` is 16 positions further along: ppid,
+    // pgrp, session, tty_nr, tpgid, flags, minflt, cminflt, majflt,
+    // cmajflt, utime, stime, cutime, cstime, priority, nice, then
+    // num_threads.
+    let threads = fields
+        .nth(16)
+        .and_then(|threads| threads.parse::<u32>().ok());
+    match state {
+        Some("X") => threads.is_some(),
+        Some("Z") => threads.is_some_and(|threads| threads <= 1),
+        _ => false,
+    }
 }

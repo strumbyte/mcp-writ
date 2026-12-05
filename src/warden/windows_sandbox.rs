@@ -165,6 +165,7 @@ pub(super) enum WinApply {
     GrantPath { path: PathBuf, read_only: bool },
     CarvedFile(PathBuf),
     ListDirectory(PathBuf),
+    CollapsedDirectory(PathBuf),
     Traverse(PathBuf),
     Loopback,
 }
@@ -353,6 +354,19 @@ pub(super) fn grant_intents(
                     Some("exact file from the discovery scan".to_string()),
                     Some(WinApply::CarvedFile(path.to_path_buf())),
                 );
+            } else if read_only
+                && opts
+                    .discovery_grants
+                    .as_ref()
+                    .is_some_and(|g| g.collapsed.contains(path))
+            {
+                push(
+                    subject,
+                    GrantOrigin::Policy,
+                    ControlState::Planned,
+                    Some("collapsed recursive directory from the discovery scan".to_string()),
+                    Some(WinApply::CollapsedDirectory(path.to_path_buf())),
+                );
             } else if path.exists() {
                 push(
                     subject,
@@ -492,6 +506,28 @@ pub(super) fn grant_intents(
                 exe = scanned.clone();
                 return true;
             }
+            // A collapse removes scanned exact files from `scopes.files`,
+            // but Windows retains the pre-collapse exact entries for
+            // fallback. The launch image must still be bound and checked
+            // as an exact object even when its parent tree collapsed.
+            for (files, _) in scopes.collapsed_exact.values() {
+                if files.contains(&exe) {
+                    return true;
+                }
+                if let Ok(canonical) = exe.canonicalize()
+                    && files.contains(&canonical)
+                {
+                    exe = canonical;
+                    return true;
+                }
+                if let Some(scanned) = files
+                    .iter()
+                    .find(|p| crate::verifier::hash::simplify_verbatim((*p).clone()) == exe)
+                {
+                    exe = scanned.clone();
+                    return true;
+                }
+            }
             false
         });
         let subject = GrantSubject::FsPath {
@@ -609,7 +645,8 @@ pub(super) fn grant_intents(
                 WinApply::GrantPath { path, .. }
                 | WinApply::Traverse(path)
                 | WinApply::CarvedFile(path)
-                | WinApply::ListDirectory(path),
+                | WinApply::ListDirectory(path)
+                | WinApply::CollapsedDirectory(path),
             ) => Some(path.clone()),
             _ => None,
         })
@@ -619,7 +656,8 @@ pub(super) fn grant_intents(
         let Some(
             WinApply::GrantPath { path, .. }
             | WinApply::CarvedFile(path)
-            | WinApply::ListDirectory(path),
+            | WinApply::ListDirectory(path)
+            | WinApply::CollapsedDirectory(path),
         ) = apply
         else {
             continue;
@@ -651,6 +689,58 @@ pub(super) fn grant_intents(
     }
 
     out
+}
+
+type ExactFallbackOutcome = (PathBuf, bool, Result<bool, String>);
+
+fn exact_fallback_grant(
+    path: &Path,
+    is_directory: bool,
+    outcome: &Result<bool, String>,
+    aborted: bool,
+) -> ProcessGrant {
+    let access = if is_directory {
+        FsAccess::Traverse
+    } else {
+        FsAccess::Read
+    };
+    let (state, reason) = match outcome {
+        Ok(true) if aborted => (
+            ControlState::Verified,
+            "exact scan grant was written before the abort; teardown revokes its ACL".to_string(),
+        ),
+        Ok(true) => (
+            ControlState::Verified,
+            "exact scan grant applied as the recursive-collapse fallback".to_string(),
+        ),
+        Ok(false) if aborted => (
+            ControlState::Skipped,
+            "WRITE_DAC denied in exact fallback; the launch aborted before the suspended-token access check".to_string(),
+        ),
+        Ok(false) => (
+            ControlState::Skipped,
+            "WRITE_DAC denied in exact fallback; existing permissions require the suspended-token access check".to_string(),
+        ),
+        Err(error) => (ControlState::Failed, error.clone()),
+    };
+    ProcessGrant {
+        subject: GrantSubject::FsPath {
+            path: path.to_string_lossy().into_owned(),
+            access,
+        },
+        origin: GrantOrigin::Runtime,
+        state,
+        reason: Some(reason),
+    }
+}
+
+fn push_aborted_exact_fallback(
+    pending: &mut Vec<ProcessGrant>,
+    exact_fallback: &mut Vec<ExactFallbackOutcome>,
+) {
+    for (path, is_directory, outcome) in exact_fallback.drain(..) {
+        pending.push(exact_fallback_grant(&path, is_directory, &outcome, true));
+    }
 }
 
 /// Create and configure a sandboxed child process from a Policy.
@@ -733,6 +823,10 @@ pub fn spawn_sandboxed(
         err
     })?;
 
+    if let Some(scopes) = opts.discovery_grants.as_ref() {
+        sandbox.set_collapsed_scan_identities(scopes.collapsed_identities.clone());
+    }
+
     // Bind the same PATH selection to the grant and to lpApplicationName.
     // CreateProcessW's implicit executable search has a different order.
     let resolved;
@@ -750,6 +844,7 @@ pub fn spawn_sandboxed(
     let intents = grant_intents(policy, program, command, opts);
     let mut pending: Vec<ProcessGrant> = Vec::with_capacity(intents.len());
     let mut existing_access = Vec::new();
+    let mut collapsed_access = Vec::new();
     let mut intents = intents.into_iter();
     for (mut grant, apply) in intents.by_ref() {
         let Some(apply) = apply else {
@@ -760,6 +855,7 @@ pub fn spawn_sandboxed(
         // applied: `Ok(false)` means CheckNetIsolation ran but exited
         // nonzero — the launch stays nonfatal but the grant is `Unknown`,
         // not `Verified`. Other intents report `Ok(true)` on success.
+        let mut exact_fallback = Vec::new();
         let result = match &apply {
             WinApply::Capability(name) => sandbox.add_capability(name).map(|_| true),
             WinApply::GrantPath { path, read_only } => {
@@ -782,17 +878,131 @@ pub fn spawn_sandboxed(
                 bound.and_then(|()| sandbox.grant_carved_file(path, executable))
             }
             WinApply::ListDirectory(path) => sandbox.grant_directory_list(path),
+            WinApply::CollapsedDirectory(path) => {
+                let preflight = sandbox.preflight_collapsed_directory(path);
+                let preflight_failed = preflight.is_err();
+                let collapsed = match preflight {
+                    Err(error) => Err(error),
+                    Ok(()) => sandbox.grant_collapsed_directory(path),
+                };
+                let root_identity_matches = || {
+                    opts.discovery_grants
+                        .as_ref()
+                        .and_then(|scopes| scopes.collapsed_identities.get(path))
+                        .is_some_and(|expected| {
+                            crate::fspriv::open_dir_pinned(path)
+                                .map(|(file, current)| {
+                                    drop(file);
+                                    current == *expected
+                                })
+                                .unwrap_or(false)
+                        })
+                };
+                if preflight_failed
+                    && collapsed.is_err()
+                    && root_identity_matches()
+                    && let Some((files, directories)) = opts
+                        .discovery_grants
+                        .as_ref()
+                        .and_then(|scopes| scopes.collapsed_exact.get(path))
+                {
+                    // Exact discovery grants are the pre-collapse plan for
+                    // this same scan. If recursive ACL verification cannot
+                    // prove the tree, apply only those scan-time literals;
+                    // a partial exact fallback remains a mandatory failure.
+                    let exact = (|| -> Result<bool, WardenError> {
+                        let mut complete = true;
+                        for directory in directories {
+                            match sandbox.grant_directory_list(directory) {
+                                Ok(applied) => {
+                                    complete &= applied;
+                                    exact_fallback.push((directory.clone(), true, Ok(applied)));
+                                }
+                                Err(error) => {
+                                    exact_fallback.push((
+                                        directory.clone(),
+                                        true,
+                                        Err(error.to_string()),
+                                    ));
+                                    return Err(error);
+                                }
+                            }
+                        }
+                        for file in files {
+                            match sandbox.grant_carved_file(file, false) {
+                                Ok(applied) => {
+                                    complete &= applied;
+                                    exact_fallback.push((file.clone(), false, Ok(applied)));
+                                }
+                                Err(error) => {
+                                    exact_fallback.push((
+                                        file.clone(),
+                                        false,
+                                        Err(error.to_string()),
+                                    ));
+                                    return Err(error);
+                                }
+                            }
+                        }
+                        Ok(complete)
+                    })();
+                    match exact {
+                        Ok(applied) if root_identity_matches() => Ok(applied),
+                        Ok(_) => {
+                            push_aborted_exact_fallback(&mut pending, &mut exact_fallback);
+                            Err(WardenError::sandbox_setup(
+                                SandboxStage::Apply,
+                                format!(
+                                    "collapsed discovery tree '{}' changed before launch",
+                                    path.display()
+                                ),
+                            ))
+                        }
+                        Err(exact_error) => {
+                            push_aborted_exact_fallback(&mut pending, &mut exact_fallback);
+                            Err(exact_error)
+                        }
+                    }
+                } else {
+                    collapsed
+                }
+            }
             WinApply::Loopback => sandbox.enable_loopback(),
         };
         match result {
             Ok(applied) => {
+                if !exact_fallback.is_empty() {
+                    grant.state = ControlState::Skipped;
+                    grant.reason = Some(
+                        "recursive ACL grant was not applied; scan-time exact grants were used"
+                            .into(),
+                    );
+                    pending.push(grant);
+                    for (path, is_directory, outcome) in exact_fallback.drain(..) {
+                        let index = grants_out.len() + pending.len();
+                        if matches!(outcome, Ok(false)) {
+                            existing_access.push(index);
+                        }
+                        pending.push(exact_fallback_grant(&path, is_directory, &outcome, false));
+                    }
+                    continue;
+                }
                 if applied {
-                    grant.state = ControlState::Verified;
-                } else if matches!(apply, WinApply::CarvedFile(_) | WinApply::ListDirectory(_)) {
+                    if matches!(apply, WinApply::CollapsedDirectory(_)) {
+                        collapsed_access.push(grants_out.len() + pending.len());
+                    } else {
+                        grant.state = ControlState::Verified;
+                    }
+                } else if matches!(
+                    apply,
+                    WinApply::CarvedFile(_)
+                        | WinApply::ListDirectory(_)
+                        | WinApply::CollapsedDirectory(_)
+                ) {
                     existing_access.push(grants_out.len() + pending.len());
                     grant.state = ControlState::Skipped;
                     grant.reason = Some(
-                        "WRITE_DAC denied; the suspended-token access check did not run".into(),
+                        "WRITE_DAC denied; existing permissions require the suspended-token access check".into(),
                     );
                 } else {
                     grant.state = ControlState::Unknown;
@@ -811,6 +1021,7 @@ pub fn spawn_sandboxed(
                     WinApply::Capability(_)
                     | WinApply::Loopback
                     | WinApply::ListDirectory(_)
+                    | WinApply::CollapsedDirectory(_)
                     | WinApply::CarvedFile(_) => {
                         // Record the intents the abort leaves unreached —
                         // they were planned but never applied, which the
@@ -879,6 +1090,26 @@ pub fn spawn_sandboxed(
                 grants_out[index].state = ControlState::Failed;
                 grants_out[index].reason = Some(e.clone());
             }
+            None => {}
+        }
+    }
+    for (index, result) in collapsed_access
+        .into_iter()
+        .zip(sandbox.collapsed_access_results())
+    {
+        match result {
+            Some(Ok(())) => {
+                grants_out[index].state = ControlState::Verified;
+                grants_out[index].reason = Some(
+                    "recursive access verified with the AppContainer token before execution".into(),
+                );
+            }
+            Some(Err(e)) => {
+                grants_out[index].state = ControlState::Failed;
+                grants_out[index].reason = Some(e.clone());
+            }
+            // A tree the token check never reached stays in its original
+            // planned/unverified state.
             None => {}
         }
     }

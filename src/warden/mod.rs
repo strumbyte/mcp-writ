@@ -30,6 +30,29 @@ pub struct DiscoveryGrants {
     pub(crate) files: std::collections::HashSet<PathBuf>,
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub(crate) directories: std::collections::BTreeSet<PathBuf>,
+    /// Scanned directories the carve collapsed into recursive grants
+    /// under budget pressure — each one was proven secret-free down to
+    /// its deepest entry, so exact-file semantics is traded for a
+    /// single subtree grant the platform's profile format can afford
+    /// (the macOS seatbelt compiler cannot physically compile thousands
+    /// of literal rules). Membership tells a backend the entry already
+    /// names the scanned canonical tree — re-resolving it could grant
+    /// a different target after a link swap, exactly like the exact
+    /// files above.
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    pub(crate) collapsed: std::collections::HashSet<PathBuf>,
+    /// Exact scan entries a collapsed root replaces. Windows keeps them
+    /// as the fail-closed fallback when the recursive ACL grant cannot
+    /// be proven on the tree actually present at launch time.
+    #[cfg(windows)]
+    pub(crate) collapsed_exact: std::collections::HashMap<PathBuf, (Vec<PathBuf>, Vec<PathBuf>)>,
+    /// Scan-time object identities of collapsed directories. Linux uses
+    /// them to prove the descriptor a recursive Landlock rule binds is
+    /// still the directory discovery proved secret-free; Windows and
+    /// macOS use them to reject a same-path replacement before launch.
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    pub(crate) collapsed_identities:
+        std::collections::HashMap<PathBuf, crate::fspriv::FileIdentity>,
 }
 
 /// Options for child spawn. `run` builds them from the policy's
@@ -398,13 +421,18 @@ mod windows_profile;
 #[cfg(windows)]
 #[doc(hidden)]
 pub use windows_profile::recover_host_appcontainers;
+#[cfg(windows)]
+pub(crate) use windows_profile::{
+    MAX_RETAINED_GRANT_RESOURCES, WINDOWS_DISCOVERY_SETUP_GRANT_RESERVE,
+};
 #[cfg(target_os = "windows")]
 mod windows_psec;
 #[cfg(target_os = "windows")]
 mod windows_sandbox;
 
 pub use child::{
-    ChildProcess, ChildStdin, ChildStdout, NamespacedLaunchCtx, NaturalExit, RunningChild, StdChild,
+    ChildProcess, ChildStdin, ChildStdout, ExitObserved, NamespacedLaunchCtx, NaturalExit,
+    RunningChild, StdChild,
 };
 pub use plan::{SpawnAttempt, WardenReport};
 

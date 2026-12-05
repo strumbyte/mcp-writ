@@ -1150,12 +1150,34 @@ impl WindowsChild {
         }
     }
 
-    fn finish_sandbox(&self) -> Result<(), String> {
+    pub(in crate::warden) fn finish_sandbox(&self) -> Result<(), String> {
         self.finish_job()?;
         let mut sandbox = self.sandbox.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(profile) = sandbox.as_mut() {
-            profile.revoke_filesystem_grants()?;
-            profile.delete_profile()?;
+            // The revoke and the profile deletion are independent
+            // teardowns: a grant whose verification fails — the private
+            // TMPDIR removed out from under cleanup, say — must not
+            // skip deleting the AppContainer profile, and a deletion
+            // failure must not skip reporting the revoke state. Attempt
+            // both, then report every failure. Verification itself
+            // stays strict: a missing directory is never treated as
+            // proof its grant was revoked — `revoke_objects` keeps the
+            // unverified grant in the list and the error propagates.
+            let revoke = profile.revoke_filesystem_grants();
+            let delete = profile.delete_profile();
+            match (revoke, delete) {
+                (Ok(()), Ok(())) => {}
+                (revoke, delete) => {
+                    let mut details = Vec::new();
+                    if let Err(e) = revoke {
+                        details.push(format!("revoke filesystem grants: {e}"));
+                    }
+                    if let Err(e) = delete {
+                        details.push(format!("delete profile: {e}"));
+                    }
+                    return Err(details.join("; "));
+                }
+            }
         }
         drop(sandbox.take());
         Ok(())
@@ -1425,6 +1447,39 @@ mod tests {
             .expect("cleanup must finish before CLI exit");
     }
 
+    /// An enabled `SeDebugPrivilege` opens any process whatever its DACL
+    /// says, and hosted runners start elevated with it enabled. Remove it
+    /// from this process so an empty DACL denies the reopen as it does for
+    /// an ordinary user. The token change is process-wide: callers run in
+    /// a test process of their own.
+    fn drop_debug_privilege() {
+        use windows::Win32::Foundation::LUID;
+        use windows::Win32::Security::{
+            AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_DEBUG_NAME,
+            SE_PRIVILEGE_REMOVED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+        };
+        use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        let mut token = HANDLE::default();
+        let mut luid = LUID::default();
+        // SAFETY: adjusts only the token of this test process.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &mut token).unwrap();
+            LookupPrivilegeValueW(None, SE_DEBUG_NAME, &mut luid).unwrap();
+            let privileges = TOKEN_PRIVILEGES {
+                PrivilegeCount: 1,
+                Privileges: [LUID_AND_ATTRIBUTES {
+                    Luid: luid,
+                    Attributes: SE_PRIVILEGE_REMOVED,
+                }],
+            };
+            // A token that never held the privilege has nothing to remove;
+            // the call then succeeds with ERROR_NOT_ALL_ASSIGNED.
+            AdjustTokenPrivileges(token, false, Some(&privileges), 0, None, None).unwrap();
+            CloseHandle(token).unwrap();
+        }
+    }
+
     fn deny_reopening_fixture_process(process: HANDLE) {
         use windows::Win32::Security::Authorization::{SE_KERNEL_OBJECT, SetSecurityInfo};
         use windows::Win32::Security::{
@@ -1452,6 +1507,12 @@ mod tests {
     #[test]
     fn finish_job_uses_owned_leader_when_its_dacl_denies_reopen() {
         use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+        if crate::testutil::run_in_isolated_test_process(
+            "warden::windows_proc::tests::finish_job_uses_owned_leader_when_its_dacl_denies_reopen",
+        ) {
+            return;
+        }
+        drop_debug_privilege();
         let sort = crate::trusted_path::system32_path("sort.exe").unwrap();
         let child = spawn_unsandboxed(
             Some(&sort),
@@ -1798,6 +1859,12 @@ mod tests {
     #[test]
     fn finish_job_recovers_after_a_member_handle_was_inaccessible() {
         use std::os::windows::process::CommandExt;
+        if crate::testutil::run_in_isolated_test_process(
+            "warden::windows_proc::tests::finish_job_recovers_after_a_member_handle_was_inaccessible",
+        ) {
+            return;
+        }
+        drop_debug_privilege();
         let sort = crate::trusted_path::system32_path("sort.exe").unwrap();
         let job = spawn_unsandboxed(
             Some(&sort),

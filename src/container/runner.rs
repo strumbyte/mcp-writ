@@ -713,43 +713,43 @@ async fn run_image_inner(
     // keeps the exact inspected local spelling; every other engine uses the
     // immutable reference. The Apple digest requirement remains because the
     // stopped unit is verified against the inspected descriptor digest.
-    let launch_image = if rec.isolation.configured
-        == crate::execution::IsolationKind::AppleContainer
-    {
-        if meta
-            .digest
-            .as_deref()
-            .is_none_or(|d| !crate::container::image_ref::is_sha256_digest(d))
-        {
-            rec.observe(
-                "launch.image",
-                ControlState::Failed,
-                ObservationBasis::MechanismResult,
-                ControlPhase::Build,
-                Some("apple image inspect reported no descriptor digest".to_string()),
-            );
-            return Err(
-                "cannot verify the apple launch image — inspect reported no descriptor digest"
-                    .into(),
-            );
-        }
-        options.image.clone()
-    } else {
-        match crate::container::image_ref::immutable_image_ref(&options.image, &meta) {
-            Some(reference) => reference,
-            None => {
+    let launch_image =
+        if rec.isolation.configured == crate::execution::IsolationKind::AppleContainer {
+            if meta
+                .digest
+                .as_deref()
+                .is_none_or(|d| !crate::container::image_ref::is_sha256_digest(d))
+            {
                 rec.observe(
                     "launch.image",
                     ControlState::Failed,
                     ObservationBasis::MechanismResult,
                     ControlPhase::Build,
-                    Some("no immutable image binding (digest or image id)".to_string()),
+                    Some("apple image inspect reported no descriptor digest".to_string()),
                 );
-                return Err("cannot bind the launch to an immutable image reference —                  inspect reported neither a repo digest nor an image id"
-                        .into());
+                return Err(
+                    "cannot verify the apple launch image — inspect reported no descriptor digest"
+                        .into(),
+                );
             }
-        }
-    };
+            options.image.clone()
+        } else {
+            match crate::container::image_ref::immutable_image_ref(&options.image, &meta) {
+                Some(reference) => reference,
+                None => {
+                    rec.observe(
+                        "launch.image",
+                        ControlState::Failed,
+                        ObservationBasis::MechanismResult,
+                        ControlPhase::Build,
+                        Some("no immutable image binding (digest or image id)".to_string()),
+                    );
+                    return Err("cannot bind the launch to an immutable image reference — \
+                     inspect reported neither a repo digest nor an image id"
+                        .into());
+                }
+            }
+        };
     if launch_image != options.image && options.verbose {
         eprintln!("[run-image] image bound to {launch_image}");
     }

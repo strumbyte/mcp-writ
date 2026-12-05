@@ -1,1 +1,0 @@
-tail -20 /home/yuzame/ns-test.log

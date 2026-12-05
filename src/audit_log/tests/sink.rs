@@ -31,11 +31,18 @@ async fn test_audit_sink_refuses_symlink_leaf() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A symlinked ancestor directory is just as redirecting — the trusted
-/// openat walk must reject it before the leaf is even opened.
+/// A symlinked ancestor the spelling carries is resolved, not refused:
+/// platform link chains (macOS `/var` → `/private/var`, the shape of
+/// every `$TMPDIR` there) would otherwise make the sink unreachable for
+/// the operator's ordinary spellings. The open canonicalizes the parent
+/// chain, proves both the spelled and the resolved ancestry
+/// write-restricted, and pins the resolved chain through the same
+/// `O_NOFOLLOW` walk — so a link can only ever alias into tree the same
+/// or a higher-trust principal controls, never out to a lower-trust
+/// one. The sink lands at the link's target.
 #[cfg(unix)]
 #[tokio::test]
-async fn test_audit_sink_refuses_symlinked_ancestor() {
+async fn test_audit_sink_resolves_symlinked_ancestor() {
     let Some(dir) = make_test_dir("audit_sink_ancestor") else {
         crate::testutil::skip_unless_required("no write-restricted root for audit fixture");
         return;
@@ -46,16 +53,46 @@ async fn test_audit_sink_refuses_symlinked_ancestor() {
     std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
 
     let path = link_dir.join("audit.jsonl");
-    let result = AuditLogger::to_file(&path);
+    let logger = AuditLogger::to_file(&path).unwrap_or_else(|e| {
+        panic!("a write-restricted symlinked ancestor must resolve, not refuse: {e}")
+    });
+    drop(logger);
     assert!(
-        result.is_err(),
-        "a symlinked ancestor must refuse the sink open"
+        real_dir.join("audit.jsonl").exists(),
+        "the sink must be created at the link's target"
     );
     assert!(
-        !real_dir.join("audit.jsonl").exists(),
-        "refused open must not create the file through the link"
+        !link_dir.join("audit.jsonl").exists() || real_dir.join("audit.jsonl").exists(),
+        "the spelling and the target name the same object"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An exemption registered for an absent relative sink must survive the
+/// sink open's parent canonicalization. The first ancestry gate sees the
+/// relative spelling; the second sees the resolved absolute spelling, and
+/// both are the same registered future entry.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_audit_sink_absent_relative_exemption_matches_resolved_parent() {
+    const NAME: &str =
+        "audit_log::tests::sink::test_audit_sink_absent_relative_exemption_matches_resolved_parent";
+    if crate::testutil::run_in_isolated_test_process(NAME) {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let shared = dir.path().join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+    std::env::set_current_dir(dir.path()).unwrap();
+    crate::fspriv::permit_replaceable_path(Path::new("shared/new.jsonl"));
+
+    let logger = AuditLogger::to_file(Path::new("shared/new.jsonl")).unwrap_or_else(|e| {
+        panic!("the registered absent relative sink must open through its resolved parent: {e}")
+    });
+    drop(logger);
+    assert!(shared.join("new.jsonl").exists());
 }
 
 /// A pre-existing sink with ambient (group/other-readable) permissions

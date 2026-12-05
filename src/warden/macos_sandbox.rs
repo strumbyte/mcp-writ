@@ -125,7 +125,7 @@ fn extract_local_port(host: &str) -> Result<Option<u16>, WardenError> {
 /// control characters that SBPL cannot represent (NUL or 0x01–0x1F
 /// other than `\n`, `\r`, `\t`), since emitting unsupported escapes
 /// would cause the sandbox rule to match a different path than intended.
-fn escape_sbpl_path(path: &str) -> Result<String, WardenError> {
+pub(crate) fn escape_sbpl_path(path: &str) -> Result<String, WardenError> {
     let mut result = String::with_capacity(path.len());
     for ch in path.chars() {
         match ch {
@@ -148,6 +148,97 @@ fn escape_sbpl_path(path: &str) -> Result<String, WardenError> {
         }
     }
     Ok(result)
+}
+
+// ---------------------------------------------------------------------------
+// SBPL rule-line constructors
+//
+// Every variable-shaped profile line is built exactly here — the spawn
+// renderer emits them verbatim, and the discovery carver's byte planner
+// measures `.len()` of the same constructors, so the estimate can never
+// drift from the rendered shape when either side changes. Each takes
+// the already-escaped path text (`escape_sbpl_path`); each embeds its
+// path exactly once, so the byte length is linear in the escaped path.
+
+/// `(allow <ops> (require-all (literal "<escaped>") (vnode-type REGULAR-FILE)))`
+/// — a discovery exact-file grant; `exec_mappable` adds the
+/// `file-map-executable` op a file beneath a code root carries.
+pub(crate) fn sbpl_exact_file_rule(escaped: &str, exec_mappable: bool) -> String {
+    let ops = if exec_mappable {
+        "file-read* file-map-executable"
+    } else {
+        "file-read*"
+    };
+    format!("(allow {ops} (require-all (literal \"{escaped}\") (vnode-type REGULAR-FILE)))\n")
+}
+
+/// `(allow file-read* (require-all (literal "<escaped>") (vnode-type DIRECTORY)))`
+/// — a discovery directory-listing grant.
+pub(crate) fn sbpl_directory_rule(escaped: &str) -> String {
+    format!("(allow file-read* (require-all (literal \"{escaped}\") (vnode-type DIRECTORY)))\n")
+}
+
+/// `(allow file-read* (subpath "<escaped>"))` — a recursive read-only grant.
+pub(crate) fn sbpl_read_subpath_rule(escaped: &str) -> String {
+    format!("(allow file-read* (subpath \"{escaped}\"))\n")
+}
+
+/// Recursive read coverage of a collapsed discovery tree. Exact discovery
+/// grants only ever cover regular files and directory listings, so the
+/// collapsed form names those two vnode types explicitly rather than
+/// widening existing FIFOs, sockets, devices, or links into the grant.
+pub(crate) fn sbpl_collapsed_read_rules(escaped: &str) -> String {
+    format!(
+        "(allow file-read* (require-all (subpath \"{escaped}\") (vnode-type REGULAR-FILE)))\n\
+         (allow file-read* (require-all (subpath \"{escaped}\") (vnode-type DIRECTORY)))\n"
+    )
+}
+
+/// `(allow file-read* file-write* (subpath "<escaped>"))` — a writable grant,
+/// the private tmpdir included.
+pub(crate) fn sbpl_read_write_subpath_rule(escaped: &str) -> String {
+    format!("(allow file-read* file-write* (subpath \"{escaped}\"))\n")
+}
+
+/// `(allow file-read* (literal "<escaped>"))` — a symlink hop's read or a
+/// tmpdir ancestor's directory read.
+pub(crate) fn sbpl_read_literal_rule(escaped: &str) -> String {
+    format!("(allow file-read* (literal \"{escaped}\"))\n")
+}
+
+/// `(allow file-read-metadata (literal "<escaped>"))` — traversal metadata on
+/// one ancestor of a granted path.
+pub(crate) fn sbpl_metadata_literal_rule(escaped: &str) -> String {
+    format!("(allow file-read-metadata (literal \"{escaped}\"))\n")
+}
+
+/// `(allow file-read* file-map-executable …)` — an executable code source:
+/// plain `(subpath)` for a bare root, or `(require-all (subpath) …)` with
+/// `(require-not (subpath))` exclusions carving nested trees back out.
+/// `exclusions` are already-escaped paths.
+pub(crate) fn sbpl_exec_read_rule(escaped: &str, exclusions: &[String]) -> String {
+    let filter = if exclusions.is_empty() {
+        format!("(subpath \"{escaped}\")")
+    } else {
+        let mut carved = String::new();
+        for exclusion in exclusions {
+            carved.push_str(&format!(" (require-not (subpath \"{exclusion}\"))"));
+        }
+        format!("(require-all (subpath \"{escaped}\"){carved})")
+    };
+    format!("(allow file-read* file-map-executable {filter})\n")
+}
+
+/// `(allow file-map-executable (subpath "<escaped>"))` — the executable-map
+/// scope of a collapsed tree/code-root intersection.
+pub(crate) fn sbpl_exec_map_rule(escaped: &str) -> String {
+    format!("(allow file-map-executable (subpath \"{escaped}\"))\n")
+}
+
+/// `(deny file-map-executable (subpath "<escaped>"))` — the writable carve-out
+/// narrowing exec-map breadth (last matching rule wins in SBPL).
+pub(crate) fn sbpl_deny_exec_map_rule(escaped: &str) -> String {
+    format!("(deny file-map-executable (subpath \"{escaped}\"))\n")
 }
 
 // ---------------------------------------------------------------------------
@@ -610,6 +701,28 @@ pub fn generate_sbpl_with_tmpdir(policy: &Policy, tmpdir: &str) -> Result<String
     Ok(sbpl_profile(policy, tmpdir, &[])?.0)
 }
 
+/// Generate the profile through the spawn-side builder a real launch
+/// uses — discovery scopes deciding the exact-file classifications,
+/// directory listings, and collapsed-tree intersections — so tests
+/// measuring the compile ceiling exercise the authoritative byte shape
+/// rather than the policy-only approximation above.
+#[cfg(test)]
+pub fn generate_sbpl_for_spawn(
+    policy: &Policy,
+    tmpdir: &str,
+    exec_map_dirs: &[PathBuf],
+    discovery: Option<&super::DiscoveryGrants>,
+) -> Result<String, WardenError> {
+    Ok(sbpl_profile_for_spawn(
+        policy,
+        tmpdir,
+        EgressProfile::Native,
+        exec_map_dirs,
+        discovery,
+    )?
+    .0)
+}
+
 /// How the profile's network section is built.
 ///
 /// `Native` is the historical behavior: under `deny_all_others` only
@@ -659,6 +772,14 @@ pub(super) fn sbpl_profile_with_egress(
 ) -> Result<(String, Vec<ProcessGrant>), WardenError> {
     sbpl_profile_for_spawn(policy, tmpdir, egress, exec_map_dirs, None)
 }
+
+/// Largest SBPL text handed to `sandbox-exec`. The compiler stall was
+/// measured on macOS 26 at roughly 700 KB — ~716 KB of literal rules
+/// still compiles, ~740 KB hangs `sandbox-exec` forever with the child
+/// never starting. 640 KiB keeps a wide margin under the measured
+/// compile-side of that boundary; a profile this large is refused with
+/// a bounded error rather than discovered as an infinite hang.
+pub(crate) const SBPL_COMPILE_CEILING_BYTES: usize = 640 * 1024;
 
 pub(super) fn sbpl_profile_for_spawn(
     policy: &Policy,
@@ -884,9 +1005,7 @@ pub(super) fn sbpl_profile_for_spawn(
 
     // --- Private TMPDIR only (no shared /tmp or /private/tmp) ---
     let escaped_tmp = escape_sbpl_path(tmpdir)?;
-    p.push_str(&format!(
-        "(allow file-read* file-write* (subpath \"{escaped_tmp}\"))\n"
-    ));
+    p.push_str(&sbpl_read_write_subpath_rule(&escaped_tmp));
     grants.push(ProcessGrant {
         subject: GrantSubject::PrivateTmpdir,
         origin: GrantOrigin::Runtime,
@@ -998,27 +1117,64 @@ pub(super) fn sbpl_profile_for_spawn(
     // --- Policy: read-only paths ---
     for path in &policy.fs.read_only {
         let exact = discovery.is_some_and(|g| g.files.contains(Path::new(path)));
+        let collapsed = discovery.is_some_and(|g| g.collapsed.contains(Path::new(path)));
         // Carved paths already name the scanned canonical tree. Re-resolving
         // them here could grant a different target after a link change.
-        let canon = if exact {
+        let canon = if exact || collapsed {
             path.clone()
         } else {
             canonical_grant_path(path)
         };
         reject_denied_grant(path, &canon, &denied_canon)?;
         let escaped = escape_sbpl_path(&canon)?;
-        let map = exact && map_dirs.values().any(|d| Path::new(&canon).starts_with(d));
-        if exact {
-            let ops = if map {
-                "file-read* file-map-executable"
-            } else {
-                "file-read*"
-            };
-            p.push_str(&format!(
-                "(allow {ops} (require-all (literal \"{escaped}\") (vnode-type REGULAR-FILE)))\n"
-            ));
+        let map = if exact {
+            map_dirs.values().any(|d| Path::new(&canon).starts_with(d))
         } else {
-            p.push_str(&format!("(allow file-read* (subpath \"{escaped}\"))\n"));
+            false
+        };
+        // A collapsed subtree's exec-map scope is the intersection with
+        // each code root, never the whole tree on any overlap: the scan
+        // proved the tree secret-free, not code-bearing — only the
+        // region a derived code root actually covers needed the
+        // per-file exec-map the exact carve carried. A collapsed tree
+        // inside a code root intersects in full (the whole subtree maps,
+        // the same posture the collapse accepted for reads); a code
+        // root inside the tree intersects as just that root.
+        let mut exec_intersections: std::collections::BTreeSet<String> = Default::default();
+        if collapsed {
+            let canon_path = Path::new(&canon);
+            for d in map_dirs.values() {
+                let map_dir = Path::new(d);
+                if canon_path.starts_with(map_dir) {
+                    exec_intersections.insert(canon.clone());
+                } else if map_dir.starts_with(canon_path) {
+                    exec_intersections.insert(d.clone());
+                }
+            }
+        }
+        if exact {
+            p.push_str(&sbpl_exact_file_rule(&escaped, map));
+        } else if collapsed {
+            p.push_str(&sbpl_collapsed_read_rules(&escaped));
+        } else {
+            p.push_str(&sbpl_read_subpath_rule(&escaped));
+        }
+        for intersection in &exec_intersections {
+            reject_exec_in_writable(
+                intersection,
+                intersection,
+                &writable_canon,
+                &mut writable_carves,
+            )?;
+            let escaped_exec = escape_sbpl_path(intersection)?;
+            p.push_str(&sbpl_exec_map_rule(&escaped_exec));
+            fs_grant(
+                &mut grants,
+                intersection,
+                FsAccess::Execute,
+                GrantOrigin::Policy,
+                Some("code root inside a collapsed discovery tree"),
+            );
         }
         // Record the canonical path the SBPL line actually grants; keep the
         // spelled form in the reason when canonicalization rewrote it, and
@@ -1051,9 +1207,7 @@ pub(super) fn sbpl_profile_for_spawn(
                 continue;
             }
             let escaped = escape_sbpl_path(path)?;
-            p.push_str(&format!(
-                "(allow file-read* (require-all (literal \"{escaped}\") (vnode-type DIRECTORY)))\n"
-            ));
+            p.push_str(&sbpl_directory_rule(&escaped));
             fs_grant(
                 &mut grants,
                 path,
@@ -1070,9 +1224,7 @@ pub(super) fn sbpl_profile_for_spawn(
         let canon = canonical_grant_path(path);
         reject_denied_grant(path, &canon, &denied_canon)?;
         let escaped = escape_sbpl_path(&canon)?;
-        p.push_str(&format!(
-            "(allow file-read* file-write* (subpath \"{escaped}\"))\n"
-        ));
+        p.push_str(&sbpl_read_write_subpath_rule(&escaped));
         let reason = (canon != *path).then(|| format!("canonicalized from {path}"));
         fs_grant(
             &mut grants,
@@ -1094,9 +1246,7 @@ pub(super) fn sbpl_profile_for_spawn(
         reject_denied_grant(path, &canon, &denied_canon)?;
         reject_exec_in_writable(path, &canon, &writable_canon, &mut writable_carves)?;
         let escaped = escape_sbpl_path(&canon)?;
-        p.push_str(&format!(
-            "(allow file-read* file-map-executable (subpath \"{escaped}\"))\n"
-        ));
+        p.push_str(&sbpl_exec_read_rule(&escaped, &[]));
         let reason = (canon != *path).then(|| format!("canonicalized from {path}"));
         fs_grant(
             &mut grants,
@@ -1126,24 +1276,14 @@ pub(super) fn sbpl_profile_for_spawn(
             continue;
         }
         let escaped = escape_sbpl_path(&canon)?;
-        let mut exclusions = String::new();
+        let mut exclusions: Vec<String> = Vec::new();
         for root in carved_roots
             .iter()
             .filter(|root| Path::new(root).starts_with(&canon))
         {
-            exclusions.push_str(&format!(
-                " (require-not (subpath \"{}\"))",
-                escape_sbpl_path(root)?
-            ));
+            exclusions.push(escape_sbpl_path(root)?);
         }
-        let filter = if exclusions.is_empty() {
-            format!("(subpath \"{escaped}\")")
-        } else {
-            format!("(require-all (subpath \"{escaped}\"){exclusions})")
-        };
-        p.push_str(&format!(
-            "(allow file-read* file-map-executable {filter})\n"
-        ));
+        p.push_str(&sbpl_exec_read_rule(&escaped, &exclusions));
         fs_grant(
             &mut grants,
             &canon,
@@ -1161,9 +1301,7 @@ pub(super) fn sbpl_profile_for_spawn(
     //     the last matching rule.
     for i in writable_carves {
         let escaped = escape_sbpl_path(&writable_canon[i])?;
-        p.push_str(&format!(
-            "(deny file-map-executable (subpath \"{escaped}\"))\n"
-        ));
+        p.push_str(&sbpl_deny_exec_map_rule(&escaped));
     }
 
     // --- Traversal: a granted path is unreachable when its ancestors
@@ -1210,7 +1348,7 @@ pub(super) fn sbpl_profile_for_spawn(
     }
     for s in links {
         let escaped = escape_sbpl_path(&s)?;
-        p.push_str(&format!("(allow file-read* (literal \"{escaped}\"))\n"));
+        p.push_str(&sbpl_read_literal_rule(&escaped));
         fs_grant(
             &mut grants,
             &s,
@@ -1234,7 +1372,7 @@ pub(super) fn sbpl_profile_for_spawn(
             .collect();
     for s in &readable_ancestors {
         let escaped = escape_sbpl_path(s)?;
-        p.push_str(&format!("(allow file-read* (literal \"{escaped}\"))\n"));
+        p.push_str(&sbpl_read_literal_rule(&escaped));
         fs_grant(
             &mut grants,
             s,
@@ -1245,9 +1383,7 @@ pub(super) fn sbpl_profile_for_spawn(
     }
     for s in ancestors {
         let escaped = escape_sbpl_path(&s)?;
-        p.push_str(&format!(
-            "(allow file-read-metadata (literal \"{escaped}\"))\n"
-        ));
+        p.push_str(&sbpl_metadata_literal_rule(&escaped));
         fs_grant(
             &mut grants,
             &s,
@@ -1524,6 +1660,27 @@ pub(super) fn sbpl_profile_for_spawn(
         );
     }
 
+    // The seatbelt compiler stalls — `sandbox-exec` hangs forever with
+    // no error and no exec — past roughly 700 KB of SBPL text (measured
+    // on macOS 26: ~716 KB compiles, ~740 KB never starts the child).
+    // Grant budgets are counted in entries, but path length and the
+    // ancestor-metadata lines decide the byte total, so the count alone
+    // cannot promise a compilable profile. Refuse oversize text here,
+    // where the failure is a bounded error instead of an infinite hang.
+    if p.len() > SBPL_COMPILE_CEILING_BYTES {
+        return Err(WardenError::sandbox_setup(
+            SandboxStage::Policy,
+            format!(
+                "sandbox profile is {} bytes, over the {}-byte compile ceiling — the \
+                 macOS seatbelt compiler cannot reliably compile profiles past \
+                 roughly 700 KB and hangs forever instead of failing; narrow the \
+                 filesystem grants",
+                p.len(),
+                SBPL_COMPILE_CEILING_BYTES
+            ),
+        ));
+    }
+
     Ok((p, grants))
 }
 
@@ -1532,7 +1689,7 @@ pub(super) fn sbpl_profile_for_spawn(
 /// would never match `/private/tmp/x`. Canonicalize the deepest existing
 /// ancestor and reattach the remainder so write targets that do not
 /// exist yet still resolve; fall back to the literal when nothing does.
-fn canonical_grant_path(path: &str) -> String {
+pub(crate) fn canonical_grant_path(path: &str) -> String {
     let mut cursor = Path::new(path).to_path_buf();
     let mut tail = Vec::new();
     loop {
