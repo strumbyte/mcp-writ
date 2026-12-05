@@ -388,7 +388,7 @@ fn create_landlock_ruleset_inner(
             {
                 continue;
             }
-            let fd = open_discovery_object(dir, true)?;
+            let fd = open_discovery_object(dir, true, None)?;
             ruleset = ruleset
                 .add_rule(PathBeneath::new(fd, AccessFs::ReadDir))
                 .map_err(|e| {
@@ -435,7 +435,7 @@ fn create_landlock_ruleset_inner(
         }
         let literal = std::path::Path::new(path);
         if discovery.is_some_and(|scopes| scopes.files.contains(literal)) {
-            let fd = open_discovery_object(literal, false)?;
+            let fd = open_discovery_object(literal, false, None)?;
             ruleset = ruleset
                 .add_rule(PathBeneath::new(
                     fd,
@@ -457,7 +457,15 @@ fn create_landlock_ruleset_inner(
             continue;
         }
         if discovery.is_some_and(|scopes| scopes.collapsed.contains(literal)) {
-            let fd = open_discovery_object(literal, true)?;
+            let Some(expected) =
+                discovery.and_then(|scopes| scopes.collapsed_identities.get(literal).copied())
+            else {
+                return Err(WardenError::sandbox_setup(
+                    SandboxStage::Prepare,
+                    format!("Landlock: collapsed discovery scan identity missing for '{path}'"),
+                ));
+            };
+            let fd = open_discovery_object(literal, true, Some(expected))?;
             ruleset = ruleset
                 .add_rule(PathBeneath::new(fd, read_access))
                 .map_err(|e| {
@@ -1375,6 +1383,7 @@ fn open_landlock_path(path: &str) -> Result<(PathFd, PathBuf), String> {
 fn open_discovery_object(
     path: &std::path::Path,
     directory: bool,
+    expected_identity: Option<crate::fspriv::FileIdentity>,
 ) -> Result<std::fs::File, WardenError> {
     use std::os::unix::fs::OpenOptionsExt;
     let error = |e: std::io::Error| {
@@ -1392,6 +1401,9 @@ fn open_discovery_object(
     if kind.is_symlink()
         || kind.is_dir() != directory
         || crate::fspriv::real_path_of(&fd).map_err(error)? != path
+        || expected_identity.is_some_and(|expected| {
+            crate::fspriv::file_identity(&fd).map_err(error).ok() != Some(expected)
+        })
     {
         return Err(WardenError::sandbox_setup(
             SandboxStage::Prepare,

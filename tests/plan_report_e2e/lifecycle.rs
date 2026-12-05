@@ -396,14 +396,21 @@ fn catches_sigint(pid: u32) -> bool {
 /// or that only records an exit nobody has collected yet (`Z`, or `X` while
 /// the kernel releases it), does not.
 #[cfg(target_os = "linux")]
-fn still_running(pid: u32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat"))
-        .ok()
-        .and_then(|stat| {
-            let (_, tail) = stat.rsplit_once(')')?;
-            Some(!matches!(tail.split_whitespace().next()?, "Z" | "X"))
-        })
-        .unwrap_or(false)
+fn still_running(pid: u32) -> std::io::Result<bool> {
+    let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let malformed = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("malformed /proc/{pid}/stat"),
+        )
+    };
+    let (_, tail) = stat.rsplit_once(')').ok_or_else(malformed)?;
+    let state = tail.split_whitespace().next().ok_or_else(malformed)?;
+    Ok(!matches!(state, "Z" | "X"))
 }
 
 /// Interrupting a session whose leader has a child ends the whole tree,
@@ -471,9 +478,13 @@ async fn interrupted_session_reports_no_surviving_descendant() {
     // that it no longer runs, not that the entry is gone.
     let mut child_stopped = false;
     for _ in 0..500 {
-        if !still_running(workload_child) {
-            child_stopped = true;
-            break;
+        match still_running(workload_child) {
+            Ok(false) => {
+                child_stopped = true;
+                break;
+            }
+            Ok(true) => {}
+            Err(_) => {}
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }

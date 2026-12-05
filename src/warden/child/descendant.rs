@@ -22,6 +22,24 @@ pub(super) struct DescendantSweep {
     pub(super) lifetime_cgroup: Option<CgroupView>,
 }
 
+#[cfg(all(test, unix))]
+type BeforeSweepHook = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+
+#[cfg(all(test, unix))]
+static BEFORE_SWEEP_HOOK: std::sync::LazyLock<std::sync::Mutex<Option<BeforeSweepHook>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+/// Test-only synchronization point before a sweep's first signal. The
+/// hook is consumed once, so a test can prove state already published at
+/// this point and then release the detached sweep.
+#[cfg(all(test, unix))]
+pub(super) fn install_before_sweep_hook(
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+) {
+    *BEFORE_SWEEP_HOOK.lock().unwrap() = Some((entered, release));
+}
+
 #[cfg(unix)]
 impl DescendantSweep {
     /// Whether this generation has any signal work. A reaped leader
@@ -43,6 +61,11 @@ impl DescendantSweep {
     }
 
     pub(super) fn run(self) {
+        #[cfg(test)]
+        if let Some((entered, release)) = BEFORE_SWEEP_HOOK.lock().unwrap().take() {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
         // Freeze and snapshot the parent-linked tree *before* any kill
         // that can end the leader: while the leader is still up a
         // `setsid`/`setpgid` escapee is still ppid-linked and

@@ -90,10 +90,15 @@ pub(super) struct ProcessIdentity {
 /// process is `None`, which callers must treat as the safe no-signal
 /// side.
 #[cfg(target_os = "linux")]
-pub(super) fn process_identity(pid: u32) -> Option<ProcessIdentity> {
+fn process_identity_and_stat(pid: u32) -> Option<(ProcessIdentity, String)> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let (_, start) = stat_process_info(&stat)?;
-    Some(ProcessIdentity { pid, start })
+    Some((ProcessIdentity { pid, start }, stat))
+}
+
+#[cfg(all(target_os = "linux", test))]
+pub(super) fn process_identity(pid: u32) -> Option<ProcessIdentity> {
+    process_identity_and_stat(pid).map(|(identity, _)| identity)
 }
 
 /// Whether the process currently holding `pid` has already terminated and
@@ -118,15 +123,11 @@ pub(super) fn process_identity(pid: u32) -> Option<ProcessIdentity> {
 /// two reads is confirmation too — the terminated entry that the first read
 /// just observed has finished being released.
 #[cfg(target_os = "linux")]
-fn process_terminated(pid: u32) -> bool {
-    let path = format!("/proc/{pid}/stat");
-    let Ok(first) = std::fs::read_to_string(&path) else {
-        return false;
-    };
-    if !stat_reports_terminated(&first) {
+fn process_terminated_after_first(pid: u32, first: &str) -> bool {
+    if !stat_reports_terminated(first) {
         return false;
     }
-    match std::fs::read_to_string(&path) {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
         Ok(second) => stat_reports_terminated(&second),
         Err(e) => match e.raw_os_error() {
             Some(code) if code == libc::ENOENT || code == libc::ESRCH => true,
@@ -183,6 +184,17 @@ pub(super) enum ProcessIdentityObservation {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn observe_process_identity(identity: ProcessIdentity) -> ProcessIdentityObservation {
+    #[cfg(target_os = "linux")]
+    if let Some((current, first_stat)) = process_identity_and_stat(identity.pid) {
+        return if current.start != identity.start {
+            ProcessIdentityObservation::Recycled
+        } else if process_terminated_after_first(identity.pid, &first_stat) {
+            ProcessIdentityObservation::Exited
+        } else {
+            ProcessIdentityObservation::Same
+        };
+    }
+    #[cfg(target_os = "macos")]
     if let Some(current) = process_identity(identity.pid) {
         return if current.start != identity.start {
             ProcessIdentityObservation::Recycled
@@ -684,16 +696,17 @@ pub(super) fn stat_reports_terminated(stat: &str) -> bool {
         return false;
     };
     let mut fields = tail.split_whitespace();
-    match fields.next() {
-        Some("X") => true,
-        // After `state`, `num_threads` is 16 positions further along: ppid,
-        // pgrp, session, tty_nr, tpgid, flags, minflt, cminflt, majflt,
-        // cmajflt, utime, stime, cutime, cstime, priority, nice, then
-        // num_threads.
-        Some("Z") => fields
-            .nth(16)
-            .and_then(|threads| threads.parse::<u32>().ok())
-            .is_some_and(|threads| threads <= 1),
+    let state = fields.next();
+    // After `state`, `num_threads` is 16 positions further along: ppid,
+    // pgrp, session, tty_nr, tpgid, flags, minflt, cminflt, majflt,
+    // cmajflt, utime, stime, cutime, cstime, priority, nice, then
+    // num_threads.
+    let threads = fields
+        .nth(16)
+        .and_then(|threads| threads.parse::<u32>().ok());
+    match state {
+        Some("X") => threads.is_some(),
+        Some("Z") => threads.is_some_and(|threads| threads <= 1),
         _ => false,
     }
 }

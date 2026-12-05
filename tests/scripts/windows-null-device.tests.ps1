@@ -89,10 +89,17 @@ try {
         & icacls $directory /reset /Q | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "icacls /reset failed: $directory" }
         $directoryStored = Get-StoredSddl $directory
+        if ($directoryStored -notmatch '^D:[A-Z]*AI') {
+            throw "Baseline directory SDDL must be auto-inherited: $directoryStored"
+        }
         $directoryBefore = Get-DaclBytes $directory
         $childBefore = Get-DaclBytes $child
         $access = [McpWrit.Ci.NullDeviceAccess]::GrantDirectoryMetadata($directory)
         try {
+            $directoryGranted = Get-StoredSddl $directory
+            if ($directoryGranted -notmatch '^D:[A-Z]*AI') {
+                throw "Active directory grant must preserve AutoInherited: $directoryGranted"
+            }
             $acl = [System.Security.AccessControl.RawAcl]::new((Get-DaclBytes $directory), 0)
             $grants = @($acl | Where-Object { $_.SecurityIdentifier.Value -eq 'S-1-15-2-1' })
             if ($grants.Count -ne 1 -or $grants[0].AccessMask -ne 0x1000a1 -or

@@ -291,8 +291,29 @@ async fn settle_outcome(
 }
 
 async fn settle_relay_exit(child: &mut RunningChild, relay_code: i32) -> (i32, LaunchOutcome) {
+    #[cfg(target_os = "linux")]
+    if namespaced_proxy_lost(child) {
+        return supervision_lost_settlement();
+    }
     let settled = settled_exit_status(child).await;
-    settle_outcome(child, relay_code, settled).await
+    let settled_result = settle_outcome(child, relay_code, settled).await;
+    #[cfg(target_os = "linux")]
+    if namespaced_proxy_lost(child) {
+        return supervision_lost_settlement();
+    }
+    settled_result
+}
+
+#[cfg(target_os = "linux")]
+fn supervision_lost_settlement() -> (i32, LaunchOutcome) {
+    (
+        1,
+        LaunchOutcome {
+            status: "failed",
+            detail: Some(NAMESPACED_PROXY_LOST.to_string()),
+            exit_code: Some(1),
+        },
+    )
 }
 
 /// Resolve when the audit writer fails durably — the wake comes from
@@ -460,6 +481,17 @@ async fn audit_failed_exit(
 /// (fail-closed), record the session outcome, exit nonzero. There is
 /// no degraded mode to continue under — the TUN is the workload's
 /// only egress and its evaluator is gone.
+#[cfg(target_os = "linux")]
+const NAMESPACED_PROXY_LOST: &str = "egress proxy task ended while the workload was still \
+                                     running (fail-closed)";
+
+#[cfg(target_os = "linux")]
+fn namespaced_proxy_lost(child: &mut RunningChild) -> bool {
+    child
+        .namespaced_report_source()
+        .is_some_and(|source| source.proxy_lost.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 #[cfg(target_os = "linux")]
 async fn supervision_lost_exit(
     mut child: RunningChild,
@@ -746,7 +778,12 @@ impl WithheldRelayResult {
 /// The wait loops poll this first (`biased`), and a relay that had already
 /// finished when the wait began keeps its arm: a session that was over
 /// before the guard started waiting reports the relay's end, with the
-/// workload's code in `detail`.
+/// workload's code in `detail`. "When the wait began" is exactly the
+/// first poll's `is_finished` observation — a completion that lands
+/// between that check and the poll consuming it is arbitrated as an
+/// in-flight completion (withheld when the leader is gone), since the
+/// leader's exit is by then a confirmed fact and the relay's end is
+/// almost certainly its consequence rather than an independent close.
 fn relay_unless_exit_observed<'a>(
     relay: &'a mut JoinHandle<Result<(), AuditorError>>,
     exit_observed: &'a ExitObserved,
@@ -806,6 +843,22 @@ async fn wait_interruptible(
             &withheld_relay,
             leader_exited,
         ) => {
+            #[cfg(target_os = "linux")]
+            if namespaced_proxy_lost(&mut child) {
+                return supervision_lost_exit(
+                    child,
+                    &mut auditor_handle,
+                    audit_logger,
+                    session,
+                    report,
+                    NAMESPACED_PROXY_LOST,
+                )
+                .await;
+            }
+            if audit_logger.is_failed() {
+                return audit_failed_exit(child, &mut auditor_handle, audit_logger, session, report)
+                    .await;
+            }
             let relay_code = auditor_exit_code(result, labels.auditor_finished);
             // Keep the interrupt monitored through the settle window —
             // the relay's win must not swallow a concurrent ctrl_c.
@@ -892,6 +945,22 @@ async fn wait_pid1_unix(
             &withheld_relay,
             leader_exited,
         ) => {
+            #[cfg(target_os = "linux")]
+            if namespaced_proxy_lost(&mut child) {
+                return supervision_lost_exit(
+                    child,
+                    &mut auditor_handle,
+                    audit_logger,
+                    session,
+                    report,
+                    NAMESPACED_PROXY_LOST,
+                )
+                .await;
+            }
+            if audit_logger.is_failed() {
+                return audit_failed_exit(child, &mut auditor_handle, audit_logger, session, report)
+                    .await;
+            }
             let relay_code = auditor_exit_code(result, PID1_UNIX_LABELS.auditor_finished);
             // Keep both signals monitored through the settle window —
             // the relay's win must not swallow a concurrent SIGTERM/
@@ -998,11 +1067,17 @@ async fn drain_after_child_exit(
     };
     let failure = match drained {
         Some(Ok(Ok(()))) => None,
-        Some(result) => {
-            auditor_exit_code(result, false);
-            Some("auditor relay failed after workload exit")
+        Some(Ok(Err(error))) => {
+            tracing::error!("Auditor error after workload exit: {error}");
+            Some(format!("auditor relay failed after workload exit: {error}"))
         }
-        None => Some("timed out draining the auditor relay after workload exit"),
+        Some(Err(error)) => {
+            tracing::error!("Auditor task panicked after workload exit: {error}");
+            Some(format!(
+                "auditor relay task failed after workload exit: {error}"
+            ))
+        }
+        None => Some("timed out draining the auditor relay after workload exit".to_string()),
     };
     let code = if failure.is_some() { 1 } else { child_code };
     (

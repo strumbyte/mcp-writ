@@ -127,7 +127,7 @@ pub(super) const DISCOVERY_MAX_GRANTS: usize = 32_768;
 /// subtrees into recursive directory grants. Landlock rule tables and
 /// Windows ACL restore handles absorb the full exact carve, so those
 /// backends keep exact-file semantics — later additions inherit nothing —
-/// up to the [`DISCOVERY_MAX_GRANTS`] ceiling. macOS cannot: the seatbelt
+/// up to their exact-grant ceiling. macOS cannot: the seatbelt
 /// profile compiler stalls past roughly 700 KB of SBPL text (measured on
 /// macOS 26: a ~716 KB profile compiles, a ~740 KB one hangs `sandbox-exec`
 /// forever with no error and no exec), and one exact-file rule costs about
@@ -144,6 +144,10 @@ pub(super) const DISCOVERY_MAX_GRANTS: usize = 32_768;
 /// process. The scan-time secret exclusion is never collapsed — a
 /// subtree with a reserved name
 /// anywhere beneath it keeps exact-file grants.
+#[cfg_attr(
+    not(target_os = "macos"),
+    doc = "The non-macOS ceiling is [`DISCOVERY_MAX_GRANTS`]."
+)]
 #[cfg(target_os = "macos")]
 pub(super) const DISCOVERY_EXACT_GRANT_BUDGET: usize = 2_048;
 /// Non-macOS exact-grant budget — see the macOS sibling for the rationale.
@@ -173,14 +177,20 @@ pub(super) fn command_parent_dirs(command: &[String]) -> Vec<PathBuf> {
     command_parent_dirs_for_image(command, resolved.as_deref())
 }
 
-fn command_parent_dirs_for_image(command: &[String], resolved: Option<&Path>) -> Vec<PathBuf> {
+fn command_image_and_arg_parent_dirs(command: &[String], resolved: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(parent) = resolved.and_then(Path::parent) {
         push(&mut dirs, parent);
     }
-    for parent in arg_parent_dirs(command) {
+    for parent in direct_arg_parent_dirs(command) {
         push(&mut dirs, &parent);
     }
+    dirs
+}
+
+#[cfg(test)]
+fn command_parent_dirs_for_image(command: &[String], resolved: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = command_image_and_arg_parent_dirs(command, resolved);
     for dir in interpreter_prefix_dirs_for_image(command, resolved) {
         push(&mut dirs, &dir);
     }
@@ -428,7 +438,7 @@ pub(super) fn preserves_probe_deny(dir: &Path) -> bool {
 /// The argument-parent carve roots alone — the self-test keeps its
 /// executable-parent grant untouched but must still carve the argument
 /// roots a bare argument's workspace falls under.
-pub(crate) fn arg_parent_dirs(command: &[String]) -> Vec<PathBuf> {
+fn direct_arg_parent_dirs(command: &[String]) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     for arg in command.iter().skip(1) {
         // Same option guard as the probe walk — a bare `--mode` never
@@ -470,6 +480,12 @@ pub(crate) fn arg_parent_dirs(command: &[String]) -> Vec<PathBuf> {
             push(&mut dirs, &parent);
         }
     }
+    dirs
+}
+
+#[allow(dead_code)] // production callers are cfg-gated to Linux and the self-test
+pub(crate) fn arg_parent_dirs(command: &[String]) -> Vec<PathBuf> {
+    let mut dirs = direct_arg_parent_dirs(command);
     for dir in node_modules_roots(command) {
         push(&mut dirs, &dir);
     }
@@ -542,7 +558,10 @@ fn runtime_grant_dirs_for_image(command: &[String], resolved: Option<&Path>) -> 
 /// helper PATH dirs all describe the same launch snapshot.
 fn command_discovery_roots(command: &[String], retained: Option<&Path>) -> Vec<PathBuf> {
     let resolved = resolved_command_image(command, retained);
-    let mut parents = command_parent_dirs_for_image(command, resolved.as_deref());
+    let mut parents = command_image_and_arg_parent_dirs(command, resolved.as_deref());
+    // Interpreter prefixes and node_modules roots already belong to the
+    // runtime surface. Taking them only from that single computation
+    // prevents two independent filesystem observations of the same tree.
     for dir in runtime_grant_dirs_for_image(command, resolved.as_deref()) {
         push(&mut parents, &dir);
     }
@@ -608,16 +627,129 @@ pub(super) struct CarvedTree {
     /// seal every ancestor against collapse: a recursive grant would
     /// cover the unproven entry where the exact carve never did.
     pub(super) unscanned: Vec<PathBuf>,
-    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     directories: Vec<PathBuf>,
+    directory_identities: Vec<(PathBuf, crate::fspriv::FileIdentity)>,
 }
 
+#[cfg(unix)]
+fn cap_metadata_identity(meta: &cap_std::fs::Metadata) -> Option<crate::fspriv::FileIdentity> {
+    #[cfg(unix)]
+    {
+        use cap_std::fs::MetadataExt;
+        Some(crate::fspriv::FileIdentity {
+            device: meta.dev(),
+            index: meta.ino(),
+        })
+    }
+    #[cfg(windows)]
+    {
+        // Win32 directory enumeration metadata does not expose a file
+        // reference through stable Rust. The handle-relative walk below
+        // still pins every opened directory; identity comparison is
+        // available on unix.
+        let _ = meta;
+        None
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+#[cfg(any(windows, unix))]
+fn std_metadata_identity(meta: &std::fs::Metadata) -> Option<crate::fspriv::FileIdentity> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(crate::fspriv::FileIdentity {
+            device: meta.dev(),
+            index: meta.ino(),
+        })
+    }
+    #[cfg(windows)]
+    {
+        let _ = meta;
+        None
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+#[cfg(unix)]
+fn cap_is_reparse(meta: &cap_std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use cap_std::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+#[cfg(unix)]
+fn cap_dir_identity(dir: &cap_std::fs::Dir) -> Option<crate::fspriv::FileIdentity> {
+    let file = dir.try_clone().ok()?.into_std_file();
+    crate::fspriv::file_identity(&file).ok()
+}
+
+/// Open a scan root as a directory object rather than as a name to be
+/// re-resolved later. Windows shares delete with readers and writers,
+/// matching the handle-relative child opens below.
+#[cfg(any(windows, unix))]
+fn open_scan_dir(path: &Path) -> io::Result<(std::fs::File, crate::fspriv::FileIdentity)> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(path)?;
+        if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("'{}' is a reparse point, not a directory", path.display()),
+            ));
+        }
+        let identity = crate::fspriv::file_identity(&file)?;
+        Ok((file, identity))
+    }
+    #[cfg(not(windows))]
+    {
+        crate::fspriv::open_dir_pinned(path)
+    }
+}
+
+#[allow(dead_code)] // direct low-level legacy mode is exercised by tests
 pub(super) fn carve_dir(
     dir: &Path,
     inside_aws: bool,
     budget: &mut usize,
     tree: &mut CarvedTree,
     deadline: Option<Instant>,
+) -> Result<(), String> {
+    carve_dir_missing(dir, inside_aws, budget, tree, deadline, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn carve_dir_missing(
+    dir: &Path,
+    inside_aws: bool,
+    budget: &mut usize,
+    tree: &mut CarvedTree,
+    deadline: Option<Instant>,
+    missing_is_clean: bool,
 ) -> Result<(), String> {
     let expired = || deadline.is_some_and(|d| Instant::now() >= d);
     let empty_or_expired = |expired: bool| {
@@ -635,7 +767,11 @@ pub(super) fn carve_dir(
         // The root may have vanished between resolution and walk —
         // treat it as clean so the spelled grant does what the old
         // policy did (the backends skip unopenable paths anyway).
-        Err(_) => return empty_or_expired(expired()),
+        Err(_) if missing_is_clean => return empty_or_expired(expired()),
+        Err(_) => {
+            tree.unscanned.push(dir.to_path_buf());
+            return empty_or_expired(expired());
+        }
     };
     if is_reparse(&meta) {
         return Err(format!(
@@ -646,51 +782,429 @@ pub(super) fn carve_dir(
     if !meta.is_dir() {
         return empty_or_expired(expired());
     }
-    let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
-        // An unreadable directory means the scan is incomplete, never
-        // proof that the subtree is secret-free. Refuse the carve
-        // rather than converting missing evidence into a clean grant.
-        Err(e) => return Err(format!("cannot enumerate '{}': {e}", dir.display())),
+    let expected_identity = std_metadata_identity(&meta);
+    let (file, opened_identity) = match open_scan_dir(dir) {
+        Ok(opened) => opened,
+        Err(e) if missing_is_clean && e.kind() == io::ErrorKind::NotFound => {
+            return empty_or_expired(expired());
+        }
+        Err(e)
+            if !missing_is_clean
+                && matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                ) =>
+        {
+            tree.unscanned.push(dir.to_path_buf());
+            return empty_or_expired(expired());
+        }
+        Err(e) => return Err(format!("cannot open '{}': {e}", dir.display())),
     };
+    if let Some(expected_identity) = expected_identity
+        && expected_identity != opened_identity
+    {
+        // The path changed between classification and the pinned open.
+        // Scanning the opened object would silently switch trees.
+        tree.unscanned.push(dir.to_path_buf());
+        return empty_or_expired(expired());
+    }
+    #[cfg(windows)]
+    {
+        let mut scan_buffer = vec![0_u64; 8192];
+        scan_open_dir_windows(
+            file,
+            dir.to_path_buf(),
+            opened_identity,
+            inside_aws,
+            budget,
+            tree,
+            deadline,
+            &mut scan_buffer,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let dir_handle = cap_std::fs::Dir::from_std_file(file);
+        scan_open_dir(
+            dir_handle,
+            dir.to_path_buf(),
+            opened_identity,
+            inside_aws,
+            budget,
+            tree,
+            deadline,
+        )
+    }
+}
+
+/// Enumerate and descend through the same open directory handle. Logical
+/// paths are used only for reporting/emission; every filesystem operation
+/// beneath the root is relative to the handle of its already opened parent.
+#[cfg(not(windows))]
+#[allow(clippy::too_many_arguments)]
+fn scan_open_dir(
+    dir_handle: cap_std::fs::Dir,
+    logical_dir: PathBuf,
+    identity: crate::fspriv::FileIdentity,
+    inside_aws: bool,
+    budget: &mut usize,
+    tree: &mut CarvedTree,
+    deadline: Option<Instant>,
+) -> Result<(), String> {
+    let expired = || deadline.is_some_and(|d| Instant::now() >= d);
     if expired() {
         return Err("carve deadline expired".to_string());
     }
-    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-    tree.directories.push(dir.to_path_buf());
+    let entries = match dir_handle.entries() {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            tree.unscanned.push(logical_dir);
+            return if expired() {
+                Err("carve deadline expired".to_string())
+            } else {
+                Ok(())
+            };
+        }
+        Err(e) => {
+            return Err(format!("cannot enumerate '{}': {e}", logical_dir.display()));
+        }
+    };
+    tree.directories.push(logical_dir.clone());
+    tree.directory_identities
+        .push((logical_dir.clone(), identity));
     for entry in entries {
         if expired() {
             return Err("carve deadline expired".to_string());
         }
-        let entry = entry.map_err(|e| format!("cannot enumerate '{}': {e}", dir.display()))?;
+        let entry =
+            entry.map_err(|e| format!("cannot enumerate '{}': {e}", logical_dir.display()))?;
         *budget = budget
             .checked_sub(1)
             .ok_or_else(|| "secret-path scan budget exhausted".to_string())?;
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        let name_os = entry.file_name();
+        let path = logical_dir.join(&name_os);
+        let name = name_os.to_string_lossy().to_ascii_lowercase();
         if is_reserved_entry_name(&name, inside_aws) {
             tree.secrets.push(path);
             continue;
         }
-        let meta = match entry.path().symlink_metadata() {
-            Ok(m) => m,
-            // Unstattable entries (a dangling link, an exotic reparse)
-            // get no grant — they cannot be classified safely. Record
-            // them so the collapse pass never trades their exactness
-            // away: beneath a recursive grant the unproven entry would
-            // become readable after all.
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
             Err(_) => {
-                tree.unscanned.push(entry.path());
+                tree.unscanned.push(path);
                 continue;
             }
         };
-        if meta.is_dir() && !is_reparse(&meta) {
-            carve_dir(&path, inside_aws || name == ".aws", budget, tree, deadline)?;
-        } else if !meta.is_dir() && !is_reparse(&meta) {
+        if meta.is_dir() && !cap_is_reparse(&meta) {
+            let expected_identity = cap_metadata_identity(&meta);
+            let child = match entry.open_dir() {
+                Ok(child) => child,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    tree.unscanned.push(path);
+                    continue;
+                }
+                Err(e) => {
+                    return Err(format!("cannot open '{}': {e}", path.display()));
+                }
+            };
+            let Some(child_identity) = cap_dir_identity(&child) else {
+                tree.unscanned.push(path);
+                continue;
+            };
+            if let Some(expected_identity) = expected_identity
+                && expected_identity != child_identity
+            {
+                tree.unscanned.push(path);
+                continue;
+            }
+            scan_open_dir(
+                child,
+                path,
+                child_identity,
+                inside_aws || name == ".aws",
+                budget,
+                tree,
+                deadline,
+            )?;
+        } else if !meta.is_dir() && !cap_is_reparse(&meta) {
             tree.files.push(path);
         }
         // Reparse points and links fall through ungranted — their
         // targets never were beneath the parent grant.
+    }
+    if expired() {
+        return Err("carve deadline expired".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn scan_entry_name(
+    dir: &std::fs::File,
+    buffer: &mut [u64],
+) -> io::Result<Option<std::ffi::OsString>> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Wdk::Storage::FileSystem::{
+        FILE_NAMES_INFORMATION, FileNamesInformation, NtQueryDirectoryFile,
+    };
+    use windows::Win32::Foundation::{HANDLE, RtlNtStatusToDosError, STATUS_NO_MORE_FILES};
+    use windows::Win32::System::IO::IO_STATUS_BLOCK;
+    loop {
+        let mut info = IO_STATUS_BLOCK::default();
+        // SAFETY: this synchronous directory handle owns the enumeration
+        // cursor. The aligned buffer outlives the call and the returned
+        // name length is bounds-checked before it is read.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            let status = NtQueryDirectoryFile(
+                HANDLE(dir.as_raw_handle() as _),
+                None,
+                None,
+                None,
+                &mut info,
+                buffer.as_mut_ptr().cast(),
+                size_of_val(buffer) as u32,
+                FileNamesInformation,
+                true,
+                None,
+                false,
+            );
+            if status == STATUS_NO_MORE_FILES {
+                return Ok(None);
+            }
+            if !status.is_ok() {
+                return Err(io::Error::from_raw_os_error(
+                    RtlNtStatusToDosError(status) as i32
+                ));
+            }
+            let offset = std::mem::offset_of!(FILE_NAMES_INFORMATION, FileName);
+            if info.Information < offset || info.Information > size_of_val(buffer) {
+                return Err(io::Error::other("incomplete Windows directory entry"));
+            }
+            let entry = buffer.as_ptr().cast::<FILE_NAMES_INFORMATION>();
+            let bytes = (*entry).FileNameLength as usize;
+            if bytes == 0 || !bytes.is_multiple_of(2) || bytes > info.Information - offset {
+                return Err(io::Error::other("invalid Windows directory entry length"));
+            }
+            let units = std::slice::from_raw_parts(
+                std::ptr::addr_of!((*entry).FileName).cast::<u16>(),
+                bytes / 2,
+            );
+            let name = std::ffi::OsString::from_wide(units);
+            if name == "." || name == ".." {
+                continue;
+            }
+            if Path::new(&name).file_name() != Some(name.as_os_str()) {
+                return Err(io::Error::other("invalid Windows directory entry name"));
+            }
+            return Ok(Some(name));
+        }
+    }
+}
+
+/// Open one scan child relative to its pinned parent. The final reparse
+/// point is opened as an object rather than followed; callers classify the
+/// opened handle, so a directory swapped for a junction cannot redirect
+/// the walk into a different tree.
+#[cfg(windows)]
+fn open_scan_child(
+    dir: &std::fs::File,
+    name: &std::ffi::OsStr,
+    enumerate: bool,
+) -> io::Result<std::fs::File> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use windows::Wdk::Storage::FileSystem::{
+        FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NtOpenFile,
+    };
+    use windows::Win32::Foundation::{HANDLE, RtlNtStatusToDosError, UNICODE_STRING};
+    use windows::Win32::Storage::FileSystem::{
+        FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, READ_CONTROL, SYNCHRONIZE,
+    };
+    use windows::Win32::System::IO::IO_STATUS_BLOCK;
+    let mut units: Vec<u16> = name.encode_wide().collect();
+    let len = u16::try_from(units.len() * 2).map_err(io::Error::other)?;
+    let object_name = UNICODE_STRING {
+        Length: len,
+        MaximumLength: len,
+        Buffer: windows::core::PWSTR(units.as_mut_ptr()),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: HANDLE(dir.as_raw_handle() as _),
+        ObjectName: &object_name,
+        ..Default::default()
+    };
+    let mut opened = HANDLE::default();
+    // SAFETY: the single relative name and parent handle outlive the
+    // native open. FILE_OPEN_REPARSE_POINT makes a reparse object visible
+    // to the classifier instead of traversing it.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        let status = NtOpenFile(
+            &mut opened,
+            READ_CONTROL.0
+                | FILE_READ_ATTRIBUTES.0
+                | SYNCHRONIZE.0
+                | if enumerate { FILE_LIST_DIRECTORY.0 } else { 0 },
+            &attributes,
+            &mut IO_STATUS_BLOCK::default(),
+            (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0,
+            FILE_OPEN_REPARSE_POINT.0 | FILE_SYNCHRONOUS_IO_NONALERT.0,
+        );
+        if !status.is_ok() {
+            return Err(io::Error::from_raw_os_error(
+                RtlNtStatusToDosError(status) as i32
+            ));
+        }
+        Ok(std::fs::File::from_raw_handle(opened.0))
+    }
+}
+
+/// Windows scan walker. Unlike the locked cap-std Windows `DirEntry`
+/// implementation (which re-resolves entries through an ambient parent
+/// path), enumeration and every child open stay relative to the pinned
+/// parent handle. The first open classifies the object itself; a directory
+/// is then reopened for enumeration and identity-checked before descent.
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn scan_open_dir_windows(
+    dir_handle: std::fs::File,
+    logical_dir: PathBuf,
+    identity: crate::fspriv::FileIdentity,
+    inside_aws: bool,
+    budget: &mut usize,
+    tree: &mut CarvedTree,
+    deadline: Option<Instant>,
+    scan_buffer: &mut [u64],
+) -> Result<(), String> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let expired = || deadline.is_some_and(|d| Instant::now() >= d);
+    if expired() {
+        return Err("carve deadline expired".to_string());
+    }
+    tree.directories.push(logical_dir.clone());
+    tree.directory_identities
+        .push((logical_dir.clone(), identity));
+    let mut enumerated_any = false;
+    loop {
+        if expired() {
+            return Err("carve deadline expired".to_string());
+        }
+        let name_os = match scan_entry_name(&dir_handle, scan_buffer) {
+            Ok(Some(name)) => name,
+            Ok(None) => break,
+            Err(e) if !enumerated_any && e.kind() == io::ErrorKind::PermissionDenied => {
+                tree.directories.pop();
+                tree.directory_identities.pop();
+                tree.unscanned.push(logical_dir);
+                return if expired() {
+                    Err("carve deadline expired".to_string())
+                } else {
+                    Ok(())
+                };
+            }
+            Err(e) => {
+                return Err(format!("cannot enumerate '{}': {e}", logical_dir.display()));
+            }
+        };
+        enumerated_any = true;
+        *budget = budget
+            .checked_sub(1)
+            .ok_or_else(|| "secret-path scan budget exhausted".to_string())?;
+        let path = logical_dir.join(&name_os);
+        let name = name_os.to_string_lossy().to_ascii_lowercase();
+        if is_reserved_entry_name(&name, inside_aws) {
+            tree.secrets.push(path);
+            continue;
+        }
+        let file = match open_scan_child(&dir_handle, &name_os, false) {
+            Ok(file) => file,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                tree.unscanned.push(path);
+                continue;
+            }
+            Err(e) => return Err(format!("cannot open '{}': {e}", path.display())),
+        };
+        let meta = match file.metadata() {
+            Ok(meta) => meta,
+            Err(_) => {
+                tree.unscanned.push(path);
+                continue;
+            }
+        };
+        let attrs = meta.file_attributes();
+        if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            continue;
+        }
+        if meta.is_dir() {
+            let first_identity = match crate::fspriv::file_identity(&file) {
+                Ok(identity) => identity,
+                Err(_) => {
+                    tree.unscanned.push(path);
+                    continue;
+                }
+            };
+            let child = match open_scan_child(&dir_handle, &name_os, true) {
+                Ok(child) => child,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    tree.unscanned.push(path);
+                    continue;
+                }
+                Err(e) => return Err(format!("cannot open '{}': {e}", path.display())),
+            };
+            let child_meta = match child.metadata() {
+                Ok(meta) => meta,
+                Err(_) => {
+                    tree.unscanned.push(path);
+                    continue;
+                }
+            };
+            let child_identity = match crate::fspriv::file_identity(&child) {
+                Ok(identity) => identity,
+                Err(_) => {
+                    tree.unscanned.push(path);
+                    continue;
+                }
+            };
+            if child_identity != first_identity
+                || child_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            {
+                tree.unscanned.push(path);
+                continue;
+            }
+            scan_open_dir_windows(
+                child,
+                path,
+                child_identity,
+                inside_aws || name == ".aws",
+                budget,
+                tree,
+                deadline,
+                scan_buffer,
+            )?;
+        } else {
+            tree.files.push(path);
+        }
     }
     if expired() {
         return Err("carve deadline expired".to_string());
@@ -729,10 +1243,35 @@ fn inside_aws_context(path: &Path) -> bool {
 /// Carve one command-tree root so no reserved secret name stays
 /// reachable beneath it. Returns the literal grant paths plus every
 /// reserved path found (for the coverage deny check).
+#[allow(dead_code)] // direct callers keep the legacy irregular-carve refusal
 pub(super) fn carved_grant_paths(
     root: &Path,
     budget: &mut usize,
     deadline: Option<Instant>,
+) -> Result<CarvedTree, String> {
+    carved_grant_paths_impl(root, budget, deadline, true, true)
+}
+
+/// Discovery-root scan mode. A root that cannot even be stat'ed is scan
+/// evidence too: overlapping roots can otherwise make the disappearance
+/// look clean after an earlier walk already contributed entries. The
+/// irregular-exact-carve refusal stays with legacy direct callers; merged
+/// planning must first get the opportunity to collapse clean subtrees
+/// around a reserved secret.
+pub(super) fn carved_grant_paths_for_discovery(
+    root: &Path,
+    budget: &mut usize,
+    deadline: Option<Instant>,
+) -> Result<CarvedTree, String> {
+    carved_grant_paths_impl(root, budget, deadline, false, false)
+}
+
+fn carved_grant_paths_impl(
+    root: &Path,
+    budget: &mut usize,
+    deadline: Option<Instant>,
+    missing_is_clean: bool,
+    enforce_irregular_limit: bool,
 ) -> Result<CarvedTree, String> {
     if deadline.is_some_and(|d| Instant::now() >= d) {
         return Err("secret-scan deadline expired".to_string());
@@ -781,8 +1320,18 @@ pub(super) fn carved_grant_paths(
     }
     let mut tree = CarvedTree::default();
     let inside_aws = inside_aws_context(root);
-    carve_dir(root, inside_aws, budget, &mut tree, deadline)?;
-    if !tree.secrets.is_empty() && tree.files.len() > SECRET_CARVE_MAX_GRANTS {
+    carve_dir_missing(
+        root,
+        inside_aws,
+        budget,
+        &mut tree,
+        deadline,
+        missing_is_clean,
+    )?;
+    if enforce_irregular_limit
+        && !tree.secrets.is_empty()
+        && tree.files.len() > SECRET_CARVE_MAX_GRANTS
+    {
         return Err(format!(
             "carving '{}' produces {} grants — the tree is too irregular to prove secret-free",
             root.display(),
@@ -790,6 +1339,36 @@ pub(super) fn carved_grant_paths(
         ));
     }
     Ok(tree)
+}
+
+/// Windows overlap comparisons fold components by *typed* prefix kind:
+/// a verbatim `\\?\C:` and its plain `C:` spelling name the same object,
+/// as do `\\?\UNC\srv\shr` and `\\srv\shr`, so the pair must fold onto
+/// one component vector — comparing the raw prefix text would split on
+/// spelling alone and miss containment whenever exactly one side is
+/// verbatim (canonicalize's output is always verbatim; operator
+/// spellings usually are not). Case folds the way the filesystem does.
+#[cfg(target_os = "windows")]
+fn fold_overlap_components(p: &Path) -> Vec<String> {
+    use std::path::{Component, Prefix};
+    p.components()
+        .map(|c| match c {
+            Component::Prefix(pr) => match pr.kind() {
+                Prefix::Disk(b) | Prefix::VerbatimDisk(b) => {
+                    format!("\\{}", (b as char).to_ascii_lowercase())
+                }
+                Prefix::UNC(s, n) | Prefix::VerbatimUNC(s, n) => format!(
+                    "\\\\{}\\{}",
+                    s.to_string_lossy().to_lowercase(),
+                    n.to_string_lossy().to_lowercase()
+                ),
+                Prefix::Verbatim(s) | Prefix::DeviceNS(s) => {
+                    format!("\\\\.\\{}", s.to_string_lossy().to_lowercase())
+                }
+            },
+            other => other.as_os_str().to_string_lossy().to_lowercase(),
+        })
+        .collect()
 }
 
 /// Component-wise coverage for resolved paths. `path_covers` compares
@@ -800,29 +1379,8 @@ pub(super) fn carved_grant_paths(
 /// spelling alone.
 #[cfg(target_os = "windows")]
 pub(super) fn resolved_path_covers(grant: &Path, target: &Path) -> bool {
-    use std::path::{Component, Prefix};
-    fn fold(p: &Path) -> Vec<String> {
-        p.components()
-            .map(|c| match c {
-                Component::Prefix(pr) => match pr.kind() {
-                    Prefix::Disk(b) | Prefix::VerbatimDisk(b) => {
-                        format!("\\{}", (b as char).to_ascii_lowercase())
-                    }
-                    Prefix::UNC(s, n) | Prefix::VerbatimUNC(s, n) => format!(
-                        "\\\\{}\\{}",
-                        s.to_string_lossy().to_lowercase(),
-                        n.to_string_lossy().to_lowercase()
-                    ),
-                    Prefix::Verbatim(s) | Prefix::DeviceNS(s) => {
-                        format!("\\\\.\\{}", s.to_string_lossy().to_lowercase())
-                    }
-                },
-                other => other.as_os_str().to_string_lossy().to_lowercase(),
-            })
-            .collect()
-    }
-    let g = fold(grant);
-    let t = fold(target);
+    let g = fold_overlap_components(grant);
+    let t = fold_overlap_components(target);
     t.len() >= g.len() && t[..g.len()] == g[..]
 }
 
@@ -947,23 +1505,79 @@ struct CarvePlan {
     directories: std::collections::BTreeSet<PathBuf>,
     /// Secret-free subtrees granted recursively instead of exactly.
     collapsed: Vec<PathBuf>,
+    /// Windows fallback input: the exact files first, then the directory
+    /// listings each collapsed root replaced. Kept separate from the
+    /// emission sets because those sets must carry only the winning form.
+    #[cfg(windows)]
+    collapsed_exact: std::collections::HashMap<PathBuf, (Vec<PathBuf>, Vec<PathBuf>)>,
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+fn filter_unscanned_plan(
+    plan: &mut CarvePlan,
+    unscanned: &[PathBuf],
+    deadline: Option<Instant>,
+) -> Result<(), String> {
+    if unscanned.is_empty() {
+        return Ok(());
+    }
+    let mut index = std::collections::HashSet::with_capacity(unscanned.len());
+    for path in unscanned {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err("carve deadline expired".to_string());
+        }
+        index.insert(path.clone());
+    }
+    let filter_set = |set: &mut std::collections::BTreeSet<PathBuf>| -> Result<(), String> {
+        let expired = std::cell::Cell::new(false);
+        {
+            let mut extracting = set.extract_if(.., |path| {
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    expired.set(true);
+                    true
+                } else {
+                    path.ancestors().any(|ancestor| index.contains(ancestor))
+                }
+            });
+            for _ in extracting.by_ref() {
+                if expired.get() {
+                    break;
+                }
+            }
+        }
+        if expired.get() {
+            return Err("carve deadline expired".to_string());
+        }
+        Ok(())
+    };
+    filter_set(&mut plan.files)?;
+    filter_set(&mut plan.directories)?;
+    Ok(())
 }
 
 /// Path components in the shape overlap checks need: root/prefix syntax
 /// stays distinct from ordinary components, and case folds exactly the
 /// way the host filesystem does. Unlike string prefix matching this
-/// never treats `/a/b` as a child of `/a`.
+/// never treats `/a/b` as a child of `/a`. Windows folds through the
+/// typed-prefix normalization shared with `resolved_path_covers` — a
+/// canonicalized scanned path is verbatim while a deny may be spelled
+/// plain, and both sides of every comparison pass through this same
+/// fold, so the shapes only need to be consistent, not literal.
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub(super) fn overlap_components(path: &Path) -> Vec<String> {
-    path.components()
-        .map(|component| match component {
-            std::path::Component::Prefix(prefix) => {
-                fold_component(&prefix.as_os_str().to_string_lossy())
-            }
-            std::path::Component::RootDir => "/".to_string(),
-            other => fold_component(&other.as_os_str().to_string_lossy()),
-        })
-        .collect()
+    #[cfg(target_os = "windows")]
+    {
+        fold_overlap_components(path)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        path.components()
+            .map(|component| match component {
+                std::path::Component::RootDir => "/".to_string(),
+                other => fold_component(&other.as_os_str().to_string_lossy()),
+            })
+            .collect()
+    }
 }
 
 /// Whether a whole-component glob pattern can intersect `candidate`'s
@@ -1045,6 +1659,18 @@ pub(super) fn glob_pattern_seals_candidate(candidate: &[String], pattern: &[Stri
     positions.iter().any(|live| *live)
 }
 
+#[cfg(windows)]
+fn host_can_write_dac(path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    const READ_CONTROL: u32 = 0x0002_0000;
+    const WRITE_DAC: u32 = 0x0004_0000;
+    std::fs::OpenOptions::new()
+        .access_mode(READ_CONTROL | WRITE_DAC)
+        .custom_flags(windows::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(path)
+        .is_ok()
+}
+
 /// Directories collapse must never widen over blocked evidence: exact
 /// blocked paths seal every scanned ancestor, while glob denies seal
 /// every candidate whose recursive tree can intersect the pattern.
@@ -1076,6 +1702,22 @@ fn sealed_collapse_dirs(
                 sealed.insert(ancestor.to_path_buf());
             }
         }
+        for dir in plan.directories.range(b.clone()..) {
+            if !dir.starts_with(b) {
+                break;
+            }
+            sealed.insert(dir.clone());
+        }
+    }
+    #[cfg(windows)]
+    for dir in &plan.directories {
+        if !host_can_write_dac(dir) {
+            for ancestor in dir.ancestors() {
+                if plan.directories.contains(ancestor) {
+                    sealed.insert(ancestor.to_path_buf());
+                }
+            }
+        }
     }
     if glob_patterns.is_empty() {
         return sealed;
@@ -1104,80 +1746,39 @@ fn sealed_collapse_dirs(
 #[cfg(target_os = "macos")]
 const SBPL_FIXED_PROFILE_BYTES: usize = 4 * 1024;
 
+/// The renderer's own SBPL escaping, leniently: paths carrying control
+/// characters the strict form refuses are returned raw. Such a path
+/// fails `escape_sbpl_path` at render time whatever the plan looks like,
+/// so the estimate for a tree containing one never decides anything —
+/// measuring it approximately cannot mislead a launch that will exist.
 #[cfg(target_os = "macos")]
-const SBPL_EXACT_FILE_FIXED_BYTES: usize =
-    "(allow file-read* (require-all (literal \"\") (vnode-type REGULAR-FILE)))\n".len();
-#[cfg(target_os = "macos")]
-const SBPL_DIRECTORY_FIXED_BYTES: usize =
-    "(allow file-read* (require-all (literal \"\") (vnode-type DIRECTORY)))\n".len();
-#[cfg(target_os = "macos")]
-const SBPL_READ_SUBPATH_FIXED_BYTES: usize = "(allow file-read* (subpath \"\"))\n".len();
-#[cfg(target_os = "macos")]
-const SBPL_READ_LITERAL_FIXED_BYTES: usize = "(allow file-read* (literal \"\"))\n".len();
-#[cfg(target_os = "macos")]
-const SBPL_METADATA_LITERAL_FIXED_BYTES: usize =
-    "(allow file-read-metadata (literal \"\"))\n".len();
-#[cfg(target_os = "macos")]
-const SBPL_READ_WRITE_FIXED_BYTES: usize = "(allow file-read* file-write* (subpath \"\"))\n".len();
-#[cfg(target_os = "macos")]
-const SBPL_EXEC_READ_FIXED_BYTES: usize =
-    "(allow file-read* file-map-executable (subpath \"\"))\n".len();
-#[cfg(target_os = "macos")]
-const SBPL_EXEC_MAP_FIXED_BYTES: usize = "(allow file-map-executable (subpath \"\"))\n".len();
-#[cfg(target_os = "macos")]
-const SBPL_DENY_EXEC_MAP_FIXED_BYTES: usize = "(deny file-map-executable (subpath \"\"))\n".len();
-#[cfg(target_os = "macos")]
-const SBPL_MAP_OP_EXTRA_BYTES: usize = " file-map-executable".len();
-#[cfg(target_os = "macos")]
-const SBPL_REQUIRE_ALL_EXTRA_BYTES: usize = "(require-all ".len() + ")".len();
-#[cfg(target_os = "macos")]
-const SBPL_REQUIRE_NOT_FIXED_BYTES: usize = " (require-not (subpath \"\"))".len();
-
-/// Byte length after the renderer's SBPL string escaping. Control
-/// characters the renderer rejects still count as their UTF-8 length
-/// here; such a profile fails closed independently, so the estimate never
-/// depends on them.
-#[cfg(target_os = "macos")]
-fn sbpl_escaped_len(text: &str) -> usize {
-    text.chars()
-        .map(|ch| match ch {
-            '\\' | '"' | '\n' | '\r' | '\t' => 2,
-            _ => ch.len_utf8(),
-        })
-        .sum()
+fn sbpl_escape_lenient(text: &str) -> String {
+    crate::warden::macos_sandbox::escape_sbpl_path(text).unwrap_or_else(|_| text.to_string())
 }
 
+/// Byte measurement is `.len()` of the same rule constructors the
+/// spawn-side renderer emits — see the constructor block in
+/// `macos_sandbox`. The estimate therefore tracks the rendered shape
+/// exactly for every line it charges; what remains approximate is only
+/// *which* lines exist (the fixed-skeleton margin and the walk-input
+/// analysis), never their shape.
 #[cfg(target_os = "macos")]
-fn sbpl_path_len(path: &Path) -> usize {
-    sbpl_escaped_len(&path.to_string_lossy())
+fn sbpl_path_escaped(path: &Path) -> String {
+    sbpl_escape_lenient(&path.to_string_lossy())
 }
 
-/// The renderer's canonicalization rule: keep stripping on *any* failure,
-/// not only a missing component, and fall back to the original spelling
-/// when nothing resolves. Keep this separate from the deny-sealing helper,
-/// whose missing-only rule is a security comparison rather than an estimate
-/// of `canonical_grant_path`.
+/// The renderer's own canonicalization rule (`canonical_grant_path`):
+/// keep stripping on *any* failure, not only a missing component, and
+/// fall back to the original spelling when nothing resolves. Shared
+/// rather than mirrored so the estimate resolves exactly the paths the
+/// renderer will. Keep this separate from the deny-sealing helper,
+/// whose missing-only rule is a security comparison rather than an
+/// estimate of the renderer's behavior.
 #[cfg(target_os = "macos")]
 fn canonicalize_sbpl_estimate(spelled: &Path) -> PathBuf {
-    let mut cursor = spelled.to_path_buf();
-    let mut tail = Vec::new();
-    loop {
-        match cursor.canonicalize() {
-            Ok(mut canonical) => {
-                for component in tail.iter().rev() {
-                    canonical.push(component);
-                }
-                return canonical;
-            }
-            Err(_) => match cursor.file_name() {
-                Some(name) => {
-                    tail.push(name.to_os_string());
-                    cursor.pop();
-                }
-                None => return spelled.to_path_buf(),
-            },
-        }
-    }
+    PathBuf::from(crate::warden::macos_sandbox::canonical_grant_path(
+        &spelled.to_string_lossy(),
+    ))
 }
 
 /// Canonicalization and symlink facts are stable for one carve-planning
@@ -1216,19 +1817,23 @@ impl SbplEstimateCache {
 
 #[cfg(target_os = "macos")]
 fn exact_file_sbpl_bytes(path: &Path, exec_mappable: bool) -> usize {
-    SBPL_EXACT_FILE_FIXED_BYTES
-        + sbpl_path_len(path)
-        + usize::from(exec_mappable) * SBPL_MAP_OP_EXTRA_BYTES
+    crate::warden::macos_sandbox::sbpl_exact_file_rule(&sbpl_path_escaped(path), exec_mappable)
+        .len()
 }
 
 #[cfg(target_os = "macos")]
 fn read_subpath_sbpl_bytes(path: &Path) -> usize {
-    SBPL_READ_SUBPATH_FIXED_BYTES + sbpl_path_len(path)
+    crate::warden::macos_sandbox::sbpl_read_subpath_rule(&sbpl_path_escaped(path)).len()
+}
+
+#[cfg(target_os = "macos")]
+fn collapsed_read_sbpl_bytes(path: &Path) -> usize {
+    crate::warden::macos_sandbox::sbpl_collapsed_read_rules(&sbpl_path_escaped(path)).len()
 }
 
 #[cfg(target_os = "macos")]
 fn directory_sbpl_bytes(path: &Path) -> usize {
-    SBPL_DIRECTORY_FIXED_BYTES + sbpl_path_len(path)
+    crate::warden::macos_sandbox::sbpl_directory_rule(&sbpl_path_escaped(path)).len()
 }
 
 /// Index exec-map dirs the way the renderer does: keyed by their spelled
@@ -1283,14 +1888,19 @@ fn collapsed_exec_intersections(
 
 #[cfg(target_os = "macos")]
 fn exec_map_line_bytes(canonical: &Path, exclusions: &[PathBuf]) -> usize {
-    let mut len = SBPL_EXEC_READ_FIXED_BYTES + sbpl_path_len(canonical);
-    if !exclusions.is_empty() {
-        len += SBPL_REQUIRE_ALL_EXTRA_BYTES;
-        for root in exclusions {
-            len += SBPL_REQUIRE_NOT_FIXED_BYTES + sbpl_path_len(root);
-        }
-    }
-    len
+    let exclusions: Vec<String> = exclusions
+        .iter()
+        .map(|root| sbpl_path_escaped(root))
+        .collect();
+    crate::warden::macos_sandbox::sbpl_exec_read_rule(&sbpl_path_escaped(canonical), &exclusions)
+        .len()
+}
+
+/// One collapsed-tree/code-root intersection's `(allow file-map-executable …)`
+/// line.
+#[cfg(target_os = "macos")]
+fn exec_map_sbpl_bytes(intersection: &Path) -> usize {
+    crate::warden::macos_sandbox::sbpl_exec_map_rule(&sbpl_path_escaped(intersection)).len()
 }
 
 /// Canonical denied spellings in the renderer's shape. Glob components
@@ -1361,11 +1971,16 @@ fn estimate_ancestor_sbpl_bytes(walk_inputs: &[String], cache: &mut SbplEstimate
     }
     links
         .iter()
-        .map(|s| SBPL_READ_LITERAL_FIXED_BYTES + sbpl_escaped_len(s))
+        .map(|s| {
+            crate::warden::macos_sandbox::sbpl_read_literal_rule(&sbpl_escape_lenient(s)).len()
+        })
         .sum::<usize>()
         + ancestors
             .iter()
-            .map(|s| SBPL_METADATA_LITERAL_FIXED_BYTES + sbpl_escaped_len(s))
+            .map(|s| {
+                crate::warden::macos_sandbox::sbpl_metadata_literal_rule(&sbpl_escape_lenient(s))
+                    .len()
+            })
             .sum::<usize>()
 }
 
@@ -1405,16 +2020,30 @@ fn estimate_discovery_sbpl_bytes(
         let tmpdir_upper = canonicalize_deepest(
             &std::env::temp_dir().join(format!("mcp-writ-sbx-{}", "9".repeat(96))),
         );
-        len = len.saturating_add(SBPL_READ_WRITE_FIXED_BYTES + sbpl_path_len(&tmpdir_upper));
+        len = len.saturating_add(
+            crate::warden::macos_sandbox::sbpl_read_write_subpath_rule(&sbpl_path_escaped(
+                &tmpdir_upper,
+            ))
+            .len(),
+        );
         // The renderer also treats this private dir as a writable member
         // of the exec-in-writable check. Whether an exec root contains it
         // is launch-shape dependent; charge the possible last-match deny.
-        len = len.saturating_add(SBPL_DENY_EXEC_MAP_FIXED_BYTES + sbpl_path_len(&tmpdir_upper));
+        len = len.saturating_add(
+            crate::warden::macos_sandbox::sbpl_deny_exec_map_rule(&sbpl_path_escaped(
+                &tmpdir_upper,
+            ))
+            .len(),
+        );
         for ancestor in tmpdir_upper.ancestors().skip(1) {
             let spelled = ancestor.to_string_lossy().into_owned();
             if spelled != "/" {
-                len =
-                    len.saturating_add(SBPL_READ_LITERAL_FIXED_BYTES + sbpl_escaped_len(&spelled));
+                len = len.saturating_add(
+                    crate::warden::macos_sandbox::sbpl_read_literal_rule(&sbpl_escape_lenient(
+                        &spelled,
+                    ))
+                    .len(),
+                );
             }
         }
         walk_inputs.push(tmpdir_upper.to_string_lossy().into_owned());
@@ -1469,12 +2098,24 @@ fn estimate_discovery_sbpl_bytes(
                 .values()
                 .any(|dir| Path::new(&canonical).starts_with(dir));
             len = len.saturating_add(exact_file_sbpl_bytes(Path::new(&canonical), exec_mappable));
+        } else if collapsed {
+            len = len.saturating_add(
+                crate::warden::macos_sandbox::sbpl_collapsed_read_rules(&sbpl_escape_lenient(
+                    &canonical,
+                ))
+                .len(),
+            );
         } else {
-            len = len.saturating_add(SBPL_READ_SUBPATH_FIXED_BYTES + sbpl_escaped_len(&canonical));
+            len = len.saturating_add(
+                crate::warden::macos_sandbox::sbpl_read_subpath_rule(&sbpl_escape_lenient(
+                    &canonical,
+                ))
+                .len(),
+            );
         }
         if collapsed {
             for intersection in collapsed_exec_intersections(Path::new(&canonical), map_dirs) {
-                len = len.saturating_add(SBPL_EXEC_MAP_FIXED_BYTES + sbpl_path_len(&intersection));
+                len = len.saturating_add(exec_map_sbpl_bytes(&intersection));
             }
         }
         walk_inputs.push(spelled.clone());
@@ -1487,7 +2128,9 @@ fn estimate_discovery_sbpl_bytes(
             continue;
         }
         let spelled = exact_policy_path(directory)?;
-        len = len.saturating_add(SBPL_DIRECTORY_FIXED_BYTES + sbpl_escaped_len(&spelled));
+        len = len.saturating_add(
+            crate::warden::macos_sandbox::sbpl_directory_rule(&sbpl_escape_lenient(&spelled)).len(),
+        );
         walk_inputs.push(spelled);
     }
 
@@ -1496,12 +2139,20 @@ fn estimate_discovery_sbpl_bytes(
             .canonical(Path::new(spelled))
             .to_string_lossy()
             .into_owned();
-        len = len.saturating_add(SBPL_READ_WRITE_FIXED_BYTES + sbpl_escaped_len(&canonical));
+        len = len.saturating_add(
+            crate::warden::macos_sandbox::sbpl_read_write_subpath_rule(&sbpl_escape_lenient(
+                &canonical,
+            ))
+            .len(),
+        );
         // A writable path inside an exec-map scope adds a last-match
         // file-map carve-out. Whether this one does is launch-shape
         // dependent; charging one per writable is the small conservative
         // bound for discovery's fixed writable surface.
-        len = len.saturating_add(SBPL_DENY_EXEC_MAP_FIXED_BYTES + sbpl_escaped_len(&canonical));
+        len = len.saturating_add(
+            crate::warden::macos_sandbox::sbpl_deny_exec_map_rule(&sbpl_escape_lenient(&canonical))
+                .len(),
+        );
         walk_inputs.push(spelled.clone());
     }
     for spelled in &policy.fs.executable {
@@ -1509,7 +2160,13 @@ fn estimate_discovery_sbpl_bytes(
             .canonical(Path::new(spelled))
             .to_string_lossy()
             .into_owned();
-        len = len.saturating_add(SBPL_EXEC_READ_FIXED_BYTES + sbpl_escaped_len(&canonical));
+        len = len.saturating_add(
+            crate::warden::macos_sandbox::sbpl_exec_read_rule(
+                &sbpl_escape_lenient(&canonical),
+                &[],
+            )
+            .len(),
+        );
         walk_inputs.push(spelled.clone());
     }
 
@@ -1541,7 +2198,7 @@ impl ByteReestimate<'_> {
     /// loop re-runs, never from a speculative side calculation.
     fn trial_saving(&mut self, plan: &CarvePlan, collapse: &Path) -> Option<usize> {
         let mut trial = plan.clone();
-        apply_collapse(&mut trial, collapse);
+        apply_collapses(&mut trial, &[collapse.to_path_buf()]);
         let bytes = estimate_discovery_sbpl_bytes(
             self.policy,
             &trial,
@@ -1638,10 +2295,9 @@ fn select_byte_collapse(
     // byte and count sides so the later estimate and the count budget
     // continue to describe the same plan.
     for collapsed in &plan.collapsed {
-        let mut saving = read_subpath_sbpl_bytes(collapsed);
+        let mut saving = collapsed_read_sbpl_bytes(collapsed);
         for intersection in collapsed_exec_intersections(collapsed, map_dirs) {
-            saving =
-                saving.saturating_add(SBPL_EXEC_MAP_FIXED_BYTES + sbpl_path_len(&intersection));
+            saving = saving.saturating_add(exec_map_sbpl_bytes(&intersection));
         }
         let count_saving = usize::from(!preexisting(collapsed));
         for ancestor in collapsed.ancestors().skip(1) {
@@ -1664,6 +2320,7 @@ fn select_byte_collapse(
         .directories
         .iter()
         .filter(|dir| !sealed.contains(*dir) && !plan.collapsed.contains(*dir))
+        .filter(|dir| !collapse_has_replaceable_ancestry(dir))
         .filter_map(|dir| {
             let added_count = usize::from(!preexisting(dir));
             let removed_count = count_savings_beneath.get(dir).copied().unwrap_or(0);
@@ -1672,16 +2329,22 @@ fn select_byte_collapse(
                 return None;
             }
             let saved = savings_beneath.get(dir).copied().unwrap_or(0);
-            let mut added = if preexisting(dir) {
-                0
-            } else {
-                read_subpath_sbpl_bytes(dir)
-            };
+            let mut replacement = collapsed_read_sbpl_bytes(dir);
             for intersection in collapsed_exec_intersections(dir, map_dirs) {
-                added =
-                    added.saturating_add(SBPL_EXEC_MAP_FIXED_BYTES + sbpl_path_len(&intersection));
+                replacement = replacement.saturating_add(exec_map_sbpl_bytes(&intersection));
             }
-            Some((saved as i128 - added as i128, dir.clone()))
+            // A policy entry that already spells `dir` is reclassified
+            // rather than duplicated: its old plain read rule disappears
+            // while the two vnode-filtered collapse rules (plus any exec
+            // intersection) appear. Charge the signed byte difference;
+            // treating the replacement as free can accept a collapse that
+            // actually grows the profile.
+            let added = if preexisting(dir) {
+                replacement as i128 - read_subpath_sbpl_bytes(dir) as i128
+            } else {
+                replacement as i128
+            };
+            Some((saved as i128 - added, dir.clone()))
         })
         .collect();
     candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -1716,15 +2379,47 @@ fn select_byte_collapse(
 /// redundant recursive entries is both the correct semantics and the byte
 /// accounting the next estimate will use.
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-fn apply_collapse(plan: &mut CarvePlan, collapse: &Path) {
-    if plan.collapsed.iter().any(|c| c == collapse) {
+fn apply_collapses(plan: &mut CarvePlan, collapses: &[PathBuf]) {
+    if collapses.is_empty() {
         return;
     }
-    plan.collapsed
-        .retain(|existing| existing == collapse || !existing.starts_with(collapse));
-    plan.collapsed.push(collapse.to_path_buf());
+    for collapse in collapses {
+        if plan.collapsed.iter().any(|c| c == collapse) {
+            continue;
+        }
+        plan.collapsed
+            .retain(|existing| existing == collapse || !existing.starts_with(collapse));
+        plan.collapsed.push(collapse.clone());
+    }
     let collapsed_set: std::collections::HashSet<PathBuf> =
         plan.collapsed.iter().cloned().collect();
+    #[cfg(windows)]
+    {
+        let mut exact: std::collections::HashMap<PathBuf, (Vec<PathBuf>, Vec<PathBuf>)> = plan
+            .collapsed
+            .iter()
+            .map(|collapse| (collapse.clone(), (Vec::new(), Vec::new())))
+            .collect();
+        // Collapse selection rejects nested overlaps, so each exact entry
+        // has at most one selected ancestor. One ancestor walk per entry
+        // assigns it directly instead of rescanning the whole plan once
+        // per collapse.
+        for file in &plan.files {
+            if let Some(root) = file.ancestors().find(|a| collapsed_set.contains(*a))
+                && let Some((files, _)) = exact.get_mut(root)
+            {
+                files.push(file.clone());
+            }
+        }
+        for directory in &plan.directories {
+            if let Some(root) = directory.ancestors().find(|a| collapsed_set.contains(*a))
+                && let Some((_, directories)) = exact.get_mut(root)
+            {
+                directories.push(directory.clone());
+            }
+        }
+        plan.collapsed_exact = exact;
+    }
     plan.files
         .retain(|f| !f.ancestors().any(|a| collapsed_set.contains(a)));
     plan.directories.retain(|d| {
@@ -1744,6 +2439,23 @@ fn apply_collapse(plan: &mut CarvePlan, collapse: &Path) {
 /// grant, so a lone file in a flat directory never "collapses" — the
 /// recursive spelling would cost the same line while widening later
 /// additions for nothing.
+#[cfg(target_os = "macos")]
+fn collapse_has_replaceable_ancestry(dir: &Path) -> bool {
+    match crate::fspriv::require_unreplaceable_ancestry(dir) {
+        Ok(()) => false,
+        // Scanned production roots exist; a synthetic unit-test path may
+        // not. Disappearance is already scan evidence, while a permission
+        // or ownership failure is the replaceability this gate excludes.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn collapse_has_replaceable_ancestry(_dir: &Path) -> bool {
+    false
+}
+
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn select_collapses(
     plan: &CarvePlan,
@@ -1781,6 +2493,7 @@ fn select_collapses(
         .directories
         .iter()
         .filter(|dir| !sealed.contains(*dir))
+        .filter(|dir| !collapse_has_replaceable_ancestry(dir))
         .filter_map(|dir| {
             let savings = files_beneath.get(dir).copied().unwrap_or(0)
                 + dirs_beneath.get(dir).copied().unwrap_or(0);
@@ -1832,10 +2545,8 @@ fn select_collapses(
 fn grant_budget_detail(grant_limit: usize) -> String {
     format!(
         "discovery requires more than {grant_limit} filesystem grants even after \
-         collapsing every secret-free directory tree — the macOS seatbelt sandbox \
-         cannot compile a profile that large (its compiler stalls past roughly \
-         700 KB of SBPL text), and an uncompilable profile hangs the probe \
-         instead of refusing it"
+         collapsing every secret-free directory tree — the exact-grant plan cannot \
+         be safely collapsed further"
     )
 }
 /// See the macOS sibling.
@@ -1854,6 +2565,33 @@ fn grant_budget_detail(grant_limit: usize) -> String {
 /// path — the fail-safe direction.
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn canonicalize_deepest(spelled: &Path) -> PathBuf {
+    // A wildcard component is not a filesystem name. Resolve the literal
+    // prefix before the first whole-component wildcard as a path, then
+    // reattach the glob suffix lexically. Windows reports a wildcard in
+    // the middle of a path as an invalid name rather than a missing leaf,
+    // so the error-driven strip loop below otherwise leaves a junctioned
+    // deny spelling unresolved and unable to seal its canonical candidate.
+    let mut literal_prefix = PathBuf::new();
+    let mut glob_suffix = Vec::new();
+    let mut in_glob = false;
+    for component in spelled.components() {
+        let text = component.as_os_str().to_string_lossy();
+        if !in_glob && (text == "*" || text == "**") {
+            in_glob = true;
+        }
+        if in_glob {
+            glob_suffix.push(component.as_os_str().to_os_string());
+        } else {
+            literal_prefix.push(component);
+        }
+    }
+    if in_glob {
+        let mut out = canonicalize_deepest(&literal_prefix);
+        for component in glob_suffix {
+            out.push(component);
+        }
+        return out;
+    }
     let mut suffix = Vec::new();
     let mut cursor = spelled;
     loop {
@@ -1875,6 +2613,29 @@ fn canonicalize_deepest(spelled: &Path) -> PathBuf {
             Err(_) => return spelled.to_path_buf(),
         }
     }
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+fn merge_scanned_directory_identities(
+    merged: &mut std::collections::HashMap<PathBuf, crate::fspriv::FileIdentity>,
+    tree: &CarvedTree,
+) -> Result<(), String> {
+    for (directory, identity) in &tree.directory_identities {
+        match merged.entry(directory.clone()) {
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                if *entry.get() != *identity {
+                    return Err(format!(
+                        "overlapping scans disagree about the identity of '{}'",
+                        directory.display()
+                    ));
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(*identity);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1921,14 +2682,28 @@ fn carve_roots_with_limit_and_exec_map(
     let mut trees = Vec::new();
     let mut unscanned = Vec::new();
     for parent in parents {
-        let tree = carved_grant_paths(parent, &mut budget, deadline)
+        let tree = carved_grant_paths_for_discovery(parent, &mut budget, deadline)
             .map_err(|detail| error(parent, detail))?;
-        let keep_parent = preserve.contains(parent)
-            && next.fs.read_only.iter().any(|g| grant_names_dir(g, parent));
         secrets.extend(tree.secrets.iter().cloned());
         unscanned.extend(tree.unscanned.iter().cloned());
-        trees.push((parent, tree, keep_parent));
+        trees.push((parent, tree));
     }
+    let mut preserved_scan_incomplete = std::collections::HashSet::new();
+    for parent in parents {
+        if !preserve.contains(parent) {
+            continue;
+        }
+        if unscanned
+            .iter()
+            .any(|path| path.starts_with(parent) || parent.starts_with(path))
+        {
+            preserved_scan_incomplete.insert(parent.clone());
+            next.fs
+                .read_only
+                .retain(|entry| !grant_names_dir(entry, parent));
+        }
+    }
+
     // Merge the emissions exactly the way the per-root loop deduplicated
     // them: a file scanned through two overlapping roots is one grant,
     // a directory listed once stays listed once.
@@ -1937,10 +2712,20 @@ fn carve_roots_with_limit_and_exec_map(
         files: Default::default(),
         directories: Default::default(),
         collapsed: Vec::new(),
+        #[cfg(windows)]
+        collapsed_exact: std::collections::HashMap::new(),
     };
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     let mut merged_files: std::collections::BTreeSet<PathBuf> = Default::default();
-    for (parent, tree, keep_parent) in trees {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    let mut scanned_directory_identities = std::collections::HashMap::new();
+    for (parent, tree) in trees {
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        merge_scanned_directory_identities(&mut scanned_directory_identities, &tree)
+            .map_err(|detail| error(parent, detail))?;
+        let keep_parent = preserve.contains(parent)
+            && !preserved_scan_incomplete.contains(parent)
+            && next.fs.read_only.iter().any(|g| grant_names_dir(g, parent));
         if keep_parent {
             continue;
         }
@@ -1963,6 +2748,12 @@ fn carve_roots_with_limit_and_exec_map(
     }
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     {
+        let parent = parents
+            .first()
+            .map_or_else(|| Path::new(""), |p| p.as_path());
+        filter_unscanned_plan(&mut plan, &unscanned, deadline)
+            .map_err(|detail| error(parent, detail))?;
+
         // The grant count the plan costs: one per distinct directory
         // listing, one per exact file the policy does not already spell,
         // plus one per collapsed subtree's recursive entry. Files already
@@ -2006,9 +2797,8 @@ fn carve_roots_with_limit_and_exec_map(
         }
         if total > grant_limit {
             let costed = |path: &Path| !uncosted(path);
-            for collapse in select_collapses(&plan, &blocked, total, grant_limit, &costed) {
-                apply_collapse(&mut plan, &collapse);
-            }
+            let collapses = select_collapses(&plan, &blocked, total, grant_limit, &costed);
+            apply_collapses(&mut plan, &collapses);
             total = cost(&plan);
             if total > grant_limit {
                 let parent = parents
@@ -2029,6 +2819,9 @@ fn carve_roots_with_limit_and_exec_map(
             let parent = parents
                 .first()
                 .map_or_else(|| Path::new(""), |p| p.as_path());
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Err(error(parent, "carve deadline expired".to_owned()));
+            }
             let ceiling = crate::warden::macos_sandbox::SBPL_COMPILE_CEILING_BYTES;
             let mut estimate_cache = SbplEstimateCache::default();
             let map_dirs = sbpl_exec_map_index(_exec_map_dirs, &mut estimate_cache);
@@ -2062,7 +2855,7 @@ fn carve_roots_with_limit_and_exec_map(
                 let Some(collapse) = collapse else {
                     break;
                 };
-                apply_collapse(&mut plan, &collapse);
+                apply_collapses(&mut plan, &[collapse.to_path_buf()]);
                 total = cost(&plan);
                 profile_bytes = estimate_discovery_sbpl_bytes(
                     &next,
@@ -2091,6 +2884,22 @@ fn carve_roots_with_limit_and_exec_map(
             scopes.directories.insert(directory.clone());
         }
         scopes.collapsed = plan.collapsed.iter().cloned().collect();
+        #[cfg(windows)]
+        {
+            scopes.collapsed_exact = plan.collapsed_exact.clone();
+        }
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        for collapse in &plan.collapsed {
+            let Some(identity) = scanned_directory_identities.get(collapse) else {
+                return Err(error(
+                    collapse,
+                    "collapsed directory scan identity missing".to_owned(),
+                ));
+            };
+            scopes
+                .collapsed_identities
+                .insert(collapse.clone(), *identity);
+        }
         // Collapsed subtrees spell their recursive grant first — emission
         // order is cosmetic, but a stable one keeps profiles diffable.
         for collapse in &plan.collapsed {
@@ -2425,6 +3234,72 @@ pub(super) fn deny_covered_secrets(
     Ok(())
 }
 
+#[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
+mod identity_merge_tests {
+    use super::*;
+
+    fn identity(index: u64) -> crate::fspriv::FileIdentity {
+        crate::fspriv::FileIdentity { device: 7, index }
+    }
+
+    #[test]
+    fn overlapping_scan_identities_must_agree() {
+        let directory = PathBuf::from("scan-root");
+        let first = identity(10);
+        let second = identity(11);
+        let mut merged = std::collections::HashMap::new();
+        let mut same = CarvedTree::default();
+        same.directory_identities.push((directory.clone(), first));
+        assert!(merge_scanned_directory_identities(&mut merged, &same).is_ok());
+        assert!(merge_scanned_directory_identities(&mut merged, &same).is_ok());
+        assert_eq!(merged.get(&directory), Some(&first));
+
+        let mut replaced = CarvedTree::default();
+        replaced
+            .directory_identities
+            .push((directory.clone(), second));
+        let err = merge_scanned_directory_identities(&mut merged, &replaced).unwrap_err();
+        assert!(
+            err.contains("overlapping scans disagree"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(merged.get(&directory), Some(&first));
+    }
+
+    #[test]
+    fn unscanned_filter_excludes_subtrees_and_honors_the_deadline() {
+        let denied = PathBuf::from("root/denied");
+        let sibling = PathBuf::from("root/sibling.txt");
+        let prefix_sibling = PathBuf::from("root/denied.txt");
+        let mut plan = CarvePlan {
+            files: [
+                denied.join("payload.txt"),
+                sibling.clone(),
+                prefix_sibling.clone(),
+            ]
+            .into_iter()
+            .collect(),
+            directories: [denied.clone(), PathBuf::from("root/other")]
+                .into_iter()
+                .collect(),
+            collapsed: Vec::new(),
+            #[cfg(windows)]
+            collapsed_exact: std::collections::HashMap::new(),
+        };
+        filter_unscanned_plan(&mut plan, std::slice::from_ref(&denied), None).unwrap();
+        assert!(!plan.files.contains(&denied.join("payload.txt")));
+        assert!(plan.files.contains(&sibling));
+        assert!(plan.files.contains(&prefix_sibling));
+        assert_eq!(plan.files.len(), 2);
+        assert!(!plan.directories.contains(&denied));
+        assert!(plan.directories.contains(&PathBuf::from("root/other")));
+
+        let past = Instant::now() - std::time::Duration::from_secs(1);
+        let err = filter_unscanned_plan(&mut plan, &[denied], Some(past)).unwrap_err();
+        assert!(err.contains("deadline"), "{err}");
+    }
+}
+
 /// Synthetic byte-collapse selection trials. The paths are deliberately
 /// nonexistent: resolution falls back to the spelling deterministically
 /// and nothing is a symlink, so the estimator's arithmetic — not the
@@ -2521,7 +3396,7 @@ mod byte_collapse_tests {
         let policy = crate::policy::Policy::default();
         let map_dirs = sbpl_exec_map_index(&synthetic_map_dirs(8), &mut cache);
         let mut accepted = plan.clone();
-        apply_collapse(&mut accepted, &chain_dir(1));
+        apply_collapses(&mut accepted, &[chain_dir(1)]);
         let after = estimate_discovery_sbpl_bytes(&policy, &accepted, &map_dirs, &[], &mut cache)
             .expect("accepted plan estimates cleanly");
         assert!(
@@ -2550,5 +3425,87 @@ mod byte_collapse_tests {
         let plan = chain_plan();
         let (selected, _, _) = select_with_maps(&plan, 0);
         assert_eq!(selected, Some(chain_dir(1)));
+    }
+
+    /// The conformance invariant the shared constructors exist for:
+    /// measured against the spawn-side renderer itself, the estimate
+    /// never promises less SBPL text than the plan really produces.
+    /// Underestimating is the dangerous direction — it stops the
+    /// collapse pressure early and the launch dies at the compile
+    /// ceiling instead of fitting — so pin it on both an exact plan
+    /// and a collapsed one, over a real tree on this host's real
+    /// (symlinked, on macOS) tempdir chain.
+    #[test]
+    fn estimate_never_underestimates_the_real_render() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let nested = root.join("lib").join("deep");
+        std::fs::create_dir_all(&nested).unwrap();
+        for n in 0..6 {
+            std::fs::File::create(nested.join(format!("mod_{n}.py"))).unwrap();
+        }
+        std::fs::File::create(root.join("top.py")).unwrap();
+        crate::fspriv::require_unreplaceable_ancestry(&root).unwrap();
+
+        for (label, budget) in [("exact", 100usize), ("collapsed", 5usize)] {
+            let mut policy = crate::policy::Policy::default();
+            policy.fs.read_only = vec![format!("{}/**", root.to_str().unwrap())];
+            let grants =
+                carve_roots_with_limit(&mut policy, std::slice::from_ref(&root), &[], None, budget)
+                    .unwrap();
+            assert_eq!(
+                grants.collapsed.is_empty(),
+                budget == 100,
+                "{label}: unexpected collapse shape {:?}",
+                grants.collapsed
+            );
+            if budget == 5 {
+                assert!(grants.collapsed.contains(&root));
+                assert!(
+                    grants.files.len() + grants.directories.len() + grants.collapsed.len()
+                        <= budget,
+                    "the eligible collapse must bring the 10-grant exact plan within budget: {:?}",
+                    grants.collapsed
+                );
+            }
+            // Reconstruct the plan the final estimate described: the
+            // emission derives exactly these sets from it.
+            let plan = CarvePlan {
+                files: grants.files.iter().cloned().collect(),
+                directories: grants.directories.iter().cloned().collect(),
+                collapsed: grants.collapsed.iter().cloned().collect(),
+            };
+            let exec_map_dirs = vec![nested.clone()];
+            let mut cache = SbplEstimateCache::default();
+            let map_dirs = sbpl_exec_map_index(&exec_map_dirs, &mut cache);
+            let denied_canon = sbpl_denied_canonical_paths(&policy, &mut cache);
+            let estimate =
+                estimate_discovery_sbpl_bytes(&policy, &plan, &map_dirs, &denied_canon, &mut cache)
+                    .expect("the plan estimates cleanly");
+            let tmpdir_fixture = tempfile::tempdir().unwrap();
+            let tmpdir = tmpdir_fixture.path().to_path_buf();
+            let rendered = crate::warden::macos_sandbox::generate_sbpl_for_spawn(
+                &policy,
+                &tmpdir.to_string_lossy(),
+                &exec_map_dirs,
+                Some(&grants),
+            )
+            .unwrap_or_else(|e| panic!("{label}: the real renderer must accept the plan: {e}"));
+            assert!(
+                estimate >= rendered.len(),
+                "{label}: estimate {estimate} underestimates the real render of {} bytes",
+                rendered.len()
+            );
+            // The overestimate is a bounded margin, not a blowup: the
+            // fixed-skeleton reserve, the upper-shape tmpdir spelling,
+            // and unshared ancestor overlaps cost a handful of KiB on a
+            // small tree — an order of magnitude more means the mirror
+            // drifted.
+            assert!(
+                estimate - rendered.len() < 64 * 1024,
+                "{label}: estimate {estimate} diverged from the render of {} bytes",
+                rendered.len()
+            );
+        }
     }
 }

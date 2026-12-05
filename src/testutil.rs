@@ -13,15 +13,24 @@ pub(crate) fn current_test_exe() -> PathBuf {
 /// Run exactly this test with a fresh process-wide registry. In the worker
 /// return false so the caller executes the real assertions.
 pub(crate) fn run_in_isolated_test_process(name: &str) -> bool {
+    run_in_isolated_test_process_with_env(name, &[])
+}
+
+pub(crate) fn run_in_isolated_test_process_with_env(
+    name: &str,
+    envs: &[(&str, &std::ffi::OsStr)],
+) -> bool {
     const MARKER: &str = "MCP_WRIT_ISOLATED_LIBTEST";
     if std::env::var(MARKER).as_deref() == Ok(name) {
         return false;
     }
-    let out = std::process::Command::new(current_test_exe())
-        .args(["--exact", name, "--nocapture"])
-        .env(MARKER, name)
-        .output()
-        .unwrap();
+    let mut command = std::process::Command::new(current_test_exe());
+    command.args(["--exact", name, "--nocapture"]);
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    command.env(MARKER, name);
+    let out = command.output().unwrap();
     assert!(
         out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
         "{name}: {}\n{}",

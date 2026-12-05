@@ -11,6 +11,7 @@ use crate::enforcement::{
     EnforcementSummary, LAUNCH_REPORT_SCHEMA_VERSION, LaunchOutcome, LaunchReport,
     ObservationBasis,
 };
+use crate::error::AuditorError;
 
 use super::error::{LaunchError, LaunchErrorKind};
 use super::observations::{identity_observation, weakened_os_tokens};
@@ -278,8 +279,20 @@ impl<'a> PreparedLaunch<'a> {
         // The relay starts only after both opening records are queued: a
         // workload that writes at once must not get its first
         // `mcp_message.*` record ahead of the bracket that contains it.
-        let auditor_handle =
-            tokio::spawn(async move { auditor.run(child_stdin, child_stdout).await });
+        let auditor_handle = if self.fail.audit_logger.is_failed() {
+            // `session.started` and `server.connected` are independent
+            // nonblocking admissions. If the second one exhausted the
+            // queue, that failure is already latched here: do not start
+            // the relay at all, since even its first read would be
+            // outside the audit bracket.
+            tokio::spawn(async {
+                Err(AuditorError::AuditUnavailable(
+                    "audit sink failed before the relay started".to_string(),
+                ))
+            })
+        } else {
+            tokio::spawn(async move { auditor.run(child_stdin, child_stdout).await })
+        };
 
         Ok(Launched {
             child,

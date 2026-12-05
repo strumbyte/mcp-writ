@@ -41,6 +41,18 @@ pub struct DiscoveryGrants {
     /// files above.
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub(crate) collapsed: std::collections::HashSet<PathBuf>,
+    /// Exact scan entries a collapsed root replaces. Windows keeps them
+    /// as the fail-closed fallback when the recursive ACL grant cannot
+    /// be proven on the tree actually present at launch time.
+    #[cfg(windows)]
+    pub(crate) collapsed_exact: std::collections::HashMap<PathBuf, (Vec<PathBuf>, Vec<PathBuf>)>,
+    /// Scan-time object identities of collapsed directories. Linux uses
+    /// them to prove the descriptor a recursive Landlock rule binds is
+    /// still the directory discovery proved secret-free; Windows and
+    /// macOS use them to reject a same-path replacement before launch.
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    pub(crate) collapsed_identities:
+        std::collections::HashMap<PathBuf, crate::fspriv::FileIdentity>,
 }
 
 /// Options for child spawn. `run` builds them from the policy's

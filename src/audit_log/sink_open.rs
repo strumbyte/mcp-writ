@@ -183,9 +183,11 @@ fn resolve_sink_spelling(path: &Path) -> Option<std::path::PathBuf> {
         .unwrap_or_else(|| Path::new("."));
     let leaf = path.file_name()?;
     let canonical = fs::canonicalize(parent).ok()?;
-    if canonical == parent {
-        return None;
-    }
+    // No "unchanged → keep the spelling" branch: when canonicalization
+    // changes nothing, `canonical.join(leaf)` is byte-identical to the
+    // spelled path anyway, so the resolved form is never a regression —
+    // and for a relative spelling it is the same object in absolute
+    // form, immune to any later chdir.
     Some(canonical.join(leaf))
 }
 

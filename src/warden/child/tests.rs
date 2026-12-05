@@ -575,8 +575,12 @@ fn stat_termination_requires_a_fully_exited_thread_group() {
     let forged = stat_line("x) Z 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 1 (y", "S", "1");
     assert!(!reap::stat_reports_terminated(&forged));
     assert!(!reap::stat_reports_terminated("4242 (sleep) Z 1 4242"));
+    assert!(!reap::stat_reports_terminated("4242 (sleep) X 1 4242"));
     assert!(!reap::stat_reports_terminated(&stat_line(
         "sleep", "Z", "many"
+    )));
+    assert!(!reap::stat_reports_terminated(&stat_line(
+        "sleep", "X", "many"
     )));
     assert!(!reap::stat_reports_terminated("no comm on this line"));
 }
@@ -875,12 +879,17 @@ async fn kill_captures_setsid_escapee_before_group_escalation() {
     );
 }
 
-/// The wait publishes the leader's exit before it ends the descendants that
-/// keep the workload's stdout open: whoever reads that pipe to EOF finds the
-/// exit already published, so the EOF cannot pass for the stream closing
-/// first.
+/// The wait publishes the leader's exit before the sweep is allowed to
+/// send its first termination signal. EOF on the workload stdout remains
+/// part of the assertion: the teardown that releases the pipe must not
+/// make that EOF look like a relay-first close.
 #[tokio::test]
 async fn natural_exit_is_published_before_descendants_release_stdout() {
+    const NAME: &str =
+        "warden::child::tests::natural_exit_is_published_before_descendants_release_stdout";
+    if crate::testutil::run_in_isolated_test_process(NAME) {
+        return;
+    }
     use std::io::Read;
     use std::time::Duration;
 
@@ -888,28 +897,49 @@ async fn natural_exit_is_published_before_descendants_release_stdout() {
     let mut child = spawn_sh_with_stdout("sleep 30 & exit 5", true, Some(writer.into()));
     let observed = std::sync::Arc::new(ExitObserved::default());
     assert!(!observed.get());
-    let published_at_eof = {
+    let eof = tokio::task::spawn_blocking(move || {
+        let mut sink = Vec::new();
+        reader.read_to_end(&mut sink).unwrap();
+    });
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    super::descendant::install_before_sweep_hook(entered_tx, release_rx);
+    let before_first_signal = {
         let observed = observed.clone();
         tokio::task::spawn_blocking(move || {
-            let mut sink = Vec::new();
-            reader.read_to_end(&mut sink).unwrap();
+            entered_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the descendant sweep did not reach its first-signal boundary");
             observed.get()
         })
     };
-    let exit = tokio::time::timeout(
-        Duration::from_secs(10),
-        child.wait_for_natural_exit_observing(&observed),
-    )
-    .await
-    .expect("the natural-exit wait did not return");
-    assert!(matches!(exit, NaturalExit::Exited(Ok(status)) if status.code() == Some(5)));
+    let wait = child.wait_for_natural_exit_observing(&observed);
+    tokio::pin!(wait);
+    tokio::pin!(before_first_signal);
+    let published = tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(10), &mut before_first_signal) => {
+            result
+                .expect("the first-signal boundary task did not finish")
+                .expect("the first-signal boundary task panicked")
+        }
+        _exit = &mut wait => {
+            panic!("the natural-exit wait finished before the sweep's first-signal boundary");
+        }
+    };
     assert!(
-        tokio::time::timeout(Duration::from_secs(10), published_at_eof)
-            .await
-            .expect("the leader's child kept stdout open after the wait")
-            .unwrap(),
-        "stdout reached EOF before the leader's exit was published"
+        published,
+        "the sweep reached its first-signal boundary before the leader exit was published"
     );
+    release_tx.send(()).unwrap();
+    let exit = tokio::time::timeout(Duration::from_secs(10), &mut wait)
+        .await
+        .expect("the natural-exit wait did not return");
+    assert!(matches!(exit, NaturalExit::Exited(Ok(status)) if status.code() == Some(5)));
+    tokio::time::timeout(Duration::from_secs(10), eof)
+        .await
+        .expect("the leader's child kept stdout open after the wait")
+        .unwrap();
 }
 
 /// A requested probe ends the pause between two exit probes — whether the
@@ -964,15 +994,14 @@ async fn leader_exit_probe_follows_the_unreaped_leader() {
     // Reaped: the pid may be reused, and the probe is not consulted again.
 }
 
-/// The leader's exit ends the pause between two exit probes: the wait
-/// notices it when it happens, not when the pause — by then at its longest —
-/// runs out. Nothing asks for a probe once the leader is gone: there is no
-/// relay here. The wake-up is the leader's pidfd on Linux and `SIGCHLD`
-/// elsewhere.
+/// The leader's exit ends the pause between two exit probes. The fallback
+/// timer is held pending under the test's control, so completion can come
+/// only from the leader's pidfd on Linux or `SIGCHLD` elsewhere; the outer
+/// timeout merely bounds a broken wait.
 #[cfg(unix)]
 #[tokio::test]
 async fn leader_exit_is_noticed_before_the_poll_interval_ends() {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     let mut child = spawn_sh("exec sleep 30");
     let pid = child.id().unwrap();
@@ -985,45 +1014,28 @@ async fn leader_exit_is_noticed_before_the_poll_interval_ends() {
         return;
     }
     let observed = ExitObserved::default();
+    observed.hold_timed_probes();
     let wait = child.wait_for_natural_exit_observing(&observed);
     tokio::pin!(wait);
-    // The pause doubles from 5 ms: 600 ms in, it has reached its longest.
-    let longest_pause = Duration::from_millis(250);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(600), &mut wait)
-            .await
-            .is_err(),
-        "the wait returned while the leader was running"
-    );
-    // Have the wait probe now: its next timed probe is then a whole pause
-    // away, counted from no earlier than this request.
-    observed.request_probe();
-    let requested = Instant::now();
-    assert!(
-        tokio::time::timeout(Duration::from_millis(20), &mut wait)
-            .await
-            .is_err(),
-        "the wait returned while the leader was running"
-    );
+    let probe_wait_started = observed.probe_wait_started();
+    tokio::pin!(probe_wait_started);
+    tokio::select! {
+        () = &mut probe_wait_started => {}
+        _result = tokio::time::timeout(Duration::from_secs(10), &mut wait) => {
+            panic!("the wait finished before entering its held probe pause");
+        }
+    }
     // SAFETY: the pid is this test's own unreaped child.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let sent = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
     assert_eq!(sent, 0);
-    let (exit, noticed_after) = tokio::join!(
-        tokio::time::timeout(Duration::from_secs(10), &mut wait),
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !observed.get() {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-            requested.elapsed()
-        })
-    );
-    let noticed_after = noticed_after.expect("the leader's exit was never published");
+    let exit = tokio::time::timeout(Duration::from_secs(10), &mut wait)
+        .await
+        .expect("the natural-exit wait did not return without its fallback timer");
     assert!(
-        noticed_after < longest_pause,
-        "the exit was noticed only by the timed probe, {noticed_after:?} after the last one"
+        observed.get(),
+        "the wait completed without publishing the leader's exit"
     );
-    let exit = exit.expect("the natural-exit wait did not return");
     assert!(matches!(exit, NaturalExit::Exited(Ok(status)) if !status.success()));
 }
 

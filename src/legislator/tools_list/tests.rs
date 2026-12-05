@@ -342,11 +342,18 @@ fn directory_list_grants_stay_within_enumerated_discovery_scopes() {
 fn large_clean_dependency_tree_retains_exact_grants() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
-    for n in 0..=SECRET_CARVE_MAX_GRANTS {
+    let file_count = if cfg!(target_os = "macos") {
+        64
+    } else {
+        SECRET_CARVE_MAX_GRANTS + 1
+    };
+    for n in 0..file_count {
         std::fs::File::create(root.join(n.to_string())).unwrap();
     }
     // Exactness is the contract while the tree fits the budget — spell
-    // one well past it so no platform's collapse pressure applies.
+    // one well past it so no platform's count pressure applies. The
+    // smaller macOS fixture keeps this count assertion out of the separate
+    // SBPL byte-pressure pass.
     let generous = SECRET_CARVE_MAX_GRANTS + 100;
     let mut policy = crate::policy::Policy::default();
     policy.fs.read_only = vec![root.to_str().unwrap().to_owned()];
@@ -358,13 +365,16 @@ fn large_clean_dependency_tree_retains_exact_grants() {
         generous,
     )
     .unwrap();
-    assert_eq!(policy.fs.read_only.len(), SECRET_CARVE_MAX_GRANTS + 1);
+    assert_eq!(policy.fs.read_only.len(), file_count);
     assert!(policy.fs.read_only.iter().all(|p| Path::new(p).is_file()));
     assert!(
-        policy
-            .fs
-            .read_only
-            .contains(&root.join("4096").to_str().unwrap().to_owned())
+        policy.fs.read_only.contains(
+            &root
+                .join((file_count - 1).to_string())
+                .to_str()
+                .unwrap()
+                .to_owned()
+        )
     );
 
     // The launch budget spans roots, including unique listing grants on
@@ -585,6 +595,85 @@ fn missing_leaf_deny_seals_the_same_collapse_candidate() {
         "the clean sibling is where the budget pressure lands: {:?}",
         grants.collapsed
     );
+}
+
+/// Windows junctions resolve to the scan root without needing symlink
+/// privilege. A deny spelled through that junction must still seal the
+/// intersecting candidate under count pressure, leaving the clean sibling
+/// as the only selectable collapse.
+#[cfg(windows)]
+#[test]
+fn junction_spelled_deny_seals_the_same_collapse_candidate() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain_base = dir.path().to_path_buf();
+    let base = plain_base.canonicalize().unwrap();
+    let root_a = base.join("root_a");
+    let protected = root_a.join("protected");
+    let nested_a = root_a.join("nested");
+    std::fs::create_dir_all(&protected).unwrap();
+    std::fs::create_dir_all(&nested_a).unwrap();
+    std::fs::File::create(protected.join("x.py")).unwrap();
+    for n in 0..8 {
+        std::fs::File::create(nested_a.join(format!("a_{n}.py"))).unwrap();
+    }
+    let root_b = base.join("root_b");
+    let nested_b = root_b.join("lib").join("deep");
+    std::fs::create_dir_all(&nested_b).unwrap();
+    for n in 0..6 {
+        std::fs::File::create(nested_b.join(format!("mod_{n}.py"))).unwrap();
+    }
+    std::fs::File::create(root_b.join("top.py")).unwrap();
+
+    let junction = plain_base.join("junction-a");
+    let status = std::process::Command::new("cmd")
+        .args([
+            "/c",
+            "mklink",
+            "/J",
+            junction.to_str().unwrap(),
+            plain_base.join("root_a").to_str().unwrap(),
+        ])
+        .output()
+        .expect("run mklink");
+    if !status.status.success() {
+        crate::testutil::skip_unless_required("junction fixture unavailable");
+        return;
+    }
+    for spelled_deny in [
+        junction.join("protected"),
+        junction.join("*").join("protected"),
+    ] {
+        let spelled_deny = spelled_deny.to_str().unwrap().to_owned();
+        assert_ne!(
+            spelled_deny,
+            protected.to_str().unwrap(),
+            "the deny must be spelled through the junction, not canonically"
+        );
+        let mut policy = crate::policy::Policy::default();
+        policy.fs.read_only = vec![
+            format!("{}/**", root_a.to_str().unwrap()),
+            format!("{}/**", root_b.to_str().unwrap()),
+        ];
+        policy.fs.denied_paths = vec![spelled_deny.clone()];
+        let grants = carve_roots_with_limit(
+            &mut policy,
+            &[root_a.clone(), root_b.clone()],
+            &[],
+            None,
+            14,
+        )
+        .unwrap();
+        assert!(
+            !grants.collapsed.contains(&root_a),
+            "the junction-spelled deny {spelled_deny} must seal root_a against collapse: {:?}",
+            grants.collapsed
+        );
+        assert!(
+            grants.collapsed.contains(&root_b),
+            "the clean sibling is where the budget pressure lands for {spelled_deny}: {:?}",
+            grants.collapsed
+        );
+    }
 }
 
 /// A deny spelled through a symlinked ancestor must seal the same
@@ -891,10 +980,21 @@ fn glob_deny_disjoint_collapse_renders_without_overlap() {
         Some(&grants),
     )
     .expect("a genuinely disjoint collapse must render");
-    let collapsed_rule = format!("(allow file-read* (subpath \"{}\"))", docs.display());
+    let regular_rule = format!(
+        "(allow file-read* (require-all (subpath \"{}\") (vnode-type REGULAR-FILE)))",
+        docs.display()
+    );
+    let directory_rule = format!(
+        "(allow file-read* (require-all (subpath \"{}\") (vnode-type DIRECTORY)))",
+        docs.display()
+    );
     assert!(
-        sbpl.contains(&collapsed_rule),
-        "the collapsed docs tree must be the recursive allow: {collapsed_rule}\n{sbpl}"
+        sbpl.contains(&regular_rule),
+        "the collapsed docs tree must keep regular-file reads: {regular_rule}\n{sbpl}"
+    );
+    assert!(
+        sbpl.contains(&directory_rule),
+        "the collapsed docs tree must keep directory reads: {directory_rule}\n{sbpl}"
     );
     let exact_rule = format!(
         "(allow file-read* (require-all (literal \"{}\") (vnode-type REGULAR-FILE)))",
@@ -959,6 +1059,49 @@ fn glob_intersection_matches_only_possible_shapes() {
     assert!(!seals("/x/y", "/*/private"));
     // Non-glob patterns are exact paths — the ancestor pass owns them.
     assert!(!seals("/root/pkg", "/root/pkg/private"));
+}
+
+/// Canonicalized scan paths are verbatim (`\\?\C:\…`) while operator
+/// denies are usually spelled plain (`C:\…`): both fold onto the same
+/// component vector, so a plain deny seals the same collapse candidate
+/// its verbatim spelling would — and UNC spellings fold the same way.
+#[cfg(windows)]
+#[test]
+fn overlap_components_folds_verbatim_and_plain_prefixes() {
+    assert_eq!(
+        overlap_components(Path::new(r"C:\root\pkg")),
+        overlap_components(Path::new(r"\\?\C:\root\pkg")),
+    );
+    assert_eq!(
+        overlap_components(Path::new(r"\\server\share\root")),
+        overlap_components(Path::new(r"\\?\UNC\server\share\root")),
+    );
+    // The fold is case-insensitive the way the filesystem is, across
+    // the prefix boundary too.
+    assert_eq!(
+        overlap_components(Path::new(r"c:\Root\PKG")),
+        overlap_components(Path::new(r"\\?\C:\root\pkg")),
+    );
+    // …and the sealing machine answers mixed spellings identically:
+    // a glob deny spelled plain still seals a verbatim scan candidate.
+    let plain_pattern = overlap_components(Path::new(r"C:\root\*\private"));
+    let verbatim_candidate = overlap_components(Path::new(r"\\?\C:\root\pkg"));
+    assert!(glob_pattern_seals_candidate(
+        &verbatim_candidate,
+        &plain_pattern
+    ));
+    let verbatim_pattern = overlap_components(Path::new(r"\\?\C:\root\*\private"));
+    let plain_candidate = overlap_components(Path::new(r"C:\root\pkg"));
+    assert!(glob_pattern_seals_candidate(
+        &plain_candidate,
+        &verbatim_pattern
+    ));
+    // Genuine disjointness is unchanged by the fold: a sibling prefix
+    // text never collapses into containment.
+    assert!(!glob_pattern_seals_candidate(
+        &overlap_components(Path::new(r"C:\root\pkg\docs")),
+        &plain_pattern
+    ));
 }
 
 /// The collapse never trades away the scan-time secret exclusion — the
@@ -1278,51 +1421,69 @@ fn discovery_policy_carves_dir_arg_parent() {
 /// must be the one the policy reaches.
 #[test]
 fn discovery_read_roots_use_retained_image_resolution() {
-    let _env = crate::warden::lock_process_env();
-    let fixture = tempfile::tempdir().unwrap();
-    let base = fixture.path();
+    const NAME: &str =
+        "legislator::tools_list::tests::discovery_read_roots_use_retained_image_resolution";
+    const FIXTURE_ENV: &str = "MCP_WRIT_RETAINED_IMAGE_FIXTURE";
     let argv0 = "mcpwrit-retained-resolution-probe";
     let exe_name = if cfg!(windows) {
         format!("{argv0}.exe")
     } else {
         argv0.to_owned()
     };
-    let mut image_paths = Vec::new();
-    for install in ["retained", "current"] {
-        let root = base.join(install);
-        let bin = root.join("bin");
-        let lib = root.join("lib");
-        std::fs::create_dir_all(&bin).unwrap();
-        std::fs::create_dir_all(&lib).unwrap();
-        let image = bin.join(&exe_name);
-        std::fs::write(&image, b"image").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    if std::env::var("MCP_WRIT_ISOLATED_LIBTEST").as_deref() != Ok(NAME) {
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path();
+        let mut image_paths = Vec::new();
+        for install in ["retained", "current"] {
+            let root = base.join(install);
+            let bin = root.join("bin");
+            let lib = root.join("lib");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::create_dir_all(&lib).unwrap();
+            let image = bin.join(&exe_name);
+            std::fs::write(&image, b"image").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            std::fs::write(lib.join("stdlib.py"), b"# runtime\n").unwrap();
+            image_paths.push(image);
         }
-        std::fs::write(lib.join("stdlib.py"), b"# runtime\n").unwrap();
-        image_paths.push(image);
+        let current_image = image_paths[1].canonicalize().unwrap();
+        let current_bin = current_image.parent().unwrap().to_path_buf();
+        assert!(crate::testutil::run_in_isolated_test_process_with_env(
+            NAME,
+            &[
+                ("PATH", current_bin.as_os_str()),
+                (FIXTURE_ENV, base.as_os_str()),
+            ],
+        ));
+        return;
     }
-    let retained_image = image_paths[0].canonicalize().unwrap();
-    let current_image = image_paths[1].canonicalize().unwrap();
-    let current_bin = current_image.parent().unwrap().to_path_buf();
-    let old_path = std::env::var_os("PATH").unwrap_or_default();
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    unsafe {
-        std::env::set_var("PATH", current_bin.as_os_str());
-    }
+
+    let base = std::path::PathBuf::from(std::env::var_os(FIXTURE_ENV).unwrap());
+    let retained_image = base
+        .join("retained")
+        .join("bin")
+        .join(&exe_name)
+        .canonicalize()
+        .unwrap();
+    let current_image = base
+        .join("current")
+        .join("bin")
+        .join(&exe_name)
+        .canonicalize()
+        .unwrap();
     let command = vec![argv0.to_owned()];
     assert_eq!(
         crate::workload::resolve_command_path(argv0).unwrap(),
         current_image,
         "the fixture must model a later resolution landing on image B"
     );
-    let planned = discovery_policy(&command, fixture.path(), false, Some(&retained_image));
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    unsafe {
-        std::env::set_var("PATH", &old_path);
-    }
+    let discovery_tmp = tempfile::tempdir().unwrap();
+    let planned = discovery_policy(&command, discovery_tmp.path(), false, Some(&retained_image));
     let (policy, _, _) = planned.unwrap();
 
     let retained_stdlib = base
@@ -1897,4 +2058,220 @@ fn carved_non_utf8_paths_fail_closed() {
     let mut policy = crate::policy::Policy::default();
     let err = carve_roots(&mut policy, &[parent], &[], None).unwrap_err();
     assert!(matches!(err, ToolsListError::ProcessSpawn(_)));
+}
+
+#[test]
+fn discovery_scan_mode_records_a_missing_root_as_unscanned_evidence() {
+    let fixture = tempfile::tempdir().unwrap();
+    let missing = fixture.path().join("pkg").join("lib");
+    let mut discovery_budget = SECRET_SCAN_MAX_ENTRIES;
+    let discovery =
+        carved_grant_paths_for_discovery(&missing, &mut discovery_budget, None).unwrap();
+    assert!(discovery.unscanned.contains(&missing));
+
+    // The legacy direct-carve contract intentionally keeps a vanished
+    // root clean: its spelled grant names nothing that exists to hide a
+    // secret. Discovery planning uses the stricter evidence mode above.
+    let mut legacy_budget = SECRET_SCAN_MAX_ENTRIES;
+    let legacy = carved_grant_paths(&missing, &mut legacy_budget, None).unwrap();
+    assert!(legacy.unscanned.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn permission_denied_child_is_unscanned_and_siblings_still_scan() {
+    if crate::fspriv::running_as_root() {
+        crate::testutil::skip_unless_required("permission bits are not enforced for root");
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let denied = root.join("denied");
+    std::fs::create_dir(&denied).unwrap();
+    std::fs::write(root.join("readable.txt"), b"payload").unwrap();
+    std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0)).unwrap();
+    let scan = {
+        let mut budget = SECRET_SCAN_MAX_ENTRIES;
+        carved_grant_paths_for_discovery(&root, &mut budget, None)
+    };
+    std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let discovery = scan.unwrap();
+    assert!(discovery.unscanned.contains(&denied));
+    assert!(discovery.files.contains(&root.join("readable.txt")));
+}
+
+#[cfg(windows)]
+#[test]
+fn permission_denied_child_is_unscanned_and_siblings_still_scan() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let denied = root.join("denied");
+    std::fs::create_dir(&denied).unwrap();
+    std::fs::write(root.join("readable.txt"), b"payload").unwrap();
+    crate::testutil::set_dacl_from_sddl(&denied, "D:P(D;;GR;;;WD)(A;;FA;;;WD)");
+    let scan = {
+        let mut budget = SECRET_SCAN_MAX_ENTRIES;
+        carved_grant_paths_for_discovery(&root, &mut budget, None)
+    };
+    crate::testutil::set_dacl_from_sddl(&denied, "D:P(A;OICI;FA;;;WD)");
+    let discovery = scan.unwrap();
+    assert!(discovery.unscanned.contains(&denied));
+    assert!(discovery.files.contains(&root.join("readable.txt")));
+}
+
+#[cfg(windows)]
+#[test]
+fn permission_denied_discovery_root_is_unscanned_not_fatal() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    std::fs::write(root.join("payload.txt"), b"payload").unwrap();
+    crate::testutil::set_dacl_from_sddl(&root, "D:P(D;;GR;;;WD)(A;;FA;;;WD)");
+    let scan = {
+        let mut budget = SECRET_SCAN_MAX_ENTRIES;
+        carved_grant_paths_for_discovery(&root, &mut budget, None)
+    };
+    crate::testutil::set_dacl_from_sddl(&root, "D:P(A;OICI;FA;;;WD)");
+    let discovery = scan.unwrap();
+    assert!(discovery.unscanned.contains(&root));
+    assert!(discovery.files.is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+fn permission_denied_preserved_root_grant_does_not_survive() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    std::fs::write(root.join("payload.txt"), b"payload").unwrap();
+    crate::testutil::set_dacl_from_sddl(&root, "D:P(D;;GR;;;WD)(A;;FA;;;WD)");
+
+    let mut policy = crate::policy::Policy::default();
+    policy.fs.read_only = vec![format!("{}/**", root.display())];
+    let preserve = [root.clone()];
+    let carve = carve_roots_with_limit(
+        &mut policy,
+        std::slice::from_ref(&root),
+        &preserve,
+        None,
+        100,
+    );
+    crate::testutil::set_dacl_from_sddl(&root, "D:P(A;OICI;FA;;;WD)");
+    carve.unwrap();
+    assert!(
+        !policy
+            .fs
+            .read_only
+            .iter()
+            .any(|grant| grant_names_dir(grant, &root)),
+        "a root the scan could not enumerate must not keep recursive access: {:?}",
+        policy.fs.read_only
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn incomplete_scan_does_not_keep_a_preserved_recursive_grant() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let denied = root.join("denied");
+    std::fs::create_dir(&denied).unwrap();
+    let payload = root.join("payload.txt");
+    std::fs::write(&payload, b"payload").unwrap();
+    crate::testutil::set_dacl_from_sddl(&denied, "D:P(D;;GR;;;WD)(A;;FA;;;WD)");
+
+    let mut policy = crate::policy::Policy::default();
+    policy.fs.read_only = vec![format!("{}/**", root.display())];
+    let preserve = [root.clone()];
+    let carve = carve_roots_with_limit(
+        &mut policy,
+        std::slice::from_ref(&root),
+        &preserve,
+        None,
+        100,
+    );
+    crate::testutil::set_dacl_from_sddl(&denied, "D:P(A;OICI;FA;;;WD)");
+    carve.unwrap();
+    assert!(
+        !policy
+            .fs
+            .read_only
+            .iter()
+            .any(|grant| grant_names_dir(grant, &root)),
+        "an incomplete scan must not leave the recursive grant behind: {:?}",
+        policy.fs.read_only
+    );
+    assert!(
+        policy
+            .fs
+            .read_only
+            .contains(&payload.to_string_lossy().into_owned()),
+        "readable siblings must remain exact grants: {:?}",
+        policy.fs.read_only
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn unwritable_descendant_seals_ancestor_collapse_candidates() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let pkg = root.join("pkg");
+    let protected = pkg.join("protected");
+    let lib = root.join("lib");
+    std::fs::create_dir_all(&protected).unwrap();
+    std::fs::create_dir(&lib).unwrap();
+    for n in 0..8 {
+        std::fs::write(pkg.join(format!("payload_{n}.py")), b"x = 1").unwrap();
+    }
+    for n in 0..6 {
+        std::fs::write(lib.join(format!("mod_{n}.py")), b"x = 1").unwrap();
+    }
+    crate::testutil::set_dacl_from_sddl(&protected, "D:P(D;;WD;;;OW)(A;;FA;;;WD)");
+
+    let mut policy = crate::policy::Policy::default();
+    policy.fs.read_only = vec![format!("{}/**", root.display())];
+    let grants =
+        carve_roots_with_limit(&mut policy, std::slice::from_ref(&root), &[], None, 13).unwrap();
+    assert!(grants.collapsed.contains(&lib));
+    for sealed in [&root, &pkg, &protected] {
+        assert!(
+            !grants.collapsed.contains(sealed),
+            "an unwritable descendant must seal its collapse ancestors: {sealed:?} in {:?}",
+            grants.collapsed
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn secret_elsewhere_does_not_prevent_safe_collapse_or_fallback_evidence() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let lib = root.join("lib");
+    std::fs::create_dir(&lib).unwrap();
+    std::fs::write(root.join(".env"), b"KEY=x").unwrap();
+    let file_count = SECRET_CARVE_MAX_GRANTS + 1;
+    for n in 0..file_count {
+        std::fs::write(lib.join(format!("payload_{n}.py")), b"x = 1").unwrap();
+    }
+    let mut policy = crate::policy::Policy::default();
+    policy.fs.read_only = vec![format!("{}/**", root.display())];
+    let grants =
+        carve_roots_with_limit(&mut policy, std::slice::from_ref(&root), &[], None, 64).unwrap();
+    assert!(grants.collapsed.contains(&lib));
+    assert!(!grants.collapsed.contains(&root));
+    let (files, directories) = grants.collapsed_exact.get(&lib).unwrap();
+    assert_eq!(files.len(), file_count);
+    assert!(files.contains(&lib.join("payload_0.py")));
+    assert!(directories.contains(&lib));
+    let env = root.join(".env").to_string_lossy().into_owned();
+    assert!(
+        policy
+            .fs
+            .read_only
+            .iter()
+            .all(|grant| !crate::policy::validator::covers_or_same(grant, &env)),
+        "the reserved secret must not be granted: {:?}",
+        policy.fs.read_only
+    );
 }

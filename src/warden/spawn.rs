@@ -786,6 +786,46 @@ impl Warden {
                     .map_err(|e| ("sandbox-exec helper validation failed", e))?;
                 let tmpdir = macos_sandbox::create_private_tmpdir()
                     .map_err(|e| ("private tmpdir creation failed", e))?;
+                if let Some(scopes) = opts.discovery_grants.as_ref() {
+                    for collapsed in &scopes.collapsed {
+                        let result = (|| -> Result<(), WardenError> {
+                            let expected =
+                                scopes.collapsed_identities.get(collapsed).ok_or_else(|| {
+                                    WardenError::sandbox_setup(
+                                        crate::error::SandboxStage::Prepare,
+                                        format!(
+                                            "collapsed discovery scan identity missing for '{}'",
+                                            collapsed.display()
+                                        ),
+                                    )
+                                })?;
+                            let (file, current) = crate::fspriv::open_dir_pinned(collapsed)
+                                .map_err(|e| {
+                                    WardenError::sandbox_setup(
+                                        crate::error::SandboxStage::Prepare,
+                                        format!(
+                                            "open collapsed discovery tree '{}': {e}",
+                                            collapsed.display()
+                                        ),
+                                    )
+                                })?;
+                            drop(file);
+                            if &current != expected {
+                                return Err(WardenError::sandbox_setup(
+                                    crate::error::SandboxStage::Prepare,
+                                    format!(
+                                        "collapsed discovery tree '{}' changed before launch",
+                                        collapsed.display()
+                                    ),
+                                ));
+                            }
+                            Ok(())
+                        })();
+                        if let Err(e) = result {
+                            return Err(("collapsed discovery identity validation failed", e));
+                        }
+                    }
+                }
                 let (sbpl, mut grants) = macos_sandbox::sbpl_profile_for_spawn(
                     &self.policy,
                     tmpdir.path().to_string_lossy().as_ref(),

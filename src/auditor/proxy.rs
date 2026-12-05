@@ -38,6 +38,11 @@ where
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
+    if audit_logger.is_failed() {
+        return Err(AuditorError::AuditUnavailable(
+            "audit writer failed before the relay started".into(),
+        ));
+    }
     // Cancellation signal shared between S2C and C2S to immediately abort session
     let (abort_tx, abort_rx) = tokio::sync::watch::channel(false);
 

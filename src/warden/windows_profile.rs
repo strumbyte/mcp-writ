@@ -538,7 +538,7 @@ fn write_dacl_with_optional_propagation_impl(
         // restores the root rather than leaving the inheritance-resynced
         // intermediate DACL behind.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        unsafe {
+        let propagated = unsafe {
             SetSecurityInfo(
                 handle,
                 SE_FILE_OBJECT,
@@ -549,7 +549,22 @@ fn write_dacl_with_optional_propagation_impl(
                 None,
             )
             .ok()
-            .map_err(|e| format!("SetSecurityInfo propagation: {e}"))?;
+        };
+        if let Err(e) = propagated {
+            let error = format!("SetSecurityInfo propagation: {e}");
+            // Propagation is not transactional: an error can surface after
+            // the root DACL was already rewritten. Restore the pre-operation
+            // root object-locally before cleanup has a chance to preserve the
+            // intermediate state.
+            if let Some(rollback_dacl) = rollback_dacl {
+                return Err(match write_object_dacl(handle, rollback_dacl, state) {
+                    Ok(()) => format!("{error}; pre-propagation DACL restored"),
+                    Err(rollback) => {
+                        format!("{error}; pre-propagation DACL rollback also failed: {rollback}")
+                    }
+                });
+            }
+            return Err(error);
         }
     }
     let corrective = if fail_corrective {
@@ -1020,11 +1035,11 @@ fn walk_tree_objects_impl(
         let md = file.metadata().map_err(|e| e.to_string())?;
         visit(&path, &file)?;
         if md.is_dir() && md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
-            let directory = open_tree_directory(
-                path,
-                &file,
-                open_verification_entry_with_access(dir, &name, true, required_access),
-            )?;
+            let opened = open_verification_entry_with_access(dir, &name, true, required_access);
+            let directory = match opened {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                opened => open_tree_directory(path, &file, opened)?,
+            };
             if directory
                 .1
                 .metadata()
@@ -1120,6 +1135,21 @@ fn read_inheritance_barrier(path: &Path, file: &std::fs::File) -> Result<StoredD
 /// Fail a collapsed recursive grant before mutation when a descendant's
 /// DACL shape makes inheritance either ineffective or irreversible.
 fn ensure_collapsed_tree_inheritance_is_sound(root_file: &std::fs::File) -> Result<(), String> {
+    // The walk visits descendants only. Validate the root's DACL here as
+    // well so read-only preflight fails before mutation for a NULL/absent
+    // root; SE_DACL_PROTECTED on the root itself is not a propagation
+    // barrier and remains permitted. The write path repeats its own root
+    // DACL check after preflight, so a later change still fails closed.
+    let root_path = crate::fspriv::real_path_of(root_file).map_err(|e| e.to_string())?;
+    let root = read_stored_dacl(HANDLE(root_file.as_raw_handle() as _))
+        .map_err(|e| format!("read stored DACL of {}: {e}", root_path.display()))?;
+    if root.dacl.is_null() {
+        let kind = if root.present { "NULL" } else { "absent" };
+        return Err(format!(
+            "{} has a {kind} DACL; inheritable propagation would replace it irreversibly",
+            root_path.display()
+        ));
+    }
     walk_tree_objects(root_file, |path, file| {
         read_inheritance_barrier(path, file).map(|_| ())
     })
@@ -1169,6 +1199,8 @@ fn verify_collapsed_tree_propagation(root_file: &std::fs::File, sid: PSID) -> Re
 /// - Loopback exemption for HTTP transport
 /// - Process spawning with SECURITY_CAPABILITIES
 /// - Cleanup via `DeleteAppContainerProfile` + `FreeSid` on Drop
+pub(super) const MAX_RETAINED_GRANT_RESOURCES: usize = 32_768;
+
 pub struct AppContainerSandbox {
     /// Unique profile name (used for identification and cleanup).
     profile_name: String,
@@ -1199,6 +1231,9 @@ pub struct AppContainerSandbox {
     /// actual launch token. Only the root handle is retained; descendants are
     /// re-opened read-only/execute-only during the pre-resume tree walk.
     collapsed_access: Vec<CollapsedAccess>,
+    collapsed_access_results: Vec<Option<Result<(), String>>>,
+    collapsed_scan_identities: std::collections::HashMap<PathBuf, crate::fspriv::FileIdentity>,
+    collapsed_identity_validation: bool,
     runtime_image: Option<std::fs::File>,
 }
 
@@ -1274,6 +1309,15 @@ struct CollapsedAccess {
 impl CollapsedAccess {
     /// Called only on the dedicated thread impersonating the launch token.
     fn verify(&self) -> Result<(), String> {
+        let checked = open_verification_directory_with_access(&self.path, self.required)
+            .map_err(|e| format!("open directory {}: {e}", self.path.display()))?;
+        if acl_object_identity(&checked) != acl_object_identity(&self.file) {
+            return Err(format!(
+                "collapsed discovery grant '{}' changed before launch",
+                self.path.display()
+            ));
+        }
+        drop(checked);
         verify_tree_access(&self.file, self.required)
     }
 }
@@ -1378,6 +1422,9 @@ impl AppContainerSandbox {
             grant_indices: Default::default(),
             existing_access: Vec::new(),
             collapsed_access: Vec::new(),
+            collapsed_access_results: Vec::new(),
+            collapsed_scan_identities: std::collections::HashMap::new(),
+            collapsed_identity_validation: false,
             runtime_image: None,
         })
     }
@@ -1433,6 +1480,18 @@ impl AppContainerSandbox {
         .map(|_| ())
     }
 
+    /// Install the scan-time identities produced by discovery planning.
+    /// Production discovery always supplies them; direct profile tests that
+    /// do not use discovery leave the map empty and keep their standalone
+    /// fixture behavior.
+    pub(super) fn set_collapsed_scan_identities(
+        &mut self,
+        identities: std::collections::HashMap<PathBuf, crate::fspriv::FileIdentity>,
+    ) {
+        self.collapsed_scan_identities = identities;
+        self.collapsed_identity_validation = true;
+    }
+
     pub(super) fn grant_carved_file(
         &mut self,
         path: &Path,
@@ -1465,13 +1524,27 @@ impl AppContainerSandbox {
         )
     }
 
+    /// Read-only collapsed-tree eligibility check. This returns before ACL
+    /// copies, registration, locking, or the first write, so an error here
+    /// is known to leave the object's ACL state untouched.
+    pub(super) fn preflight_collapsed_directory(&mut self, path: &Path) -> Result<(), WardenError> {
+        self.grant_access_impl(
+            path,
+            GENERIC_READ | GENERIC_EXECUTE,
+            GrantTarget::CollapsedDirectory,
+            false,
+            true,
+        )
+        .map(|_| ())
+    }
+
     fn grant_access(
         &mut self,
         path: &Path,
         access_mask: u32,
         target: GrantTarget,
     ) -> Result<bool, WardenError> {
-        self.grant_access_impl(path, access_mask, target, false)
+        self.grant_access_impl(path, access_mask, target, false, false)
     }
 
     #[cfg(test)]
@@ -1481,7 +1554,7 @@ impl AppContainerSandbox {
         access_mask: u32,
         target: GrantTarget,
     ) -> Result<bool, WardenError> {
-        self.grant_access_impl(path, access_mask, target, true)
+        self.grant_access_impl(path, access_mask, target, true, false)
     }
 
     fn grant_access_impl(
@@ -1490,6 +1563,7 @@ impl AppContainerSandbox {
         access_mask: u32,
         target: GrantTarget,
         fail_corrective_write: bool,
+        preflight_only: bool,
     ) -> Result<bool, WardenError> {
         let path_str = path.to_str().ok_or_else(|| {
             WardenError::sandbox_setup(SandboxStage::Policy, "Invalid path encoding")
@@ -1593,6 +1667,7 @@ impl AppContainerSandbox {
                 GrantTarget::CarvedFile { executable: false } => GENERIC_READ,
                 _ => access_mask,
             };
+            self.ensure_retained_grant_capacity(1, "the existing-access check")?;
             self.existing_access.push(ExistingAccess {
                 path: path.to_owned(),
                 file,
@@ -1607,6 +1682,24 @@ impl AppContainerSandbox {
                 format!("GetFileInformationByHandle for '{path_str}' failed"),
             )
         })?;
+        if matches!(target, GrantTarget::CollapsedDirectory) && self.collapsed_identity_validation {
+            let Some(expected) = self.collapsed_scan_identities.get(path) else {
+                return Err(WardenError::sandbox_setup(
+                    SandboxStage::Apply,
+                    format!("ACL grant for '{path_str}': collapsed scan identity missing"),
+                ));
+            };
+            let expected = crate::fspriv::FileIdentity {
+                device: expected.device,
+                index: expected.index,
+            };
+            if identity != (expected.device, expected.index) {
+                return Err(WardenError::sandbox_setup(
+                    SandboxStage::Apply,
+                    format!("ACL grant for '{path_str}': object changed since discovery"),
+                ));
+            }
+        }
         if matches!(target, GrantTarget::CollapsedDirectory) {
             // Discovery records only the secret-free path sets, not ACL
             // inheritance state; protected-ness and NULL-ness must be read
@@ -1622,6 +1715,9 @@ impl AppContainerSandbox {
                     format!("ACL grant for '{path_str}': recursive tree preflight: {e}"),
                 )
             })?;
+            if preflight_only {
+                return Ok(true);
+            }
         }
         let handle = HANDLE(file.as_raw_handle() as _);
         let _acl_op = lock_acl_with_timeout(ACL_LOCK_WAIT_TIMEOUT_MS).map_err(|e| {
@@ -1684,10 +1780,34 @@ impl AppContainerSandbox {
             ));
         }
 
-        // Track the object before mutating it. If propagation succeeds but the
-        // corrective root write fails, teardown still owns the partial grant.
-        // Registering a never-written object is harmless because revoke is
-        // trustee-scoped and therefore a no-op when the SID is absent.
+        // Append this profile's ACE without reordering the pre-existing
+        // DACL. Inheritable grants use Windows' propagation pass for the
+        // descendant copies, then the corrective object-local write in
+        // `write_dacl_with_optional_propagation` restores this root DACL.
+        // Keep a second copy of the pre-operation DACL only for the failure
+        // path: if propagation succeeds and that corrective write fails, the
+        // root must not keep Windows' inheritance-resynced intermediate DACL.
+        let build_acl = || -> Result<(Vec<usize>, Option<Vec<usize>>), String> {
+            let ace = access_allowed_ace_bytes(self.container_sid, access_mask, inheritance)?;
+            let acl = ordered_acl_copy(stored.dacl, None, Some(&ace))?;
+            let rollback = if inherit_children {
+                Some(ordered_acl_copy(stored.dacl, None, None)?)
+            } else {
+                None
+            };
+            Ok((acl, rollback))
+        };
+        let (mut acl, mut rollback) = build_acl().map_err(|e| {
+            WardenError::sandbox_setup(
+                SandboxStage::Apply,
+                format!("ACL grant for '{path_str}': {e}"),
+            )
+        })?;
+
+        // Track the object only once every ACL copy needed for the write and
+        // rollback exists. Registration still precedes the first DACL write:
+        // if propagation succeeds but the corrective root write fails,
+        // teardown owns the partial grant.
         let grant_index = match self.grant_indices.entry(identity) {
             std::collections::hash_map::Entry::Occupied(index) => {
                 let index = *index.get();
@@ -1695,6 +1815,22 @@ impl AppContainerSandbox {
                 index
             }
             std::collections::hash_map::Entry::Vacant(index) => {
+                if self
+                    .granted_objects
+                    .len()
+                    .saturating_add(self.existing_access.len())
+                    .saturating_add(self.collapsed_access.len())
+                    .saturating_add(usize::from(self.runtime_image.is_some()))
+                    .saturating_add(1)
+                    > MAX_RETAINED_GRANT_RESOURCES
+                {
+                    return Err(WardenError::sandbox_setup(
+                        SandboxStage::Apply,
+                        format!(
+                            "ACL grant for '{path_str}' exceeds the per-launch retained-grant resource bound of {MAX_RETAINED_GRANT_RESOURCES}"
+                        ),
+                    ));
+                }
                 let grant_index = self.granted_objects.len();
                 index.insert(grant_index);
                 self.granted_objects.push(GrantedObject {
@@ -1707,46 +1843,32 @@ impl AppContainerSandbox {
             }
         };
 
-        // Append this profile's ACE without reordering the pre-existing
-        // DACL. Inheritable grants use Windows' propagation pass for the
-        // descendant copies, then the corrective object-local write in
-        // `write_dacl_with_optional_propagation` restores this root DACL.
-        // Keep a second copy of the pre-operation DACL only for the failure
-        // path: if propagation succeeds and that corrective write fails, the
-        // root must not keep Windows' inheritance-resynced intermediate DACL.
-        let applied = access_allowed_ace_bytes(self.container_sid, access_mask, inheritance)
-            .and_then(|ace| {
-                let mut acl = ordered_acl_copy(stored.dacl, None, Some(&ace))?;
-                let mut rollback = if inherit_children {
-                    Some(ordered_acl_copy(stored.dacl, None, None)?)
-                } else {
-                    None
-                };
-                write_dacl_with_optional_propagation_impl(
-                    handle,
-                    acl.as_mut_ptr() as *mut ACL,
-                    stored.state,
-                    inherit_children,
-                    rollback.as_mut().map(|acl| acl.as_mut_ptr() as *mut ACL),
-                    fail_corrective_write,
-                )
-            });
-        applied.map_err(|e| {
+        write_dacl_with_optional_propagation_impl(
+            handle,
+            acl.as_mut_ptr() as *mut ACL,
+            stored.state,
+            inherit_children,
+            rollback.as_mut().map(|acl| acl.as_mut_ptr() as *mut ACL),
+            fail_corrective_write,
+        )
+        .map_err(|e| {
             WardenError::sandbox_setup(
                 SandboxStage::Apply,
                 format!("ACL grant for '{path_str}': {e}"),
             )
         })?;
+        // The mutex serializes the read/modify/write operation itself. Do
+        // not hold it through the postflight tree walk: verification is
+        // read-only and external ACL editors are outside the mutex domain
+        // either way, while a large collapsed tree could otherwise block an
+        // unrelated launch past its lock-wait budget.
+        drop(_acl_op);
         if matches!(target, GrantTarget::CollapsedDirectory) {
             // The preflight read live ACL state because discovery records no
             // protected/NULL shape. This postflight is the coverage proof for
             // the same reason: a collapsed tree is large by construction, but
             // propagation itself is already one full tree walk and correctness
-            // cannot be traded for a verified-looking partial grant. Keeping
-            // this inside the ACL mutex gives the proof a consistent view of
-            // mcp-writ's own propagation operations; it still cannot exclude
-            // external ACL editors, which the teardown-side verification also
-            // treats as outside the serializable domain.
+            // cannot be traded for a verified-looking partial grant.
             verify_collapsed_tree_propagation(
                 &self.granted_objects[grant_index].file,
                 self.container_sid,
@@ -1774,6 +1896,7 @@ impl AppContainerSandbox {
                         ),
                     )
                 })?;
+            self.ensure_retained_grant_capacity(1, "the recursive access check")?;
             self.collapsed_access.push(CollapsedAccess {
                 path: path.to_owned(),
                 file,
@@ -1794,6 +1917,9 @@ impl AppContainerSandbox {
     pub(super) fn bind_runtime_image(&mut self, path: &Path) -> Result<(), WardenError> {
         use std::os::windows::fs::OpenOptionsExt;
         use windows::Win32::Storage::FileSystem::FILE_EXECUTE;
+        if self.runtime_image.is_none() {
+            self.ensure_retained_grant_capacity(1, "pinning the runtime image")?;
+        }
         self.runtime_image = Some(
             std::fs::OpenOptions::new()
                 .access_mode(FILE_EXECUTE.0 | FILE_READ_ATTRIBUTES)
@@ -1809,12 +1935,48 @@ impl AppContainerSandbox {
         Ok(())
     }
 
+    fn ensure_retained_grant_capacity(
+        &self,
+        additional: usize,
+        what: &str,
+    ) -> Result<(), WardenError> {
+        if self
+            .retained_grant_resource_count()
+            .saturating_add(additional)
+            > MAX_RETAINED_GRANT_RESOURCES
+        {
+            return Err(WardenError::sandbox_setup(
+                SandboxStage::Apply,
+                format!(
+                    "{what} exceeds the per-launch retained-grant resource bound of {MAX_RETAINED_GRANT_RESOURCES}"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Conservative upper bound on kernel handles/check state retained by
+    /// this launch for filesystem grants. Exact discovery fallback can be
+    /// large by construction, so callers check this before applying more.
+    pub(super) fn retained_grant_resource_count(&self) -> usize {
+        self.granted_objects.len()
+            + self.existing_access.len()
+            + self.collapsed_access.len()
+            + usize::from(self.runtime_image.is_some())
+    }
+
     pub(super) fn existing_access_results(
         &self,
     ) -> impl Iterator<Item = Option<&Result<(), String>>> {
         self.existing_access
             .iter()
             .map(|target| target.checked.as_ref())
+    }
+
+    pub(super) fn collapsed_access_results(
+        &self,
+    ) -> impl Iterator<Item = Option<&Result<(), String>>> {
+        self.collapsed_access_results.iter().map(Option::as_ref)
     }
 
     /// Use the actual launch token (including LPAC and capabilities) to
@@ -1843,6 +2005,7 @@ impl AppContainerSandbox {
         if targets.is_empty() && collapsed.is_empty() {
             return Ok(());
         }
+        let mut collapsed_results = vec![None; collapsed.len()];
         let error = |detail| WardenError::sandbox_setup(SandboxStage::Apply, detail);
         let mut token = HANDLE::default();
         // SAFETY: process is the suspended child, and the owned handle closes
@@ -1853,7 +2016,8 @@ impl AppContainerSandbox {
                 .map_err(|e| error(format!("open suspended AppContainer token: {e}")))?;
             OwnedHandle::from_raw_handle(token.0)
         };
-        std::thread::scope(|scope| {
+        let result_slots = &mut collapsed_results;
+        let outcome = std::thread::scope(|scope| {
             let worker = std::thread::Builder::new()
                 .spawn_scoped(scope, move || {
                     // SAFETY: only this fresh thread impersonates. Its termination
@@ -1867,13 +2031,15 @@ impl AppContainerSandbox {
                             Some(result.as_ref().map(|_| ()).map_err(ToString::to_string));
                         result?;
                     }
-                    for target in &collapsed {
-                        target.verify().map_err(|e| {
-                            error(format!(
+                    for (target, checked) in collapsed.iter().zip(result_slots.iter_mut()) {
+                        let result = target.verify().map_err(|e| {
+                            format!(
                                 "collapsed recursive access check for '{}': {e}",
                                 target.path.display()
-                            ))
-                        })?;
+                            )
+                        });
+                        *checked = Some(result.clone());
+                        result.map_err(error)?;
                     }
                     Ok(())
                 })
@@ -1881,7 +2047,9 @@ impl AppContainerSandbox {
             worker
                 .join()
                 .map_err(|_| error("AppContainer access check stopped".to_owned()))?
-        })
+        });
+        self.collapsed_access_results = collapsed_results;
+        outcome
     }
 
     pub(super) fn delete_profile(&mut self) -> Result<(), String> {

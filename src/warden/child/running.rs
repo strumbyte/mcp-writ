@@ -170,12 +170,20 @@ pub enum NaturalExit {
 /// wait has seen the leader's own exit — before it ends the descendants that
 /// may still hold the workload's stdout. A caller racing the wait against
 /// the relay reads it to tell "the workload exited and the relay closed as
-/// the exit was being handled" from "the relay closed first".
+/// the exit was being handled" from "the relay closed first". The flag stays
+/// set after a successful exit, so every child requires its own fresh
+/// `ExitObserved`.
 #[derive(Default)]
 pub struct ExitObserved {
     seen: std::sync::atomic::AtomicBool,
     /// Cuts the wait's pause between two exit probes short.
     probe: tokio::sync::Notify,
+    /// Test-only control that keeps the fallback timer pending so a wake
+    /// test can distinguish the pidfd/SIGCHLD branch from timed polling.
+    #[cfg(all(test, unix))]
+    hold_timed_probes: std::sync::atomic::AtomicBool,
+    #[cfg(all(test, unix))]
+    probe_wait_started: tokio::sync::Notify,
 }
 
 impl ExitObserved {
@@ -194,10 +202,34 @@ impl ExitObserved {
         self.probe.notify_one();
     }
 
+    /// Keep this instance's fallback poll timer pending. Tests use an
+    /// outer timeout as the failure bound; a wake-specific assertion must
+    /// not be able to pass through the timed probe it is measuring.
+    #[cfg(all(test, unix))]
+    pub(crate) fn hold_timed_probes(&self) {
+        self.hold_timed_probes
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Completes once this instance has entered a held probe wait.
+    #[cfg(all(test, unix))]
+    pub(crate) async fn probe_wait_started(&self) {
+        self.probe_wait_started.notified().await;
+    }
+
     /// The pause between two exit probes: `delay`, or until
     /// [`Self::request_probe`] — a request made before the pause counts.
     #[cfg(unix)]
     pub(crate) async fn next_probe(&self, delay: std::time::Duration) {
+        #[cfg(test)]
+        if self
+            .hold_timed_probes
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.probe_wait_started.notify_one();
+            self.probe.notified().await;
+            return;
+        }
         let _ = tokio::time::timeout(delay, self.probe.notified()).await;
     }
 }
@@ -498,12 +530,23 @@ impl RunningChild {
     pub(crate) fn leader_exit_probe(&self) -> impl Fn() -> bool + Send + use<> {
         #[cfg(unix)]
         let pid = if self.reaped { None } else { self.id() };
+        #[cfg(windows)]
+        let windows_child = match &self.inner {
+            RunningChildInner::Windows(child) => Some(std::sync::Arc::clone(child)),
+            _ => None,
+        };
         move || {
             #[cfg(unix)]
             {
                 pid.is_some_and(|pid| matches!(pid_exited_unreaped(pid), Ok(true)))
             }
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            {
+                windows_child
+                    .as_ref()
+                    .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))))
+            }
+            #[cfg(not(any(unix, windows)))]
             {
                 false
             }
@@ -739,7 +782,9 @@ impl RunningChild {
     /// against the relay. `exit_observed` is set once the leader's own exit
     /// has been seen, which is before the teardown below it: ending the
     /// descendants closes the workload's stdout, so the relay can finish
-    /// while this future is still collecting them.
+    /// while this future is still collecting them. Because the flag remains
+    /// set after that first successful exit, callers must pass a fresh
+    /// `ExitObserved` for every child rather than reuse one across launches.
     pub async fn wait_for_natural_exit_observing(
         &mut self,
         exit_observed: &ExitObserved,

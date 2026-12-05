@@ -550,8 +550,12 @@ fn discovery_collapsed_directory_grants_recursive_read_access() {
     std::fs::write(&outside, b"outside").unwrap();
     let mut policy = Policy::default();
     policy.fs.read_only = vec![collapsed.to_str().unwrap().to_owned()];
+    let (_pinned, identity) = crate::fspriv::open_dir_pinned(&collapsed).unwrap();
     let mut scopes = crate::warden::DiscoveryGrants::default();
     scopes.collapsed.insert(collapsed.clone());
+    scopes
+        .collapsed_identities
+        .insert(collapsed.clone(), identity);
     let build = create_landlock_ruleset_for_launch(&policy, Some(&scopes)).unwrap();
     // Apply only to this fresh thread; the test thread retains cleanup access.
     // Reading the nested file proves the collapsed grant carries the full
@@ -569,6 +573,28 @@ fn discovery_collapsed_directory_grants_recursive_read_access() {
 }
 
 #[test]
+fn discovery_collapsed_directory_requires_scan_identity() {
+    if kernel_abi() < 4 {
+        crate::testutil::skip_unless_required("Landlock ABI 4 is unavailable");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let collapsed = tmp.path().canonicalize().unwrap().join("collapsed");
+    std::fs::create_dir(&collapsed).unwrap();
+    let mut policy = Policy::default();
+    policy.fs.read_only = vec![collapsed.to_str().unwrap().to_owned()];
+    let mut scopes = crate::warden::DiscoveryGrants::default();
+    scopes.collapsed.insert(collapsed.clone());
+    let err = create_landlock_ruleset_for_launch(&policy, Some(&scopes))
+        .err()
+        .expect("a collapsed grant without its scan identity must fail closed");
+    assert!(
+        err.to_string().contains("identity missing"),
+        "the failure must name the missing identity: {err}"
+    );
+}
+
+#[test]
 fn discovery_collapsed_directory_rejects_repointed_scan_path() {
     if kernel_abi() < 4 {
         crate::testutil::skip_unless_required("Landlock ABI 4 is unavailable");
@@ -580,12 +606,16 @@ fn discovery_collapsed_directory_rejects_repointed_scan_path() {
     let attacker = root.join("attacker");
     std::fs::create_dir(&scanned).unwrap();
     std::fs::create_dir(&attacker).unwrap();
+    let (_pinned, identity) = crate::fspriv::open_dir_pinned(&scanned).unwrap();
     std::fs::remove_dir(&scanned).unwrap();
     std::os::unix::fs::symlink(&attacker, &scanned).unwrap();
     let mut policy = Policy::default();
     policy.fs.read_only = vec![scanned.to_str().unwrap().to_owned()];
     let mut scopes = crate::warden::DiscoveryGrants::default();
     scopes.collapsed.insert(scanned.clone());
+    scopes
+        .collapsed_identities
+        .insert(scanned.clone(), identity);
     let err = create_landlock_ruleset_for_launch(&policy, Some(&scopes))
         .err()
         .expect("a scanned directory replaced by a symlink must fail closed");
@@ -608,12 +638,16 @@ fn discovery_collapsed_directory_rejects_repointed_intermediate_component() {
     let attacker = root.join("attacker");
     std::fs::create_dir_all(&scanned).unwrap();
     std::fs::create_dir_all(attacker.join("tree")).unwrap();
+    let (_pinned, identity) = crate::fspriv::open_dir_pinned(&scanned).unwrap();
     std::fs::rename(&parent, root.join("scanned-parent")).unwrap();
     std::os::unix::fs::symlink(&attacker, &parent).unwrap();
     let mut policy = Policy::default();
     policy.fs.read_only = vec![scanned.to_str().unwrap().to_owned()];
     let mut scopes = crate::warden::DiscoveryGrants::default();
     scopes.collapsed.insert(scanned.clone());
+    scopes
+        .collapsed_identities
+        .insert(scanned.clone(), identity);
     let err = create_landlock_ruleset_for_launch(&policy, Some(&scopes))
         .err()
         .expect("an intermediate-component swap must fail closed");

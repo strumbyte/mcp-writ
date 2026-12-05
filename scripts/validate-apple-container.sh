@@ -95,6 +95,18 @@ case "$min_free_kb" in
         fail "MCP_WRIT_MIN_FREE_KB must be a decimal integer in KiB (e.g. 8388608), got '$min_free_kb'"
         ;;
 esac
+# Strip leading zeroes before any arithmetic or integer comparison: Bash
+# arithmetic otherwise reads a zero-padded decimal as octal. Validate the
+# normalized value against the signed 64-bit range Bash integer operators
+# use before either `-lt` comparison below runs.
+min_free_kb=$(printf '%s' "$min_free_kb" | sed 's/^0*//')
+[ -n "$min_free_kb" ] || min_free_kb=0
+max_bash_int=9223372036854775807
+if [ "${#min_free_kb}" -gt "${#max_bash_int}" ] || {
+    [ "${#min_free_kb}" -eq "${#max_bash_int}" ] && [[ "$min_free_kb" > "$max_bash_int" ]];
+}; then
+    fail "MCP_WRIT_MIN_FREE_KB must fit the signed 64-bit integer range used by Bash comparisons, got '$min_free_kb'"
+fi
 target_dir=$(cargo metadata --locked --no-deps --format-version 1 2>/dev/null \
     | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
 low_space=false

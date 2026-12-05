@@ -126,12 +126,22 @@ namespace McpWrit.Ci {
                     throw new InvalidOperationException("Refusing to replace a null DACL");
                 var bytes = new byte[GetSecurityDescriptorLength(access.descriptor)];
                 Marshal.Copy(access.descriptor, bytes, 0, bytes.Length);
-                if (directory) bytes = ReadStoredDescriptor(access.handle);
-                if (directory) access.directoryBefore = new RawSecurityDescriptor(bytes, 0);
+                RawSecurityDescriptor stored = null;
+                if (directory) {
+                    bytes = ReadStoredDescriptor(access.handle);
+                    stored = new RawSecurityDescriptor(bytes, 0);
+                    access.directoryBefore = stored;
+                }
                 byte[] acl;
                 if (directory) {
                     // Keep existing ACEs byte-for-byte, including inheritance.
-                    var raw = new RawSecurityDescriptor(bytes, 0).DiscretionaryAcl;
+                    var storedAcl = stored.DiscretionaryAcl;
+                    if (storedAcl == null)
+                        throw new InvalidOperationException("Refusing to rewrite a null directory DACL");
+                    var aclBytes = new byte[storedAcl.BinaryLength];
+                    storedAcl.GetBinaryForm(aclBytes, 0);
+                    // Mutate a copy: `stored` is the restore image.
+                    var raw = new RawAcl(aclBytes, 0);
                     int index = 0;
                     while (index < raw.Count && (raw[index].AceFlags & AceFlags.Inherited) == 0)
                         index++;

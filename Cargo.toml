@@ -99,6 +99,10 @@ unicode-normalization = "0.1.25"
 # the URL host grammar so variant spellings cannot evade a host rule.
 # The price is the ICU4X data crates it pulls in transitively.
 idna = "1.1.0"
+# Capability-relative directory handles keep discovery scans pinned to the
+# directory object being enumerated instead of re-resolving every descendant
+# by path while a hostile tree is renamed underneath the scan.
+cap-std = "4.0.2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.189"

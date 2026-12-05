@@ -1,6 +1,23 @@
 use super::*;
 use crate::policy::default_policy;
 
+fn rule_grants_op_on_path(sbpl: &str, op: &str, path: &str) -> bool {
+    let target = format!("(subpath \"{path}\")");
+    sbpl.lines().any(|line| {
+        let Some(rest) = line.strip_prefix("(allow ") else {
+            return false;
+        };
+        let filter_start = rest.find('(').unwrap_or(rest.len());
+        rest[..filter_start].split_whitespace().any(|candidate| {
+            if let Some(prefix) = op.strip_suffix('*') {
+                candidate.starts_with(prefix)
+            } else {
+                candidate == op
+            }
+        }) && line.contains(&target)
+    })
+}
+
 // ---------------------------------------------------------------
 // extract_port
 // ---------------------------------------------------------------
@@ -464,15 +481,40 @@ fn test_collapsed_tree_exec_maps_only_the_code_root_intersection() {
     )
     .unwrap();
     assert!(
-        sbpl.contains("(allow file-read* (subpath \"/opt/scanned\"))"),
-        "the collapsed tree keeps its recursive read: {sbpl}"
+        sbpl.contains(
+            "(allow file-read* (require-all (subpath \"/opt/scanned\") (vnode-type REGULAR-FILE)))"
+        ),
+        "the collapsed tree keeps regular-file reads without naming other vnode types: {sbpl}"
+    );
+    assert!(
+        sbpl.contains(
+            "(allow file-read* (require-all (subpath \"/opt/scanned\") (vnode-type DIRECTORY)))"
+        ),
+        "the collapsed tree keeps directory listings: {sbpl}"
+    );
+    let collapsed_read_rules: Vec<&str> = sbpl
+        .lines()
+        .filter(|line| rule_grants_op_on_path(line, "file-read*", "/opt/scanned"))
+        .collect();
+    assert_eq!(
+        collapsed_read_rules.len(),
+        2,
+        "the collapsed tree must use exactly the two vnode-filtered recursive read rules: {sbpl}"
+    );
+    assert!(
+        collapsed_read_rules.iter().all(|line| {
+            line.contains("(require-all")
+                && (line.contains("(vnode-type REGULAR-FILE)")
+                    || line.contains("(vnode-type DIRECTORY)"))
+        }),
+        "every recursive read allowance for the collapsed root must carry a vnode-type restriction: {sbpl}"
     );
     assert!(
         sbpl.contains("(allow file-map-executable (subpath \"/opt/scanned/lib\"))"),
         "the intersection is the exec-mapped scope: {sbpl}"
     );
     assert!(
-        !sbpl.contains("file-map-executable (subpath \"/opt/scanned\")"),
+        !rule_grants_op_on_path(&sbpl, "file-map-executable", "/opt/scanned"),
         "the whole tree must not become executable-mapped: {sbpl}"
     );
 
@@ -481,6 +523,10 @@ fn test_collapsed_tree_exec_maps_only_the_code_root_intersection() {
     let mut discovery = super::super::DiscoveryGrants::default();
     discovery
         .collapsed
+        .insert(PathBuf::from("/opt/scanned/lib"));
+    discovery.directories.insert(PathBuf::from("/opt/scanned"));
+    discovery
+        .directories
         .insert(PathBuf::from("/opt/scanned/lib"));
     policy.fs.read_only = vec!["/opt/scanned/lib".to_string()];
     let maps = [PathBuf::from("/opt/scanned")];
@@ -495,6 +541,14 @@ fn test_collapsed_tree_exec_maps_only_the_code_root_intersection() {
     assert!(
         sbpl.contains("(allow file-map-executable (subpath \"/opt/scanned/lib\"))"),
         "a tree inside the code root keeps full-subtree mapping: {sbpl}"
+    );
+    assert!(
+        !rule_grants_op_on_path(&sbpl, "file-map-executable", "/opt/scanned"),
+        "the broader code root must not gain executable-map access by any rule shape: {sbpl}"
+    );
+    assert!(
+        !rule_grants_op_on_path(&sbpl, "file-read*", "/opt/scanned"),
+        "the broader code root must not gain recursive read access by any rule shape: {sbpl}"
     );
 }
 
