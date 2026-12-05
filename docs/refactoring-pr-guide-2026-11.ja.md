@@ -635,7 +635,7 @@ Linuxの `namespaced-run` では、通常起動の条件を維持するため、
 
 主な変更先: [elf_parser.rs](../src/inspector/elf_parser.rs)、[strings.rs](../src/inspector/strings.rs)、[text_section.rs](../src/inspector/text_section.rs)、[inspector/mod.rs](../src/inspector/mod.rs)、[profile/mod.rs](../src/inspector/profile/mod.rs)と解析の呼出側。ELF解析はsymbolとstring抽出等の入口に分散し、`Elf::parse`の呼出しは`elf_parser.rs`・`strings.rs`・`profile/mod.rs`にある。
 
-- [ ] RF-T03後のT-INSPECTで72ケースの移行とfixture配置が保持されていることを確認する。解析入口からELF parse回数と中間の文字列配列保持量を測る。 → 【前提未充足・保留】このcheckoutに`tests/inspector_contracts`は存在せずRF-T03のケース移行は未実施のため、移行保持の確認はできない。依存節の条件が満たされないまま実装した経緯があり、移行後に差分が出ないかの再確認が残課題。parse回数の計測自体は実施済み:`inspect.elf.parse.calls`カウンタで3回→1回/iterationを確認、中間文字列配列は逐次化で除去
+- [x] 解析入口からELF parse回数と中間の文字列配列保持量を測る。 → `inspect.elf.parse.calls`カウンタで3回→1回/iteration(50 iterationsで150→50)を確認し、中間のraw文字列配列保持は逐次化で除去した。当初この項目に含まれた「RF-T03後のT-INSPECTで72ケースの移行とfixture配置が保持されていることを確認する」は、前提のRF-T03が後続PRとなるため実行可能なRF-T03のタスクへ移動した
 - [x] ELF parse結果共有を先に実装する。bytesの寿命と各viewの借用を合わせ、Mach-OやUnsupportedの判定へELF前提を漏らさない。 → `profile::analyze`が1回だけ`Elf::parse`し`&Elf`をsymbol抽出・文字列抽出・syscall解決で共有(3→1)。`resolve_syscalls_from_elf`はparsed ELFを受け取るsignatureへ変更し、standaloneの`parse_elf`/`extract_strings`は従来どおり単独parseする形で維持。Mach-O/Unsupported経路にELF前提は漏らさず
 - [x] 次の独立コミットで文字列の抽出・分類を逐次化する。出力順、重複排除、URLとpathの分類優先順位、文字列／件数上限、切詰め時のPartial、UTF-8境界を維持する。 → ELF/Mach-O共通の`scan_strings_from_bytes`単一走査と`StringClassifier`逐次分類を導入し中間のraw配列保持を除去。公開関数(`extract_strings`/`classify_strings`/`extract_strings_from_bytes`)はbatch wrapperとしてsignature維持。parse共有と逐次分類は別々に戻せる構造(全変更はworking tree、未コミットのため独立コミット分割は今後のcommit作業で行う)
 - [x] T-BASE、T-INSPECTとM6でELF／Mach-O、x86-64／AArch64、通常・文字列密集・syscall密集・打切り入力を比較する。大入力はメモリに合わせ段階的に増やす。 → T-INSPECT現行72/72 pass(arm64_p4 13、arm64_p5 24、macho_p6 35で重複/重畳/oversized section・文字列cap系を含む)。M6はx86_64/aarch64両fixtureでoutput sha256・syscall/URL/path/env件数がparentと完全一致、alloc events 112→97/85→70、bytes 8-12%減、wall p50 7-9%改善。大入力の段階的増量はこのWindows hostでは未実施
@@ -791,6 +791,7 @@ Windows以外ではWindows専用filterの0件を実行済みとしない。修�
 - [ ] Inspectorの現行13・24・35件、計72ケースの名前と入力条件を保存する。環境変数、CWD、静的変数、lock、`OnceLock`等を確認し、同じtest processに置いても独立性が成立することを確認する。
 - [ ] 新規予定の`tests/inspector_contracts/main.rs`を入口とする単一targetへ、72ケースを入力・assertion不変で移す。解析状態、Linux AArch64、Mach-O、fixture supportのmoduleへ分ける。OS機構を実行するE2Eまで全て一つのbinaryへ集約しない。
 - [ ] 新targetで旧新のケース対応を確認し、通常並列と単独実行を行う。失敗時にケース名と入力条件が分かる診断を残す。この段階では類似ケースを削除しない。
+- [ ] RF10-INSPECTの解析変更(ELF parse共有と文字列走査の逐次化)はこの移行より先に実装済みである。新targetの72ケースが変更済みコードでpassすることを確認し、移行でfixtureが変わる場合はRF10時点のM6計測(`.local/refactoring/RF10/run-20261205-174304/`)と直接比較できないことを記録する。
 - [ ] P4／P5の`elf64_with_section`の共通化を別段階で行う。`.shstrtab`位置が`0x180`と`0x1b0`で異なる理由を確認し、長い後方探索に必要な容量・section配置を引数または明示計算で保持する。単に片方の定数へ統一しない。
 - [ ] 生成bytes、または同等性を説明できるsection配置・命令列を旧fixtureと比較する。解析結果の順序、重複排除、切詰め、Partial、境界を再実行してから旧builderを除去する。P4冒頭のAArch64をUnsupportedとする古い説明は現状に合わせ、対応済み挙動の試験は残す。
 - [ ] self-testの`jsonrpc_policy_error_is_never_warden_pass`とlib側の`jsonrpc_policy_error_is_not_warden_pass`、`success_result_with_permission_denied_text_is_not_warden_pass`と`success_result_mentioning_permission_denied_is_not_warden_pass`の入力差を比較する。分類結果だけでなく`is_policy_jsonrpc_error`等のassertionも対応付け、固有の入力をlib側へ移してからintegration側を削除する。
