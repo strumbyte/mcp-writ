@@ -103,17 +103,38 @@ pub(crate) fn os_controls(
                 Some("default-deny: no network capabilities are granted".to_string()),
             )
         } else {
-            control(
-                "os.net.outbound",
-                ControlLayer::Os,
-                "appcontainer capabilities",
-                ControlState::Planned,
-                Some(
-                    "internetClient + privateNetworkClientServer (all-or-none; \
-                     per-destination rules stay RPC-layer)"
-                        .to_string(),
-                ),
-            )
+            if policy.network.inbound.allow_listen {
+                control(
+                    "os.net.outbound",
+                    ControlLayer::Os,
+                    "appcontainer capabilities",
+                    ControlState::Planned,
+                    Some(
+                        "internetClient + privateNetworkClientServer (all-or-none; \
+                         per-destination rules stay RPC-layer)"
+                            .to_string(),
+                    ),
+                )
+            } else {
+                // spawn_sandboxed refuses this combination with a PolicyCheck
+                // error: without a client-only private-network capability or
+                // an independent ingress filter, unrestricted egress with
+                // inbound.listen=false is not expressible. The plan must not
+                // present it as launchable.
+                control(
+                    "os.net.outbound",
+                    ControlLayer::Os,
+                    "appcontainer capabilities",
+                    ControlState::NotApplied,
+                    Some(
+                        "unrestricted egress with inbound.allow_listen=false is not \
+                         expressible on Windows AppContainer — the launch refuses; \
+                         use deny-all egress, allow inbound explicitly, or select \
+                         another isolation mechanism"
+                            .to_string(),
+                    ),
+                )
+            }
         },
         if !policy.network.inbound.allow_listen {
             control(
@@ -124,14 +145,18 @@ pub(crate) fn os_controls(
                 Some("no inbound listen requested".to_string()),
             )
         } else if policy.network.outbound.deny_all_others {
+            // The runtime refuses this shape before profile creation: a
+            // capability-less listener is necessarily loopback-only, and the
+            // client-outbound LoopbackExempt -a cannot prove server-inbound
+            // reachability without opening egress the policy denies.
             control(
                 "os.net.inbound",
                 ControlLayer::Os,
                 "appcontainer capabilities",
                 ControlState::NotApplied,
                 Some(
-                    "inbound requires internet capabilities that outbound \
-                     deny-all withholds"
+                    "capability-less localhost listen is not expressible with a \
+                     direction-correct verified mechanism — the launch refuses"
                         .to_string(),
                 ),
             )
@@ -145,10 +170,10 @@ pub(crate) fn os_controls(
             )
         },
         if matches!(policy.transport.type_, TransportType::Http) {
-            // A deliberate isolation *opening*: HTTP transport needs
-            // loopback to the container, so the exemption is a mandatory
-            // pipeline stage and gets its own control — an unconfirmed
-            // exemption must not hide inside the capability grants.
+            // A deliberate isolation *opening*: HTTP transport needs loopback
+            // to the container, so the exemption is a mandatory pipeline stage
+            // and gets its own control — an unconfirmed exemption must not hide
+            // inside the capability grants.
             control(
                 "os.net.loopback",
                 ControlLayer::Os,
@@ -156,13 +181,28 @@ pub(crate) fn os_controls(
                 ControlState::Planned,
                 Some("HTTP transport requires loopback to the container".to_string()),
             )
+        } else if policy.network.outbound.deny_all_others && policy.network.inbound.allow_listen {
+            control(
+                "os.net.loopback",
+                ControlLayer::Os,
+                "CheckNetIsolation loopback exemption",
+                ControlState::NotApplied,
+                Some(
+                    "no direction-correct server-inbound loopback exemption is \
+                     available for a capability-less listener — the launch refuses"
+                        .to_string(),
+                ),
+            )
         } else {
             control(
                 "os.net.loopback",
                 ControlLayer::Os,
                 "CheckNetIsolation loopback exemption",
                 ControlState::NotApplicable,
-                Some("no HTTP transport; loopback stays denied".to_string()),
+                Some(
+                    "no HTTP transport or loopback-only listener; loopback stays denied"
+                        .to_string(),
+                ),
             )
         },
         control(
@@ -483,17 +523,64 @@ fn windows_success_observation(
                 Some(reason),
             )
         }
-        "os.net.inbound" => observation(
-            c.id,
-            ControlState::Verified,
-            ObservationBasis::MechanismResult,
-            ControlPhase::Spawn,
-            Some(
-                "internetClientServer capability SID is in the container \
-                 token"
-                    .to_string(),
-            ),
-        ),
+        "os.net.inbound" => {
+            let capability_applied = grants.iter().any(|g| {
+                matches!(&g.subject, GrantSubject::Capability { name }
+                    if name == "internetClientServer")
+                    && g.state == ControlState::Verified
+            });
+            if capability_applied {
+                observation(
+                    c.id,
+                    ControlState::Verified,
+                    ObservationBasis::MechanismResult,
+                    ControlPhase::Spawn,
+                    Some(
+                        "internetClientServer capability SID is in the container token".to_string(),
+                    ),
+                )
+            } else {
+                let exempt = grants.iter().find(|g| {
+                    matches!(&g.subject, GrantSubject::Rule { kind, .. }
+                        if *kind == "loopback_exemption")
+                });
+                match exempt.map(|g| g.state) {
+                    Some(ControlState::Verified) => observation(
+                        c.id,
+                        ControlState::Verified,
+                        ObservationBasis::MechanismResult,
+                        ControlPhase::Spawn,
+                        Some(
+                            "loopback exemption applied for the localhost listener; \
+                             no network capability SID was granted"
+                                .to_string(),
+                        ),
+                    ),
+                    Some(ControlState::Unknown) => observation(
+                        c.id,
+                        ControlState::Unknown,
+                        ObservationBasis::MechanismResult,
+                        ControlPhase::Spawn,
+                        Some(
+                            "capability-less inbound listen depends on the loopback \
+                             exemption, which was not confirmed"
+                                .to_string(),
+                        ),
+                    ),
+                    _ => observation(
+                        c.id,
+                        ControlState::Unknown,
+                        ObservationBasis::NotObserved,
+                        ControlPhase::Spawn,
+                        Some(
+                            "neither an internetClientServer capability nor a \
+                             confirmed loopback exemption was recorded"
+                                .to_string(),
+                        ),
+                    ),
+                }
+            }
+        }
         "os.net.loopback" => {
             let exempt = grants.iter().find(|g| {
                 matches!(&g.subject, GrantSubject::Rule { kind, .. }

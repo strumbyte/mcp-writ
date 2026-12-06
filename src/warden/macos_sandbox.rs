@@ -206,6 +206,13 @@ pub(crate) fn sbpl_read_literal_rule(escaped: &str) -> String {
     format!("(allow file-read* (literal \"{escaped}\"))\n")
 }
 
+/// `(allow file-read* file-map-executable (literal "<escaped>"))` — the
+/// launch symlink leaf itself: exec'ing a venv interpreter through its
+/// selected spelling reads and maps the link before resolution.
+pub(crate) fn sbpl_launch_link_rule(escaped: &str) -> String {
+    format!("(allow file-read* file-map-executable (literal \"{escaped}\"))\n")
+}
+
 /// `(allow file-read-metadata (literal "<escaped>"))` — traversal metadata on
 /// one ancestor of a granted path.
 pub(crate) fn sbpl_metadata_literal_rule(escaped: &str) -> String {
@@ -637,11 +644,23 @@ pub(crate) fn code_map_dirs(exe: &Path, argv: &[String]) -> Vec<PathBuf> {
         if seen.len() >= MAX_DEP_FILES {
             break;
         }
-        let canon = file.canonicalize().unwrap_or(file);
+        let canon = file.canonicalize().unwrap_or_else(|_| file.clone());
+        // The spelling is evidence too: venv/toolchain symlink locations are
+        // how interpreters locate their prefix, while the canonical object
+        // drives the Mach-O dependency walk below. Collect it BEFORE the
+        // seen check — a second spelling of an already-walked canonical file
+        // needs no further read or analysis, but its own package root (a
+        // different venv or symlinked libdir reaching the same object) is
+        // still evidence the first spelling never carried.
+        if let Some(root) = code_root_for(&file, payload) {
+            roots.insert(root);
+        }
         if !seen.insert((canon.clone(), payload)) {
             continue;
         }
-        if let Some(root) = code_root_for(&canon, payload) {
+        if canon != file
+            && let Some(root) = code_root_for(&canon, payload)
+        {
             roots.insert(root);
         }
         if depth >= MAX_DEP_DEPTH {
@@ -1100,18 +1119,18 @@ pub(super) fn sbpl_profile_for_spawn(
             (path.into_owned(), canon)
         })
         .collect();
-    let mut carved_roots = Vec::new();
+    let mut carved_roots: Vec<PathBuf> = Vec::new();
     if let Some(scopes) = discovery {
         for dir in &scopes.directories {
             if dir.parent().is_none_or(|p| !scopes.directories.contains(p)) {
-                carved_roots.push(dir.to_str().ok_or_else(|| {
-                    WardenError::sandbox_setup(
-                        SandboxStage::Policy,
-                        "non-UTF-8 discovery directory",
-                    )
-                })?);
+                carved_roots.push(dir.clone());
             }
         }
+        // Unscanned evidence carries no discovery grant, but it must still
+        // narrow a broader derived code root: without the exclusion that
+        // runtime grant would reintroduce recursive reads the scan never
+        // proved secret-free.
+        carved_roots.extend(scopes.unscanned.iter().cloned());
     }
 
     // --- Policy: read-only paths ---
@@ -1196,6 +1215,88 @@ pub(super) fn sbpl_profile_for_spawn(
     }
 
     if let Some(discovery) = discovery {
+        // Exact-file grants are literal paths in a declarative profile: a
+        // replacement symlink planted after scan time would carry the grant
+        // to whatever it points at — potentially a denied secret. Seatbelt
+        // cannot express no-follow, so enforcement re-validates the scan's
+        // object-type proof as close to launch as this layer gets and fails
+        // closed on any replacement. The residual post-check swap window is
+        // the same boundary every path-based sandbox rule carries.
+        for file in &discovery.files {
+            let md = std::fs::symlink_metadata(file).map_err(|e| {
+                WardenError::sandbox_setup(
+                    SandboxStage::Apply,
+                    format!(
+                        "exact discovery file '{}' {}: {e}",
+                        file.display(),
+                        if e.kind() == std::io::ErrorKind::NotFound {
+                            "vanished before launch"
+                        } else {
+                            "could not be revalidated before launch"
+                        }
+                    ),
+                )
+            })?;
+            if !md.is_file() || md.file_type().is_symlink() {
+                return Err(WardenError::sandbox_setup(
+                    SandboxStage::Apply,
+                    format!(
+                        "exact discovery file '{}' changed type since the scan; refusing to carry its grant",
+                        file.display()
+                    ),
+                ));
+            }
+            // The final-component check alone is insufficient: scan paths are
+            // canonical, so an ancestor replaced by a symlink since the scan
+            // would carry the literal rule to a file outside the scanned tree
+            // (Seatbelt resolves symlinks when matching). Canonicalizing must
+            // reproduce the recorded spelling exactly — a divergence means
+            // the ancestry changed and the grant must not launch.
+            match std::fs::canonicalize(file) {
+                Ok(canonical) if canonical == *file => {}
+                Ok(canonical) => {
+                    return Err(WardenError::sandbox_setup(
+                        SandboxStage::Apply,
+                        format!(
+                            "exact discovery file '{}' resolves to '{}' since the scan; refusing to carry its grant",
+                            file.display(),
+                            canonical.display()
+                        ),
+                    ));
+                }
+                Err(e) => {
+                    return Err(WardenError::sandbox_setup(
+                        SandboxStage::Apply,
+                        format!(
+                            "exact discovery file '{}' cannot be revalidated: {e}",
+                            file.display()
+                        ),
+                    ));
+                }
+            }
+        }
+        for link in &discovery.launch_links {
+            let path = link.to_str().ok_or_else(|| {
+                WardenError::sandbox_setup(SandboxStage::Policy, "non-UTF-8 launch link")
+            })?;
+            let escaped = escape_sbpl_path(path)?;
+            p.push_str(&sbpl_launch_link_rule(&escaped));
+            fs_grant(
+                &mut grants,
+                path,
+                FsAccess::Execute,
+                GrantOrigin::Runtime,
+                Some("selected executable symlink leaf"),
+            );
+            // Do not queue the leaf itself for the generic symlink walk:
+            // that pass would emit a plainer file-read* rule later, and SBPL's
+            // last-match semantics would strip the executable-map permission
+            // this launch rule just granted. Its parent still feeds ancestor
+            // metadata derivation.
+            if let Some(parent) = link.parent().and_then(|p| p.to_str()) {
+                walk_inputs.push(parent.to_owned());
+            }
+        }
         for dir in &discovery.directories {
             let path = dir.to_str().ok_or_else(|| {
                 WardenError::sandbox_setup(SandboxStage::Policy, "non-UTF-8 discovery directory")
@@ -1279,8 +1380,11 @@ pub(super) fn sbpl_profile_for_spawn(
         let mut exclusions: Vec<String> = Vec::new();
         for root in carved_roots
             .iter()
-            .filter(|root| Path::new(root).starts_with(&canon))
+            .filter(|root| root.as_path().starts_with(&canon))
         {
+            let root = root.to_str().ok_or_else(|| {
+                WardenError::sandbox_setup(SandboxStage::Policy, "non-UTF-8 discovery exclusion")
+            })?;
             exclusions.push(escape_sbpl_path(root)?);
         }
         p.push_str(&sbpl_exec_read_rule(&escaped, &exclusions));

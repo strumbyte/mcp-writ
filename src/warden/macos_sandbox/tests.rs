@@ -629,6 +629,67 @@ fn test_collapsed_tree_exec_maps_only_the_code_root_intersection() {
 }
 
 #[test]
+fn test_unscanned_discovery_evidence_narrows_derived_exec_roots() {
+    // An unscanned path carries no discovery grant, but a broader runtime
+    // code root must not reintroduce recursive reads over evidence the scan
+    // never proved secret-free.
+    let policy = crate::policy::Policy::default();
+    let mut discovery = super::super::DiscoveryGrants::default();
+    discovery
+        .unscanned
+        .insert(PathBuf::from("/opt/runtime/blocked"));
+    let maps = [PathBuf::from("/opt/runtime")];
+    let (sbpl, _) = sbpl_profile_for_spawn(
+        &policy,
+        "/private/tmp/mcp-writ-unused",
+        EgressProfile::Native,
+        &maps,
+        Some(&discovery),
+    )
+    .unwrap();
+    assert!(
+        sbpl.contains(
+            "(allow file-read* file-map-executable (require-all (subpath \"/opt/runtime\") (require-not (subpath \"/opt/runtime/blocked\"))))"
+        ),
+        "the derived code root must exclude the unscanned subtree: {sbpl}"
+    );
+    // No independent rule may re-grant what the exclusion carved out —
+    // the narrowing is only as strong as the absence of every other
+    // positive selector covering the unscanned descendants.
+    for op in ["file-read*", "file-map-executable"] {
+        assert!(
+            !rule_grants_op_on_path(&sbpl, op, "/opt/runtime/blocked/nested/evil.dylib"),
+            "{op} must not reach unscanned descendants by any rule: {sbpl}"
+        );
+        assert!(
+            rule_grants_op_on_path(&sbpl, op, "/opt/runtime/scanned/tool.dylib"),
+            "{op} must still reach scanned siblings through the narrowed root: {sbpl}"
+        );
+    }
+
+    let mut discovery = super::super::DiscoveryGrants::default();
+    discovery.unscanned.insert(PathBuf::from("/opt/runtime"));
+    let (sbpl, _) = sbpl_profile_for_spawn(
+        &policy,
+        "/private/tmp/mcp-writ-unused",
+        EgressProfile::Native,
+        &maps,
+        Some(&discovery),
+    )
+    .unwrap();
+    assert!(
+        !rule_grants_op_on_path(&sbpl, "file-map-executable", "/opt/runtime"),
+        "a code root entirely inside unscanned evidence must not be granted: {sbpl}"
+    );
+    for op in ["file-read*", "file-map-executable"] {
+        assert!(
+            !rule_grants_op_on_path(&sbpl, op, "/opt/runtime/lib/deep/x.dylib"),
+            "{op} must not reach any descendant of the unscanned root: {sbpl}"
+        );
+    }
+}
+
+#[test]
 fn test_exec_map_dir_denied_overlap_rejected() {
     // A derived/staged dir that canonicalizes into a denied subtree
     // must not reopen it — the same guard policy paths get.
@@ -1563,7 +1624,18 @@ fn discovery_lists_only_scanned_directories_and_transports_large_profiles_by_fil
 
     let temp = create_private_tmpdir().unwrap();
     let render_tmpdir = "/private/tmp/mcp-writ-profile-fixture";
-    let root = PathBuf::from("/opt/discovery-fixture").join("m".repeat(180));
+    // Exact-file enforcement re-validates the scan's object-type proof at
+    // profile build, so the fixture tree must exist for real. The canonical
+    // base must stay short: 1,500 literal rules repeat it, and a long
+    // per-user tempdir spelling would push the profile past the 640 KiB
+    // seatbelt ceiling this test deliberately approaches.
+    let fixture_temp = tempfile::Builder::new()
+        .prefix("mwtp-")
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    let fixture_base = fixture_temp.path();
+    let root = fixture_base.join("m".repeat(180));
+    std::fs::create_dir(&root).unwrap();
     let mut discovery = super::super::DiscoveryGrants::default();
     discovery.directories.insert(root.clone());
     // The file count keeps the generated profile inside the seatbelt
@@ -1572,6 +1644,7 @@ fn discovery_lists_only_scanned_directories_and_transports_large_profiles_by_fil
     let mut policy = crate::policy::Policy::default();
     for i in 0..1_500 {
         let file = root.join(format!("module_{i:04}.py"));
+        std::fs::write(&file, b"# fixture").unwrap();
         policy.fs.read_only.push(file.to_str().unwrap().to_owned());
         discovery.files.insert(file);
     }
@@ -1596,7 +1669,8 @@ fn discovery_lists_only_scanned_directories_and_transports_large_profiles_by_fil
         root.display()
     )));
     assert!(profile.contains(&format!(
-        "(require-all (subpath \"/opt/discovery-fixture\") (require-not (subpath \"{}\")))",
+        "(require-all (subpath \"{}\") (require-not (subpath \"{}\")))",
+        root.parent().unwrap().display(),
         root.display()
     )));
 

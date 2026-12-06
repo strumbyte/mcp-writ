@@ -1,0 +1,488 @@
+use super::super::access::*;
+use super::super::acl::*;
+use super::super::capabilities::*;
+use super::super::tree::*;
+use super::super::*;
+use super::support::*;
+use crate::policy::default_policy;
+
+#[test]
+fn discovery_checks_existing_permissions_before_resuming_workload() {
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().canonicalize().unwrap();
+    let command = crate::trusted_path::system32_path("cmd.exe").unwrap();
+    for (name, extra_ace, execute, expected) in [
+        ("readable", "(A;;GR;;;AC)", false, true),
+        ("read-only-exec", "(A;;GR;;;AC)", true, false),
+        ("executable", "(A;;GRGX;;;AC)", true, true),
+        ("host-only", "", false, false),
+    ] {
+        let path = root.join(name);
+        std::fs::write(&path, b"dependency").unwrap();
+        // OW removes the owner's implicit WRITE_DAC while retaining
+        // ordinary host access (including DELETE for fixture cleanup).
+        crate::testutil::set_dacl_from_sddl(
+            &path,
+            &format!("D:P(D;;WD;;;OW)(A;;FA;;;WD){extra_ace}"),
+        );
+        let mut sandbox = AppContainerSandbox::new("existing-access").unwrap();
+        sandbox.is_lpac = false;
+        let _ = sandbox.grant_traverse(&root);
+        assert!(!sandbox.grant_carved_file(&path, execute).unwrap());
+        let result = sandbox.spawn(
+            Some(&command),
+            command.to_str().unwrap(),
+            &["/d".into(), "/c".into(), "exit 0".into()],
+            &Default::default(),
+        );
+        if expected {
+            let child = result.map_err(|e| e.to_string()).unwrap();
+            assert!(child.wait().unwrap().success());
+        } else {
+            let err = result.err().expect("host-only dependency must stop launch");
+            assert_eq!(err.stage.label(), "grant-application");
+            assert!(err.to_string().contains(name), "{err}");
+        }
+    }
+}
+
+#[test]
+fn teardown_preserves_unverified_propagation_for_retry() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let branch = root.join("held");
+    std::fs::create_dir(&branch).unwrap();
+    let child = branch.join("child");
+    let mut sandbox = AppContainerSandbox::new("propagation-check").unwrap();
+    sandbox.grant_path(&root, true).unwrap();
+    let grant = &sandbox.granted_objects[0];
+    let sid = owned_sid_bytes(sandbox.container_sid);
+    // The child is created only after the tree grant completed, so its ACE
+    // can only have arrived through automatic inheritance — the path the
+    // retry below actually exercises — rather than through the grant's own
+    // propagation write. Verify that inheritance before opening the
+    // exclusive branch handle that blocks the first revoke.
+    std::fs::write(&child, b"owned fixture").unwrap();
+    assert!(acl_has_sid_bytes(&child, &sid));
+    assert!(verify_propagated_revoke(grant, sandbox.container_sid).is_err());
+    let held = std::fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(&branch)
+        .unwrap();
+    let mut sizes = Vec::new();
+    for _ in 0..4 {
+        let error = sandbox.revoke_filesystem_grants().unwrap_err();
+        assert!(error.contains(branch.to_string_lossy().as_ref()), "{error}");
+        assert!(!acl_has_sid_bytes(&root, &sid));
+        assert_eq!(sandbox.granted_objects.len(), 1);
+        sizes.push(acl_sizes(&sandbox.granted_objects[0].file));
+    }
+    drop(held);
+    assert!(
+        acl_has_sid_bytes(&child, &sid),
+        "exclusive branch did not retain the inherited ACE"
+    );
+    sandbox.revoke_filesystem_grants().unwrap();
+    assert!(!acl_has_sid_bytes(&child, &sid));
+    assert!(sandbox.granted_objects.is_empty());
+    eprintln!("Root ACL (size, bytes in use) over blocked retries: {sizes:?}");
+    assert!(sizes.windows(2).all(|pairs| pairs[0] == pairs[1]));
+}
+
+#[test]
+fn kernel_checks_the_actual_process_image_object() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::FILE_EXECUTE;
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let open_image = |path| {
+        std::fs::OpenOptions::new()
+            .access_mode(FILE_EXECUTE.0)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(path)
+            .unwrap()
+    };
+    let image = open_image(crate::testutil::current_test_exe());
+    let other = open_image(crate::trusted_path::system32_path("cmd.exe").unwrap());
+    // SAFETY: GetCurrentProcess returns a process-lifetime pseudo handle.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let process = unsafe { GetCurrentProcess() };
+    verify_process_image(process, &image).unwrap();
+    assert!(verify_process_image(process, &other).is_err());
+}
+
+#[test]
+fn read_only_runtime_image_requires_execute_before_resume() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let image = root.join("runtime.exe");
+    std::fs::copy(
+        crate::trusted_path::system32_path("cmd.exe").unwrap(),
+        &image,
+    )
+    .unwrap();
+
+    // Positive control: the copied image itself is a valid executable and
+    // the AppContainer launch path can run it while the execute ACE exists.
+    crate::testutil::set_dacl_from_sddl(&image, "D:P(D;;WD;;;OW)(A;;FA;;;WD)(A;;GRGX;;;AC)");
+    let mut control = AppContainerSandbox::new("runtime-image-control").unwrap();
+    control.is_lpac = false;
+    control.grant_traverse(&root).unwrap();
+    assert!(!control.grant_carved_file(&image, true).unwrap());
+    let child = control
+        .spawn(
+            Some(&image),
+            image.to_str().unwrap(),
+            &["/d".into(), "/c".into(), "exit 0".into()],
+            &Default::default(),
+        )
+        .map_err(|e| e.to_string())
+        .expect("execute-capable copied image must launch");
+    assert!(child.wait().unwrap().success());
+    drop(control);
+
+    // A read-only target must stop the launch in the suspended-token access
+    // verifier, not merely in CreateProcess. Keep the launch image itself
+    // execute-capable (the positive control above proves it is a valid
+    // executable) and make a separate copied target the object that lacks
+    // execute. Then an early host/kernel rejection of the fixture cannot be
+    // mistaken for the verifier evidence this test exists to produce.
+    let read_only_target = root.join("read-only-target.exe");
+    std::fs::copy(
+        crate::trusted_path::system32_path("cmd.exe").unwrap(),
+        &read_only_target,
+    )
+    .unwrap();
+    crate::testutil::set_dacl_from_sddl(
+        &read_only_target,
+        "D:P(D;;WD;;;OW)(A;;FA;;;WD)(A;;GR;;;AC)",
+    );
+    let mut sandbox = AppContainerSandbox::new("runtime-image-access").unwrap();
+    sandbox.is_lpac = false;
+    sandbox.grant_traverse(&root).unwrap();
+    assert!(!sandbox.grant_carved_file(&read_only_target, true).unwrap());
+    let error = sandbox
+        .spawn(
+            Some(&image),
+            image.to_str().unwrap(),
+            &["/d".into(), "/c".into(), "exit 0".into()],
+            &Default::default(),
+        )
+        .err()
+        .expect("read-only AppContainer executable target must not resume");
+    eprintln!(
+        "Read-only executable target refused at {}: {error}",
+        error.stage.label()
+    );
+    assert_eq!(
+        error.stage.label(),
+        "grant-application",
+        "the suspended-token access verifier must reject execute access before resume"
+    );
+    assert!(
+        error.to_string().contains("read-only-target.exe"),
+        "verifier failure must name the read-only executable target: {error}"
+    );
+}
+
+#[test]
+fn revoke_cleans_child_moved_out_of_root() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let child = root.join("child");
+    std::fs::create_dir(&child).unwrap();
+    let file = child.join("data");
+    std::fs::write(&file, b"fixture").unwrap();
+    let mut sandbox = AppContainerSandbox::new("moved-child-revoke").unwrap();
+    let sid = owned_sid_bytes(sandbox.container_sid);
+    sandbox.grant_path(&root, true).unwrap();
+    assert!(acl_has_sid_bytes(&file, &sid));
+    // Move the child out of the pinned root on the same volume. A revoke
+    // that only walks the root's current descendants would retire the grant
+    // while this copy remains — the pins recorded at grant time must follow
+    // the move and clean it.
+    let moved = fixture.path().canonicalize().unwrap().join("moved-child");
+    std::fs::rename(&child, &moved).unwrap();
+    let moved_file = moved.join("data");
+    sandbox.revoke_filesystem_grants().unwrap();
+    assert!(
+        !acl_has_sid_bytes(&moved_file, &sid),
+        "moved-out descendant must not retain the grant ACE"
+    );
+    assert!(sandbox.granted_objects.is_empty());
+}
+
+#[test]
+fn overlapping_roots_revoke_before_verifying_inherited_aces() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let nested = root.join("inner");
+    std::fs::create_dir(&nested).unwrap();
+    let file = nested.join("data");
+    std::fs::write(&file, b"fixture").unwrap();
+    let mut sandbox = AppContainerSandbox::new("overlap-revoke").unwrap();
+    let sid = owned_sid_bytes(sandbox.container_sid);
+    sandbox.grant_path(&root, true).unwrap();
+    sandbox.grant_path(&nested, false).unwrap();
+    assert!(acl_has_sid_bytes(&file, &sid));
+    sandbox.revoke_filesystem_grants().unwrap();
+    for path in [&root, &nested, &file] {
+        assert!(!acl_has_sid_bytes(path, &sid));
+    }
+}
+
+#[tokio::test]
+async fn failed_startup_keeps_profile_until_grants_can_be_verified() {
+    let store = tempfile::tempdir().unwrap();
+    if crate::testutil::run_in_isolated_test_process_with_env(
+        "warden::windows_profile::tests::lifecycle::failed_startup_keeps_profile_until_grants_can_be_verified",
+        &[("MCP_WRIT_ACL_RECOVERY_DIR", store.path().as_os_str())],
+    ) {
+        return;
+    }
+    // The recovery store is a unique temporary directory for this isolated
+    // process — the normal per-user store is never touched, and the
+    // temporary directory removes every record on drop.
+    recover_host_appcontainers();
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap().join("granted");
+    std::fs::create_dir(&root).unwrap();
+    let blocked = root.join("unreadable-acl");
+    std::fs::write(&blocked, b"fixture").unwrap();
+    let mut sandbox = AppContainerSandbox::new("startup-retry").unwrap();
+    let package = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
+        .join("Packages")
+        .join(&sandbox.profile_name);
+    assert!(package.is_dir());
+    let sid = owned_sid_bytes(sandbox.container_sid);
+    sandbox.grant_path(&root, true).unwrap();
+    crate::testutil::set_dacl_from_sddl(&blocked, "D:P(D;;RC;;;OW)(A;;FA;;;WD)");
+    let absent = root.join("missing.exe");
+    assert!(
+        sandbox
+            .spawn(
+                Some(&absent),
+                absent.to_str().unwrap(),
+                &[],
+                &Default::default()
+            )
+            .is_err()
+    );
+    drop(sandbox);
+    assert!(package.is_dir(), "profile must survive failed verification");
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(12),
+        crate::warden::cleanup_executor::wait_for_exit_owners(),
+    )
+    .await
+    .expect("bounded ACL exit drain");
+    assert!(outcome.unwrap_err().contains("durably recorded"));
+    assert!(
+        package.is_dir(),
+        "the inaccessible child has not been verified"
+    );
+    let moved = root.with_file_name("renamed");
+    std::fs::rename(&root, &moved).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    recover_host_appcontainers();
+    assert!(
+        package.is_dir(),
+        "recovery must retain the profile while the moved inaccessible child blocks verification"
+    );
+    assert!(
+        acl_has_sid_bytes(&moved, &sid),
+        "the first recovery attempt must not retire the unverifiable moved grant"
+    );
+    std::fs::remove_file(moved.join("unreadable-acl")).unwrap();
+    recover_host_appcontainers();
+    assert!(!package.try_exists().unwrap());
+    assert!(!acl_has_sid_bytes(&moved, &sid));
+}
+
+#[test]
+fn profile_storage_obstruction_can_be_retried_after_release() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let mut sandbox = AppContainerSandbox::new("profile-delete-retry").unwrap();
+    let package = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
+        .join("Packages")
+        .join(&sandbox.profile_name);
+    let name = sandbox.profile_name.clone();
+    let held = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .share_mode(0)
+        .open(package.join("cleanup-fixture.txt"))
+        .unwrap();
+    let first = sandbox.delete_profile();
+    eprintln!(
+        "Profile deletion with storage held: {first:?}, exists={:?}",
+        package.try_exists()
+    );
+    if first.is_err() {
+        assert!(!sandbox.profile_deleted);
+        drop(sandbox);
+        assert!(package.is_dir());
+        drop(held);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while package.try_exists().unwrap() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "profile deletion did not recover"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    } else {
+        drop(held);
+        drop(sandbox);
+        assert!(
+            !package.exists(),
+            "successful deletion left the profile storage behind"
+        );
+    }
+    delete_owned_profile(&name).unwrap();
+}
+
+#[test]
+fn bounded_foreground_wait_keeps_the_blocked_profile_and_its_grant() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut sandbox = AppContainerSandbox::new("profile-foreground-bound").unwrap();
+    let package = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
+        .join("Packages")
+        .join(&sandbox.profile_name);
+    let sid = owned_sid_bytes(sandbox.container_sid);
+    sandbox.grant_path(directory.path(), true).unwrap();
+    let lock = lock_acl_with_timeout(ACL_LOCK_WAIT_TIMEOUT_MS).unwrap();
+    let started = std::time::Instant::now();
+    sandbox
+        .take_profile_owner()
+        .release_or_defer(std::time::Duration::from_millis(40));
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    assert!(package.is_dir());
+    assert!(acl_has_sid_bytes(directory.path(), &sid));
+    drop(lock);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while package.try_exists().unwrap() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    assert!(!acl_has_sid_bytes(directory.path(), &sid));
+}
+
+#[test]
+fn revoke_verifies_directory_while_share_compatible_writer_is_open() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let subdir = root.join("writer");
+    std::fs::create_dir(&subdir).unwrap();
+    let child = subdir.join("data");
+    std::fs::write(&child, b"owned fixture").unwrap();
+    let mut sandbox = AppContainerSandbox::new("verify-writer").unwrap();
+    let sid = owned_sid_bytes(sandbox.container_sid);
+    sandbox.grant_path(&root, true).unwrap();
+    assert!(acl_has_sid_bytes(&child, &sid));
+    let grant = &sandbox.granted_objects[0];
+    let check = GrantedObject {
+        file: grant.file.try_clone().unwrap(),
+        path: grant.path.clone(),
+        identity: grant.identity,
+        propagates: true,
+        propagated: Vec::new(),
+    };
+    let open_writer = |path, access| {
+        std::fs::OpenOptions::new()
+            .access_mode(access)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(path)
+            .unwrap()
+    };
+    let _child_writer = open_writer(&subdir, FILE_WRITE_DATA);
+    sandbox.revoke_filesystem_grants().unwrap();
+    assert!(!acl_has_sid_bytes(&child, &sid));
+    assert!(sandbox.granted_objects.is_empty());
+    // Windows propagation may skip descendants while the root or a
+    // descendant is open for DELETE. The verification cursor can
+    // inspect both handles and must accept the already-clean subtree.
+    let _root_writer = open_writer(&root, FILE_WRITE_DATA | DELETE);
+    let _delete_writer = open_writer(&subdir, FILE_WRITE_DATA | DELETE);
+    verify_propagated_revoke(&check, sandbox.container_sid).unwrap();
+}
+
+#[test]
+fn verifier_directory_handle_allows_other_profiles_to_propagate() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let subdir = root.join("held");
+    std::fs::create_dir(&subdir).unwrap();
+    let file = subdir.join("data");
+    std::fs::write(&file, b"fixture").unwrap();
+    let mut a = AppContainerSandbox::new("verify-share-a").unwrap();
+    let mut b = AppContainerSandbox::new("verify-share-b").unwrap();
+    a.grant_path(&root, true).unwrap();
+    let _held = open_verification_directory_with_access(&subdir, 0).unwrap();
+    b.grant_path(&root, true).unwrap();
+    let sid = owned_sid_bytes(b.container_sid);
+    for path in [&subdir, &file] {
+        assert!(
+            acl_has_sid_bytes(path, &sid),
+            "missing inherited ACE at {}",
+            path.display()
+        );
+    }
+    b.revoke_filesystem_grants().unwrap();
+}
+
+#[tokio::test]
+async fn session_finish_revokes_grants_while_another_handle_owner_exists() {
+    use crate::warden::child::RunningChildInner;
+    use crate::warden::windows_sandbox::{WinSpawnError, spawn_sandboxed};
+    use crate::warden::{RunningChild, SpawnOptions};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().expect("create isolated grant target");
+    let mut policy = default_policy();
+    policy
+        .fs
+        .read_write
+        .push(dir.path().to_string_lossy().into_owned());
+    let child = Arc::new(
+        spawn_sandboxed(
+            &policy,
+            None,
+            "cmd.exe",
+            &["/c".into(), "exit 0".into()],
+            &SpawnOptions::default(),
+            &mut Vec::new(),
+        )
+        .map_err(WinSpawnError::into_warden_error)
+        .expect("spawn sandboxed fixture"),
+    );
+    let sid = owned_sid_bytes(
+        child
+            .sandbox
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .container_sid,
+    );
+    assert!(child.wait().expect("wait for fixture").success());
+    assert!(acl_has_sid_bytes(dir.path(), &sid));
+    let session_child = RunningChild {
+        stdin: None,
+        stdout: None,
+        unotify_listener: None,
+        inner: RunningChildInner::Windows(child.clone()),
+    };
+    session_child
+        .finish_windows_sandbox()
+        .await
+        .expect("release sandbox");
+    assert!(!acl_has_sid_bytes(dir.path(), &sid));
+    assert!(child.sandbox.lock().unwrap().is_none());
+}

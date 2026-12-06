@@ -799,6 +799,17 @@ impl Warden {
                                         ),
                                     )
                                 })?;
+                            crate::fspriv::require_unreplaceable_ancestry(collapsed).map_err(
+                                |e| {
+                                    WardenError::sandbox_setup(
+                                        crate::error::SandboxStage::Prepare,
+                                        format!(
+                                            "collapsed discovery tree '{}' ancestry is replaceable before launch: {e}",
+                                            collapsed.display()
+                                        ),
+                                    )
+                                },
+                            )?;
                             let (file, current) = crate::fspriv::open_dir_pinned(collapsed)
                                 .map_err(|e| {
                                     WardenError::sandbox_setup(

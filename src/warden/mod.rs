@@ -30,6 +30,17 @@ pub struct DiscoveryGrants {
     pub(crate) files: std::collections::HashSet<PathBuf>,
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub(crate) directories: std::collections::BTreeSet<PathBuf>,
+    /// Paths the scan could not prove secret-free. They carry no discovery
+    /// grant themselves, but renderers that narrow broader runtime code roots
+    /// around the carve must still exclude them.
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    pub(crate) unscanned: std::collections::BTreeSet<PathBuf>,
+    /// Symlink leaves the launch itself must traverse. They are not scan
+    /// evidence — the scanner correctly never follows or grants links — but
+    /// exec'ing a venv interpreter through its selected spelling requires
+    /// reading this one leaf. The target still needs its own grant.
+    #[cfg(target_os = "macos")]
+    pub(crate) launch_links: std::collections::BTreeSet<PathBuf>,
     /// Scanned directories the carve collapsed into recursive grants
     /// under budget pressure — each one was proven secret-free down to
     /// its deepest entry, so exact-file semantics is traded for a

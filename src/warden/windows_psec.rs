@@ -527,22 +527,17 @@ pub(super) fn spawn_sandboxed(
     }
     grants_out.extend(grants);
 
-    let mut child =
-        match super::windows_proc::spawn_inner_psec(env.handle(), program, command, args) {
-            Ok(child) => child,
-            Err(e) => {
-                tracing::warn!(
-                    "Warden: PSEC pipeline aborted at the {} stage: {}",
-                    e.stage.label(),
-                    e.source
-                );
-                return Err(e);
-            }
-        };
-    // The env handle must outlive process creation; hand ownership to
-    // the child so it closes after the process handle — never while a
-    // suspended (or running) PSEC child exists.
-    child._psec_env = Some(env);
+    let child = match super::windows_proc::spawn_inner_psec(env, program, command, args) {
+        Ok(child) => child,
+        Err(e) => {
+            tracing::warn!(
+                "Warden: PSEC pipeline aborted at the {} stage: {}",
+                e.stage.label(),
+                e.source
+            );
+            return Err(e);
+        }
+    };
     Ok(child)
 }
 

@@ -80,31 +80,61 @@ pub fn interpreter_from_command(argv0: &str) -> Option<InterpreterKind> {
 /// reporting it anyway would let `plan` certify a launch that `run` can
 /// only fail at spawn.
 pub fn resolve_command_path(argv0: &str) -> io::Result<PathBuf> {
+    resolve_command_path_with_selection(argv0).map(|resolution| resolution.executable)
+}
+
+/// The canonical executable image plus the path spelling PATH/cwd actually
+/// selected. Interpreter layouts key on the selected spelling — a venv
+/// `bin/python` symlink must keep its venv location even though the image
+/// resolves to the base install.
+pub(crate) struct CommandPathResolution {
+    pub(crate) executable: PathBuf,
+    pub(crate) selected: PathBuf,
+}
+
+pub(crate) fn resolve_command_path_with_selection(
+    argv0: &str,
+) -> io::Result<CommandPathResolution> {
     let p = Path::new(argv0);
     if p.is_absolute() || argv0.contains('/') || argv0.contains('\\') {
-        return match std::fs::canonicalize(p) {
-            Ok(c) => Ok(c),
-            Err(e) => {
-                let abs = if p.is_absolute() {
-                    p.to_path_buf()
-                } else {
-                    std::env::current_dir()?.join(p)
-                };
-                match abs.try_exists() {
-                    Ok(true) => Ok(abs),
-                    Ok(false) => Err(io::Error::new(
+        let selected = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(p)
+        };
+        let executable = match std::fs::canonicalize(p) {
+            Ok(c) => c,
+            Err(e) => match selected.try_exists() {
+                Ok(true) => selected.clone(),
+                Ok(false) => {
+                    return Err(io::Error::new(
                         io::ErrorKind::NotFound,
                         format!("command '{argv0}' does not exist"),
-                    )),
-                    // The canonicalize error (symlink loop, permission,
-                    // ...) is usually the more precise cause.
-                    Err(_) => Err(e),
+                    ));
                 }
-            }
+                // The canonicalize error (symlink loop, permission,
+                // ...) is usually the more precise cause.
+                Err(_) => return Err(e),
+            },
         };
+        return Ok(CommandPathResolution {
+            executable,
+            selected,
+        });
     }
     if let Some(found) = search_path(argv0) {
-        return std::fs::canonicalize(&found).or(Ok(found));
+        // A relative PATH entry yields a relative hit. Anchor that hit at
+        // the launch-time cwd without canonicalizing it: later discovery
+        // must keep the symlink/venv spelling PATH selected.
+        let selected = if found.is_absolute() {
+            found
+        } else {
+            std::env::current_dir()?.join(found)
+        };
+        return Ok(CommandPathResolution {
+            executable: std::fs::canonicalize(&selected).unwrap_or_else(|_| selected.clone()),
+            selected,
+        });
     }
     Err(io::Error::new(
         io::ErrorKind::NotFound,

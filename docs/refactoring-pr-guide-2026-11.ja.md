@@ -29,7 +29,7 @@
 ### 0.2 PRを進める単位
 
 - 挙動の修正、性能改善、テストの移動・削除を別PRにする。RF00／RF-T00の関連基準が取れれば、RF01〜RF03は残りの全測定やテスト整理を待たず着手できる。
-- RF05bの前にRF-T01のschema検証、RF09の前にRF-T02、RF10のInspector変更の前にRF-T03のInspector移行を完了する。各節の直接依存も満たす。
+- RF05bの前にRF-T01のschema検証、RF09の前にRF-T02を完了する。RF-T03のInspector移行はRF10-INSPECTの解析変更完了後に実施し、変更済みコードで新targetの72ケースがpassすることが移行の完了条件である。各節の直接依存も満たす。
 - 新しいケースが必要なのは、未検証の保証、新しい失敗経路、今回修正する不具合を捉える場合である。実装の形を写すだけのテストや、全ケースへ同じ故障注入を追加しない。削除時は旧assertionと残存assertionの対応を残す。
 - 追加する型・helper・cacheは担当モジュール内に閉じ、テスト都合で公開APIを拡張しない。標準ライブラリと既存依存を優先し、新規依存やFFIが必要なら[開発方針](development.md)に従って根拠を記録する。
 - 日本語文書はUTF-8・BOMなし・LFで扱う。文字コード問題が疑われるファイルは編集前にバイト単位のバックアップを作り、原文確認なしに本文を再生成しない。PowerShellでの読書きは文字コードを明示し、保存する差分と保存後のencodingを確認する。
@@ -609,7 +609,7 @@ Linuxの `namespaced-run` では、通常起動の条件を維持するため、
 
 ### RF10 小規模な追加改善
 
-直接依存: 各対象のRF00基準。InspectorはRF-T03のケース移行完了後。優先度: D。以下は対象ごとに別PRで扱い、実測効果が不明確なら採用しない。
+直接依存: 各対象のRF00基準。RF10-INSPECTの解析変更はRF-T03のケース移行より先に実施し、移行は変更済みコードで完了条件を確認する。優先度: D。以下は対象ごとに別PRで扱い、実測効果が不明確なら採用しない。
 
 **RF10-CLI: 同期コマンドのruntime構築回避**
 
@@ -782,7 +782,7 @@ Windows以外ではWindows専用filterの0件を実行済みとしない。修�
 
 ### RF-T03 Inspector target・fixtureと純粋なself-test判定の統合
 
-**目的・依存:** RF-T01後に実施する。Inspector部分はRF10の解析変更前に完了する。target移動、fixture共通化、ケース自体の統合は段階を分け、失敗原因を切り分けられる状態を保つ。
+**目的・依存:** RF-T01後に実施する。Inspector部分はRF10-INSPECTの解析変更完了後に移行する。target移動、fixture共通化、ケース自体の統合は段階を分け、失敗原因を切り分けられる状態を保つ。
 
 **主な変更先:** [inspector_arm64_p4.rs](../tests/inspector_arm64_p4.rs)、[inspector_arm64_p5.rs](../tests/inspector_arm64_p5.rs)、[inspector_macho_p6.rs](../tests/inspector_macho_p6.rs)、新規予定の`tests/inspector_contracts/`、[tests/self_test.rs](../tests/self_test.rs)、[self_test_warden.rs](../src/legislator/self_test_warden.rs)、[self_test_auditor.rs](../src/legislator/self_test_auditor.rs)、CI／Platform tests／Linux testsとtest matrix。
 
@@ -791,7 +791,7 @@ Windows以外ではWindows専用filterの0件を実行済みとしない。修�
 - [ ] Inspectorの現行13・24・35件、計72ケースの名前と入力条件を保存する。環境変数、CWD、静的変数、lock、`OnceLock`等を確認し、同じtest processに置いても独立性が成立することを確認する。
 - [ ] 新規予定の`tests/inspector_contracts/main.rs`を入口とする単一targetへ、72ケースを入力・assertion不変で移す。解析状態、Linux AArch64、Mach-O、fixture supportのmoduleへ分ける。OS機構を実行するE2Eまで全て一つのbinaryへ集約しない。
 - [ ] 新targetで旧新のケース対応を確認し、通常並列と単独実行を行う。失敗時にケース名と入力条件が分かる診断を残す。この段階では類似ケースを削除しない。
-- [ ] RF10-INSPECTの解析変更(ELF parse共有と文字列走査の逐次化)はこの移行より先に実装済みである。新targetの72ケースが変更済みコードでpassすることを確認し、移行でfixtureが変わる場合はRF10時点のM6計測(Windows small fixtureは`.local/refactoring/RF10/run-20261205-174304/`、macOSのMach-O・大入力は`.local/refactoring/RF10/run-20261205-221317-macos/`)と直接比較できないことを記録する。
+- [ ] RF10-INSPECTの解析変更(ELF parse共有と文字列走査の逐次化)完了後にこの移行を実施する。新targetの72ケースが変更済みコードでpassすることが移行の完了条件であり、移行でfixtureが変わる場合はRF10時点のM6計測(Windows small fixtureは`.local/refactoring/RF10/run-20261205-174304/`、macOSのMach-O・大入力は`.local/refactoring/RF10/run-20261205-221317-macos/`)と直接比較できないことを記録する。
 - [ ] P4／P5の`elf64_with_section`の共通化を別段階で行う。`.shstrtab`位置が`0x180`と`0x1b0`で異なる理由を確認し、長い後方探索に必要な容量・section配置を引数または明示計算で保持する。単に片方の定数へ統一しない。
 - [ ] 生成bytes、または同等性を説明できるsection配置・命令列を旧fixtureと比較する。解析結果の順序、重複排除、切詰め、Partial、境界を再実行してから旧builderを除去する。P4冒頭のAArch64をUnsupportedとする古い説明は現状に合わせ、対応済み挙動の試験は残す。
 - [ ] self-testの`jsonrpc_policy_error_is_never_warden_pass`とlib側の`jsonrpc_policy_error_is_not_warden_pass`、`success_result_with_permission_denied_text_is_not_warden_pass`と`success_result_mentioning_permission_denied_is_not_warden_pass`の入力差を比較する。分類結果だけでなく`is_policy_jsonrpc_error`等のassertionも対応付け、固有の入力をlib側へ移してからintegration側を削除する。

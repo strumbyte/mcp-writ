@@ -112,6 +112,47 @@ pub(crate) fn defer_windows_cleanup(work: impl FnOnce() + Send + 'static) {
     handle().spawn_blocking(owned_work(work));
 }
 
+/// Register a cleanup owner whose retry waiting is asynchronous. Use this
+/// for loops that repeatedly run a bounded blocking probe: the sleeping
+/// retry state must not occupy one of the blocking threads another
+/// profile's cleanup callback may need.
+///
+/// The owner and the work future ride in one struct whose field order is
+/// the destruction order: the work — which captures the child/process
+/// resources — is always dropped BEFORE the exit owner unregisters, even
+/// when the runtime drops the spawned task without ever polling it (an
+/// unpolled future is dropped where it was captured). Counting down first
+/// could otherwise let the exit drain report completion while the resource
+/// destructor still had cleanup to register.
+#[cfg(windows)]
+pub(crate) fn defer_windows_cleanup_task(
+    work: impl std::future::Future<Output = ()> + Send + 'static,
+) {
+    struct Registered<F> {
+        work: F,
+        _owner: ExitOwner,
+    }
+    impl<F: std::future::Future> std::future::Future for Registered<F> {
+        type Output = F::Output;
+
+        fn poll(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Self::Output> {
+            // SAFETY: `work` is structurally pinned: it is never moved out
+            // of `Self`, and `Self` is not `Unpin`-shifting its fields.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            unsafe { self.map_unchecked_mut(|this| &mut this.work) }.poll(cx)
+        }
+    }
+    impl<F> Unpin for Registered<F> where F: Unpin {}
+    let registered = Registered {
+        work,
+        _owner: ExitOwner::register(),
+    };
+    handle().spawn(registered);
+}
+
 pub(crate) fn prepare() -> std::io::Result<()> {
     prepare_executor(&OWNERS, || {
         // Start the OS thread explicitly: thread::Builder returns resource

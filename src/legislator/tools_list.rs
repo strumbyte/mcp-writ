@@ -613,12 +613,15 @@ async fn spawn_server_sandboxed(
     // image the child execs can never diverge through a re-resolution
     // that observes a different filesystem state (a swapped PATH symlink
     // would otherwise plan one toolchain's roots while spawning another).
-    let resolved = crate::workload::resolve_command_path(&command[0]).map_err(|e| {
-        ToolsListError::ProcessSpawn(io::Error::other(format!(
-            "cannot resolve '{}': {e}",
-            command[0]
-        )))
-    })?;
+    let resolution =
+        crate::workload::resolve_command_path_with_selection(&command[0]).map_err(|e| {
+            ToolsListError::ProcessSpawn(io::Error::other(format!(
+                "cannot resolve '{}': {e}",
+                command[0]
+            )))
+        })?;
+    let resolved = resolution.executable;
+    let selected = resolution.selected;
     let tmp = create_discovery_tmpdir()?;
     // The secret-scan carve is synchronous filesystem traversal — a
     // large command tree would stall the Tokio worker, so the policy
@@ -628,7 +631,16 @@ async fn spawn_server_sandboxed(
         let command = command.to_vec();
         let tmp = tmp.clone();
         let resolved = resolved.clone();
-        move || discovery_policy(&command, &tmp, allow_best_effort_lifetime, Some(&resolved))
+        let selected = selected.clone();
+        move || {
+            discovery_policy(
+                &command,
+                &tmp,
+                allow_best_effort_lifetime,
+                Some(&resolved),
+                Some(&selected),
+            )
+        }
     })
     .await
     {
@@ -682,7 +694,39 @@ async fn spawn_server_sandboxed(
     #[cfg(windows)]
     let program = discovery_image_spelling(resolved);
     #[cfg(not(windows))]
-    let program = resolved;
+    let program = {
+        // PATH resolution deliberately keeps the selected spelling beside the
+        // canonical image. Non-Windows exec must use that spelling itself:
+        // CPython discovers a venv from the executable path, and spelling-only
+        // substitutes such as argv[0]/PYTHONEXECUTABLE do not preserve it for
+        // every supported interpreter build. The spelling is honest only while
+        // it still resolves to the same pinned image: a PATH or venv symlink
+        // swapped after planning must not launch a different interpreter. The
+        // revalidation is the closest user-mode check; the residual swap window
+        // past it is the same boundary every path-based launch carries. The
+        // discovery profile separately admits only the symlink leaves in this
+        // already-validated chain — never their targets wholesale.
+        let recheck = match std::fs::canonicalize(&selected) {
+            Ok(recheck) => recheck,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&tmp);
+                return Err(ToolsListError::ProcessSpawn(io::Error::other(format!(
+                    "selected interpreter '{}' cannot be revalidated before launch: {e}",
+                    selected.display()
+                ))));
+            }
+        };
+        if recheck != resolved {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(ToolsListError::ProcessSpawn(io::Error::other(format!(
+                "selected interpreter '{}' now resolves to '{}' instead of the pinned image '{}'",
+                selected.display(),
+                recheck.display(),
+                resolved.display()
+            ))));
+        }
+        selected
+    };
     match crate::warden::Warden::new(policy)
         .spawn_child_async_exe_with(&program, command, &opts)
         .await
