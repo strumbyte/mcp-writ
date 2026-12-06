@@ -360,7 +360,7 @@ pub(super) fn scan_open_dir(
                 tree,
                 deadline,
             )?;
-        } else if !meta.is_dir() && !cap_is_reparse(&meta) {
+        } else if meta.is_file() && !cap_is_reparse(&meta) {
             tree.files.push(path);
         }
         // Reparse points and links fall through ungranted — their
@@ -631,7 +631,7 @@ pub(super) fn scan_open_dir_windows(
                 deadline,
                 scan_buffer,
             )?;
-        } else {
+        } else if meta.is_file() {
             tree.files.push(path);
         }
     }

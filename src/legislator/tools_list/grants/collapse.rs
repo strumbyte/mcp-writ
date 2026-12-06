@@ -113,9 +113,43 @@ pub(super) fn sealed_collapse_dirs(
             exact_patterns.push(components);
         }
     }
-    let covers = |covering: &[String], covered: &[String]| {
-        covered.len() >= covering.len() && covered[..covering.len()] == covering[..]
-    };
+    #[derive(Default)]
+    struct ExactPrefixNode {
+        children: std::collections::HashMap<String, ExactPrefixNode>,
+        terminal: bool,
+        subtree_terminal: bool,
+    }
+    impl ExactPrefixNode {
+        fn insert(&mut self, components: &[String]) {
+            self.subtree_terminal = true;
+            let Some((first, rest)) = components.split_first() else {
+                self.terminal = true;
+                return;
+            };
+            self.children.entry(first.clone()).or_default().insert(rest);
+        }
+
+        fn overlaps(&self, components: &[String]) -> bool {
+            let mut node = self;
+            if node.terminal {
+                return true;
+            }
+            for component in components {
+                let Some(next) = node.children.get(component) else {
+                    return false;
+                };
+                node = next;
+                if node.terminal {
+                    return true;
+                }
+            }
+            node.subtree_terminal
+        }
+    }
+    let mut exact_index = ExactPrefixNode::default();
+    for pattern in &exact_patterns {
+        exact_index.insert(pattern);
+    }
     let mut sealed = std::collections::HashSet::new();
     #[cfg(windows)]
     for dir in &plan.directories {
@@ -141,9 +175,7 @@ pub(super) fn sealed_collapse_dirs(
         // Compare the folded component form rather than Path::starts_with:
         // Windows scan spellings and canonicalized deny spellings may differ
         // only by case or verbatim prefix shape while naming one tree.
-        if exact_patterns
-            .iter()
-            .any(|blocked| covers(blocked, &candidate) || covers(&candidate, blocked))
+        if exact_index.overlaps(&candidate)
             || glob_patterns
                 .iter()
                 .any(|pattern| glob_pattern_seals_candidate(&candidate, pattern))
@@ -290,6 +322,7 @@ pub(super) fn select_collapses(
             }
         }
     }
+
     let sealed = sealed_collapse_dirs(plan, blocked, deadline)?;
     let mut candidates: Vec<(usize, PathBuf)> = Vec::new();
     for dir in &plan.directories {

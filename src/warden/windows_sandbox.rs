@@ -778,6 +778,35 @@ fn push_aborted_exact_fallback(
 /// the partially constructed launch (suspended process, profile, handles)
 /// was cleaned up under the existing ownership rules — `SpawnCleanup`,
 /// `AppContainerSandbox::drop`, `WindowsChild::drop`.
+pub(crate) fn appcontainer_policy_refusal(policy: &Policy) -> Option<String> {
+    if let Some(deny) = unenforceable_deny(policy) {
+        return Some(format!(
+            "fs.denied_paths entry {deny:?} cannot be enforced by a \
+             regular AppContainer: additive ACL grants cannot \
+             subtract access, and ALL_APPLICATION_PACKAGES ambient \
+             access survives under a non-LPAC token — use LPAC \
+             (MCP_WRIT_WINDOWS_LPAC=1) with no deny/grant overlap, \
+             or --windows-mechanism psec"
+        ));
+    }
+    if !policy.network.outbound.deny_all_others && !policy.network.inbound.allow_listen {
+        return Some(
+            "Windows AppContainer cannot express unrestricted outbound egress with inbound.allow_listen=false: privateNetworkClientServer is bidirectional, no client-only private-network capability exists, and this backend installs no independent ingress deny filter; use deny-all egress, allow inbound explicitly, or select another isolation mechanism".to_string(),
+        );
+    }
+    if matches!(policy.transport.type_, TransportType::Http) {
+        return Some(
+            "Windows AppContainer cannot prove host-reachable server-inbound loopback for HTTP transport: CheckNetIsolation LoopbackExempt -a is client-outbound only and the direction-correct -is mode (a continuously-running helper) is not implemented in this backend; use stdio transport or a mechanism with verified inbound loopback support".to_string(),
+        );
+    }
+    if policy.network.outbound.deny_all_others && policy.network.inbound.allow_listen {
+        return Some(
+            "Windows AppContainer cannot express a capability-less localhost listener directionally: CheckNetIsolation LoopbackExempt -a is client-outbound only and would violate deny-all egress, while server-inbound -is requires a continuously-running helper and its capability-less behavior is host-dependent and unverified in this backend; use a mechanism with directional ingress/loopback support or disable inbound.listen".to_string(),
+        );
+    }
+    None
+}
+
 pub fn spawn_sandboxed(
     policy: &Policy,
     program: Option<&Path>,
@@ -786,78 +815,17 @@ pub fn spawn_sandboxed(
     opts: &SpawnOptions,
     grants_out: &mut Vec<ProcessGrant>,
 ) -> Result<WindowsChild, WinSpawnError> {
-    // A deny the grant model cannot deliver must refuse the launch —
-    // launching would silently run with the denied path still readable.
-    if let Some(deny) = unenforceable_deny(policy) {
+    // A policy shape the grant/capability model cannot deliver must
+    // refuse the launch before creating the profile.
+    if let Some(reason) = appcontainer_policy_refusal(policy) {
         return Err(WinSpawnError {
             stage: WinStage::PolicyCheck,
-            source: WardenError::sandbox_setup(
-                SandboxStage::Policy,
-                format!(
-                    "fs.denied_paths entry {deny:?} cannot be enforced by a \
-                     regular AppContainer: additive ACL grants cannot \
-                     subtract access, and ALL_APPLICATION_PACKAGES ambient \
-                     access survives under a non-LPAC token — use LPAC \
-                     (MCP_WRIT_WINDOWS_LPAC=1) with no deny/grant overlap, \
-                     or --windows-mechanism psec"
-                ),
-            ),
+            source: WardenError::sandbox_setup(SandboxStage::Policy, reason),
         });
     }
 
-    // Windows has no client-only private-network AppContainer capability.
-    // `privateNetworkClientServer` is required for private-network egress but
-    // is bidirectional, and this backend installs no independent ingress deny
-    // filter. When the policy forbids listening, silently carrying that
-    // capability would violate the ingress boundary; silently omitting it
-    // would deny allowed egress. Reject the unexpressible combination before
-    // creating the profile.
-    if !policy.network.outbound.deny_all_others && !policy.network.inbound.allow_listen {
-        return Err(WinSpawnError {
-            stage: WinStage::PolicyCheck,
-            source: WardenError::sandbox_setup(
-                SandboxStage::Policy,
-                "Windows AppContainer cannot express unrestricted outbound egress with inbound.allow_listen=false: privateNetworkClientServer is bidirectional, no client-only private-network capability exists, and this backend installs no independent ingress deny filter; use deny-all egress, allow inbound explicitly, or select another isolation mechanism".to_string(),
-            ),
-        });
-    }
 
-    // HTTP transport means the container is the SERVER of a loopback
-    // connection the host initiates — server-inbound loopback. The only
-    // exemption this backend applies (`LoopbackExempt -a`) is documented as
-    // the client-outbound direction, so applying it can never prove the
-    // listener reachable; the direction-correct `-is` mode is a
-    // continuously-running helper this backend does not implement. Treating
-    // the client exemption as proof would resume a child whose transport
-    // endpoint the host may be unable to reach, so refuse before profile
-    // creation rather than launch an unverifiable server.
-    if matches!(policy.transport.type_, TransportType::Http) {
-        return Err(WinSpawnError {
-            stage: WinStage::PolicyCheck,
-            source: WardenError::sandbox_setup(
-                SandboxStage::Policy,
-                "Windows AppContainer cannot prove host-reachable server-inbound loopback for HTTP transport: CheckNetIsolation LoopbackExempt -a is client-outbound only and the direction-correct -is mode (a continuously-running helper) is not implemented in this backend; use stdio transport or a mechanism with verified inbound loopback support".to_string(),
-            ),
-        });
-    }
 
-    // A capability-less deny-all container has no non-loopback inbound path,
-    // so an allowed listener is necessarily a localhost listener. The only
-    // exemption this backend currently applies (`LoopbackExempt -a`) is
-    // client-outbound: using it here would violate deny-all egress while still
-    // leaving server-inbound unproven. The direction-correct `-is` mode is a
-    // continuously-running helper whose capability-less behavior is host-
-    // dependent and unverified on this backend, so refuse before resuming a
-    // child whose listener could be unreachable.
-    if policy.network.outbound.deny_all_others && policy.network.inbound.allow_listen {
-        return Err(WinSpawnError {
-            stage: WinStage::PolicyCheck,
-            source: WardenError::sandbox_setup(
-                SandboxStage::Policy,
-                "Windows AppContainer cannot express a capability-less localhost listener directionally: CheckNetIsolation LoopbackExempt -a is client-outbound only and would violate deny-all egress, while server-inbound -is requires a continuously-running helper and its capability-less behavior is host-dependent and unverified in this backend; use a mechanism with directional ingress/loopback support or disable inbound.listen".to_string(),
-            ),
-        });
-    }
 
     // Generate a unique sandbox name from the command
     let sanitized_cmd = command

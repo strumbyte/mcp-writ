@@ -86,6 +86,7 @@ fn stored_dacl_covers_grant(
     sid: PSID,
     mask: u32,
     requires_inheritance: bool,
+    is_dir: bool,
 ) -> Result<bool, String> {
     if stored.dacl.is_null() {
         return Ok(false);
@@ -107,8 +108,16 @@ fn stored_dacl_covers_grant(
             )
         };
         let rights_cover = ace_mask & mask == mask;
-        let inheritance_ok =
-            !requires_inheritance || flags & windows::Win32::Security::INHERITED_ACE.0 as u8 != 0;
+        let inherited = flags & windows::Win32::Security::INHERITED_ACE.0 as u8 != 0;
+        let directory_inheritance = !is_dir
+            || flags
+                & (windows::Win32::Security::OBJECT_INHERIT_ACE
+                    | windows::Win32::Security::CONTAINER_INHERIT_ACE)
+                    .0 as u8
+                == (windows::Win32::Security::OBJECT_INHERIT_ACE
+                    | windows::Win32::Security::CONTAINER_INHERIT_ACE)
+                    .0 as u8;
+        let inheritance_ok = !requires_inheritance || inherited && directory_inheritance;
         if rights_cover && inheritance_ok {
             return Ok(true);
         }
@@ -198,25 +207,33 @@ pub(super) fn propagate_grant_object_local(
         let handle = HANDLE(file.as_raw_handle() as _);
         let stored = read_stored_dacl(handle)
             .map_err(|e| format!("read stored DACL of {}: {e}", path.display()))?;
-        // A NULL/absent DACL is never treated as an inheritance boundary:
-        // Windows can represent unrestricted access with the protected bit
-        // still set, and replacing that shape would be irreversible. Only
-        // after ruling that out does protection delimit the subtree.
-        if stored.dacl.is_null() {
-            let kind = if stored.present { "NULL" } else { "absent" };
-            return Err(format!(
-                "{} has a {kind} DACL; an inheritable copy would replace it irreversibly",
-                path.display()
-            ));
-        }
+        // Protection delimits the subtree before the DACL shape is judged:
+        // propagation cannot reach inside it, so a protected NULL DACL is
+        // skipped rather than rewritten. In collapsed mode every protected
+        // descendant is still a refusal, and a reachable NULL/absent DACL
+        // remains irreversible.
         if stored.state.protected {
             if reject_protected {
+                if stored.dacl.is_null() {
+                    let kind = if stored.present { "NULL" } else { "absent" };
+                    return Err(format!(
+                        "{} has a {kind} DACL; an inheritable copy would replace it irreversibly",
+                        path.display()
+                    ));
+                }
                 return Err(format!(
                     "{} has SE_DACL_PROTECTED; inheritable coverage cannot reach it",
                     path.display()
                 ));
             }
             return Ok(false);
+        }
+        if stored.dacl.is_null() {
+            let kind = if stored.present { "NULL" } else { "absent" };
+            return Err(format!(
+                "{} has a {kind} DACL; an inheritable copy would replace it irreversibly",
+                path.display()
+            ));
         }
         let is_dir = file.metadata().map_err(|e| e.to_string())?.is_dir();
         let identity = acl_object_identity(file)
@@ -244,7 +261,7 @@ pub(super) fn propagate_grant_object_local(
                 path.display()
             ));
         }
-        let covered = stored_dacl_covers_grant(&current, sid, access_mask, true)?;
+        let covered = stored_dacl_covers_grant(&current, sid, access_mask, true, is_dir)?;
 
         if !pinned.contains(&identity) {
             // Capacity and the pin come before the write: the object must be
@@ -780,7 +797,7 @@ pub(super) fn read_inheritance_barrier(
 /// DACL shape makes inheritance either ineffective or irreversible.
 pub(super) fn ensure_collapsed_tree_inheritance_is_sound(
     root_file: &std::fs::File,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     // The walk visits descendants only. Validate the root's DACL here as
     // well so read-only preflight fails before mutation for a NULL/absent
     // root; SE_DACL_PROTECTED on the root itself is not a propagation
@@ -796,9 +813,19 @@ pub(super) fn ensure_collapsed_tree_inheritance_is_sound(
             root_path.display()
         ));
     }
+    let mut pins = std::collections::HashSet::new();
     walk_tree_objects(root_file, |path, file| {
-        read_inheritance_barrier(path, file).map(|_| ())
-    })
+        read_inheritance_barrier(path, file)?;
+        let identity = acl_object_identity(file).ok_or_else(|| {
+            format!(
+                "identify {}: GetFileInformationByHandle failed",
+                path.display()
+            )
+        })?;
+        pins.insert(identity);
+        Ok(())
+    })?;
+    Ok(pins.len())
 }
 
 /// Fail an inheritable policy-directory grant before mutation when a
@@ -819,15 +846,15 @@ pub(super) fn ensure_policy_tree_inheritance_is_reversible(
     walk_tree_objects_impl(root_file, 0, |path, file| {
         let stored = read_stored_dacl(HANDLE(file.as_raw_handle() as _))
             .map_err(|e| format!("read stored DACL of {}: {e}", path.display()))?;
+        if stored.state.protected {
+            return Ok(false);
+        }
         if stored.dacl.is_null() {
             let kind = if stored.present { "NULL" } else { "absent" };
             return Err(format!(
                 "{} has a {kind} DACL; inheritable propagation would replace it irreversibly",
                 path.display()
             ));
-        }
-        if stored.state.protected {
-            return Ok(false);
         }
         Ok(true)
     })
@@ -921,22 +948,30 @@ pub(super) fn verify_collapsed_tree_propagation(
 ) -> Result<(), String> {
     walk_tree_objects(root_file, |path, file| {
         let stored = read_inheritance_barrier(path, file)?;
-        // SAFETY: `stored` owns the descriptor while its ACE pointers are
-        // inspected; every ACE pointer comes from GetAce's own index walk.
-        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        let inherited = unsafe {
-            let validated = validate_acl(stored.dacl)?;
-            (0..validated.count()).try_fold(false, |found, index| {
-                let ace = validated.ace(index)?;
-                Ok::<_, String>(
-                    found
-                        || ((*(ace.as_ptr() as *const ACE_HEADER)).AceFlags
-                            & windows::Win32::Security::INHERITED_ACE.0 as u8
-                            != 0
-                            && ace_names_sid(ace, sid)),
-                )
-            })?
-        };
+        let is_dir = file
+            .metadata()
+            .map_err(|e| format!("inspect object type {}: {e}", path.display()))?
+            .is_dir();
+        let validated = validate_acl(stored.dacl)?;
+        let mut inherited = false;
+        for index in 0..validated.count() {
+            let ace = validated.ace(index)?;
+            if !ace_names_sid(ace, sid) {
+                continue;
+            }
+            // SAFETY: ace_names_sid accepted the simple ACCESS_ALLOWED layout.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            let flags = unsafe { (*(ace.as_ptr() as *const ACE_HEADER)).AceFlags };
+            let required = (windows::Win32::Security::OBJECT_INHERIT_ACE
+                | windows::Win32::Security::CONTAINER_INHERIT_ACE)
+                .0 as u8;
+            if flags & windows::Win32::Security::INHERITED_ACE.0 as u8 != 0
+                && (!is_dir || flags & required == required)
+            {
+                inherited = true;
+                break;
+            }
+        }
         if !inherited {
             return Err(format!(
                 "{} is missing the inherited AppContainer ACE",

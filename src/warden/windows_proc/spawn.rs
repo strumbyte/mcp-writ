@@ -763,19 +763,12 @@ fn spawn_inner(
         .stderr_read
         .take()
         .expect("parent stderr pipe still owned");
-    // The workload's stderr is attacker-controlled — relay it through
-    // the sanitizer, never raw to the terminal.
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    unsafe {
-        use std::os::windows::io::FromRawHandle;
-        crate::termutil::relay_child_stderr_blocking(std::fs::File::from_raw_handle(
-            stderr_read.0 as std::os::windows::io::RawHandle,
-        ));
-    }
-
     // Construct WindowsChild with the real process handle and parent-side pipe handles.
     // Safety: pi.hProcess is a valid process handle from CreateProcessW.
     // stdin_write and stdout_read are valid pipe handles owned by the parent.
+    // Establishing this ownership before relay startup keeps a thread-spawn
+    // panic or failure on the same kill-and-close path as every other
+    // post-resume failure.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let child = unsafe {
         use std::os::windows::io::FromRawHandle;
@@ -796,6 +789,16 @@ fn spawn_inner(
             kill_lock: Default::default(),
         }
     };
+
+    // The workload's stderr is attacker-controlled — relay it through
+    // the sanitizer, never raw to the terminal.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        use std::os::windows::io::FromRawHandle;
+        crate::termutil::relay_child_stderr_blocking(std::fs::File::from_raw_handle(
+            stderr_read.0 as std::os::windows::io::RawHandle,
+        ));
+    }
 
     Ok(child)
 }

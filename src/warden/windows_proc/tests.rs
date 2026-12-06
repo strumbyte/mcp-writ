@@ -218,7 +218,20 @@ fn run_in_isolated_test_process_with_critical_watchdog(name: &str) -> bool {
                     .expect("poll isolated test worker")
                     .is_some()
                 {
-                    break Some("worker exited before a timely critical-section acknowledgment");
+                    // The acknowledgment can land between the first marker
+                    // check and process reaping. Recheck it before treating
+                    // the exit as unacknowledged; because this same poll is
+                    // still before the deadline, a marker visible now is
+                    // timely even if its write raced the exit observation.
+                    if critical_end.try_exists().unwrap_or(false) {
+                        phase = WatchdogPhase::CriticalEnded {
+                            exit_deadline: now + std::time::Duration::from_secs(30),
+                        };
+                    } else {
+                        break Some(
+                            "worker exited before a timely critical-section acknowledgment",
+                        );
+                    }
                 }
             }
             WatchdogPhase::CriticalEnded { exit_deadline } => {
@@ -244,15 +257,30 @@ fn run_in_isolated_test_process_with_critical_watchdog(name: &str) -> bool {
         // the exact hang the watchdog exists to bound. In the failure case
         // the panic below exits the test process, which orphans rather than
         // joins the worker.
+        let mut termination = String::new();
         if worker.kill().is_ok() {
-            let _ = worker.wait();
+            let kill_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if worker
+                    .try_wait()
+                    .expect("poll killed isolated test worker")
+                    .is_some()
+                {
+                    break;
+                }
+                if std::time::Instant::now() >= kill_deadline {
+                    termination = "; worker was not terminated".to_string();
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
         }
         let stdout_bytes = std::fs::read(&stdout_path).unwrap_or_default();
         let stderr_bytes = std::fs::read(&stderr_path).unwrap_or_default();
         let stdout = String::from_utf8_lossy(&stdout_bytes);
         let stderr = String::from_utf8_lossy(&stderr_bytes);
         panic!(
-            "{name}: watchdog killed isolated worker: {reason}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            "{name}: watchdog killed isolated worker: {reason}{termination}\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
     }
 
@@ -820,12 +848,16 @@ fn exit_evidence_does_not_pin_a_nonmember_process_generation() {
     // the numeric PID, but the object opened for it was never the Job member
     // whose exit was observed. Without member-confirmed generation evidence
     // the handle must be dropped rather than retained as a false positive.
-    for expected_generation in [None, Some(u64::MAX)] {
-        let error = job
-            .pin_job_member(candidate.id(), true, expected_generation)
-            .unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
-    }
+    let error = job
+        .pin_job_member(candidate.id(), true, None)
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    assert!(
+        job.pin_job_member(candidate.id(), true, Some(u64::MAX))
+            .unwrap()
+            .is_none(),
+        "a confirmed generation mismatch retires the stale exit observation"
+    );
     let mut state = JobTermination {
         pending: vec![candidate.id()],
         ..Default::default()
@@ -834,6 +866,10 @@ fn exit_evidence_does_not_pin_a_nonmember_process_generation() {
     assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
     assert_eq!(state.pending, [candidate.id()]);
     assert!(!state.members.contains_key(&candidate.id()));
+    state
+        .pin_pending(|pid| job.pin_job_member(pid, true, Some(u64::MAX)))
+        .unwrap();
+    assert!(state.pending.is_empty());
 }
 
 #[test]

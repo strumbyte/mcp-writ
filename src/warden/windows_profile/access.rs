@@ -36,16 +36,21 @@ pub(super) fn verify_process_image(
     }
 }
 
+enum ExistingAccessBacking {
+    Owned(std::fs::File),
+    Grant(usize),
+}
+
 pub(super) struct ExistingAccess {
     path: PathBuf,
-    file: std::fs::File,
+    backing: ExistingAccessBacking,
     required: u32,
     checked: Option<Result<(), String>>,
 }
 
 impl ExistingAccess {
     /// Called only on the dedicated thread impersonating the launch token.
-    fn verify(&self) -> Result<(), WardenError> {
+    fn verify(&self, pinned_file: &std::fs::File) -> Result<(), WardenError> {
         use std::os::windows::fs::OpenOptionsExt;
         use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 
@@ -56,7 +61,7 @@ impl ExistingAccess {
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
             .open(&self.path)
             .map_err(|e| error(format!("AppContainer access to '{path}': {e}")))?;
-        let identity = acl_object_identity(&self.file)
+        let identity = acl_object_identity(pinned_file)
             .ok_or_else(|| error(format!("cannot identify pinned discovery grant '{path}'")))?;
         if acl_object_identity(&checked) != Some(identity) {
             return Err(error(format!(
@@ -473,7 +478,7 @@ impl AppContainerSandbox {
             self.ensure_retained_grant_capacity(1, "the existing-access check")?;
             self.existing_access.push(ExistingAccess {
                 path: path.to_owned(),
-                file,
+                backing: ExistingAccessBacking::Owned(file),
                 required,
                 checked: None,
             });
@@ -551,7 +556,7 @@ impl AppContainerSandbox {
             // The mutex could not exclude non-mcp-writ ACL editors in any
             // case, so the conservative gate is fail-closed rather than a
             // concurrency proof.
-            ensure_collapsed_tree_inheritance_is_sound(&file).map_err(|e| {
+            let descendant_pins = ensure_collapsed_tree_inheritance_is_sound(&file).map_err(|e| {
                 WardenError::sandbox_setup(
                     SandboxStage::Apply,
                     format!("ACL grant for '{path_str}': recursive tree preflight: {e}"),
@@ -564,8 +569,8 @@ impl AppContainerSandbox {
             // propagation it would reject.
             let grant_slot = usize::from(!self.grant_indices.contains_key(&identity));
             self.ensure_retained_grant_capacity(
-                grant_slot + 1,
-                "the collapsed recursive grant and access check",
+                grant_slot + 1 + descendant_pins,
+                "the collapsed recursive grant, descendant pins, and access check",
             )?;
             if preflight_only {
                 return Ok(true);
@@ -649,7 +654,7 @@ impl AppContainerSandbox {
                     self.ensure_retained_grant_capacity(1, "the existing-access check")?;
                     self.existing_access.push(ExistingAccess {
                         path: path.to_owned(),
-                        file,
+                        backing: ExistingAccessBacking::Owned(file),
                         required: access_mask,
                         checked: None,
                     });
@@ -680,32 +685,14 @@ impl AppContainerSandbox {
             )
         })?;
 
-        let launch_check_file = if matches!(
+        let needs_launch_check = matches!(
             target,
             GrantTarget::CarvedFile { .. } | GrantTarget::ScannedDirectory
-        ) {
-            // ACE presence is not effective access: an explicit deny that
-            // applies to the launch token still wins over the allow about to
-            // be written. Exact carved files and scanned directories are
-            // object-local targets, so re-opening the pinned object under the
-            // real token before resume is a complete check — including the
-            // writable branch of grant_directory_list, where a deny ACE must
-            // not be overridden silently.
-            Some(file.try_clone().map_err(|e| {
-                WardenError::sandbox_setup(
-                    SandboxStage::Apply,
-                    format!("ACL grant for '{path_str}': pin launch access verification: {e}"),
-                )
-            })?)
-        } else {
-            None
-        };
-        // Reserve every retained slot this grant needs before the first
-        // write: the ACL pin for a new identity plus the launch-token
-        // verification handle. Reserving after the write cannot unwrite the
-        // ACE a refused slot would leave behind.
-        let prewrite_slots = usize::from(!self.grant_indices.contains_key(&identity))
-            + usize::from(launch_check_file.is_some());
+        );
+        // Reserve the ACL pin before the first write. The launch-token
+        // verification reuses that same pinned handle, so it does not add a
+        // second retained kernel handle for a written exact grant.
+        let prewrite_slots = usize::from(!self.grant_indices.contains_key(&identity));
         self.ensure_retained_grant_capacity(prewrite_slots, "the ACL grant and access check")?;
         // Track the object only once every ACL copy needed for the write and
         // rollback exists. Registration still precedes the first DACL write:
@@ -801,13 +788,13 @@ impl AppContainerSandbox {
         // either way, while a large collapsed tree could otherwise block an
         // unrelated launch past its lock-wait budget.
         drop(_acl_op);
-        if let Some(file) = launch_check_file {
-            // Capacity was reserved before the write; the slot is pushed only
-            // after the write succeeds so a failed grant does not verify a
-            // path it never touched.
+        if needs_launch_check {
+            // The slot is pushed only after the write succeeds so a failed
+            // grant does not verify a path it never touched. Its backing is
+            // the ACL pin itself rather than another retained handle.
             self.existing_access.push(ExistingAccess {
                 path: path.to_owned(),
-                file,
+                backing: ExistingAccessBacking::Grant(grant_index),
                 required: access_mask,
                 checked: None,
             });
@@ -914,7 +901,11 @@ impl AppContainerSandbox {
     pub(in crate::warden) fn retained_grant_resource_count(&self) -> usize {
         self.granted_objects.len()
             + self.propagated_pin_count
-            + self.existing_access.len()
+            + self
+                .existing_access
+                .iter()
+                .filter(|target| matches!(target.backing, ExistingAccessBacking::Owned(_)))
+                .count()
             + self.collapsed_access.len()
             + usize::from(self.runtime_image.is_some())
     }
@@ -954,6 +945,7 @@ impl AppContainerSandbox {
                 )
             })?;
         }
+        let grant_pins = &self.granted_objects;
         let targets = &mut self.existing_access;
         // The launch-token pass consumes the scheduled tree handles. A
         // successful launch no longer needs them, and a failed pass aborts
@@ -983,7 +975,21 @@ impl AppContainerSandbox {
                     unsafe { ImpersonateLoggedOnUser(HANDLE(token.as_raw_handle())) }
                         .map_err(|e| error(format!("use suspended AppContainer token: {e}")))?;
                     for target in targets {
-                        let result = target.verify();
+                        let pinned = match &target.backing {
+                            ExistingAccessBacking::Owned(file) => file,
+                            ExistingAccessBacking::Grant(index) => {
+                                &grant_pins
+                                    .get(*index)
+                                    .ok_or_else(|| {
+                                        error(format!(
+                                            "pinned ACL grant for '{}' is missing",
+                                            target.path.display()
+                                        ))
+                                    })?
+                                    .file
+                            }
+                        };
+                        let result = target.verify(pinned);
                         target.checked =
                             Some(result.as_ref().map(|_| ()).map_err(ToString::to_string));
                         result?;

@@ -526,6 +526,13 @@ pub(super) fn command_discovery_roots(
     let image = resolved.as_ref().map(|(image, _)| image.as_path());
     let selection = resolved.as_ref().map(|(_, selection)| selection.as_path());
     let mut parents = command_image_and_arg_parent_dirs(command, image);
+    // The retained selection may be a same-file alias whose parent is a
+    // different directory from the canonical image's parent (a venv shim,
+    // for example). That directory is a code-scan input in its own right:
+    // carve and render it without replacing the launch-link spelling itself.
+    if let Some(parent) = selection.and_then(Path::parent) {
+        push(&mut parents, parent);
+    }
     // Interpreter prefixes and node_modules roots already belong to the
     // runtime surface. Taking them only from that single computation
     // prevents two independent filesystem observations of the same tree.

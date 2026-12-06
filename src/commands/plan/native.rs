@@ -290,6 +290,34 @@ pub(super) async fn diagnose_native(args: &PlanArgs) -> PlanReport {
         }
     }
 
+    // windows.policy — AppContainer has policy shapes `run` refuses
+    // before profile creation. They are not mere per-control limitations:
+    // surface the same predicate as a blocking check while keeping the
+    // individual `NotApplied` controls non-fatal by themselves.
+    #[cfg(target_os = "windows")]
+    if skip_reason.is_none()
+        && args.windows_mechanism.unwrap_or_default()
+            == crate::execution::WindowsNativeMechanism::AppContainer
+    {
+        if let Some(reason) = crate::warden::appcontainer_policy_refusal(&policy) {
+            report.checks.push(failing_check(
+                "windows.policy",
+                reason,
+                "change the network/transport/filesystem posture to one Windows \
+                 AppContainer can express — for unrestricted egress set inbound \
+                 allow=#true explicitly, use deny-all egress, use stdio transport, \
+                 or select another isolation mechanism"
+                    .to_string(),
+            ));
+        } else {
+            report.checks.push(check(
+                "windows.policy",
+                PlanCheckStatus::Pass,
+                Some("the policy shape is expressible by the AppContainer launch".to_string()),
+            ));
+        }
+    }
+
     // linux.mechanism — PR-16: the same selection `run` resolves,
     // surfaced as its own check so `plan` diagnoses the launch's
     // mechanism before it runs. A skipped sandbox binds no mechanism

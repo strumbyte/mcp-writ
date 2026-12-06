@@ -207,11 +207,16 @@ pub(super) fn carve_roots_with_limit_and_exec_map(
     // of another, and neither scan alone proves that corner clean.
     let mut trees = Vec::new();
     let mut unscanned = Vec::new();
+    let mut unscanned_seen = std::collections::HashSet::new();
     for parent in parents {
         let tree = carved_grant_paths_for_discovery(parent, &mut budget, deadline)
             .map_err(|detail| error(parent, detail))?;
         secrets.extend(tree.secrets.iter().cloned());
-        unscanned.extend(tree.unscanned.iter().cloned());
+        for path in &tree.unscanned {
+            if unscanned_seen.insert(path.clone()) {
+                unscanned.push(path.clone());
+            }
+        }
         trees.push((parent, tree));
     }
     let mut preserved_scan_incomplete = std::collections::HashSet::new();

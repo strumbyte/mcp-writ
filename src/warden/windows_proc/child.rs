@@ -599,31 +599,31 @@ impl WindowsChild {
             let mut member = windows::core::BOOL::default();
             IsProcessInJob(handle, Some(self.job_handle), &mut member).map_err(win32_to_io)?;
             // An exited process can already have left the Job roster when its
-            // completion packet is observed. The packet still does not identify
-            // this reopened object: PID reuse can make it name a different,
-            // live process generation. Retain an already-confirmed member, or
-            // a terminating object whose non-recycled sequence number matches
-            // evidence captured while that generation was still in the Job.
-            let original_terminating = match (termination_observed, expected_generation) {
-                (true, Some(expected)) if !member.as_bool() => {
-                    Self::process_sequence_number(handle)? == expected
-                }
-                _ => false,
-            };
-            if member.as_bool() || original_terminating {
-                Ok(Some(owned))
-            } else {
-                // Do not treat this reopen as proof of departure. Windows
-                // provides no supported ordering guarantee between removal
-                // from the Job and signaling of the original process object,
-                // and PID reuse can make this handle belong to a different
-                // generation. Keep the observed member pending instead of
-                // dropping it from cleanup accounting.
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::WouldBlock,
-                    format!("process {pid} left the Job before its generation could be confirmed"),
-                ))
+            // completion packet is observed. PID reuse can make this handle
+            // belong to a different, live process generation. A matching
+            // sequence retains the original member; a confirmed mismatch
+            // retires the stale observation because that older generation is
+            // gone even though its replacement must not be adopted.
+            if member.as_bool() {
+                return Ok(Some(owned));
             }
+            if let (true, Some(expected)) = (termination_observed, expected_generation) {
+                let sequence = Self::process_sequence_number(handle)?;
+                return if sequence == expected {
+                    Ok(Some(owned))
+                } else {
+                    Ok(None)
+                };
+            }
+            // Without generation evidence this reopen is not proof of
+            // departure. Windows provides no supported ordering guarantee
+            // between removal from the Job and signaling of the original
+            // process object. Keep the observed member pending instead of
+            // dropping it from cleanup accounting.
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                format!("process {pid} left the Job before its generation could be confirmed"),
+            ))
         }
     }
 

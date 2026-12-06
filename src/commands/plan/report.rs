@@ -179,7 +179,7 @@ fn reason_code_for(check_id: &str) -> &'static str {
         "policy.load" => "policy_not_found",
         "policy.bind" => "policy_bind_failed",
         "command.resolve" => "command_not_found",
-        "sandbox.mechanism" => "sandbox_plan_failed",
+        "sandbox.mechanism" | "windows.policy" => "sandbox_plan_failed",
         "engine.resolve" => "engine_not_found",
         "engine.locality" => "remote_daemon",
         "isolation.backend" | "kata.runtime" | "apple.system" => "isolation_unsupported",

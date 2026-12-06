@@ -64,10 +64,23 @@ pub(super) fn canonicalize_sbpl_estimate(spelled: &Path) -> PathBuf {
 pub(super) struct SbplEstimateCache {
     canonical: std::collections::HashMap<PathBuf, PathBuf>,
     symlinks: std::collections::HashMap<PathBuf, bool>,
+    synthetic_tmpdir: Option<PathBuf>,
 }
 
 #[cfg(target_os = "macos")]
 impl SbplEstimateCache {
+    fn synthetic_tmpdir(&mut self) -> PathBuf {
+        if let Some(cached) = &self.synthetic_tmpdir {
+            return cached.clone();
+        }
+        let host_tmpdir = std::env::temp_dir(); // nosemgrep: rust.lang.security.temp-dir.temp-dir
+        let resolved = canonicalize_deepest(
+            &host_tmpdir.join(format!("mcp-writ-sbx-{}", "9".repeat(96))),
+        );
+        self.synthetic_tmpdir = Some(resolved.clone());
+        resolved
+    }
+
     fn canonical(&mut self, path: &Path) -> PathBuf {
         if let Some(cached) = self.canonical.get(path) {
             return cached.clone();
@@ -329,9 +342,7 @@ pub(super) fn estimate_discovery_sbpl_bytes(
         // ancestor byte is exact for this host's TMPDIR. Charge that upper
         // shape rather than hiding a variable-depth chain in the fixed
         // skeleton margin.
-        let host_tmpdir = std::env::temp_dir(); // nosemgrep: rust.lang.security.temp-dir.temp-dir
-        let tmpdir_upper =
-            canonicalize_deepest(&host_tmpdir.join(format!("mcp-writ-sbx-{}", "9".repeat(96))));
+        let tmpdir_upper = cache.synthetic_tmpdir();
         len = len.saturating_add(
             crate::warden::macos_sandbox::sbpl_read_write_subpath_rule(&sbpl_path_escaped(
                 &tmpdir_upper,
