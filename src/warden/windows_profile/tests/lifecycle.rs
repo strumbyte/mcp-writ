@@ -200,13 +200,15 @@ fn revoke_cleans_child_moved_out_of_root() {
     let sid = owned_sid_bytes(sandbox.container_sid);
     sandbox.grant_path(&root, true).unwrap();
     assert!(acl_has_sid_bytes(&file, &sid));
-    // Move the child out of the pinned root on the same volume. A revoke
+    // Move the file out of the pinned root on the same volume. A revoke
     // that only walks the root's current descendants would retire the grant
     // while this copy remains — the pins recorded at grant time must follow
-    // the move and clean it.
-    let moved = fixture.path().canonicalize().unwrap().join("moved-child");
-    std::fs::rename(&child, &moved).unwrap();
-    let moved_file = moved.join("data");
+    // the move and clean it. Moving the containing directory is a different
+    // Windows operation: the filesystem refuses it while a descendant is
+    // open, regardless of FILE_SHARE_DELETE, so this test exercises the
+    // ancestor escape the OS actually permits.
+    let moved_file = fixture.path().canonicalize().unwrap().join("moved-data");
+    std::fs::rename(&file, &moved_file).unwrap();
     sandbox.revoke_filesystem_grants().unwrap();
     assert!(
         !acl_has_sid_bytes(&moved_file, &sid),
@@ -236,7 +238,17 @@ fn overlapping_roots_revoke_before_verifying_inherited_aces() {
 
 #[tokio::test]
 async fn failed_startup_keeps_profile_until_grants_can_be_verified() {
-    let store = tempfile::tempdir().unwrap();
+    // The recovery store deliberately validates every ancestor. The shared
+    // project temp tree is intentionally writable by broad local groups, so
+    // it is a valid scratch area for ordinary fixtures but can never be a
+    // trusted recovery root. Use the per-user LocalAppData chain — the same
+    // trust shape the production default relies on — and keep the unique
+    // test store inside it.
+    let local_appdata = PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA"));
+    let store = tempfile::Builder::new()
+        .prefix("mcp-writ-acl-recovery-test-")
+        .tempdir_in(local_appdata)
+        .expect("create trusted recovery-store fixture");
     if crate::testutil::run_in_isolated_test_process_with_env(
         "warden::windows_profile::tests::lifecycle::failed_startup_keeps_profile_until_grants_can_be_verified",
         &[("MCP_WRIT_ACL_RECOVERY_DIR", store.path().as_os_str())],
@@ -293,8 +305,8 @@ async fn failed_startup_keeps_profile_until_grants_can_be_verified() {
         "recovery must retain the profile while the moved inaccessible child blocks verification"
     );
     assert!(
-        acl_has_sid_bytes(&moved, &sid),
-        "the first recovery attempt must not retire the unverifiable moved grant"
+        !acl_has_sid_bytes(&moved, &sid),
+        "the root ACE stays removed even though the unverifiable record is retained"
     );
     std::fs::remove_file(moved.join("unreadable-acl")).unwrap();
     recover_host_appcontainers();

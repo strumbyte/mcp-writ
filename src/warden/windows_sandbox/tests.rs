@@ -138,13 +138,42 @@ fn inbound_listen_alone_does_not_request_client_loopback_exemption() {
     policy.network.inbound.allow_listen = true;
     let intents = grant_intents(&policy, None, "cmd.exe", &SpawnOptions::default());
     assert!(
-        !intents.iter().any(|(grant, apply)| {
+        !intents.iter().any(|(grant, _)| {
             matches!(
                 &grant.subject,
                 GrantSubject::Rule { kind, .. } if *kind == "loopback_exemption"
-            ) || matches!(apply, Some(WinApply::Loopback))
+            )
         }),
         "inbound listen must not use the client-outbound exemption"
+    );
+}
+
+#[test]
+fn http_loopback_intent_is_visible_but_never_planned() {
+    let mut policy = default_policy();
+    policy.transport.type_ = TransportType::Http;
+    let intents = grant_intents(&policy, None, "cmd.exe", &SpawnOptions::default());
+    let (grant, apply) = intents
+        .iter()
+        .find(|(grant, _)| {
+            matches!(
+                &grant.subject,
+                GrantSubject::Rule { kind, .. } if *kind == "loopback_exemption"
+            )
+        })
+        .expect("HTTP keeps a visible loopback intent");
+    assert_eq!(grant.state, ControlState::Skipped, "{grant:?}");
+    assert!(
+        grant
+            .reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("server-inbound"),
+        "{grant:?}"
+    );
+    assert!(
+        apply.is_none(),
+        "a refused HTTP launch must not plan the client-outbound exemption"
     );
 }
 

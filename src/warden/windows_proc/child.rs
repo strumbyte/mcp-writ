@@ -180,6 +180,10 @@ fn suppress_registered_job_births(
 
 impl JobTermination {
     /// Keep successful pins even when another process cannot yet be opened.
+    /// `Ok(None)` is only for independently confirmed disappearance; an
+    /// unconfirmed generation must be reported as an error so the observed
+    /// member remains pending instead of being removed before its original
+    /// process object is known to have signaled.
     pub(super) fn pin_pending(
         &mut self,
         mut pin: impl FnMut(u32) -> std::io::Result<Option<OwnedHandle>>,
@@ -231,15 +235,20 @@ impl WindowsChild {
         {
             return;
         }
+        self.capture_confirmed_generations(&mut state);
         let JobTermination {
-            history, members, ..
+            history,
+            generations,
+            members,
+            ..
         } = &mut *state;
         members.retain(|_, member| !Self::member_signaled(member).unwrap_or(false));
         history.processes.retain(|&pid, exited| {
             if members.contains_key(&pid) {
                 return false;
             }
-            match self.pin_job_member(pid, *exited) {
+            let expected_generation = generations.get(&pid).copied();
+            match self.pin_job_member(pid, *exited, expected_generation) {
                 Ok(Some(handle)) => {
                     if !Self::member_signaled(&handle).unwrap_or(false) {
                         members.insert(pid, handle);
@@ -250,6 +259,8 @@ impl WindowsChild {
                 Err(_) => true,
             }
         });
+        generations
+            .retain(|pid, _| history.processes.contains_key(pid) && !members.contains_key(pid));
     }
 
     /// Wait for the process to exit and return its exit status.
@@ -378,10 +389,19 @@ impl WindowsChild {
         state.pending.retain(|pid| !state.members.contains_key(pid));
         state.pending.sort_unstable();
         state.pending.dedup();
+        // Capture process generations before TerminateJobObject runs. Once a
+        // member has exited and its PID can be recycled, no later OpenProcess
+        // can retroactively prove which generation the PID named.
+        self.capture_confirmed_generations(state);
         let observations = std::mem::take(&mut state.history.processes);
         let terminated = state.sealed_termination;
+        let generations = state.generations.clone();
         let result = state.pin_pending(|pid| {
-            self.pin_job_member(pid, terminated || observations.get(&pid) == Some(&true))
+            self.pin_job_member(
+                pid,
+                terminated || observations.get(&pid) == Some(&true),
+                generations.get(&pid).copied(),
+            )
         });
         // Preserve exit evidence for any member that is still inaccessible.
         state.history.processes.extend(
@@ -390,6 +410,9 @@ impl WindowsChild {
                 .iter()
                 .filter_map(|pid| observations.get(pid).map(|exited| (*pid, *exited))),
         );
+        state
+            .generations
+            .retain(|pid, _| state.pending.contains(pid) && !state.members.contains_key(pid));
         result
     }
 
@@ -462,10 +485,88 @@ impl WindowsChild {
         }
     }
 
-    fn pin_job_member(
+    /// Query the per-boot process generation. Unlike a PID, this sequence
+    /// number is not recycled, so a later reopen can be tied back to a
+    /// generation captured while the object was still a confirmed Job member.
+    pub(super) fn process_sequence_number(process: HANDLE) -> std::io::Result<u64> {
+        use windows::Wdk::System::Threading::{NtQueryInformationProcess, PROCESSINFOCLASS};
+        use windows::Win32::Foundation::RtlNtStatusToDosError;
+        const PROCESS_SEQUENCE_NUMBER: PROCESSINFOCLASS = PROCESSINFOCLASS(92);
+        let mut sequence = 0u64;
+        // SAFETY: the process handle is live for the query and the output
+        // points at initialized, writable storage of the documented size.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let status = unsafe {
+            NtQueryInformationProcess(
+                process,
+                PROCESS_SEQUENCE_NUMBER,
+                (&mut sequence as *mut u64).cast(),
+                size_of::<u64>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if status.is_ok() {
+            Ok(sequence)
+        } else {
+            // SAFETY: the status value was just returned by the kernel query.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            let dos_error = unsafe { RtlNtStatusToDosError(status) };
+            Err(std::io::Error::from_raw_os_error(dos_error as i32))
+        }
+    }
+
+    /// Capture a PID's generation only when the opened object is still a
+    /// member of this Job. An unconfirmed reopen proves nothing because the
+    /// PID may already have been recycled outside the Job.
+    pub(super) fn confirmed_member_generation(&self, pid: u32) -> std::io::Result<Option<u64>> {
+        use windows::Win32::Foundation::ERROR_INVALID_PARAMETER;
+        use windows::Win32::System::JobObjects::IsProcessInJob;
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        // SAFETY: the opened object stays alive through both kernel queries.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            let handle = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                Ok(handle) => handle,
+                Err(e)
+                    if e.code()
+                        == windows::core::HRESULT::from_win32(ERROR_INVALID_PARAMETER.0) =>
+                {
+                    return Ok(None);
+                }
+                Err(e) => return Err(win32_to_io(e)),
+            };
+            let _owned = OwnedHandle::from_raw_handle(handle.0);
+            let mut member = windows::core::BOOL::default();
+            IsProcessInJob(handle, Some(self.job_handle), &mut member).map_err(win32_to_io)?;
+            if !member.as_bool() {
+                return Ok(None);
+            }
+            Self::process_sequence_number(handle).map(Some)
+        }
+    }
+
+    /// Best-effort generation capture. Failure simply leaves no generation
+    /// evidence; acceptance below then refuses to rely on exit evidence alone.
+    fn capture_confirmed_generations(&self, state: &mut JobTermination) {
+        let candidates: std::collections::BTreeSet<u32> = state
+            .pending
+            .iter()
+            .chain(state.history.processes.keys())
+            .copied()
+            .filter(|pid| !state.members.contains_key(pid) && !state.generations.contains_key(pid))
+            .collect();
+        for pid in candidates {
+            if let Ok(Some(sequence)) = self.confirmed_member_generation(pid) {
+                state.generations.insert(pid, sequence);
+            }
+        }
+    }
+
+    pub(super) fn pin_job_member(
         &self,
         pid: u32,
         termination_observed: bool,
+        expected_generation: Option<u64>,
     ) -> std::io::Result<Option<OwnedHandle>> {
         use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER};
         use windows::Win32::System::JobObjects::IsProcessInJob;
@@ -497,7 +598,32 @@ impl WindowsChild {
             let owned = OwnedHandle::from_raw_handle(handle.0);
             let mut member = windows::core::BOOL::default();
             IsProcessInJob(handle, Some(self.job_handle), &mut member).map_err(win32_to_io)?;
-            Ok(member.as_bool().then_some(owned))
+            // An exited process can already have left the Job roster when its
+            // completion packet is observed. The packet still does not identify
+            // this reopened object: PID reuse can make it name a different,
+            // live process generation. Retain an already-confirmed member, or
+            // a terminating object whose non-recycled sequence number matches
+            // evidence captured while that generation was still in the Job.
+            let original_terminating = match (termination_observed, expected_generation) {
+                (true, Some(expected)) if !member.as_bool() => {
+                    Self::process_sequence_number(handle)? == expected
+                }
+                _ => false,
+            };
+            if member.as_bool() || original_terminating {
+                Ok(Some(owned))
+            } else {
+                // Do not treat this reopen as proof of departure. Windows
+                // provides no supported ordering guarantee between removal
+                // from the Job and signaling of the original process object,
+                // and PID reuse can make this handle belong to a different
+                // generation. Keep the observed member pending instead of
+                // dropping it from cleanup accounting.
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    format!("process {pid} left the Job before its generation could be confirmed"),
+                ))
+            }
         }
     }
 

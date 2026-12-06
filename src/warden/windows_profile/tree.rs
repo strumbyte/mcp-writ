@@ -117,10 +117,15 @@ fn stored_dacl_covers_grant(
 }
 
 /// Upgrade an inspected object to a writable handle for exactly the objects
-/// that need a DACL change. `ReOpenFile` reopens the SAME object — no path
-/// re-resolution — so the identity comparison is a consistency proof rather
-/// than a substitute for object binding. Falls back to the original error
-/// when the object's DACL does not grant this user WRITE_DAC.
+/// that need a DACL change. Prefer `ReOpenFile`, which reopens the SAME
+/// object without path re-resolution. That upgrade is not universal, though:
+/// on directories whose inherited DACL relies on the owner's implicit
+/// WRITE_DAC rather than an explicit allow ACE, Windows can refuse the
+/// re-opened handle even though a fresh object open succeeds. Fall back to
+/// the same path-based no-follow open used by the protected-subtree repair;
+/// every caller immediately compares the reopened object's identity with the
+/// scanned object before mutating it, so a path swap cannot redirect the
+/// write onto a different object.
 fn reopen_for_write(file: &std::fs::File, path: &Path) -> Result<std::fs::File, String> {
     use std::os::windows::io::FromRawHandle;
     use windows::Win32::Storage::FileSystem::{
@@ -139,15 +144,13 @@ fn reopen_for_write(file: &std::fs::File, path: &Path) -> Result<std::fs::File, 
             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
         )
     };
-    match handle {
-        Ok(handle) if !handle.is_invalid() => {
-            Ok(unsafe { std::fs::File::from_raw_handle(handle.0 as _) })
-        }
-        _ => Err(format!(
-            "reopen {} for WRITE_DAC: access denied",
-            path.display()
-        )),
+    if let Ok(handle) = handle
+        && !handle.is_invalid()
+    {
+        return Ok(unsafe { std::fs::File::from_raw_handle(handle.0 as _) });
     }
+    open_acl_object(path, false, true)
+        .map_err(|e| format!("reopen {} for WRITE_DAC: {e}", path.display()))
 }
 
 /// Copy an inheritable grant onto every propagation-reachable descendant
@@ -195,9 +198,17 @@ pub(super) fn propagate_grant_object_local(
         let handle = HANDLE(file.as_raw_handle() as _);
         let stored = read_stored_dacl(handle)
             .map_err(|e| format!("read stored DACL of {}: {e}", path.display()))?;
-        // Protection is inspected first: a protected subtree is outside the
-        // propagation boundary entirely, so its DACL shape — including a NULL
-        // DACL a policy grant never touches — must not fail the walk.
+        // A NULL/absent DACL is never treated as an inheritance boundary:
+        // Windows can represent unrestricted access with the protected bit
+        // still set, and replacing that shape would be irreversible. Only
+        // after ruling that out does protection delimit the subtree.
+        if stored.dacl.is_null() {
+            let kind = if stored.present { "NULL" } else { "absent" };
+            return Err(format!(
+                "{} has a {kind} DACL; an inheritable copy would replace it irreversibly",
+                path.display()
+            ));
+        }
         if stored.state.protected {
             if reject_protected {
                 return Err(format!(
@@ -206,13 +217,6 @@ pub(super) fn propagate_grant_object_local(
                 ));
             }
             return Ok(false);
-        }
-        if stored.dacl.is_null() {
-            let kind = if stored.present { "NULL" } else { "absent" };
-            return Err(format!(
-                "{} has a {kind} DACL; an inheritable copy would replace it irreversibly",
-                path.display()
-            ));
         }
         let is_dir = file.metadata().map_err(|e| e.to_string())?.is_dir();
         let identity = acl_object_identity(file)
@@ -815,15 +819,15 @@ pub(super) fn ensure_policy_tree_inheritance_is_reversible(
     walk_tree_objects_impl(root_file, 0, |path, file| {
         let stored = read_stored_dacl(HANDLE(file.as_raw_handle() as _))
             .map_err(|e| format!("read stored DACL of {}: {e}", path.display()))?;
-        if stored.state.protected {
-            return Ok(false);
-        }
         if stored.dacl.is_null() {
             let kind = if stored.present { "NULL" } else { "absent" };
             return Err(format!(
                 "{} has a {kind} DACL; inheritable propagation would replace it irreversibly",
                 path.display()
             ));
+        }
+        if stored.state.protected {
+            return Ok(false);
         }
         Ok(true)
     })

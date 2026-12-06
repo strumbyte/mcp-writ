@@ -383,7 +383,14 @@ pub(super) fn owned_sid_bytes(sid: PSID) -> Vec<u8> {
 /// exactly match `sid`. The comparison deliberately uses bytes: the SID
 /// values here were copied out of worker-thread-owned sandboxes.
 pub(super) fn acl_has_sid_bytes(path: &Path, sid: &[u8]) -> bool {
-    let file = open_acl_object(path, true, true).expect("open ACL test object");
+    use std::os::windows::fs::OpenOptionsExt;
+    const READ_CONTROL_ACCESS: u32 = 0x0002_0000;
+    const FILE_READ_ATTRIBUTES_ACCESS: u32 = 0x0000_0080;
+    let file = std::fs::OpenOptions::new()
+        .access_mode(READ_CONTROL_ACCESS | FILE_READ_ATTRIBUTES_ACCESS)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(path)
+        .expect("open ACL test object");
     let handle = HANDLE(file.as_raw_handle() as _);
     let mut dacl: *mut ACL = std::ptr::null_mut();
     let mut sd = PSECURITY_DESCRIPTOR(std::ptr::null_mut());

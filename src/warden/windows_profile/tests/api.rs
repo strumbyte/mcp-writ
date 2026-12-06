@@ -99,14 +99,6 @@ fn test_grant_path_temp_dir() {
 }
 
 #[test]
-fn test_enable_loopback() {
-    let sandbox = AppContainerSandbox::new("test-loopback").expect("create");
-    // enable_loopback uses CheckNetIsolation.exe — may warn but shouldn't error
-    let result = sandbox.enable_loopback();
-    assert!(result.is_ok());
-}
-
-#[test]
 fn test_capabilities_for_policy_deny_all_empty() {
     let policy = default_policy();
     // deny_all_others = true, allowed = [] → no capabilities

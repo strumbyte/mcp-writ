@@ -100,6 +100,10 @@ struct JobTermination {
     sealed_termination: bool,
     empty_confirmed: bool,
     pending: Vec<u32>,
+    /// Process sequence numbers captured while the same object was still a
+    /// confirmed Job member. A bare PID cannot prove that a later reopen is
+    /// the same Windows process generation.
+    generations: std::collections::BTreeMap<u32, u64>,
     members: std::collections::BTreeMap<u32, OwnedHandle>,
 }
 

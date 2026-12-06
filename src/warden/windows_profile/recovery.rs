@@ -377,8 +377,15 @@ impl GrantId {
                 Ok(handle) => File::from_raw_handle(handle.0),
                 Err(e)
                     if e.code()
-                        == windows::Win32::Foundation::ERROR_FILE_NOT_FOUND.to_hresult() =>
+                        == windows::Win32::Foundation::ERROR_FILE_NOT_FOUND.to_hresult()
+                        || e.code()
+                            == windows::Win32::Foundation::ERROR_INVALID_PARAMETER.to_hresult() =>
                 {
+                    // NTFS reports a stale file-reference number as either
+                    // file-not-found or invalid-parameter depending on which
+                    // sequence bits remain valid. Both are completion evidence
+                    // for recovery: the object — and therefore its ACL — no
+                    // longer exists on this verified volume.
                     return Ok(None);
                 }
                 Err(e) => return Err(e.into()),

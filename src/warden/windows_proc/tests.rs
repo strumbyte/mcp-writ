@@ -16,26 +16,17 @@ fn command_line_payload(cmdline: &[u16]) -> String {
     String::from_utf16(payload).expect("command line must be well-formed UTF-16")
 }
 
-/// Own a suspended fixture process together with a termination-capable clone
-/// of its original handle. `std::process::Child` drop only closes that handle;
-/// this guard actively terminates and waits during assertion/unwind cleanup.
+/// Own a fixture process together with a termination-capable clone of its
+/// original handle. `std::process::Child` drop only closes that handle; this
+/// guard actively terminates and waits during assertion/unwind cleanup.
 struct SuspendedProcessGuard {
     child: std::process::Child,
     terminate: Option<OwnedHandle>,
 }
 
 impl SuspendedProcessGuard {
-    fn spawn(command: &mut std::process::Command) -> Self {
+    fn own(mut child: std::process::Child) -> Self {
         use std::os::windows::io::AsHandle;
-        use std::os::windows::process::CommandExt;
-
-        // A termination failure must be deferrable even when the fixture is
-        // the first Windows cleanup user in this test process.
-        super::super::cleanup_executor::prepare().expect("prepare fixture cleanup executor");
-        let mut child = command
-            .creation_flags(CREATE_SUSPENDED.0)
-            .spawn()
-            .expect("spawn suspended fixture process");
         let terminate = match child.as_handle().try_clone_to_owned() {
             Ok(terminate) => terminate,
             Err(error) => {
@@ -50,6 +41,25 @@ impl SuspendedProcessGuard {
             child,
             terminate: Some(terminate),
         }
+    }
+
+    fn spawn(command: &mut std::process::Command) -> Self {
+        use std::os::windows::process::CommandExt;
+
+        // A termination failure must be deferrable even when the fixture is
+        // the first Windows cleanup user in this test process.
+        super::super::cleanup_executor::prepare().expect("prepare fixture cleanup executor");
+        Self::own(
+            command
+                .creation_flags(CREATE_SUSPENDED.0)
+                .spawn()
+                .expect("spawn suspended fixture process"),
+        )
+    }
+
+    fn spawn_started(command: &mut std::process::Command) -> Self {
+        super::super::cleanup_executor::prepare().expect("prepare fixture cleanup executor");
+        Self::own(command.spawn().expect("spawn started fixture process"))
     }
 }
 
@@ -733,13 +743,12 @@ fn job_birth_identifies_a_member_omitted_from_the_first_roster() {
 }
 
 #[test]
-fn missing_job_birth_resolves_through_exit_observation_before_finish_returns() {
+fn missing_job_birth_exit_evidence_does_not_pin_an_unconfirmed_process() {
     if crate::testutil::run_in_isolated_test_process(
-        "warden::windows_proc::tests::missing_job_birth_resolves_through_exit_observation_before_finish_returns",
+        "warden::windows_proc::tests::missing_job_birth_exit_evidence_does_not_pin_an_unconfirmed_process",
     ) {
         return;
     }
-    use windows::Win32::Foundation::CompareObjectHandles;
     let sort = crate::trusted_path::system32_path("sort.exe").unwrap();
     let job = spawn_unsandboxed(
         Some(&sort),
@@ -749,101 +758,106 @@ fn missing_job_birth_resolves_through_exit_observation_before_finish_returns() {
     )
     .unwrap();
     let mut command = std::process::Command::new(&sort);
-    let mut descendant = SuspendedProcessGuard::spawn(&mut command);
+    command.stdin(std::process::Stdio::piped());
+    let mut descendant = SuspendedProcessGuard::spawn_started(&mut command);
     let descendant_pid = descendant.id();
     let original = HANDLE(descendant.as_raw_handle());
-    // SAFETY: the fixture owns this suspended process and the Job.
+    // SAFETY: the fixture owns this started process and the Job.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     unsafe { AssignProcessToJobObject(job.job_handle, original) }.unwrap();
     job.close_job_admission().unwrap();
-    // Inject an incomplete first roster without injecting either a member
-    // handle or a birth/exit entry. Fault injection in prepare_termination
-    // removes the real NEW_PROCESS side effect for this PID, so the first
-    // observation that can identify it is its termination exit packet.
+    drop(descendant.stdin.take());
+    descendant.wait().unwrap();
+    // Inject an incomplete first roster and suppress the birth side effect.
+    // The remaining exit packet proves that some generation of this PID left
+    // the Job, but it cannot prove that a later OpenProcess reacquired that
+    // same generation rather than a recycled PID outside the Job.
     job.kill_lock.lock().unwrap().roster_obtained = true;
     let _suppressed_birth = suppress_job_birth(&job, descendant_pid);
 
-    let original_raw = original.0 as usize;
-    let (done_tx, done) = std::sync::mpsc::sync_channel(1);
-    let mut unsignaled_samples = 0usize;
-    let finished = std::thread::scope(|scope| {
-        let job = &job;
-        let finisher = scope.spawn(move || {
-            let result = job.finish_job();
-            // Sample after finish_job has returned; the earlier observer samples
-            // are diagnostics only and cannot prove the completion-time state.
-            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-            let signaled_after =
-                unsafe { WaitForSingleObject(HANDLE(original_raw as *mut std::ffi::c_void), 0) };
-            let _ = done_tx.send((result, signaled_after));
-        });
-        let started = std::time::Instant::now();
-        let finished = loop {
-            // SAFETY: the fixture guard owns the original process object
-            // across every sample in this scope.
-            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-            let signaled = unsafe { WaitForSingleObject(original, 0) };
-            unsignaled_samples += usize::from(signaled == WAIT_TIMEOUT);
-            // The sample above is ordering evidence only, never an assertion
-            // input: the descendant may exit between finish_job's return and
-            // this thread's sample, so a stale WAIT_TIMEOUT proves nothing
-            // about the state at return time. The ordering proof belongs to
-            // the finisher's own post-return wait, asserted below.
-            let outcome = done.try_recv();
-            match outcome {
-                Ok((result, signaled_after)) => {
-                    assert_eq!(
-                        signaled_after, WAIT_OBJECT_0,
-                        "finish_job returned before the late-observed descendant signaled"
-                    );
-                    break result;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    panic!("finish_job worker exited without reporting")
-                }
-            }
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(7),
-                "finish_job did not reach its own cleanup deadline"
-            );
-            std::thread::yield_now();
-        };
-        finisher.join().unwrap();
-        finished
-    });
-    // A completion report after this sample cannot prove ordering by itself
-    // when the signal races the final retry, but a timeout sample is fatal:
-    // finalization must never return while the descendant object is unsignaled.
+    job.finish_job().unwrap();
+    // SAFETY: the fixture guard still owns the original process object.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     assert_eq!(
         unsafe { WaitForSingleObject(original, 0) },
         WAIT_OBJECT_0,
-        "finish_job returned before the late-observed descendant signaled"
+        "the fixture descendant itself must have exited"
     );
-
-    {
-        let state = job.kill_lock.lock().unwrap();
-        let retained = state.members.get(&descendant_pid);
-        let pinned = retained.is_some();
-        if let Err(error) = finished {
-            panic!(
-                "late exit observation did not finish the omitted member: {error}; pinned={pinned} pending={:?} births={} notifications={:?} unsignaled_samples={unsignaled_samples}",
-                state.pending, state.history.births, state.history.processes
-            );
-        }
-        let retained = retained.expect("exit observation must pin the omitted member");
-        // SAFETY: both independent handles remain live for comparison and wait.
+    let state = job.kill_lock.lock().unwrap();
+    if let Some(retained) = state.members.get(&descendant_pid) {
+        // Retention is race-dependent here: a still-associated object may be
+        // confirmed directly, while an already-disassociated one needs the
+        // member-confirmed generation captured before termination. Either way
+        // it must be this fixture's original object, never merely the same PID.
+        // SAFETY: both independent handles remain live for comparison.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe {
-            assert!(CompareObjectHandles(original, HANDLE(retained.as_raw_handle())).as_bool());
-            assert_eq!(WaitForSingleObject(original, 0), WAIT_OBJECT_0);
+            assert!(
+                windows::Win32::Foundation::CompareObjectHandles(
+                    original,
+                    HANDLE(retained.as_raw_handle())
+                )
+                .as_bool()
+            );
         }
     }
-    descendant.wait().unwrap();
-    eprintln!(
-        "missing-birth descendant {descendant_pid}: pinned=true unsignaled_samples={unsignaled_samples}"
-    );
+    assert!(state.pending.is_empty());
+}
+
+#[test]
+fn exit_evidence_does_not_pin_a_nonmember_process_generation() {
+    let sort = crate::trusted_path::system32_path("sort.exe").unwrap();
+    let job = spawn_unsandboxed(
+        Some(&sort),
+        sort.to_str().unwrap(),
+        &[],
+        &Default::default(),
+    )
+    .unwrap();
+    let mut command = std::process::Command::new(&sort);
+    let candidate = SuspendedProcessGuard::spawn(&mut command);
+    // This is the PID-reuse shape in its starkest form: exit evidence names
+    // the numeric PID, but the object opened for it was never the Job member
+    // whose exit was observed. Without member-confirmed generation evidence
+    // the handle must be dropped rather than retained as a false positive.
+    for expected_generation in [None, Some(u64::MAX)] {
+        let error = job
+            .pin_job_member(candidate.id(), true, expected_generation)
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    }
+    let mut state = JobTermination {
+        pending: vec![candidate.id()],
+        ..Default::default()
+    };
+    let result = state.pin_pending(|pid| job.pin_job_member(pid, true, None));
+    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(state.pending, [candidate.id()]);
+    assert!(!state.members.contains_key(&candidate.id()));
+}
+
+#[test]
+fn member_generation_capture_matches_the_opened_process_object() {
+    let sort = crate::trusted_path::system32_path("sort.exe").unwrap();
+    let job = spawn_unsandboxed(
+        Some(&sort),
+        sort.to_str().unwrap(),
+        &[],
+        &Default::default(),
+    )
+    .unwrap();
+    let mut command = std::process::Command::new(&sort);
+    let candidate = SuspendedProcessGuard::spawn(&mut command);
+    let process = HANDLE(candidate.as_raw_handle());
+    // SAFETY: the fixture owns this suspended process and the Job.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe { AssignProcessToJobObject(job.job_handle, process) }.unwrap();
+    let captured = job
+        .confirmed_member_generation(candidate.id())
+        .unwrap()
+        .expect("a live assigned member must yield generation evidence");
+    let direct = WindowsChild::process_sequence_number(process).unwrap();
+    assert_eq!(captured, direct);
 }
 
 #[test]

@@ -414,12 +414,14 @@ fn over_budget_uncollapsible_tree_refuses_transactionally() {
     for n in 0..8 {
         std::fs::File::create(root.join(format!("module_{n}"))).unwrap();
     }
-    let listing_grants = if cfg!(any(windows, target_os = "linux", target_os = "macos")) {
+    let listing_grants = if cfg!(any(windows, target_os = "macos")) {
         1
     } else {
         0
     };
-    // Exact cost: 8 files + the root's own listing grant.
+    // Exact cost: 8 files + the root's own listing grant where the backend
+    // emits one. Linux suppresses that listing because the reserved `.env`
+    // ancestor must never become listable through the carve.
     let full_cost = 8 + listing_grants;
     let mut fits = crate::policy::Policy::default();
     fits.fs.read_only = vec![root.to_str().unwrap().to_owned()];

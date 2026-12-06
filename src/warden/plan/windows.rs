@@ -170,16 +170,20 @@ pub(crate) fn os_controls(
             )
         },
         if matches!(policy.transport.type_, TransportType::Http) {
-            // A deliberate isolation *opening*: HTTP transport needs loopback
-            // to the container, so the exemption is a mandatory pipeline stage
-            // and gets its own control — an unconfirmed exemption must not hide
-            // inside the capability grants.
+            // The runtime refuses HTTP before profile creation: server-inbound
+            // loopback cannot be proved with the client-outbound exemption this
+            // backend knows how to install. The plan must name that refusal
+            // rather than present an enforcement stage that can never run.
             control(
                 "os.net.loopback",
                 ControlLayer::Os,
                 "CheckNetIsolation loopback exemption",
-                ControlState::Planned,
-                Some("HTTP transport requires loopback to the container".to_string()),
+                ControlState::NotApplied,
+                Some(
+                    "HTTP transport requires server-inbound loopback, which is not \
+                     expressible with the client-outbound exemption — the launch refuses"
+                        .to_string(),
+                ),
             )
         } else if policy.network.outbound.deny_all_others && policy.network.inbound.allow_listen {
             control(

@@ -803,9 +803,13 @@ fn propagated_pin_retains_write_dac_after_later_acl_lockout() {
         "the child must have a propagation-time pin"
     );
 
-    // Copy the stored DACL text and prepend an explicit owner WRITE_DAC
-    // deny. The profile ACE remains present; only later open-time access
-    // changes. Existing handles retain the access they were granted.
+    // Copy the stored DACL text and prepend an OWNER RIGHTS WRITE_DAC deny.
+    // The deny is independent of whatever write access the temporary tree
+    // inherited: it suppresses the owner's implicit WRITE_DAC and, because
+    // deny entries precede the copied allows, also blocks any explicit
+    // WRITE_DAC allow that applies to the test token. The profile ACE remains
+    // present while later open-time access changes. Existing handles retain
+    // the access they were granted.
     let stored = stored_dacl_sddl(&child);
     let first_ace = stored.find('(').expect("stored SDDL has ACEs");
     let locked = format!(
@@ -1204,7 +1208,7 @@ fn grant_preserves_unrelated_inheritable_ace_gap_on_child() {
     // so the gap is real, and propagation must add only the profile ACE
     // while the unrelated Everyone read stays absent.
     crate::testutil::set_dacl_from_sddl(&root, "D:(A;;FA;;;WD)(A;OICI;GR;;;WD)");
-    crate::testutil::set_dacl_from_sddl(&child, "D:(A;;FA;;;WD)");
+    install_unprotected_dacl(&child, "D:(A;;FA;;;WD)");
     use std::os::windows::fs::OpenOptionsExt;
     let open_dir = |path: &std::path::Path| {
         std::fs::OpenOptions::new()

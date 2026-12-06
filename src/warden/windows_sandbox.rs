@@ -167,7 +167,6 @@ pub(super) enum WinApply {
     ListDirectory(PathBuf),
     CollapsedDirectory(PathBuf),
     Traverse(PathBuf),
-    Loopback,
 }
 
 /// Whether the regular-AppContainer grant model can deliver the policy's
@@ -616,14 +615,11 @@ pub(super) fn grant_intents(
         );
     }
 
-    // Loopback exemption for HTTP transport. `CheckNetIsolation
-    // LoopbackExempt -a` is the client-outbound exemption; server-inbound
-    // loopback is the separate continuously-running `-is` mode. Do not use
-    // the client exemption to satisfy `inbound.allow_listen` — under a
-    // deny-all egress policy that would open exactly the container-initiated
-    // loopback access the policy denies while still not proving the listener
-    // reachable. `spawn_sandboxed` refuses the capability-less listener shape
-    // until a direction-correct inbound mechanism is implemented and verified.
+    // HTTP transport needs server-inbound loopback, but the only exemption
+    // this backend knows how to apply (`LoopbackExempt -a`) is
+    // client-outbound. `spawn_sandboxed` refuses HTTP before profile
+    // creation; keep a visible non-applied intent here so plan-only output
+    // cannot present that refused launch as a planned loopback exemption.
     if matches!(policy.transport.type_, TransportType::Http) {
         push(
             GrantSubject::Rule {
@@ -631,9 +627,14 @@ pub(super) fn grant_intents(
                 name: "localhost".to_string(),
             },
             GrantOrigin::Runtime,
-            ControlState::Planned,
-            Some("HTTP transport requires loopback".to_string()),
-            Some(WinApply::Loopback),
+            ControlState::Skipped,
+            Some(
+                "server-inbound loopback for HTTP transport is not expressible \
+                 with the client-outbound CheckNetIsolation exemption — the \
+                 launch refuses before profile creation"
+                    .to_string(),
+            ),
+            None,
         );
     }
 
@@ -912,10 +913,10 @@ pub fn spawn_sandboxed(
             pending.push(grant);
             continue;
         };
-        // `enable_loopback` reports whether the exemption was actually
-        // applied: `Ok(false)` means CheckNetIsolation ran but exited
-        // nonzero — the launch stays nonfatal but the grant is `Unknown`,
-        // not `Verified`. Other intents report `Ok(true)` on success.
+        // Apply helpers report whether they had to establish access:
+        // `Ok(false)` means existing access already satisfied the intent.
+        // The pre-resume token checks below decide how that evidence is
+        // reported; it is never silently treated as a fresh ACL write.
         let mut exact_fallback = Vec::new();
         let result = match &apply {
             WinApply::Capability(name) => sandbox.add_capability(name).map(|_| true),
@@ -1028,7 +1029,6 @@ pub fn spawn_sandboxed(
                     collapsed
                 }
             }
-            WinApply::Loopback => sandbox.enable_loopback(),
         };
         match result {
             Ok(applied) => {
@@ -1096,7 +1096,6 @@ pub fn spawn_sandboxed(
                     // before launch. Drop also revokes preceding grants on
                     // every other mandatory-stage failure.
                     WinApply::Capability(_)
-                    | WinApply::Loopback
                     | WinApply::ListDirectory(_)
                     | WinApply::CollapsedDirectory(_)
                     | WinApply::CarvedFile(_) => {

@@ -804,14 +804,14 @@ fn failed_runtime_fs_grant_does_not_mark_os_fs_partial() {
 #[test]
 fn sandbox_setup_error_fails_planned_controls() {
     // A provable pre-`CreateProcessW` failure (profile, capability,
-    // loopback, pipes) means nothing ever ran inside a container:
+    // ACL, pipes) means nothing ever ran inside a container:
     // every still-planned control reads Failed and names the stage.
     let controls = os_controls(&policy_with_tools(), WindowsNativeMechanism::AppContainer);
     let err = WinSpawnError {
         stage: WinStage::Grants,
         source: WardenError::sandbox_setup(
             crate::error::SandboxStage::Apply,
-            "enable_loopback".to_string(),
+            "grant_path".to_string(),
         ),
     };
     let obs = os_spawn_observations(
@@ -1095,48 +1095,29 @@ fn psec_outbound_observation_counts_applied_allow_rules() {
 
 #[cfg(target_os = "windows")]
 #[test]
-fn loopback_observation_reflects_exemption_outcome() {
-    // HTTP transport plans the loopback exemption as its own control;
-    // the observation mirrors the recorded grant result.
+fn http_loopback_refusal_is_visible_in_the_plan() {
+    // HTTP cannot launch on this backend: server-inbound loopback is not
+    // expressible with the client-outbound exemption. Both the control and
+    // the grant-intent shape must say so instead of planning an exemption
+    // that the runtime always refuses before profile creation.
     let policy = {
         let mut p = policy_with_tools();
         p.transport.type_ = TransportType::Http;
         p
     };
     let controls = os_controls(&policy, WindowsNativeMechanism::AppContainer);
+    let loopback = controls
+        .iter()
+        .find(|c| c.id == "os.net.loopback")
+        .expect("HTTP policy has a loopback control");
+    assert_eq!(loopback.state, ControlState::NotApplied);
     assert!(
-        controls
-            .iter()
-            .any(|c| c.id == "os.net.loopback" && c.state == ControlState::Planned)
-    );
-
-    let grant = |state: ControlState| ProcessGrant {
-        subject: GrantSubject::Rule {
-            kind: "loopback_exemption",
-            name: "localhost".to_string(),
-        },
-        origin: GrantOrigin::Runtime,
-        state,
-        reason: None,
-    };
-    let find = |grants: &[ProcessGrant]| {
-        os_spawn_observations(
-            &controls,
-            grants,
-            None,
-            WindowsNativeMechanism::AppContainer,
-        )
-        .into_iter()
-        .find(|o| o.control == "os.net.loopback")
-        .unwrap()
-    };
-    assert_eq!(
-        find(&[grant(ControlState::Verified)]).state,
-        ControlState::Verified
-    );
-    assert_eq!(
-        find(&[grant(ControlState::Unknown)]).state,
-        ControlState::Unknown
+        loopback
+            .reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("server-inbound"),
+        "{loopback:?}"
     );
 
     // Non-HTTP policy leaves the control NotApplicable — no

@@ -1056,58 +1056,6 @@ impl AppContainerSandbox {
         result
     }
 
-    /// Enable loopback network access for the AppContainer.
-    ///
-    /// By default, AppContainers cannot connect to localhost. MCP servers
-    /// using HTTP transport need loopback enabled.
-    ///
-    /// Uses `CheckNetIsolation.exe` CLI as the API
-    /// `NetworkIsolationSetAppContainerConfig` requires additional
-    /// feature flags not present in our Cargo.toml.
-    ///
-    /// `Ok(true)` = the exemption was confirmed applied; `Ok(false)` =
-    /// the tool ran but exited nonzero — nonfatal (stdio transport needs
-    /// no loopback) but unconfirmed; `Err` only when the tool itself
-    /// could not be launched. The tool is resolved by its System32
-    /// spelling — the loopback exemption modifies the AppContainer's
-    /// network boundary, so a PATH shadow must never answer for it.
-    pub fn enable_loopback(&self) -> Result<bool, WardenError> {
-        let tool = crate::trusted_path::system32_exe("CheckNetIsolation.exe").ok_or_else(|| {
-            WardenError::sandbox_setup(
-                SandboxStage::Apply,
-                "CheckNetIsolation.exe not found in System32".to_string(),
-            )
-        })?;
-        let output = tool
-            .std_command()
-            .map_err(|e| {
-                WardenError::sandbox_setup(
-                    SandboxStage::Apply,
-                    format!("CheckNetIsolation.exe re-verification failed: {e}"),
-                )
-            })?
-            .args(["LoopbackExempt", "-a", &format!("-n={}", self.profile_name)])
-            .output()
-            .map_err(|e| {
-                WardenError::sandbox_setup(
-                    SandboxStage::Apply,
-                    format!("CheckNetIsolation.exe failed to launch: {e}"),
-                )
-            })?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            tracing::warn!(
-                "CheckNetIsolation loopback exemption failed for '{}': {}",
-                self.profile_name,
-                stderr.trim()
-            );
-            return Ok(false);
-        }
-
-        Ok(true)
-    }
-
     /// Build the SECURITY_CAPABILITIES struct for process creation.
     ///
     /// The returned struct borrows from `self` — the caller must ensure
