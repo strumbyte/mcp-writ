@@ -690,6 +690,8 @@ fn sweep_retained_aces(
 ) -> Result<(), String> {
     let deferred_boundary_removals =
         std::cell::RefCell::new(std::collections::HashMap::<(u64, u64), Option<HANDLE>>::new());
+    let deferred_recursive_pin_removals =
+        std::cell::RefCell::new(std::collections::HashMap::<(u64, u64), HANDLE>::new());
     walk_tree_objects_impl_with_completion(
         root_file,
         0,
@@ -754,11 +756,14 @@ fn sweep_retained_aces(
                 let identity = acl_object_identity(file).ok_or_else(|| {
                     format!("identify retained recursive ACE {}: failed", path.display())
                 })?;
-                if grant
+                if let Some(obj) = grant
                     .propagated
                     .iter()
-                    .any(|obj| obj.identity == identity && obj.recursive)
+                    .find(|obj| obj.identity == identity && obj.recursive)
                 {
+                    deferred_recursive_pin_removals
+                        .borrow_mut()
+                        .insert(identity, HANDLE(obj.file.as_raw_handle() as _));
                     return Ok(true);
                 }
             }
@@ -766,17 +771,27 @@ fn sweep_retained_aces(
             Ok(true)
         },
         |path, file| {
-            if let Some(identity) = acl_object_identity(file)
-                && let Some(write_handle) =
-                    deferred_boundary_removals.borrow_mut().remove(&identity)
-            {
-                // Keep the boundary ACE in place while descendants are
-                // cleaned. If the walk stops early, that ACE remains the
-                // on-disk evidence that propagation crossed this protected
-                // directory; only a completed subtree loses it here.
-                match write_handle {
-                    Some(handle) => remove_retained_ace_raw_handle(path, handle, sid)?,
-                    None => remove_retained_ace_object_local(path, file, sid)?,
+            if let Some(identity) = acl_object_identity(file) {
+                let boundary_handle = deferred_boundary_removals.borrow_mut().remove(&identity);
+                if let Some(write_handle) = boundary_handle {
+                    // Keep the boundary ACE in place while descendants are
+                    // cleaned. If the walk stops early, that ACE remains the
+                    // on-disk evidence that propagation crossed this protected
+                    // directory; only a completed subtree loses it here.
+                    match write_handle {
+                        Some(handle) => remove_retained_ace_raw_handle(path, handle, sid)?,
+                        None => remove_retained_ace_object_local(path, file, sid)?,
+                    }
+                } else if let Some(handle) = deferred_recursive_pin_removals
+                    .borrow_mut()
+                    .remove(&identity)
+                {
+                    // Directory completion is post-order, so this recursive
+                    // root's descendants have already been swept. Removing the
+                    // ACE here avoids another fixed-point sweep; an error
+                    // returns before coverage is recorded, keeping the pin
+                    // incomplete for a retry.
+                    remove_retained_ace_raw_handle(path, handle, sid)?;
                 }
             }
             if let Some(coverage) = coverage.as_deref_mut() {
