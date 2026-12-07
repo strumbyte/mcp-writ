@@ -63,6 +63,11 @@ pub(crate) fn unregister_launch_root(pid: u32) {
     reap::unregister_launch_root(pid);
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn unregister_launch_root_if_tag(pid: u32, tag: u64) {
+    reap::unregister_launch_root_if_tag(pid, tag);
+}
+
 /// `Command::spawn` + launch-root registration under the orphan-sweep
 /// lock — see [`reap::spawn_and_register`]. `launch_tag` is the value
 /// `apply_unix_process_*` stamped into the child's environment and
@@ -99,6 +104,11 @@ pub struct StdChild {
     child: std::process::Child,
     #[cfg(target_os = "linux")]
     lifetime_cgroup: Option<LifetimeCgroup>,
+    /// Cleanup may retain a cgroup even after the leader migrates out;
+    /// this bit is the last verified leader-membership fact exposed to
+    /// `require_lifetime_boundary` callers.
+    #[cfg(target_os = "linux")]
+    lifetime_boundary: bool,
     /// Set once `sweep_std_descendants` has run — keeps `Drop` from
     /// re-signaling a pgid the leader's reap may already have freed.
     #[cfg(unix)]
@@ -127,6 +137,27 @@ impl StdChild {
         child: std::process::Child,
         #[cfg(target_os = "linux")] lifetime_cgroup: Option<LifetimeCgroup>,
     ) -> Self {
+        #[cfg(target_os = "linux")]
+        let boundary = lifetime_cgroup.is_some();
+        Self::spawned_with_boundary(
+            child,
+            #[cfg(target_os = "linux")]
+            lifetime_cgroup,
+            #[cfg(target_os = "linux")]
+            boundary,
+        )
+    }
+
+    /// Variant for a route that revalidates leader membership after the
+    /// post-spawn relay starts. The cgroup stays attached for cleanup even
+    /// when `lifetime_boundary` is false: descendants that did not migrate
+    /// are still reclaimed through it, while callers see the honest leader
+    /// boundary state.
+    pub(crate) fn spawned_with_boundary(
+        child: std::process::Child,
+        #[cfg(target_os = "linux")] lifetime_cgroup: Option<LifetimeCgroup>,
+        #[cfg(target_os = "linux")] lifetime_boundary: bool,
+    ) -> Self {
         // Re-registration is redundant on spawn_and_register paths —
         // `entry().or_insert` keeps the real launch tag, so the `0`
         // here only marks a leader that was never stamped.
@@ -135,6 +166,8 @@ impl StdChild {
         Self {
             #[cfg(target_os = "linux")]
             lifetime_cgroup,
+            #[cfg(target_os = "linux")]
+            lifetime_boundary,
             #[cfg(unix)]
             teardown_done: false,
             child,
@@ -150,7 +183,7 @@ impl StdChild {
     /// the flag refuses before spawn, so no caller exists there.
     #[cfg(target_os = "linux")]
     pub(crate) fn has_lifetime_boundary(&self) -> bool {
-        self.lifetime_cgroup.is_some()
+        self.lifetime_boundary
     }
 }
 
@@ -341,12 +374,14 @@ fn sweep_std_descendants(child: &mut StdChild, wait_mode: bool) {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     kill_process_identities(&descendants);
     #[cfg(target_os = "linux")]
-    if child.lifetime_cgroup.is_none() {
+    if child.lifetime_cgroup.is_none() || !child.lifetime_boundary {
         // The leader is already gone or dying: children it orphaned are
         // reparented onto this guard (`PR_SET_CHILD_SUBREAPER`), where
         // the group-scoped orphan sweep still reaches them. The root
         // walk above covered anything still parent-linked below the
-        // leader's id.
+        // leader's id. A retained cgroup whose leader was not verified
+        // still cleans its members, but it is not evidence that every
+        // escaped descendant stayed inside that boundary.
         kill_orphan_descendants(pid as u32);
     }
     // The session's teardown ran: the leader no longer needs the

@@ -25,6 +25,10 @@ use windows::core::HSTRING;
 
 static HOST: AtomicBool = AtomicBool::new(false);
 const MAX_RECORD: usize = 16 * 1024 * 1024;
+// Writable recovery entries are open handles too. Admit them in bounded
+// batches instead of letting a large record exceed the launch-wide retained
+// resource budget before cleanup even starts reserving descendant pins.
+const RECOVERY_WRITABLE_BATCH: usize = 1_024;
 const MAGIC: &[u8] = b"mcp-writ ACL recovery 1\n";
 
 pub(super) fn host_cli() -> bool {
@@ -453,8 +457,27 @@ impl GrantId {
             propagates: self.propagates,
             propagated: Vec::new(),
             propagation_evidence: std::collections::HashSet::new(),
+            recovery_shared_evidence: None,
         }))
     }
+}
+
+/// Reopen a propagation descendant by its durable NTFS identity through the
+/// grant root's volume. This is the continuation used after a complete pin
+/// releases its handle: same-volume renames cannot escape the identity, and
+/// a missing file reference is already completion evidence.
+pub(super) fn open_propagated_identity(
+    root: &GrantedObject,
+    identity: (u64, u64),
+    access: u32,
+) -> io::Result<Option<File>> {
+    let root_id = GrantId::from_pin(root)?;
+    GrantId {
+        volume: root_id.volume,
+        identity,
+        propagates: false,
+    }
+    .open_by_id(access)
 }
 
 pub(super) fn record(profile: &DeferredProfile) -> io::Result<PathBuf> {
@@ -483,7 +506,12 @@ pub(super) fn record(profile: &DeferredProfile) -> io::Result<PathBuf> {
             data.extend_from_slice(id.volume.as_bytes());
             data.extend_from_slice(&id.identity.0.to_le_bytes());
             data.extend_from_slice(&id.identity.1.to_le_bytes());
-            data.push(u8::from(obj.file.metadata()?.is_dir()) * 2);
+            data.push(
+                u8::from(
+                    super::tree::file_is_non_reparse_directory(&obj.file)
+                        .map_err(io::Error::other)?,
+                ) * 2,
+            );
         }
         let pinned: std::collections::HashSet<_> =
             grant.propagated.iter().map(|obj| obj.identity).collect();
@@ -541,14 +569,7 @@ fn restore(data: &[u8]) -> io::Result<()> {
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let sid = unsafe { DeriveAppContainerSidFromAppContainerName(&HSTRING::from(name)) }
         .map_err(|e| io::Error::other(format!("derive AppContainer SID: {e}")))?;
-    let mut owned: Vec<GrantedObject> = Vec::new();
-    let mut reopen_errors = Vec::new();
-    let mut pending_propagation_evidence: std::collections::HashMap<
-        uuid::Uuid,
-        std::collections::HashSet<(u64, u64)>,
-    > = std::collections::HashMap::new();
-    let mut pending_recursive_entries: std::collections::HashMap<uuid::Uuid, Vec<usize>> =
-        std::collections::HashMap::new();
+    let mut entries = Vec::new();
     for raw in grant_ids {
         let volume = uuid::Uuid::from_slice(&raw[..16]).map_err(io::Error::other)?;
         let serial = u64::from_le_bytes(raw[16..24].try_into().unwrap());
@@ -557,138 +578,161 @@ fn restore(data: &[u8]) -> io::Result<()> {
             return Err(io::Error::other("invalid ACL inheritance flag"));
         }
         let entry_kind = raw[32];
-        let id = GrantId {
-            volume,
-            identity: (serial, index),
-            propagates: entry_kind == 1,
-        };
-        let mut propagation_evidence = if id.propagates {
-            let evidence = pending_propagation_evidence
-                .remove(&id.volume)
-                .unwrap_or_default();
-            if let Some(entries) = pending_recursive_entries.remove(&id.volume) {
-                for entry in entries {
-                    if let Some(entry) = owned.get_mut(entry) {
-                        entry.propagation_evidence.extend(evidence.iter().copied());
+        entries.push((
+            GrantId {
+                volume,
+                identity: (serial, index),
+                propagates: entry_kind == 1,
+            },
+            entry_kind,
+        ));
+    }
+    // Recovery serializes each propagating group as recursive entries
+    // followed by their root. Share that group's boundary set instead of
+    // copying it into every recursive entry; entry-local evidence below is
+    // only the entry's own identity, so moved directories keep independent
+    // cleanup work without quadratic duplication.
+    type SharedEvidence = std::sync::Arc<std::collections::HashSet<(u64, u64)>>;
+    let mut shared_evidence: Vec<Option<SharedEvidence>> = vec![None; entries.len()];
+    let mut group_evidence = std::collections::HashSet::new();
+    let mut group_start = 0usize;
+    for index in 0..entries.len() {
+        let (id, entry_kind) = &entries[index];
+        if *entry_kind == 2 {
+            group_evidence.insert(id.identity);
+        }
+        if *entry_kind == 1 {
+            let shared = std::sync::Arc::new(std::mem::take(&mut group_evidence));
+            for slot in &mut shared_evidence[group_start..=index] {
+                *slot = Some(shared.clone());
+            }
+            group_start = index + 1;
+        }
+    }
+    if !group_evidence.is_empty() {
+        let shared = std::sync::Arc::new(group_evidence);
+        for slot in &mut shared_evidence[group_start..] {
+            *slot = Some(shared.clone());
+        }
+    }
+
+    let recovery_entries: Vec<_> = entries.into_iter().zip(shared_evidence).collect();
+    let mut errors = Vec::new();
+    for batch in recovery_entries.chunks(RECOVERY_WRITABLE_BATCH).rev() {
+        let mut owned: Vec<GrantedObject> = Vec::new();
+        let mut reopen_errors = Vec::new();
+        for ((id, entry_kind), shared) in batch.iter().cloned() {
+            let mut propagation_evidence = std::collections::HashSet::new();
+            // Every entry is an independent unit of recovery work. A descendant
+            // that cannot currently be reopened must not prevent the root (or any
+            // other descendant) from being revoked in this pass; the authenticated
+            // record stays on disk because this error is included in the result.
+            // A file-reference miss, by contrast, is completion evidence: deleting
+            // an object also destroys the ACL that recovery owed.
+            //
+            // Completion is inspected through a READ_CONTROL-only handle first:
+            // an object whose DACL no longer names the profile SID is already
+            // clean, and requiring WRITE_DAC to prove that would retain an
+            // otherwise-finished entry forever on a host whose ACLs were since
+            // tightened. Write access is demanded only when the ACE is actually
+            // still present — the one case revocation has work to do.
+            let readonly = id.open_by_id(READ_CONTROL.0 | FILE_READ_ATTRIBUTES.0);
+            match readonly {
+                Ok(None) => {}
+                Ok(Some(file)) => {
+                    let recursive_entry = entry_kind != 0;
+                    if recursive_entry {
+                        propagation_evidence.insert(id.identity);
                     }
-                }
-            }
-            evidence
-        } else {
-            if entry_kind != 0 {
-                pending_propagation_evidence
-                    .entry(id.volume)
-                    .or_default()
-                    .insert(id.identity);
-            }
-            std::collections::HashSet::new()
-        };
-        // Every entry is an independent unit of recovery work. A descendant
-        // that cannot currently be reopened must not prevent the root (or any
-        // other descendant) from being revoked in this pass; the authenticated
-        // record stays on disk because this error is included in the result.
-        // A file-reference miss, by contrast, is completion evidence: deleting
-        // an object also destroys the ACL that recovery owed.
-        //
-        // Completion is inspected through a READ_CONTROL-only handle first:
-        // an object whose DACL no longer names the profile SID is already
-        // clean, and requiring WRITE_DAC to prove that would retain an
-        // otherwise-finished entry forever on a host whose ACLs were since
-        // tightened. Write access is demanded only when the ACE is actually
-        // still present — the one case revocation has work to do.
-        let readonly = id.open_by_id(READ_CONTROL.0 | FILE_READ_ATTRIBUTES.0);
-        match readonly {
-            Ok(None) => {}
-            Ok(Some(file)) => {
-                let recursive_entry = entry_kind != 0;
-                if recursive_entry {
-                    propagation_evidence.insert(id.identity);
-                }
-                let ace_present = super::acl::read_stored_dacl(HANDLE(file.as_raw_handle()))
-                    .and_then(|stored| super::tree::stored_dacl_names_sid(&stored, sid));
-                match ace_present {
-                    // Only a NONRECURSIVE entry may retire on its own DACL:
-                    // a propagating root whose explicit ACE is already gone
-                    // can still owe recursive tree work — descendants that
-                    // inherited the ACE before a protection boundary appeared
-                    // keep their copies until the revocation pass verifies
-                    // and repairs the tree. The clean-object shortcut never
-                    // applies to recursive work.
-                    Ok(false) if !recursive_entry => {}
-                    Ok(false) | Ok(true) => match if recursive_entry {
-                        id.reopen_recursive()
-                    } else {
-                        id.reopen()
-                    } {
-                        Ok(Some(mut grant)) => {
-                            grant.propagates = recursive_entry;
-                            grant.propagation_evidence = propagation_evidence.clone();
-                            if recursive_entry && !id.propagates {
-                                pending_recursive_entries
-                                    .entry(id.volume)
-                                    .or_default()
-                                    .push(owned.len());
-                            }
-                            owned.push(grant);
-                        }
-                        Ok(None) => {}
-                        Err(e) => {
-                            // Write access is required whenever an ACE actually
-                            // remains. But a propagating root whose own DACL is
-                            // already clean may be PROVABLY finished without
-                            // write access: verify the whole tree read-only and
-                            // retire the entry when nothing anywhere names the
-                            // SID. Any retained ACE still needs the writable
-                            // handle, so that failure keeps the entry pending.
-                            if recursive_entry && matches!(ace_present, Ok(false)) {
+                    let ace_present = super::acl::read_stored_dacl(HANDLE(file.as_raw_handle()))
+                        .and_then(|stored| super::tree::stored_dacl_names_sid(&stored, sid));
+                    let ace_absent = ace_present.as_ref().is_ok_and(|present| !*present);
+                    match ace_present {
+                        // Only a NONRECURSIVE entry may retire on its own DACL:
+                        // a propagating root whose explicit ACE is already gone
+                        // can still owe recursive tree work — descendants that
+                        // inherited the ACE before a protection boundary appeared
+                        // keep their copies until the revocation pass verifies
+                        // and repairs the tree. The clean-object shortcut never
+                        // applies to recursive work.
+                        Ok(false) if !recursive_entry => {}
+                        Ok(false) | Ok(true) => {
+                            // A recursive entry whose tree is already clean must
+                            // not occupy one writable recovery slot on every
+                            // replay while sibling entries remain blocked. Prove
+                            // it read-only first; only unproven or dirty trees
+                            // proceed to the bounded writable set below.
+                            if recursive_entry && ace_absent {
                                 match id.reopen_readonly() {
                                     Ok(Some(mut grant)) => {
                                         grant.propagates = recursive_entry;
                                         grant.propagation_evidence = propagation_evidence.clone();
-                                        match super::tree::verify_propagated_revoke(&grant, sid) {
-                                            Ok(()) => {
-                                                continue;
-                                            }
-                                            Err(unproven) => reopen_errors.push(format!(
-                                                "unverified recursive ACL cleanup volume={} serial={} index={}: {unproven}",
-                                                id.volume, id.identity.0, id.identity.1
-                                            )),
+                                        grant.recovery_shared_evidence = shared.clone();
+                                        // verify_propagated_revoke walks descendants;
+                                        // prove the recovered root's own DACL through
+                                        // this reopened handle as well. The earlier
+                                        // probe used a separate handle and may be stale.
+                                        let root_clean = super::acl::read_stored_dacl(HANDLE(
+                                            grant.file.as_raw_handle(),
+                                        ))
+                                        .and_then(|stored| {
+                                            super::tree::stored_dacl_names_sid(&stored, sid)
+                                        });
+                                        if matches!(root_clean, Ok(false))
+                                            && super::tree::verify_propagated_revoke(&grant, sid)
+                                                .is_ok()
+                                        {
+                                            continue;
                                         }
                                     }
-                                    Ok(None) => {}
-                                    Err(e2) => reopen_errors.push(format!(
-                                        "reopen ACL object volume={} serial={} index={} for write: {e}; read-only verification failed: {e2}",
-                                        id.volume, id.identity.0, id.identity.1
-                                    )),
+                                    Ok(None) => continue,
+                                    Err(_) => {}
                                 }
+                            }
+                            match if recursive_entry {
+                                id.reopen_recursive()
                             } else {
-                                reopen_errors.push(format!(
+                                id.reopen()
+                            } {
+                                Ok(Some(mut grant)) => {
+                                    grant.propagates = recursive_entry;
+                                    grant.propagation_evidence = propagation_evidence.clone();
+                                    grant.recovery_shared_evidence = shared.clone();
+                                    owned.push(grant);
+                                }
+                                Ok(None) => {}
+                                Err(e) => {
+                                    reopen_errors.push(format!(
                                     "reopen ACL object volume={} serial={} index={} for write: {e}",
                                     id.volume, id.identity.0, id.identity.1
                                 ));
+                                }
                             }
                         }
-                    },
-                    Err(e) => reopen_errors.push(format!(
-                        "inspect ACL object volume={} serial={} index={}: {e}",
-                        id.volume, id.identity.0, id.identity.1
-                    )),
+                        Err(e) => reopen_errors.push(format!(
+                            "inspect ACL object volume={} serial={} index={}: {e}",
+                            id.volume, id.identity.0, id.identity.1
+                        )),
+                    }
                 }
+                Err(e) => reopen_errors.push(format!(
+                    "reopen ACL object volume={} serial={} index={}: {e}",
+                    id.volume, id.identity.0, id.identity.1
+                )),
             }
-            Err(e) => reopen_errors.push(format!(
-                "reopen ACL object volume={} serial={} index={}: {e}",
-                id.volume, id.identity.0, id.identity.1
-            )),
         }
-    }
-    let revoke = revoke_objects_reusing_completed_work(&mut owned, sid, 250);
-    let result = if reopen_errors.is_empty() {
-        revoke.and_then(|()| delete_owned_profile(name))
-    } else {
-        let mut errors = reopen_errors;
+        let revoke = revoke_objects_reusing_completed_work(&mut owned, sid, 250);
+        errors.extend(reopen_errors);
         if let Err(e) = revoke {
             errors.push(e);
         }
+        // `owned` is dropped here before the next batch is admitted. Entries
+        // that still need work remain represented by the authenticated record;
+        // successful entries are idempotently skipped on any later replay.
+    }
+    let result = if errors.is_empty() {
+        delete_owned_profile(name)
+    } else {
         // Do not delete the profile while reopen-blocked ACE work remains.
         // The next host invocation replays the same authenticated record;
         // entries that were already cleaned or deleted are idempotently

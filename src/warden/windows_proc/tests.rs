@@ -178,11 +178,13 @@ fn run_in_isolated_test_process_with_critical_watchdog(name: &str) -> bool {
         let now = std::time::Instant::now();
         match phase {
             WatchdogPhase::WaitingForCriticalStart { startup_deadline } => {
-                // The worker waits at its start barrier; releasing it and
-                // starting the monotonic deadline are the same instant, so the
-                // measured section is exactly the work the deadline is meant
-                // to bound. The phase transition itself is what prevents a
-                // second release or a later re-arm of the startup deadline.
+                // The startup deadline is checked before publishing the
+                // release, and the critical-section clock starts when the
+                // parent first observes the worker inside the section. The
+                // release write is therefore part of the bounded critical
+                // interval rather than extra time granted by a delayed parent.
+                // The phase transition itself is what prevents a second
+                // release or a later re-arm of the startup deadline.
                 if now >= startup_deadline {
                     break Some("worker did not enter its critical section");
                 }

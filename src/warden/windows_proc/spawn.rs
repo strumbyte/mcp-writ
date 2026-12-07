@@ -134,13 +134,6 @@ impl AppContainerSandbox {
 /// before constructing any child, so this submission never depends on an
 /// unprepared process-global executor.
 pub(super) fn defer_child_teardown(owner: super::WindowsChild) {
-    defer_child_teardown_with_cleanup(owner, None);
-}
-
-fn defer_child_teardown_with_cleanup(
-    owner: super::WindowsChild,
-    cleanup: Option<Box<dyn FnOnce() + Send>>,
-) {
     super::super::cleanup_executor::defer_windows_cleanup_task(async move {
         let owner = std::sync::Arc::new(owner);
         loop {
@@ -179,9 +172,6 @@ fn defer_child_teardown_with_cleanup(
                 let _ = CloseHandle(owner.process_handle);
                 owner.process_handle = HANDLE::default();
             }
-        }
-        if let Some(cleanup) = cleanup {
-            cleanup();
         }
         drop(owner);
     });
@@ -403,6 +393,23 @@ fn spawn_inner(
     set_handle_inheritable(stdin_read).map_err(at(WinStage::ProcessSetup))?;
     set_handle_inheritable(stdout_write).map_err(at(WinStage::ProcessSetup))?;
     set_handle_inheritable(stderr_write).map_err(at(WinStage::ProcessSetup))?;
+
+    // Start the stderr relay before process creation. A thread-start failure
+    // is then honestly a pre-create process-setup failure, and every later
+    // teardown path only has to close the pipe writers the relay is reading.
+    let stderr_read = cleanup
+        .stderr_read
+        .take()
+        .expect("parent stderr pipe still owned");
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let relay_stderr = unsafe {
+        use std::os::windows::io::FromRawHandle;
+        std::fs::File::from_raw_handle(stderr_read.0 as std::os::windows::io::RawHandle)
+    };
+    crate::termutil::relay_child_stderr_blocking(relay_stderr).map_err(|error| WinSpawnError {
+        stage: WinStage::ProcessSetup,
+        source: WardenError::ProcessSpawn(error),
+    })?;
 
     // The env handle the SECURITY_ENVIRONMENT attribute points at must
     // outlive `CreateProcessW` — a function-scope binding, never a
@@ -769,10 +776,6 @@ fn spawn_inner(
         .stdout_read
         .take()
         .expect("parent stdout pipe still owned");
-    let stderr_read = cleanup
-        .stderr_read
-        .take()
-        .expect("parent stderr pipe still owned");
     // Construct WindowsChild with the real process handle and parent-side pipe handles.
     // Safety: pi.hProcess is a valid process handle from CreateProcessW.
     // stdin_write and stdout_read are valid pipe handles owned by the parent.
@@ -799,29 +802,6 @@ fn spawn_inner(
             kill_lock: Default::default(),
         }
     };
-
-    // The workload's stderr is attacker-controlled — relay it through
-    // the sanitizer, never raw to the terminal.
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    let relay = unsafe {
-        use std::os::windows::io::FromRawHandle;
-        crate::termutil::relay_child_stderr_blocking(std::fs::File::from_raw_handle(
-            stderr_read.0 as std::os::windows::io::RawHandle,
-        ))
-    };
-    if let Err(error) = relay {
-        let profile_cleanup = sandbox.take().map(|profile| {
-            let cleanup = profile.take_deferred_cleanup();
-            Box::new(move || {
-                cleanup();
-            }) as Box<dyn FnOnce() + Send>
-        });
-        defer_child_teardown_with_cleanup(child, profile_cleanup);
-        return Err(WinSpawnError {
-            stage: WinStage::ProcessSetup,
-            source: WardenError::ProcessSpawn(error),
-        });
-    }
 
     Ok(child)
 }

@@ -104,6 +104,16 @@ pub(super) struct PropagatedObject {
     pub(super) identity: (u64, u64),
     /// Spelling when the copy was written — diagnostics only.
     pub(super) path: PathBuf,
+    /// Whether teardown must treat this pinned directory as a recursive
+    /// cleanup root. Propagation-time directory pins are recursive because
+    /// descendants created after the grant were never pinned individually;
+    /// coverage recorded during the root walk avoids sweeping such a pin
+    /// again while it remains inside that completed walk.
+    pub(super) recursive: bool,
+    /// Whether removal already proved this pin and every descendant it is
+    /// responsible for clean. Complete pins are dropped during revocation so
+    /// their kernel handles do not deadlock the launch-wide resource budget.
+    pub(super) complete: bool,
 }
 
 pub(super) struct GrantedObject {
@@ -118,7 +128,16 @@ pub(super) struct GrantedObject {
     /// turn cleanup into an irreversible rewrite.
     pub(super) propagates: bool,
     pub(super) propagated: Vec<PropagatedObject>,
+    /// Entry-local evidence whose coverage is required before this entry may
+    /// reuse completed work. Recovery keeps it distinct from the shared
+    /// boundary set so one moved directory cannot make every sibling repeat
+    /// its independent sweep.
     pub(super) propagation_evidence: std::collections::HashSet<(u64, u64)>,
+    /// Boundary identities shared by one recovery group. These prove that
+    /// propagation crossed a protected directory, but they are not entry-local
+    /// completed-work requirements.
+    pub(super) recovery_shared_evidence:
+        Option<std::sync::Arc<std::collections::HashSet<(u64, u64)>>>,
 }
 
 /// Open an ACL-grant target once so the handle pins the file object.
@@ -564,6 +583,7 @@ fn ordered_acl_copy_impl(
             .map_err(|e| format!("InitializeAcl: {e}"))?;
         const INHERITED_ACE: u8 = 0x10;
         const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+        const ACCESS_DENIED_CALLBACK_ACE_TYPE: u8 = 0x0A;
         // An inherited copy (a descendant's propagated ACE) belongs to the
         // inherited tail itself: it is always appended at the end rather than
         // inserted before the first inherited ACE.
@@ -583,29 +603,27 @@ fn ordered_acl_copy_impl(
             raw.get(4..8)
                 .map(|mask| file_mapped_access_mask(u32::from_le_bytes(mask.try_into().unwrap())))
         });
-        let late_explicit_deny = (insertion_index..count)
-            .filter(|&index| {
-                validated
-                    .as_ref()
-                    .and_then(|acl| acl.ace(index).ok())
-                    .is_some_and(|ace| {
-                        let header = ace.as_ptr() as *const ACE_HEADER;
-                        if (*header).AceType != ACCESS_DENIED_ACE_TYPE
-                            || (*header).AceFlags & INHERITED_ACE != 0
-                            || (*header).AceFlags
-                                & windows::Win32::Security::INHERIT_ONLY_ACE.0 as u8
-                                != 0
-                        {
-                            return false;
-                        }
-                        let denied =
-                            ace.as_ptr() as *const windows::Win32::Security::ACCESS_DENIED_ACE;
-                        let denied_mask = std::ptr::addr_of!((*denied).Mask).read_unaligned();
-                        append_mapped_mask
-                            .is_some_and(|mask| file_mapped_access_mask(denied_mask) & mask != 0)
-                    })
-            })
-            .last();
+        let late_explicit_deny = (insertion_index..count).rfind(|&index| {
+            validated
+                .as_ref()
+                .and_then(|acl| acl.ace(index).ok())
+                .is_some_and(|ace| {
+                    let header = ace.as_ptr() as *const ACE_HEADER;
+                    if !matches!(
+                        (*header).AceType,
+                        ACCESS_DENIED_ACE_TYPE | ACCESS_DENIED_CALLBACK_ACE_TYPE
+                    ) || (*header).AceFlags & INHERITED_ACE != 0
+                        || (*header).AceFlags & windows::Win32::Security::INHERIT_ONLY_ACE.0 as u8
+                            != 0
+                    {
+                        return false;
+                    }
+                    let denied = ace.as_ptr() as *const windows::Win32::Security::ACCESS_DENIED_ACE;
+                    let denied_mask = std::ptr::addr_of!((*denied).Mask).read_unaligned();
+                    append_mapped_mask
+                        .is_some_and(|mask| file_mapped_access_mask(denied_mask) & mask != 0)
+                })
+        });
         let mut appended = false;
         for index in 0..count {
             let ace = validated

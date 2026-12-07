@@ -298,6 +298,35 @@ fn carved_grants_reject_replaced_files_directories_and_reparse_points() {
 }
 
 #[test]
+fn propagated_directory_reparse_pin_stays_object_local() {
+    let (_fixture, root) = auto_inherit_fixture();
+    let target = root.join("target");
+    std::fs::create_dir(&target).unwrap();
+    let link = root.join("link");
+    if std::os::windows::fs::symlink_dir(&target, &link).is_err() {
+        crate::testutil::skip_unless_required("directory symlink prerequisite unavailable");
+        return;
+    }
+
+    let mut sandbox = AppContainerSandbox::new("reparse-pin").unwrap();
+    let sid = owned_sid_bytes(sandbox.container_sid);
+    sandbox.grant_path(&root, true).unwrap();
+    let link_object = open_acl_object(&link, false, true).unwrap();
+    let identity = acl_object_identity(&link_object).unwrap();
+    let pin = sandbox.granted_objects[0]
+        .propagated
+        .iter()
+        .find(|obj| obj.identity == identity)
+        .expect("the reparse point itself receives a propagation pin");
+    assert!(
+        !pin.recursive,
+        "a directory reparse point must not become a recursive cleanup root"
+    );
+    sandbox.revoke_filesystem_grants().unwrap();
+    assert!(!acl_has_sid_bytes(&link, &sid));
+}
+
+#[test]
 fn collapsed_directory_grant_propagates_inheritable_access() {
     let (_fixture, tree) = auto_inherit_fixture();
     let subdir = tree.join("subdir");

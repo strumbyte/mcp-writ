@@ -4,8 +4,13 @@ use super::*;
 fn cleanup_child_after_relay_failure(
     child: std::process::Child,
     lifetime_cgroup: Option<cgroup::LifetimeCgroup>,
+    lifetime_boundary: bool,
 ) {
-    let mut child = ChildProcess::Standard(child::StdChild::spawned(child, lifetime_cgroup));
+    let mut child = ChildProcess::Standard(child::StdChild::spawned_with_boundary(
+        child,
+        lifetime_cgroup,
+        lifetime_boundary,
+    ));
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -305,18 +310,20 @@ impl Warden {
             }
             let child = (|| {
                 let mut c = spawned.map_err(WardenError::ProcessSpawn)?;
-                if let Some(err) = c.stderr.take() {
-                    if let Err(error) = crate::termutil::relay_child_stderr_blocking(err) {
-                        cleanup_child_after_relay_failure(c, lifetime_cgroup);
-                        return Err(WardenError::ProcessSpawn(error));
-                    }
+                // Verify adoption once, immediately after spawn, but keep
+                // the cgroup handle even when the leader is no longer a
+                // member: descendants that did not migrate still belong to
+                // this launch's cleanup boundary. Membership remains the
+                // boundary report; ownership is the cleanup fact.
+                let leader_in_cgroup = lifetime_cgroup.as_ref().is_some_and(|cg| cg.member(c.id()));
+                if let Some(err) = c.stderr.take()
+                    && let Err(error) = crate::termutil::relay_child_stderr_blocking(err)
+                {
+                    cleanup_child_after_relay_failure(c, lifetime_cgroup, leader_in_cgroup);
+                    return Err(WardenError::ProcessSpawn(error));
                 }
-                // The in-child join already ran (pre-exec) — the
-                // member check proves it landed; a best-effort
-                // write that failed degrades to `skipped` plus the
-                // fallback sweep, not a false `verified` grant.
-                let verified = lifetime_cgroup.filter(|cg| cg.member(c.id()));
-                let std_child = child::StdChild::spawned(c, verified);
+                let std_child =
+                    child::StdChild::spawned_with_boundary(c, lifetime_cgroup, leader_in_cgroup);
                 // `require_lifetime_boundary` refuses a launch that
                 // runs on the best-effort sweep alone — the child
                 // was already spawned, so tear it down the same way
@@ -407,21 +414,26 @@ impl Warden {
         child::spawn_and_register(|| cmd.spawn(), |c| c.id(), launch_tag)
             .map_err(WardenError::ProcessSpawn)
             .and_then(|mut c| {
-                if let Some(err) = c.stderr.take() {
-                    if let Err(error) = crate::termutil::relay_child_stderr_blocking(err) {
-                        #[cfg(target_os = "linux")]
-                        cleanup_child_after_relay_failure(c, lifetime_cgroup);
-                        #[cfg(not(target_os = "linux"))]
-                        cleanup_child_after_relay_failure(c);
-                        return Err(WardenError::ProcessSpawn(error));
+                if let Some(err) = c.stderr.take()
+                    && let Err(error) = crate::termutil::relay_child_stderr_blocking(err)
+                {
+                    #[cfg(target_os = "linux")]
+                    {
+                        let boundary = lifetime_cgroup.as_ref().is_some_and(|cg| cg.member(c.id()));
+                        cleanup_child_after_relay_failure(c, lifetime_cgroup, boundary);
                     }
+                    #[cfg(not(target_os = "linux"))]
+                    cleanup_child_after_relay_failure(c);
+                    return Err(WardenError::ProcessSpawn(error));
                 }
                 #[cfg(target_os = "linux")]
-                let verified = lifetime_cgroup.filter(|cg| cg.member(c.id()));
-                let std_child = child::StdChild::spawned(
+                let boundary = lifetime_cgroup.as_ref().is_some_and(|cg| cg.member(c.id()));
+                let std_child = child::StdChild::spawned_with_boundary(
                     c,
                     #[cfg(target_os = "linux")]
-                    verified,
+                    lifetime_cgroup,
+                    #[cfg(target_os = "linux")]
+                    boundary,
                 );
                 Ok(ChildProcess::Standard(std_child))
             })

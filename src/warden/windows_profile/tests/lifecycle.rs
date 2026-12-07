@@ -1,6 +1,7 @@
 use super::super::access::*;
 use super::super::acl::*;
 use super::super::capabilities::*;
+use super::super::lifecycle::*;
 use super::super::tree::*;
 use super::super::*;
 use super::support::*;
@@ -44,6 +45,152 @@ fn discovery_checks_existing_permissions_before_resuming_workload() {
             assert!(err.to_string().contains(name), "{err}");
         }
     }
+}
+
+fn protect_dacl_preserving_aces(path: &std::path::Path) {
+    let object = open_acl_object(path, true, true).unwrap();
+    let handle = HANDLE(object.as_raw_handle() as _);
+    let stored = read_stored_dacl(handle).unwrap();
+    let mut copied = ordered_acl_copy(stored.dacl, None, None).unwrap();
+    write_object_dacl(
+        handle,
+        copied.as_mut_ptr() as *mut ACL,
+        DaclState {
+            protected: true,
+            auto_inherited: false,
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn revoke_continues_past_capacity_blocked_nested_protected_dir() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let mut sandbox = AppContainerSandbox::new("capacity-continuation").unwrap();
+    let sid = owned_sid_bytes(sandbox.container_sid);
+    sandbox.grant_path(&root, true).unwrap();
+
+    let outer = root.join("outer");
+    let nested = outer.join("nested");
+    std::fs::create_dir(&outer).unwrap();
+    std::fs::create_dir(&nested).unwrap();
+    let child = nested.join("child.txt");
+    std::fs::write(&child, b"fixture").unwrap();
+    assert!(acl_has_sid_bytes(&outer, &sid));
+    assert!(acl_has_sid_bytes(&nested, &sid));
+    assert!(acl_has_sid_bytes(&child, &sid));
+    protect_dacl_preserving_aces(&outer);
+    protect_dacl_preserving_aces(&nested);
+
+    assert_eq!(sandbox.granted_objects.len(), 1);
+    // One pin slot remains: the outer protected directory can be retained,
+    // but the nested one initially cannot. The nested identity must become
+    // the continuation that lets the retry finish after the outer pin frees.
+    let overhead = MAX_RETAINED_GRANT_RESOURCES - 2;
+    revoke_objects_with_resource_overhead(
+        &mut sandbox.granted_objects,
+        sandbox.container_sid,
+        250,
+        overhead,
+    )
+    .unwrap();
+    for path in [&outer, &nested, &child] {
+        assert!(
+            !acl_has_sid_bytes(path, &sid),
+            "{} retains the AppContainer ACE",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn revoke_progresses_with_zero_free_pin_slots() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let mut sandbox = AppContainerSandbox::new("capacity-zero-continuation").unwrap();
+    let sid = owned_sid_bytes(sandbox.container_sid);
+    sandbox.grant_path(&root, true).unwrap();
+
+    let outer = root.join("outer");
+    let nested = outer.join("nested");
+    std::fs::create_dir(&outer).unwrap();
+    std::fs::create_dir(&nested).unwrap();
+    let child = nested.join("child.txt");
+    std::fs::write(&child, b"fixture").unwrap();
+    protect_dacl_preserving_aces(&outer);
+    protect_dacl_preserving_aces(&nested);
+
+    // No pin slot remains. The scan still makes bounded progress without
+    // retaining another handle because each protected boundary keeps its ACE
+    // until its descendants have been cleaned.
+    let overhead = MAX_RETAINED_GRANT_RESOURCES - 1;
+    revoke_objects_with_resource_overhead(
+        &mut sandbox.granted_objects,
+        sandbox.container_sid,
+        250,
+        overhead,
+    )
+    .unwrap();
+    for path in [&outer, &nested, &child] {
+        assert!(
+            !acl_has_sid_bytes(path, &sid),
+            "{} retains the AppContainer ACE",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn compacted_evidence_identity_reopens_a_moved_protected_subtree() {
+    let fixture = tempfile::tempdir().unwrap();
+    let base = fixture.path().canonicalize().unwrap();
+    let root = base.join("root");
+    std::fs::create_dir(&root).unwrap();
+    let mut sandbox = AppContainerSandbox::new("evidence-continuation").unwrap();
+    let sid = owned_sid_bytes(sandbox.container_sid);
+    sandbox.grant_path(&root, true).unwrap();
+
+    let protected = root.join("protected");
+    std::fs::create_dir(&protected).unwrap();
+    let child = protected.join("child.txt");
+    std::fs::write(&child, b"fixture").unwrap();
+    assert!(acl_has_sid_bytes(&child, &sid));
+    let identity = {
+        let object = open_acl_object(&protected, true, true).unwrap();
+        let identity = acl_object_identity(&object).unwrap();
+        let handle = HANDLE(object.as_raw_handle() as _);
+        let stored = read_stored_dacl(handle).unwrap();
+        let mut copied = ordered_acl_copy(stored.dacl, None, None).unwrap();
+        write_object_dacl(
+            handle,
+            copied.as_mut_ptr() as *mut ACL,
+            DaclState {
+                protected: true,
+                auto_inherited: false,
+            },
+        )
+        .unwrap();
+        let stored = read_stored_dacl(handle).unwrap();
+        let mut removed = ordered_acl_copy(stored.dacl, Some(sandbox.container_sid), None).unwrap();
+        write_object_dacl(handle, removed.as_mut_ptr() as *mut ACL, stored.state).unwrap();
+        identity
+    };
+    assert!(!acl_has_sid_bytes(&protected, &sid));
+    assert!(acl_has_sid_bytes(&child, &sid));
+    sandbox.granted_objects[0]
+        .propagation_evidence
+        .insert(identity);
+
+    let moved = base.join("moved-protected");
+    std::fs::rename(&protected, &moved).unwrap();
+    let moved_child = moved.join("child.txt");
+    assert!(
+        verify_propagated_revoke(&sandbox.granted_objects[0], sandbox.container_sid).is_err(),
+        "verification must follow the compacted identity outside the root"
+    );
+    revoke_objects(&mut sandbox.granted_objects, sandbox.container_sid, 250).unwrap();
+    assert!(!acl_has_sid_bytes(&moved_child, &sid));
 }
 
 #[test]
@@ -213,6 +360,37 @@ fn revoke_cleans_child_moved_out_of_root() {
     assert!(
         !acl_has_sid_bytes(&moved_file, &sid),
         "moved-out descendant must not retain the grant ACE"
+    );
+    assert!(sandbox.granted_objects.is_empty());
+}
+
+#[test]
+fn revoke_cleans_post_grant_descendant_in_moved_directory() {
+    let fixture = tempfile::tempdir().unwrap();
+    let base = fixture.path().canonicalize().unwrap();
+    let root = base.join("root");
+    std::fs::create_dir(&root).unwrap();
+    let child_dir = root.join("child");
+    std::fs::create_dir(&child_dir).unwrap();
+    let mut sandbox = AppContainerSandbox::new("moved-dir-postgrant").unwrap();
+    let sid = owned_sid_bytes(sandbox.container_sid);
+    sandbox.grant_path(&root, true).unwrap();
+
+    // This file did not exist when propagation pinned the tree, so no
+    // object-local pin can follow it. It inherits through the directory ACE;
+    // teardown must sweep the pinned directory after the directory leaves the
+    // original root.
+    let post_grant = child_dir.join("post-grant");
+    std::fs::write(&post_grant, b"fixture").unwrap();
+    assert!(acl_has_sid_bytes(&post_grant, &sid));
+    let moved_dir = base.join("moved-child");
+    std::fs::rename(&child_dir, &moved_dir).unwrap();
+    let moved_post_grant = moved_dir.join("post-grant");
+
+    sandbox.revoke_filesystem_grants().unwrap();
+    assert!(
+        !acl_has_sid_bytes(&moved_post_grant, &sid),
+        "post-grant descendant inside the moved directory must not retain the grant ACE"
     );
     assert!(sandbox.granted_objects.is_empty());
 }
@@ -406,7 +584,20 @@ fn recovery_recursively_cleans_evidence_directory(move_out: bool) {
     drop(owner);
     drop(sandbox);
 
+    reset_recursive_revoke_sweep_count();
     recover_host_appcontainers();
+    let sweeps = recursive_revoke_sweep_count();
+    if move_out {
+        assert!(
+            sweeps >= 2,
+            "the moved evidence directory must receive an independent sweep (sweeps={sweeps})"
+        );
+    } else {
+        assert_eq!(
+            sweeps, 1,
+            "the in-place evidence directory must reuse the root sweep"
+        );
+    }
     assert!(
         !acl_has_sid_bytes(&evidence_child, &sid),
         "recovery must recursively clean the evidence directory"
@@ -577,6 +768,7 @@ fn revoke_verifies_directory_while_share_compatible_writer_is_open() {
         propagates: true,
         propagated: Vec::new(),
         propagation_evidence: std::collections::HashSet::new(),
+        recovery_shared_evidence: None,
     };
     let open_writer = |path, access| {
         std::fs::OpenOptions::new()

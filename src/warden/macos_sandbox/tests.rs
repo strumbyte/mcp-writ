@@ -583,9 +583,13 @@ fn test_collapsed_tree_exec_maps_only_the_code_root_intersection() {
         ),
         "the collapsed tree keeps directory listings: {sbpl}"
     );
+    assert!(
+        sbpl.contains("(allow file-read-metadata (literal \"/opt/scanned\"))"),
+        "the mapped descendant keeps metadata on the collapsed root: {sbpl}"
+    );
     let collapsed_read_rules: Vec<&str> = sbpl
         .lines()
-        .filter(|line| rule_grants_op_on_path(line, "file-read*", "/opt/scanned"))
+        .filter(|line| rule_grants_op_on_path(line, "file-read*", "/opt/scanned/bin/tool"))
         .collect();
     assert_eq!(
         collapsed_read_rules.len(),
@@ -638,8 +642,22 @@ fn test_collapsed_tree_exec_maps_only_the_code_root_intersection() {
         "an unmapped sibling in the broader code root must not gain executable-map access by any rule shape: {sbpl}"
     );
     assert!(
-        !rule_grants_op_on_path(&sbpl, "file-read*", "/opt/scanned"),
-        "the broader code root must not gain recursive read access by any rule shape: {sbpl}"
+        sbpl.contains(
+            "(allow file-read* (require-all (literal \"/opt/scanned\") (vnode-type DIRECTORY)))"
+        ),
+        "the scanned root keeps its non-recursive directory listing: {sbpl}"
+    );
+    assert!(
+        sbpl.contains("(allow file-read-metadata (literal \"/opt/scanned\"))"),
+        "the nested scan keeps metadata on the broader root: {sbpl}"
+    );
+    assert!(
+        !sbpl.lines().any(|line| rule_grants_op_on_path(
+            line,
+            "file-read*",
+            "/opt/scanned/bin/tool"
+        )),
+        "the broader code root must not gain recursive read access rooted at /opt/scanned: {sbpl}"
     );
 }
 

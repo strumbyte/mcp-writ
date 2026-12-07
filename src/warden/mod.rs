@@ -441,7 +441,7 @@ mod windows_psec;
 #[cfg(target_os = "windows")]
 mod windows_sandbox;
 #[cfg(target_os = "windows")]
-pub(crate) use windows_sandbox::appcontainer_policy_refusal;
+pub(crate) use windows_sandbox::{appcontainer_policy_refusal, unenforceable_deny};
 
 pub use child::{
     ChildProcess, ChildStdin, ChildStdout, ExitObserved, NamespacedLaunchCtx, NaturalExit,

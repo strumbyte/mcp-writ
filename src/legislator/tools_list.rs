@@ -743,7 +743,7 @@ async fn spawn_server_sandboxed(
     #[cfg(windows)]
     let launch_command = command;
     match crate::warden::Warden::new(policy)
-        .spawn_child_async_exe_with(&program, &launch_command, &opts)
+        .spawn_child_async_exe_with(&program, launch_command.as_ref(), &opts)
         .await
     {
         Ok(child) => Ok((child, tmp)),

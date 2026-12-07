@@ -6,6 +6,35 @@ use super::*;
 
 /// `(volume serial, file index)` of an open handle — the stable object
 /// identity that survives path renames.
+pub(super) struct RetainedGrantResourceAccount {
+    base: usize,
+    pins: usize,
+}
+
+impl RetainedGrantResourceAccount {
+    pub(super) fn new(base: usize, pins: usize) -> Self {
+        Self { base, pins }
+    }
+
+    fn has_pin_capacity(&self) -> bool {
+        self.base.saturating_add(self.pins).saturating_add(1) <= MAX_RETAINED_GRANT_RESOURCES
+    }
+
+    fn try_reserve_pin(&mut self) -> Result<(), String> {
+        if !self.has_pin_capacity() {
+            return Err(format!(
+                "protected descendants exceed the per-launch retained-grant resource bound of {MAX_RETAINED_GRANT_RESOURCES}"
+            ));
+        }
+        self.pins += 1;
+        Ok(())
+    }
+
+    fn release_pins(&mut self, count: usize) {
+        self.pins = self.pins.saturating_sub(count);
+    }
+}
+
 pub(super) fn acl_object_identity(file: &std::fs::File) -> Option<(u64, u64)> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // Safety: `info` is a live, correctly-sized out-buffer.
@@ -13,6 +42,17 @@ pub(super) fn acl_object_identity(file: &std::fs::File) -> Option<(u64, u64)> {
     unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle() as _), &mut info) }.ok()?;
     let index = ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64;
     Some((info.dwVolumeSerialNumber as u64, index))
+}
+
+/// Whether this handle is a directory the handle-relative tree walker can
+/// actually descend. Directory reparse points are ACL objects but not
+/// recursive cleanup roots: the walker deliberately never crosses them.
+pub(super) fn file_is_non_reparse_directory(file: &std::fs::File) -> Result<bool, String> {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    let md = file.metadata().map_err(|e| e.to_string())?;
+    Ok(md.is_dir() && md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0)
 }
 
 /// Remove every simple allow ACE naming `sid` from `grant`'s *current*
@@ -26,6 +66,7 @@ pub(super) fn revoke_granted_aces(
     sid: PSID,
     _lock: &AclObjectLock,
     coverage: Option<&mut std::collections::HashSet<(u64, u64)>>,
+    resources: &mut RetainedGrantResourceAccount,
 ) -> Result<(), String> {
     let now = acl_object_identity(&grant.file)
         .ok_or_else(|| "GetFileInformationByHandle failed".to_string())?;
@@ -50,9 +91,104 @@ pub(super) fn revoke_granted_aces(
     if !grant.propagates {
         return Ok(());
     }
+    let result = revoke_propagated_aces_and_tree(grant, sid, coverage, resources);
+    // A failure can leave earlier pins complete even though the whole revoke
+    // did not finish. Reclaim those verified slots on the error path too so
+    // the next retry does not spend its bounded capacity on finished work.
+    compact_complete_propagated_pins(grant, resources);
+    result
+}
+
+fn adopt_dirty_evidence_pins(
+    grant: &mut GrantedObject,
+    sid: PSID,
+    resources: &mut RetainedGrantResourceAccount,
+) -> Result<(), String> {
+    let evidence: Vec<_> = grant.propagation_evidence.iter().copied().collect();
+    for identity in evidence {
+        if identity == grant.identity
+            || grant.propagated.iter().any(|obj| obj.identity == identity)
+            || !resources.has_pin_capacity()
+        {
+            continue;
+        }
+        let readonly_access = 0x0002_0000 | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY;
+        let readonly = super::recovery::open_propagated_identity(grant, identity, readonly_access)
+            .map_err(|e| format!("reopen protected boundary {identity:?} read-only: {e}"))?;
+        let Some(readonly) = readonly else {
+            continue;
+        };
+        if !file_is_non_reparse_directory(&readonly)? {
+            continue;
+        }
+        let stored = read_stored_dacl(HANDLE(readonly.as_raw_handle() as _))?;
+        let dirty = !stored.dacl.is_null() && stored_dacl_names_sid(&stored, sid)?;
+        let inside_root = match (
+            crate::fspriv::real_path_of(&grant.file),
+            crate::fspriv::real_path_of(&readonly),
+        ) {
+            (Ok(root), Ok(object)) => object.starts_with(root),
+            _ => false,
+        };
+        // In-place evidence is still reachable through the ordinary root
+        // sweep. A moved-out boundary is reachable only through its identity;
+        // prove it read-only first so an already-clean subtree does not cost a
+        // writable pin. A dirty boundary or subtree continues through the
+        // writable path below.
+        if inside_root && !dirty {
+            continue;
+        }
+        if !dirty {
+            let propagation_pins: std::collections::HashSet<(u64, u64)> = grant
+                .propagated
+                .iter()
+                .map(|obj| obj.identity)
+                .chain(grant.propagation_evidence.iter().copied())
+                .collect();
+            if verify_tree_retained_aces(
+                &readonly,
+                sid,
+                &propagation_pins,
+                grant.recovery_shared_evidence.as_deref(),
+                None,
+            )
+            .is_ok()
+            {
+                continue;
+            }
+        }
+        drop(readonly);
+        let write_access =
+            WRITE_DAC_ACCESS | 0x0002_0000 | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY;
+        let writable = super::recovery::open_propagated_identity(grant, identity, write_access)
+            .map_err(|e| format!("reopen protected boundary {identity:?} for write: {e}"))?;
+        let Some(writable) = writable else {
+            continue;
+        };
+        let path = crate::fspriv::real_path_of(&writable).map_err(|e| e.to_string())?;
+        resources.try_reserve_pin()?;
+        grant.propagated.push(PropagatedObject {
+            file: writable,
+            identity,
+            path,
+            recursive: true,
+            complete: false,
+        });
+    }
+    Ok(())
+}
+
+fn revoke_propagated_aces_and_tree(
+    grant: &mut GrantedObject,
+    sid: PSID,
+    coverage: Option<&mut std::collections::HashSet<(u64, u64)>>,
+    resources: &mut RetainedGrantResourceAccount,
+) -> Result<(), String> {
+    compact_complete_propagated_pins(grant, resources);
+    adopt_dirty_evidence_pins(grant, sid, resources)?;
     // Pinned descendants first: their handles follow same-volume renames,
     // including moves out of the original root, which a tree walk cannot see.
-    for obj in grant.propagated.iter().rev() {
+    for obj in grant.propagated.iter_mut().rev() {
         let now = acl_object_identity(&obj.file)
             .ok_or_else(|| format!("identify propagated object {}: failed", obj.path.display()))?;
         if now != obj.identity {
@@ -61,18 +197,33 @@ pub(super) fn revoke_granted_aces(
                 obj.identity, now
             ));
         }
-        let handle = HANDLE(obj.file.as_raw_handle() as _);
-        let stored = read_stored_dacl(handle)?;
-        if stored.dacl.is_null() {
-            continue;
+        let recursive_dir = file_is_non_reparse_directory(&obj.file)?;
+        if !recursive_dir {
+            let handle = HANDLE(obj.file.as_raw_handle() as _);
+            let stored = read_stored_dacl(handle)?;
+            if !stored.dacl.is_null() {
+                let mut acl = ordered_acl_copy(stored.dacl, Some(sid), None)?;
+                write_object_dacl(handle, acl.as_mut_ptr() as *mut ACL, stored.state)?;
+                let verified = read_stored_dacl(handle)?;
+                if stored_dacl_names_sid(&verified, sid)? {
+                    return Err(format!(
+                        "{} retains the AppContainer ACE after object-local removal",
+                        obj.path.display()
+                    ));
+                }
+            }
+            // A file or reparse object has no descendant work: once its own
+            // write is verified clean the pin can be compacted before tree work.
+            obj.complete = true;
         }
-        let mut acl = ordered_acl_copy(stored.dacl, Some(sid), None)?;
-        write_object_dacl(handle, acl.as_mut_ptr() as *mut ACL, stored.state)?;
     }
+    // File pins have no descendant work once their own write succeeds.
+    // Reclaim those slots before protected-directory cleanup may need them.
+    compact_complete_propagated_pins(grant, resources);
     // Children created after the grant inherit the root ACE automatically
     // and are not pinned. Sweep the tree as it is now and remove those
     // copies object-locally as well.
-    remove_tree_aces_object_local(grant, sid, coverage)
+    remove_tree_aces_object_local(grant, sid, coverage, resources)
 }
 
 const WRITE_DAC_ACCESS: u32 = 0x0004_0000;
@@ -104,7 +255,9 @@ fn ace_has_required_inheritance(flags: u8, is_dir: bool) -> bool {
             == (windows::Win32::Security::OBJECT_INHERIT_ACE
                 | windows::Win32::Security::CONTAINER_INHERIT_ACE)
                 .0 as u8;
-    inherited && directory_inheritance
+    let propagates_through_children =
+        flags & windows::Win32::Security::NO_PROPAGATE_INHERIT_ACE.0 as u8 == 0;
+    inherited && directory_inheritance && propagates_through_children
 }
 
 /// Whether a validated DACL already carries a simple allow ACE for `sid`
@@ -262,6 +415,7 @@ pub(super) fn propagate_grant_object_local(
             ));
         }
         let is_dir = file.metadata().map_err(|e| e.to_string())?.is_dir();
+        let recursive_dir = file_is_non_reparse_directory(file)?;
         let identity = acl_object_identity(file)
             .ok_or_else(|| format!("identify propagated object {}: failed", path.display()))?;
 
@@ -305,6 +459,8 @@ pub(super) fn propagate_grant_object_local(
                     .map_err(|e| format!("pin propagated object {}: {e}", path.display()))?,
                 identity,
                 path: path.to_path_buf(),
+                recursive: recursive_dir,
+                complete: false,
             });
             pinned.insert(identity);
             added += 1;
@@ -354,13 +510,15 @@ pub(super) fn propagate_grant_object_local(
 
 /// Boundary — children created AFTER the grant pass: they receive the
 /// inheritable copy through Windows' own inheritance at creation time and are
-/// never pinned, so one moved out of the root before teardown is outside
-/// every cleanup view (the pins track only propagation-time objects). This
-/// residual is structural: Windows offers no retroactive move tracking, and
-/// hooking filesystem notifications for the grant's lifetime is out of scope
-/// for a launch-time grant. The exposure window is bounded by the workload's
-/// own lifetime — teardown sweeps everything still inside the root, and the
-/// ACE itself grants only this profile's already-deleted AppContainer SID.
+/// never pinned, so one moved out of the root independently of every
+/// propagation-time directory before teardown is outside every cleanup view
+/// (the pins track only propagation-time objects). This residual is
+/// structural: Windows offers no retroactive move tracking, and hooking
+/// filesystem notifications for the grant's lifetime is out of scope for a
+/// launch-time grant. The exposure window is bounded by the workload's own
+/// lifetime — teardown sweeps everything still inside the root or beneath a
+/// pinned directory that moved with it, and the ACE itself grants only this
+/// profile's already-deleted AppContainer SID.
 ///
 /// Inspect the stored DACL shape that controls subtree reachability. The
 /// returned booleans are `(descend, names_sid)`. A protected directory that
@@ -378,6 +536,7 @@ fn tree_dacl_reachability(
     stored: &StoredDacl,
     sid: PSID,
     propagation_pins: &std::collections::HashSet<(u64, u64)>,
+    shared_propagation_evidence: Option<&std::collections::HashSet<(u64, u64)>>,
 ) -> Result<(bool, bool), String> {
     let names_sid = stored_dacl_names_sid(stored, sid)?;
     if !stored.state.protected || !file.metadata().map_err(|e| e.to_string())?.is_dir() {
@@ -389,7 +548,9 @@ fn tree_dacl_reachability(
             path.display()
         )
     })?;
-    let propagation_crossed = names_sid || propagation_pins.contains(&identity);
+    let propagation_crossed = names_sid
+        || propagation_pins.contains(&identity)
+        || shared_propagation_evidence.is_some_and(|evidence| evidence.contains(&identity));
     Ok((propagation_crossed, names_sid))
 }
 
@@ -418,6 +579,38 @@ fn record_descended_directory_coverage(
     Ok(())
 }
 
+fn remove_retained_ace_raw_handle(
+    path: &Path,
+    write_handle: HANDLE,
+    sid: PSID,
+) -> Result<(), String> {
+    let current = read_stored_dacl(write_handle)
+        .map_err(|e| format!("reread stored DACL of {}: {e}", path.display()))?;
+    if current.dacl.is_null() || !stored_dacl_names_sid(&current, sid)? {
+        return Ok(());
+    }
+    let mut acl = ordered_acl_copy(current.dacl, Some(sid), None)?;
+    write_object_dacl(write_handle, acl.as_mut_ptr() as *mut ACL, current.state)
+        .map_err(|e| format!("remove inherited ACE {}: {e}", path.display()))?;
+    let verified = read_stored_dacl(write_handle)
+        .map_err(|e| format!("verify removed ACE {}: {e}", path.display()))?;
+    if stored_dacl_names_sid(&verified, sid)? {
+        return Err(format!(
+            "{} retains the AppContainer ACE after object-local removal",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn remove_retained_ace_write_handle(
+    path: &Path,
+    writable: &std::fs::File,
+    sid: PSID,
+) -> Result<(), String> {
+    remove_retained_ace_raw_handle(path, HANDLE(writable.as_raw_handle() as _), sid)
+}
+
 fn remove_retained_ace_object_local(
     path: &Path,
     file: &std::fs::File,
@@ -432,15 +625,7 @@ fn remove_retained_ace_object_local(
             path.display()
         ));
     }
-    let write_handle = HANDLE(writable.as_raw_handle() as _);
-    let current = read_stored_dacl(write_handle)
-        .map_err(|e| format!("reread stored DACL of {}: {e}", path.display()))?;
-    if current.dacl.is_null() || !stored_dacl_names_sid(&current, sid)? {
-        return Ok(());
-    }
-    let mut acl = ordered_acl_copy(current.dacl, Some(sid), None)?;
-    write_object_dacl(write_handle, acl.as_mut_ptr() as *mut ACL, current.state)
-        .map_err(|e| format!("remove inherited ACE {}: {e}", path.display()))
+    remove_retained_ace_write_handle(path, &writable, sid)
 }
 
 /// Remove every simple allow ACE naming `sid` from the tree below the grant
@@ -450,54 +635,342 @@ fn remove_retained_ace_object_local(
 /// not all treated alike: a boundary Windows never propagated into is left
 /// unlisted, while a boundary shown to have been reachable at/after grant
 /// time is still swept object-locally.
+fn retain_recursive_protected(
+    grant: &mut GrantedObject,
+    path: &Path,
+    file: &std::fs::File,
+    identity: (u64, u64),
+    resources: &mut RetainedGrantResourceAccount,
+) -> Result<(), String> {
+    compact_complete_propagated_pins(grant, resources);
+    // Record the durable identity before either retaining or mutating the
+    // boundary. If the bounded pin account is full this identity is the
+    // continuation that lets a later retry reopen the child directly, even
+    // after finished ancestors have released their writable handles.
+    grant.propagation_evidence.insert(identity);
+    if let Some(obj) = grant
+        .propagated
+        .iter_mut()
+        .find(|obj| obj.identity == identity)
+    {
+        obj.recursive = true;
+        obj.complete = false;
+        return Ok(());
+    }
+    let writable = reopen_for_write(file, path)?;
+    if acl_object_identity(&writable) != Some(identity) {
+        return Err(format!(
+            "object changed while reopening protected retained ACE {}",
+            path.display()
+        ));
+    }
+    // Reserve the launch-wide slot immediately before retaining the pin.
+    // The account includes root handles, pins already held by every grant,
+    // and the caller's other retained grant resources — not just this one
+    // grant's vector.
+    resources.try_reserve_pin()?;
+    grant.propagated.push(PropagatedObject {
+        file: writable,
+        identity,
+        path: path.to_path_buf(),
+        recursive: true,
+        complete: false,
+    });
+    Ok(())
+}
+
+fn sweep_retained_aces(
+    root_file: &std::fs::File,
+    grant: &mut GrantedObject,
+    sid: PSID,
+    propagation_pins: &std::collections::HashSet<(u64, u64)>,
+    shared_propagation_evidence: Option<&std::collections::HashSet<(u64, u64)>>,
+    mut coverage: Option<&mut std::collections::HashSet<(u64, u64)>>,
+    resources: &mut RetainedGrantResourceAccount,
+) -> Result<(), String> {
+    let deferred_boundary_removals =
+        std::cell::RefCell::new(std::collections::HashMap::<(u64, u64), Option<HANDLE>>::new());
+    walk_tree_objects_impl_with_completion(
+        root_file,
+        0,
+        |path, file| {
+            let handle = HANDLE(file.as_raw_handle() as _);
+            let stored = read_stored_dacl(handle)
+                .map_err(|e| format!("read stored DACL of {}: {e}", path.display()))?;
+            let (descend, names_sid) = tree_dacl_reachability(
+                path,
+                file,
+                &stored,
+                sid,
+                propagation_pins,
+                shared_propagation_evidence,
+            )?;
+            if !descend {
+                return Ok(false);
+            }
+            if stored.dacl.is_null() || !names_sid {
+                return Ok(true);
+            }
+            if stored.state.protected && file_is_non_reparse_directory(file)? {
+                let identity = acl_object_identity(file).ok_or_else(|| {
+                    format!("identify protected retained ACE {}: failed", path.display())
+                })?;
+                // Record the boundary before mutation whether or not a pin
+                // slot is available. With no free slot, the still-present ACE
+                // is itself the durable incomplete-work marker, so the sweep
+                // can make bounded progress through the scan handles without
+                // adding a retained handle. A pinned boundary uses its retained
+                // WRITE_DAC handle for the final marker removal; an unpinned
+                // boundary falls back to the scan handle's same-object reopen.
+                let already_pinned = grant.propagated.iter().any(|obj| obj.identity == identity);
+                if !already_pinned && !resources.has_pin_capacity() {
+                    grant.propagation_evidence.insert(identity);
+                    deferred_boundary_removals
+                        .borrow_mut()
+                        .insert(identity, None);
+                    return Ok(true);
+                }
+                retain_recursive_protected(grant, path, file, identity, resources)?;
+                let write_handle = grant
+                    .propagated
+                    .iter()
+                    .find(|obj| obj.identity == identity)
+                    .map(|obj| HANDLE(obj.file.as_raw_handle() as _));
+                deferred_boundary_removals
+                    .borrow_mut()
+                    .insert(identity, write_handle);
+                return Ok(true);
+            }
+            remove_retained_ace_object_local(path, file, sid)?;
+            Ok(true)
+        },
+        |path, file| {
+            if let Some(identity) = acl_object_identity(file)
+                && let Some(write_handle) =
+                    deferred_boundary_removals.borrow_mut().remove(&identity)
+            {
+                // Keep the boundary ACE in place while descendants are
+                // cleaned. If the walk stops early, that ACE remains the
+                // on-disk evidence that propagation crossed this protected
+                // directory; only a completed subtree loses it here.
+                match write_handle {
+                    Some(handle) => remove_retained_ace_raw_handle(path, handle, sid)?,
+                    None => remove_retained_ace_object_local(path, file, sid)?,
+                }
+            }
+            if let Some(coverage) = coverage.as_deref_mut() {
+                record_descended_directory_coverage(coverage, path, file)?;
+            }
+            Ok(())
+        },
+    )
+}
+
+#[cfg(test)]
+static RECURSIVE_REVOKE_SWEEPS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(super) fn reset_recursive_revoke_sweep_count() {
+    RECURSIVE_REVOKE_SWEEPS.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(test)]
+pub(super) fn recursive_revoke_sweep_count() -> usize {
+    RECURSIVE_REVOKE_SWEEPS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+fn compact_complete_propagated_pins(
+    grant: &mut GrantedObject,
+    resources: &mut RetainedGrantResourceAccount,
+) {
+    for obj in &grant.propagated {
+        if obj.complete && obj.recursive {
+            grant.propagation_evidence.insert(obj.identity);
+        }
+    }
+    let before = grant.propagated.len();
+    grant.propagated.retain(|obj| !obj.complete);
+    resources.release_pins(before - grant.propagated.len());
+}
+
+fn pin_inside_root(root: &Path, obj: &PropagatedObject) -> bool {
+    let Ok(pin) = crate::fspriv::real_path_of(&obj.file) else {
+        return false;
+    };
+    pin.starts_with(root)
+}
+
+fn pin_coverage_is_current(grant: &GrantedObject, obj: &PropagatedObject) -> bool {
+    // Coverage only proves the subtree state at the instant that walk
+    // finished. While the pin remains beneath the grant root, the later
+    // root verification walk still sees any object moved into it. Once the
+    // pin itself has moved outside that root it needs its own pass: a file
+    // moved into the directory after the earlier enumeration cannot be
+    // found through the root anymore.
+    let Ok(root) = crate::fspriv::real_path_of(&grant.file) else {
+        return false;
+    };
+    pin_inside_root(&root, obj)
+}
+
+fn complete_covered_recursive_pins(
+    grant: &mut GrantedObject,
+    sid: PSID,
+    coverage: &std::collections::HashSet<(u64, u64)>,
+) {
+    let root = crate::fspriv::real_path_of(&grant.file).ok();
+    for obj in &mut grant.propagated {
+        if !obj.recursive
+            || !coverage.contains(&obj.identity)
+            || !root
+                .as_deref()
+                .is_some_and(|root| pin_inside_root(root, obj))
+        {
+            continue;
+        }
+        let clean = read_stored_dacl(HANDLE(obj.file.as_raw_handle() as _))
+            .and_then(|stored| stored_dacl_names_sid(&stored, sid))
+            .is_ok_and(|names_sid| !names_sid);
+        if clean {
+            obj.complete = true;
+        }
+    }
+}
+
+fn sweep_recursive_pins_fixed_point(
+    grant: &mut GrantedObject,
+    sid: PSID,
+    propagation_pins: &std::collections::HashSet<(u64, u64)>,
+    shared_propagation_evidence: Option<&std::collections::HashSet<(u64, u64)>>,
+    coverage: &mut std::collections::HashSet<(u64, u64)>,
+    resources: &mut RetainedGrantResourceAccount,
+) -> Result<(), String> {
+    loop {
+        complete_covered_recursive_pins(grant, sid, coverage);
+        compact_complete_propagated_pins(grant, resources);
+        let next = grant
+            .propagated
+            .iter()
+            .find(|obj| obj.recursive && !obj.complete)
+            .map(|obj| (obj.identity, obj.file.try_clone(), obj.path.clone()));
+        let Some((identity, root_file, path)) = next else {
+            // A resource-frontier deferral is recorded as dirty evidence
+            // rather than as completed coverage. Once compacting an outer
+            // pin opens a slot, adopt that child now instead of rediscovering
+            // it through another outer-directory sweep.
+            let pin_count = grant.propagated.len();
+            adopt_dirty_evidence_pins(grant, sid, resources)?;
+            if grant.propagated.len() == pin_count {
+                break;
+            }
+            continue;
+        };
+        let root_file = root_file
+            .map_err(|e| format!("pin recursive protected cleanup {}: {e}", path.display()))?;
+        // Sweep descendants first and remove the recursive root's own ACE
+        // only after that sweep succeeds. Until then the ACE is durable
+        // on-disk evidence that propagation crossed this protected boundary,
+        // so an interrupted cleanup can still find the subtree on replay.
+        let result = sweep_retained_aces(
+            &root_file,
+            grant,
+            sid,
+            propagation_pins,
+            shared_propagation_evidence,
+            Some(&mut *coverage),
+            resources,
+        );
+        let own_result = if result.is_ok() {
+            remove_retained_ace_write_handle(&path, &root_file, sid)
+        } else {
+            Ok(())
+        };
+        complete_covered_recursive_pins(grant, sid, coverage);
+        if result.is_ok()
+            && own_result.is_ok()
+            && let Some(obj) = grant
+                .propagated
+                .iter_mut()
+                .find(|obj| obj.identity == identity)
+        {
+            obj.complete = true;
+        }
+        compact_complete_propagated_pins(grant, resources);
+        result?;
+        own_result?;
+    }
+    Ok(())
+}
+
 fn remove_tree_aces_object_local(
     grant: &mut GrantedObject,
     sid: PSID,
-    mut coverage: Option<&mut std::collections::HashSet<(u64, u64)>>,
+    coverage: Option<&mut std::collections::HashSet<(u64, u64)>>,
+    resources: &mut RetainedGrantResourceAccount,
 ) -> Result<(), String> {
+    #[cfg(test)]
+    RECURSIVE_REVOKE_SWEEPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let propagation_pins: std::collections::HashSet<(u64, u64)> = grant
         .propagated
         .iter()
         .map(|obj| obj.identity)
         .chain(grant.propagation_evidence.iter().copied())
         .collect();
-    let mut deferred_protected = Vec::new();
-    let walk = walk_tree_objects_impl(&grant.file, 0, |path, file| {
-        let handle = HANDLE(file.as_raw_handle() as _);
-        let stored = read_stored_dacl(handle)
-            .map_err(|e| format!("read stored DACL of {}: {e}", path.display()))?;
-        let (descend, names_sid) =
-            tree_dacl_reachability(path, file, &stored, sid, &propagation_pins)?;
-        if descend && let Some(coverage) = coverage.as_deref_mut() {
-            record_descended_directory_coverage(coverage, path, file)?;
-        }
-        if !descend {
-            return Ok(false);
-        }
-        if stored.dacl.is_null() || !names_sid {
-            return Ok(true);
-        }
-        if stored.state.protected && file.metadata().map_err(|e| e.to_string())?.is_dir() {
-            let identity = acl_object_identity(file).ok_or_else(|| {
-                format!("identify protected retained ACE {}: failed", path.display())
-            })?;
-            let pinned_scan = file
-                .try_clone()
-                .map_err(|e| format!("pin protected retained ACE {}: {e}", path.display()))?;
-            deferred_protected.push((path.to_path_buf(), pinned_scan, identity));
-            return Ok(true);
-        }
-        remove_retained_ace_object_local(path, file, sid)?;
-        Ok(true)
-    });
-    walk?;
-    for (_, _, identity) in &deferred_protected {
-        grant.propagation_evidence.insert(*identity);
+    let shared_propagation_evidence = grant.recovery_shared_evidence.clone();
+    let root_file = grant
+        .file
+        .try_clone()
+        .map_err(|e| format!("pin recursive cleanup root {}: {e}", grant.path.display()))?;
+    let mut local_coverage = std::collections::HashSet::new();
+    let coverage = match coverage {
+        Some(coverage) => coverage,
+        None => &mut local_coverage,
+    };
+    // If the previous attempt stopped exactly at the resource frontier,
+    // give the pins it already retained the first opportunity to finish
+    // and release slots before the root sweep can meet another protected
+    // directory. This ordering prevents a full account from deadlocking
+    // before any existing pin is ever processed.
+    if !resources.has_pin_capacity() {
+        sweep_recursive_pins_fixed_point(
+            grant,
+            sid,
+            &propagation_pins,
+            shared_propagation_evidence.as_deref(),
+            coverage,
+            resources,
+        )?;
     }
-    for (path, file, _) in deferred_protected.into_iter().rev() {
-        remove_retained_ace_object_local(&path, &file, sid)?;
-    }
-    Ok(())
+    let root_result = sweep_retained_aces(
+        &root_file,
+        grant,
+        sid,
+        &propagation_pins,
+        shared_propagation_evidence.as_deref(),
+        Some(&mut *coverage),
+        resources,
+    );
+    // A directory is recorded in coverage only after its enumeration and all
+    // descended children complete. Preserve that partial progress even when a
+    // later sibling fails: completed pins release their slots before the next
+    // retry instead of deadlocking the bounded account at the same frontier.
+    complete_covered_recursive_pins(grant, sid, coverage);
+    compact_complete_propagated_pins(grant, resources);
+    root_result?;
+    // Recursive pins can be added by the root sweep and by earlier failed
+    // retries. Process the vector to a fixed point: a protected directory
+    // inside a moved protected directory is retained before its own ACE is
+    // removed, so its subtree remains reachable on the next iteration even
+    // when every intermediate directory has left the original root.
+    sweep_recursive_pins_fixed_point(
+        grant,
+        sid,
+        &propagation_pins,
+        shared_propagation_evidence.as_deref(),
+        coverage,
+        resources,
+    )
 }
 /// Reopen a tree root for enumeration. When `required_access` is nonzero the
 /// open itself is also the launch-token effective-access check for the root.
@@ -722,7 +1195,39 @@ fn walk_tree_objects_impl_with_root_open(
     root_file: &std::fs::File,
     root_open: std::io::Result<std::fs::File>,
     required_access: u32,
+    visit: impl FnMut(&Path, &std::fs::File) -> Result<bool, String>,
+) -> Result<(), String> {
+    walk_tree_objects_impl_with_root_open_completion(
+        root_file,
+        root_open,
+        required_access,
+        visit,
+        |_, _| Ok(()),
+    )
+}
+
+fn walk_tree_objects_impl_with_completion(
+    root_file: &std::fs::File,
+    required_access: u32,
+    visit: impl FnMut(&Path, &std::fs::File) -> Result<bool, String>,
+    directory_finished: impl FnMut(&Path, &std::fs::File) -> Result<(), String>,
+) -> Result<(), String> {
+    let root = crate::fspriv::real_path_of(root_file).map_err(|e| e.to_string())?;
+    walk_tree_objects_impl_with_root_open_completion(
+        root_file,
+        open_verification_directory_with_access(&root, required_access),
+        required_access,
+        visit,
+        directory_finished,
+    )
+}
+
+fn walk_tree_objects_impl_with_root_open_completion(
+    root_file: &std::fs::File,
+    root_open: std::io::Result<std::fs::File>,
+    required_access: u32,
     mut visit: impl FnMut(&Path, &std::fs::File) -> Result<bool, String>,
+    mut directory_finished: impl FnMut(&Path, &std::fs::File) -> Result<(), String>,
 ) -> Result<(), String> {
     use std::os::windows::fs::MetadataExt;
     use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
@@ -734,7 +1239,10 @@ fn walk_tree_objects_impl_with_root_open(
         let Some(name) = next_verification_entry(dir, &mut buffer)
             .map_err(|e| format!("enumerate {}: {e}", parent.display()))?
         else {
-            directories.pop();
+            let (finished_path, finished_dir) = directories
+                .pop()
+                .expect("a directory cursor is present while the walk is nonempty");
+            directory_finished(&finished_path, &finished_dir)?;
             continue;
         };
         let path = parent.join(&name);
@@ -794,7 +1302,12 @@ fn walk_tree_objects_impl_with_root_open(
         if descend && md.is_dir() && md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
             let opened = open_verification_entry_with_access(dir, &name, true, required_access);
             let directory = match opened {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(format!(
+                        "recorded directory {} vanished during ACL tree walk: {e}",
+                        path.display()
+                    ));
+                }
                 opened => open_tree_directory(path, &file, opened)?,
             };
             if directory
@@ -826,10 +1339,48 @@ pub(super) fn verify_propagated_revoke(grant: &GrantedObject, sid: PSID) -> Resu
     verify_propagated_revoke_with_coverage(grant, sid, None)
 }
 
+fn verify_tree_retained_aces(
+    root_file: &std::fs::File,
+    sid: PSID,
+    propagation_pins: &std::collections::HashSet<(u64, u64)>,
+    shared_propagation_evidence: Option<&std::collections::HashSet<(u64, u64)>>,
+    mut coverage: Option<&mut std::collections::HashSet<(u64, u64)>>,
+) -> Result<(), String> {
+    walk_tree_objects_impl_with_completion(
+        root_file,
+        0,
+        |path, file| {
+            let stored = read_stored_dacl(HANDLE(file.as_raw_handle() as _))
+                .map_err(|e| format!("read stored DACL of {}: {e}", path.display()))?;
+            let (descend, names_sid) = tree_dacl_reachability(
+                path,
+                file,
+                &stored,
+                sid,
+                propagation_pins,
+                shared_propagation_evidence,
+            )?;
+            if names_sid {
+                return Err(format!(
+                    "{} retains the inherited AppContainer ACE",
+                    path.display()
+                ));
+            }
+            Ok(descend)
+        },
+        |path, file| {
+            if let Some(coverage) = coverage.as_deref_mut() {
+                record_descended_directory_coverage(coverage, path, file)?;
+            }
+            Ok(())
+        },
+    )
+}
+
 pub(super) fn verify_propagated_revoke_with_coverage(
     grant: &GrantedObject,
     sid: PSID,
-    mut coverage: Option<&mut std::collections::HashSet<(u64, u64)>>,
+    coverage: Option<&mut std::collections::HashSet<(u64, u64)>>,
 ) -> Result<(), String> {
     if !grant.propagates || !grant.file.metadata().map_err(|e| e.to_string())?.is_dir() {
         return Ok(());
@@ -860,22 +1411,88 @@ pub(super) fn verify_propagated_revoke_with_coverage(
         .map(|obj| obj.identity)
         .chain(grant.propagation_evidence.iter().copied())
         .collect();
-    walk_tree_objects_impl(&grant.file, 0, |path, file| {
-        let stored = read_stored_dacl(HANDLE(file.as_raw_handle() as _))
-            .map_err(|e| format!("read stored DACL of {}: {e}", path.display()))?;
-        let (descend, names_sid) =
-            tree_dacl_reachability(path, file, &stored, sid, &propagation_pins)?;
-        if descend && let Some(coverage) = coverage.as_deref_mut() {
-            record_descended_directory_coverage(coverage, path, file)?;
+    let shared_propagation_evidence = grant.recovery_shared_evidence.as_deref();
+    let mut local_coverage = std::collections::HashSet::new();
+    let coverage = match coverage {
+        Some(coverage) => coverage,
+        None => &mut local_coverage,
+    };
+    verify_tree_retained_aces(
+        &grant.file,
+        sid,
+        &propagation_pins,
+        shared_propagation_evidence,
+        Some(&mut *coverage),
+    )?;
+    let mut index = 0;
+    while index < grant.propagated.len() {
+        let obj = &grant.propagated[index];
+        if !obj.recursive
+            || (coverage.contains(&obj.identity) && pin_coverage_is_current(grant, obj))
+        {
+            index += 1;
+            continue;
         }
-        if names_sid {
+        let root_file = obj.file.try_clone().map_err(|e| {
+            format!(
+                "pin recursive protected verification {}: {e}",
+                obj.path.display()
+            )
+        })?;
+        verify_tree_retained_aces(
+            &root_file,
+            sid,
+            &propagation_pins,
+            shared_propagation_evidence,
+            None,
+        )?;
+        index += 1;
+    }
+    // Complete recursive pins release their handles so the bounded resource
+    // account can make progress. Their identities remain durable recovery
+    // evidence: reopen one by file reference whenever this verification walk
+    // did not already cover it in place. This is what lets verification follow
+    // a compacted subtree after a same-volume move outside the grant root.
+    let evidence: Vec<_> = grant.propagation_evidence.iter().copied().collect();
+    for identity in evidence {
+        if identity == grant.identity || grant.propagated.iter().any(|obj| obj.identity == identity)
+        {
+            continue;
+        }
+        let covered = coverage.contains(&identity);
+        let access = 0x0002_0000 | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY;
+        let root_file = super::recovery::open_propagated_identity(grant, identity, access)
+            .map_err(|e| format!("reopen compacted boundary {identity:?} for verification: {e}"))?;
+        let Some(root_file) = root_file else {
+            continue;
+        };
+        if covered {
+            let inside_root = match (
+                crate::fspriv::real_path_of(&grant.file),
+                crate::fspriv::real_path_of(&root_file),
+            ) {
+                (Ok(root), Ok(object)) => object.starts_with(root),
+                _ => false,
+            };
+            if inside_root {
+                continue;
+            }
+        }
+        let stored = read_stored_dacl(HANDLE(root_file.as_raw_handle() as _))?;
+        if stored_dacl_names_sid(&stored, sid)? {
             return Err(format!(
-                "{} retains the inherited AppContainer ACE",
-                path.display()
+                "compacted protected boundary {identity:?} retains the AppContainer ACE"
             ));
         }
-        Ok(descend)
-    })
+        verify_tree_retained_aces(
+            &root_file,
+            sid,
+            &propagation_pins,
+            shared_propagation_evidence,
+            None,
+        )?;
+    }
+    Ok(())
 }
 
 /// Read one descendant's stored DACL for the collapsed-grant inheritance
@@ -1008,15 +1625,20 @@ pub(super) fn stored_dacl_names_sid(stored: &StoredDacl, sid: PSID) -> Result<bo
 /// editors remain outside that domain and a later verification pass is the
 /// point-in-time proof.
 pub(super) fn repair_protected_retained_aces(
-    grant: &GrantedObject,
+    grant: &mut GrantedObject,
     sid: PSID,
     _lock: &AclObjectLock,
+    resources: &mut RetainedGrantResourceAccount,
 ) -> Result<(), String> {
     if !grant.propagates || !grant.file.metadata().map_err(|e| e.to_string())?.is_dir() {
         return Ok(());
     }
+    let root_file = grant
+        .file
+        .try_clone()
+        .map_err(|e| format!("pin protected repair root {}: {e}", grant.path.display()))?;
     let mut protected_roots: Vec<PathBuf> = Vec::new();
-    walk_tree_objects(&grant.file, |path, file| {
+    walk_tree_objects(&root_file, |path, file| {
         let inside_protected = protected_roots.iter().any(|root| path.starts_with(root));
         let scanned_identity = acl_object_identity(file).ok_or_else(|| {
             format!(
@@ -1027,30 +1649,22 @@ pub(super) fn repair_protected_retained_aces(
         let stored = read_stored_dacl(HANDLE(file.as_raw_handle() as _))
             .map_err(|e| format!("read stored DACL of {}: {e}", path.display()))?;
         let protected = stored.state.protected;
+        let names_sid = stored_dacl_names_sid(&stored, sid)?;
         if protected {
             protected_roots.push(path.to_path_buf());
         }
-        if !(inside_protected || protected) || !stored_dacl_names_sid(&stored, sid)? {
+        if !(inside_protected || protected) || !names_sid {
             return Ok(());
         }
-
-        let writable = open_acl_object(path, false, true)
-            .map_err(|e| format!("open protected retained ACE {}: {e}", path.display()))?;
-        if acl_object_identity(&writable) != Some(scanned_identity) {
-            return Err(format!(
-                "object changed while opening protected retained ACE {}",
-                path.display()
-            ));
+        if protected && file_is_non_reparse_directory(file)? {
+            // This repair can be the first time teardown discovers the
+            // boundary. Retain and record it before clearing its own ACE:
+            // otherwise a later sibling error could leave descendants below
+            // a now-clean protected directory outside every recursive sweep.
+            retain_recursive_protected(grant, path, file, scanned_identity, resources)?;
+            grant.propagation_evidence.insert(scanned_identity);
         }
-        let handle = HANDLE(writable.as_raw_handle() as _);
-        let current = read_stored_dacl(handle)
-            .map_err(|e| format!("reread stored DACL of {}: {e}", path.display()))?;
-        if !stored_dacl_names_sid(&current, sid)? {
-            return Ok(());
-        }
-        let mut acl = ordered_acl_copy(current.dacl, Some(sid), None)?;
-        write_object_dacl(handle, acl.as_mut_ptr() as *mut ACL, current.state)
-            .map_err(|e| format!("remove protected retained ACE {}: {e}", path.display()))
+        remove_retained_ace_object_local(path, file, sid)
     })
 }
 

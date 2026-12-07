@@ -2,7 +2,9 @@
 
 use super::acl::*;
 use super::capabilities::*;
-use super::lifecycle::{DeferredProfile, delete_owned_profile, revoke_objects};
+use super::lifecycle::{
+    DeferredProfile, delete_owned_profile, revoke_objects_with_resource_overhead,
+};
 use super::tree::*;
 use super::*;
 
@@ -732,6 +734,7 @@ impl AppContainerSandbox {
                     propagates: inherit_children,
                     propagated: Vec::new(),
                     propagation_evidence: std::collections::HashSet::new(),
+                    recovery_shared_evidence: None,
                 });
                 grant_index
             }
@@ -1050,7 +1053,15 @@ impl AppContainerSandbox {
         &mut self,
         timeout_ms: u32,
     ) -> Result<(), String> {
-        let result = revoke_objects(&mut self.granted_objects, self.container_sid, timeout_ms);
+        let resource_overhead = self.owned_existing_access_count
+            + self.collapsed_access.len()
+            + usize::from(self.runtime_image.is_some());
+        let result = revoke_objects_with_resource_overhead(
+            &mut self.granted_objects,
+            self.container_sid,
+            timeout_ms,
+            resource_overhead,
+        );
         self.grant_indices.clear();
         self.grant_indices.extend(
             self.granted_objects

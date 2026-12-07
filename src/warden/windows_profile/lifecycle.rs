@@ -9,7 +9,16 @@ pub(super) fn revoke_objects(
     sid: PSID,
     timeout_ms: u32,
 ) -> Result<(), String> {
-    revoke_objects_impl(grants, sid, timeout_ms, false)
+    revoke_objects_impl(grants, sid, timeout_ms, 0, false)
+}
+
+pub(super) fn revoke_objects_with_resource_overhead(
+    grants: &mut Vec<GrantedObject>,
+    sid: PSID,
+    timeout_ms: u32,
+    resource_overhead: usize,
+) -> Result<(), String> {
+    revoke_objects_impl(grants, sid, timeout_ms, resource_overhead, false)
 }
 
 /// Recovery records may contain a recursive root plus recursive evidence
@@ -21,7 +30,7 @@ pub(super) fn revoke_objects_reusing_completed_work(
     sid: PSID,
     timeout_ms: u32,
 ) -> Result<(), String> {
-    revoke_objects_impl(grants, sid, timeout_ms, true)
+    revoke_objects_impl(grants, sid, timeout_ms, 0, true)
 }
 
 fn completed_work_covers(
@@ -39,8 +48,12 @@ fn revoke_objects_impl(
     grants: &mut Vec<GrantedObject>,
     sid: PSID,
     timeout_ms: u32,
+    resource_overhead: usize,
     reuse_completed_work: bool,
 ) -> Result<(), String> {
+    let pin_count = grants.iter().map(|grant| grant.propagated.len()).sum();
+    let mut resources =
+        RetainedGrantResourceAccount::new(resource_overhead + grants.len(), pin_count);
     let mut revoked = vec![false; grants.len()];
     let mut errors = Vec::new();
     let mut removed_coverage = std::collections::HashSet::new();
@@ -66,7 +79,7 @@ fn revoke_objects_impl(
         } else {
             None
         };
-        match revoke_granted_aces(grant, sid, &lock, coverage) {
+        match revoke_granted_aces(grant, sid, &lock, coverage, &mut resources) {
             Ok(()) => {
                 *removed = true;
                 if reuse_completed_work && grant.propagates {
@@ -128,10 +141,10 @@ fn revoke_objects_impl(
                 break;
             }
         };
-        if let Err(e) = repair_protected_retained_aces(grant, sid, &lock) {
+        if let Err(e) = repair_protected_retained_aces(grant, sid, &lock, &mut resources) {
             retry_details[index].push(format!("protected ACE repair: {e}"));
         }
-        if let Err(e) = revoke_granted_aces(grant, sid, &lock, None) {
+        if let Err(e) = revoke_granted_aces(grant, sid, &lock, None, &mut resources) {
             retry_details[index].push(format!("root revoke retry: {e}"));
         }
     }
