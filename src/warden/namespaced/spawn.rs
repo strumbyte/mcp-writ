@@ -597,7 +597,8 @@ pub fn spawn_namespaced_child(cfg: &SpawnConfig) -> Result<NamespacedChild, Stri
         match super::super::child::spawn_and_register(|| cmd.spawn(), |c| c.id(), launch_tag) {
             Ok(mut c) => {
                 if let Some(err) = c.stderr.take() {
-                    crate::termutil::relay_child_stderr_blocking(err);
+                    crate::termutil::relay_child_stderr_blocking(err)
+                        .expect("start child stderr relay");
                 }
                 c
             }

@@ -183,10 +183,17 @@ fn run_in_isolated_test_process_with_critical_watchdog(name: &str) -> bool {
                 // measured section is exactly the work the deadline is meant
                 // to bound. The phase transition itself is what prevents a
                 // second release or a later re-arm of the startup deadline.
+                if now >= startup_deadline {
+                    break Some("worker did not enter its critical section");
+                }
                 if critical.try_exists().unwrap_or(false) {
+                    let release_at = std::time::Instant::now();
+                    if release_at >= startup_deadline {
+                        break Some("worker did not enter its critical section");
+                    }
                     std::fs::write(&critical_release, "go").expect("release critical barrier");
                     phase = WatchdogPhase::Critical {
-                        deadline: now + std::time::Duration::from_secs(6),
+                        deadline: release_at + std::time::Duration::from_secs(6),
                     };
                 } else if worker
                     .try_wait()
@@ -194,8 +201,6 @@ fn run_in_isolated_test_process_with_critical_watchdog(name: &str) -> bool {
                     .is_some()
                 {
                     break Some("worker exited before entering its critical section");
-                } else if now >= startup_deadline {
-                    break Some("worker did not enter its critical section");
                 }
             }
             WatchdogPhase::Critical { deadline } => {
@@ -210,8 +215,12 @@ fn run_in_isolated_test_process_with_critical_watchdog(name: &str) -> bool {
                 // and then exited is not rejected merely because this poll saw
                 // the exit first.
                 if critical_end.try_exists().unwrap_or(false) {
+                    let acknowledged_at = std::time::Instant::now();
+                    if acknowledged_at >= deadline {
+                        break Some("critical section exceeded the six-second deadline");
+                    }
                     phase = WatchdogPhase::CriticalEnded {
-                        exit_deadline: now + std::time::Duration::from_secs(30),
+                        exit_deadline: acknowledged_at + std::time::Duration::from_secs(30),
                     };
                 } else if worker
                     .try_wait()
@@ -220,12 +229,15 @@ fn run_in_isolated_test_process_with_critical_watchdog(name: &str) -> bool {
                 {
                     // The acknowledgment can land between the first marker
                     // check and process reaping. Recheck it before treating
-                    // the exit as unacknowledged; because this same poll is
-                    // still before the deadline, a marker visible now is
-                    // timely even if its write raced the exit observation.
+                    // the exit as unacknowledged, but measure that recheck
+                    // against the same monotonic deadline as the first read.
                     if critical_end.try_exists().unwrap_or(false) {
+                        let acknowledged_at = std::time::Instant::now();
+                        if acknowledged_at >= deadline {
+                            break Some("critical section exceeded the six-second deadline");
+                        }
                         phase = WatchdogPhase::CriticalEnded {
-                            exit_deadline: now + std::time::Duration::from_secs(30),
+                            exit_deadline: acknowledged_at + std::time::Duration::from_secs(30),
                         };
                     } else {
                         break Some(
@@ -238,12 +250,16 @@ fn run_in_isolated_test_process_with_critical_watchdog(name: &str) -> bool {
                 // The remainder of the test is outside the measured critical
                 // section, but it still has a separate bound: a wedged worker
                 // must not keep the parent watchdog alive forever.
-                if let Some(status) = worker.try_wait().expect("poll isolated test worker") {
-                    final_status = Some(status);
-                    break None;
-                }
                 if now >= exit_deadline {
                     break Some("worker did not exit after its critical section");
+                }
+                if let Some(status) = worker.try_wait().expect("poll isolated test worker") {
+                    let completed_at = std::time::Instant::now();
+                    if completed_at >= exit_deadline {
+                        break Some("worker did not exit after its critical section");
+                    }
+                    final_status = Some(status);
+                    break None;
                 }
             }
         }
@@ -848,9 +864,7 @@ fn exit_evidence_does_not_pin_a_nonmember_process_generation() {
     // the numeric PID, but the object opened for it was never the Job member
     // whose exit was observed. Without member-confirmed generation evidence
     // the handle must be dropped rather than retained as a false positive.
-    let error = job
-        .pin_job_member(candidate.id(), true, None)
-        .unwrap_err();
+    let error = job.pin_job_member(candidate.id(), true, None).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
     assert!(
         job.pin_job_member(candidate.id(), true, Some(u64::MAX))
@@ -870,6 +884,7 @@ fn exit_evidence_does_not_pin_a_nonmember_process_generation() {
         .pin_pending(|pid| job.pin_job_member(pid, true, Some(u64::MAX)))
         .unwrap();
     assert!(state.pending.is_empty());
+    assert!(!state.members.contains_key(&candidate.id()));
 }
 
 #[test]
@@ -917,7 +932,7 @@ fn empty_accounting_before_sealed_termination_does_not_confirm_cleanup() {
     // A missing birth packet cannot strand cleanup once admission is sealed:
     // the retry must independently confirm empty accounting and an empty live
     // roster. The first post-mutation sample only arms that proof.
-    job.kill_lock.lock().unwrap().history.births -= 1;
+    job.kill_lock.lock().unwrap().history.processes.clear();
     job.kill_lock.lock().unwrap().empty_confirmed = false;
     assert_eq!(
         job.active_job_processes().unwrap_err().kind(),

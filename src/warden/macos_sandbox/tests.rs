@@ -57,6 +57,21 @@ fn rule_grants_op_on_path(sbpl: &str, op: &str, path: &str) -> bool {
                 positive = true;
             }
         }
+        for (start, _) in line.match_indices("(literal \"") {
+            let escaped = &line[start + "(literal \"".len()..];
+            let Some(end) = escaped.find("\")") else {
+                continue;
+            };
+            let selector = unescape_sbpl(&escaped[..end]);
+            if target != std::path::Path::new(&selector) {
+                continue;
+            }
+            if line[..start].trim_end().ends_with("(require-not") {
+                excluded = true;
+            } else {
+                positive = true;
+            }
+        }
         positive && !excluded
     })
 }

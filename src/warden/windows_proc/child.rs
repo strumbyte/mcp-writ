@@ -151,11 +151,7 @@ pub(super) fn clear_job_birth_suppression_for_test(job: HANDLE) {
 }
 
 #[cfg(test)]
-fn suppress_registered_job_births(
-    job: HANDLE,
-    history: &mut super::history::History,
-    births_before: u64,
-) {
+fn suppress_registered_job_births(job: HANDLE, history: &mut super::history::History) {
     let suppressed = SUPPRESSED_JOB_BIRTHS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -166,9 +162,6 @@ fn suppress_registered_job_births(
         let Some(exited) = history.processes.get(&pid).copied() else {
             continue;
         };
-        if history.births > births_before {
-            history.births -= 1;
-        }
         // A false entry is birth-only evidence and disappears with the
         // suppressed packet. A true entry is also exit evidence, which is
         // exactly the later observation the retry test must keep.
@@ -225,16 +218,12 @@ impl WindowsChild {
             return;
         }
         let Some(leader) = self.id() else { return };
-        if state
-            .history
-            .observe(
-                self.events.as_ref().expect("live child completion port"),
-                leader,
-            )
-            .is_err()
-        {
+        let Ok(()) = state.history.observe(
+            self.events.as_ref().expect("live child completion port"),
+            leader,
+        ) else {
             return;
-        }
+        };
         self.capture_confirmed_generations(&mut state);
         let JobTermination {
             history,
@@ -368,14 +357,12 @@ impl WindowsChild {
             state.pending.retain(|&pid| pid != leader);
             state.roster_obtained = true;
         }
-        #[cfg(test)]
-        let births_before = state.history.births;
         state.history.observe(
             self.events.as_ref().expect("live child completion port"),
             leader,
         )?;
         #[cfg(test)]
-        suppress_registered_job_births(self.job_handle, &mut state.history, births_before);
+        suppress_registered_job_births(self.job_handle, &mut state.history);
         // Merge new arrivals, including associations in flight when admission
         // closed and members that left the Job's current PID list naturally.
         state.pending.extend(
@@ -609,11 +596,10 @@ impl WindowsChild {
             }
             if let (true, Some(expected)) = (termination_observed, expected_generation) {
                 let sequence = Self::process_sequence_number(handle)?;
-                return if sequence == expected {
-                    Ok(Some(owned))
-                } else {
-                    Ok(None)
-                };
+                if sequence == expected {
+                    return Ok(Some(owned));
+                }
+                return Ok(None);
             }
             // Without generation evidence this reopen is not proof of
             // departure. Windows provides no supported ordering guarantee

@@ -225,7 +225,8 @@ pub(crate) fn spawn_supervised(
     match cmd.spawn() {
         Ok(mut c) => {
             if let Some(err) = c.stderr.take() {
-                crate::termutil::relay_child_stderr_blocking(err);
+                crate::termutil::relay_child_stderr_blocking(err)
+                    .expect("start child stderr relay");
             }
             Ok(c)
         }

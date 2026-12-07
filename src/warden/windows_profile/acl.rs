@@ -53,7 +53,7 @@ pub(super) fn lock_acl_with_timeout(timeout_ms: u32) -> Result<AclObjectLock, St
                 acquired_handle = true;
                 break;
             }
-            match CreateMutexW(Some(&attrs), false, &name) {
+            match CreateMutexExW(Some(&attrs), &name, 0, access.0) {
                 Ok(created) => {
                     mutex = created;
                     acquired_handle = true;
@@ -118,6 +118,7 @@ pub(super) struct GrantedObject {
     /// turn cleanup into an irreversible rewrite.
     pub(super) propagates: bool,
     pub(super) propagated: Vec<PropagatedObject>,
+    pub(super) propagation_evidence: std::collections::HashSet<(u64, u64)>,
 }
 
 /// Open an ACL-grant target once so the handle pins the file object.
@@ -376,6 +377,8 @@ pub(super) fn validate_acl(acl: *const ACL) -> Result<ValidatedAcl, String> {
     // Safety: validation succeeded, so the ACL header itself is readable.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let (count, revision) = unsafe { ((*acl).AceCount, (*acl).AclRevision) };
+    // Safety: validation succeeded, so the ACL header itself is readable.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     #[cfg(test)]
     let size = unsafe { (*acl).AclSize };
     Ok(ValidatedAcl {
@@ -465,6 +468,27 @@ pub(super) fn ordered_acl_copy_inherited_only(
 
 const INHERITED_ACE_FLAG: u8 = 0x10;
 
+fn file_mapped_access_mask(mask: u32) -> u32 {
+    use windows::Win32::Storage::FileSystem::{
+        FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    };
+    const GENERIC_ALL: u32 = 0x1000_0000;
+    if mask & GENERIC_ALL != 0 {
+        return u32::MAX;
+    }
+    let mut mapped = mask & !(GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE);
+    if mask & GENERIC_READ != 0 {
+        mapped |= FILE_GENERIC_READ.0;
+    }
+    if mask & GENERIC_WRITE != 0 {
+        mapped |= FILE_GENERIC_WRITE.0;
+    }
+    if mask & GENERIC_EXECUTE != 0 {
+        mapped |= FILE_GENERIC_EXECUTE.0;
+    }
+    mapped
+}
+
 fn ordered_acl_copy_impl(
     existing: *mut ACL,
     remove_sid: Option<PSID>,
@@ -539,12 +563,49 @@ fn ordered_acl_copy_impl(
         InitializeAcl(out, required as u32, ACE_REVISION(revision as u32))
             .map_err(|e| format!("InitializeAcl: {e}"))?;
         const INHERITED_ACE: u8 = 0x10;
+        const ACCESS_DENIED_ACE_TYPE: u8 = 1;
         // An inherited copy (a descendant's propagated ACE) belongs to the
         // inherited tail itself: it is always appended at the end rather than
         // inserted before the first inherited ACE.
         let append_is_inherited = append_ace
             .and_then(|raw| raw.get(1))
             .is_some_and(|flags| flags & INHERITED_ACE != 0);
+        let first_inherited = (0..count).find(|&index| {
+            validated
+                .as_ref()
+                .and_then(|acl| acl.ace(index).ok())
+                .is_some_and(|ace| {
+                    (*(ace.as_ptr() as *const ACE_HEADER)).AceFlags & INHERITED_ACE != 0
+                })
+        });
+        let insertion_index = first_inherited.unwrap_or(count);
+        let append_mapped_mask = append_ace.and_then(|raw| {
+            raw.get(4..8)
+                .map(|mask| file_mapped_access_mask(u32::from_le_bytes(mask.try_into().unwrap())))
+        });
+        let late_explicit_deny = (insertion_index..count)
+            .filter(|&index| {
+                validated
+                    .as_ref()
+                    .and_then(|acl| acl.ace(index).ok())
+                    .is_some_and(|ace| {
+                        let header = ace.as_ptr() as *const ACE_HEADER;
+                        if (*header).AceType != ACCESS_DENIED_ACE_TYPE
+                            || (*header).AceFlags & INHERITED_ACE != 0
+                            || (*header).AceFlags
+                                & windows::Win32::Security::INHERIT_ONLY_ACE.0 as u8
+                                != 0
+                        {
+                            return false;
+                        }
+                        let denied =
+                            ace.as_ptr() as *const windows::Win32::Security::ACCESS_DENIED_ACE;
+                        let denied_mask = std::ptr::addr_of!((*denied).Mask).read_unaligned();
+                        append_mapped_mask
+                            .is_some_and(|mask| file_mapped_access_mask(denied_mask) & mask != 0)
+                    })
+            })
+            .last();
         let mut appended = false;
         for index in 0..count {
             let ace = validated
@@ -560,6 +621,7 @@ fn ordered_acl_copy_impl(
             let header = ace.as_ptr() as *const ACE_HEADER;
             if !appended
                 && !append_is_inherited
+                && late_explicit_deny.is_none()
                 && (*header).AceFlags & INHERITED_ACE != 0
                 && let Some(raw) = append_ace
             {
@@ -585,6 +647,21 @@ fn ordered_acl_copy_impl(
                 size as u32,
             )
             .map_err(|e| format!("AddAce copy: {e}"))?;
+            if !appended
+                && !append_is_inherited
+                && late_explicit_deny == Some(index)
+                && let Some(raw) = append_ace
+            {
+                AddAce(
+                    out,
+                    ACE_REVISION(revision as u32),
+                    u32::MAX,
+                    raw.as_ptr() as *const c_void,
+                    raw.len() as u32,
+                )
+                .map_err(|e| format!("AddAce grant: {e}"))?;
+                appended = true;
+            }
         }
         if !appended && let Some(raw) = append_ace {
             AddAce(

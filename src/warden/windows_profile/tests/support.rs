@@ -2,7 +2,6 @@
 
 use super::super::acl::*;
 use super::super::*;
-use windows::Win32::Security::Authorization::SetSecurityInfo;
 
 pub(super) fn acl_sizes(file: &std::fs::File) -> (u16, u32) {
     use windows::Win32::Security::{ACL_SIZE_INFORMATION, AclSizeInformation, GetAclInformation};
@@ -113,9 +112,10 @@ pub(super) fn profile_package_dir(profile_name: &str) -> PathBuf {
 /// Install the present-but-NULL DACL whose propagation irreversibility a
 /// collapsed grant must refuse to disturb.
 pub(super) fn install_null_dacl(path: &Path) {
+    install_unprotected_dacl(path, "D:(A;;FA;;;WD)");
     // WRITE_DAC (through the same open helper the grants use) is all
-    // SetSecurityInfo needs, and the creator's implicit owner access
-    // covers it even where the inherited DACL stops at Modify — a
+    // the object-local security write needs, and the creator's implicit owner
+    // access covers it even where the inherited DACL stops at Modify — a
     // GENERIC_ALL open additionally demands WRITE_OWNER and full data
     // access, which data-drive temp trees do not grant.
     let file = open_acl_object(path, true, true).expect("open NULL-DACL fixture");
@@ -123,16 +123,41 @@ pub(super) fn install_null_dacl(path: &Path) {
     // exact security state this fixture exists to exercise.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     unsafe {
-        SetSecurityInfo(
-            HANDLE(file.as_raw_handle() as _),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            None,
-            None,
-            None,
-            None,
+        use windows::Win32::Security::{
+            InitializeSecurityDescriptor, MakeSelfRelativeSD, SE_DACL_AUTO_INHERIT_REQ,
+            SECURITY_DESCRIPTOR, SECURITY_DESCRIPTOR_CONTROL, SetKernelObjectSecurity,
+            SetSecurityDescriptorControl, SetSecurityDescriptorDacl,
+        };
+        const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
+
+        let mut abs = SECURITY_DESCRIPTOR::default();
+        let abs_ptr = PSECURITY_DESCRIPTOR(&mut abs as *mut _ as _);
+        InitializeSecurityDescriptor(abs_ptr, SECURITY_DESCRIPTOR_REVISION)
+            .expect("initialize NULL-DACL descriptor");
+        SetSecurityDescriptorDacl(abs_ptr, true, None, false)
+            .expect("mark the fixture DACL present-but-NULL");
+        let control_bits =
+            SE_DACL_PROTECTED.0 | SE_DACL_AUTO_INHERITED.0 | SE_DACL_AUTO_INHERIT_REQ.0;
+        SetSecurityDescriptorControl(
+            abs_ptr,
+            SECURITY_DESCRIPTOR_CONTROL(control_bits),
+            SECURITY_DESCRIPTOR_CONTROL(0),
         )
-        .ok()
+        .expect("clear fixture DACL protection bits");
+        let mut size = 0u32;
+        let _ = MakeSelfRelativeSD(abs_ptr, None, &mut size);
+        let mut buf = vec![0u8; size as usize];
+        MakeSelfRelativeSD(
+            abs_ptr,
+            Some(PSECURITY_DESCRIPTOR(buf.as_mut_ptr() as _)),
+            &mut size,
+        )
+        .expect("serialize NULL-DACL descriptor");
+        SetKernelObjectSecurity(
+            HANDLE(file.as_raw_handle() as _),
+            DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+            PSECURITY_DESCRIPTOR(buf.as_ptr() as _),
+        )
         .expect("install null DACL");
     }
 }
@@ -300,15 +325,39 @@ impl MutexWorker {
                 Err(e) => return Err(format!("worker try_wait failed: {e}")),
             }
         }
-        let _ = self.child.kill();
-        match self.child.wait() {
-            Ok(status) => Err(format!(
+        if let Err(e) = self.child.kill() {
+            return Err(format!(
+                "worker did not exit after release; kill failed: {e}"
+            ));
+        }
+        match wait_for_killed_worker(&mut self.child, std::time::Duration::from_secs(5)) {
+            Ok(Some(status)) => Err(format!(
                 "worker did not exit after release; killed ({status})"
             )),
+            Ok(None) => Err(
+                "worker did not exit after release; termination was not confirmed before the deadline"
+                    .to_string(),
+            ),
             Err(e) => Err(format!(
-                "worker did not exit after release; kill/wait failed: {e}"
+                "worker did not exit after release; termination wait failed: {e}"
             )),
         }
+    }
+}
+
+fn wait_for_killed_worker(
+    child: &mut std::process::Child,
+    timeout: std::time::Duration,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
 
@@ -355,12 +404,14 @@ impl Drop for MutexWorker {
                 }
                 Ok(None) => {
                     let _ = self.child.kill();
-                    let _ = self.child.wait();
+                    let _ =
+                        wait_for_killed_worker(&mut self.child, std::time::Duration::from_secs(2));
                     return;
                 }
                 Err(_) => {
                     let _ = self.child.kill();
-                    let _ = self.child.wait();
+                    let _ =
+                        wait_for_killed_worker(&mut self.child, std::time::Duration::from_secs(2));
                     return;
                 }
             }

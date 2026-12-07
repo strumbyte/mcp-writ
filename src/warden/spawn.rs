@@ -1,5 +1,22 @@
 use super::*;
 
+#[cfg(target_os = "linux")]
+fn cleanup_child_after_relay_failure(
+    child: std::process::Child,
+    lifetime_cgroup: Option<cgroup::LifetimeCgroup>,
+) {
+    let mut child = ChildProcess::Standard(child::StdChild::spawned(child, lifetime_cgroup));
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cleanup_child_after_relay_failure(child: std::process::Child) {
+    let mut child = ChildProcess::Standard(child::StdChild::spawned(child));
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 #[cfg(all(test, target_os = "linux"))]
 #[test]
 fn pinned_lifetime_cannot_waive_its_cleanup_handle() {
@@ -286,44 +303,43 @@ impl Warden {
                     );
                 }
             }
-            let child = spawned
-                .map(|mut c| {
-                    if let Some(err) = c.stderr.take() {
-                        crate::termutil::relay_child_stderr_blocking(err);
+            let child = (|| {
+                let mut c = spawned.map_err(WardenError::ProcessSpawn)?;
+                if let Some(err) = c.stderr.take() {
+                    if let Err(error) = crate::termutil::relay_child_stderr_blocking(err) {
+                        cleanup_child_after_relay_failure(c, lifetime_cgroup);
+                        return Err(WardenError::ProcessSpawn(error));
                     }
-                    c
-                })
-                .map_err(WardenError::ProcessSpawn)
-                .and_then(|c| {
-                    // The in-child join already ran (pre-exec) — the
-                    // member check proves it landed; a best-effort
-                    // write that failed degrades to `skipped` plus the
-                    // fallback sweep, not a false `verified` grant.
-                    let verified = lifetime_cgroup.filter(|cg| cg.member(c.id()));
-                    let std_child = child::StdChild::spawned(c, verified);
-                    // `require_lifetime_boundary` refuses a launch that
-                    // runs on the best-effort sweep alone — the child
-                    // was already spawned, so tear it down the same way
-                    // any post-spawn failure does.
-                    if self.policy.sandbox.require_lifetime_boundary
-                        && !std_child.has_lifetime_boundary()
-                    {
-                        let mut proc = ChildProcess::Standard(std_child);
-                        let _ = proc.kill();
-                        // Reap the leader — `kill` only signals; leaving
-                        // the zombie behind would keep the guard's child
-                        // table dirty for the rest of the session.
-                        let _ = proc.wait();
-                        return Err(WardenError::sandbox_setup(
-                            crate::error::SandboxStage::Policy,
-                            "sandbox.require_lifetime_boundary: private cgroup \
-                             v2 adoption failed — no kernel-enforced \
-                             descendant-lifetime boundary is available for \
-                             this launch, so it is refused",
-                        ));
-                    }
-                    Ok(ChildProcess::Standard(std_child))
-                })?;
+                }
+                // The in-child join already ran (pre-exec) — the
+                // member check proves it landed; a best-effort
+                // write that failed degrades to `skipped` plus the
+                // fallback sweep, not a false `verified` grant.
+                let verified = lifetime_cgroup.filter(|cg| cg.member(c.id()));
+                let std_child = child::StdChild::spawned(c, verified);
+                // `require_lifetime_boundary` refuses a launch that
+                // runs on the best-effort sweep alone — the child
+                // was already spawned, so tear it down the same way
+                // any post-spawn failure does.
+                if self.policy.sandbox.require_lifetime_boundary
+                    && !std_child.has_lifetime_boundary()
+                {
+                    let mut proc = ChildProcess::Standard(std_child);
+                    let _ = proc.kill();
+                    // Reap the leader — `kill` only signals; leaving
+                    // the zombie behind would keep the guard's child
+                    // table dirty for the rest of the session.
+                    let _ = proc.wait();
+                    return Err(WardenError::sandbox_setup(
+                        crate::error::SandboxStage::Policy,
+                        "sandbox.require_lifetime_boundary: private cgroup \
+                         v2 adoption failed — no kernel-enforced \
+                         descendant-lifetime boundary is available for \
+                         this launch, so it is refused",
+                    ));
+                }
+                Ok(ChildProcess::Standard(std_child))
+            })()?;
             // Spawn returning means the pre_exec hooks ran: no_new_privs,
             // Landlock restrict_self (fail-closed), seccomp apply.
             tracing::info!("Warden: spawned child with Linux sandbox applied in pre_exec");
@@ -389,14 +405,17 @@ impl Warden {
             WardenError::sandbox_setup(crate::error::SandboxStage::Prepare, e.to_string())
         })?;
         child::spawn_and_register(|| cmd.spawn(), |c| c.id(), launch_tag)
-            .map(|mut c| {
-                if let Some(err) = c.stderr.take() {
-                    crate::termutil::relay_child_stderr_blocking(err);
-                }
-                c
-            })
             .map_err(WardenError::ProcessSpawn)
-            .map(|c| {
+            .and_then(|mut c| {
+                if let Some(err) = c.stderr.take() {
+                    if let Err(error) = crate::termutil::relay_child_stderr_blocking(err) {
+                        #[cfg(target_os = "linux")]
+                        cleanup_child_after_relay_failure(c, lifetime_cgroup);
+                        #[cfg(not(target_os = "linux"))]
+                        cleanup_child_after_relay_failure(c);
+                        return Err(WardenError::ProcessSpawn(error));
+                    }
+                }
                 #[cfg(target_os = "linux")]
                 let verified = lifetime_cgroup.filter(|cg| cg.member(c.id()));
                 let std_child = child::StdChild::spawned(
@@ -404,7 +423,7 @@ impl Warden {
                     #[cfg(target_os = "linux")]
                     verified,
                 );
-                ChildProcess::Standard(std_child)
+                Ok(ChildProcess::Standard(std_child))
             })
     }
 

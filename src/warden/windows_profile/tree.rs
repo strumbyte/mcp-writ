@@ -22,9 +22,10 @@ pub(super) fn acl_object_identity(file: &std::fs::File) -> Option<(u64, u64)> {
 /// The object's identity is re-verified first: a handle whose identity
 /// changed is left untouched (and reported) rather than mutated.
 pub(super) fn revoke_granted_aces(
-    grant: &GrantedObject,
+    grant: &mut GrantedObject,
     sid: PSID,
     _lock: &AclObjectLock,
+    coverage: Option<&mut std::collections::HashSet<(u64, u64)>>,
 ) -> Result<(), String> {
     let now = acl_object_identity(&grant.file)
         .ok_or_else(|| "GetFileInformationByHandle failed".to_string())?;
@@ -71,10 +72,40 @@ pub(super) fn revoke_granted_aces(
     // Children created after the grant inherit the root ACE automatically
     // and are not pinned. Sweep the tree as it is now and remove those
     // copies object-locally as well.
-    remove_tree_aces_object_local(grant, sid)
+    remove_tree_aces_object_local(grant, sid, coverage)
 }
 
 const WRITE_DAC_ACCESS: u32 = 0x0004_0000;
+
+fn file_stored_access_mask(mask: u32) -> u32 {
+    use windows::Win32::Storage::FileSystem::{
+        FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    };
+    let mut stored = mask & !(GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE);
+    if mask & GENERIC_READ != 0 {
+        stored |= FILE_GENERIC_READ.0;
+    }
+    if mask & GENERIC_WRITE != 0 {
+        stored |= FILE_GENERIC_WRITE.0;
+    }
+    if mask & GENERIC_EXECUTE != 0 {
+        stored |= FILE_GENERIC_EXECUTE.0;
+    }
+    stored
+}
+
+fn ace_has_required_inheritance(flags: u8, is_dir: bool) -> bool {
+    let inherited = flags & windows::Win32::Security::INHERITED_ACE.0 as u8 != 0;
+    let directory_inheritance = !is_dir
+        || flags
+            & (windows::Win32::Security::OBJECT_INHERIT_ACE
+                | windows::Win32::Security::CONTAINER_INHERIT_ACE)
+                .0 as u8
+            == (windows::Win32::Security::OBJECT_INHERIT_ACE
+                | windows::Win32::Security::CONTAINER_INHERIT_ACE)
+                .0 as u8;
+    inherited && directory_inheritance
+}
 
 /// Whether a validated DACL already carries a simple allow ACE for `sid`
 /// covering every right in `mask` — and, when `requires_inheritance` is set,
@@ -107,17 +138,9 @@ fn stored_dacl_covers_grant(
                 std::ptr::addr_of!((*allowed).Mask).read_unaligned(),
             )
         };
-        let rights_cover = ace_mask & mask == mask;
-        let inherited = flags & windows::Win32::Security::INHERITED_ACE.0 as u8 != 0;
-        let directory_inheritance = !is_dir
-            || flags
-                & (windows::Win32::Security::OBJECT_INHERIT_ACE
-                    | windows::Win32::Security::CONTAINER_INHERIT_ACE)
-                    .0 as u8
-                == (windows::Win32::Security::OBJECT_INHERIT_ACE
-                    | windows::Win32::Security::CONTAINER_INHERIT_ACE)
-                    .0 as u8;
-        let inheritance_ok = !requires_inheritance || inherited && directory_inheritance;
+        let required_mask = file_stored_access_mask(mask);
+        let rights_cover = ace_mask & required_mask == required_mask;
+        let inheritance_ok = !requires_inheritance || ace_has_required_inheritance(flags, is_dir);
         if rights_cover && inheritance_ok {
             return Ok(true);
         }
@@ -156,6 +179,9 @@ fn reopen_for_write(file: &std::fs::File, path: &Path) -> Result<std::fs::File, 
     if let Ok(handle) = handle
         && !handle.is_invalid()
     {
+        // Safety: the successful ReOpenFile returned an owned handle, and
+        // wrapping it in File transfers ownership so Drop closes it exactly once.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         return Ok(unsafe { std::fs::File::from_raw_handle(handle.0 as _) });
     }
     open_acl_object(path, false, true)
@@ -367,6 +393,56 @@ fn tree_dacl_reachability(
     Ok((propagation_crossed, names_sid))
 }
 
+fn record_descended_directory_coverage(
+    coverage: &mut std::collections::HashSet<(u64, u64)>,
+    path: &Path,
+    file: &std::fs::File,
+) -> Result<(), String> {
+    use std::os::windows::fs::MetadataExt;
+
+    let md = file.metadata().map_err(|e| e.to_string())?;
+    if !md.is_dir()
+        || md.file_attributes()
+            & windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT.0
+            != 0
+    {
+        return Ok(());
+    }
+    let identity = acl_object_identity(file).ok_or_else(|| {
+        format!(
+            "identify recursive cleanup object {}: failed",
+            path.display()
+        )
+    })?;
+    coverage.insert(identity);
+    Ok(())
+}
+
+fn remove_retained_ace_object_local(
+    path: &Path,
+    file: &std::fs::File,
+    sid: PSID,
+) -> Result<(), String> {
+    let identity = acl_object_identity(file)
+        .ok_or_else(|| format!("identify retained ACE {}: failed", path.display()))?;
+    let writable = reopen_for_write(file, path)?;
+    if acl_object_identity(&writable) != Some(identity) {
+        return Err(format!(
+            "object changed while reopening retained ACE {}",
+            path.display()
+        ));
+    }
+    let write_handle = HANDLE(writable.as_raw_handle() as _);
+    let current = read_stored_dacl(write_handle)
+        .map_err(|e| format!("reread stored DACL of {}: {e}", path.display()))?;
+    if current.dacl.is_null() || !stored_dacl_names_sid(&current, sid)? {
+        return Ok(());
+    }
+    let mut acl = ordered_acl_copy(current.dacl, Some(sid), None)?;
+    write_object_dacl(write_handle, acl.as_mut_ptr() as *mut ACL, current.state)
+        .map_err(|e| format!("remove inherited ACE {}: {e}", path.display()))
+}
+
 /// Remove every simple allow ACE naming `sid` from the tree below the grant
 /// root as it is now, writing each object locally. The scan is read-first:
 /// only objects whose DACL actually carries this profile's ACE are reopened
@@ -374,41 +450,54 @@ fn tree_dacl_reachability(
 /// not all treated alike: a boundary Windows never propagated into is left
 /// unlisted, while a boundary shown to have been reachable at/after grant
 /// time is still swept object-locally.
-fn remove_tree_aces_object_local(grant: &GrantedObject, sid: PSID) -> Result<(), String> {
-    let propagation_pins: std::collections::HashSet<(u64, u64)> =
-        grant.propagated.iter().map(|obj| obj.identity).collect();
-    walk_tree_objects_impl(&grant.file, 0, |path, file| {
+fn remove_tree_aces_object_local(
+    grant: &mut GrantedObject,
+    sid: PSID,
+    mut coverage: Option<&mut std::collections::HashSet<(u64, u64)>>,
+) -> Result<(), String> {
+    let propagation_pins: std::collections::HashSet<(u64, u64)> = grant
+        .propagated
+        .iter()
+        .map(|obj| obj.identity)
+        .chain(grant.propagation_evidence.iter().copied())
+        .collect();
+    let mut deferred_protected = Vec::new();
+    let walk = walk_tree_objects_impl(&grant.file, 0, |path, file| {
         let handle = HANDLE(file.as_raw_handle() as _);
         let stored = read_stored_dacl(handle)
             .map_err(|e| format!("read stored DACL of {}: {e}", path.display()))?;
         let (descend, names_sid) =
             tree_dacl_reachability(path, file, &stored, sid, &propagation_pins)?;
+        if descend && let Some(coverage) = coverage.as_deref_mut() {
+            record_descended_directory_coverage(coverage, path, file)?;
+        }
         if !descend {
             return Ok(false);
         }
         if stored.dacl.is_null() || !names_sid {
             return Ok(true);
         }
-        let identity = acl_object_identity(file)
-            .ok_or_else(|| format!("identify retained ACE {}: failed", path.display()))?;
-        let writable = reopen_for_write(file, path)?;
-        if acl_object_identity(&writable) != Some(identity) {
-            return Err(format!(
-                "object changed while reopening retained ACE {}",
-                path.display()
-            ));
-        }
-        let write_handle = HANDLE(writable.as_raw_handle() as _);
-        let current = read_stored_dacl(write_handle)
-            .map_err(|e| format!("reread stored DACL of {}: {e}", path.display()))?;
-        if current.dacl.is_null() || !stored_dacl_names_sid(&current, sid)? {
+        if stored.state.protected && file.metadata().map_err(|e| e.to_string())?.is_dir() {
+            let identity = acl_object_identity(file).ok_or_else(|| {
+                format!("identify protected retained ACE {}: failed", path.display())
+            })?;
+            let pinned_scan = file
+                .try_clone()
+                .map_err(|e| format!("pin protected retained ACE {}: {e}", path.display()))?;
+            deferred_protected.push((path.to_path_buf(), pinned_scan, identity));
             return Ok(true);
         }
-        let mut acl = ordered_acl_copy(current.dacl, Some(sid), None)?;
-        write_object_dacl(write_handle, acl.as_mut_ptr() as *mut ACL, current.state)
-            .map_err(|e| format!("remove inherited ACE {}: {e}", path.display()))?;
+        remove_retained_ace_object_local(path, file, sid)?;
         Ok(true)
-    })
+    });
+    walk?;
+    for (_, _, identity) in &deferred_protected {
+        grant.propagation_evidence.insert(*identity);
+    }
+    for (path, file, _) in deferred_protected.into_iter().rev() {
+        remove_retained_ace_object_local(&path, &file, sid)?;
+    }
+    Ok(())
 }
 /// Reopen a tree root for enumeration. When `required_access` is nonzero the
 /// open itself is also the launch-token effective-access check for the root.
@@ -586,9 +675,11 @@ pub(super) fn walk_tree_objects(
 /// boundary every inheritable policy-directory grant already carries.
 pub(super) fn verify_tree_access(
     root_file: &std::fs::File,
+    root_dir: &std::fs::File,
     required_access: u32,
 ) -> Result<(), String> {
-    walk_tree_objects_impl(root_file, required_access, |_, _| Ok(true))
+    let opened = root_dir.try_clone();
+    walk_tree_objects_impl_with_root_open(root_file, opened, required_access, |_, _| Ok(true))
 }
 
 /// Windows image dependencies inside a collapsed tree. NT ACLs do not
@@ -616,17 +707,28 @@ pub(super) fn requires_execute_for_collapsed_image(path: &Path) -> bool {
 pub(super) fn walk_tree_objects_impl(
     root_file: &std::fs::File,
     required_access: u32,
+    visit: impl FnMut(&Path, &std::fs::File) -> Result<bool, String>,
+) -> Result<(), String> {
+    let root = crate::fspriv::real_path_of(root_file).map_err(|e| e.to_string())?;
+    walk_tree_objects_impl_with_root_open(
+        root_file,
+        open_verification_directory_with_access(&root, required_access),
+        required_access,
+        visit,
+    )
+}
+
+fn walk_tree_objects_impl_with_root_open(
+    root_file: &std::fs::File,
+    root_open: std::io::Result<std::fs::File>,
+    required_access: u32,
     mut visit: impl FnMut(&Path, &std::fs::File) -> Result<bool, String>,
 ) -> Result<(), String> {
     use std::os::windows::fs::MetadataExt;
     use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
     let root = crate::fspriv::real_path_of(root_file).map_err(|e| e.to_string())?;
-    let mut directories = vec![open_tree_directory(
-        root.clone(),
-        root_file,
-        open_verification_directory_with_access(&root, required_access),
-    )?];
+    let mut directories = vec![open_tree_directory(root.clone(), root_file, root_open)?];
     let mut buffer = vec![0_u64; 8192];
     while let Some((parent, dir)) = directories.last() {
         let Some(name) = next_verification_entry(dir, &mut buffer)
@@ -721,6 +823,14 @@ pub(super) fn walk_tree_objects_impl(
 /// make verification depend on listing it, while a subtree shown to have
 /// been reachable is inspected for retained copies.
 pub(super) fn verify_propagated_revoke(grant: &GrantedObject, sid: PSID) -> Result<(), String> {
+    verify_propagated_revoke_with_coverage(grant, sid, None)
+}
+
+pub(super) fn verify_propagated_revoke_with_coverage(
+    grant: &GrantedObject,
+    sid: PSID,
+    mut coverage: Option<&mut std::collections::HashSet<(u64, u64)>>,
+) -> Result<(), String> {
     if !grant.propagates || !grant.file.metadata().map_err(|e| e.to_string())?.is_dir() {
         return Ok(());
     }
@@ -744,13 +854,20 @@ pub(super) fn verify_propagated_revoke(grant: &GrantedObject, sid: PSID) -> Resu
             ));
         }
     }
-    let propagation_pins: std::collections::HashSet<(u64, u64)> =
-        grant.propagated.iter().map(|obj| obj.identity).collect();
+    let propagation_pins: std::collections::HashSet<(u64, u64)> = grant
+        .propagated
+        .iter()
+        .map(|obj| obj.identity)
+        .chain(grant.propagation_evidence.iter().copied())
+        .collect();
     walk_tree_objects_impl(&grant.file, 0, |path, file| {
         let stored = read_stored_dacl(HANDLE(file.as_raw_handle() as _))
             .map_err(|e| format!("read stored DACL of {}: {e}", path.display()))?;
         let (descend, names_sid) =
             tree_dacl_reachability(path, file, &stored, sid, &propagation_pins)?;
+        if descend && let Some(coverage) = coverage.as_deref_mut() {
+            record_descended_directory_coverage(coverage, path, file)?;
+        }
         if names_sid {
             return Err(format!(
                 "{} retains the inherited AppContainer ACE",
@@ -797,7 +914,7 @@ pub(super) fn read_inheritance_barrier(
 /// DACL shape makes inheritance either ineffective or irreversible.
 pub(super) fn ensure_collapsed_tree_inheritance_is_sound(
     root_file: &std::fs::File,
-) -> Result<usize, String> {
+) -> Result<std::collections::HashSet<(u64, u64)>, String> {
     // The walk visits descendants only. Validate the root's DACL here as
     // well so read-only preflight fails before mutation for a NULL/absent
     // root; SE_DACL_PROTECTED on the root itself is not a propagation
@@ -825,7 +942,7 @@ pub(super) fn ensure_collapsed_tree_inheritance_is_sound(
         pins.insert(identity);
         Ok(())
     })?;
-    Ok(pins.len())
+    Ok(pins)
 }
 
 /// Fail an inheritable policy-directory grant before mutation when a
@@ -945,6 +1062,7 @@ pub(super) fn repair_protected_retained_aces(
 pub(super) fn verify_collapsed_tree_propagation(
     root_file: &std::fs::File,
     sid: PSID,
+    mask: u32,
 ) -> Result<(), String> {
     walk_tree_objects(root_file, |path, file| {
         let stored = read_inheritance_barrier(path, file)?;
@@ -961,12 +1079,17 @@ pub(super) fn verify_collapsed_tree_propagation(
             }
             // SAFETY: ace_names_sid accepted the simple ACCESS_ALLOWED layout.
             // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-            let flags = unsafe { (*(ace.as_ptr() as *const ACE_HEADER)).AceFlags };
-            let required = (windows::Win32::Security::OBJECT_INHERIT_ACE
-                | windows::Win32::Security::CONTAINER_INHERIT_ACE)
-                .0 as u8;
-            if flags & windows::Win32::Security::INHERITED_ACE.0 as u8 != 0
-                && (!is_dir || flags & required == required)
+            let (flags, ace_mask) = unsafe {
+                let header = ace.as_ptr() as *const ACE_HEADER;
+                let allowed = ace.as_ptr() as *const ACCESS_ALLOWED_ACE;
+                (
+                    (*header).AceFlags,
+                    std::ptr::addr_of!((*allowed).Mask).read_unaligned(),
+                )
+            };
+            let required_mask = file_stored_access_mask(mask);
+            if ace_mask & required_mask == required_mask
+                && ace_has_required_inheritance(flags, is_dir)
             {
                 inherited = true;
                 break;

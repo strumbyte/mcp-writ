@@ -1214,6 +1214,7 @@ pub(super) fn sbpl_profile_for_spawn(
         walk_inputs.push(path.clone());
     }
 
+    let mut launch_link_spellings = std::collections::BTreeSet::new();
     if let Some(discovery) = discovery {
         // Exact-file grants are literal paths in a declarative profile: a
         // replacement symlink planted after scan time would carry the grant
@@ -1279,6 +1280,7 @@ pub(super) fn sbpl_profile_for_spawn(
             let path = link.to_str().ok_or_else(|| {
                 WardenError::sandbox_setup(SandboxStage::Policy, "non-UTF-8 launch link")
             })?;
+            reject_exec_in_writable(path, path, &writable_canon, &mut writable_carves)?;
             let escaped = escape_sbpl_path(path)?;
             p.push_str(&sbpl_launch_link_rule(&escaped));
             fs_grant(
@@ -1288,14 +1290,11 @@ pub(super) fn sbpl_profile_for_spawn(
                 GrantOrigin::Runtime,
                 Some("selected executable symlink leaf"),
             );
-            // Do not queue the leaf itself for the generic symlink walk:
-            // that pass would emit a plainer file-read* rule later, and SBPL's
-            // last-match semantics would strip the executable-map permission
-            // this launch rule just granted. Its parent still feeds ancestor
-            // metadata derivation.
-            if let Some(parent) = link.parent().and_then(|p| p.to_str()) {
-                walk_inputs.push(parent.to_owned());
-            }
+            // Queue the leaf so its parent is part of the ancestor walk, but
+            // suppress the leaf's plainer generic read rule below: SBPL's
+            // last-match semantics would strip executable-map permission.
+            launch_link_spellings.insert(path.to_owned());
+            walk_inputs.push(path.to_owned());
         }
         for dir in &discovery.directories {
             let path = dir.to_str().ok_or_else(|| {
@@ -1444,7 +1443,9 @@ pub(super) fn sbpl_profile_for_spawn(
                 .map(|m| m.file_type().is_symlink())
                 .unwrap_or(false);
             if is_link {
-                links.insert(s);
+                if !launch_link_spellings.contains(&s) {
+                    links.insert(s);
+                }
             } else if anc != spelled_path {
                 ancestors.insert(s);
             }
@@ -2092,15 +2093,21 @@ pub fn spawn_sandboxed(
         super::attach_fd_hygiene(&mut cmd, &[])
             .map_err(|e| WardenError::sandbox_setup(SandboxStage::Prepare, e.to_string()))?;
     }
-    let child = cmd
-        .spawn()
-        .map_err(WardenError::ProcessSpawn)
-        .map(|mut c| {
-            if let Some(err) = c.stderr.take() {
-                crate::termutil::relay_child_stderr_blocking(err);
-            }
-            c
-        })?;
+    let mut child = cmd.spawn().map_err(WardenError::ProcessSpawn)?;
+    if let Some(err) = child.stderr.take() {
+        if let Err(error) = crate::termutil::relay_child_stderr_blocking(err) {
+            let pgid = child.id();
+            let mut child = MacosChild {
+                child,
+                pgid,
+                reaped: false,
+                _tmpdir: tmpdir,
+            };
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(WardenError::ProcessSpawn(error));
+        }
+    }
     let pgid = child.id();
     Ok(MacosChild {
         child,

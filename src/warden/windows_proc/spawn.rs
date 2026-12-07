@@ -134,6 +134,13 @@ impl AppContainerSandbox {
 /// before constructing any child, so this submission never depends on an
 /// unprepared process-global executor.
 pub(super) fn defer_child_teardown(owner: super::WindowsChild) {
+    defer_child_teardown_with_cleanup(owner, None);
+}
+
+fn defer_child_teardown_with_cleanup(
+    owner: super::WindowsChild,
+    cleanup: Option<Box<dyn FnOnce() + Send>>,
+) {
     super::super::cleanup_executor::defer_windows_cleanup_task(async move {
         let owner = std::sync::Arc::new(owner);
         loop {
@@ -172,6 +179,9 @@ pub(super) fn defer_child_teardown(owner: super::WindowsChild) {
                 let _ = CloseHandle(owner.process_handle);
                 owner.process_handle = HANDLE::default();
             }
+        }
+        if let Some(cleanup) = cleanup {
+            cleanup();
         }
         drop(owner);
     });
@@ -793,11 +803,24 @@ fn spawn_inner(
     // The workload's stderr is attacker-controlled — relay it through
     // the sanitizer, never raw to the terminal.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    unsafe {
+    let relay = unsafe {
         use std::os::windows::io::FromRawHandle;
         crate::termutil::relay_child_stderr_blocking(std::fs::File::from_raw_handle(
             stderr_read.0 as std::os::windows::io::RawHandle,
-        ));
+        ))
+    };
+    if let Err(error) = relay {
+        let profile_cleanup = sandbox.take().map(|profile| {
+            let cleanup = profile.take_deferred_cleanup();
+            Box::new(move || {
+                cleanup();
+            }) as Box<dyn FnOnce() + Send>
+        });
+        defer_child_teardown_with_cleanup(child, profile_cleanup);
+        return Err(WinSpawnError {
+            stage: WinStage::ProcessSetup,
+            source: WardenError::ProcessSpawn(error),
+        });
     }
 
     Ok(child)

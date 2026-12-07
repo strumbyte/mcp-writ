@@ -119,9 +119,12 @@ pub(super) fn discovery_policy(
                     break;
                 }
                 if let (Some(parent), Some(leaf)) = (current.parent(), current.file_name()) {
-                    let parent = parent
-                        .canonicalize()
-                        .unwrap_or_else(|_| parent.to_path_buf());
+                    let parent = parent.canonicalize().map_err(|e| {
+                        ToolsListError::ProcessSpawn(std::io::Error::other(format!(
+                            "canonicalize launch-link parent '{}': {e}",
+                            parent.display()
+                        )))
+                    })?;
                     links.insert(parent.join(leaf));
                 }
                 let target = match std::fs::read_link(&current) {

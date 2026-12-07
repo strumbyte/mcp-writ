@@ -42,6 +42,64 @@ fn ordered_acl_copy_uses_exact_aligned_capacity() {
     }
 }
 
+#[test]
+fn ordered_acl_copy_ignores_an_unrelated_late_explicit_deny() {
+    fn ace_shape(ace: std::ptr::NonNull<c_void>) -> (u8, u8, u32) {
+        unsafe {
+            let header = ace.as_ptr() as *const ACE_HEADER;
+            let allowed = ace.as_ptr() as *const ACCESS_ALLOWED_ACE;
+            (
+                (*header).AceType,
+                (*header).AceFlags,
+                std::ptr::addr_of!((*allowed).Mask).read_unaligned(),
+            )
+        }
+    }
+
+    let fixture = crate::testutil::real_tempdir().unwrap();
+    let unrelated = fixture.path().join("unrelated");
+    std::fs::write(&unrelated, b"fixture").unwrap();
+    install_unprotected_dacl(&unrelated, "D:(A;OICIID;FA;;;WD)(D;;0x2;;;WD)");
+    let object = open_acl_object(&unrelated, true, true).unwrap();
+    let stored = read_stored_dacl(HANDLE(object.as_raw_handle() as _)).unwrap();
+    let sid = OwnedSid::from_well_known(WinCapabilityInternetClientSid).unwrap();
+    let raw = access_allowed_ace_bytes(sid.as_psid(), GENERIC_READ, 0).unwrap();
+    let copy = ordered_acl_copy(stored.dacl, None, Some(&raw)).unwrap();
+    let validated = validate_acl(copy.as_ptr() as *const ACL).unwrap();
+    let first = ace_shape(validated.ace(0).unwrap());
+    let second = ace_shape(validated.ace(1).unwrap());
+    let third = ace_shape(validated.ace(2).unwrap());
+    assert_eq!(first.0, 0);
+    assert_eq!(first.1 & 0x10, 0);
+    assert_eq!(second.1 & 0x10, 0x10);
+    assert_eq!(third.0, 1);
+
+    let overlapping = fixture.path().join("overlapping");
+    std::fs::write(&overlapping, b"fixture").unwrap();
+    install_unprotected_dacl(&overlapping, "D:(A;OICIID;FA;;;WD)(D;;0x1;;;WD)");
+    let object = open_acl_object(&overlapping, true, true).unwrap();
+    let stored = read_stored_dacl(HANDLE(object.as_raw_handle() as _)).unwrap();
+    let copy = ordered_acl_copy(stored.dacl, None, Some(&raw)).unwrap();
+    let validated = validate_acl(copy.as_ptr() as *const ACL).unwrap();
+    assert_eq!(ace_shape(validated.ace(0).unwrap()).1 & 0x10, 0x10);
+    assert_eq!(ace_shape(validated.ace(1).unwrap()).0, 1);
+    let appended = ace_shape(validated.ace(2).unwrap());
+    assert_eq!(appended.0, 0);
+    assert_eq!(appended.1 & 0x10, 0);
+
+    let inherit_only = fixture.path().join("inherit-only");
+    std::fs::write(&inherit_only, b"fixture").unwrap();
+    install_unprotected_dacl(&inherit_only, "D:(A;OICIID;FA;;;WD)(D;IO;0x1;;;WD)");
+    let object = open_acl_object(&inherit_only, true, true).unwrap();
+    let stored = read_stored_dacl(HANDLE(object.as_raw_handle() as _)).unwrap();
+    let copy = ordered_acl_copy(stored.dacl, None, Some(&raw)).unwrap();
+    let validated = validate_acl(copy.as_ptr() as *const ACL).unwrap();
+    let first = ace_shape(validated.ace(0).unwrap());
+    assert_eq!(first.0, 0);
+    assert_eq!(first.1 & 0x10, 0);
+    assert_eq!(ace_shape(validated.ace(2).unwrap()).0, 1);
+}
+
 /// Disabling inheritance by copying leaves a protected DACL whose ACEs
 /// equal the parent's inheritable ACEs. Per-object grants and their
 /// revoke must hand that descriptor back unchanged, and an inheritable
@@ -242,7 +300,9 @@ fn carved_grants_reject_replaced_files_directories_and_reparse_points() {
 #[test]
 fn collapsed_directory_grant_propagates_inheritable_access() {
     let (_fixture, tree) = auto_inherit_fixture();
-    let child = tree.join("child.txt");
+    let subdir = tree.join("subdir");
+    std::fs::create_dir(&subdir).unwrap();
+    let child = subdir.join("data.txt");
     std::fs::write(&child, b"contents").unwrap();
     let tree_before = stored_dacl_sddl(&tree);
     let child_before = stored_dacl_sddl(&child);
@@ -468,8 +528,10 @@ fn collapsed_tree_access_check_is_open_only_and_preserves_explicit_deny() {
     assert!(acl_has_explicit_deny_mask(&child, DENY_READ_EXECUTE_MASK));
     let before = stored_dacl_sddl(&child);
     let pinned_root = open_acl_object(&tree, true, true).unwrap();
+    let enum_root =
+        open_verification_directory_with_access(&tree, GENERIC_READ | GENERIC_EXECUTE).unwrap();
 
-    let error = verify_tree_access(&pinned_root, GENERIC_READ | GENERIC_EXECUTE)
+    let error = verify_tree_access(&pinned_root, &enum_root, GENERIC_READ | GENERIC_EXECUTE)
         .expect_err("the explicit deny must fail the effective-access open");
     assert!(error.contains("child.txt"), "{error}");
     assert_eq!(
@@ -493,8 +555,10 @@ fn collapsed_tree_access_check_does_not_require_execute_on_read_only_files() {
     // receive the traversal half of the collapsed grant's access mask.
     install_unprotected_dacl(&child, "D:(D;;0x20;;;WD)(A;;FA;;;WD)");
     let pinned_root = open_acl_object(&tree, true, true).unwrap();
+    let enum_root =
+        open_verification_directory_with_access(&tree, GENERIC_READ | GENERIC_EXECUTE).unwrap();
 
-    verify_tree_access(&pinned_root, GENERIC_READ | GENERIC_EXECUTE)
+    verify_tree_access(&pinned_root, &enum_root, GENERIC_READ | GENERIC_EXECUTE)
         .expect("execute-only denial must not reject a read-only discovery file");
 }
 
@@ -521,8 +585,10 @@ fn collapsed_tree_access_check_requires_execute_on_native_images() {
     std::fs::write(&child, b"image").unwrap();
     install_unprotected_dacl(&child, "D:(D;;0x20;;;WD)(A;;FA;;;WD)");
     let pinned_root = open_acl_object(&tree, true, true).unwrap();
+    let enum_root =
+        open_verification_directory_with_access(&tree, GENERIC_READ | GENERIC_EXECUTE).unwrap();
 
-    let error = verify_tree_access(&pinned_root, GENERIC_READ | GENERIC_EXECUTE)
+    let error = verify_tree_access(&pinned_root, &enum_root, GENERIC_READ | GENERIC_EXECUTE)
         .expect_err("an execute-only denial must reject a native image dependency");
     assert!(error.contains("helper.exe"), "{error}");
 }

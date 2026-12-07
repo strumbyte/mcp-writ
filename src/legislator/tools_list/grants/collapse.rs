@@ -43,7 +43,7 @@ pub(super) fn filter_unscanned_plan(
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Err("carve deadline expired".to_string());
         }
-        index.insert(path.clone());
+        index.insert(overlap_components(path));
     }
     let filter_set = |set: &mut std::collections::BTreeSet<PathBuf>| -> Result<(), String> {
         let expired = std::cell::Cell::new(false);
@@ -53,7 +53,8 @@ pub(super) fn filter_unscanned_plan(
                     expired.set(true);
                     true
                 } else {
-                    path.ancestors().any(|ancestor| index.contains(ancestor))
+                    let components = overlap_components(path);
+                    (1..=components.len()).any(|len| index.contains(&components[..len]))
                 }
             });
             for _ in extracting.by_ref() {
@@ -308,6 +309,9 @@ pub(super) fn select_collapses(
     // nothing (the same accounting `cost` applies to the plan).
     let mut files_beneath: HashMap<PathBuf, usize> = HashMap::new();
     for file in plan.files.iter().filter(|f| costed(f)) {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err("carve deadline expired".to_string());
+        }
         for ancestor in file.ancestors().skip(1) {
             if plan.directories.contains(ancestor) {
                 *files_beneath.entry(ancestor.to_path_buf()).or_default() += 1;
@@ -316,6 +320,9 @@ pub(super) fn select_collapses(
     }
     let mut dirs_beneath: HashMap<PathBuf, usize> = HashMap::new();
     for dir in plan.directories.iter().filter(|d| dir_costed(d)) {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err("carve deadline expired".to_string());
+        }
         for ancestor in dir.ancestors().skip(1) {
             if plan.directories.contains(ancestor) {
                 *dirs_beneath.entry(ancestor.to_path_buf()).or_default() += 1;

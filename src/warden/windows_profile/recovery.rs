@@ -2,7 +2,8 @@
 //! its volume GUID and file reference. Recovery reopens by those identifiers
 //! and checks the identity again before changing an ACL. Guest shares have no such proof.
 use super::{
-    DeferredProfile, GrantedObject, acl_object_identity, delete_owned_profile, revoke_objects,
+    DeferredProfile, GrantedObject, acl_object_identity, delete_owned_profile,
+    revoke_objects_reusing_completed_work,
 };
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
@@ -108,7 +109,7 @@ fn create_private_store(dir: &Path, parent: &Path) -> io::Result<()> {
     let status = unsafe {
         NtCreateFile(
             &mut opened,
-            FILE_ACCESS_RIGHTS(READ_CONTROL.0 | WRITE_DAC.0 | 0x0010_0000),
+            FILE_ACCESS_RIGHTS(READ_CONTROL.0 | WRITE_DAC.0 | DELETE.0 | 0x0010_0000),
             &attributes,
             &mut status_block,
             None,
@@ -143,12 +144,30 @@ fn create_private_store(dir: &Path, parent: &Path) -> io::Result<()> {
         }
         crate::fspriv::restrict_handle_owner_only(&created)
     })();
-    if result.is_err() {
+    if let Err(error) = result {
         // Do not leave an inheritable-permissions store behind after a
-        // tightening failure. The directory is still empty at this point.
-        let _ = std::fs::remove_dir(dir);
+        // tightening failure. Mark the created object through its own handle:
+        // a same-spelling replacement directory is not the object this call created.
+        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+        // SAFETY: `created` is the live directory handle opened with DELETE,
+        // and the disposition structure outlives the synchronous call.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            SetFileInformationByHandle(
+                HANDLE(created.as_raw_handle()),
+                FileDispositionInfo,
+                (&disposition as *const FILE_DISPOSITION_INFO).cast(),
+                size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        }
+        .map_err(|delete_error| {
+            io::Error::other(format!(
+                "{error}; additionally failed to mark the new recovery store for deletion: {delete_error}"
+            ))
+        })?;
+        return Err(error);
     }
-    result
+    Ok(())
 }
 
 fn private_directory(create: bool) -> io::Result<PathBuf> {
@@ -401,6 +420,15 @@ impl GrantId {
         self.reopen_with_access(READ_CONTROL.0 | WRITE_DAC.0 | FILE_READ_ATTRIBUTES.0)
     }
 
+    fn reopen_recursive(&self) -> io::Result<Option<GrantedObject>> {
+        self.reopen_with_access(
+            READ_CONTROL.0
+                | WRITE_DAC.0
+                | FILE_READ_ATTRIBUTES.0
+                | windows::Win32::Storage::FileSystem::FILE_LIST_DIRECTORY.0,
+        )
+    }
+
     /// Reopen with only the access tree verification needs: DACL reads on
     /// every object plus enumeration of the root. No write right is
     /// requested, so a host that tightened ACLs after the grant cannot
@@ -424,6 +452,7 @@ impl GrantId {
             identity: self.identity,
             propagates: self.propagates,
             propagated: Vec::new(),
+            propagation_evidence: std::collections::HashSet::new(),
         }))
     }
 }
@@ -440,21 +469,36 @@ pub(super) fn record(profile: &DeferredProfile) -> io::Result<PathBuf> {
     for grant in &profile.grants {
         let root_id = GrantId::from_pin(grant)?;
         // Propagated descendants are pinned by handle in this process; across
-        // a restart the only proof is the volume reference. They restore as
-        // independent nonpropagating entries — object-local copies need no
-        // propagation state, and a descendant moved out of the root is exactly
-        // the case the extra entries exist for. Serialize them before their
-        // root: revocation itself runs in reverse entry order, so the root is
-        // attempted first while a later-protected descendant's ACE is still
-        // visible as evidence that propagation crossed that boundary. The
-        // independent entries then finish moved-out objects and idempotently
-        // skip copies the root sweep already cleaned.
+        // a restart the only proof is the volume reference. Files restore as
+        // independent object-local entries, while directories restore as
+        // recursive roots because unpinned children created after propagation
+        // can move with them outside the original root. Serialize them before
+        // their root: revocation itself runs in reverse entry order, so the
+        // root is attempted first while a later-protected descendant's ACE is
+        // still visible as evidence that propagation crossed that boundary.
+        // The independent entries then finish moved-out objects and
+        // idempotently skip copies the root sweep already cleaned.
         for obj in &grant.propagated {
             let id = GrantId::from_propagated(&root_id, obj)?;
             data.extend_from_slice(id.volume.as_bytes());
             data.extend_from_slice(&id.identity.0.to_le_bytes());
             data.extend_from_slice(&id.identity.1.to_le_bytes());
-            data.push(0);
+            data.push(u8::from(obj.file.metadata()?.is_dir()) * 2);
+        }
+        let pinned: std::collections::HashSet<_> =
+            grant.propagated.iter().map(|obj| obj.identity).collect();
+        let mut evidence: Vec<_> = grant
+            .propagation_evidence
+            .iter()
+            .copied()
+            .filter(|identity| !pinned.contains(identity))
+            .collect();
+        evidence.sort_unstable();
+        for identity in evidence {
+            data.extend_from_slice(root_id.volume.as_bytes());
+            data.extend_from_slice(&identity.0.to_le_bytes());
+            data.extend_from_slice(&identity.1.to_le_bytes());
+            data.push(2);
         }
         data.extend_from_slice(root_id.volume.as_bytes());
         data.extend_from_slice(&root_id.identity.0.to_le_bytes());
@@ -497,19 +541,47 @@ fn restore(data: &[u8]) -> io::Result<()> {
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let sid = unsafe { DeriveAppContainerSidFromAppContainerName(&HSTRING::from(name)) }
         .map_err(|e| io::Error::other(format!("derive AppContainer SID: {e}")))?;
-    let mut owned = Vec::new();
+    let mut owned: Vec<GrantedObject> = Vec::new();
     let mut reopen_errors = Vec::new();
+    let mut pending_propagation_evidence: std::collections::HashMap<
+        uuid::Uuid,
+        std::collections::HashSet<(u64, u64)>,
+    > = std::collections::HashMap::new();
+    let mut pending_recursive_entries: std::collections::HashMap<uuid::Uuid, Vec<usize>> =
+        std::collections::HashMap::new();
     for raw in grant_ids {
         let volume = uuid::Uuid::from_slice(&raw[..16]).map_err(io::Error::other)?;
         let serial = u64::from_le_bytes(raw[16..24].try_into().unwrap());
         let index = u64::from_le_bytes(raw[24..32].try_into().unwrap());
-        if raw[32] > 1 {
+        if raw[32] > 2 {
             return Err(io::Error::other("invalid ACL inheritance flag"));
         }
+        let entry_kind = raw[32];
         let id = GrantId {
             volume,
             identity: (serial, index),
-            propagates: raw[32] == 1,
+            propagates: entry_kind == 1,
+        };
+        let mut propagation_evidence = if id.propagates {
+            let evidence = pending_propagation_evidence
+                .remove(&id.volume)
+                .unwrap_or_default();
+            if let Some(entries) = pending_recursive_entries.remove(&id.volume) {
+                for entry in entries {
+                    if let Some(entry) = owned.get_mut(entry) {
+                        entry.propagation_evidence.extend(evidence.iter().copied());
+                    }
+                }
+            }
+            evidence
+        } else {
+            if entry_kind != 0 {
+                pending_propagation_evidence
+                    .entry(id.volume)
+                    .or_default()
+                    .insert(id.identity);
+            }
+            std::collections::HashSet::new()
         };
         // Every entry is an independent unit of recovery work. A descendant
         // that cannot currently be reopened must not prevent the root (or any
@@ -528,6 +600,10 @@ fn restore(data: &[u8]) -> io::Result<()> {
         match readonly {
             Ok(None) => {}
             Ok(Some(file)) => {
+                let recursive_entry = entry_kind != 0;
+                if recursive_entry {
+                    propagation_evidence.insert(id.identity);
+                }
                 let ace_present = super::acl::read_stored_dacl(HANDLE(file.as_raw_handle()))
                     .and_then(|stored| super::tree::stored_dacl_names_sid(&stored, sid));
                 match ace_present {
@@ -538,9 +614,23 @@ fn restore(data: &[u8]) -> io::Result<()> {
                     // keep their copies until the revocation pass verifies
                     // and repairs the tree. The clean-object shortcut never
                     // applies to recursive work.
-                    Ok(false) if !id.propagates => {}
-                    Ok(false) | Ok(true) => match id.reopen() {
-                        Ok(Some(grant)) => owned.push(grant),
+                    Ok(false) if !recursive_entry => {}
+                    Ok(false) | Ok(true) => match if recursive_entry {
+                        id.reopen_recursive()
+                    } else {
+                        id.reopen()
+                    } {
+                        Ok(Some(mut grant)) => {
+                            grant.propagates = recursive_entry;
+                            grant.propagation_evidence = propagation_evidence.clone();
+                            if recursive_entry && !id.propagates {
+                                pending_recursive_entries
+                                    .entry(id.volume)
+                                    .or_default()
+                                    .push(owned.len());
+                            }
+                            owned.push(grant);
+                        }
                         Ok(None) => {}
                         Err(e) => {
                             // Write access is required whenever an ACE actually
@@ -550,9 +640,11 @@ fn restore(data: &[u8]) -> io::Result<()> {
                             // retire the entry when nothing anywhere names the
                             // SID. Any retained ACE still needs the writable
                             // handle, so that failure keeps the entry pending.
-                            if id.propagates && matches!(ace_present, Ok(false)) {
+                            if recursive_entry && matches!(ace_present, Ok(false)) {
                                 match id.reopen_readonly() {
-                                    Ok(Some(grant)) => {
+                                    Ok(Some(mut grant)) => {
+                                        grant.propagates = recursive_entry;
+                                        grant.propagation_evidence = propagation_evidence.clone();
                                         match super::tree::verify_propagated_revoke(&grant, sid) {
                                             Ok(()) => {
                                                 continue;
@@ -589,7 +681,7 @@ fn restore(data: &[u8]) -> io::Result<()> {
             )),
         }
     }
-    let revoke = revoke_objects(&mut owned, sid, 250);
+    let revoke = revoke_objects_reusing_completed_work(&mut owned, sid, 250);
     let result = if reopen_errors.is_empty() {
         revoke.and_then(|()| delete_owned_profile(name))
     } else {

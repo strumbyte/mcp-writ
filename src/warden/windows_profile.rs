@@ -33,7 +33,7 @@ use windows::Win32::Storage::FileSystem::{
     FILE_SHARE_WRITE, GetFileInformationByHandle,
 };
 use windows::Win32::System::Threading::{
-    CreateMutexW, MUTEX_MODIFY_STATE, OpenMutexW, ReleaseMutex, SYNCHRONIZATION_SYNCHRONIZE,
+    CreateMutexExW, MUTEX_MODIFY_STATE, OpenMutexW, ReleaseMutex, SYNCHRONIZATION_SYNCHRONIZE,
     WaitForSingleObject,
 };
 use windows::core::HSTRING;
@@ -59,7 +59,7 @@ pub(super) use capabilities::{capabilities_for_policy, lpac_enabled};
 use access::{CollapsedAccess, ExistingAccess};
 use acl::GrantedObject;
 use capabilities::OwnedSid;
-use lifecycle::{DeferredProfile, delete_owned_profile, revoke_objects};
+use lifecycle::{DeferredProfile, delete_owned_profile, revoke_objects_reusing_completed_work};
 use tree::acl_object_identity;
 
 /// Windows AppContainer sandbox (regular AppContainer by default; LPAC when
@@ -120,6 +120,10 @@ pub struct AppContainerSandbox {
     /// every propagated vector itself a capacity-costly operation. Updated
     /// whenever pins are added, revoked, or transferred.
     pub(in crate::warden) propagated_pin_count: usize,
+    /// Maintained subtotal of `existing_access` entries that own a separate
+    /// file handle. Grant-backed entries reuse their ACL pin and cost no
+    /// additional retained object.
+    owned_existing_access_count: usize,
     /// A sandbox is single-use: the pre-resume access checks consume their
     /// handles and verification state, so a second spawn attempt could not
     /// rerun them. Retrying a failed launch means building a fresh sandbox.

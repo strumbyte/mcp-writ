@@ -104,8 +104,16 @@ impl CollapsedAccess {
                 self.path.display()
             ));
         }
-        drop(checked);
-        verify_tree_access(&self.file, self.required)
+        verify_tree_access(&self.file, &checked, self.required)?;
+        let rechecked = open_verification_directory_with_access(&self.path, self.required)
+            .map_err(|e| format!("reopen directory {}: {e}", self.path.display()))?;
+        if acl_object_identity(&rechecked) != Some(pinned) {
+            return Err(format!(
+                "collapsed discovery grant '{}' changed during verification",
+                self.path.display()
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -227,6 +235,7 @@ impl AppContainerSandbox {
             collapsed_identity_validation: false,
             runtime_image: None,
             propagated_pin_count: 0,
+            owned_existing_access_count: 0,
             spawn_attempted: false,
         })
     }
@@ -476,6 +485,7 @@ impl AppContainerSandbox {
                 _ => access_mask,
             };
             self.ensure_retained_grant_capacity(1, "the existing-access check")?;
+            self.owned_existing_access_count += 1;
             self.existing_access.push(ExistingAccess {
                 path: path.to_owned(),
                 backing: ExistingAccessBacking::Owned(file),
@@ -508,19 +518,18 @@ impl AppContainerSandbox {
                 ));
             }
         }
-        let inherit_children =
-            target_is_recursive && file.metadata().map(|m| m.is_dir()).unwrap_or(false);
+        let target_is_dir = file
+            .metadata()
+            .map_err(|e| {
+                WardenError::sandbox_setup(
+                    SandboxStage::Apply,
+                    format!("stat for ACL grant '{path_str}': {e}"),
+                )
+            })?
+            .is_dir();
+        let inherit_children = target_is_recursive && target_is_dir;
         let policy_target_is_directory = if matches!(target, GrantTarget::PolicyPath) {
-            Some(
-                file.metadata()
-                    .map_err(|e| {
-                        WardenError::sandbox_setup(
-                            SandboxStage::Apply,
-                            format!("stat for ACL grant '{path_str}': {e}"),
-                        )
-                    })?
-                    .is_dir(),
-            )
+            Some(target_is_dir)
         } else {
             None
         };
@@ -556,12 +565,25 @@ impl AppContainerSandbox {
             // The mutex could not exclude non-mcp-writ ACL editors in any
             // case, so the conservative gate is fail-closed rather than a
             // concurrency proof.
-            let descendant_pins = ensure_collapsed_tree_inheritance_is_sound(&file).map_err(|e| {
-                WardenError::sandbox_setup(
-                    SandboxStage::Apply,
-                    format!("ACL grant for '{path_str}': recursive tree preflight: {e}"),
-                )
-            })?;
+            let descendant_pins =
+                ensure_collapsed_tree_inheritance_is_sound(&file).map_err(|e| {
+                    WardenError::sandbox_setup(
+                        SandboxStage::Apply,
+                        format!("ACL grant for '{path_str}': recursive tree preflight: {e}"),
+                    )
+                })?;
+            let already_pinned = self
+                .grant_indices
+                .get(&identity)
+                .map(|index| {
+                    self.granted_objects[*index]
+                        .propagated
+                        .iter()
+                        .map(|obj| obj.identity)
+                        .collect::<std::collections::HashSet<_>>()
+                })
+                .unwrap_or_default();
+            let unpinned_descendants = descendant_pins.difference(&already_pinned).count();
             // A collapsed root consumes two retained resources when it is
             // applied: the pinned ACL grant and the second handle used by the
             // pre-resume recursive access check. Admit the root only when both
@@ -569,7 +591,7 @@ impl AppContainerSandbox {
             // propagation it would reject.
             let grant_slot = usize::from(!self.grant_indices.contains_key(&identity));
             self.ensure_retained_grant_capacity(
-                grant_slot + 1 + descendant_pins,
+                grant_slot + 1 + unpinned_descendants,
                 "the collapsed recursive grant, descendant pins, and access check",
             )?;
             if preflight_only {
@@ -629,8 +651,7 @@ impl AppContainerSandbox {
                 // *existing* tree would report success while owing the
                 // contract's future-child coverage — reject instead, before
                 // touching anything.
-                let is_dir = policy_target_is_directory
-                    .unwrap_or_else(|| file.metadata().map(|m| m.is_dir()).unwrap_or(false));
+                let is_dir = policy_target_is_directory.unwrap_or(target_is_dir);
                 if is_dir && inherit_children {
                     return Err(WardenError::sandbox_setup(
                         SandboxStage::Apply,
@@ -652,6 +673,7 @@ impl AppContainerSandbox {
                     GrantTarget::CarvedFile { .. } | GrantTarget::ScannedDirectory
                 ) {
                     self.ensure_retained_grant_capacity(1, "the existing-access check")?;
+                    self.owned_existing_access_count += 1;
                     self.existing_access.push(ExistingAccess {
                         path: path.to_owned(),
                         backing: ExistingAccessBacking::Owned(file),
@@ -694,10 +716,6 @@ impl AppContainerSandbox {
         // second retained kernel handle for a written exact grant.
         let prewrite_slots = usize::from(!self.grant_indices.contains_key(&identity));
         self.ensure_retained_grant_capacity(prewrite_slots, "the ACL grant and access check")?;
-        // Track the object only once every ACL copy needed for the write and
-        // rollback exists. Registration still precedes the first DACL write:
-        // if propagation succeeds but the corrective root write fails,
-        // teardown owns the partial grant.
         let grant_index = match self.grant_indices.entry(identity) {
             std::collections::hash_map::Entry::Occupied(index) => {
                 let index = *index.get();
@@ -705,22 +723,6 @@ impl AppContainerSandbox {
                 index
             }
             std::collections::hash_map::Entry::Vacant(index) => {
-                if self
-                    .granted_objects
-                    .len()
-                    .saturating_add(self.existing_access.len())
-                    .saturating_add(self.collapsed_access.len())
-                    .saturating_add(usize::from(self.runtime_image.is_some()))
-                    .saturating_add(1)
-                    > MAX_RETAINED_GRANT_RESOURCES
-                {
-                    return Err(WardenError::sandbox_setup(
-                        SandboxStage::Apply,
-                        format!(
-                            "ACL grant for '{path_str}' exceeds the per-launch retained-grant resource bound of {MAX_RETAINED_GRANT_RESOURCES}"
-                        ),
-                    ));
-                }
                 let grant_index = self.granted_objects.len();
                 index.insert(grant_index);
                 self.granted_objects.push(GrantedObject {
@@ -729,11 +731,11 @@ impl AppContainerSandbox {
                     path: path.to_path_buf(),
                     propagates: inherit_children,
                     propagated: Vec::new(),
+                    propagation_evidence: std::collections::HashSet::new(),
                 });
                 grant_index
             }
         };
-
         let root_write = if fail_corrective_write {
             Err("injected corrective object-local DACL write failure".to_string())
         } else {
@@ -808,6 +810,7 @@ impl AppContainerSandbox {
             verify_collapsed_tree_propagation(
                 &self.granted_objects[grant_index].file,
                 self.container_sid,
+                access_mask,
             )
             .map_err(|e| {
                 WardenError::sandbox_setup(
@@ -901,11 +904,7 @@ impl AppContainerSandbox {
     pub(in crate::warden) fn retained_grant_resource_count(&self) -> usize {
         self.granted_objects.len()
             + self.propagated_pin_count
-            + self
-                .existing_access
-                .iter()
-                .filter(|target| matches!(target.backing, ExistingAccessBacking::Owned(_)))
-                .count()
+            + self.owned_existing_access_count
             + self.collapsed_access.len()
             + usize::from(self.runtime_image.is_some())
     }

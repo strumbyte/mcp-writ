@@ -178,6 +178,27 @@ fn unscanned_filter_excludes_subtrees_and_honors_the_deadline() {
     assert!(err.contains("deadline"), "{err}");
 }
 
+#[test]
+fn unscanned_filter_excludes_files_beneath_a_filesystem_root() {
+    #[cfg(windows)]
+    let roots = [PathBuf::from(r"C:\"), PathBuf::from(r"\\?\C:\")];
+    #[cfg(not(windows))]
+    let roots = [PathBuf::from("/")];
+    for root in roots {
+        let child = root.join("payload.txt");
+        let mut plan = CarvePlan {
+            files: [child.clone()].into_iter().collect(),
+            directories: [root.clone()].into_iter().collect(),
+            collapsed: Vec::new(),
+            #[cfg(windows)]
+            collapsed_exact: std::collections::HashMap::new(),
+        };
+        filter_unscanned_plan(&mut plan, &[root], None).unwrap();
+        assert!(plan.files.is_empty());
+        assert!(plan.directories.is_empty());
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_budget_mirrors_final_suppressed_listings() {

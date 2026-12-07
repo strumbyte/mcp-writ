@@ -9,9 +9,50 @@ pub(super) fn revoke_objects(
     sid: PSID,
     timeout_ms: u32,
 ) -> Result<(), String> {
+    revoke_objects_impl(grants, sid, timeout_ms, false)
+}
+
+/// Recovery records may contain a recursive root plus recursive evidence
+/// directories inside it. Reuse only identities whose subtrees a completed
+/// sweep/verification actually entered: entries outside that completed work
+/// retain their independent moved-directory fallback.
+pub(super) fn revoke_objects_reusing_completed_work(
+    grants: &mut Vec<GrantedObject>,
+    sid: PSID,
+    timeout_ms: u32,
+) -> Result<(), String> {
+    revoke_objects_impl(grants, sid, timeout_ms, true)
+}
+
+fn completed_work_covers(
+    grant: &GrantedObject,
+    coverage: &std::collections::HashSet<(u64, u64)>,
+) -> bool {
+    coverage.contains(&grant.identity)
+        && grant
+            .propagation_evidence
+            .iter()
+            .all(|identity| coverage.contains(identity))
+}
+
+fn revoke_objects_impl(
+    grants: &mut Vec<GrantedObject>,
+    sid: PSID,
+    timeout_ms: u32,
+    reuse_completed_work: bool,
+) -> Result<(), String> {
     let mut revoked = vec![false; grants.len()];
     let mut errors = Vec::new();
-    for (grant, removed) in grants.iter().zip(&mut revoked).rev() {
+    let mut removed_coverage = std::collections::HashSet::new();
+    let mut verified_coverage = std::collections::HashSet::new();
+    for (grant, removed) in grants.iter_mut().zip(&mut revoked).rev() {
+        if reuse_completed_work
+            && grant.propagates
+            && completed_work_covers(grant, &removed_coverage)
+        {
+            *removed = true;
+            continue;
+        }
         let lock = match lock_acl_with_timeout(timeout_ms) {
             Ok(lock) => lock,
             Err(e) => {
@@ -19,8 +60,20 @@ pub(super) fn revoke_objects(
                 break;
             }
         };
-        match revoke_granted_aces(grant, sid, &lock) {
-            Ok(()) => *removed = true,
+        let mut completed = std::collections::HashSet::new();
+        let coverage = if reuse_completed_work {
+            Some(&mut completed)
+        } else {
+            None
+        };
+        match revoke_granted_aces(grant, sid, &lock, coverage) {
+            Ok(()) => {
+                *removed = true;
+                if reuse_completed_work && grant.propagates {
+                    removed_coverage.extend(completed);
+                    removed_coverage.insert(grant.identity);
+                }
+            }
             Err(e) => {
                 errors.push(format!("{}: {e}", grant.path.display()));
             }
@@ -38,19 +91,36 @@ pub(super) fn revoke_objects(
     // error matters only when the grant still cannot be proven clean.
     let mut repair_candidates = Vec::new();
     let mut initially_clean = vec![false; grants.len()];
-    for (index, grant) in grants.iter().enumerate() {
+    for (index, grant) in grants.iter().enumerate().rev() {
         if !revoked[index] {
             continue;
         }
-        if verify_propagated_revoke(grant, sid).is_err() {
+        if reuse_completed_work
+            && grant.propagates
+            && completed_work_covers(grant, &verified_coverage)
+        {
+            initially_clean[index] = true;
+            continue;
+        }
+        let mut completed = std::collections::HashSet::new();
+        let coverage = if reuse_completed_work {
+            Some(&mut completed)
+        } else {
+            None
+        };
+        if verify_propagated_revoke_with_coverage(grant, sid, coverage).is_err() {
             repair_candidates.push(index);
         } else {
             initially_clean[index] = true;
+            if reuse_completed_work && grant.propagates {
+                verified_coverage.extend(completed);
+                verified_coverage.insert(grant.identity);
+            }
         }
     }
     let mut retry_details = vec![Vec::new(); grants.len()];
-    for index in repair_candidates.into_iter().rev() {
-        let grant = &grants[index];
+    for index in repair_candidates.into_iter() {
+        let grant = &mut grants[index];
         let lock = match lock_acl_with_timeout(timeout_ms) {
             Ok(lock) => lock,
             Err(e) => {
@@ -61,22 +131,38 @@ pub(super) fn revoke_objects(
         if let Err(e) = repair_protected_retained_aces(grant, sid, &lock) {
             retry_details[index].push(format!("protected ACE repair: {e}"));
         }
-        if let Err(e) = revoke_granted_aces(grant, sid, &lock) {
+        if let Err(e) = revoke_granted_aces(grant, sid, &lock, None) {
             retry_details[index].push(format!("root revoke retry: {e}"));
         }
     }
 
     let mut remove = vec![false; grants.len()];
-    for (index, grant) in grants.iter().enumerate() {
+    for (index, grant) in grants.iter().enumerate().rev() {
         if !revoked[index] {
             continue;
         }
-        if initially_clean[index] {
+        if initially_clean[index]
+            || (reuse_completed_work
+                && grant.propagates
+                && completed_work_covers(grant, &verified_coverage))
+        {
             remove[index] = true;
             continue;
         }
-        match verify_propagated_revoke(grant, sid) {
-            Ok(()) => remove[index] = true,
+        let mut completed = std::collections::HashSet::new();
+        let coverage = if reuse_completed_work {
+            Some(&mut completed)
+        } else {
+            None
+        };
+        match verify_propagated_revoke_with_coverage(grant, sid, coverage) {
+            Ok(()) => {
+                remove[index] = true;
+                if reuse_completed_work && grant.propagates {
+                    verified_coverage.extend(completed);
+                    verified_coverage.insert(grant.identity);
+                }
+            }
             Err(e) => {
                 errors.push(format!("{}: {e}", grant.path.display()));
                 for detail in &retry_details[index] {

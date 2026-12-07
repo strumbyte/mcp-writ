@@ -74,9 +74,8 @@ impl SbplEstimateCache {
             return cached.clone();
         }
         let host_tmpdir = std::env::temp_dir(); // nosemgrep: rust.lang.security.temp-dir.temp-dir
-        let resolved = canonicalize_deepest(
-            &host_tmpdir.join(format!("mcp-writ-sbx-{}", "9".repeat(96))),
-        );
+        let resolved =
+            canonicalize_deepest(&host_tmpdir.join(format!("mcp-writ-sbx-{}", "9".repeat(96))));
         self.synthetic_tmpdir = Some(resolved.clone());
         resolved
     }
@@ -162,15 +161,28 @@ pub(super) fn collapsed_exec_intersections(
     collapsed: &Path,
     map_dirs: &std::collections::BTreeMap<String, PathBuf>,
 ) -> std::collections::BTreeSet<PathBuf> {
+    collapsed_exec_intersections_checked(collapsed, map_dirs, None)
+        .expect("a missing deadline cannot expire")
+}
+
+#[cfg(target_os = "macos")]
+fn collapsed_exec_intersections_checked(
+    collapsed: &Path,
+    map_dirs: &std::collections::BTreeMap<String, PathBuf>,
+    deadline: Option<Instant>,
+) -> Result<std::collections::BTreeSet<PathBuf>, String> {
     let mut intersections = std::collections::BTreeSet::new();
     for map_dir in map_dirs.values() {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err("carve deadline expired".to_string());
+        }
         if collapsed.starts_with(map_dir) {
             intersections.insert(collapsed.to_path_buf());
         } else if map_dir.starts_with(collapsed) {
             intersections.insert(map_dir.clone());
         }
     }
-    intersections
+    Ok(intersections)
 }
 
 #[cfg(target_os = "macos")]
@@ -234,6 +246,7 @@ pub(super) fn directory_listing_denied(directory: &Path, denied_canon: &[String]
 #[cfg(target_os = "macos")]
 pub(super) fn estimate_ancestor_sbpl_bytes(
     walk_inputs: &[String],
+    launch_link_exclusions: &std::collections::BTreeSet<PathBuf>,
     cache: &mut SbplEstimateCache,
     deadline: Option<Instant>,
 ) -> Result<usize, String> {
@@ -257,7 +270,9 @@ pub(super) fn estimate_ancestor_sbpl_bytes(
             }
             let s = ancestor.to_string_lossy().into_owned();
             if cache.is_symlink(ancestor) {
-                links.insert(s);
+                if !launch_link_exclusions.contains(ancestor) {
+                    links.insert(s);
+                }
             } else if ancestor != spelled_path {
                 ancestors.insert(s);
             }
@@ -323,9 +338,7 @@ pub(super) fn estimate_discovery_sbpl_bytes(
         len = len.saturating_add(
             crate::warden::macos_sandbox::sbpl_launch_link_rule(&sbpl_path_escaped(link)).len(),
         );
-        if let Some(parent) = link.parent() {
-            walk_inputs.push(parent.to_string_lossy().into_owned());
-        }
+        walk_inputs.push(link.to_string_lossy().into_owned());
     }
 
     // The private tmpdir is variable-length and, through a host TMPDIR,
@@ -517,7 +530,12 @@ pub(super) fn estimate_discovery_sbpl_bytes(
         walk_inputs.push(spelled.clone());
     }
 
-    len = len.saturating_add(estimate_ancestor_sbpl_bytes(&walk_inputs, cache, deadline)?);
+    len = len.saturating_add(estimate_ancestor_sbpl_bytes(
+        &walk_inputs,
+        launch_links,
+        cache,
+        deadline,
+    )?);
     Ok(len)
 }
 
@@ -598,7 +616,19 @@ pub(super) fn select_byte_collapse(
     let mut savings_beneath: HashMap<PathBuf, usize> = HashMap::new();
     let mut count_savings_beneath: HashMap<PathBuf, usize> = HashMap::new();
     for file in &plan.files {
-        let exec_mappable = map_dirs.values().any(|dir| file.starts_with(dir));
+        if reestimate.deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err("carve deadline expired".to_string());
+        }
+        let mut exec_mappable = false;
+        for dir in map_dirs.values() {
+            if reestimate.deadline.is_some_and(|d| Instant::now() >= d) {
+                return Err("carve deadline expired".to_string());
+            }
+            if file.starts_with(dir) {
+                exec_mappable = true;
+                break;
+            }
+        }
         let exact = exact_file_sbpl_bytes(file, exec_mappable);
         let saving = if preexisting(file) {
             // A pre-existing same-spelled entry remains as a plain
@@ -620,6 +650,9 @@ pub(super) fn select_byte_collapse(
         }
     }
     for directory in &plan.directories {
+        if reestimate.deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err("carve deadline expired".to_string());
+        }
         let saving = if directory_listing_denied(directory, denied_canon) {
             0
         } else {
@@ -641,11 +674,16 @@ pub(super) fn select_byte_collapse(
     // byte and count sides so the later estimate and the count budget
     // continue to describe the same plan.
     for collapsed in &plan.collapsed {
+        if reestimate.deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err("carve deadline expired".to_string());
+        }
         let mut saving = collapsed_read_sbpl_bytes(collapsed);
         if preexisting(collapsed) {
             saving = saving.saturating_sub(read_subpath_sbpl_bytes(collapsed));
         }
-        for intersection in collapsed_exec_intersections(collapsed, map_dirs) {
+        for intersection in
+            collapsed_exec_intersections_checked(collapsed, map_dirs, reestimate.deadline)?
+        {
             saving = saving.saturating_add(exec_map_sbpl_bytes(&intersection));
         }
         let count_saving = usize::from(!preexisting(collapsed));
@@ -667,6 +705,9 @@ pub(super) fn select_byte_collapse(
     // trial below gets the final word for the most plausible few.
     let mut candidates: Vec<(i128, PathBuf)> = Vec::new();
     for dir in &plan.directories {
+        if reestimate.deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err("carve deadline expired".to_string());
+        }
         if sealed.contains(dir) || plan.collapsed.contains(dir) {
             continue;
         }
@@ -678,7 +719,9 @@ pub(super) fn select_byte_collapse(
         }
         let saved = savings_beneath.get(dir).copied().unwrap_or(0);
         let mut replacement = collapsed_read_sbpl_bytes(dir);
-        for intersection in collapsed_exec_intersections(dir, map_dirs) {
+        for intersection in
+            collapsed_exec_intersections_checked(dir, map_dirs, reestimate.deadline)?
+        {
             replacement = replacement.saturating_add(exec_map_sbpl_bytes(&intersection));
         }
         // A policy entry that already spells `dir` is reclassified

@@ -530,7 +530,10 @@ pub(super) fn command_discovery_roots(
     // different directory from the canonical image's parent (a venv shim,
     // for example). That directory is a code-scan input in its own right:
     // carve and render it without replacing the launch-link spelling itself.
-    if let Some(parent) = selection.and_then(Path::parent) {
+    if let Some(parent) = selection.and_then(Path::parent)
+        && parent.parent().is_some()
+        && preserves_probe_deny(parent)
+    {
         push(&mut parents, parent);
     }
     // Interpreter prefixes and node_modules roots already belong to the

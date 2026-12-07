@@ -2111,7 +2111,11 @@ fn relocated_xcode_python_fixture(dir: &std::path::Path) -> Option<std::path::Pa
 #[cfg(unix)]
 #[tokio::test]
 async fn venv_spelling_imports_venv_only_package_and_reports_venv_prefix() {
-    let dir = tempfile::tempdir().unwrap();
+    let cwd = std::env::current_dir().unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("mcp-writ-venv-")
+        .tempdir_in(&cwd)
+        .unwrap();
     #[cfg(target_os = "macos")]
     let relocated = relocated_xcode_python_fixture(dir.path());
     #[cfg(not(target_os = "macos"))]
@@ -2176,8 +2180,9 @@ async fn venv_spelling_imports_venv_only_package_and_reports_venv_prefix() {
     };
     let selected = venv.join("bin/python");
     let canonical = selected.canonicalize().unwrap();
+    let relative_selected = selected.strip_prefix(&cwd).unwrap().to_path_buf();
     let command = vec![
-        selected.to_str().unwrap().to_owned(),
+        relative_selected.to_str().unwrap().to_owned(),
         "-c".to_owned(),
         probe_source.clone(),
     ];

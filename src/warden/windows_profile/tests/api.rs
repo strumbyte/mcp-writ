@@ -5,9 +5,18 @@ use crate::policy::default_policy;
 
 #[test]
 fn test_lookup_known_capabilities() {
-    assert!(lookup_capability("internetClient").is_some());
-    assert!(lookup_capability("internetClientServer").is_some());
-    assert!(lookup_capability("privateNetworkClientServer").is_some());
+    assert_eq!(
+        lookup_capability("internetClient"),
+        Some(WinCapabilityInternetClientSid)
+    );
+    assert_eq!(
+        lookup_capability("internetClientServer"),
+        Some(WinCapabilityInternetClientServerSid)
+    );
+    assert_eq!(
+        lookup_capability("privateNetworkClientServer"),
+        Some(WinCapabilityPrivateNetworkClientServerSid)
+    );
 }
 
 #[test]

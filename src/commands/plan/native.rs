@@ -300,15 +300,25 @@ pub(super) async fn diagnose_native(args: &PlanArgs) -> PlanReport {
             == crate::execution::WindowsNativeMechanism::AppContainer
     {
         if let Some(reason) = crate::warden::appcontainer_policy_refusal(&policy) {
-            report.checks.push(failing_check(
-                "windows.policy",
-                reason,
-                "change the network/transport/filesystem posture to one Windows \
+            let remediation =
+                if matches!(&policy.transport.type_, crate::policy::TransportType::Stdio)
+                    && policy.network.outbound.deny_all_others
+                    && policy.network.inbound.allow_listen
+                {
+                    "set inbound.allow_listen=false to retain AppContainer with deny-all \
+                 egress; if inbound listening is required, select an isolation backend \
+                 that supports directional ingress together with deny-all egress"
+                        .to_string()
+                } else {
+                    "change the network/transport/filesystem posture to one Windows \
                  AppContainer can express — for unrestricted egress set inbound \
                  allow=#true explicitly, use deny-all egress, use stdio transport, \
                  or select another isolation mechanism"
-                    .to_string(),
-            ));
+                        .to_string()
+                };
+            report
+                .checks
+                .push(failing_check("windows.policy", reason, remediation));
         } else {
             report.checks.push(check(
                 "windows.policy",

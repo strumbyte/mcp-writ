@@ -727,8 +727,23 @@ async fn spawn_server_sandboxed(
         }
         selected
     };
+    #[cfg(not(windows))]
+    let launch_command = {
+        let mut launch_command = command.to_vec();
+        let Some(selected) = program.to_str() else {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(ToolsListError::ProcessSpawn(io::Error::other(format!(
+                "selected interpreter '{}' is not representable as launch argv",
+                program.display()
+            ))));
+        };
+        launch_command[0] = selected.to_owned();
+        launch_command
+    };
+    #[cfg(windows)]
+    let launch_command = command;
     match crate::warden::Warden::new(policy)
-        .spawn_child_async_exe_with(&program, command, &opts)
+        .spawn_child_async_exe_with(&program, &launch_command, &opts)
         .await
     {
         Ok(child) => Ok((child, tmp)),

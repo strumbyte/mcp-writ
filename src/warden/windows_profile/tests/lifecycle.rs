@@ -315,6 +315,178 @@ async fn failed_startup_keeps_profile_until_grants_can_be_verified() {
 }
 
 #[test]
+fn recovery_recursively_cleans_moved_evidence_directory() {
+    let local_appdata = PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA"));
+    let store = tempfile::Builder::new()
+        .prefix("mcp-writ-acl-recovery-test-")
+        .tempdir_in(local_appdata)
+        .expect("create trusted recovery-store fixture");
+    if crate::testutil::run_in_isolated_test_process_with_env(
+        "warden::windows_profile::tests::lifecycle::recovery_recursively_cleans_moved_evidence_directory",
+        &[("MCP_WRIT_ACL_RECOVERY_DIR", store.path().as_os_str())],
+    ) {
+        return;
+    }
+    recovery_recursively_cleans_evidence_directory(true);
+}
+
+#[test]
+fn recovery_reuses_completed_work_for_nested_evidence_directory() {
+    let local_appdata = PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA"));
+    let store = tempfile::Builder::new()
+        .prefix("mcp-writ-acl-recovery-test-")
+        .tempdir_in(local_appdata)
+        .expect("create trusted recovery-store fixture");
+    if crate::testutil::run_in_isolated_test_process_with_env(
+        "warden::windows_profile::tests::lifecycle::recovery_reuses_completed_work_for_nested_evidence_directory",
+        &[("MCP_WRIT_ACL_RECOVERY_DIR", store.path().as_os_str())],
+    ) {
+        return;
+    }
+    recovery_recursively_cleans_evidence_directory(false);
+}
+
+fn recovery_recursively_cleans_evidence_directory(move_out: bool) {
+    recover_host_appcontainers();
+
+    let fixture = tempfile::tempdir().unwrap();
+    let base = fixture.path().canonicalize().unwrap();
+    let root = base.join("granted");
+    std::fs::create_dir(&root).unwrap();
+    let mut sandbox = AppContainerSandbox::new("evidence-recursive").unwrap();
+    let package = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
+        .join("Packages")
+        .join(&sandbox.profile_name);
+    let sid = owned_sid_bytes(sandbox.container_sid);
+    sandbox.grant_path(&root, true).unwrap();
+
+    let protected = root.join("late-protected");
+    std::fs::create_dir(&protected).unwrap();
+    let child = protected.join("child.txt");
+    std::fs::write(&child, b"fixture").unwrap();
+    assert!(acl_has_sid_bytes(&protected, &sid));
+    assert!(acl_has_sid_bytes(&child, &sid));
+
+    let identity = {
+        let object = open_acl_object(&protected, true, true).unwrap();
+        let identity = acl_object_identity(&object).unwrap();
+        let handle = HANDLE(object.as_raw_handle() as _);
+        let stored = read_stored_dacl(handle).unwrap();
+        let mut copied = ordered_acl_copy(stored.dacl, None, None).unwrap();
+        write_object_dacl(
+            handle,
+            copied.as_mut_ptr() as *mut ACL,
+            DaclState {
+                protected: true,
+                auto_inherited: false,
+            },
+        )
+        .unwrap();
+        let stored = read_stored_dacl(handle).unwrap();
+        let mut removed = ordered_acl_copy(stored.dacl, Some(sandbox.container_sid), None).unwrap();
+        write_object_dacl(handle, removed.as_mut_ptr() as *mut ACL, stored.state).unwrap();
+        identity
+    };
+    assert!(!acl_has_sid_bytes(&protected, &sid));
+    assert!(acl_has_sid_bytes(&child, &sid));
+    sandbox.granted_objects[0]
+        .propagation_evidence
+        .insert(identity);
+
+    let evidence = if move_out {
+        let moved = base.join("moved-protected");
+        std::fs::rename(&protected, &moved).unwrap();
+        moved
+    } else {
+        protected
+    };
+    let evidence_child = evidence.join("child.txt");
+    let owner = sandbox.take_profile_owner();
+    super::super::recovery::record(&owner).unwrap();
+    drop(owner);
+    drop(sandbox);
+
+    recover_host_appcontainers();
+    assert!(
+        !acl_has_sid_bytes(&evidence_child, &sid),
+        "recovery must recursively clean the evidence directory"
+    );
+    assert!(!acl_has_sid_bytes(&root, &sid));
+    assert!(
+        !package.try_exists().unwrap(),
+        "successful recovery must delete the profile"
+    );
+}
+
+#[test]
+fn recovery_does_not_skip_a_nested_grant_with_uncovered_evidence() {
+    let local_appdata = PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA"));
+    let store = tempfile::Builder::new()
+        .prefix("mcp-writ-acl-recovery-test-")
+        .tempdir_in(local_appdata)
+        .expect("create trusted recovery-store fixture");
+    if crate::testutil::run_in_isolated_test_process_with_env(
+        "warden::windows_profile::tests::lifecycle::recovery_does_not_skip_a_nested_grant_with_uncovered_evidence",
+        &[("MCP_WRIT_ACL_RECOVERY_DIR", store.path().as_os_str())],
+    ) {
+        return;
+    }
+    recover_host_appcontainers();
+
+    let fixture = tempfile::tempdir().unwrap();
+    let base = fixture.path().canonicalize().unwrap();
+    let root = base.join("root");
+    let nested = root.join("nested");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&nested).unwrap();
+    let mut sandbox = AppContainerSandbox::new("evidence-nested-grant").unwrap();
+    let sid = owned_sid_bytes(sandbox.container_sid);
+    sandbox.grant_path(&nested, true).unwrap();
+    sandbox.grant_path(&root, true).unwrap();
+
+    let protected = nested.join("protected");
+    std::fs::create_dir(&protected).unwrap();
+    let child = protected.join("child.txt");
+    std::fs::write(&child, b"fixture").unwrap();
+    assert!(acl_has_sid_bytes(&child, &sid));
+    let identity = {
+        let object = open_acl_object(&protected, true, true).unwrap();
+        let identity = acl_object_identity(&object).unwrap();
+        let handle = HANDLE(object.as_raw_handle() as _);
+        let stored = read_stored_dacl(handle).unwrap();
+        let mut copied = ordered_acl_copy(stored.dacl, None, None).unwrap();
+        write_object_dacl(
+            handle,
+            copied.as_mut_ptr() as *mut ACL,
+            DaclState {
+                protected: true,
+                auto_inherited: false,
+            },
+        )
+        .unwrap();
+        let stored = read_stored_dacl(handle).unwrap();
+        let mut removed = ordered_acl_copy(stored.dacl, Some(sandbox.container_sid), None).unwrap();
+        write_object_dacl(handle, removed.as_mut_ptr() as *mut ACL, stored.state).unwrap();
+        identity
+    };
+    assert!(!acl_has_sid_bytes(&protected, &sid));
+    assert!(acl_has_sid_bytes(&child, &sid));
+    sandbox.granted_objects[0]
+        .propagation_evidence
+        .insert(identity);
+
+    let owner = sandbox.take_profile_owner();
+    super::super::recovery::record(&owner).unwrap();
+    drop(owner);
+    drop(sandbox);
+    recover_host_appcontainers();
+    assert!(
+        !acl_has_sid_bytes(&child, &sid),
+        "the nested grant must not be skipped while its protected evidence is uncovered"
+    );
+}
+
+#[test]
 fn profile_storage_obstruction_can_be_retried_after_release() {
     use std::os::windows::fs::OpenOptionsExt;
 
@@ -404,6 +576,7 @@ fn revoke_verifies_directory_while_share_compatible_writer_is_open() {
         identity: grant.identity,
         propagates: true,
         propagated: Vec::new(),
+        propagation_evidence: std::collections::HashSet::new(),
     };
     let open_writer = |path, access| {
         std::fs::OpenOptions::new()

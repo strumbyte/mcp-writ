@@ -824,9 +824,6 @@ pub fn spawn_sandboxed(
         });
     }
 
-
-
-
     // Generate a unique sandbox name from the command
     let sanitized_cmd = command
         .rsplit(['/', '\\'])
