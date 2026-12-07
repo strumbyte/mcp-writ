@@ -16,6 +16,15 @@ use super::handoff::enable_unotify;
 pub struct SupervisedSpawn {
     pub child: std::process::Child,
     pub listener: File,
+    /// Lineage tag paired with `child.id()` at spawn. Pass both values to
+    /// [`finish_launch_registration`] only after the leader has been reaped.
+    pub launch_tag: u64,
+}
+
+/// Release the launch-root registration after the leader has been reaped.
+/// The tag check keeps a recycled pid's replacement launch registered.
+pub fn finish_launch_registration(pid: u32, launch_tag: u64) {
+    super::super::child::unregister_launch_root_if_tag(pid, launch_tag);
 }
 
 /// Spawn `argv` under the full Linux sandbox pipeline plus the
@@ -98,9 +107,11 @@ pub fn spawn_supervised(
         // to the terminal.
         .stderr(std::process::Stdio::piped());
     env::apply_spawn_env_sync(&mut cmd, &env_opts);
-    // Own process group so the fail-closed teardown can kill the whole
-    // supervised tree, not just the exec'd image.
-    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    // Own process group plus the launch-lineage marker used by the
+    // descendant teardown sweep. The marker is what lets cleanup attribute
+    // a reparented setsid escapee to this launch instead of relying only on
+    // the process-group signal.
+    let launch_tag = super::super::child::apply_unix_process_group(&mut cmd);
     let record = linux_spawn::attach_linux_pre_exec(&mut cmd, bits);
     // The pin's identity re-check still runs last — a retargeted path
     // fails the launch rather than silently diverging from argv's own
@@ -115,40 +126,48 @@ pub fn spawn_supervised(
             )
         })?;
     }
-    let mut child = match cmd.spawn() {
-        Ok(mut c) => {
-            if let Some(err) = c.stderr.take() {
-                crate::termutil::relay_child_stderr_blocking(err);
+    let child =
+        match super::super::child::spawn_and_register(|| cmd.spawn(), |c| c.id(), launch_tag) {
+            Ok(mut c) => {
+                if let Some(err) = c.stderr.take()
+                    && let Err(error) = crate::termutil::relay_child_stderr_blocking(err)
+                {
+                    kill_tree(c);
+                    return Err(WardenError::ProcessSpawn(error));
+                }
+                c
             }
-            c
-        }
-        Err(e) => {
-            // Fold the child's apply record into the error text — the
-            // recorded stage/errno is the only signal a pre_exec failure
-            // leaves behind.
-            let detail = record
-                .as_ref()
-                .map(|r| {
-                    let s = r.snapshot();
-                    format!(
-                        " (sandbox apply record: stage={} failed_stage={} errno={})",
-                        s.stage, s.failed_stage, s.errno
-                    )
-                })
-                .unwrap_or_default();
-            return Err(WardenError::ProcessSpawn(io::Error::new(
-                e.kind(),
-                format!("{e}{detail}"),
-            )));
-        }
-    };
+            Err(e) => {
+                // Fold the child's apply record into the error text — the
+                // recorded stage/errno is the only signal a pre_exec failure
+                // leaves behind.
+                let detail = record
+                    .as_ref()
+                    .map(|r| {
+                        let s = r.snapshot();
+                        format!(
+                            " (sandbox apply record: stage={} failed_stage={} errno={})",
+                            s.stage, s.failed_stage, s.errno
+                        )
+                    })
+                    .unwrap_or_default();
+                return Err(WardenError::ProcessSpawn(io::Error::new(
+                    e.kind(),
+                    format!("{e}{detail}"),
+                )));
+            }
+        };
     // Spawn returning Ok means pre_exec completed — the handoff byte is
     // already queued or the spawn would have failed. A missing fd is
     // still fatal: kill the child rather than leave it supervised-None.
     match parent.recv_listener() {
-        Ok(listener) => Ok(SupervisedSpawn { child, listener }),
+        Ok(listener) => Ok(SupervisedSpawn {
+            child,
+            listener,
+            launch_tag,
+        }),
         Err(e) => {
-            kill_tree(&mut child);
+            kill_tree(child);
             Err(WardenError::sandbox_setup(
                 SandboxStage::Apply,
                 format!("listener fd handoff failed after spawn: {e}"),
@@ -157,19 +176,12 @@ pub fn spawn_supervised(
     }
 }
 
-/// SIGKILL the child's process group, then reap — the supervised tree
-/// never outlives a lost supervisor/handoff.
-fn kill_tree(child: &mut std::process::Child) {
-    let pid = child.id() as libc::pid_t;
-    // Safety: kill() on a process group the child owns; -ESRCH when the
-    // group already exited is fine. A 0 pid must not reach the calls —
-    // `kill(0)` would signal *this* process's own group.
-    if pid > 0 {
-        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        unsafe {
-            libc::kill(-pid, libc::SIGKILL);
-            libc::kill(pid, libc::SIGKILL);
-        }
-    }
-    let _ = child.wait();
+/// Run the standard Unix descendant teardown, then reap the leader. The
+/// process-group signal alone cannot reach a descendant that already changed
+/// session and reparented before this post-spawn failure path ran.
+fn kill_tree(child: std::process::Child) {
+    let std_child = super::super::child::StdChild::spawned(child, None);
+    let mut proc = crate::warden::ChildProcess::Standard(std_child);
+    let _ = proc.kill();
+    let _ = proc.wait();
 }

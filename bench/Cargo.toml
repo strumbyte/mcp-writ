@@ -26,6 +26,18 @@ uuid = { version = "1.26.1", features = ["v4", "v7"] }
 name = "m1_check_request"
 path = "bench_targets/m1_check_request.rs"
 
+# RF10 framing isolation: bounded-read wall time plus allocator traffic,
+# without checker/policy work hiding the buffer conversion change.
+[[bin]]
+name = "m1_framing"
+path = "bench_targets/m1_framing.rs"
+
+# RF10 inspector isolation: fixed ELF analysis output hash, parse count,
+# wall time, and allocator traffic.
+[[bin]]
+name = "m6_inspector"
+path = "bench_targets/m6_inspector.rs"
+
 # RF05a's prepared-policy pair: one-time prep cost (wall + resident)
 # against the request path it serves, at tool counts 1/100/1,000.
 [[bin]]

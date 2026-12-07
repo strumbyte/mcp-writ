@@ -78,11 +78,15 @@ pub fn analyze(elf_bytes: &[u8]) -> Result<CapabilityProfile, InspectorError> {
         _ => return Ok(non_elf_profile(target)),
     }
 
-    let symbols = elf_parser::parse_elf(elf_bytes)?;
-    let string_findings = strings::extract_strings(elf_bytes)?;
+    #[cfg(feature = "measure")]
+    crate::measure::incr(&crate::measure::INSPECT_ELF_PARSE_CALLS, 1);
+    let elf = goblin::elf::Elf::parse(elf_bytes)
+        .map_err(|e| InspectorError::ParseError(format!("{e}")))?;
+    let symbols = elf_parser::symbol_profile_from_elf(&elf);
+    let string_findings = strings::extract_strings_from_elf(elf_bytes, &elf);
 
     // Resolve syscalls: need .text section bytes and vaddr
-    let (target, syscall_state, syscalls) = resolve_syscalls_from_elf(elf_bytes, target);
+    let (target, syscall_state, syscalls) = resolve_syscalls_from_elf(elf_bytes, &elf, target);
 
     let analysis = AnalysisReport {
         target,
@@ -161,23 +165,9 @@ fn non_elf_profile(target: AnalysisTarget) -> CapabilityProfile {
 /// empty vector is only meaningful when the state is `Analyzed`.
 fn resolve_syscalls_from_elf(
     elf_bytes: &[u8],
+    elf: &goblin::elf::Elf<'_>,
     mut target: AnalysisTarget,
 ) -> (AnalysisTarget, AnalysisState, Vec<ResolvedSyscall>) {
-    let elf = match goblin::elf::Elf::parse(elf_bytes) {
-        Ok(elf) => elf,
-        // Unreachable in practice: analyze() already ran
-        // elf_parser::parse_elf (the same goblin parse) and propagated any
-        // error. Kept so this function stays correct if ever called on a
-        // different path.
-        Err(e) => {
-            return (
-                target,
-                AnalysisState::failed(ReasonCode::MalformedInput, format!("{e}")),
-                Vec::new(),
-            );
-        }
-    };
-
     // Record executable code ranges for downstream consumers/policy drafts.
     // Capped so a malformed ELF cannot force unbounded metadata growth —
     // in count *and* in name bytes: thousands of executable headers can
@@ -218,7 +208,7 @@ fn resolve_syscalls_from_elf(
     }
 
     // Find the executable .text section — the only range the decoder covers.
-    let text = text_section::find_text_section(&elf);
+    let text = text_section::find_text_section(elf);
     let (sh_offset, sh_size, sh_addr) = match text {
         Some(s) => s,
         None => {
@@ -877,7 +867,8 @@ mod tests {
         let big1 = "A".repeat(700 * 1024);
         let big2 = "B".repeat(700 * 1024);
         let elf = elf64_with_two_exec_sections(big1.as_bytes(), big2.as_bytes());
-        let (target, _state, _sites) = resolve_syscalls_from_elf(&elf, linux_x86_target());
+        let parsed = goblin::elf::Elf::parse(&elf).expect("test ELF parses");
+        let (target, _state, _sites) = resolve_syscalls_from_elf(&elf, &parsed, linux_x86_target());
         assert_eq!(target.code_regions.len(), 2);
         assert_eq!(target.code_regions[0].name, big1);
         assert!(
@@ -890,7 +881,8 @@ mod tests {
     #[test]
     fn section_name_budget_keeps_small_names() {
         let elf = elf64_with_two_exec_sections(b".text.exec", b".init");
-        let (target, _state, _sites) = resolve_syscalls_from_elf(&elf, linux_x86_target());
+        let parsed = goblin::elf::Elf::parse(&elf).expect("test ELF parses");
+        let (target, _state, _sites) = resolve_syscalls_from_elf(&elf, &parsed, linux_x86_target());
         assert_eq!(target.code_regions.len(), 2);
         assert_eq!(target.code_regions[0].name, ".text.exec");
         assert_eq!(target.code_regions[1].name, ".init");

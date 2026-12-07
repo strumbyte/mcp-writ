@@ -578,11 +578,18 @@ mod imp {
                 std::process::exit(1);
             }
         };
-        let child_pid = spawned.child.id() as i32;
+        let registration_pid = spawned.child.id();
+        let launch_tag = spawned.launch_tag;
+        let child_pid = registration_pid as i32;
         // The wait runs on a blocking thread that owns the handle; the
         // select loop talks to the child by pid only (group signals)
-        // and to this task for the exit status.
-        let mut wait_task = tokio::task::spawn_blocking(move || spawned.child.wait_with_output());
+        // and to this task for the exit status. The launch registration
+        // ends here immediately after the leader is reaped.
+        let mut wait_task = tokio::task::spawn_blocking(move || {
+            let output = spawned.child.wait_with_output();
+            unotify::finish_launch_registration(registration_pid, launch_tag);
+            output
+        });
 
         let mut supervisor = match Supervisor::start(
             spawned.listener,

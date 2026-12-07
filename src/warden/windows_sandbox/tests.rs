@@ -77,6 +77,126 @@ fn require_appcontainer() -> bool {
 }
 
 #[test]
+fn open_egress_without_inbound_listen_is_rejected_before_profile_creation() {
+    let mut policy = default_policy();
+    policy.network.outbound.deny_all_others = false;
+    policy.network.inbound.allow_listen = false;
+    let mut grants = Vec::new();
+    let err = match spawn_sandboxed(
+        &policy,
+        None,
+        "cmd.exe",
+        &["/c".into(), "exit".into(), "0".into()],
+        &SpawnOptions::default(),
+        &mut grants,
+    ) {
+        Ok(_) => panic!("unrestricted egress without inbound listen must not launch"),
+        Err(err) => err,
+    };
+    assert_eq!(
+        err.stage,
+        crate::warden::windows_sandbox::WinStage::PolicyCheck
+    );
+    assert!(
+        err.source
+            .to_string()
+            .contains("privateNetworkClientServer is bidirectional"),
+        "{}",
+        err.source
+    );
+}
+
+#[test]
+fn capabilityless_inbound_listen_is_rejected_before_profile_creation() {
+    let mut policy = default_policy();
+    assert!(policy.network.outbound.deny_all_others);
+    policy.network.inbound.allow_listen = true;
+    let mut grants = Vec::new();
+    let err = match spawn_sandboxed(
+        &policy,
+        None,
+        "cmd.exe",
+        &["/c".into(), "exit".into(), "0".into()],
+        &SpawnOptions::default(),
+        &mut grants,
+    ) {
+        Ok(_) => panic!("capability-less inbound listen must not launch unverified"),
+        Err(err) => err,
+    };
+    assert_eq!(
+        err.stage,
+        crate::warden::windows_sandbox::WinStage::PolicyCheck
+    );
+    let message = err.source.to_string();
+    assert!(message.contains("client-outbound only"), "{message}");
+    assert!(message.contains("host-dependent"), "{message}");
+}
+
+#[test]
+fn inbound_listen_alone_does_not_request_client_loopback_exemption() {
+    let mut policy = default_policy();
+    policy.network.inbound.allow_listen = true;
+    let intents = grant_intents(&policy, None, "cmd.exe", &SpawnOptions::default());
+    assert!(
+        !intents.iter().any(|(grant, _)| {
+            matches!(
+                &grant.subject,
+                GrantSubject::Rule { kind, .. } if *kind == "loopback_exemption"
+            )
+        }),
+        "inbound listen must not use the client-outbound exemption"
+    );
+}
+
+#[test]
+fn http_loopback_intent_is_visible_but_never_planned() {
+    let mut policy = default_policy();
+    policy.transport.type_ = TransportType::Http;
+    let intents = grant_intents(&policy, None, "cmd.exe", &SpawnOptions::default());
+    let (grant, apply) = intents
+        .iter()
+        .find(|(grant, _)| {
+            matches!(
+                &grant.subject,
+                GrantSubject::Rule { kind, .. } if *kind == "loopback_exemption"
+            )
+        })
+        .expect("HTTP keeps a visible loopback intent");
+    assert_eq!(grant.state, ControlState::Skipped, "{grant:?}");
+    assert!(
+        grant
+            .reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("server-inbound"),
+        "{grant:?}"
+    );
+    assert!(
+        apply.is_none(),
+        "a refused HTTP launch must not plan the client-outbound exemption"
+    );
+}
+
+#[test]
+fn exact_fallback_acl_write_success_stays_pending_until_token_check() {
+    let path = std::path::PathBuf::from(r"C:\fixture\payload.txt");
+    for aborted in [false, true] {
+        let grant = exact_fallback_grant(&path, false, &Ok(true), aborted);
+        assert_eq!(grant.state, ControlState::Planned, "{grant:?}");
+        let reason = grant.reason.as_deref().unwrap_or_default();
+        assert!(reason.contains("ACL"), "{reason}");
+        assert!(
+            !reason.contains("existing permissions verified"),
+            "{reason}"
+        );
+    }
+    let existing = exact_fallback_grant(&path, false, &Ok(false), false);
+    assert_eq!(existing.state, ControlState::Skipped, "{existing:?}");
+    let failed = exact_fallback_grant(&path, false, &Err("write failed".into()), false);
+    assert_eq!(failed.state, ControlState::Failed, "{failed:?}");
+}
+
+#[test]
 fn test_spawn_sandboxed_with_default_policy() {
     if !require_appcontainer() {
         return;
@@ -726,20 +846,27 @@ fn bare_discovery_uses_the_pinned_path_image() {
 fn access_check_abort_records_each_carved_grant() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().canonicalize().unwrap();
-    let files = ["readable", "denied", "unreached"].map(|name| root.join(name));
+    let files = ["readable", "denied", "unreached", "written"].map(|name| root.join(name));
     let mut policy = Policy::default();
     let mut scopes = crate::warden::DiscoveryGrants::default();
     for (i, file) in files.iter().enumerate() {
         std::fs::write(file, b"fixture").unwrap();
-        let packages = if i == 1 {
-            ""
+        if i == 3 {
+            // No owner WRITE_DAC deny: the carve ACE write itself succeeds,
+            // but the launch-token check either never runs (missing image) or
+            // stops at the earlier denial. The grant must remain pending.
+            crate::testutil::set_dacl_from_sddl(file, "D:P(A;;FA;;;WD)");
         } else {
-            "(A;;GR;;;AC)(A;;GR;;;S-1-15-2-2)"
-        };
-        crate::testutil::set_dacl_from_sddl(
-            file,
-            &format!("D:P(D;;WD;;;OW)(A;;FA;;;WD){packages}"),
-        );
+            let packages = if i == 1 {
+                ""
+            } else {
+                "(A;;GR;;;AC)(A;;GR;;;S-1-15-2-2)"
+            };
+            crate::testutil::set_dacl_from_sddl(
+                file,
+                &format!("D:P(D;;WD;;;OW)(A;;FA;;;WD){packages}"),
+            );
+        }
         policy.fs.read_only.push(file.to_str().unwrap().into());
         scopes.files.insert(file.clone());
     }
@@ -755,9 +882,18 @@ fn access_check_abort_records_each_carved_grant() {
                 ControlState::Verified,
                 ControlState::Failed,
                 ControlState::Skipped,
+                ControlState::Planned,
             ],
         ),
-        (root.join("missing.exe"), [ControlState::Skipped; 3]),
+        (
+            root.join("missing.exe"),
+            [
+                ControlState::Skipped,
+                ControlState::Skipped,
+                ControlState::Skipped,
+                ControlState::Planned,
+            ],
+        ),
     ] {
         let mut grants = Vec::new();
         assert!(
@@ -782,6 +918,9 @@ fn access_check_abort_records_each_carved_grant() {
                 ),
                 ControlState::Failed => {
                     assert!(reason.contains(path.to_str().unwrap()), "{reason}")
+                }
+                ControlState::Planned => {
+                    assert!(reason.contains("ACL grant written"), "{reason}")
                 }
                 _ => {}
             }
@@ -957,6 +1096,14 @@ fn collapsed_exact_fallback_refuses_a_replaced_root() {
 fn collapsed_recursive_grant_is_verified_by_the_suspended_token_check() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().canonicalize().unwrap();
+    // Pin the fixture's inheritance shape instead of inheriting the host
+    // temp tree's: descendants must be auto-inherited for the recursive
+    // grant preflight, and a data-drive temp root whose DACL never went
+    // through automatic inheritance would otherwise force the exact-grant
+    // fallback this test exists to stay off. `WD` does not cover an
+    // AppContainer token, so the suspended-token check still proves the
+    // propagated container ACE.
+    crate::testutil::set_dacl_from_sddl(&root, "D:P(A;OICI;FA;;;WD)");
     let nested = root.join("nested");
     std::fs::create_dir(&nested).unwrap();
     std::fs::write(nested.join("payload.txt"), b"recursive").unwrap();

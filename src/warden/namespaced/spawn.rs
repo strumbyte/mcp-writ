@@ -596,8 +596,26 @@ pub fn spawn_namespaced_child(cfg: &SpawnConfig) -> Result<NamespacedChild, Stri
     let child =
         match super::super::child::spawn_and_register(|| cmd.spawn(), |c| c.id(), launch_tag) {
             Ok(mut c) => {
-                if let Some(err) = c.stderr.take() {
-                    crate::termutil::relay_child_stderr_blocking(err);
+                if let Some(err) = c.stderr.take()
+                    && let Err(error) = crate::termutil::relay_child_stderr_blocking(err)
+                {
+                    // SAFETY: the spawn succeeded, so the child owns its
+                    // inherited socket copy; both parent-owned ends are still
+                    // live and each is closed exactly once before cleanup.
+                    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+                    unsafe {
+                        libc::close(child_sock);
+                        libc::close(parent_sock);
+                    }
+                    let pid = c.id();
+                    let mut child = c;
+                    return Err(ready_failure(
+                        format!("start child stderr relay: {error}"),
+                        cleanup_worker,
+                        pid,
+                        cgroup,
+                        move || child.try_wait().map(|s| s.is_some()),
+                    ));
                 }
                 c
             }

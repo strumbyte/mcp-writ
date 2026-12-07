@@ -290,6 +290,80 @@ pub(super) async fn diagnose_native(args: &PlanArgs) -> PlanReport {
         }
     }
 
+    // windows.policy — AppContainer has policy shapes `run` refuses
+    // before profile creation. They are not mere per-control limitations:
+    // surface the same predicate as a blocking check while keeping the
+    // individual `NotApplied` controls non-fatal by themselves.
+    #[cfg(target_os = "windows")]
+    if skip_reason.is_none()
+        && args.windows_mechanism.unwrap_or_default()
+            == crate::execution::WindowsNativeMechanism::AppContainer
+    {
+        if let Some(reason) = crate::warden::appcontainer_policy_refusal(&policy) {
+            let deny_all_egress = policy.network.outbound.deny_all_others;
+            let inbound_listen = policy.network.inbound.allow_listen;
+            let http_transport =
+                matches!(&policy.transport.type_, crate::policy::TransportType::Http);
+            let remediation = if crate::warden::unenforceable_deny(&policy).is_some() {
+                "remove the denied path, use LPAC with no deny/grant overlap, or select \
+                 psec"
+                    .to_string()
+            // Mirror the runtime refusal order: the unrestricted-egress check
+            // fires before HTTP, so a stdio-only suggestion must not hide the
+            // network change that still has to accompany it.
+            } else if !deny_all_egress && !inbound_listen {
+                if http_transport {
+                    "set inbound allow=#true explicitly, or use deny-all egress with inbound \
+                     allow=#false; if stdio is acceptable, also use stdio transport. If HTTP \
+                     or unrestricted egress without inbound listening is required, select an \
+                     isolation backend that supports verified inbound loopback and directional \
+                     egress"
+                        .to_string()
+                } else {
+                    "set inbound allow=#true explicitly, or use deny-all egress with inbound \
+                     allow=#false; if unrestricted egress without inbound listening is required, \
+                     select an isolation backend that supports directional ingress"
+                        .to_string()
+                }
+            } else if http_transport {
+                if deny_all_egress && inbound_listen {
+                    "if HTTP and listening with deny-all egress are required, select an \
+                     isolation backend that supports verified inbound loopback and directional \
+                     ingress with deny-all egress; if stdio is acceptable, use stdio transport \
+                     and either set inbound allow=#false to retain deny-all egress or allow \
+                     unrestricted egress while retaining inbound listening"
+                        .to_string()
+                } else {
+                    "use stdio transport to retain AppContainer; if HTTP is required, select \
+                     an isolation backend with verified inbound loopback support"
+                        .to_string()
+                }
+            } else if matches!(&policy.transport.type_, crate::policy::TransportType::Stdio)
+                && deny_all_egress
+                && inbound_listen
+            {
+                "set inbound allow=#false to retain AppContainer with deny-all egress, or \
+                 allow unrestricted egress while retaining inbound listening; if listening \
+                 with deny-all egress is required, select an isolation backend that supports \
+                 directional ingress together with deny-all egress"
+                    .to_string()
+            } else {
+                "change the network/transport/filesystem posture to one Windows \
+                 AppContainer can express, or select another isolation mechanism"
+                    .to_string()
+            };
+            report
+                .checks
+                .push(failing_check("windows.policy", reason, remediation));
+        } else {
+            report.checks.push(check(
+                "windows.policy",
+                PlanCheckStatus::Pass,
+                Some("the policy shape is expressible by the AppContainer launch".to_string()),
+            ));
+        }
+    }
+
     // linux.mechanism — PR-16: the same selection `run` resolves,
     // surfaced as its own check so `plan` diagnoses the launch's
     // mechanism before it runs. A skipped sandbox binds no mechanism

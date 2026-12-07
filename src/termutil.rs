@@ -91,11 +91,11 @@ where
 /// the synchronous launch paths have no runtime driving a detached
 /// task, so the relay runs on its own thread and ends when the
 /// child's writer closes.
-pub fn relay_child_stderr_blocking<R>(stderr: R) -> std::thread::JoinHandle<()>
+pub fn relay_child_stderr_blocking<R>(stderr: R) -> std::io::Result<std::thread::JoinHandle<()>>
 where
     R: std::io::Read + Send + 'static,
 {
-    std::thread::spawn(move || {
+    std::thread::Builder::new().spawn(move || {
         use std::io::BufRead;
         let mut reader = std::io::BufReader::new(stderr);
         let mut budget = STDERR_RELAY_CAP;

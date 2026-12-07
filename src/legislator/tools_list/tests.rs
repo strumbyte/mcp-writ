@@ -414,12 +414,14 @@ fn over_budget_uncollapsible_tree_refuses_transactionally() {
     for n in 0..8 {
         std::fs::File::create(root.join(format!("module_{n}"))).unwrap();
     }
-    let listing_grants = if cfg!(any(windows, target_os = "linux", target_os = "macos")) {
+    let listing_grants = if cfg!(any(windows, target_os = "macos")) {
         1
     } else {
         0
     };
-    // Exact cost: 8 files + the root's own listing grant.
+    // Exact cost: 8 files + the root's own listing grant where the backend
+    // emits one. Linux suppresses that listing because the reserved `.env`
+    // ancestor must never become listable through the carve.
     let full_cost = 8 + listing_grants;
     let mut fits = crate::policy::Policy::default();
     fits.fs.read_only = vec![root.to_str().unwrap().to_owned()];
@@ -1375,6 +1377,28 @@ fn covered_secret_becomes_explicit_deny() {
     );
 }
 
+#[test]
+fn mid_path_wildcard_beneath_secret_becomes_explicit_deny() {
+    let dir = tempfile::tempdir().unwrap();
+    let ssh = dir.path().join(".ssh");
+    std::fs::create_dir_all(&ssh).unwrap();
+    std::fs::write(ssh.join("id_rsa"), b"key").unwrap();
+    let mut policy = crate::policy::Policy::default();
+    policy
+        .fs
+        .read_only
+        .push(format!("{}/*/config", ssh.display()));
+    deny_covered_secrets(&mut policy, std::slice::from_ref(&ssh), None).unwrap();
+    assert!(
+        policy.fs.denied_paths.iter().any(|d| {
+            let d = Path::new(d);
+            resolved_path_covers(d, &ssh) && resolved_path_covers(&ssh, d)
+        }),
+        "a wildcard wholly beneath `.ssh` must still force the outer deny: {:?}",
+        policy.fs.denied_paths
+    );
+}
+
 /// The probe grants a directory argument's *parent* — the carve
 /// must reach that same root or the broad `dir/**` grant survives
 /// beside the carved children, reserved siblings included.
@@ -1391,7 +1415,7 @@ fn discovery_policy_carves_dir_arg_parent() {
         "definitely-not-a-resolvable-tool".to_string(),
         work.to_string_lossy().into_owned(),
     ];
-    let (policy, _, _) = discovery_policy(&command, dir.path(), false, None).unwrap();
+    let (policy, _, _) = discovery_policy(&command, dir.path(), false, None, None).unwrap();
     let work_file = work.join("app.py").canonicalize().unwrap();
     assert!(
         policy
@@ -1483,7 +1507,13 @@ fn discovery_read_roots_use_retained_image_resolution() {
         "the fixture must model a later resolution landing on image B"
     );
     let discovery_tmp = tempfile::tempdir().unwrap();
-    let planned = discovery_policy(&command, discovery_tmp.path(), false, Some(&retained_image));
+    let planned = discovery_policy(
+        &command,
+        discovery_tmp.path(),
+        false,
+        Some(&retained_image),
+        Some(&retained_image),
+    );
     let (policy, _, _) = planned.unwrap();
 
     let retained_stdlib = base
@@ -1555,7 +1585,7 @@ fn empty_probe_skeleton_leaves_path_surface_to_discovery_carve() {
         &[],
     );
     let command = vec!["definitely-not-a-resolvable-tool".to_string()];
-    let planned = discovery_policy(&command, probe_tmp.path(), false, None);
+    let planned = discovery_policy(&command, probe_tmp.path(), false, None, None);
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     unsafe {
         std::env::set_var("PATH", &old_path);
@@ -1637,12 +1667,12 @@ fn ambient_windows_path_does_not_add_filesystem_grants() {
 fn discovery_policy_lifetime_boundary_flag() {
     let dir = tempfile::tempdir().unwrap();
     let command = vec!["definitely-not-a-resolvable-tool".to_string()];
-    let (strict, _, _) = discovery_policy(&command, dir.path(), false, None).unwrap();
+    let (strict, _, _) = discovery_policy(&command, dir.path(), false, None, None).unwrap();
     assert!(
         strict.sandbox.require_lifetime_boundary,
         "restricted discovery must require a kernel lifetime boundary by default"
     );
-    let (waived, _, _) = discovery_policy(&command, dir.path(), true, None).unwrap();
+    let (waived, _, _) = discovery_policy(&command, dir.path(), true, None, None).unwrap();
     assert!(
         !waived.sandbox.require_lifetime_boundary,
         "the armed best-effort downgrade waives the boundary explicitly"
@@ -1729,7 +1759,7 @@ fn self_test_arg_carve_keeps_non_arg_grants() {
         .fs
         .read_only
         .push(format!("{}/**", exe_parent.display()));
-    carve_arg_grants(&mut policy, &command, None).unwrap();
+    super::carve_arg_grants(&mut policy, &command, None).unwrap();
     let exe_parent = exe_parent.canonicalize().unwrap();
     assert!(
         policy
@@ -1779,7 +1809,7 @@ fn shared_executable_and_argument_remain_readable_after_carving() {
         dir,
         &command,
     );
-    let _scopes = carve_arg_grants(&mut policy, &command, None).unwrap();
+    let _scopes = super::carve_arg_grants(&mut policy, &command, None).unwrap();
     #[cfg(target_os = "linux")]
     for scanned in [&exe, &arg_file] {
         assert!(_scopes.files.contains(&scanned.canonicalize().unwrap()));
@@ -1979,6 +2009,260 @@ fn pyvenv_home_requires_exact_key_and_regular_file() {
     assert_eq!(pyvenv_home(dir.path()), None);
 }
 
+/// A venv interpreter selected through its symlinked spelling keeps the
+/// venv prefix (where its packages live) even when the canonical image is
+/// the base install. The base install's own prefix still comes from the
+/// canonicalized `pyvenv.cfg` home.
+#[cfg(unix)]
+#[test]
+fn interpreter_prefixes_keep_selected_venv_and_canonical_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base-real");
+    let base_bin = base.join("bin");
+    std::fs::create_dir_all(&base_bin).unwrap();
+    let image = base_bin.join("python").canonicalize().unwrap_or_else(|_| {
+        std::fs::write(base_bin.join("python"), b"image").unwrap();
+        base_bin.join("python").canonicalize().unwrap()
+    });
+    let home_link = dir.path().join("base-link");
+    std::os::unix::fs::symlink(&base, &home_link).unwrap();
+
+    let venv = dir.path().join("venv");
+    let venv_bin = venv.join("bin");
+    std::fs::create_dir_all(&venv_bin).unwrap();
+    let selected = venv_bin.join("python");
+    std::os::unix::fs::symlink(&image, &selected).unwrap();
+    std::fs::write(
+        venv.join("pyvenv.cfg"),
+        format!("home = {}\n", home_link.join("bin").display()),
+    )
+    .unwrap();
+
+    let command = vec!["python".to_string()];
+    let roots = interpreter_prefix_dirs_for_image(&command, Some(&image), Some(&selected));
+    assert!(
+        roots
+            .iter()
+            .any(|root| root == &venv.canonicalize().unwrap()),
+        "selected venv prefix missing: {roots:?}"
+    );
+    assert!(
+        roots
+            .iter()
+            .any(|root| root == &base.canonicalize().unwrap()),
+        "canonical base prefix missing: {roots:?}"
+    );
+}
+
+/// Runtime fixture for the spelling-preservation contract: launching the
+/// venv's own `bin/python` spelling through the sandboxed discovery path
+/// must put the process inside the venv — `sys.prefix` is the venv and a
+/// package installed only there imports — while launching the canonical base
+/// interpreter spelling must NOT see that package. The positive launch goes
+/// through `spawn_server_sandboxed` so the Warden argv/image handoff itself is
+/// covered; the direct negative control shows what preserving the spelling
+/// protects. Skipped when no python3 with venv support is available.
+#[cfg(all(unix, target_os = "macos"))]
+fn copy_tree_for_venv_fixture(
+    source: &std::path::Path,
+    target: &std::path::Path,
+) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(source)?;
+    if meta.file_type().is_symlink() {
+        std::os::unix::fs::symlink(std::fs::read_link(source)?, target)?;
+    } else if meta.is_dir() {
+        std::fs::create_dir(target)?;
+        for entry in std::fs::read_dir(source)? {
+            let entry = entry?;
+            copy_tree_for_venv_fixture(&entry.path(), &target.join(entry.file_name()))?;
+        }
+    } else if meta.is_file() {
+        std::fs::copy(source, target)?;
+    }
+    Ok(())
+}
+
+/// Xcode's command-line Python is relocation-safe (`@executable_path/../Python3`)
+/// but its installed ancestry is group-writable, so the secret carve correctly
+/// refuses recursive collapse there. Copy the small framework into the test's
+/// private tree: the launch contract is then exercised through the real Python
+/// installation without weakening the replaceable-ancestry security gate.
+#[cfg(all(unix, target_os = "macos"))]
+fn relocated_xcode_python_fixture(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let source = std::path::Path::new(
+        "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9",
+    );
+    if !source.is_dir() {
+        return None;
+    }
+    let target = dir.join("python-runtime");
+    copy_tree_for_venv_fixture(source, &target).ok()?;
+    let python = target.join("bin/python3.9");
+    std::process::Command::new(&python)
+        .args(["-c", "import venv"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .ok()?
+        .success()
+        .then_some(python)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn venv_spelling_imports_venv_only_package_and_reports_venv_prefix() {
+    let cwd = std::env::current_dir().unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("mcp-writ-venv-")
+        .tempdir_in(&cwd)
+        .unwrap();
+    #[cfg(target_os = "macos")]
+    let relocated = relocated_xcode_python_fixture(dir.path());
+    #[cfg(not(target_os = "macos"))]
+    let relocated: Option<std::path::PathBuf> = None;
+    let python3 = relocated
+        .as_ref()
+        .map(|python| python.as_os_str())
+        .or_else(|| {
+            ["/usr/bin/python3", "python3"]
+                .into_iter()
+                .map(std::ffi::OsStr::new)
+                .find(|candidate| {
+                    std::process::Command::new(candidate)
+                        .args(["-c", "import venv"])
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status()
+                        .map(|status| status.success())
+                        .unwrap_or(false)
+                })
+        });
+    let Some(python3) = python3 else {
+        eprintln!("python3 with venv support unavailable; skipping");
+        return;
+    };
+    let venv = dir.path().join("venv");
+    let created = std::process::Command::new(python3)
+        .args(["-m", "venv"])
+        .arg(&venv)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    if !created.map(|status| status.success()).unwrap_or(false) {
+        eprintln!("venv creation unavailable; skipping");
+        return;
+    }
+    // A package that exists ONLY inside the venv.
+    let marker = "mcp_writ_venv_only_marker";
+    let site = std::process::Command::new(venv.join("bin/python"))
+        .args([
+            "-c",
+            "import sysconfig; print(sysconfig.get_paths()['purelib'])",
+        ])
+        .output()
+        .expect("query venv site-packages");
+    assert!(site.status.success());
+    let purelib = String::from_utf8_lossy(&site.stdout).trim().to_string();
+    std::fs::write(
+        std::path::Path::new(&purelib).join(format!("{marker}.py")),
+        "VALUE = 1\n",
+    )
+    .unwrap();
+
+    let probe_source = format!(
+        "import sys\nprint(sys.prefix)\ntry:\n import {marker}\n print('import-ok')\nexcept ImportError:\n print('import-fail')"
+    );
+    let run = |program: &std::path::Path| {
+        std::process::Command::new(program)
+            .args(["-c", &probe_source])
+            .output()
+            .expect("spawn interpreter")
+    };
+    let selected = venv.join("bin/python");
+    let canonical = selected.canonicalize().unwrap();
+    let relative_selected = selected.strip_prefix(&cwd).unwrap().to_path_buf();
+    let command = vec![
+        relative_selected.to_str().unwrap().to_owned(),
+        "-c".to_owned(),
+        probe_source.clone(),
+    ];
+    let (mut child, tmp) = spawn_server_sandboxed(&command, true).await.unwrap();
+    let (stdin, mut stdout) = child.take_io().unwrap();
+    drop(stdin);
+    use tokio::io::AsyncReadExt;
+    let mut venv_out = String::new();
+    let status = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        stdout.read_to_string(&mut venv_out).await.unwrap();
+        child.wait().await.unwrap()
+    })
+    .await
+    .expect("sandboxed venv probe timed out");
+    drop(child);
+    remove_discovery_tmpdir(Some(tmp));
+    assert!(status.success(), "{status}: {venv_out}");
+    assert!(
+        venv_out.contains("import-ok"),
+        "venv spelling must import the venv-only package through the Warden launch path: {venv_out}"
+    );
+    assert!(
+        venv_out.lines().next().is_some_and(|prefix| {
+            std::path::Path::new(prefix)
+                .canonicalize()
+                .is_ok_and(|p| p == venv.canonicalize().unwrap())
+        }),
+        "venv spelling must report the venv as sys.prefix: {venv_out}"
+    );
+    if canonical != selected {
+        let base_out = String::from_utf8_lossy(&run(&canonical).stdout).to_string();
+        assert!(
+            base_out.contains("import-fail"),
+            "canonical base spelling must NOT see the venv-only package —              this is exactly what the spelling preservation protects: {base_out}"
+        );
+    }
+}
+
+/// A copied interpreter inside the venv has no symlinked base-install path
+/// to canonicalize back to. The base prefix must therefore come solely from
+/// `pyvenv.cfg`'s `home` entry.
+#[cfg(unix)]
+#[test]
+fn interpreter_prefixes_use_pyvenv_home_for_copied_image() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("copied-base");
+    let base_bin = base.join("bin");
+    std::fs::create_dir_all(&base_bin).unwrap();
+    std::fs::write(base_bin.join("python"), b"base image").unwrap();
+
+    let venv = dir.path().join("copy-venv");
+    let venv_bin = venv.join("bin");
+    std::fs::create_dir_all(&venv_bin).unwrap();
+    let copied = venv_bin.join("python");
+    std::fs::copy(base_bin.join("python"), &copied).unwrap();
+    std::fs::write(
+        venv.join("pyvenv.cfg"),
+        format!(
+            "home = {}
+",
+            base_bin.display()
+        ),
+    )
+    .unwrap();
+
+    let command = vec!["python".to_string()];
+    let roots = interpreter_prefix_dirs_for_image(&command, Some(&copied), Some(&copied));
+    let canonical_base = base.canonicalize().unwrap();
+    assert!(
+        roots.iter().any(|root| root == &canonical_base),
+        "pyvenv.cfg base prefix missing for copied image: {roots:?}"
+    );
+    assert!(
+        roots
+            .iter()
+            .any(|root| root == &venv.canonicalize().unwrap()),
+        "copied image's venv prefix missing: {roots:?}"
+    );
+}
+
 #[test]
 fn aws_context_comes_from_root_ancestors() {
     let dir = tempfile::tempdir().unwrap();
@@ -2017,6 +2301,53 @@ fn reserved_directory_ancestor_fails_closed() {
     } = carved_grant_paths(&root, &mut budget, None).unwrap();
     assert!(grants.is_empty());
     assert!(secrets.contains(&dir.path().join(".ssh")));
+}
+
+#[test]
+fn nested_reserved_root_records_the_outer_secret_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let ssh = dir.path().join(".ssh");
+    let root = ssh.join(".env.local").join("lib");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("module.py"), b"x").unwrap();
+    std::fs::write(ssh.join("id_rsa"), b"key").unwrap();
+
+    let mut budget = SECRET_SCAN_MAX_ENTRIES;
+    let CarvedTree {
+        files: grants,
+        secrets,
+        ..
+    } = carved_grant_paths(&root, &mut budget, None).unwrap();
+    assert!(grants.is_empty());
+    assert_eq!(secrets, vec![ssh.clone()]);
+
+    // A surviving recursive grant over `.ssh` must be denied at the outer
+    // boundary, not merely at the nested `.env.local` component. The outer
+    // deny is what makes the overlap refusal cover `id_rsa` as well.
+    let mut policy = crate::policy::Policy::default();
+    policy.fs.read_only.push(format!("{}/**", ssh.display()));
+    deny_covered_secrets(&mut policy, &secrets, None).unwrap();
+    assert!(
+        policy.fs.denied_paths.iter().any(|d| {
+            let d = Path::new(d);
+            resolved_path_covers(d, &ssh) && resolved_path_covers(&ssh, d)
+        }),
+        "outer reserved directory must become the deny: {:?}",
+        policy.fs.denied_paths
+    );
+    assert!(
+        !policy
+            .fs
+            .denied_paths
+            .iter()
+            .any(|d| d.contains(".env.local")),
+        "the nested inner name must not narrow the secret boundary: {:?}",
+        policy.fs.denied_paths
+    );
+    assert!(
+        crate::policy::validator::validate_policy(&policy).is_err(),
+        "the outer deny must make the covering recursive grant fail closed"
+    );
 }
 
 #[test]

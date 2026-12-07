@@ -105,7 +105,7 @@ pub(crate) use grants::{SnapshotGrant, load_snapshot};
 pub use pathwatch::{OPEN_PATH_NRS, PathDenyWatcher};
 pub use probe::check_support;
 pub use report::{LIMITATIONS, ip_layer_status, report_json};
-pub use spawn::{SupervisedSpawn, spawn_supervised};
+pub use spawn::{SupervisedSpawn, finish_launch_registration, spawn_supervised};
 pub use supervisor::{
     Supervisor, SupervisorConfig, SupervisorEnd, SupervisorExit, SupervisorStats,
 };

@@ -222,16 +222,25 @@ pub(crate) fn build_risk_flags(imports: &[ImportSymbol]) -> RiskFlags {
 /// - Risk classification of each symbol
 /// - Stripped binary detection (graceful degradation)
 pub fn parse_elf(data: &[u8]) -> Result<SymbolProfile, InspectorError> {
-    use crate::inspector::macho_parser::{MAX_IMPORT_NAME_BYTES, MAX_IMPORTED_LIBS, MAX_IMPORTS};
-
+    #[cfg(feature = "measure")]
+    crate::measure::incr(&crate::measure::INSPECT_ELF_PARSE_CALLS, 1);
     let elf =
         goblin::elf::Elf::parse(data).map_err(|e| InspectorError::ParseError(format!("{e}")))?;
+    Ok(symbol_profile_from_elf(&elf))
+}
+
+/// Build the symbol profile from an already parsed ELF. Keeping the
+/// goblin parse at the orchestration boundary lets the integrated
+/// analyzer share one parse across symbols, strings, and syscall
+/// resolution without changing this module's output contract.
+pub(crate) fn symbol_profile_from_elf(elf: &goblin::elf::Elf<'_>) -> SymbolProfile {
+    use crate::inspector::macho_parser::{MAX_IMPORT_NAME_BYTES, MAX_IMPORTED_LIBS, MAX_IMPORTS};
 
     // Extract dynamic libraries — DT_NEEDED count is attacker-chosen,
     // so the retained list is capped like every derived collection.
     let mut name_bytes = 0usize;
     let mut libraries: Vec<String> = Vec::new();
-    for s in elf.libraries {
+    for &s in elf.libraries.iter() {
         if libraries.len() >= MAX_IMPORTED_LIBS || name_bytes + s.len() > MAX_IMPORT_NAME_BYTES {
             break;
         }
@@ -276,12 +285,12 @@ pub fn parse_elf(data: &[u8]) -> Result<SymbolProfile, InspectorError> {
 
     let risk_flags = build_risk_flags(&imports);
 
-    Ok(SymbolProfile {
+    SymbolProfile {
         libraries,
         imports,
         risk_flags,
         is_stripped,
-    })
+    }
 }
 
 /// Parse a binary file, detecting format. Currently supports ELF only.

@@ -41,7 +41,6 @@ pub(super) fn associate(job: HANDLE) -> io::Result<OwnedHandle> {
 
 #[derive(Default)]
 pub(super) struct History {
-    pub(super) births: u64,
     pub(super) rejected: u64,
     /// Value is true when an exit notification was also received. Notification
     /// alone never replaces a wait on an accessible original process object.
@@ -78,7 +77,6 @@ impl History {
                 let pid = entry.lpOverlapped as usize as u32;
                 match entry.dwNumberOfBytesTransferred {
                     JOB_OBJECT_MSG_NEW_PROCESS => {
-                        self.births += 1;
                         if pid != leader {
                             self.processes.insert(pid, false);
                         }

@@ -241,6 +241,13 @@ pub static DNS_SCAN_ENTRIES: Counter = Counter::new("dns.scan.entries");
 /// the staged-set rebuild RF07 replaces with per-key counts.
 pub static DNS_STAGED_SCAN_ENTRIES: Counter = Counter::new("dns.staged.scan.entries");
 
+/// `goblin::elf::Elf::parse` calls in the inspector's ELF analysis
+/// path. Sites: `elf_parser::parse_elf`, `strings::extract_strings`,
+/// and the integrated `profile::analyze` orchestration. RF10 compares
+/// these per analyzed ELF; unrelated container-runner ELF inspections
+/// are not inspector analysis and do not feed this counter.
+pub static INSPECT_ELF_PARSE_CALLS: Counter = Counter::new("inspect.elf.parse.calls");
+
 /// Records dequeued by the audit file writer task.
 pub static AUDIT_EVENTS_DEQUEUED: Counter = Counter::new("audit.events.dequeued");
 
@@ -262,6 +269,7 @@ static COUNTERS: &[&Counter] = &[
     &OPAQUE_MATCHER_BUILDS,
     &DNS_SCAN_ENTRIES,
     &DNS_STAGED_SCAN_ENTRIES,
+    &INSPECT_ELF_PARSE_CALLS,
     &AUDIT_EVENTS_DEQUEUED,
     &AUDIT_SYNC_COUNT,
     &AUDIT_FLUSH_COUNT,

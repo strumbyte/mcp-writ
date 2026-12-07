@@ -95,6 +95,17 @@ impl From<std::io::Error> for FramingError {
     }
 }
 
+/// Convert an owned frame buffer into the public lossy UTF-8 string.
+/// Valid UTF-8 keeps the vector's allocation instead of copying the
+/// frame; invalid input falls back to the same lossy conversion the
+/// previous borrow-and-copy path used.
+fn lossy_string_from_owned(bytes: Vec<u8>) -> String {
+    match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    }
+}
+
 /// Read one newline-terminated frame.
 ///
 /// - `Ok(None)` on EOF with no bytes buffered.
@@ -137,7 +148,7 @@ pub async fn read_frame_bounded<R: AsyncBufRead + Unpin>(
             if acc.is_empty() {
                 return Ok(None);
             }
-            let line = String::from_utf8_lossy(&acc).into_owned();
+            let line = lossy_string_from_owned(acc);
             return Ok(Some(BoundedFrame::Line(line)));
         }
 
@@ -199,9 +210,7 @@ pub async fn read_frame_bounded<R: AsyncBufRead + Unpin>(
             if acc.last() == Some(&b'\r') {
                 acc.pop();
             }
-            return Ok(Some(BoundedFrame::Line(
-                String::from_utf8_lossy(&acc).into_owned(),
-            )));
+            return Ok(Some(BoundedFrame::Line(lossy_string_from_owned(acc))));
         }
     }
 }
@@ -234,7 +243,7 @@ pub async fn read_line_bounded<R: AsyncBufRead + Unpin>(
                     limit: max_bytes,
                 });
             }
-            let line = String::from_utf8_lossy(&acc).into_owned();
+            let line = lossy_string_from_owned(acc);
             return Ok(Some(line));
         }
 
@@ -250,7 +259,7 @@ pub async fn read_line_bounded<R: AsyncBufRead + Unpin>(
             if acc.last() == Some(&b'\r') {
                 acc.pop();
             }
-            let line = String::from_utf8_lossy(&acc).into_owned();
+            let line = lossy_string_from_owned(acc);
             return Ok(Some(line));
         }
 
@@ -331,6 +340,61 @@ mod tests {
             err.to_string(),
             "JSON-RPC frame exceeds the 100-byte limit (200 bytes)"
         );
+    }
+
+    #[test]
+    fn valid_utf8_reuses_the_owned_frame_buffer() {
+        let mut bytes = Vec::with_capacity(128);
+        bytes.extend_from_slice(b"hello");
+        let ptr = bytes.as_ptr();
+        let capacity = bytes.capacity();
+        let line = lossy_string_from_owned(bytes);
+        assert_eq!(line, "hello");
+        assert_eq!(line.as_ptr(), ptr);
+        assert_eq!(line.capacity(), capacity);
+    }
+
+    #[test]
+    fn invalid_utf8_matches_the_previous_lossy_conversion() {
+        for bytes in [
+            &b"abc\xFFdef"[..],
+            &b"\xE3\x81"[..],
+            &b"ok\xC0\xAFend"[..],
+            &b"\x80\x80"[..],
+        ] {
+            let expected = String::from_utf8_lossy(bytes).into_owned();
+            assert_eq!(lossy_string_from_owned(bytes.to_vec()), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_utf8_frame_uses_lossy_conversion() {
+        let data = b"ab\xFFc\nnext\n";
+        let mut r = BufReader::new(&data[..]);
+        assert_eq!(
+            read_line_bounded(&mut r, 1024).await.unwrap(),
+            Some(String::from_utf8_lossy(b"ab\xFFc").into_owned())
+        );
+        let frame = read_frame_bounded(&mut r, 1024).await.unwrap().unwrap();
+        assert!(matches!(frame, BoundedFrame::Line(line) if line == "next"));
+    }
+
+    #[tokio::test]
+    async fn multibyte_limit_is_bytes_not_characters() {
+        // 50 U+3042 characters are exactly 150 UTF-8 bytes: accepted at
+        // a 150-byte cap and refused at 149 — never counted as 50 chars.
+        let line = "あ".repeat(50);
+        let mut data = line.clone().into_bytes();
+        data.push(b'\n');
+        assert_eq!(read(&data, 150).await.unwrap(), Some(line));
+        let mut r = BufReader::new(&data[..]);
+        assert!(matches!(
+            read_line_bounded(&mut r, 149).await,
+            Err(FramingError::TooLarge {
+                bytes: 150,
+                limit: 149
+            })
+        ));
     }
 
     #[tokio::test]

@@ -349,13 +349,35 @@ static LIVE_LAUNCH_ROOTS: std::sync::LazyLock<
 #[cfg(target_os = "linux")]
 pub(super) fn register_launch_root(pid: u32, tag: u64) {
     let _ = LIVE_LAUNCH_ROOTS.lock().map(|mut s| {
-        s.entry(pid).or_insert(tag);
+        if tag != 0 {
+            // A nonzero registration belongs to a newly spawned leader.
+            // If the pid was recycled, any older entry is necessarily
+            // stale; replacing it also makes the old launch's tag-checked
+            // unregister preserve this record.
+            s.insert(pid, tag);
+        } else {
+            // StdChild's redundant re-registration must never erase the
+            // real lineage tag already installed by spawn_and_register.
+            s.entry(pid).or_insert(0);
+        }
     });
 }
 
 #[cfg(target_os = "linux")]
 pub(super) fn unregister_launch_root(pid: u32) {
     let _ = LIVE_LAUNCH_ROOTS.lock().map(|mut s| s.remove(&pid));
+}
+
+/// Remove `pid` only when the record still names the same launch tag. A
+/// leader reaped before this unregister can have its pid recycled by a new
+/// launch; the replacement record belongs to that launch and must survive.
+#[cfg(target_os = "linux")]
+pub(super) fn unregister_launch_root_if_tag(pid: u32, tag: u64) {
+    let _ = LIVE_LAUNCH_ROOTS.lock().map(|mut s| {
+        if s.get(&pid) == Some(&tag) {
+            s.remove(&pid);
+        }
+    });
 }
 
 /// `Command::spawn` + launch-root registration under the sweep lock.

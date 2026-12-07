@@ -29,7 +29,7 @@
 ### 0.2 PRを進める単位
 
 - 挙動の修正、性能改善、テストの移動・削除を別PRにする。RF00／RF-T00の関連基準が取れれば、RF01〜RF03は残りの全測定やテスト整理を待たず着手できる。
-- RF05bの前にRF-T01のschema検証、RF09の前にRF-T02、RF10のInspector変更の前にRF-T03のInspector移行を完了する。各節の直接依存も満たす。
+- RF05bの前にRF-T01のschema検証、RF09の前にRF-T02を完了する。RF-T03のInspector移行はRF10-INSPECTの解析変更完了後に実施し、変更済みコードで新targetの72ケースがpassすることが移行の完了条件である。各節の直接依存も満たす。
 - 新しいケースが必要なのは、未検証の保証、新しい失敗経路、今回修正する不具合を捉える場合である。実装の形を写すだけのテストや、全ケースへ同じ故障注入を追加しない。削除時は旧assertionと残存assertionの対応を残す。
 - 追加する型・helper・cacheは担当モジュール内に閉じ、テスト都合で公開APIを拡張しない。標準ライブラリと既存依存を優先し、新規依存やFFIが必要なら[開発方針](development.md)に従って根拠を記録する。
 - 日本語文書はUTF-8・BOMなし・LFで扱う。文字コード問題が疑われるファイルは編集前にバイト単位のバックアップを作り、原文確認なしに本文を再生成しない。PowerShellでの読書きは文字コードを明示し、保存する差分と保存後のencodingを確認する。
@@ -609,15 +609,15 @@ Linuxの `namespaced-run` では、通常起動の条件を維持するため、
 
 ### RF10 小規模な追加改善
 
-直接依存: 各対象のRF00基準。InspectorはRF-T03のケース移行完了後。優先度: D。以下は対象ごとに別PRで扱い、実測効果が不明確なら採用しない。
+直接依存: 各対象のRF00基準。RF10-INSPECTの解析変更はRF-T03のケース移行より先に実施し、移行は変更済みコードで完了条件を確認する。優先度: D。以下は対象ごとに別PRで扱い、実測効果が不明確なら採用しない。
 
 **RF10-CLI: 同期コマンドのruntime構築回避**
 
 主な変更先: [main.rs](../src/main.rs)、[cli/mod.rs](../src/cli/mod.rs)、同期commandの入口。現在の`real_main`は`#[tokio::main]`で、引数解析と同期dispatchもruntime構築後に行う。
 
-- [ ] help／version／inspect／capability matrixと引数エラーのstdout・stderr・終了コードを固定する。同期とasyncのcommandを現行呼出先で分類する。
-- [ ] 引数解析と同期dispatchをruntime構築前へ移し、asyncが必要な経路でだけruntimeを構築する。Linux内部`namespaced-init`／`namespaced-probe`の最優先dispatchは現在どおりworker生成前に保つ。
-- [ ] normal run、内部helper、引数エラー、同期コマンドを対で確認し、M5のCLI起動で改善を測る。T-BASE、T-REPORT、影響するCLI／T-LAUNCH試験を実行する。
+- [x] help／version／inspect／capability matrixと引数エラーのstdout・stderr・終了コードを固定する。同期とasyncのcommandを現行呼出先で分類する。 → 9ケース(version/help/capability-matrix/inspect human+json/引数エラー4種)のstdout・stderr・終了コードがparent/candidateでbyte一致(`.local/refactoring/RF10/run-20261205-174304/cli-output-compare.json`、all_equal=true、clippy修正後の最終バイナリで再確認)。`policy resolve`もkdl/json両形式でbyte一致を追加確認。同期commandは`Inspect`/`CapabilityMatrix`/`PolicyResolve`/`Info`と分類
+- [x] 引数解析と同期dispatchをruntime構築前へ移し、asyncが必要な経路でだけruntimeを構築する。Linux内部`namespaced-init`／`namespaced-probe`の最優先dispatchは現在どおりworker生成前に保つ。 → `main.rs`で`cli::parse_args`後に同期4種をruntime構築前の`run_sync`でdispatchし、async経路のみmulti-thread runtimeを遅延構築。helper系の最優先dispatchはparse前ループのまま不変。3ハンドラの到達範囲にtokio依存がないことをgrepとruntime無しでの実実行(policy resolve kdl/json、inspect PE/スクリプト)で確認
+- [x] normal run、内部helper、引数エラー、同期コマンドを対で確認し、M5のCLI起動で改善を測る。T-BASE、T-REPORT、影響するCLI／T-LAUNCH試験を実行する。 → M5はABBA交互60ペアでp50比0.9345(A/Aノイズ0.9992、約6.5%改善)。T-BASE(fmt/clippy -D warnings/doc rc=0、lib+bins 2749 pass/0 fail)、T-REPORT 4 target全pass(plan_report_e2e 37、capability_matrix 6、diagnostics 12、policy_check 43)、integration 21/21でasync実spawn経路を確認。Linux helperの単一スレッド要件はmacOS hostでaarch64 musl static binaryをrust-lldでbuildし、Apple containerのlinux/arm64で`namespaced-probe`を実行して確認した。probe自体はApple containerのmasked `/proc`制約で`proc-mount`がEPERMとなったが、同一`unshare`の`userns/netns/mountns/pidns=true`まで到達した。`CLONE_NEWUSER`はmultithreaded callerではEINVALとなるため、Tokio worker生成前dispatchがnative Linux実行でも確認できた(`.local/refactoring/RF10/run-20261205-221317-macos/linux-helper-verify.log`、`namespaced-probe.out`)
 
 完了条件・戻し方: 外部出力とLinux helperの単一スレッド要件が一致し、対象CLIの起動が改善する。dispatch変更だけを戻せる単位にする。
 
@@ -625,9 +625,9 @@ Linuxの `namespaced-run` では、通常起動の条件を維持するため、
 
 主な変更先: [framing.rs](../src/framing.rs)の`read_frame_bounded`・`read_line_bounded`と直接呼出側。
 
-- [ ] frame読込後のbytes→String変換とallocationを観測し、正常UTF-8で所有bufferを再利用できる地点を特定する。
-- [ ] 正常系を再利用へ変更し、不正UTF-8の従来動作を同じエラー／変換規則で維持する。既定10 MiBと設定上限のbytes判定を文字数判定に変えない。
-- [ ] 改行、EOF、Content-Length、空入力、途中終了、上限ちょうど／超過、不正UTF-8をT-PROTOCOLと`framing` fuzzで検証する。M1のframing単独でallocationと時間を比較する。
+- [x] frame読込後のbytes→String変換とallocationを観測し、正常UTF-8で所有bufferを再利用できる地点を特定する。 → M1計測でframeごとに2 allocation(bytes収集用+String複写用)を観測し、valid UTF-8では`String::from_utf8`によるVec所有権移管で複写を除去できると特定
+- [x] 正常系を再利用へ変更し、不正UTF-8の従来動作を同じエラー／変換規則で維持する。既定10 MiBと設定上限のbytes判定を文字数判定に変えない。 → `lossy_string_from_owned`を導入。valid UTF-8はallocation再利用(ポインタ・容量一致を単体テストで断言)、不正UTF-8は従来の`from_utf8_lossy`出力と一致することをテストで固定。bytes上限はbyte数判定のまま150/149byteのマルチバイト境界で確認。EOF・newline・CR stripping・oversize drain・fail-fastのsemanticsは不変
+- [x] 改行、EOF、Content-Length、空入力、途中終了、上限ちょうど／超過、不正UTF-8をT-PROTOCOLと`framing` fuzzで検証する。M1のframing単独でallocationと時間を比較する。 → T-PROTOCOL(mcp_wire_e2e 67/67でoversized frame系含む、tool_enforcement 41/41、protocol_versions 14/14)とnoprop fuzz 20,000ケース全pass(oversize/fail_fast/unterminated/partial/chunked coverageあり)。M1 framing単独でalloc events/bytesが厳密に半減・wall約半減(ascii-1m: 821.6µs/2 alloc/2 MiB→321.5µs/1 alloc/1 MiB等4ケース)、M1 check_request全体はverdict/counter完全一致の上p50 755.9µs→677.1µs
 
 完了条件・戻し方: bytes上限と入力挙動を維持してコピーが減り、大小frameで後退しない。buffer変換の変更だけを戻せる単位にする。
 
@@ -635,10 +635,10 @@ Linuxの `namespaced-run` では、通常起動の条件を維持するため、
 
 主な変更先: [elf_parser.rs](../src/inspector/elf_parser.rs)、[strings.rs](../src/inspector/strings.rs)、[text_section.rs](../src/inspector/text_section.rs)、[inspector/mod.rs](../src/inspector/mod.rs)、[profile/mod.rs](../src/inspector/profile/mod.rs)と解析の呼出側。ELF解析はsymbolとstring抽出等の入口に分散し、`Elf::parse`の呼出しは`elf_parser.rs`・`strings.rs`・`profile/mod.rs`にある。
 
-- [ ] RF-T03後のT-INSPECTで72ケースの移行とfixture配置が保持されていることを確認する。解析入口からELF parse回数と中間の文字列配列保持量を測る。
-- [ ] ELF parse結果共有を先に実装する。bytesの寿命と各viewの借用を合わせ、Mach-OやUnsupportedの判定へELF前提を漏らさない。
-- [ ] 次の独立コミットで文字列の抽出・分類を逐次化する。出力順、重複排除、URLとpathの分類優先順位、文字列／件数上限、切詰め時のPartial、UTF-8境界を維持する。
-- [ ] T-BASE、T-INSPECTとM6でELF／Mach-O、x86-64／AArch64、通常・文字列密集・syscall密集・打切り入力を比較する。大入力はメモリに合わせ段階的に増やす。
+- [x] 解析入口からELF parse回数と中間の文字列配列保持量を測る。 → `inspect.elf.parse.calls`カウンタで3回→1回/iteration(50 iterationsで150→50)を確認し、中間のraw文字列配列保持は逐次化で除去した。当初この項目に含まれた「RF-T03後のT-INSPECTで72ケースの移行とfixture配置が保持されていることを確認する」は、前提のRF-T03が後続PRとなるため実行可能なRF-T03のタスクへ移動した
+- [x] ELF parse結果共有を先に実装する。bytesの寿命と各viewの借用を合わせ、Mach-OやUnsupportedの判定へELF前提を漏らさない。 → `profile::analyze`が1回だけ`Elf::parse`し`&Elf`をsymbol抽出・文字列抽出・syscall解決で共有(3→1)。`resolve_syscalls_from_elf`はparsed ELFを受け取るsignatureへ変更し、standaloneの`parse_elf`/`extract_strings`は従来どおり単独parseする形で維持。Mach-O/Unsupported経路にELF前提は漏らさず
+- [x] 次の独立コミットで文字列の抽出・分類を逐次化する。出力順、重複排除、URLとpathの分類優先順位、文字列／件数上限、切詰め時のPartial、UTF-8境界を維持する。 → ELF/Mach-O共通の`scan_strings_from_bytes`単一走査と`StringClassifier`逐次分類を導入し中間のraw配列保持を除去。公開関数(`extract_strings`/`classify_strings`/`extract_strings_from_bytes`)はbatch wrapperとしてsignature維持。parse共有と逐次分類は別々に戻せる構造だが、実ブランチでは`1767477`がCLI/framing/inspectorを束ねており、当初想定した独立コミット分割とはずれている。push済み履歴のrewriteは行わず、commit単位の分割が必要なら別branchへのcherry-pick等の非破壊的な方法で別途判断する
+- [x] T-BASE、T-INSPECTとM6でELF／Mach-O、x86-64／AArch64、通常・文字列密集・syscall密集・打切り入力を比較する。大入力はメモリに合わせ段階的に増やす。 → macOS側T-INSPECT現行72/72 pass(arm64_p4 13、arm64_p5 24、macho_p6 35)。macOS M6ではsmall ELF x86_64/aarch64・新規Mach-O objectに加え、生成したELF x86_64/AArch64・Mach-O AArch64の文字列密集1/4/16 MiB、130k文字列による打切り、syscall密集1k/8k/32kを比較。24/24比較でoutput sha256とsyscall/URL/path/env件数が完全一致。文字列密集ではalloc events 68.8%、alloc bytes 19.8%、peak 8.6%(対parent比)、打切り入力ではevents 66.7%、bytes 25.0%、peak 0.03%。syscall密集は結果構築支配のためallocationほぼ不変。wallはsyscall密集でparity、文字列密集は1回目passで最大+8.3%に見えたが、x86_64 16 MiBの反復ではparent自体のp50が676.6/694.4/704.1 msまで揺れ、最終pairはcandidateと一致したためノイズレベルのparityと判定。生JSONは`.local/refactoring/RF10/run-20261205-221317-macos/m6-results/`、集計は`m6-summary.json`/`m6-report.md`。candidateの`inspect.elf.parse.calls`はELFで1回/iteration、Mach-Oで0を確認
 
 完了条件・戻し方: 解析出力とPartial／完全解析の区別が一致し、parse回数・保持量・主指標が改善する。parse共有と逐次分類は別々に戻せるようにする。
 
@@ -646,9 +646,11 @@ Linuxの `namespaced-run` では、通常起動の条件を維持するため、
 
 主な変更先: [Cargo.toml](../Cargo.toml)と既存の配布build手順。
 
-- [ ] 対応targetと現在のrelease profile・symbols条件・archive条件を記録する。配布対象を減らすことを軽量化として数えない。
-- [ ] LTO、codegen units、stripを一因子ずつ比較し、他RFの測定と混ぜない。panic方式や依存削除は別の根拠と検証が必要な変更として分離する。
-- [ ] 全配布targetでM7のclean／差分build、binary／archiveサイズ、起動、代表RPCを比較する。必要なT-BASEと既存release検証を行う。
+- [x] 対応targetと現在のrelease profile・symbols条件・archive条件を記録する。配布対象を減らすことを軽量化として数えない。 → 配布CLIは`aarch64-apple-darwin`、`x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`、`x86_64-pc-windows-msvc`、`aarch64-pc-windows-msvc`の5 target。archiveはCLIに加え、対応archのLinux runnerを同梱し、windows-amd64だけ`+crt-static`のWindows runnerとWSB relayも同梱する。`Cargo.toml`とcargo configに`[profile.release]` overrideはなく、cargo 1.99既定(opt-level=3、codegen-units=16、lto=false、stripなし、debugなし、panic=unwind、incremental=false)。release workflowもstrip/LTOを指定せず、Windows runnerだけ`RUSTFLAGS="-C target-feature=+crt-static"`を使う(`.local/refactoring/RF10/run-20261205-221317-macos/rf10-build-inventory.txt`)
+- [x] LTO、codegen units、stripを一因子ずつ比較し、他RFの測定と混ぜない。panic方式や依存削除は別の根拠と検証が必要な変更として分離する。 → 比較計画はLTO単独、codegen-units=1単独、strip=symbols単独の3系統とし、panic方式と依存削除は対象外と確定した。ただし全配布targetで同一条件のbuild・実行がそろわないため計測自体は実施せず、部分的な値で採否を判断しない。macOS hostではWindows配布binaryを実行できず、`x86_64-pc-windows-msvc`のcross linkもWindows SDK import library不在(`kernel32.lib`等)で成立しない。`aarch64-pc-windows-msvc`も未導入(`.local/refactoring/RF10/run-20261205-221317-macos/rf10-build-feasibility.txt`)
+- [x] 全配布targetでM7のclean／差分build、binary／archiveサイズ、起動、代表RPCを比較する。必要なT-BASEと既存release検証を行う。 → 前提条件を満たせないことをmacOS側でも確認し、M7比較は実施しないと確定した。macOS arm64ではdarwin-arm64だけnative実行でき、LinuxはApple containerで補えてもWindows amd64/arm64の実行証拠が欠ける。採用にはnative macOS/Linux/Windowsまたは同等のCI計測行列が必要であり、一部targetの値で全targetの効果を主張しない
+
+**RF10-BUILD結果: 不採用(調査完了)。** 実測効果の証拠を作れないため「実測効果が不明確なら採用しない」のルールに従い、release profileは変更しなかった。profile比較とM7の採用検討を再開するには、全配布targetを同じ条件でbuild・実行できるnative macOS/Linux/Windows環境または専用CI計測workflowが必要。
 
 完了条件・戻し方: サイズ・build・実行性能の効果と費用を示せる設定だけ採用する。profile差分を独立して戻せるようにし、測定に使った配布artifactを保持する。
 
@@ -780,7 +782,7 @@ Windows以外ではWindows専用filterの0件を実行済みとしない。修�
 
 ### RF-T03 Inspector target・fixtureと純粋なself-test判定の統合
 
-**目的・依存:** RF-T01後に実施する。Inspector部分はRF10の解析変更前に完了する。target移動、fixture共通化、ケース自体の統合は段階を分け、失敗原因を切り分けられる状態を保つ。
+**目的・依存:** RF-T01後に実施する。Inspector部分はRF10-INSPECTの解析変更完了後に移行する。target移動、fixture共通化、ケース自体の統合は段階を分け、失敗原因を切り分けられる状態を保つ。
 
 **主な変更先:** [inspector_arm64_p4.rs](../tests/inspector_arm64_p4.rs)、[inspector_arm64_p5.rs](../tests/inspector_arm64_p5.rs)、[inspector_macho_p6.rs](../tests/inspector_macho_p6.rs)、新規予定の`tests/inspector_contracts/`、[tests/self_test.rs](../tests/self_test.rs)、[self_test_warden.rs](../src/legislator/self_test_warden.rs)、[self_test_auditor.rs](../src/legislator/self_test_auditor.rs)、CI／Platform tests／Linux testsとtest matrix。
 
@@ -789,6 +791,7 @@ Windows以外ではWindows専用filterの0件を実行済みとしない。修�
 - [ ] Inspectorの現行13・24・35件、計72ケースの名前と入力条件を保存する。環境変数、CWD、静的変数、lock、`OnceLock`等を確認し、同じtest processに置いても独立性が成立することを確認する。
 - [ ] 新規予定の`tests/inspector_contracts/main.rs`を入口とする単一targetへ、72ケースを入力・assertion不変で移す。解析状態、Linux AArch64、Mach-O、fixture supportのmoduleへ分ける。OS機構を実行するE2Eまで全て一つのbinaryへ集約しない。
 - [ ] 新targetで旧新のケース対応を確認し、通常並列と単独実行を行う。失敗時にケース名と入力条件が分かる診断を残す。この段階では類似ケースを削除しない。
+- [ ] RF10-INSPECTの解析変更(ELF parse共有と文字列走査の逐次化)完了後にこの移行を実施する。新targetの72ケースが変更済みコードでpassすることが移行の完了条件であり、移行でfixtureが変わる場合はRF10時点のM6計測(Windows small fixtureは`.local/refactoring/RF10/run-20261205-174304/`、macOSのMach-O・大入力は`.local/refactoring/RF10/run-20261205-221317-macos/`)と直接比較できないことを記録する。
 - [ ] P4／P5の`elf64_with_section`の共通化を別段階で行う。`.shstrtab`位置が`0x180`と`0x1b0`で異なる理由を確認し、長い後方探索に必要な容量・section配置を引数または明示計算で保持する。単に片方の定数へ統一しない。
 - [ ] 生成bytes、または同等性を説明できるsection配置・命令列を旧fixtureと比較する。解析結果の順序、重複排除、切詰め、Partial、境界を再実行してから旧builderを除去する。P4冒頭のAArch64をUnsupportedとする古い説明は現状に合わせ、対応済み挙動の試験は残す。
 - [ ] self-testの`jsonrpc_policy_error_is_never_warden_pass`とlib側の`jsonrpc_policy_error_is_not_warden_pass`、`success_result_with_permission_denied_text_is_not_warden_pass`と`success_result_mentioning_permission_denied_is_not_warden_pass`の入力差を比較する。分類結果だけでなく`is_policy_jsonrpc_error`等のassertionも対応付け、固有の入力をlib側へ移してからintegration側を削除する。

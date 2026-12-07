@@ -224,8 +224,11 @@ pub(crate) fn spawn_supervised(
     }
     match cmd.spawn() {
         Ok(mut c) => {
-            if let Some(err) = c.stderr.take() {
-                crate::termutil::relay_child_stderr_blocking(err);
+            if let Some(err) = c.stderr.take()
+                && let Err(error) = crate::termutil::relay_child_stderr_blocking(err)
+            {
+                kill_tree(&mut c);
+                return Err(WardenError::ProcessSpawn(error));
             }
             Ok(c)
         }
@@ -246,4 +249,21 @@ pub(crate) fn spawn_supervised(
             )))
         }
     }
+}
+
+/// SIGKILL the child's process group, then reap — a post-spawn setup
+/// failure never leaves the supervised tree running.
+fn kill_tree(child: &mut std::process::Child) {
+    let pid = child.id() as libc::pid_t;
+    // Safety: kill() on a process group the child owns; -ESRCH when the
+    // group already exited is fine. A 0 pid must not reach the calls —
+    // `kill(0)` would signal *this* process's own group.
+    if pid > 0 {
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+            libc::kill(pid, libc::SIGKILL);
+        }
+    }
+    let _ = child.wait();
 }

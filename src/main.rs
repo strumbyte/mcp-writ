@@ -50,30 +50,80 @@ fn main() {
             _ => {}
         }
     }
-    real_main()
+    // Parse and dispatch synchronous commands before constructing a
+    // Tokio runtime. `inspect`, `capability-matrix`, `policy resolve`,
+    // help/version output, and parse errors never await anything; paying
+    // runtime startup there dominates their process-start latency.
+    let output = match cli::parse_args() {
+        Ok(output) => output,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
+    };
+    if requires_runtime(&output) {
+        run_async(output);
+    } else {
+        run_sync(output);
+    }
 }
 
-#[tokio::main]
-async fn real_main() {
-    // 1. Parse CLI arguments
-    let args = match cli::parse_args() {
-        Ok(CliOutput::Run(a)) => a,
-        Ok(CliOutput::Inspect(a)) => {
+fn requires_runtime(output: &CliOutput) -> bool {
+    !matches!(
+        output,
+        CliOutput::Inspect(_)
+            | CliOutput::CapabilityMatrix
+            | CliOutput::PolicyResolve(_)
+            | CliOutput::Info(_)
+    )
+}
+
+fn run_sync(output: CliOutput) {
+    match output {
+        CliOutput::Inspect(a) => {
             mcp_writ::commands::inspect::run_inspect(a);
-            return;
         }
-        Ok(CliOutput::GeneratePolicy(a)) => {
+        CliOutput::CapabilityMatrix => {
+            mcp_writ::commands::capability_matrix::run_capability_matrix();
+        }
+        CliOutput::PolicyResolve(a) => {
+            mcp_writ::commands::policy_resolve::run_policy_resolve(a);
+        }
+        CliOutput::Info(msg) => {
+            print!("{msg}");
+            std::process::exit(0);
+        }
+        _ => unreachable!("async command dispatched without a runtime"),
+    }
+}
+
+fn run_async(output: CliOutput) {
+    // Match `#[tokio::main]`'s multi-threaded, fully-enabled runtime,
+    // but construct it only after synchronous commands have already
+    // exited without one.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("failed to initialize Tokio runtime");
+    runtime.block_on(real_main(output));
+}
+
+async fn real_main(output: CliOutput) {
+    // 1. Dispatch the commands whose implementations await.
+    let args = match output {
+        CliOutput::Run(a) => a,
+        CliOutput::GeneratePolicy(a) => {
             mcp_writ::commands::generate_policy::run_generate_policy(a).await;
             return;
         }
-        Ok(CliOutput::Plan(a)) => {
+        CliOutput::Plan(a) => {
             mcp_writ::commands::plan::run_plan(a).await;
         }
-        Ok(CliOutput::RunImage(a)) => {
+        CliOutput::RunImage(a) => {
             let result = mcp_writ::container::runner::run_image(&RunImageOptions::from(a)).await;
             std::process::exit(run_image_exit_status(result));
         }
-        Ok(CliOutput::WrapImage(a)) => {
+        CliOutput::WrapImage(a) => {
             match mcp_writ::container::wrap::wrap_image(&WrapOptions::from(a)).await {
                 Ok(result) => {
                     println!("{result}");
@@ -85,7 +135,7 @@ async fn real_main() {
             }
             return;
         }
-        Ok(CliOutput::Containerize(a)) => {
+        CliOutput::Containerize(a) => {
             match mcp_writ::container::containerize::containerize(&ContainerizeOptions::from(a))
                 .await
             {
@@ -99,39 +149,28 @@ async fn real_main() {
             }
             return;
         }
-        Ok(CliOutput::DnsGate(a)) => {
+        CliOutput::DnsGate(a) => {
             mcp_writ::commands::dns_gate::run_dns_gate(a).await;
         }
-        Ok(CliOutput::UnotifyRun(a)) => {
+        CliOutput::UnotifyRun(a) => {
             mcp_writ::commands::unotify_run::run_unotify(a).await;
         }
-        Ok(CliOutput::NamespacedRun(a)) => {
+        CliOutput::NamespacedRun(a) => {
             mcp_writ::commands::namespaced_run::run_namespaced(a).await;
         }
-        Ok(CliOutput::EbpfRun(a)) => {
+        CliOutput::EbpfRun(a) => {
             mcp_writ::commands::ebpf_run::run_ebpf(a).await;
         }
-        Ok(CliOutput::MacosProxyRun(a)) => {
+        CliOutput::MacosProxyRun(a) => {
             mcp_writ::commands::macos_proxy_run::run_macos_proxy(a).await;
         }
-        Ok(CliOutput::CapabilityMatrix) => {
-            mcp_writ::commands::capability_matrix::run_capability_matrix();
-            return;
-        }
-        Ok(CliOutput::Check(a)) => {
+        CliOutput::Check(a) => {
             mcp_writ::commands::check::run_check(a).await;
         }
-        Ok(CliOutput::PolicyResolve(a)) => {
-            mcp_writ::commands::policy_resolve::run_policy_resolve(a);
-        }
-        Ok(CliOutput::Info(msg)) => {
-            print!("{msg}");
-            std::process::exit(0);
-        }
-        Err(e) => {
-            eprintln!("Error: {e}");
-            std::process::exit(1);
-        }
+        CliOutput::Inspect(_)
+        | CliOutput::CapabilityMatrix
+        | CliOutput::PolicyResolve(_)
+        | CliOutput::Info(_) => unreachable!("synchronous command reached the async runtime"),
     };
 
     if args.isolation == Some(mcp_writ::execution::IsolationKind::WindowsSandbox) {

@@ -167,7 +167,6 @@ pub(super) enum WinApply {
     ListDirectory(PathBuf),
     CollapsedDirectory(PathBuf),
     Traverse(PathBuf),
-    Loopback,
 }
 
 /// Whether the regular-AppContainer grant model can deliver the policy's
@@ -188,7 +187,7 @@ pub(super) enum WinApply {
 ///
 /// Returns the deny spelling that makes the launch dishonest, or `None`
 /// when every deny provably holds.
-pub(super) fn unenforceable_deny(policy: &Policy) -> Option<&str> {
+pub(crate) fn unenforceable_deny(policy: &Policy) -> Option<&str> {
     if policy.fs.denied_paths.is_empty() {
         return None;
     }
@@ -616,7 +615,11 @@ pub(super) fn grant_intents(
         );
     }
 
-    // Loopback exemption for HTTP transport.
+    // HTTP transport needs server-inbound loopback, but the only exemption
+    // this backend knows how to apply (`LoopbackExempt -a`) is
+    // client-outbound. `spawn_sandboxed` refuses HTTP before profile
+    // creation; keep a visible non-applied intent here so plan-only output
+    // cannot present that refused launch as a planned loopback exemption.
     if matches!(policy.transport.type_, TransportType::Http) {
         push(
             GrantSubject::Rule {
@@ -624,9 +627,14 @@ pub(super) fn grant_intents(
                 name: "localhost".to_string(),
             },
             GrantOrigin::Runtime,
-            ControlState::Planned,
-            Some("HTTP transport requires loopback".to_string()),
-            Some(WinApply::Loopback),
+            ControlState::Skipped,
+            Some(
+                "server-inbound loopback for HTTP transport is not expressible \
+                 with the client-outbound CheckNetIsolation exemption — the \
+                 launch refuses before profile creation"
+                    .to_string(),
+            ),
+            None,
         );
     }
 
@@ -706,20 +714,20 @@ fn exact_fallback_grant(
     };
     let (state, reason) = match outcome {
         Ok(true) if aborted => (
-            ControlState::Verified,
-            "exact scan grant was written before the abort; teardown revokes its ACL".to_string(),
+            ControlState::Planned,
+            "exact scan grant ACL was written before the abort, but the suspended-token access check did not run; teardown revokes its ACL".to_string(),
         ),
         Ok(true) => (
-            ControlState::Verified,
-            "exact scan grant applied as the recursive-collapse fallback".to_string(),
+            ControlState::Planned,
+            "exact scan grant ACL written as the recursive-collapse fallback".to_string(),
         ),
         Ok(false) if aborted => (
             ControlState::Skipped,
-            "WRITE_DAC denied in exact fallback; the launch aborted before the suspended-token access check".to_string(),
+            "exact fallback ACL grant was not written; the launch aborted before the suspended-token access check".to_string(),
         ),
         Ok(false) => (
             ControlState::Skipped,
-            "WRITE_DAC denied in exact fallback; existing permissions require the suspended-token access check".to_string(),
+            "exact fallback ACL grant was not written; existing permissions require the suspended-token access check".to_string(),
         ),
         Err(error) => (ControlState::Failed, error.clone()),
     };
@@ -770,6 +778,35 @@ fn push_aborted_exact_fallback(
 /// the partially constructed launch (suspended process, profile, handles)
 /// was cleaned up under the existing ownership rules — `SpawnCleanup`,
 /// `AppContainerSandbox::drop`, `WindowsChild::drop`.
+pub(crate) fn appcontainer_policy_refusal(policy: &Policy) -> Option<String> {
+    if let Some(deny) = unenforceable_deny(policy) {
+        return Some(format!(
+            "fs.denied_paths entry {deny:?} cannot be enforced by a \
+             regular AppContainer: additive ACL grants cannot \
+             subtract access, and ALL_APPLICATION_PACKAGES ambient \
+             access survives under a non-LPAC token — use LPAC \
+             (MCP_WRIT_WINDOWS_LPAC=1) with no deny/grant overlap, \
+             or --windows-mechanism psec"
+        ));
+    }
+    if !policy.network.outbound.deny_all_others && !policy.network.inbound.allow_listen {
+        return Some(
+            "Windows AppContainer cannot express unrestricted outbound egress with inbound.allow_listen=false: privateNetworkClientServer is bidirectional, no client-only private-network capability exists, and this backend installs no independent ingress deny filter; use deny-all egress, allow inbound explicitly, or select another isolation mechanism".to_string(),
+        );
+    }
+    if matches!(policy.transport.type_, TransportType::Http) {
+        return Some(
+            "Windows AppContainer cannot prove host-reachable server-inbound loopback for HTTP transport: CheckNetIsolation LoopbackExempt -a is client-outbound only and the direction-correct -is mode (a continuously-running helper) is not implemented in this backend; use stdio transport or a mechanism with verified inbound loopback support".to_string(),
+        );
+    }
+    if policy.network.outbound.deny_all_others && policy.network.inbound.allow_listen {
+        return Some(
+            "Windows AppContainer cannot express a capability-less localhost listener directionally: CheckNetIsolation LoopbackExempt -a is client-outbound only and would violate deny-all egress, while server-inbound -is requires a continuously-running helper and its capability-less behavior is host-dependent and unverified in this backend; use a mechanism with directional ingress/loopback support or disable inbound.listen".to_string(),
+        );
+    }
+    None
+}
+
 pub fn spawn_sandboxed(
     policy: &Policy,
     program: Option<&Path>,
@@ -778,22 +815,12 @@ pub fn spawn_sandboxed(
     opts: &SpawnOptions,
     grants_out: &mut Vec<ProcessGrant>,
 ) -> Result<WindowsChild, WinSpawnError> {
-    // A deny the grant model cannot deliver must refuse the launch —
-    // launching would silently run with the denied path still readable.
-    if let Some(deny) = unenforceable_deny(policy) {
+    // A policy shape the grant/capability model cannot deliver must
+    // refuse the launch before creating the profile.
+    if let Some(reason) = appcontainer_policy_refusal(policy) {
         return Err(WinSpawnError {
             stage: WinStage::PolicyCheck,
-            source: WardenError::sandbox_setup(
-                SandboxStage::Policy,
-                format!(
-                    "fs.denied_paths entry {deny:?} cannot be enforced by a \
-                     regular AppContainer: additive ACL grants cannot \
-                     subtract access, and ALL_APPLICATION_PACKAGES ambient \
-                     access survives under a non-LPAC token — use LPAC \
-                     (MCP_WRIT_WINDOWS_LPAC=1) with no deny/grant overlap, \
-                     or --windows-mechanism psec"
-                ),
-            ),
+            source: WardenError::sandbox_setup(SandboxStage::Policy, reason),
         });
     }
 
@@ -851,10 +878,10 @@ pub fn spawn_sandboxed(
             pending.push(grant);
             continue;
         };
-        // `enable_loopback` reports whether the exemption was actually
-        // applied: `Ok(false)` means CheckNetIsolation ran but exited
-        // nonzero — the launch stays nonfatal but the grant is `Unknown`,
-        // not `Verified`. Other intents report `Ok(true)` on success.
+        // Apply helpers report whether they had to establish access:
+        // `Ok(false)` means existing access already satisfied the intent.
+        // The pre-resume token checks below decide how that evidence is
+        // reported; it is never silently treated as a fresh ACL write.
         let mut exact_fallback = Vec::new();
         let result = match &apply {
             WinApply::Capability(name) => sandbox.add_capability(name).map(|_| true),
@@ -967,7 +994,6 @@ pub fn spawn_sandboxed(
                     collapsed
                 }
             }
-            WinApply::Loopback => sandbox.enable_loopback(),
         };
         match result {
             Ok(applied) => {
@@ -980,8 +1006,13 @@ pub fn spawn_sandboxed(
                     pending.push(grant);
                     for (path, is_directory, outcome) in exact_fallback.drain(..) {
                         let index = grants_out.len() + pending.len();
-                        if matches!(outcome, Ok(false)) {
-                            existing_access.push(index);
+                        // Every successful exact grant — written ACE or
+                        // existing-access fallback — queues exactly one
+                        // pre-resume verification check, in processing order.
+                        // Indices must mirror that order exactly or check
+                        // results would land on the wrong report entries.
+                        if let Ok(applied) = &outcome {
+                            existing_access.push((index, *applied));
                         }
                         pending.push(exact_fallback_grant(&path, is_directory, &outcome, false));
                     }
@@ -990,6 +1021,17 @@ pub fn spawn_sandboxed(
                 if applied {
                     if matches!(apply, WinApply::CollapsedDirectory(_)) {
                         collapsed_access.push(grants_out.len() + pending.len());
+                    } else if matches!(apply, WinApply::CarvedFile(_) | WinApply::ListDirectory(_))
+                    {
+                        // ACE-write success is not effective-access proof:
+                        // an explicit deny can still win, and the launch-token
+                        // check may never run when process creation aborts.
+                        // Record the write in the reason but keep the grant
+                        // pending until `Some(Ok(()))` arrives from the
+                        // suspended-token check; `None` must not upgrade it.
+                        existing_access.push((grants_out.len() + pending.len(), true));
+                        grant.state = ControlState::Planned;
+                        grant.reason = Some("ACL grant written".into());
                     } else {
                         grant.state = ControlState::Verified;
                     }
@@ -999,10 +1041,10 @@ pub fn spawn_sandboxed(
                         | WinApply::ListDirectory(_)
                         | WinApply::CollapsedDirectory(_)
                 ) {
-                    existing_access.push(grants_out.len() + pending.len());
+                    existing_access.push((grants_out.len() + pending.len(), false));
                     grant.state = ControlState::Skipped;
                     grant.reason = Some(
-                        "WRITE_DAC denied; existing permissions require the suspended-token access check".into(),
+                        "ACL grant was not written; existing permissions require the suspended-token access check".into(),
                     );
                 } else {
                     grant.state = ControlState::Unknown;
@@ -1019,7 +1061,6 @@ pub fn spawn_sandboxed(
                     // before launch. Drop also revokes preceding grants on
                     // every other mandatory-stage failure.
                     WinApply::Capability(_)
-                    | WinApply::Loopback
                     | WinApply::ListDirectory(_)
                     | WinApply::CollapsedDirectory(_)
                     | WinApply::CarvedFile(_) => {
@@ -1074,17 +1115,24 @@ pub fn spawn_sandboxed(
     // stage; `AppContainerSandbox::drop` still restores the granted DACLs
     // and deletes the profile on the way out.
     let spawned = sandbox.spawn(program, command, args, opts);
-    for (index, result) in existing_access
+    for ((index, acl_written), result) in existing_access
         .into_iter()
         .zip(sandbox.existing_access_results())
     {
         match result {
             Some(Ok(())) => {
+                let verification =
+                    "existing permissions verified with the AppContainer token before execution";
+                let reason = if acl_written {
+                    match grants_out[index].reason.take() {
+                        Some(write) if !write.is_empty() => format!("{write}; {verification}"),
+                        _ => format!("ACL grant written; {verification}"),
+                    }
+                } else {
+                    verification.to_string()
+                };
                 grants_out[index].state = ControlState::Verified;
-                grants_out[index].reason = Some(
-                    "existing permissions verified with the AppContainer token before execution"
-                        .into(),
-                );
+                grants_out[index].reason = Some(reason);
             }
             Some(Err(e)) => {
                 grants_out[index].state = ControlState::Failed;
