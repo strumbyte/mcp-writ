@@ -16,13 +16,14 @@ use super::handoff::enable_unotify;
 pub struct SupervisedSpawn {
     pub child: std::process::Child,
     pub listener: File,
-    pub(crate) launch_tag: u64,
+    /// Lineage tag paired with `child.id()` at spawn. Pass both values to
+    /// [`finish_launch_registration`] only after the leader has been reaped.
+    pub launch_tag: u64,
 }
 
 /// Release the launch-root registration after the leader has been reaped.
-/// Post-spawn failure teardown unregisters through the standard child
-/// cleanup path; the successful supervisor wait owner uses this helper.
-pub(crate) fn finish_launch_registration(pid: u32, launch_tag: u64) {
+/// The tag check keeps a recycled pid's replacement launch registered.
+pub fn finish_launch_registration(pid: u32, launch_tag: u64) {
     super::super::child::unregister_launch_root_if_tag(pid, launch_tag);
 }
 

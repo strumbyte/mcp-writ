@@ -599,9 +599,9 @@ pub fn spawn_namespaced_child(cfg: &SpawnConfig) -> Result<NamespacedChild, Stri
                 if let Some(err) = c.stderr.take()
                     && let Err(error) = crate::termutil::relay_child_stderr_blocking(err)
                 {
-                    // The spawn succeeded, so the child owns its socket copy;
-                    // close both parent-owned ends exactly once before using
-                    // the launch path's bounded startup cleanup.
+                    // SAFETY: the spawn succeeded, so the child owns its
+                    // inherited socket copy; both parent-owned ends are still
+                    // live and each is closed exactly once before cleanup.
                     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
                     unsafe {
                         libc::close(child_sock);

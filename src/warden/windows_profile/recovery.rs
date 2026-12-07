@@ -618,6 +618,10 @@ fn restore(data: &[u8]) -> io::Result<()> {
 
     let recovery_entries: Vec<_> = entries.into_iter().zip(shared_evidence).collect();
     let mut errors = Vec::new();
+    // Verification coverage is cumulative across recovery entries. The
+    // verifier itself reuses a directory only while its pin remains beneath
+    // the covered root, so a moved object still receives its own walk.
+    let mut clean_verification_coverage = std::collections::HashSet::new();
     for batch in recovery_entries.chunks(RECOVERY_WRITABLE_BATCH).rev() {
         let mut owned: Vec<GrantedObject> = Vec::new();
         let mut reopen_errors = Vec::new();
@@ -679,8 +683,12 @@ fn restore(data: &[u8]) -> io::Result<()> {
                                             super::tree::stored_dacl_names_sid(&stored, sid)
                                         });
                                         if matches!(root_clean, Ok(false))
-                                            && super::tree::verify_propagated_revoke(&grant, sid)
-                                                .is_ok()
+                                            && super::tree::verify_propagated_revoke_with_coverage(
+                                                &grant,
+                                                sid,
+                                                Some(&mut clean_verification_coverage),
+                                            )
+                                            .is_ok()
                                         {
                                             continue;
                                         }

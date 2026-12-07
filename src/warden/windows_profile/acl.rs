@@ -396,10 +396,12 @@ pub(super) fn validate_acl(acl: *const ACL) -> Result<ValidatedAcl, String> {
     // Safety: validation succeeded, so the ACL header itself is readable.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let (count, revision) = unsafe { ((*acl).AceCount, (*acl).AclRevision) };
-    // Safety: validation succeeded, so the ACL header itself is readable.
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     #[cfg(test)]
-    let size = unsafe { (*acl).AclSize };
+    let size = {
+        // Safety: validation succeeded, so the ACL header itself is readable.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe { (*acl).AclSize }
+    };
     Ok(ValidatedAcl {
         acl,
         count,

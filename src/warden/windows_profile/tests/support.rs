@@ -430,6 +430,40 @@ pub(super) fn owned_sid_bytes(sid: PSID) -> Vec<u8> {
     }
 }
 
+/// Whether an already-open object has a simple access-allowed ACE whose
+/// embedded SID bytes exactly match `sid`.
+pub(super) fn acl_handle_has_sid_bytes(file: &std::fs::File, sid: &[u8]) -> bool {
+    let handle = HANDLE(file.as_raw_handle() as _);
+    let stored = read_stored_dacl(handle).expect("read stored ACL test object");
+    if stored.dacl.is_null() {
+        return false;
+    }
+    let validated = validate_acl(stored.dacl).expect("ACL test object is valid");
+    let mut found = false;
+    // SAFETY: `validate_acl` bounds-checked every ACE inside `stored`, whose
+    // backing descriptor remains alive for the whole loop.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        for index in 0..validated.count() {
+            let ace = validated.ace(index).expect("read ACL test ACE");
+            let header = ace.as_ptr() as *const ACE_HEADER;
+            if (*header).AceType != ACCESS_ALLOWED_ACE_TYPE {
+                continue;
+            }
+            let ace_len = (*header).AceSize as usize;
+            if ace_len < 8 + sid.len() {
+                continue;
+            }
+            let ace_sid = std::slice::from_raw_parts((ace.as_ptr() as *const u8).add(8), sid.len());
+            if ace_sid == sid {
+                found = true;
+                break;
+            }
+        }
+    }
+    found
+}
+
 /// Whether `path` has a simple access-allowed ACE whose embedded SID bytes
 /// exactly match `sid`. The comparison deliberately uses bytes: the SID
 /// values here were copied out of worker-thread-owned sandboxes.
@@ -442,47 +476,5 @@ pub(super) fn acl_has_sid_bytes(path: &Path, sid: &[u8]) -> bool {
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
         .open(path)
         .expect("open ACL test object");
-    let handle = HANDLE(file.as_raw_handle() as _);
-    let mut dacl: *mut ACL = std::ptr::null_mut();
-    let mut sd = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    unsafe {
-        GetSecurityInfo(
-            handle,
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            None,
-            None,
-            Some(&mut dacl),
-            None,
-            Some(&mut sd),
-        )
-        .ok()
-        .expect("read ACL test object");
-        let mut found = false;
-        if !dacl.is_null() {
-            let validated = validate_acl(dacl).expect("ACL test object is valid");
-            for index in 0..validated.count() {
-                let ace = validated.ace(index).expect("read ACL test ACE");
-                let header = ace.as_ptr() as *const ACE_HEADER;
-                if (*header).AceType != ACCESS_ALLOWED_ACE_TYPE {
-                    continue;
-                }
-                let ace_len = (*header).AceSize as usize;
-                if ace_len < 8 + sid.len() {
-                    continue;
-                }
-                let ace_sid =
-                    std::slice::from_raw_parts((ace.as_ptr() as *const u8).add(8), sid.len());
-                if ace_sid == sid {
-                    found = true;
-                    break;
-                }
-            }
-        }
-        if !sd.0.is_null() {
-            let _ = LocalFree(Some(HLOCAL(sd.0)));
-        }
-        found
-    }
+    acl_handle_has_sid_bytes(&file, sid)
 }

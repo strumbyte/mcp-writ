@@ -730,16 +730,37 @@ fn sweep_retained_aces(
                         .insert(identity, None);
                     return Ok(true);
                 }
-                retain_recursive_protected(grant, path, file, identity, resources)?;
-                let write_handle = grant
-                    .propagated
-                    .iter()
-                    .find(|obj| obj.identity == identity)
-                    .map(|obj| HANDLE(obj.file.as_raw_handle() as _));
+                let write_handle =
+                    if retain_recursive_protected(grant, path, file, identity, resources).is_ok() {
+                        grant
+                            .propagated
+                            .iter()
+                            .find(|obj| obj.identity == identity)
+                            .map(|obj| HANDLE(obj.file.as_raw_handle() as _))
+                    } else {
+                        // A writable reopen can fail after the object was scanned.
+                        // Keep the ACE as the incomplete-work marker and continue
+                        // through the scan handle; completion retries the removal
+                        // after descendants and reports that failure then.
+                        grant.propagation_evidence.insert(identity);
+                        None
+                    };
                 deferred_boundary_removals
                     .borrow_mut()
                     .insert(identity, write_handle);
                 return Ok(true);
+            }
+            if file_is_non_reparse_directory(file)? {
+                let identity = acl_object_identity(file).ok_or_else(|| {
+                    format!("identify retained recursive ACE {}: failed", path.display())
+                })?;
+                if grant
+                    .propagated
+                    .iter()
+                    .any(|obj| obj.identity == identity && obj.recursive)
+                {
+                    return Ok(true);
+                }
             }
             remove_retained_ace_object_local(path, file, sid)?;
             Ok(true)
@@ -1335,6 +1356,7 @@ fn walk_tree_objects_impl_with_root_open_completion(
 /// a subtree propagation never crossed is clean by construction and must not
 /// make verification depend on listing it, while a subtree shown to have
 /// been reachable is inspected for retained copies.
+#[cfg(test)]
 pub(super) fn verify_propagated_revoke(grant: &GrantedObject, sid: PSID) -> Result<(), String> {
     verify_propagated_revoke_with_coverage(grant, sid, None)
 }

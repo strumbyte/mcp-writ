@@ -44,15 +44,13 @@ fn ordered_acl_copy_uses_exact_aligned_capacity() {
 
 #[test]
 fn ordered_acl_copy_ignores_an_unrelated_late_explicit_deny() {
-    fn ace_shape(ace: std::ptr::NonNull<c_void>) -> (u8, u8, u32) {
+    fn ace_shape(ace: std::ptr::NonNull<c_void>) -> (u8, u8) {
+        // SAFETY: callers pass a live ACE returned from a validated ACL whose
+        // backing allocation remains alive for this call.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe {
             let header = ace.as_ptr() as *const ACE_HEADER;
-            let allowed = ace.as_ptr() as *const ACCESS_ALLOWED_ACE;
-            (
-                (*header).AceType,
-                (*header).AceFlags,
-                std::ptr::addr_of!((*allowed).Mask).read_unaligned(),
-            )
+            ((*header).AceType, (*header).AceFlags)
         }
     }
 
@@ -322,8 +320,15 @@ fn propagated_directory_reparse_pin_stays_object_local() {
         !pin.recursive,
         "a directory reparse point must not become a recursive cleanup root"
     );
+    assert!(
+        acl_handle_has_sid_bytes(&link_object, &sid),
+        "the reparse object itself must carry the propagated ACE"
+    );
     sandbox.revoke_filesystem_grants().unwrap();
-    assert!(!acl_has_sid_bytes(&link, &sid));
+    assert!(
+        !acl_handle_has_sid_bytes(&link_object, &sid),
+        "the reparse object itself must be clean after revocation"
+    );
 }
 
 #[test]
