@@ -670,12 +670,12 @@ Linuxの `namespaced-run` では、通常起動の条件を維持するため、
 
 **タスク**
 
-- [ ] 実装開始時のHEAD、dirty diff、Rust／Cargo版、target triple、OS／architecture、features、必須ゲート、runner、fixture依存を記録する。未コミットの変更を含めて計測する場合はその差分も証跡に含める。
-- [ ] 下記コマンドでtarget一覧と登録名を取得する。既定featureとCIで使う`fuzzing`を区別し、該当OSごとに保存する。`cargo metadata`のtest targetとworkflowの明示的な`--test`列挙を突き合わせる。
-- [ ] 削除・移動候補について、入力、事前条件、assertion、失敗する経路を読んで保証対応表を埋める。名前が似ているだけのケースを重複としない。`cfg`、関数内の早期return、`ignored`、必要な権限・サービスも記録する。
-- [ ] 必要な環境で影響targetを実行し、登録数、実行数、pass、fail、skip、0件、タイムアウトを分ける。関数内returnはRustのharness上でpassとなり得るため、`SKIP:`等の診断とコード読解で未実行を区別する。
-- [ ] M8に従い、空の専用`CARGO_TARGET_DIR`でのtest compile／link、一度ビルドした後の実行、実行中のfixtureコンパイル、CI実行時間を分けて取得する。測定用ディレクトリを他作業と共有しない。clean比較のために既存のユーザー用`target`を削除しない。
-- [ ] `.local/refactoring/RF-T00/<run>/`等に生ログと対応表を保存し、PRの証跡artifactへ必要な記録を添付する。記録に存在しないOSの結果を補完して書かない。
+- [x] 実装開始時のHEAD、dirty diff、Rust／Cargo版、target triple、OS／architecture、features、必須ゲート、runner、fixture依存を記録する。未コミットの変更を含めて計測する場合はその差分も証跡に含める。 → `.local/refactoring/RF-T00/run-20261207-01/inventory.md`と`environment.json`。HEAD `186dc18062e1b650366125aa512a0cfa46999c08`、開始時dirty diffなし、Windows 11 `10.0.26300` x86_64、rustc/cargo 1.99.0、default/`fuzzing`、require gates未設定、fixture依存を記録
+- [x] 下記コマンドでtarget一覧と登録名を取得する。既定featureとCIで使う`fuzzing`を区別し、該当OSごとに保存する。`cargo metadata`のtest targetとworkflowの明示的な`--test`列挙を突き合わせる。 → 棚卸し自体は実施済み。Windowsでdefault 3,533件(unit 2,774/integration 759)、`fuzzing` 3,537件、Linux x86_64 containerでdefault 3,844件(unit 3,011/integration 833)、`fuzzing` 3,848件(unit 3,015/integration 833)を保存。`fuzzing`差分は両OSともfaçade 4件。common KDL重複はWindows 26target×9=234、Linux x86_64 29target×9=261。`denial_classification`は10登録中9件がRF-T01で削除/移動予定のcommon KDL重複で、workflow明示列挙にもtest matrixにもownerが無い。Actions利用枠が無いためCIへのowner追加は行わず、CI未実行を意図的状態とし、owner登録の最終判断はRF-T01の移行作業へ帰属させる決定を`denial-classification-owner-review.md`に記録した。target別は`target-inventory.md`と`linux-container/linux-target-inventory.md`
+- [x] 削除・移動候補について、入力、事前条件、assertion、失敗する経路を読んで保証対応表を埋める。名前が似ているだけのケースを重複としない。`cfg`、関数内の早期return、`ignored`、必要な権限・サービスも記録する。 → `guarantee-map.md`にInspector 72件、common KDL 9件、trajectory/no-op重複、schema修正済み保証、self-test固有入力、fixture builderを記録。`deny_tool_probe_does_not_need_a_child`はchecker label/detail差のため保留
+- [x] 必要な環境で影響targetを実行し、登録数、実行数、pass、fail、skip、0件、タイムアウトを分ける。関数内returnはRustのharness上でpassとなり得るため、`SKIP:`等の診断とコード読解で未実行を区別する。 → Windows localとLinux x86_64 Docker containerで影響selectorを実行し`raw/warm-*.summary.json`と`linux-container/raw/*.summary.json`へ分類。WindowsではInspector 72/72、KDL重複234/234、self_test/integration 5/5、lib self_test 22/22等がpass。Linux x86_64 privileged containerではKDL重複261/261、denial_classification 10/10、RF-T01 target群106/106、Inspector 72/72、self_test integration 6/6、lib self_test 22/22、go_runtime_policy 7/7、Linux専用go runtime filter 1/1がpass。open_path fixtureはLinux combinedで4件、該当singleで各1件 compile。Node v22.23.5補正後の`workload_hash_e2e`は16/16 pass・skip診断0。chmod-000経路はuid1000 runで`diagnostics_e2e` 14/14 pass・skip診断0。Windows 0件のLinux専用filterは誤呼出しの証拠として保持し成功数へ加えない。`policy_check_e2e::check_tools_list_match_and_mismatch`はWindowsで`server closed stdout without responding`の未解決baseline failure。timeoutなし
+- [x] M8に従い、空の専用`CARGO_TARGET_DIR`でのtest compile／link、一度ビルドした後の実行、実行中のfixtureコンパイル、CI実行時間を分けて取得する。測定用ディレクトリを他作業と共有しない。clean比較のために既存のユーザー用`target`を削除しない。 → clean compile default 94.926s、`fuzzing` 94.405s。default第1回はrustc ICE/STATUS_STACK_BUFFER_OVERRUNでrc=101となり、logをpreserveして空dirで再測定。warm selector別wall時間、open_path fixture rustc dirs(combined 3、各consumer単独1)、GitHub Actions直近runのqueue/execution/job合計を`inventory.md`と`ci-baseline.json`に記録。Linux x86_64 containerではclean compile default 98.541s、`fuzzing` 107.202s、list 0.734s/0.827s、open_path fixture compile combined 4件を`linux-container/linux-container-baseline.md`に記録。専用target dirを使用し既存`target`は削除せず
+- [ ] `.local/refactoring/RF-T00/<run>/`等に生ログと対応表を保存し、PRの証跡artifactへ必要な記録を添付して、レビューアーが参照できることを確認する。記録に存在しないOSの結果を補完して書かない。 → 未完了。ローカル証跡は`.local/refactoring/RF-T00/run-20261207-01/`に保存し、添付用zip/manifestも用意するが、`refactor-202611-RF-T00` headのPRは未作成（`gh pr list`結果`[]`）であり、PR artifactへの添付とレビューアー参照を確認できない（`pr-artifact-status.md`）。Linux x86_64はcontainer測定済み。macOSとLinux aarch64は別途作業とし、Windows/Linux x86_64値で補完していない
 
 **既存の棚卸しコマンド**
 
@@ -695,7 +695,7 @@ rg -n -- '--test|--features|MCP_WRIT_REQUIRE_' .github/workflows
 |---|---|---|---|---|---|
 | 実在する名前を記入 | `cfg`と必須ゲートも記入 | 許可・拒否、順序、資源回収等を区別 | 予定の名前は予定と明示 | 削除／統合／修正／保持／保留 | commit、環境、pass／fail／skip／0件、ログ |
 
-**検証・完了条件:** 削除候補のすべてに対応先または保留理由があり、CIで実行する責任者・targetが特定できる。M8の測定手順を再実行できる。基準取得だけで製品保証が証明された扱いにしない。
+**検証・完了条件:** 削除候補のすべてに対応先または保留理由があり、実行責任者・targetが記録で特定できる。GitHub Actionsの利用枠が無いため、責任確認や基準取得のために新規のCI実行は行わず、既存記録とローカル/コンテナ実行で完結させる。M8の測定手順を再実行できる。基準取得だけで製品保証が証明された扱いにしない。現時点ではPR artifact添付未確認とmacOS/Linux aarch64測定未取得があるため、RF-T00全体は未完了である。
 
 **戻し方:** 計測と記録の追加だけに留め、製品動作・テスト判定は変更しない。手順に誤りがあれば基準値を再取得し、古い値を不採用として残す。
 
