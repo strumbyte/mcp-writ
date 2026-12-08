@@ -14,7 +14,7 @@ use super::WinApply;
 /// already prune it (`deny_pattern_covers`), and an additive ACE would
 /// re-allow it — so [`grant_intents`] records it `Skipped` instead of
 /// applying it.
-fn deny_covered_grant(policy: &Policy, spelling: &str) -> bool {
+pub(super) fn deny_covered_grant(policy: &Policy, spelling: &str) -> bool {
     policy
         .fs
         .denied_paths

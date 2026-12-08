@@ -7,13 +7,40 @@ use crate::error::{SandboxStage, WardenError};
 use crate::policy::Policy;
 
 use super::super::SpawnOptions;
-use super::grants::grant_intents;
+use super::grants::{deny_covered_grant, grant_intents};
 use super::{
     AppContainerSandbox, WinApply, WinSpawnError, WinStage, WindowsChild,
     appcontainer_policy_refusal,
 };
 
 type ExactFallbackOutcome = (PathBuf, bool, Result<bool, String>);
+
+/// Detect the suppressed launch image structurally rather than by its
+/// report wording: the deny-coverage predicate itself is the single
+/// source of truth, re-evaluated on the entry's own spelling. Only the
+/// runtime executable-image intent matches this shape — policy grants
+/// carry `GrantOrigin::Policy`, the tmpdir and traverse intents do not
+/// use read/execute access, and applied entries are never `Skipped`.
+/// Exact-fallback data files share that shape but cannot false-positive:
+/// `sealed_collapse_dirs` seals a candidate against any deny intersecting
+/// its tree in either direction, and a deny covering the whole tree
+/// suppresses the collapsed intent itself, so no deny-covered path ever
+/// enters `collapsed_exact` (the legislator's deny-sealing tests pin this).
+pub(super) fn denied_launch_image_grant<'a>(
+    policy: &Policy,
+    grants: &'a [ProcessGrant],
+) -> Option<&'a ProcessGrant> {
+    grants.iter().find(|grant| {
+        grant.origin == GrantOrigin::Runtime
+            && grant.state == ControlState::Skipped
+            && matches!(
+                &grant.subject,
+                GrantSubject::FsPath { path, access }
+                    if matches!(access, FsAccess::Read | FsAccess::Execute)
+                        && deny_covered_grant(policy, path)
+            )
+    })
+}
 
 pub(super) fn exact_fallback_grant(
     path: &Path,
@@ -279,12 +306,15 @@ pub fn spawn_sandboxed(
                     // this same scan. If recursive ACL verification cannot
                     // prove the tree, apply only those scan-time literals;
                     // a partial exact fallback remains a mandatory failure.
-                    let exact = (|| -> Result<bool, WardenError> {
-                        let mut complete = true;
+                    // Each entry's own write/existing-access outcome is
+                    // recorded in `exact_fallback`, and the reporting branch
+                    // below keys on that vector — an aggregate boolean would
+                    // carry no meaning here, so the closure propagates only
+                    // completion versus the first error.
+                    let exact = (|| -> Result<(), WardenError> {
                         for directory in directories {
                             match sandbox.grant_directory_list(directory) {
                                 Ok(applied) => {
-                                    complete &= applied;
                                     exact_fallback.push((directory.clone(), true, Ok(applied)));
                                 }
                                 Err(error) => {
@@ -304,7 +334,6 @@ pub fn spawn_sandboxed(
                                 );
                             match sandbox.grant_carved_file(file, executable) {
                                 Ok(applied) => {
-                                    complete &= applied;
                                     exact_fallback.push((file.clone(), false, Ok(applied)));
                                 }
                                 Err(error) => {
@@ -317,10 +346,10 @@ pub fn spawn_sandboxed(
                                 }
                             }
                         }
-                        Ok(complete)
+                        Ok(())
                     })();
                     match exact {
-                        Ok(applied) if root_identity_matches() => Ok(applied),
+                        Ok(()) if root_identity_matches() => Ok(true),
                         Ok(_) => {
                             push_aborted_exact_fallback(&mut pending, &mut exact_fallback);
                             Err(WardenError::sandbox_setup(
@@ -456,12 +485,7 @@ pub fn spawn_sandboxed(
         }
     }
     grants_out.extend(pending);
-    if let Some(grant) = grants_out[initial_grants_len..].iter().find(|grant| {
-        grant
-            .reason
-            .as_deref()
-            .is_some_and(|reason| reason.starts_with("denied launch image:"))
-    }) {
+    if let Some(grant) = denied_launch_image_grant(policy, &grants_out[initial_grants_len..]) {
         return Err(WinSpawnError {
             stage: WinStage::Grants,
             source: WardenError::sandbox_setup(

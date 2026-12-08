@@ -129,7 +129,7 @@ fn ordered_acl_copy_ignores_an_unrelated_late_explicit_deny() {
 
 #[test]
 fn inherited_copy_removal_matches_the_merged_inheritance_scope() {
-    fn sid_ace_shapes(acl: &Vec<usize>, sid: PSID) -> Vec<(u8, u32)> {
+    fn sid_ace_shapes(acl: &[usize], sid: PSID) -> Vec<(u8, u32)> {
         let validated = validate_acl(acl.as_ptr() as *const ACL).unwrap();
         let mut shapes = Vec::new();
         for index in 0..validated.count() {
