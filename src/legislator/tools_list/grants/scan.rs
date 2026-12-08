@@ -49,6 +49,7 @@ pub(in crate::legislator::tools_list) struct CarvedTree {
     pub(in crate::legislator::tools_list) unscanned: Vec<PathBuf>,
     pub(super) directories: Vec<PathBuf>,
     pub(super) directory_identities: Vec<(PathBuf, crate::fspriv::FileIdentity)>,
+    #[cfg(windows)]
     pub(super) file_identities: Vec<(PathBuf, crate::fspriv::FileIdentity)>,
 }
 
@@ -362,9 +363,6 @@ pub(super) fn scan_open_dir(
                 deadline,
             )?;
         } else if meta.is_file() && !cap_is_reparse(&meta) {
-            if let Some(identity) = cap_metadata_identity(&meta) {
-                tree.file_identities.push((path.clone(), identity));
-            }
             tree.files.push(path);
         }
         // Reparse points and links fall through ungranted — their

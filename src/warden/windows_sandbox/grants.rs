@@ -22,6 +22,72 @@ pub(super) fn deny_covered_grant(policy: &Policy, spelling: &str) -> bool {
         .any(|d| crate::policy::validator::deny_pattern_covers(d, spelling))
 }
 
+/// Whether scan evidence contains `path` after folding only spelling syntax
+/// (verbatim prefix, not symlinks). Consumers still validate the opened
+/// object identity, so a folded spelling collision cannot validate a
+/// different filesystem object.
+pub(in crate::warden) fn scan_paths_contain<'a>(
+    scanned: impl Iterator<Item = &'a PathBuf>,
+    path: &Path,
+) -> bool {
+    scanned
+        .into_iter()
+        .any(|scan_path| crate::fsoverlap::path_spellings_equal(scan_path, path))
+}
+
+fn scan_object_identity(path: &Path) -> Option<crate::fspriv::FileIdentity> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let file = std::fs::OpenOptions::new()
+        .access_mode(windows::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES.0)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+        .ok()?;
+    crate::fspriv::file_identity(&file).ok()
+}
+
+/// Match the selected image against one scan-path set in the same spelling
+/// shape the scan recorded. A successful match rewrites `exe` to the recorded
+/// spelling so the later object check pins the exact path the scan proved.
+/// Canonicalization and the selected object's identity are supplied by the
+/// caller: the image path does not change while the scopes are probed, so a
+/// failure must not be retried into an inconsistent answer for each scope.
+/// A simplified verbatim spelling is only an alias when both spellings open
+/// the same object; verbatim names can differ from their ordinary simplification
+/// in trailing-dot and other device-namespace edge cases.
+fn scanned_image_match<'a>(
+    scanned: impl Iterator<Item = &'a PathBuf>,
+    exe: &mut PathBuf,
+    canonical: Option<&PathBuf>,
+    exe_identity: Option<crate::fspriv::FileIdentity>,
+) -> bool {
+    let scanned: Vec<_> = scanned.collect();
+    if exe.is_absolute() && scanned.iter().any(|path| **path == *exe) {
+        return true;
+    }
+    if let Some(canonical) = canonical
+        && let Some(path) = scanned.iter().find(|path| ***path == *canonical)
+    {
+        *exe = (**path).clone();
+        return true;
+    }
+    if exe.is_absolute()
+        && let Some(path) = scanned
+            .iter()
+            .find(|path| crate::fsoverlap::path_spellings_equal(path, exe))
+        && scan_object_identity(path) == exe_identity
+        && exe_identity.is_some()
+    {
+        *exe = (**path).clone();
+        return true;
+    }
+    false
+}
+
 /// The grant intents the spawn pipeline applies, in application order —
 /// capabilities → policy fs paths → tmpdir → executable image + parent
 /// traversal → loopback. Both the spawn path and the plan-only report
@@ -33,6 +99,34 @@ pub(in crate::warden) fn grant_intents(
     command: &str,
     opts: &SpawnOptions,
 ) -> Vec<(ProcessGrant, Option<WinApply>)> {
+    grant_intents_detailed(policy, program, command, opts, None).0
+}
+
+pub(super) fn grant_intents_for_spawn(
+    policy: &Policy,
+    program: Option<&Path>,
+    command: &str,
+    opts: &SpawnOptions,
+) -> (Vec<(ProcessGrant, Option<WinApply>)>, Option<usize>) {
+    grant_intents_detailed(policy, program, command, opts, None)
+}
+
+pub(super) fn grant_intents_with_resolution_failure(
+    policy: &Policy,
+    command: &str,
+    resolution_error: &str,
+    opts: &SpawnOptions,
+) -> (Vec<(ProcessGrant, Option<WinApply>)>, Option<usize>) {
+    grant_intents_detailed(policy, None, command, opts, Some(resolution_error))
+}
+
+fn grant_intents_detailed(
+    policy: &Policy,
+    program: Option<&Path>,
+    command: &str,
+    opts: &SpawnOptions,
+    resolution_error: Option<&str>,
+) -> (Vec<(ProcessGrant, Option<WinApply>)>, Option<usize>) {
     let mut out: Vec<(ProcessGrant, Option<WinApply>)> = Vec::new();
     let mut push = |subject: GrantSubject,
                     origin: GrantOrigin,
@@ -48,6 +142,7 @@ pub(in crate::warden) fn grant_intents(
             },
             apply,
         ));
+        out.len() - 1
     };
 
     // Network capabilities based on policy (all-or-none; the AppContainer
@@ -120,10 +215,9 @@ pub(in crate::warden) fn grant_intents(
         for path_str in list {
             let path = Path::new(path_str);
             let discovery_exact_file = read_only
-                && opts
-                    .discovery_grants
-                    .as_ref()
-                    .is_some_and(|g| g.files.contains(path));
+                && opts.discovery_grants.as_ref().is_some_and(|g| {
+                    g.files.contains(path) || scan_paths_contain(g.files.iter(), path)
+                });
             let access = if discovery_exact_file
                 && crate::warden::windows_profile::requires_execute_for_native_image(path)
             {
@@ -158,10 +252,9 @@ pub(in crate::warden) fn grant_intents(
                     Some(WinApply::CarvedFile(path.to_path_buf())),
                 );
             } else if read_only
-                && opts
-                    .discovery_grants
-                    .as_ref()
-                    .is_some_and(|g| g.collapsed.contains(path))
+                && opts.discovery_grants.as_ref().is_some_and(|g| {
+                    g.collapsed.contains(path) || scan_paths_contain(g.collapsed.iter(), path)
+                })
             {
                 push(
                     subject,
@@ -226,14 +319,22 @@ pub(in crate::warden) fn grant_intents(
             path: tmp.to_string_lossy().into_owned(),
             access: FsAccess::ReadWrite,
         };
-        if deny_covered_grant(policy, &tmp.to_string_lossy()) {
+        let tmp_spelling = tmp.to_string_lossy();
+        let tmp_deny_covered = deny_covered_grant(policy, &tmp_spelling);
+        let overlaps_denied_descendant = tmp_deny_covered
+            || policy
+                .fs
+                .denied_paths
+                .iter()
+                .any(|denied| crate::policy::validator::covers_or_same(&tmp_spelling, denied));
+        if overlaps_denied_descendant {
             push(
                 subject,
                 GrantOrigin::Runtime,
                 ControlState::Skipped,
                 Some(
-                    "covered by an fs.denied_paths entry — deny wins, so no \
-                     ACL grant is attempted"
+                    "overlaps an fs.denied_paths entry at or beneath the recursive tmp grant — \
+                     additive ACLs cannot carve out the denied descendant"
                         .to_string(),
                 ),
                 None,
@@ -265,77 +366,88 @@ pub(in crate::warden) fn grant_intents(
     // data paths, not the image itself. Best-effort: a grant fails on
     // filesystems without DACLs or on objects whose security descriptor
     // the user cannot modify (e.g. System32), where the default
-    // traverse-bypass still applies; CreateProcessW remains the
-    // authoritative check.
-    let exe = match program {
-        Some(p) => Some(p.to_path_buf()),
-        None => match crate::workload::resolve_command_path(command) {
-            Ok(p) => Some(p),
-            Err(e) => {
-                // The intent existed even when nothing can be applied:
-                // an unresolvable argv0 is recorded, not dropped.
-                push(
-                    GrantSubject::FsPath {
-                        path: command.to_string(),
-                        access: FsAccess::Read,
-                    },
-                    GrantOrigin::Runtime,
-                    ControlState::Skipped,
-                    Some(format!("executable image could not be resolved: {e}")),
-                    None,
-                );
-                None
-            }
-        },
+    // traverse-bypass still applies. A skipped image intent is refuse-before-
+    // spawn evidence for the launcher rather than something CreateProcessW
+    // may retry by ambient access.
+    let mut launch_image_index = None;
+    let exe = if let Some(error) = resolution_error {
+        launch_image_index = Some(push(
+            GrantSubject::FsPath {
+                path: command.to_string(),
+                access: FsAccess::Read,
+            },
+            GrantOrigin::Runtime,
+            ControlState::Skipped,
+            Some(format!("executable image could not be resolved: {error}")),
+            None,
+        ));
+        None
+    } else {
+        match program {
+            Some(p) => Some(p.to_path_buf()),
+            None => match crate::workload::resolve_command_path(command) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    // The intent existed even when nothing can be applied:
+                    // an unresolvable argv0 is recorded, not dropped.
+                    launch_image_index = Some(push(
+                        GrantSubject::FsPath {
+                            path: command.to_string(),
+                            access: FsAccess::Read,
+                        },
+                        GrantOrigin::Runtime,
+                        ControlState::Skipped,
+                        Some(format!("executable image could not be resolved: {e}")),
+                        None,
+                    ));
+                    None
+                }
+            },
+        }
     };
     if let Some(mut exe) = exe {
         // PATH resolution can fall back to the selected spelling (including a
         // relative PATH entry). Use a canonical spelling only if the discovery
         // scan actually recorded it. A scanned image in ordinary Win32
         // spelling must keep its handle check even if a component changes.
-        let use_carved_image = opts.discovery_grants.as_ref().is_some_and(|scopes| {
-            if exe.is_absolute() && scopes.files.contains(&exe) {
-                return true;
-            }
-            if let Ok(canonical) = exe.canonicalize()
-                && scopes.files.contains(&canonical)
-            {
-                exe = canonical;
-                return true;
-            }
-            if exe.is_absolute()
-                && let Some(scanned) = scopes
-                    .files
-                    .iter()
-                    .find(|p| crate::verifier::hash::simplify_verbatim((*p).clone()) == exe)
-            {
-                exe = scanned.clone();
-                return true;
-            }
-            // A collapse removes scanned exact files from `scopes.files`,
-            // but Windows retains the pre-collapse exact entries for
-            // fallback. The launch image must still be bound and checked
-            // as an exact object even when its parent tree collapsed.
-            for (files, _) in scopes.collapsed_exact.values() {
-                if files.contains(&exe) {
-                    return true;
-                }
-                if let Ok(canonical) = exe.canonicalize()
-                    && files.contains(&canonical)
-                {
-                    exe = canonical;
-                    return true;
-                }
-                if let Some(scanned) = files
-                    .iter()
-                    .find(|p| crate::verifier::hash::simplify_verbatim((*p).clone()) == exe)
-                {
-                    exe = scanned.clone();
-                    return true;
-                }
-            }
-            false
+        let selected_image_spelling = exe.to_string_lossy().into_owned();
+        let exe_canonical = exe.canonicalize().ok();
+        let exe_identity = scan_object_identity(&exe);
+        let selected_is_unscanned = opts.discovery_grants.as_ref().is_some_and(|scopes| {
+            let mut probe = exe.clone();
+            scanned_image_match(
+                scopes.unscanned.iter(),
+                &mut probe,
+                exe_canonical.as_ref(),
+                exe_identity,
+            )
         });
+        let use_carved_image = !selected_is_unscanned
+            && opts.discovery_grants.as_ref().is_some_and(|scopes| {
+                if scanned_image_match(
+                    scopes.files.iter(),
+                    &mut exe,
+                    exe_canonical.as_ref(),
+                    exe_identity,
+                ) {
+                    return true;
+                }
+                // A collapse removes scanned exact files from `scopes.files`,
+                // but Windows retains the pre-collapse exact entries for
+                // fallback. The launch image must still be bound and checked
+                // as an exact object even when its parent tree collapsed.
+                for (files, _) in scopes.collapsed_exact.values() {
+                    if scanned_image_match(
+                        files.iter(),
+                        &mut exe,
+                        exe_canonical.as_ref(),
+                        exe_identity,
+                    ) {
+                        return true;
+                    }
+                }
+                false
+            });
         let subject = GrantSubject::FsPath {
             path: exe.to_string_lossy().into_owned(),
             // Windows can create a suspended AppContainer process using
@@ -347,10 +459,12 @@ pub(in crate::warden) fn grant_intents(
                 FsAccess::Read
             },
         };
-        if deny_covered_grant(policy, &exe.to_string_lossy()) {
-            // Deny-wins trims the image grant too — the launch then
-            // fails at CreateProcessW, which is the deny doing its job.
-            push(
+        if deny_covered_grant(policy, &exe.to_string_lossy())
+            || deny_covered_grant(policy, &selected_image_spelling)
+        {
+            // Deny-wins trims the image grant too; the launcher's pre-spawn
+            // skipped-image check is the refusal mechanism.
+            launch_image_index = Some(push(
                 subject,
                 GrantOrigin::Runtime,
                 ControlState::Skipped,
@@ -360,14 +474,26 @@ pub(in crate::warden) fn grant_intents(
                         .to_string(),
                 ),
                 None,
-            );
+            ));
+        } else if selected_is_unscanned {
+            launch_image_index = Some(push(
+                subject,
+                GrantOrigin::Runtime,
+                ControlState::Skipped,
+                Some(
+                    "unscanned launch image: the discovery scan could not prove this object, \
+                     so no unbound ACL grant is attempted"
+                        .to_string(),
+                ),
+                None,
+            ));
         } else if use_carved_image || exe.is_file() {
             // A scanned launch image is a mandatory exact binding even if
             // the planner cannot currently stat it. Treating that scan race
             // as an ordinary missing-path skip would drop the image check
             // before CreateProcessW; the carved-file application itself is
             // the fail-closed check when the object is still absent.
-            push(
+            launch_image_index = Some(push(
                 subject,
                 GrantOrigin::Runtime,
                 ControlState::Planned,
@@ -380,7 +506,7 @@ pub(in crate::warden) fn grant_intents(
                         read_only: true,
                     }
                 }),
-            );
+            ));
             if let Some(parent) = exe.parent().filter(|p| p.is_dir()) {
                 push(
                     GrantSubject::FsPath {
@@ -394,13 +520,13 @@ pub(in crate::warden) fn grant_intents(
                 );
             }
         } else {
-            push(
+            launch_image_index = Some(push(
                 subject,
                 GrantOrigin::Runtime,
                 ControlState::Skipped,
                 Some("resolved executable is not a file".to_string()),
                 None,
-            );
+            ));
         }
     }
 
@@ -508,5 +634,5 @@ pub(in crate::warden) fn grant_intents(
         ));
     }
 
-    out
+    (out, launch_image_index)
 }

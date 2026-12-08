@@ -19,6 +19,20 @@ use std::path::{Component, Path, PathBuf};
 /// its plain spelling name the same object, so comparing only the
 /// stored form would miss containment whenever one side is verbatim
 /// and the other is not.
+/// Whether two spellings name the same path components under the host's
+/// spelling rules. On Windows this folds case and the ordinary/verbatim
+/// prefix forms; it performs no symlink resolution.
+pub fn path_spellings_equal(left: &Path, right: &Path) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        path_covers(left, right) && path_covers(right, left)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        left == right
+    }
+}
+
 pub fn path_covers(grant: &Path, target: &Path) -> bool {
     #[cfg(target_os = "windows")]
     {

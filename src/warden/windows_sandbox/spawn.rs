@@ -7,40 +7,13 @@ use crate::error::{SandboxStage, WardenError};
 use crate::policy::Policy;
 
 use super::super::SpawnOptions;
-use super::grants::{deny_covered_grant, grant_intents};
+use super::grants::{grant_intents_for_spawn, grant_intents_with_resolution_failure};
 use super::{
     AppContainerSandbox, WinApply, WinSpawnError, WinStage, WindowsChild,
     appcontainer_policy_refusal,
 };
 
 type ExactFallbackOutcome = (PathBuf, bool, Result<bool, String>);
-
-/// Detect the suppressed launch image structurally rather than by its
-/// report wording: the deny-coverage predicate itself is the single
-/// source of truth, re-evaluated on the entry's own spelling. Only the
-/// runtime executable-image intent matches this shape — policy grants
-/// carry `GrantOrigin::Policy`, the tmpdir and traverse intents do not
-/// use read/execute access, and applied entries are never `Skipped`.
-/// Exact-fallback data files share that shape but cannot false-positive:
-/// `sealed_collapse_dirs` seals a candidate against any deny intersecting
-/// its tree in either direction, and a deny covering the whole tree
-/// suppresses the collapsed intent itself, so no deny-covered path ever
-/// enters `collapsed_exact` (the legislator's deny-sealing tests pin this).
-pub(super) fn denied_launch_image_grant<'a>(
-    policy: &Policy,
-    grants: &'a [ProcessGrant],
-) -> Option<&'a ProcessGrant> {
-    grants.iter().find(|grant| {
-        grant.origin == GrantOrigin::Runtime
-            && grant.state == ControlState::Skipped
-            && matches!(
-                &grant.subject,
-                GrantSubject::FsPath { path, access }
-                    if matches!(access, FsAccess::Read | FsAccess::Execute)
-                        && deny_covered_grant(policy, path)
-            )
-    })
-}
 
 pub(super) fn exact_fallback_grant(
     path: &Path,
@@ -105,21 +78,13 @@ fn record_discovery_resolution_failure_intents(
     opts: &SpawnOptions,
     grants_out: &mut Vec<ProcessGrant>,
 ) {
-    // `Some(command)` is not a second resolution attempt: it merely keeps
-    // the planner from calling `resolve_command_path` again. The entry is
-    // then rewritten with the error returned by the first, authoritative
-    // lookup above.
-    for (mut unreached, apply) in grant_intents(policy, Some(Path::new(command)), command, opts) {
-        let unresolved_image = apply.is_none()
-            && matches!(
-                &unreached.subject,
-                GrantSubject::FsPath { path, access: FsAccess::Read } if path == command
-            );
-        if unresolved_image {
-            unreached.reason = Some(format!(
-                "executable image could not be resolved: {resolution_error}"
-            ));
-        } else if apply.is_some() {
+    // The planner receives the authoritative lookup failure explicitly: no
+    // placeholder image path is invented, and entries already skipped for
+    // their own reasons keep those reasons untouched.
+    let (intents, _) =
+        grant_intents_with_resolution_failure(policy, command, resolution_error, opts);
+    for (mut unreached, apply) in intents {
+        if apply.is_some() {
             unreached.state = ControlState::Skipped;
             unreached.reason = Some(format!(
                 "not applied — the pipeline aborted at the {} stage",
@@ -167,7 +132,6 @@ pub fn spawn_sandboxed(
     opts: &SpawnOptions,
     grants_out: &mut Vec<ProcessGrant>,
 ) -> Result<WindowsChild, WinSpawnError> {
-    let initial_grants_len = grants_out.len();
     // A policy shape the grant/capability model cannot deliver must
     // refuse the launch before creating the profile.
     if let Some(reason) = appcontainer_policy_refusal(policy) {
@@ -211,10 +175,11 @@ pub fn spawn_sandboxed(
         );
     }
 
-    // Bind the same PATH selection to the grant and to lpApplicationName.
-    // CreateProcessW's implicit executable search has a different order.
+    // Bind one PATH selection to grant planning, deny evaluation, and
+    // lpApplicationName. CreateProcessW's implicit executable search has a
+    // different order, so it is never allowed to re-select the image.
     let resolved;
-    let program = if program.is_none() && opts.discovery_grants.is_some() {
+    let program = if program.is_none() {
         match crate::workload::resolve_command_path(command) {
             Ok(path) => {
                 resolved = crate::verifier::hash::discovery_image_spelling(path);
@@ -237,13 +202,18 @@ pub fn spawn_sandboxed(
     } else {
         program
     };
-    let intents = grant_intents(policy, program, command, opts);
+    let (intents, launch_image_index) = grant_intents_for_spawn(policy, program, command, opts);
     let mut pending: Vec<ProcessGrant> = Vec::with_capacity(intents.len());
     let mut existing_access = Vec::new();
     let mut collapsed_access = Vec::new();
-    let mut intents = intents.into_iter();
-    for (mut grant, apply) in intents.by_ref() {
+    let mut intents = intents.into_iter().enumerate();
+    let mut suppressed_launch_image = None;
+    for (intent_index, (mut grant, apply)) in intents.by_ref() {
+        let is_launch_image = Some(intent_index) == launch_image_index;
         let Some(apply) = apply else {
+            if is_launch_image {
+                suppressed_launch_image = Some(grant.clone());
+            }
             pending.push(grant);
             continue;
         };
@@ -284,7 +254,12 @@ pub fn spawn_sandboxed(
                 let root_identity_matches = || {
                     opts.discovery_grants
                         .as_ref()
-                        .and_then(|scopes| scopes.collapsed_identities.get(path))
+                        .and_then(|scopes| {
+                            crate::warden::windows_profile::scan_identity_for_path(
+                                &scopes.collapsed_identities,
+                                path,
+                            )
+                        })
                         .is_some_and(|expected| {
                             crate::fspriv::open_dir_pinned(path)
                                 .map(|(file, current)| {
@@ -297,10 +272,20 @@ pub fn spawn_sandboxed(
                 if preflight_failed
                     && collapsed.is_err()
                     && root_identity_matches()
-                    && let Some((files, directories)) = opts
-                        .discovery_grants
-                        .as_ref()
-                        .and_then(|scopes| scopes.collapsed_exact.get(path))
+                    && let Some((files, directories)) =
+                        opts.discovery_grants.as_ref().and_then(|scopes| {
+                            scopes
+                                .collapsed_exact
+                                .iter()
+                                .find(|(scan_path, _)| {
+                                    super::grants::scan_paths_contain(
+                                        std::iter::once(*scan_path),
+                                        path,
+                                    )
+                                })
+                                .map(|(_, exact)| exact)
+                        })
+                    && (!files.is_empty() || !directories.is_empty())
                 {
                     // Exact discovery grants are the pre-collapse plan for
                     // this same scan. If recursive ACL verification cannot
@@ -444,7 +429,7 @@ pub fn spawn_sandboxed(
                         // report must distinguish from intents that never
                         // existed. Record-only entries keep the state
                         // they were created with.
-                        for (mut unreached, apply) in intents.by_ref() {
+                        for (_, (mut unreached, apply)) in intents.by_ref() {
                             if apply.is_some() {
                                 unreached.state = ControlState::Skipped;
                                 unreached.reason = Some(format!(
@@ -485,12 +470,17 @@ pub fn spawn_sandboxed(
         }
     }
     grants_out.extend(pending);
-    if let Some(grant) = denied_launch_image_grant(policy, &grants_out[initial_grants_len..]) {
+    if let Some(grant) = suppressed_launch_image {
+        let reason = grant.reason.as_deref().unwrap_or("no reason recorded");
+        let image = match &grant.subject {
+            GrantSubject::FsPath { path, .. } => path.as_str(),
+            _ => "<not a filesystem image>",
+        };
         return Err(WinSpawnError {
             stage: WinStage::Grants,
             source: WardenError::sandbox_setup(
                 SandboxStage::Apply,
-                format!("selected executable image is covered by fs.denied_paths: {grant:?}"),
+                format!("selected executable image intent '{image}' was skipped: {reason}"),
             ),
         });
     }
@@ -507,13 +497,28 @@ pub fn spawn_sandboxed(
             Some(Ok(())) => {
                 let verification =
                     "existing permissions verified with the AppContainer token before execution";
-                let reason = if acl_written {
-                    match grants_out[index].reason.take() {
-                        Some(write) if !write.is_empty() => format!("{write}; {verification}"),
-                        _ => format!("ACL grant written; {verification}"),
+                // Exact-fallback rows initially explain that a suspended-token
+                // access check is pending. Keep the exact-fallback provenance,
+                // replace only that pending wording with the verification result,
+                // and include ACL-write detail solely when a write happened.
+                let prior = grants_out[index].reason.take().unwrap_or_default();
+                let provenance = prior
+                    .strip_suffix("; existing permissions require the suspended-token access check")
+                    .unwrap_or(&prior)
+                    .to_string();
+                let detail = if acl_written {
+                    if provenance.is_empty() {
+                        "ACL grant written".to_string()
+                    } else {
+                        provenance
                     }
                 } else {
+                    provenance
+                };
+                let reason = if detail.is_empty() {
                     verification.to_string()
+                } else {
+                    format!("{detail}; {verification}")
                 };
                 grants_out[index].state = ControlState::Verified;
                 grants_out[index].reason = Some(reason);

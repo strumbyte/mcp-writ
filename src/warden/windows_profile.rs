@@ -54,6 +54,7 @@ mod capabilities;
 mod lifecycle;
 mod tree;
 
+pub(in crate::warden) use access::scan_identity_for_path;
 pub(super) use capabilities::{capabilities_for_policy, lpac_enabled};
 pub(crate) use tree::requires_execute_for_native_image;
 
@@ -84,7 +85,7 @@ pub(crate) const WINDOWS_DISCOVERY_SETUP_GRANT_RESERVE: usize = 1_024;
 
 pub struct AppContainerSandbox {
     /// Unique profile name (used for identification and cleanup).
-    profile_name: String,
+    pub(in crate::warden) profile_name: String,
     profile_deleted: bool,
     /// Container SID allocated by Windows. Must be freed with `FreeSid`.
     container_sid: PSID,

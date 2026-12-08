@@ -40,6 +40,7 @@ pub(super) fn stored_dacl_covers_grant(
         return Ok(false);
     }
     let validated = validate_acl(stored.dacl)?;
+    let mut covered_mask = 0;
     for index in 0..validated.count() {
         let ace = validated.ace(index)?;
         if !ace_names_sid(ace, sid) {
@@ -55,14 +56,74 @@ pub(super) fn stored_dacl_covers_grant(
                 std::ptr::addr_of!((*allowed).Mask).read_unaligned(),
             )
         };
-        let required_mask = file_stored_access_mask(mask);
-        let rights_cover = ace_mask & required_mask == required_mask;
         let inheritance_ok = !requires_inheritance || ace_has_required_inheritance(flags, is_dir);
-        if rights_cover && inheritance_ok {
-            return Ok(true);
+        if inheritance_ok {
+            covered_mask |= file_stored_access_mask(ace_mask);
         }
     }
-    Ok(false)
+    let required_mask = file_stored_access_mask(mask);
+    Ok(covered_mask & required_mask == required_mask)
+}
+
+pub(super) fn stored_dacl_covers_collapsed_grant(
+    stored: &StoredDacl,
+    sid: PSID,
+    mask: u32,
+    is_dir: bool,
+) -> Result<bool, String> {
+    if stored.dacl.is_null() {
+        return Ok(false);
+    }
+    let read_mask = mask & !GENERIC_EXECUTE & !FILE_TRAVERSE;
+    let execute_mask = mask & (GENERIC_EXECUTE | FILE_TRAVERSE);
+    let required_read = file_stored_access_mask(read_mask);
+    let required_execute = file_stored_access_mask(execute_mask);
+    let mut effective = 0;
+    let mut file_inheritable = 0;
+    let mut directory_only_inheritable = 0;
+    let validated = validate_acl(stored.dacl)?;
+    for index in 0..validated.count() {
+        let ace = validated.ace(index)?;
+        if !ace_names_sid(ace, sid) {
+            continue;
+        }
+        // SAFETY: ace_names_sid accepted the simple ACCESS_ALLOWED layout.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let (flags, ace_mask) = unsafe {
+            let header = ace.as_ptr() as *const ACE_HEADER;
+            let allowed = ace.as_ptr() as *const ACCESS_ALLOWED_ACE;
+            (
+                (*header).AceFlags,
+                std::ptr::addr_of!((*allowed).Mask).read_unaligned(),
+            )
+        };
+        let ace_mask = file_stored_access_mask(ace_mask);
+        if flags & windows::Win32::Security::INHERIT_ONLY_ACE.0 as u8 == 0 {
+            effective |= ace_mask;
+        }
+        if flags & windows::Win32::Security::NO_PROPAGATE_INHERIT_ACE.0 as u8 != 0 {
+            continue;
+        }
+        let object_inherit = flags & windows::Win32::Security::OBJECT_INHERIT_ACE.0 as u8 != 0;
+        let container_inherit =
+            flags & windows::Win32::Security::CONTAINER_INHERIT_ACE.0 as u8 != 0;
+        if object_inherit && container_inherit {
+            file_inheritable |= ace_mask;
+        } else if container_inherit {
+            directory_only_inheritable |= ace_mask;
+        }
+    }
+    let rights_cover = effective & required_read == required_read
+        && effective & required_execute == required_execute;
+    if !rights_cover {
+        return Ok(false);
+    }
+    if !is_dir {
+        return Ok(true);
+    }
+    Ok(file_inheritable & required_read == required_read
+        && directory_only_inheritable & required_execute == required_execute
+        && file_inheritable & FILE_TRAVERSE == 0)
 }
 
 /// Upgrade an inspected object to a writable handle for exactly the objects

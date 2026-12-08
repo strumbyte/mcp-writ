@@ -8,7 +8,10 @@ use super::super::plan::merge_scanned_directory_identities;
 use super::super::scan::CarvedTree;
 
 fn identity(index: u64) -> crate::fspriv::FileIdentity {
-    crate::fspriv::FileIdentity { device: 7, index }
+    crate::fspriv::FileIdentity {
+        device: 7,
+        index: index.into(),
+    }
 }
 
 #[test]

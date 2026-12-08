@@ -3,8 +3,8 @@
 use super::super::acl::*;
 use super::super::*;
 use super::acl_object_identity;
-use super::dacl::stored_dacl_covers_grant;
-use super::walk::{walk_tree_objects, walk_tree_objects_impl};
+use super::dacl::stored_dacl_covers_collapsed_grant;
+use super::walk::{collapsed_object_access_mask, walk_tree_objects, walk_tree_objects_impl};
 
 /// Read one descendant's stored DACL for the collapsed-grant inheritance
 /// preflight/postflight. Protected and null/absent DACLs are barriers in
@@ -126,7 +126,8 @@ pub(in crate::warden::windows_profile) fn verify_collapsed_tree_propagation(
             .metadata()
             .map_err(|e| format!("inspect object type {}: {e}", path.display()))?
             .is_dir();
-        if !stored_dacl_covers_grant(&stored, sid, mask, true, is_dir)? {
+        let object_mask = collapsed_object_access_mask(path, is_dir, mask);
+        if !stored_dacl_covers_collapsed_grant(&stored, sid, object_mask, is_dir)? {
             return Err(format!(
                 "{} is missing the inherited AppContainer ACE",
                 path.display()

@@ -8,6 +8,66 @@ use crate::warden::SpawnOptions;
 use super::super::{WinSpawnError, WinStage, spawn_sandboxed};
 use super::require_appcontainer;
 
+fn stored_dacl_sddl(path: &std::path::Path) -> String {
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::{
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows::Win32::Security::{
+        DACL_SECURITY_INFORMATION, GetFileSecurityW, PSECURITY_DESCRIPTOR,
+    };
+    use windows::core::HSTRING;
+
+    let name = HSTRING::from(path.as_os_str());
+    let mut needed = 0u32;
+    // SAFETY: the sized buffer owns the self-relative descriptor until the
+    // string conversion returns; only the converted PWSTR is LocalFree'd.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        let _ = GetFileSecurityW(&name, DACL_SECURITY_INFORMATION.0, None, 0, &mut needed);
+        let mut buf = vec![0usize; (needed as usize).div_ceil(size_of::<usize>())];
+        let sd = PSECURITY_DESCRIPTOR(buf.as_mut_ptr() as *mut c_void);
+        GetFileSecurityW(
+            &name,
+            DACL_SECURITY_INFORMATION.0,
+            Some(sd),
+            (buf.len() * size_of::<usize>()) as u32,
+            &mut needed,
+        )
+        .expect("read stored DACL");
+        let mut text = windows::core::PWSTR::null();
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            sd,
+            SDDL_REVISION_1,
+            DACL_SECURITY_INFORMATION,
+            &mut text,
+            None,
+        )
+        .expect("format stored DACL");
+        let sddl = text.to_string().expect("SDDL is UTF-16");
+        LocalFree(Some(HLOCAL(text.0.cast())));
+        sddl
+    }
+}
+
+fn sddl_allow_trustees(sddl: &str) -> std::collections::BTreeSet<String> {
+    let mut trustees = std::collections::BTreeSet::new();
+    let mut rest = sddl;
+    while let Some(start) = rest.find('(') {
+        let tail = &rest[start + 1..];
+        let Some(end) = tail.find(')') else {
+            break;
+        };
+        let fields: Vec<&str> = tail[..end].split(';').collect();
+        if fields.len() >= 6 && fields[0] == "A" {
+            trustees.insert(fields[5].to_string());
+        }
+        rest = &tail[end + 1..];
+    }
+    trustees
+}
+
 #[test]
 fn test_spawn_sandboxed_with_default_policy() {
     if !require_appcontainer() {
@@ -19,7 +79,7 @@ fn test_spawn_sandboxed_with_default_policy() {
         &policy,
         None,
         "cmd.exe",
-        &["/c".to_string(), "echo hello".to_string()],
+        &["/d".to_string(), "/c".to_string(), "echo hello".to_string()],
         &SpawnOptions::default(),
         &mut grants,
     )
@@ -53,14 +113,105 @@ fn run_write_probe(
     .map_err(WinSpawnError::into_warden_error)
     .expect("spawn write probe");
     drop(child.stdin.take()); // EOF releases the fixture's write attempt.
-    let mut response = String::new();
-    child
-        .stdout
-        .take()
-        .expect("probe stdout")
-        .read_to_string(&mut response)
+    enum ProbeOutput {
+        Chunk(Vec<u8>),
+        Done(std::io::Result<()>),
+    }
+    let mut stdout = child.stdout.take().expect("probe stdout");
+    let (output_tx, output_rx) = std::sync::mpsc::channel();
+    let output_thread = std::thread::spawn(move || {
+        loop {
+            let mut chunk = [0u8; 512];
+            match stdout.read(&mut chunk) {
+                Ok(0) => {
+                    let _ = output_tx.send(ProbeOutput::Done(Ok(())));
+                    break;
+                }
+                Ok(len) => {
+                    if output_tx
+                        .send(ProbeOutput::Chunk(chunk[..len].to_vec()))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    let _ = output_tx.send(ProbeOutput::Done(Err(error)));
+                    break;
+                }
+            }
+        }
+    });
+    // Stdout collection and process reap share one deadline. A fixture that
+    // wedges after writing a partial answer must not leave the test blocked
+    // in either a pipe read or WaitForSingleObject.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut response = Vec::new();
+    let mut output_done = None;
+    let mut status = None;
+    let mut killed = false;
+    const MAX_CHUNKS_PER_BATCH: usize = 16;
+    const MAX_CAPTURED_OUTPUT: usize = 64 * 1024;
+    let mut wait_error = None;
+    loop {
+        for _ in 0..MAX_CHUNKS_PER_BATCH {
+            let Ok(event) = output_rx.try_recv() else {
+                break;
+            };
+            match event {
+                ProbeOutput::Chunk(chunk) => {
+                    let remaining = MAX_CAPTURED_OUTPUT.saturating_sub(response.len());
+                    response.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+                }
+                ProbeOutput::Done(result) => output_done = Some(result),
+            }
+        }
+        if status.is_none() && wait_error.is_none() {
+            match child.try_wait() {
+                Ok(Some(done)) => status = Some(done),
+                Ok(None) => {}
+                Err(error) => {
+                    wait_error = Some(error);
+                    if !killed {
+                        killed = true;
+                        let _ = child.kill();
+                    }
+                }
+            }
+        }
+        if output_done.is_some() && (status.is_some() || wait_error.is_some()) {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            if !killed {
+                killed = true;
+                let _ = child.kill();
+            }
+            // Killing the child closes its end of the pipe; allow only a short
+            // bounded drain inside the same watchdog before reporting partial output.
+            if std::time::Instant::now() >= deadline + std::time::Duration::from_secs(2) {
+                panic!(
+                    "write probe timed out; killed={killed}, status={status:?}, partial stdout={:?}",
+                    String::from_utf8_lossy(&response)
+                );
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    output_thread
+        .join()
+        .expect("join write-probe stdout reader");
+    if let Some(error) = wait_error {
+        panic!(
+            "write probe try_wait failed: {error}; partial stdout={:?}",
+            String::from_utf8_lossy(&response)
+        );
+    }
+    output_done
+        .expect("probe stdout completion")
         .expect("read write result");
-    let status = child.wait().expect("wait for write probe");
+    let status = status.expect("wait for write probe");
+    let response = String::from_utf8(response).expect("write probe stdout must be UTF-8");
     assert!(
         status.success(),
         "write probe failed: {status}, stdout={response:?}"
@@ -151,6 +302,7 @@ fn restricted_env_does_not_inherit_sentinel_and_uses_private_tmp() {
             // `chcp` selects UTF-8 — otherwise cmd's default OEM output
             // encoding cannot be consumed by `read_to_string` when the
             // profile path is non-ASCII.
+            "/d".to_string(),
             "/v".to_string(),
             "/c".to_string(),
             format!("chcp 65001>nul& echo SENTINEL=!{sentinel_key}!& echo TEMP=!TEMP!"),
@@ -232,12 +384,18 @@ fn restricted_env_does_not_inherit_sentinel_and_uses_private_tmp() {
         .replace('/', "\\")
         .trim_end_matches('\\')
         .to_ascii_lowercase();
-    let package_prefix = format!("{local_app_data}\\packages\\mcp-writ-cmd_exe-");
-    let container_tmp =
-        normalized_temp.ends_with("\\ac\\temp") && normalized_temp.starts_with(&package_prefix);
+    let expected_container_tmp = {
+        let sandbox = child.sandbox.lock().expect("child sandbox state");
+        let sandbox = sandbox.as_ref().expect("child owns its sandbox profile");
+        format!(
+            "{local_app_data}\\packages\\{}\\ac\\temp",
+            sandbox.profile_name.to_ascii_lowercase()
+        )
+    };
+    let container_tmp = normalized_temp == expected_container_tmp;
     assert!(
         exact_tmp || container_tmp,
-        "child TEMP must equal the supplied private tmpdir {tmp_s} or be a complete              AppContainer package path ending in AC\\Temp, got TEMP={temp:?} in {buf:?}"
+        "child TEMP must equal the supplied private tmpdir {tmp_s} or this child's exact AppContainer package temp path {expected_container_tmp}, got TEMP={temp:?} in {buf:?}"
     );
     // The sandbox still pins `tmp`; its revoke cannot be verified once the
     // directory is gone. Finish this child's own sandbox instead of waiting
@@ -315,14 +473,14 @@ fn acl_grant_allows_write_and_drop_restores_denial() {
             .collect::<Vec<_>>()
     };
     let original_dacl = dacl_text(&tmp);
-    let original_preexisting_dacl = dacl_text(&preexisting);
+    let original_preexisting_sddl = stored_dacl_sddl(&preexisting);
 
     // Phase 1 — the policy grant makes the fixture dir writable
     // inside the container (proves the ACE was actually written, not
     // merely that the API reported success).
     let probe_granted = tmp.join("granted.txt");
     let granted_root_dacl: String;
-    let granted_preexisting_dacl: String;
+    let granted_preexisting_sddl: String;
     {
         let mut policy = default_policy();
         policy
@@ -339,7 +497,7 @@ fn acl_grant_allows_write_and_drop_restores_denial() {
         // its profile ACE. The probe targets were independent argv elements,
         // so this phase does not depend on whitespace-free shell syntax.
         granted_root_dacl = dacl_text(&tmp);
-        granted_preexisting_dacl = dacl_text(&preexisting);
+        granted_preexisting_sddl = stored_dacl_sddl(&preexisting);
         // The grant must be visible as a verified per-path
         // entry in the apply record.
         assert!(grants.iter().any(|g| {
@@ -350,11 +508,18 @@ fn acl_grant_allows_write_and_drop_restores_denial() {
         created_child
             .finish_sandbox()
             .expect("create probe sandbox cleanup");
-        overwrite_child
-            .finish_sandbox()
-            .expect("overwrite probe sandbox cleanup");
         drop(created_child);
+        // Exercise the ordinary owner-drop path: the fixture outlives this
+        // child while the deferred teardown owner performs revocation.
         drop(overwrite_child);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while dacl_text(&tmp) != original_dacl {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "dropped child's ACEs did not disappear before the deadline"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
     }
     assert!(
         probe_granted.exists(),
@@ -388,7 +553,7 @@ fn acl_grant_allows_write_and_drop_restores_denial() {
     }
     let leaked = probe_restored.exists();
     let restored_dacl = dacl_text(&tmp);
-    let restored_preexisting_dacl = dacl_text(&preexisting);
+    let restored_preexisting_sddl = stored_dacl_sddl(&preexisting);
     let preexisting_after = std::fs::read_to_string(&preexisting)
         .expect("read preexisting file")
         .trim_end()
@@ -445,20 +610,21 @@ fn acl_grant_allows_write_and_drop_restores_denial() {
     // strong; the security-relevant proof is that every ACE line added during
     // the first sandbox's grant is absent after that sandbox is dropped. This
     // cannot be satisfied by denial for the second launch's fresh profile SID.
-    let original_lines: std::collections::HashSet<&str> =
-        original_preexisting_dacl.lines().collect();
-    let added_lines: Vec<&str> = granted_preexisting_dacl
-        .lines()
-        .filter(|line| line.contains(":(I)(") && !original_lines.contains(line))
+    let original_trustees = sddl_allow_trustees(&original_preexisting_sddl);
+    let granted_trustees = sddl_allow_trustees(&granted_preexisting_sddl);
+    let added_trustees: Vec<String> = granted_trustees
+        .difference(&original_trustees)
+        .cloned()
         .collect();
     assert!(
-        !added_lines.is_empty(),
-        "the granted-phase descendant DACL must show newly propagated ACEs"
+        !added_trustees.is_empty(),
+        "the granted-phase descendant DACL must show newly propagated ACEs: {granted_preexisting_sddl}"
     );
-    for line in added_lines {
+    let restored_trustees = sddl_allow_trustees(&restored_preexisting_sddl);
+    for trustee in added_trustees {
         assert!(
-            !restored_preexisting_dacl.contains(line),
-            "propagated ACE from the original profile survived drop: {line}"
+            !restored_trustees.contains(&trustee),
+            "an allow ACE for granted trustee {trustee} survived drop: {restored_preexisting_sddl}"
         );
     }
 }
@@ -476,7 +642,7 @@ fn try_wait_reports_running_and_natural_exit() {
         &policy,
         None,
         "cmd.exe",
-        &["/c".to_string(), "exit /b 7".to_string()],
+        &["/d".to_string(), "/c".to_string(), "exit /b 7".to_string()],
         &SpawnOptions::default(),
         &mut grants,
     )
@@ -503,7 +669,7 @@ fn try_wait_reports_running_and_natural_exit() {
         &policy,
         None,
         "cmd.exe",
-        &["/q".to_string()],
+        &["/d".to_string(), "/q".to_string()],
         &SpawnOptions::default(),
         &mut grants,
     )

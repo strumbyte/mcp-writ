@@ -3,9 +3,24 @@
 use super::super::acl::*;
 use super::super::capabilities::*;
 use super::super::*;
+use super::acl_object_identity;
 use super::dacl::{stored_dacl_names_sid, tree_dacl_reachability};
 use super::walk::{record_descended_directory_coverage, walk_tree_objects_impl_with_completion};
-use super::{acl_object_identity, pin_coverage_is_current};
+
+#[cfg(test)]
+thread_local! {
+    static VERIFY_DIRECTORY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(in crate::warden::windows_profile) fn reset_verify_directory_visit_count() {
+    VERIFY_DIRECTORY_VISITS.with(|visits| visits.set(0));
+}
+
+#[cfg(test)]
+pub(in crate::warden::windows_profile) fn verify_directory_visit_count() -> usize {
+    VERIFY_DIRECTORY_VISITS.with(|visits| visits.get())
+}
 
 /// Inspect each child's stored DACL relative to its pinned parent. A
 /// directory reparse point is inspected as an object and never traversed.
@@ -51,6 +66,8 @@ pub(super) fn verify_tree_retained_aces(
             Ok(descend)
         },
         |path, file| {
+            #[cfg(test)]
+            VERIFY_DIRECTORY_VISITS.with(|visits| visits.set(visits.get() + 1));
             if let Some(coverage) = coverage.as_deref_mut() {
                 record_descended_directory_coverage(coverage, path, file)?;
             }
@@ -63,6 +80,24 @@ pub(in crate::warden::windows_profile) fn verify_propagated_revoke_with_coverage
     grant: &GrantedObject,
     sid: PSID,
     coverage: Option<&mut std::collections::HashSet<(u64, u64)>>,
+) -> Result<(), String> {
+    verify_propagated_revoke_impl(grant, sid, coverage, None)
+}
+
+#[cfg(test)]
+pub(in crate::warden::windows_profile) fn verify_propagated_revoke_with_after_root_pass_for_test(
+    grant: &GrantedObject,
+    sid: PSID,
+    mut after_root_pass: impl FnMut(),
+) -> Result<(), String> {
+    verify_propagated_revoke_impl(grant, sid, None, Some(&mut after_root_pass))
+}
+
+fn verify_propagated_revoke_impl(
+    grant: &GrantedObject,
+    sid: PSID,
+    coverage: Option<&mut std::collections::HashSet<(u64, u64)>>,
+    after_root_pass: Option<&mut dyn FnMut()>,
 ) -> Result<(), String> {
     if !grant.propagates || !grant.file.metadata().map_err(|e| e.to_string())?.is_dir() {
         return Ok(());
@@ -99,19 +134,25 @@ pub(in crate::warden::windows_profile) fn verify_propagated_revoke_with_coverage
         Some(coverage) => coverage,
         None => &mut local_coverage,
     };
+    // This pass never reads coverage as proof of cleanliness. The set is
+    // only exported to recovery callers after a completed scan; every pin
+    // and evidence root below is still reopened and inspected independently.
+    let mut root_pass_coverage = std::collections::HashSet::new();
     verify_tree_retained_aces(
         &grant.file,
         sid,
         &propagation_pins,
         shared_propagation_evidence,
-        Some(&mut *coverage),
+        Some(&mut root_pass_coverage),
     )?;
+    coverage.extend(root_pass_coverage.iter().copied());
+    if let Some(after_root_pass) = after_root_pass {
+        after_root_pass();
+    }
     let mut index = 0;
     while index < grant.propagated.len() {
         let obj = &grant.propagated[index];
-        if !obj.recursive
-            || (coverage.contains(&obj.identity) && pin_coverage_is_current(grant, obj))
-        {
+        if !obj.recursive {
             index += 1;
             continue;
         }
@@ -121,28 +162,31 @@ pub(in crate::warden::windows_profile) fn verify_propagated_revoke_with_coverage
                 obj.path.display()
             )
         })?;
+        let mut tree_coverage = std::collections::HashSet::new();
         verify_tree_retained_aces(
             &root_file,
             sid,
             &propagation_pins,
             shared_propagation_evidence,
-            None,
+            Some(&mut tree_coverage),
         )?;
+        coverage.extend(tree_coverage.iter().copied());
         index += 1;
     }
     // Complete recursive pins release their handles so the bounded resource
     // account can make progress. Their identities remain durable recovery
-    // evidence: reopen one by file reference even when the walk recorded
-    // coverage for it. Coverage is an identity set, not proof that the object
-    // stayed where that coverage was recorded; a move inside the grant root
-    // must not let later arrivals escape verification.
+    // evidence. Do not coalesce evidence roots through a completed walk: a
+    // subtree can be moved into that directory after the walk but before this
+    // evidence pass, and neither ancestry nor a directory timestamp can prove
+    // the completed walk saw it. Reopening every evidence root is the only
+    // conservative proof available here.
     let evidence: Vec<_> = grant.propagation_evidence.iter().copied().collect();
+    let access = 0x0002_0000 | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY;
     for identity in evidence {
         if identity == grant.identity || grant.propagated.iter().any(|obj| obj.identity == identity)
         {
             continue;
         }
-        let access = 0x0002_0000 | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY;
         let root_file = super::recovery::open_propagated_identity(grant, identity, access)
             .map_err(|e| format!("reopen compacted boundary {identity:?} for verification: {e}"))?;
         let Some(root_file) = root_file else {
@@ -154,13 +198,15 @@ pub(in crate::warden::windows_profile) fn verify_propagated_revoke_with_coverage
                 "compacted protected boundary {identity:?} retains the AppContainer ACE"
             ));
         }
+        let mut tree_coverage = std::collections::HashSet::new();
         verify_tree_retained_aces(
             &root_file,
             sid,
             &propagation_pins,
             shared_propagation_evidence,
-            None,
+            Some(&mut tree_coverage),
         )?;
+        coverage.extend(tree_coverage.iter().copied());
     }
     Ok(())
 }

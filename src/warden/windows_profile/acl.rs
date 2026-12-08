@@ -23,6 +23,101 @@ pub(super) const ACL_LOCK_TIMEOUT_MESSAGE: &str = "ACL mutex wait timed out";
 
 pub(super) const ACL_REVOKE_LOCK_TIMEOUT_MS: u32 = 45_000;
 
+#[cfg(test)]
+pub(crate) struct AclGrantCheckpoint {
+    shared: std::sync::Arc<AclGrantCheckpointShared>,
+}
+
+#[cfg(test)]
+struct AclGrantCheckpointShared {
+    state: std::sync::Mutex<(usize, usize, bool)>,
+    condvar: std::sync::Condvar,
+}
+
+#[cfg(test)]
+static ACL_GRANT_CHECKPOINT: std::sync::Mutex<Option<std::sync::Weak<AclGrantCheckpointShared>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+impl AclGrantCheckpoint {
+    pub(crate) fn install() -> Self {
+        let shared = std::sync::Arc::new(AclGrantCheckpointShared {
+            state: std::sync::Mutex::new((0, 0, false)),
+            condvar: std::sync::Condvar::new(),
+        });
+        *ACL_GRANT_CHECKPOINT.lock().expect("ACL checkpoint state") =
+            Some(std::sync::Arc::downgrade(&shared));
+        Self { shared }
+    }
+
+    pub(crate) fn wait_for_overlap(&self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            {
+                let state = self.shared.state.lock().expect("ACL checkpoint state");
+                if state.0 >= 2 && state.1 >= 1 {
+                    return true;
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    pub(crate) fn release(&self) {
+        let mut state = self.shared.state.lock().expect("ACL checkpoint state");
+        state.2 = true;
+        self.shared.condvar.notify_all();
+    }
+}
+
+#[cfg(test)]
+impl Drop for AclGrantCheckpoint {
+    fn drop(&mut self) {
+        self.release();
+        let mut installed = ACL_GRANT_CHECKPOINT.lock().expect("ACL checkpoint state");
+        if installed.as_ref().is_some_and(|slot| {
+            slot.upgrade()
+                .is_none_or(|shared| std::sync::Arc::ptr_eq(&shared, &self.shared))
+        }) {
+            *installed = None;
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn acl_grant_checkpoint_before_lock() {
+    let shared = ACL_GRANT_CHECKPOINT
+        .lock()
+        .expect("ACL checkpoint state")
+        .as_ref()
+        .and_then(std::sync::Weak::upgrade);
+    if let Some(shared) = shared {
+        let mut state = shared.state.lock().expect("ACL checkpoint state");
+        state.0 += 1;
+        shared.condvar.notify_all();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn acl_grant_checkpoint_after_lock() {
+    let shared = ACL_GRANT_CHECKPOINT
+        .lock()
+        .expect("ACL checkpoint state")
+        .as_ref()
+        .and_then(std::sync::Weak::upgrade);
+    if let Some(shared) = shared {
+        let mut state = shared.state.lock().expect("ACL checkpoint state");
+        state.1 += 1;
+        shared.condvar.notify_all();
+        while !state.2 {
+            state = shared.condvar.wait(state).expect("ACL checkpoint state");
+        }
+    }
+}
+
 pub(super) fn lock_acl_with_timeout(timeout_ms: u32) -> Result<AclObjectLock, String> {
     // Only the rights acquisition needs: SYNCHRONIZE for waiting and
     // MUTEX_MODIFY_STATE for release. Authenticated Users can synchronize

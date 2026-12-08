@@ -22,6 +22,75 @@ fn record_directory_identity(scopes: &mut crate::warden::DiscoveryGrants, path: 
         .insert(path.to_path_buf(), identity);
 }
 
+fn stored_dacl_sddl(path: &std::path::Path) -> String {
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::{
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows::Win32::Security::{
+        DACL_SECURITY_INFORMATION, GetFileSecurityW, PSECURITY_DESCRIPTOR,
+    };
+    use windows::core::HSTRING;
+
+    let name = HSTRING::from(path.as_os_str());
+    let mut needed = 0u32;
+    // SAFETY: the sized buffer owns the self-relative descriptor until the
+    // string conversion returns; only the converted PWSTR is LocalFree'd.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        let _ = GetFileSecurityW(&name, DACL_SECURITY_INFORMATION.0, None, 0, &mut needed);
+        let mut buf = vec![0usize; (needed as usize).div_ceil(size_of::<usize>())];
+        let sd = PSECURITY_DESCRIPTOR(buf.as_mut_ptr() as *mut c_void);
+        GetFileSecurityW(
+            &name,
+            DACL_SECURITY_INFORMATION.0,
+            Some(sd),
+            (buf.len() * size_of::<usize>()) as u32,
+            &mut needed,
+        )
+        .expect("read stored DACL");
+        let mut text = windows::core::PWSTR::null();
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            sd,
+            SDDL_REVISION_1,
+            DACL_SECURITY_INFORMATION,
+            &mut text,
+            None,
+        )
+        .expect("format stored DACL");
+        let sddl = text.to_string().expect("SDDL is UTF-16");
+        LocalFree(Some(HLOCAL(text.0.cast())));
+        sddl
+    }
+}
+
+fn added_aces(before: &str, after: &str) -> Vec<String> {
+    fn aces(sddl: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut rest = sddl;
+        while let Some(start) = rest.find('(') {
+            let tail = &rest[start..];
+            let Some(end) = tail.find(')') else {
+                break;
+            };
+            out.push(tail[..=end].to_owned());
+            rest = &tail[end + 1..];
+        }
+        out
+    }
+    let mut before = aces(before);
+    let mut added = Vec::new();
+    for ace in aces(after) {
+        if let Some(index) = before.iter().position(|old| *old == ace) {
+            before.remove(index);
+        } else {
+            added.push(ace);
+        }
+    }
+    added
+}
+
 #[test]
 fn exact_fallback_acl_write_success_stays_pending_until_token_check() {
     let path = std::path::PathBuf::from(r"C:\fixture\payload.txt");
@@ -199,12 +268,16 @@ fn discovery_resolution_failure_records_the_unresolved_image_and_unreached_inten
     let granted = fixture.path().join("data.txt");
     std::fs::write(&granted, b"fixture").unwrap();
     let granted_text = granted.to_string_lossy().into_owned();
-    let mut policy = Policy::default();
-    policy.fs.read_only.push(granted_text.clone());
     let command = format!(
         "mcp-writ-unresolvable-{}.exe",
         uuid::Uuid::new_v4().simple()
     );
+    let mut policy = Policy::default();
+    policy.fs.read_only.push(granted_text.clone());
+    // A policy path spelled exactly like argv0 must keep its own outcome:
+    // it is not the runtime image entry and must never receive the lookup
+    // error merely because the strings compare equal.
+    policy.fs.read_only.push(command.clone());
     let opts = SpawnOptions {
         discovery_grants: Some(Default::default()),
         ..Default::default()
@@ -216,10 +289,11 @@ fn discovery_resolution_failure_records_the_unresolved_image_and_unreached_inten
     assert_eq!(err.stage, WinStage::Grants);
 
     let image = grants.iter().find(|grant| {
-        matches!(
-            &grant.subject,
-            GrantSubject::FsPath { path, access: FsAccess::Read } if path == &command
-        )
+        grant.origin == GrantOrigin::Runtime
+            && matches!(
+                &grant.subject,
+                GrantSubject::FsPath { path, access: FsAccess::Read } if path == &command
+            )
     });
     let image = image.expect("unresolved image is recorded");
     assert_eq!(image.state, ControlState::Skipped, "{image:?}");
@@ -230,6 +304,35 @@ fn discovery_resolution_failure_records_the_unresolved_image_and_unreached_inten
             .unwrap_or_default()
             .contains("could not be resolved"),
         "{image:?}"
+    );
+    assert_eq!(
+        grants
+            .iter()
+            .filter(|grant| grant.origin == GrantOrigin::Runtime
+                && matches!(
+                    &grant.subject,
+                    GrantSubject::FsPath { path, access: FsAccess::Read } if path == &command
+                ))
+            .count(),
+        1,
+        "resolution failure must record exactly one runtime image entry: {grants:?}"
+    );
+    let policy_same_spelling = grants
+        .iter()
+        .find(|grant| {
+            grant.origin == GrantOrigin::Policy
+                && matches!(
+                    &grant.subject,
+                    GrantSubject::FsPath { path, access: FsAccess::Read } if path == &command
+                )
+        })
+        .expect("same-spelled policy entry remains distinct");
+    assert!(
+        policy_same_spelling
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("path does not exist")),
+        "{policy_same_spelling:?}"
     );
 
     let unreached = grants.iter().find(|grant| {
@@ -450,6 +553,7 @@ fn collapsed_preflight_failure_falls_back_to_scan_time_exact_grants() {
         ..Default::default()
     };
     let cmd = crate::trusted_path::system32_path("cmd.exe").unwrap();
+    let dll_dacl_before = stored_dacl_sddl(&python_dll);
     let mut grants = Vec::new();
     let child = spawn_sandboxed(
         &policy,
@@ -522,6 +626,63 @@ fn collapsed_preflight_failure_falls_back_to_scan_time_exact_grants() {
             .is_some_and(|r| r.contains("existing permissions verified")),
         "{dll_fallback:?}"
     );
+    let dll_dacl_after = stored_dacl_sddl(&python_dll);
+    let new_aces = added_aces(&dll_dacl_before, &dll_dacl_after);
+    assert!(
+        new_aces.iter().any(|ace| {
+            ace.starts_with("(A;;")
+                && ace.split(';').nth(2).is_some_and(|rights| {
+                    if let Some(hex) = rights.strip_prefix("0x") {
+                        u32::from_str_radix(hex, 16)
+                            .is_ok_and(|mask| mask & (0x2000_0000 | 0x20) != 0)
+                    } else {
+                        rights.contains('X') || rights == "FA"
+                    }
+                })
+        }),
+        "the live DLL DACL must gain an execute-enabled allow ACE: before={dll_dacl_before} after={dll_dacl_after}"
+    );
+}
+
+#[test]
+fn discovery_unscanned_launch_image_is_not_granted_or_bound() {
+    let fixture = tempfile::tempdir().unwrap();
+    let image = fixture.path().join("server.exe");
+    std::fs::write(&image, b"fixture").unwrap();
+    let image = image.canonicalize().unwrap();
+    let mut scopes = crate::warden::DiscoveryGrants::default();
+    scopes.unscanned.insert(image.clone());
+    let opts = SpawnOptions {
+        discovery_grants: Some(scopes),
+        ..Default::default()
+    };
+    let intents = grant_intents(
+        &Policy::default(),
+        Some(&image),
+        image.to_str().unwrap(),
+        &opts,
+    );
+    let image_intents: Vec<_> = intents
+        .iter()
+        .filter(|(grant, _)| {
+            matches!(
+                &grant.subject,
+                GrantSubject::FsPath { path, access: FsAccess::Read | FsAccess::Execute }
+                    if path == &image.to_string_lossy()
+            )
+        })
+        .collect();
+    assert_eq!(image_intents.len(), 1);
+    let (grant, apply) = image_intents[0];
+    assert_eq!(grant.state, ControlState::Skipped, "{grant:?}");
+    assert!(
+        grant
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("unscanned launch image")),
+        "{grant:?}"
+    );
+    assert!(apply.is_none(), "{grant:?}");
 }
 
 #[test]
@@ -621,7 +782,7 @@ fn collapsed_exact_fallback_refuses_a_replaced_child_directory() {
     let root = fixture.path().canonicalize().unwrap();
     let nested = root.join("nested");
     std::fs::create_dir(&nested).unwrap();
-    let payload = nested.join("payload.txt");
+    let payload = root.join("payload.txt");
     std::fs::write(&payload, b"recursive").unwrap();
     let protected = root.join("protected");
     std::fs::create_dir(&protected).unwrap();
@@ -647,7 +808,6 @@ fn collapsed_exact_fallback_refuses_a_replaced_child_directory() {
 
     std::fs::remove_dir_all(&nested).unwrap();
     std::fs::create_dir(&nested).unwrap();
-    std::fs::write(&payload, b"replacement").unwrap();
 
     let mut policy = Policy::default();
     policy
@@ -673,6 +833,24 @@ fn collapsed_exact_fallback_refuses_a_replaced_child_directory() {
     assert!(
         err.to_string().contains("object changed since discovery"),
         "{err}"
+    );
+    assert!(
+        grants
+            .iter()
+            .any(|grant| grant.state == ControlState::Failed
+                && matches!(
+                    &grant.subject,
+                    GrantSubject::FsPath {
+                        path,
+                        access: FsAccess::Traverse,
+                    } if path == &nested.to_string_lossy()
+                )),
+        "the failed Traverse entry must name the replaced nested directory: {grants:?}"
+    );
+    assert_eq!(
+        std::fs::read(&payload).unwrap(),
+        b"recursive",
+        "the scanned payload outside the empty nested directory must remain unchanged"
     );
 }
 

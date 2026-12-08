@@ -478,3 +478,46 @@ pub(super) fn acl_has_sid_bytes(path: &Path, sid: &[u8]) -> bool {
         .expect("open ACL test object");
     acl_handle_has_sid_bytes(&file, sid)
 }
+
+pub(super) fn acl_sid_ace_shapes(path: &Path, sid: &[u8]) -> Vec<(u8, u32)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const READ_CONTROL_ACCESS: u32 = 0x0002_0000;
+    const FILE_READ_ATTRIBUTES_ACCESS: u32 = 0x0000_0080;
+    let file = std::fs::OpenOptions::new()
+        .access_mode(READ_CONTROL_ACCESS | FILE_READ_ATTRIBUTES_ACCESS)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(path)
+        .expect("open ACL test object");
+    let handle = HANDLE(file.as_raw_handle() as _);
+    let stored = read_stored_dacl(handle).expect("read stored ACL test object");
+    if stored.dacl.is_null() {
+        return Vec::new();
+    }
+    let validated = validate_acl(stored.dacl).expect("ACL test object is valid");
+    let mut shapes = Vec::new();
+    // SAFETY: `validate_acl` bounds-checked every ACE inside `stored`, whose
+    // backing descriptor remains alive for the whole loop.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        for index in 0..validated.count() {
+            let ace = validated.ace(index).expect("read ACL test ACE");
+            let header = ace.as_ptr() as *const ACE_HEADER;
+            if (*header).AceType != ACCESS_ALLOWED_ACE_TYPE {
+                continue;
+            }
+            let ace_len = (*header).AceSize as usize;
+            if ace_len < 8 + sid.len() {
+                continue;
+            }
+            let ace_sid = std::slice::from_raw_parts((ace.as_ptr() as *const u8).add(8), sid.len());
+            if ace_sid == sid {
+                let allowed = ace.as_ptr() as *const ACCESS_ALLOWED_ACE;
+                shapes.push((
+                    (*header).AceFlags,
+                    std::ptr::addr_of!((*allowed).Mask).read_unaligned(),
+                ));
+            }
+        }
+    }
+    shapes
+}

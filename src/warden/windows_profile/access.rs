@@ -135,6 +135,24 @@ pub(super) enum GrantTarget {
     CollapsedDirectory,
 }
 
+/// Look up scan identity evidence by the same spelling normalization used
+/// for discovery paths. Canonical scan entries often carry a verbatim prefix
+/// while a launch/policy spelling does not; the object-identity comparison
+/// after this lookup is the authority that prevents a spelling collision
+/// from validating a different object.
+pub(in crate::warden) fn scan_identity_for_path<'a>(
+    identities: &'a std::collections::HashMap<PathBuf, crate::fspriv::FileIdentity>,
+    path: &Path,
+) -> Option<&'a crate::fspriv::FileIdentity> {
+    if let Some(identity) = identities.get(path) {
+        return Some(identity);
+    }
+    identities
+        .iter()
+        .find(|(scan_path, _)| crate::fsoverlap::path_spellings_equal(scan_path, path))
+        .map(|(_, identity)| identity)
+}
+
 impl AppContainerSandbox {
     /// Create a new AppContainer sandbox profile.
     ///
@@ -466,7 +484,7 @@ impl AppContainerSandbox {
                     format!("resolve pinned ACL target '{path_str}': {e}"),
                 )
             })?;
-            if pinned != path && crate::verifier::hash::simplify_verbatim(pinned) != path {
+            if !crate::fsoverlap::path_spellings_equal(&pinned, path) {
                 return Err(WardenError::sandbox_setup(
                     SandboxStage::Apply,
                     format!("ACL grant for '{path_str}': resolved path changed since discovery"),
@@ -479,18 +497,23 @@ impl AppContainerSandbox {
                 format!("GetFileInformationByHandle for '{path_str}' failed"),
             )
         })?;
+        let scan_identity = |object: &std::fs::File| {
+            crate::fspriv::file_identity(object).map_err(|e| {
+                WardenError::sandbox_setup(
+                    SandboxStage::Apply,
+                    format!("ACL grant for '{path_str}': FILE_ID_INFO unavailable: {e}"),
+                )
+            })
+        };
         if matches!(target, GrantTarget::CollapsedDirectory) && self.collapsed_identity_validation {
-            let Some(expected) = self.collapsed_scan_identities.get(path) else {
+            let Some(expected) = scan_identity_for_path(&self.collapsed_scan_identities, path)
+            else {
                 return Err(WardenError::sandbox_setup(
                     SandboxStage::Apply,
                     format!("ACL grant for '{path_str}': collapsed scan identity missing"),
                 ));
             };
-            let expected = crate::fspriv::FileIdentity {
-                device: expected.device,
-                index: expected.index,
-            };
-            if identity != (expected.device, expected.index) {
+            if scan_identity(&file)? != *expected {
                 return Err(WardenError::sandbox_setup(
                     SandboxStage::Apply,
                     format!("ACL grant for '{path_str}': object changed since discovery"),
@@ -498,18 +521,13 @@ impl AppContainerSandbox {
             }
         }
         if matches!(target, GrantTarget::CarvedFile { .. }) && self.carved_identity_validation {
-            let simplified = crate::verifier::hash::simplify_verbatim(path.to_path_buf());
-            let expected = self
-                .file_scan_identities
-                .get(path)
-                .or_else(|| self.file_scan_identities.get(&simplified));
-            let Some(expected) = expected else {
+            let Some(expected) = scan_identity_for_path(&self.file_scan_identities, path) else {
                 return Err(WardenError::sandbox_setup(
                     SandboxStage::Apply,
                     format!("ACL grant for '{path_str}': exact scan identity missing"),
                 ));
             };
-            if identity != (expected.device, expected.index) {
+            if scan_identity(&file)? != *expected {
                 return Err(WardenError::sandbox_setup(
                     SandboxStage::Apply,
                     format!("ACL grant for '{path_str}': object changed since discovery"),
@@ -517,23 +535,29 @@ impl AppContainerSandbox {
             }
         }
         if matches!(target, GrantTarget::ScannedDirectory) && self.directory_identity_validation {
-            let simplified = crate::verifier::hash::simplify_verbatim(path.to_path_buf());
-            let expected = self
-                .directory_scan_identities
-                .get(path)
-                .or_else(|| self.directory_scan_identities.get(&simplified));
-            let Some(expected) = expected else {
+            let Some(expected) = scan_identity_for_path(&self.directory_scan_identities, path)
+            else {
                 return Err(WardenError::sandbox_setup(
                     SandboxStage::Apply,
                     format!("ACL grant for '{path_str}': scanned directory identity missing"),
                 ));
             };
-            if identity != (expected.device, expected.index) {
+            if scan_identity(&file)? != *expected {
                 return Err(WardenError::sandbox_setup(
                     SandboxStage::Apply,
                     format!("ACL grant for '{path_str}': object changed since discovery"),
                 ));
             }
+        }
+        if matches!(target, GrantTarget::PolicyPath)
+            && self.carved_identity_validation
+            && let Some(expected) = scan_identity_for_path(&self.file_scan_identities, path)
+            && scan_identity(&file)? != *expected
+        {
+            return Err(WardenError::sandbox_setup(
+                SandboxStage::Apply,
+                format!("ACL grant for '{path_str}': object changed since discovery"),
+            ));
         }
         if !writable_acl {
             // The exact discovery targets are object-local: opening that
@@ -659,12 +683,16 @@ impl AppContainerSandbox {
             None
         };
         let handle = HANDLE(file.as_raw_handle() as _);
+        #[cfg(test)]
+        acl_grant_checkpoint_before_lock();
         let _acl_op = lock_acl_with_timeout(ACL_LOCK_WAIT_TIMEOUT_MS).map_err(|e| {
             WardenError::sandbox_setup(
                 SandboxStage::Apply,
                 format!("ACL operation lock for '{path_str}': {e}"),
             )
         })?;
+        #[cfg(test)]
+        acl_grant_checkpoint_after_lock();
 
         let inheritance = if inherit_children {
             (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE).0 as u8
@@ -747,6 +775,34 @@ impl AppContainerSandbox {
         // unrelated ACE — on the root or any descendant — is rewritten in
         // either direction.
         let build_acl = || -> Result<Vec<usize>, String> {
+            if matches!(target, GrantTarget::CollapsedDirectory) && inherit_children {
+                let read_mask = access_mask & !GENERIC_EXECUTE & !FILE_TRAVERSE;
+                let execute_mask = access_mask & (GENERIC_EXECUTE | FILE_TRAVERSE);
+                let mut aces = Vec::new();
+                if read_mask != 0 {
+                    aces.push(access_allowed_ace_bytes(
+                        self.container_sid,
+                        read_mask,
+                        inheritance,
+                    )?);
+                }
+                if execute_mask != 0 {
+                    aces.push(access_allowed_ace_bytes(
+                        self.container_sid,
+                        execute_mask,
+                        inheritance & !(OBJECT_INHERIT_ACE.0 as u8),
+                    )?);
+                }
+                let mut acl: Option<Vec<usize>> = None;
+                for ace in &aces {
+                    let source = match acl.as_mut() {
+                        Some(copy) => copy.as_mut_ptr() as *mut ACL,
+                        None => stored.dacl,
+                    };
+                    acl = Some(ordered_acl_copy(source, None, Some(ace))?);
+                }
+                return acl.ok_or_else(|| "collapsed grant produced no root ACE".to_string());
+            }
             let ace = access_allowed_ace_bytes(self.container_sid, access_mask, inheritance)?;
             ordered_acl_copy(stored.dacl, None, Some(&ace))
         };

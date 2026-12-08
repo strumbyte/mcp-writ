@@ -39,7 +39,15 @@ fn carved_grants_reject_replaced_files_directories_and_reparse_points() {
     assert!(sandbox.grant_directory_list(&junction).is_err());
     assert!(sandbox.grant_collapsed_directory(&junction).is_err());
     std::fs::write(directory.join("other.txt"), b"other").unwrap();
-    crate::testutil::set_dacl_from_sddl(&directory.join("other.txt"), metadata_only);
+    // Direct access is the positive control: the same target must accept an
+    // exact grant when no intermediate reparse point is involved. Only after
+    // that control succeeds does a failure through the junction prove symlink
+    // rejection rather than an unwritable target DACL.
+    let mut direct = AppContainerSandbox::new("carved-direct-control").unwrap();
+    direct
+        .grant_carved_file(&directory.join("other.txt"), false)
+        .expect("direct target accepts the exact grant");
+    direct.revoke_filesystem_grants().unwrap();
     assert!(
         sandbox
             .grant_carved_file(&junction.join("other.txt"), false)
@@ -50,9 +58,13 @@ fn carved_grants_reject_replaced_files_directories_and_reparse_points() {
 
 #[test]
 fn propagated_directory_reparse_pin_stays_object_local() {
-    let (_fixture, root) = auto_inherit_fixture();
-    let target = root.join("target");
+    let (_fixture, fixture_root) = auto_inherit_fixture();
+    let root = fixture_root.join("granted");
+    std::fs::create_dir(&root).unwrap();
+    let target = fixture_root.join("target");
     std::fs::create_dir(&target).unwrap();
+    let target_file = target.join("outside.txt");
+    std::fs::write(&target_file, b"outside").unwrap();
     let link = root.join("link");
     if std::os::windows::fs::symlink_dir(&target, &link).is_err() {
         crate::testutil::skip_unless_required("directory symlink prerequisite unavailable");
@@ -76,6 +88,10 @@ fn propagated_directory_reparse_pin_stays_object_local() {
     assert!(
         acl_handle_has_sid_bytes(&link_object, &sid),
         "the reparse object itself must carry the propagated ACE"
+    );
+    assert!(
+        !acl_has_sid_bytes(&target_file, &sid),
+        "the reparse target beside the granted root must not receive the profile ACE"
     );
     sandbox.revoke_filesystem_grants().unwrap();
     assert!(
@@ -114,6 +130,48 @@ fn collapsed_directory_grant_propagates_inheritable_access() {
 /// on the collapsed root cannot honestly cover the scanned recursive tree.
 /// The grant must refuse before writing instead of reporting a partial
 /// recursive grant as verified.
+#[test]
+fn collapsed_directory_exact_carve_keeps_data_files_non_executable() {
+    let (_fixture, tree) = auto_inherit_fixture();
+    let settings = tree.join("settings.json");
+    let plugin = tree.join("plugin.dll");
+    std::fs::write(&settings, b"{}").unwrap();
+    std::fs::write(&plugin, b"native").unwrap();
+    let mut sandbox = AppContainerSandbox::new("collapsed-exact-carve").expect("create");
+    let sid = owned_sid_bytes(sandbox.container_sid);
+    sandbox
+        .grant_collapsed_directory(&tree)
+        .expect("collapsed grant");
+
+    let settings_shapes = acl_sid_ace_shapes(&settings, &sid);
+    assert!(!settings_shapes.is_empty());
+    assert!(
+        settings_shapes
+            .iter()
+            .all(|(_, mask)| mask & FILE_TRAVERSE == 0),
+        "existing data file must not receive FILE_EXECUTE: {settings_shapes:?}"
+    );
+    let plugin_shapes = acl_sid_ace_shapes(&plugin, &sid);
+    assert!(
+        plugin_shapes
+            .iter()
+            .any(|(_, mask)| mask & FILE_TRAVERSE != 0),
+        "the native image must remain executable: {plugin_shapes:?}"
+    );
+
+    let later_settings = tree.join("later-settings.json");
+    std::fs::write(&later_settings, b"{}").unwrap();
+    let later_shapes = acl_sid_ace_shapes(&later_settings, &sid);
+    assert!(!later_shapes.is_empty());
+    assert!(
+        later_shapes
+            .iter()
+            .all(|(_, mask)| mask & FILE_TRAVERSE == 0),
+        "a data file created after propagation must not inherit FILE_EXECUTE: {later_shapes:?}"
+    );
+    sandbox.revoke_filesystem_grants().unwrap();
+}
+
 #[test]
 fn collapsed_directory_grant_refuses_a_protected_descendant_before_writing() {
     let fixture = crate::testutil::real_tempdir().unwrap();

@@ -99,8 +99,15 @@ fn sweep_unpinned_evidence_boundary(
 fn adopt_dirty_evidence_pins(
     grant: &mut GrantedObject,
     sid: PSID,
+    root_sweep_coverage: Option<&std::collections::HashSet<(u64, u64)>>,
     resources: &mut RetainedGrantResourceAccount,
 ) -> Result<(), String> {
+    let propagation_pins: std::collections::HashSet<(u64, u64)> = grant
+        .propagated
+        .iter()
+        .map(|obj| obj.identity)
+        .chain(grant.propagation_evidence.iter().copied())
+        .collect();
     let evidence: Vec<_> = grant.propagation_evidence.iter().copied().collect();
     for identity in evidence {
         if identity == grant.identity || grant.propagated.iter().any(|obj| obj.identity == identity)
@@ -119,25 +126,27 @@ fn adopt_dirty_evidence_pins(
         let stored = read_stored_dacl(HANDLE(readonly.as_raw_handle() as _))?;
         let dirty = !stored.dacl.is_null() && stored_dacl_names_sid(&stored, sid)?;
         // Prove an apparently clean boundary read-only first. Path
-        // containment under the grant root is deliberately not treated as
-        // sweep reachability: an untouched protected directory between the
-        // root and this evidence object would stop the ordinary root sweep
-        // before it could enumerate the boundary.
+        // containment is sufficient only together with the current root
+        // sweep's reached-directory coverage: an untouched protected directory
+        // between the root and this evidence object would stop that sweep
+        // before it could enumerate the boundary, so coverage stays absent.
         if !dirty {
-            let propagation_pins: std::collections::HashSet<(u64, u64)> = grant
-                .propagated
-                .iter()
-                .map(|obj| obj.identity)
-                .chain(grant.propagation_evidence.iter().copied())
-                .collect();
-            if verify_tree_retained_aces(
-                &readonly,
-                sid,
-                &propagation_pins,
-                grant.recovery_shared_evidence.as_deref(),
-                None,
-            )
-            .is_ok()
+            let root_swept_in_place = root_sweep_coverage
+                .is_some_and(|reached| reached.contains(&identity))
+                && crate::fspriv::real_path_of(&readonly)
+                    .and_then(|path| {
+                        crate::fspriv::real_path_of(&grant.file).map(|root| path.starts_with(root))
+                    })
+                    .unwrap_or(false);
+            if root_swept_in_place
+                || verify_tree_retained_aces(
+                    &readonly,
+                    sid,
+                    &propagation_pins,
+                    grant.recovery_shared_evidence.as_deref(),
+                    None,
+                )
+                .is_ok()
             {
                 continue;
             }
@@ -176,9 +185,18 @@ fn adopt_dirty_evidence_pins(
                 continue;
             }
             Err(e) => {
-                return Err(format!(
-                    "reopen protected boundary {identity:?} for write: {e}"
-                ));
+                // A dirty boundary keeps its own ACE as evidence when WRITE_DAC
+                // is denied, but that denial must not strand writable descendants
+                // the read-only enumeration handle can still reach.
+                return Err(
+                    match sweep_unpinned_evidence_boundary(&readonly, dirty, grant, sid, resources)
+                    {
+                        Ok(()) => format!("reopen protected boundary {identity:?} for write: {e}"),
+                        Err(sweep) => format!(
+                            "reopen protected boundary {identity:?} for write: {e}; protected-child sweep: {sweep}"
+                        ),
+                    },
+                );
             }
         };
         let Some(writable) = writable else {
@@ -198,27 +216,27 @@ fn adopt_dirty_evidence_pins(
     Ok(())
 }
 
-fn revoke_propagated_aces_and_tree(
-    grant: &mut GrantedObject,
-    sid: PSID,
-    coverage: Option<&mut std::collections::HashSet<(u64, u64)>>,
-    resources: &mut RetainedGrantResourceAccount,
-) -> Result<(), String> {
-    compact_complete_propagated_pins(grant, resources);
-    adopt_dirty_evidence_pins(grant, sid, resources)?;
+fn clean_nonrecursive_propagated_pins(grant: &mut GrantedObject, sid: PSID) -> Result<(), String> {
     // Pinned descendants first: their handles follow same-volume renames,
     // including moves out of the original root, which a tree walk cannot see.
+    // A failed pin retains its error and its incomplete bit, but must not
+    // prevent the remaining reversed-order pins from being cleaned.
+    let mut errors = Vec::new();
     for obj in grant.propagated.iter_mut().rev() {
-        let now = acl_object_identity(&obj.file)
-            .ok_or_else(|| format!("identify propagated object {}: failed", obj.path.display()))?;
-        if now != obj.identity {
-            return Err(format!(
-                "propagated object identity changed {:?} -> {:?}",
-                obj.identity, now
-            ));
-        }
-        let recursive_dir = file_is_non_reparse_directory(&obj.file)?;
-        if !recursive_dir {
+        let result = (|| -> Result<(), String> {
+            let now = acl_object_identity(&obj.file).ok_or_else(|| {
+                format!("identify propagated object {}: failed", obj.path.display())
+            })?;
+            if now != obj.identity {
+                return Err(format!(
+                    "propagated object identity changed {:?} -> {:?}",
+                    obj.identity, now
+                ));
+            }
+            let recursive_dir = file_is_non_reparse_directory(&obj.file)?;
+            if recursive_dir {
+                return Ok(());
+            }
             let handle = HANDLE(obj.file.as_raw_handle() as _);
             let stored = read_stored_dacl(handle)?;
             if !stored.dacl.is_null() {
@@ -232,10 +250,55 @@ fn revoke_propagated_aces_and_tree(
                     ));
                 }
             }
-            // A file or reparse object has no descendant work: once its own
-            // write is verified clean the pin can be compacted before tree work.
+            // A file or reparse object has no descendant work: only this
+            // verified-clean object may release its pin before tree work.
             obj.complete = true;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            errors.push(format!("{}: {error}", obj.path.display()));
         }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+fn revoke_propagated_aces_and_tree(
+    grant: &mut GrantedObject,
+    sid: PSID,
+    coverage: Option<&mut std::collections::HashSet<(u64, u64)>>,
+    resources: &mut RetainedGrantResourceAccount,
+) -> Result<(), String> {
+    // Recursive responsibility follows the live object shape, not only the
+    // shape observed when the pin was first retained. A reused or recovered
+    // pin that now names an ordinary directory can own inherited ACEs on
+    // children created after propagation, including after a move outside
+    // the grant root, so it must enter the pinned-directory sweep rather
+    // than being treated as a one-object file pin.
+    for obj in &mut grant.propagated {
+        if !obj.recursive && file_is_non_reparse_directory(&obj.file)? {
+            obj.recursive = true;
+            obj.complete = false;
+        }
+    }
+    compact_complete_propagated_pins(grant, resources);
+    // Finish writable file pins before evidence-directory adoption. An
+    // unreadable or otherwise blocking directory must not keep those file
+    // pins dirty, and every slot they release remains available to adoption;
+    // when none is released the no-slot evidence sweep below still runs.
+    let mut errors = Vec::new();
+    if let Err(error) = clean_nonrecursive_propagated_pins(grant, sid) {
+        errors.push(error);
+    }
+    compact_complete_propagated_pins(grant, resources);
+    if let Err(error) = adopt_dirty_evidence_pins(grant, sid, None, resources) {
+        errors.push(error);
+    }
+    if let Err(error) = clean_nonrecursive_propagated_pins(grant, sid) {
+        errors.push(error);
     }
     // File pins have no descendant work once their own write succeeds.
     // Reclaim those slots before protected-directory cleanup may need them.
@@ -243,7 +306,14 @@ fn revoke_propagated_aces_and_tree(
     // Children created after the grant inherit the root ACE automatically
     // and are not pinned. Sweep the tree as it is now and remove those
     // copies object-locally as well.
-    remove_tree_aces_object_local(grant, sid, coverage, resources)
+    if let Err(error) = remove_tree_aces_object_local(grant, sid, coverage, resources) {
+        errors.push(error);
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
 }
 
 /// Remove every simple allow ACE naming `sid` from the tree below the grant
@@ -459,17 +529,18 @@ fn complete_covered_recursive_pins(
         if !obj.recursive || !coverage.contains(&obj.identity) {
             continue;
         }
-        // Coverage is path-relative evidence: it is current either while
-        // the pin remains beneath the original grant root (where the root
-        // sweep can still observe later additions) or while it remains
-        // beneath the moved recursive root whose just-completed sweep
-        // recorded that coverage. A pin that left both trees keeps its
-        // independent sweep.
-        let inside_grant_root = root
-            .as_deref()
-            .is_some_and(|root| pin_inside_root(root, obj));
-        let inside_sweep_root = sweep_root.is_some_and(|root| pin_inside_root(root, obj));
-        if !inside_grant_root && !inside_sweep_root {
+        // Coverage is path-relative evidence produced by one specific walk.
+        // A root-pass coverage set is applicable only beneath the grant root;
+        // a moved-pin sweep's coverage is applicable only beneath that pin's
+        // stable sweep root. Accepting either tree would let a pin move back
+        // into the other tree after the walk and reuse stale coverage.
+        let applicable = match sweep_root {
+            Some(sweep_root) => pin_inside_root(sweep_root, obj),
+            None => root
+                .as_deref()
+                .is_some_and(|root| pin_inside_root(root, obj)),
+        };
+        if !applicable {
             continue;
         }
         let clean = read_stored_dacl(HANDLE(obj.file.as_raw_handle() as _))
@@ -487,10 +558,10 @@ fn sweep_recursive_pins_fixed_point(
     propagation_pins: &std::collections::HashSet<(u64, u64)>,
     shared_propagation_evidence: Option<&std::collections::HashSet<(u64, u64)>>,
     coverage: &mut std::collections::HashSet<(u64, u64)>,
+    root_sweep_coverage: Option<&std::collections::HashSet<(u64, u64)>>,
     resources: &mut RetainedGrantResourceAccount,
 ) -> Result<(), String> {
     loop {
-        complete_covered_recursive_pins(grant, sid, coverage, None);
         compact_complete_propagated_pins(grant, resources);
         let next = grant
             .propagated
@@ -503,7 +574,7 @@ fn sweep_recursive_pins_fixed_point(
             // pin opens a slot, adopt that child now instead of rediscovering
             // it through another outer-directory sweep.
             let pin_count = grant.propagated.len();
-            adopt_dirty_evidence_pins(grant, sid, resources)?;
+            adopt_dirty_evidence_pins(grant, sid, root_sweep_coverage, resources)?;
             if grant.propagated.len() == pin_count {
                 break;
             }
@@ -516,15 +587,17 @@ fn sweep_recursive_pins_fixed_point(
         // on-disk evidence that propagation crossed this protected boundary,
         // so an interrupted cleanup can still find the subtree on replay.
         let sweep_root_before = crate::fspriv::real_path_of(&root_file).ok();
+        let mut sweep_coverage = std::collections::HashSet::new();
         let result = sweep_retained_aces(
             &root_file,
             grant,
             sid,
             propagation_pins,
             shared_propagation_evidence,
-            Some(&mut *coverage),
+            Some(&mut sweep_coverage),
             resources,
         );
+        coverage.extend(sweep_coverage.iter().copied());
         let sweep_root_after = crate::fspriv::real_path_of(&root_file).ok();
         let sweep_root = match (sweep_root_before, sweep_root_after) {
             (Some(before), Some(after)) if before == after => Some(after),
@@ -535,7 +608,7 @@ fn sweep_recursive_pins_fixed_point(
         } else {
             Ok(())
         };
-        complete_covered_recursive_pins(grant, sid, coverage, sweep_root.as_deref());
+        complete_covered_recursive_pins(grant, sid, &sweep_coverage, sweep_root.as_deref());
         if result.is_ok()
             && own_result.is_ok()
             && let Some(obj) = grant
@@ -588,23 +661,26 @@ fn remove_tree_aces_object_local(
             &propagation_pins,
             shared_propagation_evidence.as_deref(),
             coverage,
+            None,
             resources,
         )?;
     }
+    let mut root_pass_coverage = std::collections::HashSet::new();
     let root_result = sweep_retained_aces(
         &root_file,
         grant,
         sid,
         &propagation_pins,
         shared_propagation_evidence.as_deref(),
-        Some(&mut *coverage),
+        Some(&mut root_pass_coverage),
         resources,
     );
+    coverage.extend(root_pass_coverage.iter().copied());
     // A directory is recorded in coverage only after its enumeration and all
     // descended children complete. Preserve that partial progress even when a
     // later sibling fails: completed pins release their slots before the next
     // retry instead of deadlocking the bounded account at the same frontier.
-    complete_covered_recursive_pins(grant, sid, coverage, None);
+    complete_covered_recursive_pins(grant, sid, &root_pass_coverage, None);
     compact_complete_propagated_pins(grant, resources);
     root_result?;
     // Recursive pins can be added by the root sweep and by earlier failed
@@ -618,6 +694,7 @@ fn remove_tree_aces_object_local(
         &propagation_pins,
         shared_propagation_evidence.as_deref(),
         coverage,
+        Some(&root_pass_coverage),
         resources,
     )
 }

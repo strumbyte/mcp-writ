@@ -1,9 +1,10 @@
 //! Object-local propagation of inheritable filesystem grants.
 
 use super::super::acl::*;
+use super::super::capabilities::*;
 use super::super::*;
-use super::dacl::{reopen_for_write, stored_dacl_covers_grant};
-use super::walk::walk_tree_objects_impl;
+use super::dacl::{reopen_for_write, stored_dacl_covers_collapsed_grant, stored_dacl_covers_grant};
+use super::walk::{collapsed_object_access_mask, walk_tree_objects_impl};
 use super::{acl_object_identity, file_is_non_reparse_directory};
 
 /// Copy an inheritable grant onto every propagation-reachable descendant
@@ -160,7 +161,16 @@ pub(in crate::warden::windows_profile) fn propagate_grant_object_local(
                 path.display()
             ));
         }
-        let covered = stored_dacl_covers_grant(&current, sid, access_mask, true, is_dir)?;
+        let object_access_mask = if reject_protected {
+            collapsed_object_access_mask(path, is_dir, access_mask)
+        } else {
+            access_mask
+        };
+        let covered = if reject_protected {
+            stored_dacl_covers_collapsed_grant(&current, sid, object_access_mask, is_dir)?
+        } else {
+            stored_dacl_covers_grant(&current, sid, object_access_mask, true, is_dir)?
+        };
 
         if covered {
             return Ok(true);
@@ -169,40 +179,45 @@ pub(in crate::warden::windows_profile) fn propagate_grant_object_local(
         if is_dir {
             flags |= (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE).0 as u8;
         }
-        // Merge with what pre-existing simple inherited copies already
-        // carry rather than discarding their rights: a propagated copy
-        // rewritten with fewer rights than an earlier grant installed
-        // would silently narrow coverage. Explicit ACEs for this SID —
-        // which only this profile can have written — are left untouched;
-        // only the simple inherited copies being superseded are replaced.
-        let mut merged_mask = access_mask;
-        let validated = validate_acl(current.dacl)?;
-        for index in 0..validated.count() {
-            let existing_ace = validated.ace(index)?;
-            if !ace_names_sid(existing_ace, sid) {
-                continue;
+        // Extending a grant must not move an older allow ACE across an
+        // intervening deny: Windows evaluates this non-canonical order in
+        // order, so folding the old rights into one ACE appended at the tail
+        // could widen access that the deny previously took away. Keep every
+        // pre-existing ACE in place and append exactly the requested grant;
+        // repeated copies are removed together by revoke because they all
+        // belong to this profile SID.
+        let aces = if reject_protected && is_dir {
+            let read_mask = object_access_mask & !GENERIC_EXECUTE & !FILE_TRAVERSE;
+            let execute_mask = object_access_mask & (GENERIC_EXECUTE | FILE_TRAVERSE);
+            let mut aces = Vec::new();
+            if read_mask != 0 {
+                aces.push(access_allowed_ace_bytes(sid, read_mask, flags)?);
             }
-            // SAFETY: ace_names_sid accepted the simple layout.
-            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-            let (existing_flags, existing_mask) = unsafe {
-                let header = existing_ace.as_ptr() as *const ACE_HEADER;
-                let allowed = existing_ace.as_ptr() as *const ACCESS_ALLOWED_ACE;
-                (
-                    (*header).AceFlags,
-                    std::ptr::addr_of!((*allowed).Mask).read_unaligned(),
-                )
+            if execute_mask != 0 {
+                aces.push(access_allowed_ace_bytes(
+                    sid,
+                    execute_mask,
+                    flags & !(OBJECT_INHERIT_ACE.0 as u8),
+                )?);
+            }
+            aces
+        } else {
+            vec![access_allowed_ace_bytes(sid, object_access_mask, flags)?]
+        };
+        let mut acl: Option<Vec<usize>> = None;
+        for ace in &aces {
+            let source = match acl.as_mut() {
+                Some(copy) => copy.as_mut_ptr() as *mut ACL,
+                None => current.dacl,
             };
-            // Only a copy whose inheritance scope already matches the copy
-            // being written can be merged without widening rights. An
-            // effective-only inherited ACE (or one with partial/stopped
-            // propagation) remains preserved in the DACL, but its rights are
-            // not folded into the replacement's inheritable mask.
-            if ace_has_required_inheritance(existing_flags, is_dir) {
-                merged_mask |= existing_mask;
-            }
+            acl = Some(ordered_acl_copy_inherited_only(
+                source,
+                None,
+                Some(ace),
+                is_dir,
+            )?);
         }
-        let ace = access_allowed_ace_bytes(sid, merged_mask, flags)?;
-        let mut acl = ordered_acl_copy_inherited_only(current.dacl, Some(sid), Some(&ace), is_dir)?;
+        let mut acl = acl.expect("every propagated grant writes at least one ACE");
         write_object_dacl(write_handle, acl.as_mut_ptr() as *mut ACL, current.state)
             .map_err(|e| format!("write inheritable copy {}: {e}", path.display()))?;
         Ok(true)

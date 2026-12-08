@@ -8,13 +8,16 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 /// Platform identity of a filesystem object — `(st_dev, st_ino)` on
-/// unix, `(volume serial, file index)` on Windows. Two opens naming
-/// the same object agree on it; an entry renamed away and recreated
+/// unix, `(volume serial, opaque 128-bit file id)` on Windows. Two opens
+/// naming the same object agree on it; an entry renamed away and recreated
 /// (or swapped for a link target) does not, which is what makes the
 /// pin usable as a replace-detector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileIdentity {
     pub device: u64,
+    #[cfg(windows)]
+    pub index: u128,
+    #[cfg(not(windows))]
     pub index: u64,
 }
 
@@ -51,17 +54,23 @@ pub fn file_identity(file: &fs::File) -> io::Result<FileIdentity> {
         use std::os::windows::io::AsRawHandle;
         use windows::Win32::Foundation::HANDLE;
         use windows::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+            FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
         };
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        let mut info = FILE_ID_INFO::default();
+        // SAFETY: `info` is a live, correctly-sized FILE_ID_INFO out-buffer.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe {
-            GetFileInformationByHandle(HANDLE(file.as_raw_handle() as _), &mut info)
-                .map_err(|e| io::Error::other(format!("GetFileInformationByHandle: {e}")))?;
+            GetFileInformationByHandleEx(
+                HANDLE(file.as_raw_handle() as _),
+                FileIdInfo,
+                (&mut info as *mut FILE_ID_INFO).cast(),
+                size_of::<FILE_ID_INFO>() as u32,
+            )
+            .map_err(|e| io::Error::other(format!("GetFileInformationByHandleEx: {e}")))?;
         }
         Ok(FileIdentity {
-            device: u64::from(info.dwVolumeSerialNumber),
-            index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+            device: info.VolumeSerialNumber,
+            index: u128::from_le_bytes(info.FileId.Identifier),
         })
     }
     #[cfg(not(any(unix, windows)))]

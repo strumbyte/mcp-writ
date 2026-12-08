@@ -196,8 +196,11 @@ fn inherited_copy_removal_matches_the_merged_inheritance_scope() {
     )
     .unwrap();
     let shapes = sid_ace_shapes(&copy, sid.as_psid());
-    assert_eq!(shapes.len(), 1, "scope-matched inherited ACE was preserved");
-    assert_eq!(shapes[0].0, recursive_flags);
+    assert_eq!(
+        shapes.as_slice(),
+        [(recursive_flags, GENERIC_READ)],
+        "exactly one scope-matched inherited ACE remains, with the replacement mask"
+    );
 }
 
 /// Disabling inheritance by copying leaves a protected DACL whose ACEs

@@ -209,7 +209,8 @@ pub(in crate::warden::windows_profile) fn verify_tree_access(
     root_dir: &std::fs::File,
     required_access: u32,
 ) -> Result<(), String> {
-    let opened = root_dir.try_clone();
+    let root = crate::fspriv::real_path_of(root_dir).map_err(|e| e.to_string())?;
+    let opened = open_verification_directory_with_access(&root, required_access);
     walk_tree_objects_impl_with_root_open(root_file, opened, required_access, |_, _| Ok(true))
 }
 
@@ -230,6 +231,14 @@ pub(crate) fn requires_execute_for_native_image(path: &Path) -> bool {
                 || ext.eq_ignore_ascii_case("node")
                 || ext.eq_ignore_ascii_case("ocx")
         })
+}
+
+pub(super) fn collapsed_object_access_mask(path: &Path, is_dir: bool, access_mask: u32) -> u32 {
+    if is_dir || requires_execute_for_native_image(path) {
+        access_mask
+    } else {
+        access_mask & !GENERIC_EXECUTE & !FILE_TRAVERSE
+    }
 }
 
 /// Shared handle-relative tree walk. `visit` returns whether a directory
@@ -313,11 +322,8 @@ fn walk_tree_objects_impl_with_root_open_completion(
         // Directory access includes traversal. A read-only discovery data
         // file does not: its exact grant form never requires FILE_EXECUTE,
         // and a collapsed tree must not become stricter than the scan it replaces.
-        let object_required_access = if md.is_dir() || requires_execute_for_native_image(&path) {
-            required_access
-        } else {
-            required_access & !GENERIC_EXECUTE & !FILE_TRAVERSE
-        };
+        let object_required_access =
+            collapsed_object_access_mask(&path, md.is_dir(), required_access);
         let file = if object_required_access == 0 {
             probe
         } else {

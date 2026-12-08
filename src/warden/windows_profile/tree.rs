@@ -19,9 +19,12 @@ pub(super) use propagate::propagate_grant_object_local;
 #[cfg(test)]
 pub(super) use revoke::{recursive_revoke_sweep_count, reset_recursive_revoke_sweep_count};
 pub(super) use revoke::{repair_protected_retained_aces, revoke_granted_aces};
-#[cfg(test)]
-pub(super) use verify::verify_propagated_revoke;
 pub(super) use verify::verify_propagated_revoke_with_coverage;
+#[cfg(test)]
+pub(super) use verify::{
+    reset_verify_directory_visit_count, verify_directory_visit_count, verify_propagated_revoke,
+    verify_propagated_revoke_with_after_root_pass_for_test,
+};
 pub(crate) use walk::requires_execute_for_native_image;
 pub(super) use walk::{open_verification_directory_with_access, verify_tree_access};
 
@@ -81,17 +84,4 @@ fn pin_inside_root(root: &Path, obj: &PropagatedObject) -> bool {
         return false;
     };
     pin.starts_with(root)
-}
-
-fn pin_coverage_is_current(grant: &GrantedObject, obj: &PropagatedObject) -> bool {
-    // Coverage only proves the subtree state at the instant that walk
-    // finished. While the pin remains beneath the grant root, the later
-    // root verification walk still sees any object moved into it. Once the
-    // pin itself has moved outside that root it needs its own pass: a file
-    // moved into the directory after the earlier enumeration cannot be
-    // found through the root anymore.
-    let Ok(root) = crate::fspriv::real_path_of(&grant.file) else {
-        return false;
-    };
-    pin_inside_root(&root, obj)
 }

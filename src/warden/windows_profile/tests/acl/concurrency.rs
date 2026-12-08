@@ -223,6 +223,7 @@ fn test_overlapping_tree_concurrent_grants_retain_both_sids() {
     let (ready_tx, ready_rx) = mpsc::channel();
     let (release_parent_tx, release_parent_rx) = mpsc::channel::<()>();
     let (release_child_tx, release_child_rx) = mpsc::channel::<()>();
+    let acl_checkpoint = AclGrantCheckpoint::install();
 
     let spawn_worker = {
         let barrier = barrier.clone();
@@ -275,13 +276,24 @@ fn test_overlapping_tree_concurrent_grants_retain_both_sids() {
     );
     drop(ready_tx);
 
+    // The profile-creation barrier alone only starts the workers together;
+    // it does not prove they overlap at the protected ACL mutation boundary.
+    // The first grant waits after acquiring the mutex until the second worker
+    // has reached its lock attempt, so a missing mutex would let the second
+    // enter the read/modify/write phase rather than remain blocked.
+    let acl_overlap_synchronized = acl_checkpoint.wait_for_overlap(Duration::from_secs(10));
+    acl_checkpoint.release();
+
     let mut results = Vec::new();
+    let mut receive_error = None;
     for _ in 0..2 {
-        results.push(
-            ready_rx
-                .recv_timeout(Duration::from_secs(15))
-                .expect("overlap worker did not report"),
-        );
+        match ready_rx.recv_timeout(Duration::from_secs(15)) {
+            Ok(result) => results.push(result),
+            Err(error) => {
+                receive_error = Some(error);
+                break;
+            }
+        }
     }
     let mut parent_sid = None;
     let mut child_sid = None;
@@ -307,6 +319,14 @@ fn test_overlapping_tree_concurrent_grants_retain_both_sids() {
     parent_worker.join().expect("parent worker panicked");
     child_worker.join().expect("child worker panicked");
 
+    assert!(
+        acl_overlap_synchronized,
+        "workers did not overlap at the ACL mutation lock boundary"
+    );
+    assert!(
+        receive_error.is_none(),
+        "overlap worker did not report: {receive_error:?}"
+    );
     assert!(
         errors.is_empty(),
         "overlap grants failed: {}",

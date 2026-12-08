@@ -7,6 +7,16 @@ use super::super::*;
 use super::support::*;
 use crate::policy::default_policy;
 
+fn remove_container_ace_object_local(path: &std::path::Path, sid: PSID) {
+    let object = open_acl_object(path, true, true).unwrap();
+    let handle = HANDLE(object.as_raw_handle() as _);
+    let stored = read_stored_dacl(handle).unwrap();
+    let mut removed = ordered_acl_copy(stored.dacl, Some(sid), None).unwrap();
+    write_object_dacl(handle, removed.as_mut_ptr() as *mut ACL, stored.state).unwrap();
+    let verified = read_stored_dacl(handle).unwrap();
+    assert!(!stored_dacl_names_sid(&verified, sid).unwrap());
+}
+
 #[test]
 fn discovery_checks_existing_permissions_before_resuming_workload() {
     let parent = tempfile::tempdir().unwrap();
@@ -251,15 +261,15 @@ fn moved_evidence_boundary_is_cleaned_without_a_free_pin_slot() {
 #[test]
 fn clean_write_dac_denied_evidence_parent_does_not_block_dirty_child_cleanup() {
     let fixture = tempfile::tempdir().unwrap();
-    let base = fixture.path().canonicalize().unwrap();
-    let root = base.join("root");
-    std::fs::create_dir(&root).unwrap();
+    let root = fixture.path().canonicalize().unwrap();
     crate::testutil::set_dacl_from_sddl(&root, "D:P(A;OICI;FA;;;WD)");
     let mut sandbox = AppContainerSandbox::new("clean-boundary-write-dac").unwrap();
     let sid = owned_sid_bytes(sandbox.container_sid);
     sandbox.grant_path(&root, true).unwrap();
 
-    let protected = root.join("protected");
+    let shield = root.join("shield");
+    std::fs::create_dir(&shield).unwrap();
+    let protected = shield.join("protected");
     std::fs::create_dir(&protected).unwrap();
     let child = protected.join("child.txt");
     std::fs::write(&child, b"fixture").unwrap();
@@ -282,8 +292,12 @@ fn clean_write_dac_denied_evidence_parent_does_not_block_dirty_child_cleanup() {
     // The protected parent is already clean but refuses WRITE_DAC. Its dirty
     // child still carries the profile ACE and retains enough host access for
     // the object-local repair to remove it.
-    crate::testutil::set_dacl_from_sddl(&protected, "D:P(D;;WD;;;WD)(A;;FA;;;WD)");
+    crate::testutil::set_dacl_from_sddl(&protected, "D:P(D;;WD;;;OW)(A;;FA;;;WD)");
     assert!(!acl_has_sid_bytes(&protected, &sid));
+    // The unevidenced shield is protected and clean, so the ordinary root
+    // sweep cannot reach the evidenced parent behind it.
+    crate::testutil::set_dacl_from_sddl(&shield, "D:P(A;OICI;FA;;;WD)");
+    assert!(!acl_has_sid_bytes(&shield, &sid));
     // Keep the child dirty even though cleaning its protected parent may
     // update automatic inheritance underneath it: this explicit object-local
     // ACE is the state evidence-boundary recovery must repair.
@@ -307,6 +321,29 @@ fn clean_write_dac_denied_evidence_parent_does_not_block_dirty_child_cleanup() {
     sandbox.granted_objects[0]
         .propagation_evidence
         .insert(identity);
+
+    // Identity reopen must still find the protected parent behind the
+    // unevidenced shield, while its DACL must refuse the writable reopen that
+    // would otherwise make it an ordinary adopted pin; the dirty child is
+    // then reachable only through the clean-parent sweep fallback.
+    let readonly_access = 0x0002_0000 | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY;
+    let readonly = super::super::recovery::open_propagated_identity(
+        &sandbox.granted_objects[0],
+        identity,
+        readonly_access,
+    )
+    .expect("read-only identity reopen must succeed");
+    assert!(readonly.is_some());
+    let write_access = 0x0004_0000 | 0x0002_0000 | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY;
+    assert!(
+        super::super::recovery::open_propagated_identity(
+            &sandbox.granted_objects[0],
+            identity,
+            write_access,
+        )
+        .is_err(),
+        "the clean protected parent must refuse WRITE_DAC"
+    );
 
     revoke_objects(&mut sandbox.granted_objects, sandbox.container_sid, 250)
         .expect("a clean parent without WRITE_DAC must not block child cleanup");
@@ -332,6 +369,31 @@ fn carved_file_rejects_a_same_path_replacement() {
     let err = sandbox
         .grant_carved_file(&path, true)
         .expect_err("a replaced carved leaf must not receive the scan's ACE");
+    assert!(
+        err.to_string().contains("object changed since discovery"),
+        "{err}"
+    );
+}
+
+#[test]
+fn policy_read_write_rejects_a_scanned_file_replacement() {
+    let fixture = tempfile::tempdir().unwrap();
+    let path = fixture.path().join("data.json");
+    std::fs::write(&path, b"original").unwrap();
+    let identity = {
+        let file = std::fs::File::open(&path).unwrap();
+        crate::fspriv::file_identity(&file).unwrap()
+    };
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, b"replacement").unwrap();
+
+    let mut sandbox = AppContainerSandbox::new("policy-scan-identity").unwrap();
+    let mut file_identities = std::collections::HashMap::new();
+    file_identities.insert(path.clone(), identity);
+    sandbox.set_scan_identities(Default::default(), file_identities, Default::default());
+    let err = sandbox
+        .grant_path(&path, false)
+        .expect_err("a replacement must not receive write access intended for the scanned file");
     assert!(
         err.to_string().contains("object changed since discovery"),
         "{err}"
@@ -518,6 +580,154 @@ fn read_only_runtime_image_requires_execute_before_resume() {
         error.to_string().contains("read-only-target.exe"),
         "verifier failure must name the read-only executable target: {error}"
     );
+}
+
+#[test]
+fn nested_evidence_verification_scans_each_boundary_on_a_clean_tree() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let mut sandbox = AppContainerSandbox::new("verify-nested-evidence").unwrap();
+    let sid = owned_sid_bytes(sandbox.container_sid);
+    sandbox.grant_path(&root, true).unwrap();
+
+    const DEPTH: usize = 8;
+    let mut dirs = Vec::new();
+    let mut parent = root.clone();
+    for index in 0..DEPTH {
+        let dir = parent.join(format!("evidence-{index}"));
+        std::fs::create_dir(&dir).unwrap();
+        dirs.push(dir.clone());
+        parent = dir;
+    }
+    for dir in &dirs {
+        let object = open_acl_object(dir, true, true).unwrap();
+        let identity = acl_object_identity(&object).unwrap();
+        let handle = HANDLE(object.as_raw_handle() as _);
+        let stored = read_stored_dacl(handle).unwrap();
+        let mut copied = ordered_acl_copy(stored.dacl, None, None).unwrap();
+        write_object_dacl(
+            handle,
+            copied.as_mut_ptr() as *mut ACL,
+            DaclState {
+                protected: true,
+                auto_inherited: false,
+            },
+        )
+        .unwrap();
+        let stored = read_stored_dacl(handle).unwrap();
+        let mut removed = ordered_acl_copy(stored.dacl, Some(sandbox.container_sid), None).unwrap();
+        write_object_dacl(handle, removed.as_mut_ptr() as *mut ACL, stored.state).unwrap();
+        sandbox.granted_objects[0]
+            .propagation_evidence
+            .insert(identity);
+        assert!(!acl_has_sid_bytes(dir, &sid));
+    }
+
+    reset_verify_directory_visit_count();
+    verify_propagated_revoke(&sandbox.granted_objects[0], sandbox.container_sid).unwrap();
+    let visits = verify_directory_visit_count();
+    let expected = (DEPTH + 1) + (1..=DEPTH).sum::<usize>();
+    assert_eq!(
+        visits, expected,
+        "each nested evidence boundary must receive its own verification scan"
+    );
+    sandbox.revoke_filesystem_grants().unwrap();
+}
+
+#[test]
+fn verifier_rechecks_a_pin_when_a_dirty_file_moves_in_between_passes() {
+    let fixture = tempfile::tempdir().unwrap();
+    let base = fixture.path().canonicalize().unwrap();
+    let root = base.join("root");
+    let dir_a = root.join("a");
+    let dir_b = root.join("b");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&dir_a).unwrap();
+    std::fs::create_dir(&dir_b).unwrap();
+    let mut sandbox = AppContainerSandbox::new("verify-move-between-passes").unwrap();
+    let sid = owned_sid_bytes(sandbox.container_sid);
+    sandbox.grant_path(&root, true).unwrap();
+
+    let dirty = dir_b.join("dirty.txt");
+    std::fs::write(&dirty, b"dirty").unwrap();
+    assert!(acl_has_sid_bytes(&dirty, &sid));
+    let moved_b = base.join("b-out");
+    std::fs::rename(&dir_b, &moved_b).unwrap();
+    remove_container_ace_object_local(&root, sandbox.container_sid);
+    remove_container_ace_object_local(&dir_a, sandbox.container_sid);
+    remove_container_ace_object_local(&moved_b, sandbox.container_sid);
+    let moved_dirty = moved_b.join("dirty.txt");
+    assert!(acl_has_sid_bytes(&moved_dirty, &sid));
+    let target = dir_a.join("dirty.txt");
+    let result = verify_propagated_revoke_with_after_root_pass_for_test(
+        &sandbox.granted_objects[0],
+        sandbox.container_sid,
+        || std::fs::rename(&moved_dirty, &target).unwrap(),
+    );
+    assert!(
+        result.is_err(),
+        "verification must detect the ACE moved into a previously covered directory"
+    );
+    sandbox.revoke_filesystem_grants().unwrap();
+}
+
+#[test]
+fn verifier_evidence_scan_detects_dirty_file_moved_after_root_pass() {
+    let fixture = tempfile::tempdir().unwrap();
+    let base = fixture.path().canonicalize().unwrap();
+    let root = base.join("root");
+    let holder = root.join("holder");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&holder).unwrap();
+    let mut sandbox = AppContainerSandbox::new("verify-evidence-move").unwrap();
+    let sid = owned_sid_bytes(sandbox.container_sid);
+    sandbox.grant_path(&root, true).unwrap();
+
+    let evidence = root.join("evidence");
+    std::fs::create_dir(&evidence).unwrap();
+    let dirty = holder.join("dirty.txt");
+    std::fs::write(&dirty, b"dirty").unwrap();
+    assert!(acl_has_sid_bytes(&dirty, &sid));
+    let evidence_identity = {
+        let object = open_acl_object(&evidence, true, true).unwrap();
+        let identity = acl_object_identity(&object).unwrap();
+        let handle = HANDLE(object.as_raw_handle() as _);
+        let stored = read_stored_dacl(handle).unwrap();
+        let mut copied = ordered_acl_copy(stored.dacl, None, None).unwrap();
+        write_object_dacl(
+            handle,
+            copied.as_mut_ptr() as *mut ACL,
+            DaclState {
+                protected: true,
+                auto_inherited: false,
+            },
+        )
+        .unwrap();
+        identity
+    };
+    remove_container_ace_object_local(&evidence, sandbox.container_sid);
+    sandbox.granted_objects[0]
+        .propagation_evidence
+        .insert(evidence_identity);
+
+    let moved_holder = base.join("holder-out");
+    std::fs::rename(&holder, &moved_holder).unwrap();
+    remove_container_ace_object_local(&root, sandbox.container_sid);
+    remove_container_ace_object_local(&moved_holder, sandbox.container_sid);
+    let moved_dirty = moved_holder.join("dirty.txt");
+    assert!(acl_has_sid_bytes(&moved_dirty, &sid));
+    assert!(!acl_has_sid_bytes(&evidence, &sid));
+    let target = evidence.join("dirty.txt");
+    let result = verify_propagated_revoke_with_after_root_pass_for_test(
+        &sandbox.granted_objects[0],
+        sandbox.container_sid,
+        || std::fs::rename(&moved_dirty, &target).unwrap(),
+    );
+    assert!(
+        result.is_err(),
+        "the separate evidence-root scan must detect the moved dirty file"
+    );
+    sandbox.revoke_filesystem_grants().unwrap();
 }
 
 #[test]
