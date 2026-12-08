@@ -114,7 +114,11 @@ pub struct AppContainerSandbox {
     collapsed_access: Vec<CollapsedAccess>,
     collapsed_access_results: Vec<Option<Result<(), String>>>,
     collapsed_scan_identities: std::collections::HashMap<PathBuf, crate::fspriv::FileIdentity>,
+    file_scan_identities: std::collections::HashMap<PathBuf, crate::fspriv::FileIdentity>,
+    directory_scan_identities: std::collections::HashMap<PathBuf, crate::fspriv::FileIdentity>,
     collapsed_identity_validation: bool,
+    carved_identity_validation: bool,
+    directory_identity_validation: bool,
     runtime_image: Option<std::fs::File>,
     /// Maintained subtotal of descendant pins across `granted_objects` —
     /// kept constant-time because large collapsed trees make a full scan of

@@ -194,6 +194,178 @@ fn compacted_evidence_identity_reopens_a_moved_protected_subtree() {
 }
 
 #[test]
+fn moved_evidence_boundary_is_cleaned_without_a_free_pin_slot() {
+    let fixture = tempfile::tempdir().unwrap();
+    let base = fixture.path().canonicalize().unwrap();
+    let root = base.join("root");
+    std::fs::create_dir(&root).unwrap();
+    let mut sandbox = AppContainerSandbox::new("moved-zero-pin-cleanup").unwrap();
+    let sid = owned_sid_bytes(sandbox.container_sid);
+    sandbox.grant_path(&root, true).unwrap();
+
+    let protected = root.join("protected");
+    std::fs::create_dir(&protected).unwrap();
+    let child = protected.join("child.txt");
+    std::fs::write(&child, b"fixture").unwrap();
+    assert!(acl_has_sid_bytes(&child, &sid));
+    let identity = {
+        let object = open_acl_object(&protected, true, true).unwrap();
+        let identity = acl_object_identity(&object).unwrap();
+        let handle = HANDLE(object.as_raw_handle() as _);
+        let stored = read_stored_dacl(handle).unwrap();
+        let mut copied = ordered_acl_copy(stored.dacl, None, None).unwrap();
+        write_object_dacl(
+            handle,
+            copied.as_mut_ptr() as *mut ACL,
+            DaclState {
+                protected: true,
+                auto_inherited: false,
+            },
+        )
+        .unwrap();
+        let stored = read_stored_dacl(handle).unwrap();
+        let mut removed = ordered_acl_copy(stored.dacl, Some(sandbox.container_sid), None).unwrap();
+        write_object_dacl(handle, removed.as_mut_ptr() as *mut ACL, stored.state).unwrap();
+        identity
+    };
+    sandbox.granted_objects[0]
+        .propagation_evidence
+        .insert(identity);
+
+    let moved = base.join("moved-protected");
+    std::fs::rename(&protected, &moved).unwrap();
+    let moved_child = moved.join("child.txt");
+    // One grant root already consumes the final retained-resource unit, so
+    // adoption cannot pin the moved boundary. Teardown must still clean it
+    // through identity reopen plus scan-handle object-local writes.
+    revoke_objects_with_resource_overhead(
+        &mut sandbox.granted_objects,
+        sandbox.container_sid,
+        250,
+        MAX_RETAINED_GRANT_RESOURCES - 1,
+    )
+    .unwrap();
+    assert!(!acl_has_sid_bytes(&moved_child, &sid));
+}
+
+#[test]
+fn clean_write_dac_denied_evidence_parent_does_not_block_dirty_child_cleanup() {
+    let fixture = tempfile::tempdir().unwrap();
+    let base = fixture.path().canonicalize().unwrap();
+    let root = base.join("root");
+    std::fs::create_dir(&root).unwrap();
+    crate::testutil::set_dacl_from_sddl(&root, "D:P(A;OICI;FA;;;WD)");
+    let mut sandbox = AppContainerSandbox::new("clean-boundary-write-dac").unwrap();
+    let sid = owned_sid_bytes(sandbox.container_sid);
+    sandbox.grant_path(&root, true).unwrap();
+
+    let protected = root.join("protected");
+    std::fs::create_dir(&protected).unwrap();
+    let child = protected.join("child.txt");
+    std::fs::write(&child, b"fixture").unwrap();
+    assert!(acl_has_sid_bytes(&child, &sid));
+    let child_check = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const READ_CONTROL_ACCESS: u32 = 0x0002_0000;
+        const FILE_READ_ATTRIBUTES_ACCESS: u32 = 0x0000_0080;
+        std::fs::OpenOptions::new()
+            .access_mode(READ_CONTROL_ACCESS | FILE_READ_ATTRIBUTES_ACCESS)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(&child)
+            .unwrap()
+    };
+    let identity = {
+        let object = open_acl_object(&protected, true, true).unwrap();
+        acl_object_identity(&object).unwrap()
+    };
+    let child_write = open_acl_object(&child, true, true).unwrap();
+    // The protected parent is already clean but refuses WRITE_DAC. Its dirty
+    // child still carries the profile ACE and retains enough host access for
+    // the object-local repair to remove it.
+    crate::testutil::set_dacl_from_sddl(&protected, "D:P(D;;WD;;;WD)(A;;FA;;;WD)");
+    assert!(!acl_has_sid_bytes(&protected, &sid));
+    // Keep the child dirty even though cleaning its protected parent may
+    // update automatic inheritance underneath it: this explicit object-local
+    // ACE is the state evidence-boundary recovery must repair.
+    let stored = read_stored_dacl(HANDLE(child_write.as_raw_handle() as _)).unwrap();
+    let world = OwnedSid::from_well_known(windows::Win32::Security::WinWorldSid).unwrap();
+    let host_mask = 0x001F_01FF;
+    let host_ace = access_allowed_ace_bytes(world.as_psid(), host_mask, 0).unwrap();
+    let with_host = ordered_acl_copy(stored.dacl, None, Some(&host_ace)).unwrap();
+    let child_ace = access_allowed_ace_bytes(sandbox.container_sid, GENERIC_READ, 0).unwrap();
+    let mut copied =
+        ordered_acl_copy(with_host.as_ptr() as *mut ACL, None, Some(&child_ace)).unwrap();
+    let mut child_state = stored.state;
+    child_state.protected = true;
+    write_object_dacl(
+        HANDLE(child_write.as_raw_handle() as _),
+        copied.as_mut_ptr() as *mut ACL,
+        child_state,
+    )
+    .unwrap();
+    assert!(acl_handle_has_sid_bytes(&child_check, &sid));
+    sandbox.granted_objects[0]
+        .propagation_evidence
+        .insert(identity);
+
+    revoke_objects(&mut sandbox.granted_objects, sandbox.container_sid, 250)
+        .expect("a clean parent without WRITE_DAC must not block child cleanup");
+    assert!(!acl_handle_has_sid_bytes(&child_check, &sid));
+}
+
+#[test]
+fn carved_file_rejects_a_same_path_replacement() {
+    let fixture = tempfile::tempdir().unwrap();
+    let path = fixture.path().join("payload.dll");
+    std::fs::write(&path, b"original").unwrap();
+    let identity = {
+        let file = std::fs::File::open(&path).unwrap();
+        crate::fspriv::file_identity(&file).unwrap()
+    };
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, b"replacement").unwrap();
+
+    let mut sandbox = AppContainerSandbox::new("carved-identity-reject").unwrap();
+    let mut file_identities = std::collections::HashMap::new();
+    file_identities.insert(path.clone(), identity);
+    sandbox.set_scan_identities(Default::default(), file_identities, Default::default());
+    let err = sandbox
+        .grant_carved_file(&path, true)
+        .expect_err("a replaced carved leaf must not receive the scan's ACE");
+    assert!(
+        err.to_string().contains("object changed since discovery"),
+        "{err}"
+    );
+}
+
+#[test]
+fn carved_file_existing_access_fallback_rejects_a_same_path_replacement() {
+    let fixture = tempfile::tempdir().unwrap();
+    let path = fixture.path().join("payload.txt");
+    std::fs::write(&path, b"original").unwrap();
+    crate::testutil::set_dacl_from_sddl(&path, "D:P(D;;WD;;;OW)(A;;FA;;;WD)");
+    let identity = {
+        let file = std::fs::File::open(&path).unwrap();
+        crate::fspriv::file_identity(&file).unwrap()
+    };
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, b"replacement").unwrap();
+    crate::testutil::set_dacl_from_sddl(&path, "D:P(D;;WD;;;OW)(A;;FA;;;WD)");
+
+    let mut sandbox = AppContainerSandbox::new("carved-readonly-identity").unwrap();
+    let mut file_identities = std::collections::HashMap::new();
+    file_identities.insert(path.clone(), identity);
+    sandbox.set_scan_identities(Default::default(), file_identities, Default::default());
+    let err = sandbox
+        .grant_carved_file(&path, false)
+        .expect_err("the existing-access fallback must not pin a replacement");
+    assert!(
+        err.to_string().contains("object changed since discovery"),
+        "{err}"
+    );
+}
+
+#[test]
 fn teardown_preserves_unverified_propagation_for_retry() {
     use std::os::windows::fs::OpenOptionsExt;
     let dir = tempfile::tempdir().unwrap();

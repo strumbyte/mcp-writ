@@ -1,0 +1,210 @@
+//! Object-local propagation of inheritable filesystem grants.
+
+use super::super::acl::*;
+use super::super::*;
+use super::dacl::{reopen_for_write, stored_dacl_covers_grant};
+use super::walk::walk_tree_objects_impl;
+use super::{acl_object_identity, file_is_non_reparse_directory};
+
+/// Copy an inheritable grant onto every propagation-reachable descendant
+/// object-locally, appending every NEW object identity to `out` BEFORE the
+/// object's DACL is written. `out` is the root grant's retained-pin vector:
+/// identities already in it are still inspected and updated on every grant,
+/// but are not charged or pinned again when aliases or repeated grants reach
+/// the same object. Windows' own propagation pass (`SetSecurityInfo`) is
+/// deliberately not used: it rewrites unrelated parent-inherited ACEs on
+/// descendants and converts DACL control bits, neither of which a root-only
+/// rollback can restore. The object-local copies preserve every unrelated ACE
+/// and control bit exactly, and the write-capable pins follow each object
+/// across same-volume renames — including moves out of the root, which a
+/// revoke-time tree walk cannot see.
+///
+/// Failure keeps partial progress accountable: pins already appended to `out`
+/// stay valid even when this returns `Err`, so teardown owns every copy the
+/// partial pass wrote. `resource_base` must already account for the pins
+/// initially present in `out`; only newly appended identities count against
+/// the retained-resource bound here.
+///
+/// The scan opens objects read-only first. Every propagation-reachable object
+/// is then upgraded through `ReOpenFile` — including an object whose DACL
+/// already carries sufficient rights — because cleanup must later be able to
+/// remove that ACE without depending on a path reopen. The upgrade binds the
+/// same object; the DACL is reread on the writable handle before any write.
+/// Protected DACLs are inheritance boundaries: with `reject_protected` the
+/// walk fails closed (a collapsed grant promises whole-tree coverage);
+/// otherwise the protected subtree is skipped before any NULL-DACL
+/// inspection, mirroring what Windows propagation would have reached.
+/// Reachable null/absent DACLs always fail: copying into them would replace a
+/// shape revoke cannot restore.
+pub(in crate::warden::windows_profile) fn propagate_grant_object_local(
+    root_file: &std::fs::File,
+    sid: PSID,
+    access_mask: u32,
+    reject_protected: bool,
+    resource_base: usize,
+    out: &mut Vec<PropagatedObject>,
+) -> Result<(), String> {
+    let mut pin_indices: std::collections::HashMap<(u64, u64), usize> = out
+        .iter()
+        .enumerate()
+        .map(|(index, obj)| (obj.identity, index))
+        .collect();
+    let mut added = 0usize;
+    walk_tree_objects_impl(root_file, 0, |path, file| {
+        let handle = HANDLE(file.as_raw_handle() as _);
+        let stored = read_stored_dacl(handle)
+            .map_err(|e| format!("read stored DACL of {}: {e}", path.display()))?;
+        // Protection delimits the subtree before the DACL shape is judged:
+        // propagation cannot reach inside it, so a protected NULL DACL is
+        // skipped rather than rewritten. In collapsed mode every protected
+        // descendant is still a refusal, and a reachable NULL/absent DACL
+        // remains irreversible.
+        if stored.state.protected {
+            if reject_protected {
+                if stored.dacl.is_null() {
+                    let kind = if stored.present { "NULL" } else { "absent" };
+                    return Err(format!(
+                        "{} has a {kind} DACL; an inheritable copy would replace it irreversibly",
+                        path.display()
+                    ));
+                }
+                return Err(format!(
+                    "{} has SE_DACL_PROTECTED; inheritable coverage cannot reach it",
+                    path.display()
+                ));
+            }
+            return Ok(false);
+        }
+        if stored.dacl.is_null() {
+            let kind = if stored.present { "NULL" } else { "absent" };
+            return Err(format!(
+                "{} has a {kind} DACL; an inheritable copy would replace it irreversibly",
+                path.display()
+            ));
+        }
+        let is_dir = file.metadata().map_err(|e| e.to_string())?.is_dir();
+        let recursive_dir = file_is_non_reparse_directory(file)?;
+        let identity = acl_object_identity(file)
+            .ok_or_else(|| format!("identify propagated object {}: failed", path.display()))?;
+
+        // An identity already reached by this grant reuses the WRITE_DAC
+        // handle retained for it; repeating the path reopen would only create
+        // another view of the same object and could miss that the pin is the
+        // object cleanup already owns. Only a new identity is reopened and
+        // pinned, always before the first mutation.
+        let existing_pin = pin_indices.get(&identity).copied();
+        let mut reopened = None;
+        if existing_pin.is_none() {
+            let writable = reopen_for_write(file, path)?;
+            if acl_object_identity(&writable) != Some(identity) {
+                return Err(format!(
+                    "object changed while reopening {} for the inheritable copy",
+                    path.display()
+                ));
+            }
+            // Capacity and the pin come before the write: the object must be
+            // tracked before it is mutated, or a failed pass would leave an
+            // accountable ACE outside teardown's view. Aliases of an already
+            // pinned identity do not consume another retained-resource slot.
+            if resource_base + added + 1 > MAX_RETAINED_GRANT_RESOURCES {
+                return Err(format!(
+                    "propagated descendants exceed the per-launch retained-grant resource bound of {MAX_RETAINED_GRANT_RESOURCES}"
+                ));
+            }
+            let retained = writable
+                .try_clone()
+                .map_err(|e| format!("pin propagated object {}: {e}", path.display()))?;
+            let pin_index = out.len();
+            out.push(PropagatedObject {
+                file: retained,
+                identity,
+                path: path.to_path_buf(),
+                recursive: recursive_dir,
+                complete: false,
+            });
+            pin_indices.insert(identity, pin_index);
+            added += 1;
+            reopened = Some(writable);
+        }
+        let write_handle = match existing_pin {
+            Some(index) => {
+                // A reused pin may be a survivor of an incomplete revoke.
+                // Its old completion bit described only the old ACE; once a
+                // new copy can be written through this handle it must not let
+                // compaction skip that fresh ACE.
+                out[index].complete = false;
+                let pinned_file = &out[index].file;
+                if acl_object_identity(pinned_file) != Some(identity) {
+                    return Err(format!(
+                        "retained pin no longer matches {} for the inheritable copy",
+                        path.display()
+                    ));
+                }
+                HANDLE(pinned_file.as_raw_handle() as _)
+            }
+            None => HANDLE(
+                reopened
+                    .as_ref()
+                    .expect("a new propagated identity was reopened before pinning")
+                    .as_raw_handle() as _,
+            ),
+        };
+        // Whether the handle was retained already or reopened just now, the
+        // DACL compared and rewritten below is always reread on that write
+        // handle after the pin decision.
+        let current = read_stored_dacl(write_handle)
+            .map_err(|e| format!("reread stored DACL of {}: {e}", path.display()))?;
+        if current.dacl.is_null() || current.state.protected {
+            return Err(format!(
+                "{} changed DACL shape while reopening for the inheritable copy",
+                path.display()
+            ));
+        }
+        let covered = stored_dacl_covers_grant(&current, sid, access_mask, true, is_dir)?;
+
+        if covered {
+            return Ok(true);
+        }
+        let mut flags = windows::Win32::Security::INHERITED_ACE.0 as u8;
+        if is_dir {
+            flags |= (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE).0 as u8;
+        }
+        // Merge with what pre-existing simple inherited copies already
+        // carry rather than discarding their rights: a propagated copy
+        // rewritten with fewer rights than an earlier grant installed
+        // would silently narrow coverage. Explicit ACEs for this SID —
+        // which only this profile can have written — are left untouched;
+        // only the simple inherited copies being superseded are replaced.
+        let mut merged_mask = access_mask;
+        let validated = validate_acl(current.dacl)?;
+        for index in 0..validated.count() {
+            let existing_ace = validated.ace(index)?;
+            if !ace_names_sid(existing_ace, sid) {
+                continue;
+            }
+            // SAFETY: ace_names_sid accepted the simple layout.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            let (existing_flags, existing_mask) = unsafe {
+                let header = existing_ace.as_ptr() as *const ACE_HEADER;
+                let allowed = existing_ace.as_ptr() as *const ACCESS_ALLOWED_ACE;
+                (
+                    (*header).AceFlags,
+                    std::ptr::addr_of!((*allowed).Mask).read_unaligned(),
+                )
+            };
+            // Only a copy whose inheritance scope already matches the copy
+            // being written can be merged without widening rights. An
+            // effective-only inherited ACE (or one with partial/stopped
+            // propagation) remains preserved in the DACL, but its rights are
+            // not folded into the replacement's inheritable mask.
+            if ace_has_required_inheritance(existing_flags, is_dir) {
+                merged_mask |= existing_mask;
+            }
+        }
+        let ace = access_allowed_ace_bytes(sid, merged_mask, flags)?;
+        let mut acl = ordered_acl_copy_inherited_only(current.dacl, Some(sid), Some(&ace), is_dir)?;
+        write_object_dacl(write_handle, acl.as_mut_ptr() as *mut ACL, current.state)
+            .map_err(|e| format!("write inheritable copy {}: {e}", path.display()))?;
+        Ok(true)
+    })
+}

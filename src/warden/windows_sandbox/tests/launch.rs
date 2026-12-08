@@ -1,0 +1,553 @@
+//! Launch integration tests for Windows AppContainer sandboxing.
+
+use crate::enforcement::{ControlState, GrantSubject, ProcessGrant};
+use crate::error::WardenError;
+use crate::policy::{Policy, default_policy};
+use crate::warden::SpawnOptions;
+
+use super::super::{WinSpawnError, WinStage, spawn_sandboxed};
+use super::require_appcontainer;
+
+#[test]
+fn test_spawn_sandboxed_with_default_policy() {
+    if !require_appcontainer() {
+        return;
+    }
+    let policy = default_policy();
+    let mut grants = Vec::new();
+    let child = spawn_sandboxed(
+        &policy,
+        None,
+        "cmd.exe",
+        &["/c".to_string(), "echo hello".to_string()],
+        &SpawnOptions::default(),
+        &mut grants,
+    )
+    .map_err(WinSpawnError::into_warden_error)
+    .expect("sandboxed spawn must succeed once the AppContainer probe passed");
+    let status = child.wait().expect("should wait");
+    // Process ran successfully inside the sandbox
+    assert!(status.success());
+}
+
+fn run_write_probe(
+    policy: &Policy,
+    image: &std::path::Path,
+    target: &std::path::Path,
+    mode: &str,
+) -> (String, Vec<ProcessGrant>, super::super::WindowsChild) {
+    use std::io::Read;
+    let mut grants = Vec::new();
+    let mut child = spawn_sandboxed(
+        policy,
+        Some(image),
+        image.to_str().expect("probe image path"),
+        &[
+            mode.into(),
+            target.to_str().expect("probe file path").into(),
+            "checked".into(),
+        ],
+        &SpawnOptions::default(),
+        &mut grants,
+    )
+    .map_err(WinSpawnError::into_warden_error)
+    .expect("spawn write probe");
+    drop(child.stdin.take()); // EOF releases the fixture's write attempt.
+    let mut response = String::new();
+    child
+        .stdout
+        .take()
+        .expect("probe stdout")
+        .read_to_string(&mut response)
+        .expect("read write result");
+    let status = child.wait().expect("wait for write probe");
+    assert!(
+        status.success(),
+        "write probe failed: {status}, stdout={response:?}"
+    );
+    (response, grants, child)
+}
+
+/// The same probe must create the same file when granted, then report
+/// the kernel's access-denied result when launched without the grant.
+#[test]
+fn test_sandbox_blocks_write_outside_allowed() {
+    if !require_appcontainer() {
+        return;
+    }
+
+    let fixture = tempfile::tempdir().expect("create writable fixture");
+    let binaries = tempfile::tempdir().expect("create separate probe directory");
+    let image = binaries.path().join("write_probe.exe");
+    // Reuse the same raw OS error protocol as the Hyper-V descendant probe.
+    crate::testutil::compile_windows_fixture("hyperv/hyperv_probe_server.rs", &image);
+    let target = fixture.path().join("write result.txt");
+    let mut policy = default_policy();
+    policy
+        .fs
+        .read_write
+        .push(fixture.path().to_string_lossy().into_owned());
+    let (response, _, child) = run_write_probe(&policy, &image, &target, "--write-check");
+    assert_eq!(response.trim(), "child_write=ok");
+    drop(child);
+    assert_eq!(std::fs::read(&target).expect("granted write"), b"checked");
+    std::fs::remove_file(&target).expect("reset target for the same create attempt");
+
+    let (response, _, child) = run_write_probe(&default_policy(), &image, &target, "--write-check");
+    assert_eq!(response.trim(), "child_write=denied:5");
+    drop(child);
+    assert!(!target.exists(), "denied create must leave no file");
+}
+
+#[test]
+fn restricted_env_does_not_inherit_sentinel_and_uses_private_tmp() {
+    use std::io::Read;
+
+    if !require_appcontainer() {
+        return;
+    }
+    let _env = crate::warden::env::lock_process_env();
+    let sentinel_key = "MCP_WRIT_R04_SENTINEL";
+    let original_sentinel = std::env::var_os(sentinel_key);
+    struct RestoreEnv(&'static str, Option<std::ffi::OsString>);
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            // Safety: restoration runs while the process-env lock guard is
+            // still alive (drop order), so no concurrent test observes it.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            unsafe {
+                match &self.1 {
+                    Some(value) => std::env::set_var(self.0, value),
+                    None => std::env::remove_var(self.0),
+                }
+            }
+        }
+    }
+    let _restore = RestoreEnv(sentinel_key, original_sentinel);
+    // Safety: test-only process env; unique key unused by product code.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        std::env::set_var(sentinel_key, "inherited");
+    }
+    let fixture = tempfile::Builder::new()
+        .prefix("mcp_writ_r04_tmp_")
+        .tempdir()
+        .expect("isolated env-probe tempdir");
+    let tmp = fixture.path().to_path_buf();
+    let opts = SpawnOptions {
+        restrict_environment: true,
+        allowed_names: Vec::new(),
+        tmpdir: Some(tmp.clone()),
+        ..Default::default()
+    };
+    let policy = default_policy();
+    let mut grants = Vec::new();
+    let mut child = spawn_sandboxed(
+        &policy,
+        None,
+        "cmd.exe",
+        &[
+            // `/v` makes `!VAR!` expand when each command runs, after
+            // `chcp` selects UTF-8 — otherwise cmd's default OEM output
+            // encoding cannot be consumed by `read_to_string` when the
+            // profile path is non-ASCII.
+            "/v".to_string(),
+            "/c".to_string(),
+            format!("chcp 65001>nul& echo SENTINEL=!{sentinel_key}!& echo TEMP=!TEMP!"),
+        ],
+        &opts,
+        &mut grants,
+    )
+    .map_err(WinSpawnError::into_warden_error)
+    .expect("sandboxed spawn must succeed once the probe passed");
+    drop(child.stdin.take());
+    let mut stdout = child.stdout.take().expect("stdout");
+    // `cmd /c` should exit immediately, but a regression in environment
+    // construction or process creation must not leave this test blocked in
+    // an unbounded WaitForSingleObject. Poll with deadlines, kill after the
+    // first timeout, and use a second bounded wait for the reap.
+    let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let wait_result = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if std::time::Instant::now() < wait_deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Ok(None) => {
+                let kill_result = child.kill();
+                let reap_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let reap_result = loop {
+                    match child.try_wait() {
+                        Ok(Some(status)) => break Ok(status),
+                        Ok(None) if std::time::Instant::now() < reap_deadline => {
+                            std::thread::sleep(std::time::Duration::from_millis(25));
+                        }
+                        Ok(None) => {
+                            break Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "the env probe child did not exit after being killed",
+                            ));
+                        }
+                        Err(e) => break Err(e),
+                    }
+                };
+                panic!(
+                    "the env probe child timed out; kill result: {kill_result:?}, reap result: {reap_result:?}"
+                );
+            }
+            Err(e) => break Err(e),
+        }
+    };
+    let status = wait_result.expect("the env probe child must be waitable");
+    assert!(
+        status.success(),
+        "the env probe child must exit successfully before its output is trusted: {status}"
+    );
+    let mut buf = String::new();
+    stdout.read_to_string(&mut buf).expect(
+        "the child's response must be captured — a lost response cannot prove non-inheritance",
+    );
+    let sentinel = buf
+        .lines()
+        .find_map(|line| line.strip_prefix("SENTINEL="))
+        .expect("the env probe must emit a complete SENTINEL= line");
+    assert_ne!(
+        sentinel, "inherited",
+        "restricted env must not inherit sentinel, got {buf:?}"
+    );
+    // Two private-temp outcomes are both correct: our TMP/TEMP
+    // override points at `tmp`, but once LOCALAPPDATA is in the
+    // block (required for AppContainer spawn) CreateProcessW
+    // remaps TMP/TEMP to the container-private `Packages\<name>\
+    // AC\Temp` — a private temp directory managed by the OS.
+    let temp = buf
+        .lines()
+        .find_map(|line| line.strip_prefix("TEMP="))
+        .expect("the env probe must emit a complete TEMP= line");
+    let tmp_s = tmp.to_string_lossy();
+    let exact_tmp = temp.eq_ignore_ascii_case(&tmp_s);
+    let normalized_temp = temp.replace('/', "\\").to_ascii_lowercase();
+    let local_app_data = std::env::var("LOCALAPPDATA")
+        .expect("LOCALAPPDATA must be present for the AppContainer spawn")
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    let package_prefix = format!("{local_app_data}\\packages\\mcp-writ-cmd_exe-");
+    let container_tmp =
+        normalized_temp.ends_with("\\ac\\temp") && normalized_temp.starts_with(&package_prefix);
+    assert!(
+        exact_tmp || container_tmp,
+        "child TEMP must equal the supplied private tmpdir {tmp_s} or be a complete              AppContainer package path ending in AC\\Temp, got TEMP={temp:?} in {buf:?}"
+    );
+    // The sandbox still pins `tmp`; its revoke cannot be verified once the
+    // directory is gone. Finish this child's own sandbox instead of waiting
+    // on the process-wide owner registry: unrelated tests may legitimately
+    // have pending or failed owners. The timeout covers only this child.
+    let (cleanup, child) = crate::warden::cleanup_executor::handle()
+        .block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                tokio::task::spawn_blocking(move || {
+                    let result = child.finish_sandbox();
+                    (result, child)
+                }),
+            )
+            .await
+        })
+        .expect("timed out waiting for this child's sandbox cleanup")
+        .expect("join this child's sandbox cleanup");
+    cleanup.expect("fixture ACL cleanup completes before the temporary tree is removed");
+    drop(child);
+    drop(fixture);
+}
+
+/// A granted path is writable inside the container, and dropping the
+/// sandbox removes its ACEs. A fresh container without the grant must
+/// be denied, and the original DACL must be restored.
+/// Phase 1 is the positive control — without it a DACL write that
+/// never took effect would pass phase 2 vacuously.
+///
+/// The probe executable receives each target as its own argv element, so
+/// whitespace in TEMP is ordinary data rather than cmd-redirection syntax.
+#[test]
+fn acl_grant_allows_write_and_drop_restores_denial() {
+    if !require_appcontainer() {
+        return;
+    }
+    let fixture = tempfile::Builder::new()
+        .prefix("mcp_writ_acl_")
+        .tempdir()
+        .expect("fixture tempdir");
+    let tmp = fixture.path().to_path_buf();
+    std::fs::create_dir_all(&tmp).expect("fixture dir");
+    let nested = tmp.join("nested");
+    std::fs::create_dir_all(&nested).expect("nested fixture dir");
+    let preexisting = nested.join("preexisting.txt");
+    std::fs::write(&preexisting, "seeded").expect("seed preexisting file");
+    let binaries = tempfile::tempdir().expect("separate probe directory");
+    let image = binaries.path().join("write_probe.exe");
+    crate::testutil::compile_windows_fixture("hyperv/hyperv_probe_server.rs", &image);
+    let dacl_text = |path: &std::path::Path| {
+        let out = std::process::Command::new("icacls")
+            .arg(path)
+            .output()
+            .expect("icacls must run on the fixture dir");
+        assert!(
+            out.status.success(),
+            "icacls must read the fixture DACL: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let ace_lines = |output: &str, path: &std::path::Path| {
+        let prefix = path.to_string_lossy().into_owned();
+        output
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim_end();
+                if !line.contains(":(") {
+                    return None;
+                }
+                let ace = line.strip_prefix(prefix.as_str()).unwrap_or(line);
+                Some(ace.trim_start().to_string())
+            })
+            .collect::<Vec<_>>()
+    };
+    let original_dacl = dacl_text(&tmp);
+    let original_preexisting_dacl = dacl_text(&preexisting);
+
+    // Phase 1 — the policy grant makes the fixture dir writable
+    // inside the container (proves the ACE was actually written, not
+    // merely that the API reported success).
+    let probe_granted = tmp.join("granted.txt");
+    let granted_root_dacl: String;
+    let granted_preexisting_dacl: String;
+    {
+        let mut policy = default_policy();
+        policy
+            .fs
+            .read_write
+            .push(tmp.to_string_lossy().into_owned());
+        let (created_response, grants, created_child) =
+            run_write_probe(&policy, &image, &probe_granted, "--write-check");
+        assert_eq!(created_response.trim(), "child_write=ok");
+        let (overwrite_response, _, overwrite_child) =
+            run_write_probe(&policy, &image, &preexisting, "--overwrite-check");
+        assert_eq!(overwrite_response.trim(), "child_write=ok");
+        // Capture the live granted shape before either child owner revokes
+        // its profile ACE. The probe targets were independent argv elements,
+        // so this phase does not depend on whitespace-free shell syntax.
+        granted_root_dacl = dacl_text(&tmp);
+        granted_preexisting_dacl = dacl_text(&preexisting);
+        // The grant must be visible as a verified per-path
+        // entry in the apply record.
+        assert!(grants.iter().any(|g| {
+            matches!(&g.subject, GrantSubject::FsPath { path, .. }
+                if path == &tmp.to_string_lossy())
+                && g.state == ControlState::Verified
+        }));
+        created_child
+            .finish_sandbox()
+            .expect("create probe sandbox cleanup");
+        overwrite_child
+            .finish_sandbox()
+            .expect("overwrite probe sandbox cleanup");
+        drop(created_child);
+        drop(overwrite_child);
+    }
+    assert!(
+        probe_granted.exists(),
+        "write to a granted path must succeed inside the container"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&preexisting)
+            .expect("read preexisting file")
+            .trim_end()
+            .to_string(),
+        "checked",
+        "the recursive grant must reach a pre-existing descendant file"
+    );
+
+    // Phase 2 — same spawn without the grant must be denied again:
+    // the restored DACL no longer carries the container ACE. A spawn
+    // error here cannot prove restore, so it fails the test.
+    let probe_restored = tmp.join("restored.txt");
+    for (target, mode) in [
+        (&probe_restored, "--write-check"),
+        (&preexisting, "--overwrite-check"),
+    ] {
+        let (response, _, child) = run_write_probe(&default_policy(), &image, target, mode);
+        assert_eq!(
+            response.trim(),
+            "child_write=denied:5",
+            "restored DACL must deny the write on {}",
+            target.display()
+        );
+        drop(child);
+    }
+    let leaked = probe_restored.exists();
+    let restored_dacl = dacl_text(&tmp);
+    let restored_preexisting_dacl = dacl_text(&preexisting);
+    let preexisting_after = std::fs::read_to_string(&preexisting)
+        .expect("read preexisting file")
+        .trim_end()
+        .to_string();
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert_eq!(
+        restored_dacl, original_dacl,
+        "dropping the granted sandbox must restore the fixture DACL exactly"
+    );
+    assert!(
+        !leaked,
+        "DACL restore failed — a container without the grant could still write"
+    );
+    assert_eq!(
+        preexisting_after, "checked",
+        "DACL restore left a propagated descendant grant behind"
+    );
+    // The explicit grant is inserted before the first inherited ACE while all
+    // pre-existing ACEs keep their relative order. Identify it as the ACE line
+    // present during the grant but absent from the original DACL.
+    let original_root_lines: std::collections::HashSet<&str> = original_dacl.lines().collect();
+    let added_root_line = granted_root_dacl
+        .lines()
+        .find(|line| line.contains(":(") && !original_root_lines.contains(line))
+        .expect("granted root DACL must contain an added ACE line");
+    let added_pos = granted_root_dacl
+        .find(added_root_line)
+        .expect("added ACE position");
+    // A fixture created under a parent without SE_DACL_AUTO_INHERITED stores
+    // plain copies of the parent's ACEs and validly has no inherited ACE.
+    // When the original DACL does carry inherited ACEs, the grant must keep
+    // exactly those ACEs in their original order.
+    let original_inherited: Vec<String> = ace_lines(&original_dacl, &tmp)
+        .into_iter()
+        .filter(|line| line.contains(":(I)("))
+        .collect();
+    let granted_inherited: Vec<String> = ace_lines(&granted_root_dacl, &tmp)
+        .into_iter()
+        .filter(|line| line.contains(":(I)("))
+        .collect();
+    assert_eq!(
+        granted_inherited, original_inherited,
+        "granted DACL must retain the original inherited ACEs in order: {granted_root_dacl}"
+    );
+    if let Some(first_inherited_pos) = granted_root_dacl.find(":(I)(") {
+        assert!(
+            added_pos < first_inherited_pos,
+            "explicit sandbox ACE must precede inherited ACEs: {granted_root_dacl}"
+        );
+    }
+
+    // Windows inheritance propagation may canonicalize the order of inherited
+    // ACEs on descendants. Exact descendant text equality is therefore too
+    // strong; the security-relevant proof is that every ACE line added during
+    // the first sandbox's grant is absent after that sandbox is dropped. This
+    // cannot be satisfied by denial for the second launch's fresh profile SID.
+    let original_lines: std::collections::HashSet<&str> =
+        original_preexisting_dacl.lines().collect();
+    let added_lines: Vec<&str> = granted_preexisting_dacl
+        .lines()
+        .filter(|line| line.contains(":(I)(") && !original_lines.contains(line))
+        .collect();
+    assert!(
+        !added_lines.is_empty(),
+        "the granted-phase descendant DACL must show newly propagated ACEs"
+    );
+    for line in added_lines {
+        assert!(
+            !restored_preexisting_dacl.contains(line),
+            "propagated ACE from the original profile survived drop: {line}"
+        );
+    }
+}
+
+/// `try_wait` reports a natural exit (with its real exit code) and
+/// `None` while the process still runs — without forcing a kill.
+#[test]
+fn try_wait_reports_running_and_natural_exit() {
+    if !require_appcontainer() {
+        return;
+    }
+    let policy = default_policy();
+    let mut grants = Vec::new();
+    let child = spawn_sandboxed(
+        &policy,
+        None,
+        "cmd.exe",
+        &["/c".to_string(), "exit /b 7".to_string()],
+        &SpawnOptions::default(),
+        &mut grants,
+    )
+    .map_err(WinSpawnError::into_warden_error)
+    .expect("sandboxed spawn must succeed once the probe passed");
+    let mut status = None;
+    for _ in 0..100 {
+        match child.try_wait() {
+            Ok(Some(s)) => {
+                status = Some(s);
+                break;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(e) => panic!("try_wait failed: {e}"),
+        }
+    }
+    assert_eq!(status.and_then(|s| s.code()), Some(7));
+
+    // A `cmd` blocked reading our stdin pipe reports None until it
+    // is killed — deterministic, unlike timer-based sleepers that
+    // die early inside a container without console input.
+    let mut grants = Vec::new();
+    let running = spawn_sandboxed(
+        &policy,
+        None,
+        "cmd.exe",
+        &["/q".to_string()],
+        &SpawnOptions::default(),
+        &mut grants,
+    )
+    .map_err(WinSpawnError::into_warden_error)
+    .expect("second spawn must succeed once the probe passed");
+    assert!(running.try_wait().expect("try_wait").is_none());
+    running.kill().expect("kill");
+    let mut observed = false;
+    for _ in 0..100 {
+        if matches!(running.try_wait(), Ok(Some(_))) {
+            observed = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(observed, "killed child never reported an exit status");
+}
+
+/// The `WardenError` a caller receives keeps the fine-grained
+/// pipeline stage label in its text — the coarse `SandboxStage`
+/// alone would not name the abort site.
+#[test]
+fn into_warden_error_preserves_stage_label() {
+    let err = WinSpawnError {
+        stage: WinStage::Job,
+        source: WardenError::sandbox_setup(
+            crate::error::SandboxStage::Apply,
+            "AssignProcessToJobObject".to_string(),
+        ),
+    };
+    let WardenError::SandboxSetup { detail, .. } = err.into_warden_error() else {
+        panic!("expected SandboxSetup");
+    };
+    assert!(detail.contains("job-assignment"), "{detail}");
+
+    // `ProcessSpawn` has no detail field — the label is folded into
+    // the wrapped io::Error message.
+    let err = WinSpawnError {
+        stage: WinStage::CreateProcess,
+        source: WardenError::ProcessSpawn(std::io::Error::from_raw_os_error(2)),
+    };
+    let warden_err = err.into_warden_error();
+    assert!(
+        warden_err.to_string().contains("create-process"),
+        "{warden_err}"
+    );
+}

@@ -234,7 +234,11 @@ impl AppContainerSandbox {
             collapsed_access: Vec::new(),
             collapsed_access_results: Vec::new(),
             collapsed_scan_identities: std::collections::HashMap::new(),
+            file_scan_identities: std::collections::HashMap::new(),
+            directory_scan_identities: std::collections::HashMap::new(),
             collapsed_identity_validation: false,
+            carved_identity_validation: false,
+            directory_identity_validation: false,
             runtime_image: None,
             propagated_pin_count: 0,
             owned_existing_access_count: 0,
@@ -295,14 +299,20 @@ impl AppContainerSandbox {
 
     /// Install the scan-time identities produced by discovery planning.
     /// Production discovery always supplies them; direct profile tests that
-    /// do not use discovery leave the map empty and keep their standalone
+    /// do not use discovery leave the maps empty and keep their standalone
     /// fixture behavior.
-    pub(in crate::warden) fn set_collapsed_scan_identities(
+    pub(in crate::warden) fn set_scan_identities(
         &mut self,
         identities: std::collections::HashMap<PathBuf, crate::fspriv::FileIdentity>,
+        file_identities: std::collections::HashMap<PathBuf, crate::fspriv::FileIdentity>,
+        directory_identities: std::collections::HashMap<PathBuf, crate::fspriv::FileIdentity>,
     ) {
         self.collapsed_scan_identities = identities;
+        self.file_scan_identities = file_identities;
+        self.directory_scan_identities = directory_identities;
         self.collapsed_identity_validation = true;
+        self.carved_identity_validation = true;
+        self.directory_identity_validation = true;
     }
 
     pub(in crate::warden) fn grant_carved_file(
@@ -463,6 +473,68 @@ impl AppContainerSandbox {
                 ));
             }
         }
+        let identity = acl_object_identity(&file).ok_or_else(|| {
+            WardenError::sandbox_setup(
+                SandboxStage::Apply,
+                format!("GetFileInformationByHandle for '{path_str}' failed"),
+            )
+        })?;
+        if matches!(target, GrantTarget::CollapsedDirectory) && self.collapsed_identity_validation {
+            let Some(expected) = self.collapsed_scan_identities.get(path) else {
+                return Err(WardenError::sandbox_setup(
+                    SandboxStage::Apply,
+                    format!("ACL grant for '{path_str}': collapsed scan identity missing"),
+                ));
+            };
+            let expected = crate::fspriv::FileIdentity {
+                device: expected.device,
+                index: expected.index,
+            };
+            if identity != (expected.device, expected.index) {
+                return Err(WardenError::sandbox_setup(
+                    SandboxStage::Apply,
+                    format!("ACL grant for '{path_str}': object changed since discovery"),
+                ));
+            }
+        }
+        if matches!(target, GrantTarget::CarvedFile { .. }) && self.carved_identity_validation {
+            let simplified = crate::verifier::hash::simplify_verbatim(path.to_path_buf());
+            let expected = self
+                .file_scan_identities
+                .get(path)
+                .or_else(|| self.file_scan_identities.get(&simplified));
+            let Some(expected) = expected else {
+                return Err(WardenError::sandbox_setup(
+                    SandboxStage::Apply,
+                    format!("ACL grant for '{path_str}': exact scan identity missing"),
+                ));
+            };
+            if identity != (expected.device, expected.index) {
+                return Err(WardenError::sandbox_setup(
+                    SandboxStage::Apply,
+                    format!("ACL grant for '{path_str}': object changed since discovery"),
+                ));
+            }
+        }
+        if matches!(target, GrantTarget::ScannedDirectory) && self.directory_identity_validation {
+            let simplified = crate::verifier::hash::simplify_verbatim(path.to_path_buf());
+            let expected = self
+                .directory_scan_identities
+                .get(path)
+                .or_else(|| self.directory_scan_identities.get(&simplified));
+            let Some(expected) = expected else {
+                return Err(WardenError::sandbox_setup(
+                    SandboxStage::Apply,
+                    format!("ACL grant for '{path_str}': scanned directory identity missing"),
+                ));
+            };
+            if identity != (expected.device, expected.index) {
+                return Err(WardenError::sandbox_setup(
+                    SandboxStage::Apply,
+                    format!("ACL grant for '{path_str}': object changed since discovery"),
+                ));
+            }
+        }
         if !writable_acl {
             // The exact discovery targets are object-local: opening that
             // one pinned object with the launch token is a complete
@@ -495,30 +567,6 @@ impl AppContainerSandbox {
                 checked: None,
             });
             return Ok(false);
-        }
-        let identity = acl_object_identity(&file).ok_or_else(|| {
-            WardenError::sandbox_setup(
-                SandboxStage::Apply,
-                format!("GetFileInformationByHandle for '{path_str}' failed"),
-            )
-        })?;
-        if matches!(target, GrantTarget::CollapsedDirectory) && self.collapsed_identity_validation {
-            let Some(expected) = self.collapsed_scan_identities.get(path) else {
-                return Err(WardenError::sandbox_setup(
-                    SandboxStage::Apply,
-                    format!("ACL grant for '{path_str}': collapsed scan identity missing"),
-                ));
-            };
-            let expected = crate::fspriv::FileIdentity {
-                device: expected.device,
-                index: expected.index,
-            };
-            if identity != (expected.device, expected.index) {
-                return Err(WardenError::sandbox_setup(
-                    SandboxStage::Apply,
-                    format!("ACL grant for '{path_str}': object changed since discovery"),
-                ));
-            }
         }
         let target_is_dir = file
             .metadata()

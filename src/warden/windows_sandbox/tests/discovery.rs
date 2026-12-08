@@ -1,0 +1,750 @@
+//! Discovery-grant and recursive-collapse tests for Windows AppContainer launches.
+
+use crate::enforcement::{ControlState, FsAccess, GrantOrigin, GrantSubject};
+use crate::policy::Policy;
+use crate::warden::SpawnOptions;
+
+use super::super::spawn::exact_fallback_grant;
+use super::super::{WinApply, WinStage, grant_intents, spawn_sandboxed};
+use super::require_appcontainer;
+
+fn record_file_identity(scopes: &mut crate::warden::DiscoveryGrants, path: &std::path::Path) {
+    let file = std::fs::File::open(path).expect("open scan-identity file fixture");
+    let identity = crate::fspriv::file_identity(&file).expect("file scan identity");
+    scopes.file_identities.insert(path.to_path_buf(), identity);
+}
+
+fn record_directory_identity(scopes: &mut crate::warden::DiscoveryGrants, path: &std::path::Path) {
+    let (_pinned, identity) =
+        crate::fspriv::open_dir_pinned(path).expect("directory scan identity");
+    scopes
+        .directory_identities
+        .insert(path.to_path_buf(), identity);
+}
+
+#[test]
+fn exact_fallback_acl_write_success_stays_pending_until_token_check() {
+    let path = std::path::PathBuf::from(r"C:\fixture\payload.txt");
+    for aborted in [false, true] {
+        let grant = exact_fallback_grant(&path, false, &Ok(true), aborted);
+        assert_eq!(grant.state, ControlState::Planned, "{grant:?}");
+        let reason = grant.reason.as_deref().unwrap_or_default();
+        assert!(reason.contains("ACL"), "{reason}");
+        assert!(
+            !reason.contains("existing permissions verified"),
+            "{reason}"
+        );
+    }
+    let existing = exact_fallback_grant(&path, false, &Ok(false), false);
+    assert_eq!(existing.state, ControlState::Skipped, "{existing:?}");
+    let failed = exact_fallback_grant(&path, false, &Err("write failed".into()), false);
+    assert_eq!(failed.state, ControlState::Failed, "{failed:?}");
+}
+
+#[test]
+fn discovery_grants_the_scanned_image_for_both_program_spellings() {
+    let cwd = std::env::current_dir().unwrap();
+    let fixture = tempfile::tempdir_in(&cwd).unwrap();
+    let image = fixture.path().join("fixture.exe");
+    std::fs::write(&image, b"fixture").unwrap();
+    let relative = image.strip_prefix(&cwd).unwrap();
+    let canonical = image.canonicalize().unwrap();
+    let mut scopes = crate::warden::DiscoveryGrants::default();
+    scopes.files.insert(canonical.clone());
+    let opts = SpawnOptions {
+        discovery_grants: Some(scopes),
+        ..Default::default()
+    };
+    for program in [Some(relative), None] {
+        let intents = grant_intents(
+            &Policy::default(),
+            program,
+            relative.to_str().unwrap(),
+            &opts,
+        );
+        assert!(intents.iter().any(|(grant, apply)| matches!(
+            &grant.subject,
+            GrantSubject::FsPath {
+                access: FsAccess::Execute,
+                ..
+            }
+        ) && matches!(apply, Some(WinApply::CarvedFile(path)) if path == &canonical)));
+    }
+    let unscanned = SpawnOptions {
+        discovery_grants: Some(Default::default()),
+        ..Default::default()
+    };
+    let intents = grant_intents(&Policy::default(), Some(relative), "", &unscanned);
+    assert!(intents.iter().any(|(_, apply)| matches!(apply, Some(WinApply::GrantPath { path, read_only: true }) if path == relative)));
+}
+
+#[test]
+fn scanned_launch_image_remains_required_when_missing_during_planning() {
+    let fixture = tempfile::tempdir().unwrap();
+    let missing = fixture.path().join("missing.exe");
+    assert!(!missing.exists());
+    let mut scopes = crate::warden::DiscoveryGrants::default();
+    scopes.files.insert(missing.clone());
+    let opts = SpawnOptions {
+        discovery_grants: Some(scopes),
+        ..Default::default()
+    };
+    let intents = grant_intents(
+        &Policy::default(),
+        Some(&missing),
+        missing.to_str().unwrap(),
+        &opts,
+    );
+    let (grant, apply) = intents
+        .iter()
+        .find(|(grant, _)| {
+            matches!(
+                &grant.subject,
+                GrantSubject::FsPath {
+                    access: FsAccess::Execute,
+                    ..
+                }
+            )
+        })
+        .expect("scanned launch image keeps an execute intent");
+    assert_eq!(grant.state, ControlState::Planned, "{grant:?}");
+    assert!(
+        matches!(apply, Some(WinApply::CarvedFile(path)) if path == &missing),
+        "the scanned image must stay a mandatory carved binding"
+    );
+}
+
+#[test]
+fn discovery_exact_native_images_require_execute_access() {
+    let fixture = tempfile::tempdir().unwrap();
+    let dll = fixture.path().join("python312.dll");
+    std::fs::write(&dll, b"native runtime dependency").unwrap();
+    let dll = dll.canonicalize().unwrap();
+    let dll_text = dll.to_string_lossy().into_owned();
+    let data = fixture.path().join("stdlib.zip");
+    std::fs::write(&data, b"data").unwrap();
+    let data = data.canonicalize().unwrap();
+    let data_text = data.to_string_lossy().into_owned();
+    let mut policy = Policy::default();
+    policy
+        .fs
+        .read_only
+        .extend([dll_text.clone(), data_text.clone()]);
+    let mut scopes = crate::warden::DiscoveryGrants::default();
+    scopes.files.extend([dll, data]);
+    let opts = SpawnOptions {
+        discovery_grants: Some(scopes),
+        ..Default::default()
+    };
+
+    let intents = grant_intents(&policy, None, "", &opts);
+    let access_for = |name: &str| {
+        intents
+            .iter()
+            .filter_map(|(grant, apply)| match (&grant.subject, apply) {
+                (GrantSubject::FsPath { path, access }, Some(WinApply::CarvedFile(_)))
+                    if path == name =>
+                {
+                    Some(*access)
+                }
+                _ => None,
+            })
+            .next()
+            .unwrap_or_else(|| panic!("missing carved intent for {name}"))
+    };
+    assert_eq!(access_for(&dll_text), FsAccess::Execute);
+    assert_eq!(access_for(&data_text), FsAccess::Read);
+}
+
+#[test]
+fn collapsed_discovery_directory_uses_the_identity_checked_recursive_grant() {
+    let fixture = tempfile::tempdir().unwrap();
+    let collapsed = fixture.path().join("tree");
+    std::fs::create_dir(&collapsed).unwrap();
+    let collapsed = collapsed.canonicalize().unwrap();
+    let collapsed_text = collapsed.to_string_lossy().into_owned();
+    let mut policy = Policy::default();
+    policy.fs.read_only.push(collapsed_text.clone());
+    let mut scopes = crate::warden::DiscoveryGrants::default();
+    scopes.collapsed.insert(collapsed.clone());
+    // A post-scan disappearance must still reach the identity-checked
+    // discovery path — falling through to `path.exists()` would turn the
+    // race into a silent missing-path skip instead of a launch refusal.
+    std::fs::remove_dir(&collapsed).unwrap();
+    let opts = SpawnOptions {
+        discovery_grants: Some(scopes),
+        ..Default::default()
+    };
+    let intents = grant_intents(&policy, None, "", &opts);
+    assert!(intents.iter().any(|(grant, apply)| {
+        matches!(
+            &grant.subject,
+            GrantSubject::FsPath {
+                path,
+                access: FsAccess::Read,
+            } if path == &collapsed_text
+        ) && matches!(apply, Some(WinApply::CollapsedDirectory(path)) if path == &collapsed)
+    }));
+    assert!(!intents.iter().any(|(_, apply)| {
+        matches!(apply, Some(WinApply::GrantPath { path, .. }) if path == &collapsed)
+    }));
+}
+
+#[test]
+fn discovery_resolution_failure_records_the_unresolved_image_and_unreached_intents() {
+    if !require_appcontainer() {
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let granted = fixture.path().join("data.txt");
+    std::fs::write(&granted, b"fixture").unwrap();
+    let granted_text = granted.to_string_lossy().into_owned();
+    let mut policy = Policy::default();
+    policy.fs.read_only.push(granted_text.clone());
+    let command = format!(
+        "mcp-writ-unresolvable-{}.exe",
+        uuid::Uuid::new_v4().simple()
+    );
+    let opts = SpawnOptions {
+        discovery_grants: Some(Default::default()),
+        ..Default::default()
+    };
+    let mut grants = Vec::new();
+    let err = spawn_sandboxed(&policy, None, &command, &[], &opts, &mut grants)
+        .err()
+        .expect("an unresolvable discovery image must refuse the launch");
+    assert_eq!(err.stage, WinStage::Grants);
+
+    let image = grants.iter().find(|grant| {
+        matches!(
+            &grant.subject,
+            GrantSubject::FsPath { path, access: FsAccess::Read } if path == &command
+        )
+    });
+    let image = image.expect("unresolved image is recorded");
+    assert_eq!(image.state, ControlState::Skipped, "{image:?}");
+    assert!(
+        image
+            .reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("could not be resolved"),
+        "{image:?}"
+    );
+
+    let unreached = grants.iter().find(|grant| {
+        matches!(
+            &grant.subject,
+            GrantSubject::FsPath { path, access: FsAccess::Read } if path == &granted_text
+        )
+    });
+    let unreached = unreached.expect("policy path intent remains visible");
+    assert_eq!(unreached.state, ControlState::Skipped, "{unreached:?}");
+    assert!(
+        unreached
+            .reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("not applied"),
+        "{unreached:?}"
+    );
+}
+
+#[test]
+fn bare_discovery_uses_the_pinned_path_image() {
+    if crate::testutil::run_in_isolated_test_process(
+        "warden::windows_sandbox::tests::discovery::bare_discovery_uses_the_pinned_path_image",
+    ) {
+        return;
+    }
+    if !require_appcontainer() {
+        return;
+    }
+    let current = crate::testutil::current_test_exe();
+    let sibling = tempfile::Builder::new()
+        .prefix("rf09-image-")
+        .suffix(".exe")
+        .tempfile_in(current.parent().unwrap())
+        .unwrap()
+        .into_temp_path();
+    let fixture = tempfile::tempdir().unwrap();
+    let name = sibling.file_name().unwrap().to_str().unwrap();
+    let image = fixture.path().join(name);
+    let command = crate::trusted_path::system32_path("cmd.exe").unwrap();
+    std::fs::write(&sibling, b"controlled, inert application-directory fixture").unwrap();
+    std::fs::copy(&command, &image).unwrap();
+    let prior = std::env::var_os("PATH").unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(fixture.path().to_owned()).chain(std::env::split_paths(&prior)),
+    )
+    .unwrap();
+    // SAFETY: this test runs alone in a private Windows test process.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe { std::env::set_var("PATH", path) };
+    let canonical = image.canonicalize().unwrap();
+    assert_eq!(
+        crate::workload::resolve_command_path(name).unwrap(),
+        canonical
+    );
+    let mut scopes = crate::warden::DiscoveryGrants::default();
+    scopes.files.insert(canonical.clone());
+    record_file_identity(&mut scopes, &canonical);
+    let opts = SpawnOptions {
+        discovery_grants: Some(scopes),
+        ..Default::default()
+    };
+    let mut grants = Vec::new();
+    let child = spawn_sandboxed(
+        &Policy::default(),
+        None,
+        name,
+        &["/d".into(), "/c".into(), "exit 23".into()],
+        &opts,
+        &mut grants,
+    )
+    .map_err(|e| e.to_string())
+    .unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(23));
+    assert!(
+        grants
+            .iter()
+            .any(|grant| grant.origin == GrantOrigin::Runtime
+                && matches!(
+                    grant.subject,
+                    GrantSubject::FsPath {
+                        access: FsAccess::Execute,
+                        ..
+                    }
+                )
+                && grant.state == ControlState::Verified)
+    );
+}
+
+#[test]
+fn access_check_abort_records_each_carved_grant() {
+    if !require_appcontainer() {
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let files = ["readable", "denied", "unreached", "written"].map(|name| root.join(name));
+    let mut policy = Policy::default();
+    let mut scopes = crate::warden::DiscoveryGrants::default();
+    for (i, file) in files.iter().enumerate() {
+        std::fs::write(file, b"fixture").unwrap();
+        if i == 3 {
+            // No owner WRITE_DAC deny: the carve ACE write itself succeeds,
+            // but the launch-token check either never runs (missing image) or
+            // stops at the earlier denial. The grant must remain pending.
+            crate::testutil::set_dacl_from_sddl(file, "D:P(A;;FA;;;WD)");
+        } else {
+            let packages = if i == 1 {
+                ""
+            } else {
+                "(A;;GR;;;AC)(A;;GR;;;S-1-15-2-2)"
+            };
+            crate::testutil::set_dacl_from_sddl(
+                file,
+                &format!("D:P(D;;WD;;;OW)(A;;FA;;;WD){packages}"),
+            );
+        }
+        policy.fs.read_only.push(file.to_str().unwrap().into());
+        scopes.files.insert(file.clone());
+        record_file_identity(&mut scopes, file);
+    }
+    let opts = SpawnOptions {
+        discovery_grants: Some(scopes),
+        ..Default::default()
+    };
+    let cmd = crate::trusted_path::system32_path("cmd.exe").unwrap();
+    for (image, expected) in [
+        (
+            cmd,
+            [
+                ControlState::Verified,
+                ControlState::Failed,
+                ControlState::Skipped,
+                ControlState::Planned,
+            ],
+        ),
+        (
+            root.join("missing.exe"),
+            [
+                ControlState::Skipped,
+                ControlState::Skipped,
+                ControlState::Skipped,
+                ControlState::Planned,
+            ],
+        ),
+    ] {
+        let mut grants = Vec::new();
+        assert!(
+            spawn_sandboxed(
+                &policy,
+                Some(&image),
+                image.to_str().unwrap(),
+                &[],
+                &opts,
+                &mut grants
+            )
+            .is_err()
+        );
+        for (path, expected) in files.iter().zip(expected) {
+            let grant = grants.iter().find(|grant| matches!(&grant.subject, GrantSubject::FsPath {path: p, access: FsAccess::Read} if p == path.to_str().unwrap())).unwrap();
+            assert_eq!(grant.state, expected, "{grant:?}");
+            let reason = grant.reason.as_ref().unwrap();
+            match expected {
+                ControlState::Skipped => assert!(
+                    reason.contains("require the suspended-token access check"),
+                    "{reason}"
+                ),
+                ControlState::Failed => {
+                    assert!(reason.contains(path.to_str().unwrap()), "{reason}")
+                }
+                ControlState::Planned => {
+                    assert!(reason.contains("ACL grant written"), "{reason}")
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[test]
+fn collapsed_preflight_failure_falls_back_to_scan_time_exact_grants() {
+    if !require_appcontainer() {
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let protected = root.join("protected");
+    std::fs::create_dir(&protected).unwrap();
+    let payload = protected.join("payload.txt");
+    std::fs::write(&payload, b"exact fallback").unwrap();
+    let python_dll = protected.join("python312.dll");
+    std::fs::write(&python_dll, b"native dependency fixture").unwrap();
+    crate::testutil::set_dacl_from_sddl(&protected, "D:P(A;OICI;FA;;;WD)");
+
+    let (_pinned, identity) = crate::fspriv::open_dir_pinned(&root).unwrap();
+    let mut scopes = crate::warden::DiscoveryGrants::default();
+    scopes.collapsed.insert(root.clone());
+    scopes.collapsed_exact.insert(
+        root.clone(),
+        (
+            vec![payload.clone(), python_dll.clone()],
+            vec![root.clone(), protected.clone()],
+        ),
+    );
+    scopes.collapsed_identities.insert(root.clone(), identity);
+    record_directory_identity(&mut scopes, &root);
+    record_directory_identity(&mut scopes, &protected);
+    record_file_identity(&mut scopes, &payload);
+    record_file_identity(&mut scopes, &python_dll);
+    let mut policy = Policy::default();
+    policy
+        .fs
+        .read_only
+        .push(root.to_string_lossy().into_owned());
+    let opts = SpawnOptions {
+        discovery_grants: Some(scopes),
+        ..Default::default()
+    };
+    let cmd = crate::trusted_path::system32_path("cmd.exe").unwrap();
+    let mut grants = Vec::new();
+    let child = spawn_sandboxed(
+        &policy,
+        Some(&cmd),
+        cmd.to_str().unwrap(),
+        &["/d".into(), "/c".into(), "exit 0".into()],
+        &opts,
+        &mut grants,
+    )
+    .map_err(|e| e.to_string())
+    .unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+
+    let recursive = grants
+        .iter()
+        .find(|grant| {
+            matches!(
+                &grant.subject,
+                GrantSubject::FsPath { path, access: FsAccess::Read }
+                    if path == &root.to_string_lossy()
+            )
+        })
+        .expect("collapsed recursive report entry");
+    assert_eq!(recursive.state, ControlState::Skipped, "{recursive:?}");
+    assert!(
+        recursive
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("exact grants")),
+        "{recursive:?}"
+    );
+    for (path, access) in [
+        (&payload, FsAccess::Read),
+        (&python_dll, FsAccess::Execute),
+        (&protected, FsAccess::Traverse),
+        (&root, FsAccess::Traverse),
+    ] {
+        assert!(
+            grants.iter().any(|grant| matches!(
+                &grant.subject,
+                GrantSubject::FsPath { path: p, access: a }
+                    if p == &path.to_string_lossy() && *a == access
+            ) && grant
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("fallback"))),
+            "missing exact fallback report for {}: {grants:?}",
+            path.display()
+        );
+    }
+    let dll_fallback = grants
+        .iter()
+        .find(|grant| {
+            matches!(
+                &grant.subject,
+                GrantSubject::FsPath { path: p, access: FsAccess::Execute }
+                    if p == &python_dll.to_string_lossy()
+            )
+        })
+        .expect("python312.dll exact fallback report");
+    assert_eq!(
+        dll_fallback.state,
+        ControlState::Verified,
+        "{dll_fallback:?}"
+    );
+    assert!(
+        dll_fallback
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("existing permissions verified")),
+        "{dll_fallback:?}"
+    );
+}
+
+#[test]
+fn collapsed_tree_image_still_uses_the_exact_bound_carved_file() {
+    let cwd = std::env::current_dir().unwrap();
+    let fixture = tempfile::tempdir_in(&cwd).unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let spelled_image = fixture.path().join("server.exe");
+    std::fs::write(&spelled_image, b"fixture").unwrap();
+    let relative = spelled_image.strip_prefix(&cwd).unwrap().to_path_buf();
+    let image = spelled_image.canonicalize().unwrap();
+    let mut scopes = crate::warden::DiscoveryGrants::default();
+    scopes.collapsed.insert(root.clone());
+    scopes
+        .collapsed_exact
+        .insert(root, (vec![image.clone()], Vec::new()));
+    let opts = SpawnOptions {
+        discovery_grants: Some(scopes),
+        ..Default::default()
+    };
+    for program in [relative.as_path(), image.as_path()] {
+        let intents = grant_intents(
+            &Policy::default(),
+            Some(program),
+            program.to_str().unwrap(),
+            &opts,
+        );
+        assert!(intents.iter().any(|(grant, apply)| matches!(
+            &grant.subject,
+            GrantSubject::FsPath {
+                access: FsAccess::Execute,
+                ..
+            }
+        ) && matches!(apply, Some(WinApply::CarvedFile(path)) if path == &image)));
+    }
+}
+
+#[test]
+fn collapsed_exact_fallback_refuses_a_replaced_root() {
+    if !require_appcontainer() {
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let nested = root.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    std::fs::write(nested.join("payload.txt"), b"recursive").unwrap();
+    let identity = {
+        let (pinned, identity) = crate::fspriv::open_dir_pinned(&root).unwrap();
+        drop(pinned);
+        identity
+    };
+    std::fs::remove_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(nested.join("payload.txt"), b"replacement").unwrap();
+
+    let mut scopes = crate::warden::DiscoveryGrants::default();
+    scopes.collapsed.insert(root.clone());
+    scopes.collapsed_exact.insert(
+        root.clone(),
+        (vec![nested.join("payload.txt")], vec![root.clone(), nested]),
+    );
+    scopes.collapsed_identities.insert(root.clone(), identity);
+    let mut policy = Policy::default();
+    policy
+        .fs
+        .read_only
+        .push(root.to_string_lossy().into_owned());
+    let opts = SpawnOptions {
+        discovery_grants: Some(scopes),
+        ..Default::default()
+    };
+    let cmd = crate::trusted_path::system32_path("cmd.exe").unwrap();
+    let mut grants = Vec::new();
+    let err = spawn_sandboxed(
+        &policy,
+        Some(&cmd),
+        cmd.to_str().unwrap(),
+        &["/d".into(), "/c".into(), "exit 0".into()],
+        &opts,
+        &mut grants,
+    )
+    .err()
+    .expect("a replaced collapsed root must not use pathname exact fallback");
+    assert!(
+        err.to_string().contains("object changed since discovery"),
+        "{err}"
+    );
+}
+
+#[test]
+fn collapsed_exact_fallback_refuses_a_replaced_child_directory() {
+    if !require_appcontainer() {
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let nested = root.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    let payload = nested.join("payload.txt");
+    std::fs::write(&payload, b"recursive").unwrap();
+    let protected = root.join("protected");
+    std::fs::create_dir(&protected).unwrap();
+    crate::testutil::set_dacl_from_sddl(&protected, "D:P(A;OICI;FA;;;WD)");
+
+    let (_pinned, root_identity) = crate::fspriv::open_dir_pinned(&root).unwrap();
+    let mut scopes = crate::warden::DiscoveryGrants::default();
+    scopes.collapsed.insert(root.clone());
+    scopes.collapsed_exact.insert(
+        root.clone(),
+        (
+            vec![payload.clone()],
+            vec![root.clone(), nested.clone(), protected.clone()],
+        ),
+    );
+    scopes
+        .collapsed_identities
+        .insert(root.clone(), root_identity);
+    record_directory_identity(&mut scopes, &root);
+    record_directory_identity(&mut scopes, &nested);
+    record_directory_identity(&mut scopes, &protected);
+    record_file_identity(&mut scopes, &payload);
+
+    std::fs::remove_dir_all(&nested).unwrap();
+    std::fs::create_dir(&nested).unwrap();
+    std::fs::write(&payload, b"replacement").unwrap();
+
+    let mut policy = Policy::default();
+    policy
+        .fs
+        .read_only
+        .push(root.to_string_lossy().into_owned());
+    let opts = SpawnOptions {
+        discovery_grants: Some(scopes),
+        ..Default::default()
+    };
+    let cmd = crate::trusted_path::system32_path("cmd.exe").unwrap();
+    let mut grants = Vec::new();
+    let err = spawn_sandboxed(
+        &policy,
+        Some(&cmd),
+        cmd.to_str().unwrap(),
+        &["/d".into(), "/c".into(), "exit 0".into()],
+        &opts,
+        &mut grants,
+    )
+    .err()
+    .expect("a replaced exact fallback directory must refuse the launch");
+    assert!(
+        err.to_string().contains("object changed since discovery"),
+        "{err}"
+    );
+}
+
+#[test]
+fn collapsed_recursive_grant_is_verified_by_the_suspended_token_check() {
+    if !require_appcontainer() {
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    // Pin the fixture's inheritance shape instead of inheriting the host
+    // temp tree's: descendants must be auto-inherited for the recursive
+    // grant preflight, and a data-drive temp root whose DACL never went
+    // through automatic inheritance would otherwise force the exact-grant
+    // fallback this test exists to stay off. `WD` does not cover an
+    // AppContainer token, so the suspended-token check still proves the
+    // propagated container ACE.
+    crate::testutil::set_dacl_from_sddl(&root, "D:P(A;OICI;FA;;;WD)");
+    let nested = root.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    std::fs::write(nested.join("payload.txt"), b"recursive").unwrap();
+
+    let (_pinned, identity) = crate::fspriv::open_dir_pinned(&root).unwrap();
+    let mut scopes = crate::warden::DiscoveryGrants::default();
+    scopes.collapsed.insert(root.clone());
+    let payload = nested.join("payload.txt");
+    scopes.collapsed_exact.insert(
+        root.clone(),
+        (vec![payload.clone()], vec![root.clone(), nested.clone()]),
+    );
+    scopes.collapsed_identities.insert(root.clone(), identity);
+    record_directory_identity(&mut scopes, &root);
+    record_directory_identity(&mut scopes, &nested);
+    record_file_identity(&mut scopes, &payload);
+    let mut policy = Policy::default();
+    policy
+        .fs
+        .read_only
+        .push(root.to_string_lossy().into_owned());
+    let opts = SpawnOptions {
+        discovery_grants: Some(scopes),
+        ..Default::default()
+    };
+    let cmd = crate::trusted_path::system32_path("cmd.exe").unwrap();
+    let mut grants = Vec::new();
+    let child = spawn_sandboxed(
+        &policy,
+        Some(&cmd),
+        cmd.to_str().unwrap(),
+        &["/d".into(), "/c".into(), "exit 0".into()],
+        &opts,
+        &mut grants,
+    )
+    .map_err(|e| e.to_string())
+    .unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+    let recursive = grants
+        .iter()
+        .find(|grant| {
+            matches!(
+                &grant.subject,
+                GrantSubject::FsPath { path, access: FsAccess::Read }
+                    if path == &root.to_string_lossy()
+            )
+        })
+        .expect("collapsed recursive report entry");
+    assert_eq!(recursive.state, ControlState::Verified, "{recursive:?}");
+    assert!(
+        recursive
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("recursive access verified")),
+        "{recursive:?}"
+    );
+}

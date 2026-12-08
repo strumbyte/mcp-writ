@@ -1,0 +1,388 @@
+//! Handle-relative tree enumeration and launch-token access verification.
+
+use super::super::capabilities::*;
+use super::super::*;
+
+use super::acl_object_identity;
+
+pub(super) fn record_descended_directory_coverage(
+    coverage: &mut std::collections::HashSet<(u64, u64)>,
+    path: &Path,
+    file: &std::fs::File,
+) -> Result<(), String> {
+    use std::os::windows::fs::MetadataExt;
+
+    let md = file.metadata().map_err(|e| e.to_string())?;
+    if !md.is_dir()
+        || md.file_attributes()
+            & windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT.0
+            != 0
+    {
+        return Ok(());
+    }
+    let identity = acl_object_identity(file).ok_or_else(|| {
+        format!(
+            "identify recursive cleanup object {}: failed",
+            path.display()
+        )
+    })?;
+    coverage.insert(identity);
+    Ok(())
+}
+
+/// Reopen a tree root for enumeration. When `required_access` is nonzero the
+/// open itself is also the launch-token effective-access check for the root.
+pub(in crate::warden::windows_profile) fn open_verification_directory_with_access(
+    path: &Path,
+    required_access: u32,
+) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | required_access)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(path)
+}
+
+pub(super) fn next_verification_entry(
+    dir: &std::fs::File,
+    buffer: &mut [u64],
+) -> std::io::Result<Option<std::ffi::OsString>> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Wdk::Storage::FileSystem::{
+        FILE_NAMES_INFORMATION, FileNamesInformation, NtQueryDirectoryFile,
+    };
+    use windows::Win32::Foundation::{RtlNtStatusToDosError, STATUS_NO_MORE_FILES};
+    use windows::Win32::System::IO::IO_STATUS_BLOCK;
+    loop {
+        let mut info = IO_STATUS_BLOCK::default();
+        // SAFETY: this synchronous handle owns the enumeration cursor. The
+        // aligned buffer outlives the call; its returned name is bounds checked.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            let status = NtQueryDirectoryFile(
+                HANDLE(dir.as_raw_handle()),
+                None,
+                None,
+                None,
+                &mut info,
+                buffer.as_mut_ptr().cast(),
+                size_of_val(buffer) as u32,
+                FileNamesInformation,
+                true,
+                None,
+                false,
+            );
+            if status == STATUS_NO_MORE_FILES {
+                return Ok(None);
+            }
+            if !status.is_ok() {
+                return Err(std::io::Error::from_raw_os_error(
+                    RtlNtStatusToDosError(status) as i32,
+                ));
+            }
+            let offset = std::mem::offset_of!(FILE_NAMES_INFORMATION, FileName);
+            if info.Information < offset || info.Information > size_of_val(buffer) {
+                return Err(std::io::Error::other("incomplete Windows directory entry"));
+            }
+            let entry = buffer.as_ptr().cast::<FILE_NAMES_INFORMATION>();
+            let bytes = (*entry).FileNameLength as usize;
+            if bytes == 0 || !bytes.is_multiple_of(2) || bytes > info.Information - offset {
+                return Err(std::io::Error::other(
+                    "invalid Windows directory entry length",
+                ));
+            }
+            let units = std::slice::from_raw_parts(
+                std::ptr::addr_of!((*entry).FileName).cast::<u16>(),
+                bytes / 2,
+            );
+            let name = std::ffi::OsString::from_wide(units);
+            if name == "." || name == ".." {
+                continue;
+            }
+            if Path::new(&name).file_name() != Some(name.as_os_str()) {
+                return Err(std::io::Error::other(
+                    "invalid Windows directory entry name",
+                ));
+            }
+            return Ok(Some(name));
+        }
+    }
+}
+
+/// Open one child relative to its already verified parent handle. When
+/// `required_access` is nonzero the open itself is also that child's
+/// launch-token effective-access check; no DACL mutation is performed.
+pub(super) fn open_verification_entry_with_access(
+    dir: &std::fs::File,
+    name: &std::ffi::OsStr,
+    enumerate: bool,
+    required_access: u32,
+) -> std::io::Result<std::fs::File> {
+    use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
+    use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use windows::Wdk::Storage::FileSystem::{
+        FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NtOpenFile,
+    };
+    use windows::Win32::Foundation::{RtlNtStatusToDosError, UNICODE_STRING};
+    use windows::Win32::Storage::FileSystem::READ_CONTROL;
+    use windows::Win32::System::IO::IO_STATUS_BLOCK;
+    let mut units: Vec<u16> = name.encode_wide().collect();
+    let len = u16::try_from(units.len() * 2).map_err(std::io::Error::other)?;
+    let name = UNICODE_STRING {
+        Length: len,
+        MaximumLength: len,
+        Buffer: windows::core::PWSTR(units.as_mut_ptr()),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: HANDLE(dir.as_raw_handle()),
+        ObjectName: &name,
+        ..Default::default()
+    };
+    let mut opened = HANDLE::default();
+    // SAFETY: the single name is relative to the live directory; the final
+    // reparse point is opened itself. All inputs outlive the native call.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        let status = NtOpenFile(
+            &mut opened,
+            READ_CONTROL.0
+                | FILE_READ_ATTRIBUTES
+                | SYNCHRONIZE
+                | if enumerate { FILE_LIST_DIRECTORY } else { 0 }
+                | required_access,
+            &attributes,
+            &mut IO_STATUS_BLOCK::default(),
+            (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0,
+            FILE_OPEN_REPARSE_POINT.0 | FILE_SYNCHRONOUS_IO_NONALERT.0,
+        );
+        if !status.is_ok() {
+            return Err(std::io::Error::from_raw_os_error(
+                RtlNtStatusToDosError(status) as i32,
+            ));
+        }
+        Ok(std::fs::File::from_raw_handle(opened.0))
+    }
+}
+
+/// Open a directory in a verified tree walk and prove that the opened
+/// enumeration handle is the same object as the pinned handle the walk
+/// already inspected. The path string is diagnostic only.
+pub(super) fn open_tree_directory(
+    path: PathBuf,
+    file: &std::fs::File,
+    opened: std::io::Result<std::fs::File>,
+) -> Result<(PathBuf, std::fs::File), String> {
+    let dir = opened.map_err(|e| format!("open directory {}: {e}", path.display()))?;
+    if acl_object_identity(file).is_none_or(|id| acl_object_identity(&dir) != Some(id)) {
+        return Err(format!(
+            "directory identity changed during ACL tree walk: {}",
+            path.display()
+        ));
+    }
+    Ok((path, dir))
+}
+
+/// Walk every descendant of the pinned directory `root_file` using handles
+/// relative to their pinned parent. Reparse points are visited as objects
+/// and never traversed. `visit` runs once for every opened descendant.
+pub(super) fn walk_tree_objects(
+    root_file: &std::fs::File,
+    mut visit: impl FnMut(&Path, &std::fs::File) -> Result<(), String>,
+) -> Result<(), String> {
+    walk_tree_objects_impl(root_file, 0, |path, file| visit(path, file).map(|()| true))
+}
+
+/// Verify by opening — never by writing — that the impersonated caller can
+/// open the root and every currently present descendant for `required_access`.
+/// The walk is intentionally re-executed rather than serialized from the
+/// grant-time postflight: the grant is recursive, so objects created after
+/// the propagation write need the same effective-access check when they are
+/// present at launch. Disappeared entries are skipped by the shared walker;
+/// replacement objects are opened as the objects they are now. This is a
+/// point-in-time pre-resume proof, not subtree stability: Windows has no
+/// transaction that can exclude later external ACL edits, the same residual
+/// boundary every inheritable policy-directory grant already carries.
+pub(in crate::warden::windows_profile) fn verify_tree_access(
+    root_file: &std::fs::File,
+    root_dir: &std::fs::File,
+    required_access: u32,
+) -> Result<(), String> {
+    let opened = root_dir.try_clone();
+    walk_tree_objects_impl_with_root_open(root_file, opened, required_access, |_, _| Ok(true))
+}
+
+/// Windows image dependencies inside a discovery carve. NT ACLs do not
+/// carry a Unix-style execute bit, so the scan cannot infer executability
+/// from metadata; the dependency surface this backend must preserve is
+/// the native image surface (`*.exe` plus DLLs/COM executables). Data
+/// files keep the exact-carve read-only semantics and do not require
+/// FILE_EXECUTE.
+pub(crate) fn requires_execute_for_native_image(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("exe")
+                || ext.eq_ignore_ascii_case("dll")
+                || ext.eq_ignore_ascii_case("com")
+                || ext.eq_ignore_ascii_case("pyd")
+                || ext.eq_ignore_ascii_case("node")
+                || ext.eq_ignore_ascii_case("ocx")
+        })
+}
+
+/// Shared handle-relative tree walk. `visit` returns whether a directory
+/// should be descended into; the result is ignored for files. Existing
+/// callers that need the whole tree map their visitor to `true`.
+pub(super) fn walk_tree_objects_impl(
+    root_file: &std::fs::File,
+    required_access: u32,
+    visit: impl FnMut(&Path, &std::fs::File) -> Result<bool, String>,
+) -> Result<(), String> {
+    let root = crate::fspriv::real_path_of(root_file).map_err(|e| e.to_string())?;
+    walk_tree_objects_impl_with_root_open(
+        root_file,
+        open_verification_directory_with_access(&root, required_access),
+        required_access,
+        visit,
+    )
+}
+
+fn walk_tree_objects_impl_with_root_open(
+    root_file: &std::fs::File,
+    root_open: std::io::Result<std::fs::File>,
+    required_access: u32,
+    visit: impl FnMut(&Path, &std::fs::File) -> Result<bool, String>,
+) -> Result<(), String> {
+    walk_tree_objects_impl_with_root_open_completion(
+        root_file,
+        root_open,
+        required_access,
+        visit,
+        |_, _| Ok(()),
+    )
+}
+
+pub(super) fn walk_tree_objects_impl_with_completion(
+    root_file: &std::fs::File,
+    required_access: u32,
+    visit: impl FnMut(&Path, &std::fs::File) -> Result<bool, String>,
+    directory_finished: impl FnMut(&Path, &std::fs::File) -> Result<(), String>,
+) -> Result<(), String> {
+    let root = crate::fspriv::real_path_of(root_file).map_err(|e| e.to_string())?;
+    walk_tree_objects_impl_with_root_open_completion(
+        root_file,
+        open_verification_directory_with_access(&root, required_access),
+        required_access,
+        visit,
+        directory_finished,
+    )
+}
+
+fn walk_tree_objects_impl_with_root_open_completion(
+    root_file: &std::fs::File,
+    root_open: std::io::Result<std::fs::File>,
+    required_access: u32,
+    mut visit: impl FnMut(&Path, &std::fs::File) -> Result<bool, String>,
+    mut directory_finished: impl FnMut(&Path, &std::fs::File) -> Result<(), String>,
+) -> Result<(), String> {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    let root = crate::fspriv::real_path_of(root_file).map_err(|e| e.to_string())?;
+    let mut directories = vec![open_tree_directory(root.clone(), root_file, root_open)?];
+    let mut buffer = vec![0_u64; 8192];
+    while let Some((parent, dir)) = directories.last() {
+        let Some(name) = next_verification_entry(dir, &mut buffer)
+            .map_err(|e| format!("enumerate {}: {e}", parent.display()))?
+        else {
+            let (finished_path, finished_dir) = directories
+                .pop()
+                .expect("a directory cursor is present while the walk is nonempty");
+            directory_finished(&finished_path, &finished_dir)?;
+            continue;
+        };
+        let path = parent.join(&name);
+        let probe = match open_verification_entry_with_access(dir, &name, false, 0) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("inspect {}: {e}", path.display())),
+        };
+        let md = probe.metadata().map_err(|e| e.to_string())?;
+        // Directory access includes traversal. A read-only discovery data
+        // file does not: its exact grant form never requires FILE_EXECUTE,
+        // and a collapsed tree must not become stricter than the scan it replaces.
+        let object_required_access = if md.is_dir() || requires_execute_for_native_image(&path) {
+            required_access
+        } else {
+            required_access & !GENERIC_EXECUTE & !FILE_TRAVERSE
+        };
+        let file = if object_required_access == 0 {
+            probe
+        } else {
+            let expected_identity = acl_object_identity(&probe).ok_or_else(|| {
+                format!(
+                    "object identity unavailable during access verification: {}",
+                    path.display()
+                )
+            })?;
+            let verified = match open_verification_entry_with_access(
+                dir,
+                &name,
+                false,
+                object_required_access,
+            ) {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("inspect {}: {e}", path.display())),
+            };
+            if acl_object_identity(&verified) != Some(expected_identity) {
+                return Err(format!(
+                    "object changed during access verification: {}",
+                    path.display()
+                ));
+            }
+            let verified_md = verified.metadata().map_err(|e| e.to_string())?;
+            if verified_md.is_dir() != md.is_dir()
+                || (verified_md.file_attributes() ^ md.file_attributes())
+                    & FILE_ATTRIBUTE_REPARSE_POINT.0
+                    != 0
+            {
+                return Err(format!(
+                    "object type changed during access verification: {}",
+                    path.display()
+                ));
+            }
+            verified
+        };
+        let descend = visit(&path, &file)?;
+        if descend && md.is_dir() && md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
+            let opened = open_verification_entry_with_access(dir, &name, true, required_access);
+            let directory = match opened {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(format!(
+                        "recorded directory {} vanished during ACL tree walk: {e}",
+                        path.display()
+                    ));
+                }
+                opened => open_tree_directory(path, &file, opened)?,
+            };
+            if directory
+                .1
+                .metadata()
+                .map_err(|e| e.to_string())?
+                .file_attributes()
+                & FILE_ATTRIBUTE_REPARSE_POINT.0
+                != 0
+            {
+                return Err(format!(
+                    "directory became a reparse point during ACL tree walk: {}",
+                    directory.0.display()
+                ));
+            }
+            directories.push(directory);
+        }
+    }
+    Ok(())
+}

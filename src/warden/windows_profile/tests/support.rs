@@ -363,7 +363,7 @@ fn wait_for_killed_worker(
 
 pub(super) fn spawn_mutex_worker(exe: &Path, dir: &Path, suffix: &str) -> MutexWorker {
     let mut cmd = std::process::Command::new(exe);
-    cmd.arg("warden::windows_profile::tests::acl::acl_mutex_cross_process_worker")
+    cmd.arg("warden::windows_profile::tests::acl::concurrency::acl_mutex_cross_process_worker")
         .arg("--exact")
         .arg("--nocapture")
         .env("MCP_WRIT_ACL_MUTEX_WORKER", "1")

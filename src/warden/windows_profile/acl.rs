@@ -470,24 +470,41 @@ pub(super) fn ordered_acl_copy(
     remove_sid: Option<PSID>,
     append_ace: Option<&[u8]>,
 ) -> Result<Vec<usize>, String> {
-    ordered_acl_copy_impl(existing, remove_sid, false, append_ace)
+    ordered_acl_copy_impl(existing, remove_sid, None, append_ace)
 }
 
-/// `inherited_only` restricts the removal filter to simple inherited copies:
-/// propagation rewrites supersede their own earlier copies but must never
-/// strip an explicit ACE — even one naming this profile's SID — because
-/// teardown's removal filter would no longer distinguish it from a copy it
-/// owns, and folding its rights into an inherited ACE would silently change
-/// where those rights apply.
+/// `inherited_scope` restricts the removal filter to simple inherited copies
+/// whose inheritance scope matches the replacement being written: propagation
+/// rewrites supersede only earlier copies whose rights were folded into the
+/// replacement. Explicit ACEs — even one naming this profile's SID — and
+/// inherited ACEs with a narrower or different scope are preserved because
+/// removing them would silently change where their rights apply.
 pub(super) fn ordered_acl_copy_inherited_only(
     existing: *mut ACL,
     remove_sid: Option<PSID>,
     append_ace: Option<&[u8]>,
+    is_dir: bool,
 ) -> Result<Vec<usize>, String> {
-    ordered_acl_copy_impl(existing, remove_sid, true, append_ace)
+    ordered_acl_copy_impl(existing, remove_sid, Some(is_dir), append_ace)
 }
 
 const INHERITED_ACE_FLAG: u8 = 0x10;
+
+pub(super) fn ace_has_required_inheritance(flags: u8, is_dir: bool) -> bool {
+    let inherited = flags & INHERITED_ACE_FLAG != 0;
+    let effective_on_object = flags & windows::Win32::Security::INHERIT_ONLY_ACE.0 as u8 == 0;
+    let directory_inheritance = !is_dir
+        || flags
+            & (windows::Win32::Security::OBJECT_INHERIT_ACE
+                | windows::Win32::Security::CONTAINER_INHERIT_ACE)
+                .0 as u8
+            == (windows::Win32::Security::OBJECT_INHERIT_ACE
+                | windows::Win32::Security::CONTAINER_INHERIT_ACE)
+                .0 as u8;
+    let propagates_through_children =
+        flags & windows::Win32::Security::NO_PROPAGATE_INHERIT_ACE.0 as u8 == 0;
+    inherited && effective_on_object && directory_inheritance && propagates_through_children
+}
 
 fn file_mapped_access_mask(mask: u32) -> u32 {
     use windows::Win32::Storage::FileSystem::{
@@ -513,7 +530,7 @@ fn file_mapped_access_mask(mask: u32) -> u32 {
 fn ordered_acl_copy_impl(
     existing: *mut ACL,
     remove_sid: Option<PSID>,
-    inherited_only: bool,
+    inherited_scope: Option<bool>,
     append_ace: Option<&[u8]>,
 ) -> Result<Vec<usize>, String> {
     // Safety: `existing` is the object's stored DACL, kept alive by the
@@ -551,8 +568,10 @@ fn ordered_acl_copy_impl(
                 .expect("a nonzero ACE count implies a validated ACL")
                 .ace(index)?;
             if remove_sid.is_some_and(|sid| ace_names_sid(ace, sid))
-                && (!inherited_only
-                    || (*(ace.as_ptr() as *const ACE_HEADER)).AceFlags & INHERITED_ACE_FLAG != 0)
+                && inherited_scope.is_none_or(|is_dir| {
+                    let flags = (*(ace.as_ptr() as *const ACE_HEADER)).AceFlags;
+                    ace_has_required_inheritance(flags, is_dir)
+                })
             {
                 continue;
             }
@@ -633,8 +652,10 @@ fn ordered_acl_copy_impl(
                 .expect("a nonzero ACE count implies a validated ACL")
                 .ace(index)?;
             if remove_sid.is_some_and(|sid| ace_names_sid(ace, sid))
-                && (!inherited_only
-                    || (*(ace.as_ptr() as *const ACE_HEADER)).AceFlags & INHERITED_ACE_FLAG != 0)
+                && inherited_scope.is_none_or(|is_dir| {
+                    let flags = (*(ace.as_ptr() as *const ACE_HEADER)).AceFlags;
+                    ace_has_required_inheritance(flags, is_dir)
+                })
             {
                 continue;
             }
