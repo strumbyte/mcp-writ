@@ -55,6 +55,7 @@ mod lifecycle;
 mod tree;
 
 pub(super) use capabilities::{capabilities_for_policy, lpac_enabled};
+pub(crate) use tree::requires_execute_for_native_image;
 
 use access::{CollapsedAccess, ExistingAccess};
 use acl::GrantedObject;

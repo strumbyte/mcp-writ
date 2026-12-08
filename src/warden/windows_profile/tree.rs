@@ -1191,13 +1191,13 @@ pub(super) fn verify_tree_access(
     walk_tree_objects_impl_with_root_open(root_file, opened, required_access, |_, _| Ok(true))
 }
 
-/// Windows image dependencies inside a collapsed tree. NT ACLs do not
+/// Windows image dependencies inside a discovery carve. NT ACLs do not
 /// carry a Unix-style execute bit, so the scan cannot infer executability
 /// from metadata; the dependency surface this backend must preserve is
 /// the native image surface (`*.exe` plus DLLs/COM executables). Data
 /// files keep the exact-carve read-only semantics and do not require
 /// FILE_EXECUTE.
-pub(super) fn requires_execute_for_collapsed_image(path: &Path) -> bool {
+pub(crate) fn requires_execute_for_native_image(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| {
@@ -1288,10 +1288,10 @@ fn walk_tree_objects_impl_with_root_open_completion(
             Err(e) => return Err(format!("inspect {}: {e}", path.display())),
         };
         let md = probe.metadata().map_err(|e| e.to_string())?;
-        // Directory access includes traversal. A read-only discovery file
-        // does not: the exact grant form never requires FILE_EXECUTE, and a
-        // collapsed tree must not become stricter than the scan it replaces.
-        let object_required_access = if md.is_dir() || requires_execute_for_collapsed_image(&path) {
+        // Directory access includes traversal. A read-only discovery data
+        // file does not: its exact grant form never requires FILE_EXECUTE,
+        // and a collapsed tree must not become stricter than the scan it replaces.
+        let object_required_access = if md.is_dir() || requires_execute_for_native_image(&path) {
             required_access
         } else {
             required_access & !GENERIC_EXECUTE & !FILE_TRAVERSE

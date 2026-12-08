@@ -743,6 +743,48 @@ fn discovery_grants_the_scanned_image_for_both_program_spellings() {
 }
 
 #[test]
+fn discovery_exact_native_images_require_execute_access() {
+    let fixture = tempfile::tempdir().unwrap();
+    let dll = fixture.path().join("python312.dll");
+    std::fs::write(&dll, b"native runtime dependency").unwrap();
+    let dll = dll.canonicalize().unwrap();
+    let dll_text = dll.to_string_lossy().into_owned();
+    let data = fixture.path().join("stdlib.zip");
+    std::fs::write(&data, b"data").unwrap();
+    let data = data.canonicalize().unwrap();
+    let data_text = data.to_string_lossy().into_owned();
+    let mut policy = Policy::default();
+    policy
+        .fs
+        .read_only
+        .extend([dll_text.clone(), data_text.clone()]);
+    let mut scopes = crate::warden::DiscoveryGrants::default();
+    scopes.files.extend([dll, data]);
+    let opts = SpawnOptions {
+        discovery_grants: Some(scopes),
+        ..Default::default()
+    };
+
+    let intents = grant_intents(&policy, None, "", &opts);
+    let access_for = |name: &str| {
+        intents
+            .iter()
+            .filter_map(|(grant, apply)| match (&grant.subject, apply) {
+                (GrantSubject::FsPath { path, access }, Some(WinApply::CarvedFile(_)))
+                    if path == name =>
+                {
+                    Some(*access)
+                }
+                _ => None,
+            })
+            .next()
+            .unwrap_or_else(|| panic!("missing carved intent for {name}"))
+    };
+    assert_eq!(access_for(&dll_text), FsAccess::Execute);
+    assert_eq!(access_for(&data_text), FsAccess::Read);
+}
+
+#[test]
 fn collapsed_discovery_directory_uses_the_identity_checked_recursive_grant() {
     let fixture = tempfile::tempdir().unwrap();
     let collapsed = fixture.path().join("tree");
@@ -936,6 +978,8 @@ fn collapsed_preflight_failure_falls_back_to_scan_time_exact_grants() {
     std::fs::create_dir(&protected).unwrap();
     let payload = protected.join("payload.txt");
     std::fs::write(&payload, b"exact fallback").unwrap();
+    let python_dll = protected.join("python312.dll");
+    std::fs::write(&python_dll, b"native dependency fixture").unwrap();
     crate::testutil::set_dacl_from_sddl(&protected, "D:P(A;OICI;FA;;;WD)");
 
     let (_pinned, identity) = crate::fspriv::open_dir_pinned(&root).unwrap();
@@ -943,7 +987,10 @@ fn collapsed_preflight_failure_falls_back_to_scan_time_exact_grants() {
     scopes.collapsed.insert(root.clone());
     scopes.collapsed_exact.insert(
         root.clone(),
-        (vec![payload.clone()], vec![root.clone(), protected.clone()]),
+        (
+            vec![payload.clone(), python_dll.clone()],
+            vec![root.clone(), protected.clone()],
+        ),
     );
     scopes.collapsed_identities.insert(root.clone(), identity);
     let mut policy = Policy::default();
@@ -989,6 +1036,7 @@ fn collapsed_preflight_failure_falls_back_to_scan_time_exact_grants() {
     );
     for (path, access) in [
         (&payload, FsAccess::Read),
+        (&python_dll, FsAccess::Execute),
         (&protected, FsAccess::Traverse),
         (&root, FsAccess::Traverse),
     ] {
@@ -1005,6 +1053,28 @@ fn collapsed_preflight_failure_falls_back_to_scan_time_exact_grants() {
             path.display()
         );
     }
+    let dll_fallback = grants
+        .iter()
+        .find(|grant| {
+            matches!(
+                &grant.subject,
+                GrantSubject::FsPath { path: p, access: FsAccess::Execute }
+                    if p == &python_dll.to_string_lossy()
+            )
+        })
+        .expect("python312.dll exact fallback report");
+    assert_eq!(
+        dll_fallback.state,
+        ControlState::Verified,
+        "{dll_fallback:?}"
+    );
+    assert!(
+        dll_fallback
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("existing permissions verified")),
+        "{dll_fallback:?}"
+    );
 }
 
 #[test]

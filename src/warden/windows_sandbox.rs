@@ -322,6 +322,18 @@ pub(super) fn grant_intents(
     ] {
         for path_str in list {
             let path = Path::new(path_str);
+            let discovery_exact_file = read_only
+                && opts
+                    .discovery_grants
+                    .as_ref()
+                    .is_some_and(|g| g.files.contains(path));
+            let access = if discovery_exact_file
+                && crate::warden::windows_profile::requires_execute_for_native_image(path)
+            {
+                FsAccess::Execute
+            } else {
+                access
+            };
             let subject = GrantSubject::FsPath {
                 path: path_str.clone(),
                 access,
@@ -340,12 +352,7 @@ pub(super) fn grant_intents(
                 );
                 continue;
             }
-            if read_only
-                && opts
-                    .discovery_grants
-                    .as_ref()
-                    .is_some_and(|g| g.files.contains(path))
-            {
+            if discovery_exact_file {
                 push(
                     subject,
                     GrantOrigin::Policy,
@@ -709,6 +716,8 @@ fn exact_fallback_grant(
 ) -> ProcessGrant {
     let access = if is_directory {
         FsAccess::Traverse
+    } else if crate::warden::windows_profile::requires_execute_for_native_image(path) {
+        FsAccess::Execute
     } else {
         FsAccess::Read
     };
@@ -956,7 +965,11 @@ pub fn spawn_sandboxed(
                             }
                         }
                         for file in files {
-                            match sandbox.grant_carved_file(file, false) {
+                            let executable =
+                                crate::warden::windows_profile::requires_execute_for_native_image(
+                                    file,
+                                );
+                            match sandbox.grant_carved_file(file, executable) {
                                 Ok(applied) => {
                                     complete &= applied;
                                     exact_fallback.push((file.clone(), false, Ok(applied)));

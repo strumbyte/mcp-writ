@@ -274,10 +274,17 @@ fn read_only_runtime_image_requires_execute_before_resume() {
     // Positive control: the copied image itself is a valid executable and
     // the AppContainer launch path can run it while the execute ACE exists.
     crate::testutil::set_dacl_from_sddl(&image, "D:P(D;;WD;;;OW)(A;;FA;;;WD)(A;;GRGX;;;AC)");
+    let independent_dll = root.join("python312.dll");
+    std::fs::write(&independent_dll, b"native dependency fixture").unwrap();
+    crate::testutil::set_dacl_from_sddl(
+        &independent_dll,
+        "D:P(D;;WD;;;OW)(A;;FA;;;WD)(A;;GRGX;;;AC)",
+    );
     let mut control = AppContainerSandbox::new("runtime-image-control").unwrap();
     control.is_lpac = false;
     control.grant_traverse(&root).unwrap();
     assert!(!control.grant_carved_file(&image, true).unwrap());
+    assert!(!control.grant_carved_file(&independent_dll, true).unwrap());
     let child = control
         .spawn(
             Some(&image),
@@ -288,6 +295,13 @@ fn read_only_runtime_image_requires_execute_before_resume() {
         .map_err(|e| e.to_string())
         .expect("execute-capable copied image must launch");
     assert!(child.wait().unwrap().success());
+    assert_eq!(
+        control
+            .existing_access_results()
+            .filter(|result| result.is_some_and(|checked| checked.is_ok()))
+            .count(),
+        2
+    );
     drop(control);
 
     // A read-only target must stop the launch in the suspended-token access

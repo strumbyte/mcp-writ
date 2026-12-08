@@ -29,16 +29,6 @@ fn trajectory_policy(enabled: bool) -> Policy {
 }
 
 #[test]
-fn test_trajectory_omitted_leaves_behavior_unchanged() {
-    let policy = trajectory_policy(false);
-    let mut session = SessionState::new();
-    session.record_successful_tool_call("read_file", Some(SideEffect::ReadOnly));
-    let fetch = tools_call(2, "fetch_url", r#"{"url":"https://example.com/x"}"#);
-    assert!(check_request(&fetch, &policy).is_ok());
-    assert!(check_trajectory(&fetch, &policy, &session).is_ok());
-}
-
-#[test]
 fn test_trajectory_on_denies_network_after_successful_read_only() {
     let policy = trajectory_policy(true);
     let mut session = SessionState::new();

@@ -598,19 +598,13 @@ fn collapsed_tree_access_check_does_not_require_execute_on_read_only_files() {
 
 #[test]
 fn collapsed_tree_access_check_requires_execute_on_native_images() {
-    assert!(requires_execute_for_collapsed_image(Path::new(
-        "helper.exe"
-    )));
-    assert!(requires_execute_for_collapsed_image(Path::new(
+    assert!(requires_execute_for_native_image(Path::new("helper.exe")));
+    assert!(requires_execute_for_native_image(Path::new(
         "extension.pyd"
     )));
-    assert!(requires_execute_for_collapsed_image(Path::new(
-        "addon.node"
-    )));
-    assert!(requires_execute_for_collapsed_image(Path::new(
-        "control.OCX"
-    )));
-    assert!(!requires_execute_for_collapsed_image(Path::new("data.txt")));
+    assert!(requires_execute_for_native_image(Path::new("addon.node")));
+    assert!(requires_execute_for_native_image(Path::new("control.OCX")));
+    assert!(!requires_execute_for_native_image(Path::new("data.txt")));
     let fixture = crate::testutil::real_tempdir().unwrap();
     let root = fixture.path().canonicalize().unwrap();
     let tree = root.join("tree");
