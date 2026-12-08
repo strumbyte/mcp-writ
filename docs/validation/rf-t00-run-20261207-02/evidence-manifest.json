@@ -1,0 +1,496 @@
+{
+  "generated_utc": "2026-12-07T15:35:40.833279+00:00",
+  "run": "run-20261207-02-macos-linux-aarch64",
+  "head": "23d0fab7f4bb30b5d630d79a44da4d0a8a2b6ec0",
+  "scope": "macOS aarch64 host and Linux aarch64 Apple Container supplemental RF-T00 evidence",
+  "files": [
+    {
+      "path": "README.md",
+      "size_bytes": 406,
+      "sha256": "aedc6e8a4d46e5a728793de89a6218a9c3a6d06e219a245d5ccfb6f7be0895e2"
+    },
+    {
+      "path": "docs-check-verification.log",
+      "size_bytes": 4605,
+      "sha256": "e4aaed11250f72db6f7546b17df8d5215014b7a68c2e438b0f9c6a47c8f064a5"
+    },
+    {
+      "path": "execution-correspondence.md",
+      "size_bytes": 6193,
+      "sha256": "e88d75a311a17697bee69c1edeab85e3d7fc4b1d24e3c9b91780866690f608fa"
+    },
+    {
+      "path": "linux-aarch64-container/builder-cleanup.log",
+      "size_bytes": 1224,
+      "sha256": "7963609bfcdf039502fbd0d2f06372082112ca63f8e9704840eb1593f21c94cc"
+    },
+    {
+      "path": "linux-aarch64-container/capability-probe.log",
+      "size_bytes": 1216,
+      "sha256": "4fd8d8d107c7582d940414661a0a6a4b661bda60437fe133fde42e4e3f53ed5b"
+    },
+    {
+      "path": "linux-aarch64-container/cargo-fetch.log",
+      "size_bytes": 4978,
+      "sha256": "3aef79c0848fa0f5db226a4d10c3ff10a6bd8a8b6ae46a45811a36581c1e3a1e"
+    },
+    {
+      "path": "linux-aarch64-container/container-image-cleanup.log",
+      "size_bytes": 960,
+      "sha256": "5ef648217543556b58f579dffeeef259269ad2ed9c8b4de370665035a731264c"
+    },
+    {
+      "path": "linux-aarch64-container/environment.json",
+      "size_bytes": 2644,
+      "sha256": "2caba05398a080439a96a1cee229d68cf15e0ba8dcccdc7ab6af633effd1c489"
+    },
+    {
+      "path": "linux-aarch64-container/image/Dockerfile",
+      "size_bytes": 638,
+      "sha256": "6dc7501c21a94627529df1d469baad2a05d79d0ac63a99102f439ea1eb6cbbee"
+    },
+    {
+      "path": "linux-aarch64-container/image-build-rust-components.log",
+      "size_bytes": 2642,
+      "sha256": "e02d07c9e5624624da2e663335e68ea8153e7e3f9ef2e621693a2184b68bc90d"
+    },
+    {
+      "path": "linux-aarch64-container/image-build.log",
+      "size_bytes": 9320,
+      "sha256": "f40068a30faadf8fa6f77e839d36c4686203fdebbe6eb9642d7ba4f50b01784a"
+    },
+    {
+      "path": "linux-aarch64-container/image-path-probe.log",
+      "size_bytes": 1231,
+      "sha256": "508bfdf55d38b66c37599f3f0f50c8af0b406b2827ae26f99083366126f8c675"
+    },
+    {
+      "path": "linux-aarch64-container/image-probe.log",
+      "size_bytes": 574,
+      "sha256": "bc1f447562fdd8e2c4b623e53e4d0abfa179e1beaf6afc686d10a6bfaace05a8"
+    },
+    {
+      "path": "linux-aarch64-container/inventory.md",
+      "size_bytes": 2872,
+      "sha256": "e8b28d08d12ffdc844f2d00bd8e3487beb196e901d37ba2b424e7821d75c76dd"
+    },
+    {
+      "path": "linux-aarch64-container/memory-capped-run-note.md",
+      "size_bytes": 502,
+      "sha256": "1913e0284009451713a60cba552fa0b4d6ff2b48904bff262f09319a62ce76ef"
+    },
+    {
+      "path": "linux-aarch64-container/memory-capped-run-stop.log",
+      "size_bytes": 364,
+      "sha256": "a41a65a517a5710e6db5b7b6e01c05dff5c3e35ff9484fc2996bbadbaf60b5e2"
+    },
+    {
+      "path": "linux-aarch64-container/mount-probe.log",
+      "size_bytes": 541,
+      "sha256": "cafae5a5ab08c712fe33dd98c4151e02d7b876913c105f545e98ea090e5adbdc"
+    },
+    {
+      "path": "linux-aarch64-container/mount-write-probe.txt",
+      "size_bytes": 22,
+      "sha256": "136d362aed6cf862591112dfd5ce0c9603f56daa65917ae6a474a738bf28cdde"
+    },
+    {
+      "path": "linux-aarch64-container/oom-6g-note.md",
+      "size_bytes": 464,
+      "sha256": "01db180474ff4fe2919129206c3c44c1d050a4ef8c62367373762c27f543dccc"
+    },
+    {
+      "path": "linux-aarch64-container/oom-6g-run-stop.log",
+      "size_bytes": 366,
+      "sha256": "1c64a0eaf8dfaa042fcd18427a9dac394fc914653136e888514c9b4dbc2457cd"
+    },
+    {
+      "path": "linux-aarch64-container/pre-measurement-probe.log",
+      "size_bytes": 456,
+      "sha256": "b54e83e1fd7ca67a64da00718bf08cb8dcec8255a8eee350489b05a9a9702143"
+    },
+    {
+      "path": "linux-aarch64-container/pre-measurement-state.log",
+      "size_bytes": 656,
+      "sha256": "6655b9617f0b23ee0a933ad2c6fc0c63a058c573ddae6152a0abbd8da7990378"
+    },
+    {
+      "path": "linux-aarch64-container/raw/all-summary.json",
+      "size_bytes": 127572,
+      "sha256": "347a41bf13311cf38dd821df80825030b13fc3beaa252fa1d46f3a0c46781b41"
+    },
+    {
+      "path": "linux-aarch64-container/raw/compile-default.aborted-memory-capped.log",
+      "size_bytes": 3583,
+      "sha256": "3bee979ab8bbf59e38cf8c923e5e8c4edf7d8285bc9c14f9d7042bbe831c17fc"
+    },
+    {
+      "path": "linux-aarch64-container/raw/compile-default.log",
+      "size_bytes": 12161,
+      "sha256": "9ea77151fef2a7d39a47f2207d53c68216a73cdc1ab0b339ac87941570e66526"
+    },
+    {
+      "path": "linux-aarch64-container/raw/compile-fuzzing.log",
+      "size_bytes": 12161,
+      "sha256": "6362bf9d61da3e48bc38308d9242e99629cb58961c0b4f246b459885790f1f1d"
+    },
+    {
+      "path": "linux-aarch64-container/raw/list-default.log",
+      "size_bytes": 279774,
+      "sha256": "c9be7268bba46804742824293899eb199138f3a71ec25773c82262e990e3c42b"
+    },
+    {
+      "path": "linux-aarch64-container/raw/list-fuzzing.log",
+      "size_bytes": 279964,
+      "sha256": "acbc95ac0dd6bc9baefb905a9b4150f9b31478b77eadc37b8c9636323e932f2d"
+    },
+    {
+      "path": "linux-aarch64-container/raw/supplement-uid1000-diagnostics-e2e.log",
+      "size_bytes": 1331,
+      "sha256": "bd9088caeab258d9bcdd08f1bc5c5f5eb65596c7231b98aea3a65c66bbc6d3d9"
+    },
+    {
+      "path": "linux-aarch64-container/raw/supplement-uid1000-diagnostics-e2e.meta.json",
+      "size_bytes": 456,
+      "sha256": "8a9628dd980f3815e0a8ed43083b38446d13d1044a871150afc5944b770dd1c5"
+    },
+    {
+      "path": "linux-aarch64-container/raw/warm-denial-classification.log",
+      "size_bytes": 1089,
+      "sha256": "4865934731d05f37d7bdaa0953966bf05630f527f395e0141fcaa60a2939e10c"
+    },
+    {
+      "path": "linux-aarch64-container/raw/warm-go-runtime-linux-lib.log",
+      "size_bytes": 467,
+      "sha256": "4c4b3ece7ae4de573ec4f5aed1027b3712050355f64a986d4ce4a62e016c8d9f"
+    },
+    {
+      "path": "linux-aarch64-container/raw/warm-go-runtime-policy.log",
+      "size_bytes": 882,
+      "sha256": "f12e34ed5b3c60291a5bbb22a47d038320231051eeb7148b89e7d381ac8d05ac"
+    },
+    {
+      "path": "linux-aarch64-container/raw/warm-inspector.log",
+      "size_bytes": 4622,
+      "sha256": "1dc3f64d13408a7ef4d3c90a4c2fa5c8738f0fceb9c94c3bd6fdbd9d1198b344"
+    },
+    {
+      "path": "linux-aarch64-container/raw/warm-kdl-common-all.log",
+      "size_bytes": 32655,
+      "sha256": "2a36089bf8deb94febc21157e9b408f17ad984e86aee991eee7396b7747957c6"
+    },
+    {
+      "path": "linux-aarch64-container/raw/warm-lib-additional-properties.log",
+      "size_bytes": 1543,
+      "sha256": "bdec29ac334b7fd4b3561cfed70b8c80ec44a5b28e2a2e426d419b3e30eda1c3"
+    },
+    {
+      "path": "linux-aarch64-container/raw/warm-lib-apply-sandbox.log",
+      "size_bytes": 422,
+      "sha256": "5dfdb2932b3d8e333e1ec3fea11daf0c6d407a74f6c97b147583785feb6fb73a"
+    },
+    {
+      "path": "linux-aarch64-container/raw/warm-lib-trajectory.log",
+      "size_bytes": 4054,
+      "sha256": "6160086df039a4933b7fe72da7e36aec3915fbca1a082c0394c4ea6df3019f72"
+    },
+    {
+      "path": "linux-aarch64-container/raw/warm-open-path-combined.log",
+      "size_bytes": 9383,
+      "sha256": "70b5bc3a5442cbfa0dc9c7daf15276e98215398a03708ceb03914cd8290d219c"
+    },
+    {
+      "path": "linux-aarch64-container/raw/warm-open-path-diagnostics.log",
+      "size_bytes": 1419,
+      "sha256": "c6f2a8a48b36ae4374bcf9181e058ad16f62b3a7da2b1fd8a62f42d499f650dc"
+    },
+    {
+      "path": "linux-aarch64-container/raw/warm-open-path-path-resolution.log",
+      "size_bytes": 1264,
+      "sha256": "0b734de922283a802869869495e4f0ab6b971aa1972022d50915ea1548701847"
+    },
+    {
+      "path": "linux-aarch64-container/raw/warm-open-path-self-test.log",
+      "size_bytes": 696,
+      "sha256": "42eca1199f088413b2942bef3ce4329edc646048b0499e29f7dfc9216c1c4436"
+    },
+    {
+      "path": "linux-aarch64-container/raw/warm-open-path-workload-hash.log",
+      "size_bytes": 6303,
+      "sha256": "f094f5375645dfdd804e47bb7e3fd7e81e7adcb42a0e4f05efcc6355d6461a43"
+    },
+    {
+      "path": "linux-aarch64-container/raw/warm-policy-targets.log",
+      "size_bytes": 7531,
+      "sha256": "cc963f9b0a346c0928addb0a433ecafe41bee0a8a59fe4306d754fc6c6cbef7f"
+    },
+    {
+      "path": "linux-aarch64-container/raw/warm-self-test-integration.log",
+      "size_bytes": 696,
+      "sha256": "56f689ff5684d3134f31a4afec13696d59fd07b6d0dcea6ad84f696919b4860b"
+    },
+    {
+      "path": "linux-aarch64-container/raw/warm-self-test-lib.log",
+      "size_bytes": 2326,
+      "sha256": "f355b2e9eed72946163e971086f09b63b9f86bb11fb2e66af2cc840c70b1794a"
+    },
+    {
+      "path": "linux-aarch64-container/raw-oom-6g/all-summary.json",
+      "size_bytes": 1180,
+      "sha256": "0428ca628079a18a20faf61efcb253b22daf71e0adb93f7185c98a5fd2e5324f"
+    },
+    {
+      "path": "linux-aarch64-container/raw-oom-6g/compile-default.log",
+      "size_bytes": 8828,
+      "sha256": "618c5514f3af206f621396db259b1efb2f48085a816efb7733fc425c271b4fe7"
+    },
+    {
+      "path": "linux-aarch64-container/raw-oom-6g/list-default.log",
+      "size_bytes": 37,
+      "sha256": "d96919234d86e438a6c7a3c2930d8a0798af6f1c3d4ee5c262abb75458c885c3"
+    },
+    {
+      "path": "linux-aarch64-container/runner.aborted-memory-capped.log",
+      "size_bytes": 264,
+      "sha256": "d96601e32be9bd6e1feaca2b8d3663daa08f122ef0261c69e7c7f99da1740c88"
+    },
+    {
+      "path": "linux-aarch64-container/runner.log",
+      "size_bytes": 262,
+      "sha256": "ae7eca799ecc3bd928d138aba70d68058169d328b06eb8eca04dbe88bdcb94c8"
+    },
+    {
+      "path": "linux-aarch64-container/runner.oom-6g.log",
+      "size_bytes": 264,
+      "sha256": "d96601e32be9bd6e1feaca2b8d3663daa08f122ef0261c69e7c7f99da1740c88"
+    },
+    {
+      "path": "linux-aarch64-container/target-dir-cleanup.log",
+      "size_bytes": 916,
+      "sha256": "34b5277ebe147e86710d619806b2ba910d36a076bbb51264adc4a232e8bd4770"
+    },
+    {
+      "path": "linux-aarch64-container/target-inventory/default-test-names.txt",
+      "size_bytes": 249065,
+      "sha256": "6ffb404980c09d7f97451558aace50d66046eed9c1e5586b920dfd3dd21efb91"
+    },
+    {
+      "path": "linux-aarch64-container/target-inventory/fuzzing-test-names.txt",
+      "size_bytes": 249231,
+      "sha256": "ed3a873ffe77430e36859a6369d985a380e87e5ab16c6c6de44d13eb35445539"
+    },
+    {
+      "path": "linux-aarch64-container/target-inventory/inventory.json",
+      "size_bytes": 28999,
+      "sha256": "fcbde2c40922af5e316f07db210a766724c9bde20939304c551bb8a081e393c2"
+    },
+    {
+      "path": "linux-aarch64-container/target-inventory/target-inventory.md",
+      "size_bytes": 4886,
+      "sha256": "b918d3b0c8a7e3db339b4cb0473e20ea1d3cfdcf033d171501252df0d8bf7732"
+    },
+    {
+      "path": "macos/cargo-fetch.log",
+      "size_bytes": 46,
+      "sha256": "c4b9954741501387c1fecefd8deb1b3c0a0da3657c0e467a16de8367f189933b"
+    },
+    {
+      "path": "macos/environment.json",
+      "size_bytes": 2371,
+      "sha256": "e3a6dc7b3104e3ef40057fe04a2aa5368eaca651baf930cfdf85dabc7a46321b"
+    },
+    {
+      "path": "macos/environment.txt",
+      "size_bytes": 2269,
+      "sha256": "933c34bc4186bbb63c7e4d04ea0d5a18eddca06ce18128390a20ece57dbb710e"
+    },
+    {
+      "path": "macos/inventory.md",
+      "size_bytes": 3099,
+      "sha256": "aa60c6cc43e71251e1a7b6e11912663af78901072189f3ff45b67f0c272d5f7e"
+    },
+    {
+      "path": "macos/measurement-notes.md",
+      "size_bytes": 518,
+      "sha256": "fa1906876ec5305d975da1c9f94e26a28e53275ddbbc86273447ca0f752d4b72"
+    },
+    {
+      "path": "macos/raw/all-summary.json",
+      "size_bytes": 119334,
+      "sha256": "91afbda43fcaf2ff16635895e1e9797beb6be1078c8226e2f0427d5194ff338f"
+    },
+    {
+      "path": "macos/raw/compile-default.log",
+      "size_bytes": 10949,
+      "sha256": "576c799996746b7f41caa52c52edc74f628d2226e838225f50527b6a6f10f8b0"
+    },
+    {
+      "path": "macos/raw/compile-fuzzing.log",
+      "size_bytes": 10949,
+      "sha256": "5ecbb7cc3ba47568b3134e780c215ecf5dd8f0b36493ea776d6e5e5368e96af2"
+    },
+    {
+      "path": "macos/raw/list-default.log",
+      "size_bytes": 264585,
+      "sha256": "4429420520b4a09e381acde39f227274b991db97571a487e3051145df2a96cad"
+    },
+    {
+      "path": "macos/raw/list-fuzzing.log",
+      "size_bytes": 264775,
+      "sha256": "03b2dfef1d602ec8dcf543391da0178c4abc2fe6a79b9894a449b1e802bd1109"
+    },
+    {
+      "path": "macos/raw/warm-denial-classification.log",
+      "size_bytes": 1071,
+      "sha256": "9c7bdff1fc82d7b6743c03806213e23e767bcabc4efc44dbc03fa7d6e61194a0"
+    },
+    {
+      "path": "macos/raw/warm-go-runtime-policy.log",
+      "size_bytes": 864,
+      "sha256": "bc39e012b8f69f3d98dd4198650ff1c12c8c2ffa275eea1b0f7d5ac5ec9b9a3b"
+    },
+    {
+      "path": "macos/raw/warm-inspector.log",
+      "size_bytes": 4568,
+      "sha256": "92cc88409b50a6ff4c525a094dcfc76f21fc9e209422829fb673d0d082389c8a"
+    },
+    {
+      "path": "macos/raw/warm-kdl-common-all.log",
+      "size_bytes": 30545,
+      "sha256": "79d1366adb9cb5af384c53b1c645aedf7122ea0919d547e6ae22f6b125b80777"
+    },
+    {
+      "path": "macos/raw/warm-lib-additional-properties.log",
+      "size_bytes": 1525,
+      "sha256": "4bdb2d5c871e402dfdd433721882224cb23d80f10673d43f34815111fcdb4ae1"
+    },
+    {
+      "path": "macos/raw/warm-lib-apply-sandbox.log",
+      "size_bytes": 469,
+      "sha256": "5f35edf8497f72c0cc136cdbeab43e145812cd18fa414f6b636b548771469d85"
+    },
+    {
+      "path": "macos/raw/warm-lib-trajectory.log",
+      "size_bytes": 4036,
+      "sha256": "46fd1f4c25dfcef6b618770a3817c5ec4cc506298958fb7e33788998ad558ff3"
+    },
+    {
+      "path": "macos/raw/warm-open-path-combined.log",
+      "size_bytes": 9193,
+      "sha256": "db687c7b38f3b9982134df160ffc9d92cbd3721e7f473f92ae7105f5e26e3ccd"
+    },
+    {
+      "path": "macos/raw/warm-open-path-diagnostics.log",
+      "size_bytes": 1269,
+      "sha256": "d393eb22a120e24c434cf3ac70f99ac1f1d1230b324946d4192625f923e7dbe3"
+    },
+    {
+      "path": "macos/raw/warm-open-path-path-resolution.log",
+      "size_bytes": 1246,
+      "sha256": "b5d822e9c96d5ccbf703095da8da566e80fd05e11f3bf11de161ed08bc089a0f"
+    },
+    {
+      "path": "macos/raw/warm-open-path-self-test.log",
+      "size_bytes": 613,
+      "sha256": "3839782fbe5522c4f93ec224b3c8dde2b94a5d0d64178141d67b4c83efaa40a8"
+    },
+    {
+      "path": "macos/raw/warm-open-path-workload-hash.log",
+      "size_bytes": 6364,
+      "sha256": "5efb7aea06ba46776d9da86d071f00bca25b760114cbadb4a9ee55a84ec4695b"
+    },
+    {
+      "path": "macos/raw/warm-policy-targets-rerun-clean.log",
+      "size_bytes": 7478,
+      "sha256": "edff66978c13341bb88f577a0f223c95bfc1b8bd6f82f4eeb4c2ced33b208b70"
+    },
+    {
+      "path": "macos/raw/warm-policy-targets-rerun-clean.summary.json",
+      "size_bytes": 3680,
+      "sha256": "ac6a86cadf4f8741a22874ff7a2859acc189f0cfd45064cf669dec8a54c7e6b8"
+    },
+    {
+      "path": "macos/raw/warm-policy-targets.log",
+      "size_bytes": 7478,
+      "sha256": "802e56cf444f116e6cd453e4511d06b42a28a33bef1cb63dbfc45802b35abb77"
+    },
+    {
+      "path": "macos/raw/warm-self-test-integration.log",
+      "size_bytes": 613,
+      "sha256": "bf731510d51278ca2a3ea17271c8c65e9c9a93d89f6e7c546ad713e8e2fcec17"
+    },
+    {
+      "path": "macos/raw/warm-self-test-lib.log",
+      "size_bytes": 2308,
+      "sha256": "58f2bf052243ca1aa12beaaff874b327ce34bcc5e7975b9d08b9c7994ea97650"
+    },
+    {
+      "path": "macos/runner.log",
+      "size_bytes": 18,
+      "sha256": "5204d8cd3f51e0390bf759ea92af674344fc9ec37228aa232d828c96e2bd2332"
+    },
+    {
+      "path": "macos/target-dir-cleanup.log",
+      "size_bytes": 1476,
+      "sha256": "9484303217bc6cb1eecd805e99906c869fd9ea5beb379b84abab098249c8d9e1"
+    },
+    {
+      "path": "macos/target-inventory/default-test-names.txt",
+      "size_bytes": 235906,
+      "sha256": "7701a3e4190e42bda15549bef0e497530206ce9e6fe515631ff4714b4607aff1"
+    },
+    {
+      "path": "macos/target-inventory/fuzzing-test-names.txt",
+      "size_bytes": 236072,
+      "sha256": "9669b0ad9185f6d2fa9dc01045758aaaa4fd1f2204c94f5ef09cd0a3f34e53e8"
+    },
+    {
+      "path": "macos/target-inventory/inventory.json",
+      "size_bytes": 27450,
+      "sha256": "aea469ec37c6daaec1ca9bc5e60d462902f86575443240b733bd18f2ea2df7fc"
+    },
+    {
+      "path": "macos/target-inventory/target-inventory.md",
+      "size_bytes": 4793,
+      "sha256": "0a28cd8cd353b1b87661e964db14f696b3e3cbb1f00a12d04218a17dcacd8890"
+    },
+    {
+      "path": "scripts/rf_t00_measure.py",
+      "size_bytes": 22617,
+      "sha256": "d6f38524c72a05412e52fe431162dc52093eeb36c9391795b1c471b5d2e2303d"
+    },
+    {
+      "path": "scripts/run-linux-aarch64-container.sh",
+      "size_bytes": 650,
+      "sha256": "ef0a5da4cee14d569444ac9ba9f7347feb449da3cd5c227ee0b5df643fcfad2d"
+    },
+    {
+      "path": "scripts/run-macos.sh",
+      "size_bytes": 251,
+      "sha256": "314bd716faf866b3f1160d62490fe0419dc087d7809a8f055c537c135ee394f5"
+    },
+    {
+      "path": "shared/cargo-metadata.json",
+      "size_bytes": 21994,
+      "sha256": "c41f588fb723b4ff0f168174501975bfdb964ec12b9b8efd04273d2d82b270e7"
+    },
+    {
+      "path": "shared/cargo-metadata.stderr",
+      "size_bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  ],
+  "excluded_regenerable_paths": [
+    "linux-aarch64-container/cargo-target-default/",
+    "linux-aarch64-container/cargo-target-fuzzing/",
+    "linux-aarch64-container/cargo-home/",
+    "linux-aarch64-container/tmp/",
+    "linux-aarch64-container/image/node-v22.23.5-linux-arm64.tar.xz",
+    "scripts/__pycache__/"
+  ],
+  "notes": [
+    "compile rows execute zero tests; list rows are registrations only",
+    "PR attachment/reviewer access is not verified by this local manifest",
+    "run-20261207-01 evidence is absent on this machine"
+  ]
+}
