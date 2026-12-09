@@ -381,6 +381,11 @@ fn grant_preserves_unrelated_inheritable_ace_gap_on_child() {
     // while the unrelated Everyone read stays absent.
     crate::testutil::set_dacl_from_sddl(&root, "D:(A;;FA;;;WD)(A;OICI;GR;;;WD)");
     install_unprotected_dacl(&child, "D:(A;;FA;;;WD)");
+    assert_eq!(
+        stored_dacl_sddl(&child),
+        "D:(A;;FA;;;WD)",
+        "fixture must start with only the explicit Everyone full-access ACE"
+    );
     let baseline = stored_ace_bytes(&child, None);
     let mut sandbox = AppContainerSandbox::new("inheritable-gap").unwrap();
     let sid = owned_sid_bytes(sandbox.container_sid);

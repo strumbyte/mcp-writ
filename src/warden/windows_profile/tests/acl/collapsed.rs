@@ -123,6 +123,122 @@ fn collapsed_postflight_rejects_conflicting_hardlink_alias_added_after_propagati
 }
 
 #[test]
+fn collapsed_verifier_accepts_inherited_split_aces_on_a_late_child_directory() {
+    let (_fixture, tree) = auto_inherit_fixture();
+    let mut sandbox = AppContainerSandbox::new("collapsed-split-inheritance").unwrap();
+    sandbox
+        .grant_collapsed_directory(&tree)
+        .expect("collapsed grant");
+    let late_dir = tree.join("late-dir");
+    std::fs::create_dir(&late_dir).unwrap();
+
+    let grant = &sandbox.granted_objects[0];
+    verify_collapsed_tree_propagation(
+        &grant.file,
+        sandbox.container_sid,
+        GENERIC_READ | GENERIC_EXECUTE,
+    )
+    .expect("Windows may split inherited coverage into effective and inherit-only ACEs");
+    sandbox.revoke_filesystem_grants().unwrap();
+}
+
+#[test]
+fn collapsed_verifier_accepts_a_synthetic_split_inherited_representation() {
+    use windows::Win32::Security::{CONTAINER_INHERIT_ACE, INHERIT_ONLY_ACE, OBJECT_INHERIT_ACE};
+    use windows::Win32::Storage::FileSystem::{FILE_GENERIC_EXECUTE, FILE_GENERIC_READ};
+
+    let (_fixture, tree) = auto_inherit_fixture();
+    let mut sandbox = AppContainerSandbox::new("collapsed-synthetic-split").unwrap();
+    sandbox
+        .grant_collapsed_directory(&tree)
+        .expect("collapsed grant");
+    let late_dir = tree.join("late-split-dir");
+    std::fs::create_dir(&late_dir).unwrap();
+
+    let inherited = windows::Win32::Security::INHERITED_ACE.0 as u8;
+    let object = open_acl_object(&late_dir, true, true).unwrap();
+    let handle = HANDLE(object.as_raw_handle() as _);
+    let stored = read_stored_dacl(handle).unwrap();
+    let aces = [
+        access_allowed_ace_bytes(sandbox.container_sid, FILE_GENERIC_READ.0, inherited).unwrap(),
+        access_allowed_ace_bytes(
+            sandbox.container_sid,
+            GENERIC_READ,
+            inherited
+                | INHERIT_ONLY_ACE.0 as u8
+                | OBJECT_INHERIT_ACE.0 as u8
+                | CONTAINER_INHERIT_ACE.0 as u8,
+        )
+        .unwrap(),
+        access_allowed_ace_bytes(sandbox.container_sid, FILE_GENERIC_EXECUTE.0, inherited).unwrap(),
+        access_allowed_ace_bytes(
+            sandbox.container_sid,
+            GENERIC_EXECUTE,
+            inherited | INHERIT_ONLY_ACE.0 as u8 | CONTAINER_INHERIT_ACE.0 as u8,
+        )
+        .unwrap(),
+    ];
+    let without_profile = ordered_acl_copy(stored.dacl, Some(sandbox.container_sid), None).unwrap();
+    let mut acl: Option<Vec<usize>> = None;
+    for ace in &aces {
+        let source = match acl.as_mut() {
+            Some(copy) => copy.as_mut_ptr() as *mut ACL,
+            None => without_profile.as_ptr() as *mut ACL,
+        };
+        acl = Some(ordered_acl_copy(source, None, Some(ace)).unwrap());
+    }
+    let mut acl = acl.unwrap();
+    write_object_dacl(handle, acl.as_mut_ptr() as *mut ACL, stored.state).unwrap();
+    let shapes = acl_sid_ace_shapes(&late_dir, &owned_sid_bytes(sandbox.container_sid));
+    assert!(
+        shapes
+            .iter()
+            .any(|(flags, _)| flags & INHERIT_ONLY_ACE.0 as u8 != 0)
+            && shapes
+                .iter()
+                .any(|(flags, _)| flags & INHERIT_ONLY_ACE.0 as u8 == 0),
+        "fixture must contain both effective and inherit-only profile ACEs: {shapes:?}"
+    );
+    assert!(
+        shapes.iter().any(|(flags, _)| {
+            *flags & INHERIT_ONLY_ACE.0 as u8 == 0
+                && *flags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE).0 as u8 == 0
+        }),
+        "fixture must include an effective ACE without inheritance scope flags: {shapes:?}"
+    );
+
+    let grant = &sandbox.granted_objects[0];
+    verify_collapsed_tree_propagation(
+        &grant.file,
+        sandbox.container_sid,
+        GENERIC_READ | GENERIC_EXECUTE,
+    )
+    .expect("the effective ACE and inherit-only propagation ACE jointly cover the grant");
+
+    let root_file = sandbox.granted_objects[0].file.try_clone().unwrap();
+    for _ in 0..2 {
+        let base = sandbox.retained_grant_resource_count();
+        let grant = &mut sandbox.granted_objects[0];
+        propagate_grant_object_local(
+            &root_file,
+            sandbox.container_sid,
+            GENERIC_READ | GENERIC_EXECUTE,
+            true,
+            base,
+            &mut grant.propagated,
+            None,
+        )
+        .expect("late reconciliation propagation");
+    }
+    assert_eq!(
+        acl_sid_ace_shapes(&late_dir, &owned_sid_bytes(sandbox.container_sid)),
+        shapes,
+        "a covered split representation must not accumulate duplicate ACEs"
+    );
+    sandbox.revoke_filesystem_grants().unwrap();
+}
+
+#[test]
 fn collapsed_preflight_rejects_budget_exhaustion_before_any_write() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().canonicalize().unwrap();
@@ -141,6 +257,7 @@ fn collapsed_preflight_rejects_budget_exhaustion_before_any_write() {
         true,
         MAX_RETAINED_GRANT_RESOURCES - 1,
         &mut pins,
+        None,
     )
     .expect_err("two distinct descendants do not fit in one remaining slot");
     assert!(error.contains("retained-grant resource bound"), "{error}");
@@ -151,6 +268,81 @@ fn collapsed_preflight_rejects_budget_exhaustion_before_any_write() {
             "{} was written before the budget preflight failed",
             path.display()
         );
+    }
+}
+
+#[test]
+fn propagation_lock_time_budget_stops_before_the_first_write() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let child = root.join("child.txt");
+    std::fs::write(&child, b"child").unwrap();
+    let sandbox = AppContainerSandbox::new("propagation-lock-budget").unwrap();
+    let sid = owned_sid_bytes(sandbox.container_sid);
+    let root_file = open_acl_object(&root, true, false).unwrap();
+    let mut pins = Vec::new();
+    let error = propagate_grant_object_local(
+        &root_file,
+        sandbox.container_sid,
+        GENERIC_READ,
+        true,
+        0,
+        &mut pins,
+        Some(std::time::Instant::now()),
+    )
+    .expect_err("an expired propagation deadline must fail closed");
+    assert!(error.contains("lock-time budget"), "{error}");
+    assert!(pins.is_empty());
+    assert!(!acl_has_sid_bytes(&root, &sid));
+    assert!(!acl_has_sid_bytes(&child, &sid));
+}
+
+#[test]
+fn propagation_deadline_after_a_write_retains_the_completed_pin() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let first = root.join("first.txt");
+    let second = root.join("second.txt");
+    std::fs::write(&first, b"first").unwrap();
+    std::fs::write(&second, b"second").unwrap();
+    let sandbox = AppContainerSandbox::new("propagation-deadline-pins").unwrap();
+    let sid = owned_sid_bytes(sandbox.container_sid);
+    let root_file = open_acl_object(&root, true, false).unwrap();
+    let mut pins = Vec::new();
+    force_propagation_deadline_after_write_for_test(true);
+    let result = propagate_grant_object_local(
+        &root_file,
+        sandbox.container_sid,
+        GENERIC_READ,
+        true,
+        0,
+        &mut pins,
+        Some(std::time::Instant::now() + std::time::Duration::from_secs(60)),
+    );
+    force_propagation_deadline_after_write_for_test(false);
+    let error =
+        result.expect_err("the forced deadline must stop propagation after the first write");
+    assert!(error.contains("lock-time budget"), "{error}");
+    assert_eq!(
+        pins.len(),
+        1,
+        "the completed write must stay teardown-accountable"
+    );
+    assert!(acl_handle_has_sid_bytes(&pins[0].file, &sid));
+    assert_eq!(
+        [&first, &second]
+            .into_iter()
+            .filter(|path| acl_has_sid_bytes(path, &sid))
+            .count(),
+        1,
+        "only the completed object may retain the propagated ACE before cleanup"
+    );
+
+    for pin in &pins {
+        let handle = HANDLE(pin.file.as_raw_handle() as _);
+        let stored = read_stored_dacl(handle).unwrap();
+        let mut acl = ordered_acl_copy(stored.dacl, Some(sandbox.container_sid), None).unwrap();
+        write_object_dacl(handle, acl.as_mut_ptr() as *mut ACL, stored.state).unwrap();
     }
 }
 

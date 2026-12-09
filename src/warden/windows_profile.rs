@@ -56,7 +56,9 @@ mod tree;
 
 pub(in crate::warden) use access::scan_identity_for_path;
 #[cfg(test)]
-pub(crate) use access::set_late_collapsed_reconciliation_hook;
+pub(crate) use access::{
+    set_collapsed_grant_prewrite_hook, set_late_collapsed_reconciliation_hook,
+};
 pub(super) use capabilities::{capabilities_for_policy, lpac_enabled};
 pub(crate) use tree::requires_execute_for_native_image;
 
@@ -132,6 +134,10 @@ pub struct AppContainerSandbox {
     /// file handle. Grant-backed entries reuse their ACL pin and cost no
     /// additional retained object.
     owned_existing_access_count: usize,
+    /// Whether the latest collapsed grant attempt reached its first ACL write.
+    /// Exact-scan fallback may use a pre-write failure, but must not treat a
+    /// partially written recursive grant as an untouched tree.
+    last_collapsed_grant_mutated: bool,
     /// A sandbox is single-use: the pre-resume access checks consume their
     /// handles and verification state, so a second spawn attempt could not
     /// rerun them. Retrying a failed launch means building a fresh sandbox.

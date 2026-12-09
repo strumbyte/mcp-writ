@@ -387,7 +387,7 @@ fn create_landlock_ruleset_inner(
                     .any(|d| resolved_covers(&spelling, d))
                 || deny_intersects_recursive_grant(
                     policy.fs.denied_paths.iter(),
-                    &[spelling.as_ref()],
+                    &[RecursiveGrantSpelling::Literal(spelling.as_ref())],
                 )
             {
                 grants.push(fs_grant(
@@ -468,7 +468,10 @@ fn create_landlock_ruleset_inner(
             continue;
         }
         if discovery.is_some_and(|scopes| scopes.collapsed.contains(literal)) {
-            if deny_intersects_recursive_grant(policy.fs.denied_paths.iter(), &[path.as_str()]) {
+            if deny_intersects_recursive_grant(
+                policy.fs.denied_paths.iter(),
+                &[RecursiveGrantSpelling::Policy(path.as_str())],
+            ) {
                 grants.push(fs_grant(
                     path,
                     access,
@@ -1459,9 +1462,14 @@ fn resolved_covers(deny: &str, allow: &str) -> bool {
 
 const RECURSIVE_DENY_REASON: &str = "overlaps an fs.denied_paths entry at or beneath the recursive grant — additive Landlock rules cannot carve out the denied descendant";
 
+enum RecursiveGrantSpelling<'a> {
+    Policy(&'a str),
+    Literal(&'a str),
+}
+
 fn deny_intersects_recursive_grant<'a>(
     mut denies: impl Iterator<Item = &'a String>,
-    grant_spellings: &[&str],
+    grant_spellings: &[RecursiveGrantSpelling<'_>],
 ) -> bool {
     denies.any(|deny| {
         let mut spellings = vec![deny.clone()];
@@ -1471,8 +1479,15 @@ fn deny_intersects_recursive_grant<'a>(
             spellings.push(resolved);
         }
         spellings.iter().any(|deny| {
-            grant_spellings.iter().any(|grant| {
-                crate::policy::validator::deny_pattern_intersects_recursive_grant(deny, grant)
+            grant_spellings.iter().any(|grant| match grant {
+                RecursiveGrantSpelling::Policy(grant) => {
+                    crate::policy::validator::deny_pattern_intersects_recursive_grant(deny, grant)
+                }
+                RecursiveGrantSpelling::Literal(grant) => {
+                    crate::policy::validator::deny_pattern_intersects_literal_recursive_grant(
+                        deny, grant,
+                    )
+                }
             })
         })
     })
@@ -1482,25 +1497,8 @@ fn deny_intersects_recursive_grant<'a>(
 /// wildcard suffix. `/work/link/*/private` therefore still intersects a
 /// recursive grant on `/work/data` when `link` resolves to `data`.
 fn resolve_deny_pattern_spelling(deny: &str) -> Option<String> {
-    let parts: Vec<&str> = deny.split('/').collect();
-    let wildcard = parts.iter().position(|part| *part == "*" || *part == "**");
-    let (prefix_parts, suffix) = match wildcard {
-        Some(index) => (&parts[..index], Some(&parts[index..])),
-        None => (parts.as_slice(), None),
-    };
-    let mut prefix = prefix_parts.join("/");
-    if prefix.is_empty() && deny.starts_with('/') {
-        prefix.push('/');
-    }
-    let resolved = crate::fsoverlap::resolve_grant_spelling(&prefix)?;
-    let mut out = resolved.to_string_lossy().into_owned();
-    if let Some(suffix) = suffix {
-        if !out.ends_with('/') {
-            out.push('/');
-        }
-        out.push_str(&suffix.join("/"));
-    }
-    Some(out)
+    crate::fsoverlap::resolve_deny_pattern_spelling(deny)
+        .map(|path| path.to_string_lossy().into_owned())
 }
 
 /// Whether the directory object opened for a recursive rule intersects any
@@ -1518,7 +1516,13 @@ fn deny_intersects_open_recursive_grant<'a>(
     }
     let lexical = landlock_base_path(spelling).unwrap_or(spelling);
     let resolved = resolved.to_string_lossy();
-    deny_intersects_recursive_grant(denies, &[lexical, resolved.as_ref()])
+    deny_intersects_recursive_grant(
+        denies,
+        &[
+            RecursiveGrantSpelling::Policy(lexical),
+            RecursiveGrantSpelling::Literal(resolved.as_ref()),
+        ],
+    )
 }
 
 /// Open the object a grant spelling names. The base is resolved to the

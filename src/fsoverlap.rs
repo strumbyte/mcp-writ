@@ -74,6 +74,70 @@ pub fn resolve_grant_spelling(spelling: &str) -> Option<PathBuf> {
     grant_spellings(spelling).map(|(resolved, _lexical)| resolved)
 }
 
+pub fn resolve_deny_pattern_spelling(spelling: &str) -> Option<PathBuf> {
+    let Some(wildcard_start) = first_whole_component_wildcard(spelling) else {
+        return resolve_grant_spelling(spelling);
+    };
+    let prefix = literal_prefix_before_wildcard(spelling, wildcard_start);
+    let resolved = resolve_grant_spelling(if prefix.is_empty() { "." } else { prefix })?;
+    let mut out = resolved.to_string_lossy().into_owned();
+    if !out
+        .as_bytes()
+        .last()
+        .is_some_and(|byte| deny_pattern_separator(*byte))
+    {
+        out.push(std::path::MAIN_SEPARATOR);
+    }
+    out.push_str(&spelling[wildcard_start..]);
+    Some(PathBuf::from(out))
+}
+
+fn first_whole_component_wildcard(spelling: &str) -> Option<usize> {
+    let mut component_start = 0;
+    for (index, byte) in spelling.bytes().enumerate() {
+        if !deny_pattern_separator(byte) {
+            continue;
+        }
+        if matches!(&spelling[component_start..index], "*" | "**") {
+            return Some(component_start);
+        }
+        component_start = index + 1;
+    }
+    matches!(&spelling[component_start..], "*" | "**").then_some(component_start)
+}
+
+fn literal_prefix_before_wildcard(spelling: &str, wildcard_start: usize) -> &str {
+    if wildcard_start == 0 {
+        return "";
+    }
+    let mut end = wildcard_start;
+    if deny_pattern_separator(spelling.as_bytes()[end - 1]) {
+        let without_separator = &spelling[..end - 1];
+        if !without_separator.is_empty()
+            && Path::new(without_separator).is_absolute()
+            && !ends_in_drive_prefix(without_separator)
+        {
+            end -= 1;
+        }
+    }
+    &spelling[..end]
+}
+
+fn deny_pattern_separator(byte: u8) -> bool {
+    byte == b'/' || (crate::execution::TargetOs::host().separates_backslash() && byte == b'\\')
+}
+
+fn ends_in_drive_prefix(spelling: &str) -> bool {
+    if !crate::execution::TargetOs::host().separates_backslash() {
+        return false;
+    }
+    let bytes = spelling.as_bytes();
+    bytes.len() >= 2
+        && bytes[bytes.len() - 1] == b':'
+        && bytes[bytes.len() - 2].is_ascii_alphabetic()
+        && (bytes.len() == 2 || deny_pattern_separator(bytes[bytes.len() - 3]))
+}
+
 /// Both comparable spellings of a grant path: `(resolved, lexical)`.
 /// The resolved form follows symlinks to the real directory; the
 /// lexical form keeps the caller's written ancestors (`.`,`..`

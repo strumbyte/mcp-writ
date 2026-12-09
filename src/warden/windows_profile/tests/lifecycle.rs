@@ -622,6 +622,12 @@ fn nested_evidence_verification_scans_each_boundary_on_a_clean_tree() {
             .insert(identity);
         assert!(!acl_has_sid_bytes(dir, &sid));
     }
+    let root_object = open_acl_object(&root, true, true).unwrap();
+    let root_handle = HANDLE(root_object.as_raw_handle() as _);
+    let stored = read_stored_dacl(root_handle).unwrap();
+    let mut removed = ordered_acl_copy(stored.dacl, Some(sandbox.container_sid), None).unwrap();
+    write_object_dacl(root_handle, removed.as_mut_ptr() as *mut ACL, stored.state).unwrap();
+    assert!(!acl_has_sid_bytes(&root, &sid));
 
     reset_verify_directory_visit_count();
     verify_propagated_revoke(&sandbox.granted_objects[0], sandbox.container_sid).unwrap();

@@ -249,12 +249,23 @@ pub(super) fn walk_tree_objects_impl(
     required_access: u32,
     visit: impl FnMut(&Path, &std::fs::File) -> Result<bool, String>,
 ) -> Result<(), String> {
+    walk_tree_objects_impl_with_deadline(root_file, required_access, None, visit)
+}
+
+pub(super) fn walk_tree_objects_impl_with_deadline(
+    root_file: &std::fs::File,
+    required_access: u32,
+    deadline: Option<std::time::Instant>,
+    visit: impl FnMut(&Path, &std::fs::File) -> Result<bool, String>,
+) -> Result<(), String> {
     let root = crate::fspriv::real_path_of(root_file).map_err(|e| e.to_string())?;
-    walk_tree_objects_impl_with_root_open(
+    walk_tree_objects_impl_with_root_open_completion(
         root_file,
         open_verification_directory_with_access(&root, required_access),
         required_access,
+        deadline,
         visit,
+        |_, _| Ok(()),
     )
 }
 
@@ -268,6 +279,7 @@ fn walk_tree_objects_impl_with_root_open(
         root_file,
         root_open,
         required_access,
+        None,
         visit,
         |_, _| Ok(()),
     )
@@ -284,6 +296,7 @@ pub(super) fn walk_tree_objects_impl_with_completion(
         root_file,
         open_verification_directory_with_access(&root, required_access),
         required_access,
+        None,
         visit,
         directory_finished,
     )
@@ -293,6 +306,7 @@ fn walk_tree_objects_impl_with_root_open_completion(
     root_file: &std::fs::File,
     root_open: std::io::Result<std::fs::File>,
     required_access: u32,
+    deadline: Option<std::time::Instant>,
     mut visit: impl FnMut(&Path, &std::fs::File) -> Result<bool, String>,
     mut directory_finished: impl FnMut(&Path, &std::fs::File) -> Result<(), String>,
 ) -> Result<(), String> {
@@ -302,10 +316,17 @@ fn walk_tree_objects_impl_with_root_open_completion(
     let root = crate::fspriv::real_path_of(root_file).map_err(|e| e.to_string())?;
     let mut directories = vec![open_tree_directory(root.clone(), root_file, root_open)?];
     let mut buffer = vec![0_u64; 8192];
+    let deadline_exceeded =
+        || deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline);
     while let Some((parent, dir)) = directories.last() {
-        let Some(name) = next_verification_entry(dir, &mut buffer)
-            .map_err(|e| format!("enumerate {}: {e}", parent.display()))?
-        else {
+        if deadline_exceeded() {
+            return Err("propagation lock-time budget exhausted".to_string());
+        }
+        let entry = next_verification_entry(dir, &mut buffer);
+        if deadline_exceeded() {
+            return Err("propagation lock-time budget exhausted".to_string());
+        }
+        let Some(name) = entry.map_err(|e| format!("enumerate {}: {e}", parent.display()))? else {
             let (finished_path, finished_dir) = directories
                 .pop()
                 .expect("a directory cursor is present while the walk is nonempty");
@@ -364,6 +385,9 @@ fn walk_tree_objects_impl_with_root_open_completion(
         };
         let descend = visit(&path, &file)?;
         if descend && md.is_dir() && md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
+            if deadline_exceeded() {
+                return Err("propagation lock-time budget exhausted".to_string());
+            }
             let opened = open_verification_entry_with_access(dir, &name, true, required_access);
             let directory = match opened {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {

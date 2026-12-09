@@ -8,10 +8,13 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 /// Platform identity of a filesystem object — `(st_dev, st_ino)` on
-/// unix, `(volume serial, opaque 128-bit file id)` on Windows. Two opens
-/// naming the same object agree on it; an entry renamed away and recreated
-/// (or swapped for a link target) does not, which is what makes the
-/// pin usable as a replace-detector.
+/// unix, `(volume serial, opaque 128-bit file id)` on Windows. Two live
+/// opens naming the same object agree on it; an entry renamed away and
+/// recreated (or swapped for a link target) normally does not, which is
+/// what makes the pin usable as a replace-detector. Windows file IDs are
+/// filesystem-specific and may be reused over time, so comparing a
+/// previously recorded ID after its handle closes is not an absolute
+/// guarantee that a recreated entry has a different ID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileIdentity {
     pub device: u64,

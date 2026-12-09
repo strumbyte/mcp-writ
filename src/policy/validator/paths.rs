@@ -216,6 +216,29 @@ pub(crate) fn deny_pattern_intersects_recursive_grant_for(
     os: TargetOs,
 ) -> bool {
     let candidate = grant_root_components(grant, os);
+    deny_pattern_intersects_grant_components(deny, &candidate, os)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn deny_pattern_intersects_literal_recursive_grant(deny: &str, grant: &str) -> bool {
+    deny_pattern_intersects_literal_recursive_grant_for(deny, grant, TargetOs::host())
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn deny_pattern_intersects_literal_recursive_grant_for(
+    deny: &str,
+    grant: &str,
+    os: TargetOs,
+) -> bool {
+    let candidate = pattern_components(grant, os);
+    deny_pattern_intersects_grant_components(deny, &candidate, os)
+}
+
+fn deny_pattern_intersects_grant_components(
+    deny: &str,
+    candidate: &[String],
+    os: TargetOs,
+) -> bool {
     let pattern = pattern_components(deny, os);
     fn close(pattern: &[String], positions: &mut [bool]) {
         for i in 0..pattern.len() {
@@ -231,7 +254,7 @@ pub(crate) fn deny_pattern_intersects_recursive_grant_for(
     if positions[len] {
         return true;
     }
-    for component in &candidate {
+    for component in candidate {
         let mut next = vec![false; len + 1];
         for i in 0..len {
             if !positions[i] {
@@ -271,6 +294,32 @@ fn grant_root_components(path: &str, os: TargetOs) -> Vec<String> {
         components.clear();
     }
     components
+}
+
+pub(crate) fn landlock_grant_base(path: &str) -> Option<&str> {
+    let mut p = path;
+    if p.is_empty() {
+        return None;
+    }
+    loop {
+        if let Some(rest) = p.strip_suffix("/**") {
+            p = rest;
+            continue;
+        }
+        if let Some(rest) = p.strip_suffix("/*") {
+            p = rest;
+            continue;
+        }
+        break;
+    }
+    if p.is_empty()
+        || p.split('/')
+            .any(|component| component == "*" || component == "**")
+    {
+        None
+    } else {
+        Some(p)
+    }
 }
 
 /// [`covers_or_same`] under the path rules of `os`. The first operand is a
@@ -344,7 +393,24 @@ pub(super) fn path_covers(allowed: &str, denied: &str, os: TargetOs) -> bool {
     let allow_parts = pattern_components(allowed, os);
     let deny_parts = pattern_components(denied, os);
     if allow_parts.is_empty() {
+        return is_root_path_spelling(allowed, os);
+    }
+    let fixed_prefix = allow_parts
+        .iter()
+        .take_while(|part| *part != "*" && *part != "**")
+        .count();
+    if fixed_prefix > deny_parts.len() {
         return false;
+    }
+    for index in 0..fixed_prefix {
+        if !path_seg_eq(&allow_parts[index], &deny_parts[index], os) {
+            return false;
+        }
+    }
+    let allow_parts = &allow_parts[fixed_prefix..];
+    let deny_parts = &deny_parts[fixed_prefix..];
+    if allow_parts.is_empty() {
+        return true;
     }
     // Bottom-up wildcard dynamic programming: no recursion depth grows with
     // the length of a policy-supplied path.
@@ -364,4 +430,8 @@ pub(super) fn path_covers(allowed: &str, denied: &str, os: TargetOs) -> bool {
         next = current;
     }
     next[0]
+}
+
+fn is_root_path_spelling(path: &str, os: TargetOs) -> bool {
+    !path.is_empty() && normalize_fs_pattern_for(path, os) == "/"
 }

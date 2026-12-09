@@ -737,10 +737,13 @@ fn test_unix_path_optin_abi_floor() {
 #[test]
 fn test_recursive_deny_glob_intersection_uses_the_recursive_grant_root() {
     let denies = ["/a/**/private".to_string()];
-    assert!(deny_intersects_recursive_grant(denies.iter(), &["/a/b"]));
+    assert!(deny_intersects_recursive_grant(
+        denies.iter(),
+        &[RecursiveGrantSpelling::Policy("/a/b")]
+    ));
     assert!(!deny_intersects_recursive_grant(
         denies.iter(),
-        &["/other/b"]
+        &[RecursiveGrantSpelling::Policy("/other/b")]
     ));
 }
 

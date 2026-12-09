@@ -162,6 +162,17 @@ pub(super) fn merge_scanned_directory_identities(
     merge_scanned_identities(merged, &tree.directory_identities)
 }
 
+#[cfg(windows)]
+pub(super) fn scanned_object_type_conflict(
+    files: &std::collections::HashMap<PathBuf, crate::fspriv::FileIdentity>,
+    directories: &std::collections::HashMap<PathBuf, crate::fspriv::FileIdentity>,
+) -> Option<PathBuf> {
+    files
+        .keys()
+        .find(|path| directories.contains_key(*path))
+        .cloned()
+}
+
 #[cfg(test)]
 pub(in crate::legislator::tools_list) fn carve_roots_with_limit(
     policy: &mut crate::policy::Policy,
@@ -288,6 +299,15 @@ pub(super) fn carve_roots_with_limit_and_exec_map(
             let _ = parent;
             merged_files.extend(tree.files);
         }
+    }
+    #[cfg(windows)]
+    if let Some(conflict) =
+        scanned_object_type_conflict(&scanned_file_identities, &scanned_directory_identities)
+    {
+        return Err(error(
+            &conflict,
+            "overlapping scans observed both a regular file and a directory".to_owned(),
+        ));
     }
     // Computed in the enclosing function scope: the same suppression set
     // must reach both the cost pass inside the merge block and the linux

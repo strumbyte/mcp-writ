@@ -61,6 +61,32 @@ fn policy_grant_rechecks_the_resolved_object_against_recursive_denies() {
 }
 
 #[test]
+fn policy_grant_resolves_wildcard_deny_prefix_before_overlap_check() {
+    let fixture = tempfile::tempdir().expect("create wildcard-deny fixture");
+    let base = fixture.path().canonicalize().unwrap();
+    let real = base.join("real");
+    std::fs::create_dir(&real).unwrap();
+    let alias = base.join("alias");
+    if std::os::windows::fs::symlink_dir(&real, &alias).is_err() {
+        crate::testutil::skip_unless_required("directory symlink prerequisite unavailable");
+        return;
+    }
+    let deny = alias
+        .join("*")
+        .join("private")
+        .to_string_lossy()
+        .into_owned();
+    let mut sandbox = AppContainerSandbox::new("resolved-wildcard-deny").unwrap();
+    let real_before = stored_dacl_sddl(&real);
+    let error = sandbox
+        .grant_path_with_denied_paths(&real, true, std::slice::from_ref(&deny))
+        .expect_err("the resolved wildcard deny prefix overlaps the recursive grant");
+    assert!(error.to_string().contains("fs.denied_paths"), "{error}");
+    assert_eq!(stored_dacl_sddl(&real), real_before);
+    assert!(sandbox.granted_objects.is_empty());
+}
+
+#[test]
 fn test_grant_path_null_dacl_is_noop_preserving_null() {
     let Some(fixture) = crate::testutil::restricted_tempdir() else {
         crate::testutil::skip_unless_required("no protected parent for a NULL-DACL fixture");

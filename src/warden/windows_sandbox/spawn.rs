@@ -302,8 +302,9 @@ pub fn spawn_sandboxed(
                                 .unwrap_or(false)
                         })
                 };
-                if preflight_failed
-                    && collapsed.is_err()
+                let prewrite_collapsed_failure = collapsed.is_err()
+                    && (preflight_failed || !sandbox.last_collapsed_grant_mutated());
+                if prewrite_collapsed_failure
                     && root_identity_matches()
                     && let Some((files, directories)) = opts
                         .discovery_grants

@@ -18,6 +18,9 @@ pub(super) struct AclObjectLock(HANDLE);
 /// caller fails closed instead of hanging forever; no ACL mutation is ever
 /// performed outside mutex ownership.
 pub(super) const ACL_LOCK_WAIT_TIMEOUT_MS: u32 = 30_000;
+/// Late reconciliation runs while holding the shared ACL mutex. Keep that
+/// locked pass well below the time another launch may wait for the mutex.
+pub(super) const ACL_RECONCILIATION_LOCK_BUDGET_MS: u32 = ACL_LOCK_WAIT_TIMEOUT_MS / 3;
 
 pub(super) const ACL_LOCK_TIMEOUT_MESSAGE: &str = "ACL mutex wait timed out";
 

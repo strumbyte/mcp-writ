@@ -158,14 +158,13 @@ fn test_acl_mutex_wait_timeout_is_bounded() {
     assert!(dir.join("ready-holder").exists(), "holder never acquired");
 
     let start = std::time::Instant::now();
-    let err = sandbox
-        .revoke_filesystem_grants_with_timeout(100)
-        .expect_err("contended lock");
+    let revoke_result = sandbox.revoke_filesystem_grants_with_timeout(100);
     let elapsed = start.elapsed();
     holder.write_release();
     let status = holder
         .reap_after_release(std::time::Duration::from_secs(5))
         .expect("holder was not reaped");
+    let err = revoke_result.expect_err("contended lock");
     assert_eq!(
         sandbox.granted_objects.len(),
         targets.len(),

@@ -4,8 +4,24 @@ use super::super::acl::*;
 use super::super::capabilities::*;
 use super::super::*;
 use super::dacl::{reopen_for_write, stored_dacl_covers_collapsed_grant, stored_dacl_covers_grant};
-use super::walk::{collapsed_object_access_mask, walk_tree_objects_impl};
+use super::walk::{collapsed_object_access_mask, walk_tree_objects_impl_with_deadline};
 use super::{acl_object_identity, file_is_non_reparse_directory};
+
+#[cfg(test)]
+thread_local! {
+    static FORCE_PROPAGATION_DEADLINE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    static FORCE_PROPAGATION_DEADLINE_AFTER_WRITE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(in crate::warden::windows_profile) fn force_propagation_deadline_after_write_for_test(
+    enabled: bool,
+) {
+    FORCE_PROPAGATION_DEADLINE.with(|slot| slot.set(false));
+    FORCE_PROPAGATION_DEADLINE_AFTER_WRITE.with(|slot| slot.set(enabled));
+}
 
 /// Copy an inheritable grant onto every propagation-reachable descendant
 /// object-locally, appending every NEW object identity to `out` BEFORE the
@@ -44,7 +60,15 @@ pub(in crate::warden::windows_profile) fn propagate_grant_object_local(
     reject_protected: bool,
     resource_base: usize,
     out: &mut Vec<PropagatedObject>,
+    mutation_deadline: Option<std::time::Instant>,
 ) -> Result<(), String> {
+    let deadline_exceeded = || {
+        #[cfg(test)]
+        if FORCE_PROPAGATION_DEADLINE.with(|slot| slot.get()) {
+            return true;
+        }
+        mutation_deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline)
+    };
     if reject_protected {
         // A hard-linked file has one shared DACL, while the collapsed mask is
         // extension-dependent. If one alias is a native image and another is a
@@ -54,7 +78,10 @@ pub(in crate::warden::windows_profile) fn propagate_grant_object_local(
         let already_pinned: std::collections::HashSet<(u64, u64)> =
             out.iter().map(|obj| obj.identity).collect();
         let mut preflight_added = 0usize;
-        walk_tree_objects_impl(root_file, 0, |path, file| {
+        walk_tree_objects_impl_with_deadline(root_file, 0, mutation_deadline, |path, file| {
+            if deadline_exceeded() {
+                return Err("propagation lock-time budget exhausted".to_string());
+            }
             let stored = read_stored_dacl(HANDLE(file.as_raw_handle() as _))
                 .map_err(|e| format!("read stored DACL of {}: {e}", path.display()))?;
             if stored.state.protected {
@@ -99,7 +126,10 @@ pub(in crate::warden::windows_profile) fn propagate_grant_object_local(
         .collect();
     let mut added = 0usize;
     let mut write_shape_by_identity = std::collections::HashMap::new();
-    walk_tree_objects_impl(root_file, 0, |path, file| {
+    walk_tree_objects_impl_with_deadline(root_file, 0, mutation_deadline, |path, file| {
+        if deadline_exceeded() {
+            return Err("propagation lock-time budget exhausted".to_string());
+        }
         let handle = HANDLE(file.as_raw_handle() as _);
         let stored = read_stored_dacl(handle)
             .map_err(|e| format!("read stored DACL of {}: {e}", path.display()))?;
@@ -275,8 +305,15 @@ pub(in crate::warden::windows_profile) fn propagate_grant_object_local(
             )?);
         }
         let mut acl = acl.expect("every propagated grant writes at least one ACE");
+        if deadline_exceeded() {
+            return Err("propagation lock-time budget exhausted".to_string());
+        }
         write_object_dacl(write_handle, acl.as_mut_ptr() as *mut ACL, current.state)
             .map_err(|e| format!("write inheritable copy {}: {e}", path.display()))?;
+        #[cfg(test)]
+        if FORCE_PROPAGATION_DEADLINE_AFTER_WRITE.with(|slot| slot.get()) {
+            FORCE_PROPAGATION_DEADLINE.with(|slot| slot.set(true));
+        }
         Ok(true)
     })
 }

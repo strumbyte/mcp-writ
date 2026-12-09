@@ -15,6 +15,8 @@ pub(super) use inheritance::{
     ensure_collapsed_tree_inheritance_is_sound, ensure_policy_tree_inheritance_is_reversible,
     verify_collapsed_tree_propagation,
 };
+#[cfg(test)]
+pub(super) use propagate::force_propagation_deadline_after_write_for_test;
 pub(super) use propagate::propagate_grant_object_local;
 #[cfg(test)]
 pub(super) use revoke::{recursive_revoke_sweep_count, reset_recursive_revoke_sweep_count};

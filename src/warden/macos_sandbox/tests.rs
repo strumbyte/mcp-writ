@@ -395,6 +395,7 @@ fn test_grant_overlapping_denied_path_rejected() {
             "/private/etc/mcp-writ-denied",
             "/private/etc/mcp-writ-denied",
             &["/private/etc/mcp-writ-denied".to_string()],
+            true,
         )
         .is_err(),
         "canonical-equal grant must be rejected"
@@ -404,6 +405,7 @@ fn test_grant_overlapping_denied_path_rejected() {
             "/private/etc/MCP-WRIT-DENIED",
             "/private/etc/MCP-WRIT-DENIED",
             &["/private/etc/mcp-writ-denied".to_string()],
+            true,
         )
         .is_err(),
         "case-variant canonical-equal grant must be rejected"
@@ -416,6 +418,45 @@ fn test_grant_overlapping_denied_path_rejected() {
     assert!(
         err.to_string().contains("overlaps denied path"),
         "got: {err}"
+    );
+}
+
+#[test]
+fn test_recursive_deny_intersects_subtree_grant_suffix_sensitively() {
+    let denied = ["/work/**/private".to_string()];
+    assert!(
+        reject_denied_grant("/work/pkg", "/work/pkg", &denied, true).is_err(),
+        "a recursive deny can match private beneath the subtree grant"
+    );
+    assert!(
+        reject_denied_grant("/other", "/other", &denied, true).is_ok(),
+        "the same deny must not block a disjoint subtree"
+    );
+}
+
+#[test]
+fn test_exact_file_grant_uses_deny_coverage_not_subtree_intersection() {
+    let denied = ["/work/**/private".to_string()];
+    assert!(
+        reject_denied_grant("/work/readme", "/work/readme", &denied, false).is_ok(),
+        "an unrelated exact file remains grantable"
+    );
+    assert!(
+        reject_denied_grant("/work/pkg/private", "/work/pkg/private", &denied, false).is_err(),
+        "an exact file matched by the deny remains rejected"
+    );
+}
+
+#[test]
+fn test_exact_file_grant_uses_terminal_wildcard_deny_coverage() {
+    let denied = ["/work/*".to_string()];
+    assert!(
+        reject_denied_grant("/work/pkg/main.js", "/work/pkg/main.js", &denied, false).is_err(),
+        "a terminal wildcard deny covers the matching exact file"
+    );
+    assert!(
+        reject_denied_grant("/other/main.js", "/other/main.js", &denied, false).is_ok(),
+        "the same deny does not cover a disjoint exact file"
     );
 }
 

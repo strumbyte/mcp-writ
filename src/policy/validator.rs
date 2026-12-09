@@ -10,8 +10,13 @@ mod psec;
 mod tests;
 
 pub(crate) use paths::covers_or_same_for;
+#[cfg(target_os = "linux")]
+pub(crate) use paths::deny_pattern_intersects_literal_recursive_grant;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 pub(crate) use paths::deny_pattern_intersects_recursive_grant;
+#[cfg(target_os = "macos")]
+pub(crate) use paths::deny_pattern_intersects_recursive_grant_for;
+pub(crate) use paths::landlock_grant_base;
 pub use paths::{covers_or_same, deny_pattern_covers, normalize_fs_pattern};
 #[cfg(any(target_os = "windows", test))]
 pub(crate) use psec::{
@@ -436,6 +441,15 @@ pub(crate) fn validate_fs_target_contract(
     Ok(())
 }
 
+fn grant_overlap_covers_for(covering: &str, covered: &str, os: TargetOs) -> bool {
+    if os != TargetOs::Linux {
+        return covers_or_same_for(covering, covered, os);
+    }
+    let covering = landlock_grant_base(covering).unwrap_or(covering);
+    let covered = landlock_grant_base(covered).unwrap_or(covered);
+    covers_or_same_for(covering, covered, os)
+}
+
 fn validate_subpath_denials(policy: &Policy, os: TargetOs) -> Result<(), PolicyError> {
     // 1. Tool-level: allowed_paths vs denied_paths
     for tool in &policy.tools {
@@ -501,7 +515,9 @@ fn validate_subpath_denials(policy: &Policy, os: TargetOs) -> Result<(), PolicyE
         .flat_map(|t| t.fs.iter().flat_map(|fs| fs.read_write_paths.iter()));
     for exec in &policy.fs.executable {
         for write in policy.fs.read_write.iter().chain(tool_writes.clone()) {
-            if covers_or_same_for(exec, write, os) || covers_or_same_for(write, exec, os) {
+            if grant_overlap_covers_for(exec, write, os)
+                || grant_overlap_covers_for(write, exec, os)
+            {
                 return Err(PolicyError::Validation(format!(
                     "path '{exec}' (mode=\"exec\") overlaps writable path '{write}': a writable+executable directory is a drop-and-run channel; keep code sources and writable data apart"
                 )));

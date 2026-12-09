@@ -91,6 +91,8 @@ thread_local! {
     static LATE_COLLAPSED_RECONCILIATION_HOOK: std::cell::RefCell<
         Option<Box<dyn FnMut()>>,
     > = std::cell::RefCell::new(None);
+    static COLLAPSED_GRANT_PREWRITE_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        std::cell::RefCell::new(None);
     static GRANT_ACL_LOCK_TIMEOUT_OVERRIDE: std::cell::Cell<Option<u32>> =
         const { std::cell::Cell::new(None) };
 }
@@ -98,6 +100,11 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn set_late_collapsed_reconciliation_hook(hook: Option<Box<dyn FnMut()>>) {
     LATE_COLLAPSED_RECONCILIATION_HOOK.with(|slot| *slot.borrow_mut() = hook);
+}
+
+#[cfg(test)]
+pub(crate) fn set_collapsed_grant_prewrite_hook(hook: Option<Box<dyn FnMut()>>) {
+    COLLAPSED_GRANT_PREWRITE_HOOK.with(|slot| *slot.borrow_mut() = hook);
 }
 
 #[cfg(test)]
@@ -290,6 +297,7 @@ impl AppContainerSandbox {
             runtime_image: None,
             propagated_pin_count: 0,
             owned_existing_access_count: 0,
+            last_collapsed_grant_mutated: false,
             spawn_attempted: false,
         })
     }
@@ -478,6 +486,9 @@ impl AppContainerSandbox {
             target,
             GrantTarget::PolicyPath | GrantTarget::CollapsedDirectory
         );
+        if matches!(target, GrantTarget::CollapsedDirectory) {
+            self.last_collapsed_grant_mutated = false;
+        }
         let follow_reparse = matches!(target, GrantTarget::PolicyPath | GrantTarget::Traverse);
         let open_error = |e: std::io::Error| {
             WardenError::sandbox_setup(
@@ -611,6 +622,16 @@ impl AppContainerSandbox {
                 format!("ACL grant for '{path_str}': object changed since discovery"),
             ));
         }
+        if matches!(target, GrantTarget::PolicyPath)
+            && self.directory_identity_validation
+            && let Some(expected) = scan_identity_for_path(&self.directory_scan_identities, path)
+            && scan_identity(&file)? != *expected
+        {
+            return Err(WardenError::sandbox_setup(
+                SandboxStage::Apply,
+                format!("ACL grant for '{path_str}': object changed since discovery"),
+            ));
+        }
         if !writable_acl {
             // The exact discovery targets are object-local: opening that
             // one pinned object with the launch token is a complete
@@ -681,6 +702,14 @@ impl AppContainerSandbox {
                     format!("ACL grant for '{path_str}': policy tree preflight: {e}"),
                 )
             })?;
+        }
+        #[cfg(test)]
+        if matches!(target, GrantTarget::CollapsedDirectory) && !preflight_only {
+            COLLAPSED_GRANT_PREWRITE_HOOK.with(|slot| {
+                if let Some(hook) = slot.borrow_mut().as_mut() {
+                    hook();
+                }
+            });
         }
         if matches!(target, GrantTarget::CollapsedDirectory) {
             // Discovery records only the secret-free path sets, not ACL
@@ -758,7 +787,7 @@ impl AppContainerSandbox {
             let resolved_spelling = resolved.to_string_lossy();
             let deny_spellings = |denied: &String| {
                 let mut spellings = vec![denied.clone()];
-                if let Some(resolved_deny) = crate::fsoverlap::resolve_grant_spelling(denied)
+                if let Some(resolved_deny) = crate::fsoverlap::resolve_deny_pattern_spelling(denied)
                     .map(|path| path.to_string_lossy().into_owned())
                     .filter(|spelling| spelling != denied)
                 {
@@ -941,6 +970,9 @@ impl AppContainerSandbox {
                 grant_index
             }
         };
+        if matches!(target, GrantTarget::CollapsedDirectory) {
+            self.last_collapsed_grant_mutated = true;
+        }
         let root_write = if fail_corrective_write {
             Err("injected corrective object-local DACL write failure".to_string())
         } else {
@@ -979,6 +1011,7 @@ impl AppContainerSandbox {
                 matches!(target, GrantTarget::CollapsedDirectory),
                 base,
                 &mut grant.propagated,
+                None,
             );
             let pin_count = grant.propagated.len() - before_pins;
             self.propagated_pin_count += pin_count;
@@ -1115,6 +1148,10 @@ impl AppContainerSandbox {
             + usize::from(self.runtime_image.is_some())
     }
 
+    pub(in crate::warden) fn last_collapsed_grant_mutated(&self) -> bool {
+        self.last_collapsed_grant_mutated
+    }
+
     pub(in crate::warden) fn existing_access_results(
         &self,
     ) -> impl Iterator<Item = Option<&Result<(), String>>> {
@@ -1186,8 +1223,23 @@ impl AppContainerSandbox {
                     reconciliation_error = Some(error(detail));
                 }
                 Ok(_acl_op) => {
+                    let deadline = std::time::Instant::now()
+                        + std::time::Duration::from_millis(
+                            ACL_RECONCILIATION_LOCK_BUDGET_MS as u64,
+                        );
                     for (target_index, target) in collapsed.iter().enumerate() {
-                        let base = self.retained_grant_resource_count() + collapsed.len();
+                        if std::time::Instant::now() >= deadline {
+                            let detail = format!(
+                                "late recursive reconciliation for '{}': propagation lock-time budget exhausted",
+                                target.path.display()
+                            );
+                            collapsed_results[target_index] = Some(Err(detail.clone()));
+                            reconciliation_error = Some(error(detail));
+                            break;
+                        }
+                        let base = self.retained_grant_resource_count()
+                            + collapsed.len()
+                            + usize::from(image.is_some());
                         let mut added_pins = 0usize;
                         let outcome = (|| -> Result<(), String> {
                             let grant = self
@@ -1207,6 +1259,7 @@ impl AppContainerSandbox {
                                 true,
                                 base,
                                 &mut grant.propagated,
+                                Some(deadline),
                             );
                             added_pins = grant.propagated.len() - before_pins;
                             result

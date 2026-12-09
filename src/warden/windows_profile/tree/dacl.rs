@@ -82,6 +82,10 @@ pub(super) fn stored_dacl_covers_collapsed_grant(
     let mut file_covers_all = false;
     let mut read_shape = false;
     let mut execute_shape = required_execute == 0;
+    let mut split_read_effective = false;
+    let mut split_read_inherited = false;
+    let mut split_execute_effective = false;
+    let mut split_execute_inherited = false;
     let validated = validate_acl(stored.dacl)?;
     for index in 0..validated.count() {
         let ace = validated.ace(index)?;
@@ -99,38 +103,51 @@ pub(super) fn stored_dacl_covers_collapsed_grant(
             )
         };
         let ace_mask = file_stored_access_mask(ace_mask);
+        let inherited = flags & windows::Win32::Security::INHERITED_ACE.0 as u8 != 0;
         let effective = flags & windows::Win32::Security::INHERIT_ONLY_ACE.0 as u8 == 0;
         let propagates = flags & windows::Win32::Security::NO_PROPAGATE_INHERIT_ACE.0 as u8 == 0;
         let object_inherit = flags & windows::Win32::Security::OBJECT_INHERIT_ACE.0 as u8 != 0;
         let container_inherit =
             flags & windows::Win32::Security::CONTAINER_INHERIT_ACE.0 as u8 != 0;
-        if !effective || !propagates {
+        if !is_dir {
+            file_covers_all |= effective
+                && propagates
+                && ace_mask & required_read == required_read
+                && ace_mask & required_execute == required_execute;
             continue;
         }
-        if !is_dir {
-            file_covers_all |= ace_mask & required_read == required_read
-                && ace_mask & required_execute == required_execute;
+        let read_rights =
+            ace_mask & required_read == required_read && ace_mask & FILE_TRAVERSE == 0;
+        let execute_rights = ace_mask & required_execute == required_execute;
+        if inherited {
+            split_read_effective |= effective && read_rights;
+            split_execute_effective |= effective && execute_rights;
+            if propagates {
+                split_read_inherited |= object_inherit && container_inherit && read_rights;
+                split_execute_inherited |= !object_inherit && container_inherit && execute_rights;
+            }
+        }
+        if !effective || !propagates {
             continue;
         }
         // The collapsed directory grant contributes exactly two shapes: a
         // file-and-container inheritable read ACE that must not carry execute,
         // and a container-only execute ACE. Either shape may carry additional
         // rights, but no pair of unrelated ACEs may combine into coverage.
-        if object_inherit
-            && container_inherit
-            && ace_mask & required_read == required_read
-            && ace_mask & FILE_TRAVERSE == 0
-        {
+        if object_inherit && container_inherit && read_rights {
             read_shape = true;
         }
-        if !object_inherit && container_inherit && ace_mask & required_execute == required_execute {
+        if !object_inherit && container_inherit && execute_rights {
             execute_shape = true;
         }
     }
     if !is_dir {
         return Ok(file_covers_all);
     }
-    Ok(read_shape && execute_shape)
+    Ok(
+        (read_shape || (split_read_effective && split_read_inherited))
+            && (execute_shape || (split_execute_effective && split_execute_inherited)),
+    )
 }
 
 /// Upgrade an inspected object to a writable handle for exactly the objects

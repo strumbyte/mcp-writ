@@ -41,6 +41,18 @@ fn overlapping_scan_identities_must_agree() {
     assert_eq!(merged.get(&directory), Some(&first));
 }
 
+#[cfg(windows)]
+#[test]
+fn overlapping_scan_object_types_conflict() {
+    let path = PathBuf::from("scan-object");
+    let files = [(path.clone(), identity(20))].into_iter().collect();
+    let directories = [(path.clone(), identity(20))].into_iter().collect();
+    assert_eq!(
+        super::super::plan::scanned_object_type_conflict(&files, &directories),
+        Some(path)
+    );
+}
+
 #[test]
 fn collapsed_replacement_cost_matches_backend_resource_sharing() {
     assert_eq!(collapsed_replacement_cost(true, false, false), 2);

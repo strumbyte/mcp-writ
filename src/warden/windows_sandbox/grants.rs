@@ -134,6 +134,23 @@ pub(super) fn resolve_windows_command_image(
     for root in roots {
         let candidate = root.join(&file_name);
         if candidate.is_file() {
+            if candidate
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    matches!(
+                        ext.to_ascii_lowercase().as_str(),
+                        "bat" | "cmd" | "ps1" | "js" | "jse" | "vbs" | "vbe" | "wsf" | "wsh"
+                    )
+                })
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "command '{command}' is an interpreter-only script, not a Windows executable image"
+                    ),
+                ));
+            }
             return Ok(ResolvedCommandImage {
                 resolved: candidate
                     .canonicalize()

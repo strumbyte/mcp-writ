@@ -645,6 +645,72 @@ fn collapsed_preflight_failure_falls_back_to_scan_time_exact_grants() {
 }
 
 #[test]
+fn collapsed_prewrite_failure_after_preflight_falls_back_to_exact_grants() {
+    if !require_appcontainer() {
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let protected = root.join("protected");
+    std::fs::create_dir(&protected).unwrap();
+    let payload = protected.join("payload.txt");
+    std::fs::write(&payload, b"exact fallback").unwrap();
+
+    let (_pinned, identity) = crate::fspriv::open_dir_pinned(&root).unwrap();
+    let mut scopes = crate::warden::DiscoveryGrants::default();
+    scopes.collapsed.insert(root.clone());
+    scopes.collapsed_exact.insert(
+        root.clone(),
+        (vec![payload.clone()], vec![root.clone(), protected.clone()]),
+    );
+    scopes.collapsed_identities.insert(root.clone(), identity);
+    record_directory_identity(&mut scopes, &root);
+    record_directory_identity(&mut scopes, &protected);
+    record_file_identity(&mut scopes, &payload);
+    let mut policy = Policy::default();
+    policy
+        .fs
+        .read_only
+        .push(root.to_string_lossy().into_owned());
+    let opts = SpawnOptions {
+        discovery_grants: Some(scopes),
+        ..Default::default()
+    };
+    let hook_path = protected.clone();
+    crate::warden::windows_profile::set_collapsed_grant_prewrite_hook(Some(Box::new(move || {
+        crate::testutil::set_dacl_from_sddl(&hook_path, "D:P(A;OICI;FA;;;WD)");
+    })));
+    let cmd = crate::trusted_path::system32_path("cmd.exe").unwrap();
+    let mut grants = Vec::new();
+    let spawned = spawn_sandboxed(
+        &policy,
+        Some(&cmd),
+        cmd.to_str().unwrap(),
+        &["/d".into(), "/c".into(), "exit 0".into()],
+        &opts,
+        &mut grants,
+    );
+    crate::warden::windows_profile::set_collapsed_grant_prewrite_hook(None);
+    let child = spawned
+        .map_err(|e| e.to_string())
+        .expect("a pre-write recursive failure may use the scan-time exact grants");
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+    assert!(
+        grants.iter().any(|grant| {
+            matches!(
+                &grant.subject,
+                GrantSubject::FsPath { path, access: FsAccess::Read }
+                    if path == &payload.to_string_lossy()
+            ) && grant
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("fallback"))
+        }),
+        "missing exact file fallback after the pre-write recursive failure: {grants:?}"
+    );
+}
+
+#[test]
 fn discovery_unscanned_launch_image_is_not_granted_or_bound() {
     let fixture = tempfile::tempdir().unwrap();
     let image = fixture.path().join("server.exe");
@@ -961,7 +1027,20 @@ fn collapsed_recursive_grant_is_verified_by_the_suspended_token_check() {
             .any(|ace| ace_has_execute(ace)),
         "late native image must receive an object-local execute grant: {late_dll}"
     );
+    let ace_has_read = |ace: &str| {
+        ace.split(';').nth(2).is_some_and(|rights| {
+            if let Some(hex) = rights.strip_prefix("0x") {
+                u32::from_str_radix(hex, 16).is_ok_and(|mask| mask & (0x8000_0000 | 0x1) != 0)
+            } else {
+                rights.contains('R') || rights == "FA"
+            }
+        })
+    };
     let late_data = stored_dacl_sddl(&late_dir.join("late.txt"));
+    assert!(
+        profile_aces(&late_data).iter().any(|ace| ace_has_read(ace)),
+        "late data file must receive an effective read grant: {late_data}"
+    );
     assert!(
         !profile_aces(&late_data)
             .iter()

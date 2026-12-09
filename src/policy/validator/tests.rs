@@ -1308,6 +1308,55 @@ fn test_recursive_grant_root_star_components_are_literal() {
 }
 
 #[test]
+fn test_root_deny_pattern_covers_absolute_allows() {
+    let linux = TargetOs::Linux;
+    assert!(paths::path_covers("/", "/data/report", linux));
+    assert!(paths::path_covers("/.", "/data/report", linux));
+    assert!(paths::path_covers("/", "/", linux));
+    assert!(!paths::path_covers("", "/data/report", linux));
+}
+
+#[test]
+fn test_literal_recursive_grant_preserves_terminal_star_directory() {
+    let linux = TargetOs::Linux;
+    assert!(!paths::deny_pattern_intersects_literal_recursive_grant_for(
+        "/real/private",
+        "/real/**",
+        linux
+    ));
+    assert!(paths::deny_pattern_intersects_literal_recursive_grant_for(
+        "/real/**/private",
+        "/real/**",
+        linux
+    ));
+}
+
+#[test]
+fn test_linux_overlap_uses_landlock_single_star_root_reduction() {
+    let mut policy = default_policy();
+    policy.fs.executable = vec!["/work/bin".to_string()];
+    policy.fs.read_write = vec!["/work/*".to_string()];
+    let err = validate_policy_for_target(&policy, &target_with_os(TargetOs::Linux))
+        .expect_err("Landlock opens /work/* as a recursive /work grant");
+    assert!(err.to_string().contains("drop-and-run"), "got: {err}");
+}
+
+#[test]
+fn test_fixed_literal_prefix_must_match_before_wildcard_tail() {
+    let linux = TargetOs::Linux;
+    assert!(!paths::path_covers(
+        "/work/required/*/tail",
+        "/work/other/x/tail",
+        linux
+    ));
+    assert!(paths::path_covers(
+        "/work/required/*/tail",
+        "/work/required/x/tail/child",
+        linux
+    ));
+}
+
+#[test]
 fn test_windows_verbatim_superscript_device_names_stay_verbatim() {
     let windows = TargetOs::Windows;
     for name in ["COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³"] {
