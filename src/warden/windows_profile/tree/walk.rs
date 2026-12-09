@@ -169,15 +169,23 @@ impl BoundedDirectoryQuery {
                 .map_err(|_| "directory enumeration worker stopped".to_string())?;
             self.active_directory = Some(identity);
         }
+        if deadline
+            .checked_duration_since(std::time::Instant::now())
+            .is_none()
+        {
+            return Err("propagation lock-time budget exhausted".to_string());
+        }
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.job_tx
             .send(DirectoryQueryJob::Query {
                 cancel: cancel.clone(),
             })
             .map_err(|_| "directory enumeration worker stopped".to_string())?;
-        let remaining = deadline
-            .checked_duration_since(std::time::Instant::now())
-            .ok_or_else(|| "propagation lock-time budget exhausted".to_string())?;
+        let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            cancel_directory_query(dir);
+            return Err("propagation lock-time budget exhausted".to_string());
+        };
         match self.outcome_rx.recv_timeout(remaining) {
             Ok(result) => Ok(result),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -588,4 +596,40 @@ fn walk_tree_objects_impl_with_root_open_completion(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expired_deadline_is_checked_before_query_is_queued() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        std::fs::write(root.join("child.txt"), b"child").unwrap();
+        let dir = open_verification_directory_with_access(&root, 0).unwrap();
+        let identity = acl_object_identity(&dir).unwrap();
+        let mut query = BoundedDirectoryQuery::start().unwrap();
+        let error = query
+            .next(
+                identity,
+                &dir,
+                std::time::Instant::now() - std::time::Duration::from_millis(1),
+            )
+            .expect_err("an expired deadline must stop before query submission");
+        assert!(error.contains("lock-time budget"), "{error}");
+        let first = query
+            .next(
+                identity,
+                &dir,
+                std::time::Instant::now() + std::time::Duration::from_secs(5),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            first,
+            Some(std::ffi::OsString::from("child.txt")),
+            "the expired deadline consumed the first directory entry"
+        );
+    }
 }

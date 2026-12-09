@@ -1512,10 +1512,21 @@ fn deny_covers_open_file_grant<'a>(
     resolved: &str,
 ) -> bool {
     denies.any(|deny| {
-        deny_spellings(deny)
-            .iter()
-            .any(|deny| crate::policy::validator::deny_pattern_covers(deny, resolved))
+        crate::policy::validator::deny_pattern_covers(deny, resolved)
+            || resolved_deny_covers_open_file_grant(deny, resolved)
     })
+}
+
+fn resolved_deny_covers_open_file_grant(deny: &str, resolved: &str) -> bool {
+    let Some(parts) = crate::fsoverlap::resolve_deny_pattern_parts(deny) else {
+        return false;
+    };
+    let literal_prefix = parts.literal_prefix.to_string_lossy();
+    crate::policy::validator::deny_pattern_with_literal_prefix_covers(
+        literal_prefix.as_ref(),
+        parts.wildcard_suffix.as_deref(),
+        resolved,
+    )
 }
 
 /// Resolve the literal prefix of a deny pattern while preserving its

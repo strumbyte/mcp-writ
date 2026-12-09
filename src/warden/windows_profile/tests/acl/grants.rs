@@ -87,6 +87,48 @@ fn policy_grant_resolves_wildcard_deny_prefix_before_overlap_check() {
 }
 
 #[test]
+fn policy_grant_blocks_target_rename_only_through_the_acl_write() {
+    let fixture = tempfile::tempdir().expect("create rename-pin fixture");
+    let base = fixture.path().canonicalize().unwrap();
+    let target = base.join("target.txt");
+    let renamed = base.join("renamed.txt");
+    std::fs::write(&target, b"target").unwrap();
+    let denied = base.join("denied").to_string_lossy().into_owned();
+    let checkpoint = AclGrantCheckpoint::install(std::slice::from_ref(&target));
+    let (grant_tx, grant_rx) = std::sync::mpsc::channel();
+    let (drop_tx, drop_rx) = std::sync::mpsc::channel::<()>();
+    let worker_target = target.clone();
+    let worker = std::thread::spawn(move || {
+        let mut sandbox = AppContainerSandbox::new("policy-rename-pin").unwrap();
+        let sid = owned_sid_bytes(sandbox.container_sid);
+        let result = sandbox
+            .grant_path_with_denied_paths(&worker_target, true, std::slice::from_ref(&denied))
+            .map_err(|e| e.to_string());
+        grant_tx.send((result, sid)).expect("report grant result");
+        let _ = drop_rx.recv();
+        drop(sandbox);
+    });
+    assert!(
+        checkpoint.wait_for_lock_acquired(std::time::Duration::from_secs(5)),
+        "the grant worker did not reach the ACL-write checkpoint"
+    );
+    assert!(
+        std::fs::rename(&target, &renamed).is_err(),
+        "the target name must stay pinned while the deny-checked ACL write is in progress"
+    );
+    checkpoint.release();
+    let (result, sid) = grant_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("grant worker did not finish");
+    result.expect("the still-allowed target keeps its grant");
+    std::fs::rename(&target, &renamed)
+        .expect("the long-lived grant pin must not keep blocking rename after the write");
+    assert!(acl_has_sid_bytes(&renamed, &sid));
+    drop_tx.send(()).expect("release sandbox teardown");
+    worker.join().expect("grant worker panicked");
+}
+
+#[test]
 fn test_grant_path_null_dacl_is_noop_preserving_null() {
     let Some(fixture) = crate::testutil::restricted_tempdir() else {
         crate::testutil::skip_unless_required("no protected parent for a NULL-DACL fixture");

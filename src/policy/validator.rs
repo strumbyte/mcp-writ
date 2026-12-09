@@ -16,6 +16,8 @@ pub(crate) use paths::deny_pattern_intersects_literal_recursive_grant;
 pub(crate) use paths::deny_pattern_intersects_recursive_grant;
 #[cfg(target_os = "macos")]
 pub(crate) use paths::deny_pattern_intersects_recursive_grant_for;
+#[cfg(target_os = "linux")]
+pub(crate) use paths::deny_pattern_with_literal_prefix_covers;
 pub(crate) use paths::landlock_grant_base;
 pub use paths::{covers_or_same, deny_pattern_covers, normalize_fs_pattern};
 #[cfg(any(target_os = "windows", test))]

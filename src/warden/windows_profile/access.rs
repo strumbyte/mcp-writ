@@ -190,6 +190,102 @@ pub(in crate::warden) fn scan_identity_for_path<'a>(
         .map(|(_, identity)| identity)
 }
 
+fn open_share_checked_rename_pin(path: &Path, access: u32) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .access_mode(access)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(path)
+}
+
+fn open_rename_stable_pin(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut detail = "no rename-pinning data access was available".to_string();
+    for access in [
+        FILE_LIST_DIRECTORY,
+        FILE_TRAVERSE,
+        FILE_WRITE_DATA,
+        FILE_APPEND_DATA,
+        DELETE,
+    ] {
+        match open_share_checked_rename_pin(path, access) {
+            Ok(file) => return Ok(file),
+            Err(e) => detail = format!("access 0x{access:x}: {e}"),
+        }
+    }
+    Err(std::io::Error::other(detail))
+}
+
+fn pin_target_against_rename(
+    file: &std::fs::File,
+    identity: (u64, u64),
+    path_str: &str,
+) -> Result<std::fs::File, WardenError> {
+    const ATTEMPTS: usize = 8;
+    let mut detail = "the target path never stabilized".to_string();
+    for attempt in 0..ATTEMPTS {
+        let current = crate::fspriv::real_path_of(file).map_err(|e| {
+            WardenError::sandbox_setup(
+                SandboxStage::Apply,
+                format!("resolve pinned ACL target '{path_str}' before rename pinning: {e}"),
+            )
+        })?;
+        match open_rename_stable_pin(&current) {
+            Ok(pin) if acl_object_identity(&pin) == Some(identity) => return Ok(pin),
+            Ok(_) => {
+                detail = format!(
+                    "'{}' moved while its rename pin was opened",
+                    current.display()
+                );
+            }
+            Err(e) => {
+                detail = format!("open rename pin for '{}': {e}", current.display());
+            }
+        }
+        if attempt + 1 < ATTEMPTS {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    Err(WardenError::sandbox_setup(
+        SandboxStage::Apply,
+        format!("ACL grant for '{path_str}': cannot pin the target against rename: {detail}"),
+    ))
+}
+
+fn deny_overlaps_resolved_target(
+    denied_paths: &[String],
+    target_is_recursive: bool,
+    target_is_dir: bool,
+    resolved_spelling: &str,
+) -> bool {
+    let deny_spellings = |denied: &String| {
+        let mut spellings = vec![denied.clone()];
+        if let Some(resolved_deny) = crate::fsoverlap::resolve_deny_pattern_spelling(denied)
+            .map(|path| path.to_string_lossy().into_owned())
+            .filter(|spelling| spelling != denied)
+        {
+            spellings.push(resolved_deny);
+        }
+        spellings
+    };
+    if target_is_recursive && target_is_dir {
+        denied_paths.iter().any(|denied| {
+            deny_spellings(denied).iter().any(|denied| {
+                crate::policy::validator::deny_pattern_intersects_recursive_grant(
+                    denied,
+                    resolved_spelling,
+                )
+            })
+        })
+    } else {
+        denied_paths.iter().any(|denied| {
+            deny_spellings(denied).iter().any(|denied| {
+                crate::policy::validator::deny_pattern_covers(denied, resolved_spelling)
+            })
+        })
+    }
+}
+
 impl AppContainerSandbox {
     /// Create a new AppContainer sandbox profile.
     ///
@@ -669,7 +765,20 @@ impl AppContainerSandbox {
         } else {
             None
         };
-        if let Some(denied_paths) = target_denied_paths.filter(|paths| !paths.is_empty()) {
+        let defer_policy_deny_check = writable_acl
+            && matches!(target, GrantTarget::PolicyPath)
+            && target_denied_paths.is_some_and(|paths| !paths.is_empty());
+        let deny_overlap_error = |resolved_spelling: &str| {
+            WardenError::sandbox_setup(
+                SandboxStage::Apply,
+                format!(
+                    "ACL grant for '{path_str}' resolves to '{resolved_spelling}', which overlaps an fs.denied_paths entry — additive ACLs cannot carve out the denied path"
+                ),
+            )
+        };
+        if !defer_policy_deny_check
+            && let Some(denied_paths) = target_denied_paths.filter(|paths| !paths.is_empty())
+        {
             let resolved = crate::fspriv::real_path_of(&file).map_err(|e| {
                 WardenError::sandbox_setup(
                     SandboxStage::Apply,
@@ -677,39 +786,13 @@ impl AppContainerSandbox {
                 )
             })?;
             let resolved_spelling = resolved.to_string_lossy();
-            let deny_spellings = |denied: &String| {
-                let mut spellings = vec![denied.clone()];
-                if let Some(resolved_deny) = crate::fsoverlap::resolve_deny_pattern_spelling(denied)
-                    .map(|path| path.to_string_lossy().into_owned())
-                    .filter(|spelling| spelling != denied)
-                {
-                    spellings.push(resolved_deny);
-                }
-                spellings
-            };
-            let overlaps_deny = if target_is_recursive && target_is_dir {
-                denied_paths.iter().any(|denied| {
-                    deny_spellings(denied).iter().any(|denied| {
-                        crate::policy::validator::deny_pattern_intersects_recursive_grant(
-                            denied,
-                            &resolved_spelling,
-                        )
-                    })
-                })
-            } else {
-                denied_paths.iter().any(|denied| {
-                    deny_spellings(denied).iter().any(|denied| {
-                        crate::policy::validator::deny_pattern_covers(denied, &resolved_spelling)
-                    })
-                })
-            };
-            if overlaps_deny {
-                return Err(WardenError::sandbox_setup(
-                    SandboxStage::Apply,
-                    format!(
-                        "ACL grant for '{path_str}' resolves to '{resolved_spelling}', which overlaps an fs.denied_paths entry — additive ACLs cannot carve out the denied path"
-                    ),
-                ));
+            if deny_overlaps_resolved_target(
+                denied_paths,
+                target_is_recursive,
+                target_is_dir,
+                &resolved_spelling,
+            ) {
+                return Err(deny_overlap_error(&resolved_spelling));
             }
         }
         if !writable_acl {
@@ -825,6 +908,29 @@ impl AppContainerSandbox {
                     format!("ACL grant for '{path_str}': pin recursive access verification: {e}"),
                 )
             })?)
+        } else {
+            None
+        };
+        let rename_stable_pin = if defer_policy_deny_check {
+            let pin = pin_target_against_rename(&file, identity, path_str)?;
+            let resolved = crate::fspriv::real_path_of(&file).map_err(|e| {
+                WardenError::sandbox_setup(
+                    SandboxStage::Apply,
+                    format!("resolve pinned ACL target '{path_str}' before the deny check: {e}"),
+                )
+            })?;
+            let resolved_spelling = resolved.to_string_lossy();
+            if let Some(denied_paths) = target_denied_paths.filter(|paths| !paths.is_empty())
+                && deny_overlaps_resolved_target(
+                    denied_paths,
+                    target_is_recursive,
+                    target_is_dir,
+                    &resolved_spelling,
+                )
+            {
+                return Err(deny_overlap_error(&resolved_spelling));
+            }
+            Some(pin)
         } else {
             None
         };
@@ -1041,6 +1147,7 @@ impl AppContainerSandbox {
                 )
             })?;
         }
+        drop(rename_stable_pin);
         // The mutex serializes the read/modify/write operation itself. Do
         // not hold it through the postflight tree walk: verification is
         // read-only and external ACL editors are outside the mutex domain

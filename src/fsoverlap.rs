@@ -74,13 +74,32 @@ pub fn resolve_grant_spelling(spelling: &str) -> Option<PathBuf> {
     grant_spellings(spelling).map(|(resolved, _lexical)| resolved)
 }
 
-pub fn resolve_deny_pattern_spelling(spelling: &str) -> Option<PathBuf> {
+pub struct ResolvedDenyPattern {
+    pub literal_prefix: PathBuf,
+    pub wildcard_suffix: Option<String>,
+}
+
+pub fn resolve_deny_pattern_parts(spelling: &str) -> Option<ResolvedDenyPattern> {
     let Some(wildcard_start) = first_whole_component_wildcard(spelling) else {
-        return resolve_grant_spelling(spelling);
+        return resolve_grant_spelling(spelling).map(|resolved| ResolvedDenyPattern {
+            literal_prefix: resolved,
+            wildcard_suffix: None,
+        });
     };
     let prefix = literal_prefix_before_wildcard(spelling, wildcard_start);
     let resolved = resolve_grant_spelling(if prefix.is_empty() { "." } else { prefix })?;
-    let mut out = resolved.to_string_lossy().into_owned();
+    Some(ResolvedDenyPattern {
+        literal_prefix: resolved,
+        wildcard_suffix: Some(spelling[wildcard_start..].to_owned()),
+    })
+}
+
+pub fn resolve_deny_pattern_spelling(spelling: &str) -> Option<PathBuf> {
+    let parts = resolve_deny_pattern_parts(spelling)?;
+    let Some(suffix) = parts.wildcard_suffix else {
+        return Some(parts.literal_prefix);
+    };
+    let mut out = parts.literal_prefix.to_string_lossy().into_owned();
     if !out
         .as_bytes()
         .last()
@@ -88,7 +107,7 @@ pub fn resolve_deny_pattern_spelling(spelling: &str) -> Option<PathBuf> {
     {
         out.push(std::path::MAIN_SEPARATOR);
     }
-    out.push_str(&spelling[wildcard_start..]);
+    out.push_str(&suffix);
     Some(PathBuf::from(out))
 }
 

@@ -383,6 +383,110 @@ pub(super) fn pattern_components(path: &str, os: TargetOs) -> Vec<String> {
     segments
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn deny_pattern_with_literal_prefix_covers(
+    literal_prefix: &str,
+    wildcard_suffix: Option<&str>,
+    target: &str,
+) -> bool {
+    deny_pattern_with_literal_prefix_covers_for(
+        literal_prefix,
+        wildcard_suffix,
+        target,
+        TargetOs::host(),
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn deny_pattern_with_literal_prefix_covers_for(
+    literal_prefix: &str,
+    wildcard_suffix: Option<&str>,
+    target: &str,
+    os: TargetOs,
+) -> bool {
+    let prefix_parts = pattern_components(literal_prefix, os);
+    let target_parts = pattern_components(target, os);
+    let (fixed_prefix_len, suffix_parts) = match wildcard_suffix {
+        None => (prefix_parts.len(), Vec::new()),
+        Some(suffix) => literal_suffix_after_prefix(&prefix_parts, suffix, os),
+    };
+    if target_parts.len() < fixed_prefix_len
+        || !prefix_parts[..fixed_prefix_len]
+            .iter()
+            .zip(target_parts.iter())
+            .all(|(prefix, target)| path_seg_eq(prefix, target, os))
+    {
+        return false;
+    }
+    let remainder = &target_parts[fixed_prefix_len..];
+    pattern_components_cover(&suffix_parts, remainder, os)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn literal_suffix_after_prefix(
+    prefix_parts: &[String],
+    suffix: &str,
+    os: TargetOs,
+) -> (usize, Vec<String>) {
+    let unified = if os.separates_backslash() {
+        suffix.replace('\\', "/")
+    } else {
+        suffix.to_string()
+    };
+    let mut stack: Vec<(bool, String)> = prefix_parts
+        .iter()
+        .cloned()
+        .map(|part| (true, part))
+        .collect();
+    for component in unified.split('/') {
+        if component.is_empty() || component == "." {
+            continue;
+        }
+        if component == ".." {
+            if stack
+                .last()
+                .is_some_and(|(_, top)| !is_drive_prefix(top, os))
+            {
+                stack.pop();
+            }
+            continue;
+        }
+        stack.push((false, component.to_string()));
+    }
+    let fixed_prefix_len = stack
+        .iter()
+        .take_while(|(fixed_prefix, _)| *fixed_prefix)
+        .count();
+    let suffix_parts = stack
+        .into_iter()
+        .skip(fixed_prefix_len)
+        .map(|(_, part)| part)
+        .collect();
+    (fixed_prefix_len, suffix_parts)
+}
+
+fn pattern_components_cover(pattern_parts: &[String], text_parts: &[String], os: TargetOs) -> bool {
+    if pattern_parts.is_empty() {
+        return true;
+    }
+    let mut next = vec![true; text_parts.len() + 1];
+    for pattern_index in (0..pattern_parts.len()).rev() {
+        let mut current = vec![false; text_parts.len() + 1];
+        for text_index in (0..=text_parts.len()).rev() {
+            current[text_index] = if pattern_parts[pattern_index] == "**" {
+                next[text_index] || (text_index < text_parts.len() && current[text_index + 1])
+            } else {
+                text_index < text_parts.len()
+                    && (pattern_parts[pattern_index] == "*"
+                        || path_seg_eq(&pattern_parts[pattern_index], &text_parts[text_index], os))
+                    && next[text_index + 1]
+            };
+        }
+        next = current;
+    }
+    next[0]
+}
+
 /// True when the allow pattern covers the denied path.
 ///
 /// `*` matches exactly one component. `**` matches any number of
@@ -414,22 +518,7 @@ pub(super) fn path_covers(allowed: &str, denied: &str, os: TargetOs) -> bool {
     }
     // Bottom-up wildcard dynamic programming: no recursion depth grows with
     // the length of a policy-supplied path.
-    let mut next = vec![true; deny_parts.len() + 1];
-    for pattern_index in (0..allow_parts.len()).rev() {
-        let mut current = vec![false; deny_parts.len() + 1];
-        for text_index in (0..=deny_parts.len()).rev() {
-            current[text_index] = if allow_parts[pattern_index] == "**" {
-                next[text_index] || (text_index < deny_parts.len() && current[text_index + 1])
-            } else {
-                text_index < deny_parts.len()
-                    && (allow_parts[pattern_index] == "*"
-                        || path_seg_eq(&allow_parts[pattern_index], &deny_parts[text_index], os))
-                    && next[text_index + 1]
-            };
-        }
-        next = current;
-    }
-    next[0]
+    pattern_components_cover(allow_parts, deny_parts, os)
 }
 
 fn is_root_path_spelling(path: &str, os: TargetOs) -> bool {

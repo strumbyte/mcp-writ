@@ -1357,6 +1357,52 @@ fn test_fixed_literal_prefix_must_match_before_wildcard_tail() {
 }
 
 #[test]
+fn test_resolved_literal_prefix_suffix_dotdot_climbs_resolved_components() {
+    let linux = TargetOs::Linux;
+    assert!(paths::deny_pattern_with_literal_prefix_covers_for(
+        "/real/deep",
+        Some("*/../../secret"),
+        "/real/secret",
+        linux
+    ));
+    assert!(paths::deny_pattern_with_literal_prefix_covers_for(
+        "/real/deep",
+        Some("*/../../secret"),
+        "/real/secret/child",
+        linux
+    ));
+    assert!(!paths::deny_pattern_with_literal_prefix_covers_for(
+        "/real/deep",
+        Some("*/../../secret"),
+        "/real/deep/secret",
+        linux
+    ));
+    assert!(paths::deny_pattern_with_literal_prefix_covers_for(
+        "/real/deep",
+        Some("*/../secret"),
+        "/real/deep/secret",
+        linux
+    ));
+}
+
+#[test]
+fn test_resolved_literal_prefix_star_stays_literal_in_suffix_matching() {
+    let linux = TargetOs::Linux;
+    assert!(paths::deny_pattern_with_literal_prefix_covers_for(
+        "/real/*",
+        Some("*/private"),
+        "/real/*/nested/private",
+        linux
+    ));
+    assert!(!paths::deny_pattern_with_literal_prefix_covers_for(
+        "/real/*",
+        Some("*/private"),
+        "/real/sibling/nested/private",
+        linux
+    ));
+}
+
+#[test]
 fn test_windows_verbatim_superscript_device_names_stay_verbatim() {
     let windows = TargetOs::Windows;
     for name in ["COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³"] {
