@@ -659,14 +659,24 @@ fn verifier_rechecks_a_pin_when_a_dirty_file_moves_in_between_passes() {
     let moved_dirty = moved_b.join("dirty.txt");
     assert!(acl_has_sid_bytes(&moved_dirty, &sid));
     let target = dir_a.join("dirty.txt");
+    let callback_completed = std::cell::Cell::new(false);
     let result = verify_propagated_revoke_with_after_root_pass_for_test(
         &sandbox.granted_objects[0],
         sandbox.container_sid,
-        || std::fs::rename(&moved_dirty, &target).unwrap(),
+        || {
+            std::fs::rename(&moved_dirty, &target).unwrap();
+            callback_completed.set(true);
+        },
     );
     assert!(
-        result.is_err(),
-        "verification must detect the ACE moved into a previously covered directory"
+        callback_completed.get(),
+        "the move callback must run before its result is meaningful"
+    );
+    let error = result
+        .expect_err("verification must detect the ACE moved into a previously covered directory");
+    assert!(
+        error.contains("dirty.txt") && error.contains("retains the inherited AppContainer ACE"),
+        "verification error must identify the retained ACE at its destination: {error}"
     );
     sandbox.revoke_filesystem_grants().unwrap();
 }
@@ -718,14 +728,24 @@ fn verifier_evidence_scan_detects_dirty_file_moved_after_root_pass() {
     assert!(acl_has_sid_bytes(&moved_dirty, &sid));
     assert!(!acl_has_sid_bytes(&evidence, &sid));
     let target = evidence.join("dirty.txt");
+    let callback_completed = std::cell::Cell::new(false);
     let result = verify_propagated_revoke_with_after_root_pass_for_test(
         &sandbox.granted_objects[0],
         sandbox.container_sid,
-        || std::fs::rename(&moved_dirty, &target).unwrap(),
+        || {
+            std::fs::rename(&moved_dirty, &target).unwrap();
+            callback_completed.set(true);
+        },
     );
     assert!(
-        result.is_err(),
-        "the separate evidence-root scan must detect the moved dirty file"
+        callback_completed.get(),
+        "the move callback must run before its result is meaningful"
+    );
+    let error =
+        result.expect_err("the separate evidence-root scan must detect the moved dirty file");
+    assert!(
+        error.contains("dirty.txt") && error.contains("retains the inherited AppContainer ACE"),
+        "verification error must identify the retained ACE at its destination: {error}"
     );
     sandbox.revoke_filesystem_grants().unwrap();
 }

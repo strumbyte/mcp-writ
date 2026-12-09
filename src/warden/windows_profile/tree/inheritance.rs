@@ -29,12 +29,6 @@ pub(super) fn read_inheritance_barrier(
             path.display()
         ));
     }
-    if !stored.state.auto_inherited {
-        return Err(format!(
-            "{} is not converted to automatic inheritance; propagation would change that state irreversibly",
-            path.display()
-        ));
-    }
     Ok(stored)
 }
 
@@ -120,6 +114,7 @@ pub(in crate::warden::windows_profile) fn verify_collapsed_tree_propagation(
     sid: PSID,
     mask: u32,
 ) -> Result<(), String> {
+    let mut shape_by_identity = std::collections::HashMap::new();
     walk_tree_objects(root_file, |path, file| {
         let stored = read_inheritance_barrier(path, file)?;
         let is_dir = file
@@ -127,6 +122,22 @@ pub(in crate::warden::windows_profile) fn verify_collapsed_tree_propagation(
             .map_err(|e| format!("inspect object type {}: {e}", path.display()))?
             .is_dir();
         let object_mask = collapsed_object_access_mask(path, is_dir, mask);
+        if !is_dir {
+            let identity = acl_object_identity(file).ok_or_else(|| {
+                format!(
+                    "object identity unavailable during recursive coverage verification: {}",
+                    path.display()
+                )
+            })?;
+            if let Some(previous) = shape_by_identity.insert(identity, object_mask)
+                && previous != object_mask
+            {
+                return Err(format!(
+                    "{} shares one filesystem object with another path that requires a different collapsed access mask",
+                    path.display()
+                ));
+            }
+        }
         if !stored_dacl_covers_collapsed_grant(&stored, sid, object_mask, is_dir)? {
             return Err(format!(
                 "{} is missing the inherited AppContainer ACE",

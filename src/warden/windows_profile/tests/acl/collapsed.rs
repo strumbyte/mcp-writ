@@ -57,6 +57,37 @@ fn carved_grants_reject_replaced_files_directories_and_reparse_points() {
 }
 
 #[test]
+fn collapsed_postflight_rejects_conflicting_hardlink_alias_added_after_propagation() {
+    let (_fixture, fixture_root) = auto_inherit_fixture();
+    let root = fixture_root.join("granted");
+    std::fs::create_dir(&root).unwrap();
+    let data = root.join("data.txt");
+    std::fs::write(&data, b"fixture").unwrap();
+
+    let mut sandbox = AppContainerSandbox::new("collapsed-hardlink-conflict").unwrap();
+    sandbox
+        .grant_collapsed_directory(&root)
+        .expect("the initial single-alias tree accepts the collapsed grant");
+    let image_alias = root.join("image.exe");
+    std::fs::hard_link(&data, &image_alias).unwrap();
+
+    let grant = &sandbox.granted_objects[0];
+    let error = verify_collapsed_tree_propagation(
+        &grant.file,
+        sandbox.container_sid,
+        GENERIC_READ | GENERIC_EXECUTE,
+    )
+    .expect_err("a data/native-image hard-link conflict must fail final verification");
+    assert!(
+        error.contains("requires a different collapsed access mask")
+            || (error.contains("image.exe")
+                && error.contains("is missing the inherited AppContainer ACE")),
+        "{error}"
+    );
+    sandbox.revoke_filesystem_grants().unwrap();
+}
+
+#[test]
 fn propagated_directory_reparse_pin_stays_object_local() {
     let (_fixture, fixture_root) = auto_inherit_fixture();
     let root = fixture_root.join("granted");

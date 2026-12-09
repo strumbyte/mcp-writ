@@ -7,13 +7,38 @@ use crate::error::{SandboxStage, WardenError};
 use crate::policy::Policy;
 
 use super::super::SpawnOptions;
-use super::grants::{grant_intents_for_spawn, grant_intents_with_resolution_failure};
+use super::grants::{
+    grant_intents_for_spawn_with_selected, grant_intents_with_resolution_failure,
+    resolve_windows_command_image,
+};
 use super::{
     AppContainerSandbox, WinApply, WinSpawnError, WinStage, WindowsChild,
     appcontainer_policy_refusal,
 };
 
 type ExactFallbackOutcome = (PathBuf, bool, Result<bool, String>);
+
+/// Select one collapsed root's retained exact entries. Exact map keys win;
+/// spelling-folded aliases are accepted only when unambiguous — unlike scan
+/// identities, whose value is the same object evidence under either spelling,
+/// two alias keys can retain different exact lists, so iteration order must
+/// never choose one sibling's fallback for another.
+fn collapsed_exact_for_path<'a>(
+    collapsed_exact: &'a std::collections::HashMap<PathBuf, (Vec<PathBuf>, Vec<PathBuf>)>,
+    path: &Path,
+) -> Option<&'a (Vec<PathBuf>, Vec<PathBuf>)> {
+    if let Some(exact) = collapsed_exact.get(path) {
+        return Some(exact);
+    }
+    let mut folded = collapsed_exact
+        .iter()
+        .filter(|(scan_path, _)| crate::fsoverlap::path_spellings_equal(scan_path, path));
+    let (_, exact) = folded.next()?;
+    if folded.next().is_some() {
+        return None;
+    }
+    Some(exact)
+}
 
 pub(super) fn exact_fallback_grant(
     path: &Path,
@@ -179,10 +204,12 @@ pub fn spawn_sandboxed(
     // lpApplicationName. CreateProcessW's implicit executable search has a
     // different order, so it is never allowed to re-select the image.
     let resolved;
+    let mut selected_image = None;
     let program = if program.is_none() {
-        match crate::workload::resolve_command_path(command) {
-            Ok(path) => {
-                resolved = crate::verifier::hash::discovery_image_spelling(path);
+        match resolve_windows_command_image(command) {
+            Ok(image) => {
+                selected_image = Some(image.selected);
+                resolved = crate::verifier::hash::discovery_image_spelling(image.resolved);
                 Some(resolved.as_path())
             }
             Err(error) => {
@@ -202,7 +229,13 @@ pub fn spawn_sandboxed(
     } else {
         program
     };
-    let (intents, launch_image_index) = grant_intents_for_spawn(policy, program, command, opts);
+    let (intents, launch_image_index) = grant_intents_for_spawn_with_selected(
+        policy,
+        program,
+        command,
+        opts,
+        selected_image.as_deref(),
+    );
     let mut pending: Vec<ProcessGrant> = Vec::with_capacity(intents.len());
     let mut existing_access = Vec::new();
     let mut collapsed_access = Vec::new();
@@ -272,19 +305,10 @@ pub fn spawn_sandboxed(
                 if preflight_failed
                     && collapsed.is_err()
                     && root_identity_matches()
-                    && let Some((files, directories)) =
-                        opts.discovery_grants.as_ref().and_then(|scopes| {
-                            scopes
-                                .collapsed_exact
-                                .iter()
-                                .find(|(scan_path, _)| {
-                                    super::grants::scan_paths_contain(
-                                        std::iter::once(*scan_path),
-                                        path,
-                                    )
-                                })
-                                .map(|(_, exact)| exact)
-                        })
+                    && let Some((files, directories)) = opts
+                        .discovery_grants
+                        .as_ref()
+                        .and_then(|scopes| collapsed_exact_for_path(&scopes.collapsed_exact, path))
                     && (!files.is_empty() || !directories.is_empty())
                 {
                     // Exact discovery grants are the pre-collapse plan for
@@ -568,4 +592,39 @@ pub fn spawn_sandboxed(
     *child.sandbox.get_mut().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(sandbox));
 
     Ok(child)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::collapsed_exact_for_path;
+    use std::path::PathBuf;
+
+    #[test]
+    fn collapsed_exact_alias_lookup_is_exact_first_and_never_ordered() {
+        let plain = PathBuf::from(r"C:\root");
+        let verbatim = PathBuf::from("\\\\?\\C:\\root");
+        let exact = (vec![PathBuf::from(r"C:\root\exact")], Vec::new());
+        let alias = (vec![PathBuf::from(r"C:\root\alias")], Vec::new());
+        let mut map = std::collections::HashMap::new();
+        map.insert(plain.clone(), exact.clone());
+        map.insert(verbatim.clone(), alias.clone());
+
+        assert_eq!(
+            collapsed_exact_for_path(&map, &plain).map(|entries| &entries.0),
+            Some(&exact.0)
+        );
+
+        let mut one_alias = std::collections::HashMap::new();
+        one_alias.insert(verbatim, alias.clone());
+        assert_eq!(
+            collapsed_exact_for_path(&one_alias, &plain).map(|entries| &entries.0),
+            Some(&alias.0)
+        );
+
+        let query = PathBuf::from(r"C:\ROOT");
+        assert!(
+            collapsed_exact_for_path(&map, &query).is_none(),
+            "multiple folded aliases are ambiguous and must fail closed"
+        );
+    }
 }

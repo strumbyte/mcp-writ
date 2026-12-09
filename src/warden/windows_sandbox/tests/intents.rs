@@ -4,7 +4,7 @@ use crate::enforcement::{ControlState, GrantSubject};
 use crate::policy::{TransportType, default_policy};
 use crate::warden::SpawnOptions;
 
-use super::super::grants::grant_intents_for_spawn;
+use super::super::grants::{grant_intents_for_spawn, grant_intents_for_spawn_with_selected};
 use super::super::{grant_intents, spawn_sandboxed};
 use super::require_appcontainer;
 
@@ -141,6 +141,157 @@ fn http_loopback_intent_is_visible_but_never_planned() {
         apply.is_none(),
         "a refused HTTP launch must not plan the client-outbound exemption"
     );
+}
+
+#[test]
+fn relative_path_selected_image_deny_refuses_before_process_creation() {
+    if crate::testutil::run_in_isolated_test_process(
+        "warden::windows_sandbox::tests::intents::relative_path_selected_image_deny_refuses_before_process_creation",
+    ) {
+        return;
+    }
+    if !require_appcontainer() {
+        return;
+    }
+    let _lpac = enable_lpac_for_test();
+    let fixture = tempfile::tempdir().expect("relative PATH fixture");
+    let bin = fixture.path().join("blocked");
+    std::fs::create_dir(&bin).expect("create relative PATH directory");
+    let name = "unique-tool-rf09.exe";
+    let image = bin.join(name);
+    std::fs::write(&image, b"inert fixture").expect("write image fixture");
+    let allowed_program = fixture.path().join("allowed-program.exe");
+    std::fs::write(&allowed_program, b"inert fixture").expect("write program fixture");
+    std::env::set_current_dir(fixture.path()).expect("enter fixture cwd");
+    // Safety: this test runs alone in a private Windows test process.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe { std::env::set_var("PATH", "blocked") };
+
+    let mut policy = default_policy();
+    policy
+        .fs
+        .denied_paths
+        .push(image.to_string_lossy().into_owned());
+    let mut grants = Vec::new();
+    let err = match spawn_sandboxed(
+        &policy,
+        None,
+        name,
+        &[],
+        &SpawnOptions::default(),
+        &mut grants,
+    ) {
+        Ok(_) => panic!("a denied cwd-anchored image alias must not launch"),
+        Err(err) => err,
+    };
+    assert_eq!(err.stage, crate::warden::windows_sandbox::WinStage::Grants);
+    let diagnostic = err.source.to_string();
+    assert!(
+        diagnostic.contains("denied launch image"),
+        "the refusal must come from the selected-alias deny check: {diagnostic}"
+    );
+    assert!(
+        grants
+            .iter()
+            .any(|grant| grant.state == ControlState::Skipped
+                && grant
+                    .reason
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("denied launch image")),
+        "the image intent must remain visibly skipped: {grants:?}"
+    );
+
+    // The planner case isolates cwd anchoring: the supplied absolute program
+    // is allowed and distinct, while only the cwd-anchored form of this
+    // relative selected spelling is denied.
+    let relative_selected = std::path::Path::new("blocked").join(name);
+    let (intents, launch_image_index) = grant_intents_for_spawn_with_selected(
+        &policy,
+        Some(&allowed_program),
+        "unrelated-argv0",
+        &SpawnOptions::default(),
+        Some(&relative_selected),
+    );
+    let image_index = launch_image_index.expect("the planner records one launch image");
+    let (image, apply) = &intents[image_index];
+    assert_eq!(image.state, ControlState::Skipped, "{image:?}");
+    assert!(
+        image
+            .reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("denied launch image"),
+        "{image:?}"
+    );
+    assert!(apply.is_none(), "{image:?}");
+}
+
+#[test]
+fn supplied_program_launch_denies_the_command_alias() {
+    if !require_appcontainer() {
+        return;
+    }
+    let _lpac = enable_lpac_for_test();
+    let fixture = tempfile::tempdir().expect("command-alias fixture");
+    let program = fixture.path().join("resolved-target.exe");
+    let alias = fixture.path().join("selected-alias.exe");
+    std::fs::write(&program, b"inert fixture").expect("write program fixture");
+    std::fs::hard_link(&program, &alias).expect("create alias fixture");
+    let alias_spelling = alias.to_string_lossy().into_owned();
+    let mut policy = default_policy();
+    policy.fs.denied_paths.push(alias_spelling.clone());
+
+    let mut grants = Vec::new();
+    let err = match spawn_sandboxed(
+        &policy,
+        Some(&program),
+        &alias_spelling,
+        &[],
+        &SpawnOptions::default(),
+        &mut grants,
+    ) {
+        Ok(_) => panic!("a denied command alias must not launch"),
+        Err(err) => err,
+    };
+    assert_eq!(err.stage, crate::warden::windows_sandbox::WinStage::Grants);
+    let diagnostic = err.source.to_string();
+    assert!(
+        diagnostic.contains("denied launch image"),
+        "the refusal must come from the command-alias deny check: {diagnostic}"
+    );
+}
+
+#[test]
+fn deny_check_includes_a_selected_spelling_distinct_from_the_resolved_image() {
+    let fixture = tempfile::tempdir().expect("selected-image fixture");
+    let resolved = fixture.path().join("resolved.exe");
+    let selected = fixture.path().join("selected.exe");
+    std::fs::write(&resolved, b"inert fixture").expect("write resolved fixture");
+    let mut policy = default_policy();
+    policy
+        .fs
+        .denied_paths
+        .push(selected.to_string_lossy().into_owned());
+    let (intents, launch_image_index) = grant_intents_for_spawn_with_selected(
+        &policy,
+        Some(&resolved),
+        "selected.exe",
+        &SpawnOptions::default(),
+        Some(&selected),
+    );
+    let image_index = launch_image_index.expect("the planner records one launch image");
+    let (image, apply) = &intents[image_index];
+    assert_eq!(image.state, ControlState::Skipped, "{image:?}");
+    assert!(
+        image
+            .reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("denied launch image"),
+        "{image:?}"
+    );
+    assert!(apply.is_none(), "{image:?}");
 }
 
 #[test]
@@ -308,6 +459,42 @@ fn tmp_grant_is_skipped_when_a_denied_descendant_would_be_covered() {
         .fs
         .denied_paths
         .push(tmp.join("private").to_string_lossy().into_owned());
+    let opts = SpawnOptions {
+        tmpdir: Some(tmp.clone()),
+        ..Default::default()
+    };
+    let intents = grant_intents(&policy, None, "cmd.exe", &opts);
+    let tmp_spelling = tmp.to_string_lossy();
+    let (grant, apply) = intents
+        .iter()
+        .find(|(grant, _)| {
+            matches!(
+                &grant.subject,
+                GrantSubject::FsPath { path, access }
+                    if path == &tmp_spelling && matches!(access, crate::enforcement::FsAccess::ReadWrite)
+            )
+        })
+        .expect("the tmpdir keeps a visible report row");
+    assert_eq!(grant.state, ControlState::Skipped, "{grant:?}");
+    assert!(apply.is_none(), "{grant:?}");
+    assert!(
+        grant
+            .reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("denied descendant"),
+        "{grant:?}"
+    );
+}
+
+#[test]
+fn tmp_grant_is_skipped_when_a_one_segment_deny_glob_reaches_beneath_it() {
+    let tmp = std::path::PathBuf::from(r"C:\work\scratch");
+    let mut policy = default_policy();
+    policy
+        .fs
+        .denied_paths
+        .push(r"C:\work\*\private".to_string());
     let opts = SpawnOptions {
         tmpdir: Some(tmp.clone()),
         ..Default::default()

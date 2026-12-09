@@ -56,8 +56,9 @@ pub(super) fn stored_dacl_covers_grant(
                 std::ptr::addr_of!((*allowed).Mask).read_unaligned(),
             )
         };
+        let effective_on_object = flags & windows::Win32::Security::INHERIT_ONLY_ACE.0 as u8 == 0;
         let inheritance_ok = !requires_inheritance || ace_has_required_inheritance(flags, is_dir);
-        if inheritance_ok {
+        if effective_on_object && inheritance_ok {
             covered_mask |= file_stored_access_mask(ace_mask);
         }
     }
@@ -78,9 +79,9 @@ pub(super) fn stored_dacl_covers_collapsed_grant(
     let execute_mask = mask & (GENERIC_EXECUTE | FILE_TRAVERSE);
     let required_read = file_stored_access_mask(read_mask);
     let required_execute = file_stored_access_mask(execute_mask);
-    let mut effective = 0;
-    let mut file_inheritable = 0;
-    let mut directory_only_inheritable = 0;
+    let mut file_covers_all = false;
+    let mut read_shape = false;
+    let mut execute_shape = required_execute == 0;
     let validated = validate_acl(stored.dacl)?;
     for index in 0..validated.count() {
         let ace = validated.ace(index)?;
@@ -98,32 +99,38 @@ pub(super) fn stored_dacl_covers_collapsed_grant(
             )
         };
         let ace_mask = file_stored_access_mask(ace_mask);
-        if flags & windows::Win32::Security::INHERIT_ONLY_ACE.0 as u8 == 0 {
-            effective |= ace_mask;
-        }
-        if flags & windows::Win32::Security::NO_PROPAGATE_INHERIT_ACE.0 as u8 != 0 {
-            continue;
-        }
+        let effective = flags & windows::Win32::Security::INHERIT_ONLY_ACE.0 as u8 == 0;
+        let propagates = flags & windows::Win32::Security::NO_PROPAGATE_INHERIT_ACE.0 as u8 == 0;
         let object_inherit = flags & windows::Win32::Security::OBJECT_INHERIT_ACE.0 as u8 != 0;
         let container_inherit =
             flags & windows::Win32::Security::CONTAINER_INHERIT_ACE.0 as u8 != 0;
-        if object_inherit && container_inherit {
-            file_inheritable |= ace_mask;
-        } else if container_inherit {
-            directory_only_inheritable |= ace_mask;
+        if !effective || !propagates {
+            continue;
+        }
+        if !is_dir {
+            file_covers_all |= ace_mask & required_read == required_read
+                && ace_mask & required_execute == required_execute;
+            continue;
+        }
+        // The collapsed directory grant contributes exactly two shapes: a
+        // file-and-container inheritable read ACE that must not carry execute,
+        // and a container-only execute ACE. Either shape may carry additional
+        // rights, but no pair of unrelated ACEs may combine into coverage.
+        if object_inherit
+            && container_inherit
+            && ace_mask & required_read == required_read
+            && ace_mask & FILE_TRAVERSE == 0
+        {
+            read_shape = true;
+        }
+        if !object_inherit && container_inherit && ace_mask & required_execute == required_execute {
+            execute_shape = true;
         }
     }
-    let rights_cover = effective & required_read == required_read
-        && effective & required_execute == required_execute;
-    if !rights_cover {
-        return Ok(false);
-    }
     if !is_dir {
-        return Ok(true);
+        return Ok(file_covers_all);
     }
-    Ok(file_inheritable & required_read == required_read
-        && directory_only_inheritable & required_execute == required_execute
-        && file_inheritable & FILE_TRAVERSE == 0)
+    Ok(read_shape && execute_shape)
 }
 
 /// Upgrade an inspected object to a writable handle for exactly the objects

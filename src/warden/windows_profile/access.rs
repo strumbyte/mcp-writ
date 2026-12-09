@@ -83,6 +83,36 @@ pub(super) struct CollapsedAccess {
     path: PathBuf,
     file: std::fs::File,
     required: u32,
+    grant_index: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static LATE_COLLAPSED_RECONCILIATION_HOOK: std::cell::RefCell<
+        Option<Box<dyn FnMut()>>,
+    > = std::cell::RefCell::new(None);
+    static GRANT_ACL_LOCK_TIMEOUT_OVERRIDE: std::cell::Cell<Option<u32>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_late_collapsed_reconciliation_hook(hook: Option<Box<dyn FnMut()>>) {
+    LATE_COLLAPSED_RECONCILIATION_HOOK.with(|slot| *slot.borrow_mut() = hook);
+}
+
+#[cfg(test)]
+pub(crate) fn set_grant_acl_lock_timeout_override_for_test(timeout_ms: Option<u32>) {
+    GRANT_ACL_LOCK_TIMEOUT_OVERRIDE.with(|slot| slot.set(timeout_ms));
+}
+
+#[cfg(test)]
+fn grant_acl_lock_timeout_ms() -> u32 {
+    GRANT_ACL_LOCK_TIMEOUT_OVERRIDE.with(|slot| slot.get().unwrap_or(ACL_LOCK_WAIT_TIMEOUT_MS))
+}
+
+#[cfg(not(test))]
+fn grant_acl_lock_timeout_ms() -> u32 {
+    ACL_LOCK_WAIT_TIMEOUT_MS
 }
 
 impl CollapsedAccess {
@@ -684,15 +714,15 @@ impl AppContainerSandbox {
         };
         let handle = HANDLE(file.as_raw_handle() as _);
         #[cfg(test)]
-        acl_grant_checkpoint_before_lock();
-        let _acl_op = lock_acl_with_timeout(ACL_LOCK_WAIT_TIMEOUT_MS).map_err(|e| {
+        acl_grant_checkpoint_before_lock(path);
+        let _acl_op = lock_acl_with_timeout(grant_acl_lock_timeout_ms()).map_err(|e| {
             WardenError::sandbox_setup(
                 SandboxStage::Apply,
                 format!("ACL operation lock for '{path_str}': {e}"),
             )
         })?;
         #[cfg(test)]
-        acl_grant_checkpoint_after_lock();
+        acl_grant_checkpoint_after_lock(path);
 
         let inheritance = if inherit_children {
             (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE).0 as u8
@@ -942,6 +972,7 @@ impl AppContainerSandbox {
                 path: path.to_owned(),
                 file,
                 required: access_mask,
+                grant_index,
             });
         }
 
@@ -1051,17 +1082,85 @@ impl AppContainerSandbox {
                 )
             })?;
         }
-        let grant_pins = &self.granted_objects;
-        let targets = &mut self.existing_access;
         // The launch-token pass consumes the scheduled tree handles. A
         // successful launch no longer needs them, and a failed pass aborts
         // before user code resumes, so there is no retry use for the clones.
         let collapsed = std::mem::take(&mut self.collapsed_access);
-        if targets.is_empty() && collapsed.is_empty() {
+        if self.existing_access.is_empty() && collapsed.is_empty() {
             return Ok(());
         }
         let mut collapsed_results = vec![None; collapsed.len()];
         let error = |detail| WardenError::sandbox_setup(SandboxStage::Apply, detail);
+        if !collapsed.is_empty() {
+            #[cfg(test)]
+            LATE_COLLAPSED_RECONCILIATION_HOOK.with(|slot| {
+                if let Some(hook) = slot.borrow_mut().as_mut() {
+                    hook();
+                }
+            });
+            // Windows inheritance gives post-propagation data files the
+            // read-only shape, but a native image created in the window before
+            // this pre-resume check still lacks execute. Re-run the same
+            // object-local propagation once, under the ACL mutex and with the
+            // grant's identity-checked pins, before the token-only open walk.
+            // Objects appearing after this reconciliation fail the open walk
+            // closed instead of being retroactively trusted.
+            let reconciliation = lock_acl_with_timeout(ACL_LOCK_WAIT_TIMEOUT_MS)
+                .map_err(|e| format!("ACL operation lock for late recursive reconciliation: {e}"));
+            let mut reconciliation_error = None;
+            match reconciliation {
+                Err(detail) => {
+                    for slot in &mut collapsed_results {
+                        *slot = Some(Err(detail.clone()));
+                    }
+                    reconciliation_error = Some(error(detail));
+                }
+                Ok(_acl_op) => {
+                    for (target_index, target) in collapsed.iter().enumerate() {
+                        let base = self.retained_grant_resource_count() + collapsed.len();
+                        let outcome = (|| -> Result<usize, String> {
+                            let grant = self
+                                .granted_objects
+                                .get_mut(target.grant_index)
+                                .ok_or_else(|| {
+                                    format!(
+                                        "pinned collapsed grant for '{}' is missing",
+                                        target.path.display()
+                                    )
+                                })?;
+                            let before_pins = grant.propagated.len();
+                            let result = propagate_grant_object_local(
+                                &grant.file,
+                                self.container_sid,
+                                target.required,
+                                true,
+                                base,
+                                &mut grant.propagated,
+                            );
+                            result.map(|()| grant.propagated.len() - before_pins)
+                        })();
+                        match outcome {
+                            Ok(added) => self.propagated_pin_count += added,
+                            Err(detail) => {
+                                let detail = format!(
+                                    "late recursive reconciliation for '{}': {detail}",
+                                    target.path.display()
+                                );
+                                collapsed_results[target_index] = Some(Err(detail.clone()));
+                                reconciliation_error = Some(error(detail));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(err) = reconciliation_error {
+                self.collapsed_access_results = collapsed_results;
+                return Err(err);
+            }
+        }
+        let grant_pins = &self.granted_objects;
+        let targets = &mut self.existing_access;
         let mut token = HANDLE::default();
         // SAFETY: process is the suspended child, and the owned handle closes
         // the token after the verification thread terminates.

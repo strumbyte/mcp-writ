@@ -196,6 +196,21 @@ fn test_acl_mutex_wait_timeout_is_bounded() {
     assert!(status.success(), "holder failed: {status}");
 }
 
+#[test]
+fn acl_checkpoint_scopes_hooks_to_the_target_paths() {
+    let target = PathBuf::from(r"C:\acl-checkpoint\target");
+    let unrelated = PathBuf::from(r"C:\acl-checkpoint\unrelated");
+    let checkpoint = AclGrantCheckpoint::install(std::slice::from_ref(&target));
+    checkpoint.release();
+    acl_grant_checkpoint_before_lock(&unrelated);
+    acl_grant_checkpoint_before_lock(&unrelated);
+    acl_grant_checkpoint_after_lock(&unrelated);
+    assert!(
+        !checkpoint.wait_for_overlap(std::time::Duration::from_millis(10)),
+        "unrelated grant paths must not satisfy the overlap checkpoint"
+    );
+}
+
 /// Overlapping inheritable grants are the worst propagation-tree shape:
 /// one grant covers `parent` while another covers `parent/child`. Run the
 /// grants concurrently and keep both sandboxes alive while inspecting the
@@ -220,21 +235,30 @@ fn test_overlapping_tree_concurrent_grants_retain_both_sids() {
     std::fs::create_dir_all(&child).expect("create overlap fixture");
 
     let barrier = Arc::new(Barrier::new(2));
+    let (timeout_tx, timeout_rx) = mpsc::channel();
     let (ready_tx, ready_rx) = mpsc::channel();
+    let (retry_parent_tx, retry_parent_rx) = mpsc::channel::<()>();
+    let (retry_child_tx, retry_child_rx) = mpsc::channel::<()>();
     let (release_parent_tx, release_parent_rx) = mpsc::channel::<()>();
     let (release_child_tx, release_child_rx) = mpsc::channel::<()>();
-    let acl_checkpoint = AclGrantCheckpoint::install();
+    let acl_checkpoint = AclGrantCheckpoint::install(&[parent.clone(), child.clone()]);
 
     let spawn_worker = {
         let barrier = barrier.clone();
         let ready_tx = ready_tx.clone();
+        let timeout_tx = timeout_tx.clone();
         move |label: &'static str,
               profile: String,
               path: PathBuf,
+              retry_rx: mpsc::Receiver<()>,
               release_rx: mpsc::Receiver<()>| {
             let barrier = barrier.clone();
             let ready_tx = ready_tx.clone();
+            let timeout_tx = timeout_tx.clone();
             std::thread::spawn(move || {
+                crate::warden::windows_profile::access::set_grant_acl_lock_timeout_override_for_test(
+                    Some(1_000),
+                );
                 let created = AppContainerSandbox::new(&profile).map_err(|e| e.to_string());
                 // Creation success and failure both arrive exactly once:
                 // neither worker may enter the ACL mutation phase before
@@ -242,10 +266,26 @@ fn test_overlapping_tree_concurrent_grants_retain_both_sids() {
                 barrier.wait();
                 let result = created.and_then(|mut sandbox| {
                     let sid = owned_sid_bytes(sandbox.container_sid);
-                    sandbox
-                        .grant_path(&path, true)
-                        .map(|()| (sandbox, sid))
-                        .map_err(|e| e.to_string())
+                    let first = sandbox.grant_path(&path, true);
+                    let timed_out = first
+                        .as_ref()
+                        .err()
+                        .is_some_and(|e| e.to_string().contains(ACL_LOCK_TIMEOUT_MESSAGE));
+                    if timed_out {
+                        timeout_tx
+                            .send((label, first.as_ref().unwrap_err().to_string()))
+                            .expect("send bounded timeout report");
+                    }
+                    let retry_ready =
+                        !timed_out || retry_rx.recv_timeout(Duration::from_secs(15)).is_ok();
+                    let result = if !retry_ready {
+                        Err("controller did not signal the ACL grant retry".to_string())
+                    } else if timed_out {
+                        sandbox.grant_path(&path, true).map_err(|e| e.to_string())
+                    } else {
+                        first.map_err(|e| e.to_string())
+                    };
+                    result.map(|()| (sandbox, sid))
                 });
                 match result {
                     Ok((sandbox, sid)) => {
@@ -266,14 +306,17 @@ fn test_overlapping_tree_concurrent_grants_retain_both_sids() {
         "parent",
         format!("ovp-parent-{}", nonce % 1_000_000),
         parent.clone(),
+        retry_parent_rx,
         release_parent_rx,
     );
     let child_worker = spawn_worker(
         "child",
         format!("ovp-child-{}", nonce % 1_000_000),
         child.clone(),
+        retry_child_rx,
         release_child_rx,
     );
+    drop(timeout_tx);
     drop(ready_tx);
 
     // The profile-creation barrier alone only starts the workers together;
@@ -282,7 +325,17 @@ fn test_overlapping_tree_concurrent_grants_retain_both_sids() {
     // has reached its lock attempt, so a missing mutex would let the second
     // enter the read/modify/write phase rather than remain blocked.
     let acl_overlap_synchronized = acl_checkpoint.wait_for_overlap(Duration::from_secs(10));
+    let timeout_report = if acl_overlap_synchronized {
+        timeout_rx.recv_timeout(Duration::from_secs(10)).ok()
+    } else {
+        None
+    };
     acl_checkpoint.release();
+    // A worker that did not time out simply never waits on this signal.
+    // Sending both unconditionally keeps the contending worker bounded even
+    // when the controller itself failed to observe the timeout report.
+    let _ = retry_parent_tx.send(());
+    let _ = retry_child_tx.send(());
 
     let mut results = Vec::new();
     let mut receive_error = None;
@@ -322,6 +375,14 @@ fn test_overlapping_tree_concurrent_grants_retain_both_sids() {
     assert!(
         acl_overlap_synchronized,
         "workers did not overlap at the ACL mutation lock boundary"
+    );
+    let timeout_report = timeout_report.unwrap_or_else(|| {
+        panic!("the contending grant did not report a bounded ACL mutex timeout")
+    });
+    assert!(
+        timeout_report.1.contains(ACL_LOCK_TIMEOUT_MESSAGE),
+        "unexpected contending grant error: {}",
+        timeout_report.1
     );
     assert!(
         receive_error.is_none(),

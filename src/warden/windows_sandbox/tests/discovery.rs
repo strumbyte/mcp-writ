@@ -4,6 +4,7 @@ use crate::enforcement::{ControlState, FsAccess, GrantOrigin, GrantSubject};
 use crate::policy::Policy;
 use crate::warden::SpawnOptions;
 
+use super::super::grants::resolve_windows_command_image;
 use super::super::spawn::exact_fallback_grant;
 use super::super::{WinApply, WinStage, grant_intents, spawn_sandboxed};
 use super::require_appcontainer;
@@ -354,9 +355,9 @@ fn discovery_resolution_failure_records_the_unresolved_image_and_unreached_inten
 }
 
 #[test]
-fn bare_discovery_uses_the_pinned_path_image() {
+fn bare_discovery_uses_the_application_directory_image() {
     if crate::testutil::run_in_isolated_test_process(
-        "warden::windows_sandbox::tests::discovery::bare_discovery_uses_the_pinned_path_image",
+        "warden::windows_sandbox::tests::discovery::bare_discovery_uses_the_application_directory_image",
     ) {
         return;
     }
@@ -374,8 +375,8 @@ fn bare_discovery_uses_the_pinned_path_image() {
     let name = sibling.file_name().unwrap().to_str().unwrap();
     let image = fixture.path().join(name);
     let command = crate::trusted_path::system32_path("cmd.exe").unwrap();
-    std::fs::write(&sibling, b"controlled, inert application-directory fixture").unwrap();
-    std::fs::copy(&command, &image).unwrap();
+    std::fs::copy(&command, &sibling).unwrap();
+    std::fs::write(&image, b"controlled, inert PATH fixture").unwrap();
     let prior = std::env::var_os("PATH").unwrap();
     let path = std::env::join_paths(
         std::iter::once(fixture.path().to_owned()).chain(std::env::split_paths(&prior)),
@@ -384,11 +385,10 @@ fn bare_discovery_uses_the_pinned_path_image() {
     // SAFETY: this test runs alone in a private Windows test process.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     unsafe { std::env::set_var("PATH", path) };
-    let canonical = image.canonicalize().unwrap();
-    assert_eq!(
-        crate::workload::resolve_command_path(name).unwrap(),
-        canonical
-    );
+    let canonical = sibling.canonicalize().unwrap();
+    let selected = resolve_windows_command_image(name).unwrap();
+    assert_eq!(selected.selected, sibling.to_path_buf());
+    assert_eq!(selected.resolved, canonical);
     let mut scopes = crate::warden::DiscoveryGrants::default();
     scopes.files.insert(canonical.clone());
     record_file_identity(&mut scopes, &canonical);
@@ -650,39 +650,44 @@ fn discovery_unscanned_launch_image_is_not_granted_or_bound() {
     let image = fixture.path().join("server.exe");
     std::fs::write(&image, b"fixture").unwrap();
     let image = image.canonicalize().unwrap();
-    let mut scopes = crate::warden::DiscoveryGrants::default();
-    scopes.unscanned.insert(image.clone());
-    let opts = SpawnOptions {
-        discovery_grants: Some(scopes),
-        ..Default::default()
-    };
-    let intents = grant_intents(
-        &Policy::default(),
-        Some(&image),
-        image.to_str().unwrap(),
-        &opts,
-    );
-    let image_intents: Vec<_> = intents
-        .iter()
-        .filter(|(grant, _)| {
-            matches!(
-                &grant.subject,
-                GrantSubject::FsPath { path, access: FsAccess::Read | FsAccess::Execute }
-                    if path == &image.to_string_lossy()
-            )
-        })
-        .collect();
-    assert_eq!(image_intents.len(), 1);
-    let (grant, apply) = image_intents[0];
-    assert_eq!(grant.state, ControlState::Skipped, "{grant:?}");
-    assert!(
-        grant
-            .reason
-            .as_deref()
-            .is_some_and(|reason| reason.contains("unscanned launch image")),
-        "{grant:?}"
-    );
-    assert!(apply.is_none(), "{grant:?}");
+    for boundary in [
+        image.clone(),
+        image.parent().expect("image parent").to_path_buf(),
+    ] {
+        let mut scopes = crate::warden::DiscoveryGrants::default();
+        scopes.unscanned.insert(boundary);
+        let opts = SpawnOptions {
+            discovery_grants: Some(scopes),
+            ..Default::default()
+        };
+        let intents = grant_intents(
+            &Policy::default(),
+            Some(&image),
+            image.to_str().unwrap(),
+            &opts,
+        );
+        let image_intents: Vec<_> = intents
+            .iter()
+            .filter(|(grant, _)| {
+                matches!(
+                    &grant.subject,
+                    GrantSubject::FsPath { path, access: FsAccess::Read | FsAccess::Execute }
+                        if path == &image.to_string_lossy()
+                )
+            })
+            .collect();
+        assert_eq!(image_intents.len(), 1);
+        let (grant, apply) = image_intents[0];
+        assert_eq!(grant.state, ControlState::Skipped, "{grant:?}");
+        assert!(
+            grant
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("unscanned launch image")),
+            "{grant:?}"
+        );
+        assert!(apply.is_none(), "{grant:?}");
+    }
 }
 
 #[test]
@@ -895,17 +900,26 @@ fn collapsed_recursive_grant_is_verified_by_the_suspended_token_check() {
         ..Default::default()
     };
     let cmd = crate::trusted_path::system32_path("cmd.exe").unwrap();
+    let late_dir = root.join("late-created");
+    let hook_dir = late_dir.clone();
+    crate::warden::windows_profile::set_late_collapsed_reconciliation_hook(Some(Box::new(
+        move || {
+            std::fs::create_dir(&hook_dir).unwrap();
+            std::fs::write(hook_dir.join("late.dll"), b"native").unwrap();
+            std::fs::write(hook_dir.join("late.txt"), b"data").unwrap();
+        },
+    )));
     let mut grants = Vec::new();
-    let child = spawn_sandboxed(
+    let spawned = spawn_sandboxed(
         &policy,
         Some(&cmd),
         cmd.to_str().unwrap(),
         &["/d".into(), "/c".into(), "exit 0".into()],
         &opts,
         &mut grants,
-    )
-    .map_err(|e| e.to_string())
-    .unwrap();
+    );
+    crate::warden::windows_profile::set_late_collapsed_reconciliation_hook(None);
+    let child = spawned.map_err(|e| e.to_string()).unwrap();
     assert_eq!(child.wait().unwrap().code(), Some(0));
     let recursive = grants
         .iter()
@@ -924,5 +938,34 @@ fn collapsed_recursive_grant_is_verified_by_the_suspended_token_check() {
             .as_deref()
             .is_some_and(|r| r.contains("recursive access verified")),
         "{recursive:?}"
+    );
+    let ace_has_execute = |ace: &str| {
+        ace.split(';').nth(2).is_some_and(|rights| {
+            if let Some(hex) = rights.strip_prefix("0x") {
+                u32::from_str_radix(hex, 16).is_ok_and(|mask| mask & (0x2000_0000 | 0x20) != 0)
+            } else {
+                rights.contains('X') || rights == "FA"
+            }
+        })
+    };
+    let profile_aces = |sddl: &str| {
+        added_aces("", sddl)
+            .into_iter()
+            .filter(|ace| ace.contains("S-1-15-2-"))
+            .collect::<Vec<_>>()
+    };
+    let late_dll = stored_dacl_sddl(&late_dir.join("late.dll"));
+    assert!(
+        profile_aces(&late_dll)
+            .iter()
+            .any(|ace| ace_has_execute(ace)),
+        "late native image must receive an object-local execute grant: {late_dll}"
+    );
+    let late_data = stored_dacl_sddl(&late_dir.join("late.txt"));
+    assert!(
+        !profile_aces(&late_data)
+            .iter()
+            .any(|ace| ace_has_execute(ace)),
+        "late data file must remain non-executable: {late_data}"
     );
 }

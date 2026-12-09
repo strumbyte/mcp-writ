@@ -22,6 +22,24 @@ pub(super) fn deny_covered_grant(policy: &Policy, spelling: &str) -> bool {
         .any(|d| crate::policy::validator::deny_pattern_covers(d, spelling))
 }
 
+/// Deny coverage for one executable-image spelling. A PATH entry or a
+/// caller-supplied image may be relative; CreateProcessW resolves that
+/// spelling against the current working directory at selection time, so the
+/// cwd-anchored alias is policy-significant even when the canonical image
+/// resolves somewhere else.
+fn deny_covered_image_spelling(policy: &Policy, spelling: &str) -> bool {
+    if deny_covered_grant(policy, spelling) {
+        return true;
+    }
+    let path = Path::new(spelling);
+    if path.is_absolute() {
+        return false;
+    }
+    std::path::absolute(path)
+        .ok()
+        .is_some_and(|anchored| deny_covered_grant(policy, &anchored.to_string_lossy()))
+}
+
 /// Whether scan evidence contains `path` after folding only spelling syntax
 /// (verbatim prefix, not symlinks). Consumers still validate the opened
 /// object identity, so a folded spelling collision cannot validate a
@@ -48,6 +66,105 @@ fn scan_object_identity(path: &Path) -> Option<crate::fspriv::FileIdentity> {
         .open(path)
         .ok()?;
     crate::fspriv::file_identity(&file).ok()
+}
+
+/// Resolve a bare executable name in the order CreateProcessW documents,
+/// then bind that one selection to planning, deny evaluation, and
+/// `lpApplicationName`. Unlike a shell/PATHEXT lookup, an extensionless
+/// process image resolves as `<name>.exe`; batch files are not executable
+/// images CreateProcessW can select.
+pub(super) struct ResolvedCommandImage {
+    pub(super) selected: PathBuf,
+    pub(super) resolved: PathBuf,
+}
+
+pub(super) fn resolve_windows_command_image(
+    command: &str,
+) -> std::io::Result<ResolvedCommandImage> {
+    let spelled = Path::new(command);
+    if spelled.is_absolute() || command.contains('/') || command.contains('\\') {
+        let resolution = crate::workload::resolve_command_path_with_selection(command)?;
+        return Ok(ResolvedCommandImage {
+            resolved: resolution.executable,
+            selected: resolution.selected,
+        });
+    }
+    let file_name = if Path::new(command).extension().is_some() {
+        command.to_string()
+    } else {
+        format!("{command}.exe")
+    };
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(application_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+    {
+        roots.push(application_dir);
+    }
+    if std::env::var_os("NoDefaultCurrentDirectoryInExePath").is_none()
+        && let Ok(cwd) = std::env::current_dir()
+    {
+        roots.push(cwd);
+    }
+    let read_directory = |mut wide: Vec<u16>, read: unsafe fn(Option<&mut [u16]>) -> u32| {
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let len = unsafe { read(Some(&mut wide)) };
+        if len == 0 || len as usize >= wide.len() {
+            return None;
+        }
+        wide.truncate(len as usize);
+        Some(PathBuf::from(String::from_utf16_lossy(&wide)))
+    };
+    use windows::Win32::System::SystemInformation::{GetSystemDirectoryW, GetWindowsDirectoryW};
+    let system32 = read_directory(vec![0u16; 32767], GetSystemDirectoryW);
+    if let Some(system32) = system32 {
+        roots.push(system32.clone());
+        if let Some(windows) = system32.parent() {
+            // The 16-bit system directory has no dedicated Win32 accessor;
+            // it is the `System` sibling of the kernel-reported System32.
+            roots.push(windows.join("System"));
+        }
+    }
+    if let Some(windows) = read_directory(vec![0u16; 32767], GetWindowsDirectoryW) {
+        roots.push(windows);
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        roots.extend(std::env::split_paths(&path));
+    }
+    let mut seen: Vec<PathBuf> = Vec::new();
+    for root in roots {
+        if seen
+            .iter()
+            .any(|prior| crate::fsoverlap::path_spellings_equal(prior, &root))
+        {
+            continue;
+        }
+        seen.push(root.clone());
+        let candidate = root.join(&file_name);
+        if candidate.is_file() {
+            return Ok(ResolvedCommandImage {
+                resolved: candidate
+                    .canonicalize()
+                    .unwrap_or_else(|_| candidate.clone()),
+                selected: candidate,
+            });
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        format!("command '{command}' not found in the Windows executable search order"),
+    ))
+}
+
+fn image_beneath_unscanned<'a>(
+    unscanned: impl Iterator<Item = &'a PathBuf>,
+    exe: &Path,
+    canonical: Option<&PathBuf>,
+) -> bool {
+    unscanned.into_iter().any(|boundary| {
+        crate::fsoverlap::path_covers(boundary, exe)
+            || canonical.is_some_and(|canonical| crate::fsoverlap::path_covers(boundary, canonical))
+    })
 }
 
 /// Match the selected image against one scan-path set in the same spelling
@@ -99,16 +216,27 @@ pub(in crate::warden) fn grant_intents(
     command: &str,
     opts: &SpawnOptions,
 ) -> Vec<(ProcessGrant, Option<WinApply>)> {
-    grant_intents_detailed(policy, program, command, opts, None).0
+    grant_intents_detailed(policy, program, command, opts, None, None).0
 }
 
+#[cfg(test)]
 pub(super) fn grant_intents_for_spawn(
     policy: &Policy,
     program: Option<&Path>,
     command: &str,
     opts: &SpawnOptions,
 ) -> (Vec<(ProcessGrant, Option<WinApply>)>, Option<usize>) {
-    grant_intents_detailed(policy, program, command, opts, None)
+    grant_intents_for_spawn_with_selected(policy, program, command, opts, None)
+}
+
+pub(super) fn grant_intents_for_spawn_with_selected(
+    policy: &Policy,
+    program: Option<&Path>,
+    command: &str,
+    opts: &SpawnOptions,
+    selected_image: Option<&Path>,
+) -> (Vec<(ProcessGrant, Option<WinApply>)>, Option<usize>) {
+    grant_intents_detailed(policy, program, command, opts, None, selected_image)
 }
 
 pub(super) fn grant_intents_with_resolution_failure(
@@ -117,7 +245,7 @@ pub(super) fn grant_intents_with_resolution_failure(
     resolution_error: &str,
     opts: &SpawnOptions,
 ) -> (Vec<(ProcessGrant, Option<WinApply>)>, Option<usize>) {
-    grant_intents_detailed(policy, None, command, opts, Some(resolution_error))
+    grant_intents_detailed(policy, None, command, opts, Some(resolution_error), None)
 }
 
 fn grant_intents_detailed(
@@ -126,6 +254,7 @@ fn grant_intents_detailed(
     command: &str,
     opts: &SpawnOptions,
     resolution_error: Option<&str>,
+    selected_image: Option<&Path>,
 ) -> (Vec<(ProcessGrant, Option<WinApply>)>, Option<usize>) {
     let mut out: Vec<(ProcessGrant, Option<WinApply>)> = Vec::new();
     let mut push = |subject: GrantSubject,
@@ -256,24 +385,62 @@ fn grant_intents_detailed(
                     g.collapsed.contains(path) || scan_paths_contain(g.collapsed.iter(), path)
                 })
             {
-                push(
-                    subject,
-                    GrantOrigin::Policy,
-                    ControlState::Planned,
-                    Some("collapsed recursive directory from the discovery scan".to_string()),
-                    Some(WinApply::CollapsedDirectory(path.to_path_buf())),
-                );
+                if policy.fs.denied_paths.iter().any(|denied| {
+                    crate::policy::validator::deny_pattern_intersects_recursive_grant(
+                        denied, path_str,
+                    )
+                }) {
+                    push(
+                        subject,
+                        GrantOrigin::Policy,
+                        ControlState::Skipped,
+                        Some(
+                            "overlaps an fs.denied_paths entry at or beneath the recursive grant — \
+                             additive ACLs cannot carve out the denied descendant"
+                                .to_string(),
+                        ),
+                        None,
+                    );
+                } else {
+                    push(
+                        subject,
+                        GrantOrigin::Policy,
+                        ControlState::Planned,
+                        Some("collapsed recursive directory from the discovery scan".to_string()),
+                        Some(WinApply::CollapsedDirectory(path.to_path_buf())),
+                    );
+                }
             } else if path.exists() {
-                push(
-                    subject,
-                    GrantOrigin::Policy,
-                    ControlState::Planned,
-                    None,
-                    Some(WinApply::GrantPath {
-                        path: path.to_path_buf(),
-                        read_only,
-                    }),
-                );
+                if path.is_dir()
+                    && policy.fs.denied_paths.iter().any(|denied| {
+                        crate::policy::validator::deny_pattern_intersects_recursive_grant(
+                            denied, path_str,
+                        )
+                    })
+                {
+                    push(
+                        subject,
+                        GrantOrigin::Policy,
+                        ControlState::Skipped,
+                        Some(
+                            "overlaps an fs.denied_paths entry at or beneath the recursive grant — \
+                             additive ACLs cannot carve out the denied descendant"
+                                .to_string(),
+                        ),
+                        None,
+                    );
+                } else {
+                    push(
+                        subject,
+                        GrantOrigin::Policy,
+                        ControlState::Planned,
+                        None,
+                        Some(WinApply::GrantPath {
+                            path: path.to_path_buf(),
+                            read_only,
+                        }),
+                    );
+                }
             } else {
                 // Glob spellings never `exists()` as literal paths —
                 // report them as unexpanded patterns, not missing files.
@@ -322,11 +489,12 @@ fn grant_intents_detailed(
         let tmp_spelling = tmp.to_string_lossy();
         let tmp_deny_covered = deny_covered_grant(policy, &tmp_spelling);
         let overlaps_denied_descendant = tmp_deny_covered
-            || policy
-                .fs
-                .denied_paths
-                .iter()
-                .any(|denied| crate::policy::validator::covers_or_same(&tmp_spelling, denied));
+            || policy.fs.denied_paths.iter().any(|denied| {
+                crate::policy::validator::deny_pattern_intersects_recursive_grant(
+                    denied,
+                    &tmp_spelling,
+                )
+            });
         if overlaps_denied_descendant {
             push(
                 subject,
@@ -370,6 +538,7 @@ fn grant_intents_detailed(
     // spawn evidence for the launcher rather than something CreateProcessW
     // may retry by ambient access.
     let mut launch_image_index = None;
+    let mut selected_command_image = selected_image.map(Path::to_path_buf);
     let exe = if let Some(error) = resolution_error {
         launch_image_index = Some(push(
             GrantSubject::FsPath {
@@ -384,9 +553,26 @@ fn grant_intents_detailed(
         None
     } else {
         match program {
-            Some(p) => Some(p.to_path_buf()),
-            None => match crate::workload::resolve_command_path(command) {
-                Ok(p) => Some(p),
+            Some(p) => {
+                // `spawn_child_async_exe*` intentionally separates the
+                // executable image from argv[0] so a verified target can run
+                // while the child retains a symlink/alias spelling. A
+                // path-shaped argv[0] is therefore a launch alias whose deny
+                // spelling must be evaluated too.
+                if selected_command_image.is_none()
+                    && (Path::new(command).is_absolute()
+                        || command.contains('/')
+                        || command.contains('\\'))
+                {
+                    selected_command_image = Some(PathBuf::from(command));
+                }
+                Some(p.to_path_buf())
+            }
+            None => match resolve_windows_command_image(command) {
+                Ok(image) => {
+                    selected_command_image = Some(image.selected.clone());
+                    Some(image.resolved)
+                }
                 Err(e) => {
                     // The intent existed even when nothing can be applied:
                     // an unresolvable argv0 is recorded, not dropped.
@@ -410,17 +596,15 @@ fn grant_intents_detailed(
         // relative PATH entry). Use a canonical spelling only if the discovery
         // scan actually recorded it. A scanned image in ordinary Win32
         // spelling must keep its handle check even if a component changes.
-        let selected_image_spelling = exe.to_string_lossy().into_owned();
+        let selected_image_spelling = selected_command_image
+            .as_ref()
+            .unwrap_or(&exe)
+            .to_string_lossy()
+            .into_owned();
         let exe_canonical = exe.canonicalize().ok();
         let exe_identity = scan_object_identity(&exe);
         let selected_is_unscanned = opts.discovery_grants.as_ref().is_some_and(|scopes| {
-            let mut probe = exe.clone();
-            scanned_image_match(
-                scopes.unscanned.iter(),
-                &mut probe,
-                exe_canonical.as_ref(),
-                exe_identity,
-            )
+            image_beneath_unscanned(scopes.unscanned.iter(), &exe, exe_canonical.as_ref())
         });
         let use_carved_image = !selected_is_unscanned
             && opts.discovery_grants.as_ref().is_some_and(|scopes| {
@@ -459,8 +643,11 @@ fn grant_intents_detailed(
                 FsAccess::Read
             },
         };
-        if deny_covered_grant(policy, &exe.to_string_lossy())
-            || deny_covered_grant(policy, &selected_image_spelling)
+        if deny_covered_image_spelling(policy, &exe.to_string_lossy())
+            || deny_covered_image_spelling(policy, &selected_image_spelling)
+            || exe_canonical
+                .as_ref()
+                .is_some_and(|canonical| deny_covered_grant(policy, &canonical.to_string_lossy()))
         {
             // Deny-wins trims the image grant too; the launcher's pre-spawn
             // skipped-image check is the refusal mechanism.

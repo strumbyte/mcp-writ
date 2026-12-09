@@ -10,7 +10,10 @@ use super::super::scan::CarvedTree;
 fn identity(index: u64) -> crate::fspriv::FileIdentity {
     crate::fspriv::FileIdentity {
         device: 7,
+        #[cfg(windows)]
         index: index.into(),
+        #[cfg(not(windows))]
+        index,
     }
 }
 

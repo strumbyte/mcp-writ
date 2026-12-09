@@ -118,7 +118,7 @@ fn run_write_probe(
         Done(std::io::Result<()>),
     }
     let mut stdout = child.stdout.take().expect("probe stdout");
-    let (output_tx, output_rx) = std::sync::mpsc::channel();
+    let (output_tx, output_rx) = std::sync::mpsc::sync_channel(64);
     let output_thread = std::thread::spawn(move || {
         loop {
             let mut chunk = [0u8; 512];
@@ -355,10 +355,29 @@ fn restricted_env_does_not_inherit_sentinel_and_uses_private_tmp() {
         status.success(),
         "the env probe child must exit successfully before its output is trusted: {status}"
     );
-    let mut buf = String::new();
-    stdout.read_to_string(&mut buf).expect(
-        "the child's response must be captured — a lost response cannot prove non-inheritance",
-    );
+    let (stdout_tx, stdout_rx) = std::sync::mpsc::sync_channel(1);
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = String::new();
+        let result = stdout.read_to_string(&mut buf).map(|_| buf);
+        let _ = stdout_tx.send(result);
+    });
+    let buf = match stdout_rx.recv_timeout(std::time::Duration::from_secs(2)) {
+        Ok(result) => result.expect(
+            "the child's response must be captured — a lost response cannot prove non-inheritance",
+        ),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            // A descendant can inherit the stdout writer and keep it open after
+            // the leader exits. Terminate the Job, then allow only a bounded
+            // final drain instead of blocking this launch path forever.
+            child.kill().expect("kill stdout-inheriting env probe job");
+            stdout_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("env probe stdout did not close after job termination")
+                .expect("read env probe stdout after job termination")
+        }
+        Err(error) => panic!("env probe stdout reader disconnected: {error}"),
+    };
+    stdout_thread.join().expect("join env probe stdout reader");
     let sentinel = buf
         .lines()
         .find_map(|line| line.strip_prefix("SENTINEL="))
@@ -512,11 +531,27 @@ fn acl_grant_allows_write_and_drop_restores_denial() {
         // Exercise the ordinary owner-drop path: the fixture outlives this
         // child while the deferred teardown owner performs revocation.
         drop(overwrite_child);
+        let original_trustees = sddl_allow_trustees(&original_preexisting_sddl);
+        let granted_trustees = sddl_allow_trustees(&granted_preexisting_sddl);
+        let added_during_grant: Vec<String> = granted_trustees
+            .difference(&original_trustees)
+            .cloned()
+            .collect();
+        assert!(
+            !added_during_grant.is_empty(),
+            "the recursive grant must add at least one trustee to the descendant DACL"
+        );
+        let descendants_clean = || {
+            let current = sddl_allow_trustees(&stored_dacl_sddl(&preexisting));
+            !added_during_grant
+                .iter()
+                .any(|trustee| current.contains(trustee))
+        };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-        while dacl_text(&tmp) != original_dacl {
+        while dacl_text(&tmp) != original_dacl || !descendants_clean() {
             assert!(
                 std::time::Instant::now() < deadline,
-                "dropped child's ACEs did not disappear before the deadline"
+                "dropped child's root or descendant ACEs did not disappear before the deadline"
             );
             std::thread::sleep(std::time::Duration::from_millis(25));
         }

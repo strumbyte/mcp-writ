@@ -26,12 +26,23 @@ pub(super) const ACL_REVOKE_LOCK_TIMEOUT_MS: u32 = 45_000;
 #[cfg(test)]
 pub(crate) struct AclGrantCheckpoint {
     shared: std::sync::Arc<AclGrantCheckpointShared>,
+    _serialization: std::sync::MutexGuard<'static, ()>,
 }
 
 #[cfg(test)]
 struct AclGrantCheckpointShared {
     state: std::sync::Mutex<(usize, usize, bool)>,
     condvar: std::sync::Condvar,
+    target_paths: Vec<std::path::PathBuf>,
+}
+
+#[cfg(test)]
+impl AclGrantCheckpointShared {
+    fn registers(&self, path: &std::path::Path) -> bool {
+        self.target_paths
+            .iter()
+            .any(|target| crate::fsoverlap::path_spellings_equal(target, path))
+    }
 }
 
 #[cfg(test)]
@@ -39,15 +50,25 @@ static ACL_GRANT_CHECKPOINT: std::sync::Mutex<Option<std::sync::Weak<AclGrantChe
     std::sync::Mutex::new(None);
 
 #[cfg(test)]
+static ACL_GRANT_CHECKPOINT_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 impl AclGrantCheckpoint {
-    pub(crate) fn install() -> Self {
+    pub(crate) fn install(target_paths: &[std::path::PathBuf]) -> Self {
+        let serialization = ACL_GRANT_CHECKPOINT_SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let shared = std::sync::Arc::new(AclGrantCheckpointShared {
             state: std::sync::Mutex::new((0, 0, false)),
             condvar: std::sync::Condvar::new(),
+            target_paths: target_paths.to_vec(),
         });
         *ACL_GRANT_CHECKPOINT.lock().expect("ACL checkpoint state") =
             Some(std::sync::Arc::downgrade(&shared));
-        Self { shared }
+        Self {
+            shared,
+            _serialization: serialization,
+        }
     }
 
     pub(crate) fn wait_for_overlap(&self, timeout: std::time::Duration) -> bool {
@@ -88,12 +109,13 @@ impl Drop for AclGrantCheckpoint {
 }
 
 #[cfg(test)]
-pub(crate) fn acl_grant_checkpoint_before_lock() {
+pub(crate) fn acl_grant_checkpoint_before_lock(path: &std::path::Path) {
     let shared = ACL_GRANT_CHECKPOINT
         .lock()
         .expect("ACL checkpoint state")
         .as_ref()
-        .and_then(std::sync::Weak::upgrade);
+        .and_then(std::sync::Weak::upgrade)
+        .filter(|shared| shared.registers(path));
     if let Some(shared) = shared {
         let mut state = shared.state.lock().expect("ACL checkpoint state");
         state.0 += 1;
@@ -102,12 +124,13 @@ pub(crate) fn acl_grant_checkpoint_before_lock() {
 }
 
 #[cfg(test)]
-pub(crate) fn acl_grant_checkpoint_after_lock() {
+pub(crate) fn acl_grant_checkpoint_after_lock(path: &std::path::Path) {
     let shared = ACL_GRANT_CHECKPOINT
         .lock()
         .expect("ACL checkpoint state")
         .as_ref()
-        .and_then(std::sync::Weak::upgrade);
+        .and_then(std::sync::Weak::upgrade)
+        .filter(|shared| shared.registers(path));
     if let Some(shared) = shared {
         let mut state = shared.state.lock().expect("ACL checkpoint state");
         state.1 += 1;

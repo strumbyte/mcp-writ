@@ -109,111 +109,129 @@ fn adopt_dirty_evidence_pins(
         .chain(grant.propagation_evidence.iter().copied())
         .collect();
     let evidence: Vec<_> = grant.propagation_evidence.iter().copied().collect();
+    let mut errors = Vec::new();
     for identity in evidence {
         if identity == grant.identity || grant.propagated.iter().any(|obj| obj.identity == identity)
         {
             continue;
         }
-        let readonly_access = 0x0002_0000 | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY;
-        let readonly = super::recovery::open_propagated_identity(grant, identity, readonly_access)
-            .map_err(|e| format!("reopen protected boundary {identity:?} read-only: {e}"))?;
-        let Some(readonly) = readonly else {
-            continue;
-        };
-        if !file_is_non_reparse_directory(&readonly)? {
-            continue;
-        }
-        let stored = read_stored_dacl(HANDLE(readonly.as_raw_handle() as _))?;
-        let dirty = !stored.dacl.is_null() && stored_dacl_names_sid(&stored, sid)?;
-        // Prove an apparently clean boundary read-only first. Path
-        // containment is sufficient only together with the current root
-        // sweep's reached-directory coverage: an untouched protected directory
-        // between the root and this evidence object would stop that sweep
-        // before it could enumerate the boundary, so coverage stays absent.
-        if !dirty {
-            let root_swept_in_place = root_sweep_coverage
-                .is_some_and(|reached| reached.contains(&identity))
-                && crate::fspriv::real_path_of(&readonly)
-                    .and_then(|path| {
-                        crate::fspriv::real_path_of(&grant.file).map(|root| path.starts_with(root))
-                    })
-                    .unwrap_or(false);
-            if root_swept_in_place
-                || verify_tree_retained_aces(
-                    &readonly,
-                    sid,
-                    &propagation_pins,
-                    grant.recovery_shared_evidence.as_deref(),
-                    None,
-                )
-                .is_ok()
-            {
-                continue;
+        let outcome = (|| -> Result<(), String> {
+            let readonly_access = 0x0002_0000 | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY;
+            let readonly =
+                super::recovery::open_propagated_identity(grant, identity, readonly_access)
+                    .map_err(|e| {
+                        format!("reopen protected boundary {identity:?} read-only: {e}")
+                    })?;
+            let Some(readonly) = readonly else {
+                return Ok(());
+            };
+            if !file_is_non_reparse_directory(&readonly)? {
+                return Ok(());
             }
-        }
-        if !resources.has_pin_capacity() {
-            // A moved-out boundary cannot wait for a retained slot: no root
-            // sweep will rediscover it, and finished pins may never release
-            // one if the boundary itself is their remaining work. The scan
-            // handle is enough to enumerate and reopen descendants for
-            // object-local writes. A still-dirty boundary keeps its ACE as
-            // the recovery marker until that post-order sweep completes; an
-            // already-clean boundary needs no WRITE_DAC reopen at all. No
-            // handle is retained and no resource-account slot is consumed.
-            sweep_unpinned_evidence_boundary(&readonly, dirty, grant, sid, resources)?;
-            continue;
-        }
-        let write_access =
-            WRITE_DAC_ACCESS | 0x0002_0000 | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY;
-        let writable = match super::recovery::open_propagated_identity(
-            grant,
-            identity,
-            write_access,
-        ) {
-            Ok(writable) => writable,
-            Err(e) if !dirty => {
-                // The boundary itself has nothing to remove. Do not let a
-                // WRITE_DAC denial on that clean parent hide a dirty child
-                // whose own DACL can still be repaired through the read-only
-                // enumeration handle.
-                sweep_unpinned_evidence_boundary(&readonly, false, grant, sid, resources)
+            let stored = read_stored_dacl(HANDLE(readonly.as_raw_handle() as _))?;
+            let dirty = !stored.dacl.is_null() && stored_dacl_names_sid(&stored, sid)?;
+            // Prove an apparently clean boundary read-only first. Path
+            // containment is sufficient only together with the current root
+            // sweep's reached-directory coverage: an untouched protected directory
+            // between the root and this evidence object would stop that sweep
+            // before it could enumerate the boundary, so coverage stays absent.
+            if !dirty {
+                let root_swept_in_place = root_sweep_coverage
+                    .is_some_and(|reached| reached.contains(&identity))
+                    && crate::fspriv::real_path_of(&readonly)
+                        .and_then(|path| {
+                            crate::fspriv::real_path_of(&grant.file)
+                                .map(|root| path.starts_with(root))
+                        })
+                        .unwrap_or(false);
+                if root_swept_in_place
+                    || verify_tree_retained_aces(
+                        &readonly,
+                        sid,
+                        &propagation_pins,
+                        grant.recovery_shared_evidence.as_deref(),
+                        None,
+                    )
+                    .is_ok()
+                {
+                    return Ok(());
+                }
+            }
+            if !resources.has_pin_capacity() {
+                // A moved-out boundary cannot wait for a retained slot: no root
+                // sweep will rediscover it, and finished pins may never release
+                // one if the boundary itself is their remaining work. The scan
+                // handle is enough to enumerate and reopen descendants for
+                // object-local writes. A still-dirty boundary keeps its ACE as
+                // the recovery marker until that post-order sweep completes; an
+                // already-clean boundary needs no WRITE_DAC reopen at all. No
+                // handle is retained and no resource-account slot is consumed.
+                sweep_unpinned_evidence_boundary(&readonly, dirty, grant, sid, resources)?;
+                return Ok(());
+            }
+            let write_access =
+                WRITE_DAC_ACCESS | 0x0002_0000 | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY;
+            let writable = match super::recovery::open_propagated_identity(
+                grant,
+                identity,
+                write_access,
+            ) {
+                Ok(writable) => writable,
+                Err(e) if !dirty => {
+                    // The boundary itself has nothing to remove. Do not let a
+                    // WRITE_DAC denial on that clean parent hide a dirty child
+                    // whose own DACL can still be repaired through the read-only
+                    // enumeration handle.
+                    sweep_unpinned_evidence_boundary(&readonly, false, grant, sid, resources)
                     .map_err(|sweep| {
                         format!(
                             "reopen protected boundary {identity:?} for write: {e}; protected-child sweep: {sweep}"
                         )
                     })?;
-                continue;
-            }
-            Err(e) => {
-                // A dirty boundary keeps its own ACE as evidence when WRITE_DAC
-                // is denied, but that denial must not strand writable descendants
-                // the read-only enumeration handle can still reach.
-                return Err(
-                    match sweep_unpinned_evidence_boundary(&readonly, dirty, grant, sid, resources)
-                    {
-                        Ok(()) => format!("reopen protected boundary {identity:?} for write: {e}"),
-                        Err(sweep) => format!(
-                            "reopen protected boundary {identity:?} for write: {e}; protected-child sweep: {sweep}"
-                        ),
-                    },
-                );
-            }
-        };
-        let Some(writable) = writable else {
-            continue;
-        };
-        drop(readonly);
-        let path = crate::fspriv::real_path_of(&writable).map_err(|e| e.to_string())?;
-        resources.try_reserve_pin()?;
-        grant.propagated.push(PropagatedObject {
-            file: writable,
-            identity,
-            path,
-            recursive: true,
-            complete: false,
-        });
+                    return Ok(());
+                }
+                Err(e) => {
+                    // A dirty boundary keeps its own ACE as evidence when WRITE_DAC
+                    // is denied, but that denial must not strand writable descendants
+                    // the read-only enumeration handle can still reach.
+                    return Err(
+                        match sweep_unpinned_evidence_boundary(
+                            &readonly, dirty, grant, sid, resources,
+                        ) {
+                            Ok(()) => {
+                                format!("reopen protected boundary {identity:?} for write: {e}")
+                            }
+                            Err(sweep) => format!(
+                                "reopen protected boundary {identity:?} for write: {e}; protected-child sweep: {sweep}"
+                            ),
+                        },
+                    );
+                }
+            };
+            let Some(writable) = writable else {
+                return Ok(());
+            };
+            drop(readonly);
+            let path = crate::fspriv::real_path_of(&writable).map_err(|e| e.to_string())?;
+            resources.try_reserve_pin()?;
+            grant.propagated.push(PropagatedObject {
+                file: writable,
+                identity,
+                path,
+                recursive: true,
+                complete: false,
+            });
+            Ok(())
+        })();
+        if let Err(error) = outcome {
+            errors.push(format!("protected boundary {identity:?}: {error}"));
+        }
     }
-    Ok(())
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
 }
 
 fn clean_nonrecursive_propagated_pins(grant: &mut GrantedObject, sid: PSID) -> Result<(), String> {
@@ -523,8 +541,15 @@ fn complete_covered_recursive_pins(
     sid: PSID,
     coverage: &std::collections::HashSet<(u64, u64)>,
     sweep_root: Option<&Path>,
-) {
+) -> Result<(), String> {
     let root = crate::fspriv::real_path_of(&grant.file).ok();
+    let propagation_pins: std::collections::HashSet<(u64, u64)> = grant
+        .propagated
+        .iter()
+        .map(|obj| obj.identity)
+        .chain(grant.propagation_evidence.iter().copied())
+        .collect();
+    let shared_propagation_evidence = grant.recovery_shared_evidence.clone();
     for obj in &mut grant.propagated {
         if !obj.recursive || !coverage.contains(&obj.identity) {
             continue;
@@ -543,6 +568,16 @@ fn complete_covered_recursive_pins(
         if !applicable {
             continue;
         }
+        // Coverage is only evidence that the sweep reached this directory at
+        // that time. Before releasing the pin, freshly prove that no ACE was
+        // moved beneath it after that sweep completed.
+        verify_tree_retained_aces(
+            &obj.file,
+            sid,
+            &propagation_pins,
+            shared_propagation_evidence.as_deref(),
+            None,
+        )?;
         let clean = read_stored_dacl(HANDLE(obj.file.as_raw_handle() as _))
             .and_then(|stored| stored_dacl_names_sid(&stored, sid))
             .is_ok_and(|names_sid| !names_sid);
@@ -550,6 +585,7 @@ fn complete_covered_recursive_pins(
             obj.complete = true;
         }
     }
+    Ok(())
 }
 
 fn sweep_recursive_pins_fixed_point(
@@ -608,9 +644,14 @@ fn sweep_recursive_pins_fixed_point(
         } else {
             Ok(())
         };
-        complete_covered_recursive_pins(grant, sid, &sweep_coverage, sweep_root.as_deref());
+        let completion_result = if let Some(sweep_root) = sweep_root.as_deref() {
+            complete_covered_recursive_pins(grant, sid, &sweep_coverage, Some(sweep_root))
+        } else {
+            Ok(())
+        };
         if result.is_ok()
             && own_result.is_ok()
+            && completion_result.is_ok()
             && let Some(obj) = grant
                 .propagated
                 .iter_mut()
@@ -621,6 +662,7 @@ fn sweep_recursive_pins_fixed_point(
         compact_complete_propagated_pins(grant, resources);
         result?;
         own_result?;
+        completion_result?;
     }
     Ok(())
 }
@@ -680,9 +722,10 @@ fn remove_tree_aces_object_local(
     // descended children complete. Preserve that partial progress even when a
     // later sibling fails: completed pins release their slots before the next
     // retry instead of deadlocking the bounded account at the same frontier.
-    complete_covered_recursive_pins(grant, sid, &root_pass_coverage, None);
+    let completion_result = complete_covered_recursive_pins(grant, sid, &root_pass_coverage, None);
     compact_complete_propagated_pins(grant, resources);
     root_result?;
+    completion_result?;
     // Recursive pins can be added by the root sweep and by earlier failed
     // retries. Process the vector to a fixed point: a protected directory
     // inside a moved protected directory is retained before its own ACE is

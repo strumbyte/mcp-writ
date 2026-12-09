@@ -779,7 +779,7 @@ fn test_psec_target_rejects_inexpressible_fs_paths_at_load() {
         "\\\\?\\C:\\data".to_string(),
         "\\\\?\\UNC\\server\\share".to_string(),
     ];
-    policy.fs.denied_paths = vec!["\\\\server\\share\\dir".to_string()];
+    policy.fs.denied_paths = vec!["\\\\server\\othershare\\dir".to_string()];
     validate_policy_for_target(&policy, &psec_target())
         .expect("absolute and verbatim fs spellings are expressible");
 
@@ -1204,6 +1204,87 @@ fn test_partial_component_wildcard_is_literal() {
         TargetOs::Linux
     ));
     assert!(paths::covers_or_same_for("/a", "/a/b", TargetOs::Linux));
+}
+
+#[test]
+fn test_windows_verbatim_prefix_aliases_only_safe_ordinary_paths() {
+    let windows = TargetOs::Windows;
+    assert!(paths::covers_or_same_for(
+        r"C:\tmp",
+        r"\\?\C:\tmp\child",
+        windows
+    ));
+    assert!(paths::covers_or_same_for(
+        r"\\?\C:\tmp",
+        r"C:\tmp\child",
+        windows
+    ));
+    assert!(paths::covers_or_same_for(
+        r"\\server\share",
+        r"\\?\UNC\server\share\child",
+        windows
+    ));
+    assert!(!paths::covers_or_same_for(
+        r"C:\tmp",
+        r"\\?\C:\tmp\child.\grandchild",
+        windows
+    ));
+    assert!(!paths::covers_or_same_for(
+        r"C:\tmp",
+        r"\\?\C:\tmp\NUL\child",
+        windows
+    ));
+}
+
+#[test]
+fn test_windows_unsupported_verbatim_prefix_does_not_slice_non_ascii_boundary() {
+    let unsupported = "\\\\?\\éx";
+    assert_eq!(
+        paths::normalize_fs_pattern_for(unsupported, TargetOs::Windows),
+        "/?/éx"
+    );
+}
+
+#[test]
+fn test_interior_double_star_does_not_erase_required_suffix() {
+    let windows = TargetOs::Windows;
+    assert!(paths::covers_or_same_for(
+        r"C:\work\**\private",
+        r"C:\work\pkg\private",
+        windows
+    ));
+    assert!(paths::covers_or_same_for(
+        r"C:\work\**\private",
+        r"C:\work\private",
+        windows
+    ));
+    assert!(!paths::covers_or_same_for(
+        r"C:\work\**\private",
+        r"C:\work\public.txt",
+        windows
+    ));
+}
+
+#[test]
+fn test_recursive_grant_glob_intersection_uses_whole_components() {
+    use crate::policy::validator::paths::deny_pattern_intersects_recursive_grant_for as intersects;
+    let linux = TargetOs::Linux;
+    assert!(intersects("/root/*/private", "/root/pkg", linux));
+    assert!(intersects("/root/*/private", "/root", linux));
+    assert!(intersects("/root/*", "/root/pkg/docs", linux));
+    assert!(intersects("/root/pkg/private", "/root/pkg", linux));
+    assert!(intersects("/root/**/private", "/root/pkg", linux));
+    assert!(intersects(
+        r"C:\work\**\private",
+        r"C:\work\pkg",
+        TargetOs::Windows
+    ));
+    assert!(intersects("/root", "/root/pkg", linux));
+    assert!(!intersects("/root/*/private", "/root/pkg/docs", linux));
+    assert!(!intersects("/root/*/private", "/other/pkg", linux));
+    assert!(!intersects("/root/other/*/private", "/root/pkg", linux));
+    assert!(!intersects("/root/pkg*/private", "/root/pkg", linux));
+    assert!(intersects("/root/pkg*/private", "/root/pkg*", linux));
 }
 
 // --- args_schema load-time scan (PR-21) ---

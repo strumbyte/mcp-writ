@@ -55,6 +55,8 @@ mod lifecycle;
 mod tree;
 
 pub(in crate::warden) use access::scan_identity_for_path;
+#[cfg(test)]
+pub(crate) use access::set_late_collapsed_reconciliation_hook;
 pub(super) use capabilities::{capabilities_for_policy, lpac_enabled};
 pub(crate) use tree::requires_execute_for_native_image;
 

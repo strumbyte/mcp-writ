@@ -45,6 +45,43 @@ pub(in crate::warden::windows_profile) fn propagate_grant_object_local(
     resource_base: usize,
     out: &mut Vec<PropagatedObject>,
 ) -> Result<(), String> {
+    if reject_protected {
+        // A hard-linked file has one shared DACL, while the collapsed mask is
+        // extension-dependent. If one alias is a native image and another is a
+        // data-file spelling, no single DACL can represent the two different
+        // shapes; reject the tree before any alias is written.
+        let mut shape_by_identity = std::collections::HashMap::new();
+        walk_tree_objects_impl(root_file, 0, |path, file| {
+            let stored = read_stored_dacl(HANDLE(file.as_raw_handle() as _))
+                .map_err(|e| format!("read stored DACL of {}: {e}", path.display()))?;
+            if stored.state.protected {
+                return Err(format!(
+                    "{} has SE_DACL_PROTECTED; inheritable coverage cannot reach it",
+                    path.display()
+                ));
+            }
+            if stored.dacl.is_null() {
+                let kind = if stored.present { "NULL" } else { "absent" };
+                return Err(format!(
+                    "{} has a {kind} DACL; an inheritable copy would replace it irreversibly",
+                    path.display()
+                ));
+            }
+            let is_dir = file.metadata().map_err(|e| e.to_string())?.is_dir();
+            let identity = acl_object_identity(file)
+                .ok_or_else(|| format!("identify propagated object {}: failed", path.display()))?;
+            let mask = collapsed_object_access_mask(path, is_dir, access_mask);
+            if let Some(previous) = shape_by_identity.insert(identity, mask)
+                && previous != mask
+            {
+                return Err(format!(
+                    "{} shares one filesystem object with another path that requires a different collapsed access mask",
+                    path.display()
+                ));
+            }
+            Ok(true)
+        })?;
+    }
     let mut pin_indices: std::collections::HashMap<(u64, u64), usize> = out
         .iter()
         .enumerate()
