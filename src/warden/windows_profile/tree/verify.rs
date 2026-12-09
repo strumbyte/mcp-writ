@@ -99,6 +99,14 @@ fn verify_propagated_revoke_impl(
     coverage: Option<&mut std::collections::HashSet<(u64, u64)>>,
     after_root_pass: Option<&mut dyn FnMut()>,
 ) -> Result<(), String> {
+    let root_stored = read_stored_dacl(HANDLE(grant.file.as_raw_handle() as _))
+        .map_err(|e| format!("read stored DACL of {}: {e}", grant.path.display()))?;
+    if stored_dacl_names_sid(&root_stored, sid)? {
+        return Err(format!(
+            "{} retains the AppContainer ACE",
+            grant.path.display()
+        ));
+    }
     if !grant.propagates || !grant.file.metadata().map_err(|e| e.to_string())?.is_dir() {
         return Ok(());
     }

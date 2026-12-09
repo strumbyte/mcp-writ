@@ -1287,6 +1287,52 @@ fn test_recursive_grant_glob_intersection_uses_whole_components() {
     assert!(intersects("/root/pkg*/private", "/root/pkg*", linux));
 }
 
+#[test]
+fn test_recursive_grant_root_star_components_are_literal() {
+    let linux = TargetOs::Linux;
+    assert!(!paths::covers_or_same_for(
+        "/work/*",
+        "/work/other/private",
+        linux
+    ));
+    assert!(paths::covers_or_same_for(
+        "/workspace/**",
+        "/workspace/private",
+        linux
+    ));
+    assert!(paths::deny_pattern_intersects_recursive_grant_for(
+        "/work/*/private",
+        "/work",
+        linux
+    ));
+}
+
+#[test]
+fn test_windows_verbatim_superscript_device_names_stay_verbatim() {
+    let windows = TargetOs::Windows;
+    for name in ["COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³"] {
+        assert!(!paths::covers_or_same_for(
+            r"C:\tmp",
+            &format!(r"\\?\C:\tmp\{name}.txt\child"),
+            windows
+        ));
+    }
+}
+
+#[test]
+fn test_path_covering_long_component_sequences_uses_bounded_stack() {
+    let mut deep = String::from("/a");
+    for _ in 0..8192 {
+        deep.push_str("/x");
+    }
+    assert!(paths::path_covers("/a/**", &deep, TargetOs::Linux));
+    assert!(!paths::path_covers(
+        "/a/*/*/private",
+        &deep,
+        TargetOs::Linux
+    ));
+}
+
 // --- args_schema load-time scan (PR-21) ---
 
 fn policy_with_schema(version: u32, schema: &str) -> Policy {

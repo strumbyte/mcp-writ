@@ -51,6 +51,9 @@ pub(in crate::warden::windows_profile) fn propagate_grant_object_local(
         // data-file spelling, no single DACL can represent the two different
         // shapes; reject the tree before any alias is written.
         let mut shape_by_identity = std::collections::HashMap::new();
+        let already_pinned: std::collections::HashSet<(u64, u64)> =
+            out.iter().map(|obj| obj.identity).collect();
+        let mut preflight_added = 0usize;
         walk_tree_objects_impl(root_file, 0, |path, file| {
             let stored = read_stored_dacl(HANDLE(file.as_raw_handle() as _))
                 .map_err(|e| format!("read stored DACL of {}: {e}", path.display()))?;
@@ -71,13 +74,20 @@ pub(in crate::warden::windows_profile) fn propagate_grant_object_local(
             let identity = acl_object_identity(file)
                 .ok_or_else(|| format!("identify propagated object {}: failed", path.display()))?;
             let mask = collapsed_object_access_mask(path, is_dir, access_mask);
-            if let Some(previous) = shape_by_identity.insert(identity, mask)
-                && previous != mask
-            {
-                return Err(format!(
-                    "{} shares one filesystem object with another path that requires a different collapsed access mask",
-                    path.display()
-                ));
+            if let Some(previous) = shape_by_identity.insert(identity, mask) {
+                if previous != mask {
+                    return Err(format!(
+                        "{} shares one filesystem object with another path that requires a different collapsed access mask",
+                        path.display()
+                    ));
+                }
+            } else if !already_pinned.contains(&identity) {
+                preflight_added += 1;
+                if resource_base + preflight_added > MAX_RETAINED_GRANT_RESOURCES {
+                    return Err(format!(
+                        "propagated descendants exceed the per-launch retained-grant resource bound of {MAX_RETAINED_GRANT_RESOURCES}"
+                    ));
+                }
             }
             Ok(true)
         })?;
@@ -88,6 +98,7 @@ pub(in crate::warden::windows_profile) fn propagate_grant_object_local(
         .map(|(index, obj)| (obj.identity, index))
         .collect();
     let mut added = 0usize;
+    let mut write_shape_by_identity = std::collections::HashMap::new();
     walk_tree_objects_impl(root_file, 0, |path, file| {
         let handle = HANDLE(file.as_raw_handle() as _);
         let stored = read_stored_dacl(handle)
@@ -124,6 +135,20 @@ pub(in crate::warden::windows_profile) fn propagate_grant_object_local(
         let recursive_dir = file_is_non_reparse_directory(file)?;
         let identity = acl_object_identity(file)
             .ok_or_else(|| format!("identify propagated object {}: failed", path.display()))?;
+        let object_access_mask = if reject_protected {
+            collapsed_object_access_mask(path, is_dir, access_mask)
+        } else {
+            access_mask
+        };
+        if reject_protected
+            && let Some(previous) = write_shape_by_identity.insert(identity, object_access_mask)
+            && previous != object_access_mask
+        {
+            return Err(format!(
+                "{} shares one filesystem object with another path that requires a different collapsed access mask",
+                path.display()
+            ));
+        }
 
         // An identity already reached by this grant reuses the WRITE_DAC
         // handle retained for it; repeating the path reopen would only create
@@ -198,11 +223,6 @@ pub(in crate::warden::windows_profile) fn propagate_grant_object_local(
                 path.display()
             ));
         }
-        let object_access_mask = if reject_protected {
-            collapsed_object_access_mask(path, is_dir, access_mask)
-        } else {
-            access_mask
-        };
         let covered = if reject_protected {
             stored_dacl_covers_collapsed_grant(&current, sid, object_access_mask, is_dir)?
         } else {

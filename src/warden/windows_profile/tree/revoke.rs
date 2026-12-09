@@ -41,24 +41,32 @@ pub(in crate::warden::windows_profile) fn revoke_granted_aces(
     let handle = HANDLE(grant.file.as_raw_handle() as _);
 
     let stored = read_stored_dacl(handle)?;
-    if !stored.dacl.is_null() {
+    let root_result = if !stored.dacl.is_null() {
         // The stored protection and auto-inheritance bits travel with the
         // rewrite, so the object keeps the DACL state it had. Descendant
         // copies were written object-locally (never by the transitive
         // SetSecurityInfo pass), so the revoke is object-local too: no
         // unrelated ACE anywhere in the tree is rewritten in either direction.
         let mut acl = ordered_acl_copy(stored.dacl, Some(sid), None)?;
-        write_object_dacl(handle, acl.as_mut_ptr() as *mut ACL, stored.state)?;
-    }
-    if !grant.propagates {
-        return Ok(());
-    }
-    let result = revoke_propagated_aces_and_tree(grant, sid, coverage, resources);
+        write_object_dacl(handle, acl.as_mut_ptr() as *mut ACL, stored.state)
+    } else {
+        Ok(())
+    };
+    let result = if grant.propagates {
+        revoke_propagated_aces_and_tree(grant, sid, coverage, resources)
+    } else {
+        Ok(())
+    };
     // A failure can leave earlier pins complete even though the whole revoke
     // did not finish. Reclaim those verified slots on the error path too so
     // the next retry does not spend its bounded capacity on finished work.
     compact_complete_propagated_pins(grant, resources);
-    result
+    match (root_result, result) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(root), Ok(())) => Err(root),
+        (Ok(()), Err(tree)) => Err(tree),
+        (Err(root), Err(tree)) => Err(format!("{root}; {tree}")),
+    }
 }
 
 fn sweep_unpinned_evidence_boundary(
@@ -541,7 +549,7 @@ fn complete_covered_recursive_pins(
     sid: PSID,
     coverage: &std::collections::HashSet<(u64, u64)>,
     sweep_root: Option<&Path>,
-) -> Result<(), String> {
+) -> (std::collections::HashSet<(u64, u64)>, Vec<String>) {
     let root = crate::fspriv::real_path_of(&grant.file).ok();
     let propagation_pins: std::collections::HashSet<(u64, u64)> = grant
         .propagated
@@ -550,42 +558,95 @@ fn complete_covered_recursive_pins(
         .chain(grant.propagation_evidence.iter().copied())
         .collect();
     let shared_propagation_evidence = grant.recovery_shared_evidence.clone();
-    for obj in &mut grant.propagated {
-        if !obj.recursive || !coverage.contains(&obj.identity) {
-            continue;
+    let mut fresh_coverage = std::collections::HashSet::new();
+    let mut failed_pins = std::collections::HashSet::new();
+    let mut errors = Vec::new();
+
+    loop {
+        let mut next = None;
+        for (index, obj) in grant.propagated.iter().enumerate() {
+            if !obj.recursive
+                || obj.complete
+                || !coverage.contains(&obj.identity)
+                || fresh_coverage.contains(&obj.identity)
+                || failed_pins.contains(&obj.identity)
+            {
+                continue;
+            }
+            // Coverage is path-relative evidence produced by one specific
+            // walk. A root-pass coverage set is applicable only beneath the
+            // grant root; a moved-pin sweep's coverage is applicable only
+            // beneath that pin's stable sweep root.
+            let applicable = match sweep_root {
+                Some(sweep_root) => pin_inside_root(sweep_root, obj),
+                None => root
+                    .as_deref()
+                    .is_some_and(|root| pin_inside_root(root, obj)),
+            };
+            if !applicable {
+                continue;
+            }
+            let depth = crate::fspriv::real_path_of(&obj.file)
+                .map(|path| path.components().count())
+                .unwrap_or(usize::MAX);
+            if next.is_none_or(|(_, best_depth)| depth < best_depth) {
+                next = Some((index, depth));
+            }
         }
-        // Coverage is path-relative evidence produced by one specific walk.
-        // A root-pass coverage set is applicable only beneath the grant root;
-        // a moved-pin sweep's coverage is applicable only beneath that pin's
-        // stable sweep root. Accepting either tree would let a pin move back
-        // into the other tree after the walk and reuse stale coverage.
-        let applicable = match sweep_root {
-            Some(sweep_root) => pin_inside_root(sweep_root, obj),
-            None => root
-                .as_deref()
-                .is_some_and(|root| pin_inside_root(root, obj)),
+        let Some((index, _)) = next else {
+            break;
         };
-        if !applicable {
-            continue;
-        }
+        let identity = grant.propagated[index].identity;
+        let mut verified_coverage = std::collections::HashSet::new();
         // Coverage is only evidence that the sweep reached this directory at
-        // that time. Before releasing the pin, freshly prove that no ACE was
-        // moved beneath it after that sweep completed.
-        verify_tree_retained_aces(
-            &obj.file,
+        // that time. Freshly prove the subtree before releasing the pin, but
+        // retain the verification's reached-directory set: one outermost pass
+        // is also the fresh proof for nested pins, rather than another full
+        // subtree walk for every link in a protected-directory chain.
+        if let Err(error) = verify_tree_retained_aces(
+            &grant.propagated[index].file,
             sid,
             &propagation_pins,
             shared_propagation_evidence.as_deref(),
-            None,
-        )?;
-        let clean = read_stored_dacl(HANDLE(obj.file.as_raw_handle() as _))
-            .and_then(|stored| stored_dacl_names_sid(&stored, sid))
-            .is_ok_and(|names_sid| !names_sid);
-        if clean {
-            obj.complete = true;
+            Some(&mut verified_coverage),
+        ) {
+            errors.push(format!(
+                "{}: {error}",
+                grant.propagated[index].path.display()
+            ));
+            failed_pins.insert(identity);
+            continue;
+        }
+        fresh_coverage.insert(identity);
+        fresh_coverage.extend(verified_coverage);
+
+        for obj in &mut grant.propagated {
+            if !obj.recursive
+                || obj.complete
+                || !coverage.contains(&obj.identity)
+                || !fresh_coverage.contains(&obj.identity)
+                || failed_pins.contains(&obj.identity)
+            {
+                continue;
+            }
+            let applicable = match sweep_root {
+                Some(sweep_root) => pin_inside_root(sweep_root, obj),
+                None => root
+                    .as_deref()
+                    .is_some_and(|root| pin_inside_root(root, obj)),
+            };
+            if !applicable {
+                continue;
+            }
+            let clean = read_stored_dacl(HANDLE(obj.file.as_raw_handle() as _))
+                .and_then(|stored| stored_dacl_names_sid(&stored, sid))
+                .is_ok_and(|names_sid| !names_sid);
+            if clean {
+                obj.complete = true;
+            }
         }
     }
-    Ok(())
+    (failed_pins, errors)
 }
 
 fn sweep_recursive_pins_fixed_point(
@@ -595,14 +656,17 @@ fn sweep_recursive_pins_fixed_point(
     shared_propagation_evidence: Option<&std::collections::HashSet<(u64, u64)>>,
     coverage: &mut std::collections::HashSet<(u64, u64)>,
     root_sweep_coverage: Option<&std::collections::HashSet<(u64, u64)>>,
+    initially_excluded_pins: std::collections::HashSet<(u64, u64)>,
     resources: &mut RetainedGrantResourceAccount,
 ) -> Result<(), String> {
+    let mut excluded_pins = initially_excluded_pins;
+    let mut errors = Vec::new();
     loop {
         compact_complete_propagated_pins(grant, resources);
         let next = grant
             .propagated
             .iter()
-            .find(|obj| obj.recursive && !obj.complete)
+            .find(|obj| obj.recursive && !obj.complete && !excluded_pins.contains(&obj.identity))
             .map(|obj| (obj.identity, obj.file.try_clone(), obj.path.clone()));
         let Some((identity, root_file, path)) = next else {
             // A resource-frontier deferral is recorded as dirty evidence
@@ -610,14 +674,28 @@ fn sweep_recursive_pins_fixed_point(
             // pin opens a slot, adopt that child now instead of rediscovering
             // it through another outer-directory sweep.
             let pin_count = grant.propagated.len();
-            adopt_dirty_evidence_pins(grant, sid, root_sweep_coverage, resources)?;
+            if let Err(error) =
+                adopt_dirty_evidence_pins(grant, sid, root_sweep_coverage, resources)
+            {
+                errors.push(error);
+                break;
+            }
             if grant.propagated.len() == pin_count {
                 break;
             }
             continue;
         };
-        let root_file = root_file
-            .map_err(|e| format!("pin recursive protected cleanup {}: {e}", path.display()))?;
+        let root_file = match root_file {
+            Ok(root_file) => root_file,
+            Err(error) => {
+                errors.push(format!(
+                    "pin recursive protected cleanup {}: {error}",
+                    path.display()
+                ));
+                excluded_pins.insert(identity);
+                continue;
+            }
+        };
         // Sweep descendants first and remove the recursive root's own ACE
         // only after that sweep succeeds. Until then the ACE is durable
         // on-disk evidence that propagation crossed this protected boundary,
@@ -644,8 +722,16 @@ fn sweep_recursive_pins_fixed_point(
         } else {
             Ok(())
         };
+        let mut completion_failed = std::collections::HashSet::new();
         let completion_result = if let Some(sweep_root) = sweep_root.as_deref() {
-            complete_covered_recursive_pins(grant, sid, &sweep_coverage, Some(sweep_root))
+            let (failed, completion_errors) =
+                complete_covered_recursive_pins(grant, sid, &sweep_coverage, Some(sweep_root));
+            completion_failed = failed;
+            if completion_errors.is_empty() {
+                Ok(())
+            } else {
+                Err(completion_errors.join("; "))
+            }
         } else {
             Ok(())
         };
@@ -660,11 +746,37 @@ fn sweep_recursive_pins_fixed_point(
             obj.complete = true;
         }
         compact_complete_propagated_pins(grant, resources);
-        result?;
-        own_result?;
-        completion_result?;
+        // Verification failure is localized to the failed pin. Independent
+        // pins still run in this pass, while the exclusion set guarantees the
+        // selector cannot choose the same incomplete pin forever.
+        excluded_pins.extend(completion_failed);
+        if completion_result.is_err() {
+            // The parent pin's own removal may have succeeded, but a nested
+            // boundary beneath it is still unproven. Do not select either the
+            // failed child or this parent again during the current attempt;
+            // both stay incomplete for a later retry while independent pins
+            // can still make progress now.
+            excluded_pins.insert(identity);
+        }
+        if let Err(error) = result {
+            errors.push(error);
+            excluded_pins.insert(identity);
+            continue;
+        }
+        if let Err(error) = own_result {
+            errors.push(error);
+            excluded_pins.insert(identity);
+            continue;
+        }
+        if let Err(error) = completion_result {
+            errors.push(error);
+        }
     }
-    Ok(())
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
 }
 
 fn remove_tree_aces_object_local(
@@ -696,16 +808,20 @@ fn remove_tree_aces_object_local(
     // and release slots before the root sweep can meet another protected
     // directory. This ordering prevents a full account from deadlocking
     // before any existing pin is ever processed.
-    if !resources.has_pin_capacity() {
-        sweep_recursive_pins_fixed_point(
+    let mut preliminary_errors = Vec::new();
+    if !resources.has_pin_capacity()
+        && let Err(error) = sweep_recursive_pins_fixed_point(
             grant,
             sid,
             &propagation_pins,
             shared_propagation_evidence.as_deref(),
             coverage,
             None,
+            std::collections::HashSet::new(),
             resources,
-        )?;
+        )
+    {
+        preliminary_errors.push(error);
     }
     let mut root_pass_coverage = std::collections::HashSet::new();
     let root_result = sweep_retained_aces(
@@ -722,24 +838,36 @@ fn remove_tree_aces_object_local(
     // descended children complete. Preserve that partial progress even when a
     // later sibling fails: completed pins release their slots before the next
     // retry instead of deadlocking the bounded account at the same frontier.
-    let completion_result = complete_covered_recursive_pins(grant, sid, &root_pass_coverage, None);
+    let (completion_failed, mut errors) =
+        complete_covered_recursive_pins(grant, sid, &root_pass_coverage, None);
+    errors.splice(0..0, preliminary_errors);
     compact_complete_propagated_pins(grant, resources);
     root_result?;
-    completion_result?;
     // Recursive pins can be added by the root sweep and by earlier failed
     // retries. Process the vector to a fixed point: a protected directory
     // inside a moved protected directory is retained before its own ACE is
     // removed, so its subtree remains reachable on the next iteration even
-    // when every intermediate directory has left the original root.
-    sweep_recursive_pins_fixed_point(
+    // when every intermediate directory has left the original root. Pins whose
+    // root-pass verification failed are already excluded from selection, so
+    // the sweep can finish independent work instead of retrying one failure.
+    let sweep_result = sweep_recursive_pins_fixed_point(
         grant,
         sid,
         &propagation_pins,
         shared_propagation_evidence.as_deref(),
         coverage,
         Some(&root_pass_coverage),
+        completion_failed,
         resources,
-    )
+    );
+    if let Err(error) = sweep_result {
+        errors.push(error);
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
 }
 
 /// Remove this profile's ACEs object-locally inside regions that the root's

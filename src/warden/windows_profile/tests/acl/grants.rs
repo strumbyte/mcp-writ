@@ -25,6 +25,42 @@ fn verbatim_grants_use_the_exact_filesystem_object() {
 }
 
 #[test]
+fn policy_grant_rechecks_the_resolved_object_against_recursive_denies() {
+    let fixture = tempfile::tempdir().expect("create resolved-deny fixture");
+    let base = fixture.path().canonicalize().unwrap();
+    let real = base.join("real");
+    std::fs::create_dir(&real).unwrap();
+    let alias = base.join("alias");
+    if std::os::windows::fs::symlink_dir(&real, &alias).is_err() {
+        crate::testutil::skip_unless_required("directory symlink prerequisite unavailable");
+        return;
+    }
+    let deny = real
+        .join("**")
+        .join("private")
+        .to_string_lossy()
+        .into_owned();
+    let mut sandbox = AppContainerSandbox::new("resolved-recursive-deny").unwrap();
+    let real_before = stored_dacl_sddl(&real);
+    let error = sandbox
+        .grant_path_with_denied_paths(&alias, true, std::slice::from_ref(&deny))
+        .expect_err("the resolved recursive object overlaps the deny pattern");
+    assert_eq!(
+        stored_dacl_sddl(&real),
+        real_before,
+        "the refused grant must leave the resolved directory DACL unchanged"
+    );
+    assert!(
+        error.to_string().contains("resolves to") && error.to_string().contains("fs.denied_paths"),
+        "{error}"
+    );
+    assert!(
+        sandbox.granted_objects.is_empty(),
+        "the deny overlap must stop before the first ACL write or pin"
+    );
+}
+
+#[test]
 fn test_grant_path_null_dacl_is_noop_preserving_null() {
     let Some(fixture) = crate::testutil::restricted_tempdir() else {
         crate::testutil::skip_unless_required("no protected parent for a NULL-DACL fixture");
@@ -131,6 +167,7 @@ fn test_grant_path_null_dacl_dir_grants_existing_descendants() {
         .expect("install null DACL on dir");
     }
     drop(f);
+    let child_before = stored_dacl_sddl(&child);
 
     let mut sandbox = AppContainerSandbox::new("test-nulldacldir").expect("create");
     // An inheritable grant cannot be honored: the root DACL must stay
@@ -149,14 +186,16 @@ fn test_grant_path_null_dacl_dir_grants_existing_descendants() {
         dacl_ace_count(&dir).is_none(),
         "root NULL DACL must stay unchanged"
     );
-    // Copy the SID bytes before the drop: the raw PSID points into
-    // sandbox-owned memory that Drop frees.
-    let container_sid_bytes = owned_sid_bytes(sandbox.container_sid);
+    assert_eq!(
+        stored_dacl_sddl(&child),
+        child_before,
+        "the rejected grant must leave every child ACE unchanged"
+    );
     drop(sandbox);
-    // Nothing was ever granted, so the descendant keeps no container ACE.
-    assert!(
-        !acl_has_sid_bytes(&child, &container_sid_bytes),
-        "rejected grant must leave descendants untouched"
+    assert_eq!(
+        stored_dacl_sddl(&child),
+        child_before,
+        "dropping the rejected grant must leave every child ACE unchanged"
     );
     assert!(dacl_ace_count(&dir).is_none(), "root stays NULL throughout");
 }

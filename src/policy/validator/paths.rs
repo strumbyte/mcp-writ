@@ -66,6 +66,9 @@ fn fold_safe_windows_verbatim_prefix(unified: &str) -> std::borrow::Cow<'_, str>
                     | "COM7"
                     | "COM8"
                     | "COM9"
+                    | "COM¹"
+                    | "COM²"
+                    | "COM³"
                     | "LPT1"
                     | "LPT2"
                     | "LPT3"
@@ -75,6 +78,9 @@ fn fold_safe_windows_verbatim_prefix(unified: &str) -> std::borrow::Cow<'_, str>
                     | "LPT7"
                     | "LPT8"
                     | "LPT9"
+                    | "LPT¹"
+                    | "LPT²"
+                    | "LPT³"
             )
         });
     if safe {
@@ -190,7 +196,7 @@ pub fn covers_or_same(covering: &str, covered: &str) -> bool {
 /// rulesets have no negative rules, so a covered allow must not produce
 /// a grant — merge-time pruning and the runtime builders use this.
 pub fn deny_pattern_covers(deny: &str, allow: &str) -> bool {
-    covers_or_same(deny, allow)
+    path_covers(deny, allow, TargetOs::host())
 }
 
 /// Whether any path matched by `deny` can exist at-or-beneath the
@@ -198,28 +204,19 @@ pub fn deny_pattern_covers(deny: &str, allow: &str) -> bool {
 /// coverage relation; whole-component `*` consumes exactly one component
 /// and `**` any number, so a literal component already fixed by the
 /// recursive root can disprove an apparent descendant pattern.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 pub(crate) fn deny_pattern_intersects_recursive_grant(deny: &str, grant: &str) -> bool {
     deny_pattern_intersects_recursive_grant_for(deny, grant, TargetOs::host())
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos", test))]
 pub(crate) fn deny_pattern_intersects_recursive_grant_for(
     deny: &str,
     grant: &str,
     os: TargetOs,
 ) -> bool {
-    if covers_or_same_for(grant, deny, os) || covers_or_same_for(deny, grant, os) {
-        return true;
-    }
-    let candidate = pattern_components(grant, os);
+    let candidate = grant_root_components(grant, os);
     let pattern = pattern_components(deny, os);
-    if !pattern
-        .iter()
-        .any(|component| component == "*" || component == "**")
-    {
-        return false;
-    }
     fn close(pattern: &[String], positions: &mut [bool]) {
         for i in 0..pattern.len() {
             if positions[i] && pattern[i] == "**" {
@@ -262,37 +259,40 @@ pub(crate) fn deny_pattern_intersects_recursive_grant_for(
     positions.iter().any(|live| *live)
 }
 
-/// [`covers_or_same`] under the path rules of `os`.
+/// Components of a recursive grant root. A terminal `/**` is the policy's
+/// recursion marker; interior and single-star components are literals because
+/// the operating system opens the grant root literally rather than expanding
+/// it as a glob.
+fn grant_root_components(path: &str, os: TargetOs) -> Vec<String> {
+    let mut components = pattern_components(path, os);
+    if components.last().is_some_and(|last| last == "**") {
+        components.pop();
+    } else if components.len() == 1 && components[0] == "*" {
+        components.clear();
+    }
+    components
+}
+
+/// [`covers_or_same`] under the path rules of `os`. The first operand is a
+/// literal recursive grant root; wildcard expansion applies only to the deny
+/// side supplied as the second operand.
 pub(crate) fn covers_or_same_for(covering: &str, covered: &str, os: TargetOs) -> bool {
-    let c_norm = normalize_fs_pattern_for(covering, os);
-    let d_norm = normalize_fs_pattern_for(covered, os);
-
-    // 1. Same entity / path collision: e.g. /data vs /data/**
-    if path_components_equal(&c_norm, &d_norm, os) {
-        return true;
+    let covering_parts = pattern_components(covering, os);
+    let covered_parts = pattern_components(covered, os);
+    let covering_interior_pattern = covering_parts
+        .iter()
+        .position(|part| part == "*" || part == "**")
+        .is_some_and(|index| index + 1 < covering_parts.len());
+    let covered_pattern = covered_parts.iter().any(|part| part == "*" || part == "**");
+    if covering_interior_pattern || covered_pattern {
+        return path_covers(covering, covered, os);
     }
-
-    // 2. Root allow covers everything
-    if c_norm == "/" {
-        return true;
-    }
-
-    // 3. Component-wise containment. `*` matches exactly one path component
-    // so a wildcard allow such as `/data/*` detects denied descendants.
-    path_covers(covering, covered, os)
-}
-
-fn split_path_components(path: &str) -> Vec<&str> {
-    path.split('/').filter(|part| !part.is_empty()).collect()
-}
-
-fn path_components_equal(left: &str, right: &str, os: TargetOs) -> bool {
-    let l = split_path_components(left);
-    let r = split_path_components(right);
-    if l.len() != r.len() {
-        return false;
-    }
-    l.iter().zip(r.iter()).all(|(a, b)| path_seg_eq(a, b, os))
+    let root = grant_root_components(covering, os);
+    covered_parts.len() >= root.len()
+        && covered_parts
+            .iter()
+            .zip(root.iter())
+            .all(|(covered, root)| path_seg_eq(covered, root, os))
 }
 
 /// Compare path components under the target's filesystem case rules:
@@ -346,32 +346,22 @@ pub(super) fn path_covers(allowed: &str, denied: &str, os: TargetOs) -> bool {
     if allow_parts.is_empty() {
         return false;
     }
-    fn matches_prefix(
-        pattern: &[String],
-        text: &[String],
-        os: TargetOs,
-        pattern_index: usize,
-        text_index: usize,
-        memo: &mut std::collections::HashMap<(usize, usize), bool>,
-    ) -> bool {
-        if let Some(result) = memo.get(&(pattern_index, text_index)) {
-            return *result;
+    // Bottom-up wildcard dynamic programming: no recursion depth grows with
+    // the length of a policy-supplied path.
+    let mut next = vec![true; deny_parts.len() + 1];
+    for pattern_index in (0..allow_parts.len()).rev() {
+        let mut current = vec![false; deny_parts.len() + 1];
+        for text_index in (0..=deny_parts.len()).rev() {
+            current[text_index] = if allow_parts[pattern_index] == "**" {
+                next[text_index] || (text_index < deny_parts.len() && current[text_index + 1])
+            } else {
+                text_index < deny_parts.len()
+                    && (allow_parts[pattern_index] == "*"
+                        || path_seg_eq(&allow_parts[pattern_index], &deny_parts[text_index], os))
+                    && next[text_index + 1]
+            };
         }
-        let result = if pattern_index == pattern.len() {
-            true
-        } else if pattern[pattern_index] == "**" {
-            matches_prefix(pattern, text, os, pattern_index + 1, text_index, memo)
-                || (text_index < text.len()
-                    && matches_prefix(pattern, text, os, pattern_index, text_index + 1, memo))
-        } else {
-            text_index < text.len()
-                && (pattern[pattern_index] == "*"
-                    || path_seg_eq(&pattern[pattern_index], &text[text_index], os))
-                && matches_prefix(pattern, text, os, pattern_index + 1, text_index + 1, memo)
-        };
-        memo.insert((pattern_index, text_index), result);
-        result
+        next = current;
     }
-    let mut memo = std::collections::HashMap::new();
-    matches_prefix(&allow_parts, &deny_parts, os, 0, 0, &mut memo)
+    next[0]
 }

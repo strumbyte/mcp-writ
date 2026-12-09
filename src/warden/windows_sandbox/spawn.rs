@@ -257,9 +257,9 @@ pub fn spawn_sandboxed(
         let mut exact_fallback = Vec::new();
         let result = match &apply {
             WinApply::Capability(name) => sandbox.add_capability(name).map(|_| true),
-            WinApply::GrantPath { path, read_only } => {
-                sandbox.grant_path(path, *read_only).map(|_| true)
-            }
+            WinApply::GrantPath { path, read_only } => sandbox
+                .grant_path_with_denied_paths(path, *read_only, &policy.fs.denied_paths)
+                .map(|_| true),
             WinApply::Traverse(path) => sandbox.grant_traverse(path).map(|_| true),
             WinApply::CarvedFile(path) => {
                 let executable = matches!(

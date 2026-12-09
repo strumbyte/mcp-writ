@@ -316,14 +316,34 @@ impl AppContainerSandbox {
     /// Modifies the path's DACL to include the AppContainer SID with
     /// appropriate access rights (read-only or read-write). The ACE is
     /// inherited by children created after the grant.
+    #[cfg(test)]
     pub fn grant_path(&mut self, path: &Path, read_only: bool) -> Result<(), WardenError> {
+        self.grant_path_with_denied_paths(path, read_only, &[])
+    }
+
+    /// Grant a policy path while enforcing the deny list against the object
+    /// the opened handle actually resolved to. The pathname-only intent check
+    /// cannot see a final symlink target or a file/directory type change.
+    pub(in crate::warden) fn grant_path_with_denied_paths(
+        &mut self,
+        path: &Path,
+        read_only: bool,
+        denied_paths: &[String],
+    ) -> Result<(), WardenError> {
         let access_mask = if read_only {
             GENERIC_READ | GENERIC_EXECUTE
         } else {
             FILE_DATA_WRITE
         };
-        self.grant_access(path, access_mask, GrantTarget::PolicyPath)
-            .map(|_| ())
+        self.grant_access_impl(
+            path,
+            access_mask,
+            GrantTarget::PolicyPath,
+            false,
+            false,
+            Some(denied_paths),
+        )
+        .map(|_| ())
     }
 
     /// Grant traverse-only access on a directory: the AppContainer can
@@ -411,6 +431,7 @@ impl AppContainerSandbox {
             GrantTarget::CollapsedDirectory,
             false,
             true,
+            None,
         )
         .map(|_| ())
     }
@@ -421,7 +442,7 @@ impl AppContainerSandbox {
         access_mask: u32,
         target: GrantTarget,
     ) -> Result<bool, WardenError> {
-        self.grant_access_impl(path, access_mask, target, false, false)
+        self.grant_access_impl(path, access_mask, target, false, false, None)
     }
 
     #[cfg(test)]
@@ -431,7 +452,7 @@ impl AppContainerSandbox {
         access_mask: u32,
         target: GrantTarget,
     ) -> Result<bool, WardenError> {
-        self.grant_access_impl(path, access_mask, target, true, false)
+        self.grant_access_impl(path, access_mask, target, true, false, None)
     }
 
     fn grant_access_impl(
@@ -441,6 +462,7 @@ impl AppContainerSandbox {
         target: GrantTarget,
         fail_corrective_write: bool,
         preflight_only: bool,
+        denied_paths: Option<&[String]>,
     ) -> Result<bool, WardenError> {
         let path_str = path.to_str().ok_or_else(|| {
             WardenError::sandbox_setup(SandboxStage::Policy, "Invalid path encoding")
@@ -723,6 +745,52 @@ impl AppContainerSandbox {
         })?;
         #[cfg(test)]
         acl_grant_checkpoint_after_lock(path);
+
+        if matches!(target, GrantTarget::PolicyPath)
+            && let Some(denied_paths) = denied_paths.filter(|paths| !paths.is_empty())
+        {
+            let resolved = crate::fspriv::real_path_of(&file).map_err(|e| {
+                WardenError::sandbox_setup(
+                    SandboxStage::Apply,
+                    format!("resolve pinned ACL target '{path_str}' before the deny check: {e}"),
+                )
+            })?;
+            let resolved_spelling = resolved.to_string_lossy();
+            let deny_spellings = |denied: &String| {
+                let mut spellings = vec![denied.clone()];
+                if let Some(resolved_deny) = crate::fsoverlap::resolve_grant_spelling(denied)
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .filter(|spelling| spelling != denied)
+                {
+                    spellings.push(resolved_deny);
+                }
+                spellings
+            };
+            let overlaps_deny = if target_is_dir {
+                denied_paths.iter().any(|denied| {
+                    deny_spellings(denied).iter().any(|denied| {
+                        crate::policy::validator::deny_pattern_intersects_recursive_grant(
+                            denied,
+                            &resolved_spelling,
+                        )
+                    })
+                })
+            } else {
+                denied_paths.iter().any(|denied| {
+                    deny_spellings(denied).iter().any(|denied| {
+                        crate::policy::validator::deny_pattern_covers(denied, &resolved_spelling)
+                    })
+                })
+            };
+            if overlaps_deny {
+                return Err(WardenError::sandbox_setup(
+                    SandboxStage::Apply,
+                    format!(
+                        "ACL grant for '{path_str}' resolves to '{resolved_spelling}', which overlaps an fs.denied_paths entry — additive ACLs cannot carve out the denied path"
+                    ),
+                ));
+            }
+        }
 
         let inheritance = if inherit_children {
             (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE).0 as u8
@@ -1064,7 +1132,9 @@ impl AppContainerSandbox {
     /// Use the actual launch token (including LPAC and capabilities) to
     /// open every required object for which WRITE_DAC was unavailable, then
     /// re-open every collapsed tree scheduled for recursive access proof.
-    /// Both checks are open-only: neither one writes a descendant DACL.
+    /// Before those token checks, collapsed-tree reconciliation may repair
+    /// descendant DACLs while the ACL mutex is held; the impersonated-token
+    /// verification phase itself remains open-only.
     pub(in crate::warden) fn check_existing_access(
         &mut self,
         process: HANDLE,
@@ -1118,7 +1188,8 @@ impl AppContainerSandbox {
                 Ok(_acl_op) => {
                     for (target_index, target) in collapsed.iter().enumerate() {
                         let base = self.retained_grant_resource_count() + collapsed.len();
-                        let outcome = (|| -> Result<usize, String> {
+                        let mut added_pins = 0usize;
+                        let outcome = (|| -> Result<(), String> {
                             let grant = self
                                 .granted_objects
                                 .get_mut(target.grant_index)
@@ -1137,10 +1208,12 @@ impl AppContainerSandbox {
                                 base,
                                 &mut grant.propagated,
                             );
-                            result.map(|()| grant.propagated.len() - before_pins)
+                            added_pins = grant.propagated.len() - before_pins;
+                            result
                         })();
+                        self.propagated_pin_count += added_pins;
                         match outcome {
-                            Ok(added) => self.propagated_pin_count += added,
+                            Ok(()) => {}
                             Err(detail) => {
                                 let detail = format!(
                                     "late recursive reconciliation for '{}': {detail}",

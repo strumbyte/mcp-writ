@@ -348,7 +348,7 @@ fn corrective_failure_before_any_write_leaves_every_dacl_unchanged() {
     assert_eq!(
         stored_dacl_sddl(&child),
         child_before,
-        "a pre-write failure must leave the child DACL byte-for-byte unchanged"
+        "a pre-write failure must leave the child DACL's stored SDDL unchanged"
     );
     assert!(
         !acl_has_sid_bytes(&child, &sid),

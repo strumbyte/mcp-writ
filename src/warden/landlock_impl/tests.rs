@@ -735,6 +735,50 @@ fn test_unix_path_optin_abi_floor() {
 }
 
 #[test]
+fn test_recursive_deny_glob_intersection_uses_the_recursive_grant_root() {
+    let denies = ["/a/**/private".to_string()];
+    assert!(deny_intersects_recursive_grant(denies.iter(), &["/a/b"]));
+    assert!(!deny_intersects_recursive_grant(
+        denies.iter(),
+        &["/other/b"]
+    ));
+}
+
+#[test]
+#[cfg(unix)]
+fn test_ruleset_skips_recursive_deny_glob_intersecting_allow() {
+    let dir = tempfile::tempdir().unwrap();
+    let allowed_parent = dir.path().join("a");
+    let allow = allowed_parent.join("b");
+    std::fs::create_dir_all(&allow).unwrap();
+    let mut policy = crate::policy::Policy::default();
+    policy
+        .fs
+        .read_only
+        .push(allow.to_string_lossy().to_string());
+    policy
+        .fs
+        .denied_paths
+        .push(format!("{}/**/private", allowed_parent.to_string_lossy()));
+    let build = create_landlock_ruleset(&policy).unwrap();
+    let spelling = allow.to_string_lossy().to_string();
+    let grant = build
+        .grants
+        .iter()
+        .find(|g| matches!(&g.subject, GrantSubject::FsPath { path, .. } if path == &spelling))
+        .expect("grant record for the intersected allow");
+    assert_eq!(grant.state, ControlState::Skipped);
+    assert!(
+        grant
+            .reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("denied descendant"),
+        "{grant:?}"
+    );
+}
+
+#[test]
 #[cfg(unix)]
 fn test_ruleset_skips_deny_covered_allow() {
     // F86 end-to-end: the grant record reports the covered allow as

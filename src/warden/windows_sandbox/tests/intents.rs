@@ -119,15 +119,17 @@ fn http_loopback_intent_is_visible_but_never_planned() {
     let mut policy = default_policy();
     policy.transport.type_ = TransportType::Http;
     let intents = grant_intents(&policy, None, "cmd.exe", &SpawnOptions::default());
-    let (grant, apply) = intents
+    let loopback: Vec<_> = intents
         .iter()
-        .find(|(grant, _)| {
+        .filter(|(grant, _)| {
             matches!(
                 &grant.subject,
                 GrantSubject::Rule { kind, .. } if *kind == "loopback_exemption"
             )
         })
-        .expect("HTTP keeps a visible loopback intent");
+        .collect();
+    assert_eq!(loopback.len(), 1);
+    let (grant, apply) = loopback[0];
     assert_eq!(grant.state, ControlState::Skipped, "{grant:?}");
     assert!(
         grant
@@ -138,7 +140,7 @@ fn http_loopback_intent_is_visible_but_never_planned() {
         "{grant:?}"
     );
     assert!(
-        apply.is_none(),
+        apply.is_none() && loopback.iter().all(|(_, apply)| apply.is_none()),
         "a refused HTTP launch must not plan the client-outbound exemption"
     );
 }
@@ -162,6 +164,13 @@ fn relative_path_selected_image_deny_refuses_before_process_creation() {
     std::fs::write(&image, b"inert fixture").expect("write image fixture");
     let allowed_program = fixture.path().join("allowed-program.exe");
     std::fs::write(&allowed_program, b"inert fixture").expect("write program fixture");
+    struct RestoreCwd(std::path::PathBuf);
+    impl Drop for RestoreCwd {
+        fn drop(&mut self) {
+            std::env::set_current_dir(&self.0).expect("restore test process cwd");
+        }
+    }
+    let _restore_cwd = RestoreCwd(std::env::current_dir().expect("capture original cwd"));
     std::env::set_current_dir(fixture.path()).expect("enter fixture cwd");
     // Safety: this test runs alone in a private Windows test process.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage

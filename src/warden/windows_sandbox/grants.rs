@@ -131,15 +131,7 @@ pub(super) fn resolve_windows_command_image(
     if let Some(path) = std::env::var_os("PATH") {
         roots.extend(std::env::split_paths(&path));
     }
-    let mut seen: Vec<PathBuf> = Vec::new();
     for root in roots {
-        if seen
-            .iter()
-            .any(|prior| crate::fsoverlap::path_spellings_equal(prior, &root))
-        {
-            continue;
-        }
-        seen.push(root.clone());
         let candidate = root.join(&file_name);
         if candidate.is_file() {
             return Ok(ResolvedCommandImage {
@@ -603,8 +595,22 @@ fn grant_intents_detailed(
             .into_owned();
         let exe_canonical = exe.canonicalize().ok();
         let exe_identity = scan_object_identity(&exe);
+        let selected_image_path = selected_command_image.as_ref().unwrap_or(&exe).clone();
+        let selected_image_path = if selected_image_path.is_absolute() {
+            selected_image_path
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(&selected_image_path))
+                .unwrap_or(selected_image_path)
+        };
+        let selected_image_canonical = selected_image_path.canonicalize().ok();
         let selected_is_unscanned = opts.discovery_grants.as_ref().is_some_and(|scopes| {
             image_beneath_unscanned(scopes.unscanned.iter(), &exe, exe_canonical.as_ref())
+                || image_beneath_unscanned(
+                    scopes.unscanned.iter(),
+                    &selected_image_path,
+                    selected_image_canonical.as_ref(),
+                )
         });
         let use_carved_image = !selected_is_unscanned
             && opts.discovery_grants.as_ref().is_some_and(|scopes| {

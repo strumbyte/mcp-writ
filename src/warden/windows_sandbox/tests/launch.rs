@@ -52,20 +52,27 @@ fn stored_dacl_sddl(path: &std::path::Path) -> String {
 }
 
 fn sddl_allow_trustees(sddl: &str) -> std::collections::BTreeSet<String> {
-    let mut trustees = std::collections::BTreeSet::new();
+    sddl_allow_aces(sddl)
+        .keys()
+        .filter_map(|ace| ace.split(';').nth(5).map(str::to_owned))
+        .collect()
+}
+
+fn sddl_allow_aces(sddl: &str) -> std::collections::BTreeMap<String, usize> {
+    let mut aces = std::collections::BTreeMap::new();
     let mut rest = sddl;
     while let Some(start) = rest.find('(') {
         let tail = &rest[start + 1..];
         let Some(end) = tail.find(')') else {
             break;
         };
-        let fields: Vec<&str> = tail[..end].split(';').collect();
-        if fields.len() >= 6 && fields[0] == "A" {
-            trustees.insert(fields[5].to_string());
+        let ace = &tail[..end];
+        if ace.split(';').next() == Some("A") {
+            *aces.entry(ace.to_string()).or_insert(0) += 1;
         }
         rest = &tail[end + 1..];
     }
-    trustees
+    aces
 }
 
 #[test]
@@ -305,7 +312,9 @@ fn restricted_env_does_not_inherit_sentinel_and_uses_private_tmp() {
             "/d".to_string(),
             "/v".to_string(),
             "/c".to_string(),
-            format!("chcp 65001>nul& echo SENTINEL=!{sentinel_key}!& echo TEMP=!TEMP!"),
+            format!(
+                "chcp 65001>nul& echo SENTINEL=!{sentinel_key}!& echo TEMP=!TEMP!& echo TMP=!TMP!"
+            ),
         ],
         &opts,
         &mut grants,
@@ -391,13 +400,7 @@ fn restricted_env_does_not_inherit_sentinel_and_uses_private_tmp() {
     // block (required for AppContainer spawn) CreateProcessW
     // remaps TMP/TEMP to the container-private `Packages\<name>\
     // AC\Temp` — a private temp directory managed by the OS.
-    let temp = buf
-        .lines()
-        .find_map(|line| line.strip_prefix("TEMP="))
-        .expect("the env probe must emit a complete TEMP= line");
-    let tmp_s = tmp.to_string_lossy();
-    let exact_tmp = temp.eq_ignore_ascii_case(&tmp_s);
-    let normalized_temp = temp.replace('/', "\\").to_ascii_lowercase();
+    let tmp_s = tmp.to_string_lossy().into_owned();
     let local_app_data = std::env::var("LOCALAPPDATA")
         .expect("LOCALAPPDATA must be present for the AppContainer spawn")
         .replace('/', "\\")
@@ -411,22 +414,30 @@ fn restricted_env_does_not_inherit_sentinel_and_uses_private_tmp() {
             sandbox.profile_name.to_ascii_lowercase()
         )
     };
-    let container_tmp = normalized_temp == expected_container_tmp;
-    assert!(
-        exact_tmp || container_tmp,
-        "child TEMP must equal the supplied private tmpdir {tmp_s} or this child's exact AppContainer package temp path {expected_container_tmp}, got TEMP={temp:?} in {buf:?}"
-    );
+    for key in ["TEMP", "TMP"] {
+        let prefix = format!("{key}=");
+        let value = buf
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix))
+            .unwrap_or_else(|| panic!("the env probe must emit a complete {key}= line"));
+        let exact_tmp = value.eq_ignore_ascii_case(&tmp_s);
+        let normalized = value.replace('/', "\\").to_ascii_lowercase();
+        assert!(
+            exact_tmp || normalized == expected_container_tmp,
+            "child {key} must equal the supplied private tmpdir {tmp_s} or this child's exact AppContainer package temp path {expected_container_tmp}, got {key}={value:?} in {buf:?}"
+        );
+    }
     // The sandbox still pins `tmp`; its revoke cannot be verified once the
     // directory is gone. Finish this child's own sandbox instead of waiting
     // on the process-wide owner registry: unrelated tests may legitimately
     // have pending or failed owners. The timeout covers only this child.
-    let (cleanup, child) = crate::warden::cleanup_executor::handle()
+    let (cleanup, child, fixture) = crate::warden::cleanup_executor::handle()
         .block_on(async {
             tokio::time::timeout(
                 std::time::Duration::from_secs(10),
                 tokio::task::spawn_blocking(move || {
                     let result = child.finish_sandbox();
-                    (result, child)
+                    (result, child, fixture)
                 }),
             )
             .await
@@ -610,13 +621,18 @@ fn acl_grant_allows_write_and_drop_restores_denial() {
     // pre-existing ACEs keep their relative order. Identify it as the ACE line
     // present during the grant but absent from the original DACL.
     let original_root_lines: std::collections::HashSet<&str> = original_dacl.lines().collect();
-    let added_root_line = granted_root_dacl
+    let added_root_lines: Vec<&str> = granted_root_dacl
         .lines()
-        .find(|line| line.contains(":(") && !original_root_lines.contains(line))
-        .expect("granted root DACL must contain an added ACE line");
-    let added_pos = granted_root_dacl
-        .find(added_root_line)
-        .expect("added ACE position");
+        .filter(|line| line.contains(":(") && !original_root_lines.contains(line))
+        .collect();
+    assert!(
+        !added_root_lines.is_empty(),
+        "granted root DACL must contain added ACE lines"
+    );
+    let added_positions: Vec<usize> = added_root_lines
+        .iter()
+        .map(|line| granted_root_dacl.find(line).expect("added ACE position"))
+        .collect();
     // A fixture created under a parent without SE_DACL_AUTO_INHERITED stores
     // plain copies of the parent's ACEs and validly has no inherited ACE.
     // When the original DACL does carry inherited ACEs, the grant must keep
@@ -634,10 +650,12 @@ fn acl_grant_allows_write_and_drop_restores_denial() {
         "granted DACL must retain the original inherited ACEs in order: {granted_root_dacl}"
     );
     if let Some(first_inherited_pos) = granted_root_dacl.find(":(I)(") {
-        assert!(
-            added_pos < first_inherited_pos,
-            "explicit sandbox ACE must precede inherited ACEs: {granted_root_dacl}"
-        );
+        for added_pos in added_positions {
+            assert!(
+                added_pos < first_inherited_pos,
+                "explicit sandbox ACEs must precede inherited ACEs: {granted_root_dacl}"
+            );
+        }
     }
 
     // Windows inheritance propagation may canonicalize the order of inherited
@@ -662,6 +680,11 @@ fn acl_grant_allows_write_and_drop_restores_denial() {
             "an allow ACE for granted trustee {trustee} survived drop: {restored_preexisting_sddl}"
         );
     }
+    assert_eq!(
+        sddl_allow_aces(&restored_preexisting_sddl),
+        sddl_allow_aces(&original_preexisting_sddl),
+        "drop must restore the descendant's complete allow-ACE multiset, including access masks: original={original_preexisting_sddl} restored={restored_preexisting_sddl}"
+    );
 }
 
 /// `try_wait` reports a natural exit (with its real exit code) and

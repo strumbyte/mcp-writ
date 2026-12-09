@@ -87,6 +87,22 @@ impl AclGrantCheckpoint {
         }
     }
 
+    pub(crate) fn wait_for_lock_acquired(&self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            {
+                let state = self.shared.state.lock().expect("ACL checkpoint state");
+                if state.1 >= 1 {
+                    return true;
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     pub(crate) fn release(&self) {
         let mut state = self.shared.state.lock().expect("ACL checkpoint state");
         state.2 = true;

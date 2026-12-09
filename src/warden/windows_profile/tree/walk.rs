@@ -367,6 +367,9 @@ fn walk_tree_objects_impl_with_root_open_completion(
             let opened = open_verification_entry_with_access(dir, &name, true, required_access);
             let directory = match opened {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if required_access != 0 {
+                        continue;
+                    }
                     return Err(format!(
                         "recorded directory {} vanished during ACL tree walk: {e}",
                         path.display()

@@ -10,7 +10,7 @@ mod psec;
 mod tests;
 
 pub(crate) use paths::covers_or_same_for;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 pub(crate) use paths::deny_pattern_intersects_recursive_grant;
 pub use paths::{covers_or_same, deny_pattern_covers, normalize_fs_pattern};
 #[cfg(any(target_os = "windows", test))]

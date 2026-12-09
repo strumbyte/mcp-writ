@@ -47,7 +47,21 @@ fn carved_grants_reject_replaced_files_directories_and_reparse_points() {
     direct
         .grant_carved_file(&directory.join("other.txt"), false)
         .expect("direct target accepts the exact grant");
+    let recursive_target = root.join("recursive-target");
+    std::fs::create_dir(&recursive_target).unwrap();
+    direct
+        .grant_collapsed_directory(&recursive_target)
+        .expect("direct target accepts the recursive grant");
     direct.revoke_filesystem_grants().unwrap();
+    let recursive_junction = root.join("recursive-junction");
+    std::os::windows::fs::symlink_dir(&recursive_target, &recursive_junction)
+        .expect("create recursive-control junction after the first symlink succeeded");
+    assert!(
+        sandbox
+            .grant_collapsed_directory(&recursive_junction)
+            .is_err(),
+        "recursive access through a directory symlink must be rejected"
+    );
     assert!(
         sandbox
             .grant_carved_file(&junction.join("other.txt"), false)
@@ -71,6 +85,29 @@ fn collapsed_postflight_rejects_conflicting_hardlink_alias_added_after_propagati
     let image_alias = root.join("image.exe");
     std::fs::hard_link(&data, &image_alias).unwrap();
 
+    // Both aliases' per-object coverage checks accept this one ACE: the
+    // image needs execute while the data spelling merely accepts it as
+    // additional rights. The only correct failure below is therefore the
+    // identity/mask conflict, never a missing-ACE report from whichever
+    // alias the enumeration happens to visit first.
+    let object = open_acl_object(&data, true, true).unwrap();
+    let handle = HANDLE(object.as_raw_handle() as _);
+    let stored = read_stored_dacl(handle).unwrap();
+    let without_profile = ordered_acl_copy(stored.dacl, Some(sandbox.container_sid), None).unwrap();
+    let covering_ace = access_allowed_ace_bytes(
+        sandbox.container_sid,
+        GENERIC_READ | GENERIC_EXECUTE,
+        windows::Win32::Security::INHERITED_ACE.0 as u8,
+    )
+    .unwrap();
+    let mut acl = ordered_acl_copy(
+        without_profile.as_ptr() as *mut ACL,
+        None,
+        Some(&covering_ace),
+    )
+    .unwrap();
+    write_object_dacl(handle, acl.as_mut_ptr() as *mut ACL, stored.state).unwrap();
+
     let grant = &sandbox.granted_objects[0];
     let error = verify_collapsed_tree_propagation(
         &grant.file,
@@ -79,12 +116,42 @@ fn collapsed_postflight_rejects_conflicting_hardlink_alias_added_after_propagati
     )
     .expect_err("a data/native-image hard-link conflict must fail final verification");
     assert!(
-        error.contains("requires a different collapsed access mask")
-            || (error.contains("image.exe")
-                && error.contains("is missing the inherited AppContainer ACE")),
+        error.contains("requires a different collapsed access mask"),
         "{error}"
     );
     sandbox.revoke_filesystem_grants().unwrap();
+}
+
+#[test]
+fn collapsed_preflight_rejects_budget_exhaustion_before_any_write() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let first = root.join("first.txt");
+    let second = root.join("second.txt");
+    std::fs::write(&first, b"first").unwrap();
+    std::fs::write(&second, b"second").unwrap();
+    let sandbox = AppContainerSandbox::new("collapsed-preflight-budget").unwrap();
+    let sid = owned_sid_bytes(sandbox.container_sid);
+    let root_file = open_acl_object(&root, true, false).unwrap();
+    let mut pins = Vec::new();
+    let error = propagate_grant_object_local(
+        &root_file,
+        sandbox.container_sid,
+        GENERIC_READ,
+        true,
+        MAX_RETAINED_GRANT_RESOURCES - 1,
+        &mut pins,
+    )
+    .expect_err("two distinct descendants do not fit in one remaining slot");
+    assert!(error.contains("retained-grant resource bound"), "{error}");
+    assert!(pins.is_empty(), "preflight must stop before the first pin");
+    for path in [&first, &second] {
+        assert!(
+            !acl_has_sid_bytes(path, &sid),
+            "{} was written before the budget preflight failed",
+            path.display()
+        );
+    }
 }
 
 #[test]

@@ -218,7 +218,7 @@ fn acl_checkpoint_scopes_hooks_to_the_target_paths() {
 /// write from erasing the other profile's ACE.
 #[test]
 fn test_overlapping_tree_concurrent_grants_retain_both_sids() {
-    use std::sync::{Arc, Barrier, mpsc};
+    use std::sync::mpsc;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     let nonce = SystemTime::now()
@@ -234,7 +234,6 @@ fn test_overlapping_tree_concurrent_grants_retain_both_sids() {
     let child = parent.join("child");
     std::fs::create_dir_all(&child).expect("create overlap fixture");
 
-    let barrier = Arc::new(Barrier::new(2));
     let (timeout_tx, timeout_rx) = mpsc::channel();
     let (ready_tx, ready_rx) = mpsc::channel();
     let (retry_parent_tx, retry_parent_rx) = mpsc::channel::<()>();
@@ -244,26 +243,23 @@ fn test_overlapping_tree_concurrent_grants_retain_both_sids() {
     let acl_checkpoint = AclGrantCheckpoint::install(&[parent.clone(), child.clone()]);
 
     let spawn_worker = {
-        let barrier = barrier.clone();
         let ready_tx = ready_tx.clone();
         let timeout_tx = timeout_tx.clone();
         move |label: &'static str,
               profile: String,
               path: PathBuf,
+              short_timeout: bool,
               retry_rx: mpsc::Receiver<()>,
               release_rx: mpsc::Receiver<()>| {
-            let barrier = barrier.clone();
             let ready_tx = ready_tx.clone();
             let timeout_tx = timeout_tx.clone();
             std::thread::spawn(move || {
-                crate::warden::windows_profile::access::set_grant_acl_lock_timeout_override_for_test(
-                    Some(1_000),
-                );
+                if short_timeout {
+                    crate::warden::windows_profile::access::set_grant_acl_lock_timeout_override_for_test(
+                        Some(1_000),
+                    );
+                }
                 let created = AppContainerSandbox::new(&profile).map_err(|e| e.to_string());
-                // Creation success and failure both arrive exactly once:
-                // neither worker may enter the ACL mutation phase before
-                // the sibling has finished profile creation.
-                barrier.wait();
                 let result = created.and_then(|mut sandbox| {
                     let sid = owned_sid_bytes(sandbox.container_sid);
                     let first = sandbox.grant_path(&path, true);
@@ -306,24 +302,29 @@ fn test_overlapping_tree_concurrent_grants_retain_both_sids() {
         "parent",
         format!("ovp-parent-{}", nonce % 1_000_000),
         parent.clone(),
+        false,
         retry_parent_rx,
         release_parent_rx,
     );
+    // The waiter is not even created until the first worker owns the ACL
+    // mutex. Its one-second budget therefore measures only the controlled
+    // overlap, never an unrelated process that happened to hold the mutex
+    // before this test could establish the owner.
+    let lock_acquired = acl_checkpoint.wait_for_lock_acquired(Duration::from_secs(35));
     let child_worker = spawn_worker(
         "child",
         format!("ovp-child-{}", nonce % 1_000_000),
         child.clone(),
+        true,
         retry_child_rx,
         release_child_rx,
     );
     drop(timeout_tx);
     drop(ready_tx);
 
-    // The profile-creation barrier alone only starts the workers together;
-    // it does not prove they overlap at the protected ACL mutation boundary.
-    // The first grant waits after acquiring the mutex until the second worker
-    // has reached its lock attempt, so a missing mutex would let the second
-    // enter the read/modify/write phase rather than remain blocked.
+    // The owning worker waits after acquiring the mutex until the second
+    // worker has reached its lock attempt, so a missing mutex would let the
+    // second enter the read/modify/write phase rather than remain blocked.
     let acl_overlap_synchronized = acl_checkpoint.wait_for_overlap(Duration::from_secs(10));
     let timeout_report = if acl_overlap_synchronized {
         timeout_rx.recv_timeout(Duration::from_secs(10)).ok()
@@ -372,6 +373,10 @@ fn test_overlapping_tree_concurrent_grants_retain_both_sids() {
     parent_worker.join().expect("parent worker panicked");
     child_worker.join().expect("child worker panicked");
 
+    assert!(
+        lock_acquired,
+        "the overlap owner did not acquire the ACL mutex"
+    );
     assert!(
         acl_overlap_synchronized,
         "workers did not overlap at the ACL mutation lock boundary"
