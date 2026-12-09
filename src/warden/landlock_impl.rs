@@ -434,18 +434,18 @@ fn create_landlock_ruleset_inner(
                 .map(|p| (p, FsAccess::Execute, "executable")),
         )
     {
-        if deny_covers_grant(policy.fs.denied_paths.iter(), path) {
-            grants.push(fs_grant(
-                path,
-                access,
-                GrantOrigin::Policy,
-                ControlState::Skipped,
-                Some("denied by a policy deny rule".to_string()),
-            ));
-            continue;
-        }
         let literal = std::path::Path::new(path);
         if discovery.is_some_and(|scopes| scopes.files.contains(literal)) {
+            if deny_covers_open_file_grant(policy.fs.denied_paths.iter(), path) {
+                grants.push(fs_grant(
+                    path,
+                    access,
+                    GrantOrigin::Policy,
+                    ControlState::Skipped,
+                    Some(RECURSIVE_DENY_REASON.to_string()),
+                ));
+                continue;
+            }
             let fd = open_discovery_object(literal, false, None)?;
             ruleset = ruleset
                 .add_rule(PathBeneath::new(
@@ -464,6 +464,16 @@ fn create_landlock_ruleset_inner(
                 GrantOrigin::Policy,
                 ControlState::Planned,
                 None,
+            ));
+            continue;
+        }
+        if deny_covers_grant(policy.fs.denied_paths.iter(), path) {
+            grants.push(fs_grant(
+                path,
+                access,
+                GrantOrigin::Policy,
+                ControlState::Skipped,
+                Some("denied by a policy deny rule".to_string()),
             ));
             continue;
         }
@@ -1472,13 +1482,7 @@ fn deny_intersects_recursive_grant<'a>(
     grant_spellings: &[RecursiveGrantSpelling<'_>],
 ) -> bool {
     denies.any(|deny| {
-        let mut spellings = vec![deny.clone()];
-        if let Some(resolved) = resolve_deny_pattern_spelling(deny)
-            && resolved != *deny
-        {
-            spellings.push(resolved);
-        }
-        spellings.iter().any(|deny| {
+        deny_spellings(deny).iter().any(|deny| {
             grant_spellings.iter().any(|grant| match grant {
                 RecursiveGrantSpelling::Policy(grant) => {
                     crate::policy::validator::deny_pattern_intersects_recursive_grant(deny, grant)
@@ -1493,6 +1497,27 @@ fn deny_intersects_recursive_grant<'a>(
     })
 }
 
+fn deny_spellings(deny: &str) -> Vec<String> {
+    let mut spellings = vec![deny.to_owned()];
+    if let Some(resolved) = resolve_deny_pattern_spelling(deny)
+        && resolved != deny
+    {
+        spellings.push(resolved);
+    }
+    spellings
+}
+
+fn deny_covers_open_file_grant<'a>(
+    mut denies: impl Iterator<Item = &'a String>,
+    resolved: &str,
+) -> bool {
+    denies.any(|deny| {
+        deny_spellings(deny)
+            .iter()
+            .any(|deny| crate::policy::validator::deny_pattern_covers(deny, resolved))
+    })
+}
+
 /// Resolve the literal prefix of a deny pattern while preserving its
 /// wildcard suffix. `/work/link/*/private` therefore still intersects a
 /// recursive grant on `/work/data` when `link` resolves to `data`.
@@ -1501,21 +1526,21 @@ fn resolve_deny_pattern_spelling(deny: &str) -> Option<String> {
         .map(|path| path.to_string_lossy().into_owned())
 }
 
-/// Whether the directory object opened for a recursive rule intersects any
-/// deny. Both spellings matter: the operator's glob-reduced spelling catches
-/// lexical overlaps, while the resolved object path catches a symlinked allow
-/// whose real subtree contains the denied descendant.
+/// Whether the object opened for a rule overlaps any deny. Directory grants
+/// use subtree intersection on both the operator's glob-reduced spelling and
+/// the resolved object path; a non-directory grant is suppressed when a deny
+/// covers the resolved object itself.
 fn deny_intersects_open_recursive_grant<'a>(
     denies: impl Iterator<Item = &'a String>,
     spelling: &str,
     fd: &PathFd,
     resolved: &std::path::Path,
 ) -> bool {
+    let resolved = resolved.to_string_lossy();
     if fd_is_non_dir(fd) {
-        return false;
+        return deny_covers_open_file_grant(denies, resolved.as_ref());
     }
     let lexical = landlock_base_path(spelling).unwrap_or(spelling);
-    let resolved = resolved.to_string_lossy();
     deny_intersects_recursive_grant(
         denies,
         &[

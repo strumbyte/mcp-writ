@@ -291,6 +291,7 @@ impl AppContainerSandbox {
             collapsed_scan_identities: std::collections::HashMap::new(),
             file_scan_identities: std::collections::HashMap::new(),
             directory_scan_identities: std::collections::HashMap::new(),
+            discovery_denied_paths: Vec::new(),
             collapsed_identity_validation: false,
             carved_identity_validation: false,
             directory_identity_validation: false,
@@ -391,6 +392,14 @@ impl AppContainerSandbox {
         self.directory_identity_validation = true;
     }
 
+    /// Install the policy deny list used by discovery-derived grants. These
+    /// entries are additive to the policy after scanning, so the pathname-only
+    /// intent pass cannot prove that a canonical scan path is outside a deny
+    /// spelled through a link or wildcard prefix.
+    pub(in crate::warden) fn set_discovery_denied_paths(&mut self, denied_paths: &[String]) {
+        self.discovery_denied_paths = denied_paths.to_vec();
+    }
+
     pub(in crate::warden) fn grant_carved_file(
         &mut self,
         path: &Path,
@@ -486,6 +495,19 @@ impl AppContainerSandbox {
             target,
             GrantTarget::PolicyPath | GrantTarget::CollapsedDirectory
         );
+        let discovery_denied_paths = self.discovery_denied_paths.clone();
+        let target_denied_paths = if matches!(target, GrantTarget::PolicyPath) {
+            denied_paths
+        } else if matches!(
+            target,
+            GrantTarget::CarvedFile { .. }
+                | GrantTarget::ScannedDirectory
+                | GrantTarget::CollapsedDirectory
+        ) {
+            Some(discovery_denied_paths.as_slice())
+        } else {
+            None
+        };
         if matches!(target, GrantTarget::CollapsedDirectory) {
             self.last_collapsed_grant_mutated = false;
         }
@@ -632,6 +654,64 @@ impl AppContainerSandbox {
                 format!("ACL grant for '{path_str}': object changed since discovery"),
             ));
         }
+        let target_is_dir = file
+            .metadata()
+            .map_err(|e| {
+                WardenError::sandbox_setup(
+                    SandboxStage::Apply,
+                    format!("stat for ACL grant '{path_str}': {e}"),
+                )
+            })?
+            .is_dir();
+        let inherit_children = target_is_recursive && target_is_dir;
+        let policy_target_is_directory = if matches!(target, GrantTarget::PolicyPath) {
+            Some(target_is_dir)
+        } else {
+            None
+        };
+        if let Some(denied_paths) = target_denied_paths.filter(|paths| !paths.is_empty()) {
+            let resolved = crate::fspriv::real_path_of(&file).map_err(|e| {
+                WardenError::sandbox_setup(
+                    SandboxStage::Apply,
+                    format!("resolve pinned ACL target '{path_str}' before the deny check: {e}"),
+                )
+            })?;
+            let resolved_spelling = resolved.to_string_lossy();
+            let deny_spellings = |denied: &String| {
+                let mut spellings = vec![denied.clone()];
+                if let Some(resolved_deny) = crate::fsoverlap::resolve_deny_pattern_spelling(denied)
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .filter(|spelling| spelling != denied)
+                {
+                    spellings.push(resolved_deny);
+                }
+                spellings
+            };
+            let overlaps_deny = if target_is_recursive && target_is_dir {
+                denied_paths.iter().any(|denied| {
+                    deny_spellings(denied).iter().any(|denied| {
+                        crate::policy::validator::deny_pattern_intersects_recursive_grant(
+                            denied,
+                            &resolved_spelling,
+                        )
+                    })
+                })
+            } else {
+                denied_paths.iter().any(|denied| {
+                    deny_spellings(denied).iter().any(|denied| {
+                        crate::policy::validator::deny_pattern_covers(denied, &resolved_spelling)
+                    })
+                })
+            };
+            if overlaps_deny {
+                return Err(WardenError::sandbox_setup(
+                    SandboxStage::Apply,
+                    format!(
+                        "ACL grant for '{path_str}' resolves to '{resolved_spelling}', which overlaps an fs.denied_paths entry — additive ACLs cannot carve out the denied path"
+                    ),
+                ));
+            }
+        }
         if !writable_acl {
             // The exact discovery targets are object-local: opening that
             // one pinned object with the launch token is a complete
@@ -665,21 +745,6 @@ impl AppContainerSandbox {
             });
             return Ok(false);
         }
-        let target_is_dir = file
-            .metadata()
-            .map_err(|e| {
-                WardenError::sandbox_setup(
-                    SandboxStage::Apply,
-                    format!("stat for ACL grant '{path_str}': {e}"),
-                )
-            })?
-            .is_dir();
-        let inherit_children = target_is_recursive && target_is_dir;
-        let policy_target_is_directory = if matches!(target, GrantTarget::PolicyPath) {
-            Some(target_is_dir)
-        } else {
-            None
-        };
         // ACL identity tracking uses the legacy NTFS file index. ReFS can
         // duplicate those legacy indices for distinct files, so admission is
         // limited to the filesystem whose identity contract cleanup can prove.
@@ -774,52 +839,6 @@ impl AppContainerSandbox {
         })?;
         #[cfg(test)]
         acl_grant_checkpoint_after_lock(path);
-
-        if matches!(target, GrantTarget::PolicyPath)
-            && let Some(denied_paths) = denied_paths.filter(|paths| !paths.is_empty())
-        {
-            let resolved = crate::fspriv::real_path_of(&file).map_err(|e| {
-                WardenError::sandbox_setup(
-                    SandboxStage::Apply,
-                    format!("resolve pinned ACL target '{path_str}' before the deny check: {e}"),
-                )
-            })?;
-            let resolved_spelling = resolved.to_string_lossy();
-            let deny_spellings = |denied: &String| {
-                let mut spellings = vec![denied.clone()];
-                if let Some(resolved_deny) = crate::fsoverlap::resolve_deny_pattern_spelling(denied)
-                    .map(|path| path.to_string_lossy().into_owned())
-                    .filter(|spelling| spelling != denied)
-                {
-                    spellings.push(resolved_deny);
-                }
-                spellings
-            };
-            let overlaps_deny = if target_is_dir {
-                denied_paths.iter().any(|denied| {
-                    deny_spellings(denied).iter().any(|denied| {
-                        crate::policy::validator::deny_pattern_intersects_recursive_grant(
-                            denied,
-                            &resolved_spelling,
-                        )
-                    })
-                })
-            } else {
-                denied_paths.iter().any(|denied| {
-                    deny_spellings(denied).iter().any(|denied| {
-                        crate::policy::validator::deny_pattern_covers(denied, &resolved_spelling)
-                    })
-                })
-            };
-            if overlaps_deny {
-                return Err(WardenError::sandbox_setup(
-                    SandboxStage::Apply,
-                    format!(
-                        "ACL grant for '{path_str}' resolves to '{resolved_spelling}', which overlaps an fs.denied_paths entry — additive ACLs cannot carve out the denied path"
-                    ),
-                ));
-            }
-        }
 
         let inheritance = if inherit_children {
             (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE).0 as u8

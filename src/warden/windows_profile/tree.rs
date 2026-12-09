@@ -28,6 +28,11 @@ pub(super) use verify::{
     verify_propagated_revoke_with_after_root_pass_for_test,
 };
 pub(crate) use walk::requires_execute_for_native_image;
+#[cfg(test)]
+pub(super) use walk::{
+    block_directory_query_for_test, directory_query_entered_for_test,
+    release_directory_query_for_test,
+};
 pub(super) use walk::{open_verification_directory_with_access, verify_tree_access};
 
 /// `(volume serial, file index)` of an open handle — the stable object

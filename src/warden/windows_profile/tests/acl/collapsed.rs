@@ -71,6 +71,58 @@ fn carved_grants_reject_replaced_files_directories_and_reparse_points() {
 }
 
 #[test]
+fn discovery_grants_enforce_denies_resolved_through_a_link() {
+    let fixture = crate::testutil::real_tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let target = root.join("target");
+    let nested = target.join("nested");
+    let scan = target.join("scan");
+    let recursive = target.join("recursive");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::create_dir(&nested).unwrap();
+    std::fs::create_dir(&scan).unwrap();
+    std::fs::create_dir(&recursive).unwrap();
+    let payload = nested.join("payload.txt");
+    std::fs::write(&payload, b"payload").unwrap();
+    std::fs::write(recursive.join("child.txt"), b"child").unwrap();
+    let alias = root.join("alias");
+    if std::os::windows::fs::symlink_dir(&target, &alias).is_err() {
+        crate::testutil::skip_unless_required("directory symlink prerequisite unavailable");
+        return;
+    }
+
+    let mut control = AppContainerSandbox::new("discovery-deny-control").unwrap();
+    control.grant_carved_file(&payload, false).unwrap();
+    control.grant_directory_list(&scan).unwrap();
+    control.grant_collapsed_directory(&recursive).unwrap();
+    control.revoke_filesystem_grants().unwrap();
+    // Force the exact-file grant down the WRITE_DAC-denied existing-access
+    // fallback. The deny decision must precede that fallback: this object is
+    // otherwise readable by the launch token without any ACL write.
+    crate::testutil::set_dacl_from_sddl(&payload, "D:P(D;;WD;;;OW)(A;;FA;;;WD)");
+
+    let exact_deny = format!("{}\\*\\payload.txt", alias.display());
+    let listing_deny = alias.join("scan").to_string_lossy().into_owned();
+    let recursive_deny = format!("{}\\*\\private", alias.display());
+    let denies = vec![exact_deny, listing_deny, recursive_deny];
+    let mut sandbox = AppContainerSandbox::new("discovery-deny-resolved").unwrap();
+    sandbox.set_discovery_denied_paths(&denies);
+    for result in [
+        sandbox.grant_carved_file(&payload, false).map(|_| ()),
+        sandbox.grant_directory_list(&scan).map(|_| ()),
+        sandbox.grant_collapsed_directory(&recursive).map(|_| ()),
+    ] {
+        let error = result.expect_err("a resolved denied target must not receive a discovery ACE");
+        assert!(
+            error
+                .to_string()
+                .contains("overlaps an fs.denied_paths entry"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn collapsed_postflight_rejects_conflicting_hardlink_alias_added_after_propagation() {
     let (_fixture, fixture_root) = auto_inherit_fixture();
     let root = fixture_root.join("granted");
@@ -295,6 +347,69 @@ fn propagation_lock_time_budget_stops_before_the_first_write() {
     assert!(pins.is_empty());
     assert!(!acl_has_sid_bytes(&root, &sid));
     assert!(!acl_has_sid_bytes(&child, &sid));
+}
+
+#[test]
+fn stalled_directory_enumeration_does_not_consume_the_lock_budget() {
+    const NAME: &str = "warden::windows_profile::tests::acl::collapsed::stalled_directory_enumeration_does_not_consume_the_lock_budget";
+    if crate::testutil::run_in_isolated_test_process(NAME) {
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    std::fs::write(root.join("child.txt"), b"child").unwrap();
+
+    struct ReleaseHook;
+    impl Drop for ReleaseHook {
+        fn drop(&mut self) {
+            release_directory_query_for_test();
+        }
+    }
+    block_directory_query_for_test();
+    let _release_hook = ReleaseHook;
+
+    let worker = std::thread::spawn(move || {
+        let root_file = open_acl_object(&root, true, false).unwrap();
+        let mut pins = Vec::new();
+        let started = std::time::Instant::now();
+        let result = propagate_grant_object_local(
+            &root_file,
+            windows::Win32::Security::PSID(std::ptr::null_mut()),
+            GENERIC_READ,
+            true,
+            0,
+            &mut pins,
+            Some(started + std::time::Duration::from_millis(500)),
+        );
+        (started.elapsed(), result, pins.len())
+    });
+
+    let entered_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !directory_query_entered_for_test() {
+        assert!(
+            std::time::Instant::now() < entered_deadline,
+            "the directory query worker did not reach the test hook"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let finish_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !worker.is_finished() && std::time::Instant::now() < finish_deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let finished_while_blocked = worker.is_finished();
+    release_directory_query_for_test();
+    let (elapsed, result, pin_count) = worker.join().expect("propagation worker panicked");
+    assert!(
+        finished_while_blocked,
+        "the blocked directory query still held the reconciliation path past its deadline"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "the lock-time budget was not enforced promptly: {elapsed:?}"
+    );
+    let error = result.expect_err("a stalled enumeration must fail closed");
+    assert!(error.contains("lock-time budget"), "{error}");
+    assert_eq!(pin_count, 0);
 }
 
 #[test]

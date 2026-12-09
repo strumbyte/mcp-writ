@@ -191,6 +191,7 @@ pub fn spawn_sandboxed(
         );
         err
     })?;
+    sandbox.set_discovery_denied_paths(&policy.fs.denied_paths);
 
     if let Some(scopes) = opts.discovery_grants.as_ref() {
         sandbox.set_scan_identities(

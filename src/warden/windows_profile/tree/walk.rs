@@ -44,6 +44,154 @@ pub(in crate::warden::windows_profile) fn open_verification_directory_with_acces
         .open(path)
 }
 
+#[cfg(test)]
+static BLOCK_DIRECTORY_QUERY_FOR_TEST: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static DIRECTORY_QUERY_ENTERED_FOR_TEST: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+pub(in crate::warden::windows_profile) fn block_directory_query_for_test() {
+    use std::sync::atomic::Ordering;
+    DIRECTORY_QUERY_ENTERED_FOR_TEST.store(false, Ordering::SeqCst);
+    BLOCK_DIRECTORY_QUERY_FOR_TEST.store(true, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+pub(in crate::warden::windows_profile) fn directory_query_entered_for_test() -> bool {
+    use std::sync::atomic::Ordering;
+    DIRECTORY_QUERY_ENTERED_FOR_TEST.load(Ordering::SeqCst)
+}
+
+#[cfg(test)]
+pub(in crate::warden::windows_profile) fn release_directory_query_for_test() {
+    use std::sync::atomic::Ordering;
+    BLOCK_DIRECTORY_QUERY_FOR_TEST.store(false, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+fn block_directory_query_if_test_hooked() {
+    use std::sync::atomic::Ordering;
+    if BLOCK_DIRECTORY_QUERY_FOR_TEST.load(Ordering::SeqCst) {
+        DIRECTORY_QUERY_ENTERED_FOR_TEST.store(true, Ordering::SeqCst);
+        while BLOCK_DIRECTORY_QUERY_FOR_TEST.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+}
+
+enum DirectoryQueryJob {
+    SetDirectory(std::fs::File),
+    Query {
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    },
+}
+
+struct BoundedDirectoryQuery {
+    job_tx: std::sync::mpsc::Sender<DirectoryQueryJob>,
+    outcome_rx: std::sync::mpsc::Receiver<std::io::Result<Option<std::ffi::OsString>>>,
+    active_directory: Option<(u64, u64)>,
+    _worker: std::thread::JoinHandle<()>,
+}
+
+fn cancel_directory_query(dir: &std::fs::File) {
+    use windows::Wdk::Storage::FileSystem::NtCancelIoFileEx;
+    use windows::Win32::System::IO::IO_STATUS_BLOCK;
+
+    let mut status = IO_STATUS_BLOCK::default();
+    // SAFETY: cancellation is synchronous, so the status block outlives the
+    // call. The worker's duplicated handle references this same file object;
+    // cancellation is best-effort cleanup after the caller stops waiting.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        let _ = NtCancelIoFileEx(HANDLE(dir.as_raw_handle()), None, &mut status);
+    }
+}
+
+impl BoundedDirectoryQuery {
+    fn start() -> Result<Self, String> {
+        let (job_tx, job_rx) = std::sync::mpsc::channel::<DirectoryQueryJob>();
+        let (outcome_tx, outcome_rx) =
+            std::sync::mpsc::channel::<std::io::Result<Option<std::ffi::OsString>>>();
+        let worker = std::thread::Builder::new()
+            .name("mcp-writ-acl-dir-query".to_string())
+            .spawn(move || {
+                let mut buffer = vec![0_u64; 8192];
+                let mut current_directory = None;
+                while let Ok(job) = job_rx.recv() {
+                    match job {
+                        DirectoryQueryJob::SetDirectory(dir) => {
+                            current_directory = Some(dir);
+                        }
+                        DirectoryQueryJob::Query { cancel } => {
+                            #[cfg(test)]
+                            block_directory_query_if_test_hooked();
+                            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                                continue;
+                            }
+                            let result = current_directory.as_ref().map_or_else(
+                                || {
+                                    Err(std::io::Error::other(
+                                        "directory enumeration worker missing directory",
+                                    ))
+                                },
+                                |dir| next_verification_entry(dir, &mut buffer),
+                            );
+                            if outcome_tx.send(result).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("start bounded directory enumeration worker: {e}"))?;
+        Ok(Self {
+            job_tx,
+            outcome_rx,
+            active_directory: None,
+            _worker: worker,
+        })
+    }
+
+    fn next(
+        &mut self,
+        identity: (u64, u64),
+        dir: &std::fs::File,
+        deadline: std::time::Instant,
+    ) -> Result<std::io::Result<Option<std::ffi::OsString>>, String> {
+        if self.active_directory != Some(identity) {
+            let query = dir
+                .try_clone()
+                .map_err(|e| format!("clone directory enumeration handle: {e}"))?;
+            self.job_tx
+                .send(DirectoryQueryJob::SetDirectory(query))
+                .map_err(|_| "directory enumeration worker stopped".to_string())?;
+            self.active_directory = Some(identity);
+        }
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.job_tx
+            .send(DirectoryQueryJob::Query {
+                cancel: cancel.clone(),
+            })
+            .map_err(|_| "directory enumeration worker stopped".to_string())?;
+        let remaining = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .ok_or_else(|| "propagation lock-time budget exhausted".to_string())?;
+        match self.outcome_rx.recv_timeout(remaining) {
+            Ok(result) => Ok(result),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                cancel_directory_query(dir);
+                Err("propagation lock-time budget exhausted".to_string())
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err("directory enumeration worker stopped".to_string())
+            }
+        }
+    }
+}
+
 pub(super) fn next_verification_entry(
     dir: &std::fs::File,
     buffer: &mut [u64],
@@ -173,15 +321,21 @@ pub(super) fn open_tree_directory(
     path: PathBuf,
     file: &std::fs::File,
     opened: std::io::Result<std::fs::File>,
-) -> Result<(PathBuf, std::fs::File), String> {
+) -> Result<(PathBuf, std::fs::File, (u64, u64)), String> {
     let dir = opened.map_err(|e| format!("open directory {}: {e}", path.display()))?;
-    if acl_object_identity(file).is_none_or(|id| acl_object_identity(&dir) != Some(id)) {
+    let Some(identity) = acl_object_identity(file) else {
+        return Err(format!(
+            "directory identity changed during ACL tree walk: {}",
+            path.display()
+        ));
+    };
+    if acl_object_identity(&dir) != Some(identity) {
         return Err(format!(
             "directory identity changed during ACL tree walk: {}",
             path.display()
         ));
     }
-    Ok((path, dir))
+    Ok((path, dir, identity))
 }
 
 /// Walk every descendant of the pinned directory `root_file` using handles
@@ -315,19 +469,35 @@ fn walk_tree_objects_impl_with_root_open_completion(
 
     let root = crate::fspriv::real_path_of(root_file).map_err(|e| e.to_string())?;
     let mut directories = vec![open_tree_directory(root.clone(), root_file, root_open)?];
-    let mut buffer = vec![0_u64; 8192];
+    let mut buffer = deadline.is_none().then(|| vec![0_u64; 8192]);
+    let mut bounded_query = None;
     let deadline_exceeded =
         || deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline);
-    while let Some((parent, dir)) = directories.last() {
+    while let Some((parent, dir, identity)) = directories.last() {
         if deadline_exceeded() {
             return Err("propagation lock-time budget exhausted".to_string());
         }
-        let entry = next_verification_entry(dir, &mut buffer);
+        let entry = if let Some(deadline) = deadline {
+            if bounded_query.is_none() {
+                bounded_query = Some(BoundedDirectoryQuery::start()?);
+            }
+            bounded_query
+                .as_mut()
+                .expect("the bounded query worker is initialized before use")
+                .next(*identity, dir, deadline)?
+        } else {
+            next_verification_entry(
+                dir,
+                buffer
+                    .as_mut()
+                    .expect("unbounded walks own an enumeration buffer"),
+            )
+        };
         if deadline_exceeded() {
             return Err("propagation lock-time budget exhausted".to_string());
         }
         let Some(name) = entry.map_err(|e| format!("enumerate {}: {e}", parent.display()))? else {
-            let (finished_path, finished_dir) = directories
+            let (finished_path, finished_dir, _) = directories
                 .pop()
                 .expect("a directory cursor is present while the walk is nonempty");
             directory_finished(&finished_path, &finished_dir)?;

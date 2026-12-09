@@ -121,6 +121,12 @@ pub struct AppContainerSandbox {
     collapsed_scan_identities: std::collections::HashMap<PathBuf, crate::fspriv::FileIdentity>,
     file_scan_identities: std::collections::HashMap<PathBuf, crate::fspriv::FileIdentity>,
     directory_scan_identities: std::collections::HashMap<PathBuf, crate::fspriv::FileIdentity>,
+    /// Policy filesystem denies that discovery-derived grants must enforce
+    /// against the pinned object's resolved spelling. Policy paths receive
+    /// the same list as an explicit `grant_access_impl` argument; discovery
+    /// targets are planned after policy merging, so the sandbox carries the
+    /// list for their carved, collapsed, and listing ACE writes.
+    discovery_denied_paths: Vec<String>,
     collapsed_identity_validation: bool,
     carved_identity_validation: bool,
     directory_identity_validation: bool,
