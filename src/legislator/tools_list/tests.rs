@@ -1182,9 +1182,10 @@ fn collapse_preserves_exact_secret_exclusion() {
 
 /// Create a directory symlink/junction — privileges are not always
 /// available (Windows needs SeCreateSymbolicLinkPrivilege or dev
-/// mode), so callers report `Err` through `skip_unless_required`:
-/// a missing prerequisite, never a silent pass, and a failure
-/// under the require gate.
+/// mode), so callers pass the result to
+/// `testutil::symlink_fixture_available`: a missing prerequisite is a
+/// reported skip (a failure under the require gate), and any other
+/// creation error fails the test.
 #[cfg(unix)]
 fn symlink_dir(target: &Path, link: &Path) -> std::io::Result<()> {
     std::os::unix::fs::symlink(target, link)
@@ -1206,8 +1207,7 @@ fn carve_root_symlink_resolves_to_real_tree() {
     std::fs::write(real.join("app.py"), b"x").unwrap();
     std::fs::write(real.join(".env"), b"K=1").unwrap();
     let link = dir.path().join("link");
-    if symlink_dir(&real, &link).is_err() {
-        crate::testutil::skip_unless_required("symlink fixture unavailable");
+    if !crate::testutil::symlink_fixture_available(symlink_dir(&real, &link)) {
         return;
     }
     let mut budget = SECRET_SCAN_MAX_ENTRIES;
@@ -1256,8 +1256,7 @@ fn carve_skips_symlink_entries() {
         std::fs::write(root.join("star*name"), b"x").unwrap();
     }
     std::fs::write(root.join(".env"), b"K=1").unwrap();
-    if symlink_dir(&target, &root.join("link")).is_err() {
-        crate::testutil::skip_unless_required("symlink fixture unavailable");
+    if !crate::testutil::symlink_fixture_available(symlink_dir(&target, &root.join("link"))) {
         return;
     }
     let mut budget = SECRET_SCAN_MAX_ENTRIES;
@@ -1295,8 +1294,7 @@ fn carve_unresolvable_reparse_root_fails_closed() {
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("missing-target");
     let link = dir.path().join("dangling");
-    if symlink_dir(&missing, &link).is_err() {
-        crate::testutil::skip_unless_required("symlink fixture unavailable");
+    if !crate::testutil::symlink_fixture_available(symlink_dir(&missing, &link)) {
         return;
     }
     let mut budget = SECRET_SCAN_MAX_ENTRIES;
@@ -1312,8 +1310,7 @@ fn carve_dir_refuses_reparse_root() {
     let real = dir.path().join("real");
     std::fs::create_dir_all(&real).unwrap();
     let link = dir.path().join("link");
-    if symlink_dir(&real, &link).is_err() {
-        crate::testutil::skip_unless_required("symlink fixture unavailable");
+    if !crate::testutil::symlink_fixture_available(symlink_dir(&real, &link)) {
         return;
     }
     let mut budget = SECRET_SCAN_MAX_ENTRIES;

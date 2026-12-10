@@ -124,6 +124,31 @@ pub(crate) fn skip_unless_required(reason: &str) {
     eprintln!("SKIP: {reason}");
 }
 
+/// Whether a fixture symlink was created. Only a recognized prerequisite
+/// gap — the host refuses or cannot represent symlinks (on Windows:
+/// developer mode off and no `SeCreateSymbolicLinkPrivilege`) — is
+/// reported through [`skip_unless_required`]. Any other creation error is
+/// a broken fixture and fails the test, so it can never read as a skip.
+pub(crate) fn symlink_fixture_available(created: std::io::Result<()>) -> bool {
+    /// `ERROR_PRIVILEGE_NOT_HELD`: std leaves it uncategorized.
+    const WINDOWS_PRIVILEGE_NOT_HELD: i32 = 1314;
+
+    let Err(error) = created else {
+        return true;
+    };
+    let prerequisite_gap = matches!(
+        error.kind(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported
+    ) || (cfg!(windows)
+        && error.raw_os_error() == Some(WINDOWS_PRIVILEGE_NOT_HELD));
+    assert!(
+        prerequisite_gap,
+        "unexpected symlink fixture failure — not a known prerequisite gap: {error}"
+    );
+    skip_unless_required(&format!("symlink fixture unavailable: {error}"));
+    false
+}
+
 /// A `TempDir` under a root every ancestor of which passes
 /// [`crate::fspriv::require_parent_write_restricted`] — the
 /// authorization layer's own demand on any path a test asks it to
@@ -441,4 +466,98 @@ pub(crate) fn set_dacl_from_sddl(dir: &std::path::Path, sddl: &str) {
     result
         .ok()
         .unwrap_or_else(|e| panic!("SetNamedSecurityInfoW for '{}': {e}", dir.display()));
+}
+
+/// The prerequisite every AppContainer spawn test shares: a
+/// throwaway AppContainer profile must be creatable —
+/// `CreateAppContainerProfile` is the privilege/capability-sensitive call
+/// the launch relies on. Probed once per test binary through the raw API so
+/// the *HRESULT* classifies the failure (a `WardenError` would have flattened
+/// the code into its `detail` text): only a recognized prerequisite gap is
+/// reported through `skip_unless_required` (a failure under the require
+/// gate), never a launch verdict. Any other probe error is a broken test
+/// environment and fails the test outright. The probe result is cached, but
+/// the skip is reported by every caller: each unexecuted test names itself
+/// with its own `SKIP:` line instead of passing silently after the first.
+#[cfg(windows)]
+pub(crate) fn require_appcontainer() -> bool {
+    use windows::Win32::Security::FreeSid;
+    use windows::Win32::Security::Isolation::{
+        CreateAppContainerProfile, DeleteAppContainerProfile,
+    };
+
+    /// HRESULT_FROM_WIN32 of the recognized prerequisite gaps:
+    /// `0x80070005` E_ACCESSDENIED and `0x80070522`
+    /// ERROR_PRIVILEGE_NOT_HELD (a restricted agent/limited user
+    /// cannot create profiles — the documented host requirement),
+    /// `0x80070032` ERROR_NOT_SUPPORTED (feature unavailable on
+    /// this host). Everything else — OOM, API misuse, service
+    /// faults — is unexpected and must not be skippable.
+    const PREREQUISITE_CODES: [u32; 3] = [0x8007_0005, 0x8007_0522, 0x8007_0032];
+
+    static PROBE: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    let probed = PROBE.get_or_init(|| {
+        // Random per probe creation, not pid-only: pid reuse must never
+        // make cleanup delete a profile left by an earlier process. The
+        // spelling stays below the API's 64-character profile-name limit.
+        let name = windows::core::HSTRING::from(format!(
+            "mcp-writ-prereq-probe-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let sid = match unsafe { CreateAppContainerProfile(&name, &name, &name, None) } {
+            Ok(sid) => sid,
+            Err(e) => {
+                if PREREQUISITE_CODES.contains(&(e.code().0 as u32)) {
+                    return Err(format!("AppContainer profile creation unavailable: {e}"));
+                }
+                panic!(
+                    "unexpected AppContainer probe failure — not a known \
+                     prerequisite gap, the test environment is broken: {e}"
+                );
+            }
+        };
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let deleted = unsafe { DeleteAppContainerProfile(&name) };
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            let _ = FreeSid(sid);
+        }
+        if let Err(e) = deleted {
+            if PREREQUISITE_CODES.contains(&(e.code().0 as u32)) {
+                return Err(format!(
+                    "AppContainer probe profile deletion unavailable: {e}"
+                ));
+            }
+            panic!(
+                "unexpected AppContainer probe cleanup failure — the test \
+                 profile may remain installed and prerequisite success is \
+                 not cached: {e}"
+            );
+        }
+        Ok(())
+    });
+    match probed {
+        Ok(()) => true,
+        Err(reason) => {
+            skip_unless_required(reason);
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod symlink_fixture_tests {
+    use super::symlink_fixture_available;
+
+    #[test]
+    fn created_symlink_is_available() {
+        assert!(symlink_fixture_available(Ok(())));
+    }
+
+    #[test]
+    #[should_panic(expected = "unexpected symlink fixture failure")]
+    fn unrecognized_creation_error_is_never_a_skip() {
+        symlink_fixture_available(Err(std::io::Error::from(std::io::ErrorKind::NotFound)));
+    }
 }

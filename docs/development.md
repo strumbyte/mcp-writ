@@ -107,13 +107,17 @@ sandboxed child. Current coverage and known gaps:
 |---|---|---|---|
 | Linux | `ubuntu-latest` CI (unit/integration tests), `linux-tests` workflow (`ubuntu-latest` + `ubuntu-24.04-arm`, real AArch64 hardware), `go-runtime` workflow (sandboxed Go fixture) | Landlock ruleset/seccomp compile, spawn-path checks, sandboxed fixture execution incl. the sandboxed path-resolution and environment e2e on aarch64 | Kernels without Landlock and ABI-difference coverage (V1–V4) are not CI targets; `sandbox.allow_degraded` is an opt-in some integration fixtures enable so they still run on weaker kernels — those tests verify the guarded run, not the enforcement level, so degraded enforcement itself is not a tested configuration |
 | macOS | `macos-latest` CI, local Apple Silicon (macOS 26.6.2) | `generate_sbpl` string tests plus real `sandbox-exec` spawns: write denial, private `TMPDIR`, loopback denial (`warden::` tests); all integration targets incl. the sandboxed path-resolution e2e on the local machine | SBPL is not a stable third-party contract ([Apple DTS](https://developer.apple.com/forums/thread/661939)); behavior on OS versions other than the current runner image and the recorded local version is unverified |
-| Windows | `windows-latest` CI, `go-runtime` workflow (sandboxed Go fixture), local Windows 11 (build 26200) | AppContainer profile create/delete, capability and DACL grant paths, sandboxed spawn tests | Other Windows builds/editions; hosts where the user cannot create AppContainer profiles |
+| Windows | `windows-latest` CI, `go-runtime` workflow (sandboxed Go fixture), local Windows 11 (builds 26200, 26300) | AppContainer profile create/delete, capability and DACL grant paths, sandboxed spawn tests, and a spawned descendant's containment (same AppContainer token and Job, write denial, outbound-connect denial — `spawned_descendant_inherits_appcontainer_job_and_denials`) | Other Windows builds/editions; hosts where the user cannot create AppContainer profiles |
 
 Required permissions: Windows tests need a user environment that can create and
 remove AppContainer profiles (a restricted agent sandbox may not allow it). The
 spawn tests probe that prerequisite once per binary — a throwaway profile
-create/delete — and report its absence through `skip_unless_required`: a `SKIP`
-line normally, a failure under `MCP_WRIT_REQUIRE_E2E_TESTS=1`. Once the probe
+create/delete (`testutil::require_appcontainer`) — and every affected test
+reports its absence through `skip_unless_required`: its own `SKIP` line
+normally, a failure under `MCP_WRIT_REQUIRE_E2E_TESTS=1`. Tests that need a
+fixture symlink go through `testutil::symlink_fixture_available` the same way:
+only a missing privilege or an unsupported filesystem is a skip, any other
+creation error fails the test. Once the probe
 passes, any spawn, wait, or response failure fails the test — a green run on a
 host without the permission shows the probes as skipped, so it is unverified
 for OS enforcement rather than verified. macOS tests need `sandbox-exec` on

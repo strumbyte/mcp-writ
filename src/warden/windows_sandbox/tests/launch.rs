@@ -92,9 +92,25 @@ fn test_spawn_sandboxed_with_default_policy() {
     )
     .map_err(WinSpawnError::into_warden_error)
     .expect("sandboxed spawn must succeed once the AppContainer probe passed");
-    let status = child.wait().expect("should wait");
+    // `cmd /c echo` exits at once; a child that never does must fail the
+    // test rather than block it in an unbounded WaitForSingleObject.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let status = loop {
+        match child.try_wait().expect("should wait") {
+            Some(status) => break status,
+            None if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            None => {
+                let killed = child.kill();
+                panic!(
+                    "the sandboxed child did not exit within 10 seconds; kill result: {killed:?}"
+                );
+            }
+        }
+    };
     // Process ran successfully inside the sandbox
-    assert!(status.success());
+    assert!(status.success(), "sandboxed child failed: {status}");
 }
 
 fn run_write_probe(

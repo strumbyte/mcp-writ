@@ -34,8 +34,8 @@ fn policy_grant_rechecks_the_resolved_object_against_recursive_denies() {
     std::fs::write(&null_child, b"null").unwrap();
     install_null_dacl(&null_child);
     let alias = base.join("alias");
-    if std::os::windows::fs::symlink_dir(&real, &alias).is_err() {
-        crate::testutil::skip_unless_required("directory symlink prerequisite unavailable");
+    if !crate::testutil::symlink_fixture_available(std::os::windows::fs::symlink_dir(&real, &alias))
+    {
         return;
     }
     let deny = real
@@ -70,8 +70,8 @@ fn policy_grant_resolves_wildcard_deny_prefix_before_overlap_check() {
     let real = base.join("real");
     std::fs::create_dir(&real).unwrap();
     let alias = base.join("alias");
-    if std::os::windows::fs::symlink_dir(&real, &alias).is_err() {
-        crate::testutil::skip_unless_required("directory symlink prerequisite unavailable");
+    if !crate::testutil::symlink_fixture_available(std::os::windows::fs::symlink_dir(&real, &alias))
+    {
         return;
     }
     let deny = alias

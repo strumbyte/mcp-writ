@@ -32,8 +32,9 @@ fn carved_grants_reject_replaced_files_directories_and_reparse_points() {
     );
 
     let junction = root.join("junction");
-    if std::os::windows::fs::symlink_dir(&directory, &junction).is_err() {
-        crate::testutil::skip_unless_required("directory symlink prerequisite unavailable");
+    if !crate::testutil::symlink_fixture_available(std::os::windows::fs::symlink_dir(
+        &directory, &junction,
+    )) {
         return;
     }
     assert!(sandbox.grant_directory_list(&junction).is_err());
@@ -86,8 +87,9 @@ fn discovery_grants_enforce_denies_resolved_through_a_link() {
     std::fs::write(&payload, b"payload").unwrap();
     std::fs::write(recursive.join("child.txt"), b"child").unwrap();
     let alias = root.join("alias");
-    if std::os::windows::fs::symlink_dir(&target, &alias).is_err() {
-        crate::testutil::skip_unless_required("directory symlink prerequisite unavailable");
+    if !crate::testutil::symlink_fixture_available(std::os::windows::fs::symlink_dir(
+        &target, &alias,
+    )) {
         return;
     }
 
@@ -471,8 +473,9 @@ fn propagated_directory_reparse_pin_stays_object_local() {
     let target_file = target.join("outside.txt");
     std::fs::write(&target_file, b"outside").unwrap();
     let link = root.join("link");
-    if std::os::windows::fs::symlink_dir(&target, &link).is_err() {
-        crate::testutil::skip_unless_required("directory symlink prerequisite unavailable");
+    if !crate::testutil::symlink_fixture_available(std::os::windows::fs::symlink_dir(
+        &target, &link,
+    )) {
         return;
     }
 

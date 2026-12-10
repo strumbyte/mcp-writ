@@ -1157,6 +1157,9 @@ async fn finished_workload_leaves_a_live_descendant_for_job_teardown() {
     };
     use windows::core::BOOL;
 
+    if !crate::testutil::require_appcontainer() {
+        return;
+    }
     let bin = tempfile::tempdir().expect("binary directory");
     let work = tempfile::tempdir().expect("marker directory");
     let image = bin.path().join("orphan.exe");
@@ -1370,4 +1373,266 @@ fn test_build_command_line_multiple_trailing_backslashes() {
     let cmdline = build_command_line("cmd", &["a b\\\\".to_string()]);
     let s = command_line_payload(&cmdline);
     assert_eq!(s, "cmd \"a b\\\\\\\\\"");
+}
+
+/// The AppContainer SID string carried by the token of `process`, or `None`
+/// when that token is not an AppContainer token at all.
+fn appcontainer_sid_of(process: HANDLE) -> Option<String> {
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows::Win32::Security::{
+        GetTokenInformation, TOKEN_APPCONTAINER_INFORMATION, TOKEN_QUERY, TokenAppContainerSid,
+        TokenIsAppContainer,
+    };
+    use windows::Win32::System::Threading::OpenProcessToken;
+
+    let mut token = HANDLE::default();
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }.expect("open process token");
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let _token = unsafe { OwnedHandle::from_raw_handle(token.0) };
+    let mut is_appcontainer = 0u32;
+    let mut returned = 0u32;
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        GetTokenInformation(
+            token,
+            TokenIsAppContainer,
+            Some(std::ptr::from_mut(&mut is_appcontainer).cast()),
+            size_of_val(&is_appcontainer) as u32,
+            &mut returned,
+        )
+    }
+    .expect("query TokenIsAppContainer");
+    if is_appcontainer == 0 {
+        return None;
+    }
+    // usize-backed storage keeps the returned structure pointer-aligned.
+    let mut buf = vec![0usize; 256usize.div_ceil(size_of::<usize>())];
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        GetTokenInformation(
+            token,
+            TokenAppContainerSid,
+            Some(buf.as_mut_ptr().cast()),
+            size_of_val(buf.as_slice()) as u32,
+            &mut returned,
+        )
+    }
+    .expect("query TokenAppContainerSid");
+    // SAFETY: the successful query wrote a TOKEN_APPCONTAINER_INFORMATION
+    // whose SID pointer refers into `buf`, which outlives the conversion.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let sid = unsafe { (*buf.as_ptr().cast::<TOKEN_APPCONTAINER_INFORMATION>()).TokenAppContainer };
+    let mut text = windows::core::PWSTR::null();
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe { ConvertSidToStringSidW(sid, &mut text) }.expect("format AppContainer SID");
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let sid_text = unsafe { text.to_string() }.expect("SID text is UTF-16");
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        let _ = LocalFree(Some(HLOCAL(text.0.cast())));
+    }
+    Some(sid_text)
+}
+
+const LOOPBACK_CONTROL: &str = "loopback-control";
+
+/// Launch the descendant fixture, interrogate the parked descendant's own
+/// security context, then release its attempts and return its write,
+/// outbound-connect, and optional listener-accept verdicts.
+fn run_descendant_probe(
+    policy: &crate::policy::Policy,
+    image: &Path,
+    target: &Path,
+    outbound: &str,
+) -> (String, String, Option<String>) {
+    use crate::warden::windows_sandbox::spawn_sandboxed;
+    use std::io::BufRead;
+    use std::time::{Duration, Instant};
+    use windows::Win32::System::JobObjects::IsProcessInJob;
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    };
+    use windows::core::BOOL;
+
+    let mut native = spawn_sandboxed(
+        policy,
+        Some(image),
+        image.to_str().expect("fixture image path"),
+        &[
+            "parent".into(),
+            target.to_str().expect("fixture target path").into(),
+            outbound.into(),
+        ],
+        &SpawnOptions::default(),
+        &mut Vec::new(),
+    )
+    .map_err(WinSpawnError::into_warden_error)
+    .expect("launch descendant fixture in the AppContainer");
+    let stdout = native.stdout.take().expect("fixture stdout");
+    let (line_tx, line_rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout).lines() {
+            if line_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let next_line = |what: &str| {
+        line_rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|e| panic!("fixture never reported {what}: {e}"))
+            .unwrap_or_else(|e| panic!("read fixture {what}: {e}"))
+    };
+
+    let announced = next_line("its descendant");
+    let pid = announced
+        .strip_prefix("descendant_pid=")
+        .unwrap_or_else(|| panic!("the fixture must create its descendant, got {announced:?}"))
+        .parse::<u32>()
+        .expect("descendant PID");
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let handle = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            false,
+            pid,
+        )
+    }
+    .expect("open fixture descendant");
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let _descendant = unsafe { OwnedHandle::from_raw_handle(handle.0) };
+    // The exact-Job membership also rules out PID reuse between the
+    // fixture's report and this open.
+    let mut in_job = BOOL::default();
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe { IsProcessInJob(handle, Some(native.job_handle), &mut in_job) }
+        .expect("query the warden's Job");
+    assert!(
+        in_job.as_bool(),
+        "a spawned descendant must stay in the warden's Job"
+    );
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    assert_eq!(
+        unsafe { WaitForSingleObject(handle, 0) },
+        WAIT_TIMEOUT,
+        "the descendant must still be parked while it is inspected"
+    );
+    let leader_sid = appcontainer_sid_of(native.process_handle)
+        .expect("the launched workload must run under an AppContainer token");
+    assert_eq!(
+        appcontainer_sid_of(handle).as_deref(),
+        Some(leader_sid.as_str()),
+        "a spawned descendant must carry the workload's own AppContainer token"
+    );
+
+    drop(native.stdin.take()); // EOF releases the descendant's attempts.
+    let verdict = next_line("the descendant's write verdict");
+    let net_verdict = next_line("the descendant's outbound verdict");
+    let control_verdict =
+        (outbound == LOOPBACK_CONTROL).then(|| next_line("the control listener's accept verdict"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        match native.try_wait().expect("wait for descendant fixture") {
+            Some(status) => break status,
+            None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+            None => {
+                let killed = native.kill();
+                panic!("descendant fixture did not exit; kill result: {killed:?}");
+            }
+        }
+    };
+    assert!(
+        status.success(),
+        "descendant fixture failed: {status}, verdict={verdict:?} {net_verdict:?} \
+         control={control_verdict:?}"
+    );
+    reader.join().expect("join fixture stdout reader");
+    (verdict, net_verdict, control_verdict)
+}
+
+/// A process the workload spawns is contained exactly like the workload:
+/// same AppContainer token, same Job, no write outside the policy, and no
+/// outbound connection without the network capability.
+/// Each denial has a positive control — the granted write proves the
+/// descendant is really created and really attempts the operation, and the
+/// network-capable launch proves the descendant can complete a real TCP
+/// connection accepted by the fixture's listener.
+#[test]
+fn spawned_descendant_inherits_appcontainer_job_and_denials() {
+    if !crate::testutil::require_appcontainer() {
+        return;
+    }
+    let bin = tempfile::tempdir().expect("binary directory");
+    let granted_dir = tempfile::tempdir().expect("granted directory");
+    let outside_dir = tempfile::tempdir().expect("ungranted directory");
+    let image = bin.path().join("descendant.exe");
+    crate::testutil::compile_windows_fixture(
+        "windows_isolation/descendant_write_fixture.rs",
+        &image,
+    );
+    let mut policy = crate::policy::default_policy();
+    policy
+        .fs
+        .read_only
+        .push(bin.path().to_string_lossy().into_owned());
+    policy
+        .fs
+        .read_write
+        .push(granted_dir.path().to_string_lossy().into_owned());
+    assert!(
+        crate::warden::windows_profile::capabilities_for_policy(&policy).is_empty(),
+        "the contained launch must hold no network capability"
+    );
+
+    // TEST-NET-1 (RFC 5737): never a real peer. The capability gate
+    // answers before routing, so no reachable endpoint is needed.
+    let denied_outbound = "192.0.2.1:80";
+    let granted = granted_dir.path().join("descendant.txt");
+    let (write, net, _) = run_descendant_probe(&policy, &image, &granted, denied_outbound);
+    assert_eq!(write, "child_write=ok");
+    assert_eq!(net, "child_net_out=denied:10013");
+    assert_eq!(
+        std::fs::read(&granted).expect("granted descendant write"),
+        b"descendant"
+    );
+
+    let outside = outside_dir.path().join("descendant.txt");
+    let (write, net, _) = run_descendant_probe(&policy, &image, &outside, denied_outbound);
+    assert_eq!(write, "child_write=denied:5");
+    assert_eq!(net, "child_net_out=denied:10013");
+    assert!(
+        !outside.exists(),
+        "a denied descendant create must leave no file"
+    );
+
+    // Network control: a network-capable descendant must complete a real TCP
+    // connection accepted by the fixture's listener. A refusal or timeout is
+    // not a positive control, even when its error differs from the capability
+    // denial. Windows blocks AppContainer-to-host loopback independently of
+    // these capabilities, so the fixture puts that listener inside the same
+    // AppContainer package. Same-package loopback bypasses the capability
+    // gate: this control validates the connect/reporting path, while the
+    // exact 10013 probes above remain the capability-denial assertions.
+    let mut open_policy = policy.clone();
+    open_policy.network.outbound.deny_all_others = false;
+    open_policy.network.inbound.allow_listen = true;
+    assert!(
+        !crate::warden::windows_profile::capabilities_for_policy(&open_policy).is_empty(),
+        "the control launch must hold network capabilities"
+    );
+    let control = granted_dir.path().join("control.txt");
+    let (write, net, accept) =
+        run_descendant_probe(&open_policy, &image, &control, LOOPBACK_CONTROL);
+    assert_eq!(write, "child_write=ok");
+    assert_eq!(
+        net, "child_net_out=ok",
+        "with the network capability the descendant must connect to the listener"
+    );
+    assert_eq!(
+        accept.as_deref(),
+        Some("control_accept=ok"),
+        "the control listener must accept the descendant's connection"
+    );
 }
