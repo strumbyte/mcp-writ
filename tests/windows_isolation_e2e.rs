@@ -1654,7 +1654,58 @@ impl Drop for ProductRunGuard {
     }
 }
 
-#[cfg(windows)]
+/// The stored DACL of `path` in SDDL form, or an empty string while the
+/// object cannot be read.
+#[cfg(all(windows, debug_assertions))]
+fn dacl_sddl(path: &Path) -> String {
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::{
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW,
+        SDDL_REVISION_1, SE_FILE_OBJECT,
+    };
+    use windows::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+    use windows::core::{HSTRING, PWSTR};
+
+    let name = HSTRING::from(path.as_os_str());
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        if GetNamedSecurityInfoW(
+            &name,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            None,
+            None,
+            &mut descriptor,
+        )
+        .is_err()
+        {
+            return String::new();
+        }
+        let mut text = PWSTR::null();
+        let converted = ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor,
+            SDDL_REVISION_1,
+            DACL_SECURITY_INFORMATION,
+            &mut text,
+            None,
+        );
+        let sddl = match converted {
+            Ok(()) => {
+                let sddl = text.to_string().unwrap_or_default();
+                LocalFree(Some(HLOCAL(text.0.cast())));
+                sddl
+            }
+            Err(_) => String::new(),
+        };
+        LocalFree(Some(HLOCAL(descriptor.0)));
+        sddl
+    }
+}
+
+#[cfg(all(windows, debug_assertions))]
 #[test]
 fn winiso_product_failed_launch_waits_for_pending_acl_cleanup() {
     use std::os::windows::fs::OpenOptionsExt;
@@ -1662,8 +1713,8 @@ fn winiso_product_failed_launch_waits_for_pending_acl_cleanup() {
 
     let work = tempfile::tempdir().unwrap();
     let granted = work.path().join("granted");
-    let blocked = granted.join("held");
-    std::fs::create_dir_all(&blocked).unwrap();
+    let existing = granted.join("existing");
+    std::fs::create_dir_all(&existing).unwrap();
     let name = format!("acl{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
     let image = work.path().join(format!("{name}.exe"));
     std::fs::write(&image, b"not a Windows executable").unwrap();
@@ -1681,12 +1732,7 @@ fn winiso_product_failed_launch_waits_for_pending_acl_cleanup() {
     .unwrap();
     let report = work.path().join("failure.json");
     let audit = work.path().join("audit.jsonl");
-    let held = std::fs::OpenOptions::new()
-        .access_mode(FILE_LIST_DIRECTORY.0)
-        .share_mode(0)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
-        .open(&blocked)
-        .unwrap();
+    let grant_release = work.path().join("grant-release");
     let process = Command::new(env!("CARGO_BIN_EXE_mcp-writ"))
         .args(["run", "--windows-mechanism", "appcontainer", "--policy"])
         .arg(policy)
@@ -1698,6 +1744,7 @@ fn winiso_product_failed_launch_waits_for_pending_acl_cleanup() {
         .arg(image)
         .env_remove("MCP_WRIT_SKIP_SANDBOX")
         .env("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1")
+        .env("MCP_WRIT_TEST_WINDOWS_GRANT_BARRIER", &grant_release)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -1705,6 +1752,7 @@ fn winiso_product_failed_launch_waits_for_pending_acl_cleanup() {
         .unwrap();
     let mut proc = ProductRunGuard(Some(process));
     let stderr_pipe = proc.stderr.take().unwrap();
+    let (grant_tx, grant_rx) = std::sync::mpsc::channel();
     let (begin_tx, begin_rx) = std::sync::mpsc::channel();
     let (finish_tx, finish_rx) = std::sync::mpsc::channel();
     let (output_tx, stderr) = std::sync::mpsc::channel();
@@ -1718,7 +1766,10 @@ fn winiso_product_failed_launch_waits_for_pending_acl_cleanup() {
                 break;
             }
             let line = String::from_utf8_lossy(&output[start..]);
-            if line.contains("CLI exit is waiting for pending cleanup owners") {
+            if line.contains("Windows grant application complete; waiting for test barrier release")
+            {
+                let _ = grant_tx.send(());
+            } else if line.contains("CLI exit is waiting for pending cleanup owners") {
                 let _ = begin_tx.send(());
             } else if line.contains("CLI exit finished waiting for cleanup owners") {
                 let _ = finish_tx.send(());
@@ -1726,6 +1777,30 @@ fn winiso_product_failed_launch_waits_for_pending_acl_cleanup() {
         }
         let _ = output_tx.send(output);
     });
+    // The product-side barrier is after grant application — including the
+    // descendant propagation and pinning sequence — and before process
+    // creation. Only after that handshake is the ACL read evidence rather
+    // than synchronization: it proves the completed grant reached the
+    // pre-existing descendant whose ACE the new obstruction inherits.
+    grant_rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("product did not reach the post-grant pre-launch barrier");
+    assert!(
+        dacl_sddl(&existing).contains("S-1-15-2-"),
+        "the completed policy grant never reached the directory"
+    );
+    let blocked = granted.join("held");
+    std::fs::create_dir(&blocked).unwrap();
+    let held = std::fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY.0)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(&blocked)
+        .unwrap();
+    // The barrier excludes both sides of the race: launch cannot begin
+    // before the obstructing open exists, and failed-launch cleanup cannot
+    // begin its revoke walk before launch is released past this point.
+    std::fs::write(&grant_release, b"release").unwrap();
     begin_rx
         .recv_timeout(Duration::from_secs(15))
         .expect("CLI entered its exit drain with an outstanding ACL owner");

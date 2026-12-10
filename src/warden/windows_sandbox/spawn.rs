@@ -18,6 +18,24 @@ use super::{
 
 type ExactFallbackOutcome = (PathBuf, bool, Result<bool, String>);
 
+/// Integration tests cannot use `cfg(test)` hooks inside the spawned product
+/// binary. In debug builds this optional barrier publishes the exact point at
+/// which grant application has finished but process creation has not started;
+/// the test then releases it through a file it owns. The configured path is
+/// only polled for existence, never written by the product.
+#[cfg(debug_assertions)]
+fn wait_for_windows_grant_test_barrier() {
+    const BARRIER_ENV: &str = "MCP_WRIT_TEST_WINDOWS_GRANT_BARRIER";
+    let Some(release) = std::env::var_os(BARRIER_ENV) else {
+        return;
+    };
+    let release = PathBuf::from(release);
+    eprintln!("Windows grant application complete; waiting for test barrier release");
+    while !release.exists() {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// Select one collapsed root's retained exact entries. Exact map keys win;
 /// spelling-folded aliases are accepted only when unambiguous — unlike scan
 /// identities, whose value is the same object evidence under either spelling,
@@ -510,6 +528,9 @@ pub fn spawn_sandboxed(
             ),
         });
     }
+
+    #[cfg(debug_assertions)]
+    wait_for_windows_grant_test_barrier();
 
     // Spawn the sandboxed process. A spawn error carries its pipeline
     // stage; `AppContainerSandbox::drop` still restores the granted DACLs
