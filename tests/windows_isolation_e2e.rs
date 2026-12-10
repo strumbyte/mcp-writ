@@ -1765,6 +1765,14 @@ fn winiso_product_failed_launch_waits_for_pending_acl_cleanup() {
     let report = work.path().join("failure.json");
     let audit = work.path().join("audit.jsonl");
     let grant_release = work.path().join("grant-release");
+    // The test sets the product-side barrier timeout explicitly, so this
+    // constant is the single source both sides share — the product default
+    // no longer needs to be mirrored. The preparation deadline is
+    // deliberately earlier so the release cannot land after the
+    // product-side failure path has started.
+    const PRODUCT_GRANT_BARRIER_TIMEOUT: Duration = Duration::from_secs(30);
+    const BARRIER_SAFETY_MARGIN: Duration = Duration::from_secs(10);
+    const POWERSHELL_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
     let process = Command::new(env!("CARGO_BIN_EXE_mcp-writ"))
         .args(["run", "--windows-mechanism", "appcontainer", "--policy"])
         .arg(policy)
@@ -1777,6 +1785,10 @@ fn winiso_product_failed_launch_waits_for_pending_acl_cleanup() {
         .env_remove("MCP_WRIT_SKIP_SANDBOX")
         .env("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1")
         .env("MCP_WRIT_TEST_WINDOWS_GRANT_BARRIER", &grant_release)
+        .env(
+            "MCP_WRIT_TEST_WINDOWS_GRANT_BARRIER_TIMEOUT_MS",
+            PRODUCT_GRANT_BARRIER_TIMEOUT.as_millis().to_string(),
+        )
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -1813,13 +1825,6 @@ fn winiso_product_failed_launch_waits_for_pending_acl_cleanup() {
         }
         let _ = output_tx.send(output);
     });
-    // Keep this timeout synchronized with `RELEASE_TIMEOUT` in the product's
-    // debug barrier. The preparation deadline is deliberately earlier so the
-    // release cannot land after the product-side failure path has started.
-    const PRODUCT_GRANT_BARRIER_TIMEOUT: Duration = Duration::from_secs(30);
-    const BARRIER_SAFETY_MARGIN: Duration = Duration::from_secs(10);
-    const POWERSHELL_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
-
     // Read the SID for this run while its profile mapping still exists.
     // The executable's unique basename isolates this lookup from other runs.
     let query = |script: &str, timeout: Duration| {
@@ -1988,6 +1993,122 @@ fn winiso_product_failed_launch_waits_for_pending_acl_cleanup() {
     assert!(
         !root_acl.is_empty() && !root_acl.contains(&sid),
         "{sid}: {root_acl}"
+    );
+}
+
+/// The barrier timeout is the fail-closed direction of the grant test
+/// barrier: when the release file never appears, the product must abandon
+/// the launch at the grant-application stage — before process creation —
+/// instead of waiting forever. The short explicit timeout keeps the
+/// exercise fast; an override the product ignored would only expire after
+/// the 30-second default, long past this test's deadline.
+#[cfg(all(windows, debug_assertions))]
+#[test]
+fn winiso_product_grant_barrier_timeout_aborts_before_launch() {
+    let work = tempfile::tempdir().unwrap();
+    let granted = work.path().join("granted");
+    std::fs::create_dir_all(&granted).unwrap();
+    let name = format!("acl{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+    let image = work.path().join(format!("{name}.exe"));
+    std::fs::write(&image, b"not a Windows executable").unwrap();
+    let policy = work.path().join("policy.kdl");
+    std::fs::write(
+        &policy,
+        common::sandboxed_policy(
+            &format!(
+                "        allow \"{}\" mode=\"read\"\n",
+                granted.to_string_lossy().replace('\\', "/")
+            ),
+            "",
+        ),
+    )
+    .unwrap();
+    let report = work.path().join("failure.json");
+    let audit = work.path().join("audit.jsonl");
+    // Never written: the barrier is deliberately never released.
+    let grant_release = work.path().join("grant-release");
+    const BARRIER_TIMEOUT: Duration = Duration::from_millis(2000);
+    // Slack for ACL cleanup and process teardown after the timeout fires.
+    // It is far shorter than the 30-second product default, so a product
+    // that ignored the timeout override misses this deadline and fails the
+    // test.
+    const TEARDOWN_SLACK: Duration = Duration::from_secs(10);
+    let process = Command::new(env!("CARGO_BIN_EXE_mcp-writ"))
+        .args(["run", "--windows-mechanism", "appcontainer", "--policy"])
+        .arg(policy)
+        .arg("--report")
+        .arg(&report)
+        .arg("--audit-log")
+        .arg(&audit)
+        .arg("--")
+        .arg(image)
+        .env_remove("MCP_WRIT_SKIP_SANDBOX")
+        .env("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1")
+        .env("MCP_WRIT_TEST_WINDOWS_GRANT_BARRIER", &grant_release)
+        .env(
+            "MCP_WRIT_TEST_WINDOWS_GRANT_BARRIER_TIMEOUT_MS",
+            BARRIER_TIMEOUT.as_millis().to_string(),
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut proc = ProductRunGuard::new(process);
+    let stderr_pipe = proc.stderr.take().unwrap();
+    let (barrier_tx, barrier_rx) = std::sync::mpsc::channel();
+    let (output_tx, stderr) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        let mut reader = std::io::BufReader::new(stderr_pipe);
+        let mut output = Vec::new();
+        loop {
+            let start = output.len();
+            if reader.read_until(b'\n', &mut output).unwrap() == 0 {
+                break;
+            }
+            let line = String::from_utf8_lossy(&output[start..]);
+            if line.contains("Windows grant application complete; waiting for test barrier release")
+            {
+                let _ = barrier_tx.send(Instant::now());
+            }
+        }
+        let _ = output_tx.send(output);
+    });
+    let barrier_at = barrier_rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("product did not reach the post-grant pre-launch barrier");
+    let deadline = barrier_at + BARRIER_TIMEOUT + TEARDOWN_SLACK;
+    let status = loop {
+        if let Some(status) = proc.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "product did not time out its unreleased grant barrier"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    proc.disarm();
+    let stderr = stderr.recv_timeout(Duration::from_secs(2)).unwrap();
+    let stderr = String::from_utf8_lossy(&stderr);
+    assert!(
+        stderr.contains("MCP_WRIT_TEST_WINDOWS_GRANT_BARRIER was not released"),
+        "the barrier timeout never surfaced: {stderr}"
+    );
+    assert!(
+        stderr.contains("sandbox pipeline aborted at the grant-application stage"),
+        "the barrier timeout did not abort the pipeline at grant application: {stderr}"
+    );
+    assert!(!status.success(), "{status}");
+    let reported = std::fs::read_to_string(&report).unwrap_or_default();
+    assert!(
+        reported.contains("grant-application"),
+        "the report must place the failure at grant application: {reported}\n{stderr}"
+    );
+    assert!(
+        !reported.contains("create-process"),
+        "process creation must never have been attempted: {reported}\n{stderr}"
     );
 }
 
