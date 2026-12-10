@@ -252,6 +252,27 @@ fn pin_target_against_rename(
     ))
 }
 
+fn pin_target_at_path_against_rename(
+    file: &std::fs::File,
+    identity: (u64, u64),
+    path: &Path,
+) -> Result<std::fs::File, String> {
+    let path_str = path
+        .to_str()
+        .ok_or_else(|| format!("invalid scheduled root path encoding: {}", path.display()))?;
+    let pin = pin_target_against_rename(file, identity, path_str).map_err(|e| e.to_string())?;
+    let current = crate::fspriv::real_path_of(file)
+        .map_err(|e| format!("resolve retained collapsed root '{}': {e}", path.display()))?;
+    if !crate::fsoverlap::path_spellings_equal(&current, path) {
+        return Err(format!(
+            "scheduled root '{}' now resolves to '{}'",
+            path.display(),
+            current.display()
+        ));
+    }
+    Ok(pin)
+}
+
 fn deny_overlaps_resolved_target(
     denied_paths: &[String],
     target_is_recursive: bool,
@@ -765,8 +786,8 @@ impl AppContainerSandbox {
         } else {
             None
         };
-        let defer_policy_deny_check = writable_acl
-            && matches!(target, GrantTarget::PolicyPath)
+        let rename_safe_deny_check = writable_acl
+            && !preflight_only
             && target_denied_paths.is_some_and(|paths| !paths.is_empty());
         let deny_overlap_error = |resolved_spelling: &str| {
             WardenError::sandbox_setup(
@@ -776,9 +797,7 @@ impl AppContainerSandbox {
                 ),
             )
         };
-        if !defer_policy_deny_check
-            && let Some(denied_paths) = target_denied_paths.filter(|paths| !paths.is_empty())
-        {
+        if let Some(denied_paths) = target_denied_paths.filter(|paths| !paths.is_empty()) {
             let resolved = crate::fspriv::real_path_of(&file).map_err(|e| {
                 WardenError::sandbox_setup(
                     SandboxStage::Apply,
@@ -911,7 +930,7 @@ impl AppContainerSandbox {
         } else {
             None
         };
-        let rename_stable_pin = if defer_policy_deny_check {
+        let rename_stable_pin = if rename_safe_deny_check {
             let pin = pin_target_against_rename(&file, identity, path_str)?;
             let resolved = crate::fspriv::real_path_of(&file).map_err(|e| {
                 WardenError::sandbox_setup(
@@ -1378,6 +1397,11 @@ impl AppContainerSandbox {
                                     )
                                 })?;
                             let before_pins = grant.propagated.len();
+                            let _root_path_pin = pin_target_at_path_against_rename(
+                                &grant.file,
+                                grant.identity,
+                                &target.path,
+                            )?;
                             let result = propagate_grant_object_local(
                                 &grant.file,
                                 self.container_sid,

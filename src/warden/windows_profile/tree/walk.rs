@@ -81,21 +81,109 @@ fn block_directory_query_if_test_hooked() {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static DIRECTORY_QUERY_SUBMISSIONS_FOR_TEST: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 enum DirectoryQueryJob {
     SetDirectory(std::fs::File),
     Query {
-        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        request: std::sync::Arc<DirectoryQueryRequest>,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirectoryQueryPhase {
+    Queued,
+    Submitting,
+    Submitted,
+    BetweenSubmissions,
+    Finished,
+}
+
+struct DirectoryQueryRequestState {
+    phase: DirectoryQueryPhase,
+    cancel_requested: bool,
+}
+
+struct DirectoryQueryRequest {
+    deadline: std::time::Instant,
+    cancel_file: std::fs::File,
+    state: std::sync::Mutex<DirectoryQueryRequestState>,
+}
+
+impl DirectoryQueryRequest {
+    fn new(deadline: std::time::Instant, cancel_file: std::fs::File) -> Self {
+        Self {
+            deadline,
+            cancel_file,
+            state: std::sync::Mutex::new(DirectoryQueryRequestState {
+                phase: DirectoryQueryPhase::Queued,
+                cancel_requested: false,
+            }),
+        }
+    }
+
+    fn prepare_submission(&self) -> bool {
+        let mut state = self.state.lock().expect("directory query request state");
+        if state.cancel_requested || std::time::Instant::now() >= self.deadline {
+            state.phase = DirectoryQueryPhase::Finished;
+            return false;
+        }
+        state.phase = DirectoryQueryPhase::Submitting;
+        true
+    }
+
+    fn submission_still_allowed(&self) -> bool {
+        let mut state = self.state.lock().expect("directory query request state");
+        if state.cancel_requested || std::time::Instant::now() >= self.deadline {
+            state.phase = DirectoryQueryPhase::Finished;
+            return false;
+        }
+        true
+    }
+
+    fn mark_submitted(&self) {
+        let mut state = self.state.lock().expect("directory query request state");
+        debug_assert_eq!(state.phase, DirectoryQueryPhase::Submitting);
+        state.phase = DirectoryQueryPhase::Submitted;
+    }
+
+    fn mark_native_complete(&self) {
+        let mut state = self.state.lock().expect("directory query request state");
+        if state.phase != DirectoryQueryPhase::Finished {
+            state.phase = DirectoryQueryPhase::BetweenSubmissions;
+        }
+    }
+
+    fn finish(&self) {
+        self.state
+            .lock()
+            .expect("directory query request state")
+            .phase = DirectoryQueryPhase::Finished;
+    }
+
+    fn request_cancellation(&self) -> bool {
+        let mut state = self.state.lock().expect("directory query request state");
+        state.cancel_requested = true;
+        matches!(
+            state.phase,
+            DirectoryQueryPhase::Submitting | DirectoryQueryPhase::Submitted
+        )
+    }
 }
 
 struct BoundedDirectoryQuery {
     job_tx: std::sync::mpsc::Sender<DirectoryQueryJob>,
     outcome_rx: std::sync::mpsc::Receiver<std::io::Result<Option<std::ffi::OsString>>>,
     active_directory: Option<(u64, u64)>,
+    active_cancel_file: Option<std::fs::File>,
     _worker: std::thread::JoinHandle<()>,
 }
 
-fn cancel_directory_query(dir: &std::fs::File) {
+fn issue_directory_query_cancel(dir: &std::fs::File) {
     use windows::Wdk::Storage::FileSystem::NtCancelIoFileEx;
     use windows::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -107,6 +195,44 @@ fn cancel_directory_query(dir: &std::fs::File) {
     unsafe {
         let _ = NtCancelIoFileEx(HANDLE(dir.as_raw_handle()), None, &mut status);
     }
+}
+
+fn cancel_directory_query(request: &std::sync::Arc<DirectoryQueryRequest>) {
+    if !request.request_cancellation() {
+        return;
+    }
+    let request = std::sync::Arc::clone(request);
+    let _ = std::thread::Builder::new()
+        .name("mcp-writ-acl-dir-cancel".to_string())
+        .spawn(move || {
+            let mut delay = std::time::Duration::from_millis(1);
+            for _ in 0..20 {
+                let active = {
+                    let state = request
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    matches!(
+                        state.phase,
+                        DirectoryQueryPhase::Submitting | DirectoryQueryPhase::Submitted
+                    )
+                };
+                if !active {
+                    break;
+                }
+                // This native cancellation can itself block on a hostile or
+                // broken filesystem. Only this detached cleanup thread may
+                // wait for it; the ACL-mutating caller has already returned.
+                // Repeat it while the same request lifecycle is active so a
+                // cancellation that arrives just before the native submission
+                // cannot be lost in that gap. The bounded exponential backoff
+                // keeps a query that ignores cancellation from also keeping an
+                // unbounded retry loop alive.
+                issue_directory_query_cancel(&request.cancel_file);
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(std::time::Duration::from_millis(128));
+            }
+        });
 }
 
 impl BoundedDirectoryQuery {
@@ -124,20 +250,35 @@ impl BoundedDirectoryQuery {
                         DirectoryQueryJob::SetDirectory(dir) => {
                             current_directory = Some(dir);
                         }
-                        DirectoryQueryJob::Query { cancel } => {
-                            #[cfg(test)]
-                            block_directory_query_if_test_hooked();
-                            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
-                                continue;
-                            }
-                            let result = current_directory.as_ref().map_or_else(
-                                || {
-                                    Err(std::io::Error::other(
-                                        "directory enumeration worker missing directory",
-                                    ))
-                                },
-                                |dir| next_verification_entry(dir, &mut buffer),
-                            );
+                        DirectoryQueryJob::Query { request } => {
+                            let cancelled = || {
+                                std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "propagation lock-time budget exhausted",
+                                )
+                            };
+                            let result = if !request.prepare_submission() {
+                                Err(cancelled())
+                            } else {
+                                #[cfg(test)]
+                                block_directory_query_if_test_hooked();
+                                if !request.submission_still_allowed() {
+                                    Err(cancelled())
+                                } else {
+                                    request.mark_submitted();
+                                    let result = current_directory.as_ref().map_or_else(
+                                        || {
+                                            Err(std::io::Error::other(
+                                                "directory enumeration worker missing directory",
+                                            ))
+                                        },
+                                        |dir| next_verification_entry(dir, &mut buffer),
+                                    );
+                                    request.mark_native_complete();
+                                    result
+                                }
+                            };
+                            request.finish();
                             if outcome_tx.send(result).is_err() {
                                 break;
                             }
@@ -150,6 +291,7 @@ impl BoundedDirectoryQuery {
             job_tx,
             outcome_rx,
             active_directory: None,
+            active_cancel_file: None,
             _worker: worker,
         })
     }
@@ -164,10 +306,14 @@ impl BoundedDirectoryQuery {
             let query = dir
                 .try_clone()
                 .map_err(|e| format!("clone directory enumeration handle: {e}"))?;
+            let cancel_file = query
+                .try_clone()
+                .map_err(|e| format!("clone directory cancellation handle: {e}"))?;
             self.job_tx
                 .send(DirectoryQueryJob::SetDirectory(query))
                 .map_err(|_| "directory enumeration worker stopped".to_string())?;
             self.active_directory = Some(identity);
+            self.active_cancel_file = Some(cancel_file);
         }
         if deadline
             .checked_duration_since(std::time::Instant::now())
@@ -175,22 +321,28 @@ impl BoundedDirectoryQuery {
         {
             return Err("propagation lock-time budget exhausted".to_string());
         }
-        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_file = self
+            .active_cancel_file
+            .as_ref()
+            .expect("an active directory was selected before query submission")
+            .try_clone()
+            .map_err(|e| format!("clone directory cancellation handle: {e}"))?;
+        let request = std::sync::Arc::new(DirectoryQueryRequest::new(deadline, cancel_file));
         self.job_tx
             .send(DirectoryQueryJob::Query {
-                cancel: cancel.clone(),
+                request: std::sync::Arc::clone(&request),
             })
             .map_err(|_| "directory enumeration worker stopped".to_string())?;
+        #[cfg(test)]
+        DIRECTORY_QUERY_SUBMISSIONS_FOR_TEST.with(|count| count.set(count.get() + 1));
         let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
-            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
-            cancel_directory_query(dir);
+            cancel_directory_query(&request);
             return Err("propagation lock-time budget exhausted".to_string());
         };
         match self.outcome_rx.recv_timeout(remaining) {
             Ok(result) => Ok(result),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                cancel.store(true, std::sync::atomic::Ordering::SeqCst);
-                cancel_directory_query(dir);
+                cancel_directory_query(&request);
                 Err("propagation lock-time budget exhausted".to_string())
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -200,14 +352,41 @@ impl BoundedDirectoryQuery {
     }
 }
 
+fn verification_entry_name(
+    buffer: &[u64],
+    information: usize,
+) -> std::io::Result<std::ffi::OsString> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Wdk::Storage::FileSystem::FILE_NAMES_INFORMATION;
+
+    let offset = std::mem::offset_of!(FILE_NAMES_INFORMATION, FileName);
+    if information < offset || information > size_of_val(buffer) {
+        return Err(std::io::Error::other("incomplete Windows directory entry"));
+    }
+    // SAFETY: `information` was bounds-checked against the aligned buffer
+    // before the entry header or name bytes are read.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        let entry = buffer.as_ptr().cast::<FILE_NAMES_INFORMATION>();
+        let bytes = (*entry).FileNameLength as usize;
+        if bytes == 0 || !bytes.is_multiple_of(2) || bytes > information - offset {
+            return Err(std::io::Error::other(
+                "invalid Windows directory entry length",
+            ));
+        }
+        let units = std::slice::from_raw_parts(
+            std::ptr::addr_of!((*entry).FileName).cast::<u16>(),
+            bytes / 2,
+        );
+        Ok(std::ffi::OsString::from_wide(units))
+    }
+}
+
 pub(super) fn next_verification_entry(
     dir: &std::fs::File,
     buffer: &mut [u64],
 ) -> std::io::Result<Option<std::ffi::OsString>> {
-    use std::os::windows::ffi::OsStringExt;
-    use windows::Wdk::Storage::FileSystem::{
-        FILE_NAMES_INFORMATION, FileNamesInformation, NtQueryDirectoryFile,
-    };
+    use windows::Wdk::Storage::FileSystem::{FileNamesInformation, NtQueryDirectoryFile};
     use windows::Win32::Foundation::{RtlNtStatusToDosError, STATUS_NO_MORE_FILES};
     use windows::Win32::System::IO::IO_STATUS_BLOCK;
     loop {
@@ -237,32 +416,17 @@ pub(super) fn next_verification_entry(
                     RtlNtStatusToDosError(status) as i32,
                 ));
             }
-            let offset = std::mem::offset_of!(FILE_NAMES_INFORMATION, FileName);
-            if info.Information < offset || info.Information > size_of_val(buffer) {
-                return Err(std::io::Error::other("incomplete Windows directory entry"));
-            }
-            let entry = buffer.as_ptr().cast::<FILE_NAMES_INFORMATION>();
-            let bytes = (*entry).FileNameLength as usize;
-            if bytes == 0 || !bytes.is_multiple_of(2) || bytes > info.Information - offset {
-                return Err(std::io::Error::other(
-                    "invalid Windows directory entry length",
-                ));
-            }
-            let units = std::slice::from_raw_parts(
-                std::ptr::addr_of!((*entry).FileName).cast::<u16>(),
-                bytes / 2,
-            );
-            let name = std::ffi::OsString::from_wide(units);
-            if name == "." || name == ".." {
-                continue;
-            }
-            if Path::new(&name).file_name() != Some(name.as_os_str()) {
-                return Err(std::io::Error::other(
-                    "invalid Windows directory entry name",
-                ));
-            }
-            return Ok(Some(name));
         }
+        let name = verification_entry_name(buffer, info.Information)?;
+        if name == "." || name == ".." {
+            continue;
+        }
+        if Path::new(&name).file_name() != Some(name.as_os_str()) {
+            return Err(std::io::Error::other(
+                "invalid Windows directory entry name",
+            ));
+        }
+        return Ok(Some(name));
     }
 }
 
@@ -610,6 +774,7 @@ mod tests {
         let dir = open_verification_directory_with_access(&root, 0).unwrap();
         let identity = acl_object_identity(&dir).unwrap();
         let mut query = BoundedDirectoryQuery::start().unwrap();
+        DIRECTORY_QUERY_SUBMISSIONS_FOR_TEST.with(|count| count.set(0));
         let error = query
             .next(
                 identity,
@@ -618,6 +783,11 @@ mod tests {
             )
             .expect_err("an expired deadline must stop before query submission");
         assert!(error.contains("lock-time budget"), "{error}");
+        assert_eq!(
+            DIRECTORY_QUERY_SUBMISSIONS_FOR_TEST.with(|count| count.get()),
+            0,
+            "the expired deadline still submitted a directory query"
+        );
         let first = query
             .next(
                 identity,
@@ -630,6 +800,11 @@ mod tests {
             first,
             Some(std::ffi::OsString::from("child.txt")),
             "the expired deadline consumed the first directory entry"
+        );
+        assert_eq!(
+            DIRECTORY_QUERY_SUBMISSIONS_FOR_TEST.with(|count| count.get()),
+            1,
+            "the valid deadline did not reach the directory query worker"
         );
     }
 }

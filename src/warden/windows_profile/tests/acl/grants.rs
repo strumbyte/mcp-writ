@@ -30,6 +30,9 @@ fn policy_grant_rechecks_the_resolved_object_against_recursive_denies() {
     let base = fixture.path().canonicalize().unwrap();
     let real = base.join("real");
     std::fs::create_dir(&real).unwrap();
+    let null_child = real.join("null-child.txt");
+    std::fs::write(&null_child, b"null").unwrap();
+    install_null_dacl(&null_child);
     let alias = base.join("alias");
     if std::os::windows::fs::symlink_dir(&real, &alias).is_err() {
         crate::testutil::skip_unless_required("directory symlink prerequisite unavailable");
@@ -109,7 +112,9 @@ fn policy_grant_blocks_target_rename_only_through_the_acl_write() {
         drop(sandbox);
     });
     assert!(
-        checkpoint.wait_for_lock_acquired(std::time::Duration::from_secs(5)),
+        checkpoint.wait_for_lock_acquired(std::time::Duration::from_millis(
+            u64::from(ACL_LOCK_WAIT_TIMEOUT_MS) + 5_000,
+        )),
         "the grant worker did not reach the ACL-write checkpoint"
     );
     assert!(
@@ -126,6 +131,51 @@ fn policy_grant_blocks_target_rename_only_through_the_acl_write() {
     assert!(acl_has_sid_bytes(&renamed, &sid));
     drop_tx.send(()).expect("release sandbox teardown");
     worker.join().expect("grant worker panicked");
+}
+
+#[test]
+fn discovery_grant_blocks_target_rename_through_the_acl_write() {
+    let fixture = tempfile::tempdir().expect("create discovery rename-pin fixture");
+    let base = fixture.path().canonicalize().unwrap();
+    let target = base.join("target.txt");
+    let renamed = base.join("renamed.txt");
+    std::fs::write(&target, b"target").unwrap();
+    let denied = base.join("denied").to_string_lossy().into_owned();
+    let checkpoint = AclGrantCheckpoint::install(std::slice::from_ref(&target));
+    let (grant_tx, grant_rx) = std::sync::mpsc::channel();
+    let (drop_tx, drop_rx) = std::sync::mpsc::channel::<()>();
+    let worker_target = target.clone();
+    let worker = std::thread::spawn(move || {
+        let mut sandbox = AppContainerSandbox::new("discovery-rename-pin").unwrap();
+        let sid = owned_sid_bytes(sandbox.container_sid);
+        sandbox.set_discovery_denied_paths(std::slice::from_ref(&denied));
+        let result = sandbox
+            .grant_carved_file(&worker_target, false)
+            .map_err(|e| e.to_string());
+        grant_tx.send((result, sid)).expect("report grant result");
+        let _ = drop_rx.recv();
+        drop(sandbox);
+    });
+    assert!(
+        checkpoint.wait_for_lock_acquired(std::time::Duration::from_millis(
+            u64::from(ACL_LOCK_WAIT_TIMEOUT_MS) + 5_000,
+        )),
+        "the discovery grant worker did not reach the ACL-write checkpoint"
+    );
+    assert!(
+        std::fs::rename(&target, &renamed).is_err(),
+        "the discovery target name must stay pinned while the deny-checked ACL write is in progress"
+    );
+    checkpoint.release();
+    let (result, sid) = grant_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("discovery grant worker did not finish");
+    result.expect("the still-allowed discovery target keeps its grant");
+    std::fs::rename(&target, &renamed)
+        .expect("the grant pin must not keep blocking rename after the write");
+    assert!(acl_has_sid_bytes(&renamed, &sid));
+    drop_tx.send(()).expect("release sandbox teardown");
+    worker.join().expect("discovery grant worker panicked");
 }
 
 #[test]
