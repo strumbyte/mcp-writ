@@ -19,6 +19,20 @@ use std::path::{Component, Path, PathBuf};
 /// its plain spelling name the same object, so comparing only the
 /// stored form would miss containment whenever one side is verbatim
 /// and the other is not.
+/// Whether two spellings name the same path components under the host's
+/// spelling rules. On Windows this folds case and the ordinary/verbatim
+/// prefix forms; it performs no symlink resolution.
+pub fn path_spellings_equal(left: &Path, right: &Path) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        path_covers(left, right) && path_covers(right, left)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        left == right
+    }
+}
+
 pub fn path_covers(grant: &Path, target: &Path) -> bool {
     #[cfg(target_os = "windows")]
     {
@@ -58,6 +72,89 @@ pub fn path_covers(grant: &Path, target: &Path) -> bool {
 /// absolute or carries an unresolvable mid-path glob.
 pub fn resolve_grant_spelling(spelling: &str) -> Option<PathBuf> {
     grant_spellings(spelling).map(|(resolved, _lexical)| resolved)
+}
+
+pub struct ResolvedDenyPattern {
+    pub literal_prefix: PathBuf,
+    pub wildcard_suffix: Option<String>,
+}
+
+pub fn resolve_deny_pattern_parts(spelling: &str) -> Option<ResolvedDenyPattern> {
+    let Some(wildcard_start) = first_whole_component_wildcard(spelling) else {
+        return resolve_grant_spelling(spelling).map(|resolved| ResolvedDenyPattern {
+            literal_prefix: resolved,
+            wildcard_suffix: None,
+        });
+    };
+    let prefix = literal_prefix_before_wildcard(spelling, wildcard_start);
+    let resolved = resolve_grant_spelling(if prefix.is_empty() { "." } else { prefix })?;
+    Some(ResolvedDenyPattern {
+        literal_prefix: resolved,
+        wildcard_suffix: Some(spelling[wildcard_start..].to_owned()),
+    })
+}
+
+pub fn resolve_deny_pattern_spelling(spelling: &str) -> Option<PathBuf> {
+    let parts = resolve_deny_pattern_parts(spelling)?;
+    let Some(suffix) = parts.wildcard_suffix else {
+        return Some(parts.literal_prefix);
+    };
+    let mut out = parts.literal_prefix.to_string_lossy().into_owned();
+    if !out
+        .as_bytes()
+        .last()
+        .is_some_and(|byte| deny_pattern_separator(*byte))
+    {
+        out.push(std::path::MAIN_SEPARATOR);
+    }
+    out.push_str(&suffix);
+    Some(PathBuf::from(out))
+}
+
+fn first_whole_component_wildcard(spelling: &str) -> Option<usize> {
+    let mut component_start = 0;
+    for (index, byte) in spelling.bytes().enumerate() {
+        if !deny_pattern_separator(byte) {
+            continue;
+        }
+        if matches!(&spelling[component_start..index], "*" | "**") {
+            return Some(component_start);
+        }
+        component_start = index + 1;
+    }
+    matches!(&spelling[component_start..], "*" | "**").then_some(component_start)
+}
+
+fn literal_prefix_before_wildcard(spelling: &str, wildcard_start: usize) -> &str {
+    if wildcard_start == 0 {
+        return "";
+    }
+    let mut end = wildcard_start;
+    if deny_pattern_separator(spelling.as_bytes()[end - 1]) {
+        let without_separator = &spelling[..end - 1];
+        if !without_separator.is_empty()
+            && Path::new(without_separator).is_absolute()
+            && !ends_in_drive_prefix(without_separator)
+        {
+            end -= 1;
+        }
+    }
+    &spelling[..end]
+}
+
+fn deny_pattern_separator(byte: u8) -> bool {
+    byte == b'/' || (crate::execution::TargetOs::host().separates_backslash() && byte == b'\\')
+}
+
+fn ends_in_drive_prefix(spelling: &str) -> bool {
+    if !crate::execution::TargetOs::host().separates_backslash() {
+        return false;
+    }
+    let bytes = spelling.as_bytes();
+    bytes.len() >= 2
+        && bytes[bytes.len() - 1] == b':'
+        && bytes[bytes.len() - 2].is_ascii_alphabetic()
+        && (bytes.len() == 2 || deny_pattern_separator(bytes[bytes.len() - 3]))
 }
 
 /// Both comparable spellings of a grant path: `(resolved, lexical)`.

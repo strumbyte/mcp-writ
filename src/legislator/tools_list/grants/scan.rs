@@ -49,6 +49,8 @@ pub(in crate::legislator::tools_list) struct CarvedTree {
     pub(in crate::legislator::tools_list) unscanned: Vec<PathBuf>,
     pub(super) directories: Vec<PathBuf>,
     pub(super) directory_identities: Vec<(PathBuf, crate::fspriv::FileIdentity)>,
+    #[cfg(windows)]
+    pub(super) file_identities: Vec<(PathBuf, crate::fspriv::FileIdentity)>,
 }
 
 #[cfg(unix)]
@@ -632,7 +634,13 @@ pub(super) fn scan_open_dir_windows(
                 scan_buffer,
             )?;
         } else if meta.is_file() {
-            tree.files.push(path);
+            match crate::fspriv::file_identity(&file) {
+                Ok(identity) => {
+                    tree.file_identities.push((path.clone(), identity));
+                    tree.files.push(path);
+                }
+                Err(_) => tree.unscanned.push(path),
+            }
         }
     }
     if expired() {

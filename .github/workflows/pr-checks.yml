@@ -9,7 +9,8 @@
 # merge without CI signal.
 #
 # Coverage: fmt, clippy, lib/bins (includes cli::tests_parse),
-# capability_matrix, docs_check, module_layering, manifest_fixtures.
+# capability_matrix, docs_check, module_layering, manifest_fixtures,
+# common_kdl.
 
 name: PR checks
 
@@ -105,3 +106,4 @@ jobs:
           cargo test --locked --no-fail-fast
           --test capability_matrix --test docs_check
           --test module_layering --test manifest_fixtures
+          --test common_kdl

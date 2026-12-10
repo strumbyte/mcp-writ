@@ -133,17 +133,17 @@ pub(super) fn linux_suppressed_listing_ancestors(
     Ok(suppressed)
 }
 
-pub(super) fn merge_scanned_directory_identities(
+fn merge_scanned_identities(
     merged: &mut std::collections::HashMap<PathBuf, crate::fspriv::FileIdentity>,
-    tree: &CarvedTree,
+    scanned: &[(PathBuf, crate::fspriv::FileIdentity)],
 ) -> Result<(), String> {
-    for (directory, identity) in &tree.directory_identities {
-        match merged.entry(directory.clone()) {
+    for (path, identity) in scanned {
+        match merged.entry(path.clone()) {
             std::collections::hash_map::Entry::Occupied(entry) => {
                 if *entry.get() != *identity {
                     return Err(format!(
                         "overlapping scans disagree about the identity of '{}'",
-                        directory.display()
+                        path.display()
                     ));
                 }
             }
@@ -153,6 +153,24 @@ pub(super) fn merge_scanned_directory_identities(
         }
     }
     Ok(())
+}
+
+pub(super) fn merge_scanned_directory_identities(
+    merged: &mut std::collections::HashMap<PathBuf, crate::fspriv::FileIdentity>,
+    tree: &CarvedTree,
+) -> Result<(), String> {
+    merge_scanned_identities(merged, &tree.directory_identities)
+}
+
+#[cfg(windows)]
+pub(super) fn scanned_object_type_conflict(
+    files: &std::collections::HashMap<PathBuf, crate::fspriv::FileIdentity>,
+    directories: &std::collections::HashMap<PathBuf, crate::fspriv::FileIdentity>,
+) -> Option<PathBuf> {
+    files
+        .keys()
+        .find(|path| directories.contains_key(*path))
+        .cloned()
 }
 
 #[cfg(test)]
@@ -250,9 +268,14 @@ pub(super) fn carve_roots_with_limit_and_exec_map(
     let mut merged_files: std::collections::BTreeSet<PathBuf> = Default::default();
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     let mut scanned_directory_identities = std::collections::HashMap::new();
+    #[cfg(windows)]
+    let mut scanned_file_identities = std::collections::HashMap::new();
     for (parent, tree) in trees {
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         merge_scanned_directory_identities(&mut scanned_directory_identities, &tree)
+            .map_err(|detail| error(parent, detail))?;
+        #[cfg(windows)]
+        merge_scanned_identities(&mut scanned_file_identities, &tree.file_identities)
             .map_err(|detail| error(parent, detail))?;
         let keep_parent = preserve.contains(parent)
             && !preserved_scan_incomplete.contains(parent)
@@ -276,6 +299,15 @@ pub(super) fn carve_roots_with_limit_and_exec_map(
             let _ = parent;
             merged_files.extend(tree.files);
         }
+    }
+    #[cfg(windows)]
+    if let Some(conflict) =
+        scanned_object_type_conflict(&scanned_file_identities, &scanned_directory_identities)
+    {
+        return Err(error(
+            &conflict,
+            "overlapping scans observed both a regular file and a directory".to_owned(),
+        ));
     }
     // Computed in the enclosing function scope: the same suppression set
     // must reach both the cost pass inside the merge block and the linux
@@ -479,6 +511,7 @@ pub(super) fn carve_roots_with_limit_and_exec_map(
         #[cfg(windows)]
         {
             scopes.collapsed_exact = plan.collapsed_exact.clone();
+            scopes.file_identities = scanned_file_identities;
         }
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         for collapse in &plan.collapsed {
@@ -491,6 +524,10 @@ pub(super) fn carve_roots_with_limit_and_exec_map(
             scopes
                 .collapsed_identities
                 .insert(collapse.clone(), *identity);
+        }
+        #[cfg(windows)]
+        {
+            scopes.directory_identities = scanned_directory_identities;
         }
         // Collapsed subtrees spell their recursive grant first — emission
         // order is cosmetic, but a stable one keeps profiles diffable.

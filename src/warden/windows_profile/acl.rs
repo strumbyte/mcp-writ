@@ -18,10 +18,147 @@ pub(super) struct AclObjectLock(HANDLE);
 /// caller fails closed instead of hanging forever; no ACL mutation is ever
 /// performed outside mutex ownership.
 pub(super) const ACL_LOCK_WAIT_TIMEOUT_MS: u32 = 30_000;
+/// Late reconciliation runs while holding the shared ACL mutex. Keep that
+/// locked pass well below the time another launch may wait for the mutex.
+pub(super) const ACL_RECONCILIATION_LOCK_BUDGET_MS: u32 = ACL_LOCK_WAIT_TIMEOUT_MS / 3;
 
 pub(super) const ACL_LOCK_TIMEOUT_MESSAGE: &str = "ACL mutex wait timed out";
 
 pub(super) const ACL_REVOKE_LOCK_TIMEOUT_MS: u32 = 45_000;
+
+#[cfg(test)]
+pub(crate) struct AclGrantCheckpoint {
+    shared: std::sync::Arc<AclGrantCheckpointShared>,
+    _serialization: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+struct AclGrantCheckpointShared {
+    state: std::sync::Mutex<(usize, usize, bool)>,
+    condvar: std::sync::Condvar,
+    target_paths: Vec<std::path::PathBuf>,
+}
+
+#[cfg(test)]
+impl AclGrantCheckpointShared {
+    fn registers(&self, path: &std::path::Path) -> bool {
+        self.target_paths
+            .iter()
+            .any(|target| crate::fsoverlap::path_spellings_equal(target, path))
+    }
+}
+
+#[cfg(test)]
+static ACL_GRANT_CHECKPOINT: std::sync::Mutex<Option<std::sync::Weak<AclGrantCheckpointShared>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+static ACL_GRANT_CHECKPOINT_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+impl AclGrantCheckpoint {
+    pub(crate) fn install(target_paths: &[std::path::PathBuf]) -> Self {
+        let serialization = ACL_GRANT_CHECKPOINT_SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let shared = std::sync::Arc::new(AclGrantCheckpointShared {
+            state: std::sync::Mutex::new((0, 0, false)),
+            condvar: std::sync::Condvar::new(),
+            target_paths: target_paths.to_vec(),
+        });
+        *ACL_GRANT_CHECKPOINT.lock().expect("ACL checkpoint state") =
+            Some(std::sync::Arc::downgrade(&shared));
+        Self {
+            shared,
+            _serialization: serialization,
+        }
+    }
+
+    pub(crate) fn wait_for_overlap(&self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            {
+                let state = self.shared.state.lock().expect("ACL checkpoint state");
+                if state.0 >= 2 && state.1 >= 1 {
+                    return true;
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    pub(crate) fn wait_for_lock_acquired(&self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            {
+                let state = self.shared.state.lock().expect("ACL checkpoint state");
+                if state.1 >= 1 {
+                    return true;
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    pub(crate) fn release(&self) {
+        let mut state = self.shared.state.lock().expect("ACL checkpoint state");
+        state.2 = true;
+        self.shared.condvar.notify_all();
+    }
+}
+
+#[cfg(test)]
+impl Drop for AclGrantCheckpoint {
+    fn drop(&mut self) {
+        self.release();
+        let mut installed = ACL_GRANT_CHECKPOINT.lock().expect("ACL checkpoint state");
+        if installed.as_ref().is_some_and(|slot| {
+            slot.upgrade()
+                .is_none_or(|shared| std::sync::Arc::ptr_eq(&shared, &self.shared))
+        }) {
+            *installed = None;
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn acl_grant_checkpoint_before_lock(path: &std::path::Path) {
+    let shared = ACL_GRANT_CHECKPOINT
+        .lock()
+        .expect("ACL checkpoint state")
+        .as_ref()
+        .and_then(std::sync::Weak::upgrade)
+        .filter(|shared| shared.registers(path));
+    if let Some(shared) = shared {
+        let mut state = shared.state.lock().expect("ACL checkpoint state");
+        state.0 += 1;
+        shared.condvar.notify_all();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn acl_grant_checkpoint_after_lock(path: &std::path::Path) {
+    let shared = ACL_GRANT_CHECKPOINT
+        .lock()
+        .expect("ACL checkpoint state")
+        .as_ref()
+        .and_then(std::sync::Weak::upgrade)
+        .filter(|shared| shared.registers(path));
+    if let Some(shared) = shared {
+        let mut state = shared.state.lock().expect("ACL checkpoint state");
+        state.1 += 1;
+        shared.condvar.notify_all();
+        while !state.2 {
+            state = shared.condvar.wait(state).expect("ACL checkpoint state");
+        }
+    }
+}
 
 pub(super) fn lock_acl_with_timeout(timeout_ms: u32) -> Result<AclObjectLock, String> {
     // Only the rights acquisition needs: SYNCHRONIZE for waiting and
@@ -470,24 +607,41 @@ pub(super) fn ordered_acl_copy(
     remove_sid: Option<PSID>,
     append_ace: Option<&[u8]>,
 ) -> Result<Vec<usize>, String> {
-    ordered_acl_copy_impl(existing, remove_sid, false, append_ace)
+    ordered_acl_copy_impl(existing, remove_sid, None, append_ace)
 }
 
-/// `inherited_only` restricts the removal filter to simple inherited copies:
-/// propagation rewrites supersede their own earlier copies but must never
-/// strip an explicit ACE — even one naming this profile's SID — because
-/// teardown's removal filter would no longer distinguish it from a copy it
-/// owns, and folding its rights into an inherited ACE would silently change
-/// where those rights apply.
+/// `inherited_scope` restricts the removal filter to simple inherited copies
+/// whose inheritance scope matches the replacement being written: propagation
+/// rewrites supersede only earlier copies whose rights were folded into the
+/// replacement. Explicit ACEs — even one naming this profile's SID — and
+/// inherited ACEs with a narrower or different scope are preserved because
+/// removing them would silently change where their rights apply.
 pub(super) fn ordered_acl_copy_inherited_only(
     existing: *mut ACL,
     remove_sid: Option<PSID>,
     append_ace: Option<&[u8]>,
+    is_dir: bool,
 ) -> Result<Vec<usize>, String> {
-    ordered_acl_copy_impl(existing, remove_sid, true, append_ace)
+    ordered_acl_copy_impl(existing, remove_sid, Some(is_dir), append_ace)
 }
 
 const INHERITED_ACE_FLAG: u8 = 0x10;
+
+pub(super) fn ace_has_required_inheritance(flags: u8, is_dir: bool) -> bool {
+    let inherited = flags & INHERITED_ACE_FLAG != 0;
+    let effective_on_object = flags & windows::Win32::Security::INHERIT_ONLY_ACE.0 as u8 == 0;
+    let directory_inheritance = !is_dir
+        || flags
+            & (windows::Win32::Security::OBJECT_INHERIT_ACE
+                | windows::Win32::Security::CONTAINER_INHERIT_ACE)
+                .0 as u8
+            == (windows::Win32::Security::OBJECT_INHERIT_ACE
+                | windows::Win32::Security::CONTAINER_INHERIT_ACE)
+                .0 as u8;
+    let propagates_through_children =
+        flags & windows::Win32::Security::NO_PROPAGATE_INHERIT_ACE.0 as u8 == 0;
+    inherited && effective_on_object && directory_inheritance && propagates_through_children
+}
 
 fn file_mapped_access_mask(mask: u32) -> u32 {
     use windows::Win32::Storage::FileSystem::{
@@ -513,7 +667,7 @@ fn file_mapped_access_mask(mask: u32) -> u32 {
 fn ordered_acl_copy_impl(
     existing: *mut ACL,
     remove_sid: Option<PSID>,
-    inherited_only: bool,
+    inherited_scope: Option<bool>,
     append_ace: Option<&[u8]>,
 ) -> Result<Vec<usize>, String> {
     // Safety: `existing` is the object's stored DACL, kept alive by the
@@ -551,8 +705,10 @@ fn ordered_acl_copy_impl(
                 .expect("a nonzero ACE count implies a validated ACL")
                 .ace(index)?;
             if remove_sid.is_some_and(|sid| ace_names_sid(ace, sid))
-                && (!inherited_only
-                    || (*(ace.as_ptr() as *const ACE_HEADER)).AceFlags & INHERITED_ACE_FLAG != 0)
+                && inherited_scope.is_none_or(|is_dir| {
+                    let flags = (*(ace.as_ptr() as *const ACE_HEADER)).AceFlags;
+                    ace_has_required_inheritance(flags, is_dir)
+                })
             {
                 continue;
             }
@@ -633,8 +789,10 @@ fn ordered_acl_copy_impl(
                 .expect("a nonzero ACE count implies a validated ACL")
                 .ace(index)?;
             if remove_sid.is_some_and(|sid| ace_names_sid(ace, sid))
-                && (!inherited_only
-                    || (*(ace.as_ptr() as *const ACE_HEADER)).AceFlags & INHERITED_ACE_FLAG != 0)
+                && inherited_scope.is_none_or(|is_dir| {
+                    let flags = (*(ace.as_ptr() as *const ACE_HEADER)).AceFlags;
+                    ace_has_required_inheritance(flags, is_dir)
+                })
             {
                 continue;
             }

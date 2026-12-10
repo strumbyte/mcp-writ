@@ -735,6 +735,248 @@ fn test_unix_path_optin_abi_floor() {
 }
 
 #[test]
+fn test_recursive_deny_glob_intersection_uses_the_recursive_grant_root() {
+    let denies = ["/a/**/private".to_string()];
+    assert!(deny_intersects_recursive_grant(
+        denies.iter(),
+        &[RecursiveGrantSpelling::Policy("/a/b")]
+    ));
+    assert!(!deny_intersects_recursive_grant(
+        denies.iter(),
+        &[RecursiveGrantSpelling::Policy("/other/b")]
+    ));
+}
+
+#[test]
+#[cfg(unix)]
+fn test_ruleset_skips_recursive_deny_glob_intersecting_allow() {
+    let dir = tempfile::tempdir().unwrap();
+    let allowed_parent = dir.path().join("a");
+    let allow = allowed_parent.join("b");
+    std::fs::create_dir_all(&allow).unwrap();
+    let mut policy = crate::policy::Policy::default();
+    policy
+        .fs
+        .read_only
+        .push(allow.to_string_lossy().to_string());
+    policy
+        .fs
+        .denied_paths
+        .push(format!("{}/**/private", allowed_parent.to_string_lossy()));
+    let build = create_landlock_ruleset(&policy).unwrap();
+    let spelling = allow.to_string_lossy().to_string();
+    let grant = build
+        .grants
+        .iter()
+        .find(|g| matches!(&g.subject, GrantSubject::FsPath { path, .. } if path == &spelling))
+        .expect("grant record for the intersected allow");
+    assert_eq!(grant.state, ControlState::Skipped);
+    assert!(
+        grant
+            .reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("denied descendant"),
+        "{grant:?}"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn test_ruleset_skips_file_allow_covered_by_resolved_deny_glob() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let real = root.join("real");
+    let nested = real.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    let denied_file = nested.join("private");
+    let allowed_file = nested.join("public");
+    std::fs::write(&denied_file, b"private").unwrap();
+    std::fs::write(&allowed_file, b"public").unwrap();
+    let alias = root.join("alias");
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+
+    let mut policy = crate::policy::Policy::default();
+    policy
+        .fs
+        .read_only
+        .push(denied_file.to_string_lossy().to_string());
+    policy
+        .fs
+        .read_only
+        .push(allowed_file.to_string_lossy().to_string());
+    policy
+        .fs
+        .denied_paths
+        .push(format!("{}/**/private", alias.to_string_lossy()));
+
+    let assert_states = |build: &LandlockBuild| {
+        let grant = |path: &std::path::Path| {
+            let spelling = path.to_string_lossy().to_string();
+            build
+                .grants
+                .iter()
+                .find(
+                    |g| matches!(&g.subject, GrantSubject::FsPath { path, .. } if path == &spelling),
+                )
+                .expect("grant record for file allow")
+        };
+        assert_eq!(grant(&denied_file).state, ControlState::Skipped);
+        assert_eq!(grant(&allowed_file).state, ControlState::Planned);
+    };
+    let build = create_landlock_ruleset(&policy).unwrap();
+    assert_states(&build);
+
+    let mut scopes = crate::warden::DiscoveryGrants::default();
+    scopes.files.insert(denied_file.clone());
+    scopes.files.insert(allowed_file.clone());
+    let build = create_landlock_ruleset_for_launch(&policy, Some(&scopes)).unwrap();
+    assert_states(&build);
+}
+
+#[test]
+#[cfg(unix)]
+fn test_ruleset_resolved_deny_glob_covers_scanned_file_named_star() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let real = root.join("real");
+    let nested = real.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    let denied_file = nested.join("*");
+    let allowed_file = real.join("public");
+    std::fs::write(&denied_file, b"private").unwrap();
+    std::fs::write(&allowed_file, b"public").unwrap();
+    let alias = root.join("alias");
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+
+    let mut policy = crate::policy::Policy::default();
+    policy
+        .fs
+        .read_only
+        .push(denied_file.to_string_lossy().to_string());
+    policy
+        .fs
+        .read_only
+        .push(allowed_file.to_string_lossy().to_string());
+    policy
+        .fs
+        .denied_paths
+        .push(format!("{}/*/*", alias.to_string_lossy()));
+
+    let mut scopes = crate::warden::DiscoveryGrants::default();
+    scopes.files.insert(denied_file.clone());
+    scopes.files.insert(allowed_file.clone());
+    let build = create_landlock_ruleset_for_launch(&policy, Some(&scopes)).unwrap();
+    let grant = |path: &std::path::Path| {
+        let spelling = path.to_string_lossy().to_string();
+        build
+            .grants
+            .iter()
+            .find(|g| matches!(&g.subject, GrantSubject::FsPath { path, .. } if path == &spelling))
+            .expect("grant record for file allow")
+    };
+    assert_eq!(grant(&denied_file).state, ControlState::Skipped);
+    assert_eq!(grant(&allowed_file).state, ControlState::Planned);
+}
+
+#[test]
+#[cfg(unix)]
+fn test_resolved_literal_deny_prefix_star_stays_literal_for_file_grants() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let literal_star = root.join("*");
+    let sibling = root.join("sibling");
+    std::fs::create_dir(&literal_star).unwrap();
+    std::fs::create_dir(&sibling).unwrap();
+    let link = root.join("link");
+    std::os::unix::fs::symlink(&literal_star, &link).unwrap();
+    let matched = literal_star.join("private").to_string_lossy().into_owned();
+    let other = sibling.join("private").to_string_lossy().into_owned();
+    let denies = [format!("{}/private", link.display())];
+    assert!(deny_covers_open_file_grant(denies.iter(), &matched));
+    assert!(!deny_covers_open_file_grant(denies.iter(), &other));
+}
+
+#[test]
+#[cfg(unix)]
+fn test_resolved_deny_prefix_star_stays_literal_before_wildcard_suffix() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let literal_star = root.join("*");
+    let sibling = root.join("sibling");
+    std::fs::create_dir_all(literal_star.join("nested")).unwrap();
+    std::fs::create_dir_all(sibling.join("nested")).unwrap();
+    let link = root.join("link");
+    std::os::unix::fs::symlink(&literal_star, &link).unwrap();
+    let matched = literal_star
+        .join("nested")
+        .join("private")
+        .to_string_lossy()
+        .into_owned();
+    let other = sibling
+        .join("nested")
+        .join("private")
+        .to_string_lossy()
+        .into_owned();
+    let denies = [format!("{}/*/private", link.display())];
+    assert!(deny_covers_open_file_grant(denies.iter(), &matched));
+    assert!(!deny_covers_open_file_grant(denies.iter(), &other));
+}
+
+#[test]
+#[cfg(unix)]
+fn test_ruleset_resolved_deny_suffix_dotdot_climbs_resolved_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let real = root.join("real");
+    let deep = real.join("deep");
+    std::fs::create_dir_all(&deep).unwrap();
+    let denied_file = real.join("secret");
+    let allowed_file = deep.join("public");
+    std::fs::write(&denied_file, b"private").unwrap();
+    std::fs::write(&allowed_file, b"public").unwrap();
+    let alias = root.join("alias");
+    std::os::unix::fs::symlink(&deep, &alias).unwrap();
+
+    let mut policy = crate::policy::Policy::default();
+    policy
+        .fs
+        .read_only
+        .push(denied_file.to_string_lossy().to_string());
+    policy
+        .fs
+        .read_only
+        .push(allowed_file.to_string_lossy().to_string());
+    policy
+        .fs
+        .denied_paths
+        .push(format!("{}/*/../../secret", alias.to_string_lossy()));
+
+    let assert_states = |build: &LandlockBuild| {
+        let grant = |path: &std::path::Path| {
+            let spelling = path.to_string_lossy().to_string();
+            build
+                .grants
+                .iter()
+                .find(
+                    |g| matches!(&g.subject, GrantSubject::FsPath { path, .. } if path == &spelling),
+                )
+                .expect("grant record for file allow")
+        };
+        assert_eq!(grant(&denied_file).state, ControlState::Skipped);
+        assert_eq!(grant(&allowed_file).state, ControlState::Planned);
+    };
+    let build = create_landlock_ruleset(&policy).unwrap();
+    assert_states(&build);
+
+    let mut scopes = crate::warden::DiscoveryGrants::default();
+    scopes.files.insert(denied_file.clone());
+    scopes.files.insert(allowed_file.clone());
+    let build = create_landlock_ruleset_for_launch(&policy, Some(&scopes)).unwrap();
+    assert_states(&build);
+}
+
+#[test]
 #[cfg(unix)]
 fn test_ruleset_skips_deny_covered_allow() {
     // F86 end-to-end: the grant record reports the covered allow as

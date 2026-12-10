@@ -385,7 +385,18 @@ fn create_landlock_ruleset_inner(
                     .denied_paths
                     .iter()
                     .any(|d| resolved_covers(&spelling, d))
+                || deny_intersects_recursive_grant(
+                    policy.fs.denied_paths.iter(),
+                    &[RecursiveGrantSpelling::Literal(spelling.as_ref())],
+                )
             {
+                grants.push(fs_grant(
+                    &spelling,
+                    FsAccess::Traverse,
+                    GrantOrigin::Runtime,
+                    ControlState::Skipped,
+                    Some(RECURSIVE_DENY_REASON.to_string()),
+                ));
                 continue;
             }
             let fd = open_discovery_object(dir, true, None)?;
@@ -423,18 +434,18 @@ fn create_landlock_ruleset_inner(
                 .map(|p| (p, FsAccess::Execute, "executable")),
         )
     {
-        if deny_covers_grant(policy.fs.denied_paths.iter(), path) {
-            grants.push(fs_grant(
-                path,
-                access,
-                GrantOrigin::Policy,
-                ControlState::Skipped,
-                Some("denied by a policy deny rule".to_string()),
-            ));
-            continue;
-        }
         let literal = std::path::Path::new(path);
         if discovery.is_some_and(|scopes| scopes.files.contains(literal)) {
+            if deny_covers_open_file_grant(policy.fs.denied_paths.iter(), path) {
+                grants.push(fs_grant(
+                    path,
+                    access,
+                    GrantOrigin::Policy,
+                    ControlState::Skipped,
+                    Some(RECURSIVE_DENY_REASON.to_string()),
+                ));
+                continue;
+            }
             let fd = open_discovery_object(literal, false, None)?;
             ruleset = ruleset
                 .add_rule(PathBeneath::new(
@@ -456,7 +467,30 @@ fn create_landlock_ruleset_inner(
             ));
             continue;
         }
+        if deny_covers_grant(policy.fs.denied_paths.iter(), path) {
+            grants.push(fs_grant(
+                path,
+                access,
+                GrantOrigin::Policy,
+                ControlState::Skipped,
+                Some("denied by a policy deny rule".to_string()),
+            ));
+            continue;
+        }
         if discovery.is_some_and(|scopes| scopes.collapsed.contains(literal)) {
+            if deny_intersects_recursive_grant(
+                policy.fs.denied_paths.iter(),
+                &[RecursiveGrantSpelling::Policy(path.as_str())],
+            ) {
+                grants.push(fs_grant(
+                    path,
+                    access,
+                    GrantOrigin::Policy,
+                    ControlState::Skipped,
+                    Some(RECURSIVE_DENY_REASON.to_string()),
+                ));
+                continue;
+            }
             let Some(expected) =
                 discovery.and_then(|scopes| scopes.collapsed_identities.get(literal).copied())
             else {
@@ -485,6 +519,21 @@ fn create_landlock_ruleset_inner(
         }
         match open_landlock_path(path) {
             Ok((fd, resolved)) => {
+                if deny_intersects_open_recursive_grant(
+                    policy.fs.denied_paths.iter(),
+                    path,
+                    &fd,
+                    &resolved,
+                ) {
+                    grants.push(fs_grant(
+                        path,
+                        access,
+                        GrantOrigin::Policy,
+                        ControlState::Skipped,
+                        Some(RECURSIVE_DENY_REASON.to_string()),
+                    ));
+                    continue;
+                }
                 ruleset = ruleset
                     .add_rule(path_beneath(fd, read_access))
                     .map_err(|e| {
@@ -528,6 +577,21 @@ fn create_landlock_ruleset_inner(
         }
         match open_landlock_path(path) {
             Ok((fd, resolved)) => {
+                if deny_intersects_open_recursive_grant(
+                    policy.fs.denied_paths.iter(),
+                    path,
+                    &fd,
+                    &resolved,
+                ) {
+                    grants.push(fs_grant(
+                        path,
+                        FsAccess::ReadWrite,
+                        GrantOrigin::Policy,
+                        ControlState::Skipped,
+                        Some(RECURSIVE_DENY_REASON.to_string()),
+                    ));
+                    continue;
+                }
                 ruleset = ruleset
                     .add_rule(path_beneath(fd, read_write_access))
                     .map_err(|e| {
@@ -600,6 +664,21 @@ fn create_landlock_ruleset_inner(
                 }
                 match open_landlock_path(path) {
                     Ok((fd, resolved)) => {
+                        if deny_intersects_open_recursive_grant(
+                            fs.denied_paths.iter().chain(policy.fs.denied_paths.iter()),
+                            path,
+                            &fd,
+                            &resolved,
+                        ) {
+                            grants.push(fs_grant(
+                                path,
+                                FsAccess::Read,
+                                tool_origin(),
+                                ControlState::Skipped,
+                                Some(RECURSIVE_DENY_REASON.to_string()),
+                            ));
+                            continue;
+                        }
                         ruleset = ruleset
                             .add_rule(path_beneath(fd, read_access))
                             .map_err(|e| {
@@ -652,6 +731,21 @@ fn create_landlock_ruleset_inner(
                 }
                 match open_landlock_path(path) {
                     Ok((fd, resolved)) => {
+                        if deny_intersects_open_recursive_grant(
+                            fs.denied_paths.iter().chain(policy.fs.denied_paths.iter()),
+                            path,
+                            &fd,
+                            &resolved,
+                        ) {
+                            grants.push(fs_grant(
+                                path,
+                                FsAccess::ReadWrite,
+                                tool_origin(),
+                                ControlState::Skipped,
+                                Some(RECURSIVE_DENY_REASON.to_string()),
+                            ));
+                            continue;
+                        }
                         ruleset = ruleset
                             .add_rule(path_beneath(fd, read_write_access))
                             .map_err(|e| {
@@ -709,6 +803,21 @@ fn create_landlock_ruleset_inner(
                 }
                 match open_landlock_path(path) {
                     Ok((fd, resolved)) => {
+                        if deny_intersects_open_recursive_grant(
+                            fs.denied_paths.iter().chain(policy.fs.denied_paths.iter()),
+                            path,
+                            &fd,
+                            &resolved,
+                        ) {
+                            grants.push(fs_grant(
+                                path,
+                                FsAccess::Read,
+                                tool_origin(),
+                                ControlState::Skipped,
+                                Some(RECURSIVE_DENY_REASON.to_string()),
+                            ));
+                            continue;
+                        }
                         ruleset = ruleset
                             .add_rule(path_beneath(fd, read_access))
                             .map_err(|e| {
@@ -1359,6 +1468,97 @@ fn resolved_covers(deny: &str, allow: &str) -> bool {
         return false;
     };
     crate::fsoverlap::path_covers(&d, &a)
+}
+
+const RECURSIVE_DENY_REASON: &str = "overlaps an fs.denied_paths entry at or beneath the recursive grant — additive Landlock rules cannot carve out the denied descendant";
+
+enum RecursiveGrantSpelling<'a> {
+    Policy(&'a str),
+    Literal(&'a str),
+}
+
+fn deny_intersects_recursive_grant<'a>(
+    mut denies: impl Iterator<Item = &'a String>,
+    grant_spellings: &[RecursiveGrantSpelling<'_>],
+) -> bool {
+    denies.any(|deny| {
+        deny_spellings(deny).iter().any(|deny| {
+            grant_spellings.iter().any(|grant| match grant {
+                RecursiveGrantSpelling::Policy(grant) => {
+                    crate::policy::validator::deny_pattern_intersects_recursive_grant(deny, grant)
+                }
+                RecursiveGrantSpelling::Literal(grant) => {
+                    crate::policy::validator::deny_pattern_intersects_literal_recursive_grant(
+                        deny, grant,
+                    )
+                }
+            })
+        })
+    })
+}
+
+fn deny_spellings(deny: &str) -> Vec<String> {
+    let mut spellings = vec![deny.to_owned()];
+    if let Some(resolved) = resolve_deny_pattern_spelling(deny)
+        && resolved != deny
+    {
+        spellings.push(resolved);
+    }
+    spellings
+}
+
+fn deny_covers_open_file_grant<'a>(
+    mut denies: impl Iterator<Item = &'a String>,
+    resolved: &str,
+) -> bool {
+    denies.any(|deny| {
+        crate::policy::validator::deny_pattern_covers(deny, resolved)
+            || resolved_deny_covers_open_file_grant(deny, resolved)
+    })
+}
+
+fn resolved_deny_covers_open_file_grant(deny: &str, resolved: &str) -> bool {
+    let Some(parts) = crate::fsoverlap::resolve_deny_pattern_parts(deny) else {
+        return false;
+    };
+    let literal_prefix = parts.literal_prefix.to_string_lossy();
+    crate::policy::validator::deny_pattern_with_literal_prefix_covers(
+        literal_prefix.as_ref(),
+        parts.wildcard_suffix.as_deref(),
+        resolved,
+    )
+}
+
+/// Resolve the literal prefix of a deny pattern while preserving its
+/// wildcard suffix. `/work/link/*/private` therefore still intersects a
+/// recursive grant on `/work/data` when `link` resolves to `data`.
+fn resolve_deny_pattern_spelling(deny: &str) -> Option<String> {
+    crate::fsoverlap::resolve_deny_pattern_spelling(deny)
+        .map(|path| path.to_string_lossy().into_owned())
+}
+
+/// Whether the object opened for a rule overlaps any deny. Directory grants
+/// use subtree intersection on both the operator's glob-reduced spelling and
+/// the resolved object path; a non-directory grant is suppressed when a deny
+/// covers the resolved object itself.
+fn deny_intersects_open_recursive_grant<'a>(
+    denies: impl Iterator<Item = &'a String>,
+    spelling: &str,
+    fd: &PathFd,
+    resolved: &std::path::Path,
+) -> bool {
+    let resolved = resolved.to_string_lossy();
+    if fd_is_non_dir(fd) {
+        return deny_covers_open_file_grant(denies, resolved.as_ref());
+    }
+    let lexical = landlock_base_path(spelling).unwrap_or(spelling);
+    deny_intersects_recursive_grant(
+        denies,
+        &[
+            RecursiveGrantSpelling::Policy(lexical),
+            RecursiveGrantSpelling::Literal(resolved.as_ref()),
+        ],
+    )
 }
 
 /// Open the object a grant spelling names. The base is resolved to the

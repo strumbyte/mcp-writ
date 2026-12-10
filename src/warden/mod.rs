@@ -64,6 +64,18 @@ pub struct DiscoveryGrants {
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub(crate) collapsed_identities:
         std::collections::HashMap<PathBuf, crate::fspriv::FileIdentity>,
+    /// Scan-time identities of exact files, including exact entries later
+    /// replaced by a collapsed root. Windows compares these before writing
+    /// an object-local ACE so a same-path replacement cannot inherit the
+    /// scan's evidence.
+    #[cfg(windows)]
+    pub(crate) file_identities: std::collections::HashMap<PathBuf, crate::fspriv::FileIdentity>,
+    /// Scan-time identities of directory-listing entries, including entries
+    /// retained for a collapsed root's exact fallback. Windows applies the
+    /// same replacement check to those exact directories as to exact files.
+    #[cfg(windows)]
+    pub(crate) directory_identities:
+        std::collections::HashMap<PathBuf, crate::fspriv::FileIdentity>,
 }
 
 /// Options for child spawn. `run` builds them from the policy's

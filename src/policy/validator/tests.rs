@@ -779,7 +779,7 @@ fn test_psec_target_rejects_inexpressible_fs_paths_at_load() {
         "\\\\?\\C:\\data".to_string(),
         "\\\\?\\UNC\\server\\share".to_string(),
     ];
-    policy.fs.denied_paths = vec!["\\\\server\\share\\dir".to_string()];
+    policy.fs.denied_paths = vec!["\\\\server\\othershare\\dir".to_string()];
     validate_policy_for_target(&policy, &psec_target())
         .expect("absolute and verbatim fs spellings are expressible");
 
@@ -1204,6 +1204,228 @@ fn test_partial_component_wildcard_is_literal() {
         TargetOs::Linux
     ));
     assert!(paths::covers_or_same_for("/a", "/a/b", TargetOs::Linux));
+}
+
+#[test]
+fn test_windows_verbatim_prefix_aliases_only_safe_ordinary_paths() {
+    let windows = TargetOs::Windows;
+    assert!(paths::covers_or_same_for(
+        r"C:\tmp",
+        r"\\?\C:\tmp\child",
+        windows
+    ));
+    assert!(paths::covers_or_same_for(
+        r"\\?\C:\tmp",
+        r"C:\tmp\child",
+        windows
+    ));
+    assert!(paths::covers_or_same_for(
+        r"\\server\share",
+        r"\\?\UNC\server\share\child",
+        windows
+    ));
+    assert!(!paths::covers_or_same_for(
+        r"C:\tmp",
+        r"\\?\C:\tmp\child.\grandchild",
+        windows
+    ));
+    assert!(!paths::covers_or_same_for(
+        r"C:\tmp",
+        r"\\?\C:\tmp\NUL\child",
+        windows
+    ));
+}
+
+#[test]
+fn test_windows_unsupported_verbatim_prefix_does_not_slice_non_ascii_boundary() {
+    let unsupported = "\\\\?\\éx";
+    assert_eq!(
+        paths::normalize_fs_pattern_for(unsupported, TargetOs::Windows),
+        "/?/éx"
+    );
+}
+
+#[test]
+fn test_interior_double_star_does_not_erase_required_suffix() {
+    let windows = TargetOs::Windows;
+    assert!(paths::covers_or_same_for(
+        r"C:\work\**\private",
+        r"C:\work\pkg\private",
+        windows
+    ));
+    assert!(paths::covers_or_same_for(
+        r"C:\work\**\private",
+        r"C:\work\private",
+        windows
+    ));
+    assert!(!paths::covers_or_same_for(
+        r"C:\work\**\private",
+        r"C:\work\public.txt",
+        windows
+    ));
+}
+
+#[test]
+fn test_recursive_grant_glob_intersection_uses_whole_components() {
+    use crate::policy::validator::paths::deny_pattern_intersects_recursive_grant_for as intersects;
+    let linux = TargetOs::Linux;
+    assert!(intersects("/root/*/private", "/root/pkg", linux));
+    assert!(intersects("/root/*/private", "/root", linux));
+    assert!(intersects("/root/*", "/root/pkg/docs", linux));
+    assert!(intersects("/root/pkg/private", "/root/pkg", linux));
+    assert!(intersects("/root/**/private", "/root/pkg", linux));
+    assert!(intersects(
+        r"C:\work\**\private",
+        r"C:\work\pkg",
+        TargetOs::Windows
+    ));
+    assert!(intersects("/root", "/root/pkg", linux));
+    assert!(!intersects("/root/*/private", "/root/pkg/docs", linux));
+    assert!(!intersects("/root/*/private", "/other/pkg", linux));
+    assert!(!intersects("/root/other/*/private", "/root/pkg", linux));
+    assert!(!intersects("/root/pkg*/private", "/root/pkg", linux));
+    assert!(intersects("/root/pkg*/private", "/root/pkg*", linux));
+}
+
+#[test]
+fn test_recursive_grant_root_star_components_are_literal() {
+    let linux = TargetOs::Linux;
+    assert!(!paths::covers_or_same_for(
+        "/work/*",
+        "/work/other/private",
+        linux
+    ));
+    assert!(paths::covers_or_same_for(
+        "/workspace/**",
+        "/workspace/private",
+        linux
+    ));
+    assert!(paths::deny_pattern_intersects_recursive_grant_for(
+        "/work/*/private",
+        "/work",
+        linux
+    ));
+}
+
+#[test]
+fn test_root_deny_pattern_covers_absolute_allows() {
+    let linux = TargetOs::Linux;
+    assert!(paths::path_covers("/", "/data/report", linux));
+    assert!(paths::path_covers("/.", "/data/report", linux));
+    assert!(paths::path_covers("/", "/", linux));
+    assert!(!paths::path_covers("", "/data/report", linux));
+}
+
+#[test]
+fn test_literal_recursive_grant_preserves_terminal_star_directory() {
+    let linux = TargetOs::Linux;
+    assert!(!paths::deny_pattern_intersects_literal_recursive_grant_for(
+        "/real/private",
+        "/real/**",
+        linux
+    ));
+    assert!(paths::deny_pattern_intersects_literal_recursive_grant_for(
+        "/real/**/private",
+        "/real/**",
+        linux
+    ));
+}
+
+#[test]
+fn test_linux_overlap_uses_landlock_single_star_root_reduction() {
+    let mut policy = default_policy();
+    policy.fs.executable = vec!["/work/bin".to_string()];
+    policy.fs.read_write = vec!["/work/*".to_string()];
+    let err = validate_policy_for_target(&policy, &target_with_os(TargetOs::Linux))
+        .expect_err("Landlock opens /work/* as a recursive /work grant");
+    assert!(err.to_string().contains("drop-and-run"), "got: {err}");
+}
+
+#[test]
+fn test_fixed_literal_prefix_must_match_before_wildcard_tail() {
+    let linux = TargetOs::Linux;
+    assert!(!paths::path_covers(
+        "/work/required/*/tail",
+        "/work/other/x/tail",
+        linux
+    ));
+    assert!(paths::path_covers(
+        "/work/required/*/tail",
+        "/work/required/x/tail/child",
+        linux
+    ));
+}
+
+#[test]
+fn test_resolved_literal_prefix_suffix_dotdot_climbs_resolved_components() {
+    let linux = TargetOs::Linux;
+    assert!(paths::deny_pattern_with_literal_prefix_covers_for(
+        "/real/deep",
+        Some("*/../../secret"),
+        "/real/secret",
+        linux
+    ));
+    assert!(paths::deny_pattern_with_literal_prefix_covers_for(
+        "/real/deep",
+        Some("*/../../secret"),
+        "/real/secret/child",
+        linux
+    ));
+    assert!(!paths::deny_pattern_with_literal_prefix_covers_for(
+        "/real/deep",
+        Some("*/../../secret"),
+        "/real/deep/secret",
+        linux
+    ));
+    assert!(paths::deny_pattern_with_literal_prefix_covers_for(
+        "/real/deep",
+        Some("*/../secret"),
+        "/real/deep/secret",
+        linux
+    ));
+}
+
+#[test]
+fn test_resolved_literal_prefix_star_stays_literal_in_suffix_matching() {
+    let linux = TargetOs::Linux;
+    assert!(paths::deny_pattern_with_literal_prefix_covers_for(
+        "/real/*",
+        Some("*/private"),
+        "/real/*/nested/private",
+        linux
+    ));
+    assert!(!paths::deny_pattern_with_literal_prefix_covers_for(
+        "/real/*",
+        Some("*/private"),
+        "/real/sibling/nested/private",
+        linux
+    ));
+}
+
+#[test]
+fn test_windows_verbatim_superscript_device_names_stay_verbatim() {
+    let windows = TargetOs::Windows;
+    for name in ["COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³"] {
+        assert!(!paths::covers_or_same_for(
+            r"C:\tmp",
+            &format!(r"\\?\C:\tmp\{name}.txt\child"),
+            windows
+        ));
+    }
+}
+
+#[test]
+fn test_path_covering_long_component_sequences_uses_bounded_stack() {
+    let mut deep = String::from("/a");
+    for _ in 0..8192 {
+        deep.push_str("/x");
+    }
+    assert!(paths::path_covers("/a/**", &deep, TargetOs::Linux));
+    assert!(!paths::path_covers(
+        "/a/*/*/private",
+        &deep,
+        TargetOs::Linux
+    ));
 }
 
 // --- args_schema load-time scan (PR-21) ---

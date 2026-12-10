@@ -17,7 +17,9 @@ use crate::enforcement::{ControlState, FsAccess, GrantOrigin, GrantSubject, Proc
 use crate::error::{SandboxStage, WardenError};
 use crate::execution::TargetOs;
 use crate::policy::Policy;
-use crate::policy::validator::covers_or_same_for;
+use crate::policy::validator::{
+    covers_or_same_for, deny_pattern_covers, deny_pattern_intersects_recursive_grant_for,
+};
 use crate::warden::SpawnOptions;
 use crate::warden::env::DYLD_FALLBACK_DIRS;
 
@@ -1144,7 +1146,7 @@ pub(super) fn sbpl_profile_for_spawn(
         } else {
             canonical_grant_path(path)
         };
-        reject_denied_grant(path, &canon, &denied_canon)?;
+        reject_denied_grant(path, &canon, &denied_canon, !exact)?;
         let escaped = escape_sbpl_path(&canon)?;
         let map = if exact {
             map_dirs.values().any(|d| Path::new(&canon).starts_with(d))
@@ -1322,7 +1324,7 @@ pub(super) fn sbpl_profile_for_spawn(
     // --- Policy: read-write paths ---
     for path in &policy.fs.read_write {
         let canon = canonical_grant_path(path);
-        reject_denied_grant(path, &canon, &denied_canon)?;
+        reject_denied_grant(path, &canon, &denied_canon, true)?;
         let escaped = escape_sbpl_path(&canon)?;
         p.push_str(&sbpl_read_write_subpath_rule(&escaped));
         let reason = (canon != *path).then(|| format!("canonicalized from {path}"));
@@ -1343,7 +1345,7 @@ pub(super) fn sbpl_profile_for_spawn(
     // writable-never-executable invariant cannot be escaped by policy.
     for path in &policy.fs.executable {
         let canon = canonical_grant_path(path);
-        reject_denied_grant(path, &canon, &denied_canon)?;
+        reject_denied_grant(path, &canon, &denied_canon, true)?;
         reject_exec_in_writable(path, &canon, &writable_canon, &mut writable_carves)?;
         let escaped = escape_sbpl_path(&canon)?;
         p.push_str(&sbpl_exec_read_rule(&escaped, &[]));
@@ -1365,7 +1367,7 @@ pub(super) fn sbpl_profile_for_spawn(
     //     no write — the child can never turn one into a drop-and-run
     //     channel, matching the private-TMPDIR posture.
     for (staged, canon) in map_dirs {
-        reject_denied_grant(&staged, &canon, &denied_canon)?;
+        reject_denied_grant(&staged, &canon, &denied_canon, true)?;
         reject_exec_in_writable(&staged, &canon, &writable_canon, &mut writable_carves)?;
         // Runtime-derived code roots can overlap a carved payload. Keep the
         // original mapping permission on its listed files only.
@@ -1823,11 +1825,15 @@ fn reject_denied_grant(
     spelled: &str,
     canon: &str,
     denied_canon: &[String],
+    subtree_grant: bool,
 ) -> Result<(), WardenError> {
     for denied in denied_canon {
-        if covers_or_same_for(canon, denied, TargetOs::MacOs)
-            || covers_or_same_for(denied, canon, TargetOs::MacOs)
-        {
+        let overlaps = if subtree_grant {
+            deny_pattern_intersects_recursive_grant_for(denied, canon, TargetOs::MacOs)
+        } else {
+            deny_pattern_covers(denied, canon)
+        };
+        if overlaps {
             return Err(WardenError::sandbox_setup(
                 SandboxStage::Policy,
                 format!(

@@ -14,16 +14,6 @@ fn test_warden_new_with_default_policy() {
     assert_eq!(warden.policy().version, 1);
 }
 
-#[cfg(not(target_os = "linux"))]
-#[test]
-#[allow(deprecated)]
-fn test_apply_sandbox_noop_on_non_linux() {
-    // apply_sandbox is a deprecated no-op on every platform.
-    let policy = default_policy();
-    let warden = Warden::new(policy);
-    assert!(warden.apply_sandbox().is_ok());
-}
-
 #[test]
 #[allow(deprecated)]
 fn test_apply_sandbox_is_noop() {

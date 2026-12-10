@@ -8,7 +8,13 @@ use super::super::plan::merge_scanned_directory_identities;
 use super::super::scan::CarvedTree;
 
 fn identity(index: u64) -> crate::fspriv::FileIdentity {
-    crate::fspriv::FileIdentity { device: 7, index }
+    crate::fspriv::FileIdentity {
+        device: 7,
+        #[cfg(windows)]
+        index: index.into(),
+        #[cfg(not(windows))]
+        index,
+    }
 }
 
 #[test]
@@ -33,6 +39,18 @@ fn overlapping_scan_identities_must_agree() {
         "unexpected error: {err}"
     );
     assert_eq!(merged.get(&directory), Some(&first));
+}
+
+#[cfg(windows)]
+#[test]
+fn overlapping_scan_object_types_conflict() {
+    let path = PathBuf::from("scan-object");
+    let files = [(path.clone(), identity(20))].into_iter().collect();
+    let directories = [(path.clone(), identity(20))].into_iter().collect();
+    assert_eq!(
+        super::super::plan::scanned_object_type_conflict(&files, &directories),
+        Some(path)
+    );
 }
 
 #[test]

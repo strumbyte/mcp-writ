@@ -68,7 +68,7 @@
 
 | 群 | 既存targetと追加する検査 | 必要環境 |
 |---|---|---|
-| T-BASE | `cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、fuzz packageの`cargo clippy`、`cargo test --locked --lib --bins --features fuzzing`、`module_layering`、`docs_check`、`capability_matrix`、`manifest_fixtures`、警告をエラーとする`cargo doc --locked --no-deps`。[pr-checks.yml](../.github/workflows/pr-checks.yml)の検査を包含する | 変更対象OS。汎用処理は対応OSで確認 |
+| T-BASE | `cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、fuzz packageの`cargo clippy`、`cargo test --locked --lib --bins --features fuzzing`、`module_layering`、`docs_check`、`capability_matrix`、`manifest_fixtures`、`common_kdl`、警告をエラーとする`cargo doc --locked --no-deps`。[pr-checks.yml](../.github/workflows/pr-checks.yml)の検査を包含する | 変更対象OS。汎用処理は対応OSで確認 |
 | T-DOC | `cargo test --locked --test docs_check`。文字コード・リンク・anchorを確認 | 文書だけの変更でも実行 |
 | T-PROTOCOL | `mcp_wire_e2e`、`tool_enforcement_e2e`、`protocol_versions`、`manifest_fixtures`、checker・session・schemaのlib tests。ID／重複キー／MRTR／世代競合の差分試験を追加 | Linux・Windows・macOS、固定Python fixture |
 | T-POLICY | `kdl_policy_e2e`、`policy_check_e2e`、`manifest_fixtures`、policyのlib tests。KDL再出力・hash・binding・provenanceの差分 | 対応OS、必要なPython fixture |
@@ -108,7 +108,7 @@ cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo clippy --locked --all-targets --manifest-path fuzz/Cargo.toml -- -D warnings
 cargo test --locked --lib --bins --features fuzzing
-cargo test --locked --test module_layering --test docs_check --test capability_matrix --test manifest_fixtures
+cargo test --locked --test module_layering --test docs_check --test capability_matrix --test manifest_fixtures --test common_kdl
 ```
 
 T-BASEは[pr-checks.yml](../.github/workflows/pr-checks.yml)の検査を包含させる。fuzz packageは`default-members`外にあり、通常のclippyでは検査されない。fuzz façadeの単体テストは`fuzzing` featureを有効にしたときだけ登録される。PRゲートの構成を変えた場合は本節も合わせる。
@@ -705,18 +705,18 @@ rg -n -- '--test|--features|MCP_WRIT_REQUIRE_' .github/workflows
 
 **目的・依存:** RF-T00後に、固有の検査を失わず登録重複と意味の弱いassertionを整理する。schema部分はRF05bの前に完了する。完全重複の削除とschemaの判断は別コミットにする。
 
-**主な変更先:** [tests/common/kdl.rs](../tests/common/kdl.rs)、[tests/common/mod.rs](../tests/common/mod.rs)、[trajectory_cidr.rs](../src/auditor/checker/tests/trajectory_cidr.rs)、[warden/tests.rs](../src/warden/tests.rs)、[schema_validator/tests.rs](../src/auditor/schema_validator/tests.rs)、新規予定の`tests/common_kdl.rs`、関連workflowとtest matrix。
+**主な変更先:** [tests/common/kdl.rs](../tests/common/kdl.rs)、[tests/common/mod.rs](../tests/common/mod.rs)、[trajectory_cidr.rs](../src/auditor/checker/tests/trajectory_cidr.rs)、[warden/tests.rs](../src/warden/tests.rs)、[schema_validator/tests.rs](../src/auditor/schema_validator/tests.rs)、[tests/common_kdl.rs](../tests/common_kdl.rs)、関連workflowとtest matrix。
 
 **タスク**
 
-- [ ] common KDLの9ケースを、入力とassertionを変えず、新規予定の単独integration target `common_kdl`へ移す準備をする。対象は`block_open_finds_line_initial_node`、`block_open_rejects_name_inside_longer_identifier`、`block_open_rejects_mid_line_name`、`block_open_skips_comments_and_strings`、`block_open_allows_trivia_between_name_and_brace`、`block_open_requires_a_brace`、`block_open_from_offset_stays_in_enclosing_block`、`matching_brace_skips_braces_in_comments_and_strings`、`named_insert_pos_lands_on_closing_line`。
-- [ ] 新targetは既存helperを必要な範囲で取り込み、テストのために製品の公開APIを増やさない。既存helperの`#[cfg(test)] mod tests`を取り込んだまま別の9ケースを追加して、再び二重登録する構造にしない。
-- [ ] 新targetをCI・Platform tests・Linux testsの該当する明示列挙とtest matrixへ登録する。9ケースは現在`manifest_fixtures`経由で[pr-checks.yml](../.github/workflows/pr-checks.yml)のGuard-rail testsでも実行されている。同workflowへ`--test common_kdl`を追加し、冒頭のCoverage記述も更新する。PRゲートから外す場合は、その判断と根拠を保証対応表に記録する。新targetの9ケースを実行してから共通helper内の旧テストmoduleを除去し、helperの関数本体は変えない。
-- [ ] `test_trajectory_omitted_leaves_behavior_unchanged`と`test_trajectory_off_allows_read_only_then_network`の本体・fixture・assertionが同一であることを再確認し、前者を削除する。[kdl_loader tests](../src/policy/kdl_loader/tests.rs)の`test_trajectory_omitted_defaults_off`は実際のKDL省略を検査するため保持する。
-- [ ] `test_apply_sandbox_noop_on_non_linux`の契約が`test_apply_sandbox_is_noop`に包含されることを確認し、前者を削除する。後者の「成功・反復成功・`sandbox_applied`がfalse」を維持し、現存する公開no-op API自体はこのPRで廃止しない。
+- [x] common KDLの9ケースを、入力とassertionを変えず、新規予定の単独integration target `common_kdl`へ移す準備をする。対象は`block_open_finds_line_initial_node`、`block_open_rejects_name_inside_longer_identifier`、`block_open_rejects_mid_line_name`、`block_open_skips_comments_and_strings`、`block_open_allows_trivia_between_name_and_brace`、`block_open_requires_a_brace`、`block_open_from_offset_stays_in_enclosing_block`、`matching_brace_skips_braces_in_comments_and_strings`、`named_insert_pos_lands_on_closing_line`。 → `tests/common_kdl.rs`へ9ケースを移動。移行前backupとbodyをdedent後にbyte単位で照合し、9件とも入力・assertion一致を確認（`static-checks.json`）。旧helper側の`#[cfg(test)] mod tests`は除去し、helper関数本体を含む残存prefixは移行前とbyte一致
+- [x] 新targetは既存helperを必要な範囲で取り込み、テストのために製品の公開APIを増やさない。既存helperの`#[cfg(test)] mod tests`を取り込んだまま別の9ケースを追加して、再び二重登録する構造にしない。 → `mod common`の既存re-exportから`kdl_block_open`/`kdl_matching_brace`/`kdl_named_insert_pos`だけをuseし、製品crateの公開API追加なし。helper自体にはtest moduleを残さず、9ケースは`common_kdl` target側にだけ存在
+- [x] 新targetをCI・Platform tests・Linux testsの該当する明示列挙とtest matrixへ登録する。9ケースは現在`manifest_fixtures`経由で[pr-checks.yml](../.github/workflows/pr-checks.yml)のGuard-rail testsでも実行されている。同workflowへ`--test common_kdl`を追加し、冒頭のCoverage記述も更新する。PRゲートから外す場合は、その判断と根拠を保証対応表に記録する。新targetの9ケースを実行してから共通helper内の旧テストmoduleを除去し、helperの関数本体は変えない。 → CI・Platform tests・Linux tests・PR checksへ`--test common_kdl`を登録し、Coverage記述とT-BASE手順も更新。test matrixへ`common_kdl`行を追加。WindowsとLinux x86_64 containerで`common_kdl` 9/9 pass。RF-T00から移譲された`denial_classification` owner判断は、重複除去後も残る`rf01_fixture_classification`の回帰保証を失わないためCI・Platform tests・Linux testsへ登録し、test matrixへ追加（PR checksのhost-independent guard-rail群には入れない）
+- [x] `test_trajectory_omitted_leaves_behavior_unchanged`と`test_trajectory_off_allows_read_only_then_network`の本体・fixture・assertionが同一であることを再確認し、前者を削除する。[kdl_loader tests](../src/policy/kdl_loader/tests.rs)の`test_trajectory_omitted_defaults_off`は実際のKDL省略を検査するため保持する。 → 移行前backupで2関数bodyが完全一致することを確認し、`test_trajectory_omitted_leaves_behavior_unchanged`のみ削除。`test_trajectory_off_allows_read_only_then_network`と`test_trajectory_omitted_defaults_off`は保持。Windows・Linuxで`cargo test --locked --lib trajectory_` 37/37 pass
+- [x] `test_apply_sandbox_noop_on_non_linux`の契約が`test_apply_sandbox_is_noop`に包含されることを確認し、前者を削除する。後者の「成功・反復成功・`sandbox_applied`がfalse」を維持し、現存する公開no-op API自体はこのPRで廃止しない。 → 後者が1回目成功・2回目成功・`!sandbox_applied.get()`を断言することを確認し、非Linux専用の重複を削除。deprecated no-op API自体は存続。Windows・Linuxで`cargo test --locked --lib test_apply_sandbox` 1/1 pass
 - [x] schemaの`required_with_additional_properties_false_no_properties_rejects_extra`を確認する。現在は先頭の`name`の拒否で終了し、`extra`を検査していない。`additional_properties_rejected`と`required_with_additional_properties_false_no_properties_rejects_required_keys`等への保証の包含を確認して統合するか、`name`を許可したschemaにして`extra`の拒否位置を特定するケースへ修正する。採用した方針を対応表へ記録する。 → RF05b commit(`df2b962`)で「`name`を許可したschemaにして`extra`の拒否位置を特定する」方を採用。`required_with_additional_properties_false_rejects_the_extra_key`へ改名し、`properties:{"name":true}`の下で`at 'extra': additional property not allowed`を断言
 - [x] schemaの「propertiesなし・requiredあり」の拒否は保持する。文言の一般的な部分一致だけで済ませず、移行先が意図する余分なキーを許可した場合に失敗することを確認する。製品validatorの評価順序・意味をテスト削減に合わせて変更しない。 → RF05b commitで`required_with_additional_properties_false_no_properties_rejects_required_keys`が`at 'name': additional property not allowed`を断言する形へ強化。削除・統合はせず拒否を保持
-- [ ] 全targetの登録名を取り直し、消えた名前と移行先をすべて説明する。新targetの9ケースが1箇所だけに登録されることと、helperを使う既存targetの動作を確認する。
+- [x] 全targetの登録名を取り直し、消えた名前と移行先をすべて説明する。新targetの9ケースが1箇所だけに登録されることと、helperを使う既存targetの動作を確認する。 → Windowsでdefault 3,306件／`fuzzing` 3,310件、Linux x86_64 containerでdefault 3,591件／`fuzzing` 3,595件へ再取得。旧`common::kdl::tests::*`は両OS・両featureで0件。対象9関数名は`common_kdl`に各1件だけ登録され、`test_trajectory_omitted_leaves_behavior_unchanged`と`test_apply_sandbox_noop_on_non_linux`は0件、残す`test_trajectory_off_allows_read_only_then_network`と`test_apply_sandbox_is_noop`は各1件。`denial_classification`には`rf01_fixture_classification`だけが残る。helperを直接使う`environment_e2e`はWindows・Linuxとも7/7 pass。`real_servers_e2e`の`filesystem` filterはWindowsで2/2 passしたが、node fixture未installのため両ケースとも早期returnであり、helper実行の主証拠にはしない。旧来の重複登録を持っていたtargetでは、Linuxが`kdl_policy_e2e` 37/37・`manifest_fixtures` 8/8・`policy_check_e2e` 34/34 pass。Windowsでは同target群78 pass・既知baseline失敗`check_tools_list_match_and_mismatch` 1件（RF-T00記録と同一のfixture tools/list fetch失敗、今回差分のhelper関数本体は不変）
 
 **既存の対象別確認コマンド**
 
@@ -727,9 +727,13 @@ cargo test --locked --lib additional_properties
 cargo test --locked --test kdl_policy_e2e --test policy_check_e2e --test manifest_fixtures
 ```
 
-移行後に追加するコマンドは`cargo test --locked --test common_kdl`。このtargetは現時点では未作成であり、追加後の登録確認と実行に使う。filter付きコマンドは`--list`も確認し、0件を成功としない。
+移行後に追加するコマンドは`cargo test --locked --test common_kdl`。追加後の登録確認と実行に使う。filter付きコマンドは`--list`も確認し、0件を成功としない。
 
 **検証・完了条件:** T-BASE、T-POLICY、該当lib testsを実行する。no-opの残存ケースはLinux・非Linux双方、KDL helperは対応OSで確認する。レビュー時のWindowsではKDLの225登録を9登録にし、trajectoryとwardenの各1登録と合わせて218登録を減らせる見込みだが、追加試験を含む最終件数の目標ではない。helper自体の各binaryへのコンパイルは残り得るため、削減率を高速化率としない。
+
+**RF-T01実行記録（2026-12-08）:** 証跡は`.local/refactoring/RF-T01/run-20261208-01/`。T-BASEはWindowsで`cargo fmt --all -- --check`、workspaceとfuzz packageの`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked --lib --bins --features fuzzing`（2,774 pass・2 ignored）、`module_layering` 16・`docs_check` 13・`capability_matrix` 6・`manifest_fixtures` 8・`common_kdl` 9、`RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps`がpass。`cargo test --locked --lib policy`は688 pass。Linux x86_64 containerでは`common_kdl` 9/9、`kdl_policy_e2e` 37/37、`manifest_fixtures` 8/8、`policy_check_e2e` 34/34、`denial_classification` 1/1、`trajectory_` 37/37、`test_apply_sandbox` 1/1、`additional_properties` 12/12、helperを直接使う`environment_e2e` 7/7がpass。Windowsのpolicy target群は78 passで、`check_tools_list_match_and_mismatch` 1件だけがRF-T00記録と同一の`server closed stdout without responding`で失敗した。製品コードとhelper関数本体はRF-T01で変更していないため、この1件はRF-T01時点では今回の回帰ではなく未解決のbaseline failureとして記録した。
+
+**baseline failure追加対応（2026-12-08）:** 残存失敗を調査し、Windows AppContainerのdiscovery exact carveがscan済みのnative image dependency（`*.exe`・`*.dll`・`*.com`・`*.pyd`・`*.node`・`*.ocx`）へ`FILE_EXECUTE`を付けていなかったことが根本原因と特定した。staged Pythonは`python.exe`自体がruntime imageとして実行可能でも、隣接DLLがread-only exact grantのままなのでinitialize前に終了していた。`requires_execute_for_native_image`を共用し、通常のexact carveとcollapsed recursive fallbackの双方でnative imageへread+executeを付与するよう修正し、regression test `discovery_exact_native_images_require_execute_access`を追加した。修正後は`check_tools_list_match_and_mismatch`単独・`policy_check_e2e` 34/34・`windows_sandbox` filter 32 pass/1 ignored・`windows_profile` filter 62/62・workspace/fuzz clippy・`cargo test --locked --lib --bins --features fuzzing`（2,775 pass・2 ignored）がpass。
 
 **戻し方:** target移行を戻す場合は旧moduleとCI selectorを同時に戻す。schemaの誤ったassertionへ戻して成功件数を回復しない。対象ごとに戻せる差分にする。
 

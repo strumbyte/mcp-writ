@@ -83,6 +83,43 @@ pub(super) struct CollapsedAccess {
     path: PathBuf,
     file: std::fs::File,
     required: u32,
+    grant_index: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static LATE_COLLAPSED_RECONCILIATION_HOOK: std::cell::RefCell<
+        Option<Box<dyn FnMut()>>,
+    > = std::cell::RefCell::new(None);
+    static COLLAPSED_GRANT_PREWRITE_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        std::cell::RefCell::new(None);
+    static GRANT_ACL_LOCK_TIMEOUT_OVERRIDE: std::cell::Cell<Option<u32>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_late_collapsed_reconciliation_hook(hook: Option<Box<dyn FnMut()>>) {
+    LATE_COLLAPSED_RECONCILIATION_HOOK.with(|slot| *slot.borrow_mut() = hook);
+}
+
+#[cfg(test)]
+pub(crate) fn set_collapsed_grant_prewrite_hook(hook: Option<Box<dyn FnMut()>>) {
+    COLLAPSED_GRANT_PREWRITE_HOOK.with(|slot| *slot.borrow_mut() = hook);
+}
+
+#[cfg(test)]
+pub(crate) fn set_grant_acl_lock_timeout_override_for_test(timeout_ms: Option<u32>) {
+    GRANT_ACL_LOCK_TIMEOUT_OVERRIDE.with(|slot| slot.set(timeout_ms));
+}
+
+#[cfg(test)]
+fn grant_acl_lock_timeout_ms() -> u32 {
+    GRANT_ACL_LOCK_TIMEOUT_OVERRIDE.with(|slot| slot.get().unwrap_or(ACL_LOCK_WAIT_TIMEOUT_MS))
+}
+
+#[cfg(not(test))]
+fn grant_acl_lock_timeout_ms() -> u32 {
+    ACL_LOCK_WAIT_TIMEOUT_MS
 }
 
 impl CollapsedAccess {
@@ -133,6 +170,141 @@ pub(super) enum GrantTarget {
     /// spelling already names the scanned canonical object, so the
     /// no-follow identity checks must apply.
     CollapsedDirectory,
+}
+
+/// Look up scan identity evidence by the same spelling normalization used
+/// for discovery paths. Canonical scan entries often carry a verbatim prefix
+/// while a launch/policy spelling does not; the object-identity comparison
+/// after this lookup is the authority that prevents a spelling collision
+/// from validating a different object.
+pub(in crate::warden) fn scan_identity_for_path<'a>(
+    identities: &'a std::collections::HashMap<PathBuf, crate::fspriv::FileIdentity>,
+    path: &Path,
+) -> Option<&'a crate::fspriv::FileIdentity> {
+    if let Some(identity) = identities.get(path) {
+        return Some(identity);
+    }
+    identities
+        .iter()
+        .find(|(scan_path, _)| crate::fsoverlap::path_spellings_equal(scan_path, path))
+        .map(|(_, identity)| identity)
+}
+
+fn open_share_checked_rename_pin(path: &Path, access: u32) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .access_mode(access)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(path)
+}
+
+fn open_rename_stable_pin(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut detail = "no rename-pinning data access was available".to_string();
+    for access in [
+        FILE_LIST_DIRECTORY,
+        FILE_TRAVERSE,
+        FILE_WRITE_DATA,
+        FILE_APPEND_DATA,
+        DELETE,
+    ] {
+        match open_share_checked_rename_pin(path, access) {
+            Ok(file) => return Ok(file),
+            Err(e) => detail = format!("access 0x{access:x}: {e}"),
+        }
+    }
+    Err(std::io::Error::other(detail))
+}
+
+fn pin_target_against_rename(
+    file: &std::fs::File,
+    identity: (u64, u64),
+    path_str: &str,
+) -> Result<std::fs::File, WardenError> {
+    const ATTEMPTS: usize = 8;
+    let mut detail = "the target path never stabilized".to_string();
+    for attempt in 0..ATTEMPTS {
+        let current = crate::fspriv::real_path_of(file).map_err(|e| {
+            WardenError::sandbox_setup(
+                SandboxStage::Apply,
+                format!("resolve pinned ACL target '{path_str}' before rename pinning: {e}"),
+            )
+        })?;
+        match open_rename_stable_pin(&current) {
+            Ok(pin) if acl_object_identity(&pin) == Some(identity) => return Ok(pin),
+            Ok(_) => {
+                detail = format!(
+                    "'{}' moved while its rename pin was opened",
+                    current.display()
+                );
+            }
+            Err(e) => {
+                detail = format!("open rename pin for '{}': {e}", current.display());
+            }
+        }
+        if attempt + 1 < ATTEMPTS {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    Err(WardenError::sandbox_setup(
+        SandboxStage::Apply,
+        format!("ACL grant for '{path_str}': cannot pin the target against rename: {detail}"),
+    ))
+}
+
+fn pin_target_at_path_against_rename(
+    file: &std::fs::File,
+    identity: (u64, u64),
+    path: &Path,
+) -> Result<std::fs::File, String> {
+    let path_str = path
+        .to_str()
+        .ok_or_else(|| format!("invalid scheduled root path encoding: {}", path.display()))?;
+    let pin = pin_target_against_rename(file, identity, path_str).map_err(|e| e.to_string())?;
+    let current = crate::fspriv::real_path_of(file)
+        .map_err(|e| format!("resolve retained collapsed root '{}': {e}", path.display()))?;
+    if !crate::fsoverlap::path_spellings_equal(&current, path) {
+        return Err(format!(
+            "scheduled root '{}' now resolves to '{}'",
+            path.display(),
+            current.display()
+        ));
+    }
+    Ok(pin)
+}
+
+fn deny_overlaps_resolved_target(
+    denied_paths: &[String],
+    target_is_recursive: bool,
+    target_is_dir: bool,
+    resolved_spelling: &str,
+) -> bool {
+    let deny_spellings = |denied: &String| {
+        let mut spellings = vec![denied.clone()];
+        if let Some(resolved_deny) = crate::fsoverlap::resolve_deny_pattern_spelling(denied)
+            .map(|path| path.to_string_lossy().into_owned())
+            .filter(|spelling| spelling != denied)
+        {
+            spellings.push(resolved_deny);
+        }
+        spellings
+    };
+    if target_is_recursive && target_is_dir {
+        denied_paths.iter().any(|denied| {
+            deny_spellings(denied).iter().any(|denied| {
+                crate::policy::validator::deny_pattern_intersects_recursive_grant(
+                    denied,
+                    resolved_spelling,
+                )
+            })
+        })
+    } else {
+        denied_paths.iter().any(|denied| {
+            deny_spellings(denied).iter().any(|denied| {
+                crate::policy::validator::deny_pattern_covers(denied, resolved_spelling)
+            })
+        })
+    }
 }
 
 impl AppContainerSandbox {
@@ -234,10 +406,16 @@ impl AppContainerSandbox {
             collapsed_access: Vec::new(),
             collapsed_access_results: Vec::new(),
             collapsed_scan_identities: std::collections::HashMap::new(),
+            file_scan_identities: std::collections::HashMap::new(),
+            directory_scan_identities: std::collections::HashMap::new(),
+            discovery_denied_paths: Vec::new(),
             collapsed_identity_validation: false,
+            carved_identity_validation: false,
+            directory_identity_validation: false,
             runtime_image: None,
             propagated_pin_count: 0,
             owned_existing_access_count: 0,
+            last_collapsed_grant_mutated: false,
             spawn_attempted: false,
         })
     }
@@ -264,14 +442,34 @@ impl AppContainerSandbox {
     /// Modifies the path's DACL to include the AppContainer SID with
     /// appropriate access rights (read-only or read-write). The ACE is
     /// inherited by children created after the grant.
+    #[cfg(test)]
     pub fn grant_path(&mut self, path: &Path, read_only: bool) -> Result<(), WardenError> {
+        self.grant_path_with_denied_paths(path, read_only, &[])
+    }
+
+    /// Grant a policy path while enforcing the deny list against the object
+    /// the opened handle actually resolved to. The pathname-only intent check
+    /// cannot see a final symlink target or a file/directory type change.
+    pub(in crate::warden) fn grant_path_with_denied_paths(
+        &mut self,
+        path: &Path,
+        read_only: bool,
+        denied_paths: &[String],
+    ) -> Result<(), WardenError> {
         let access_mask = if read_only {
             GENERIC_READ | GENERIC_EXECUTE
         } else {
             FILE_DATA_WRITE
         };
-        self.grant_access(path, access_mask, GrantTarget::PolicyPath)
-            .map(|_| ())
+        self.grant_access_impl(
+            path,
+            access_mask,
+            GrantTarget::PolicyPath,
+            false,
+            false,
+            Some(denied_paths),
+        )
+        .map(|_| ())
     }
 
     /// Grant traverse-only access on a directory: the AppContainer can
@@ -295,14 +493,28 @@ impl AppContainerSandbox {
 
     /// Install the scan-time identities produced by discovery planning.
     /// Production discovery always supplies them; direct profile tests that
-    /// do not use discovery leave the map empty and keep their standalone
+    /// do not use discovery leave the maps empty and keep their standalone
     /// fixture behavior.
-    pub(in crate::warden) fn set_collapsed_scan_identities(
+    pub(in crate::warden) fn set_scan_identities(
         &mut self,
         identities: std::collections::HashMap<PathBuf, crate::fspriv::FileIdentity>,
+        file_identities: std::collections::HashMap<PathBuf, crate::fspriv::FileIdentity>,
+        directory_identities: std::collections::HashMap<PathBuf, crate::fspriv::FileIdentity>,
     ) {
         self.collapsed_scan_identities = identities;
+        self.file_scan_identities = file_identities;
+        self.directory_scan_identities = directory_identities;
         self.collapsed_identity_validation = true;
+        self.carved_identity_validation = true;
+        self.directory_identity_validation = true;
+    }
+
+    /// Install the policy deny list used by discovery-derived grants. These
+    /// entries are additive to the policy after scanning, so the pathname-only
+    /// intent pass cannot prove that a canonical scan path is outside a deny
+    /// spelled through a link or wildcard prefix.
+    pub(in crate::warden) fn set_discovery_denied_paths(&mut self, denied_paths: &[String]) {
+        self.discovery_denied_paths = denied_paths.to_vec();
     }
 
     pub(in crate::warden) fn grant_carved_file(
@@ -353,6 +565,7 @@ impl AppContainerSandbox {
             GrantTarget::CollapsedDirectory,
             false,
             true,
+            None,
         )
         .map(|_| ())
     }
@@ -363,7 +576,7 @@ impl AppContainerSandbox {
         access_mask: u32,
         target: GrantTarget,
     ) -> Result<bool, WardenError> {
-        self.grant_access_impl(path, access_mask, target, false, false)
+        self.grant_access_impl(path, access_mask, target, false, false, None)
     }
 
     #[cfg(test)]
@@ -373,7 +586,7 @@ impl AppContainerSandbox {
         access_mask: u32,
         target: GrantTarget,
     ) -> Result<bool, WardenError> {
-        self.grant_access_impl(path, access_mask, target, true, false)
+        self.grant_access_impl(path, access_mask, target, true, false, None)
     }
 
     fn grant_access_impl(
@@ -383,6 +596,7 @@ impl AppContainerSandbox {
         target: GrantTarget,
         fail_corrective_write: bool,
         preflight_only: bool,
+        denied_paths: Option<&[String]>,
     ) -> Result<bool, WardenError> {
         let path_str = path.to_str().ok_or_else(|| {
             WardenError::sandbox_setup(SandboxStage::Policy, "Invalid path encoding")
@@ -398,6 +612,22 @@ impl AppContainerSandbox {
             target,
             GrantTarget::PolicyPath | GrantTarget::CollapsedDirectory
         );
+        let discovery_denied_paths = self.discovery_denied_paths.clone();
+        let target_denied_paths = if matches!(target, GrantTarget::PolicyPath) {
+            denied_paths
+        } else if matches!(
+            target,
+            GrantTarget::CarvedFile { .. }
+                | GrantTarget::ScannedDirectory
+                | GrantTarget::CollapsedDirectory
+        ) {
+            Some(discovery_denied_paths.as_slice())
+        } else {
+            None
+        };
+        if matches!(target, GrantTarget::CollapsedDirectory) {
+            self.last_collapsed_grant_mutated = false;
+        }
         let follow_reparse = matches!(target, GrantTarget::PolicyPath | GrantTarget::Traverse);
         let open_error = |e: std::io::Error| {
             WardenError::sandbox_setup(
@@ -456,11 +686,132 @@ impl AppContainerSandbox {
                     format!("resolve pinned ACL target '{path_str}': {e}"),
                 )
             })?;
-            if pinned != path && crate::verifier::hash::simplify_verbatim(pinned) != path {
+            if !crate::fsoverlap::path_spellings_equal(&pinned, path) {
                 return Err(WardenError::sandbox_setup(
                     SandboxStage::Apply,
                     format!("ACL grant for '{path_str}': resolved path changed since discovery"),
                 ));
+            }
+        }
+        let identity = acl_object_identity(&file).ok_or_else(|| {
+            WardenError::sandbox_setup(
+                SandboxStage::Apply,
+                format!("GetFileInformationByHandle for '{path_str}' failed"),
+            )
+        })?;
+        let scan_identity = |object: &std::fs::File| {
+            crate::fspriv::file_identity(object).map_err(|e| {
+                WardenError::sandbox_setup(
+                    SandboxStage::Apply,
+                    format!("ACL grant for '{path_str}': FILE_ID_INFO unavailable: {e}"),
+                )
+            })
+        };
+        if matches!(target, GrantTarget::CollapsedDirectory) && self.collapsed_identity_validation {
+            let Some(expected) = scan_identity_for_path(&self.collapsed_scan_identities, path)
+            else {
+                return Err(WardenError::sandbox_setup(
+                    SandboxStage::Apply,
+                    format!("ACL grant for '{path_str}': collapsed scan identity missing"),
+                ));
+            };
+            if scan_identity(&file)? != *expected {
+                return Err(WardenError::sandbox_setup(
+                    SandboxStage::Apply,
+                    format!("ACL grant for '{path_str}': object changed since discovery"),
+                ));
+            }
+        }
+        if matches!(target, GrantTarget::CarvedFile { .. }) && self.carved_identity_validation {
+            let Some(expected) = scan_identity_for_path(&self.file_scan_identities, path) else {
+                return Err(WardenError::sandbox_setup(
+                    SandboxStage::Apply,
+                    format!("ACL grant for '{path_str}': exact scan identity missing"),
+                ));
+            };
+            if scan_identity(&file)? != *expected {
+                return Err(WardenError::sandbox_setup(
+                    SandboxStage::Apply,
+                    format!("ACL grant for '{path_str}': object changed since discovery"),
+                ));
+            }
+        }
+        if matches!(target, GrantTarget::ScannedDirectory) && self.directory_identity_validation {
+            let Some(expected) = scan_identity_for_path(&self.directory_scan_identities, path)
+            else {
+                return Err(WardenError::sandbox_setup(
+                    SandboxStage::Apply,
+                    format!("ACL grant for '{path_str}': scanned directory identity missing"),
+                ));
+            };
+            if scan_identity(&file)? != *expected {
+                return Err(WardenError::sandbox_setup(
+                    SandboxStage::Apply,
+                    format!("ACL grant for '{path_str}': object changed since discovery"),
+                ));
+            }
+        }
+        if matches!(target, GrantTarget::PolicyPath)
+            && self.carved_identity_validation
+            && let Some(expected) = scan_identity_for_path(&self.file_scan_identities, path)
+            && scan_identity(&file)? != *expected
+        {
+            return Err(WardenError::sandbox_setup(
+                SandboxStage::Apply,
+                format!("ACL grant for '{path_str}': object changed since discovery"),
+            ));
+        }
+        if matches!(target, GrantTarget::PolicyPath)
+            && self.directory_identity_validation
+            && let Some(expected) = scan_identity_for_path(&self.directory_scan_identities, path)
+            && scan_identity(&file)? != *expected
+        {
+            return Err(WardenError::sandbox_setup(
+                SandboxStage::Apply,
+                format!("ACL grant for '{path_str}': object changed since discovery"),
+            ));
+        }
+        let target_is_dir = file
+            .metadata()
+            .map_err(|e| {
+                WardenError::sandbox_setup(
+                    SandboxStage::Apply,
+                    format!("stat for ACL grant '{path_str}': {e}"),
+                )
+            })?
+            .is_dir();
+        let inherit_children = target_is_recursive && target_is_dir;
+        let policy_target_is_directory = if matches!(target, GrantTarget::PolicyPath) {
+            Some(target_is_dir)
+        } else {
+            None
+        };
+        let rename_safe_deny_check = writable_acl
+            && !preflight_only
+            && target_denied_paths.is_some_and(|paths| !paths.is_empty());
+        let deny_overlap_error = |resolved_spelling: &str| {
+            WardenError::sandbox_setup(
+                SandboxStage::Apply,
+                format!(
+                    "ACL grant for '{path_str}' resolves to '{resolved_spelling}', which overlaps an fs.denied_paths entry — additive ACLs cannot carve out the denied path"
+                ),
+            )
+        };
+        if let Some(denied_paths) = target_denied_paths.filter(|paths| !paths.is_empty()) {
+            let resolved = crate::fspriv::real_path_of(&file).map_err(|e| {
+                WardenError::sandbox_setup(
+                    SandboxStage::Apply,
+                    format!("resolve pinned ACL target '{path_str}' before the deny check: {e}"),
+                )
+            })?;
+            let resolved_spelling = resolved.to_string_lossy();
+            if deny_overlaps_resolved_target(
+                denied_paths,
+                target_is_recursive,
+                target_is_dir,
+                &resolved_spelling,
+            ) {
+                return Err(deny_overlap_error(&resolved_spelling));
             }
         }
         if !writable_acl {
@@ -496,45 +847,6 @@ impl AppContainerSandbox {
             });
             return Ok(false);
         }
-        let identity = acl_object_identity(&file).ok_or_else(|| {
-            WardenError::sandbox_setup(
-                SandboxStage::Apply,
-                format!("GetFileInformationByHandle for '{path_str}' failed"),
-            )
-        })?;
-        if matches!(target, GrantTarget::CollapsedDirectory) && self.collapsed_identity_validation {
-            let Some(expected) = self.collapsed_scan_identities.get(path) else {
-                return Err(WardenError::sandbox_setup(
-                    SandboxStage::Apply,
-                    format!("ACL grant for '{path_str}': collapsed scan identity missing"),
-                ));
-            };
-            let expected = crate::fspriv::FileIdentity {
-                device: expected.device,
-                index: expected.index,
-            };
-            if identity != (expected.device, expected.index) {
-                return Err(WardenError::sandbox_setup(
-                    SandboxStage::Apply,
-                    format!("ACL grant for '{path_str}': object changed since discovery"),
-                ));
-            }
-        }
-        let target_is_dir = file
-            .metadata()
-            .map_err(|e| {
-                WardenError::sandbox_setup(
-                    SandboxStage::Apply,
-                    format!("stat for ACL grant '{path_str}': {e}"),
-                )
-            })?
-            .is_dir();
-        let inherit_children = target_is_recursive && target_is_dir;
-        let policy_target_is_directory = if matches!(target, GrantTarget::PolicyPath) {
-            Some(target_is_dir)
-        } else {
-            None
-        };
         // ACL identity tracking uses the legacy NTFS file index. ReFS can
         // duplicate those legacy indices for distinct files, so admission is
         // limited to the filesystem whose identity contract cleanup can prove.
@@ -557,6 +869,14 @@ impl AppContainerSandbox {
                     format!("ACL grant for '{path_str}': policy tree preflight: {e}"),
                 )
             })?;
+        }
+        #[cfg(test)]
+        if matches!(target, GrantTarget::CollapsedDirectory) && !preflight_only {
+            COLLAPSED_GRANT_PREWRITE_HOOK.with(|slot| {
+                if let Some(hook) = slot.borrow_mut().as_mut() {
+                    hook();
+                }
+            });
         }
         if matches!(target, GrantTarget::CollapsedDirectory) {
             // Discovery records only the secret-free path sets, not ACL
@@ -610,13 +930,40 @@ impl AppContainerSandbox {
         } else {
             None
         };
+        let rename_stable_pin = if rename_safe_deny_check {
+            let pin = pin_target_against_rename(&file, identity, path_str)?;
+            let resolved = crate::fspriv::real_path_of(&file).map_err(|e| {
+                WardenError::sandbox_setup(
+                    SandboxStage::Apply,
+                    format!("resolve pinned ACL target '{path_str}' before the deny check: {e}"),
+                )
+            })?;
+            let resolved_spelling = resolved.to_string_lossy();
+            if let Some(denied_paths) = target_denied_paths.filter(|paths| !paths.is_empty())
+                && deny_overlaps_resolved_target(
+                    denied_paths,
+                    target_is_recursive,
+                    target_is_dir,
+                    &resolved_spelling,
+                )
+            {
+                return Err(deny_overlap_error(&resolved_spelling));
+            }
+            Some(pin)
+        } else {
+            None
+        };
         let handle = HANDLE(file.as_raw_handle() as _);
-        let _acl_op = lock_acl_with_timeout(ACL_LOCK_WAIT_TIMEOUT_MS).map_err(|e| {
+        #[cfg(test)]
+        acl_grant_checkpoint_before_lock(path);
+        let _acl_op = lock_acl_with_timeout(grant_acl_lock_timeout_ms()).map_err(|e| {
             WardenError::sandbox_setup(
                 SandboxStage::Apply,
                 format!("ACL operation lock for '{path_str}': {e}"),
             )
         })?;
+        #[cfg(test)]
+        acl_grant_checkpoint_after_lock(path);
 
         let inheritance = if inherit_children {
             (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE).0 as u8
@@ -699,6 +1046,34 @@ impl AppContainerSandbox {
         // unrelated ACE — on the root or any descendant — is rewritten in
         // either direction.
         let build_acl = || -> Result<Vec<usize>, String> {
+            if matches!(target, GrantTarget::CollapsedDirectory) && inherit_children {
+                let read_mask = access_mask & !GENERIC_EXECUTE & !FILE_TRAVERSE;
+                let execute_mask = access_mask & (GENERIC_EXECUTE | FILE_TRAVERSE);
+                let mut aces = Vec::new();
+                if read_mask != 0 {
+                    aces.push(access_allowed_ace_bytes(
+                        self.container_sid,
+                        read_mask,
+                        inheritance,
+                    )?);
+                }
+                if execute_mask != 0 {
+                    aces.push(access_allowed_ace_bytes(
+                        self.container_sid,
+                        execute_mask,
+                        inheritance & !(OBJECT_INHERIT_ACE.0 as u8),
+                    )?);
+                }
+                let mut acl: Option<Vec<usize>> = None;
+                for ace in &aces {
+                    let source = match acl.as_mut() {
+                        Some(copy) => copy.as_mut_ptr() as *mut ACL,
+                        None => stored.dacl,
+                    };
+                    acl = Some(ordered_acl_copy(source, None, Some(ace))?);
+                }
+                return acl.ok_or_else(|| "collapsed grant produced no root ACE".to_string());
+            }
             let ace = access_allowed_ace_bytes(self.container_sid, access_mask, inheritance)?;
             ordered_acl_copy(stored.dacl, None, Some(&ace))
         };
@@ -739,6 +1114,9 @@ impl AppContainerSandbox {
                 grant_index
             }
         };
+        if matches!(target, GrantTarget::CollapsedDirectory) {
+            self.last_collapsed_grant_mutated = true;
+        }
         let root_write = if fail_corrective_write {
             Err("injected corrective object-local DACL write failure".to_string())
         } else {
@@ -777,6 +1155,7 @@ impl AppContainerSandbox {
                 matches!(target, GrantTarget::CollapsedDirectory),
                 base,
                 &mut grant.propagated,
+                None,
             );
             let pin_count = grant.propagated.len() - before_pins;
             self.propagated_pin_count += pin_count;
@@ -787,6 +1166,7 @@ impl AppContainerSandbox {
                 )
             })?;
         }
+        drop(rename_stable_pin);
         // The mutex serializes the read/modify/write operation itself. Do
         // not hold it through the postflight tree walk: verification is
         // read-only and external ACL editors are outside the mutex domain
@@ -838,6 +1218,7 @@ impl AppContainerSandbox {
                 path: path.to_owned(),
                 file,
                 required: access_mask,
+                grant_index,
             });
         }
 
@@ -912,6 +1293,10 @@ impl AppContainerSandbox {
             + usize::from(self.runtime_image.is_some())
     }
 
+    pub(in crate::warden) fn last_collapsed_grant_mutated(&self) -> bool {
+        self.last_collapsed_grant_mutated
+    }
+
     pub(in crate::warden) fn existing_access_results(
         &self,
     ) -> impl Iterator<Item = Option<&Result<(), String>>> {
@@ -929,7 +1314,9 @@ impl AppContainerSandbox {
     /// Use the actual launch token (including LPAC and capabilities) to
     /// open every required object for which WRITE_DAC was unavailable, then
     /// re-open every collapsed tree scheduled for recursive access proof.
-    /// Both checks are open-only: neither one writes a descendant DACL.
+    /// Before those token checks, collapsed-tree reconciliation may repair
+    /// descendant DACLs while the ACL mutex is held; the impersonated-token
+    /// verification phase itself remains open-only.
     pub(in crate::warden) fn check_existing_access(
         &mut self,
         process: HANDLE,
@@ -947,17 +1334,109 @@ impl AppContainerSandbox {
                 )
             })?;
         }
-        let grant_pins = &self.granted_objects;
-        let targets = &mut self.existing_access;
         // The launch-token pass consumes the scheduled tree handles. A
         // successful launch no longer needs them, and a failed pass aborts
         // before user code resumes, so there is no retry use for the clones.
         let collapsed = std::mem::take(&mut self.collapsed_access);
-        if targets.is_empty() && collapsed.is_empty() {
+        if self.existing_access.is_empty() && collapsed.is_empty() {
             return Ok(());
         }
         let mut collapsed_results = vec![None; collapsed.len()];
         let error = |detail| WardenError::sandbox_setup(SandboxStage::Apply, detail);
+        if !collapsed.is_empty() {
+            #[cfg(test)]
+            LATE_COLLAPSED_RECONCILIATION_HOOK.with(|slot| {
+                if let Some(hook) = slot.borrow_mut().as_mut() {
+                    hook();
+                }
+            });
+            // Windows inheritance gives post-propagation data files the
+            // read-only shape, but a native image created in the window before
+            // this pre-resume check still lacks execute. Re-run the same
+            // object-local propagation once, under the ACL mutex and with the
+            // grant's identity-checked pins, before the token-only open walk.
+            // Objects appearing after this reconciliation fail the open walk
+            // closed instead of being retroactively trusted.
+            let reconciliation = lock_acl_with_timeout(ACL_LOCK_WAIT_TIMEOUT_MS)
+                .map_err(|e| format!("ACL operation lock for late recursive reconciliation: {e}"));
+            let mut reconciliation_error = None;
+            match reconciliation {
+                Err(detail) => {
+                    for slot in &mut collapsed_results {
+                        *slot = Some(Err(detail.clone()));
+                    }
+                    reconciliation_error = Some(error(detail));
+                }
+                Ok(_acl_op) => {
+                    let deadline = std::time::Instant::now()
+                        + std::time::Duration::from_millis(
+                            ACL_RECONCILIATION_LOCK_BUDGET_MS as u64,
+                        );
+                    for (target_index, target) in collapsed.iter().enumerate() {
+                        if std::time::Instant::now() >= deadline {
+                            let detail = format!(
+                                "late recursive reconciliation for '{}': propagation lock-time budget exhausted",
+                                target.path.display()
+                            );
+                            collapsed_results[target_index] = Some(Err(detail.clone()));
+                            reconciliation_error = Some(error(detail));
+                            break;
+                        }
+                        let base = self.retained_grant_resource_count()
+                            + collapsed.len()
+                            + usize::from(image.is_some());
+                        let mut added_pins = 0usize;
+                        let outcome = (|| -> Result<(), String> {
+                            let grant = self
+                                .granted_objects
+                                .get_mut(target.grant_index)
+                                .ok_or_else(|| {
+                                    format!(
+                                        "pinned collapsed grant for '{}' is missing",
+                                        target.path.display()
+                                    )
+                                })?;
+                            let before_pins = grant.propagated.len();
+                            let _root_path_pin = pin_target_at_path_against_rename(
+                                &grant.file,
+                                grant.identity,
+                                &target.path,
+                            )?;
+                            let result = propagate_grant_object_local(
+                                &grant.file,
+                                self.container_sid,
+                                target.required,
+                                true,
+                                base,
+                                &mut grant.propagated,
+                                Some(deadline),
+                            );
+                            added_pins = grant.propagated.len() - before_pins;
+                            result
+                        })();
+                        self.propagated_pin_count += added_pins;
+                        match outcome {
+                            Ok(()) => {}
+                            Err(detail) => {
+                                let detail = format!(
+                                    "late recursive reconciliation for '{}': {detail}",
+                                    target.path.display()
+                                );
+                                collapsed_results[target_index] = Some(Err(detail.clone()));
+                                reconciliation_error = Some(error(detail));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(err) = reconciliation_error {
+                self.collapsed_access_results = collapsed_results;
+                return Err(err);
+            }
+        }
+        let grant_pins = &self.granted_objects;
+        let targets = &mut self.existing_access;
         let mut token = HANDLE::default();
         // SAFETY: process is the suspended child, and the owned handle closes
         // the token after the verification thread terminates.

@@ -4,6 +4,92 @@
 
 use crate::execution::TargetOs;
 
+/// Fold `//?/C:/…` and `//?/UNC/server/share/…` onto the ordinary Win32
+/// spelling only when every component has the same meaning outside the
+/// verbatim namespace. Canonicalization emits the first form for ordinary
+/// local paths, so deny comparisons must recognize that alias. Verbatim
+/// paths whose components rely on verbatim semantics — trailing dots or
+/// spaces, reserved device names, dot components, or extra colons — keep
+/// their prefix rather than being equated with a different Win32 object.
+fn fold_safe_windows_verbatim_prefix(unified: &str) -> std::borrow::Cow<'_, str> {
+    let Some(rest) = unified.strip_prefix("//?/") else {
+        return unified.into();
+    };
+    let ordinary = if rest.len() >= 2
+        && rest.as_bytes()[0].is_ascii_alphabetic()
+        && rest.as_bytes()[1] == b':'
+    {
+        rest.to_string()
+    } else if rest
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"UNC/"))
+    {
+        let unc = &rest[4..];
+        let mut parts = unc.split('/').filter(|part| !part.is_empty());
+        if parts.next().is_none() || parts.next().is_none() {
+            return unified.into();
+        }
+        format!("//{unc}")
+    } else {
+        return unified.into();
+    };
+    let safe = ordinary
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .enumerate()
+        .all(|(index, component)| {
+            if index == 0 && is_drive_prefix(component, TargetOs::Windows) {
+                return true;
+            }
+            if component == "." || component == ".." || component.contains(':') {
+                return false;
+            }
+            if component.ends_with('.') || component.ends_with(' ') {
+                return false;
+            }
+            let stem = component
+                .split_once('.')
+                .map_or(component, |(stem, _)| stem);
+            !matches!(
+                stem.to_ascii_uppercase().as_str(),
+                "CON"
+                    | "PRN"
+                    | "AUX"
+                    | "NUL"
+                    | "COM1"
+                    | "COM2"
+                    | "COM3"
+                    | "COM4"
+                    | "COM5"
+                    | "COM6"
+                    | "COM7"
+                    | "COM8"
+                    | "COM9"
+                    | "COM¹"
+                    | "COM²"
+                    | "COM³"
+                    | "LPT1"
+                    | "LPT2"
+                    | "LPT3"
+                    | "LPT4"
+                    | "LPT5"
+                    | "LPT6"
+                    | "LPT7"
+                    | "LPT8"
+                    | "LPT9"
+                    | "LPT¹"
+                    | "LPT²"
+                    | "LPT³"
+            )
+        });
+    if safe {
+        ordinary.into()
+    } else {
+        unified.into()
+    }
+}
+
 /// Normalize a filesystem path for allowlist/subpath comparison using the
 /// path rules of the OS this process runs on. See `normalize_fs_pattern_for`.
 pub fn normalize_fs_pattern(path: &str) -> String {
@@ -22,7 +108,8 @@ pub fn normalize_fs_pattern(path: &str) -> String {
 /// filesystem (`pathutil` stays responsible for resolving host paths).
 pub(crate) fn normalize_fs_pattern_for(path: &str, os: TargetOs) -> String {
     let unified = if os.separates_backslash() {
-        path.replace('\\', "/")
+        let unified = path.replace('\\', "/");
+        fold_safe_windows_verbatim_prefix(&unified).into_owned()
     } else {
         path.to_string()
     };
@@ -109,40 +196,152 @@ pub fn covers_or_same(covering: &str, covered: &str) -> bool {
 /// rulesets have no negative rules, so a covered allow must not produce
 /// a grant — merge-time pruning and the runtime builders use this.
 pub fn deny_pattern_covers(deny: &str, allow: &str) -> bool {
-    covers_or_same(deny, allow)
+    path_covers(deny, allow, TargetOs::host())
 }
 
-/// [`covers_or_same`] under the path rules of `os`.
+/// Whether any path matched by `deny` can exist at-or-beneath the
+/// recursive grant root `grant`. Literal descendants use the ordinary
+/// coverage relation; whole-component `*` consumes exactly one component
+/// and `**` any number, so a literal component already fixed by the
+/// recursive root can disprove an apparent descendant pattern.
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+pub(crate) fn deny_pattern_intersects_recursive_grant(deny: &str, grant: &str) -> bool {
+    deny_pattern_intersects_recursive_grant_for(deny, grant, TargetOs::host())
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos", test))]
+pub(crate) fn deny_pattern_intersects_recursive_grant_for(
+    deny: &str,
+    grant: &str,
+    os: TargetOs,
+) -> bool {
+    let candidate = grant_root_components(grant, os);
+    deny_pattern_intersects_grant_components(deny, &candidate, os)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn deny_pattern_intersects_literal_recursive_grant(deny: &str, grant: &str) -> bool {
+    deny_pattern_intersects_literal_recursive_grant_for(deny, grant, TargetOs::host())
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn deny_pattern_intersects_literal_recursive_grant_for(
+    deny: &str,
+    grant: &str,
+    os: TargetOs,
+) -> bool {
+    let candidate = pattern_components(grant, os);
+    deny_pattern_intersects_grant_components(deny, &candidate, os)
+}
+
+fn deny_pattern_intersects_grant_components(
+    deny: &str,
+    candidate: &[String],
+    os: TargetOs,
+) -> bool {
+    let pattern = pattern_components(deny, os);
+    fn close(pattern: &[String], positions: &mut [bool]) {
+        for i in 0..pattern.len() {
+            if positions[i] && pattern[i] == "**" {
+                positions[i + 1] = true;
+            }
+        }
+    }
+    let len = pattern.len();
+    let mut positions = vec![false; len + 1];
+    positions[0] = true;
+    close(&pattern, &mut positions);
+    if positions[len] {
+        return true;
+    }
+    for component in candidate {
+        let mut next = vec![false; len + 1];
+        for i in 0..len {
+            if !positions[i] {
+                continue;
+            }
+            match pattern[i].as_str() {
+                "*" => next[i + 1] = true,
+                "**" => next[i] = true,
+                literal => {
+                    if path_seg_eq(literal, component, os) {
+                        next[i + 1] = true;
+                    }
+                }
+            }
+        }
+        close(&pattern, &mut next);
+        if next[len] {
+            return true;
+        }
+        positions = next;
+        if !positions.iter().any(|live| *live) {
+            return false;
+        }
+    }
+    positions.iter().any(|live| *live)
+}
+
+/// Components of a recursive grant root. A terminal `/**` is the policy's
+/// recursion marker; interior and single-star components are literals because
+/// the operating system opens the grant root literally rather than expanding
+/// it as a glob.
+fn grant_root_components(path: &str, os: TargetOs) -> Vec<String> {
+    let mut components = pattern_components(path, os);
+    if components.last().is_some_and(|last| last == "**") {
+        components.pop();
+    } else if components.len() == 1 && components[0] == "*" {
+        components.clear();
+    }
+    components
+}
+
+pub(crate) fn landlock_grant_base(path: &str) -> Option<&str> {
+    let mut p = path;
+    if p.is_empty() {
+        return None;
+    }
+    loop {
+        if let Some(rest) = p.strip_suffix("/**") {
+            p = rest;
+            continue;
+        }
+        if let Some(rest) = p.strip_suffix("/*") {
+            p = rest;
+            continue;
+        }
+        break;
+    }
+    if p.is_empty()
+        || p.split('/')
+            .any(|component| component == "*" || component == "**")
+    {
+        None
+    } else {
+        Some(p)
+    }
+}
+
+/// [`covers_or_same`] under the path rules of `os`. The first operand is a
+/// literal recursive grant root; wildcard expansion applies only to the deny
+/// side supplied as the second operand.
 pub(crate) fn covers_or_same_for(covering: &str, covered: &str, os: TargetOs) -> bool {
-    let c_norm = normalize_fs_pattern_for(covering, os);
-    let d_norm = normalize_fs_pattern_for(covered, os);
-
-    // 1. Same entity / path collision: e.g. /data vs /data/**
-    if path_components_equal(&c_norm, &d_norm, os) {
-        return true;
+    let covering_parts = pattern_components(covering, os);
+    let covered_parts = pattern_components(covered, os);
+    let covering_interior_pattern = covering_parts
+        .iter()
+        .position(|part| part == "*" || part == "**")
+        .is_some_and(|index| index + 1 < covering_parts.len());
+    let covered_pattern = covered_parts.iter().any(|part| part == "*" || part == "**");
+    if covering_interior_pattern || covered_pattern {
+        return path_covers(covering, covered, os);
     }
-
-    // 2. Root allow covers everything
-    if c_norm == "/" {
-        return true;
-    }
-
-    // 3. Component-wise containment. `*` matches exactly one path component
-    // so a wildcard allow such as `/data/*` detects denied descendants.
-    path_covers(covering, covered, os)
-}
-
-fn split_path_components(path: &str) -> Vec<&str> {
-    path.split('/').filter(|part| !part.is_empty()).collect()
-}
-
-fn path_components_equal(left: &str, right: &str, os: TargetOs) -> bool {
-    let l = split_path_components(left);
-    let r = split_path_components(right);
-    if l.len() != r.len() {
-        return false;
-    }
-    l.iter().zip(r.iter()).all(|(a, b)| path_seg_eq(a, b, os))
+    let root = grant_root_components(covering, os);
+    covered_parts.len() >= root.len()
+        && covered_parts
+            .iter()
+            .zip(root.iter())
+            .all(|(covered, root)| path_seg_eq(covered, root, os))
 }
 
 /// Compare path components under the target's filesystem case rules:
@@ -158,7 +357,8 @@ fn path_seg_eq(a: &str, b: &str, os: TargetOs) -> bool {
 
 pub(super) fn pattern_components(path: &str, os: TargetOs) -> Vec<String> {
     let unified = if os.separates_backslash() {
-        path.replace('\\', "/")
+        let unified = path.replace('\\', "/");
+        fold_safe_windows_verbatim_prefix(&unified).into_owned()
     } else {
         path.to_string()
     };
@@ -183,26 +383,144 @@ pub(super) fn pattern_components(path: &str, os: TargetOs) -> Vec<String> {
     segments
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn deny_pattern_with_literal_prefix_covers(
+    literal_prefix: &str,
+    wildcard_suffix: Option<&str>,
+    target: &str,
+) -> bool {
+    deny_pattern_with_literal_prefix_covers_for(
+        literal_prefix,
+        wildcard_suffix,
+        target,
+        TargetOs::host(),
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn deny_pattern_with_literal_prefix_covers_for(
+    literal_prefix: &str,
+    wildcard_suffix: Option<&str>,
+    target: &str,
+    os: TargetOs,
+) -> bool {
+    let prefix_parts = pattern_components(literal_prefix, os);
+    let target_parts = pattern_components(target, os);
+    let (fixed_prefix_len, suffix_parts) = match wildcard_suffix {
+        None => (prefix_parts.len(), Vec::new()),
+        Some(suffix) => literal_suffix_after_prefix(&prefix_parts, suffix, os),
+    };
+    if target_parts.len() < fixed_prefix_len
+        || !prefix_parts[..fixed_prefix_len]
+            .iter()
+            .zip(target_parts.iter())
+            .all(|(prefix, target)| path_seg_eq(prefix, target, os))
+    {
+        return false;
+    }
+    let remainder = &target_parts[fixed_prefix_len..];
+    pattern_components_cover(&suffix_parts, remainder, os)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn literal_suffix_after_prefix(
+    prefix_parts: &[String],
+    suffix: &str,
+    os: TargetOs,
+) -> (usize, Vec<String>) {
+    let unified = if os.separates_backslash() {
+        suffix.replace('\\', "/")
+    } else {
+        suffix.to_string()
+    };
+    let mut stack: Vec<(bool, String)> = prefix_parts
+        .iter()
+        .cloned()
+        .map(|part| (true, part))
+        .collect();
+    for component in unified.split('/') {
+        if component.is_empty() || component == "." {
+            continue;
+        }
+        if component == ".." {
+            if stack
+                .last()
+                .is_some_and(|(_, top)| !is_drive_prefix(top, os))
+            {
+                stack.pop();
+            }
+            continue;
+        }
+        stack.push((false, component.to_string()));
+    }
+    let fixed_prefix_len = stack
+        .iter()
+        .take_while(|(fixed_prefix, _)| *fixed_prefix)
+        .count();
+    let suffix_parts = stack
+        .into_iter()
+        .skip(fixed_prefix_len)
+        .map(|(_, part)| part)
+        .collect();
+    (fixed_prefix_len, suffix_parts)
+}
+
+fn pattern_components_cover(pattern_parts: &[String], text_parts: &[String], os: TargetOs) -> bool {
+    if pattern_parts.is_empty() {
+        return true;
+    }
+    let mut next = vec![true; text_parts.len() + 1];
+    for pattern_index in (0..pattern_parts.len()).rev() {
+        let mut current = vec![false; text_parts.len() + 1];
+        for text_index in (0..=text_parts.len()).rev() {
+            current[text_index] = if pattern_parts[pattern_index] == "**" {
+                next[text_index] || (text_index < text_parts.len() && current[text_index + 1])
+            } else {
+                text_index < text_parts.len()
+                    && (pattern_parts[pattern_index] == "*"
+                        || path_seg_eq(&pattern_parts[pattern_index], &text_parts[text_index], os))
+                    && next[text_index + 1]
+            };
+        }
+        next = current;
+    }
+    next[0]
+}
+
 /// True when the allow pattern covers the denied path.
 ///
-/// `*` matches exactly one component. `**` matches the rest of the path.
-/// A denied path that continues past a matched allow prefix is a descendant.
+/// `*` matches exactly one component. `**` matches any number of
+/// components, including zero; components after an interior `**` still
+/// have to match. Once the whole allow pattern has matched, a denied
+/// path continuing beneath that point is covered as a descendant.
 pub(super) fn path_covers(allowed: &str, denied: &str, os: TargetOs) -> bool {
     let allow_parts = pattern_components(allowed, os);
     let deny_parts = pattern_components(denied, os);
     if allow_parts.is_empty() {
+        return is_root_path_spelling(allowed, os);
+    }
+    let fixed_prefix = allow_parts
+        .iter()
+        .take_while(|part| *part != "*" && *part != "**")
+        .count();
+    if fixed_prefix > deny_parts.len() {
         return false;
     }
-    for (deny_index, allow_part) in allow_parts.iter().enumerate() {
-        if allow_part == "**" {
-            return true;
-        }
-        if deny_index >= deny_parts.len() {
-            return false;
-        }
-        if allow_part != "*" && !path_seg_eq(allow_part, &deny_parts[deny_index], os) {
+    for index in 0..fixed_prefix {
+        if !path_seg_eq(&allow_parts[index], &deny_parts[index], os) {
             return false;
         }
     }
-    true
+    let allow_parts = &allow_parts[fixed_prefix..];
+    let deny_parts = &deny_parts[fixed_prefix..];
+    if allow_parts.is_empty() {
+        return true;
+    }
+    // Bottom-up wildcard dynamic programming: no recursion depth grows with
+    // the length of a policy-supplied path.
+    pattern_components_cover(allow_parts, deny_parts, os)
+}
+
+fn is_root_path_spelling(path: &str, os: TargetOs) -> bool {
+    !path.is_empty() && normalize_fs_pattern_for(path, os) == "/"
 }

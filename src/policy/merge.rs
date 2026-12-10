@@ -967,6 +967,17 @@ mod tests {
     }
 
     #[test]
+    fn test_root_deny_prunes_descendant_allow_without_empty_deny_matching() {
+        let layer = fs_layer(&["/data/report"], &["/"]);
+        let result = merge_policy(&[&layer], 2);
+        assert!(result.fs.allowed_paths.is_empty());
+
+        let layer = fs_layer(&["/data/report"], &[""]);
+        let result = merge_policy(&[&layer], 2);
+        assert_eq!(result.fs.allowed_paths, vec!["/data/report"]);
+    }
+
+    #[test]
     fn test_deny_prune_uses_normalized_identities() {
         // `/srv/x/` and `/srv/x` name the same object.
         let layer = fs_layer(&["/srv/x"], &["/srv/x/"]);

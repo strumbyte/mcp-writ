@@ -54,7 +54,13 @@ mod capabilities;
 mod lifecycle;
 mod tree;
 
+pub(in crate::warden) use access::scan_identity_for_path;
+#[cfg(test)]
+pub(crate) use access::{
+    set_collapsed_grant_prewrite_hook, set_late_collapsed_reconciliation_hook,
+};
 pub(super) use capabilities::{capabilities_for_policy, lpac_enabled};
+pub(crate) use tree::requires_execute_for_native_image;
 
 use access::{CollapsedAccess, ExistingAccess};
 use acl::GrantedObject;
@@ -83,7 +89,7 @@ pub(crate) const WINDOWS_DISCOVERY_SETUP_GRANT_RESERVE: usize = 1_024;
 
 pub struct AppContainerSandbox {
     /// Unique profile name (used for identification and cleanup).
-    profile_name: String,
+    pub(in crate::warden) profile_name: String,
     profile_deleted: bool,
     /// Container SID allocated by Windows. Must be freed with `FreeSid`.
     container_sid: PSID,
@@ -113,7 +119,17 @@ pub struct AppContainerSandbox {
     collapsed_access: Vec<CollapsedAccess>,
     collapsed_access_results: Vec<Option<Result<(), String>>>,
     collapsed_scan_identities: std::collections::HashMap<PathBuf, crate::fspriv::FileIdentity>,
+    file_scan_identities: std::collections::HashMap<PathBuf, crate::fspriv::FileIdentity>,
+    directory_scan_identities: std::collections::HashMap<PathBuf, crate::fspriv::FileIdentity>,
+    /// Policy filesystem denies that discovery-derived grants must enforce
+    /// against the pinned object's resolved spelling. Policy paths receive
+    /// the same list as an explicit `grant_access_impl` argument; discovery
+    /// targets are planned after policy merging, so the sandbox carries the
+    /// list for their carved, collapsed, and listing ACE writes.
+    discovery_denied_paths: Vec<String>,
     collapsed_identity_validation: bool,
+    carved_identity_validation: bool,
+    directory_identity_validation: bool,
     runtime_image: Option<std::fs::File>,
     /// Maintained subtotal of descendant pins across `granted_objects` —
     /// kept constant-time because large collapsed trees make a full scan of
@@ -124,6 +140,10 @@ pub struct AppContainerSandbox {
     /// file handle. Grant-backed entries reuse their ACL pin and cost no
     /// additional retained object.
     owned_existing_access_count: usize,
+    /// Whether the latest collapsed grant attempt reached its first ACL write.
+    /// Exact-scan fallback may use a pre-write failure, but must not treat a
+    /// partially written recursive grant as an untouched tree.
+    last_collapsed_grant_mutated: bool,
     /// A sandbox is single-use: the pre-resume access checks consume their
     /// handles and verification state, so a second spawn attempt could not
     /// rerun them. Retrying a failed launch means building a fresh sandbox.
