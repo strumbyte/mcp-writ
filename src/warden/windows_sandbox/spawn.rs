@@ -24,16 +24,25 @@ type ExactFallbackOutcome = (PathBuf, bool, Result<bool, String>);
 /// the test then releases it through a file it owns. The configured path is
 /// only polled for existence, never written by the product.
 #[cfg(debug_assertions)]
-fn wait_for_windows_grant_test_barrier() {
-    const BARRIER_ENV: &str = "MCP_WRIT_TEST_WINDOWS_GRANT_BARRIER";
+fn wait_for_windows_grant_test_barrier() -> Result<(), String> {
+    const BARRIER_ENV: &str = super::super::env::WINDOWS_GRANT_BARRIER_ENV;
+    const RELEASE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
     let Some(release) = std::env::var_os(BARRIER_ENV) else {
-        return;
+        return Ok(());
     };
     let release = PathBuf::from(release);
     eprintln!("Windows grant application complete; waiting for test barrier release");
+    let deadline = std::time::Instant::now() + RELEASE_TIMEOUT;
     while !release.exists() {
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "{BARRIER_ENV} was not released within {} seconds",
+                RELEASE_TIMEOUT.as_secs()
+            ));
+        }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    Ok(())
 }
 
 /// Select one collapsed root's retained exact entries. Exact map keys win;
@@ -530,7 +539,18 @@ pub fn spawn_sandboxed(
     }
 
     #[cfg(debug_assertions)]
-    wait_for_windows_grant_test_barrier();
+    if let Err(error) = wait_for_windows_grant_test_barrier() {
+        let err = WinSpawnError {
+            stage: WinStage::Grants,
+            source: WardenError::sandbox_setup(SandboxStage::Apply, error),
+        };
+        tracing::warn!(
+            "Warden: sandbox pipeline aborted at the {} stage: {}",
+            err.stage.label(),
+            err.source
+        );
+        return Err(err);
+    }
 
     // Spawn the sandboxed process. A spawn error carries its pipeline
     // stage; `AppContainerSandbox::drop` still restores the granted DACLs
