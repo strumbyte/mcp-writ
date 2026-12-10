@@ -1620,12 +1620,30 @@ fn remove_stale(path: &Path) {
 }
 
 #[cfg(windows)]
-struct ProductRunGuard(Option<std::process::Child>);
+struct ProductRunGuard {
+    child: Option<std::process::Child>,
+    release_path: Option<PathBuf>,
+}
 
 #[cfg(windows)]
 impl ProductRunGuard {
+    fn new(child: std::process::Child) -> Self {
+        Self {
+            child: Some(child),
+            release_path: None,
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn with_release(child: std::process::Child, release_path: PathBuf) -> Self {
+        Self {
+            child: Some(child),
+            release_path: Some(release_path),
+        }
+    }
+
     fn disarm(&mut self) {
-        self.0 = None;
+        self.child = None;
     }
 }
 
@@ -1633,28 +1651,93 @@ impl ProductRunGuard {
 impl std::ops::Deref for ProductRunGuard {
     type Target = std::process::Child;
     fn deref(&self) -> &Self::Target {
-        self.0.as_ref().expect("product process guard disarmed")
+        self.child.as_ref().expect("product process guard disarmed")
     }
 }
 
 #[cfg(windows)]
 impl std::ops::DerefMut for ProductRunGuard {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.0.as_mut().expect("product process guard disarmed")
+        self.child.as_mut().expect("product process guard disarmed")
     }
 }
 
 #[cfg(windows)]
 impl Drop for ProductRunGuard {
     fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            kill_tree(&mut child);
-            let _ = child.wait();
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        if let Some(release_path) = self.release_path.take() {
+            let _ = std::fs::write(release_path, b"release");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    _ => break,
+                }
+            }
         }
+        kill_tree(&mut child);
+        let _ = child.wait();
     }
 }
 
-#[cfg(windows)]
+/// The stored DACL of `path` in SDDL form, or an empty string while the
+/// object cannot be read.
+#[cfg(all(windows, debug_assertions))]
+fn dacl_sddl(path: &Path) -> String {
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::{
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW,
+        SDDL_REVISION_1, SE_FILE_OBJECT,
+    };
+    use windows::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+    use windows::core::{HSTRING, PWSTR};
+
+    let name = HSTRING::from(path.as_os_str());
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        if GetNamedSecurityInfoW(
+            &name,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            None,
+            None,
+            &mut descriptor,
+        )
+        .is_err()
+        {
+            return String::new();
+        }
+        let mut text = PWSTR::null();
+        let converted = ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor,
+            SDDL_REVISION_1,
+            DACL_SECURITY_INFORMATION,
+            &mut text,
+            None,
+        );
+        let sddl = match converted {
+            Ok(()) => {
+                let sddl = text.to_string().unwrap_or_default();
+                LocalFree(Some(HLOCAL(text.0.cast())));
+                sddl
+            }
+            Err(_) => String::new(),
+        };
+        LocalFree(Some(HLOCAL(descriptor.0)));
+        sddl
+    }
+}
+
+#[cfg(all(windows, debug_assertions))]
 #[test]
 fn winiso_product_failed_launch_waits_for_pending_acl_cleanup() {
     use std::os::windows::fs::OpenOptionsExt;
@@ -1662,8 +1745,8 @@ fn winiso_product_failed_launch_waits_for_pending_acl_cleanup() {
 
     let work = tempfile::tempdir().unwrap();
     let granted = work.path().join("granted");
-    let blocked = granted.join("held");
-    std::fs::create_dir_all(&blocked).unwrap();
+    let existing = granted.join("existing");
+    std::fs::create_dir_all(&existing).unwrap();
     let name = format!("acl{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
     let image = work.path().join(format!("{name}.exe"));
     std::fs::write(&image, b"not a Windows executable").unwrap();
@@ -1681,12 +1764,15 @@ fn winiso_product_failed_launch_waits_for_pending_acl_cleanup() {
     .unwrap();
     let report = work.path().join("failure.json");
     let audit = work.path().join("audit.jsonl");
-    let held = std::fs::OpenOptions::new()
-        .access_mode(FILE_LIST_DIRECTORY.0)
-        .share_mode(0)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
-        .open(&blocked)
-        .unwrap();
+    let grant_release = work.path().join("grant-release");
+    // The test sets the product-side barrier timeout explicitly, so this
+    // constant is the single source both sides share — the product default
+    // no longer needs to be mirrored. The preparation deadline is
+    // deliberately earlier so the release cannot land after the
+    // product-side failure path has started.
+    const PRODUCT_GRANT_BARRIER_TIMEOUT: Duration = Duration::from_secs(30);
+    const BARRIER_SAFETY_MARGIN: Duration = Duration::from_secs(10);
+    const POWERSHELL_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
     let process = Command::new(env!("CARGO_BIN_EXE_mcp-writ"))
         .args(["run", "--windows-mechanism", "appcontainer", "--policy"])
         .arg(policy)
@@ -1698,16 +1784,24 @@ fn winiso_product_failed_launch_waits_for_pending_acl_cleanup() {
         .arg(image)
         .env_remove("MCP_WRIT_SKIP_SANDBOX")
         .env("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1")
+        .env("MCP_WRIT_TEST_WINDOWS_GRANT_BARRIER", &grant_release)
+        .env(
+            "MCP_WRIT_TEST_WINDOWS_GRANT_BARRIER_TIMEOUT_MS",
+            PRODUCT_GRANT_BARRIER_TIMEOUT.as_millis().to_string(),
+        )
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let mut proc = ProductRunGuard(Some(process));
+    let mut proc = ProductRunGuard::with_release(process, grant_release.clone());
     let stderr_pipe = proc.stderr.take().unwrap();
+    let (grant_tx, grant_rx) = std::sync::mpsc::channel();
     let (begin_tx, begin_rx) = std::sync::mpsc::channel();
     let (finish_tx, finish_rx) = std::sync::mpsc::channel();
     let (output_tx, stderr) = std::sync::mpsc::channel();
+    let barrier_timed_out = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let barrier_timed_out_reader = std::sync::Arc::clone(&barrier_timed_out);
     std::thread::spawn(move || {
         use std::io::BufRead;
         let mut reader = std::io::BufReader::new(stderr_pipe);
@@ -1718,7 +1812,12 @@ fn winiso_product_failed_launch_waits_for_pending_acl_cleanup() {
                 break;
             }
             let line = String::from_utf8_lossy(&output[start..]);
-            if line.contains("CLI exit is waiting for pending cleanup owners") {
+            if line.contains("Windows grant application complete; waiting for test barrier release")
+            {
+                let _ = grant_tx.send(());
+            } else if line.contains("MCP_WRIT_TEST_WINDOWS_GRANT_BARRIER was not released") {
+                barrier_timed_out_reader.store(true, std::sync::atomic::Ordering::SeqCst);
+            } else if line.contains("CLI exit is waiting for pending cleanup owners") {
                 let _ = begin_tx.send(());
             } else if line.contains("CLI exit finished waiting for cleanup owners") {
                 let _ = finish_tx.send(());
@@ -1726,28 +1825,125 @@ fn winiso_product_failed_launch_waits_for_pending_acl_cleanup() {
         }
         let _ = output_tx.send(output);
     });
+    // Read the SID for this run while its profile mapping still exists.
+    // The executable's unique basename isolates this lookup from other runs.
+    let query = |script: &str, timeout: Duration| {
+        let shell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        let mut command = Command::new(shell);
+        command
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .env("PROBE_MONIKER", format!("mcp-writ-{name}_exe-*"))
+            .env("PROBE_ROOT", &granted)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let deadline = Instant::now() + timeout;
+        let mut child = command.spawn().expect("spawn PowerShell query");
+        let stdout_rx = drain_pipe(child.stdout.take().unwrap());
+        let stderr_rx = drain_pipe(child.stderr.take().unwrap());
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() >= deadline => {
+                    kill_tree(&mut child);
+                    let stdout = stdout_rx
+                        .recv_timeout(Duration::from_secs(2))
+                        .unwrap_or_default();
+                    let stderr = stderr_rx
+                        .recv_timeout(Duration::from_secs(2))
+                        .unwrap_or_default();
+                    panic!(
+                        "PowerShell query exceeded its {}ms budget\nstdout:\n{}\nstderr:\n{}",
+                        timeout.as_millis(),
+                        String::from_utf8_lossy(&stdout),
+                        String::from_utf8_lossy(&stderr)
+                    );
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Err(error) => panic!("PowerShell query wait failed: {error}"),
+            }
+        };
+        let stdout = stdout_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("PowerShell stdout pipe must close");
+        let stderr = stderr_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("PowerShell stderr pipe must close");
+        assert!(
+            status.success(),
+            "PowerShell query failed: {status}\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&stdout),
+            String::from_utf8_lossy(&stderr)
+        );
+        String::from_utf8(stdout).unwrap().trim().to_owned()
+    };
+    // The product-side barrier is after grant application — including the
+    // descendant propagation and pinning sequence — and before process
+    // creation. Only after that handshake is the ACL read evidence rather
+    // than synchronization: it proves the completed grant reached the
+    // pre-existing descendant whose ACE the new obstruction inherits.
+    grant_rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("product did not reach the post-grant pre-launch barrier");
+    let barrier_ready = Instant::now();
+    let preparation_deadline =
+        barrier_ready + (PRODUCT_GRANT_BARRIER_TIMEOUT - BARRIER_SAFETY_MARGIN);
+    let query_budget = preparation_deadline
+        .saturating_duration_since(Instant::now())
+        .min(POWERSHELL_QUERY_TIMEOUT);
+    assert!(
+        !query_budget.is_zero(),
+        "the post-grant preparation budget expired before the SID query"
+    );
+    let sid = query(
+        r"Get-ChildItem 'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings' -ErrorAction Stop | Where-Object { $_.GetValue('Moniker') -like $env:PROBE_MONIKER } | ForEach-Object { $_.PSChildName }",
+        query_budget,
+    );
+    assert!(
+        sid.starts_with("S-1-15-2-") && sid.lines().count() == 1,
+        "{sid:?}"
+    );
+    assert!(
+        dacl_sddl(&existing).contains(&sid),
+        "the completed policy grant never reached the directory"
+    );
+    let blocked = existing.join("held");
+    std::fs::create_dir(&blocked).unwrap();
+    assert!(
+        dacl_sddl(&blocked).contains(&sid),
+        "the post-grant obstruction did not inherit this run's AppContainer ACE"
+    );
+    let held = std::fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY.0)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(&blocked)
+        .unwrap();
+    // The handshake alone only proves that the product entered the barrier;
+    // the release must still be inside the remaining bounded budget for it to
+    // prove that the product is still waiting there.
+    assert!(
+        Instant::now() < preparation_deadline,
+        "post-grant preparation consumed the test barrier budget"
+    );
+    assert!(
+        !barrier_timed_out.load(std::sync::atomic::Ordering::SeqCst),
+        "product timed out before the test released its grant barrier"
+    );
+    assert!(
+        proc.try_wait().unwrap().is_none(),
+        "product exited before the test released its grant barrier"
+    );
+    // The barrier excludes both sides of the race: launch cannot begin
+    // before the obstructing open exists, and failed-launch cleanup cannot
+    // begin its revoke walk before launch is released past this point.
+    std::fs::write(&grant_release, b"release").unwrap();
     begin_rx
         .recv_timeout(Duration::from_secs(15))
         .expect("CLI entered its exit drain with an outstanding ACL owner");
     let reported = std::fs::read_to_string(&report).unwrap_or_default();
     let audited = std::fs::read_to_string(&audit).unwrap_or_default();
-    // Read the SID for this run while its profile mapping still exists.
-    // The executable's unique basename isolates this lookup from other runs.
-    let query = |script: &str| {
-        let shell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
-            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-        let out = Command::new(shell)
-            .args(["-NoProfile", "-NonInteractive", "-Command", script])
-            .env("PROBE_MONIKER", format!("mcp-writ-{name}_exe-*"))
-            .env("PROBE_ROOT", &granted)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{out:?}");
-        String::from_utf8(out.stdout).unwrap().trim().to_owned()
-    };
-    let sid = query(
-        r"Get-ChildItem 'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings' -ErrorAction Stop | Where-Object { $_.GetValue('Moniker') -like $env:PROBE_MONIKER } | ForEach-Object { $_.PSChildName }",
-    );
     assert!(
         matches!(
             finish_rx.recv_timeout(Duration::from_millis(100)),
@@ -1777,20 +1973,142 @@ fn winiso_product_failed_launch_waits_for_pending_acl_cleanup() {
     assert!(reported.contains("create-process"), "{reported}\n{stderr}");
     assert!(audited.contains("guard.stopped"), "{audited}\n{stderr}");
     assert!(
+        !barrier_timed_out.load(std::sync::atomic::Ordering::SeqCst),
+        "product timed out instead of observing the test barrier release: {stderr}"
+    );
+    assert!(
         running_before_release,
         "CLI abandoned its blocked ACL verifier: {stderr}"
     );
     assert_eq!(status.code(), Some(1));
+    let blocked_acl = dacl_sddl(&blocked);
     assert!(
-        sid.starts_with("S-1-15-2-") && sid.lines().count() == 1,
-        "{sid:?}"
+        !blocked_acl.is_empty() && !blocked_acl.contains(&sid),
+        "{sid}: {blocked_acl}"
     );
     let root_acl = query(
         "[IO.Directory]::GetAccessControl($env:PROBE_ROOT).GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access)",
+        POWERSHELL_QUERY_TIMEOUT,
     );
     assert!(
         !root_acl.is_empty() && !root_acl.contains(&sid),
         "{sid}: {root_acl}"
+    );
+}
+
+/// The barrier timeout is the fail-closed direction of the grant test
+/// barrier: when the release file never appears, the product must abandon
+/// the launch at the grant-application stage — before process creation —
+/// instead of waiting forever. The short explicit timeout keeps the
+/// exercise fast; an override the product ignored would only expire after
+/// the 30-second default, long past this test's deadline.
+#[cfg(all(windows, debug_assertions))]
+#[test]
+fn winiso_product_grant_barrier_timeout_aborts_before_launch() {
+    let work = tempfile::tempdir().unwrap();
+    let granted = work.path().join("granted");
+    std::fs::create_dir_all(&granted).unwrap();
+    let name = format!("acl{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+    let image = work.path().join(format!("{name}.exe"));
+    std::fs::write(&image, b"not a Windows executable").unwrap();
+    let policy = work.path().join("policy.kdl");
+    std::fs::write(
+        &policy,
+        common::sandboxed_policy(
+            &format!(
+                "        allow \"{}\" mode=\"read\"\n",
+                granted.to_string_lossy().replace('\\', "/")
+            ),
+            "",
+        ),
+    )
+    .unwrap();
+    let report = work.path().join("failure.json");
+    let audit = work.path().join("audit.jsonl");
+    // Never written: the barrier is deliberately never released.
+    let grant_release = work.path().join("grant-release");
+    const BARRIER_TIMEOUT: Duration = Duration::from_millis(2000);
+    // Slack for ACL cleanup and process teardown after the timeout fires.
+    // It is far shorter than the 30-second product default, so a product
+    // that ignored the timeout override misses this deadline and fails the
+    // test.
+    const TEARDOWN_SLACK: Duration = Duration::from_secs(10);
+    let process = Command::new(env!("CARGO_BIN_EXE_mcp-writ"))
+        .args(["run", "--windows-mechanism", "appcontainer", "--policy"])
+        .arg(policy)
+        .arg("--report")
+        .arg(&report)
+        .arg("--audit-log")
+        .arg(&audit)
+        .arg("--")
+        .arg(image)
+        .env_remove("MCP_WRIT_SKIP_SANDBOX")
+        .env("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1")
+        .env("MCP_WRIT_TEST_WINDOWS_GRANT_BARRIER", &grant_release)
+        .env(
+            "MCP_WRIT_TEST_WINDOWS_GRANT_BARRIER_TIMEOUT_MS",
+            BARRIER_TIMEOUT.as_millis().to_string(),
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut proc = ProductRunGuard::new(process);
+    let stderr_pipe = proc.stderr.take().unwrap();
+    let (barrier_tx, barrier_rx) = std::sync::mpsc::channel();
+    let (output_tx, stderr) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        let mut reader = std::io::BufReader::new(stderr_pipe);
+        let mut output = Vec::new();
+        loop {
+            let start = output.len();
+            if reader.read_until(b'\n', &mut output).unwrap() == 0 {
+                break;
+            }
+            let line = String::from_utf8_lossy(&output[start..]);
+            if line.contains("Windows grant application complete; waiting for test barrier release")
+            {
+                let _ = barrier_tx.send(Instant::now());
+            }
+        }
+        let _ = output_tx.send(output);
+    });
+    let barrier_at = barrier_rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("product did not reach the post-grant pre-launch barrier");
+    let deadline = barrier_at + BARRIER_TIMEOUT + TEARDOWN_SLACK;
+    let status = loop {
+        if let Some(status) = proc.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "product did not time out its unreleased grant barrier"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    proc.disarm();
+    let stderr = stderr.recv_timeout(Duration::from_secs(2)).unwrap();
+    let stderr = String::from_utf8_lossy(&stderr);
+    assert!(
+        stderr.contains("MCP_WRIT_TEST_WINDOWS_GRANT_BARRIER was not released"),
+        "the barrier timeout never surfaced: {stderr}"
+    );
+    assert!(
+        stderr.contains("sandbox pipeline aborted at the grant-application stage"),
+        "the barrier timeout did not abort the pipeline at grant application: {stderr}"
+    );
+    assert!(!status.success(), "{status}");
+    let reported = std::fs::read_to_string(&report).unwrap_or_default();
+    assert!(
+        reported.contains("grant-application"),
+        "the report must place the failure at grant application: {reported}\n{stderr}"
+    );
+    assert!(
+        !reported.contains("create-process"),
+        "process creation must never have been attempted: {reported}\n{stderr}"
     );
 }
 
@@ -1871,7 +2189,7 @@ fn winiso_product_orphan_descendant_cleanup() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn orphan product run");
-    let mut proc = ProductRunGuard(Some(proc));
+    let mut proc = ProductRunGuard::new(proc);
     let _held_stdin = proc.stdin.take().unwrap();
     let out_rx = drain_pipe(proc.stdout.take().unwrap());
     let err_rx = drain_pipe(proc.stderr.take().unwrap());

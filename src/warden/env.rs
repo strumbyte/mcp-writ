@@ -15,6 +15,10 @@ use std::path::PathBuf;
 
 use super::SpawnOptions;
 
+pub(crate) const WINDOWS_GRANT_BARRIER_ENV: &str = "MCP_WRIT_TEST_WINDOWS_GRANT_BARRIER";
+pub(crate) const WINDOWS_GRANT_BARRIER_TIMEOUT_ENV: &str =
+    "MCP_WRIT_TEST_WINDOWS_GRANT_BARRIER_TIMEOUT_MS";
+
 /// Guard-internal environment names a workload must never carry.
 ///
 /// These are the launcher↔runner contract channels and the
@@ -58,6 +62,10 @@ pub(super) const GUARD_ENV_VARS: &[&str] = &[
     "MCP_WRIT_LOG_ARGV",
     "MCP_WRIT_REVIEW_MODE",
     "MCP_WRIT_WINDOWS_LPAC",
+    // Debug-build Windows grant barrier — test control channels that can
+    // stall a nested launch after ACL mutation.
+    WINDOWS_GRANT_BARRIER_ENV,
+    WINDOWS_GRANT_BARRIER_TIMEOUT_ENV,
     // Driver/engine binary overrides — a nested launch resolves its
     // container engine and host utilities through these.
     "MCP_WRIT_WSL_EXE",
@@ -623,6 +631,57 @@ mod tests {
                 "{key} missing or wrong in inherited tmpdir override: {inherited_pairs:?}"
             );
         }
+    }
+
+    #[test]
+    fn windows_grant_barrier_is_never_forwarded() {
+        let names = [WINDOWS_GRANT_BARRIER_ENV, WINDOWS_GRANT_BARRIER_TIMEOUT_ENV];
+        if crate::testutil::run_in_isolated_test_process_with_env(
+            "warden::env::tests::windows_grant_barrier_is_never_forwarded",
+            &[
+                (WINDOWS_GRANT_BARRIER_ENV, OsStr::new("release-file")),
+                (WINDOWS_GRANT_BARRIER_TIMEOUT_ENV, OsStr::new("30000")),
+            ],
+        ) {
+            return;
+        }
+        let tmp_fixture = crate::testutil::real_tempdir().expect("tempdir");
+        let inherit_opts = SpawnOptions {
+            restrict_environment: false,
+            allowed_names: Vec::new(),
+            tmpdir: Some(tmp_fixture.path().to_path_buf()),
+            ..Default::default()
+        };
+        let inherited = spawn_env_pairs(&inherit_opts).expect("tmpdir override is explicit");
+        for name in names {
+            assert!(
+                inherited
+                    .iter()
+                    .all(|(key, _)| !env_key_eq(key, OsStr::new(name))),
+                "inherit mode must strip the Windows grant barrier channel {name}: {inherited:?}"
+            );
+        }
+
+        let restricted_opts = SpawnOptions {
+            restrict_environment: true,
+            allowed_names: names.iter().map(|name| name.to_string()).collect(),
+            tmpdir: None,
+            ..Default::default()
+        };
+        let restricted = spawn_env_pairs(&restricted_opts).expect("restricted env is explicit");
+        for name in names {
+            assert!(
+                restricted
+                    .iter()
+                    .all(|(key, _)| !env_key_eq(key, OsStr::new(name))),
+                "the allowlist must not admit the Windows grant barrier channel {name}: {restricted:?}"
+            );
+        }
+        let report = env_contract_report(&restricted_opts).expect("restricted env is consulted");
+        assert!(
+            report.present.is_empty() && report.missing.is_empty(),
+            "a stripped guard variable is not reported as allowlist-visible: {report:?}"
+        );
     }
 
     /// Policy `defaults.environment`: the allowlist is copied from the parent,

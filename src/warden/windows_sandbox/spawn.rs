@@ -18,6 +18,55 @@ use super::{
 
 type ExactFallbackOutcome = (PathBuf, bool, Result<bool, String>);
 
+/// Default release wait of the debug grant barrier. Integration tests
+/// override it through `WINDOWS_GRANT_BARRIER_TIMEOUT_ENV` so exercising
+/// the timeout path does not cost the full half minute.
+#[cfg(debug_assertions)]
+const GRANT_BARRIER_RELEASE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[cfg(debug_assertions)]
+fn grant_barrier_release_timeout() -> std::time::Duration {
+    std::env::var(super::super::env::WINDOWS_GRANT_BARRIER_TIMEOUT_ENV)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(std::time::Duration::from_millis)
+        .unwrap_or(GRANT_BARRIER_RELEASE_TIMEOUT)
+}
+
+/// Poll the release path until it exists or `timeout` elapses. Kept free
+/// of process-global state so the wait itself is unit-testable; the
+/// environment-reading wrapper below is covered end to end by the
+/// windows-isolation integration tests.
+#[cfg(debug_assertions)]
+fn wait_for_grant_release_file(release: &Path, timeout: std::time::Duration) -> Result<(), String> {
+    const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
+    let start = std::time::Instant::now();
+    while !release.exists() {
+        if start.elapsed() >= timeout {
+            return Err(format!(
+                "{} was not released within {timeout:?}",
+                super::super::env::WINDOWS_GRANT_BARRIER_ENV,
+            ));
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+    Ok(())
+}
+
+/// Integration tests cannot use `cfg(test)` hooks inside the spawned product
+/// binary. In debug builds this optional barrier publishes the exact point at
+/// which grant application has finished but process creation has not started;
+/// the test then releases it through a file it owns. The configured path is
+/// only polled for existence, never written by the product.
+#[cfg(debug_assertions)]
+fn wait_for_windows_grant_test_barrier() -> Result<(), String> {
+    let Some(release) = std::env::var_os(super::super::env::WINDOWS_GRANT_BARRIER_ENV) else {
+        return Ok(());
+    };
+    eprintln!("Windows grant application complete; waiting for test barrier release");
+    wait_for_grant_release_file(&PathBuf::from(release), grant_barrier_release_timeout())
+}
+
 /// Select one collapsed root's retained exact entries. Exact map keys win;
 /// spelling-folded aliases are accepted only when unambiguous — unlike scan
 /// identities, whose value is the same object evidence under either spelling,
@@ -511,6 +560,20 @@ pub fn spawn_sandboxed(
         });
     }
 
+    #[cfg(debug_assertions)]
+    if let Err(error) = wait_for_windows_grant_test_barrier() {
+        let err = WinSpawnError {
+            stage: WinStage::Grants,
+            source: WardenError::sandbox_setup(SandboxStage::Apply, error),
+        };
+        tracing::warn!(
+            "Warden: sandbox pipeline aborted at the {} stage: {}",
+            err.stage.label(),
+            err.source
+        );
+        return Err(err);
+    }
+
     // Spawn the sandboxed process. A spawn error carries its pipeline
     // stage; `AppContainerSandbox::drop` still restores the granted DACLs
     // and deletes the profile on the way out.
@@ -628,5 +691,64 @@ mod tests {
             collapsed_exact_for_path(&map, &query).is_none(),
             "multiple folded aliases are ambiguous and must fail closed"
         );
+    }
+
+    #[cfg(debug_assertions)]
+    mod grant_barrier {
+        use super::super::wait_for_grant_release_file;
+        use std::time::{Duration, Instant};
+
+        #[test]
+        fn existing_release_file_passes_immediately() {
+            let tmp = crate::testutil::real_tempdir().expect("tempdir");
+            let release = tmp.path().join("release");
+            std::fs::write(&release, b"release").unwrap();
+            let start = Instant::now();
+            wait_for_grant_release_file(&release, Duration::from_millis(1))
+                .expect("a pre-existing release file passes even a minimal timeout");
+            assert!(
+                start.elapsed() < Duration::from_secs(1),
+                "a pre-existing release file must not wait out the timeout"
+            );
+        }
+
+        #[test]
+        fn late_release_file_is_observed() {
+            let tmp = crate::testutil::real_tempdir().expect("tempdir");
+            let release = tmp.path().join("release");
+            let writer = std::thread::spawn({
+                let release = release.clone();
+                move || {
+                    std::thread::sleep(Duration::from_millis(150));
+                    std::fs::write(release, b"release").unwrap();
+                }
+            });
+            wait_for_grant_release_file(&release, Duration::from_secs(10))
+                .expect("a release written during the wait must be observed");
+            writer.join().unwrap();
+        }
+
+        #[test]
+        fn missing_release_file_times_out_naming_the_barrier() {
+            let tmp = crate::testutil::real_tempdir().expect("tempdir");
+            let release = tmp.path().join("release");
+            let timeout = Duration::from_millis(300);
+            let start = Instant::now();
+            let error = wait_for_grant_release_file(&release, timeout)
+                .expect_err("a release file that never appears must time out");
+            let elapsed = start.elapsed();
+            assert!(
+                error.contains(crate::warden::env::WINDOWS_GRANT_BARRIER_ENV),
+                "the timeout error must name the barrier control variable: {error}"
+            );
+            assert!(
+                elapsed >= timeout,
+                "the wait returned before its timeout: {elapsed:?}"
+            );
+            assert!(
+                elapsed < timeout + Duration::from_secs(5),
+                "the wait overran its timeout: {elapsed:?}"
+            );
+        }
     }
 }
