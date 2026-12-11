@@ -33,11 +33,16 @@ pub(super) struct CarvePlan {
 pub(super) fn filter_unscanned_plan(
     plan: &mut CarvePlan,
     unscanned: &[PathBuf],
+    preserved: &[PathBuf],
     deadline: Option<Instant>,
 ) -> Result<(), String> {
     if unscanned.is_empty() {
         return Ok(());
     }
+    let preserved_index: std::collections::HashSet<Vec<String>> = preserved
+        .iter()
+        .map(|path| overlap_components(path))
+        .collect();
     let mut index = std::collections::HashSet::with_capacity(unscanned.len());
     for path in unscanned {
         if deadline.is_some_and(|d| Instant::now() >= d) {
@@ -54,7 +59,8 @@ pub(super) fn filter_unscanned_plan(
                     true
                 } else {
                     let components = overlap_components(path);
-                    (1..=components.len()).any(|len| index.contains(&components[..len]))
+                    !preserved_index.contains(&components)
+                        && (1..=components.len()).any(|len| index.contains(&components[..len]))
                 }
             });
             for _ in extracting.by_ref() {

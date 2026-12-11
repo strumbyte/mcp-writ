@@ -621,6 +621,27 @@ fn grant_intents_detailed(
                 .unwrap_or(selected_image_path)
         };
         let selected_image_canonical = selected_image_path.canonicalize().ok();
+        let exact_image_match = opts.discovery_grants.as_ref().is_some_and(|scopes| {
+            if scanned_image_match(
+                scopes.files.iter(),
+                &mut exe,
+                exe_canonical.as_ref(),
+                exe_identity,
+            ) {
+                return true;
+            }
+            // A collapse removes scanned exact files from `scopes.files`,
+            // but Windows retains the pre-collapse exact entries for
+            // fallback. The launch image must still be bound and checked
+            // as an exact object even when its parent tree collapsed.
+            for (files, _) in scopes.collapsed_exact.values() {
+                if scanned_image_match(files.iter(), &mut exe, exe_canonical.as_ref(), exe_identity)
+                {
+                    return true;
+                }
+            }
+            false
+        });
         let selected_is_unscanned = opts.discovery_grants.as_ref().is_some_and(|scopes| {
             image_beneath_unscanned(scopes.unscanned.iter(), &exe, exe_canonical.as_ref())
                 || image_beneath_unscanned(
@@ -629,32 +650,22 @@ fn grant_intents_detailed(
                     selected_image_canonical.as_ref(),
                 )
         });
-        let use_carved_image = !selected_is_unscanned
-            && opts.discovery_grants.as_ref().is_some_and(|scopes| {
-                if scanned_image_match(
-                    scopes.files.iter(),
-                    &mut exe,
-                    exe_canonical.as_ref(),
-                    exe_identity,
-                ) {
-                    return true;
-                }
-                // A collapse removes scanned exact files from `scopes.files`,
-                // but Windows retains the pre-collapse exact entries for
-                // fallback. The launch image must still be bound and checked
-                // as an exact object even when its parent tree collapsed.
-                for (files, _) in scopes.collapsed_exact.values() {
-                    if scanned_image_match(
-                        files.iter(),
-                        &mut exe,
-                        exe_canonical.as_ref(),
-                        exe_identity,
-                    ) {
-                        return true;
-                    }
-                }
-                false
-            });
+        let selected_is_ungrantable = opts.discovery_grants.as_ref().is_some_and(|scopes| {
+            image_beneath_unscanned(scopes.ungrantable.iter(), &exe, exe_canonical.as_ref())
+                || image_beneath_unscanned(
+                    scopes.ungrantable.iter(),
+                    &selected_image_path,
+                    selected_image_canonical.as_ref(),
+                )
+        });
+        // An unscanned or ungrantable boundary rejects an image without its
+        // own exact overlap evidence. Exact evidence carries the object
+        // identity needed for the mandatory carved-file check, while a
+        // non-exact image beneath the boundary must never fall back to an
+        // unbound path ACL grant.
+        let selected_is_unproven =
+            (selected_is_unscanned || selected_is_ungrantable) && !exact_image_match;
+        let use_carved_image = exact_image_match;
         let subject = GrantSubject::FsPath {
             path: exe.to_string_lossy().into_owned(),
             // Windows can create a suspended AppContainer process using
@@ -685,7 +696,7 @@ fn grant_intents_detailed(
                 ),
                 None,
             ));
-        } else if selected_is_unscanned {
+        } else if selected_is_unproven {
             launch_image_index = Some(push(
                 subject,
                 GrantOrigin::Runtime,

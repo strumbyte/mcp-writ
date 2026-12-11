@@ -77,7 +77,7 @@
 | T-REPORT | `plan_report_e2e`、`capability_matrix`、`diagnostics_e2e`、`policy_check_e2e` | 対応OS。観測生成側の実行環境も必要 |
 | T-LAUNCH | `workload_hash_e2e`、`environment_e2e`、`path_resolution_e2e`、`integration`、`self_test`、Warden lib tests。対象のcontainer／VM／Windows isolation suites | nativeはLinux x86-64／AArch64・Windows・macOS。backendはテストmatrixの実機 |
 | T-FUZZ | 既存の`framing`、`jsonrpc`、`dnsgate_wire`、`namespaced_packet`。変更した入力境界のseed再現と既存coverage gate | Linux。namespaced packetはLinux固有 |
-| T-INSPECT | 現行は`inspector_arm64_p4`、`inspector_arm64_p5`、`inspector_macho_p6`とinspector lib tests。RF-T03後は同じケースを移した`inspector_contracts`とlib tests | fixture解析はhost非依存 |
+| T-INSPECT | RF-T03で同じ72ケースを移した`inspector_contracts`とinspector lib tests | fixture解析はhost非依存 |
 
 対象ごとの短い確認を開発中に行い、PRの最後にT-BASEと影響群を実行する。広い結合や共通起動処理を変更したPRとリリース候補では、`cargo test --locked`を含む既存の全検証手順を実施する。性能比較をdebugテストの所要時間で代用しない。
 
@@ -796,21 +796,21 @@ Windows以外ではWindows専用filterの0件を実行済みとしない。修�
 
 **目的・依存:** RF-T01後に実施する。Inspector部分はRF10-INSPECTの解析変更完了後に移行する。target移動、fixture共通化、ケース自体の統合は段階を分け、失敗原因を切り分けられる状態を保つ。
 
-**主な変更先:** [inspector_arm64_p4.rs](../tests/inspector_arm64_p4.rs)、[inspector_arm64_p5.rs](../tests/inspector_arm64_p5.rs)、[inspector_macho_p6.rs](../tests/inspector_macho_p6.rs)、新規予定の`tests/inspector_contracts/`、[tests/self_test.rs](../tests/self_test.rs)、[self_test_warden.rs](../src/legislator/self_test_warden.rs)、[self_test_auditor.rs](../src/legislator/self_test_auditor.rs)、CI／Platform tests／Linux testsとtest matrix。
+**主な変更先:** [main.rs](../tests/inspector_contracts/main.rs)を入口とする`tests/inspector_contracts/`（[analysis_state.rs](../tests/inspector_contracts/analysis_state.rs)、[linux_aarch64.rs](../tests/inspector_contracts/linux_aarch64.rs)、[macho.rs](../tests/inspector_contracts/macho.rs)、[fixture_support.rs](../tests/inspector_contracts/fixture_support.rs)）、[tests/self_test.rs](../tests/self_test.rs)、[self_test_warden.rs](../src/legislator/self_test_warden.rs)、[self_test_auditor.rs](../src/legislator/self_test_auditor.rs)、CI／Platform tests／Linux testsとtest matrix。
 
 **タスク**
 
-- [ ] Inspectorの現行13・24・35件、計72ケースの名前と入力条件を保存する。環境変数、CWD、静的変数、lock、`OnceLock`等を確認し、同じtest processに置いても独立性が成立することを確認する。
-- [ ] 新規予定の`tests/inspector_contracts/main.rs`を入口とする単一targetへ、72ケースを入力・assertion不変で移す。解析状態、Linux AArch64、Mach-O、fixture supportのmoduleへ分ける。OS機構を実行するE2Eまで全て一つのbinaryへ集約しない。
-- [ ] 新targetで旧新のケース対応を確認し、通常並列と単独実行を行う。失敗時にケース名と入力条件が分かる診断を残す。この段階では類似ケースを削除しない。
-- [ ] RF10-INSPECTの解析変更(ELF parse共有と文字列走査の逐次化)完了後にこの移行を実施する。新targetの72ケースが変更済みコードでpassすることが移行の完了条件であり、移行でfixtureが変わる場合はRF10時点のM6計測(Windows small fixtureは`.local/refactoring/RF10/run-20261205-174304/`、macOSのMach-O・大入力は`.local/refactoring/RF10/run-20261205-221317-macos/`)と直接比較できないことを記録する。
-- [ ] P4／P5の`elf64_with_section`の共通化を別段階で行う。`.shstrtab`位置が`0x180`と`0x1b0`で異なる理由を確認し、長い後方探索に必要な容量・section配置を引数または明示計算で保持する。単に片方の定数へ統一しない。
-- [ ] 生成bytes、または同等性を説明できるsection配置・命令列を旧fixtureと比較する。解析結果の順序、重複排除、切詰め、Partial、境界を再実行してから旧builderを除去する。P4冒頭のAArch64をUnsupportedとする古い説明は現状に合わせ、対応済み挙動の試験は残す。
-- [ ] self-testの`jsonrpc_policy_error_is_never_warden_pass`とlib側の`jsonrpc_policy_error_is_not_warden_pass`、`success_result_with_permission_denied_text_is_not_warden_pass`と`success_result_mentioning_permission_denied_is_not_warden_pass`の入力差を比較する。分類結果だけでなく`is_policy_jsonrpc_error`等のassertionも対応付け、固有の入力をlib側へ移してからintegration側を削除する。
-- [ ] `deny_tool_probe_does_not_need_a_child`と`deny_tool_is_auditor_pass`はchecker label等の差を確認して採否を決める。差を移行できない場合は保持する。spawn、`run_self_test`、実際の拒否、report出力を通すE2Eは維持する。
-- [ ] 3つの旧Inspector targetを新targetへ置き換え、workflowのmodule filter、test matrix、開発コマンドを更新する。新targetがCIで実際に実行されることを確認後、旧rootファイルを除く。旧selectorの検索結果は歴史文書と現在の実行設定を区別して確認する。
+- [x] Inspectorの現行13・24・35件、計72ケースの名前と入力条件を保存する。環境変数、CWD、静的変数、lock、`OnceLock`等を確認し、同じtest processに置いても独立性が成立することを確認する。 → 移行前sourceを`.local/refactoring/RF-T03/run-20261211-133731/inventory/`へhash付きで保存し、`inspector-test-names.txt`へ13+24+35件を記録。環境変数・CWD・可変static・lock・`OnceLock`のreviewでは共有状態への依存を見つけず、メモリ内bytesとimmutable fixtureだけなので同一processで独立と判断（`inventory/independence-and-fixture-notes.md`）
+- [x] 新規予定の`tests/inspector_contracts/main.rs`を入口とする単一targetへ、72ケースを入力・assertion不変で移す。解析状態、Linux AArch64、Mach-O、fixture supportのmoduleへ分ける。OS機構を実行するE2Eまで全て一つのbinaryへ集約しない。 → `main.rs`から`analysis_state`・`linux_aarch64`・`macho`・`fixture_support`へ分けて移動。最初の`#[test]`から末尾までの領域は旧ファイルとbyte一致（`verify-test-regions.txt`）。OS機構E2Eはこのtargetへ移していない
+- [x] 新targetで旧新のケース対応を確認し、通常並列と単独実行を行う。失敗時にケース名と入力条件が分かる診断を残す。この段階では類似ケースを削除しない。 → `verify/case-correspondence.*`で72/72件の対応を確認し、missing/extraなし。Windowsで通常並列72/72、serial 72/72、72件それぞれの単独process実行も全てrc=0。類似ケースは削除していない
+- [x] RF10-INSPECTの解析変更(ELF parse共有と文字列走査の逐次化)完了後にこの移行を実施する。新targetの72ケースが変更済みコードでpassすることが移行の完了条件であり、移行でfixtureが変わる場合はRF10時点のM6計測(Windows small fixtureは`.local/refactoring/RF10/run-20261205-174304/`、macOSのMach-O・大入力は`.local/refactoring/RF10/run-20261205-221317-macos/`)と直接比較できないことを記録する。 → RF10完了後のHEADで移行し、WindowsとLinux x86_64 containerで72/72 pass。管理fixtureファイルは不変で、共有builderの生成bytesも旧builderと一致したためRF10時点のfixture入力は変わっていない
+- [x] P4／P5の`elf64_with_section`の共通化を別段階で行う。`.shstrtab`位置が`0x180`と`0x1b0`で異なる理由を確認し、長い後方探索に必要な容量・section配置を引数または明示計算で保持する。単に片方の定数へ統一しない。 → `fixture_support::elf64_with_section`が`shstrtab_off`を明示引数に取り、旧P4は`0x180`、旧P5は後方windowが`0x100..0x1a8`を使うため`0x1b0`を保持。重なりはbuilder内でassertする
+- [x] 生成bytes、または同等性を説明できるsection配置・命令列を旧fixtureと比較する。解析結果の順序、重複排除、切詰め、Partial、境界を再実行してから旧builderを除去する。P4冒頭のAArch64をUnsupportedとする古い説明は現状に合わせ、対応済み挙動の試験は残す。 → 旧builderを抽出した検証programと共有builderの生成vectorがno-text・x86/AArch64・rename・size override・zero-length・0xa8-byte backward windowでbyte一致（`inventory/verify-elf-builder.log`）。72件の通常・serial・単独・Linux実行後に旧builderを除去し、P4冒頭説明だけを現行のAnalyzed/Partial契約へ更新した
+- [x] self-testの`jsonrpc_policy_error_is_never_warden_pass`とlib側の`jsonrpc_policy_error_is_not_warden_pass`、`success_result_with_permission_denied_text_is_not_warden_pass`と`success_result_mentioning_permission_denied_is_not_warden_pass`の入力差を比較する。分類結果だけでなく`is_policy_jsonrpc_error`等のassertionも対応付け、固有の入力をlib側へ移してからintegration側を削除する。 → `(path not allowed)`入力と`result:{ok:true,text:"permission denied / EACCES"}`入力をそれぞれlib側の配列へ追加し、`is_policy_jsonrpc_error`／`jsonrpc_has_success_result`と最終verdictのassertionを両入力へ適用。integration側の純粋分類2件を削除（`verify/self-test-correspondence.md`）
+- [x] `deny_tool_probe_does_not_need_a_child`と`deny_tool_is_auditor_pass`はchecker label等の差を確認して採否を決める。差を移行できない場合は保持する。spawn、`run_self_test`、実際の拒否、report出力を通すE2Eは維持する。 → detailがchecker labelまたはskippedであること、wardenを名乗らないことをlibの`deny_tool_is_auditor_pass`へ移して採用し、integration側の純粋判定を削除。spawn・`run_self_test`・report出力のE2Eは残し、Windows 2/2、Linux privileged container 3/3、`generate_policy_self_test_cli_runs` 1/1を確認
+- [ ] 3つの旧Inspector targetを新targetへ置き換え、workflowのmodule filter、test matrix、開発コマンドを更新する。新targetがCIで実際に実行されることを確認後、旧rootファイルを除く。旧selectorの検索結果は歴史文書と現在の実行設定を区別して確認する。 → CI・Platform tests・Linux testsの明示列挙を`--test inspector_contracts`へ更新し、WindowsとLinux x86_64 containerで同selectorを実実行した。GitHub Actions上の新規runはpush禁止のため未実施なので、この項目は完了にしない。実CIで新targetの実行結果を記録するまで旧rootファイルはHEAD内容で保持し、現行working treeでも`tests/inspector_arm64_p4.rs`、`tests/inspector_arm64_p5.rs`、`tests/inspector_macho_p6.rs`を残す。旧selectorはarchive/RF-T00証跡・この節の移行前記録・移行確認用に残した旧rootファイルに存在するが、現在のworkflow selectorではない
 
-**移行前の確認コマンド**
+**移行前に使用した確認コマンド（当時の記録。旧targetファイルはCI確認まで残るが、現在のworkflow selectorではない）**
 
 ```text
 cargo test --locked --test inspector_arm64_p4 --test inspector_arm64_p5 --test inspector_macho_p6
@@ -819,9 +819,17 @@ cargo test --locked --lib self_test
 rg -n 'inspector_arm64_p4|inspector_arm64_p5|inspector_macho_p6' .github docs Cargo.toml
 ```
 
-移行後のInspector確認は`cargo test --locked --test inspector_contracts`へ変える。新targetは予定であり、作成前の既存コマンドとして扱わない。`--list`で移行名を確認し、機械的な総件数だけで入力バリエーションの維持を判定しない。
+移行後のInspector確認は`cargo test --locked --test inspector_contracts`である。`--list`で移行名を確認し、機械的な総件数だけで入力バリエーションの維持を判定しない。旧selectorの文字列はarchive/RF-T00証跡・この移行前記録・CI確認まで残す旧rootファイルに残るが、workflowとtest matrixの現在の実行設定ではない。
 
 **検証・完了条件:** T-BASE、T-INSPECT、self-testに関係するT-LAUNCHとT-REPORT。Inspectorの移動直後は72ケースを維持する。その後の統合は保証対応表で根拠を示す。M8でcompile／link、warm実行、共有状態の影響を記録する。
+
+**RF-T03実行記録（2026-12-11）:** 証跡は`.local/refactoring/RF-T03/run-20261211-133731/`。WindowsのT-BASEでは`cargo fmt --all -- --check`、workspace/fuzz packageの`cargo clippy --locked --all-targets -- -D warnings`、`module_layering` 16/16、`docs_check` 13/13、`capability_matrix` 6/6、`manifest_fixtures` 8/8、`common_kdl` 9/9、`RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps`がpass。`cargo test --locked --lib --bins --features fuzzing`は2,837 pass・2 ignoredのうち2件が失敗したが、未変更HEADのarchive copyでも同じ2件（`discovery_starts_protected_windows_powershell`・`test_fetch_tools_list_timeout`）が同じ`UOPProviders` AppContainer access errorで失敗することを確認した。これはRF-T03差分外のhost baseline failureとして記録したが、後続のreview対応で製品修正し、Windows lib 2,848件pass・0失敗を確認した。`docs_check`はarchive内の旧P4リンクを歴史記録としてplain textへ変えて通した。
+
+T-INSPECTはWindowsで`inspector_contracts` 72/72とinspector lib 146/146、Linux x86_64 privileged containerで`inspector_contracts` 72/72がpass。self-test関係はWindowsでintegration 2/2・lib self-test 22/22・`generate_policy_self_test_cli_runs` 1/1、Linux x86_64 privileged containerでintegration 3/3・lib self-test 22/22がpass。非 privileged WSLの`v3_policy_self_test_still_spawns`はwritable cgroup v2がないため失敗し、RF-T00と同じ環境制限の証拠として扱った。T-LAUNCH関係はWindowsで`workload_hash_e2e` 6/6、`environment_e2e` 7/7、`path_resolution_e2e` 6/6、`integration` 12/12、`self_test` 2/2、Warden lib 222/222がpass。T-REPORT関係は`plan_report_e2e` 28/28、`capability_matrix` 6/6、`diagnostics_e2e` 3/3、`policy_check_e2e` 34/34がpass。
+
+登録一覧は、旧rootファイルを削除した移行直後の測定では、未変更HEADのarchive copyで3,372件・entryのあるtarget 38・running section 45、現行ツリーで3,369件・entryのあるtarget 36・running section 43だった。Inspector旧target名を新moduleへ正規化した比較では、消えた登録は`self_test::jsonrpc_policy_error_is_never_warden_pass`、`self_test::success_result_with_permission_denied_text_is_not_warden_pass`、`self_test::deny_tool_probe_does_not_need_a_child`の3件だけで、追加・残存不一致はない。減った2 sectionは旧Inspector 3 binaryから新1 binaryへの統合分である（`verify/registration-before-after.json`）。なおCI確認まで旧rootファイルを残すreview対応後は旧targetも登録されるため、この3,369件は現行working treeの登録総数ではない。
+
+M8は旧rootファイルを削除した移行直後の測定として、空の専用`CARGO_TARGET_DIR`で`cargo test --locked --tests --no-run`がdefault 78.789秒、`fuzzing` 84.510秒（ともにrc=0、host registry cache使用）。warm実行はWindowsで`inspector_contracts`通常並列wall 0.299秒・test本体0.11秒・1 section、serial wall 0.417秒・test本体0.23秒。RF-T00の旧3 targetはwall 0.47秒・3 sectionsだったが、HEADが異なるため速度改善率とはしない。72件の単独process実行は全て成功し合計wall 0.972秒・最大0.095秒。環境変数・CWD・可変static・lock依存がなく、同一processの通常並列・serial・単独processのいずれでも失敗がないため、target統合による共有状態干渉は観測されなかった。Inspectorのfixture rustc起動数は0。peak memoryは短時間processのため未測定。GitHub Actions上の新規実runはpush禁止のため未取得であり、workflow selectorの静的解決とWindows/Linuxローカル実実行を代替証跡とした。CI確認まで旧rootファイルを残すreview対応後は旧target分のcompile/test登録が増えるため、このM8値は現行working treeのcompile時間ではない。
 
 **戻し方:** 新targetから旧3 targetへ戻す際はworkflowとtest matrixも同時に戻す。fixture配置が変わった場合はbuilderだけを戻せるよう、移動と共通化を分ける。self-testの固有入力を欠落させない。
 

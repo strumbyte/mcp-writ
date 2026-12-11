@@ -105,8 +105,7 @@ jobs:
           --test self_test --test go_runtime_policy
           --test path_resolution_e2e --test diagnostics_e2e
           --test environment_e2e --test workload_hash_e2e
-          --test inspector_arm64_p4 --test inspector_arm64_p5
-          --test inspector_macho_p6 --test docs_check
+          --test inspector_contracts --test docs_check
           --test module_layering --test manifest_fixtures
           --test capability_matrix --test common_kdl
           --test plan_report_e2e --test windows_probe_e2e

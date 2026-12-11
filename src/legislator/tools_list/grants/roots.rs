@@ -72,14 +72,20 @@ pub(in crate::legislator::tools_list) fn command_parent_dirs(command: &[String])
     )
 }
 
-pub(super) fn command_image_and_arg_parent_dirs(
-    command: &[String],
-    resolved: Option<&Path>,
-) -> Vec<PathBuf> {
+fn command_image_parent_dirs(resolved: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(parent) = resolved.and_then(Path::parent) {
         push(&mut dirs, parent);
     }
+    dirs
+}
+
+#[cfg(test)]
+pub(super) fn command_image_and_arg_parent_dirs(
+    command: &[String],
+    resolved: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut dirs = command_image_parent_dirs(resolved);
     for parent in direct_arg_parent_dirs(command) {
         push(&mut dirs, &parent);
     }
@@ -496,12 +502,22 @@ pub(super) fn runtime_grant_dirs_for_image(
     resolved: Option<&Path>,
     selection: Option<&Path>,
 ) -> Vec<PathBuf> {
+    let node_modules = node_modules_roots_for_image(command, resolved);
+    runtime_grant_dirs_for_image_with_node_modules(command, resolved, selection, &node_modules)
+}
+
+fn runtime_grant_dirs_for_image_with_node_modules(
+    command: &[String],
+    resolved: Option<&Path>,
+    selection: Option<&Path>,
+    node_modules: &[PathBuf],
+) -> Vec<PathBuf> {
     if command.is_empty() {
         return Vec::new();
     }
     let mut dirs = interpreter_prefix_dirs_for_image(command, resolved, selection);
-    for dir in node_modules_roots_for_image(command, resolved) {
-        push(&mut dirs, &dir);
+    for dir in node_modules {
+        push(&mut dirs, dir);
     }
     // Windows PATH lookup uses the child token's existing access. Never add
     // DACLs to every installation or OS directory in the parent's PATH.
@@ -513,19 +529,37 @@ pub(super) fn runtime_grant_dirs_for_image(
     dirs
 }
 
-/// The complete command-derived read-root set discovery emits and then
-/// carves. Compute it once with the launch's retained image: executable
-/// parent, install prefixes, argument roots, `node_modules` roots, and
-/// helper PATH dirs all describe the same launch snapshot.
-pub(super) fn command_discovery_roots(
+/// Discovery scan roots split by obligation. `parents` is the complete
+/// command-derived scan surface; `payload` is the subset derived from
+/// path-valued argument parents and workload dependency roots. The latter
+/// must never use the protected-runtime availability filter because omitting
+/// a required payload would let discovery succeed while the workload cannot
+/// read it.
+pub(super) struct CommandDiscoveryRoots {
+    pub(super) parents: Vec<PathBuf>,
+    pub(super) payload: Vec<PathBuf>,
+}
+
+/// Compute the complete root set once with the launch's retained image:
+/// executable parent, install prefixes, argument roots, `node_modules`
+/// roots, and helper PATH dirs all describe the same launch snapshot.
+pub(super) fn command_discovery_root_sets(
     command: &[String],
     retained_image: Option<&Path>,
     retained_selection: Option<&Path>,
-) -> Vec<PathBuf> {
+) -> CommandDiscoveryRoots {
     let resolved = resolved_command_image(command, retained_image, retained_selection);
     let image = resolved.as_ref().map(|(image, _)| image.as_path());
     let selection = resolved.as_ref().map(|(_, selection)| selection.as_path());
-    let mut parents = command_image_and_arg_parent_dirs(command, image);
+    let mut parents = command_image_parent_dirs(image);
+    let mut payload = direct_arg_parent_dirs(command);
+    let node_modules = node_modules_roots_for_image(command, image);
+    for dir in &node_modules {
+        push(&mut payload, dir);
+    }
+    for parent in &payload {
+        push(&mut parents, parent);
+    }
     // The retained selection may be a same-file alias whose parent is a
     // different directory from the canonical image's parent (a venv shim,
     // for example). That directory is a code-scan input in its own right:
@@ -539,10 +573,12 @@ pub(super) fn command_discovery_roots(
     // Interpreter prefixes and node_modules roots already belong to the
     // runtime surface. Taking them only from that single computation
     // prevents two independent filesystem observations of the same tree.
-    for dir in runtime_grant_dirs_for_image(command, image, selection) {
+    for dir in
+        runtime_grant_dirs_for_image_with_node_modules(command, image, selection, &node_modules)
+    {
         push(&mut parents, &dir);
     }
-    parents
+    CommandDiscoveryRoots { parents, payload }
 }
 
 /// True when a `read_only` spelling grants exactly `dir` — `dir`,

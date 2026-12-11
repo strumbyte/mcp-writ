@@ -757,6 +757,280 @@ fn discovery_unscanned_launch_image_is_not_granted_or_bound() {
 }
 
 #[test]
+fn scanned_launch_image_beneath_unscanned_overlap_uses_exact_evidence() {
+    let fixture = tempfile::tempdir().unwrap();
+    let image = fixture.path().join("server.exe");
+    std::fs::write(&image, b"fixture").unwrap();
+    let image = image.canonicalize().unwrap();
+    let mut scopes = crate::warden::DiscoveryGrants::default();
+    scopes
+        .unscanned
+        .insert(image.parent().unwrap().to_path_buf());
+    scopes.files.insert(image.clone());
+    record_file_identity(&mut scopes, &image);
+    let opts = SpawnOptions {
+        discovery_grants: Some(scopes),
+        ..Default::default()
+    };
+
+    let intents = grant_intents(
+        &Policy::default(),
+        Some(&image),
+        image.to_str().unwrap(),
+        &opts,
+    );
+    let image_intents: Vec<_> = intents
+        .iter()
+        .filter(|(grant, _)| {
+            matches!(
+                &grant.subject,
+                GrantSubject::FsPath { path, access: FsAccess::Read | FsAccess::Execute }
+                    if path == &image.to_string_lossy()
+            )
+        })
+        .collect();
+    assert_eq!(image_intents.len(), 1);
+    let (grant, apply) = image_intents[0];
+    assert_eq!(grant.state, ControlState::Planned, "{grant:?}");
+    assert!(
+        matches!(
+            &grant.subject,
+            GrantSubject::FsPath {
+                access: FsAccess::Execute,
+                ..
+            }
+        ),
+        "{grant:?}"
+    );
+    assert!(
+        matches!(apply, Some(WinApply::CarvedFile(path)) if path == &image),
+        "exact overlap evidence must keep the mandatory carved-image binding: {grant:?}"
+    );
+}
+
+#[test]
+fn unbound_image_beneath_scan_boundary_stays_ungranted() {
+    let fixture = tempfile::tempdir().unwrap();
+    let image = fixture.path().join("server.exe");
+    let sibling = fixture.path().join("sibling.exe");
+    std::fs::write(&image, b"image").unwrap();
+    std::fs::write(&sibling, b"sibling").unwrap();
+    let image = image.canonicalize().unwrap();
+    let sibling = sibling.canonicalize().unwrap();
+    for use_ungrantable in [false, true] {
+        let mut scopes = crate::warden::DiscoveryGrants::default();
+        let boundary = image.parent().unwrap().to_path_buf();
+        if use_ungrantable {
+            scopes.ungrantable.insert(boundary);
+        } else {
+            scopes.unscanned.insert(boundary);
+        }
+        scopes.files.insert(sibling.clone());
+        let opts = SpawnOptions {
+            discovery_grants: Some(scopes),
+            ..Default::default()
+        };
+        let intents = grant_intents(
+            &Policy::default(),
+            Some(&image),
+            image.to_str().unwrap(),
+            &opts,
+        );
+        let (grant, apply) = intents
+            .iter()
+            .find(|(grant, _)| {
+                matches!(
+                    &grant.subject,
+                    GrantSubject::FsPath { path, access: FsAccess::Read | FsAccess::Execute }
+                        if path == &image.to_string_lossy()
+                )
+            })
+            .expect("launch image report entry");
+        assert_eq!(grant.state, ControlState::Skipped, "{grant:?}");
+        assert!(apply.is_none(), "{grant:?}");
+    }
+}
+
+#[test]
+fn carved_image_under_unscanned_ancestor_is_independently_verified() {
+    if !require_appcontainer() {
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let blocked = root.join("blocked");
+    std::fs::create_dir(&blocked).unwrap();
+    let cmd = crate::trusted_path::system32_path("cmd.exe").unwrap();
+    let image = blocked.join("cmd-copy.exe");
+    std::fs::copy(&cmd, &image).unwrap();
+    crate::testutil::set_dacl_from_sddl(&blocked, "D:P(D;;WD;;;OW)(A;;0x120080;;;WD)");
+    crate::testutil::set_dacl_from_sddl(&image, "D:P(D;;WD;;;OW)(A;;FA;;;WD)(A;;GRGX;;;AC)");
+
+    let mut scopes = crate::warden::DiscoveryGrants::default();
+    scopes.files.insert(image.clone());
+    scopes.unscanned.insert(blocked.clone());
+    record_file_identity(&mut scopes, &image);
+    let opts = SpawnOptions {
+        discovery_grants: Some(scopes),
+        ..Default::default()
+    };
+    let mut grants = Vec::new();
+    let child = spawn_sandboxed(
+        &Policy::default(),
+        Some(&image),
+        image.to_str().unwrap(),
+        &["/d".into(), "/c".into(), "exit 0".into()],
+        &opts,
+        &mut grants,
+    )
+    .map_err(|e| e.to_string())
+    .unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+
+    let image_grant = grants
+        .iter()
+        .find(|grant| {
+            matches!(
+                &grant.subject,
+                GrantSubject::FsPath { path, access: FsAccess::Execute }
+                    if path == &image.to_string_lossy()
+            )
+        })
+        .expect("carved image report entry");
+    assert_eq!(image_grant.state, ControlState::Verified, "{image_grant:?}");
+    assert!(
+        image_grant
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("existing permissions verified")),
+        "{image_grant:?}"
+    );
+}
+
+#[test]
+fn ungrantable_launch_image_requires_exact_scan_evidence() {
+    let fixture = tempfile::tempdir().unwrap();
+    let image = fixture.path().join("server.exe");
+    std::fs::write(&image, b"fixture").unwrap();
+    let image = image.canonicalize().unwrap();
+
+    let mut scopes = crate::warden::DiscoveryGrants::default();
+    scopes.ungrantable.insert(image.clone());
+    let opts = SpawnOptions {
+        discovery_grants: Some(scopes),
+        ..Default::default()
+    };
+    let intents = grant_intents(
+        &Policy::default(),
+        Some(&image),
+        image.to_str().unwrap(),
+        &opts,
+    );
+    assert!(intents.iter().any(|(grant, apply)| {
+        matches!(
+            &grant.subject,
+            GrantSubject::FsPath { path, access: FsAccess::Read }
+                if path == &image.to_string_lossy()
+        ) && grant.state == ControlState::Skipped
+            && apply.is_none()
+    }));
+
+    let mut scopes = crate::warden::DiscoveryGrants::default();
+    scopes
+        .ungrantable
+        .insert(image.parent().unwrap().to_path_buf());
+    scopes.files.insert(image.clone());
+    let opts = SpawnOptions {
+        discovery_grants: Some(scopes),
+        ..Default::default()
+    };
+    let intents = grant_intents(
+        &Policy::default(),
+        Some(&image),
+        image.to_str().unwrap(),
+        &opts,
+    );
+    assert!(intents.iter().any(|(grant, apply)| {
+        matches!(
+            &grant.subject,
+            GrantSubject::FsPath { path, access: FsAccess::Execute }
+                if path == &image.to_string_lossy()
+        ) && matches!(apply, Some(WinApply::CarvedFile(path)) if path == &image)
+    }));
+}
+
+#[test]
+fn carved_image_under_ungrantable_ancestor_is_independently_verified() {
+    if !require_appcontainer() {
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let blocked = root.join("blocked");
+    std::fs::create_dir(&blocked).unwrap();
+    let cmd = crate::trusted_path::system32_path("cmd.exe").unwrap();
+    let image = blocked.join("cmd-copy.exe");
+    std::fs::copy(&cmd, &image).unwrap();
+    // The ancestor is enumerable and host-accessible but neither package-
+    // readable nor host-WRITE_DAC writable. The exact child carries both
+    // halves of existing access, so its own launch-token open is the
+    // authority; the best-effort Traverse ACE on the ancestor cannot be
+    // written and must not decide the launch by itself.
+    crate::testutil::set_dacl_from_sddl(&blocked, "D:P(D;;WD;;;OW)(A;;FA;;;WD)");
+    crate::testutil::set_dacl_from_sddl(&image, "D:P(D;;WD;;;OW)(A;;FA;;;WD)(A;;GRGX;;;AC)");
+
+    let mut scopes = crate::warden::DiscoveryGrants::default();
+    scopes.files.insert(image.clone());
+    scopes.ungrantable.insert(blocked.clone());
+    record_file_identity(&mut scopes, &image);
+    let opts = SpawnOptions {
+        discovery_grants: Some(scopes),
+        ..Default::default()
+    };
+    let mut grants = Vec::new();
+    let child = spawn_sandboxed(
+        &Policy::default(),
+        Some(&image),
+        image.to_str().unwrap(),
+        &["/d".into(), "/c".into(), "exit 0".into()],
+        &opts,
+        &mut grants,
+    )
+    .map_err(|e| e.to_string())
+    .unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+
+    let image_grant = grants
+        .iter()
+        .find(|grant| {
+            matches!(
+                &grant.subject,
+                GrantSubject::FsPath { path, access: FsAccess::Execute }
+                    if path == &image.to_string_lossy()
+            )
+        })
+        .expect("carved image report entry");
+    assert_eq!(image_grant.state, ControlState::Verified, "{image_grant:?}");
+    assert!(
+        image_grant
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("existing permissions verified")),
+        "{image_grant:?}"
+    );
+    assert!(
+        grants.iter().any(|grant| {
+            matches!(
+                &grant.subject,
+                GrantSubject::FsPath { path, access: FsAccess::Traverse }
+                    if path == &blocked.to_string_lossy()
+            ) && grant.state == ControlState::Failed
+        }),
+        "the unwritable ancestor Traverse intent should remain a best-effort failure: {grants:?}"
+    );
+}
+
+#[test]
 fn collapsed_tree_image_still_uses_the_exact_bound_carved_file() {
     let cwd = std::env::current_dir().unwrap();
     let fixture = tempfile::tempdir_in(&cwd).unwrap();

@@ -8,10 +8,8 @@ use std::time::Duration;
 
 #[cfg(not(target_os = "linux"))]
 use mcp_writ::legislator::self_test::SpawnStatus;
-use mcp_writ::legislator::self_test::{
-    WardenVerdict, classify_warden_observation, evaluate_auditor_probes, is_policy_jsonrpc_error,
-    run_self_test,
-};
+use mcp_writ::legislator::self_test::{WardenVerdict, run_self_test};
+#[cfg(target_os = "linux")]
 use mcp_writ::policy::kdl_loader::parse_kdl_policy;
 
 #[cfg(target_os = "linux")]
@@ -97,26 +95,6 @@ server "auto-generated" {
     tool "evil" deny=#true
 }
 "##
-}
-
-#[test]
-fn jsonrpc_policy_error_is_never_warden_pass() {
-    let line = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"Policy violation: tool 'read_file' is not allowed (path not allowed)"}}"#;
-    assert!(is_policy_jsonrpc_error(line));
-    assert_eq!(
-        classify_warden_observation(Some(line), false),
-        WardenVerdict::Inconclusive
-    );
-}
-
-#[test]
-fn success_result_with_permission_denied_text_is_not_warden_pass() {
-    let line =
-        r#"{"jsonrpc":"2.0","id":10,"result":{"ok":true,"text":"permission denied / EACCES"}}"#;
-    assert_eq!(
-        classify_warden_observation(Some(line), false),
-        WardenVerdict::Fail
-    );
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -301,21 +279,4 @@ fn inherited_tool_fs_would_steal_warden_probe() {
     );
     assert!(prepared.tools.iter().all(|t| t.fs.is_none()));
     assert!(checker::check_request(&line, &prepared).is_ok());
-}
-
-#[test]
-fn deny_tool_probe_does_not_need_a_child() {
-    let policy = parse_kdl_policy(warden_probe_kdl()).unwrap();
-    let probes = evaluate_auditor_probes(&policy);
-    assert!(probes.iter().any(|p| p.name == "deny-tool" && p.passed));
-    assert!(
-        probes
-            .iter()
-            .all(|p| p.detail.contains("checker") || p.skipped)
-    );
-    assert!(
-        probes
-            .iter()
-            .all(|p| !p.detail.to_ascii_lowercase().contains("warden"))
-    );
 }

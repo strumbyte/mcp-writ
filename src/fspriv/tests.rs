@@ -5,7 +5,8 @@ use super::*;
 #[cfg(windows)]
 use super::winsec::{
     SdGuard, dacl_grants_replace_rights, dacl_has_untrusted_grant, dir_replace_rights,
-    file_write_rights, on_disk_entry_name, process_user_sid,
+    file_write_rights, handle_all_application_packages_rights, on_disk_entry_name,
+    process_user_sid,
 };
 #[cfg(unix)]
 use std::io;
@@ -92,6 +93,218 @@ fn windows_restriction_is_protected_owner_and_system_dacl() {
         windows::Win32::Foundation::LocalFree(Some(HLOCAL(child_sd.0)));
     }
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// The package-access proof must be a direct package-SID ACL evaluation:
+/// broad user access is not package access, installed `GR`/`GX` ACEs are
+/// evaluated in the file-specific form the filesystem stores, and a package
+/// deny removes the overlapping allow bits. This is the scan-side package
+/// half of the access proof; it must never use `Users` or `Everyone` as
+/// evidence that the package half grants AppContainer reachability.
+#[cfg(windows)]
+#[test]
+fn package_acl_rights_are_direct_deny_aware() {
+    use windows::Win32::Storage::FileSystem::{FILE_GENERIC_EXECUTE, FILE_GENERIC_READ};
+
+    let fixture = tempfile::tempdir().unwrap();
+    let path = fixture.path().join("target.txt");
+    fs::write(&path, b"payload").unwrap();
+    // Open before replacing the DACL. The handle retains its initial
+    // READ_CONTROL access even when a later fixture ACL would deny a fresh
+    // write, which lets every case query the same object.
+    let file = fs::File::open(&path).unwrap();
+
+    crate::testutil::set_dacl_from_sddl(&path, "D:P(A;;FA;;;WD)");
+    assert_eq!(
+        handle_all_application_packages_rights(&file).unwrap(),
+        0,
+        "Everyone/user access is not evidence of package access"
+    );
+
+    crate::testutil::set_dacl_from_sddl(&path, "D:P(A;;FA;;;WD)(A;;GRGX;;;AC)");
+    let read_execute = FILE_GENERIC_READ.0 | FILE_GENERIC_EXECUTE.0;
+    let rights = handle_all_application_packages_rights(&file).unwrap();
+    assert_eq!(
+        rights & read_execute,
+        read_execute,
+        "installed generic package read+execute is stored as file-specific rights: {rights:#x}"
+    );
+
+    crate::testutil::set_dacl_from_sddl(&path, "D:P(D;;GR;;;AC)(A;;FA;;;WD)(A;;GRGX;;;AC)");
+    let rights = handle_all_application_packages_rights(&file).unwrap();
+    assert_eq!(
+        rights & FILE_GENERIC_READ.0,
+        0,
+        "the package deny must remove the overlapping read rights: {rights:#x}"
+    );
+    assert_eq!(
+        rights & FILE_GENERIC_EXECUTE.0,
+        FILE_GENERIC_EXECUTE.0 & !FILE_GENERIC_READ.0,
+        "the execute grant must remain exactly apart from the read overlap: {rights:#x}"
+    );
+
+    crate::testutil::set_dacl_from_sddl(&path, "D:P(D;;GR;;;S-1-15-2-2)(A;;FA;;;WD)(A;;GRGX;;;AC)");
+    let rights = handle_all_application_packages_rights(&file).unwrap();
+    assert_eq!(
+        rights & FILE_GENERIC_READ.0,
+        0,
+        "a deny aimed at the wider application-package authority must not be ignored: {rights:#x}"
+    );
+}
+
+#[cfg(windows)]
+fn package_ace_bytes(ace_type: u8, mask: u32) -> Vec<u8> {
+    use windows::Win32::Security::{
+        CreateWellKnownSid, GetLengthSid, PSID, WinBuiltinAnyPackageSid,
+    };
+
+    let mut sid_buf = vec![0u8; 68];
+    let mut sid_size = sid_buf.len() as u32;
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        CreateWellKnownSid(
+            WinBuiltinAnyPackageSid,
+            None,
+            Some(PSID(sid_buf.as_mut_ptr().cast())),
+            &mut sid_size,
+        )
+        .unwrap();
+        let sid_len = GetLengthSid(PSID(sid_buf.as_mut_ptr().cast())) as usize;
+        let ace_len = 8 + sid_len;
+        let mut ace = vec![0u8; ace_len];
+        ace[0] = ace_type;
+        ace[2..4].copy_from_slice(&(ace_len as u16).to_le_bytes());
+        ace[4..8].copy_from_slice(&mask.to_le_bytes());
+        ace[8..].copy_from_slice(&sid_buf[..sid_len]);
+        ace
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn package_acl_rights_follow_windows_ace_order() {
+    use windows::Win32::Storage::FileSystem::{FILE_GENERIC_EXECUTE, FILE_GENERIC_READ};
+
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+    const INHERITED_ACE: u8 = 0x10;
+
+    let read_execute = FILE_GENERIC_READ.0 | FILE_GENERIC_EXECUTE.0;
+    let explicit_allow = package_ace_bytes(ACCESS_ALLOWED_ACE_TYPE, read_execute);
+    let mut inherited_deny = package_ace_bytes(ACCESS_DENIED_ACE_TYPE, FILE_GENERIC_READ.0);
+    inherited_deny[1] = INHERITED_ACE;
+    let rights = evaluate_package_aces(&[explicit_allow.clone(), inherited_deny.clone()]);
+    assert_eq!(
+        rights & read_execute,
+        read_execute,
+        "an inherited deny after an explicit allow must not revoke already granted bits: {rights:#x}"
+    );
+
+    let rights = evaluate_package_aces(&[inherited_deny, explicit_allow]);
+    assert_eq!(
+        rights & FILE_GENERIC_READ.0,
+        0,
+        "the same deny still blocks read when it precedes the allow: {rights:#x}"
+    );
+    assert_eq!(
+        rights & FILE_GENERIC_EXECUTE.0,
+        FILE_GENERIC_EXECUTE.0 & !FILE_GENERIC_READ.0,
+        "only the non-overlapping execute bits survive the earlier deny: {rights:#x}"
+    );
+}
+
+#[cfg(windows)]
+fn evaluate_package_aces(aces: &[Vec<u8>]) -> u32 {
+    use std::ffi::c_void;
+
+    use windows::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAce, GetAce, InitializeAcl,
+    };
+
+    let acl_len = size_of::<ACL>()
+        + aces
+            .iter()
+            .map(|ace| ace.len().div_ceil(4) * 4)
+            .sum::<usize>();
+    let mut backing = vec![0usize; acl_len.div_ceil(size_of::<usize>())];
+    let acl = backing.as_mut_ptr() as *mut ACL;
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        InitializeAcl(acl, acl_len as u32, ACL_REVISION).unwrap();
+        for ace in aces {
+            AddAce(
+                acl,
+                ACL_REVISION,
+                u32::MAX,
+                ace.as_ptr() as *const c_void,
+                ace.len() as u32,
+            )
+            .unwrap();
+        }
+        for (index, expected) in aces.iter().enumerate() {
+            let mut stored = std::ptr::null_mut();
+            GetAce(acl, index as u32, &mut stored).unwrap();
+            let stored_mask = (*(stored as *const ACCESS_ALLOWED_ACE)).Mask;
+            assert_eq!(
+                stored_mask,
+                u32::from_le_bytes(expected[4..8].try_into().unwrap()),
+                "the in-memory ACL fixture itself must retain the input mask"
+            );
+        }
+    }
+    super::winsec::dacl_all_application_packages_rights(acl).unwrap()
+}
+
+/// Raw generic bits in an already stored Allow ACE are resource-manager
+/// dependent rather than positive file-access proof. They are stripped
+/// from the allow half while explicit object-specific bits in the same ACE
+/// still count. The same raw bits in a deny remain conservative evidence
+/// against access. Ordinary NTFS `GR`/`GX` installation is normalized to
+/// file-specific bits before this evaluator sees it, so this test uses an
+/// in-memory ACL for the non-normalized shape.
+#[cfg(windows)]
+#[test]
+fn raw_generic_allow_bits_are_not_positive_package_proof() {
+    use windows::Win32::Foundation::GENERIC_READ;
+    use windows::Win32::Storage::FileSystem::{FILE_EXECUTE, FILE_GENERIC_READ, FILE_READ_DATA};
+
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+
+    let mixed = package_ace_bytes(ACCESS_ALLOWED_ACE_TYPE, GENERIC_READ.0 | FILE_EXECUTE.0);
+    assert_eq!(
+        u32::from_le_bytes(mixed[4..8].try_into().unwrap()),
+        GENERIC_READ.0 | FILE_EXECUTE.0,
+        "the in-memory fixture itself must retain the raw generic bit"
+    );
+    let rights = evaluate_package_aces(&[mixed]);
+    assert_eq!(
+        rights & FILE_READ_DATA.0,
+        0,
+        "raw GENERIC_READ must not prove file data access: {rights:#x}"
+    );
+    assert_ne!(
+        rights & FILE_EXECUTE.0,
+        0,
+        "explicit object-specific bits in the same ACE still count: {rights:#x}"
+    );
+
+    let explicit_read = package_ace_bytes(ACCESS_ALLOWED_ACE_TYPE, FILE_GENERIC_READ.0);
+    let rights = evaluate_package_aces(&[explicit_read]);
+    assert_ne!(
+        rights & FILE_READ_DATA.0,
+        0,
+        "the normalized file-specific form remains positive proof: {rights:#x}"
+    );
+
+    let raw_deny = package_ace_bytes(ACCESS_DENIED_ACE_TYPE, GENERIC_READ.0);
+    let allow_read = package_ace_bytes(ACCESS_ALLOWED_ACE_TYPE, FILE_GENERIC_READ.0);
+    let rights = evaluate_package_aces(&[raw_deny, allow_read]);
+    assert_eq!(
+        rights & FILE_GENERIC_READ.0,
+        0,
+        "a raw generic deny remains conservative negative evidence: {rights:#x}"
+    );
 }
 
 // ── safe_copy_file / safe_copy_dir ───────────────────────────────

@@ -47,10 +47,20 @@ pub(in crate::legislator::tools_list) struct CarvedTree {
     /// seal every ancestor against collapse: a recursive grant would
     /// cover the unproven entry where the exact carve never did.
     pub(in crate::legislator::tools_list) unscanned: Vec<PathBuf>,
-    pub(super) directories: Vec<PathBuf>,
-    pub(super) directory_identities: Vec<(PathBuf, crate::fspriv::FileIdentity)>,
+    /// Entries the scan proved are present but which cannot themselves
+    /// become exact grant evidence in a protected Windows runtime root.
+    /// A directory in this list may still have a fully scanned subtree;
+    /// unlike `unscanned`, that fact must not discard reachable children.
+    /// It still seals recursive collapse because propagation across this
+    /// object cannot be proven.
     #[cfg(windows)]
-    pub(super) file_identities: Vec<(PathBuf, crate::fspriv::FileIdentity)>,
+    pub(in crate::legislator::tools_list) ungrantable: Vec<PathBuf>,
+    pub(in crate::legislator::tools_list) directories: Vec<PathBuf>,
+    pub(in crate::legislator::tools_list) directory_identities:
+        Vec<(PathBuf, crate::fspriv::FileIdentity)>,
+    #[cfg(windows)]
+    pub(in crate::legislator::tools_list) file_identities:
+        Vec<(PathBuf, crate::fspriv::FileIdentity)>,
 }
 
 #[cfg(unix)]
@@ -167,7 +177,7 @@ pub(in crate::legislator::tools_list) fn carve_dir(
     tree: &mut CarvedTree,
     deadline: Option<Instant>,
 ) -> Result<(), String> {
-    carve_dir_missing(dir, inside_aws, budget, tree, deadline, true)
+    carve_dir_missing(dir, inside_aws, budget, tree, deadline, true, false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -178,6 +188,7 @@ pub(super) fn carve_dir_missing(
     tree: &mut CarvedTree,
     deadline: Option<Instant>,
     missing_is_clean: bool,
+    filter_ungrantable_entries: bool,
 ) -> Result<(), String> {
     let expired = || deadline.is_some_and(|d| Instant::now() >= d);
     let empty_or_expired = |expired: bool| {
@@ -241,6 +252,8 @@ pub(super) fn carve_dir_missing(
     }
     #[cfg(windows)]
     {
+        let emit_listing =
+            !(filter_ungrantable_entries && entry_needs_unusable_acl_grant(&file, dir, true));
         let mut scan_buffer = vec![0_u64; 8192];
         scan_open_dir_windows(
             file,
@@ -251,10 +264,13 @@ pub(super) fn carve_dir_missing(
             tree,
             deadline,
             &mut scan_buffer,
+            filter_ungrantable_entries,
+            emit_listing,
         )
     }
     #[cfg(not(windows))]
     {
+        let _ = filter_ungrantable_entries;
         let dir_handle = cap_std::fs::Dir::from_std_file(file);
         scan_open_dir(
             dir_handle,
@@ -500,11 +516,97 @@ pub(super) fn open_scan_child(
     }
 }
 
+/// The object-local access the launch-token verifier requires for one
+/// scanned Windows object. Directory listings use the exact mask the
+/// backend grants; native image dependencies need the same read+execute
+/// surface as their exact carve, while data files need only read.
+#[cfg(windows)]
+fn scanned_object_required_access(path: &Path, is_dir: bool) -> u32 {
+    use windows::Win32::Storage::FileSystem::{
+        FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+        FILE_TRAVERSE, SYNCHRONIZE,
+    };
+    if is_dir {
+        FILE_LIST_DIRECTORY.0 | FILE_TRAVERSE.0 | FILE_READ_ATTRIBUTES.0 | SYNCHRONIZE.0
+    } else if crate::warden::requires_execute_for_native_image(path) {
+        FILE_GENERIC_READ.0 | FILE_GENERIC_EXECUTE.0
+    } else {
+        FILE_GENERIC_READ.0
+    }
+}
+
+/// Whether the scanning user itself can open the object with the access
+/// the AppContainer verifier will need. AppContainer access is the
+/// intersection of the ordinary user/group half and the package-SID half:
+/// a package ACE alone is not proof when the user half lacks read,
+/// execute, or listing rights. This path open is only classification
+/// evidence; it must name the same object as the pinned scan handle before
+/// it counts, and the later launch-token open remains the authoritative
+/// check.
+#[cfg(windows)]
+fn host_can_open_required_access(file: &std::fs::File, path: &Path, required: u32) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    let Ok(expected) = crate::fspriv::file_identity(file) else {
+        return false;
+    };
+    let Ok(opened) = std::fs::OpenOptions::new()
+        .access_mode(required)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+        .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+        .open(path)
+    else {
+        return false;
+    };
+    crate::fspriv::file_identity(&opened)
+        .map(|actual| actual == expected)
+        .unwrap_or(false)
+}
+
+/// True when an object inside a host-protected scan root would require an
+/// ACL grant the host cannot write. An object already readable through the
+/// intersection of the user token and `ALL_APPLICATION_PACKAGES` does not
+/// need a DACL mutation to be reachable by a regular AppContainer, so it
+/// remains exact scan/grant evidence even when it is not ACL-writable; the
+/// suspended-token verifier still proves that existing access on the same
+/// object before resume. A non-package object the host cannot write can
+/// never be made reachable by this backend. Treating it as scanned would
+/// make an optional OS-runtime subtree abort discovery during grant
+/// application. The object is therefore recorded as ungrantable rather
+/// than emitted; when the host can still enumerate it, the pinned walk
+/// continues so reachable children keep their own exact evidence. If the
+/// host cannot enumerate it, the object is also `unscanned` and its
+/// unknown subtree seals collapse exactly as before.
+///
+/// The scan runs before the container token exists, so package readability
+/// is a conservative static lower bound rather than a token simulation.
+/// LPAC intentionally does not opt into package ambient access; when that
+/// mode is selected the same exact entries fail closed in the launch-token
+/// verifier instead of being silently reclassified here.
+#[cfg(windows)]
+fn entry_needs_unusable_acl_grant(file: &std::fs::File, path: &Path, is_dir: bool) -> bool {
+    if super::collapse::host_can_write_dac(path) {
+        return false;
+    }
+    let required = scanned_object_required_access(path, is_dir);
+    let package_readable = crate::fspriv::handle_all_application_packages_rights(file)
+        .map(|rights| rights & required == required)
+        .unwrap_or(false);
+    !(package_readable && host_can_open_required_access(file, path, required))
+}
+
 /// Windows scan walker. Unlike the locked cap-std Windows `DirEntry`
 /// implementation (which re-resolves entries through an ambient parent
 /// path), enumeration and every child open stay relative to the pinned
 /// parent handle. The first open classifies the object itself; a directory
 /// is then reopened for enumeration and identity-checked before descent.
+/// An ungrantable directory is not emitted as listing evidence, but the
+/// pinned walk still descends whenever the host can enumerate it so usable
+/// children do not lose their exact scan bindings.
 #[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn scan_open_dir_windows(
@@ -516,6 +618,8 @@ pub(super) fn scan_open_dir_windows(
     tree: &mut CarvedTree,
     deadline: Option<Instant>,
     scan_buffer: &mut [u64],
+    filter_ungrantable_entries: bool,
+    emit_listing: bool,
 ) -> Result<(), String> {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
@@ -523,9 +627,13 @@ pub(super) fn scan_open_dir_windows(
     if expired() {
         return Err("carve deadline expired".to_string());
     }
-    tree.directories.push(logical_dir.clone());
-    tree.directory_identities
-        .push((logical_dir.clone(), identity));
+    if emit_listing {
+        tree.directories.push(logical_dir.clone());
+        tree.directory_identities
+            .push((logical_dir.clone(), identity));
+    } else {
+        tree.ungrantable.push(logical_dir.clone());
+    }
     let mut enumerated_any = false;
     loop {
         if expired() {
@@ -535,8 +643,10 @@ pub(super) fn scan_open_dir_windows(
             Ok(Some(name)) => name,
             Ok(None) => break,
             Err(e) if !enumerated_any && e.kind() == io::ErrorKind::PermissionDenied => {
-                tree.directories.pop();
-                tree.directory_identities.pop();
+                if emit_listing {
+                    tree.directories.pop();
+                    tree.directory_identities.pop();
+                }
                 tree.unscanned.push(logical_dir);
                 return if expired() {
                     Err("carve deadline expired".to_string())
@@ -590,6 +700,8 @@ pub(super) fn scan_open_dir_windows(
                     continue;
                 }
             };
+            let emit_child_listing =
+                !(filter_ungrantable_entries && entry_needs_unusable_acl_grant(&file, &path, true));
             let child = match open_scan_child(&dir_handle, &name_os, true) {
                 Ok(child) => child,
                 Err(e)
@@ -598,6 +710,9 @@ pub(super) fn scan_open_dir_windows(
                         io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
                     ) =>
                 {
+                    if !emit_child_listing {
+                        tree.ungrantable.push(path.clone());
+                    }
                     tree.unscanned.push(path);
                     continue;
                 }
@@ -632,12 +747,20 @@ pub(super) fn scan_open_dir_windows(
                 tree,
                 deadline,
                 scan_buffer,
+                filter_ungrantable_entries,
+                emit_child_listing,
             )?;
         } else if meta.is_file() {
             match crate::fspriv::file_identity(&file) {
                 Ok(identity) => {
-                    tree.file_identities.push((path.clone(), identity));
-                    tree.files.push(path);
+                    if filter_ungrantable_entries
+                        && entry_needs_unusable_acl_grant(&file, &path, false)
+                    {
+                        tree.ungrantable.push(path);
+                    } else {
+                        tree.file_identities.push((path.clone(), identity));
+                        tree.files.push(path);
+                    }
                 }
                 Err(_) => tree.unscanned.push(path),
             }
@@ -696,7 +819,7 @@ pub(in crate::legislator::tools_list) fn carved_grant_paths(
     budget: &mut usize,
     deadline: Option<Instant>,
 ) -> Result<CarvedTree, String> {
-    carved_grant_paths_impl(root, budget, deadline, true, true)
+    carved_grant_paths_impl(root, budget, deadline, true, true, false)
 }
 
 /// Discovery-root scan mode. A root that cannot even be stat'ed is scan
@@ -709,8 +832,9 @@ pub(in crate::legislator::tools_list) fn carved_grant_paths_for_discovery(
     root: &Path,
     budget: &mut usize,
     deadline: Option<Instant>,
+    allow_protected_filter: bool,
 ) -> Result<CarvedTree, String> {
-    carved_grant_paths_impl(root, budget, deadline, false, false)
+    carved_grant_paths_impl(root, budget, deadline, false, false, allow_protected_filter)
 }
 
 pub(super) fn carved_grant_paths_impl(
@@ -719,6 +843,7 @@ pub(super) fn carved_grant_paths_impl(
     deadline: Option<Instant>,
     missing_is_clean: bool,
     enforce_irregular_limit: bool,
+    allow_protected_filter: bool,
 ) -> Result<CarvedTree, String> {
     if deadline.is_some_and(|d| Instant::now() >= d) {
         return Err("secret-scan deadline expired".to_string());
@@ -768,6 +893,24 @@ pub(super) fn carved_grant_paths_impl(
     }
     let mut tree = CarvedTree::default();
     let inside_aws = inside_aws_context(root);
+    // When the caller permits protected-runtime filtering, a root the host
+    // itself cannot ACL-write is characteristic of an OS/protected runtime
+    // install rather than a payload tree. Such trees can contain optional
+    // corners that are neither package-readable nor grantable by this user
+    // (Windows PowerShell's UOPProviders module is one). Emitting their
+    // exact grants would make the mandatory launch-token verifier abort
+    // discovery even though no grant can ever make them reachable. Explicit
+    // payload roots pass `allow_protected_filter = false`: their exact
+    // grants remain mandatory and an ungrantable payload still fails closed
+    // at launch instead of silently disappearing from discovery.
+    #[cfg(windows)]
+    let filter_ungrantable_entries =
+        allow_protected_filter && !super::collapse::host_can_write_dac(root);
+    #[cfg(not(windows))]
+    let filter_ungrantable_entries = {
+        let _ = allow_protected_filter;
+        false
+    };
     carve_dir_missing(
         root,
         inside_aws,
@@ -775,6 +918,7 @@ pub(super) fn carved_grant_paths_impl(
         &mut tree,
         deadline,
         missing_is_clean,
+        filter_ungrantable_entries,
     )?;
     if enforce_irregular_limit
         && !tree.secrets.is_empty()
@@ -787,4 +931,46 @@ pub(super) fn carved_grant_paths_impl(
         ));
     }
     Ok(tree)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    /// The host-access probe is classification evidence for the pinned scan
+    /// object, not for whatever a racy path replacement happens to contain.
+    #[test]
+    fn host_access_probe_rejects_replaced_object() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("payload.txt");
+        std::fs::write(&path, b"original").unwrap();
+        let open_shared = |path: &Path| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+                .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+                .open(path)
+                .unwrap()
+        };
+        let original = open_shared(&path);
+        let moved = fixture.path().join("moved.txt");
+        std::fs::rename(&path, &moved).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+
+        assert!(
+            !host_can_open_required_access(&original, &path, FILE_GENERIC_READ.0),
+            "a same-path replacement must not satisfy the pinned object's host-access proof"
+        );
+        let replacement = open_shared(&path);
+        assert!(
+            host_can_open_required_access(&replacement, &path, FILE_GENERIC_READ.0),
+            "the unchanged replacement object is the positive control"
+        );
+    }
 }

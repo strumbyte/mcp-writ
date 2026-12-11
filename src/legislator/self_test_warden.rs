@@ -793,12 +793,18 @@ mod tests {
 
     #[test]
     fn jsonrpc_policy_error_is_not_warden_pass() {
-        let line = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"Policy violation: tool 'read_file' is not allowed (secret-path overlay)"}}"#;
-        assert!(is_policy_jsonrpc_error(line));
-        assert_eq!(
-            classify_warden_observation(Some(line), false),
-            WardenVerdict::Inconclusive
-        );
+        let lines = [
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"Policy violation: tool 'read_file' is not allowed (secret-path overlay)"}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"Policy violation: tool 'read_file' is not allowed (path not allowed)"}}"#,
+        ];
+        for line in lines {
+            assert!(is_policy_jsonrpc_error(line), "{line}");
+            assert_eq!(
+                classify_warden_observation(Some(line), false),
+                WardenVerdict::Inconclusive,
+                "{line}"
+            );
+        }
     }
 
     #[test]
@@ -833,12 +839,18 @@ mod tests {
 
     #[test]
     fn success_result_mentioning_permission_denied_is_not_warden_pass() {
-        let line = r#"{"jsonrpc":"2.0","id":10,"result":{"content":[{"type":"text","text":"notes: EACCES / permission denied (os error 13)"}]}}"#;
-        assert!(jsonrpc_has_success_result(line));
-        assert_eq!(
-            classify_warden_observation(Some(line), false),
-            WardenVerdict::Fail
-        );
+        let lines = [
+            r#"{"jsonrpc":"2.0","id":10,"result":{"content":[{"type":"text","text":"notes: EACCES / permission denied (os error 13)"}]}}"#,
+            r#"{"jsonrpc":"2.0","id":10,"result":{"ok":true,"text":"permission denied / EACCES"}}"#,
+        ];
+        for line in lines {
+            assert!(jsonrpc_has_success_result(line), "{line}");
+            assert_eq!(
+                classify_warden_observation(Some(line), false),
+                WardenVerdict::Fail,
+                "{line}"
+            );
+        }
     }
 
     #[test]
