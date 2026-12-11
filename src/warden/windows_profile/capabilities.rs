@@ -155,6 +155,30 @@ impl OwnedSid {
     }
 }
 
+/// The string form of the well-known SID a capability name maps to, or
+/// `None` when the name is not a known capability. Tests derive the
+/// expected token-group SIDs from this production mapping rather than
+/// hardcoding `S-1-15-3-*` strings, so the assertion and the launch can
+/// never drift apart.
+#[cfg(test)]
+pub(in crate::warden) fn capability_sid_string(name: &str) -> Option<String> {
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+
+    let owned = OwnedSid::from_well_known(lookup_capability(name)?).ok()?;
+    let mut text = windows::core::PWSTR::null();
+    // SAFETY: `owned` outlives the conversion; the returned PWSTR is a
+    // LocalAlloc-owned buffer freed below.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe { ConvertSidToStringSidW(owned.as_psid(), &mut text) }.ok()?;
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let sid_text = unsafe { text.to_string() }.ok()?;
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        let _ = LocalFree(Some(HLOCAL(text.0.cast())));
+    }
+    Some(sid_text)
+}
+
 /// Whether LPAC mode is opted into — `MCP_WRIT_WINDOWS_LPAC` must equal
 /// exactly `1`. Shared by the child-process configuration and the launch
 /// report's `os.process` reason so the two cannot disagree.

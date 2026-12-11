@@ -1375,11 +1375,27 @@ fn test_build_command_line_multiple_trailing_backslashes() {
     assert_eq!(s, "cmd \"a b\\\\\\\\\"");
 }
 
+/// The string form of `sid`. The conversion result is a LocalAlloc-owned
+/// buffer, freed before return.
+fn sid_text(sid: windows::Win32::Security::PSID) -> String {
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+
+    let mut text = windows::core::PWSTR::null();
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe { ConvertSidToStringSidW(sid, &mut text) }.expect("format SID");
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let sid_text = unsafe { text.to_string() }.expect("SID text is UTF-16");
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        let _ = LocalFree(Some(HLOCAL(text.0.cast())));
+    }
+    sid_text
+}
+
 /// The AppContainer SID string carried by the token of `process`, or `None`
 /// when that token is not an AppContainer token at all.
 fn appcontainer_sid_of(process: HANDLE) -> Option<String> {
-    use windows::Win32::Foundation::{HLOCAL, LocalFree};
-    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows::Win32::Security::{
         GetTokenInformation, TOKEN_APPCONTAINER_INFORMATION, TOKEN_QUERY, TokenAppContainerSid,
         TokenIsAppContainer,
@@ -1424,16 +1440,71 @@ fn appcontainer_sid_of(process: HANDLE) -> Option<String> {
     // whose SID pointer refers into `buf`, which outlives the conversion.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let sid = unsafe { (*buf.as_ptr().cast::<TOKEN_APPCONTAINER_INFORMATION>()).TokenAppContainer };
-    let mut text = windows::core::PWSTR::null();
+    Some(sid_text(sid))
+}
+
+/// The string form of every capability SID carried by the token of
+/// `process`. Capabilities the launch installs are not token groups —
+/// they surface only through the `TokenCapabilities` class — so this is
+/// the direct evidence they reached the launched token and were
+/// inherited into a spawned descendant, evidence the loopback positive
+/// control cannot give since same-package loopback bypasses the
+/// capability gate.
+fn token_capability_sids_of(process: HANDLE) -> Vec<String> {
+    use windows::Win32::Security::{
+        GetTokenInformation, SID_AND_ATTRIBUTES, TOKEN_GROUPS, TOKEN_QUERY, TokenCapabilities,
+    };
+    use windows::Win32::System::Threading::OpenProcessToken;
+
+    let mut token = HANDLE::default();
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    unsafe { ConvertSidToStringSidW(sid, &mut text) }.expect("format AppContainer SID");
+    unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }.expect("open process token");
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    let sid_text = unsafe { text.to_string() }.expect("SID text is UTF-16");
+    let _token = unsafe { OwnedHandle::from_raw_handle(token.0) };
+    let mut need = 0u32;
+    // The sizing call writes the required length to `need`. A token
+    // holding no capabilities answers the class with no required size:
+    // the capability set is empty.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let _ = unsafe { GetTokenInformation(token, TokenCapabilities, None, 0, &mut need) };
+    if need == 0 {
+        return Vec::new();
+    }
+    // usize-backed storage keeps the returned structure pointer-aligned.
+    // The answer has TOKEN_GROUPS layout.
+    let mut buf = vec![0usize; (need as usize).div_ceil(size_of::<usize>())];
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     unsafe {
-        let _ = LocalFree(Some(HLOCAL(text.0.cast())));
+        GetTokenInformation(
+            token,
+            TokenCapabilities,
+            Some(buf.as_mut_ptr().cast()),
+            need,
+            &mut need,
+        )
     }
-    Some(sid_text)
+    .expect("query TokenCapabilities");
+    // SAFETY: the successful query wrote a TOKEN_GROUPS header whose
+    // `GroupCount` entries lie contiguously past the header inside the
+    // `need` bytes the kernel reported; each SID pointer refers into
+    // `buf`, which outlives the conversion.
+    let base = buf.as_ptr().cast::<u8>();
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let count = unsafe { (*base.cast::<TOKEN_GROUPS>()).GroupCount } as usize;
+    let entries = std::mem::offset_of!(TOKEN_GROUPS, Groups);
+    let stride = size_of::<SID_AND_ATTRIBUTES>();
+    assert!(
+        entries + count * stride <= need as usize,
+        "malformed TokenCapabilities answer: {count} groups in {need} bytes"
+    );
+    (0..count)
+        .map(|i| {
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            let entry = unsafe { base.add(entries + i * stride).cast::<SID_AND_ATTRIBUTES>() };
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            sid_text(unsafe { (*entry).Sid })
+        })
+        .collect()
 }
 
 const LOOPBACK_CONTROL: &str = "loopback-control";
@@ -1526,6 +1597,40 @@ fn run_descendant_probe(
         Some(leader_sid.as_str()),
         "a spawned descendant must carry the workload's own AppContainer token"
     );
+    // Capability inheritance needs direct token evidence: the loopback
+    // positive control cannot observe it, since same-package loopback
+    // bypasses the capability gate — and no network probe can observe an
+    // over-grant either, since a private-network capability does not
+    // change the TEST-NET denial. The token's capability set must equal
+    // the policy's selection exactly: equality on the leader proves the
+    // launch really installed SECURITY_CAPABILITIES, equality on the
+    // descendant proves inheritance, and comparing the whole set —
+    // including the empty selection of the contained launches — rejects
+    // capabilities silently dropped and capabilities silently added.
+    let mut expected_capabilities: Vec<String> =
+        crate::warden::windows_profile::capabilities_for_policy(policy)
+            .iter()
+            .map(|name| {
+                crate::warden::windows_profile::capability_sid_string(name)
+                    .unwrap_or_else(|| panic!("capability {name} must have a well-known SID"))
+            })
+            .collect();
+    expected_capabilities.sort();
+    expected_capabilities.dedup();
+    let mut leader_caps = token_capability_sids_of(native.process_handle);
+    leader_caps.sort();
+    leader_caps.dedup();
+    let mut descendant_caps = token_capability_sids_of(handle);
+    descendant_caps.sort();
+    descendant_caps.dedup();
+    assert_eq!(
+        leader_caps, expected_capabilities,
+        "the workload leader must carry exactly the policy's capabilities"
+    );
+    assert_eq!(
+        descendant_caps, expected_capabilities,
+        "a spawned descendant must inherit exactly the policy's capabilities"
+    );
 
     drop(native.stdin.take()); // EOF releases the descendant's attempts.
     let verdict = next_line("the descendant's write verdict");
@@ -1614,7 +1719,9 @@ fn spawned_descendant_inherits_appcontainer_job_and_denials() {
     // these capabilities, so the fixture puts that listener inside the same
     // AppContainer package. Same-package loopback bypasses the capability
     // gate: this control validates the connect/reporting path, while the
-    // exact 10013 probes above remain the capability-denial assertions.
+    // exact 10013 probes above remain the capability-denial assertions and
+    // the token-group inspection in `run_descendant_probe` proves the
+    // capabilities really reached — and were inherited into — both tokens.
     let mut open_policy = policy.clone();
     open_policy.network.outbound.deny_all_others = false;
     open_policy.network.inbound.allow_listen = true;

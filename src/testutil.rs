@@ -124,25 +124,47 @@ pub(crate) fn skip_unless_required(reason: &str) {
     eprintln!("SKIP: {reason}");
 }
 
+/// Whether a symlink creation error is a recognized host prerequisite
+/// gap — the host refuses or cannot represent symlinks — as opposed to
+/// a broken fixture.
+///
+/// On Windows three raw answers mean the host cannot create the link
+/// here, and std maps every one of them to `ErrorKind::Uncategorized`,
+/// never to `ErrorKind::Unsupported`:
+/// - `ERROR_PRIVILEGE_NOT_HELD` (1314): developer mode off and no
+///   `SeCreateSymbolicLinkPrivilege`.
+/// - `ERROR_NOT_SUPPORTED` (50) and `ERROR_INVALID_FUNCTION` (1): the
+///   filesystem or filter driver cannot represent reparse points. The
+///   create spell is identical on every host, so these answers can only
+///   be about the device, not the call.
+fn is_symlink_prerequisite_gap(error: &std::io::Error) -> bool {
+    /// `ERROR_INVALID_FUNCTION`, `ERROR_NOT_SUPPORTED`,
+    /// `ERROR_PRIVILEGE_NOT_HELD` — see the doc comment above.
+    const WINDOWS_INVALID_FUNCTION: i32 = 1;
+    const WINDOWS_NOT_SUPPORTED: i32 = 50;
+    const WINDOWS_PRIVILEGE_NOT_HELD: i32 = 1314;
+
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported
+    ) || (cfg!(windows)
+        && matches!(
+            error.raw_os_error(),
+            Some(WINDOWS_INVALID_FUNCTION | WINDOWS_NOT_SUPPORTED | WINDOWS_PRIVILEGE_NOT_HELD)
+        ))
+}
+
 /// Whether a fixture symlink was created. Only a recognized prerequisite
 /// gap — the host refuses or cannot represent symlinks (on Windows:
 /// developer mode off and no `SeCreateSymbolicLinkPrivilege`) — is
 /// reported through [`skip_unless_required`]. Any other creation error is
 /// a broken fixture and fails the test, so it can never read as a skip.
 pub(crate) fn symlink_fixture_available(created: std::io::Result<()>) -> bool {
-    /// `ERROR_PRIVILEGE_NOT_HELD`: std leaves it uncategorized.
-    const WINDOWS_PRIVILEGE_NOT_HELD: i32 = 1314;
-
     let Err(error) = created else {
         return true;
     };
-    let prerequisite_gap = matches!(
-        error.kind(),
-        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported
-    ) || (cfg!(windows)
-        && error.raw_os_error() == Some(WINDOWS_PRIVILEGE_NOT_HELD));
     assert!(
-        prerequisite_gap,
+        is_symlink_prerequisite_gap(&error),
         "unexpected symlink fixture failure — not a known prerequisite gap: {error}"
     );
     skip_unless_required(&format!("symlink fixture unavailable: {error}"));
@@ -548,7 +570,7 @@ pub(crate) fn require_appcontainer() -> bool {
 
 #[cfg(test)]
 mod symlink_fixture_tests {
-    use super::symlink_fixture_available;
+    use super::{is_symlink_prerequisite_gap, symlink_fixture_available};
 
     #[test]
     fn created_symlink_is_available() {
@@ -559,5 +581,42 @@ mod symlink_fixture_tests {
     #[should_panic(expected = "unexpected symlink fixture failure")]
     fn unrecognized_creation_error_is_never_a_skip() {
         symlink_fixture_available(Err(std::io::Error::from(std::io::ErrorKind::NotFound)));
+    }
+
+    #[test]
+    fn refusal_errors_are_prerequisite_gaps() {
+        for error in [
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+            std::io::Error::from(std::io::ErrorKind::Unsupported),
+        ] {
+            assert!(is_symlink_prerequisite_gap(&error), "{error:?}");
+        }
+    }
+
+    /// `ERROR_INVALID_FUNCTION`, `ERROR_NOT_SUPPORTED`, and
+    /// `ERROR_PRIVILEGE_NOT_HELD` reach std as uncategorized errors —
+    /// classification must key on the raw code, not the kind.
+    #[cfg(windows)]
+    #[test]
+    fn windows_uncapable_filesystem_errors_are_prerequisite_gaps() {
+        for raw in [1, 50, 1314] {
+            assert!(
+                is_symlink_prerequisite_gap(&std::io::Error::from_raw_os_error(raw)),
+                "raw os error {raw}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_operational_errors_are_not_prerequisite_gaps() {
+        // `ERROR_ALREADY_EXISTS` / `ERROR_FILE_NOT_FOUND` are fixture or
+        // host-layout breakage, never a host that cannot represent links.
+        for raw in [183, 2] {
+            assert!(
+                !is_symlink_prerequisite_gap(&std::io::Error::from_raw_os_error(raw)),
+                "raw os error {raw}"
+            );
+        }
     }
 }
