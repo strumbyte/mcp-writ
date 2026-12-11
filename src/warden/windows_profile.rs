@@ -59,6 +59,8 @@ pub(in crate::warden) use access::scan_identity_for_path;
 pub(crate) use access::{
     set_collapsed_grant_prewrite_hook, set_late_collapsed_reconciliation_hook,
 };
+#[cfg(test)]
+pub(super) use capabilities::capability_sid_string;
 pub(super) use capabilities::{capabilities_for_policy, lpac_enabled};
 pub(crate) use tree::requires_execute_for_native_image;
 

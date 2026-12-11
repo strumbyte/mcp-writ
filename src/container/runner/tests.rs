@@ -510,13 +510,10 @@ fn log_share_refuses_artifact_through_plain_spelled_share_link() {
     // `a_link` lands on a share-local link whose own target resolves
     // outside — `read_link` returns the *plain* `C:\…` spelling the
     // link was created with, under a `\\?\`-prefixed share root.
-    if let Err(e) = symlink_dir(&plain_real, plain_share.join("L2"))
-        .and_then(|()| symlink_dir(plain_share.join("L2"), aparent.join("a_link")))
-    {
-        crate::testutil::skip_unless_required(&format!(
-            "directory symlink creation unavailable (developer mode or \
-             SeCreateSymbolicLinkPrivilege): {e}"
-        ));
+    if !crate::testutil::symlink_fixture_available(
+        symlink_dir(&plain_real, plain_share.join("L2"))
+            .and_then(|()| symlink_dir(plain_share.join("L2"), aparent.join("a_link"))),
+    ) {
         return;
     }
     let spelled = aparent.join("a_link").join("mcp-secure-runner");

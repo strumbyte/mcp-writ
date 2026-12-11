@@ -768,12 +768,20 @@ cargo test --locked --test kdl_policy_e2e --test policy_check_e2e --test manifes
 - [x] 変更した判定経路ごとに代表的な前提不足・起動失敗・応答不正・タイムアウトを制御して与え、必須ゲート下で失敗することを確認する。全live testに同じ故障の直積を追加せず、共通判定と固有のprobe経路を必要な範囲で検査する。 → Windowsの独立したテスト用コピーで3ケースの入力だけを変更した。AppContainer前提成立後、存在しないexeで起動に失敗（OSエラー2）、環境probeの応答に `SENTINEL=` がなく失敗、自然終了probeが5秒以内に終了せず失敗した。3件とも必須ゲートあり／なしで終了コード101、skipなし。前提不足の対照（空白入りTEMP）は必須時101、任意時のみskip。元の入力は旧ケース削除前に7/7成功。入力差分・実行ログは `.local/refactoring/RF09/t02-negative-runs-20261201/` に保存した。
 - [x] 修正したコードと同じPRで、development.mdの「Windows spawn失敗をログに出してpassする」という現状説明を更新する。既知の前提不足のみ明示skip、必須ゲート下では失敗、前提成立後の予期しないspawn／probe失敗は常に失敗、という区別を記す。検証済みOSの範囲と前提権限も維持し、skipされた経路を保証済みと記載しない。 → `development.md` の記述を前提 probe + 必須ゲートの説明へ更新済み
 
+**追補（2026-12-10、マージ後の監査による修正）:** 上記の完了後に残っていた点を直した。実行記録と故障注入のログは `.local/audit-20261210/rf-t02/` に置いた。
+
+- symlink作成の前提判定を `testutil::symlink_fixture_available` に集約した（tools-list 4件、runner 1件、`windows_profile` のACLテスト5件）。権限不足・非対応だけをskipへ渡し、それ以外の作成失敗はテスト失敗とする。skipの理由にはOSのエラーを含める。Windowsではstdのkindが `Uncategorized` になるrawエラーを個別に判定する。`ERROR_PRIVILEGE_NOT_HELD`(1314)に加え、reparse pointを表現できないファイルシステムやfilter driverが返す `ERROR_INVALID_FUNCTION`(1)と `ERROR_NOT_SUPPORTED`(50)も前提不足とする。rawコードを使う回帰テストを `testutil` に入れた。
+- `require_appcontainer` を `testutil` へ移し、probe結果だけをキャッシュする。前提不足のときは呼び出したテストごとに `SKIP:` を出す。`windows_proc` の子孫テスト2件も同じprobeを通す。
+- `test_spawn_sandboxed_with_default_policy` の待機に10秒の期限を付けた。`test_resolve_launch_env_shebang_resolves_via_path` の無言returnを `skip_unless_required` へ直した。
+- 子孫の隔離をHyper-Vなしで検査する `spawned_descendant_inherits_appcontainer_job_and_denials` を追加した（fixtureは `tests/fixtures/windows_isolation/descendant_write_fixture.rs`）。起動できた子について、WardenのJobへの所属、親と同じAppContainer SIDのtoken、未許可ディレクトリへの書込拒否（エラー5、ファイルなし）、通信capabilityなしでの接続拒否（10013）を確認する。対照は、許可ディレクトリへの書込成功と、通信capabilityを与えた起動でfixture内のlistenerへの接続が成功し、そのlistenerがacceptしたこと。AppContainerからホストloopbackへの接続はcapabilityと独立に遮断されるため、listenerは同じAppContainer内のfixture親に置く。同じAppContainer内loopbackはcapability gateを通らないため、この対照は接続・報告経路の確認であり、capability拒否の判定は非loopback宛先への10013で行う。capabilityが実際にトークンへ載ったことと子孫へ継承されたことはloopback対照では観測できないため、駐車中の子孫とleader双方のトークンを `TokenCapabilities` で照会し、policyが選択するcapability SID集合（`capabilities_for_policy` と同じproduction対応表から引く）と双方の実集合が完全一致することを直接確認する。空の選択（封じ込め起動）も含めた完全一致とするのは、過剰付与（例えば `privateNetworkClientServer` が紛れ込む）は非loopbackへの10013 probeでは観測できないためで、これによりcapabilityの欠落と過剰の双方を検出する。capability SIDは `TokenGroups` には出ず `TokenCapabilities` だけに出る。`child_net_out=ok` とlistenerのacceptがそろった場合だけを成功とし、10013以外の接続拒否やtimeoutも成功扱いしない。禁止先を許可した場合と通信を許可した場合の故障注入で、どちらもテストが失敗することを確認した。`build_security_capabilities` がcapabilityを全て落とす故障注入と、封じ込め起動へ `internetClientServer` を過剰付与する故障注入（`left: ["S-1-15-3-2"], right: []` で検出）で、どちらもテストが失敗しトークン検査が実効性を持つことを確認した。Hyper-V leg-9は実機検証として残す。
+
 **確認コマンド:** 必須前提を用意し、対象プロセスに`MCP_WRIT_REQUIRE_E2E_TESTS=1`を設定して実行する。
 
 ```text
 cargo test --locked --lib warden::windows_sandbox::tests -- --nocapture
 cargo test --locked --lib carve_ -- --nocapture
 cargo test --locked --lib log_share_refuses_artifact_through_plain_spelled_share_link -- --nocapture
+cargo test --locked --lib warden::windows_proc::tests -- --nocapture
 ```
 
 Windows以外ではWindows専用filterの0件を実行済みとしない。修正したケースを単独と通常並列で動かす。必要なプロセス環境lockは維持し、直列実行だけで並列時の干渉を隠さない。

@@ -803,7 +803,12 @@ fn test_resolve_launch_expands_shebang() {
 fn test_resolve_launch_env_shebang_resolves_via_path() {
     let selected = match resolve_command_path("python3") {
         Ok(path) => path,
-        Err(_) => return, // interpreter prerequisite absent on this host
+        Err(e) => {
+            crate::testutil::skip_unless_required(&format!(
+                "python3 interpreter prerequisite absent on this host: {e}"
+            ));
+            return;
+        }
     };
     // A PATH-selected script wrapper has its own shebang and would make
     // this fixture exercise nested-interpreter rejection instead of the
@@ -813,6 +818,10 @@ fn test_resolve_launch_env_shebang_resolves_via_path() {
         .map(|bytes| bytes.starts_with(b"#!"))
         .unwrap_or(true)
     {
+        crate::testutil::skip_unless_required(&format!(
+            "PATH-selected python3 is a script wrapper or unreadable, not a native interpreter: {}",
+            selected.display()
+        ));
         return;
     }
     let dir = tempfile::tempdir().expect("tempdir");
