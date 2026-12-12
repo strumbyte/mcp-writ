@@ -44,6 +44,7 @@ pub(crate) fn carve_arg_grants(
         &[],
         &std::collections::BTreeSet::new(),
         &args,
+        None,
     )
 }
 
@@ -62,9 +63,11 @@ pub(in crate::legislator::tools_list) fn carve_roots(
         &[],
         &std::collections::BTreeSet::new(),
         &[],
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn carve_roots_with_exec_map(
     policy: &mut crate::policy::Policy,
     parents: &[PathBuf],
@@ -73,6 +76,7 @@ pub(super) fn carve_roots_with_exec_map(
     exec_map_dirs: &[PathBuf],
     launch_links: &std::collections::BTreeSet<PathBuf>,
     payload_roots: &[PathBuf],
+    scan_launch_image: Option<&Path>,
 ) -> Result<DiscoveryGrants, ToolsListError> {
     carve_roots_with_limit_and_exec_map(
         policy,
@@ -83,6 +87,7 @@ pub(super) fn carve_roots_with_exec_map(
         exec_map_dirs,
         launch_links,
         payload_roots,
+        scan_launch_image,
     )
 }
 
@@ -201,6 +206,7 @@ pub(in crate::legislator::tools_list) fn carve_roots_with_limit(
         &[],
         &std::collections::BTreeSet::new(),
         &[],
+        None,
     )
 }
 
@@ -221,6 +227,7 @@ pub(in crate::legislator::tools_list) fn carve_roots_with_payload_roots(
         &[],
         &std::collections::BTreeSet::new(),
         payload_roots,
+        None,
     )
 }
 
@@ -234,6 +241,7 @@ pub(super) fn carve_roots_with_limit_and_exec_map(
     _exec_map_dirs: &[PathBuf],
     _launch_links: &std::collections::BTreeSet<PathBuf>,
     payload_roots: &[PathBuf],
+    scan_launch_image: Option<&Path>,
 ) -> Result<DiscoveryGrants, ToolsListError> {
     // Transactional by construction: the scan may time out or fail after
     // several roots were processed, and a partially carved policy must
@@ -272,9 +280,14 @@ pub(super) fn carve_roots_with_limit_and_exec_map(
         let allow_protected_filter = !payload_roots
             .iter()
             .any(|payload| crate::fsoverlap::path_spellings_equal(payload, parent));
-        let tree =
-            carved_grant_paths_for_discovery(parent, &mut budget, deadline, allow_protected_filter)
-                .map_err(|detail| error(parent, detail))?;
+        let tree = carved_grant_paths_for_discovery(
+            parent,
+            &mut budget,
+            deadline,
+            allow_protected_filter,
+            scan_launch_image,
+        )
+        .map_err(|detail| error(parent, detail))?;
         secrets.extend(tree.secrets.iter().cloned());
         for path in &tree.unscanned {
             if unscanned_seen.insert(path.clone()) {

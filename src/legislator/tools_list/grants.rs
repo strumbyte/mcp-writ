@@ -148,6 +148,7 @@ pub(super) fn discovery_policy(
     };
     #[cfg(not(target_os = "macos"))]
     let launch_links = std::collections::BTreeSet::new();
+    let scan_launch_image = resolved_image.or(selected_image);
     let scopes = carve_roots_with_exec_map(
         &mut policy,
         parents,
@@ -156,6 +157,7 @@ pub(super) fn discovery_policy(
         &exec_map_dirs,
         &launch_links,
         &discovery_roots.payload,
+        scan_launch_image,
     )?;
     #[cfg(target_os = "macos")]
     let scopes = {

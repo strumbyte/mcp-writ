@@ -2404,7 +2404,8 @@ fn discovery_scan_mode_records_a_missing_root_as_unscanned_evidence() {
     let missing = fixture.path().join("pkg").join("lib");
     let mut discovery_budget = SECRET_SCAN_MAX_ENTRIES;
     let discovery =
-        carved_grant_paths_for_discovery(&missing, &mut discovery_budget, None, true).unwrap();
+        carved_grant_paths_for_discovery(&missing, &mut discovery_budget, None, true, None)
+            .unwrap();
     assert!(discovery.unscanned.contains(&missing));
 
     // The legacy direct-carve contract intentionally keeps a vanished
@@ -2422,7 +2423,7 @@ fn discovery_scan_mode_records_a_non_directory_root_as_unscanned_evidence() {
     std::fs::write(&file, b"payload").unwrap();
     let mut discovery_budget = SECRET_SCAN_MAX_ENTRIES;
     let discovery =
-        carved_grant_paths_for_discovery(&file, &mut discovery_budget, None, true).unwrap();
+        carved_grant_paths_for_discovery(&file, &mut discovery_budget, None, true, None).unwrap();
     assert!(discovery.unscanned.contains(&file));
 
     let mut legacy_budget = SECRET_SCAN_MAX_ENTRIES;
@@ -2446,7 +2447,7 @@ fn permission_denied_child_is_unscanned_and_siblings_still_scan() {
     std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0o0)).unwrap();
     let scan = {
         let mut budget = SECRET_SCAN_MAX_ENTRIES;
-        carved_grant_paths_for_discovery(&root, &mut budget, None, true)
+        carved_grant_paths_for_discovery(&root, &mut budget, None, true, None)
     };
     std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0o755)).unwrap();
     let discovery = scan.unwrap();
@@ -2465,7 +2466,7 @@ fn permission_denied_child_is_unscanned_and_siblings_still_scan() {
     crate::testutil::set_dacl_from_sddl(&denied, "D:P(D;;GR;;;WD)(A;;FA;;;WD)");
     let scan = {
         let mut budget = SECRET_SCAN_MAX_ENTRIES;
-        carved_grant_paths_for_discovery(&root, &mut budget, None, true)
+        carved_grant_paths_for_discovery(&root, &mut budget, None, true, None)
     };
     crate::testutil::set_dacl_from_sddl(&denied, "D:P(A;OICI;FA;;;WD)");
     let discovery = scan.unwrap();
@@ -2482,7 +2483,7 @@ fn permission_denied_discovery_root_is_unscanned_not_fatal() {
     crate::testutil::set_dacl_from_sddl(&root, "D:P(D;;GR;;;WD)(A;;FA;;;WD)");
     let scan = {
         let mut budget = SECRET_SCAN_MAX_ENTRIES;
-        carved_grant_paths_for_discovery(&root, &mut budget, None, true)
+        carved_grant_paths_for_discovery(&root, &mut budget, None, true, None)
     };
     crate::testutil::set_dacl_from_sddl(&root, "D:P(A;OICI;FA;;;WD)");
     let discovery = scan.unwrap();
@@ -2590,7 +2591,7 @@ fn host_write_dac_is_denied(path: &Path) -> bool {
 #[cfg(windows)]
 fn scan_protected_fixture(fixture: &ProtectedScanFixture) -> CarvedTree {
     let mut budget = SECRET_SCAN_MAX_ENTRIES;
-    carved_grant_paths_for_discovery(&fixture.root, &mut budget, None, true).unwrap()
+    carved_grant_paths_for_discovery(&fixture.root, &mut budget, None, true, None).unwrap()
 }
 
 #[cfg(windows)]
@@ -2709,6 +2710,78 @@ fn protected_scan_plan_keeps_children_of_ungrantable_directory() {
 
 #[cfg(windows)]
 #[test]
+fn selected_image_with_foreign_package_family_deny_keeps_exact_evidence() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root_plain = fixture.path().join("protected-runtime");
+    std::fs::create_dir(&root_plain).unwrap();
+    crate::testutil::set_dacl_from_sddl(
+        &root_plain,
+        "D:P(D;;WD;;;OW)(A;;FA;;;WD)(A;;GRGX;;;AC)(A;OICI;FA;;;WD)(A;OICI;GRGX;;;AC)",
+    );
+    let image_plain = root_plain.join("runtime.exe");
+    let sibling_plain = root_plain.join("sibling.exe");
+    let exact_denied_plain = root_plain.join("exact-denied.exe");
+    for path in [&image_plain, &sibling_plain, &exact_denied_plain] {
+        std::fs::write(path, b"fixture").unwrap();
+    }
+    let foreign_family_deny = "D:P(D;;WD;;;OW)(D;;GR;;;S-1-15-2-2)(A;;FA;;;WD)(A;;GRGX;;;AC)";
+    crate::testutil::set_dacl_from_sddl(&image_plain, foreign_family_deny);
+    crate::testutil::set_dacl_from_sddl(&sibling_plain, foreign_family_deny);
+    crate::testutil::set_dacl_from_sddl(
+        &exact_denied_plain,
+        "D:P(D;;WD;;;OW)(D;;GR;;;AC)(A;;FA;;;WD)(A;;GRGX;;;AC)",
+    );
+    let image = image_plain.canonicalize().unwrap();
+    let sibling = sibling_plain.canonicalize().unwrap();
+    let exact_denied = exact_denied_plain.canonicalize().unwrap();
+    assert!(host_write_dac_is_denied(&image));
+    assert!(host_write_dac_is_denied(&sibling));
+
+    let tmp = tempfile::tempdir().unwrap();
+    let command = vec![image.to_string_lossy().into_owned()];
+    let (policy, scopes, _) =
+        discovery_policy(&command, tmp.path(), false, Some(&image), Some(&image)).unwrap();
+    assert!(
+        scopes.files.contains(&image),
+        "a foreign package-family deny alone must leave the selected image on the launch-token path: {scopes:?}"
+    );
+    assert!(scopes.file_identities.contains_key(&image));
+    assert!(
+        scopes.ungrantable.contains(&image),
+        "the conservative ungrantable marker must remain while exact evidence routes to the token check: {scopes:?}"
+    );
+    assert!(
+        policy
+            .fs
+            .read_only
+            .contains(&image.to_string_lossy().into_owned()),
+        "the exact image grant must remain in the discovery policy: {:?}",
+        policy.fs.read_only
+    );
+    assert!(
+        !scopes.files.contains(&sibling),
+        "an optional entry with the same ACL must keep the protected-root omission: {scopes:?}"
+    );
+    assert!(scopes.ungrantable.contains(&sibling));
+
+    let exact_command = vec![exact_denied.to_string_lossy().into_owned()];
+    let (_exact_policy, exact_scopes, _) = discovery_policy(
+        &exact_command,
+        tmp.path(),
+        false,
+        Some(&exact_denied),
+        Some(&exact_denied),
+    )
+    .unwrap();
+    assert!(
+        !exact_scopes.files.contains(&exact_denied),
+        "a deny naming ALL_APPLICATION_PACKAGES itself is still a static blocker: {exact_scopes:?}"
+    );
+    assert!(exact_scopes.ungrantable.contains(&exact_denied));
+}
+
+#[cfg(windows)]
+#[test]
 fn writable_scan_keeps_ungrantable_exact_evidence() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().canonicalize().unwrap();
@@ -2723,7 +2796,7 @@ fn writable_scan_keeps_ungrantable_exact_evidence() {
     let target = target_plain.canonicalize().unwrap();
 
     let mut budget = SECRET_SCAN_MAX_ENTRIES;
-    let scan = carved_grant_paths_for_discovery(&root, &mut budget, None, true).unwrap();
+    let scan = carved_grant_paths_for_discovery(&root, &mut budget, None, true, None).unwrap();
     assert!(scan.files.contains(&target));
     assert!(scan.file_identities.iter().any(|(path, _)| path == &target));
     assert!(!scan.unscanned.contains(&target));

@@ -939,6 +939,7 @@ fn ungrantable_launch_image_requires_exact_scan_evidence() {
     scopes
         .ungrantable
         .insert(image.parent().unwrap().to_path_buf());
+    scopes.ungrantable.insert(image.clone());
     scopes.files.insert(image.clone());
     let opts = SpawnOptions {
         discovery_grants: Some(scopes),
@@ -1027,6 +1028,117 @@ fn carved_image_under_ungrantable_ancestor_is_independently_verified() {
             ) && grant.state == ControlState::Failed
         }),
         "the unwritable ancestor Traverse intent should remain a best-effort failure: {grants:?}"
+    );
+}
+
+#[test]
+fn foreign_package_family_deny_is_checked_with_existing_launch_token_access() {
+    if crate::testutil::run_in_isolated_test_process_with_env(
+        "warden::windows_sandbox::tests::discovery::foreign_package_family_deny_is_checked_with_existing_launch_token_access",
+        &[("MCP_WRIT_WINDOWS_LPAC", std::ffi::OsStr::new("0"))],
+    ) {
+        return;
+    }
+    if !require_appcontainer() {
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let cmd = crate::trusted_path::system32_path("cmd.exe").unwrap();
+    let image_plain = fixture.path().join("cmd-copy.exe");
+    std::fs::copy(&cmd, &image_plain).unwrap();
+    let foreign_package_sid =
+        "S-1-15-2-3624051433-2125753784-1421327430-1801930383-2724848160-1098775576-1666854775";
+    crate::testutil::set_dacl_from_sddl(
+        &image_plain,
+        &format!("D:P(D;;WD;;;OW)(D;;GRGX;;;{foreign_package_sid})(A;;FA;;;WD)(A;;GRGX;;;AC)"),
+    );
+    let image = image_plain.canonicalize().unwrap();
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const READ_CONTROL: u32 = 0x0002_0000;
+        const WRITE_DAC: u32 = 0x0004_0000;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        assert!(
+            std::fs::OpenOptions::new()
+                .access_mode(READ_CONTROL | WRITE_DAC)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(&image)
+                .is_err(),
+            "the fixture must exercise the WRITE_DAC-free existing-access path"
+        );
+    }
+    let before = stored_dacl_sddl(&image);
+    assert!(
+        before.contains(foreign_package_sid),
+        "the fixture DACL must carry the foreign package deny: {before}"
+    );
+    {
+        use windows::Win32::Storage::FileSystem::{FILE_GENERIC_EXECUTE, FILE_GENERIC_READ};
+
+        let scan_file = std::fs::File::open(&image).unwrap();
+        let required = FILE_GENERIC_READ.0 | FILE_GENERIC_EXECUTE.0;
+        let conservative =
+            crate::fspriv::handle_all_application_packages_rights(&scan_file).unwrap();
+        assert_ne!(
+            conservative & required,
+            required,
+            "the conservative scan must treat the foreign package deny as a blocker: {conservative:#x}"
+        );
+        let exact_only = crate::fspriv::handle_all_application_packages_rights_with_deny_scope(
+            &scan_file,
+            crate::fspriv::ApplicationPackageDenyScope::ExactPackageOnly,
+        )
+        .unwrap();
+        assert_eq!(
+            exact_only & required,
+            required,
+            "the selected-image exception must leave package read/execute for token verification: {exact_only:#x}"
+        );
+    }
+
+    let mut scopes = crate::warden::DiscoveryGrants::default();
+    scopes.files.insert(image.clone());
+    scopes.ungrantable.insert(image.clone());
+    record_file_identity(&mut scopes, &image);
+    let opts = SpawnOptions {
+        discovery_grants: Some(scopes),
+        ..Default::default()
+    };
+    let mut grants = Vec::new();
+    let child = spawn_sandboxed(
+        &Policy::default(),
+        Some(&image),
+        image.to_str().unwrap(),
+        &["/d".into(), "/c".into(), "exit 0".into()],
+        &opts,
+        &mut grants,
+    )
+    .map_err(|e| e.to_string())
+    .unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+    assert_eq!(
+        stored_dacl_sddl(&image),
+        before,
+        "the unrelated foreign-package deny must not force an ACL mutation"
+    );
+
+    let image_grant = grants
+        .iter()
+        .find(|grant| {
+            matches!(
+                &grant.subject,
+                GrantSubject::FsPath { path, access: FsAccess::Execute }
+                    if path == &image.to_string_lossy()
+            )
+        })
+        .expect("carved image report entry");
+    assert_eq!(image_grant.state, ControlState::Verified, "{image_grant:?}");
+    assert!(
+        image_grant.reason.as_deref().is_some_and(|r| {
+            r.contains("ACL grant was not written") && r.contains("existing permissions verified")
+        }),
+        "the image must pass by launch-token verification rather than an ACL write: {image_grant:?}"
     );
 }
 

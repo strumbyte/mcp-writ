@@ -177,7 +177,7 @@ pub(in crate::legislator::tools_list) fn carve_dir(
     tree: &mut CarvedTree,
     deadline: Option<Instant>,
 ) -> Result<(), String> {
-    carve_dir_missing(dir, inside_aws, budget, tree, deadline, true, false)
+    carve_dir_missing(dir, inside_aws, budget, tree, deadline, true, false, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -189,6 +189,7 @@ pub(super) fn carve_dir_missing(
     deadline: Option<Instant>,
     missing_is_clean: bool,
     filter_ungrantable_entries: bool,
+    scan_launch_image: Option<&Path>,
 ) -> Result<(), String> {
     let expired = || deadline.is_some_and(|d| Instant::now() >= d);
     let empty_or_expired = |expired: bool| {
@@ -265,12 +266,13 @@ pub(super) fn carve_dir_missing(
             deadline,
             &mut scan_buffer,
             filter_ungrantable_entries,
+            scan_launch_image,
             emit_listing,
         )
     }
     #[cfg(not(windows))]
     {
-        let _ = filter_ungrantable_entries;
+        let _ = (filter_ungrantable_entries, scan_launch_image);
         let dir_handle = cap_std::fs::Dir::from_std_file(file);
         scan_open_dir(
             dir_handle,
@@ -567,6 +569,69 @@ fn host_can_open_required_access(file: &std::fs::File, path: &Path, required: u3
         .unwrap_or(false)
 }
 
+#[cfg(windows)]
+fn scan_launch_image_identity(path: &Path) -> Option<crate::fspriv::FileIdentity> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+        .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+        .open(path)
+        .ok()?;
+    crate::fspriv::file_identity(&file).ok()
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ProtectedEntryAclState {
+    ExistingOrGrantable,
+    Unusable,
+    ForeignPackageFamilyDeny,
+}
+
+#[cfg(windows)]
+fn protected_entry_acl_state(
+    file: &std::fs::File,
+    path: &Path,
+    is_dir: bool,
+    exact_package_deny_fallback: bool,
+) -> ProtectedEntryAclState {
+    if super::collapse::host_can_write_dac(path) {
+        return ProtectedEntryAclState::ExistingOrGrantable;
+    }
+    let required = scanned_object_required_access(path, is_dir);
+    let package_readable = crate::fspriv::handle_all_application_packages_rights(file)
+        .map(|rights| rights & required == required)
+        .unwrap_or(false);
+    if package_readable {
+        return if host_can_open_required_access(file, path, required) {
+            ProtectedEntryAclState::ExistingOrGrantable
+        } else {
+            ProtectedEntryAclState::Unusable
+        };
+    }
+    if !exact_package_deny_fallback {
+        return ProtectedEntryAclState::Unusable;
+    }
+    let exact_package_deny_readable =
+        crate::fspriv::handle_all_application_packages_rights_with_deny_scope(
+            file,
+            crate::fspriv::ApplicationPackageDenyScope::ExactPackageOnly,
+        )
+        .map(|rights| rights & required == required)
+        .unwrap_or(false);
+    if exact_package_deny_readable && host_can_open_required_access(file, path, required) {
+        ProtectedEntryAclState::ForeignPackageFamilyDeny
+    } else {
+        ProtectedEntryAclState::Unusable
+    }
+}
+
 /// True when an object inside a host-protected scan root would require an
 /// ACL grant the host cannot write. An object already readable through the
 /// intersection of the user token and `ALL_APPLICATION_PACKAGES` does not
@@ -589,14 +654,8 @@ fn host_can_open_required_access(file: &std::fs::File, path: &Path, required: u3
 /// verifier instead of being silently reclassified here.
 #[cfg(windows)]
 fn entry_needs_unusable_acl_grant(file: &std::fs::File, path: &Path, is_dir: bool) -> bool {
-    if super::collapse::host_can_write_dac(path) {
-        return false;
-    }
-    let required = scanned_object_required_access(path, is_dir);
-    let package_readable = crate::fspriv::handle_all_application_packages_rights(file)
-        .map(|rights| rights & required == required)
-        .unwrap_or(false);
-    !(package_readable && host_can_open_required_access(file, path, required))
+    protected_entry_acl_state(file, path, is_dir, false)
+        != ProtectedEntryAclState::ExistingOrGrantable
 }
 
 /// Windows scan walker. Unlike the locked cap-std Windows `DirEntry`
@@ -619,6 +678,7 @@ pub(super) fn scan_open_dir_windows(
     deadline: Option<Instant>,
     scan_buffer: &mut [u64],
     filter_ungrantable_entries: bool,
+    scan_launch_image: Option<&Path>,
     emit_listing: bool,
 ) -> Result<(), String> {
     use std::os::windows::fs::MetadataExt;
@@ -748,16 +808,28 @@ pub(super) fn scan_open_dir_windows(
                 deadline,
                 scan_buffer,
                 filter_ungrantable_entries,
+                scan_launch_image,
                 emit_child_listing,
             )?;
         } else if meta.is_file() {
             match crate::fspriv::file_identity(&file) {
                 Ok(identity) => {
-                    if filter_ungrantable_entries
-                        && entry_needs_unusable_acl_grant(&file, &path, false)
-                    {
-                        tree.ungrantable.push(path);
-                    } else {
+                    let mut emit_file = true;
+                    if filter_ungrantable_entries {
+                        let is_scan_launch_image = scan_launch_image.is_some_and(|image| {
+                            crate::fsoverlap::path_spellings_equal(&path, image)
+                                && scan_launch_image_identity(image) == Some(identity)
+                        });
+                        let acl_state =
+                            protected_entry_acl_state(&file, &path, false, is_scan_launch_image);
+                        if acl_state != ProtectedEntryAclState::ExistingOrGrantable {
+                            tree.ungrantable.push(path.clone());
+                            emit_file = acl_state
+                                == ProtectedEntryAclState::ForeignPackageFamilyDeny
+                                && is_scan_launch_image;
+                        }
+                    }
+                    if emit_file {
                         tree.file_identities.push((path.clone(), identity));
                         tree.files.push(path);
                     }
@@ -819,7 +891,7 @@ pub(in crate::legislator::tools_list) fn carved_grant_paths(
     budget: &mut usize,
     deadline: Option<Instant>,
 ) -> Result<CarvedTree, String> {
-    carved_grant_paths_impl(root, budget, deadline, true, true, false)
+    carved_grant_paths_impl(root, budget, deadline, true, true, false, None)
 }
 
 /// Discovery-root scan mode. A root that cannot even be stat'ed is scan
@@ -833,8 +905,17 @@ pub(in crate::legislator::tools_list) fn carved_grant_paths_for_discovery(
     budget: &mut usize,
     deadline: Option<Instant>,
     allow_protected_filter: bool,
+    scan_launch_image: Option<&Path>,
 ) -> Result<CarvedTree, String> {
-    carved_grant_paths_impl(root, budget, deadline, false, false, allow_protected_filter)
+    carved_grant_paths_impl(
+        root,
+        budget,
+        deadline,
+        false,
+        false,
+        allow_protected_filter,
+        scan_launch_image,
+    )
 }
 
 pub(super) fn carved_grant_paths_impl(
@@ -844,6 +925,7 @@ pub(super) fn carved_grant_paths_impl(
     missing_is_clean: bool,
     enforce_irregular_limit: bool,
     allow_protected_filter: bool,
+    scan_launch_image: Option<&Path>,
 ) -> Result<CarvedTree, String> {
     if deadline.is_some_and(|d| Instant::now() >= d) {
         return Err("secret-scan deadline expired".to_string());
@@ -919,6 +1001,7 @@ pub(super) fn carved_grant_paths_impl(
         deadline,
         missing_is_clean,
         filter_ungrantable_entries,
+        scan_launch_image,
     )?;
     if enforce_irregular_limit
         && !tree.secrets.is_empty()

@@ -153,7 +153,7 @@ fn package_acl_rights_are_direct_deny_aware() {
 }
 
 #[cfg(windows)]
-fn package_ace_bytes(ace_type: u8, mask: u32) -> Vec<u8> {
+fn package_sid_bytes() -> Vec<u8> {
     use windows::Win32::Security::{
         CreateWellKnownSid, GetLengthSid, PSID, WinBuiltinAnyPackageSid,
     };
@@ -170,14 +170,33 @@ fn package_ace_bytes(ace_type: u8, mask: u32) -> Vec<u8> {
         )
         .unwrap();
         let sid_len = GetLengthSid(PSID(sid_buf.as_mut_ptr().cast())) as usize;
-        let ace_len = 8 + sid_len;
-        let mut ace = vec![0u8; ace_len];
-        ace[0] = ace_type;
-        ace[2..4].copy_from_slice(&(ace_len as u16).to_le_bytes());
-        ace[4..8].copy_from_slice(&mask.to_le_bytes());
-        ace[8..].copy_from_slice(&sid_buf[..sid_len]);
-        ace
+        sid_buf.truncate(sid_len);
     }
+    sid_buf
+}
+
+#[cfg(windows)]
+fn package_ace_bytes(ace_type: u8, mask: u32) -> Vec<u8> {
+    let sid = package_sid_bytes();
+    let ace_len = 8 + sid.len();
+    let mut ace = vec![0u8; ace_len];
+    ace[0] = ace_type;
+    ace[2..4].copy_from_slice(&(ace_len as u16).to_le_bytes());
+    ace[4..8].copy_from_slice(&mask.to_le_bytes());
+    ace[8..].copy_from_slice(&sid);
+    ace
+}
+
+#[cfg(windows)]
+fn package_object_ace_bytes(ace_type: u8, mask: u32) -> Vec<u8> {
+    let sid = package_sid_bytes();
+    let ace_len = 12 + sid.len();
+    let mut ace = vec![0u8; ace_len];
+    ace[0] = ace_type;
+    ace[2..4].copy_from_slice(&(ace_len as u16).to_le_bytes());
+    ace[4..8].copy_from_slice(&mask.to_le_bytes());
+    ace[12..].copy_from_slice(&sid);
+    ace
 }
 
 #[cfg(windows)]
@@ -252,7 +271,106 @@ fn evaluate_package_aces(aces: &[Vec<u8>]) -> u32 {
             );
         }
     }
-    super::winsec::dacl_all_application_packages_rights(acl).unwrap()
+    super::winsec::dacl_all_application_packages_rights_with_deny_scope(
+        acl,
+        super::winsec::ApplicationPackageDenyScope::AllPackageAuthority,
+    )
+    .unwrap()
+}
+
+#[cfg(windows)]
+fn evaluate_raw_package_aces(aces: &[Vec<u8>]) -> std::io::Result<u32> {
+    use windows::Win32::Security::{ACL, ACL_REVISION};
+
+    let acl_len = size_of::<ACL>()
+        + aces
+            .iter()
+            .map(|ace| ace.len().div_ceil(4) * 4)
+            .sum::<usize>();
+    assert!(acl_len <= u16::MAX as usize);
+    assert!(aces.len() <= u16::MAX as usize);
+    let mut backing = vec![0u64; acl_len.div_ceil(size_of::<u64>())];
+    let byte_len = backing.len() * size_of::<u64>();
+    // SAFETY: `backing` outlives the byte view and the evaluator call below;
+    // the view never exceeds the backing allocation.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let bytes =
+        unsafe { std::slice::from_raw_parts_mut(backing.as_mut_ptr().cast::<u8>(), byte_len) };
+    bytes[0] = ACL_REVISION.0 as u8;
+    bytes[2..4].copy_from_slice(&(acl_len as u16).to_le_bytes());
+    bytes[4..6].copy_from_slice(&(aces.len() as u16).to_le_bytes());
+    let mut offset = size_of::<ACL>();
+    for ace in aces {
+        bytes[offset..offset + ace.len()].copy_from_slice(ace);
+        offset += ace.len().div_ceil(4) * 4;
+    }
+    super::winsec::dacl_all_application_packages_rights_with_deny_scope(
+        backing.as_mut_ptr().cast(),
+        super::winsec::ApplicationPackageDenyScope::AllPackageAuthority,
+    )
+}
+
+#[cfg(windows)]
+#[test]
+fn malformed_simple_ace_trustee_is_bounded() {
+    use windows::Win32::Storage::FileSystem::FILE_GENERIC_READ;
+
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+
+    let rights = evaluate_raw_package_aces(&[package_ace_bytes(
+        ACCESS_ALLOWED_ACE_TYPE,
+        FILE_GENERIC_READ.0,
+    )])
+    .unwrap();
+    assert_eq!(
+        rights & FILE_GENERIC_READ.0,
+        FILE_GENERIC_READ.0,
+        "the raw ACL fixture must reproduce a valid package ACE first: {rights:#x}"
+    );
+
+    let mut truncated = package_ace_bytes(ACCESS_ALLOWED_ACE_TYPE, FILE_GENERIC_READ.0);
+    truncated.truncate(12);
+    truncated[2..4].copy_from_slice(&(12u16).to_le_bytes());
+    let err = evaluate_raw_package_aces(&[truncated]).expect_err("truncated trustee must fail");
+    assert!(
+        err.to_string().contains("truncated simple ACE trustee"),
+        "{err}"
+    );
+
+    let mut escaping = package_ace_bytes(ACCESS_ALLOWED_ACE_TYPE, FILE_GENERIC_READ.0);
+    escaping[9] = 15;
+    let err = evaluate_raw_package_aces(&[escaping]).expect_err("escaping trustee must fail");
+    assert!(
+        err.to_string().contains("ACE trustee escapes its ACE"),
+        "{err}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn malformed_object_ace_trustee_is_bounded() {
+    use windows::Win32::Storage::FileSystem::FILE_GENERIC_READ;
+
+    const ACCESS_DENIED_OBJECT_ACE_TYPE: u8 = 0x06;
+
+    let mut truncated =
+        package_object_ace_bytes(ACCESS_DENIED_OBJECT_ACE_TYPE, FILE_GENERIC_READ.0);
+    truncated.truncate(16);
+    truncated[2..4].copy_from_slice(&(16u16).to_le_bytes());
+    let err = evaluate_raw_package_aces(&[truncated]).expect_err("truncated trustee must fail");
+    assert!(
+        err.to_string().contains("truncated object ACE trustee"),
+        "{err}"
+    );
+
+    let mut escaping = package_object_ace_bytes(ACCESS_DENIED_OBJECT_ACE_TYPE, FILE_GENERIC_READ.0);
+    escaping[13] = 15;
+    let err = evaluate_raw_package_aces(&[escaping]).expect_err("escaping trustee must fail");
+    assert!(
+        err.to_string()
+            .contains("object ACE trustee escapes its ACE"),
+        "{err}"
+    );
 }
 
 /// Raw generic bits in an already stored Allow ACE are resource-manager
