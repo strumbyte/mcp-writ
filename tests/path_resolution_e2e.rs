@@ -131,7 +131,7 @@ fn marker_nanos() -> u128 {
 
 // ─── fixture binary ─────────────────────────────────────────────────────────
 
-/// Compile `open_path_server.rs` once per test binary (shared helper).
+/// Build or reuse `open_path_server.rs` through the shared fixture cache.
 fn compiled_fixture() -> Option<PathBuf> {
     common::compiled_open_path_fixture()
 }

@@ -3,6 +3,10 @@
 //! Linux: Warden OS-deny and Auditor policy errors are recorded independently.
 //! JSON-RPC policy errors are never classified as `warden: pass`.
 
+#[cfg(target_os = "linux")]
+#[path = "common/open_path_fixture.rs"]
+mod open_path_fixture;
+
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -18,10 +22,6 @@ use mcp_writ::auditor::checker;
 use mcp_writ::legislator::self_test::{build_tools_call, prepare_warden_probe_policy};
 #[cfg(target_os = "linux")]
 use std::path::Path;
-#[cfg(target_os = "linux")]
-use std::process::Command;
-#[cfg(target_os = "linux")]
-use std::sync::OnceLock;
 
 fn fixture_open_path_py() -> Vec<String> {
     let path =
@@ -39,19 +39,11 @@ fn fixture_open_path_py() -> Vec<String> {
 
 #[cfg(target_os = "linux")]
 fn compile_open_path_server() -> Option<PathBuf> {
-    static BIN: OnceLock<Option<PathBuf>> = OnceLock::new();
-    BIN.get_or_init(|| {
-        let src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/mcp_servers/open_path_server.rs");
-        let out =
-            std::env::temp_dir().join(format!("mcp_writ_open_path_server_{}", std::process::id())); // nosemgrep: rust.lang.security.temp-dir.temp-dir
-        let status = Command::new("rustc")
-            .args(["-O", "-o", out.to_str()?, src.to_str()?])
-            .status()
-            .ok()?;
-        status.success().then_some(out)
-    })
-    .clone()
+    match open_path_fixture::compiled_open_path_fixture_detailed() {
+        Ok(fixture) => Some(fixture.path),
+        Err(e) if e.is_compile_failure() => panic!("{e}"),
+        Err(_) => None,
+    }
 }
 
 fn warden_probe_kdl() -> &'static str {

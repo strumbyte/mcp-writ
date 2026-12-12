@@ -12,6 +12,7 @@ mod env;
 mod fixture_layout;
 mod kdl;
 mod mcp;
+mod open_path_fixture;
 mod paths;
 mod spawn;
 
@@ -27,6 +28,8 @@ pub use fixture_layout::*;
 pub use kdl::*;
 #[allow(unused_imports)]
 pub use mcp::*;
+#[allow(unused_imports)]
+pub use open_path_fixture::*;
 #[allow(unused_imports)]
 pub use paths::*;
 #[allow(unused_imports)]

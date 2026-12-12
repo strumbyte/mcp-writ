@@ -216,6 +216,44 @@ that never exported PATH. The `product.rs` legs drive the real
 identity, entrypoint refusal, external SIGINT teardown); the other
 modules measure the raw substrate contract.
 
+### Open-path fixture cache
+
+The `open_path_server` rustc fixture is shared across integration-test
+binaries through a content-addressed, per-user cache. The cache key covers
+the fixture source, the exact `rustc -vV` output and host triple, and the
+`-O` compile flags. Entries are built in a private staging directory,
+validated, made read-only, and published by directory rename under a
+cross-process file lock; partial or corrupted entries are never executed.
+Consumers that apply OS-sandbox ACLs or tamper with the image copy the
+shared artifact first.
+
+When `MCP_WRIT_OPEN_PATH_FIXTURE_CACHE` is unset, the helper uses the
+OS per-user cache (`%LOCALAPPDATA%\mcp-writ\open-path-fixture`,
+`$XDG_CACHE_HOME/mcp-writ/open-path-fixture` or `$HOME/.cache/...`, and
+`$HOME/Library/Caches/...` on macOS). When it is set, the absolute directory
+is a preferred override that is tried first, not a pinned location: it must
+pass validation, and the loader can still fall back to another cache root or a
+private fixture. For an isolated run, set the variable to an absolute directory
+owned by the test run, prebuild once, and confirm that the prebuild published a
+content-addressed entry in the selected directory before continuing. Remove
+that directory only after every test binary has exited:
+
+```powershell
+$env:MCP_WRIT_OPEN_PATH_FIXTURE_CACHE = "$env:LOCALAPPDATA\mcp-writ-rf-cache"
+cargo test --locked --test open_path_fixture_cache prebuilds_shared_open_path_fixture -- --exact --nocapture
+```
+
+The helper keeps the cache directory owner-controlled and non-shared-writable,
+and validates the artifact's write-restricted ancestry on every use. If cache
+validation or publication cannot be used safely, tests replace cache-owned
+invalid entries when possible and otherwise fall back to a private trusted
+fixture build; a rustc compile failure is a fixture regression and fails loudly
+rather than counting as a skip.
+
+Default-cache entries are small and intentionally retained so later runs
+are cache hits; deleting a shared cache while tests may still execute its
+image is not safe.
+
 The evidence e2e tests (`path_resolution_e2e`, `environment_e2e`,
 `workload_hash_e2e`, `denial_audit_e2e`) skip when a prerequisite is
 missing: no `rustc` for the `open_path_server` fixture, no interpreter, a
