@@ -601,7 +601,7 @@ async fn spawn_server_sandboxed(
     Ok((child, tmp))
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 async fn spawn_server_sandboxed_with_report(
     command: &[String],
     allow_best_effort_lifetime: bool,

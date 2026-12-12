@@ -2831,6 +2831,11 @@ async fn foreign_package_family_deny_image_launches_through_discovery_handoff() 
         before,
         "the unrelated foreign-package deny must not force an ACL mutation"
     );
+    let cleanup = child.finish_windows_sandbox().await;
+    assert!(
+        cleanup.is_ok(),
+        "Windows sandbox cleanup failed: {cleanup:?}"
+    );
     drop(child);
     remove_discovery_tmpdir(Some(tmp));
 
