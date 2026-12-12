@@ -596,6 +596,37 @@ async fn spawn_server_sandboxed(
     command: &[String],
     allow_best_effort_lifetime: bool,
 ) -> Result<(crate::warden::RunningChild, PathBuf), ToolsListError> {
+    let (child, tmp, _report) =
+        spawn_server_sandboxed_reporting(command, allow_best_effort_lifetime).await?;
+    Ok((child, tmp))
+}
+
+#[cfg(test)]
+async fn spawn_server_sandboxed_with_report(
+    command: &[String],
+    allow_best_effort_lifetime: bool,
+) -> Result<
+    (
+        crate::warden::RunningChild,
+        PathBuf,
+        crate::warden::WardenReport,
+    ),
+    ToolsListError,
+> {
+    spawn_server_sandboxed_reporting(command, allow_best_effort_lifetime).await
+}
+
+async fn spawn_server_sandboxed_reporting(
+    command: &[String],
+    allow_best_effort_lifetime: bool,
+) -> Result<
+    (
+        crate::warden::RunningChild,
+        PathBuf,
+        crate::warden::WardenReport,
+    ),
+    ToolsListError,
+> {
     if allow_best_effort_lifetime {
         static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -742,11 +773,12 @@ async fn spawn_server_sandboxed(
     };
     #[cfg(windows)]
     let launch_command = command;
-    match crate::warden::Warden::new(policy)
-        .spawn_child_async_exe_with(&program, launch_command.as_ref(), &opts)
-        .await
-    {
-        Ok(child) => Ok((child, tmp)),
+    let attempt = crate::warden::Warden::new(policy)
+        .spawn_child_async_exe_with_report(&program, launch_command.as_ref(), &opts, false)
+        .await;
+    let crate::warden::SpawnAttempt { report, outcome } = attempt;
+    match outcome {
+        Ok(child) => Ok((child, tmp, report)),
         Err(e) => {
             let _ = std::fs::remove_dir_all(&tmp);
             Err(ToolsListError::ProcessSpawn(io::Error::other(format!(

@@ -2,6 +2,7 @@
 
 use crate::enforcement::{ControlState, FsAccess, GrantOrigin, GrantSubject};
 use crate::policy::Policy;
+use crate::testutil::stored_dacl_sddl;
 use crate::warden::SpawnOptions;
 
 use super::super::grants::resolve_windows_command_image;
@@ -21,49 +22,6 @@ fn record_directory_identity(scopes: &mut crate::warden::DiscoveryGrants, path: 
     scopes
         .directory_identities
         .insert(path.to_path_buf(), identity);
-}
-
-fn stored_dacl_sddl(path: &std::path::Path) -> String {
-    use std::ffi::c_void;
-    use windows::Win32::Foundation::{HLOCAL, LocalFree};
-    use windows::Win32::Security::Authorization::{
-        ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1,
-    };
-    use windows::Win32::Security::{
-        DACL_SECURITY_INFORMATION, GetFileSecurityW, PSECURITY_DESCRIPTOR,
-    };
-    use windows::core::HSTRING;
-
-    let name = HSTRING::from(path.as_os_str());
-    let mut needed = 0u32;
-    // SAFETY: the sized buffer owns the self-relative descriptor until the
-    // string conversion returns; only the converted PWSTR is LocalFree'd.
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    unsafe {
-        let _ = GetFileSecurityW(&name, DACL_SECURITY_INFORMATION.0, None, 0, &mut needed);
-        let mut buf = vec![0usize; (needed as usize).div_ceil(size_of::<usize>())];
-        let sd = PSECURITY_DESCRIPTOR(buf.as_mut_ptr() as *mut c_void);
-        GetFileSecurityW(
-            &name,
-            DACL_SECURITY_INFORMATION.0,
-            Some(sd),
-            (buf.len() * size_of::<usize>()) as u32,
-            &mut needed,
-        )
-        .expect("read stored DACL");
-        let mut text = windows::core::PWSTR::null();
-        ConvertSecurityDescriptorToStringSecurityDescriptorW(
-            sd,
-            SDDL_REVISION_1,
-            DACL_SECURITY_INFORMATION,
-            &mut text,
-            None,
-        )
-        .expect("format stored DACL");
-        let sddl = text.to_string().expect("SDDL is UTF-16");
-        LocalFree(Some(HLOCAL(text.0.cast())));
-        sddl
-    }
 }
 
 fn added_aces(before: &str, after: &str) -> Vec<String> {
@@ -1078,18 +1036,16 @@ fn foreign_package_family_deny_is_checked_with_existing_launch_token_access() {
 
         let scan_file = std::fs::File::open(&image).unwrap();
         let required = FILE_GENERIC_READ.0 | FILE_GENERIC_EXECUTE.0;
-        let conservative =
-            crate::fspriv::handle_all_application_packages_rights(&scan_file).unwrap();
+        let rights =
+            crate::fspriv::handle_all_application_packages_rights_by_deny_scope(&scan_file)
+                .unwrap();
+        let conservative = rights.all_package_authority;
         assert_ne!(
             conservative & required,
             required,
             "the conservative scan must treat the foreign package deny as a blocker: {conservative:#x}"
         );
-        let exact_only = crate::fspriv::handle_all_application_packages_rights_with_deny_scope(
-            &scan_file,
-            crate::fspriv::ApplicationPackageDenyScope::ExactPackageOnly,
-        )
-        .unwrap();
+        let exact_only = rights.exact_package_only;
         assert_eq!(
             exact_only & required,
             required,

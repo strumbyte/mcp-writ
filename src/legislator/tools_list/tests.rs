@@ -2781,6 +2781,82 @@ fn selected_image_with_foreign_package_family_deny_keeps_exact_evidence() {
 }
 
 #[cfg(windows)]
+#[tokio::test]
+async fn foreign_package_family_deny_image_launches_through_discovery_handoff() {
+    use crate::enforcement::{ControlState, FsAccess, GrantOrigin, GrantSubject};
+
+    if crate::testutil::run_in_isolated_test_process_with_env(
+        "legislator::tools_list::tests::foreign_package_family_deny_image_launches_through_discovery_handoff",
+        &[("MCP_WRIT_WINDOWS_LPAC", std::ffi::OsStr::new("0"))],
+    ) {
+        return;
+    }
+    if !crate::testutil::require_appcontainer() {
+        return;
+    }
+    let fixture = crate::testutil::real_tempdir().unwrap();
+    let image_plain = fixture.path().join("foreign-deny-idle.exe");
+    crate::testutil::compile_windows_fixture("windows_discovery_idle.rs", &image_plain);
+    let foreign_package_sid =
+        "S-1-15-2-3624051433-2125753784-1421327430-1801930383-2724848160-1098775576-1666854775";
+    crate::testutil::set_dacl_from_sddl(
+        &image_plain,
+        &format!("D:P(D;;WD;;;OW)(D;;GRGX;;;{foreign_package_sid})(A;;FA;;;WD)(A;;GRGX;;;AC)"),
+    );
+    let image = image_plain.canonicalize().unwrap();
+    assert!(
+        host_write_dac_is_denied(&image),
+        "the fixture must exercise the WRITE_DAC-free existing-access path"
+    );
+    let before = crate::testutil::stored_dacl_sddl(&image);
+    assert!(
+        before.contains(foreign_package_sid),
+        "the fixture DACL must carry the foreign package deny: {before}"
+    );
+    let command = vec![image_plain.into_os_string().into_string().unwrap()];
+
+    let (mut child, tmp, report) = spawn_server_sandboxed_with_report(&command, false)
+        .await
+        .map_err(|e| e.to_string())
+        .unwrap();
+    let (stdin, _stdout) = child.take_io().unwrap();
+    drop(stdin);
+    let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
+        .await
+        .expect("the foreign-package-deny image timed out")
+        .unwrap();
+    assert!(status.success(), "{status}");
+    assert_eq!(
+        crate::testutil::stored_dacl_sddl(&image),
+        before,
+        "the unrelated foreign-package deny must not force an ACL mutation"
+    );
+    drop(child);
+    remove_discovery_tmpdir(Some(tmp));
+
+    let image_grant = report
+        .plan
+        .grants
+        .iter()
+        .find(|grant| {
+            grant.origin == GrantOrigin::Runtime
+                && matches!(
+                    &grant.subject,
+                    GrantSubject::FsPath { path, access: FsAccess::Execute }
+                        if path == &image.to_string_lossy()
+                )
+        })
+        .expect("carved image report entry");
+    assert_eq!(image_grant.state, ControlState::Verified, "{image_grant:?}");
+    assert!(
+        image_grant.reason.as_deref().is_some_and(|r| {
+            r.contains("ACL grant was not written") && r.contains("existing permissions verified")
+        }),
+        "the image must pass by launch-token verification rather than an ACL write: {image_grant:?}"
+    );
+}
+
+#[cfg(windows)]
 #[test]
 fn writable_scan_keeps_ungrantable_exact_evidence() {
     let fixture = tempfile::tempdir().unwrap();

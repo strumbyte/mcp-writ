@@ -434,6 +434,13 @@ pub(crate) enum ApplicationPackageDenyScope {
     ExactPackageOnly,
 }
 
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ApplicationPackageRightsByDenyScope {
+    pub(crate) all_package_authority: u32,
+    pub(crate) exact_package_only: u32,
+}
+
 /// A conservative lower bound of the file-object rights a DACL grants to
 /// `ALL_APPLICATION_PACKAGES` itself. Group expansion is intentionally
 /// absent: regular AppContainer tokens cannot rely on `Users` or
@@ -719,17 +726,19 @@ pub(super) fn dacl_all_application_packages_rights_with_deny_scope(
 /// which multiplies a protected runtime scan into minutes.
 #[cfg(windows)]
 pub(crate) fn handle_all_application_packages_rights(file: &fs::File) -> io::Result<u32> {
-    handle_all_application_packages_rights_with_deny_scope(
-        file,
-        ApplicationPackageDenyScope::AllPackageAuthority,
-    )
+    with_handle_security_dacl(file, |dacl| {
+        dacl_all_application_packages_rights_with_deny_scope(
+            dacl,
+            ApplicationPackageDenyScope::AllPackageAuthority,
+        )
+    })
 }
 
 #[cfg(windows)]
-pub(crate) fn handle_all_application_packages_rights_with_deny_scope(
+fn with_handle_security_dacl<T>(
     file: &fs::File,
-    deny_scope: ApplicationPackageDenyScope,
-) -> io::Result<u32> {
+    evaluate: impl FnOnce(*mut windows::Win32::Security::ACL) -> io::Result<T>,
+) -> io::Result<T> {
     use std::os::windows::io::AsRawHandle;
 
     use windows::Win32::Foundation::HANDLE;
@@ -757,7 +766,27 @@ pub(crate) fn handle_all_application_packages_rights_with_deny_scope(
     .ok()
     .map_err(|e| io::Error::other(format!("GetSecurityInfo: {e}")))?;
     let _sd_guard = SdGuard(sd.0);
-    dacl_all_application_packages_rights_with_deny_scope(dacl, deny_scope)
+    evaluate(dacl)
+}
+
+#[cfg(windows)]
+pub(crate) fn handle_all_application_packages_rights_by_deny_scope(
+    file: &fs::File,
+) -> io::Result<ApplicationPackageRightsByDenyScope> {
+    with_handle_security_dacl(file, |dacl| {
+        let all_package_authority = dacl_all_application_packages_rights_with_deny_scope(
+            dacl,
+            ApplicationPackageDenyScope::AllPackageAuthority,
+        )?;
+        let exact_package_only = dacl_all_application_packages_rights_with_deny_scope(
+            dacl,
+            ApplicationPackageDenyScope::ExactPackageOnly,
+        )?;
+        Ok(ApplicationPackageRightsByDenyScope {
+            all_package_authority,
+            exact_package_only,
+        })
+    })
 }
 
 /// Walk `dir`'s DACL for allow-ACEs that hand an untrusted trustee the

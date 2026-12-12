@@ -490,6 +490,50 @@ pub(crate) fn set_dacl_from_sddl(dir: &std::path::Path, sddl: &str) {
         .unwrap_or_else(|e| panic!("SetNamedSecurityInfoW for '{}': {e}", dir.display()));
 }
 
+#[cfg(windows)]
+pub(crate) fn stored_dacl_sddl(path: &std::path::Path) -> String {
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::{
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows::Win32::Security::{
+        DACL_SECURITY_INFORMATION, GetFileSecurityW, PSECURITY_DESCRIPTOR,
+    };
+    use windows::core::HSTRING;
+
+    let name = HSTRING::from(path.as_os_str());
+    let mut needed = 0u32;
+    // SAFETY: the sized buffer owns the self-relative descriptor until the
+    // string conversion returns; only the converted PWSTR is LocalFree'd.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        let _ = GetFileSecurityW(&name, DACL_SECURITY_INFORMATION.0, None, 0, &mut needed);
+        let mut buf = vec![0usize; (needed as usize).div_ceil(size_of::<usize>())];
+        let sd = PSECURITY_DESCRIPTOR(buf.as_mut_ptr() as *mut c_void);
+        GetFileSecurityW(
+            &name,
+            DACL_SECURITY_INFORMATION.0,
+            Some(sd),
+            (buf.len() * size_of::<usize>()) as u32,
+            &mut needed,
+        )
+        .expect("read stored DACL");
+        let mut text = windows::core::PWSTR::null();
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            sd,
+            SDDL_REVISION_1,
+            DACL_SECURITY_INFORMATION,
+            &mut text,
+            None,
+        )
+        .expect("format stored DACL");
+        let sddl = text.to_string().expect("SDDL is UTF-16");
+        LocalFree(Some(HLOCAL(text.0.cast())));
+        sddl
+    }
+}
+
 /// The prerequisite every AppContainer spawn test shares: a
 /// throwaway AppContainer profile must be creatable —
 /// `CreateAppContainerProfile` is the privilege/capability-sensitive call

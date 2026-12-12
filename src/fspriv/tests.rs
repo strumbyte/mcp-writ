@@ -5,8 +5,8 @@ use super::*;
 #[cfg(windows)]
 use super::winsec::{
     SdGuard, dacl_grants_replace_rights, dacl_has_untrusted_grant, dir_replace_rights,
-    file_write_rights, handle_all_application_packages_rights, on_disk_entry_name,
-    process_user_sid,
+    file_write_rights, handle_all_application_packages_rights,
+    handle_all_application_packages_rights_by_deny_scope, on_disk_entry_name, process_user_sid,
 };
 #[cfg(unix)]
 use std::io;
@@ -150,6 +150,17 @@ fn package_acl_rights_are_direct_deny_aware() {
         0,
         "a deny aimed at the wider application-package authority must not be ignored: {rights:#x}"
     );
+    let rights = handle_all_application_packages_rights_by_deny_scope(&file).unwrap();
+    assert_eq!(
+        rights.all_package_authority & FILE_GENERIC_READ.0,
+        0,
+        "the paired conservative scope must still count the foreign package deny: {rights:?}"
+    );
+    assert_eq!(
+        rights.exact_package_only & read_execute,
+        read_execute,
+        "the paired exact-package scope must ignore only that foreign deny: {rights:?}"
+    );
 }
 
 #[cfg(windows)]
@@ -289,13 +300,8 @@ fn evaluate_raw_package_aces(aces: &[Vec<u8>]) -> std::io::Result<u32> {
             .sum::<usize>();
     assert!(acl_len <= u16::MAX as usize);
     assert!(aces.len() <= u16::MAX as usize);
-    let mut backing = vec![0u64; acl_len.div_ceil(size_of::<u64>())];
-    let byte_len = backing.len() * size_of::<u64>();
-    // SAFETY: `backing` outlives the byte view and the evaluator call below;
-    // the view never exceeds the backing allocation.
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    let bytes =
-        unsafe { std::slice::from_raw_parts_mut(backing.as_mut_ptr().cast::<u8>(), byte_len) };
+    let padded_len = acl_len.div_ceil(size_of::<u64>()) * size_of::<u64>();
+    let mut bytes = vec![0u8; padded_len];
     bytes[0] = ACL_REVISION.0 as u8;
     bytes[2..4].copy_from_slice(&(acl_len as u16).to_le_bytes());
     bytes[4..6].copy_from_slice(&(aces.len() as u16).to_le_bytes());
@@ -304,6 +310,9 @@ fn evaluate_raw_package_aces(aces: &[Vec<u8>]) -> std::io::Result<u32> {
         bytes[offset..offset + ace.len()].copy_from_slice(ace);
         offset += ace.len().div_ceil(4) * 4;
     }
+    let (words, remainder) = bytes.as_chunks::<{ size_of::<u64>() }>();
+    debug_assert!(remainder.is_empty());
+    let mut backing: Vec<u64> = words.iter().copied().map(u64::from_ne_bytes).collect();
     super::winsec::dacl_all_application_packages_rights_with_deny_scope(
         backing.as_mut_ptr().cast(),
         super::winsec::ApplicationPackageDenyScope::AllPackageAuthority,

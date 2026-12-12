@@ -605,9 +605,27 @@ fn protected_entry_acl_state(
         return ProtectedEntryAclState::ExistingOrGrantable;
     }
     let required = scanned_object_required_access(path, is_dir);
-    let package_readable = crate::fspriv::handle_all_application_packages_rights(file)
-        .map(|rights| rights & required == required)
-        .unwrap_or(false);
+    let (package_readable, exact_package_deny_readable) = if exact_package_deny_fallback {
+        let package_rights =
+            crate::fspriv::handle_all_application_packages_rights_by_deny_scope(file);
+        (
+            package_rights
+                .as_ref()
+                .map(|rights| rights.all_package_authority & required == required)
+                .unwrap_or(false),
+            package_rights
+                .as_ref()
+                .map(|rights| rights.exact_package_only & required == required)
+                .unwrap_or(false),
+        )
+    } else {
+        (
+            crate::fspriv::handle_all_application_packages_rights(file)
+                .map(|rights| rights & required == required)
+                .unwrap_or(false),
+            false,
+        )
+    };
     if package_readable {
         return if host_can_open_required_access(file, path, required) {
             ProtectedEntryAclState::ExistingOrGrantable
@@ -618,13 +636,6 @@ fn protected_entry_acl_state(
     if !exact_package_deny_fallback {
         return ProtectedEntryAclState::Unusable;
     }
-    let exact_package_deny_readable =
-        crate::fspriv::handle_all_application_packages_rights_with_deny_scope(
-            file,
-            crate::fspriv::ApplicationPackageDenyScope::ExactPackageOnly,
-        )
-        .map(|rights| rights & required == required)
-        .unwrap_or(false);
     if exact_package_deny_readable && host_can_open_required_access(file, path, required) {
         ProtectedEntryAclState::ForeignPackageFamilyDeny
     } else {
