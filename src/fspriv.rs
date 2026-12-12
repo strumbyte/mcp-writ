@@ -36,7 +36,8 @@ pub(crate) use tempdir::unique_suffix;
 pub use tempdir::{create_private_tempdir, restrict_owner_only};
 #[cfg(windows)]
 pub(crate) use winsec::{
-    dacl_grants_file_write, dir_dacl_grants_replace_rights, handle_dacl_grants_file_write,
+    dacl_grants_file_write, dir_dacl_grants_replace_rights, handle_all_application_packages_rights,
+    handle_all_application_packages_rights_by_deny_scope, handle_dacl_grants_file_write,
     handle_owner_is_trusted, opened_at_literal_path, path_owner_is_trusted,
     require_no_reparse_ancestors,
 };

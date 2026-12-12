@@ -183,7 +183,7 @@ fn unscanned_filter_excludes_subtrees_and_honors_the_deadline() {
         #[cfg(windows)]
         collapsed_exact: std::collections::HashMap::new(),
     };
-    filter_unscanned_plan(&mut plan, std::slice::from_ref(&denied), None).unwrap();
+    filter_unscanned_plan(&mut plan, std::slice::from_ref(&denied), &[], None).unwrap();
     assert!(!plan.files.contains(&denied.join("payload.txt")));
     assert!(plan.files.contains(&sibling));
     assert!(plan.files.contains(&prefix_sibling));
@@ -192,7 +192,7 @@ fn unscanned_filter_excludes_subtrees_and_honors_the_deadline() {
     assert!(plan.directories.contains(&PathBuf::from("root/other")));
 
     let past = Instant::now() - std::time::Duration::from_secs(1);
-    let err = filter_unscanned_plan(&mut plan, &[denied], Some(past)).unwrap_err();
+    let err = filter_unscanned_plan(&mut plan, &[denied], &[], Some(past)).unwrap_err();
     assert!(err.contains("deadline"), "{err}");
 }
 
@@ -211,7 +211,7 @@ fn unscanned_filter_excludes_files_beneath_a_filesystem_root() {
             #[cfg(windows)]
             collapsed_exact: std::collections::HashMap::new(),
         };
-        filter_unscanned_plan(&mut plan, &[root], None).unwrap();
+        filter_unscanned_plan(&mut plan, &[root], &[], None).unwrap();
         assert!(plan.files.is_empty());
         assert!(plan.directories.is_empty());
     }

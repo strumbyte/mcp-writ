@@ -85,7 +85,7 @@ Auditor の RPC 検査と Warden のプロセス単位の OS 制限という責�
 | 起動対象の digest が無い | [launch](../../src/runtime/launch.rs) 88-114 行、[hash](../../src/verifier/hash.rs) 307-400 行、[kdl_parse](../../src/policy/kdl_parse.rs) 1154-1190 行 | 4 種別のハッシュを受け付け、spawn 前に verify、bind、reverify の順で検査する。entrypoint は最初の payload 引数に束縛し、inline eval は拒否する。ただしガイド、ポリシー作成ガイド、README に記述が無く、`generate-policy` も出力しない | PR5 |
 | spawn 時の env allowlist | [warden/mod.rs](../../src/warden/mod.rs) 13-18 行と 158-160 行、[env.rs](../../src/warden/env.rs) 31-59 行 | `SpawnOptions.restrict_environment` は live discovery と self-test 専用。`run` は既定値のまま全 OS で親環境を継承する | PR6 |
 | クライアント設定のスニペット | [guide.md](../guide.md) 156 行 | 散文のみ。JSON 例は無い | PR3 |
-| Partial 解析を許可集合に変えない | [policy_generator](../../src/legislator/policy_generator.rs) 400-416 行、[score](../../src/inspector/profile/score.rs) 27-32 行、[P4 テスト](../../tests/inspector_arm64_p4.rs) 311 行と 470 行 | 非 `analyzed` では REVIEW コメントを出し、Linux ABI 以外では allow 行を出さない。スコアには加点する。テストで固定済み | 作業不要 |
+| Partial 解析を許可集合に変えない | [policy_generator](../../src/legislator/policy_generator.rs) 400-416 行、[score](../../src/inspector/profile/score.rs) 27-32 行、`P4 テスト（当時 ../../tests/inspector_arm64_p4.rs）` 311 行と 470 行 | 非 `analyzed` では REVIEW コメントを出し、Linux ABI 以外では allow 行を出さない。スコアには加点する。テストで固定済み | 作業不要 |
 | dry-run のヘルプと文書の整合 | [parse_run](../../src/cli/parse_run.rs) 60-65 行 | 整合済み | 作業不要 |
 | sandbox が KDL 生データを持たない | [warden](../../src/warden/) 配下の `use crate::policy` | 型付きの `Policy` のみを受け取る | 作業不要 |
 | verify を純粋判定に保つ | [hash](../../src/verifier/hash.rs) 8 行、[manifest](../../src/verifier/manifest.rs) 12 行、[tools_diff](../../src/verifier/tools_diff.rs) 5 行 | 判定は純粋だが、監査イベントの出力で auditor を import している | PR7 で `audit_log` を葉へ移す |

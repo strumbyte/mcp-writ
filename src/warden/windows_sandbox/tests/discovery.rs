@@ -2,6 +2,7 @@
 
 use crate::enforcement::{ControlState, FsAccess, GrantOrigin, GrantSubject};
 use crate::policy::Policy;
+use crate::testutil::stored_dacl_sddl;
 use crate::warden::SpawnOptions;
 
 use super::super::grants::resolve_windows_command_image;
@@ -21,49 +22,6 @@ fn record_directory_identity(scopes: &mut crate::warden::DiscoveryGrants, path: 
     scopes
         .directory_identities
         .insert(path.to_path_buf(), identity);
-}
-
-fn stored_dacl_sddl(path: &std::path::Path) -> String {
-    use std::ffi::c_void;
-    use windows::Win32::Foundation::{HLOCAL, LocalFree};
-    use windows::Win32::Security::Authorization::{
-        ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1,
-    };
-    use windows::Win32::Security::{
-        DACL_SECURITY_INFORMATION, GetFileSecurityW, PSECURITY_DESCRIPTOR,
-    };
-    use windows::core::HSTRING;
-
-    let name = HSTRING::from(path.as_os_str());
-    let mut needed = 0u32;
-    // SAFETY: the sized buffer owns the self-relative descriptor until the
-    // string conversion returns; only the converted PWSTR is LocalFree'd.
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    unsafe {
-        let _ = GetFileSecurityW(&name, DACL_SECURITY_INFORMATION.0, None, 0, &mut needed);
-        let mut buf = vec![0usize; (needed as usize).div_ceil(size_of::<usize>())];
-        let sd = PSECURITY_DESCRIPTOR(buf.as_mut_ptr() as *mut c_void);
-        GetFileSecurityW(
-            &name,
-            DACL_SECURITY_INFORMATION.0,
-            Some(sd),
-            (buf.len() * size_of::<usize>()) as u32,
-            &mut needed,
-        )
-        .expect("read stored DACL");
-        let mut text = windows::core::PWSTR::null();
-        ConvertSecurityDescriptorToStringSecurityDescriptorW(
-            sd,
-            SDDL_REVISION_1,
-            DACL_SECURITY_INFORMATION,
-            &mut text,
-            None,
-        )
-        .expect("format stored DACL");
-        let sddl = text.to_string().expect("SDDL is UTF-16");
-        LocalFree(Some(HLOCAL(text.0.cast())));
-        sddl
-    }
 }
 
 fn added_aces(before: &str, after: &str) -> Vec<String> {
@@ -754,6 +712,390 @@ fn discovery_unscanned_launch_image_is_not_granted_or_bound() {
         );
         assert!(apply.is_none(), "{grant:?}");
     }
+}
+
+#[test]
+fn scanned_launch_image_beneath_unscanned_overlap_uses_exact_evidence() {
+    let fixture = tempfile::tempdir().unwrap();
+    let image = fixture.path().join("server.exe");
+    std::fs::write(&image, b"fixture").unwrap();
+    let image = image.canonicalize().unwrap();
+    let mut scopes = crate::warden::DiscoveryGrants::default();
+    scopes
+        .unscanned
+        .insert(image.parent().unwrap().to_path_buf());
+    scopes.files.insert(image.clone());
+    record_file_identity(&mut scopes, &image);
+    let opts = SpawnOptions {
+        discovery_grants: Some(scopes),
+        ..Default::default()
+    };
+
+    let intents = grant_intents(
+        &Policy::default(),
+        Some(&image),
+        image.to_str().unwrap(),
+        &opts,
+    );
+    let image_intents: Vec<_> = intents
+        .iter()
+        .filter(|(grant, _)| {
+            matches!(
+                &grant.subject,
+                GrantSubject::FsPath { path, access: FsAccess::Read | FsAccess::Execute }
+                    if path == &image.to_string_lossy()
+            )
+        })
+        .collect();
+    assert_eq!(image_intents.len(), 1);
+    let (grant, apply) = image_intents[0];
+    assert_eq!(grant.state, ControlState::Planned, "{grant:?}");
+    assert!(
+        matches!(
+            &grant.subject,
+            GrantSubject::FsPath {
+                access: FsAccess::Execute,
+                ..
+            }
+        ),
+        "{grant:?}"
+    );
+    assert!(
+        matches!(apply, Some(WinApply::CarvedFile(path)) if path == &image),
+        "exact overlap evidence must keep the mandatory carved-image binding: {grant:?}"
+    );
+}
+
+#[test]
+fn unbound_image_beneath_scan_boundary_stays_ungranted() {
+    let fixture = tempfile::tempdir().unwrap();
+    let image = fixture.path().join("server.exe");
+    let sibling = fixture.path().join("sibling.exe");
+    std::fs::write(&image, b"image").unwrap();
+    std::fs::write(&sibling, b"sibling").unwrap();
+    let image = image.canonicalize().unwrap();
+    let sibling = sibling.canonicalize().unwrap();
+    for use_ungrantable in [false, true] {
+        let mut scopes = crate::warden::DiscoveryGrants::default();
+        let boundary = image.parent().unwrap().to_path_buf();
+        if use_ungrantable {
+            scopes.ungrantable.insert(boundary);
+        } else {
+            scopes.unscanned.insert(boundary);
+        }
+        scopes.files.insert(sibling.clone());
+        let opts = SpawnOptions {
+            discovery_grants: Some(scopes),
+            ..Default::default()
+        };
+        let intents = grant_intents(
+            &Policy::default(),
+            Some(&image),
+            image.to_str().unwrap(),
+            &opts,
+        );
+        let (grant, apply) = intents
+            .iter()
+            .find(|(grant, _)| {
+                matches!(
+                    &grant.subject,
+                    GrantSubject::FsPath { path, access: FsAccess::Read | FsAccess::Execute }
+                        if path == &image.to_string_lossy()
+                )
+            })
+            .expect("launch image report entry");
+        assert_eq!(grant.state, ControlState::Skipped, "{grant:?}");
+        assert!(apply.is_none(), "{grant:?}");
+    }
+}
+
+#[test]
+fn carved_image_under_unscanned_ancestor_is_independently_verified() {
+    if !require_appcontainer() {
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let blocked = root.join("blocked");
+    std::fs::create_dir(&blocked).unwrap();
+    let cmd = crate::trusted_path::system32_path("cmd.exe").unwrap();
+    let image = blocked.join("cmd-copy.exe");
+    std::fs::copy(&cmd, &image).unwrap();
+    crate::testutil::set_dacl_from_sddl(&blocked, "D:P(D;;WD;;;OW)(A;;0x120080;;;WD)");
+    crate::testutil::set_dacl_from_sddl(&image, "D:P(D;;WD;;;OW)(A;;FA;;;WD)(A;;GRGX;;;AC)");
+
+    let mut scopes = crate::warden::DiscoveryGrants::default();
+    scopes.files.insert(image.clone());
+    scopes.unscanned.insert(blocked.clone());
+    record_file_identity(&mut scopes, &image);
+    let opts = SpawnOptions {
+        discovery_grants: Some(scopes),
+        ..Default::default()
+    };
+    let mut grants = Vec::new();
+    let child = spawn_sandboxed(
+        &Policy::default(),
+        Some(&image),
+        image.to_str().unwrap(),
+        &["/d".into(), "/c".into(), "exit 0".into()],
+        &opts,
+        &mut grants,
+    )
+    .map_err(|e| e.to_string())
+    .unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+
+    let image_grant = grants
+        .iter()
+        .find(|grant| {
+            matches!(
+                &grant.subject,
+                GrantSubject::FsPath { path, access: FsAccess::Execute }
+                    if path == &image.to_string_lossy()
+            )
+        })
+        .expect("carved image report entry");
+    assert_eq!(image_grant.state, ControlState::Verified, "{image_grant:?}");
+    assert!(
+        image_grant
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("existing permissions verified")),
+        "{image_grant:?}"
+    );
+}
+
+#[test]
+fn ungrantable_launch_image_requires_exact_scan_evidence() {
+    let fixture = tempfile::tempdir().unwrap();
+    let image = fixture.path().join("server.exe");
+    std::fs::write(&image, b"fixture").unwrap();
+    let image = image.canonicalize().unwrap();
+
+    let mut scopes = crate::warden::DiscoveryGrants::default();
+    scopes.ungrantable.insert(image.clone());
+    let opts = SpawnOptions {
+        discovery_grants: Some(scopes),
+        ..Default::default()
+    };
+    let intents = grant_intents(
+        &Policy::default(),
+        Some(&image),
+        image.to_str().unwrap(),
+        &opts,
+    );
+    assert!(intents.iter().any(|(grant, apply)| {
+        matches!(
+            &grant.subject,
+            GrantSubject::FsPath { path, access: FsAccess::Read }
+                if path == &image.to_string_lossy()
+        ) && grant.state == ControlState::Skipped
+            && apply.is_none()
+    }));
+
+    let mut scopes = crate::warden::DiscoveryGrants::default();
+    scopes
+        .ungrantable
+        .insert(image.parent().unwrap().to_path_buf());
+    scopes.ungrantable.insert(image.clone());
+    scopes.files.insert(image.clone());
+    let opts = SpawnOptions {
+        discovery_grants: Some(scopes),
+        ..Default::default()
+    };
+    let intents = grant_intents(
+        &Policy::default(),
+        Some(&image),
+        image.to_str().unwrap(),
+        &opts,
+    );
+    assert!(intents.iter().any(|(grant, apply)| {
+        matches!(
+            &grant.subject,
+            GrantSubject::FsPath { path, access: FsAccess::Execute }
+                if path == &image.to_string_lossy()
+        ) && matches!(apply, Some(WinApply::CarvedFile(path)) if path == &image)
+    }));
+}
+
+#[test]
+fn carved_image_under_ungrantable_ancestor_is_independently_verified() {
+    if !require_appcontainer() {
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let blocked = root.join("blocked");
+    std::fs::create_dir(&blocked).unwrap();
+    let cmd = crate::trusted_path::system32_path("cmd.exe").unwrap();
+    let image = blocked.join("cmd-copy.exe");
+    std::fs::copy(&cmd, &image).unwrap();
+    // The ancestor is enumerable and host-accessible but neither package-
+    // readable nor host-WRITE_DAC writable. The exact child carries both
+    // halves of existing access, so its own launch-token open is the
+    // authority; the best-effort Traverse ACE on the ancestor cannot be
+    // written and must not decide the launch by itself.
+    crate::testutil::set_dacl_from_sddl(&blocked, "D:P(D;;WD;;;OW)(A;;FA;;;WD)");
+    crate::testutil::set_dacl_from_sddl(&image, "D:P(D;;WD;;;OW)(A;;FA;;;WD)(A;;GRGX;;;AC)");
+
+    let mut scopes = crate::warden::DiscoveryGrants::default();
+    scopes.files.insert(image.clone());
+    scopes.ungrantable.insert(blocked.clone());
+    record_file_identity(&mut scopes, &image);
+    let opts = SpawnOptions {
+        discovery_grants: Some(scopes),
+        ..Default::default()
+    };
+    let mut grants = Vec::new();
+    let child = spawn_sandboxed(
+        &Policy::default(),
+        Some(&image),
+        image.to_str().unwrap(),
+        &["/d".into(), "/c".into(), "exit 0".into()],
+        &opts,
+        &mut grants,
+    )
+    .map_err(|e| e.to_string())
+    .unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+
+    let image_grant = grants
+        .iter()
+        .find(|grant| {
+            matches!(
+                &grant.subject,
+                GrantSubject::FsPath { path, access: FsAccess::Execute }
+                    if path == &image.to_string_lossy()
+            )
+        })
+        .expect("carved image report entry");
+    assert_eq!(image_grant.state, ControlState::Verified, "{image_grant:?}");
+    assert!(
+        image_grant
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("existing permissions verified")),
+        "{image_grant:?}"
+    );
+    assert!(
+        grants.iter().any(|grant| {
+            matches!(
+                &grant.subject,
+                GrantSubject::FsPath { path, access: FsAccess::Traverse }
+                    if path == &blocked.to_string_lossy()
+            ) && grant.state == ControlState::Failed
+        }),
+        "the unwritable ancestor Traverse intent should remain a best-effort failure: {grants:?}"
+    );
+}
+
+#[test]
+fn foreign_package_family_deny_is_checked_with_existing_launch_token_access() {
+    if crate::testutil::run_in_isolated_test_process_with_env(
+        "warden::windows_sandbox::tests::discovery::foreign_package_family_deny_is_checked_with_existing_launch_token_access",
+        &[("MCP_WRIT_WINDOWS_LPAC", std::ffi::OsStr::new("0"))],
+    ) {
+        return;
+    }
+    if !require_appcontainer() {
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let cmd = crate::trusted_path::system32_path("cmd.exe").unwrap();
+    let image_plain = fixture.path().join("cmd-copy.exe");
+    std::fs::copy(&cmd, &image_plain).unwrap();
+    let foreign_package_sid =
+        "S-1-15-2-3624051433-2125753784-1421327430-1801930383-2724848160-1098775576-1666854775";
+    crate::testutil::set_dacl_from_sddl(
+        &image_plain,
+        &format!("D:P(D;;WD;;;OW)(D;;GRGX;;;{foreign_package_sid})(A;;FA;;;WD)(A;;GRGX;;;AC)"),
+    );
+    let image = image_plain.canonicalize().unwrap();
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const READ_CONTROL: u32 = 0x0002_0000;
+        const WRITE_DAC: u32 = 0x0004_0000;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        assert!(
+            std::fs::OpenOptions::new()
+                .access_mode(READ_CONTROL | WRITE_DAC)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(&image)
+                .is_err(),
+            "the fixture must exercise the WRITE_DAC-free existing-access path"
+        );
+    }
+    let before = stored_dacl_sddl(&image);
+    assert!(
+        before.contains(foreign_package_sid),
+        "the fixture DACL must carry the foreign package deny: {before}"
+    );
+    {
+        use windows::Win32::Storage::FileSystem::{FILE_GENERIC_EXECUTE, FILE_GENERIC_READ};
+
+        let scan_file = std::fs::File::open(&image).unwrap();
+        let required = FILE_GENERIC_READ.0 | FILE_GENERIC_EXECUTE.0;
+        let rights =
+            crate::fspriv::handle_all_application_packages_rights_by_deny_scope(&scan_file)
+                .unwrap();
+        let conservative = rights.all_package_authority;
+        assert_ne!(
+            conservative & required,
+            required,
+            "the conservative scan must treat the foreign package deny as a blocker: {conservative:#x}"
+        );
+        let exact_only = rights.exact_package_only;
+        assert_eq!(
+            exact_only & required,
+            required,
+            "the selected-image exception must leave package read/execute for token verification: {exact_only:#x}"
+        );
+    }
+
+    let mut scopes = crate::warden::DiscoveryGrants::default();
+    scopes.files.insert(image.clone());
+    scopes.ungrantable.insert(image.clone());
+    record_file_identity(&mut scopes, &image);
+    let opts = SpawnOptions {
+        discovery_grants: Some(scopes),
+        ..Default::default()
+    };
+    let mut grants = Vec::new();
+    let child = spawn_sandboxed(
+        &Policy::default(),
+        Some(&image),
+        image.to_str().unwrap(),
+        &["/d".into(), "/c".into(), "exit 0".into()],
+        &opts,
+        &mut grants,
+    )
+    .map_err(|e| e.to_string())
+    .unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+    assert_eq!(
+        stored_dacl_sddl(&image),
+        before,
+        "the unrelated foreign-package deny must not force an ACL mutation"
+    );
+
+    let image_grant = grants
+        .iter()
+        .find(|grant| {
+            matches!(
+                &grant.subject,
+                GrantSubject::FsPath { path, access: FsAccess::Execute }
+                    if path == &image.to_string_lossy()
+            )
+        })
+        .expect("carved image report entry");
+    assert_eq!(image_grant.state, ControlState::Verified, "{image_grant:?}");
+    assert!(
+        image_grant.reason.as_deref().is_some_and(|r| {
+            r.contains("ACL grant was not written") && r.contains("existing permissions verified")
+        }),
+        "the image must pass by launch-token verification rather than an ACL write: {image_grant:?}"
+    );
 }
 
 #[test]

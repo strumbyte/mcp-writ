@@ -31,10 +31,18 @@ pub struct DiscoveryGrants {
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub(crate) directories: std::collections::BTreeSet<PathBuf>,
     /// Paths the scan could not prove secret-free. They carry no discovery
-    /// grant themselves, but renderers that narrow broader runtime code roots
-    /// around the carve must still exclude them.
+    /// grant themselves, but exact evidence independently scanned beneath
+    /// one may still bind the descendant it proves. Renderers that narrow
+    /// broader runtime code roots around the carve must still exclude them.
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub(crate) unscanned: std::collections::BTreeSet<PathBuf>,
+    /// Objects a protected-root scan proved exist but cannot themselves
+    /// become grant evidence. Unlike `unscanned`, their children may have
+    /// been fully enumerated by the same scan. Launch-image matching treats
+    /// exact scanned descendants beneath either boundary as evidence while
+    /// still refusing an unbound image at or beneath one of these objects.
+    #[cfg(windows)]
+    pub(crate) ungrantable: std::collections::BTreeSet<PathBuf>,
     /// Symlink leaves the launch itself must traverse. They are not scan
     /// evidence — the scanner correctly never follows or grants links — but
     /// exec'ing a venv interpreter through its selected spelling requires
@@ -447,6 +455,7 @@ pub use windows_profile::recover_host_appcontainers;
 #[cfg(windows)]
 pub(crate) use windows_profile::{
     MAX_RETAINED_GRANT_RESOURCES, WINDOWS_DISCOVERY_SETUP_GRANT_RESERVE,
+    requires_execute_for_native_image,
 };
 #[cfg(target_os = "windows")]
 mod windows_psec;

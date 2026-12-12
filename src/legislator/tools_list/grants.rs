@@ -19,10 +19,12 @@ use plan::carve_roots_with_exec_map;
 use roots::discovery_exec_map_dirs;
 #[cfg(not(any(windows, target_os = "linux")))]
 use roots::{arg_parent_dirs, shared_exe_roots};
-use roots::{command_discovery_roots, push_discovery_dir_grant};
+use roots::{command_discovery_root_sets, push_discovery_dir_grant};
 
 #[cfg(any(target_os = "linux", test))]
 pub(crate) use plan::carve_arg_grants;
+#[cfg(all(test, windows))]
+pub(super) use plan::carve_roots_with_payload_roots;
 #[cfg(test)]
 pub(super) use plan::{carve_roots, carve_roots_with_limit};
 #[cfg(test)]
@@ -81,8 +83,9 @@ pub(super) fn discovery_policy(
         tmpdir,
         &[],
     );
-    let parents = command_discovery_roots(command, resolved_image, selected_image);
-    for dir in &parents {
+    let discovery_roots = command_discovery_root_sets(command, resolved_image, selected_image);
+    let parents = &discovery_roots.parents;
+    for dir in parents {
         push_discovery_dir_grant(&mut policy.fs.read_only, &format!("{}/**", dir.display()));
     }
     #[cfg(target_os = "macos")]
@@ -145,13 +148,16 @@ pub(super) fn discovery_policy(
     };
     #[cfg(not(target_os = "macos"))]
     let launch_links = std::collections::BTreeSet::new();
+    let scan_launch_image = resolved_image.or(selected_image);
     let scopes = carve_roots_with_exec_map(
         &mut policy,
-        &parents,
+        parents,
         &preserve,
         None,
         &exec_map_dirs,
         &launch_links,
+        &discovery_roots.payload,
+        scan_launch_image,
     )?;
     #[cfg(target_os = "macos")]
     let scopes = {

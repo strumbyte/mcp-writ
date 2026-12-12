@@ -499,6 +499,16 @@ fn clean_tree_collapses_secret_free_subtrees_under_budget_pressure() {
             "collapsed-away file must lose its exact entry: {file:?}"
         );
         assert!(!grants.files.contains(&file));
+        #[cfg(windows)]
+        {
+            let opened = std::fs::File::open(&file).unwrap();
+            let identity = crate::fspriv::file_identity(&opened).unwrap();
+            assert_eq!(
+                grants.file_identities.get(&file),
+                Some(&identity),
+                "collapse must retain the exact file's scan identity for identity-bound fallback"
+            );
+        }
     }
     // Strict-descendant listings fold into the recursive grant; the
     // collapsed root itself stays listed.
@@ -2394,7 +2404,8 @@ fn discovery_scan_mode_records_a_missing_root_as_unscanned_evidence() {
     let missing = fixture.path().join("pkg").join("lib");
     let mut discovery_budget = SECRET_SCAN_MAX_ENTRIES;
     let discovery =
-        carved_grant_paths_for_discovery(&missing, &mut discovery_budget, None).unwrap();
+        carved_grant_paths_for_discovery(&missing, &mut discovery_budget, None, true, None)
+            .unwrap();
     assert!(discovery.unscanned.contains(&missing));
 
     // The legacy direct-carve contract intentionally keeps a vanished
@@ -2411,7 +2422,8 @@ fn discovery_scan_mode_records_a_non_directory_root_as_unscanned_evidence() {
     let file = fixture.path().join("not-a-directory");
     std::fs::write(&file, b"payload").unwrap();
     let mut discovery_budget = SECRET_SCAN_MAX_ENTRIES;
-    let discovery = carved_grant_paths_for_discovery(&file, &mut discovery_budget, None).unwrap();
+    let discovery =
+        carved_grant_paths_for_discovery(&file, &mut discovery_budget, None, true, None).unwrap();
     assert!(discovery.unscanned.contains(&file));
 
     let mut legacy_budget = SECRET_SCAN_MAX_ENTRIES;
@@ -2435,7 +2447,7 @@ fn permission_denied_child_is_unscanned_and_siblings_still_scan() {
     std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0o0)).unwrap();
     let scan = {
         let mut budget = SECRET_SCAN_MAX_ENTRIES;
-        carved_grant_paths_for_discovery(&root, &mut budget, None)
+        carved_grant_paths_for_discovery(&root, &mut budget, None, true, None)
     };
     std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0o755)).unwrap();
     let discovery = scan.unwrap();
@@ -2454,7 +2466,7 @@ fn permission_denied_child_is_unscanned_and_siblings_still_scan() {
     crate::testutil::set_dacl_from_sddl(&denied, "D:P(D;;GR;;;WD)(A;;FA;;;WD)");
     let scan = {
         let mut budget = SECRET_SCAN_MAX_ENTRIES;
-        carved_grant_paths_for_discovery(&root, &mut budget, None)
+        carved_grant_paths_for_discovery(&root, &mut budget, None, true, None)
     };
     crate::testutil::set_dacl_from_sddl(&denied, "D:P(A;OICI;FA;;;WD)");
     let discovery = scan.unwrap();
@@ -2471,12 +2483,767 @@ fn permission_denied_discovery_root_is_unscanned_not_fatal() {
     crate::testutil::set_dacl_from_sddl(&root, "D:P(D;;GR;;;WD)(A;;FA;;;WD)");
     let scan = {
         let mut budget = SECRET_SCAN_MAX_ENTRIES;
-        carved_grant_paths_for_discovery(&root, &mut budget, None)
+        carved_grant_paths_for_discovery(&root, &mut budget, None, true, None)
     };
     crate::testutil::set_dacl_from_sddl(&root, "D:P(A;OICI;FA;;;WD)");
     let discovery = scan.unwrap();
     assert!(discovery.unscanned.contains(&root));
     assert!(discovery.files.is_empty());
+}
+
+#[cfg(windows)]
+struct ProtectedScanFixture {
+    _temp: tempfile::TempDir,
+    root: std::path::PathBuf,
+    ambient: std::path::PathBuf,
+    runtime: std::path::PathBuf,
+    nested_dir: std::path::PathBuf,
+    nested_file: std::path::PathBuf,
+    host_granted: std::path::PathBuf,
+    package_only: std::path::PathBuf,
+    blocked: std::path::PathBuf,
+}
+
+/// A miniature of a protected OS runtime tree: the fixture owner cannot
+/// write the root DACL, representative package-readable descendants prove
+/// their existing user+package access without host WRITE_DAC, one file is
+/// package-inaccessible but host-grantable, and one directory is neither
+/// package-readable nor grantable. The owner WRITE_DAC deny is intentional
+/// — it reproduces the protected-system shape without administrative rights.
+#[cfg(windows)]
+fn protected_scan_fixture() -> ProtectedScanFixture {
+    let temp = tempfile::tempdir().unwrap();
+    let root_plain = temp.path().join("protected-runtime");
+    std::fs::create_dir(&root_plain).unwrap();
+    crate::testutil::set_dacl_from_sddl(
+        &root_plain,
+        "D:P(D;;WD;;;OW)(A;;FA;;;WD)(A;;GRGX;;;AC)(A;OICI;FA;;;WD)(A;OICI;GRGX;;;AC)",
+    );
+
+    let nested_dir_plain = root_plain.join("module");
+    std::fs::create_dir(&nested_dir_plain).unwrap();
+    std::fs::write(nested_dir_plain.join("script.ps1"), b"write-host fixture").unwrap();
+    std::fs::write(root_plain.join("ambient.txt"), b"ambient").unwrap();
+    std::fs::write(root_plain.join("runtime.exe"), b"fixture").unwrap();
+    std::fs::write(root_plain.join("host-granted.txt"), b"grant me").unwrap();
+    std::fs::write(root_plain.join("package-only.txt"), b"package half only").unwrap();
+    let blocked_plain = root_plain.join("blocked");
+    std::fs::create_dir(&blocked_plain).unwrap();
+    std::fs::write(blocked_plain.join("hidden.txt"), b"unreachable").unwrap();
+    crate::testutil::set_dacl_from_sddl(
+        root_plain.join("host-granted.txt").as_path(),
+        "D:P(A;;FA;;;WD)",
+    );
+    // AppContainer access is an intersection of user/group rights and
+    // package rights. This fixture grants the package half plus just
+    // enough user access for the scanner's metadata open
+    // (READ_CONTROL|FILE_READ_ATTRIBUTES|SYNCHRONIZE), but not the file
+    // data access the child would need. It must not count as reachable.
+    crate::testutil::set_dacl_from_sddl(
+        root_plain.join("package-only.txt").as_path(),
+        "D:P(D;;WD;;;OW)(A;;0x120080;;;WD)(A;;GRGX;;;AC)",
+    );
+    crate::testutil::set_dacl_from_sddl(&blocked_plain, "D:P(D;;WD;;;OW)(A;;FA;;;WD)");
+    // Positive entries exercise the existing-access branch rather than the
+    // host-WRITE_DAC branch: the owner retains ordinary file access, the
+    // package SID receives read/execute, and only WRITE_DAC is denied. The
+    // hidden child is deliberately reachable even though its parent is not
+    // a valid grant object; the scan must still descend and retain it.
+    let existing_access_dacl = "D:P(D;;WD;;;OW)(A;;FA;;;WD)(A;;GRGX;;;AC)";
+    for path in [
+        nested_dir_plain.as_path(),
+        root_plain.join("ambient.txt").as_path(),
+        root_plain.join("runtime.exe").as_path(),
+        nested_dir_plain.join("script.ps1").as_path(),
+        blocked_plain.join("hidden.txt").as_path(),
+    ] {
+        crate::testutil::set_dacl_from_sddl(path, existing_access_dacl);
+    }
+
+    let root = root_plain.canonicalize().unwrap();
+    ProtectedScanFixture {
+        _temp: temp,
+        ambient: root.join("ambient.txt"),
+        runtime: root.join("runtime.exe"),
+        nested_dir: root.join("module"),
+        nested_file: root.join("module").join("script.ps1"),
+        host_granted: root.join("host-granted.txt"),
+        package_only: root.join("package-only.txt"),
+        blocked: root.join("blocked"),
+        root,
+    }
+}
+
+#[cfg(windows)]
+fn host_write_dac_is_denied(path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const READ_CONTROL: u32 = 0x0002_0000;
+    const WRITE_DAC: u32 = 0x0004_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    std::fs::OpenOptions::new()
+        .access_mode(READ_CONTROL | WRITE_DAC)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .is_err()
+}
+
+#[cfg(windows)]
+fn scan_protected_fixture(fixture: &ProtectedScanFixture) -> CarvedTree {
+    let mut budget = SECRET_SCAN_MAX_ENTRIES;
+    carved_grant_paths_for_discovery(&fixture.root, &mut budget, None, true, None).unwrap()
+}
+
+#[cfg(windows)]
+#[test]
+fn protected_scan_keeps_package_readable_exact_evidence() {
+    if crate::testutil::run_in_isolated_test_process_with_env(
+        "legislator::tools_list::tests::protected_scan_keeps_package_readable_exact_evidence",
+        &[("MCP_WRIT_WINDOWS_LPAC", std::ffi::OsStr::new("0"))],
+    ) {
+        return;
+    }
+    let fixture = protected_scan_fixture();
+    let scan = scan_protected_fixture(&fixture);
+
+    assert!(scan.directories.contains(&fixture.root));
+    assert!(scan.directories.contains(&fixture.nested_dir));
+    assert!(
+        host_write_dac_is_denied(&fixture.nested_dir),
+        "the positive directory fixture must exercise existing access, not host WRITE_DAC"
+    );
+    assert!(
+        host_write_dac_is_denied(&fixture.runtime),
+        "the positive native-image fixture must exercise existing access, not host WRITE_DAC"
+    );
+    assert!(
+        scan.directory_identities
+            .iter()
+            .any(|(path, _)| path == &fixture.root)
+    );
+    assert!(
+        scan.directory_identities
+            .iter()
+            .any(|(path, _)| path == &fixture.nested_dir)
+    );
+    for path in [&fixture.ambient, &fixture.runtime, &fixture.nested_file] {
+        assert!(
+            scan.files.contains(path),
+            "package-readable objects keep exact scan/grant evidence: {}",
+            path.display()
+        );
+        assert!(
+            scan.file_identities
+                .iter()
+                .any(|(scanned, _)| scanned == path),
+            "scan identity evidence must remain for exact object binding: {}",
+            path.display()
+        );
+        assert!(
+            !scan.unscanned.contains(path),
+            "package-readable objects are reachable scan evidence: {}",
+            path.display()
+        );
+    }
+    assert!(
+        scan.files.contains(&fixture.host_granted),
+        "a host-grantable non-package file must keep its exact grant"
+    );
+    assert!(
+        scan.ungrantable.contains(&fixture.package_only),
+        "a package ACE without the user half of the AppContainer access intersection must fail closed"
+    );
+    assert!(
+        scan.ungrantable.contains(&fixture.blocked),
+        "a non-package object whose DACL the host cannot write must fail closed"
+    );
+    assert!(
+        !scan.unscanned.contains(&fixture.blocked),
+        "the host can enumerate the blocked directory, so its subtree is not unknown scan evidence"
+    );
+    assert!(
+        scan.files.contains(&fixture.blocked.join("hidden.txt")),
+        "an ungrantable directory must not suppress exact evidence for its scanned reachable children"
+    );
+    assert!(
+        scan.file_identities
+            .iter()
+            .any(|(path, _)| path == &fixture.blocked.join("hidden.txt")),
+        "children scanned through an ungrantable directory retain object identity evidence"
+    );
+    assert!(
+        !scan.directories.contains(&fixture.blocked),
+        "the blocked directory itself must not become a listing grant"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn protected_scan_plan_keeps_children_of_ungrantable_directory() {
+    if crate::testutil::run_in_isolated_test_process_with_env(
+        "legislator::tools_list::tests::protected_scan_plan_keeps_children_of_ungrantable_directory",
+        &[("MCP_WRIT_WINDOWS_LPAC", std::ffi::OsStr::new("0"))],
+    ) {
+        return;
+    }
+    let fixture = protected_scan_fixture();
+    let mut policy = crate::policy::Policy::default();
+    policy.fs.read_only = vec![format!("{}/**", fixture.root.display())];
+    let scopes = carve_roots(&mut policy, std::slice::from_ref(&fixture.root), &[], None).unwrap();
+    let hidden = fixture.blocked.join("hidden.txt");
+
+    assert!(
+        scopes.files.contains(&hidden),
+        "planner output must retain exact evidence below a scanned ungrantable directory"
+    );
+    assert!(scopes.file_identities.contains_key(&hidden));
+    assert!(scopes.ungrantable.contains(&fixture.blocked));
+    assert!(
+        !scopes.unscanned.contains(&fixture.blocked),
+        "the enumerable blocked directory must not filter its proven children as unscanned"
+    );
+    assert!(
+        !scopes.directories.contains(&fixture.blocked),
+        "the ungrantable directory itself still receives no listing grant"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn selected_image_with_foreign_package_family_deny_keeps_exact_evidence() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root_plain = fixture.path().join("protected-runtime");
+    std::fs::create_dir(&root_plain).unwrap();
+    crate::testutil::set_dacl_from_sddl(
+        &root_plain,
+        "D:P(D;;WD;;;OW)(A;;FA;;;WD)(A;;GRGX;;;AC)(A;OICI;FA;;;WD)(A;OICI;GRGX;;;AC)",
+    );
+    let image_plain = root_plain.join("runtime.exe");
+    let sibling_plain = root_plain.join("sibling.exe");
+    let exact_denied_plain = root_plain.join("exact-denied.exe");
+    for path in [&image_plain, &sibling_plain, &exact_denied_plain] {
+        std::fs::write(path, b"fixture").unwrap();
+    }
+    let foreign_family_deny = "D:P(D;;WD;;;OW)(D;;GR;;;S-1-15-2-2)(A;;FA;;;WD)(A;;GRGX;;;AC)";
+    crate::testutil::set_dacl_from_sddl(&image_plain, foreign_family_deny);
+    crate::testutil::set_dacl_from_sddl(&sibling_plain, foreign_family_deny);
+    crate::testutil::set_dacl_from_sddl(
+        &exact_denied_plain,
+        "D:P(D;;WD;;;OW)(D;;GR;;;AC)(A;;FA;;;WD)(A;;GRGX;;;AC)",
+    );
+    let image = image_plain.canonicalize().unwrap();
+    let sibling = sibling_plain.canonicalize().unwrap();
+    let exact_denied = exact_denied_plain.canonicalize().unwrap();
+    assert!(host_write_dac_is_denied(&image));
+    assert!(host_write_dac_is_denied(&sibling));
+
+    let tmp = tempfile::tempdir().unwrap();
+    let command = vec![image.to_string_lossy().into_owned()];
+    let (policy, scopes, _) =
+        discovery_policy(&command, tmp.path(), false, Some(&image), Some(&image)).unwrap();
+    assert!(
+        scopes.files.contains(&image),
+        "a foreign package-family deny alone must leave the selected image on the launch-token path: {scopes:?}"
+    );
+    assert!(scopes.file_identities.contains_key(&image));
+    assert!(
+        scopes.ungrantable.contains(&image),
+        "the conservative ungrantable marker must remain while exact evidence routes to the token check: {scopes:?}"
+    );
+    assert!(
+        policy
+            .fs
+            .read_only
+            .contains(&image.to_string_lossy().into_owned()),
+        "the exact image grant must remain in the discovery policy: {:?}",
+        policy.fs.read_only
+    );
+    assert!(
+        !scopes.files.contains(&sibling),
+        "an optional entry with the same ACL must keep the protected-root omission: {scopes:?}"
+    );
+    assert!(scopes.ungrantable.contains(&sibling));
+
+    let exact_command = vec![exact_denied.to_string_lossy().into_owned()];
+    let (_exact_policy, exact_scopes, _) = discovery_policy(
+        &exact_command,
+        tmp.path(),
+        false,
+        Some(&exact_denied),
+        Some(&exact_denied),
+    )
+    .unwrap();
+    assert!(
+        !exact_scopes.files.contains(&exact_denied),
+        "a deny naming ALL_APPLICATION_PACKAGES itself is still a static blocker: {exact_scopes:?}"
+    );
+    assert!(exact_scopes.ungrantable.contains(&exact_denied));
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn foreign_package_family_deny_image_launches_through_discovery_handoff() {
+    use crate::enforcement::{ControlState, FsAccess, GrantOrigin, GrantSubject};
+
+    if crate::testutil::run_in_isolated_test_process_with_env(
+        "legislator::tools_list::tests::foreign_package_family_deny_image_launches_through_discovery_handoff",
+        &[("MCP_WRIT_WINDOWS_LPAC", std::ffi::OsStr::new("0"))],
+    ) {
+        return;
+    }
+    if !crate::testutil::require_appcontainer() {
+        return;
+    }
+    let fixture = crate::testutil::real_tempdir().unwrap();
+    let image_plain = fixture.path().join("foreign-deny-idle.exe");
+    crate::testutil::compile_windows_fixture("windows_discovery_idle.rs", &image_plain);
+    let foreign_package_sid =
+        "S-1-15-2-3624051433-2125753784-1421327430-1801930383-2724848160-1098775576-1666854775";
+    crate::testutil::set_dacl_from_sddl(
+        &image_plain,
+        &format!("D:P(D;;WD;;;OW)(D;;GRGX;;;{foreign_package_sid})(A;;FA;;;WD)(A;;GRGX;;;AC)"),
+    );
+    let image = image_plain.canonicalize().unwrap();
+    assert!(
+        host_write_dac_is_denied(&image),
+        "the fixture must exercise the WRITE_DAC-free existing-access path"
+    );
+    let before = crate::testutil::stored_dacl_sddl(&image);
+    assert!(
+        before.contains(foreign_package_sid),
+        "the fixture DACL must carry the foreign package deny: {before}"
+    );
+    let command = vec![image_plain.into_os_string().into_string().unwrap()];
+
+    let (mut child, tmp, report) = spawn_server_sandboxed_with_report(&command, false)
+        .await
+        .map_err(|e| e.to_string())
+        .unwrap();
+    let (stdin, _stdout) = child.take_io().unwrap();
+    drop(stdin);
+    let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
+        .await
+        .expect("the foreign-package-deny image timed out")
+        .unwrap();
+    assert!(status.success(), "{status}");
+    assert_eq!(
+        crate::testutil::stored_dacl_sddl(&image),
+        before,
+        "the unrelated foreign-package deny must not force an ACL mutation"
+    );
+    let cleanup = child.finish_windows_sandbox().await;
+    assert!(
+        cleanup.is_ok(),
+        "Windows sandbox cleanup failed: {cleanup:?}"
+    );
+    drop(child);
+    remove_discovery_tmpdir(Some(tmp));
+
+    let image_grant = report
+        .plan
+        .grants
+        .iter()
+        .find(|grant| {
+            grant.origin == GrantOrigin::Runtime
+                && matches!(
+                    &grant.subject,
+                    GrantSubject::FsPath { path, access: FsAccess::Execute }
+                        if path == &image.to_string_lossy()
+                )
+        })
+        .expect("carved image report entry");
+    assert_eq!(image_grant.state, ControlState::Verified, "{image_grant:?}");
+    assert!(
+        image_grant.reason.as_deref().is_some_and(|r| {
+            r.contains("ACL grant was not written") && r.contains("existing permissions verified")
+        }),
+        "the image must pass by launch-token verification rather than an ACL write: {image_grant:?}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn writable_scan_keeps_ungrantable_exact_evidence() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let target_plain = fixture.path().join("payload.txt");
+    std::fs::write(&target_plain, b"payload").unwrap();
+    // The scan can read metadata, but the object is neither package-readable
+    // nor writable by the owner. Because the scan root itself is writable,
+    // this is a caller payload tree rather than a protected OS runtime: the
+    // exact evidence must remain so grant application fails closed instead
+    // of silently dropping a file the policy asked for.
+    crate::testutil::set_dacl_from_sddl(&target_plain, "D:P(D;;WD;;;OW)(A;;0x120080;;;WD)");
+    let target = target_plain.canonicalize().unwrap();
+
+    let mut budget = SECRET_SCAN_MAX_ENTRIES;
+    let scan = carved_grant_paths_for_discovery(&root, &mut budget, None, true, None).unwrap();
+    assert!(scan.files.contains(&target));
+    assert!(scan.file_identities.iter().any(|(path, _)| path == &target));
+    assert!(!scan.unscanned.contains(&target));
+}
+
+#[cfg(windows)]
+#[test]
+fn payload_scan_root_disables_protected_runtime_filter() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root_plain = fixture.path().join("payload-root");
+    std::fs::create_dir(&root_plain).unwrap();
+    std::fs::write(root_plain.join("payload.txt"), b"payload").unwrap();
+    // The payload directory is host-enumerable but not ACL-writable, like
+    // an installed read-only payload. The payload itself is neither
+    // package-readable nor host-grantable.
+    crate::testutil::set_dacl_from_sddl(&root_plain, "D:P(D;;WD;;;OW)(A;;FA;;;WD)(A;;GRGX;;;AC)");
+    crate::testutil::set_dacl_from_sddl(
+        root_plain.join("payload.txt").as_path(),
+        "D:P(D;;WD;;;OW)(A;;0x120080;;;WD)",
+    );
+    let root = root_plain.canonicalize().unwrap();
+    let payload = root.join("payload.txt");
+
+    let mut filtered_policy = crate::policy::Policy::default();
+    let filtered =
+        carve_roots(&mut filtered_policy, std::slice::from_ref(&root), &[], None).unwrap();
+    assert!(
+        !filtered.files.contains(&payload),
+        "the protected-runtime filter alone would omit this object"
+    );
+    assert!(filtered.ungrantable.contains(&payload));
+
+    let mut payload_policy = crate::policy::Policy::default();
+    let scopes = carve_roots_with_payload_roots(
+        &mut payload_policy,
+        std::slice::from_ref(&root),
+        &[],
+        None,
+        std::slice::from_ref(&root),
+    )
+    .unwrap();
+    assert!(
+        scopes.files.contains(&payload),
+        "a required payload root must retain exact evidence and fail closed in grant application"
+    );
+    assert!(scopes.file_identities.contains_key(&payload));
+    assert!(
+        !scopes.ungrantable.contains(&payload),
+        "the object remains mandatory exact evidence rather than optional runtime evidence"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn overlapping_payload_scan_survives_optional_unscanned_boundary() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let blocked_plain = fixture.path().join("blocked");
+    std::fs::create_dir(&blocked_plain).unwrap();
+    let payload_root_plain = blocked_plain.join("payload-dir");
+    std::fs::create_dir(&payload_root_plain).unwrap();
+    let payload_plain = payload_root_plain.join("payload.txt");
+    std::fs::write(&payload_plain, b"payload").unwrap();
+    // The optional ancestor scan can open metadata but cannot enumerate
+    // `blocked`. The strict payload scan starts beneath it; ordinary Windows
+    // bypass-traverse behavior still lets the pinned root scan prove that
+    // smaller tree exactly.
+    crate::testutil::set_dacl_from_sddl(&blocked_plain, "D:P(D;;WD;;;OW)(A;;0x120080;;;WD)");
+    crate::testutil::set_dacl_from_sddl(&payload_root_plain, "D:P(A;;FA;;;WD)");
+    crate::testutil::set_dacl_from_sddl(&payload_plain, "D:P(A;;FA;;;WD)");
+    let payload_root = payload_root_plain.canonicalize().unwrap();
+    let payload = payload_plain.canonicalize().unwrap();
+
+    let mut policy = crate::policy::Policy::default();
+    let scopes = carve_roots_with_payload_roots(
+        &mut policy,
+        &[root.clone(), payload_root.clone()],
+        &[],
+        None,
+        std::slice::from_ref(&payload_root),
+    )
+    .unwrap();
+    assert!(
+        scopes
+            .unscanned
+            .contains(&blocked_plain.canonicalize().unwrap()),
+        "the optional ancestor scan must still record its own unknown boundary: {scopes:?}"
+    );
+    assert!(
+        scopes.files.contains(&payload),
+        "strict payload scan evidence must not be suppressed by the optional boundary: {scopes:?}"
+    );
+    assert!(
+        scopes.directories.contains(&payload_root),
+        "the strict scan root's listing evidence must survive as well: {scopes:?}"
+    );
+    assert!(
+        policy
+            .fs
+            .read_only
+            .contains(&payload.to_string_lossy().into_owned()),
+        "the required payload must remain spelled in the discovery policy: {:?}",
+        policy.fs.read_only
+    );
+    assert!(scopes.file_identities.contains_key(&payload));
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn overlapping_unscanned_ancestor_still_launches_exact_payload_image() {
+    if crate::testutil::run_in_isolated_test_process_with_env(
+        "legislator::tools_list::tests::overlapping_unscanned_ancestor_still_launches_exact_payload_image",
+        [("MCP_WRIT_WINDOWS_LPAC", std::ffi::OsStr::new("0"))].as_slice(),
+    ) {
+        return;
+    }
+
+    let fixture = crate::testutil::real_tempdir().unwrap();
+    let base_plain = fixture.path().join("base");
+    let blocked_plain = base_plain.join("blocked");
+    let payload_plain = blocked_plain.join("payload");
+    let bin_plain = payload_plain.join("bin");
+    std::fs::create_dir_all(&bin_plain).unwrap();
+    let blocked = blocked_plain.canonicalize().unwrap();
+    let image_plain = bin_plain.join("python.exe");
+    crate::testutil::compile_windows_fixture("windows_discovery_idle.rs", &image_plain);
+    let script_plain = payload_plain.join("server.py");
+    std::fs::write(&script_plain, b"# workload entry point\n").unwrap();
+    let pyvenv_plain = payload_plain.join("pyvenv.cfg");
+    std::fs::write(&pyvenv_plain, format!("home = {}\n", base_plain.display())).unwrap();
+    crate::testutil::set_dacl_from_sddl(&blocked_plain, "D:P(D;;WD;;;OW)(A;;0x120080;;;WD)");
+    crate::testutil::set_dacl_from_sddl(&payload_plain, "D:P(A;;FA;;;WD)");
+    crate::testutil::set_dacl_from_sddl(&bin_plain, "D:P(A;;FA;;;WD)");
+    crate::testutil::set_dacl_from_sddl(&script_plain, "D:P(A;;FA;;;WD)");
+    crate::testutil::set_dacl_from_sddl(&pyvenv_plain, "D:P(A;;FA;;;WD)");
+    crate::testutil::set_dacl_from_sddl(&image_plain, "D:P(D;;WD;;;OW)(A;;FA;;;WD)(A;;GRGX;;;AC)");
+    let image = image_plain.canonicalize().unwrap();
+    let script = script_plain.canonicalize().unwrap();
+    let command = vec![
+        image.to_string_lossy().into_owned(),
+        script.to_string_lossy().into_owned(),
+    ];
+    let (_policy, scopes, _) =
+        discovery_policy(&command, fixture.path(), false, Some(&image), Some(&image)).unwrap();
+    assert!(
+        scopes.unscanned.contains(&blocked),
+        "the optional install-prefix scan must still record its unknown boundary: {scopes:?}"
+    );
+    assert!(
+        scopes.files.contains(&image),
+        "the strict payload scan must retain exact image evidence through that boundary: {scopes:?}"
+    );
+
+    let (mut child, tmp) = spawn_server_sandboxed(&command, false)
+        .await
+        .map_err(|e| e.to_string())
+        .unwrap();
+    let (stdin, _stdout) = child.take_io().unwrap();
+    drop(stdin);
+    let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
+        .await
+        .expect("the exact overlap image timed out")
+        .unwrap();
+    drop(child);
+    remove_discovery_tmpdir(Some(tmp));
+    assert!(status.success(), "{status}");
+}
+
+#[cfg(windows)]
+#[test]
+fn overlapping_payload_scan_survives_optional_ungrantable_record() {
+    let fixture = tempfile::tempdir().unwrap();
+    let protected_plain = fixture.path().join("protected");
+    std::fs::create_dir(&protected_plain).unwrap();
+    crate::testutil::set_dacl_from_sddl(&protected_plain, "D:P(D;;WD;;;OW)(A;;FA;;;WD)");
+    let payload_root_plain = protected_plain.join("payload-dir");
+    std::fs::create_dir(&payload_root_plain).unwrap();
+    let payload_plain = payload_root_plain.join("payload.txt");
+    std::fs::write(&payload_plain, b"payload").unwrap();
+    crate::testutil::set_dacl_from_sddl(&payload_root_plain, "D:P(A;;FA;;;WD)");
+    crate::testutil::set_dacl_from_sddl(&payload_plain, "D:P(D;;WD;;;OW)(A;;0x120080;;;WD)");
+    let protected_root = protected_plain.canonicalize().unwrap();
+    let payload_root = payload_root_plain.canonicalize().unwrap();
+    let payload = payload_plain.canonicalize().unwrap();
+
+    let mut policy = crate::policy::Policy::default();
+    let scopes = carve_roots_with_payload_roots(
+        &mut policy,
+        &[protected_root.clone(), payload_root.clone()],
+        &[],
+        None,
+        std::slice::from_ref(&payload_root),
+    )
+    .unwrap();
+    assert!(
+        scopes.ungrantable.contains(&payload),
+        "the optional protected-root scan must expose the overlap this test merges: {scopes:?}"
+    );
+    assert!(
+        scopes.files.contains(&payload),
+        "strict exact evidence must win over the optional ungrantable marker: {scopes:?}"
+    );
+    assert!(scopes.file_identities.contains_key(&payload));
+    assert!(scopes.directories.contains(&payload_root));
+    assert!(
+        policy
+            .fs
+            .read_only
+            .contains(&payload.to_string_lossy().into_owned()),
+        "the merged grant plan must carry the payload into grant application: {:?}",
+        policy.fs.read_only
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn discovery_policy_keeps_required_payload_evidence_in_protected_root() {
+    let fixture = tempfile::tempdir().unwrap();
+    let bin = fixture.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let exe_plain = bin.join("server.exe");
+    std::fs::write(&exe_plain, b"fixture").unwrap();
+    let payload_root_plain = fixture.path().join("payload-root");
+    std::fs::create_dir(&payload_root_plain).unwrap();
+    let payload_plain = payload_root_plain.join("payload.txt");
+    std::fs::write(&payload_plain, b"payload").unwrap();
+    crate::testutil::set_dacl_from_sddl(
+        &payload_root_plain,
+        "D:P(D;;WD;;;OW)(A;;FA;;;WD)(A;;GRGX;;;AC)",
+    );
+    crate::testutil::set_dacl_from_sddl(&payload_plain, "D:P(D;;WD;;;OW)(A;;0x120080;;;WD)");
+    let exe = exe_plain.canonicalize().unwrap();
+    let payload = payload_plain.canonicalize().unwrap();
+    let command = vec![
+        exe.to_string_lossy().into_owned(),
+        payload.to_string_lossy().into_owned(),
+    ];
+
+    let (_policy, scopes, _) =
+        discovery_policy(&command, fixture.path(), false, Some(&exe), Some(&exe)).unwrap();
+    assert!(
+        scopes.files.contains(&payload),
+        "the command argument's payload must remain mandatory exact evidence: {scopes:?}"
+    );
+    assert!(scopes.file_identities.contains_key(&payload));
+}
+
+#[cfg(windows)]
+#[test]
+fn discovery_policy_keeps_node_modules_evidence_in_protected_root() {
+    let fixture = tempfile::tempdir().unwrap();
+    let bin = fixture.path().join("bin");
+    let project = fixture.path().join("project");
+    let src = project.join("src");
+    let node_modules = project.join("node_modules");
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir(&node_modules).unwrap();
+    let exe_plain = bin.join("server.exe");
+    let script_plain = src.join("server.js");
+    let payload_plain = node_modules.join("dependency.js");
+    std::fs::write(&exe_plain, b"fixture").unwrap();
+    std::fs::write(&script_plain, b"require('./dependency')").unwrap();
+    crate::testutil::set_dacl_from_sddl(&node_modules, "D:P(D;;WD;;;OW)(A;;FA;;;WD)(A;;GRGX;;;AC)");
+    std::fs::write(&payload_plain, b"module.exports = 1").unwrap();
+    crate::testutil::set_dacl_from_sddl(&payload_plain, "D:P(D;;WD;;;OW)(A;;0x120080;;;WD)");
+    let exe = exe_plain.canonicalize().unwrap();
+    let script = script_plain.canonicalize().unwrap();
+    let payload = payload_plain.canonicalize().unwrap();
+    let command = vec![
+        exe.to_string_lossy().into_owned(),
+        script.to_string_lossy().into_owned(),
+    ];
+
+    let (_policy, scopes, _) =
+        discovery_policy(&command, fixture.path(), false, Some(&exe), Some(&exe)).unwrap();
+    assert!(
+        scopes.files.contains(&payload),
+        "node_modules evidence outside the direct argument parent must stay mandatory: {scopes:?}"
+    );
+    assert!(scopes.file_identities.contains_key(&payload));
+    assert!(
+        !scopes.ungrantable.contains(&payload),
+        "a workload dependency must not remain optional ungrantable evidence: {scopes:?}"
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn node_modules_metadata_dependency_fails_before_resume() {
+    if crate::testutil::run_in_isolated_test_process_with_env(
+        "legislator::tools_list::tests::node_modules_metadata_dependency_fails_before_resume",
+        [("MCP_WRIT_WINDOWS_LPAC", std::ffi::OsStr::new("0"))].as_slice(),
+    ) {
+        return;
+    }
+
+    let fixture = crate::testutil::real_tempdir().unwrap();
+    let bin = fixture.path().join("bin");
+    let project = fixture.path().join("project");
+    let src = project.join("src");
+    let node_modules = project.join("node_modules");
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir(&node_modules).unwrap();
+    let image_plain = bin.join("probe.exe");
+    crate::testutil::compile_windows_fixture("windows_discovery_idle.rs", &image_plain);
+    let script_plain = src.join("server.js");
+    let payload_plain = node_modules.join("dependency.js");
+    std::fs::write(&script_plain, b"require('./dependency')").unwrap();
+    crate::testutil::set_dacl_from_sddl(&node_modules, "D:P(D;;WD;;;OW)(A;;FA;;;WD)(A;;GRGX;;;AC)");
+    std::fs::write(&payload_plain, b"module.exports = 1").unwrap();
+    crate::testutil::set_dacl_from_sddl(&payload_plain, "D:P(D;;WD;;;OW)(A;;0x120080;;;WD)");
+    let image = image_plain.canonicalize().unwrap();
+    let script = script_plain.canonicalize().unwrap();
+    let command = vec![
+        image.to_string_lossy().into_owned(),
+        script.to_string_lossy().into_owned(),
+    ];
+
+    match spawn_server_sandboxed(&command, false).await {
+        Ok((child, tmp)) => {
+            drop(child);
+            remove_discovery_tmpdir(Some(tmp));
+            panic!("a metadata-only node_modules dependency must not reach resume");
+        }
+        Err(err) => {
+            let text = err.to_string();
+            assert!(
+                text.contains("grant-application"),
+                "the mandatory dependency check must keep its pre-resume stage: {text}"
+            );
+            assert!(
+                text.contains("dependency.js"),
+                "the failure must name the exact dependency evidence, not an unrelated root: {text}"
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn protected_scan_lpac_keeps_exact_evidence_for_token_verifier() {
+    if crate::testutil::run_in_isolated_test_process_with_env(
+        "legislator::tools_list::tests::protected_scan_lpac_keeps_exact_evidence_for_token_verifier",
+        &[("MCP_WRIT_WINDOWS_LPAC", std::ffi::OsStr::new("1"))],
+    ) {
+        return;
+    }
+    let fixture = protected_scan_fixture();
+    let scan = scan_protected_fixture(&fixture);
+
+    assert!(
+        !scan.unscanned.contains(&fixture.root),
+        "LPAC must fail closed in the launch-token verifier, not discard scan evidence"
+    );
+    assert!(scan.files.contains(&fixture.ambient));
+    assert!(scan.files.contains(&fixture.runtime));
+    assert!(
+        scan.ungrantable.contains(&fixture.blocked),
+        "the unusable optional subtree is still scan-filtered"
+    );
+    assert!(
+        scan.files.contains(&fixture.blocked.join("hidden.txt")),
+        "LPAC classification must not suppress exact evidence for scanned reachable children"
+    );
 }
 
 #[cfg(windows)]

@@ -107,9 +107,7 @@ not listed per target.
 | `fuzz/fuzz_targets/` (4 targets) | Fuzz | boundary fuzzing — `framing` (`read_line_bounded`/`read_frame_bounded` incl. the `--max-frame-bytes` edge), `jsonrpc` (`protocol` line/response/tools-list parsers), `namespaced_packet` (namespaced proxy TCP/UDP/DNS packet classify + NAT tuple table, Linux-only code), `dnsgate_wire` (query/response/chain parsing). `noprop`-driven `cargo run --bin` targets in a sibling workspace package excluded from `default-members` (opt-in builds only, shared root lockfile); deterministic seeded runs bounded by case budget + a `timeout` kill (~8 min sweep; `namespaced_packet` runs a 20 k budget — cap-reaching SYN floods make a case ~1000× heavier); a failing target leaves the exact input + replay recipe in `fuzz-artifacts/` — the input is also rewritten per case under `<target>.inflight/`, so a killed target leaves its in-flight input without clobbering a finished run's crash pair, and an abandoned in-flight directory is renamed to `<target>.inflight.prev` in one rename on the next run (the pair inside cannot split across generations) — uploaded as the `fuzz-evidence` artifact; inputs carry a format tag (`FRM1`/`DNS1`), so a stale `.bin` from an older layout fails loudly instead of decoding into a shifted input; each target asserts a coverage gate so trivial inputs cannot pass silently; found bugs become hand-minimized unit-test fixtures in a follow-up PR — never fixed in the foundation PR |
 | `go_runtime_policy` | CI, Platform tests, Linux tests; also Go runtime | in-process policy/auditor checks; the Go runtime job repeats it next to the Go fixture checks |
 | `hyperv_vm_e2e` | VM tests `hyperv` job / `scripts/validate-hyperv.ps1` (manual; see `docs/validation/windows-hyperv.md`) — `docker run --isolation hyperv` stdio session on the digest-pinned Server Core base, `docker kill` teardown, child-exit unwind, `--isolation=process` refusal for the build-mismatched image, `wrap-image` product path, plus the product `run-image --isolation hyperv` path (stdio session with launch-report VM assertions, external unit-kill teardown, non-docker refusal) | Windows x86-64 host, Docker engine in Windows mode (`OSType=windows`) with the Hyper-V stack (`vmcompute`/`hns`), rustc fixture build, Windows PE `mcp-secure-runner`, network for the Server Core pull; `MCP_WRIT_REQUIRE_HYPERV_TESTS` |
-| `inspector_arm64_p4` | CI, Platform tests, Linux tests | host-independent in-memory ELF analysis; see note below |
-| `inspector_arm64_p5` | CI, Platform tests, Linux tests | host-independent in-memory ELF analysis; see note below |
-| `inspector_macho_p6` | CI, Platform tests, Linux tests | host-independent in-memory Mach-O analysis; see note below |
+| `inspector_contracts` | CI, Platform tests, Linux tests | host-independent in-memory ELF/Mach-O analysis (the 72 consolidated analysis-state, Linux AArch64, and Mach-O cases); see note below |
 | `integration` | CI, Platform tests, Linux tests | spawns the built binary unsandboxed (`MCP_WRIT_SKIP_SANDBOX=1`) |
 | `kdl_policy_e2e` | CI, Platform tests, Linux tests | spawns the built binary unsandboxed (`MCP_WRIT_SKIP_SANDBOX=1`) |
 | `kata_vm_e2e` | VM tests `kata` job / `scripts/validate-kata.sh` (manual; see `docs/validation/kata.md`) — the direct `docker run --runtime kata` harness plus the product `run-image --isolation kata` path (stdio session, SIGINT teardown, non-docker refusal) | Docker daemon with a registered `kata` runtime, `/dev/kvm`, `/dev/vhost-vsock`, rustc fixture build; `MCP_WRIT_REQUIRE_KATA_TESTS` |
@@ -136,12 +134,12 @@ not listed per target.
 
 ### Coverage notes
 
-- The three inspector targets analyze fixture bytes in memory — the
-  AArch64/Mach-O names describe the analyzed format, not a required host
-  (the fixtures are never executed). They are host-independent, so PR-17
-  also registered them in Linux tests: every dispatched leg now carries
-  the same guard-rail evidence as CI instead of leaving those checks to
-  another workflow.
+- `inspector_contracts` analyzes fixture bytes in memory — the
+  AArch64/Mach-O cases describe the analyzed format, not a required host
+  (the fixtures are never executed). It is host-independent, so the
+  consolidated target remains registered in Linux tests: every dispatched
+  leg carries the same guard-rail evidence as CI instead of leaving those
+  checks to another workflow.
 - `module_layering` and `manifest_fixtures` scan or parse repository
   files without spawning a workload or applying a sandbox; results are
   host-independent. `capability_matrix` additionally asserts the plan's

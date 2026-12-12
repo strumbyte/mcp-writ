@@ -360,6 +360,435 @@ fn handle_dacl_grants_untrusted(file: &fs::File, rights: u32, caller_ok: bool) -
     dacl_has_untrusted_grant(dacl, rights, caller_ok)
 }
 
+/// Generic access bits present in a mask. File objects normally receive
+/// mapped DACLs from the security object write path (`0x1200a9`-style for
+/// `GRGX`), but the security descriptor protocol does not require every
+/// resource manager to canonicalize bits already present in an ACE.
+#[cfg(windows)]
+fn file_generic_bits() -> u32 {
+    use windows::Win32::Foundation::{GENERIC_ALL, GENERIC_EXECUTE, GENERIC_READ, GENERIC_WRITE};
+
+    GENERIC_ALL.0 | GENERIC_READ.0 | GENERIC_WRITE.0 | GENERIC_EXECUTE.0
+}
+
+/// Positive Allow evidence uses only explicit object-specific and standard
+/// rights. Raw generic bits in a stored ACE have resource-manager-dependent
+/// semantics and are not reliable proof that a file open will succeed. A
+/// normalized file-object ACE stores the mapped file-specific form instead,
+/// so this exclusion does not discard ordinary `GR`/`GX` grants.
+#[cfg(windows)]
+fn file_positive_allow_mask(mask: u32) -> u32 {
+    mask & !file_generic_bits()
+}
+
+/// Map generic file access bits to the file-specific bits they would cover.
+/// This is used only for deny subtraction, where treating a retained raw
+/// generic mask as effective is conservative; it is not positive proof.
+#[cfg(windows)]
+fn file_generic_mapped_mask(mask: u32) -> u32 {
+    use windows::Win32::Foundation::{GENERIC_ALL, GENERIC_EXECUTE, GENERIC_READ, GENERIC_WRITE};
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    };
+
+    let mut mapped = mask & !file_generic_bits();
+    if mask & GENERIC_ALL.0 != 0 {
+        mapped |= FILE_ALL_ACCESS.0;
+    }
+    if mask & GENERIC_READ.0 != 0 {
+        mapped |= FILE_GENERIC_READ.0;
+    }
+    if mask & GENERIC_WRITE.0 != 0 {
+        mapped |= FILE_GENERIC_WRITE.0;
+    }
+    if mask & GENERIC_EXECUTE.0 != 0 {
+        mapped |= FILE_GENERIC_EXECUTE.0;
+    }
+    mapped
+}
+
+/// Whether a validated SID belongs to the application-package authority
+/// (`S-1-15-*`: package, capability, and well-known package-group SIDs).
+/// A deny aimed anywhere in that authority can intersect the eventual
+/// AppContainer token, so a positive package-access proof must not ignore
+/// it merely because it is not exactly `ALL_APPLICATION_PACKAGES`.
+#[cfg(windows)]
+fn sid_is_app_package_authority(sid: windows::Win32::Security::PSID) -> bool {
+    use windows::Win32::Security::GetSidIdentifierAuthority;
+
+    const SECURITY_APP_PACKAGE_AUTHORITY: [u8; 6] = [0, 0, 0, 0, 0, 15];
+    // SAFETY: callers validate the SID with IsValidSid before this query.
+    // The returned pointer names the fixed six-byte authority inside that
+    // same valid SID allocation.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        let authority = GetSidIdentifierAuthority(sid);
+        !authority.is_null() && (*authority).Value == SECURITY_APP_PACKAGE_AUTHORITY
+    }
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ApplicationPackageDenyScope {
+    AllPackageAuthority,
+    ExactPackageOnly,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ApplicationPackageRightsByDenyScope {
+    pub(crate) all_package_authority: u32,
+    pub(crate) exact_package_only: u32,
+}
+
+/// A conservative lower bound of the file-object rights a DACL grants to
+/// `ALL_APPLICATION_PACKAGES` itself. Group expansion is intentionally
+/// absent: regular AppContainer tokens cannot rely on `Users` or
+/// `Everyone` membership for this proof, and package/runtime DACLs name
+/// the package SID directly (including through inheritance). Conditional
+/// allow ACEs never count because their token-time predicate cannot be
+/// evaluated here. In `AllPackageAuthority` scope, deny ACEs directed at
+/// the package SID or anywhere in the application-package authority mask
+/// every still-ungranted bit in ACE order: the scan does not yet know
+/// which package/capability SIDs the eventual token carries, and assuming
+/// a conditional deny is false would be the unsafe direction for a
+/// positive proof.
+#[cfg(windows)]
+pub(super) fn dacl_all_application_packages_rights_with_deny_scope(
+    dacl: *mut windows::Win32::Security::ACL,
+    deny_scope: ApplicationPackageDenyScope,
+) -> io::Result<u32> {
+    use std::ffi::c_void;
+
+    use windows::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACE_INHERITED_OBJECT_TYPE_PRESENT, ACE_OBJECT_TYPE_PRESENT,
+        ACL_SIZE_INFORMATION, AclSizeInformation, CreateWellKnownSid, EqualSid, GetAce,
+        GetAclInformation, IsValidSid, PSID, WinBuiltinAnyPackageSid,
+    };
+    use windows::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+
+    const ACCESS_DENIED_ACE_TYPE: u8 = 0x01;
+    const ACCESS_DENIED_OBJECT_ACE_TYPE: u8 = 0x06;
+    const ACCESS_DENIED_CALLBACK_ACE_TYPE: u8 = 0x0a;
+    const ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE: u8 = 0x0c;
+
+    if dacl.is_null() {
+        return Ok(FILE_ALL_ACCESS.0);
+    }
+
+    // SECURITY_MAX_SID_SIZE; CreateWellKnownSid fills caller memory and
+    // does not take ownership of it.
+    let mut package_sid_buf = vec![0u8; 68];
+    let mut package_sid_size = package_sid_buf.len() as u32;
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        CreateWellKnownSid(
+            WinBuiltinAnyPackageSid,
+            None,
+            Some(PSID(package_sid_buf.as_mut_ptr().cast())),
+            &mut package_sid_size,
+        )
+    }
+    .map_err(|e| io::Error::other(format!("CreateWellKnownSid: {e}")))?;
+    let package_sid = PSID(package_sid_buf.as_ptr() as *mut c_void);
+    let count_package_family_denies =
+        matches!(deny_scope, ApplicationPackageDenyScope::AllPackageAuthority);
+
+    let mut info = ACL_SIZE_INFORMATION::default();
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        GetAclInformation(
+            dacl,
+            &mut info as *mut _ as *mut c_void,
+            size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    }
+    .map_err(|e| io::Error::other(format!("GetAclInformation: {e}")))?;
+
+    let mut granted = 0u32;
+    let mut denied_before_grant = 0u32;
+    let acl_end = dacl.cast::<u8>().wrapping_add(info.AclBytesInUse as usize);
+    for index in 0..info.AceCount {
+        let mut ace = std::mem::MaybeUninit::<*mut c_void>::uninit();
+        // SAFETY: GetAce initializes its output pointer on success; the `?`
+        // returns before `assume_init` when the API reports an error.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let ace = unsafe {
+            GetAce(dacl, index, ace.as_mut_ptr())
+                .map_err(|e| io::Error::other(format!("GetAce: {e}")))?;
+            ace.assume_init()
+        };
+        let ace_start = ace.cast::<u8>();
+        // GetAce's contract places the ACE inside `dacl`'s buffer. An
+        // unreadable or truncated ACE is not proof of access; report the
+        // malformed shape rather than guessing from adjacent bytes.
+        if ace.is_null()
+            || ace_start < dacl.cast::<u8>()
+            || ace_start.wrapping_add(size_of::<windows::Win32::Security::ACE_HEADER>()) > acl_end
+        {
+            return Err(io::Error::other("invalid ACE boundary"));
+        }
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let header = unsafe {
+            ace.cast::<windows::Win32::Security::ACE_HEADER>()
+                .read_unaligned()
+        };
+        let ace_end = ace_start.wrapping_add(header.AceSize as usize);
+        if (header.AceSize as usize) < size_of::<windows::Win32::Security::ACE_HEADER>()
+            || ace_end > acl_end
+        {
+            return Err(io::Error::other("invalid ACE length"));
+        }
+        if header.AceFlags & INHERIT_ONLY_ACE != 0 {
+            continue;
+        }
+
+        enum AceEffect {
+            Allow(u32),
+            Deny(u32),
+            ConditionalAllow,
+            ConditionalDeny(u32),
+            UnknownAllow,
+            Other,
+        }
+
+        let declared_sid_len = |sid: PSID| -> usize {
+            // SAFETY: callers first prove that the fixed eight-byte SID
+            // header is inside the containing ACE; this reads only the
+            // subauthority count byte from that header.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            let sub_authorities = unsafe { sid.0.cast::<u8>().add(1).read() } as usize;
+            8 + sub_authorities * 4
+        };
+
+        let simple_effect =
+            |effect: fn(u32) -> AceEffect, package_family_deny: bool| -> io::Result<AceEffect> {
+                if (header.AceSize as usize) < size_of::<ACCESS_ALLOWED_ACE>() {
+                    return Err(io::Error::other("truncated simple ACE"));
+                }
+                // SAFETY: the boundary check above covers the fixed simple-ACE
+                // layout. The variable-length SID is not read until its fixed
+                // header and declared length have both been bounded by this ACE.
+                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+                let (mask, sid) = unsafe {
+                    (
+                        ace_start.add(4).cast::<u32>().read_unaligned(),
+                        PSID(ace_start.add(8) as *mut c_void),
+                    )
+                };
+                if (header.AceSize as usize) < 8 + 8 {
+                    return Err(io::Error::other("truncated simple ACE trustee"));
+                }
+                let sid_len = declared_sid_len(sid);
+                if sid_len > (header.AceSize as usize) - 8 {
+                    return Err(io::Error::other("ACE trustee escapes its ACE"));
+                }
+                // SAFETY: the declared variable SID length was checked against
+                // the containing ACE before validation or comparison reads it.
+                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+                if !unsafe { IsValidSid(sid) }.as_bool() {
+                    return Err(io::Error::other("invalid ACE trustee SID"));
+                }
+                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+                let exact_package = unsafe { EqualSid(sid, package_sid) }.is_ok();
+                if exact_package
+                    || (package_family_deny
+                        && count_package_family_denies
+                        && sid_is_app_package_authority(sid))
+                {
+                    Ok(effect(mask))
+                } else {
+                    Ok(AceEffect::Other)
+                }
+            };
+        let object_effect =
+            |effect: fn(u32) -> AceEffect, package_family_deny: bool| -> io::Result<AceEffect> {
+                // Object ACEs are variable-layout: Header and Mask are followed
+                // by Flags, then only the object-type GUIDs whose presence bits
+                // are set, then the trustee SID. Reading the nominal C struct's
+                // SidStart field would trust a fixed offset that is wrong for the
+                // common no-GUID and one-GUID forms.
+                const OBJECT_FIXED_LEN: usize = 12;
+                if (header.AceSize as usize) < OBJECT_FIXED_LEN {
+                    return Err(io::Error::other("truncated object ACE"));
+                }
+                // SAFETY: the boundary check above covers Header, Mask, and
+                // Flags. All offsets are derived from the ACE's own bounded
+                // length before the trustee pointer is formed.
+                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+                let (mask, flags) = unsafe {
+                    (
+                        ace_start.add(4).cast::<u32>().read_unaligned(),
+                        ace_start.add(8).cast::<u32>().read_unaligned(),
+                    )
+                };
+                let known_object_flags =
+                    ACE_OBJECT_TYPE_PRESENT.0 | ACE_INHERITED_OBJECT_TYPE_PRESENT.0;
+                if flags & !known_object_flags != 0 {
+                    return Err(io::Error::other("unknown object ACE flags"));
+                }
+                let mut sid_offset = OBJECT_FIXED_LEN;
+                if flags & ACE_OBJECT_TYPE_PRESENT.0 != 0 {
+                    sid_offset += 16;
+                }
+                if flags & ACE_INHERITED_OBJECT_TYPE_PRESENT.0 != 0 {
+                    sid_offset += 16;
+                }
+                if sid_offset.checked_add(8).is_none_or(|end| {
+                    end > header.AceSize as usize || ace_start.wrapping_add(end) > acl_end
+                }) {
+                    return Err(io::Error::other("truncated object ACE trustee"));
+                }
+                // SAFETY: the fixed eight-byte SID header is inside this ACE,
+                // so forming the pointer cannot leave the containing allocation.
+                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+                let sid = unsafe { PSID(ace_start.add(sid_offset) as *mut c_void) };
+                let sid_len = declared_sid_len(sid);
+                if sid_len > (header.AceSize as usize) - sid_offset {
+                    return Err(io::Error::other("object ACE trustee escapes its ACE"));
+                }
+                // SAFETY: the declared variable SID length was checked against
+                // the containing ACE before validation or comparison reads it.
+                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+                if !unsafe { IsValidSid(sid) }.as_bool() {
+                    return Err(io::Error::other("invalid object ACE trustee SID"));
+                }
+                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+                let exact_package = unsafe { EqualSid(sid, package_sid) }.is_ok();
+                if exact_package
+                    || (package_family_deny
+                        && count_package_family_denies
+                        && sid_is_app_package_authority(sid))
+                {
+                    Ok(effect(mask))
+                } else {
+                    Ok(AceEffect::Other)
+                }
+            };
+
+        let effect = match header.AceType {
+            ACCESS_ALLOWED_ACE_TYPE => simple_effect(AceEffect::Allow, false)?,
+            ACCESS_DENIED_ACE_TYPE => simple_effect(AceEffect::Deny, true)?,
+            ACCESS_ALLOWED_CALLBACK_ACE_TYPE => {
+                simple_effect(|_| AceEffect::ConditionalAllow, false)?
+            }
+            ACCESS_DENIED_CALLBACK_ACE_TYPE => simple_effect(AceEffect::ConditionalDeny, true)?,
+            // Object-specific allow ACEs depend on object-type GUID
+            // semantics this file-object proof does not model. They never
+            // count as positive access evidence. Deny forms are still
+            // parsed and applied when their trustee is the package SID —
+            // ignoring one could overstate access.
+            ACCESS_ALLOWED_OBJECT_ACE_TYPE | ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE => {
+                AceEffect::UnknownAllow
+            }
+            ACCESS_DENIED_OBJECT_ACE_TYPE => object_effect(AceEffect::Deny, true)?,
+            ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE => {
+                object_effect(AceEffect::ConditionalDeny, true)?
+            }
+            // Compound allows embed an additional server SID before the
+            // client trustee. They are vanishingly rare on file DACLs and
+            // cannot be read through either simple layout; ignoring the
+            // allow is the conservative direction for a positive proof.
+            ACCESS_ALLOWED_COMPOUND_ACE_TYPE => AceEffect::UnknownAllow,
+            // Audit/alarm ACEs do not belong in a DACL. Treat every
+            // unrecognized shape as unproven rather than risk ignoring a
+            // future access-denying ACE form.
+            _ => return Err(io::Error::other("unknown DACL ACE type")),
+        };
+        match effect {
+            AceEffect::Allow(mask) => {
+                granted |= file_positive_allow_mask(mask) & !denied_before_grant;
+            }
+            AceEffect::Deny(mask) | AceEffect::ConditionalDeny(mask) => {
+                denied_before_grant |= file_generic_mapped_mask(mask) & !granted;
+            }
+            // A conditional or uninspectable allow is not static proof.
+            AceEffect::ConditionalAllow | AceEffect::UnknownAllow | AceEffect::Other => {}
+        }
+    }
+    Ok(granted)
+}
+
+/// Positive proof of the file-object access `ALL APPLICATION PACKAGES`
+/// receives from the DACL of an already open object. This is deliberately
+/// not a complete token-access simulation: the launch-time AppContainer
+/// token also carries the profile SID and capability SIDs, while this
+/// query asks only what the well-known package group itself is granted.
+/// Nor does it evaluate the ordinary user/group half of the AppContainer
+/// access intersection. The result is therefore useful only as one half of
+/// a conservative static lower bound; the suspended-token open remains the
+/// authoritative pre-resume check.
+///
+/// The DACL is evaluated locally ACE-by-ACE rather than through
+/// `GetEffectiveRightsFromAclW`: that API enumerates group memberships and
+/// can spend hundreds of milliseconds per object on a domain-joined host,
+/// which multiplies a protected runtime scan into minutes.
+#[cfg(windows)]
+pub(crate) fn handle_all_application_packages_rights(file: &fs::File) -> io::Result<u32> {
+    with_handle_security_dacl(file, |dacl| {
+        dacl_all_application_packages_rights_with_deny_scope(
+            dacl,
+            ApplicationPackageDenyScope::AllPackageAuthority,
+        )
+    })
+}
+
+#[cfg(windows)]
+fn with_handle_security_dacl<T>(
+    file: &fs::File,
+    evaluate: impl FnOnce(*mut windows::Win32::Security::ACL) -> io::Result<T>,
+) -> io::Result<T> {
+    use std::os::windows::io::AsRawHandle;
+
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+    use windows::Win32::Security::{ACL, DACL_SECURITY_INFORMATION};
+
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut sd = windows::Win32::Security::PSECURITY_DESCRIPTOR(std::ptr::null_mut());
+    // SAFETY: the handle is borrowed only for the query. The returned
+    // security descriptor is owned by this call and released by SdGuard
+    // after the DACL-dependent evaluation completes.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        GetSecurityInfo(
+            HANDLE(file.as_raw_handle()),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(&mut dacl),
+            None,
+            Some(&mut sd),
+        )
+    }
+    .ok()
+    .map_err(|e| io::Error::other(format!("GetSecurityInfo: {e}")))?;
+    let _sd_guard = SdGuard(sd.0);
+    evaluate(dacl)
+}
+
+#[cfg(windows)]
+pub(crate) fn handle_all_application_packages_rights_by_deny_scope(
+    file: &fs::File,
+) -> io::Result<ApplicationPackageRightsByDenyScope> {
+    with_handle_security_dacl(file, |dacl| {
+        let all_package_authority = dacl_all_application_packages_rights_with_deny_scope(
+            dacl,
+            ApplicationPackageDenyScope::AllPackageAuthority,
+        )?;
+        let exact_package_only = dacl_all_application_packages_rights_with_deny_scope(
+            dacl,
+            ApplicationPackageDenyScope::ExactPackageOnly,
+        )?;
+        Ok(ApplicationPackageRightsByDenyScope {
+            all_package_authority,
+            exact_package_only,
+        })
+    })
+}
+
 /// Walk `dir`'s DACL for allow-ACEs that hand an untrusted trustee the
 /// rights needed to *replace* a child entry — delete/delete-child or
 /// ACL/ownership control. Add-only rights (FILE_ADD_FILE,

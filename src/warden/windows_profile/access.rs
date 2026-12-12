@@ -1247,18 +1247,46 @@ impl AppContainerSandbox {
         if self.runtime_image.is_none() {
             self.ensure_retained_grant_capacity(1, "pinning the runtime image")?;
         }
-        self.runtime_image = Some(
-            std::fs::OpenOptions::new()
-                .access_mode(FILE_EXECUTE.0 | FILE_READ_ATTRIBUTES)
-                .share_mode(FILE_SHARE_READ.0)
-                .open(path)
-                .map_err(|e| {
-                    WardenError::sandbox_setup(
-                        SandboxStage::Apply,
-                        format!("pin discovery image '{}': {e}", path.display()),
-                    )
-                })?,
-        );
+        let image = std::fs::OpenOptions::new()
+            .access_mode(FILE_EXECUTE.0 | FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(path)
+            .map_err(|e| {
+                WardenError::sandbox_setup(
+                    SandboxStage::Apply,
+                    format!("pin discovery image '{}': {e}", path.display()),
+                )
+            })?;
+        if self.carved_identity_validation {
+            let Some(expected) = scan_identity_for_path(&self.file_scan_identities, path) else {
+                return Err(WardenError::sandbox_setup(
+                    SandboxStage::Apply,
+                    format!(
+                        "pin discovery image '{}': exact scan identity missing",
+                        path.display()
+                    ),
+                ));
+            };
+            let identity = crate::fspriv::file_identity(&image).map_err(|e| {
+                WardenError::sandbox_setup(
+                    SandboxStage::Apply,
+                    format!(
+                        "pin discovery image '{}': FILE_ID_INFO unavailable: {e}",
+                        path.display()
+                    ),
+                )
+            })?;
+            if identity != *expected {
+                return Err(WardenError::sandbox_setup(
+                    SandboxStage::Apply,
+                    format!(
+                        "pin discovery image '{}': object changed since discovery",
+                        path.display()
+                    ),
+                ));
+            }
+        }
+        self.runtime_image = Some(image);
         Ok(())
     }
 

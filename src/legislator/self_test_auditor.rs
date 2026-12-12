@@ -212,6 +212,18 @@ mod tests {
             probes.iter().any(|p| p.name == "deny-tool" && p.passed),
             "{probes:?}"
         );
+        assert!(
+            probes
+                .iter()
+                .all(|p| p.detail.contains("checker") || p.skipped),
+            "{probes:?}"
+        );
+        assert!(
+            probes
+                .iter()
+                .all(|p| !p.detail.to_ascii_lowercase().contains("warden")),
+            "{probes:?}"
+        );
         assert_eq!(auditor_verdict(&probes), AuditorVerdict::Pass);
     }
 

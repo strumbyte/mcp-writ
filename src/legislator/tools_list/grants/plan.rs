@@ -36,10 +36,19 @@ pub(crate) fn carve_arg_grants(
     deadline: Option<Instant>,
 ) -> Result<DiscoveryGrants, ToolsListError> {
     let args = arg_parent_dirs(command);
-    carve_roots(policy, &args, &[], deadline)
+    carve_roots_with_exec_map(
+        policy,
+        &args,
+        &[],
+        deadline,
+        &[],
+        &std::collections::BTreeSet::new(),
+        &args,
+        None,
+    )
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 pub(in crate::legislator::tools_list) fn carve_roots(
     policy: &mut crate::policy::Policy,
     parents: &[PathBuf],
@@ -53,9 +62,12 @@ pub(in crate::legislator::tools_list) fn carve_roots(
         deadline,
         &[],
         &std::collections::BTreeSet::new(),
+        &[],
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn carve_roots_with_exec_map(
     policy: &mut crate::policy::Policy,
     parents: &[PathBuf],
@@ -63,6 +75,8 @@ pub(super) fn carve_roots_with_exec_map(
     deadline: Option<Instant>,
     exec_map_dirs: &[PathBuf],
     launch_links: &std::collections::BTreeSet<PathBuf>,
+    payload_roots: &[PathBuf],
+    scan_launch_image: Option<&Path>,
 ) -> Result<DiscoveryGrants, ToolsListError> {
     carve_roots_with_limit_and_exec_map(
         policy,
@@ -72,6 +86,8 @@ pub(super) fn carve_roots_with_exec_map(
         DISCOVERY_EXACT_GRANT_BUDGET,
         exec_map_dirs,
         launch_links,
+        payload_roots,
+        scan_launch_image,
     )
 }
 
@@ -189,9 +205,33 @@ pub(in crate::legislator::tools_list) fn carve_roots_with_limit(
         grant_limit,
         &[],
         &std::collections::BTreeSet::new(),
+        &[],
+        None,
     )
 }
 
+#[cfg(test)]
+#[cfg(windows)]
+pub(in crate::legislator::tools_list) fn carve_roots_with_payload_roots(
+    policy: &mut crate::policy::Policy,
+    parents: &[PathBuf],
+    preserve: &[PathBuf],
+    deadline: Option<Instant>,
+    payload_roots: &[PathBuf],
+) -> Result<DiscoveryGrants, ToolsListError> {
+    carve_roots_with_exec_map(
+        policy,
+        parents,
+        preserve,
+        deadline,
+        &[],
+        &std::collections::BTreeSet::new(),
+        payload_roots,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn carve_roots_with_limit_and_exec_map(
     policy: &mut crate::policy::Policy,
     parents: &[PathBuf],
@@ -200,6 +240,8 @@ pub(super) fn carve_roots_with_limit_and_exec_map(
     grant_limit: usize,
     _exec_map_dirs: &[PathBuf],
     _launch_links: &std::collections::BTreeSet<PathBuf>,
+    payload_roots: &[PathBuf],
+    scan_launch_image: Option<&Path>,
 ) -> Result<DiscoveryGrants, ToolsListError> {
     // Transactional by construction: the scan may time out or fail after
     // several roots were processed, and a partially carved policy must
@@ -226,13 +268,36 @@ pub(super) fn carve_roots_with_limit_and_exec_map(
     let mut trees = Vec::new();
     let mut unscanned = Vec::new();
     let mut unscanned_seen = std::collections::HashSet::new();
+    #[cfg(windows)]
+    let mut ungrantable = Vec::new();
+    #[cfg(windows)]
+    let mut ungrantable_seen = std::collections::HashSet::new();
     for parent in parents {
-        let tree = carved_grant_paths_for_discovery(parent, &mut budget, deadline)
-            .map_err(|detail| error(parent, detail))?;
+        // Protected-runtime filtering is an availability exception for
+        // optional OS install corners. Argument payload roots are required
+        // inputs, not optional runtime surface: an unreachable payload must
+        // remain exact evidence and fail closed instead of disappearing.
+        let allow_protected_filter = !payload_roots
+            .iter()
+            .any(|payload| crate::fsoverlap::path_spellings_equal(payload, parent));
+        let tree = carved_grant_paths_for_discovery(
+            parent,
+            &mut budget,
+            deadline,
+            allow_protected_filter,
+            scan_launch_image,
+        )
+        .map_err(|detail| error(parent, detail))?;
         secrets.extend(tree.secrets.iter().cloned());
         for path in &tree.unscanned {
             if unscanned_seen.insert(path.clone()) {
                 unscanned.push(path.clone());
+            }
+        }
+        #[cfg(windows)]
+        for path in &tree.ungrantable {
+            if ungrantable_seen.insert(path.clone()) {
+                ungrantable.push(path.clone());
             }
         }
         trees.push((parent, tree));
@@ -270,7 +335,17 @@ pub(super) fn carve_roots_with_limit_and_exec_map(
     let mut scanned_directory_identities = std::collections::HashMap::new();
     #[cfg(windows)]
     let mut scanned_file_identities = std::collections::HashMap::new();
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    let mut preserved_payload_entries = Vec::new();
     for (parent, tree) in trees {
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if payload_roots
+            .iter()
+            .any(|payload| crate::fsoverlap::path_spellings_equal(payload, parent))
+        {
+            preserved_payload_entries.extend(tree.files.iter().cloned());
+            preserved_payload_entries.extend(tree.directories.iter().cloned());
+        }
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         merge_scanned_directory_identities(&mut scanned_directory_identities, &tree)
             .map_err(|detail| error(parent, detail))?;
@@ -327,7 +402,7 @@ pub(super) fn carve_roots_with_limit_and_exec_map(
         let parent = parents
             .first()
             .map_or_else(|| Path::new(""), |p| p.as_path());
-        filter_unscanned_plan(&mut plan, &unscanned, deadline)
+        filter_unscanned_plan(&mut plan, &unscanned, &preserved_payload_entries, deadline)
             .map_err(|detail| error(parent, detail))?;
 
         // The backend resource count the plan costs: one per distinct
@@ -370,9 +445,13 @@ pub(super) fn carve_roots_with_limit_and_exec_map(
         // must still seal it — resolution therefore reattaches the
         // missing suffix to the deepest existing ancestor.
         // Entries the scan itself could not stat block exactly the
-        // same way: their subtree was never proven secret-free.
+        // same way: their subtree was never proven secret-free. Fully
+        // scanned but ungrantable objects block collapse too because
+        // recursive ACL propagation across them cannot be proven.
         let mut blocked: Vec<PathBuf> = secrets.clone();
         blocked.extend(unscanned.iter().cloned());
+        #[cfg(windows)]
+        blocked.extend(ungrantable.iter().cloned());
         let mut total = cost(&plan);
         // Deny resolution touches the filesystem; keep the historical
         // count-only platforms free of that work when no count pressure
@@ -498,6 +577,10 @@ pub(super) fn carve_roots_with_limit_and_exec_map(
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     {
         scopes.unscanned = unscanned.iter().cloned().collect();
+        #[cfg(windows)]
+        {
+            scopes.ungrantable = ungrantable.iter().cloned().collect();
+        }
     }
     let mut seen: std::collections::HashSet<String> = next.fs.read_only.iter().cloned().collect();
     #[cfg(target_os = "linux")]

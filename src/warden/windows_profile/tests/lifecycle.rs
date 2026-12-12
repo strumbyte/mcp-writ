@@ -17,6 +17,35 @@ fn remove_container_ace_object_local(path: &std::path::Path, sid: PSID) {
     assert!(!stored_dacl_names_sid(&verified, sid).unwrap());
 }
 
+fn stored_package_allow_mask(path: &std::path::Path) -> u32 {
+    use windows::Win32::Security::{ACCESS_ALLOWED_ACE, WinBuiltinAnyPackageSid};
+
+    let package = OwnedSid::from_well_known(WinBuiltinAnyPackageSid).unwrap();
+    use std::os::windows::fs::OpenOptionsExt;
+    const READ_CONTROL_ACCESS: u32 = 0x0002_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let object = std::fs::OpenOptions::new()
+        .access_mode(READ_CONTROL_ACCESS)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .unwrap();
+    let stored = read_stored_dacl(HANDLE(object.as_raw_handle() as _)).unwrap();
+    let validated = validate_acl(stored.dacl).unwrap();
+    for index in 0..validated.count() {
+        let ace = validated.ace(index).unwrap();
+        if ace_names_sid(ace, package.as_psid()) {
+            // SAFETY: `ace_names_sid` accepts only the simple ACCESS_ALLOWED
+            // layout for a live ACE in this validated descriptor.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            return unsafe { (*(ace.as_ptr() as *const ACCESS_ALLOWED_ACE)).Mask };
+        }
+    }
+    panic!(
+        "{} has no ALL_APPLICATION_PACKAGES allow ACE",
+        path.display()
+    );
+}
+
 #[test]
 fn discovery_checks_existing_permissions_before_resuming_workload() {
     let parent = tempfile::tempdir().unwrap();
@@ -36,6 +65,51 @@ fn discovery_checks_existing_permissions_before_resuming_workload() {
             &path,
             &format!("D:P(D;;WD;;;OW)(A;;FA;;;WD){extra_ace}"),
         );
+        if !extra_ace.is_empty() {
+            use windows::Win32::Storage::FileSystem::{FILE_GENERIC_EXECUTE, FILE_GENERIC_READ};
+
+            let stored_mask = stored_package_allow_mask(&path);
+            let expected_mask = FILE_GENERIC_READ.0
+                | if extra_ace.contains("GX") {
+                    FILE_GENERIC_EXECUTE.0
+                } else {
+                    0
+                };
+            assert_eq!(
+                stored_mask, expected_mask,
+                "the installed {extra_ace} ACE must be stored in file-specific form"
+            );
+            assert_eq!(
+                stored_mask & (GENERIC_READ | GENERIC_EXECUTE),
+                0,
+                "the file object write path must not retain raw generic bits"
+            );
+        }
+        {
+            use windows::Win32::Storage::FileSystem::{FILE_GENERIC_EXECUTE, FILE_GENERIC_READ};
+
+            // Compare the scan-side package proof with the real AppContainer
+            // launch outcome below on the same object. `execute` is the
+            // access required by this case, not merely the fixture ACE's
+            // spelling, so the GR-only execute case must be negative here.
+            let scan_file = std::fs::File::open(&path).unwrap();
+            let package_rights =
+                crate::fspriv::handle_all_application_packages_rights(&scan_file).unwrap();
+            let required = FILE_GENERIC_READ.0 | if execute { FILE_GENERIC_EXECUTE.0 } else { 0 };
+            if expected {
+                assert_eq!(
+                    package_rights & required,
+                    required,
+                    "scanner package proof must cover the successful AppContainer case: {package_rights:#x}"
+                );
+            } else {
+                assert_ne!(
+                    package_rights & required,
+                    required,
+                    "scanner package proof must reject the failing AppContainer case: {package_rights:#x}"
+                );
+            }
+        }
         let mut sandbox = AppContainerSandbox::new("existing-access").unwrap();
         sandbox.is_lpac = false;
         let _ = sandbox.grant_traverse(&root);
@@ -55,6 +129,47 @@ fn discovery_checks_existing_permissions_before_resuming_workload() {
             assert!(err.to_string().contains(name), "{err}");
         }
     }
+
+    // Exact directory listings use the same WRITE_DAC-free existing-access
+    // path: the scan may classify a protected runtime directory as usable
+    // from its live ACL, and grant application must verify that access with
+    // the launch token instead of requiring an ACL mutation first.
+    let directory = root.join("readable-dir");
+    std::fs::create_dir(&directory).unwrap();
+    crate::testutil::set_dacl_from_sddl(&directory, "D:P(D;;WD;;;OW)(A;;FA;;;WD)(A;;GRGX;;;AC)");
+    let mut sandbox = AppContainerSandbox::new("existing-access-dir").unwrap();
+    sandbox.is_lpac = false;
+    let _ = sandbox.grant_traverse(&root);
+    assert!(!sandbox.grant_directory_list(&directory).unwrap());
+    let child = sandbox
+        .spawn(
+            Some(&command),
+            command.to_str().unwrap(),
+            &["/d".into(), "/c".into(), "exit 0".into()],
+            &Default::default(),
+        )
+        .map_err(|e| e.to_string())
+        .expect("an existing readable directory must not require WRITE_DAC");
+    assert!(child.wait().unwrap().success());
+
+    let denied_directory = root.join("host-only-dir");
+    std::fs::create_dir(&denied_directory).unwrap();
+    crate::testutil::set_dacl_from_sddl(&denied_directory, "D:P(D;;WD;;;OW)(A;;FA;;;WD)");
+    let mut sandbox = AppContainerSandbox::new("existing-access-dir-denied").unwrap();
+    sandbox.is_lpac = false;
+    let _ = sandbox.grant_traverse(&root);
+    assert!(!sandbox.grant_directory_list(&denied_directory).unwrap());
+    let err = sandbox
+        .spawn(
+            Some(&command),
+            command.to_str().unwrap(),
+            &["/d".into(), "/c".into(), "exit 0".into()],
+            &Default::default(),
+        )
+        .err()
+        .expect("a host-only directory must not resume the child");
+    assert_eq!(err.stage.label(), "grant-application");
+    assert!(err.to_string().contains("host-only-dir"), "{err}");
 }
 
 fn protect_dacl_preserving_aces(path: &std::path::Path) {
@@ -471,6 +586,40 @@ fn teardown_preserves_unverified_propagation_for_retry() {
     assert!(sandbox.granted_objects.is_empty());
     eprintln!("Root ACL (size, bytes in use) over blocked retries: {sizes:?}");
     assert!(sizes.windows(2).all(|pairs| pairs[0] == pairs[1]));
+}
+
+#[test]
+fn runtime_image_pin_rejects_a_same_path_replacement() {
+    let fixture = tempfile::tempdir().unwrap();
+    let path = fixture.path().join("runtime.exe");
+    std::fs::write(&path, b"original").unwrap();
+    let identity = {
+        let file = std::fs::File::open(&path).unwrap();
+        crate::fspriv::file_identity(&file).unwrap()
+    };
+    {
+        let mut sandbox = AppContainerSandbox::new("runtime-image-pin-unchanged").unwrap();
+        let mut file_identities = std::collections::HashMap::new();
+        file_identities.insert(path.clone(), identity);
+        sandbox.set_scan_identities(Default::default(), file_identities, Default::default());
+        sandbox
+            .bind_runtime_image(&path)
+            .expect("the unchanged image must remain bindable");
+    }
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, b"replacement").unwrap();
+
+    let mut sandbox = AppContainerSandbox::new("runtime-image-pin-reject").unwrap();
+    let mut file_identities = std::collections::HashMap::new();
+    file_identities.insert(path.clone(), identity);
+    sandbox.set_scan_identities(Default::default(), file_identities, Default::default());
+    let err = sandbox
+        .bind_runtime_image(&path)
+        .expect_err("the runtime image pin itself must reject a replacement");
+    assert!(
+        err.to_string().contains("object changed since discovery"),
+        "{err}"
+    );
 }
 
 #[test]

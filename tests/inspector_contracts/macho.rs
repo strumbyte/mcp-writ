@@ -340,6 +340,7 @@ fn unknown_platform_keeps_raw_value_in_output() {
         profile.analysis.syscalls.status,
         AnalysisStatus::Unsupported
     );
+    assert!(profile.syscalls.is_empty());
 
     let json = profile::format_json(&profile);
     assert!(json.contains("\"platform\":\"other\""), "{json}");
@@ -888,12 +889,27 @@ fn string_section_declarations_are_bounded() {
             name: "__cstring",
             flags: 0,
             vaddr: 0x4000 + i * 0x1000,
-            bytes: b"x\0".to_vec(),
+            bytes: format!("ENVVAR_{i:05}\0").into_bytes(),
         })
         .collect();
     let m = thin_macho64(CPU_TYPE_ARM64, 0, &sections, &[], &[], None);
     let profile = profile::analyze(&m).unwrap();
     assert_eq!(profile.analysis.strings.status, AnalysisStatus::Partial);
+    assert_eq!(profile.strings.env_vars.len(), 16_384);
+    assert!(
+        profile
+            .strings
+            .env_vars
+            .iter()
+            .any(|name| name == "ENVVAR_16383")
+    );
+    assert!(
+        !profile
+            .strings
+            .env_vars
+            .iter()
+            .any(|name| name == "ENVVAR_16384")
+    );
 }
 
 #[test]
@@ -1212,6 +1228,12 @@ fn darwin_findings_never_enter_linux_seccomp_allowlist() {
             assert!(!l.contains("mach_msg_trap"), "Mach trap in policy: {l}");
         }
     }
+    let parsed = crate::analysis_state::load_generated_policy(&policy);
+    assert!(
+        parsed.syscalls.allowed.is_empty(),
+        "Darwin names must not enter the parsed Linux allowlist: {:?}",
+        parsed.syscalls.allowed
+    );
     assert!(
         policy.contains("non-Linux syscall ABI"),
         "policy must flag the ABI mismatch:\n{policy}"
@@ -1310,6 +1332,7 @@ fn svc_at_wrapping_vaddr_does_not_panic() {
     let profile = profile::analyze(&m).unwrap();
     assert_eq!(profile.syscalls.len(), 1);
     assert_eq!(profile.syscalls[0].site.offset_in_section, 4);
+    assert_eq!(profile.syscalls[0].site.address, 0);
     assert_eq!(profile.syscalls[0].syscall_number, Some(4));
     assert_eq!(profile.syscalls[0].syscall_name.as_deref(), Some("write"));
     assert_eq!(profile.syscalls[0].resolution, Resolution::Resolved);
