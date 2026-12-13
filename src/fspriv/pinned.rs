@@ -41,6 +41,34 @@ pub fn running_as_root() -> bool {
     }
 }
 
+/// Windows owner check for filesystem validation consumers outside the
+/// crate: true only when `path` is owned by an administrator-class
+/// principal, or by the invoking user when `caller_ok` is true. Owners
+/// retain implicit control over the object's DACL even when the current
+/// DACL grants them no write rights.
+#[cfg(windows)]
+pub fn path_owner_is_trusted(path: &Path, caller_ok: bool) -> io::Result<bool> {
+    super::winsec::path_owner_is_trusted(path, caller_ok)
+}
+
+/// True when a Windows directory DACL grants an untrusted trustee write
+/// authority over the directory or entries created directly inside it.
+/// This is stricter than the ancestor replacement check: add-only rights
+/// count here because a content directory must not accept planted files.
+#[cfg(windows)]
+pub fn dir_dacl_grants_content_write(dir: &Path, caller_ok: bool) -> io::Result<bool> {
+    super::winsec::dacl_grants_content_write(dir, caller_ok)
+}
+
+/// True when a Windows file DACL grants an untrusted trustee write,
+/// delete, or protection-control authority over that file. The object
+/// DACL already includes inherited ACEs, so this is the effective child
+/// protection rather than merely the parent directory's own grant mask.
+#[cfg(windows)]
+pub fn file_dacl_grants_write(path: &Path, caller_ok: bool) -> io::Result<bool> {
+    super::winsec::dacl_grants_file_write(path, caller_ok)
+}
+
 /// The identity of the object an open `file` handle names.
 pub fn file_identity(file: &fs::File) -> io::Result<FileIdentity> {
     #[cfg(unix)]

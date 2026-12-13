@@ -29,6 +29,8 @@ pub use pinned::{
     require_parent_write_restricted, require_trusted_source_file, require_unreplaceable_ancestry,
     running_as_root,
 };
+#[cfg(windows)]
+pub use pinned::{dir_dacl_grants_content_write, file_dacl_grants_write, path_owner_is_trusted};
 pub(crate) use pinned::{path_under_share_root, replaceable_permitted_for};
 #[cfg(windows)]
 pub use tempdir::restrict_handle_owner_only;
@@ -38,8 +40,7 @@ pub use tempdir::{create_private_tempdir, restrict_owner_only};
 pub(crate) use winsec::{
     dacl_grants_file_write, dir_dacl_grants_replace_rights, handle_all_application_packages_rights,
     handle_all_application_packages_rights_by_deny_scope, handle_dacl_grants_file_write,
-    handle_owner_is_trusted, opened_at_literal_path, path_owner_is_trusted,
-    require_no_reparse_ancestors,
+    handle_owner_is_trusted, opened_at_literal_path, require_no_reparse_ancestors,
 };
 
 #[cfg(test)]

@@ -32,7 +32,7 @@ struct RootGuard(PathBuf);
 impl RootGuard {
     fn new(label: &str) -> Self {
         Self(
-            open_path_fixture::create_write_restricted_private_dir(label)
+            open_path_fixture::create_write_restricted_executable_private_dir(label)
                 .unwrap_or_else(|e| panic!("create write-restricted cache test root: {e}")),
         )
     }
@@ -162,6 +162,145 @@ fn make_writable(path: &std::path::Path) {
     }
 }
 
+/// Apply a protected DACL spelled in SDDL to a Windows fixture path.
+/// The cache-policy tests need exact trustee/right combinations that the
+/// host's inherited ACLs cannot provide portably.
+#[cfg(windows)]
+fn set_dacl_from_sddl(path: &std::path::Path, sddl: &str) {
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+    };
+    use windows::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    };
+    use windows::core::HSTRING;
+
+    let mut sd = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(&HSTRING::from(sddl), 1, &mut sd, None)
+    }
+    .unwrap_or_else(|e| panic!("SDDL '{sddl}' must parse: {e}"));
+    let mut present = windows::core::BOOL(0);
+    let mut defaulted = windows::core::BOOL(0);
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) }
+        .unwrap_or_else(|e| panic!("GetSecurityDescriptorDacl: {e}"));
+    assert!(present.as_bool(), "fixture SDDL must carry a DACL");
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let result = unsafe {
+        SetNamedSecurityInfoW(
+            &HSTRING::from(path.to_string_lossy().as_ref()),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(dacl),
+            None,
+        )
+    };
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+    }
+    result
+        .ok()
+        .unwrap_or_else(|e| panic!("SetNamedSecurityInfoW for '{}': {e}", path.display()));
+}
+
+#[test]
+fn process_lookup_lease_survives_cache_repair() {
+    const CHILD_ENV: &str = "MCP_WRIT_OPEN_PATH_LEASE_REPAIR_CHILD";
+
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let cache_root = PathBuf::from(
+            std::env::var_os(open_path_fixture::OPEN_PATH_FIXTURE_CACHE_ENV)
+                .expect("lease test cache root"),
+        );
+        let accepted = open_path_fixture::compiled_open_path_fixture_detailed()
+            .unwrap_or_else(|e| panic!("initial leased fixture lookup failed: {e}"));
+        assert_eq!(accepted.origin, OpenPathFixtureOrigin::CacheBuilt);
+        assert!(
+            !accepted.path.starts_with(&cache_root),
+            "the process-facing helper must return a process-private lease, not the cache entry: {}",
+            accepted.path.display()
+        );
+        let accepted_bytes = std::fs::read(&accepted.path).expect("read accepted lease");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_ne!(
+                std::fs::symlink_metadata(&accepted.path)
+                    .expect("leased artifact metadata")
+                    .mode()
+                    & 0o111,
+                0,
+                "the leased artifact must remain executable"
+            );
+        }
+        let probe = std::process::Command::new(&accepted.path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .expect("spawn the leased fixture executable");
+        assert!(
+            probe.status.success(),
+            "the leased fixture must exit cleanly on stdin EOF: {:?}",
+            probe.status
+        );
+
+        let manifest = cache_root.join(&accepted.fingerprint).join("identity.txt");
+        make_writable(&manifest);
+        std::fs::write(&manifest, b"corrupted fixture identity").expect("corrupt fixture identity");
+
+        let repaired = open_path_fixture::compiled_open_path_fixture_detailed()
+            .unwrap_or_else(|e| panic!("repairing leased fixture lookup failed: {e}"));
+        assert_eq!(repaired.origin, OpenPathFixtureOrigin::CacheBuilt);
+        assert!(
+            accepted.path.is_file(),
+            "cache repair must not remove the lease already accepted by this process"
+        );
+        assert_eq!(
+            std::fs::read(&accepted.path).expect("read lease after cache repair"),
+            accepted_bytes,
+            "cache repair must not replace the bytes already leased by this process"
+        );
+        return;
+    }
+
+    let parent = RootGuard::new("lease-repair-parent");
+    let cache_root = parent.path().join("cache");
+    let exe = std::env::current_exe().expect("current test binary");
+    let child = std::process::Command::new(&exe)
+        .arg("process_lookup_lease_survives_cache_repair")
+        .arg("--exact")
+        .arg("--nocapture")
+        .env(CHILD_ENV, "1")
+        .env(open_path_fixture::OPEN_PATH_FIXTURE_CACHE_ENV, &cache_root)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn lease repair child");
+    let output = ChildGuard::new(child)
+        .wait_with_output()
+        .expect("wait for lease repair child");
+    assert!(
+        output.status.success(),
+        "lease repair child failed: {}
+stdout:
+{}
+stderr:
+{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 fn process_lookup_revalidates_and_repairs_shared_fixture() {
     const CHILD_ENV: &str = "MCP_WRIT_OPEN_PATH_REVALIDATE_CHILD";
@@ -175,19 +314,31 @@ fn process_lookup_revalidates_and_repairs_shared_fixture() {
             "the isolated override cache must build the first fixture"
         );
         let original = std::fs::read(&first.path).expect("read original fixture");
-        let original_permissions = std::fs::metadata(&first.path)
-            .expect("artifact metadata before corruption")
+        let cache_root = PathBuf::from(
+            std::env::var_os(open_path_fixture::OPEN_PATH_FIXTURE_CACHE_ENV)
+                .expect("cache override root"),
+        );
+        let cache_artifact = cache_root
+            .join(&first.fingerprint)
+            .join(first.path.file_name().expect("fixture artifact name"));
+        let cache_permissions = std::fs::metadata(&cache_artifact)
+            .expect("cache artifact metadata before corruption")
             .permissions();
-        make_writable(&first.path);
+        make_writable(&cache_artifact);
         let mut corrupted = original.clone();
         corrupted[0] ^= 1;
-        std::fs::write(&first.path, &corrupted).expect("corrupt cached fixture byte");
-        std::fs::set_permissions(&first.path, original_permissions)
+        std::fs::write(&cache_artifact, &corrupted).expect("corrupt cached fixture byte");
+        std::fs::set_permissions(&cache_artifact, cache_permissions)
             .expect("restore cached fixture permissions");
 
         let second = open_path_fixture::compiled_open_path_fixture_detailed()
             .unwrap_or_else(|e| panic!("second real fixture lookup failed: {e}"));
         assert_eq!(second.path, first.path);
+        assert_eq!(
+            std::fs::read(&first.path).expect("read the accepted fixture lease"),
+            original,
+            "repairing the cache must not replace the already accepted image"
+        );
         assert_eq!(
             second.origin,
             OpenPathFixtureOrigin::CacheBuilt,
@@ -245,11 +396,11 @@ fn process_lookup_reuses_retained_staging_without_compiling_again() {
         assert_eq!(hit.origin, OpenPathFixtureOrigin::CacheHit);
         assert_eq!(hit.path, first.path);
 
-        let final_dir = first
-            .path
-            .parent()
-            .expect("cache artifact parent")
-            .to_path_buf();
+        let final_dir = PathBuf::from(
+            std::env::var_os(open_path_fixture::OPEN_PATH_FIXTURE_CACHE_ENV)
+                .expect("cache override root"),
+        )
+        .join(&first.fingerprint);
         let preserved = final_dir
             .parent()
             .expect("cache root")
@@ -436,6 +587,374 @@ fn process_lookup_reuses_and_cleans_valid_private_fallback() {
         !path.exists(),
         "process exit must clean the retained private fallback artifact"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn invalid_retained_private_fixture_is_not_returned() {
+    const CHILD_ENV: &str = "MCP_WRIT_OPEN_PATH_INVALID_PRIVATE_CHILD";
+
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let first = open_path_fixture::compiled_open_path_fixture_detailed()
+            .unwrap_or_else(|e| panic!("first private fixture lookup failed: {e}"));
+        assert_eq!(first.origin, OpenPathFixtureOrigin::PrivateFallback);
+        let private_parent = PathBuf::from(std::env::var_os("TMPDIR").expect("private parent"));
+        set_unix_mode(&private_parent, 0o770);
+
+        let err = open_path_fixture::compiled_open_path_fixture_detailed().expect_err(
+            "a retained fixture under a newly group-writable ancestor must not be returned",
+        );
+        assert!(
+            first.path.is_file(),
+            "the first fixture owner must remain live while the rejection is checked: {err}"
+        );
+        return;
+    }
+
+    let root = RootGuard::new("invalid-private-cache");
+    let rejected_cache_root = root.path().join("cache-root-is-a-file");
+    std::fs::write(&rejected_cache_root, b"not a directory").expect("write rejected cache root");
+    let private_parent = root.path().join("private-parent");
+    std::fs::create_dir(&private_parent).expect("create private parent");
+    let exe = std::env::current_exe().expect("current test binary");
+    let child = std::process::Command::new(&exe)
+        .arg("invalid_retained_private_fixture_is_not_returned")
+        .arg("--exact")
+        .arg("--nocapture")
+        .env(CHILD_ENV, "1")
+        .env(
+            open_path_fixture::OPEN_PATH_FIXTURE_CACHE_ENV,
+            &rejected_cache_root,
+        )
+        .env("USERPROFILE", "not-absolute")
+        .env("HOME", "not-absolute")
+        .env("XDG_CACHE_HOME", "not-absolute")
+        .env("TMPDIR", &private_parent)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn invalid retained-fixture child");
+    let output = ChildGuard::new(child)
+        .wait_with_output()
+        .expect("wait for invalid retained-fixture child");
+    assert!(
+        output.status.success(),
+        "invalid retained-fixture child failed: {}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn add_only_write_cache_root_is_rejected() {
+    let parent = RootGuard::new("cache-root-add-only");
+    let cache = parent.path().join("cache");
+    std::fs::create_dir(&cache).expect("create cache root fixture");
+    // 0x2 is FILE_WRITE_DATA, the object-mask bit that means
+    // FILE_ADD_FILE on a directory. The trustee cannot replace the root
+    // or its entries, but it can plant a file inside a cache entry unless
+    // the cache uses a content-write DACL rather than the ancestor-only
+    // replacement check.
+    set_dacl_from_sddl(&cache, "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;0x2;;;WD)");
+    let err = ensure_open_path_fixture_at_root_with_test_artifact(
+        &cache,
+        &test_identity(),
+        artifact_bytes(),
+    )
+    .expect_err("a cache root with an add-only Everyone grant must be rejected");
+    assert!(
+        matches!(
+            err,
+            open_path_fixture::OpenPathFixtureError::CacheUnavailable(_)
+        ),
+        "add-only access must be a cache-availability rejection: {err}"
+    );
+    assert!(
+        err.to_string().contains("grants write access"),
+        "the rejection must identify the write grant: {err}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn cached_child_file_write_grant_is_rejected_even_with_replaceable_opt_out() {
+    const CHILD_ENV: &str = "MCP_WRIT_OPEN_PATH_CHILD_DACL_TEST";
+    const ROOT_ENV: &str = "MCP_WRIT_OPEN_PATH_CHILD_DACL_ROOT";
+
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let root = PathBuf::from(std::env::var_os(ROOT_ENV).expect("child DACL test root"));
+        let identity = test_identity();
+        let first = ensure_with_test_artifact(&root, &identity);
+        assert_eq!(first.origin, OpenPathFixtureOrigin::CacheBuilt);
+        set_dacl_from_sddl(&first.path, "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;0x2;;;WD)");
+        std::fs::read(&first.path)
+            .expect("the owner-retained test DACL must still allow reading the artifact");
+        let second = ensure_with_test_artifact(&root, &identity);
+        assert_eq!(
+            second.origin,
+            OpenPathFixtureOrigin::CacheBuilt,
+            "a cached child file granting Everyone write access must be rejected and repaired"
+        );
+        return;
+    }
+
+    let root = RootGuard::new("cache-child-file-acl");
+    let exe = std::env::current_exe().expect("current test binary");
+    let child = std::process::Command::new(&exe)
+        .arg("cached_child_file_write_grant_is_rejected_even_with_replaceable_opt_out")
+        .arg("--exact")
+        .arg("--nocapture")
+        .env(CHILD_ENV, "1")
+        .env(ROOT_ENV, root.path())
+        .env("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn child-file DACL test child");
+    let output = ChildGuard::new(child)
+        .wait_with_output()
+        .expect("wait for child-file DACL test child");
+    assert!(
+        output.status.success(),
+        "child-file DACL test child failed: {}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn cleanup_preserves_readonly_attribute_on_hardlinked_artifact() {
+    let root = RootGuard::new("hardlink-cleanup-cache");
+    let identity = test_identity();
+    let first = ensure_with_test_artifact(root.path(), &identity);
+    assert_eq!(first.origin, OpenPathFixtureOrigin::CacheBuilt);
+    let hardlink = root.path().join("hardlinked-fixture-artifact");
+    std::fs::hard_link(&first.path, &hardlink).expect("hard-link cached artifact");
+    assert!(
+        std::fs::metadata(&hardlink)
+            .expect("hardlink metadata before repair")
+            .permissions()
+            .readonly(),
+        "the test artifact must begin read-only"
+    );
+
+    let entry_dir = first.path.parent().expect("cache entry directory");
+    let manifest = entry_dir.join("identity.txt");
+    make_writable(&manifest);
+    std::fs::write(&manifest, b"corrupted fixture identity").expect("corrupt fixture identity");
+    let second = ensure_with_test_artifact(root.path(), &identity);
+    assert_eq!(
+        second.origin,
+        OpenPathFixtureOrigin::CacheBuilt,
+        "the rejected cache entry must be repaired while the hard-linked artifact exists"
+    );
+    assert!(
+        std::fs::metadata(&hardlink)
+            .expect("hardlink metadata after repair")
+            .permissions()
+            .readonly(),
+        "cleanup must not clear the read-only attribute shared with the external hardlink"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_deployment_target_changes_the_fixture_identity() {
+    const CHILD_ENV: &str = "MCP_WRIT_OPEN_PATH_MACOS_TARGET_CHILD";
+    const RESULT_ENV: &str = "MCP_WRIT_OPEN_PATH_MACOS_TARGET_RESULT";
+
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let result = std::env::var_os(RESULT_ENV).expect("macOS identity result path");
+        std::fs::write(result, test_identity().fingerprint()).expect("write macOS identity");
+        return;
+    }
+
+    let root = RootGuard::new("macos-deployment-identity");
+    let exe = std::env::current_exe().expect("current test binary");
+    let fingerprint_with_env = |value: Option<&str>, label: &str| {
+        let result = root.path().join(format!("identity-{label}"));
+        let mut command = std::process::Command::new(&exe);
+        command
+            .arg("macos_deployment_target_changes_the_fixture_identity")
+            .arg("--exact")
+            .arg("--nocapture")
+            .env(CHILD_ENV, "1")
+            .env(RESULT_ENV, &result)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        match value {
+            Some(value) => command.env("MACOSX_DEPLOYMENT_TARGET", value),
+            None => command.env_remove("MACOSX_DEPLOYMENT_TARGET"),
+        };
+        let output = ChildGuard::new(
+            command
+                .spawn()
+                .expect("spawn macOS deployment identity child"),
+        )
+        .wait_with_output()
+        .expect("wait for macOS deployment identity child");
+        assert!(
+            output.status.success(),
+            "macOS deployment identity child failed: {}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        std::fs::read_to_string(result).expect("read macOS identity fingerprint")
+    };
+
+    let unset = fingerprint_with_env(None, "unset");
+    let twelve = fingerprint_with_env(Some("12.0"), "twelve");
+    let thirteen = fingerprint_with_env(Some("13.0"), "thirteen");
+    assert_ne!(unset, twelve);
+    assert_ne!(twelve, thirteen);
+}
+
+#[test]
+fn parallel_private_fallback_lookup_returns_one_live_fixture() {
+    const CHILD_ENV: &str = "MCP_WRIT_OPEN_PATH_PARALLEL_PRIVATE_CHILD";
+
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let mut results = Vec::new();
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                handles.push(scope.spawn(|| {
+                    open_path_fixture::compiled_open_path_fixture_detailed()
+                        .map(|fixture| fixture.path)
+                }));
+            }
+            for handle in handles {
+                results.push(
+                    handle
+                        .join()
+                        .expect("parallel private fixture lookup thread")
+                        .unwrap_or_else(|e| panic!("parallel private fixture lookup failed: {e}")),
+                );
+            }
+        });
+        assert_eq!(results.len(), 8);
+        assert!(
+            results.iter().all(|path| path == &results[0]),
+            "all parallel private fallback lookups must return the retained live artifact: {results:?}"
+        );
+        assert!(
+            results[0].is_file(),
+            "the retained private fallback artifact must still exist"
+        );
+        return;
+    }
+
+    let root = RootGuard::new("parallel-private-cache");
+    let rejected_cache_root = root.path().join("cache-root-is-a-file");
+    std::fs::write(&rejected_cache_root, b"not a directory").expect("write rejected cache root");
+    let private_parent = root.path().join("private-parent");
+    std::fs::create_dir(&private_parent).expect("create private parent");
+    let exe = std::env::current_exe().expect("current test binary");
+    let child = std::process::Command::new(&exe)
+        .arg("parallel_private_fallback_lookup_returns_one_live_fixture")
+        .arg("--exact")
+        .arg("--nocapture")
+        .env(CHILD_ENV, "1")
+        .env(
+            open_path_fixture::OPEN_PATH_FIXTURE_CACHE_ENV,
+            &rejected_cache_root,
+        )
+        .env("LOCALAPPDATA", "not-absolute")
+        .env("USERPROFILE", "not-absolute")
+        .env("HOME", "not-absolute")
+        .env("XDG_CACHE_HOME", "not-absolute")
+        .env("TMP", &private_parent)
+        .env("TEMP", &private_parent)
+        .env("TMPDIR", &private_parent)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn parallel private fallback child");
+    let output = ChildGuard::new(child)
+        .wait_with_output()
+        .expect("wait for parallel private fallback child");
+    assert!(
+        output.status.success(),
+        "parallel private fallback child failed: {}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn umask_002_created_cache_dirs_remain_owner_private() {
+    const CHILD_ENV: &str = "MCP_WRIT_OPEN_PATH_UMASK_CHILD";
+    const ROOT_ENV: &str = "MCP_WRIT_OPEN_PATH_UMASK_ROOT";
+
+    if std::env::var_os(CHILD_ENV).is_some() {
+        // The regression is specific to process-wide umask state, so it is
+        // confined to this single-test child process.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            libc::umask(0o002);
+        }
+        let root = PathBuf::from(std::env::var_os(ROOT_ENV).expect("umask cache root path"));
+        let fixture = ensure_with_test_artifact(&root, &test_identity());
+        assert_eq!(fixture.origin, OpenPathFixtureOrigin::CacheBuilt);
+        let entry_dir = fixture.path.parent().expect("cache entry directory");
+        use std::os::unix::fs::MetadataExt;
+        for dir in [root.as_path(), entry_dir] {
+            assert_eq!(
+                std::fs::symlink_metadata(dir)
+                    .unwrap_or_else(|e| panic!("stat {}: {e}", dir.display()))
+                    .mode()
+                    & 0o777,
+                0o700,
+                "{} must be owner-private even under umask 002",
+                dir.display()
+            );
+        }
+        return;
+    }
+
+    let parent = RootGuard::new("umask-cache-parent");
+    let missing_parent = parent.path().join("missing-parent");
+    let cache = missing_parent.join("cache");
+    let exe = std::env::current_exe().expect("current test binary");
+    let child = std::process::Command::new(&exe)
+        .arg("umask_002_created_cache_dirs_remain_owner_private")
+        .arg("--exact")
+        .arg("--nocapture")
+        .env(CHILD_ENV, "1")
+        .env(ROOT_ENV, &cache)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn umask cache child");
+    let output = ChildGuard::new(child)
+        .wait_with_output()
+        .expect("wait for umask cache child");
+    assert!(
+        output.status.success(),
+        "umask cache child failed: {}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    use std::os::unix::fs::MetadataExt;
+    for dir in [&missing_parent, &cache] {
+        assert_eq!(
+            std::fs::symlink_metadata(dir)
+                .unwrap_or_else(|e| panic!("stat {}: {e}", dir.display()))
+                .mode()
+                & 0o777,
+            0o700,
+            "{} must be created owner-private",
+            dir.display()
+        );
+    }
 }
 
 #[test]
@@ -1030,6 +1549,58 @@ fn non_sticky_group_writable_cache_ancestor_is_rejected() {
     assert_eq!(unix_mode(&shared), 0o770);
 }
 
+#[cfg(windows)]
+#[test]
+fn rejected_missing_cache_suffix_is_not_created() {
+    let parent = RootGuard::new("cache-precreation-ancestor");
+    let shared = parent.path().join("shared");
+    std::fs::create_dir(&shared).expect("create shared ancestor");
+    // DELETE on a directory is replacement authority over its entries, so
+    // the missing cache suffix must be rejected before anything is created.
+    set_dacl_from_sddl(&shared, "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;0x10000;;;WD)");
+    let root = shared.join("missing").join("cache");
+
+    let err = ensure_open_path_fixture_at_root_with_test_artifact(
+        &root,
+        &test_identity(),
+        artifact_bytes(),
+    )
+    .expect_err("an unsafe existing ancestor must reject the missing cache root");
+    assert!(matches!(
+        err,
+        open_path_fixture::OpenPathFixtureError::CacheUnavailable(_)
+    ));
+    assert!(
+        std::fs::symlink_metadata(shared.join("missing")).is_err(),
+        "the rejected override must not leave newly created directories behind"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rejected_missing_cache_suffix_is_not_created() {
+    let parent = RootGuard::new("cache-precreation-ancestor");
+    let shared = parent.path().join("shared");
+    std::fs::create_dir(&shared).expect("create shared ancestor");
+    set_unix_mode(&shared, 0o770);
+    let root = shared.join("missing").join("cache");
+
+    let err = ensure_open_path_fixture_at_root_with_test_artifact(
+        &root,
+        &test_identity(),
+        artifact_bytes(),
+    )
+    .expect_err("an unsafe existing ancestor must reject the missing cache root");
+    assert!(matches!(
+        err,
+        open_path_fixture::OpenPathFixtureError::CacheUnavailable(_)
+    ));
+    assert!(
+        std::fs::symlink_metadata(shared.join("missing")).is_err(),
+        "the rejected override must not leave newly created directories behind"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn unpublished_staging_fallback_is_removed_with_the_fixture() {
@@ -1158,6 +1729,43 @@ fn private_fallback_skips_noexec_parent_and_uses_later_parent() {
     assert!(
         !path.exists(),
         "process exit must clean the fallback built in the later parent"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn rejected_missing_cache_suffix_on_noexec_is_not_created() {
+    if !run_lock_is_noexec() {
+        eprintln!("skipping noexec precreation leg: /run/lock is not a noexec mount");
+        return;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system time")
+        .as_nanos();
+    let missing = PathBuf::from("/run/lock").join(format!(
+        "mcp-writ-open-path-noexec-missing-{}-{nanos}",
+        std::process::id()
+    ));
+    let root_path = missing.join("cache");
+
+    let err = ensure_open_path_fixture_at_root_with_test_artifact(
+        &root_path,
+        &test_identity(),
+        artifact_bytes(),
+    )
+    .expect_err("a missing cache suffix on noexec storage must be rejected");
+    assert!(matches!(
+        err,
+        open_path_fixture::OpenPathFixtureError::CacheUnavailable(_)
+    ));
+    assert!(
+        err.to_string().contains("noexec"),
+        "the precreation rejection must identify the noexec mount: {err}"
+    );
+    assert!(
+        std::fs::symlink_metadata(&missing).is_err(),
+        "the rejected noexec override must not leave newly created directories behind"
     );
 }
 

@@ -828,6 +828,43 @@ pub(crate) fn dir_dacl_grants_replace_rights(dir: &Path, caller_ok: bool) -> io:
     dacl_grants_replace_rights(dir, caller_ok)
 }
 
+/// The rights mask [`dacl_grants_content_write`] checks on a
+/// directory: unlike [`dir_replace_rights`], this is for directories whose
+/// *contents* must stay operator-controlled, so add-only rights count as
+/// write access too. FILE_WRITE_DATA/FILE_APPEND_DATA are the object-mask
+/// aliases for FILE_ADD_FILE/FILE_ADD_SUBDIRECTORY on directories;
+/// attribute/EA writes, delete/delete-child, ACL control, and the generic
+/// write masks are included as write authority over the directory.
+#[cfg(windows)]
+pub(crate) fn dir_content_write_rights() -> u32 {
+    use windows::Win32::Foundation::{GENERIC_ALL, GENERIC_WRITE};
+    use windows::Win32::Storage::FileSystem::{
+        DELETE, FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
+        FILE_WRITE_EA, WRITE_DAC, WRITE_OWNER,
+    };
+
+    DELETE.0
+        | FILE_WRITE_DATA.0
+        | FILE_APPEND_DATA.0
+        | FILE_WRITE_EA.0
+        | FILE_WRITE_ATTRIBUTES.0
+        | FILE_DELETE_CHILD.0
+        | WRITE_DAC.0
+        | WRITE_OWNER.0
+        | GENERIC_WRITE.0
+        | GENERIC_ALL.0
+}
+
+/// True when `dir`'s DACL hands an untrusted trustee any write authority
+/// over the directory or the entries created directly in it. This is
+/// deliberately stricter than [`dir_dacl_grants_replace_rights`], which is
+/// only the ancestor replacement gate: a content-addressed cache entry
+/// must reject add-only grants as well as replacement rights.
+#[cfg(windows)]
+pub(crate) fn dacl_grants_content_write(dir: &Path, caller_ok: bool) -> io::Result<bool> {
+    dacl_grants_untrusted(dir, dir_content_write_rights(), caller_ok)
+}
+
 /// The rights mask [`dacl_grants_file_write`] and its handle variant
 /// check: an untrusted trustee holding any of these on an *executable*
 /// can rewrite or replace the image itself — FILE_WRITE_DATA/APPEND

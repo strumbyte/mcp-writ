@@ -220,12 +220,15 @@ modules measure the raw substrate contract.
 
 The `open_path_server` rustc fixture is shared across integration-test
 binaries through a content-addressed, per-user cache. The cache key covers
-the fixture source, the exact `rustc -vV` output and host triple, and the
-`-O` compile flags. Entries are built in a private staging directory,
+the fixture source, the exact `rustc -vV` output and host triple, the
+`-O` compile flags, and the captured `MACOSX_DEPLOYMENT_TARGET` state on
+macOS. Entries are built in a private staging directory,
 validated, made read-only, and published by directory rename under a
 cross-process file lock; partial or corrupted entries are never executed.
-Consumers that apply OS-sandbox ACLs or tamper with the image copy the
-shared artifact first.
+The process-facing helper copies a validated entry into a process-private
+lease before returning its path, so cache repair cannot remove an image a
+test has already accepted. Consumers that apply OS-sandbox ACLs or tamper
+with the image copy that leased artifact first.
 
 When `MCP_WRIT_OPEN_PATH_FIXTURE_CACHE` is unset, the helper uses the
 OS per-user cache (`%LOCALAPPDATA%\mcp-writ\open-path-fixture`,
@@ -239,8 +242,16 @@ content-addressed entry in the selected directory before continuing. Remove
 that directory only after every test binary has exited:
 
 ```powershell
-$env:MCP_WRIT_OPEN_PATH_FIXTURE_CACHE = "$env:LOCALAPPDATA\mcp-writ-rf-cache"
+$cache = Join-Path $env:LOCALAPPDATA ("mcp-writ-rf-cache-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $cache | Out-Null
+$env:MCP_WRIT_OPEN_PATH_FIXTURE_CACHE = $cache
 cargo test --locked --test open_path_fixture_cache prebuilds_shared_open_path_fixture -- --exact --nocapture
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$published = Get-ChildItem -LiteralPath $cache -Directory |
+    Where-Object { $_.Name -match '^[0-9a-f]{64}$' }
+if (-not $published) { throw "prebuild did not publish a content-addressed entry in $cache" }
+# Run the remaining test binaries before cleanup. After every test binary has exited:
+# Remove-Item -LiteralPath $cache -Recurse -Force
 ```
 
 The helper keeps the cache directory owner-controlled and non-shared-writable,

@@ -4,8 +4,8 @@ use super::*;
 
 #[cfg(windows)]
 use super::winsec::{
-    SdGuard, dacl_grants_replace_rights, dacl_has_untrusted_grant, dir_replace_rights,
-    file_write_rights, handle_all_application_packages_rights,
+    SdGuard, dacl_grants_replace_rights, dacl_has_untrusted_grant, dir_content_write_rights,
+    dir_replace_rights, file_write_rights, handle_all_application_packages_rights,
     handle_all_application_packages_rights_by_deny_scope, on_disk_entry_name, process_user_sid,
 };
 #[cfg(unix)]
@@ -1076,6 +1076,56 @@ fn dacl_trustee_matrix_flags_named_principals() {
         "D:(A;;FA;;;BA)(A;;FA;;;SY)(A;;GW;;;BG)",
         file_rights,
         false
+    ));
+}
+
+/// Content directories are stricter than replacement-only ancestors:
+/// add-file/add-subdirectory bits count as untrusted write access even
+/// though they cannot retarget an existing component. Inherit-only ACEs
+/// still do not apply to the directory itself, and read-only or trusted
+/// grants remain acceptable.
+#[cfg(windows)]
+#[test]
+fn dir_content_write_rights_include_add_only_grants() {
+    let content_rights = dir_content_write_rights();
+    // FILE_ADD_FILE/FILE_WRITE_DATA, FILE_ADD_SUBDIRECTORY/FILE_APPEND_DATA,
+    // and FILE_DELETE_CHILD respectively.
+    for mask in ["0x2", "0x4", "0x40"] {
+        let sddl = format!("D:(A;;{mask};;;BG)");
+        assert!(
+            sddl_untrusted_grant(&sddl, content_rights, true),
+            "{mask} must count as content write access"
+        );
+    }
+    // FILE_WRITE_ATTRIBUTES can alter the directory object itself.
+    assert!(sddl_untrusted_grant(
+        "D:(A;;0x100;;;BG)",
+        content_rights,
+        true
+    ));
+    // The narrower replacement mask intentionally does not flag add-only
+    // access: content-write validation is a separate, stricter contract.
+    assert!(!sddl_untrusted_grant(
+        "D:(A;;0x2;;;BG)",
+        dir_replace_rights(),
+        true
+    ));
+    // Inherit-only ACEs do not grant rights on this directory object.
+    assert!(!sddl_untrusted_grant(
+        "D:(A;OICIIO;0x2;;;BG)",
+        content_rights,
+        true
+    ));
+    // Read-only and trusted-principal grants are not write exposure.
+    assert!(!sddl_untrusted_grant(
+        "D:(A;;GR;;;BG)",
+        content_rights,
+        true
+    ));
+    assert!(!sddl_untrusted_grant(
+        "D:(A;;0x2;;;SY)",
+        content_rights,
+        true
     ));
 }
 

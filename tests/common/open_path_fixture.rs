@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 pub const OPEN_PATH_FIXTURE_CACHE_ENV: &str = "MCP_WRIT_OPEN_PATH_FIXTURE_CACHE";
 
-const SCHEMA: &str = "mcp-writ-open-path-fixture-v1";
+const SCHEMA: &str = "mcp-writ-open-path-fixture-v2";
 const FIXTURE_FLAGS: &str = "-O";
 const ARTIFACT_BASENAME: &str = "open_path_server";
 static UNIQUE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -30,6 +30,8 @@ pub struct OpenPathFixtureIdentity {
     rustc_vv: Vec<u8>,
     target: String,
     flags: String,
+    #[cfg(target_os = "macos")]
+    macos_deployment_target: Option<std::ffi::OsString>,
     fingerprint: String,
 }
 
@@ -115,14 +117,37 @@ fn len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
     hasher.update(bytes);
 }
 
-fn fingerprint_for(source_sha256: &str, rustc_vv: &[u8], target: &str, flags: &str) -> String {
+fn fingerprint_for(
+    source_sha256: &str,
+    rustc_vv: &[u8],
+    target: &str,
+    flags: &str,
+    deployment_target_key: Option<&[u8]>,
+) -> String {
     let mut hasher = Sha256::new();
     len_prefixed(&mut hasher, SCHEMA.as_bytes());
     len_prefixed(&mut hasher, source_sha256.as_bytes());
     len_prefixed(&mut hasher, rustc_vv);
     len_prefixed(&mut hasher, target.as_bytes());
     len_prefixed(&mut hasher, flags.as_bytes());
+    if let Some(key) = deployment_target_key {
+        len_prefixed(&mut hasher, key);
+    }
     hex(&hasher.finalize())
+}
+
+#[cfg(target_os = "macos")]
+fn macos_deployment_target_key(value: Option<&std::ffi::OsString>) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+
+    match value {
+        Some(value) => {
+            let mut key = b"set\0".to_vec();
+            key.extend_from_slice(value.as_os_str().as_bytes());
+            key
+        }
+        None => b"unset".to_vec(),
+    }
 }
 
 fn identity_from_parts(
@@ -132,13 +157,29 @@ fn identity_from_parts(
     flags: &str,
 ) -> OpenPathFixtureIdentity {
     let source_sha256 = sha256_bytes(source_bytes);
-    let fingerprint = fingerprint_for(&source_sha256, &rustc_vv, &target, flags);
+    #[cfg(target_os = "macos")]
+    let macos_deployment_target = std::env::var_os("MACOSX_DEPLOYMENT_TARGET");
+    #[cfg(target_os = "macos")]
+    let deployment_target_key = Some(macos_deployment_target_key(
+        macos_deployment_target.as_ref(),
+    ));
+    #[cfg(not(target_os = "macos"))]
+    let deployment_target_key: Option<Vec<u8>> = None;
+    let fingerprint = fingerprint_for(
+        &source_sha256,
+        &rustc_vv,
+        &target,
+        flags,
+        deployment_target_key.as_deref(),
+    );
     OpenPathFixtureIdentity {
         source_sha256,
         source_bytes: source_bytes.to_vec(),
         rustc_vv,
         target,
         flags: flags.to_owned(),
+        #[cfg(target_os = "macos")]
+        macos_deployment_target,
         fingerprint,
     }
 }
@@ -285,24 +326,60 @@ fn validate_private_dir(path: &Path) -> Result<(), String> {
         }
     }
     #[cfg(windows)]
-    if mcp_writ::fspriv::dir_shared_writable(path)
-        .map_err(|e| format!("inspect fixture directory ACL {}: {e}", path.display()))?
     {
-        return Err(format!(
-            "fixture directory {} grants a non-owner write principal",
-            path.display()
-        ));
+        if !mcp_writ::fspriv::path_owner_is_trusted(path, true)
+            .map_err(|e| format!("inspect fixture directory owner {}: {e}", path.display()))?
+        {
+            return Err(format!(
+                "fixture directory {} is owned by an untrusted principal",
+                path.display()
+            ));
+        }
+        if mcp_writ::fspriv::dir_dacl_grants_content_write(path, true)
+            .map_err(|e| format!("inspect fixture directory ACL {}: {e}", path.display()))?
+        {
+            return Err(format!(
+                "fixture directory {} grants write access to an untrusted principal",
+                path.display()
+            ));
+        }
     }
     Ok(())
 }
 
 fn validate_write_restricted_ancestry(path: &Path) -> Result<(), String> {
-    mcp_writ::fspriv::require_parent_write_restricted(&path.join("probe")).map_err(|e| {
+    let probe = path.join("probe");
+    mcp_writ::fspriv::require_parent_write_restricted(&probe).map_err(|e| {
         format!(
             "fixture directory {} does not have write-restricted ancestry: {e}",
             path.display()
         )
-    })
+    })?;
+    #[cfg(windows)]
+    for anc in probe.ancestors().skip(1) {
+        match fs::symlink_metadata(anc) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(format!(
+                    "inspect fixture directory ancestor {}: {e}",
+                    anc.display()
+                ));
+            }
+        }
+        if !mcp_writ::fspriv::path_owner_is_trusted(anc, true).map_err(|e| {
+            format!(
+                "inspect fixture directory ancestor owner {}: {e}",
+                anc.display()
+            )
+        })? {
+            return Err(format!(
+                "fixture directory ancestor {} is owned by an untrusted principal",
+                anc.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_or_restrict_private_dir(path: &Path) -> Result<(), String> {
@@ -345,6 +422,112 @@ fn validate_executable_mount(_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn create_owner_private_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(not(unix))]
+    let builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)?;
+    if let Err(e) = mcp_writ::fspriv::restrict_owner_only(path) {
+        let _ = fs::remove_dir(path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn nearest_existing_ancestor(path: &Path) -> Result<PathBuf, String> {
+    let mut cursor = path.to_path_buf();
+    loop {
+        match fs::symlink_metadata(&cursor) {
+            Ok(_) => {
+                let canonical = cursor.canonicalize().map_err(|e| {
+                    format!(
+                        "canonicalize existing fixture cache ancestor {}: {e}",
+                        cursor.display()
+                    )
+                })?;
+                return Ok(plain_spelling(&canonical));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let Some(parent) = cursor.parent().map(Path::to_path_buf) else {
+                    return Err(format!(
+                        "fixture cache path {} has no existing ancestor",
+                        path.display()
+                    ));
+                };
+                if parent == cursor {
+                    return Err(format!(
+                        "fixture cache path {} has no existing ancestor",
+                        path.display()
+                    ));
+                }
+                cursor = parent;
+            }
+            Err(e) => {
+                return Err(format!(
+                    "inspect fixture cache ancestor {} before create: {e}",
+                    cursor.display()
+                ));
+            }
+        }
+    }
+}
+
+fn validate_precreation_ancestry(path: &Path) -> Result<(), String> {
+    validate_write_restricted_ancestry(path).map_err(|e| {
+        format!(
+            "spelled fixture cache ancestry is unsafe before creating {}: {e}",
+            path.display()
+        )
+    })?;
+    let existing = nearest_existing_ancestor(path)?;
+    validate_write_restricted_ancestry(&existing).map_err(|e| {
+        format!(
+            "existing fixture cache ancestor {} is unsafe before creating {}: {e}",
+            existing.display(),
+            path.display()
+        )
+    })?;
+    validate_executable_mount(&existing).map_err(|e| {
+        format!(
+            "existing fixture cache ancestor {} is not executable storage before creating {}: {e}",
+            existing.display(),
+            path.display()
+        )
+    })
+}
+
+fn create_dir_all_owner_private(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "inspect fixture cache directory {} before create: {e}",
+                path.display()
+            ));
+        }
+    }
+    if let Some(parent) = path.parent()
+        && parent != path
+    {
+        create_dir_all_owner_private(parent)?;
+    }
+    match create_owner_private_dir(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(format!(
+            "create private fixture cache directory {}: {e}",
+            path.display()
+        )),
+    }
+}
+
 fn prepare_cache_root(candidate: &Path) -> Result<PathBuf, String> {
     if !candidate.is_absolute() {
         return Err(format!(
@@ -352,8 +535,8 @@ fn prepare_cache_root(candidate: &Path) -> Result<PathBuf, String> {
             candidate.display()
         ));
     }
-    fs::create_dir_all(candidate)
-        .map_err(|e| format!("create fixture cache root {}: {e}", candidate.display()))?;
+    validate_precreation_ancestry(candidate)?;
+    create_dir_all_owner_private(candidate)?;
     let initial = fs::symlink_metadata(candidate)
         .map_err(|e| format!("stat fixture cache root {}: {e}", candidate.display()))?;
     if initial.file_type().is_symlink() || metadata_is_reparse(&initial) {
@@ -422,7 +605,7 @@ fn create_private_child(parent: &Path, label: &str) -> Result<PathBuf, String> {
     let mut last_err = String::new();
     for _ in 0..16 {
         let dir = parent.join(format!("mcp-writ-open-path-{}", unique_suffix(label)));
-        match fs::create_dir(&dir) {
+        match create_owner_private_dir(&dir) {
             Ok(()) => return Ok(dir),
             Err(e) => last_err = e.to_string(),
         }
@@ -477,14 +660,25 @@ pub fn create_write_restricted_executable_private_dir(label: &str) -> Result<Pat
     create_write_restricted_private_dir_with_options(label, true)
 }
 
-fn compile_fixture(out: &Path, src: &Path) -> Result<(), String> {
-    let output = Command::new("rustc")
-        .arg(FIXTURE_FLAGS)
-        .arg("-o")
-        .arg(out)
-        .arg(src)
-        .output()
-        .map_err(|e| format!("spawn rustc: {e}"))?;
+fn compile_fixture(
+    out: &Path,
+    src: &Path,
+    identity: &OpenPathFixtureIdentity,
+) -> Result<(), String> {
+    #[cfg(not(target_os = "macos"))]
+    let _ = identity;
+    let mut command = Command::new("rustc");
+    command.arg(FIXTURE_FLAGS).arg("-o").arg(out).arg(src);
+    #[cfg(target_os = "macos")]
+    match &identity.macos_deployment_target {
+        Some(target) => {
+            command.env("MACOSX_DEPLOYMENT_TARGET", target);
+        }
+        None => {
+            command.env_remove("MACOSX_DEPLOYMENT_TARGET");
+        }
+    }
+    let output = command.output().map_err(|e| format!("spawn rustc: {e}"))?;
     if output.status.success() && out.is_file() {
         return Ok(());
     }
@@ -561,8 +755,26 @@ fn validate_output_files_readonly(dir: &Path) -> Result<(), String> {
             }
         }
         #[cfg(windows)]
-        if !meta.permissions().readonly() {
-            return Err(format!("cached output {} is not readonly", path.display()));
+        {
+            if !meta.permissions().readonly() {
+                return Err(format!("cached output {} is not readonly", path.display()));
+            }
+            if !mcp_writ::fspriv::path_owner_is_trusted(&path, true)
+                .map_err(|e| format!("inspect cached output owner {}: {e}", path.display()))?
+            {
+                return Err(format!(
+                    "cached output {} is owned by an untrusted principal",
+                    path.display()
+                ));
+            }
+            if mcp_writ::fspriv::file_dacl_grants_write(&path, true)
+                .map_err(|e| format!("inspect cached output ACL {}: {e}", path.display()))?
+            {
+                return Err(format!(
+                    "cached output {} grants write access to an untrusted principal",
+                    path.display()
+                ));
+            }
         }
     }
     Ok(())
@@ -620,10 +832,28 @@ fn validate_artifact_file(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn macos_deployment_target_manifest_value(identity: &OpenPathFixtureIdentity) -> String {
+    use std::os::unix::ffi::OsStrExt;
+
+    match &identity.macos_deployment_target {
+        Some(target) => format!("hex:{}", hex(target.as_os_str().as_bytes())),
+        None => "unset".to_owned(),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_deployment_target_manifest_value(_identity: &OpenPathFixtureIdentity) -> String {
+    "not-applicable".to_owned()
+}
+
 fn manifest_text(identity: &OpenPathFixtureIdentity, artifact_hash: &str, len: u64) -> String {
     format!(
-        "schema={SCHEMA}\nsource_sha256=sha256:{}\ntarget={}\nflags={}\nartifact_sha256=sha256:{artifact_hash}\nartifact_len={len}\n",
-        identity.source_sha256, identity.target, identity.flags
+        "schema={SCHEMA}\nsource_sha256=sha256:{}\ntarget={}\nflags={}\nmacos_deployment_target={}\nartifact_sha256=sha256:{artifact_hash}\nartifact_len={len}\n",
+        identity.source_sha256,
+        identity.target,
+        identity.flags,
+        macos_deployment_target_manifest_value(identity)
     )
 }
 
@@ -654,19 +884,26 @@ fn manifest_artifact_pin(
     let text = String::from_utf8(read_plain_file(&dir.join("identity.txt"))?)
         .map_err(|_| "fixture identity is not UTF-8".to_owned())?;
     let lines: Vec<&str> = text.lines().collect();
-    if lines.len() != 6
+    if lines.len() != 7
         || lines[0] != format!("schema={SCHEMA}")
         || lines[1] != format!("source_sha256=sha256:{}", identity.source_sha256)
         || lines[2] != format!("target={}", identity.target)
         || lines[3] != format!("flags={}", identity.flags)
+        || lines[4]
+            != format!(
+                "macos_deployment_target={}",
+                macos_deployment_target_manifest_value(identity)
+            )
     {
-        return Err("fixture identity does not match source/toolchain/flags".to_owned());
+        return Err(
+            "fixture identity does not match source/toolchain/flags/deployment target".to_owned(),
+        );
     }
-    let hash = lines[4]
+    let hash = lines[5]
         .strip_prefix("artifact_sha256=sha256:")
         .ok_or_else(|| "fixture identity lacks artifact_sha256".to_owned())?
         .to_owned();
-    let len = lines[5]
+    let len = lines[6]
         .strip_prefix("artifact_len=")
         .ok_or_else(|| "fixture identity lacks artifact_len".to_owned())?
         .parse::<u64>()
@@ -679,6 +916,7 @@ fn validate_completed_dir(
     identity: &OpenPathFixtureIdentity,
 ) -> Result<PathBuf, String> {
     validate_private_dir(dir)?;
+    validate_write_restricted_ancestry(dir)?;
     let artifact = dir.join(artifact_name());
     validate_artifact_file(&artifact)?;
     let (expected_hash, expected_len) = manifest_artifact_pin(dir, identity)?;
@@ -762,7 +1000,7 @@ fn make_writable_for_removal(path: &Path) {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return;
     };
-    if meta.file_type().is_symlink() {
+    if meta.file_type().is_symlink() || metadata_is_reparse(&meta) {
         return;
     }
     if meta.is_dir() {
@@ -782,10 +1020,75 @@ fn make_writable_for_removal(path: &Path) {
     }
     #[cfg(windows)]
     {
-        let mut permissions = meta.permissions();
-        permissions.set_readonly(false);
-        let _ = fs::set_permissions(path, permissions);
+        let multiply_linked = meta.is_file() && number_of_links(path) != Some(1);
+        if multiply_linked && meta.permissions().readonly() {
+            let _ = delete_readonly_link_preserving_attributes(path);
+        } else {
+            let mut permissions = meta.permissions();
+            permissions.set_readonly(false);
+            let _ = fs::set_permissions(path, permissions);
+        }
     }
+}
+
+#[cfg(windows)]
+fn delete_readonly_link_preserving_attributes(path: &Path) -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        DELETE, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+        FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO_EX,
+        FILE_DISPOSITION_INFO_EX_FLAGS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfoEx, SetFileInformationByHandle,
+    };
+
+    let file = fs::OpenOptions::new()
+        .access_mode(DELETE.0)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)?;
+    let disposition = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_INFO_EX_FLAGS(
+            FILE_DISPOSITION_FLAG_DELETE.0
+                | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS.0
+                | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE.0,
+        ),
+    };
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle() as _),
+            FileDispositionInfoEx,
+            (&disposition as *const FILE_DISPOSITION_INFO_EX).cast(),
+            size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+        )
+    }
+    .map_err(|e| std::io::Error::other(format!("mark readonly file for deletion: {e}")))?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn number_of_links(path: &Path) -> Option<u32> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_STANDARD_INFO, FileStandardInfo, GetFileInformationByHandleEx,
+    };
+
+    let file = fs::File::open(path).ok()?;
+    let mut info = FILE_STANDARD_INFO::default();
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        GetFileInformationByHandleEx(
+            HANDLE(file.as_raw_handle() as _),
+            FileStandardInfo,
+            (&mut info as *mut FILE_STANDARD_INFO).cast(),
+            size_of::<FILE_STANDARD_INFO>() as u32,
+        )
+    }
+    .ok()?;
+    Some(info.NumberOfLinks)
 }
 
 fn remove_owned_dir(dir: &Path) {
@@ -859,10 +1162,30 @@ fn move_invalid_entry_aside(root: &Path, final_dir: &Path, fingerprint: &str) ->
     None
 }
 
-fn ensure_in_cache_root_with<F>(
+fn cache_fixture_for_consumer(
+    path: PathBuf,
+    origin: OpenPathFixtureOrigin,
+    identity: &OpenPathFixtureIdentity,
+    lease_for_consumer: bool,
+) -> Result<OpenPathFixture, OpenPathFixtureError> {
+    let fixture = OpenPathFixture {
+        path,
+        origin,
+        fingerprint: identity.fingerprint.clone(),
+        _cleanup: None,
+    };
+    if lease_for_consumer {
+        lease_cache_fixture(&fixture, identity).map_err(OpenPathFixtureError::CacheUnavailable)
+    } else {
+        Ok(fixture)
+    }
+}
+
+fn ensure_in_cache_root_inner<F>(
     root: &Path,
     identity: &OpenPathFixtureIdentity,
     build: F,
+    lease_for_consumer: bool,
 ) -> Result<OpenPathFixture, OpenPathFixtureError>
 where
     F: FnOnce(&Path, &Path) -> Result<(), String>,
@@ -876,12 +1199,12 @@ where
     })?;
 
     if let Ok(path) = validate_completed_dir(&final_dir, identity) {
-        return Ok(OpenPathFixture {
+        return cache_fixture_for_consumer(
             path,
-            origin: OpenPathFixtureOrigin::CacheHit,
-            fingerprint: identity.fingerprint.clone(),
-            _cleanup: None,
-        });
+            OpenPathFixtureOrigin::CacheHit,
+            identity,
+            lease_for_consumer,
+        );
     }
 
     let staging = create_private_child(&root, &format!("{}-build", identity.fingerprint))
@@ -896,33 +1219,33 @@ where
 
     if fs::symlink_metadata(&final_dir).is_err() && fs::rename(&staging, &final_dir).is_ok() {
         let path = final_dir.join(artifact_name());
-        return Ok(OpenPathFixture {
+        return cache_fixture_for_consumer(
             path,
-            origin: OpenPathFixtureOrigin::CacheBuilt,
-            fingerprint: identity.fingerprint.clone(),
-            _cleanup: None,
-        });
+            OpenPathFixtureOrigin::CacheBuilt,
+            identity,
+            lease_for_consumer,
+        );
     }
     if let Ok(path) = validate_completed_dir(&final_dir, identity) {
         remove_owned_dir(&staging);
-        return Ok(OpenPathFixture {
+        return cache_fixture_for_consumer(
             path,
-            origin: OpenPathFixtureOrigin::CacheHit,
-            fingerprint: identity.fingerprint.clone(),
-            _cleanup: None,
-        });
+            OpenPathFixtureOrigin::CacheHit,
+            identity,
+            lease_for_consumer,
+        );
     }
 
     if let Some(aside) = move_invalid_entry_aside(&root, &final_dir, &identity.fingerprint) {
         if fs::rename(&staging, &final_dir).is_ok() {
             remove_owned_dir(&aside);
             let path = final_dir.join(artifact_name());
-            return Ok(OpenPathFixture {
+            return cache_fixture_for_consumer(
                 path,
-                origin: OpenPathFixtureOrigin::CacheBuilt,
-                fingerprint: identity.fingerprint.clone(),
-                _cleanup: None,
-            });
+                OpenPathFixtureOrigin::CacheBuilt,
+                identity,
+                lease_for_consumer,
+            );
         }
         let _ = fs::rename(&aside, &final_dir);
     }
@@ -933,6 +1256,17 @@ where
         fingerprint: identity.fingerprint.clone(),
         _cleanup: cleanup_owner(&staging),
     })
+}
+
+fn ensure_in_cache_root_with<F>(
+    root: &Path,
+    identity: &OpenPathFixtureIdentity,
+    build: F,
+) -> Result<OpenPathFixture, OpenPathFixtureError>
+where
+    F: FnOnce(&Path, &Path) -> Result<(), String>,
+{
+    ensure_in_cache_root_inner(root, identity, build, false)
 }
 
 pub fn ensure_open_path_fixture_at_root_with_test_build<F>(
@@ -1014,7 +1348,9 @@ fn build_private_fallback(
 ) -> Result<OpenPathFixture, OpenPathFixtureError> {
     let dir = create_write_restricted_executable_private_dir("fallback")
         .map_err(OpenPathFixtureError::Prerequisite)?;
-    match populate_fixture_dir(&dir, identity, compile_fixture) {
+    match populate_fixture_dir(&dir, identity, |out, src| {
+        compile_fixture(out, src, identity)
+    }) {
         Ok(path) => Ok(OpenPathFixture {
             path,
             origin: OpenPathFixtureOrigin::PrivateFallback,
@@ -1036,6 +1372,7 @@ struct CacheRootAttempts {
 
 fn ensure_cache_roots_with_identity(
     identity: &OpenPathFixtureIdentity,
+    lease_for_consumer: bool,
 ) -> Result<OpenPathFixture, CacheRootAttempts> {
     let mut roots = Vec::new();
     let mut attempts = CacheRootAttempts::default();
@@ -1053,7 +1390,12 @@ fn ensure_cache_roots_with_identity(
         push_unique(&mut roots, root);
     }
     for root in roots {
-        match ensure_in_cache_root_with(&root, identity, compile_fixture) {
+        match ensure_in_cache_root_inner(
+            &root,
+            identity,
+            |out, src| compile_fixture(out, src, identity),
+            lease_for_consumer,
+        ) {
             Ok(fixture) => return Ok(fixture),
             Err(e @ OpenPathFixtureError::CompileFailed(_)) => {
                 attempts
@@ -1096,7 +1438,7 @@ fn finish_with_private_fallback(
 fn ensure_open_path_fixture_with_identity(
     identity: &OpenPathFixtureIdentity,
 ) -> Result<OpenPathFixture, OpenPathFixtureError> {
-    match ensure_cache_roots_with_identity(identity) {
+    match ensure_cache_roots_with_identity(identity, true) {
         Ok(fixture) => Ok(fixture),
         Err(attempts) => finish_with_private_fallback(identity, attempts),
     }
@@ -1110,34 +1452,215 @@ pub fn ensure_open_path_fixture() -> Result<OpenPathFixture, OpenPathFixtureErro
 
 static PRIVATE_FIXTURE: Mutex<Option<OpenPathFixture>> = Mutex::new(None);
 
+fn validate_fixture_artifact_path(
+    path: &Path,
+    identity: &OpenPathFixtureIdentity,
+) -> Result<(), String> {
+    let Some(dir) = path.parent() else {
+        return Err(format!("fixture artifact {} has no parent", path.display()));
+    };
+    validate_executable_mount(dir)?;
+    let validated = validate_completed_dir(dir, identity)?;
+    if validated != path {
+        return Err(format!(
+            "fixture artifact {} does not match validated path {}",
+            path.display(),
+            validated.display()
+        ));
+    }
+    Ok(())
+}
+
+fn validate_private_fixture(
+    fixture: &OpenPathFixture,
+    identity: &OpenPathFixtureIdentity,
+) -> Result<(), String> {
+    if fixture.origin != OpenPathFixtureOrigin::PrivateFallback {
+        return Err(format!(
+            "fixture origin {:?} is not a private fallback",
+            fixture.origin
+        ));
+    }
+    validate_fixture_artifact_path(&fixture.path, identity)
+}
+
 fn private_fixture_is_usable(
     fixture: &OpenPathFixture,
     identity: &OpenPathFixtureIdentity,
 ) -> bool {
-    if fixture.origin != OpenPathFixtureOrigin::PrivateFallback {
-        return false;
+    validate_private_fixture(fixture, identity).is_ok()
+}
+
+#[derive(Clone)]
+struct CacheLease {
+    path: PathBuf,
+    fingerprint: String,
+    cleanup: Arc<FixtureCleanup>,
+}
+
+struct CacheLeaseState {
+    current: Option<CacheLease>,
+    retired: Vec<Arc<FixtureCleanup>>,
+}
+
+static CACHE_LEASE: Mutex<CacheLeaseState> = Mutex::new(CacheLeaseState {
+    current: None,
+    retired: Vec::new(),
+});
+
+fn copy_required_cache_file(
+    source_dir: &Path,
+    dest_dir: &Path,
+    canonical_root: &Path,
+    name: &str,
+) -> Result<(), String> {
+    let source = source_dir.join(name);
+    let dest = dest_dir.join(name);
+    match mcp_writ::fspriv::safe_copy_file(&source, &dest, canonical_root) {
+        Ok(mcp_writ::fspriv::SafeCopyOutcome::Copied(_)) => Ok(()),
+        Ok(mcp_writ::fspriv::SafeCopyOutcome::Skipped) => Err(format!(
+            "cache entry file {} is not a regular file",
+            source.display()
+        )),
+        Err(e) => Err(format!(
+            "copy validated cache file {} for the consumer lease: {e}",
+            source.display()
+        )),
     }
-    let Some(dir) = fixture.path.parent() else {
-        return false;
+}
+
+fn copy_cache_entry_for_lease(source_dir: &Path, dest_dir: &Path) -> Result<(), String> {
+    let canonical_root = mcp_writ::fspriv::canonical_root(source_dir).map_err(|e| {
+        format!(
+            "resolve validated cache entry {} for the consumer lease: {e}",
+            source_dir.display()
+        )
+    })?;
+    for name in [
+        artifact_name(),
+        "identity.txt".to_owned(),
+        "rustc-vv.txt".to_owned(),
+    ] {
+        copy_required_cache_file(source_dir, dest_dir, &canonical_root, &name)?;
+    }
+    Ok(())
+}
+
+fn cache_lease_fixture(
+    cache_fixture: &OpenPathFixture,
+    identity: &OpenPathFixtureIdentity,
+    lease: &CacheLease,
+) -> OpenPathFixture {
+    OpenPathFixture {
+        path: lease.path.clone(),
+        origin: cache_fixture.origin,
+        fingerprint: identity.fingerprint.clone(),
+        _cleanup: Some(lease.cleanup.clone()),
+    }
+}
+
+fn lease_cache_fixture(
+    cache_fixture: &OpenPathFixture,
+    identity: &OpenPathFixtureIdentity,
+) -> Result<OpenPathFixture, String> {
+    let source_dir = cache_fixture.path.parent().ok_or_else(|| {
+        format!(
+            "cache artifact {} has no parent",
+            cache_fixture.path.display()
+        )
+    })?;
+    let mut state = CACHE_LEASE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(lease) = state.current.as_ref()
+        && lease.fingerprint == identity.fingerprint
+        && validate_fixture_artifact_path(&lease.path, identity).is_ok()
+    {
+        return Ok(cache_lease_fixture(cache_fixture, identity, lease));
+    }
+    if let Some(retired) = state.current.take() {
+        // A previously returned lease path can still be in use by this process.
+        // Keep its cleanup owner alive even though new lookups must not reuse
+        // the invalid generation.
+        state.retired.push(retired.cleanup);
+    }
+
+    let dir = create_write_restricted_executable_private_dir("cache-lease")?;
+    let lease_path = dir.join(artifact_name());
+    let prepare = copy_cache_entry_for_lease(source_dir, &dir)
+        .and_then(|()| validate_fixture_artifact_path(&lease_path, identity));
+    if let Err(e) = prepare {
+        remove_owned_dir(&dir);
+        return Err(format!("prepare validated cache consumer lease: {e}"));
+    }
+    let cleanup =
+        cleanup_owner(&dir).ok_or_else(|| "register cache consumer lease cleanup".to_owned())?;
+    let lease = CacheLease {
+        path: lease_path,
+        fingerprint: identity.fingerprint.clone(),
+        cleanup,
     };
-    validate_executable_mount(dir).is_ok()
-        && validate_completed_dir(dir, identity).is_ok_and(|path| path == fixture.path)
+    state.current = Some(lease.clone());
+    Ok(cache_lease_fixture(cache_fixture, identity, &lease))
+}
+
+fn private_fixture_from_guard(
+    guard: &mut Option<OpenPathFixture>,
+    identity: &OpenPathFixtureIdentity,
+) -> Option<OpenPathFixture> {
+    let usable = guard
+        .as_ref()
+        .is_some_and(|fixture| private_fixture_is_usable(fixture, identity));
+    if usable {
+        return guard.as_ref().cloned();
+    }
+    if guard.is_some() {
+        *guard = None;
+    }
+    None
 }
 
 fn validated_private_fixture(identity: &OpenPathFixtureIdentity) -> Option<OpenPathFixture> {
     let mut guard = PRIVATE_FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
-    let fixture = guard.as_ref()?;
-    if private_fixture_is_usable(fixture, identity) {
-        Some(fixture.clone())
-    } else {
-        *guard = None;
-        None
-    }
+    private_fixture_from_guard(&mut guard, identity)
 }
 
-fn retain_private_fixture(fixture: &OpenPathFixture) {
+fn invalid_private_fixture(reason: String) -> OpenPathFixtureError {
+    OpenPathFixtureError::CacheUnavailable(format!(
+        "private fixture failed final validation: {reason}"
+    ))
+}
+
+fn retain_private_fixture(
+    fixture: OpenPathFixture,
+    identity: &OpenPathFixtureIdentity,
+) -> Result<OpenPathFixture, OpenPathFixtureError> {
     let mut guard = PRIVATE_FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = private_fixture_from_guard(&mut guard, identity) {
+        return Ok(existing);
+    }
+    if let Err(reason) = validate_private_fixture(&fixture, identity) {
+        return Err(invalid_private_fixture(reason));
+    }
     *guard = Some(fixture.clone());
+    Ok(fixture)
+}
+
+fn private_fallback_fixture(
+    identity: &OpenPathFixtureIdentity,
+    attempts: CacheRootAttempts,
+) -> Result<OpenPathFixture, OpenPathFixtureError> {
+    let mut guard = PRIVATE_FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = private_fixture_from_guard(&mut guard, identity) {
+        return Ok(existing);
+    }
+    let fixture = finish_with_private_fallback(identity, attempts)?;
+    if fixture.origin != OpenPathFixtureOrigin::PrivateFallback {
+        return Ok(fixture);
+    }
+    if let Err(reason) = validate_private_fixture(&fixture, identity) {
+        return Err(invalid_private_fixture(reason));
+    }
+    *guard = Some(fixture.clone());
+    Ok(fixture)
 }
 
 pub fn compiled_open_path_fixture_detailed() -> Result<OpenPathFixture, OpenPathFixtureError> {
@@ -1152,20 +1675,11 @@ pub fn compiled_open_path_fixture_detailed() -> Result<OpenPathFixture, OpenPath
     if let Some(fixture) = validated_private_fixture(&identity) {
         return Ok(fixture);
     }
-    let fixture = match ensure_cache_roots_with_identity(&identity) {
-        Ok(fixture) => fixture,
-        Err(attempts) => {
-            if let Some(fixture) = validated_private_fixture(&identity) {
-                return Ok(fixture);
-            }
-            finish_with_private_fallback(&identity, attempts)?
+    match ensure_cache_roots_with_identity(&identity, true) {
+        Ok(fixture) if fixture.origin == OpenPathFixtureOrigin::PrivateFallback => {
+            retain_private_fixture(fixture, &identity)
         }
-    };
-    if fixture.origin == OpenPathFixtureOrigin::PrivateFallback {
-        if let Some(fixture) = validated_private_fixture(&identity) {
-            return Ok(fixture);
-        }
-        retain_private_fixture(&fixture);
+        Ok(fixture) => Ok(fixture),
+        Err(attempts) => private_fallback_fixture(&identity, attempts),
     }
-    Ok(fixture)
 }
