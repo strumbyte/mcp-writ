@@ -324,6 +324,15 @@ fn validate_private_dir(path: &Path) -> Result<(), String> {
                 path.display()
             ));
         }
+        #[cfg(target_os = "macos")]
+        if mcp_writ::fspriv::path_acl_grants_untrusted_write(path)
+            .map_err(|e| format!("inspect fixture directory ACL {}: {e}", path.display()))?
+        {
+            return Err(format!(
+                "fixture directory {} has an ACL entry granting write or control access to an untrusted principal",
+                path.display()
+            ));
+        }
     }
     #[cfg(windows)]
     {
@@ -417,7 +426,33 @@ fn validate_executable_mount(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn validate_executable_mount(path: &Path) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let text = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| format!("fixture cache root {} contains NUL", path.display()))?;
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    if unsafe { libc::statfs(text.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return Err(format!(
+            "statfs fixture cache root {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let flags = unsafe { stat.assume_init() }.f_flags;
+    if flags & (libc::MNT_NOEXEC as u32) != 0 {
+        return Err(format!(
+            "fixture cache root {} is on a noexec mount",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn validate_executable_mount(_path: &Path) -> Result<(), String> {
     Ok(())
 }
@@ -753,6 +788,15 @@ fn validate_output_files_readonly(dir: &Path) -> Result<(), String> {
                     path.display()
                 ));
             }
+            #[cfg(target_os = "macos")]
+            if mcp_writ::fspriv::path_acl_grants_write(&path)
+                .map_err(|e| format!("inspect cached output ACL {}: {e}", path.display()))?
+            {
+                return Err(format!(
+                    "cached output {} has an ACL entry granting write or control access",
+                    path.display()
+                ));
+            }
         }
         #[cfg(windows)]
         {
@@ -815,6 +859,15 @@ fn validate_artifact_file(path: &Path) -> Result<(), String> {
         if mode & 0o111 == 0 {
             return Err(format!(
                 "artifact {} is not executable (mode {mode:o})",
+                path.display()
+            ));
+        }
+        #[cfg(target_os = "macos")]
+        if mcp_writ::fspriv::path_acl_grants_write(path)
+            .map_err(|e| format!("inspect artifact ACL {}: {e}", path.display()))?
+        {
+            return Err(format!(
+                "artifact {} has an ACL entry granting write or control access",
                 path.display()
             ));
         }
@@ -1433,21 +1486,6 @@ fn finish_with_private_fallback(
         );
     }
     fallback
-}
-
-fn ensure_open_path_fixture_with_identity(
-    identity: &OpenPathFixtureIdentity,
-) -> Result<OpenPathFixture, OpenPathFixtureError> {
-    match ensure_cache_roots_with_identity(identity, true) {
-        Ok(fixture) => Ok(fixture),
-        Err(attempts) => finish_with_private_fallback(identity, attempts),
-    }
-}
-
-pub fn ensure_open_path_fixture() -> Result<OpenPathFixture, OpenPathFixtureError> {
-    let source = fixture_source();
-    let identity = current_identity(&source)?;
-    ensure_open_path_fixture_with_identity(&identity)
 }
 
 static PRIVATE_FIXTURE: Mutex<Option<OpenPathFixture>> = Mutex::new(None);

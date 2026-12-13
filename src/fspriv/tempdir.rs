@@ -57,7 +57,8 @@ pub fn create_private_tempdir(label: &str) -> io::Result<PathBuf> {
     })
 }
 
-/// Restrict `dir` to the current user. Unix sets mode 0700; Windows
+/// Restrict `dir` to the current user. Unix sets mode 0700 (and macOS
+/// refuses residual extended-ACL write/control grants); Windows
 /// applies a protected DACL granting the current user and SYSTEM —
 /// the session credentials staged under a sandbox state directory must
 /// not be readable by other local users just because the user-chosen
@@ -79,6 +80,14 @@ pub fn restrict_owner_only(dir: &Path) -> io::Result<()> {
         if mode != 0o700 {
             return Err(io::Error::other(format!(
                 "failed to set owner-only permissions on '{}': mode {mode:o}",
+                dir.display()
+            )));
+        }
+        #[cfg(target_os = "macos")]
+        if super::pinned::path_acl_grants_untrusted_write(dir)? {
+            return Err(io::Error::other(format!(
+                "failed to set owner-only permissions on '{}': its ACL grants write or \
+                 control access to an untrusted principal",
                 dir.display()
             )));
         }

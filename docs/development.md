@@ -255,7 +255,14 @@ if (-not $published) { throw "prebuild did not publish a content-addressed entry
 ```
 
 The helper keeps the cache directory owner-controlled and non-shared-writable,
-and validates the artifact's write-restricted ancestry on every use. If cache
+and validates the artifact's write-restricted ancestry on every use. On macOS
+those checks also inspect extended ACLs: write/control grants to untrusted
+principals make directories and ancestry fail closed, while cached output
+files reject any write/control ACE because an allow ACE can bypass the
+read-only permission bits. An inherited extended ACL that would violate the
+owner-only boundary therefore makes a new cache, staging, or lease directory
+unusable instead of being silently trusted. Executable-storage selection uses
+`statvfs(ST_NOEXEC)` on Linux and `statfs(MNT_NOEXEC)` on macOS. If cache
 validation or publication cannot be used safely, tests replace cache-owned
 invalid entries when possible and otherwise fall back to a private trusted
 fixture build; a rustc compile failure is a fixture regression and fails loudly

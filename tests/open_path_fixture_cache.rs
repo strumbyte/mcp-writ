@@ -211,6 +211,22 @@ fn set_dacl_from_sddl(path: &std::path::Path, sddl: &str) {
         .unwrap_or_else(|e| panic!("SetNamedSecurityInfoW for '{}': {e}", path.display()));
 }
 
+#[cfg(target_os = "macos")]
+fn chmod_plus_acl(path: &std::path::Path, ace: &str) {
+    let output = std::process::Command::new("chmod")
+        .arg("+a")
+        .arg(ace)
+        .arg(path)
+        .output()
+        .expect("spawn chmod for macOS ACL fixture");
+    assert!(
+        output.status.success(),
+        "chmod +a '{ace}' failed for '{}': {}",
+        path.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 fn process_lookup_lease_survives_cache_repair() {
     const CHILD_ENV: &str = "MCP_WRIT_OPEN_PATH_LEASE_REPAIR_CHILD";
@@ -719,6 +735,162 @@ fn cached_child_file_write_grant_is_rejected_even_with_replaceable_opt_out() {
     assert!(
         output.status.success(),
         "child-file DACL test child failed: {}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_acl_write_grant_on_cache_root_is_rejected() {
+    let parent = RootGuard::new("macos-cache-root-acl");
+    let cache = parent.path().join("cache");
+    std::fs::create_dir(&cache).expect("create cache root fixture");
+    chmod_plus_acl(
+        &cache,
+        "group:everyone allow add_file,delete_child,writesecurity",
+    );
+
+    let err = ensure_open_path_fixture_at_root_with_test_artifact(
+        &cache,
+        &test_identity(),
+        artifact_bytes(),
+    )
+    .expect_err("a cache root with an extended-ACL write grant must be rejected");
+    assert!(matches!(
+        err,
+        open_path_fixture::OpenPathFixtureError::CacheUnavailable(_)
+    ));
+    assert!(
+        err.to_string()
+            .contains("ACL entry granting write or control access"),
+        "the rejection must identify the ACL write grant: {err}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_acl_write_grant_on_cache_ancestor_is_rejected_before_creation() {
+    let parent = RootGuard::new("macos-cache-ancestor-acl");
+    let shared = parent.path().join("shared");
+    std::fs::create_dir(&shared).expect("create shared ancestor");
+    chmod_plus_acl(
+        &shared,
+        "group:everyone allow add_file,delete_child,writesecurity",
+    );
+    let root = shared.join("missing").join("cache");
+
+    let err = ensure_open_path_fixture_at_root_with_test_artifact(
+        &root,
+        &test_identity(),
+        artifact_bytes(),
+    )
+    .expect_err("a cache ancestor with an extended-ACL write grant must be rejected");
+    assert!(matches!(
+        err,
+        open_path_fixture::OpenPathFixtureError::CacheUnavailable(_)
+    ));
+    assert!(
+        err.to_string()
+            .contains("ACL entry granting write or control access"),
+        "the rejection must identify the ACL write grant: {err}"
+    );
+    assert!(
+        std::fs::symlink_metadata(shared.join("missing")).is_err(),
+        "the rejected override must not leave newly created directories behind"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_inherit_only_acl_write_grant_is_rejected() {
+    let parent = RootGuard::new("macos-cache-inherited-acl");
+    let cache = parent.path().join("cache");
+    std::fs::create_dir(&cache).expect("create cache root fixture");
+    chmod_plus_acl(
+        &cache,
+        "group:everyone allow add_file,delete_child,file_inherit,directory_inherit,only_inherit",
+    );
+
+    let err = ensure_open_path_fixture_at_root_with_test_artifact(
+        &cache,
+        &test_identity(),
+        artifact_bytes(),
+    )
+    .expect_err("an inherit-only extended-ACL write grant must be rejected");
+    assert!(matches!(
+        err,
+        open_path_fixture::OpenPathFixtureError::CacheUnavailable(_)
+    ));
+    assert!(
+        err.to_string()
+            .contains("ACL entry granting write or control access"),
+        "the rejection must identify the ACL write grant: {err}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_deny_only_acl_does_not_make_cache_root_unusable() {
+    let parent = RootGuard::new("macos-cache-deny-only-acl");
+    let cache = parent.path().join("cache");
+    std::fs::create_dir(&cache).expect("create cache root fixture");
+    chmod_plus_acl(
+        &cache,
+        "user:daemon deny add_file,delete_child,writesecurity",
+    );
+
+    let fixture = ensure_with_test_artifact(&cache, &test_identity());
+    assert_eq!(fixture.origin, OpenPathFixtureOrigin::CacheBuilt);
+    assert_eq!(
+        std::fs::read(&fixture.path).expect("read deny-only ACL cache artifact"),
+        artifact_bytes()
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_cached_file_acl_write_grant_is_rejected_even_with_replaceable_opt_out() {
+    const CHILD_ENV: &str = "MCP_WRIT_OPEN_PATH_MACOS_FILE_ACL_CHILD";
+    const ROOT_ENV: &str = "MCP_WRIT_OPEN_PATH_MACOS_FILE_ACL_ROOT";
+
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let root = PathBuf::from(std::env::var_os(ROOT_ENV).expect("macOS file ACL test root"));
+        let identity = test_identity();
+        let first = ensure_with_test_artifact(&root, &identity);
+        assert_eq!(first.origin, OpenPathFixtureOrigin::CacheBuilt);
+        chmod_plus_acl(&first.path, "group:everyone allow write,writesecurity");
+        std::fs::read(&first.path)
+            .expect("the owner-retained test ACL must still allow reading the artifact");
+        let second = ensure_with_test_artifact(&root, &identity);
+        assert_eq!(
+            second.origin,
+            OpenPathFixtureOrigin::CacheBuilt,
+            "a cached child file granting write access through an extended ACL must be rejected and repaired"
+        );
+        return;
+    }
+
+    let root = RootGuard::new("macos-cache-child-file-acl");
+    let exe = std::env::current_exe().expect("current test binary");
+    let child = std::process::Command::new(&exe)
+        .arg("macos_cached_file_acl_write_grant_is_rejected_even_with_replaceable_opt_out")
+        .arg("--exact")
+        .arg("--nocapture")
+        .env(CHILD_ENV, "1")
+        .env(ROOT_ENV, root.path())
+        .env("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn macOS child-file ACL test child");
+    let output = ChildGuard::new(child)
+        .wait_with_output()
+        .expect("wait for macOS child-file ACL test child");
+    assert!(
+        output.status.success(),
+        "macOS child-file ACL test child failed: {}\nstdout:\n{}\nstderr:\n{}",
         output.status,
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
