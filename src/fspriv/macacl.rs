@@ -126,11 +126,17 @@ fn entry_trustee_is_trusted_user(
     Ok(euid != 0 && uuid == uuid_for_uid(euid, path)?)
 }
 
-fn entry_grants_write(
+/// True when an allow entry carries any permission bit in `relevant` —
+/// deny entries never widen access, and unknown tags fail closed as
+/// errors. The bit test runs before the trustee lookup so a deny or a
+/// grant of irrelevant rights alone cannot force the (fallible) owner
+/// translation.
+fn entry_grants_relevant(
     entry: AclEntryT,
     euid: libc::uid_t,
     path: &Path,
     untrusted_only: bool,
+    relevant: u64,
 ) -> io::Result<bool> {
     let mut tag: c_uint = 0;
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
@@ -152,7 +158,7 @@ fn entry_grants_write(
     if unsafe { acl_get_permset_mask_np(entry, &mut mask) } != 0 {
         return Err(last_error("acl_get_permset_mask_np", path));
     }
-    if mask & !ACL_NON_WRITE_MASK == 0 {
+    if mask & relevant == 0 {
         return Ok(false);
     }
     if !untrusted_only {
@@ -161,7 +167,7 @@ fn entry_grants_write(
     Ok(!entry_trustee_is_trusted_user(entry, euid, path)?)
 }
 
-fn acl_grants_write(path: &Path, untrusted_only: bool) -> io::Result<bool> {
+fn acl_grants_masked(path: &Path, untrusted_only: bool, relevant: u64) -> io::Result<bool> {
     let Some(acl) = extended_acl(path)? else {
         return Ok(false);
     };
@@ -185,7 +191,7 @@ fn acl_grants_write(path: &Path, untrusted_only: bool) -> io::Result<bool> {
                 path.display()
             )));
         }
-        if entry_grants_write(entry, euid, path, untrusted_only)? {
+        if entry_grants_relevant(entry, euid, path, untrusted_only, relevant)? {
             return Ok(true);
         }
         entry_id = ACL_NEXT_ENTRY;
@@ -194,9 +200,20 @@ fn acl_grants_write(path: &Path, untrusted_only: bool) -> io::Result<bool> {
 }
 
 pub(crate) fn path_acl_grants_write(path: &Path) -> io::Result<bool> {
-    acl_grants_write(path, false)
+    acl_grants_masked(path, false, !ACL_NON_WRITE_MASK)
 }
 
 pub(crate) fn path_acl_grants_untrusted_write(path: &Path) -> io::Result<bool> {
-    acl_grants_write(path, true)
+    acl_grants_masked(path, true, !ACL_NON_WRITE_MASK)
+}
+
+/// True when the ACL grants an untrusted trustee *any* object access —
+/// read/list/search, write/control, or an unknown bit (fail-closed).
+/// The only bit excluded is `ACL_SYNCHRONIZE`, which mediates no object
+/// access. Owner-only directories must use this rather than the write
+/// check alone: macOS evaluates an allow ACE before the mode bits, so a
+/// read or list grant overrides `0700` and silently breaks the
+/// confidentiality boundary the mode was supposed to enforce.
+pub(crate) fn path_acl_grants_untrusted_access(path: &Path) -> io::Result<bool> {
+    acl_grants_masked(path, true, !ACL_SYNCHRONIZE)
 }

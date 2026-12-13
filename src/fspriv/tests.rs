@@ -20,6 +20,88 @@ fn private_tempdir_is_directory() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Apply one `chmod +a` ACE spelling for a macOS ACL fixture.
+#[cfg(target_os = "macos")]
+fn chmod_plus_acl(path: &std::path::Path, ace: &str) {
+    let output = std::process::Command::new("chmod")
+        .arg("+a")
+        .arg(ace)
+        .arg(path)
+        .output()
+        .expect("spawn chmod for macOS ACL fixture");
+    assert!(
+        output.status.success(),
+        "chmod +a '{ace}' failed for '{}': {}",
+        path.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Owner-only restriction is a confidentiality boundary, not merely an
+/// integrity one: a Darwin allow ACE overrides the mode bits, so a
+/// read/list grant to an untrusted trustee defeats mode 0700 and must
+/// refuse the directory just as a write grant does.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_restrict_owner_only_rejects_untrusted_read_grant() {
+    let dir = create_private_tempdir("macacl-read").unwrap();
+    chmod_plus_acl(&dir, "group:everyone allow read");
+    let err = restrict_owner_only(&dir)
+        .expect_err("an untrusted read/list grant must fail owner-only restriction");
+    assert!(
+        err.to_string().contains("ACL grants access"),
+        "the refusal must identify the ACL grant: {err}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The inherited form is the realistic exposure: a permissive parent
+/// plants a read grant on every child created beneath it, and chmod-ing
+/// the child to 0700 does not strip the inherited ACE. A control child
+/// created before the parent ACE proves the rejection is caused by the
+/// inherited grant rather than by restriction itself.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_restrict_owner_only_rejects_inherited_read_grant() {
+    let parent = create_private_tempdir("macacl-inherit").unwrap();
+    let control = parent.join("control");
+    fs::create_dir(&control).unwrap();
+    restrict_owner_only(&control).expect("a child without any ACL grant stays usable");
+    chmod_plus_acl(
+        &parent,
+        "group:everyone allow read,file_inherit,directory_inherit,only_inherit",
+    );
+    let child = parent.join("child");
+    fs::create_dir(&child).unwrap();
+    let err = restrict_owner_only(&child)
+        .expect_err("an inherited read/list grant must fail owner-only restriction");
+    assert!(
+        err.to_string().contains("ACL grants access"),
+        "the refusal must identify the ACL grant: {err}"
+    );
+    let _ = fs::remove_dir_all(&parent);
+}
+
+/// Deny entries never widen access, so a deny-only ACL must not make an
+/// owner-only directory unusable; write/control grants remain rejected
+/// under the broader access check.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_restrict_owner_only_distinguishes_deny_and_write() {
+    let denied = create_private_tempdir("macacl-deny").unwrap();
+    chmod_plus_acl(&denied, "user:daemon deny read,write,writesecurity");
+    restrict_owner_only(&denied).expect("a deny-only ACL does not widen access");
+    let _ = fs::remove_dir_all(&denied);
+
+    let writable = create_private_tempdir("macacl-write").unwrap();
+    chmod_plus_acl(&writable, "group:everyone allow add_file");
+    assert!(
+        restrict_owner_only(&writable).is_err(),
+        "an untrusted write grant must still fail owner-only restriction"
+    );
+    let _ = fs::remove_dir_all(&writable);
+}
+
 #[test]
 fn skip_nested_secrets() {
     assert!(should_skip_build_entry(".env"));

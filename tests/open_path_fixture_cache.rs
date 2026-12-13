@@ -830,6 +830,42 @@ fn macos_inherit_only_acl_write_grant_is_rejected() {
     );
 }
 
+/// Owner-only is a confidentiality boundary as well as an integrity one:
+/// a read grant inherited from a permissive parent overrides the 0700
+/// mode on Darwin, so a newly created cache directory must be refused —
+/// and cleaned up — rather than silently trusted.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_inherited_read_acl_makes_new_cache_dirs_unusable() {
+    let parent = RootGuard::new("macos-cache-inherited-read-acl");
+    let shared = parent.path().join("shared");
+    std::fs::create_dir(&shared).expect("create shared ancestor");
+    chmod_plus_acl(
+        &shared,
+        "group:everyone allow read,file_inherit,directory_inherit,only_inherit",
+    );
+    let root = shared.join("missing").join("cache");
+
+    let err = ensure_open_path_fixture_at_root_with_test_artifact(
+        &root,
+        &test_identity(),
+        artifact_bytes(),
+    )
+    .expect_err("an inherited extended-ACL read grant must reject new cache directories");
+    assert!(matches!(
+        err,
+        open_path_fixture::OpenPathFixtureError::CacheUnavailable(_)
+    ));
+    assert!(
+        err.to_string().contains("ACL grants access"),
+        "the rejection must identify the ACL access grant: {err}"
+    );
+    assert!(
+        std::fs::symlink_metadata(shared.join("missing")).is_err(),
+        "the rejected creation must not leave newly created directories behind"
+    );
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_deny_only_acl_does_not_make_cache_root_unusable() {
