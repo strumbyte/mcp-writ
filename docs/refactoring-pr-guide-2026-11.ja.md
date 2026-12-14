@@ -900,10 +900,10 @@ Linuxのdirect rustc中央値は0.262秒。Nodeを有効にした最終測定で
 
 **タスク**
 
-- [ ] 共通の`go_runtime_policy`とLinux専用のlib testを別stepへ分け、後者にLinuxの実行条件を付ける。共通step全体をLinux専用にしない。test matrixのCoverage notesに、このlib testをLinuxだけで実行することを反映する。
-- [ ] Linuxではlib filterが該当1件を実行すること、Windowsでは該当stepだけが対象外となることを確認する。filterのtypoによる0件を見逃さない。
-- [ ] 両OSの`go_runtime_policy`、Go fixture自身のtest／vet／build、直接実行とsandbox経由のprobe、対応protocolごとの比較、失敗時artifactを保持する。
-- [ ] workflowの単独実行とreleaseからの呼出しで、失敗の伝播と必要な証跡が残ることを確認する。テストを実行しなかったWindows stepを成功件数へ加算しない。
+- [x] 共通の`go_runtime_policy`とLinux専用のlib testを別stepへ分け、後者にLinuxの実行条件を付ける。共通step全体をLinux専用にしない。test matrixのCoverage notesに、このlib testをLinuxだけで実行することを反映する。 → `go-runtime.yml`でOS条件なしの`Test policy contract`が`cargo test --locked --test go_runtime_policy`だけを実行し、`Test Linux syscall contract`だけへ`if: runner.os == 'Linux'`とlib filterを分けた。test matrixのCoverage notesには、同lib testがLinux-only seccomp moduleにありWindows legでは呼ばないことを記載した
+- [x] Linuxではlib filterが該当1件を実行すること、Windowsでは該当stepだけが対象外となることを確認する。filterのtypoによる0件を見逃さない。 → WSL2 Ubuntu（kernel 6.18.58.1、rustc/cargo 1.99.0）でexact filterが`warden::seccomp_impl::tests::go_runtime_syscalls_are_mapped_but_not_implicitly_allowed`の1件だけを実行し、1 passed・0 failed・3,034 filtered outだった。Windowsでは同filterの診断実行が0 passed・2,868 filtered outであることを確認したが成功件数へ加えず、現行YAMLでは`Test Linux syscall contract`だけにLinux条件があり共通stepへ条件がないことを静的検査した。`actionlint .github/workflows/go-runtime.yml`はrc=0
+- [x] 両OSの`go_runtime_policy`、Go fixture自身のtest／vet／build、直接実行とsandbox経由のprobe、対応protocolごとの比較、失敗時artifactを保持する。 → WindowsとWSL2 Ubuntuの双方で`go_runtime_policy` 7/7、Go 1.25.4 fixtureの`test`／`vet`／`build`、protocol 2025-11-25と2026-07-28それぞれのdirect・guarded probeがpass。guarded probeでは`result.json`・`checks.log`・`stderr.log`・`policy.kdl`・`audit.jsonl`を確認し、不存在guardによる制御失敗でも`result.json`等が残ることを両OSで確認した。Linuxのguarded probeでは`policy.kdl`にlifetime-boundary waiverがなく、runtime情報はseccomp=2・noNewPrivs=1だった。Linux検証時のcgroup delegationはworkflowと同じ`o+w`を一時適用し、終了後に`/sys/fs/cgroup` mode 0755・`cgroup.procs` mode 0644へ戻した
+- [x] workflowの単独実行とreleaseからの呼出しで、失敗の伝播と必要な証跡が残ることを確認する。テストを実行しなかったWindows stepを成功件数へ加算しない。 → 現行YAMLの静的検査で`workflow_dispatch`・`workflow_call`、releaseからの`uses: ./.github/workflows/go-runtime.yml`、後続build jobの`needs`、artifact stepの`if: always()`を確認した。既存Actions実行では、manual failure run 41670063727／39701131142で`Compare direct and sandboxed execution`失敗後に`Save probe results even on failure`が成功し、release run 38597277953／37604876208ではgo-runtime失敗時にbuild／packageがskippedとなり同artifact stepが成功していた。これらは今回のstep分割で変更していない呼出し・artifact配線の証拠であり、Windowsで実行しないlib stepは成功件数へ加算していない
 
 **既存コマンド**
 
@@ -915,6 +915,8 @@ cargo test --locked --lib go_runtime_syscalls_are_mapped_but_not_implicitly_allo
 後者はLinuxで実行する。Go fixtureの実コマンドはworkflowの現行定義を用い、shell、実行file suffix、環境設定を保持する。
 
 **検証・完了条件:** Linuxの対象lib testと両OSのGo契約・実動作が実行済み。Windowsの0件呼出しだけが無くなり、必要な検証が減っていない。
+
+**RF-T05a実行記録（2026-12-14）:** 証跡は`.local/refactoring/RF-T05a/run-20261214-01/`。実装変更は`go-runtime.yml`のstep分割とtest matrixのCoverage notesに限定し、この実行記録だけを本guideへ追加した。Windows runtime summaryとLinux runtime summaryはいずれも全check passで、Windowsでは`go_runtime_policy` 7/7・lib filter診断0件（成功数へ非加算）・Go fixture test/vet/build・2 protocol×direct/guarded probe・制御失敗artifactを確認し、Linuxでは`go_runtime_policy` 7/7・lib filter 1/1・同じGo fixtureとprobe群を確認した。`static-summary.json`はstep分割、trigger、release呼出し、artifact設定の17項目中17項目pass、`actionlint` rc=0、`docs_check` 13/13、`git diff --check` rc=0。GitHub evidenceは`gh-go-runtime-failure-41670063727-jobs.json`、`gh-go-runtime-failure-39701131142-jobs.json`、`gh-release-38597277953-jobs.json`、`gh-release-37604876208-jobs.json`に保存した。変更後YAMLそのもののActions実行は未pushのため行っていない。単独実行とrelease呼出しの確認は、今回変更していないtrigger・reusable workflow・artifact upload・release `needs`配線について、現行YAMLの静的検査と既存Actions実行記録の対応付けである。
 
 **戻し方:** step分割だけを戻せる変更にする。0件だった呼出しの復活は検証増加と数えない。
 

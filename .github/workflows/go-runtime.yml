@@ -54,10 +54,11 @@ jobs:
           else
             echo "cgroup v2 root unwritable — fixture will declare the waiver"
           fi
-      - name: Test policy and syscall contracts
-        run: |
-          cargo test --locked --test go_runtime_policy
-          cargo test --locked --lib go_runtime_syscalls_are_mapped_but_not_implicitly_allowed
+      - name: Test policy contract
+        run: cargo test --locked --test go_runtime_policy
+      - name: Test Linux syscall contract
+        if: runner.os == 'Linux'
+        run: cargo test --locked --lib go_runtime_syscalls_are_mapped_but_not_implicitly_allowed
       - name: Test Go fixture and build executables
         run: |
           go -C tests/fixtures/go_mcp test ./...
