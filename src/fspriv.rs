@@ -41,7 +41,7 @@ pub(crate) use pinned::{path_under_share_root, replaceable_permitted_for};
 #[cfg(windows)]
 pub use tempdir::restrict_handle_owner_only;
 pub(crate) use tempdir::unique_suffix;
-pub use tempdir::{create_private_tempdir, restrict_owner_only};
+pub use tempdir::{create_owner_private_dir, create_private_tempdir, restrict_owner_only};
 #[cfg(windows)]
 pub(crate) use winsec::{
     dacl_grants_file_write, dir_dacl_grants_replace_rights, handle_all_application_packages_rights,

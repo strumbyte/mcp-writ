@@ -3,6 +3,9 @@
 //! hit, race, interruption, and corruption behavior without paying for
 //! repeated rustc builds; the prebuild leg performs the one real build.
 
+#[allow(dead_code)]
+#[path = "common/env.rs"]
+mod env;
 #[path = "common/open_path_fixture.rs"]
 mod open_path_fixture;
 
@@ -695,6 +698,64 @@ fn add_only_write_cache_root_is_rejected() {
 
 #[cfg(windows)]
 #[test]
+fn inherit_only_write_grants_do_not_make_new_cache_dirs_unusable() {
+    let parent = RootGuard::new("aci");
+    let shared = parent.path().join("shared");
+    std::fs::create_dir(&shared).expect("create inherit-only ACL parent");
+    // The Everyone grant is inherit-only, so it does not apply to `shared`
+    // itself. Cache descendants must be created with a protected DACL that
+    // blocks it from the first instant rather than repaired after creation.
+    set_dacl_from_sddl(&shared, "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;OICIIO;FA;;;WD)");
+    let root = shared.join("missing").join("cache");
+
+    let fixture = ensure_open_path_fixture_at_root_with_test_artifact(
+        &root,
+        &test_identity(),
+        artifact_bytes(),
+    )
+    .unwrap_or_else(|e| panic!("cache creation under an inherit-only grant failed: {e}"));
+    assert_eq!(fixture.origin, OpenPathFixtureOrigin::CacheBuilt);
+    for dir in [shared.join("missing"), root] {
+        assert!(
+            !mcp_writ::fspriv::dir_dacl_grants_content_write(&dir, true)
+                .expect("query created cache directory DACL"),
+            "the inherited Everyone grant must not reach {}",
+            dir.display()
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn unc_cache_root_is_rejected_before_use() {
+    for root in [
+        r"\\127.0.0.1\mcp-writ-unavailable-share\cache",
+        r"\\?\UNC\127.0.0.1\mcp-writ-unavailable-share\cache",
+        r"//127.0.0.1/mcp-writ-unavailable-share/cache",
+        r"\\?\C:\mcp-writ-cache-override",
+    ] {
+        let err = ensure_open_path_fixture_at_root_with_test_artifact(
+            std::path::Path::new(root),
+            &test_identity(),
+            artifact_bytes(),
+        )
+        .expect_err("a UNC or device-namespace cache root must be rejected before use");
+        assert!(
+            matches!(
+                err,
+                open_path_fixture::OpenPathFixtureError::CacheUnavailable(_)
+            ),
+            "UNC rejection must be a cache-availability failure: {err}"
+        );
+        assert!(
+            err.to_string().contains("UNC or device-namespace"),
+            "the rejection must identify the remote/device path class: {err}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
 fn cached_child_file_write_grant_is_rejected_even_with_replaceable_opt_out() {
     const CHILD_ENV: &str = "MCP_WRIT_OPEN_PATH_CHILD_DACL_TEST";
     const ROOT_ENV: &str = "MCP_WRIT_OPEN_PATH_CHILD_DACL_ROOT";
@@ -1262,6 +1323,91 @@ fn compile_failure_preserves_compiler_and_fallback_prerequisite_diagnostics() {
         output.status,
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn cache_unavailability_survives_when_private_fallback_allocation_fails() {
+    const CHILD_ENV: &str = "MCP_WRIT_OPEN_PATH_CACHE_DIAGNOSTIC_CHILD";
+    const EXPECTED_ENV: &str = "MCP_WRIT_OPEN_PATH_CACHE_DIAGNOSTIC_EXPECTED";
+
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let err = open_path_fixture::compiled_open_path_fixture_detailed()
+            .expect_err("both the cache roots and private fallback must fail");
+        assert!(
+            matches!(
+                err,
+                open_path_fixture::OpenPathFixtureError::Prerequisite(_)
+            ),
+            "a non-compile cache/fallback failure must not be misclassified as rustc failure: {err}"
+        );
+        let text = err.to_string();
+        assert!(
+            !text.contains(
+                "open-path fixture prerequisite unavailable: open-path fixture prerequisite unavailable"
+            ),
+            "fallback diagnostic prefix must not be duplicated: {text}"
+        );
+        assert!(
+            text.contains("no write-restricted private fixture directory"),
+            "fallback allocation diagnostic missing from: {text}"
+        );
+        assert!(
+            text.contains("previous cache-root availability diagnostics"),
+            "cache-root diagnostic separator missing from: {text}"
+        );
+        let expected = std::env::var(EXPECTED_ENV).expect("expected cache diagnostic detail");
+        assert!(
+            text.contains(&expected),
+            "cache-root validation detail '{expected}' missing from: {text}"
+        );
+        return;
+    }
+
+    let root = RootGuard::new("cache-availability-diagnostic");
+    let cache = root.path().join("cache-override-is-a-file");
+    std::fs::write(&cache, b"not a directory").expect("write rejected cache override");
+    let blocked_parent = root.path().join("blocked-private-parent");
+    std::fs::write(&blocked_parent, b"not a directory").expect("write blocked private parent");
+    let exe = std::env::current_exe().expect("current test binary");
+    let run_case = |cache_override: &std::path::Path, expected: &str, label: &str| {
+        let child = std::process::Command::new(&exe)
+            .arg("cache_unavailability_survives_when_private_fallback_allocation_fails")
+            .arg("--exact")
+            .arg("--nocapture")
+            .env(CHILD_ENV, "1")
+            .env(EXPECTED_ENV, expected)
+            .env(
+                open_path_fixture::OPEN_PATH_FIXTURE_CACHE_ENV,
+                cache_override,
+            )
+            .env("LOCALAPPDATA", &blocked_parent)
+            .env("USERPROFILE", &blocked_parent)
+            .env("HOME", &blocked_parent)
+            .env("XDG_CACHE_HOME", &blocked_parent)
+            .env("TMP", &blocked_parent)
+            .env("TEMP", &blocked_parent)
+            .env("TMPDIR", &blocked_parent)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn cache-availability diagnostic child");
+        let output = ChildGuard::new(child)
+            .wait_with_output()
+            .expect("wait for cache-availability diagnostic child");
+        assert!(
+            output.status.success(),
+            "{label} diagnostic child failed: {}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    run_case(&cache, "not a plain directory", "file-cache-override");
+    run_case(
+        std::path::Path::new("mcp-writ-relative-cache-override"),
+        "is not absolute",
+        "relative-cache-override",
     );
 }
 
@@ -1843,18 +1989,14 @@ fn unpublished_staging_fallback_is_removed_with_the_fixture() {
 
 #[cfg(target_os = "linux")]
 fn run_lock_is_noexec() -> bool {
-    std::fs::read_to_string("/proc/mounts")
-        .map(|mounts| {
-            mounts.lines().any(|line| {
-                let mut fields = line.split_whitespace();
-                let _source = fields.next();
-                let target = fields.next();
-                let _fstype = fields.next();
-                let options = fields.next().unwrap_or_default();
-                target == Some("/run/lock") && options.split(',').any(|option| option == "noexec")
-            })
-        })
-        .unwrap_or(false)
+    let probe = std::ffi::CString::new("/run/lock").expect("fixed probe path has no NUL");
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    if unsafe { libc::statvfs(probe.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe { stat.assume_init() }.f_flag & libc::ST_NOEXEC != 0
 }
 
 #[cfg(target_os = "linux")]
@@ -1880,7 +2022,7 @@ fn private_fallback_skips_noexec_parent_and_uses_later_parent() {
     }
 
     if !run_lock_is_noexec() {
-        eprintln!("skipping noexec fallback-parent leg: /run/lock is not a noexec mount");
+        env::skip_e2e_test("noexec fallback-parent leg: /run/lock is not on a noexec mount");
         return;
     }
     let root = RootGuard::from_path(
@@ -1944,7 +2086,7 @@ fn private_fallback_skips_noexec_parent_and_uses_later_parent() {
 #[test]
 fn rejected_missing_cache_suffix_on_noexec_is_not_created() {
     if !run_lock_is_noexec() {
-        eprintln!("skipping noexec precreation leg: /run/lock is not a noexec mount");
+        env::skip_e2e_test("noexec precreation leg: /run/lock is not on a noexec mount");
         return;
     }
     let nanos = std::time::SystemTime::now()
@@ -1981,7 +2123,7 @@ fn rejected_missing_cache_suffix_on_noexec_is_not_created() {
 #[test]
 fn noexec_cache_root_is_rejected() {
     if !run_lock_is_noexec() {
-        eprintln!("skipping noexec cache-root leg: /run/lock is not a noexec mount");
+        env::skip_e2e_test("noexec cache-root leg: /run/lock is not on a noexec mount");
         return;
     }
     let root_path = PathBuf::from("/run/lock")

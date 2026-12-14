@@ -286,6 +286,28 @@ fn plain_spelling(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+fn validate_cache_root_locality(path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        // A leading double separator reaches the Windows object manager
+        // through the device/UNC namespace after separator normalization. A network
+        // server controls both the bytes and the security metadata it
+        // reports, so the cache's local-owner validation cannot establish
+        // trust there. This also rejects `\\?\` and `\\.\` spellings; use
+        // the ordinary fixed-drive spelling for a local override instead.
+        let normalized = path.to_string_lossy().replace('/', "\\");
+        if normalized.starts_with(r"\\") {
+            return Err(format!(
+                "fixture cache root {} is a UNC or device-namespace path; use a local fixed-drive directory",
+                path.display()
+            ));
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+    Ok(())
+}
+
 #[cfg(windows)]
 fn metadata_is_reparse(meta: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
@@ -457,24 +479,6 @@ fn validate_executable_mount(_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn create_owner_private_dir(path: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(not(unix))]
-    let builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(path)?;
-    if let Err(e) = mcp_writ::fspriv::restrict_owner_only(path) {
-        let _ = fs::remove_dir(path);
-        return Err(e);
-    }
-    Ok(())
-}
-
 fn nearest_existing_ancestor(path: &Path) -> Result<PathBuf, String> {
     let mut cursor = path.to_path_buf();
     loop {
@@ -521,6 +525,7 @@ fn validate_precreation_ancestry(path: &Path) -> Result<(), String> {
         )
     })?;
     let existing = nearest_existing_ancestor(path)?;
+    validate_cache_root_locality(&existing)?;
     validate_write_restricted_ancestry(&existing).map_err(|e| {
         format!(
             "existing fixture cache ancestor {} is unsafe before creating {}: {e}",
@@ -553,7 +558,7 @@ fn create_dir_all_owner_private(path: &Path) -> Result<(), String> {
     {
         create_dir_all_owner_private(parent)?;
     }
-    match create_owner_private_dir(path) {
+    match mcp_writ::fspriv::create_owner_private_dir(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(e) => Err(format!(
@@ -564,6 +569,7 @@ fn create_dir_all_owner_private(path: &Path) -> Result<(), String> {
 }
 
 fn prepare_cache_root(candidate: &Path) -> Result<PathBuf, String> {
+    validate_cache_root_locality(candidate)?;
     if !candidate.is_absolute() {
         return Err(format!(
             "fixture cache root {} is not absolute",
@@ -587,6 +593,7 @@ fn prepare_cache_root(candidate: &Path) -> Result<PathBuf, String> {
         )
     })?;
     let root = plain_spelling(&canonical);
+    validate_cache_root_locality(&root)?;
     validate_private_dir(&root)?;
     validate_write_restricted_ancestry(&root)?;
     validate_executable_mount(&root)?;
@@ -640,7 +647,7 @@ fn create_private_child(parent: &Path, label: &str) -> Result<PathBuf, String> {
     let mut last_err = String::new();
     for _ in 0..16 {
         let dir = parent.join(format!("mcp-writ-open-path-{}", unique_suffix(label)));
-        match create_owner_private_dir(&dir) {
+        match mcp_writ::fspriv::create_owner_private_dir(&dir) {
             Ok(()) => return Ok(dir),
             Err(e) => last_err = e.to_string(),
         }
@@ -1421,6 +1428,7 @@ fn build_private_fallback(
 struct CacheRootAttempts {
     root_notes: Vec<String>,
     compile_diagnostics: Vec<String>,
+    availability_diagnostics: Vec<String>,
 }
 
 fn ensure_cache_roots_with_identity(
@@ -1433,10 +1441,12 @@ fn ensure_cache_roots_with_identity(
         if custom.is_absolute() {
             push_unique(&mut roots, custom);
         } else {
-            attempts.root_notes.push(format!(
+            let note = format!(
                 "{OPEN_PATH_FIXTURE_CACHE_ENV}={} is not absolute",
                 custom.display()
-            ));
+            );
+            attempts.root_notes.push(note.clone());
+            attempts.availability_diagnostics.push(note);
         }
     }
     for root in default_cache_roots() {
@@ -1456,7 +1466,11 @@ fn ensure_cache_roots_with_identity(
                     .push(format!("{}: {e}", root.display()));
                 attempts.root_notes.push(format!("{}: {e}", root.display()));
             }
-            Err(e) => attempts.root_notes.push(format!("{}: {e}", root.display())),
+            Err(e) => {
+                let note = format!("{}: {e}", root.display());
+                attempts.root_notes.push(note.clone());
+                attempts.availability_diagnostics.push(note);
+            }
         }
     }
     Err(attempts)
@@ -1467,15 +1481,42 @@ fn finish_with_private_fallback(
     attempts: CacheRootAttempts,
 ) -> Result<OpenPathFixture, OpenPathFixtureError> {
     let fallback = match build_private_fallback(identity) {
-        Err(e) if !attempts.compile_diagnostics.is_empty() => {
-            let fallback_diagnostic = match &e {
-                OpenPathFixtureError::CompileFailed(msg) => msg.clone(),
-                other => other.to_string(),
+        Err(e)
+            if !attempts.compile_diagnostics.is_empty()
+                || !attempts.availability_diagnostics.is_empty() =>
+        {
+            let mut text = match &e {
+                OpenPathFixtureError::Prerequisite(msg)
+                | OpenPathFixtureError::CompileFailed(msg)
+                | OpenPathFixtureError::CacheUnavailable(msg) => msg.clone(),
             };
-            Err(OpenPathFixtureError::CompileFailed(format!(
-                "{fallback_diagnostic}\nprevious cache-root compiler diagnostics:\n{}",
-                attempts.compile_diagnostics.join("\n")
-            )))
+            if !attempts.compile_diagnostics.is_empty() {
+                text.push_str(&format!(
+                    "\nprevious cache-root compiler diagnostics:\n{}",
+                    attempts.compile_diagnostics.join("\n")
+                ));
+            }
+            if !attempts.availability_diagnostics.is_empty() {
+                text.push_str(&format!(
+                    "\nprevious cache-root availability diagnostics:\n{}",
+                    attempts.availability_diagnostics.join("\n")
+                ));
+            }
+            if !attempts.compile_diagnostics.is_empty() {
+                Err(OpenPathFixtureError::CompileFailed(text))
+            } else {
+                Err(match e {
+                    OpenPathFixtureError::Prerequisite(_) => {
+                        OpenPathFixtureError::Prerequisite(text)
+                    }
+                    OpenPathFixtureError::CompileFailed(_) => {
+                        OpenPathFixtureError::CompileFailed(text)
+                    }
+                    OpenPathFixtureError::CacheUnavailable(_) => {
+                        OpenPathFixtureError::CacheUnavailable(text)
+                    }
+                })
+            }
         }
         other => other,
     };

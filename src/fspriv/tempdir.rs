@@ -1,8 +1,9 @@
 //! Owner-only temporary directories for policy and build staging: a
 //! directory another local principal can read or replace leaks session
-//! credentials and staging artifacts, so creation always tightens the
-//! object itself — mode 0700 on unix, a protected owner+SYSTEM DACL on
-//! Windows — and refuses when the restriction cannot be proven.
+//! credentials and staging artifacts, so creation applies the owner-only
+//! boundary itself — mode 0700 on unix, an inheritance-protected
+//! owner+SYSTEM DACL in the Windows creation call — and refuses when the
+//! restriction cannot be proven.
 
 use std::fs;
 use std::io;
@@ -26,22 +27,39 @@ pub(crate) fn unique_suffix() -> String {
     )
 }
 
+/// Create one new directory whose initial access boundary is owner-only.
+///
+/// Windows passes the protected DACL to `CreateDirectoryW`, so inherited
+/// parent ACEs never apply to the new object even transiently. Unix passes
+/// mode 0700 to `mkdir` and then verifies/tightens the result through the
+/// platform restriction path. Fails closed if the directory already exists
+/// or the restriction cannot be applied.
+pub fn create_owner_private_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(dir)?;
+    }
+    #[cfg(windows)]
+    create_owner_private_dir_windows(dir)?;
+    #[cfg(not(any(unix, windows)))]
+    {
+        fs::create_dir(dir)?;
+    }
+    if let Err(e) = restrict_owner_only(dir) {
+        let _ = fs::remove_dir(dir);
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// Create a new directory under the system temp dir with owner-only access.
 ///
 /// Fails closed if the directory already exists or permissions cannot be set.
 pub fn create_private_tempdir(label: &str) -> io::Result<PathBuf> {
     let dir = std::env::temp_dir() // nosemgrep: rust.lang.security.temp-dir.temp-dir
         .join(format!("mcp-writ-{label}-{}", unique_suffix()));
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        fs::DirBuilder::new().mode(0o700).create(&dir)?;
-    }
-    #[cfg(not(unix))]
-    {
-        fs::create_dir(&dir)?;
-    }
-    restrict_owner_only(&dir)?;
+    create_owner_private_dir(&dir)?;
     // Return the real spelling: `$TMPDIR` may traverse a platform link
     // (macOS `/var` → `/private/var`), and strict `O_NOFOLLOW` ancestor
     // walks on paths under this directory refuse linked components.
@@ -97,6 +115,112 @@ pub fn restrict_owner_only(dir: &Path) -> io::Result<()> {
     #[cfg(windows)]
     restrict_owner_only_windows(dir)?;
     Ok(())
+}
+
+/// Convert a Win32 error wrapped by the `windows` crate while preserving
+/// the OS error kind callers rely on — in particular `AlreadyExists` from
+/// `CreateDirectoryW`, which recursive creation treats as a race outcome.
+#[cfg(windows)]
+fn windows_io_error(context: &str, e: windows::core::Error) -> io::Error {
+    let win32 = (e.code().0 as u32 & 0xFFFF) as i32;
+    let kind = if win32 == 0 {
+        io::ErrorKind::Other
+    } else {
+        io::Error::from_raw_os_error(win32).kind()
+    };
+    io::Error::new(kind, format!("{context}: {e}"))
+}
+
+/// Create `dir` with the owner+SYSTEM protected DACL in the creation call
+/// itself. Supplying the security descriptor atomically — with
+/// `SE_DACL_PROTECTED` set — keeps untrusted inheritable ACEs on the parent
+/// from ever applying to the new directory. A create-then-chmod sequence
+/// leaves a window in which those inherited rights can be used to open
+/// handles whose access survives the later DACL replacement.
+#[cfg(windows)]
+fn create_owner_private_dir_windows(dir: &Path) -> io::Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows::Win32::Security::{
+        InitializeSecurityDescriptor, MakeSelfRelativeSD, PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
+        SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SetSecurityDescriptorControl,
+        SetSecurityDescriptorDacl,
+    };
+    use windows::Win32::Storage::FileSystem::CreateDirectoryW;
+    use windows::Win32::System::SystemServices::SECURITY_DESCRIPTOR_REVISION;
+    use windows::core::PCWSTR;
+
+    let (dacl, _user, _system) = protected_owner_dacl()?;
+    let result = (|| {
+        let mut descriptor = SECURITY_DESCRIPTOR::default();
+        let security_descriptor = PSECURITY_DESCRIPTOR(&raw mut descriptor as *mut c_void);
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe { InitializeSecurityDescriptor(security_descriptor, SECURITY_DESCRIPTOR_REVISION) }
+            .map_err(|e| windows_io_error("InitializeSecurityDescriptor", e))?;
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            SetSecurityDescriptorDacl(security_descriptor, true, Some(dacl as *const _), false)
+        }
+        .map_err(|e| windows_io_error("SetSecurityDescriptorDacl", e))?;
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            SetSecurityDescriptorControl(security_descriptor, SE_DACL_PROTECTED, SE_DACL_PROTECTED)
+        }
+        .map_err(|e| windows_io_error("SetSecurityDescriptorControl", e))?;
+        let mut relative_size = 0u32;
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let _ = unsafe { MakeSelfRelativeSD(security_descriptor, None, &mut relative_size) };
+        if relative_size == 0 {
+            return Err(io::Error::other(
+                "MakeSelfRelativeSD did not report a security-descriptor size",
+            ));
+        }
+        // A self-relative security descriptor must be DWORD-aligned.
+        let mut relative = vec![0u32; (relative_size as usize).div_ceil(size_of::<u32>())];
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            MakeSelfRelativeSD(
+                security_descriptor,
+                Some(PSECURITY_DESCRIPTOR(relative.as_mut_ptr() as *mut c_void)),
+                &mut relative_size,
+            )
+        }
+        .map_err(|e| windows_io_error("MakeSelfRelativeSD", e))?;
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: relative.as_mut_ptr() as *mut c_void,
+            bInheritHandle: windows::core::BOOL(0),
+        };
+        let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("directory path '{}' contains NUL", dir.display()),
+            ));
+        }
+        wide.push(0);
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe { CreateDirectoryW(PCWSTR(wide.as_ptr()), Some(&raw const attributes)) }
+            .map_err(|e| windows_io_error(&format!("CreateDirectoryW for '{}'", dir.display()), e))
+    })();
+    if !dacl.is_null() {
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            let _ = windows::Win32::Foundation::LocalFree(Some(
+                windows::Win32::Foundation::HLOCAL(dacl as *mut c_void),
+            ));
+        }
+    }
+    result
+}
+
+/// Test-only access to the atomic creation half, before the idempotent
+/// post-create restriction can mask whether inheritance was blocked by the
+/// creation-time security descriptor.
+#[cfg(all(windows, test))]
+pub(crate) fn create_owner_private_dir_windows_for_test(dir: &Path) -> io::Result<()> {
+    create_owner_private_dir_windows(dir)
 }
 
 /// The Windows half of [`restrict_owner_only`]: replace `dir`'s DACL with

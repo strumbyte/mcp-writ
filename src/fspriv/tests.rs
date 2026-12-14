@@ -20,6 +20,14 @@ fn private_tempdir_is_directory() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn create_owner_private_dir_reports_already_exists() {
+    let dir = create_private_tempdir("test-exists").unwrap();
+    let err = create_owner_private_dir(&dir).expect_err("an existing directory must not be reused");
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// Apply one `chmod +a` ACE spelling for a macOS ACL fixture.
 #[cfg(target_os = "macos")]
 fn chmod_plus_acl(path: &std::path::Path, ace: &str) {
@@ -175,6 +183,70 @@ fn windows_restriction_is_protected_owner_and_system_dacl() {
         windows::Win32::Foundation::LocalFree(Some(HLOCAL(child_sd.0)));
     }
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// Creation-time protection is atomic, not merely repaired afterwards:
+/// even when the parent carries an inherit-only Everyone full-control ACE,
+/// the raw Windows creation helper must produce a directory whose initial
+/// DACL is already protected owner+SYSTEM. This test intentionally calls
+/// the creation half directly; the public wrapper's idempotent
+/// post-create restriction would otherwise hide whether inheritance had
+/// applied transiently.
+#[cfg(windows)]
+#[test]
+fn windows_create_owner_private_dir_blocks_inheritance_at_creation() {
+    use windows::Win32::Foundation::HLOCAL;
+    use windows::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
+    };
+    use windows::core::HSTRING;
+
+    let parent = create_private_tempdir("acl-create-inherit").unwrap();
+    let shared = parent.join("shared");
+    fs::create_dir(&shared).unwrap();
+    crate::testutil::set_dacl_from_sddl(&shared, "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;OICIIO;FA;;;WD)");
+    let control = shared.join("control");
+    fs::create_dir(&control).unwrap();
+    assert!(
+        dir_dacl_grants_content_write(&control, true).expect("query unprotected control DACL"),
+        "the unprotected control must prove that the parent ACE is inheritable"
+    );
+    let child = shared.join("child");
+    super::tempdir::create_owner_private_dir_windows_for_test(&child)
+        .expect("create a directory with a creation-time owner-only DACL");
+
+    assert!(
+        !dir_dacl_grants_content_write(&child, true).expect("query creation-time DACL"),
+        "the inherited Everyone grant must never become part of the new directory DACL"
+    );
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut sd = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        windows::Win32::Security::Authorization::GetNamedSecurityInfoW(
+            &HSTRING::from(child.to_string_lossy().as_ref()),
+            windows::Win32::Security::Authorization::SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(&mut dacl),
+            None,
+            &mut sd,
+        )
+        .ok()
+        .expect("creation DACL query");
+        let mut control = 0u16;
+        let mut revision = 0u32;
+        windows::Win32::Security::GetSecurityDescriptorControl(sd, &mut control, &mut revision)
+            .expect("creation SD control");
+        assert_ne!(
+            control & SE_DACL_PROTECTED.0,
+            0,
+            "the creation-time DACL must be protected from parent inheritance"
+        );
+        windows::Win32::Foundation::LocalFree(Some(HLOCAL(sd.0)));
+    }
+    let _ = fs::remove_dir_all(&parent);
 }
 
 /// The package-access proof must be a direct package-SID ACL evaluation:
