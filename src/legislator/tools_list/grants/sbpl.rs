@@ -301,6 +301,7 @@ pub(super) fn estimate_ancestor_sbpl_bytes(
 /// interaction is launch-dependent, this estimate takes the larger shape:
 /// each writable path is charged a possible exec-map carve-out deny.
 #[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn estimate_discovery_sbpl_bytes(
     policy: &crate::policy::Policy,
     plan: &CarvePlan,

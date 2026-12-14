@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+#[cfg(windows)]
 use std::sync::OnceLock;
 
 use super::env::skip_e2e_test;
@@ -102,56 +103,22 @@ pub fn echo_stdio_argv() -> Vec<String> {
     }
 }
 
-/// Compile `tests/fixtures/mcp_servers/open_path_server.rs` once per test
-/// binary with plain `rustc` (no cargo, no crates — same contract the
-/// fixture file documents). `None` when rustc is unavailable or fails;
-/// callers should skip with a diagnostic rather than fail.
+/// Build or reuse `tests/fixtures/mcp_servers/open_path_server.rs` with
+/// plain `rustc` (no cargo, no crates — same contract the fixture file
+/// documents), sharing the content-addressed artifact across
+/// test binaries when the host offers a write-restricted cache root. A
+/// compiler failure is a fixture regression rather than a missing
+/// prerequisite, so it fails loudly even outside
+/// `MCP_WRIT_REQUIRE_E2E_TESTS` runs.
 pub fn compiled_open_path_fixture() -> Option<PathBuf> {
-    static FIXTURE_EXE: OnceLock<Option<PathBuf>> = OnceLock::new();
-    FIXTURE_EXE
-        .get_or_init(|| {
-            let src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("tests")
-                .join("fixtures")
-                .join("mcp_servers")
-                .join("open_path_server.rs");
-            let dir = match tempfile::Builder::new()
-                .prefix("mcp_writ_open_path_build_")
-                .tempdir()
-            {
-                Ok(d) => d,
-                Err(e) => {
-                    skip_e2e_test(&format!("fixture build tempdir failed: {e}"));
-                    return None;
-                }
-            };
-            let out = dir
-                .path()
-                .join(format!("open_path_server{}", std::env::consts::EXE_SUFFIX));
-            let status = std::process::Command::new("rustc")
-                .arg("-O")
-                .arg("-o")
-                .arg(&out)
-                .arg(&src)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::inherit())
-                .status();
-            match status {
-                Ok(s) if s.success() && out.exists() => {
-                    let kept = dir.keep();
-                    Some(kept.join(format!("open_path_server{}", std::env::consts::EXE_SUFFIX)))
-                }
-                Ok(s) => {
-                    skip_e2e_test(&format!("rustc -O open_path_server.rs failed: {s}"));
-                    None
-                }
-                Err(e) => {
-                    skip_e2e_test(&format!("rustc unavailable: {e}"));
-                    None
-                }
-            }
-        })
-        .clone()
+    match super::open_path_fixture::compiled_open_path_fixture_detailed() {
+        Ok(fixture) => Some(fixture.path),
+        Err(e) if e.is_compile_failure() => panic!("{e}"),
+        Err(e) => {
+            skip_e2e_test(&e.to_string());
+            None
+        }
+    }
 }
 
 /// Check if Docker daemon is available and running.

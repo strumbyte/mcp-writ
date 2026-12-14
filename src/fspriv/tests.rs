@@ -4,20 +4,120 @@ use super::*;
 
 #[cfg(windows)]
 use super::winsec::{
-    SdGuard, dacl_grants_replace_rights, dacl_has_untrusted_grant, dir_replace_rights,
-    file_write_rights, handle_all_application_packages_rights,
+    SdGuard, dacl_grants_replace_rights, dacl_has_untrusted_grant, dir_content_write_rights,
+    dir_replace_rights, file_write_rights, handle_all_application_packages_rights,
     handle_all_application_packages_rights_by_deny_scope, on_disk_entry_name, process_user_sid,
+    win32_long_path_spelling,
 };
 #[cfg(unix)]
 use std::io;
 #[cfg(windows)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+#[cfg(windows)]
+fn plain_drive_spelling(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    text.strip_prefix(r"\\?\")
+        .map_or_else(|| path.to_path_buf(), PathBuf::from)
+}
 
 #[test]
 fn private_tempdir_is_directory() {
     let dir = create_private_tempdir("test").unwrap();
     assert!(dir.is_dir());
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn create_owner_private_dir_reports_already_exists() {
+    let dir = create_private_tempdir("test-exists").unwrap();
+    let err = create_owner_private_dir(&dir).expect_err("an existing directory must not be reused");
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Apply one `chmod +a` ACE spelling for a macOS ACL fixture.
+#[cfg(target_os = "macos")]
+fn chmod_plus_acl(path: &std::path::Path, ace: &str) {
+    let output = std::process::Command::new("chmod")
+        .arg("+a")
+        .arg(ace)
+        .arg(path)
+        .output()
+        .expect("spawn chmod for macOS ACL fixture");
+    assert!(
+        output.status.success(),
+        "chmod +a '{ace}' failed for '{}': {}",
+        path.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Owner-only restriction is a confidentiality boundary, not merely an
+/// integrity one: a Darwin allow ACE overrides the mode bits, so a
+/// read/list grant to an untrusted trustee defeats mode 0700 and must
+/// refuse the directory just as a write grant does.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_restrict_owner_only_rejects_untrusted_read_grant() {
+    let dir = create_private_tempdir("macacl-read").unwrap();
+    chmod_plus_acl(&dir, "group:everyone allow read");
+    let err = restrict_owner_only(&dir)
+        .expect_err("an untrusted read/list grant must fail owner-only restriction");
+    assert!(
+        err.to_string().contains("ACL grants access"),
+        "the refusal must identify the ACL grant: {err}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The inherited form is the realistic exposure: a permissive parent
+/// plants a read grant on every child created beneath it, and chmod-ing
+/// the child to 0700 does not strip the inherited ACE. A control child
+/// created before the parent ACE proves the rejection is caused by the
+/// inherited grant rather than by restriction itself.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_restrict_owner_only_rejects_inherited_read_grant() {
+    let parent = create_private_tempdir("macacl-inherit").unwrap();
+    let control = parent.join("control");
+    fs::create_dir(&control).unwrap();
+    restrict_owner_only(&control).expect("a child without any ACL grant stays usable");
+    chmod_plus_acl(
+        &parent,
+        "group:everyone allow read,file_inherit,directory_inherit,only_inherit",
+    );
+    restrict_owner_only(&parent)
+        .expect("an inherit-only grant does not apply to the object carrying it");
+    let child = parent.join("child");
+    fs::create_dir(&child).unwrap();
+    let err = restrict_owner_only(&child)
+        .expect_err("an inherited read/list grant must fail owner-only restriction");
+    assert!(
+        err.to_string().contains("ACL grants access"),
+        "the refusal must identify the ACL grant: {err}"
+    );
+    let _ = fs::remove_dir_all(&parent);
+}
+
+/// Deny entries never widen access, so a deny-only ACL must not make an
+/// owner-only directory unusable; write/control grants remain rejected
+/// under the broader access check.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_restrict_owner_only_distinguishes_deny_and_write() {
+    let denied = create_private_tempdir("macacl-deny").unwrap();
+    chmod_plus_acl(&denied, "user:daemon deny read,write,writesecurity");
+    restrict_owner_only(&denied).expect("a deny-only ACL does not widen access");
+    let _ = fs::remove_dir_all(&denied);
+
+    let writable = create_private_tempdir("macacl-write").unwrap();
+    chmod_plus_acl(&writable, "group:everyone allow add_file");
+    assert!(
+        restrict_owner_only(&writable).is_err(),
+        "an untrusted write grant must still fail owner-only restriction"
+    );
+    let _ = fs::remove_dir_all(&writable);
 }
 
 #[test]
@@ -93,6 +193,231 @@ fn windows_restriction_is_protected_owner_and_system_dacl() {
         windows::Win32::Foundation::LocalFree(Some(HLOCAL(child_sd.0)));
     }
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// Creation-time protection is atomic, not merely repaired afterwards:
+/// even when the parent carries an inherit-only Everyone full-control ACE,
+/// the raw Windows creation helper must produce a directory whose initial
+/// DACL is already protected owner+SYSTEM. This test intentionally calls
+/// the creation half directly; the public wrapper's idempotent
+/// post-create restriction would otherwise hide whether inheritance had
+/// applied transiently.
+#[cfg(windows)]
+#[test]
+fn windows_create_owner_private_dir_blocks_inheritance_at_creation() {
+    use windows::Win32::Foundation::HLOCAL;
+    use windows::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
+    };
+    use windows::core::HSTRING;
+
+    let parent = create_private_tempdir("acl-create-inherit").unwrap();
+    let shared = parent.join("shared");
+    fs::create_dir(&shared).unwrap();
+    crate::testutil::set_dacl_from_sddl(&shared, "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;OICIIO;FA;;;WD)");
+    let control = shared.join("control");
+    fs::create_dir(&control).unwrap();
+    assert!(
+        dir_dacl_grants_content_write(&control, true).expect("query unprotected control DACL"),
+        "the unprotected control must prove that the parent ACE is inheritable"
+    );
+    let child = shared.join("child");
+    super::tempdir::create_owner_private_dir_windows_for_test(&child)
+        .expect("create a directory with a creation-time owner-only DACL");
+
+    assert!(
+        !dir_dacl_grants_content_write(&child, true).expect("query creation-time DACL"),
+        "the inherited Everyone grant must never become part of the new directory DACL"
+    );
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut sd = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        windows::Win32::Security::Authorization::GetNamedSecurityInfoW(
+            &HSTRING::from(child.to_string_lossy().as_ref()),
+            windows::Win32::Security::Authorization::SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(&mut dacl),
+            None,
+            &mut sd,
+        )
+        .ok()
+        .expect("creation DACL query");
+        let mut control = 0u16;
+        let mut revision = 0u32;
+        windows::Win32::Security::GetSecurityDescriptorControl(sd, &mut control, &mut revision)
+            .expect("creation SD control");
+        assert_ne!(
+            control & SE_DACL_PROTECTED.0,
+            0,
+            "the creation-time DACL must be protected from parent inheritance"
+        );
+        windows::Win32::Foundation::LocalFree(Some(HLOCAL(sd.0)));
+    }
+    let _ = fs::remove_dir_all(&parent);
+}
+
+/// The conversion used for direct Win32 object calls must preserve an
+/// explicitly verbatim spelling while normalizing a plain long spelling
+/// before adding the extended-length prefix. The latter is what keeps a
+/// long path containing `..` bound to the same object ordinary Win32
+/// normalization would have chosen.
+#[cfg(windows)]
+#[test]
+fn win32_long_path_spelling_preserves_verbatim_and_normalizes_plain_long_paths() {
+    let long = PathBuf::from(format!(r"C:\{}\..\leaf", "a".repeat(260)));
+    assert_eq!(
+        win32_long_path_spelling(&long).expect("canonicalize a plain long path"),
+        PathBuf::from(r"\\?\C:\leaf")
+    );
+    let verbatim = PathBuf::from(r"\\?\C:\foo\bar.");
+    assert_eq!(
+        win32_long_path_spelling(&verbatim).expect("preserve a verbatim path"),
+        verbatim
+    );
+    let short = PathBuf::from(r"C:\short");
+    assert_eq!(
+        win32_long_path_spelling(&short).expect("keep a short absolute path"),
+        short
+    );
+}
+
+/// Owner/DACL queries and DACL replacement must work beyond MAX_PATH in
+/// both canonical verbatim and plain spellings. The inherited Everyone
+/// grant proves the query is reading the real object DACL rather than
+/// succeeding vacuously; the child created beneath it proves the direct
+/// `CreateDirectoryW` path is converted without losing creation-time
+/// inheritance protection.
+#[cfg(windows)]
+#[test]
+fn windows_security_metadata_handles_long_plain_and_verbatim_paths() {
+    use std::os::windows::ffi::OsStrExt;
+
+    let parent = create_private_tempdir("acl-long").unwrap();
+    let shared = parent.join("shared");
+    fs::create_dir(&shared).unwrap();
+    crate::testutil::set_dacl_from_sddl(&shared, "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;OICIIO;FA;;;WD)");
+
+    let mut deep = shared.clone();
+    for _ in 0..10 {
+        deep = deep.join("component-name-padding-the-path-past-max-path");
+    }
+    fs::create_dir_all(&deep).unwrap();
+    let plain_deep = plain_drive_spelling(&deep);
+    assert!(
+        plain_deep.as_os_str().encode_wide().count() > 260,
+        "fixture must exceed MAX_PATH without the verbatim prefix: {plain_deep:?}"
+    );
+
+    assert!(
+        dir_dacl_grants_content_write(&deep, true).expect("query verbatim deep DACL"),
+        "the inherited Everyone grant must be visible through the verbatim spelling"
+    );
+    assert!(
+        dir_dacl_grants_content_write(&plain_deep, true).expect("query plain deep DACL"),
+        "the inherited Everyone grant must be visible through the plain long spelling"
+    );
+    assert!(
+        path_owner_is_trusted(&plain_deep, true).expect("query plain deep owner"),
+        "the current user's deep directory must remain owner-trusted"
+    );
+    let missing = plain_deep.join("missing-child");
+    assert_eq!(
+        path_owner_is_trusted(&missing, true)
+            .expect_err("a missing deep path must not have a trusted owner")
+            .kind(),
+        std::io::ErrorKind::NotFound,
+        "ancestor walks depend on missing components remaining NotFound"
+    );
+    assert_eq!(
+        dir_dacl_grants_content_write(&missing, true)
+            .expect_err("a missing deep path must not have a DACL")
+            .kind(),
+        std::io::ErrorKind::NotFound,
+        "ancestor walks depend on missing components remaining NotFound"
+    );
+
+    let leaf = deep.join("leaf.txt");
+    fs::write(&leaf, b"x").unwrap();
+    let plain_leaf = plain_deep.join("leaf.txt");
+    assert!(
+        file_dacl_grants_write(&plain_leaf, true).expect("query plain deep file DACL"),
+        "the inherited Everyone grant must be visible on a deep file"
+    );
+
+    let plain_child = plain_deep.join("created-child");
+    create_owner_private_dir(&plain_child).expect("create an owner-private deep directory");
+    assert!(
+        !dir_dacl_grants_content_write(&plain_child, true).expect("query created deep child DACL"),
+        "creation-time protection must block the inherited Everyone grant beyond MAX_PATH"
+    );
+
+    restrict_owner_only(&plain_deep).expect("restrict a plain long directory");
+    assert!(
+        !dir_dacl_grants_content_write(&plain_deep, true).expect("query restricted deep DACL"),
+        "handle-based restriction must replace the deep directory DACL"
+    );
+    let _ = fs::remove_dir_all(&parent);
+}
+
+/// Directory security queries keep the legacy named-API behavior of
+/// following a final junction to its target. DACL replacement is stricter:
+/// the pre-open check and the reparse-aware open both refuse to retarget a
+/// junction instead of rewriting the target object's DACL.
+#[cfg(windows)]
+#[test]
+fn security_queries_follow_junctions_but_restriction_refuses_to_retarget() {
+    let parent = create_private_tempdir("acl-junction").unwrap();
+    let grant_parent = parent.join("grant-parent");
+    fs::create_dir(&grant_parent).unwrap();
+    crate::testutil::set_dacl_from_sddl(
+        &grant_parent,
+        "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;OICIIO;FA;;;WD)",
+    );
+    let target = grant_parent.join("target");
+    fs::create_dir(&target).unwrap();
+    assert!(
+        dir_dacl_grants_content_write(&target, true).expect("query junction target DACL"),
+        "fixture target must inherit the Everyone grant"
+    );
+
+    let junction = parent.join("junction");
+    let status = std::process::Command::new("cmd")
+        .args([
+            "/c",
+            "mklink",
+            "/J",
+            junction.to_str().expect("junction path must be Unicode"),
+            target.to_str().expect("junction target must be Unicode"),
+        ])
+        .output()
+        .expect("run mklink for junction fixture");
+    if !status.status.success() {
+        crate::testutil::skip_unless_required(&format!(
+            "junction fixture unavailable: {}",
+            String::from_utf8_lossy(&status.stderr)
+        ));
+        let _ = fs::remove_dir_all(&parent);
+        return;
+    }
+
+    assert!(
+        dir_dacl_grants_content_write(&junction, true).expect("query DACL through junction"),
+        "security queries must keep following the junction to its target"
+    );
+    let err =
+        restrict_owner_only(&junction).expect_err("DACL replacement must not retarget a junction");
+    assert!(
+        err.to_string().contains("link/reparse"),
+        "the junction rejection must be explicit: {err}"
+    );
+    assert!(
+        dir_dacl_grants_content_write(&target, true).expect("requery junction target DACL"),
+        "the rejected restriction must not rewrite the junction target"
+    );
+    let _ = fs::remove_dir_all(&parent);
 }
 
 /// The package-access proof must be a direct package-SID ACL evaluation:
@@ -945,6 +1270,16 @@ fn on_disk_entry_name_resolves_verbatim_long_path() {
         "fixture must exceed MAX_PATH: {leaf:?}"
     );
     assert_eq!(on_disk_entry_name(&leaf).as_deref(), Some("leaf-entry.txt"));
+    let plain_leaf = plain_drive_spelling(&leaf);
+    assert!(
+        plain_leaf.as_os_str().encode_wide().count() > 260,
+        "the plain spelling must still exceed MAX_PATH: {plain_leaf:?}"
+    );
+    assert_eq!(
+        on_disk_entry_name(&plain_leaf).as_deref(),
+        Some("leaf-entry.txt"),
+        "the directory-entry query must convert plain long paths"
+    );
     let _ = fs::remove_dir_all(dir.canonicalize().unwrap());
 }
 
@@ -1076,6 +1411,56 @@ fn dacl_trustee_matrix_flags_named_principals() {
         "D:(A;;FA;;;BA)(A;;FA;;;SY)(A;;GW;;;BG)",
         file_rights,
         false
+    ));
+}
+
+/// Content directories are stricter than replacement-only ancestors:
+/// add-file/add-subdirectory bits count as untrusted write access even
+/// though they cannot retarget an existing component. Inherit-only ACEs
+/// still do not apply to the directory itself, and read-only or trusted
+/// grants remain acceptable.
+#[cfg(windows)]
+#[test]
+fn dir_content_write_rights_include_add_only_grants() {
+    let content_rights = dir_content_write_rights();
+    // FILE_ADD_FILE/FILE_WRITE_DATA, FILE_ADD_SUBDIRECTORY/FILE_APPEND_DATA,
+    // and FILE_DELETE_CHILD respectively.
+    for mask in ["0x2", "0x4", "0x40"] {
+        let sddl = format!("D:(A;;{mask};;;BG)");
+        assert!(
+            sddl_untrusted_grant(&sddl, content_rights, true),
+            "{mask} must count as content write access"
+        );
+    }
+    // FILE_WRITE_ATTRIBUTES can alter the directory object itself.
+    assert!(sddl_untrusted_grant(
+        "D:(A;;0x100;;;BG)",
+        content_rights,
+        true
+    ));
+    // The narrower replacement mask intentionally does not flag add-only
+    // access: content-write validation is a separate, stricter contract.
+    assert!(!sddl_untrusted_grant(
+        "D:(A;;0x2;;;BG)",
+        dir_replace_rights(),
+        true
+    ));
+    // Inherit-only ACEs do not grant rights on this directory object.
+    assert!(!sddl_untrusted_grant(
+        "D:(A;OICIIO;0x2;;;BG)",
+        content_rights,
+        true
+    ));
+    // Read-only and trusted-principal grants are not write exposure.
+    assert!(!sddl_untrusted_grant(
+        "D:(A;;GR;;;BG)",
+        content_rights,
+        true
+    ));
+    assert!(!sddl_untrusted_grant(
+        "D:(A;;0x2;;;SY)",
+        content_rights,
+        true
     ));
 }
 

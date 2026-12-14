@@ -78,6 +78,21 @@ fn restrict_script(path: &std::path::Path) {
     let _ = path;
 }
 
+/// The shared rustc artifact itself is read-only. Copy its bytes into a
+/// fresh per-test file instead of copying the readonly attributes; the
+/// tamper leg rewrites only that private copy and never touches the cache
+/// object.
+fn copy_exe_for_tamper(src: &std::path::Path, dest: &std::path::Path) {
+    let bytes = std::fs::read(src).expect("read shared fixture exe");
+    std::fs::write(dest, bytes).expect("write private fixture exe copy");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o700))
+            .expect("make private exe copy writable and executable");
+    }
+}
+
 /// `generate-policy` over `child_argv`; returns (stdout draft, stderr).
 async fn generate_policy(child_argv: &[String], extra: &[&str]) -> (String, String) {
     let mut cmd = Command::new(mcp_writ());
@@ -390,7 +405,7 @@ async fn native_binary_hash_binds_and_tamper_fails() {
     let exe = dir
         .path()
         .join(format!("srv{}", std::env::consts::EXE_SUFFIX));
-    std::fs::copy(&fixture, &exe).expect("copy fixture exe");
+    copy_exe_for_tamper(&fixture, &exe);
     let argv = vec![exe.to_string_lossy().into_owned()];
 
     let (draft, _stderr) = generate_policy(&argv, &["--static-only"]).await;

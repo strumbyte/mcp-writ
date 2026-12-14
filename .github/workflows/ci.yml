@@ -88,6 +88,19 @@ jobs:
           fi
           unshare --user --map-root-user --pid --fork --mount-proc --kill-child=KILL true
 
+      - name: Create noexec fixture-probe mount
+        run: |
+          mountpoint=/run/mcp-writ-noexec
+          probe="$mountpoint/probe"
+          sudo mkdir -p "$mountpoint"
+          sudo mount -t tmpfs -o noexec,nosuid,nodev tmpfs "$mountpoint"
+          sudo mkdir -p "$probe"
+          sudo chown "$(id -u):$(id -g)" "$probe"
+          sudo chmod 0700 "$probe"
+          test -w "$probe"
+          findmnt --target "$probe" --noheadings --output OPTIONS | grep -Eq '(^|,)noexec(,|$)'
+          echo "MCP_WRIT_OPEN_PATH_NOEXEC_DIR=$probe" >> "$GITHUB_ENV"
+
       # --features fuzzing: the `fuzz` façade module is gated behind
       # the non-default `fuzzing` feature — its unit tests only exist
       # when the feature is on.
@@ -103,6 +116,7 @@ jobs:
           --test integration --test kdl_policy_e2e
           --test protocol_versions --test mcp_wire_e2e --test tool_enforcement_e2e
           --test self_test --test go_runtime_policy
+          --test open_path_fixture_cache
           --test path_resolution_e2e --test diagnostics_e2e
           --test environment_e2e --test workload_hash_e2e
           --test inspector_contracts --test docs_check

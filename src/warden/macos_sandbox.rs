@@ -2100,19 +2100,19 @@ pub fn spawn_sandboxed(
             .map_err(|e| WardenError::sandbox_setup(SandboxStage::Prepare, e.to_string()))?;
     }
     let mut child = cmd.spawn().map_err(WardenError::ProcessSpawn)?;
-    if let Some(err) = child.stderr.take() {
-        if let Err(error) = crate::termutil::relay_child_stderr_blocking(err) {
-            let pgid = child.id();
-            let mut child = MacosChild {
-                child,
-                pgid,
-                reaped: false,
-                _tmpdir: tmpdir,
-            };
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(WardenError::ProcessSpawn(error));
-        }
+    if let Some(err) = child.stderr.take()
+        && let Err(error) = crate::termutil::relay_child_stderr_blocking(err)
+    {
+        let pgid = child.id();
+        let mut child = MacosChild {
+            child,
+            pgid,
+            reaped: false,
+            _tmpdir: tmpdir,
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(WardenError::ProcessSpawn(error));
     }
     let pgid = child.id();
     Ok(MacosChild {

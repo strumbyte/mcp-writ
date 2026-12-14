@@ -11,42 +11,171 @@ use std::path::{Path, PathBuf};
 
 use super::handle::real_path_of;
 
-/// `\\?\` verbatim spellings fail the object-name lookup, so the
-/// security APIs take the de-verbatized spelling (`\\?\UNC\x` → `\\x`,
-/// `\\?\C:` → `C:`).
+/// Convert `path` to the spelling a direct Win32 object open can use
+/// past the legacy MAX_PATH limit. This mirrors the standard library's
+/// Windows `maybe_verbatim` conversion: already-verbatim spellings are
+/// preserved byte-for-byte, short absolute paths are left untouched, and
+/// other inputs first go through `GetFullPathNameW` so `.`/`..`, slash,
+/// and trailing-dot normalization keep ordinary Win32 semantics before
+/// the extended-length prefix is added.
 #[cfg(windows)]
-fn security_lookup_name(path: &Path) -> String {
-    let text = path.to_string_lossy();
-    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
-    } else {
-        text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
+pub(crate) fn win32_long_path_spelling(path: &Path) -> io::Result<PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    use windows::Win32::Storage::FileSystem::GetFullPathNameW;
+    use windows::core::PCWSTR;
+
+    // CreateDirectoryW documents a 248-character legacy directory limit;
+    // using that bound for every object keeps the conversion conservative.
+    const LEGACY_MAX_PATH: usize = 248;
+    const SEP: u16 = b'\\' as u16;
+    const ALT_SEP: u16 = b'/' as u16;
+    const QUERY: u16 = b'?' as u16;
+    const COLON: u16 = b':' as u16;
+    const DOT: u16 = b'.' as u16;
+    const U: u16 = b'U' as u16;
+    const N: u16 = b'N' as u16;
+    const C: u16 = b'C' as u16;
+    const VERBATIM_PREFIX: &[u16] = &[SEP, SEP, QUERY, SEP];
+    const NT_PREFIX: &[u16] = &[SEP, QUERY, QUERY, SEP];
+    const UNC_PREFIX: &[u16] = &[SEP, SEP, QUERY, SEP, U, N, C, SEP];
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("path '{}' contains NUL", path.display()),
+        ));
     }
+    wide.push(0);
+    if wide.as_slice() == [0] || wide.starts_with(VERBATIM_PREFIX) || wide.starts_with(NT_PREFIX) {
+        return Ok(path.to_path_buf());
+    }
+    if wide.len() < LEGACY_MAX_PATH {
+        match wide.as_slice() {
+            // Drive-absolute and UNC paths already carry their root. Short
+            // forms can go straight to the object manager exactly as spelled.
+            [drive, COLON, 0] | [drive, COLON, SEP | ALT_SEP, ..]
+                if *drive != SEP && *drive != ALT_SEP =>
+            {
+                return Ok(path.to_path_buf());
+            }
+            [SEP | ALT_SEP, SEP | ALT_SEP, ..] => return Ok(path.to_path_buf()),
+            _ => {}
+        }
+    }
+
+    // GetFullPathNameW is lexical: it does not touch the filesystem, but it
+    // applies the same Win32 normalization an un-prefixed object open would.
+    // Retry with the required size when the normalized path is itself long.
+    let mut capacity = 260usize;
+    let absolute = loop {
+        let mut buf = vec![0u16; capacity];
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let written = unsafe { GetFullPathNameW(PCWSTR(wide.as_ptr()), Some(&mut buf), None) };
+        if written == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let needed = written as usize;
+        if needed >= buf.len() {
+            capacity = needed.max(buf.len() + 1);
+            continue;
+        }
+        buf.truncate(needed);
+        break buf;
+    };
+
+    let (prefix, skip): (&[u16], usize) = match absolute.as_slice() {
+        // C:\x => \\?\C:\x
+        [_, COLON, SEP, ..] => (VERBATIM_PREFIX, 0),
+        // \\.\x => \\?\x
+        [SEP, SEP, DOT, SEP, ..] => (VERBATIM_PREFIX, 4),
+        // Already extended or NT-native.
+        [SEP, SEP, QUERY, SEP, ..] | [SEP, QUERY, QUERY, SEP, ..] => (&[], 0),
+        // \\server\share\x => \\?\UNC\server\share\x
+        [SEP, SEP, ..] => (UNC_PREFIX, 2),
+        _ => (&[], 0),
+    };
+    let mut out = Vec::with_capacity(prefix.len() + absolute.len() - skip + 1);
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(&absolute[skip..]);
+    out.push(0);
+    Ok(PathBuf::from(std::ffi::OsString::from_wide(
+        &out[..out.len() - 1],
+    )))
 }
 
-/// `GetNamedSecurityInfoW` error → `io`: FILE_NOT_FOUND/PATH_NOT_FOUND
-/// must surface as `NotFound` so ancestor walks can skip not-yet-created
-/// levels. The API reports Win32 codes wrapped in HRESULTs (0x8007xxxx),
-/// so the low word is what matches ERROR_FILE_NOT_FOUND /
-/// ERROR_PATH_NOT_FOUND.
+/// Open a file or directory for security-metadata access. The returned
+/// handle binds the object at open time; subsequent owner/DACL queries and
+/// DACL replacement use `GetSecurityInfo`/`SetSecurityInfo` on that handle
+/// rather than re-resolving the path through the legacy name-based APIs.
 #[cfg(windows)]
-fn named_security_err(e: windows::core::Error, path: &Path) -> io::Error {
-    let win32 = e.code().0 as u32 & 0xFFFF;
-    if win32 == 2 || win32 == 3 {
+pub(crate) fn open_security_object(path: &Path, desired_access: u32) -> io::Result<fs::File> {
+    open_security_object_with_flags(path, desired_access, 0)
+}
+
+#[cfg(windows)]
+fn open_security_object_with_flags(
+    path: &Path,
+    desired_access: u32,
+    extra_flags: u32,
+) -> io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    let spelling = win32_long_path_spelling(path).map_err(|e| {
         io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("'{}': {e}", path.display()),
+            e.kind(),
+            format!(
+                "prepare '{}' for security metadata open: {e}",
+                path.display()
+            ),
         )
-    } else {
-        io::Error::other(format!(
-            "GetNamedSecurityInfoW for '{}': {e}",
-            path.display()
-        ))
-    }
+    })?;
+    fs::OpenOptions::new()
+        .access_mode(desired_access)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | extra_flags)
+        .open(&spelling)
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("open '{}' for security metadata: {e}", path.display()),
+            )
+        })
 }
 
-/// The SD heap allocation `GetNamedSecurityInfoW`/`GetSecurityInfo`
-/// returns must be `LocalFree`d whatever the walk finds.
+/// Open security metadata for mutation without following a final symlink,
+/// junction, or other reparse point. Query callers keep the follow-target
+/// behavior of the legacy named security APIs; mutation instead proves the
+/// opened object is the literal final object before replacing its DACL.
+#[cfg(windows)]
+pub(crate) fn open_security_object_no_final_reparse(
+    path: &Path,
+    desired_access: u32,
+) -> io::Result<fs::File> {
+    use std::os::windows::fs::MetadataExt;
+
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+
+    let object =
+        open_security_object_with_flags(path, desired_access, FILE_FLAG_OPEN_REPARSE_POINT.0)?;
+    if object.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("'{}' is a link/reparse point", path.display()),
+        ));
+    }
+    Ok(object)
+}
+
+/// The SD heap allocation `GetSecurityInfo` returns must be
+/// `LocalFree`d whatever the walk finds.
 #[cfg(windows)]
 pub(crate) struct SdGuard(pub(crate) *mut std::ffi::c_void);
 
@@ -211,30 +340,10 @@ fn sid_is_current_user(sid: windows::Win32::Security::PSID) -> io::Result<bool> 
 /// grant possible" rather than declaring the object safe.
 #[cfg(windows)]
 fn dacl_grants_untrusted(path: &Path, rights: u32, caller_ok: bool) -> io::Result<bool> {
-    use windows::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
-    use windows::Win32::Security::{ACL, DACL_SECURITY_INFORMATION};
-    use windows::core::HSTRING;
+    use windows::Win32::Storage::FileSystem::READ_CONTROL;
 
-    let name = security_lookup_name(path);
-    let mut dacl: *mut ACL = std::ptr::null_mut();
-    let mut sd: windows::Win32::Security::PSECURITY_DESCRIPTOR =
-        windows::Win32::Security::PSECURITY_DESCRIPTOR(std::ptr::null_mut());
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    let status = unsafe {
-        GetNamedSecurityInfoW(
-            &HSTRING::from(name.as_str()),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            None,
-            None,
-            Some(&mut dacl),
-            None,
-            &mut sd,
-        )
-    };
-    status.ok().map_err(|e| named_security_err(e, path))?;
-    let _sd_guard = SdGuard(sd.0);
-    dacl_has_untrusted_grant(dacl, rights, caller_ok)
+    let object = open_security_object(path, READ_CONTROL.0)?;
+    handle_dacl_grants_untrusted(&object, rights, caller_ok)
 }
 
 /// The ACE walk shared by the path and handle DACL variants — a null
@@ -828,6 +937,43 @@ pub(crate) fn dir_dacl_grants_replace_rights(dir: &Path, caller_ok: bool) -> io:
     dacl_grants_replace_rights(dir, caller_ok)
 }
 
+/// The rights mask [`dacl_grants_content_write`] checks on a
+/// directory: unlike [`dir_replace_rights`], this is for directories whose
+/// *contents* must stay operator-controlled, so add-only rights count as
+/// write access too. FILE_WRITE_DATA/FILE_APPEND_DATA are the object-mask
+/// aliases for FILE_ADD_FILE/FILE_ADD_SUBDIRECTORY on directories;
+/// attribute/EA writes, delete/delete-child, ACL control, and the generic
+/// write masks are included as write authority over the directory.
+#[cfg(windows)]
+pub(crate) fn dir_content_write_rights() -> u32 {
+    use windows::Win32::Foundation::{GENERIC_ALL, GENERIC_WRITE};
+    use windows::Win32::Storage::FileSystem::{
+        DELETE, FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
+        FILE_WRITE_EA, WRITE_DAC, WRITE_OWNER,
+    };
+
+    DELETE.0
+        | FILE_WRITE_DATA.0
+        | FILE_APPEND_DATA.0
+        | FILE_WRITE_EA.0
+        | FILE_WRITE_ATTRIBUTES.0
+        | FILE_DELETE_CHILD.0
+        | WRITE_DAC.0
+        | WRITE_OWNER.0
+        | GENERIC_WRITE.0
+        | GENERIC_ALL.0
+}
+
+/// True when `dir`'s DACL hands an untrusted trustee any write authority
+/// over the directory or the entries created directly in it. This is
+/// deliberately stricter than [`dir_dacl_grants_replace_rights`], which is
+/// only the ancestor replacement gate: a content-addressed cache entry
+/// must reject add-only grants as well as replacement rights.
+#[cfg(windows)]
+pub(crate) fn dacl_grants_content_write(dir: &Path, caller_ok: bool) -> io::Result<bool> {
+    dacl_grants_untrusted(dir, dir_content_write_rights(), caller_ok)
+}
+
 /// The rights mask [`dacl_grants_file_write`] and its handle variant
 /// check: an untrusted trustee holding any of these on an *executable*
 /// can rewrite or replace the image itself — FILE_WRITE_DATA/APPEND
@@ -956,37 +1102,17 @@ pub(crate) fn handle_owner_is_trusted(file: &fs::File, caller_ok: bool) -> io::R
     owner_sid_is_trusted(owner, caller_ok)
 }
 
-/// Path-based variant of [`handle_owner_is_trusted`] for validation-time
-/// checks where no handle exists yet (`trusted_path` driver candidates —
-/// the canonical path is fixed and race-free for this purpose).
+/// Validation-time owner check for a path whose caller does not already
+/// hold a handle. The helper opens the object once with `READ_CONTROL` and
+/// then evaluates the owner on that open handle, so the query supports
+/// extended-length paths and cannot be re-resolved inside a name-based
+/// security API.
 #[cfg(windows)]
 pub(crate) fn path_owner_is_trusted(path: &Path, caller_ok: bool) -> io::Result<bool> {
-    use windows::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
-    use windows::Win32::Security::{OWNER_SECURITY_INFORMATION, PSID};
-    use windows::core::HSTRING;
+    use windows::Win32::Storage::FileSystem::READ_CONTROL;
 
-    let name = security_lookup_name(path);
-    let mut owner = PSID(std::ptr::null_mut());
-    let mut sd = windows::Win32::Security::PSECURITY_DESCRIPTOR(std::ptr::null_mut());
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    let status = unsafe {
-        GetNamedSecurityInfoW(
-            &HSTRING::from(name.as_str()),
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION,
-            Some(&mut owner),
-            None,
-            None,
-            None,
-            &mut sd,
-        )
-    };
-    status.ok().map_err(|e| named_security_err(e, path))?;
-    let _sd_guard = SdGuard(sd.0);
-    if owner.0.is_null() {
-        return Ok(false);
-    }
-    owner_sid_is_trusted(owner, caller_ok)
+    let object = open_security_object(path, READ_CONTROL.0)?;
+    handle_owner_is_trusted(&object, caller_ok)
 }
 
 /// Windows: every existing ancestor of `path` must be a real directory
@@ -1069,9 +1195,10 @@ pub(crate) fn on_disk_entry_name(path: &Path) -> Option<String> {
     if name.encode_wide().any(|c| WILDCARDS.contains(&c)) {
         return None;
     }
+    let spelling = win32_long_path_spelling(path).ok()?;
     let mut data = WIN32_FIND_DATAW::default();
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    let handle = unsafe { FindFirstFileW(&HSTRING::from(path.as_os_str()), &mut data) }.ok()?;
+    let handle = unsafe { FindFirstFileW(&HSTRING::from(spelling.as_os_str()), &mut data) }.ok()?;
     let _guard = FindGuard(handle);
     let end = data
         .cFileName

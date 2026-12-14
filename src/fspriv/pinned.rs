@@ -41,6 +41,52 @@ pub fn running_as_root() -> bool {
     }
 }
 
+/// Windows owner check for filesystem validation consumers outside the
+/// crate: true only when `path` is owned by an administrator-class
+/// principal, or by the invoking user when `caller_ok` is true. Owners
+/// retain implicit control over the object's DACL even when the current
+/// DACL grants them no write rights.
+#[cfg(windows)]
+pub fn path_owner_is_trusted(path: &Path, caller_ok: bool) -> io::Result<bool> {
+    super::winsec::path_owner_is_trusted(path, caller_ok)
+}
+
+/// True when a Windows directory DACL grants an untrusted trustee write
+/// authority over the directory or entries created directly inside it.
+/// This is stricter than the ancestor replacement check: add-only rights
+/// count here because a content directory must not accept planted files.
+#[cfg(windows)]
+pub fn dir_dacl_grants_content_write(dir: &Path, caller_ok: bool) -> io::Result<bool> {
+    super::winsec::dacl_grants_content_write(dir, caller_ok)
+}
+
+/// True when a Windows file DACL grants an untrusted trustee write,
+/// delete, or protection-control authority over that file. The object
+/// DACL already includes inherited ACEs, so this is the effective child
+/// protection rather than merely the parent directory's own grant mask.
+#[cfg(windows)]
+pub fn file_dacl_grants_write(path: &Path, caller_ok: bool) -> io::Result<bool> {
+    super::winsec::dacl_grants_file_write(path, caller_ok)
+}
+
+/// True when a macOS extended ACL grants write, delete, metadata-write, or
+/// protection-control authority to any trustee. ACL inspection errors and
+/// unsupported entry tags fail closed as errors rather than being treated as
+/// absence of a grant.
+#[cfg(target_os = "macos")]
+pub fn path_acl_grants_write(path: &Path) -> io::Result<bool> {
+    super::macacl::path_acl_grants_write(path)
+}
+
+/// True when a macOS extended ACL grants write, delete, metadata-write, or
+/// protection-control authority to a principal other than the invoking user
+/// or root. ACL inspection errors and unsupported entry tags fail closed as
+/// errors rather than being treated as absence of a grant.
+#[cfg(target_os = "macos")]
+pub fn path_acl_grants_untrusted_write(path: &Path) -> io::Result<bool> {
+    super::macacl::path_acl_grants_untrusted_write(path)
+}
+
 /// The identity of the object an open `file` handle names.
 pub fn file_identity(file: &fs::File) -> io::Result<FileIdentity> {
     #[cfg(unix)]
@@ -197,7 +243,8 @@ impl PinnedDir {
 /// another (a symlink, or a directory staging a different path)
 /// between validation and mount. A sticky world-writable parent
 /// (`/tmp`) constrains renames to the entry's owner and is acceptable.
-/// Unix only — the Windows check inspects the parent DACL instead.
+/// macOS extended ACLs are inspected as an independent write/control
+/// channel. Unix only — the Windows check inspects the parent DACL instead.
 #[cfg(unix)]
 pub fn require_parent_write_restricted(dir: &Path) -> io::Result<()> {
     // Every ancestor matters, not just the immediate parent: renaming a
@@ -307,6 +354,18 @@ fn check_restricted_ancestor(
                         format!(
                             "refusing '{}': ancestor '{}' is group/world-writable without the \
                              sticky bit — another principal could replace the directory",
+                            origin.display(),
+                            path.display()
+                        ),
+                    ));
+                }
+                #[cfg(target_os = "macos")]
+                if super::macacl::path_acl_grants_untrusted_write(path)? {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "refusing '{}': ancestor '{}' has an ACL entry granting write or \
+                             control access to an untrusted principal",
                             origin.display(),
                             path.display()
                         ),
@@ -518,8 +577,9 @@ pub fn require_unreplaceable_ancestry(path: &Path) -> io::Result<()> {
 /// trusted authority (a policy document, an `args_schema` `@file`, an
 /// interpreted entrypoint script) — when a lower-trust principal could
 /// substitute or rewrite it. On Unix the leaf must be a regular file
-/// owned by this euid or root carrying no group/other write bit, and
-/// every ancestor must pass [`require_parent_write_restricted`] — a
+/// owned by this euid or root carrying no group/other write bit (and no
+/// untrusted extended-ACL write/control grant on macOS), and every
+/// ancestor must pass [`require_parent_write_restricted`] — a
 /// foreign owner could rewrite the bytes outright, a group-writable
 /// file lets group members rewrite them in place, and a replaceable
 /// ancestor lets a directory or leaf be renamed away between the
@@ -575,6 +635,18 @@ pub fn require_trusted_source_file(path: &Path) -> io::Result<()> {
                 "refusing '{}': group/world-writable — another principal \
                  can rewrite it between verification and use (set \
                  MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1 to accept)",
+                path.display()
+            ),
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    if super::macacl::path_acl_grants_untrusted_write(&resolved)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing '{}': its ACL grants write or control access to an untrusted \
+                 principal — another session could rewrite it between verification and use \
+                 (set MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1 to accept)",
                 path.display()
             ),
         ));
@@ -683,7 +755,7 @@ pub fn require_trusted_source_file(path: &Path) -> io::Result<()> {
             ),
         ));
     }
-    if super::winsec::dacl_grants_file_write(&resolved, true)? {
+    if super::winsec::handle_dacl_grants_file_write(&file, true)? {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
@@ -707,14 +779,22 @@ pub fn require_trusted_source_file(path: &Path) -> io::Result<()> {
 }
 
 /// True when `dir` grants write access to a principal other than its
-/// owner — group/other permission bits on Unix, a broad-trustee DACL
-/// allow on Windows. The auditor uses this to refuse authorization
+/// owner — group/other permission bits on Unix (plus extended-ACL write
+/// or control grants on macOS), a broad-trustee DACL allow on Windows.
+/// The auditor uses this to refuse authorization
 /// over components a non-owner could replace or retarget between the
 /// policy check and the child's independent open.
 #[cfg(unix)]
 pub fn dir_shared_writable(dir: &Path) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
-    Ok(fs::metadata(dir)?.mode() & 0o022 != 0)
+    if fs::metadata(dir)?.mode() & 0o022 != 0 {
+        return Ok(true);
+    }
+    #[cfg(target_os = "macos")]
+    if super::macacl::path_acl_grants_untrusted_write(dir)? {
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 #[cfg(windows)]
