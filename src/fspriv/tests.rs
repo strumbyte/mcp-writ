@@ -87,6 +87,8 @@ fn macos_restrict_owner_only_rejects_inherited_read_grant() {
         &parent,
         "group:everyone allow read,file_inherit,directory_inherit,only_inherit",
     );
+    restrict_owner_only(&parent)
+        .expect("an inherit-only grant does not apply to the object carrying it");
     let child = parent.join("child");
     fs::create_dir(&child).unwrap();
     let err = restrict_owner_only(&child)

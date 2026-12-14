@@ -5,13 +5,13 @@
 #![allow(dead_code)]
 
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
@@ -30,6 +30,7 @@ pub struct OpenPathFixtureIdentity {
     rustc_vv: Vec<u8>,
     target: String,
     flags: String,
+    compiler: Option<PathBuf>,
     #[cfg(target_os = "macos")]
     macos_deployment_target: Option<std::ffi::OsString>,
     fingerprint: String,
@@ -155,6 +156,7 @@ fn identity_from_parts(
     rustc_vv: Vec<u8>,
     target: String,
     flags: &str,
+    compiler: Option<PathBuf>,
 ) -> OpenPathFixtureIdentity {
     let source_sha256 = sha256_bytes(source_bytes);
     #[cfg(target_os = "macos")]
@@ -178,6 +180,7 @@ fn identity_from_parts(
         rustc_vv,
         target,
         flags: flags.to_owned(),
+        compiler,
         #[cfg(target_os = "macos")]
         macos_deployment_target,
         fingerprint,
@@ -190,11 +193,74 @@ pub fn open_path_fixture_identity_for_test(
     target: &str,
     flags: &str,
 ) -> OpenPathFixtureIdentity {
-    identity_from_parts(source_material, rustc_vv.to_vec(), target.to_owned(), flags)
+    identity_from_parts(
+        source_material,
+        rustc_vv.to_vec(),
+        target.to_owned(),
+        flags,
+        None,
+    )
 }
 
-fn rustc_verbose_version() -> Result<Vec<u8>, OpenPathFixtureError> {
-    let output = Command::new("rustc")
+fn rustc_executable_name() -> String {
+    format!("rustc{}", std::env::consts::EXE_SUFFIX)
+}
+
+fn resolve_path_rustc() -> Result<PathBuf, OpenPathFixtureError> {
+    let executable = rustc_executable_name();
+    let Some(path) = std::env::var_os("PATH") else {
+        return Err(OpenPathFixtureError::Prerequisite(
+            "cannot resolve rustc: PATH is unset".to_owned(),
+        ));
+    };
+    for dir in std::env::split_paths(&path) {
+        let candidate = if dir.as_os_str().is_empty() {
+            PathBuf::from(".").join(&executable)
+        } else {
+            dir.join(&executable)
+        };
+        if candidate.is_file() {
+            return std::path::absolute(&candidate).map_err(|e| {
+                OpenPathFixtureError::Prerequisite(format!(
+                    "resolve rustc candidate {}: {e}",
+                    candidate.display()
+                ))
+            });
+        }
+    }
+    Err(OpenPathFixtureError::Prerequisite(format!(
+        "cannot resolve {executable} in PATH"
+    )))
+}
+
+fn rustup_toolchain_compiler(rustc: &Path) -> Option<PathBuf> {
+    let output = Command::new(rustc)
+        .args(["--print", "sysroot"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = std::str::from_utf8(&output.stdout).ok()?;
+    let sysroot = PathBuf::from(text.trim());
+    let in_toolchains = sysroot
+        .parent()
+        .and_then(|parent| parent.file_name())
+        .is_some_and(|name| name == "toolchains");
+    if !in_toolchains {
+        return None;
+    }
+    let compiler = sysroot.join("bin").join(rustc_executable_name());
+    compiler.is_file().then_some(compiler)
+}
+
+fn resolve_fixture_compiler() -> Result<PathBuf, OpenPathFixtureError> {
+    let rustc = resolve_path_rustc()?;
+    Ok(rustup_toolchain_compiler(&rustc).unwrap_or(rustc))
+}
+
+fn rustc_verbose_version(compiler: &Path) -> Result<Vec<u8>, OpenPathFixtureError> {
+    let output = Command::new(compiler)
         .arg("-vV")
         .output()
         .map_err(|e| OpenPathFixtureError::Prerequisite(format!("cannot spawn rustc -vV: {e}")))?;
@@ -231,13 +297,15 @@ fn current_identity(source: &Path) -> Result<OpenPathFixtureIdentity, OpenPathFi
     let source_bytes = fs::read(source).map_err(|e| {
         OpenPathFixtureError::Prerequisite(format!("cannot read {}: {e}", source.display()))
     })?;
-    let rustc_vv = rustc_verbose_version()?;
+    let compiler = resolve_fixture_compiler()?;
+    let rustc_vv = rustc_verbose_version(&compiler)?;
     let target = rustc_target(&rustc_vv)?;
     Ok(identity_from_parts(
         &source_bytes,
         rustc_vv,
         target,
         FIXTURE_FLAGS,
+        Some(compiler),
     ))
 }
 
@@ -333,6 +401,7 @@ fn validate_private_dir(path: &Path) -> Result<(), String> {
         use std::os::unix::fs::MetadataExt;
         let mode = meta.mode() & 0o777;
         let uid = meta.uid();
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let euid = unsafe { libc::geteuid() };
         if uid != euid && uid != 0 {
             return Err(format!(
@@ -707,9 +776,11 @@ fn compile_fixture(
     src: &Path,
     identity: &OpenPathFixtureIdentity,
 ) -> Result<(), String> {
-    #[cfg(not(target_os = "macos"))]
-    let _ = identity;
-    let mut command = Command::new("rustc");
+    let compiler = identity
+        .compiler
+        .as_deref()
+        .ok_or_else(|| "fixture identity does not carry a compiler".to_owned())?;
+    let mut command = Command::new(compiler);
     command.arg(FIXTURE_FLAGS).arg("-o").arg(out).arg(src);
     #[cfg(target_os = "macos")]
     match &identity.macos_deployment_target {
@@ -847,9 +918,11 @@ fn validate_artifact_file(path: &Path) -> Result<(), String> {
     }
     #[cfg(unix)]
     {
+        use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::MetadataExt;
         let mode = meta.mode() & 0o777;
         let uid = meta.uid();
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let euid = unsafe { libc::geteuid() };
         if uid != euid && uid != 0 {
             return Err(format!(
@@ -863,10 +936,28 @@ fn validate_artifact_file(path: &Path) -> Result<(), String> {
                 path.display()
             ));
         }
-        if mode & 0o111 == 0 {
+        if uid == euid && mode & 0o100 == 0 {
             return Err(format!(
-                "artifact {} is not executable (mode {mode:o})",
+                "artifact {} lacks owner execute permission (mode {mode:o})",
                 path.display()
+            ));
+        }
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| format!("artifact {} contains NUL", path.display()))?;
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let access = unsafe {
+            libc::faccessat(
+                libc::AT_FDCWD,
+                c_path.as_ptr(),
+                libc::X_OK,
+                libc::AT_EACCESS,
+            )
+        };
+        if access != 0 {
+            return Err(format!(
+                "artifact {} is not executable by euid {euid} (mode {mode:o}): {}",
+                path.display(),
+                std::io::Error::last_os_error()
             ));
         }
         #[cfg(target_os = "macos")]
@@ -1200,6 +1291,32 @@ fn lock_file(root: &Path, fingerprint: &str) -> Result<File, OpenPathFixtureErro
         })
 }
 
+fn lock_cache_entry(lock: &File) -> Result<(), OpenPathFixtureError> {
+    const TIMEOUT: Duration = Duration::from_secs(30);
+    const RETRY: Duration = Duration::from_millis(25);
+
+    let started = Instant::now();
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::WouldBlock) => {
+                if started.elapsed() >= TIMEOUT {
+                    return Err(OpenPathFixtureError::CacheUnavailable(format!(
+                        "lock fixture cache entry: timed out after {}s",
+                        TIMEOUT.as_secs()
+                    )));
+                }
+                std::thread::sleep(RETRY);
+            }
+            Err(TryLockError::Error(error)) => {
+                return Err(OpenPathFixtureError::CacheUnavailable(format!(
+                    "lock fixture cache entry: {error}"
+                )));
+            }
+        }
+    }
+}
+
 fn cache_owned_entry_dir(root: &Path, dir: &Path) -> bool {
     if dir.parent() != Some(root) {
         return false;
@@ -1254,9 +1371,7 @@ where
     let final_dir = root.join(&identity.fingerprint);
     let _process_guard = CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let lock = lock_file(&root, &identity.fingerprint)?;
-    lock.lock().map_err(|e| {
-        OpenPathFixtureError::CacheUnavailable(format!("lock fixture cache entry: {e}"))
-    })?;
+    lock_cache_entry(&lock)?;
 
     if let Ok(path) = validate_completed_dir(&final_dir, identity) {
         return cache_fixture_for_consumer(
@@ -1529,7 +1644,15 @@ fn finish_with_private_fallback(
     fallback
 }
 
-static PRIVATE_FIXTURE: Mutex<Option<OpenPathFixture>> = Mutex::new(None);
+struct PrivateFixtureState {
+    current: Option<OpenPathFixture>,
+    retired: Vec<Arc<FixtureCleanup>>,
+}
+
+static PRIVATE_FIXTURE: Mutex<PrivateFixtureState> = Mutex::new(PrivateFixtureState {
+    current: None,
+    retired: Vec::new(),
+});
 
 fn validate_fixture_artifact_path(
     path: &Path,
@@ -1682,17 +1805,20 @@ fn lease_cache_fixture(
 }
 
 fn private_fixture_from_guard(
-    guard: &mut Option<OpenPathFixture>,
+    state: &mut PrivateFixtureState,
     identity: &OpenPathFixtureIdentity,
 ) -> Option<OpenPathFixture> {
-    let usable = guard
+    let usable = state
+        .current
         .as_ref()
         .is_some_and(|fixture| private_fixture_is_usable(fixture, identity));
     if usable {
-        return guard.as_ref().cloned();
+        return state.current.as_ref().cloned();
     }
-    if guard.is_some() {
-        *guard = None;
+    if let Some(retired) = state.current.take()
+        && let Some(cleanup) = retired._cleanup
+    {
+        state.retired.push(cleanup);
     }
     None
 }
@@ -1719,7 +1845,7 @@ fn retain_private_fixture(
     if let Err(reason) = validate_private_fixture(&fixture, identity) {
         return Err(invalid_private_fixture(reason));
     }
-    *guard = Some(fixture.clone());
+    guard.current = Some(fixture.clone());
     Ok(fixture)
 }
 
@@ -1738,7 +1864,7 @@ fn private_fallback_fixture(
     if let Err(reason) = validate_private_fixture(&fixture, identity) {
         return Err(invalid_private_fixture(reason));
     }
-    *guard = Some(fixture.clone());
+    guard.current = Some(fixture.clone());
     Ok(fixture)
 }
 

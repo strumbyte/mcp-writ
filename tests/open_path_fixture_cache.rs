@@ -30,6 +30,47 @@ fn artifact_bytes() -> &'static [u8] {
     b"synthetic open-path fixture artifact"
 }
 
+fn parent_rustup_home() -> Option<PathBuf> {
+    if let Some(home) = std::env::var_os("RUSTUP_HOME") {
+        return Some(PathBuf::from(home));
+    }
+    static RESOLVED: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    RESOLVED
+        .get_or_init(|| -> Option<PathBuf> {
+            fn valid_home_dir(var: &str) -> bool {
+                std::env::var_os(var)
+                    .map(PathBuf::from)
+                    .is_some_and(|path| path.is_absolute() && path.is_dir())
+            }
+
+            let mut probe = std::process::Command::new("rustc");
+            probe.args(["--print", "sysroot"]);
+            for var in ["HOME", "USERPROFILE"] {
+                if !valid_home_dir(var) {
+                    probe.env_remove(var);
+                }
+            }
+            let output = probe.output().ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let text = String::from_utf8(output.stdout).ok()?;
+            let sysroot = PathBuf::from(text.trim());
+            let toolchains = sysroot.parent()?;
+            if toolchains.file_name() != Some(std::ffi::OsStr::new("toolchains")) {
+                return None;
+            }
+            toolchains.parent().map(|home| home.to_path_buf())
+        })
+        .clone()
+}
+
+fn preserve_rustup_home(command: &mut std::process::Command) {
+    if let Some(home) = parent_rustup_home() {
+        command.env("RUSTUP_HOME", home);
+    }
+}
+
 struct RootGuard(PathBuf);
 
 impl RootGuard {
@@ -293,7 +334,7 @@ fn process_lookup_lease_survives_cache_repair() {
 
     let parent = RootGuard::new("lease-repair-parent");
     let cache_root = parent.path().join("cache");
-    let exe = std::env::current_exe().expect("current test binary");
+    let exe = std::env::current_exe().expect("current test binary"); // nosemgrep: rust.lang.security.current-exe.current-exe
     let child = std::process::Command::new(&exe)
         .arg("process_lookup_lease_survives_cache_repair")
         .arg("--exact")
@@ -371,7 +412,7 @@ fn process_lookup_revalidates_and_repairs_shared_fixture() {
     }
 
     let root = RootGuard::new("revalidate-process-cache");
-    let exe = std::env::current_exe().expect("current test binary");
+    let exe = std::env::current_exe().expect("current test binary"); // nosemgrep: rust.lang.security.current-exe.current-exe
     let child = std::process::Command::new(&exe)
         .arg("process_lookup_revalidates_and_repairs_shared_fixture")
         .arg("--exact")
@@ -404,12 +445,18 @@ fn process_lookup_reuses_retained_staging_without_compiling_again() {
         let log = PathBuf::from(std::env::var_os(LOG_ENV).expect("rustc compile log path"));
         let compile_count = || {
             std::fs::read_to_string(&log)
-                .map(|text| text.lines().count())
-                .unwrap_or(0)
+                .unwrap_or_else(|e| panic!("read rustc compile log {}: {e}", log.display()))
+                .lines()
+                .count()
         };
         let first = open_path_fixture::compiled_open_path_fixture_detailed()
             .unwrap_or_else(|e| panic!("first cache fixture lookup failed: {e}"));
         assert_eq!(first.origin, OpenPathFixtureOrigin::CacheBuilt);
+        let first_compiles = compile_count();
+        assert_ne!(
+            first_compiles, 0,
+            "the first cache publication must record at least one compile"
+        );
         let hit = open_path_fixture::compiled_open_path_fixture_detailed()
             .unwrap_or_else(|e| panic!("cache-hit fixture lookup failed: {e}"));
         assert_eq!(hit.origin, OpenPathFixtureOrigin::CacheHit);
@@ -432,6 +479,10 @@ fn process_lookup_reuses_retained_staging_without_compiling_again() {
         assert_eq!(second.origin, OpenPathFixtureOrigin::PrivateFallback);
         assert_ne!(second.path, first.path);
         let compiles_before_reuse = compile_count();
+        assert!(
+            compiles_before_reuse > first_compiles,
+            "the staging fallback must record at least one compile"
+        );
         let third = open_path_fixture::compiled_open_path_fixture_detailed()
             .unwrap_or_else(|e| panic!("retained staging lookup failed: {e}"));
         assert_eq!(third.origin, OpenPathFixtureOrigin::PrivateFallback);
@@ -448,8 +499,13 @@ fn process_lookup_reuses_retained_staging_without_compiling_again() {
         open_path_fixture::create_write_restricted_executable_private_dir("staging-reuse-cache")
             .unwrap_or_else(|e| panic!("create executable staging-reuse test root: {e}")),
     );
-    let wrapper_bin = root.path().join("wrapper-bin");
-    std::fs::create_dir(&wrapper_bin).expect("create rustc wrapper directory");
+    let wrapper_sysroot = root
+        .path()
+        .join("wrapper-rustup-home")
+        .join("toolchains")
+        .join("wrapper-target");
+    let wrapper_bin = wrapper_sysroot.join("bin");
+    std::fs::create_dir_all(&wrapper_bin).expect("create rustc wrapper directory");
     let real_rustc = std::env::var_os("PATH")
         .map(|path| {
             std::env::split_paths(&path)
@@ -469,15 +525,25 @@ use std::io::Write;
 
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.len() == 2
+        && args[0].as_os_str() == OsStr::new("--print")
+        && args[1].as_os_str() == OsStr::new("sysroot")
+    {
+        let sysroot = std::env::var_os("MCP_WRIT_RUSTC_WRAPPER_SYSROOT")
+            .expect("rustc wrapper sysroot");
+        println!("{}", sysroot.to_string_lossy());
+        return;
+    }
     if args.iter().any(|arg| arg == OsStr::new("-o")) {
         if let Some(log) = std::env::var_os("MCP_WRIT_RUSTC_COMPILE_LOG") {
-            if let Ok(mut file) = std::fs::OpenOptions::new()
+            let log = std::path::PathBuf::from(log);
+            let mut file = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(log)
-            {
-                let _ = writeln!(file, "compile");
-            }
+                .open(&log)
+                .unwrap_or_else(|e| panic!("open rustc compile log {}: {e}", log.display()));
+            writeln!(file, "compile")
+                .unwrap_or_else(|e| panic!("write rustc compile log {}: {e}", log.display()));
         }
     }
     let real = std::env::var_os("MCP_WRIT_REAL_RUSTC").expect("real rustc path");
@@ -511,7 +577,7 @@ fn main() {
     let compile_log = root.path().join("rustc-compiles.log");
     std::fs::write(&compile_log, b"").expect("create empty compile log");
 
-    let exe = std::env::current_exe().expect("current test binary");
+    let exe = std::env::current_exe().expect("current test binary"); // nosemgrep: rust.lang.security.current-exe.current-exe
     let child = std::process::Command::new(&exe)
         .arg("process_lookup_reuses_retained_staging_without_compiling_again")
         .arg("--exact")
@@ -519,6 +585,7 @@ fn main() {
         .env(CHILD_ENV, "1")
         .env(LOG_ENV, &compile_log)
         .env(REAL_RUSTC_ENV, &real_rustc)
+        .env("MCP_WRIT_RUSTC_WRAPPER_SYSROOT", &wrapper_sysroot)
         .env(open_path_fixture::OPEN_PATH_FIXTURE_CACHE_ENV, root.path())
         .env("PATH", child_path)
         .stdout(std::process::Stdio::piped())
@@ -565,8 +632,9 @@ fn process_lookup_reuses_and_cleans_valid_private_fallback() {
     let result = root.path().join("private-fixture-path");
     let private_parent = root.path().join("private-parent");
     std::fs::create_dir(&private_parent).expect("create private parent");
-    let exe = std::env::current_exe().expect("current test binary");
-    let child = std::process::Command::new(&exe)
+    let exe = std::env::current_exe().expect("current test binary"); // nosemgrep: rust.lang.security.current-exe.current-exe
+    let mut child_command = std::process::Command::new(&exe);
+    child_command
         .arg("process_lookup_reuses_and_cleans_valid_private_fallback")
         .arg("--exact")
         .arg("--nocapture")
@@ -582,7 +650,9 @@ fn process_lookup_reuses_and_cleans_valid_private_fallback() {
         .env("XDG_CACHE_HOME", "not-absolute")
         .env("TMP", &private_parent)
         .env("TEMP", &private_parent)
-        .env("TMPDIR", &private_parent)
+        .env("TMPDIR", &private_parent);
+    preserve_rustup_home(&mut child_command);
+    let child = child_command
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -608,6 +678,110 @@ fn process_lookup_reuses_and_cleans_valid_private_fallback() {
     );
 }
 
+#[test]
+fn invalid_home_rustup_inference_supports_preserved_child_proxy_resolution() {
+    const INVALID_PARENT_ENV: &str = "MCP_WRIT_OPEN_PATH_INVALID_HOME_RUSTUP_PARENT";
+    const TARGET_TEST: &str = "process_lookup_reuses_and_cleans_valid_private_fallback";
+
+    if std::env::var_os(INVALID_PARENT_ENV).is_some() {
+        assert!(
+            std::env::var_os("RUSTUP_HOME").is_none(),
+            "the invalid-home rustup leg must start with RUSTUP_HOME unset"
+        );
+        let Some(inferred) = parent_rustup_home() else {
+            env::skip_e2e_test("rustc is not a rustup proxy");
+            return;
+        };
+        assert!(
+            inferred.is_absolute(),
+            "the inferred rustup home must be absolute: {}",
+            inferred.display()
+        );
+        assert!(
+            inferred.join("toolchains").is_dir(),
+            "the inferred rustup home must contain installed toolchains: {}",
+            inferred.display()
+        );
+
+        let mut probe = std::process::Command::new("rustc");
+        probe.args(["--print", "sysroot"]);
+        preserve_rustup_home(&mut probe);
+        let probe_output = probe
+            .output()
+            .expect("probe rustup proxy with the preserved home");
+        assert!(
+            probe_output.status.success(),
+            "rustup proxy resolution failed with the preserved home: {}\nstderr:\n{}",
+            probe_output.status,
+            String::from_utf8_lossy(&probe_output.stderr)
+        );
+        let stdout = String::from_utf8(probe_output.stdout).expect("rustup sysroot utf8");
+        let sysroot = PathBuf::from(stdout.trim());
+        assert!(
+            sysroot.starts_with(inferred.join("toolchains")),
+            "the rustup proxy sysroot must come from the inferred home: sysroot={}, home={}",
+            sysroot.display(),
+            inferred.display()
+        );
+
+        let exe = std::env::current_exe().expect("current test binary"); // nosemgrep: rust.lang.security.current-exe.current-exe
+        let mut target_command = std::process::Command::new(&exe);
+        target_command
+            .arg(TARGET_TEST)
+            .arg("--exact")
+            .arg("--nocapture")
+            .env_remove("RUSTUP_HOME")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let child = target_command
+            .spawn()
+            .expect("spawn invalid-home target-test child");
+        let output = ChildGuard::new(child)
+            .wait_with_output()
+            .expect("wait for invalid-home target-test child");
+        assert!(
+            output.status.success(),
+            "invalid-home target test failed: {}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let root = RootGuard::new("invalid-home-rustup");
+    let invalid_home = root.path().join("home-is-a-file");
+    std::fs::write(&invalid_home, b"not a directory").expect("write invalid home file");
+    let exe = std::env::current_exe().expect("current test binary"); // nosemgrep: rust.lang.security.current-exe.current-exe
+    let mut child_command = std::process::Command::new(&exe);
+    child_command
+        .arg("invalid_home_rustup_inference_supports_preserved_child_proxy_resolution")
+        .arg("--exact")
+        .arg("--nocapture")
+        .env(INVALID_PARENT_ENV, "1")
+        .env("HOME", &invalid_home)
+        .env("USERPROFILE", &invalid_home)
+        .env("TMP", root.path())
+        .env("TEMP", root.path())
+        .env("TMPDIR", root.path())
+        .env_remove("RUSTUP_HOME")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let child = child_command
+        .spawn()
+        .expect("spawn invalid-home rustup parent");
+    let output = ChildGuard::new(child)
+        .wait_with_output()
+        .expect("wait for invalid-home rustup parent");
+    assert!(
+        output.status.success(),
+        "invalid-home rustup parent failed: {}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn invalid_retained_private_fixture_is_not_returned() {
@@ -617,6 +791,8 @@ fn invalid_retained_private_fixture_is_not_returned() {
         let first = open_path_fixture::compiled_open_path_fixture_detailed()
             .unwrap_or_else(|e| panic!("first private fixture lookup failed: {e}"));
         assert_eq!(first.origin, OpenPathFixtureOrigin::PrivateFallback);
+        let first_path = first.path.clone();
+        drop(first);
         let private_parent = PathBuf::from(std::env::var_os("TMPDIR").expect("private parent"));
         set_unix_mode(&private_parent, 0o770);
 
@@ -624,8 +800,8 @@ fn invalid_retained_private_fixture_is_not_returned() {
             "a retained fixture under a newly group-writable ancestor must not be returned",
         );
         assert!(
-            first.path.is_file(),
-            "the first fixture owner must remain live while the rejection is checked: {err}"
+            first_path.is_file(),
+            "the retired fixture owner must keep the artifact live while the rejection is checked: {err}"
         );
         return;
     }
@@ -635,8 +811,9 @@ fn invalid_retained_private_fixture_is_not_returned() {
     std::fs::write(&rejected_cache_root, b"not a directory").expect("write rejected cache root");
     let private_parent = root.path().join("private-parent");
     std::fs::create_dir(&private_parent).expect("create private parent");
-    let exe = std::env::current_exe().expect("current test binary");
-    let child = std::process::Command::new(&exe)
+    let exe = std::env::current_exe().expect("current test binary"); // nosemgrep: rust.lang.security.current-exe.current-exe
+    let mut child_command = std::process::Command::new(&exe);
+    child_command
         .arg("invalid_retained_private_fixture_is_not_returned")
         .arg("--exact")
         .arg("--nocapture")
@@ -648,7 +825,9 @@ fn invalid_retained_private_fixture_is_not_returned() {
         .env("USERPROFILE", "not-absolute")
         .env("HOME", "not-absolute")
         .env("XDG_CACHE_HOME", "not-absolute")
-        .env("TMPDIR", &private_parent)
+        .env("TMPDIR", &private_parent);
+    preserve_rustup_home(&mut child_command);
+    let child = child_command
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -813,7 +992,7 @@ fn cached_child_file_write_grant_is_rejected_even_with_replaceable_opt_out() {
     }
 
     let root = RootGuard::new("cache-child-file-acl");
-    let exe = std::env::current_exe().expect("current test binary");
+    let exe = std::env::current_exe().expect("current test binary"); // nosemgrep: rust.lang.security.current-exe.current-exe
     let child = std::process::Command::new(&exe)
         .arg("cached_child_file_write_grant_is_rejected_even_with_replaceable_opt_out")
         .arg("--exact")
@@ -914,15 +1093,14 @@ fn macos_inherit_only_acl_write_grant_is_rejected() {
         &test_identity(),
         artifact_bytes(),
     )
-    .expect_err("an inherit-only extended-ACL write grant must be rejected");
+    .expect_err("an inherit-only extended-ACL write grant must reject created cache entries");
     assert!(matches!(
         err,
         open_path_fixture::OpenPathFixtureError::CacheUnavailable(_)
     ));
     assert!(
-        err.to_string()
-            .contains("ACL entry granting write or control access"),
-        "the rejection must identify the ACL write grant: {err}"
+        err.to_string().contains("ACL grants access"),
+        "the rejection must identify the inherited ACL grant: {err}"
     );
 }
 
@@ -1005,7 +1183,7 @@ fn macos_cached_file_acl_write_grant_is_rejected_even_with_replaceable_opt_out()
     }
 
     let root = RootGuard::new("macos-cache-child-file-acl");
-    let exe = std::env::current_exe().expect("current test binary");
+    let exe = std::env::current_exe().expect("current test binary"); // nosemgrep: rust.lang.security.current-exe.current-exe
     let child = std::process::Command::new(&exe)
         .arg("macos_cached_file_acl_write_grant_is_rejected_even_with_replaceable_opt_out")
         .arg("--exact")
@@ -1078,7 +1256,7 @@ fn macos_deployment_target_changes_the_fixture_identity() {
     }
 
     let root = RootGuard::new("macos-deployment-identity");
-    let exe = std::env::current_exe().expect("current test binary");
+    let exe = std::env::current_exe().expect("current test binary"); // nosemgrep: rust.lang.security.current-exe.current-exe
     let fingerprint_with_env = |value: Option<&str>, label: &str| {
         let result = root.path().join(format!("identity-{label}"));
         let mut command = std::process::Command::new(&exe);
@@ -1158,8 +1336,9 @@ fn parallel_private_fallback_lookup_returns_one_live_fixture() {
     std::fs::write(&rejected_cache_root, b"not a directory").expect("write rejected cache root");
     let private_parent = root.path().join("private-parent");
     std::fs::create_dir(&private_parent).expect("create private parent");
-    let exe = std::env::current_exe().expect("current test binary");
-    let child = std::process::Command::new(&exe)
+    let exe = std::env::current_exe().expect("current test binary"); // nosemgrep: rust.lang.security.current-exe.current-exe
+    let mut child_command = std::process::Command::new(&exe);
+    child_command
         .arg("parallel_private_fallback_lookup_returns_one_live_fixture")
         .arg("--exact")
         .arg("--nocapture")
@@ -1174,7 +1353,9 @@ fn parallel_private_fallback_lookup_returns_one_live_fixture() {
         .env("XDG_CACHE_HOME", "not-absolute")
         .env("TMP", &private_parent)
         .env("TEMP", &private_parent)
-        .env("TMPDIR", &private_parent)
+        .env("TMPDIR", &private_parent);
+    preserve_rustup_home(&mut child_command);
+    let child = child_command
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -1226,7 +1407,7 @@ fn umask_002_created_cache_dirs_remain_owner_private() {
     let parent = RootGuard::new("umask-cache-parent");
     let missing_parent = parent.path().join("missing-parent");
     let cache = missing_parent.join("cache");
-    let exe = std::env::current_exe().expect("current test binary");
+    let exe = std::env::current_exe().expect("current test binary"); // nosemgrep: rust.lang.security.current-exe.current-exe
     let child = std::process::Command::new(&exe)
         .arg("umask_002_created_cache_dirs_remain_owner_private")
         .arg("--exact")
@@ -1295,13 +1476,25 @@ fn compile_failure_preserves_compiler_and_fallback_prerequisite_diagnostics() {
     let cache = root.path().join("cache");
     let blocked_parent = root.path().join("blocked-private-parent");
     std::fs::write(&blocked_parent, b"not a directory").expect("write blocked private parent");
-    let fake_bin = root.path().join("fake-bin");
-    std::fs::create_dir(&fake_bin).expect("create fake rustc directory");
+    let fake_sysroot = root
+        .path()
+        .join("fake-rustup-home")
+        .join("toolchains")
+        .join("fake-target");
+    let fake_bin = fake_sysroot.join("bin");
+    std::fs::create_dir_all(&fake_bin).expect("create fake rustc directory");
     let fake_source = root.path().join("fake-rustc.rs");
     std::fs::write(
         &fake_source,
         r#"fn main() {
-    if std::env::args().any(|arg| arg == "-vV") {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.len() == 2 && args[0] == "--print" && args[1] == "sysroot" {
+        let sysroot = std::env::var_os("MCP_WRIT_FAKE_RUSTC_SYSROOT")
+            .expect("fake rustc sysroot");
+        println!("{}", sysroot.to_string_lossy());
+        return;
+    }
+    if args.iter().any(|arg| arg == "-vV") {
         println!("rustc 1.99.0 fake\nbinary: rustc\nhost: fake-target\n");
         return;
     }
@@ -1330,21 +1523,25 @@ fn compile_failure_preserves_compiler_and_fallback_prerequisite_diagnostics() {
     }
     let child_path = std::env::join_paths(path_entries).expect("build child PATH");
 
-    let exe = std::env::current_exe().expect("current test binary");
-    let child = std::process::Command::new(&exe)
+    let exe = std::env::current_exe().expect("current test binary"); // nosemgrep: rust.lang.security.current-exe.current-exe
+    let mut child_command = std::process::Command::new(&exe);
+    child_command
         .arg("compile_failure_preserves_compiler_and_fallback_prerequisite_diagnostics")
         .arg("--exact")
         .arg("--nocapture")
         .env(CHILD_ENV, "1")
         .env(open_path_fixture::OPEN_PATH_FIXTURE_CACHE_ENV, &cache)
         .env("PATH", child_path)
+        .env("MCP_WRIT_FAKE_RUSTC_SYSROOT", &fake_sysroot)
         .env("LOCALAPPDATA", &blocked_parent)
         .env("USERPROFILE", &blocked_parent)
         .env("HOME", &blocked_parent)
         .env("XDG_CACHE_HOME", &blocked_parent)
         .env("TMP", &blocked_parent)
         .env("TEMP", &blocked_parent)
-        .env("TMPDIR", &blocked_parent)
+        .env("TMPDIR", &blocked_parent);
+    preserve_rustup_home(&mut child_command);
+    let child = child_command
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -1404,9 +1601,10 @@ fn cache_unavailability_survives_when_private_fallback_allocation_fails() {
     std::fs::write(&cache, b"not a directory").expect("write rejected cache override");
     let blocked_parent = root.path().join("blocked-private-parent");
     std::fs::write(&blocked_parent, b"not a directory").expect("write blocked private parent");
-    let exe = std::env::current_exe().expect("current test binary");
+    let exe = std::env::current_exe().expect("current test binary"); // nosemgrep: rust.lang.security.current-exe.current-exe
     let run_case = |cache_override: &std::path::Path, expected: &str, label: &str| {
-        let child = std::process::Command::new(&exe)
+        let mut child_command = std::process::Command::new(&exe);
+        child_command
             .arg("cache_unavailability_survives_when_private_fallback_allocation_fails")
             .arg("--exact")
             .arg("--nocapture")
@@ -1422,7 +1620,9 @@ fn cache_unavailability_survives_when_private_fallback_allocation_fails() {
             .env("XDG_CACHE_HOME", &blocked_parent)
             .env("TMP", &blocked_parent)
             .env("TEMP", &blocked_parent)
-            .env("TMPDIR", &blocked_parent)
+            .env("TMPDIR", &blocked_parent);
+        preserve_rustup_home(&mut child_command);
+        let child = child_command
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -1581,7 +1781,7 @@ fn parallel_first_build_across_processes_publishes_one_valid_artifact() {
     let sync_dir = RootGuard::new("parallel-process-sync");
     let started_file = sync_dir.path().join("builder-started");
     let release_file = sync_dir.path().join("release-builder");
-    let exe = std::env::current_exe().expect("current test binary");
+    let exe = std::env::current_exe().expect("current test binary"); // nosemgrep: rust.lang.security.current-exe.current-exe
     let spawn_child = |index: usize| {
         let result = results_dir.path().join(format!("child-{index}.txt"));
         let child = std::process::Command::new(&exe)
@@ -1938,6 +2138,24 @@ fn non_sticky_group_writable_cache_ancestor_is_rejected() {
     assert_eq!(unix_mode(&shared), 0o770);
 }
 
+#[cfg(unix)]
+#[test]
+fn cached_artifact_without_owner_execute_is_rebuilt() {
+    let root = RootGuard::new("artifact-owner-exec-cache");
+    let identity = test_identity();
+    let first = ensure_with_test_artifact(root.path(), &identity);
+    assert_eq!(first.origin, OpenPathFixtureOrigin::CacheBuilt);
+    set_unix_mode(&first.path, 0o401);
+
+    let second = ensure_with_test_artifact(root.path(), &identity);
+    assert_eq!(
+        second.origin,
+        OpenPathFixtureOrigin::CacheBuilt,
+        "an artifact with only a non-owner execute bit must not be reused"
+    );
+    assert_eq!(unix_mode(&second.path), 0o500);
+}
+
 #[cfg(windows)]
 #[test]
 fn rejected_missing_cache_suffix_is_not_created() {
@@ -2023,8 +2241,18 @@ fn unpublished_staging_fallback_is_removed_with_the_fixture() {
 }
 
 #[cfg(target_os = "linux")]
-fn run_lock_is_noexec() -> bool {
-    let probe = std::ffi::CString::new("/run/lock").expect("fixed probe path has no NUL");
+fn noexec_probe_dir() -> PathBuf {
+    std::env::var_os("MCP_WRIT_OPEN_PATH_NOEXEC_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/run/lock"))
+}
+
+#[cfg(target_os = "linux")]
+fn path_is_noexec(path: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+
+    let probe =
+        std::ffi::CString::new(path.as_os_str().as_bytes()).expect("noexec probe path has no NUL");
     let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     if unsafe { libc::statvfs(probe.as_ptr(), stat.as_mut_ptr()) } != 0 {
@@ -2032,6 +2260,19 @@ fn run_lock_is_noexec() -> bool {
     }
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     unsafe { stat.assume_init() }.f_flag & libc::ST_NOEXEC != 0
+}
+
+#[cfg(target_os = "linux")]
+fn noexec_probe_dir_or_skip(leg: &str) -> Option<PathBuf> {
+    let dir = noexec_probe_dir();
+    if path_is_noexec(&dir) {
+        return Some(dir);
+    }
+    env::skip_e2e_test(&format!(
+        "{leg}: {} is not on a noexec mount",
+        dir.display()
+    ));
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -2056,10 +2297,9 @@ fn private_fallback_skips_noexec_parent_and_uses_later_parent() {
         return;
     }
 
-    if !run_lock_is_noexec() {
-        env::skip_e2e_test("noexec fallback-parent leg: /run/lock is not on a noexec mount");
+    let Some(noexec_dir) = noexec_probe_dir_or_skip("noexec fallback-parent leg") else {
         return;
-    }
+    };
     let root = RootGuard::from_path(
         open_path_fixture::create_write_restricted_executable_private_dir(
             "noexec-fallback-parent-cache",
@@ -2077,21 +2317,24 @@ fn private_fallback_skips_noexec_parent_and_uses_later_parent() {
         .expect("create default cache parent");
     std::fs::write(&default_cache, b"not a directory").expect("write rejected default cache root");
     let result = root.path().join("fallback-path");
-    let exe = std::env::current_exe().expect("current test binary");
-    let child = std::process::Command::new(&exe)
+    let exe = std::env::current_exe().expect("current test binary"); // nosemgrep: rust.lang.security.current-exe.current-exe
+    let mut child_command = std::process::Command::new(&exe);
+    child_command
         .arg("private_fallback_skips_noexec_parent_and_uses_later_parent")
         .arg("--exact")
         .arg("--nocapture")
         .env(CHILD_ENV, "1")
         .env(HOME_ENV, &home)
         .env(RESULT_ENV, &result)
-        .env("TMPDIR", "/run/lock")
+        .env("TMPDIR", &noexec_dir)
         .env("HOME", &home)
         .env_remove("XDG_CACHE_HOME")
         .env(
             open_path_fixture::OPEN_PATH_FIXTURE_CACHE_ENV,
             &rejected_override,
-        )
+        );
+    preserve_rustup_home(&mut child_command);
+    let child = child_command
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -2120,15 +2363,14 @@ fn private_fallback_skips_noexec_parent_and_uses_later_parent() {
 #[cfg(target_os = "linux")]
 #[test]
 fn rejected_missing_cache_suffix_on_noexec_is_not_created() {
-    if !run_lock_is_noexec() {
-        env::skip_e2e_test("noexec precreation leg: /run/lock is not on a noexec mount");
+    let Some(noexec_dir) = noexec_probe_dir_or_skip("noexec precreation leg") else {
         return;
-    }
+    };
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("system time")
         .as_nanos();
-    let missing = PathBuf::from("/run/lock").join(format!(
+    let missing = noexec_dir.join(format!(
         "mcp-writ-open-path-noexec-missing-{}-{nanos}",
         std::process::id()
     ));
@@ -2157,12 +2399,10 @@ fn rejected_missing_cache_suffix_on_noexec_is_not_created() {
 #[cfg(target_os = "linux")]
 #[test]
 fn noexec_cache_root_is_rejected() {
-    if !run_lock_is_noexec() {
-        env::skip_e2e_test("noexec cache-root leg: /run/lock is not on a noexec mount");
+    let Some(noexec_dir) = noexec_probe_dir_or_skip("noexec cache-root leg") else {
         return;
-    }
-    let root_path = PathBuf::from("/run/lock")
-        .join(format!("mcp-writ-open-path-noexec-{}", std::process::id()));
+    };
+    let root_path = noexec_dir.join(format!("mcp-writ-open-path-noexec-{}", std::process::id()));
     std::fs::create_dir(&root_path).expect("create noexec cache root probe");
     set_unix_mode(&root_path, 0o700);
     let _root = RootGuard::from_path(root_path.clone());

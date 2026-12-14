@@ -15,6 +15,7 @@ const ACL_FIRST_ENTRY: c_int = 0;
 const ACL_NEXT_ENTRY: c_int = -1;
 const ACL_EXTENDED_ALLOW: c_uint = 1;
 const ACL_EXTENDED_DENY: c_uint = 2;
+const ACL_ENTRY_ONLY_INHERIT: c_int = 1 << 8;
 
 const ACL_READ_DATA: u64 = 1 << 1;
 const ACL_EXECUTE: u64 = 1 << 3;
@@ -31,12 +32,15 @@ const ACL_NON_WRITE_MASK: u64 = ACL_READ_DATA
 
 type AclT = *mut c_void;
 type AclEntryT = *mut c_void;
+type AclFlagsetT = *mut c_void;
 
 unsafe extern "C" {
     fn acl_get_file(path: *const c_char, acl_type: c_uint) -> AclT;
     fn acl_get_entry(acl: AclT, entry_id: c_int, entry: *mut AclEntryT) -> c_int;
     fn acl_get_tag_type(entry: AclEntryT, tag_type: *mut c_uint) -> c_int;
     fn acl_get_permset_mask_np(entry: AclEntryT, mask: *mut u64) -> c_int;
+    fn acl_get_flagset_np(obj: *mut c_void, flagset: *mut AclFlagsetT) -> c_int;
+    fn acl_get_flag_np(flagset: AclFlagsetT, flag: c_int) -> c_int;
     fn acl_get_qualifier(entry: AclEntryT) -> *mut c_void;
     fn acl_free(object: *mut c_void) -> c_int;
     fn mbr_uid_to_uuid(uid: libc::uid_t, uuid: *mut u8) -> c_int;
@@ -126,6 +130,26 @@ fn entry_trustee_is_trusted_user(
     Ok(euid != 0 && uuid == uuid_for_uid(euid, path)?)
 }
 
+fn entry_is_inherit_only(entry: AclEntryT, path: &Path) -> io::Result<bool> {
+    let mut flagset: AclFlagsetT = ptr::null_mut();
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    if unsafe { acl_get_flagset_np(entry, &mut flagset) } != 0 {
+        return Err(last_error("acl_get_flagset_np", path));
+    }
+    if flagset.is_null() {
+        return Err(io::Error::other(format!(
+            "acl_get_flagset_np returned a null flagset for '{}'",
+            path.display()
+        )));
+    }
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    match unsafe { acl_get_flag_np(flagset, ACL_ENTRY_ONLY_INHERIT) } {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(last_error("acl_get_flag_np", path)),
+    }
+}
+
 /// True when an allow entry carries any permission bit in `relevant` —
 /// deny entries never widen access, and unknown tags fail closed as
 /// errors. The bit test runs before the trustee lookup so a deny or a
@@ -151,6 +175,9 @@ fn entry_grants_relevant(
             "unsupported ACL entry tag {tag} on '{}'",
             path.display()
         )));
+    }
+    if entry_is_inherit_only(entry, path)? {
+        return Ok(false);
     }
 
     let mut mask: u64 = 0;
