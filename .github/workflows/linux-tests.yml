@@ -4,6 +4,11 @@
 #   - aarch64-gated unit tests (e.g. the aarch64 seccomp name resolution)
 #     running on real ARM hardware
 #
+# RF-T05b transition: ci.yml now carries the hosted x86-64 namespaced-
+# mechanism path, but the legacy x86-64 leg below is retained until a
+# successful hosted CI run on the same commit supplies evidence for that
+# new path. Only then may the `ubuntu-latest` matrix entry and its
+# x86_64-only steps be removed.
 # Manual dispatch plus the weekly schedule (PR-07): the aarch64 leg
 # leaves real-hardware evidence on the unreleased main tip. No
 # automatic PR triggers, matching the repo policy of limiting GitHub
@@ -45,6 +50,25 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # Each matrix entry has a fixed architecture responsibility. Fail
+      # closed rather than recording evidence under the wrong architecture
+      # if a hosted label is ever repointed.
+      - name: Assert matrix runner architecture
+        run: |
+          test "${{ runner.os }}" = "Linux"
+          case "${{ matrix.os }}" in
+            ubuntu-latest) expected_arch=X64 ;;
+            ubuntu-24.04-arm) expected_arch=ARM64 ;;
+            *)
+              echo "unexpected Linux matrix os: ${{ matrix.os }}" >&2
+              exit 1
+              ;;
+          esac
+          if test "${{ runner.arch }}" != "$expected_arch"; then
+            echo "runner arch ${{ runner.arch }} does not match $expected_arch for ${{ matrix.os }}" >&2
+            exit 1
+          fi
 
       - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
         with:

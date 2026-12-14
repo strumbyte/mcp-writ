@@ -2,6 +2,10 @@
 # Run manually, let Release call this verification workflow, or let the
 # weekly schedule (PR-07) leave execution evidence for the unreleased
 # main tip — `schedule` always targets the default branch.
+# This workflow carries the new hosted x86-64 Linux path, including
+# linux_mechanism_e2e; real-AArch64 evidence stays in linux-tests.yml.
+# RF-T05b keeps the legacy x86-64 leg there until this path passes in
+# hosted Actions on the same commit.
 name: CI
 
 on:
@@ -35,6 +39,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # This workflow carries the new x86-64 Linux path. Fail closed
+      # rather than silently omitting the x86-64-only namespaced-mechanism
+      # evidence if the hosted label is ever repointed.
+      - name: Assert x86-64 Linux runner
+        run: |
+          test "${{ runner.os }}" = "Linux"
+          test "${{ runner.arch }}" = "X64"
 
       - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
         with:
@@ -127,3 +139,16 @@ jobs:
           --test dns_gate_e2e --test unotify_e2e
           --test denial_audit_e2e --test policy_check_e2e
           --test denial_classification
+
+      # linux_mechanism_e2e drives the real userns+netns+TUN path. User
+      # namespaces are enabled before the unit-test leg above; /dev/net/tun
+      # can still be absent until the module is loaded. The x86-64 runner
+      # assertion above keeps this adopted Linux x86-64 route from being
+      # silently unexecuted if the hosted label changes architecture.
+      - name: Namespaced e2e TUN prerequisite (x86_64)
+        run: |
+          sudo modprobe tun
+          test -c /dev/net/tun
+
+      - name: Namespaced mechanism e2e (x86_64)
+        run: cargo test --locked --test linux_mechanism_e2e

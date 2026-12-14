@@ -277,8 +277,10 @@ Recorded 2026-10-18 on the same host (WSL2 Ubuntu 24.04 x86-64, kernel
 6.18.54.1-microsoft-standard-WSL2, rustc/cargo 1.99.0, working tree
 uncommitted). `tests/linux_mechanism_e2e.rs` turns the manual `run`-side
 legs above into a committed target — registered in
-`.github/workflows/linux-tests.yml` under
-`MCP_WRIT_REQUIRE_E2E_TESTS=1` and listed in `docs/test-matrix.md`.
+`.github/workflows/ci.yml` as the new x86-64 execution path and still also
+executed by the legacy x86-64 leg of `.github/workflows/linux-tests.yml`
+during the RF-T05b evidence transition, both under
+`MCP_WRIT_REQUIRE_E2E_TESTS=1`, and listed in `docs/test-matrix.md`.
 Workload fixture: `tests/fixtures/namespaced/net_probe.rs` (plain
 `rustc`, `SocketAddr` literals only — hostnames and arity violations
 are deterministic usage failures, never resolved or defaulted);
