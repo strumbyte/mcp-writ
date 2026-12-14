@@ -155,8 +155,10 @@ not listed per target.
   mapping.
 - `go_runtime_policy` is additionally owned by Go MCP runtime
   compatibility, which runs it next to the Go fixture build and the
-  direct-vs-sandboxed probe comparison (plus the
-  `go_runtime_syscalls_are_mapped_but_not_implicitly_allowed` lib test).
+  direct-vs-sandboxed probe comparison. The Linux leg also runs the
+  `go_runtime_syscalls_are_mapped_but_not_implicitly_allowed` lib test;
+  that test lives in the Linux-only seccomp module, so the Windows leg
+  does not invoke it.
 
 ### Skip gates
 
