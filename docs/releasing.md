@@ -50,10 +50,12 @@ Windows, or macOS.
 1. Choose the release version and update Cargo.toml and Cargo.lock together.
    Write release notes describing user-visible changes and known limitations.
 2. Commit the reviewed source and confirm all four verification workflows pass
-   for that commit, including Docker and actual Go runtime execution. Dispatch
-   the Linux tests workflow on the same commit — it is the only check running
-   on real AArch64 hardware — and the MCP server verification workflow, which
-   exercises the pinned real MCP servers under the sandbox on all three OSes.
+   for that commit, including Docker and actual Go runtime execution. CI owns
+   the hosted x86-64 Linux leg, including the namespaced mechanism e2e.
+   Dispatch the Linux tests workflow on the same commit — it is the only check
+   running on real AArch64 hardware — and the MCP server verification workflow,
+   which exercises the pinned real MCP servers under the sandbox on all three
+   OSes.
    Both are intentionally manual-only rather than Release workflow
    dependencies, so they must pass before the tag is pushed. The four
    verification workflows also run on branches only when dispatched, so

@@ -20,7 +20,7 @@ automatic PR triggers.
 | PR checks | [pr-checks.yml](../.github/workflows/pr-checks.yml) | `pull_request` (path-filtered) / dispatch | no | `ubuntu-latest` | `MCP_WRIT_REQUIRE_E2E_TESTS=1` | — |
 | CI | [ci.yml](../.github/workflows/ci.yml) | dispatch / call | yes (`verify` job) | `ubuntu-latest` (x86-64) | `MCP_WRIT_REQUIRE_E2E_TESTS=1` | weekly, Mon 03:17 UTC |
 | Platform tests | [platform-tests.yml](../.github/workflows/platform-tests.yml) | dispatch / call | yes | `windows-latest`, `macos-latest` | `MCP_WRIT_REQUIRE_E2E_TESTS=1` | — (Release-called) |
-| Linux tests | [linux-tests.yml](../.github/workflows/linux-tests.yml) | dispatch / call | no — dispatch on the release commit | `ubuntu-latest` (x86-64, transitional), `ubuntu-24.04-arm` (AArch64) | `MCP_WRIT_REQUIRE_E2E_TESTS=1` | weekly, Mon 03:17 UTC |
+| Linux tests | [linux-tests.yml](../.github/workflows/linux-tests.yml) | dispatch / call | no — dispatch on the release commit | `ubuntu-24.04-arm` (AArch64) | `MCP_WRIT_REQUIRE_E2E_TESTS=1` | weekly, Mon 03:17 UTC |
 | Container tests | [container-tests.yml](../.github/workflows/container-tests.yml) | dispatch / call | yes | `ubuntu-22.04` (requires a Docker daemon) | `MCP_WRIT_REQUIRE_CONTAINER_TESTS=1` | — (Release-called) |
 | MCP server verification | [mcp-servers.yml](../.github/workflows/mcp-servers.yml) | dispatch | no — dispatch on the release commit | `ubuntu-24.04`, `macos-latest`, `windows-latest` | `MCP_WRIT_REQUIRE_SERVER_TESTS=1` | weekly, Mon 03:17 UTC |
 | Go MCP runtime compatibility | [go-runtime.yml](../.github/workflows/go-runtime.yml) | dispatch / call | yes | `ubuntu-24.04`, `windows-latest` | none (fixture build + probe compare always run) | — (Release-called) |
@@ -79,63 +79,55 @@ and uploads that bundle as a workflow artifact even on failure.
 
 ## Linux hosted verification ownership (RF-T05b)
 
-RF-T05b's end state assigns the two hosted Linux responsibilities by
-architecture instead of reusing another workflow's result. The current
-workflow change is the evidence-gathering transition, not the removal
-step: CI gains `linux_mechanism_e2e`, while Linux tests keeps its legacy
-`ubuntu-latest` x86-64 leg until a successful hosted CI run on the same
-commit proves that new execution path. The legacy matrix entry and its
-x86_64-only TUN/mechanism steps may be removed only after that evidence exists.
-Neither workflow skips work because a different workflow may already
-have run: a manual dispatch executes every check carried by that
-workflow on the run's immutable head SHA. A single CI matrix was not
-chosen because Release calls CI and must not acquire the manually
-dispatched real-AArch64 leg as an in-workflow Release job dependency;
-exact-SHA manual evidence for that leg remains a preflight requirement.
-Once the transition finishes, the split removes the duplicate x86-64 leg
-from the weekly schedules while keeping both weekly cadences and their
-distinct environments.
+RF-T05b assigns the two hosted Linux responsibilities by architecture
+instead of reusing another workflow's result. Neither workflow skips
+work because a different workflow may already have run: a manual
+dispatch executes every check owned by that workflow on the run's
+immutable head SHA. A single CI matrix was not chosen because Release
+calls CI and must not acquire the manually dispatched real-AArch64 leg
+as an in-workflow Release job dependency; exact-SHA manual evidence for
+that leg remains a preflight requirement. The split removes the
+duplicate x86-64 leg from the weekly schedules while keeping both weekly
+cadences and their distinct environments.
 
 | Workflow | Trigger, caller, tested SHA | Runner / architecture | Rust, features, gates | Owned checks and target inventory | Host setup | Artifacts | Required status and release dependency |
 |---|---|---|---|---|---|---|---|
-| CI | dispatch on the selected ref; `workflow_call` — Release calls it as `verify` on the tag commit; weekly schedule on the default-branch tip. The run's head SHA is fixed when the run is created. | `ubuntu-latest`; the job asserts `runner.os=Linux` and `runner.arch=X64` | Rust 1.99.0 (`clippy`, `rustfmt`); `--features fuzzing` for `--lib --bins`; `MCP_WRIT_REQUIRE_E2E_TESTS=1` | fmt, clippy, fuzz-package clippy, rustdoc, lib/bins, doc tests, the 27 shared targets listed below, plus `linux_mechanism_e2e` as the new path being proven | cgroup-v2 delegation, userns enable + exact-shape probe, noexec fixture mount, `modprobe tun` | none | workflow `CI`, job `Test (Linux)` if a required status is configured; Release `verify` job |
-| Linux tests | dispatch on the selected ref; `workflow_call` is available but Release does not call it; weekly schedule on the default-branch tip; release preflight requires a successful run on the exact release commit | `ubuntu-latest` transitional legacy x86-64 leg plus `ubuntu-24.04-arm` real AArch64; the matrix assertion maps them to `X64` and `ARM64` respectively | Rust 1.99.0 (`clippy`, `rustfmt`); `--features fuzzing` for `--lib --bins`; `MCP_WRIT_REQUIRE_E2E_TESTS=1`; no fuzz-package clippy leg | each leg runs fmt, clippy, rustdoc, lib/bins, doc tests, and the 27 shared targets listed below; the legacy x86-64 leg additionally retains `linux_mechanism_e2e` during the transition | both legs: cgroup-v2 delegation, userns enable + exact-shape probe, noexec fixture mount; x86-64 also `modprobe tun` | none | workflow `Linux tests`, jobs `Test (ubuntu-latest)` and `Test (ubuntu-24.04-arm)` if required statuses are configured; manual exact-SHA release evidence, not a Release job |
+| CI | dispatch on the selected ref; `workflow_call` — Release calls it as `verify` on the tag commit; weekly schedule on the default-branch tip. The run's head SHA is fixed when the run is created. | `ubuntu-latest`; the job asserts `runner.os=Linux` and `runner.arch=X64` | Rust 1.99.0 (`clippy`, `rustfmt`); `--features fuzzing` for `--lib --bins`; `MCP_WRIT_REQUIRE_E2E_TESTS=1` | fmt, clippy, fuzz-package clippy, rustdoc, lib/bins, doc tests, the 27 shared targets listed below, plus `linux_mechanism_e2e` | cgroup-v2 delegation, userns enable + exact-shape probe, noexec fixture mount, `modprobe tun` | none | workflow `CI`, job `Test (Linux)` if a required status is configured; Release `verify` job |
+| Linux tests | dispatch on the selected ref; `workflow_call` is available but Release does not call it; weekly schedule on the default-branch tip; release preflight requires a successful run on the exact release commit | `ubuntu-24.04-arm`; the job asserts `runner.os=Linux` and `runner.arch=ARM64` | Rust 1.99.0 (`clippy`, `rustfmt`); `--features fuzzing` for `--lib --bins`; `MCP_WRIT_REQUIRE_E2E_TESTS=1`; no fuzz-package clippy leg | fmt, clippy, rustdoc, lib/bins, doc tests, the 27 shared targets listed below | cgroup-v2 delegation, userns enable + exact-shape probe, noexec fixture mount | none | workflow `Linux tests`, job `Test (ubuntu-24.04-arm)` if a required status is configured; manual exact-SHA release evidence, not a Release job |
 
 | Linux inventory row | Targets |
 |---|---|
 | shared x86-64/AArch64 inventory (27) | `integration`, `kdl_policy_e2e`, `protocol_versions`, `mcp_wire_e2e`, `tool_enforcement_e2e`, `self_test`, `go_runtime_policy`, `open_path_fixture_cache`, `path_resolution_e2e`, `diagnostics_e2e`, `environment_e2e`, `workload_hash_e2e`, `inspector_contracts`, `docs_check`, `module_layering`, `manifest_fixtures`, `capability_matrix`, `common_kdl`, `plan_report_e2e`, `windows_probe_e2e`, `audit_durability_e2e`, `audit_reopen_e2e`, `dns_gate_e2e`, `unotify_e2e`, `denial_audit_e2e`, `policy_check_e2e`, `denial_classification` |
-| CI x86-64 addition | `linux_mechanism_e2e` — the new hosted execution path being proven |
-| Linux tests transitional x86-64 retention | `linux_mechanism_e2e` — the legacy evidence path retained until the hosted CI evidence exists |
+| CI x86-64 addition | `linux_mechanism_e2e` — the namespaced route adopted for Linux x86-64 |
 | Linux tests AArch64 addition | none beyond the shared inventory; the distinct real-AArch64 execution environment is the coverage |
 
 Because this design does not reuse cross-workflow evidence, it has no
 evidence-matching or fallback path: missing, failed, skipped, cancelled,
 or different-SHA validation simply is not verification for either
 workflow, and a standalone dispatch still executes the checks that
-workflow currently carries. The workflow files do not define required
-statuses; branch protection and rulesets live in repository settings
-outside this tree. When configuring or auditing a required status,
-identify the originating workflow/check suite as well as the job context
-— CI and PR checks both display the job name `Test (Linux)`, so the
-unqualified job name is ambiguous. Linux tests keeps its matrix job
-name, so the existing `Test (ubuntu-24.04-arm)` check stays stable while
-the legacy `Test (ubuntu-latest)` check remains during the transition.
-This repository currently has no branch protection or ruleset requiring
-either Linux-tests check (verified through the API during RF-T05b); a
-fork that did require the legacy x86-64 check must point that rule at
-the CI x86-64 check when the legacy leg is retired rather than accepting
-the removal as a bypass.
+workflow owns. The workflow files do not define required statuses;
+branch protection and rulesets live in repository settings outside this
+tree. When configuring or auditing a required status, identify the
+originating workflow/check suite as well as the job context — CI and PR
+checks both display the job name `Test (Linux)`, so the unqualified job
+name is ambiguous. Linux tests keeps its one-entry matrix so the
+existing `Test (ubuntu-24.04-arm)` check name stays stable. At the
+RF-T05b transition, the retired `Test (ubuntu-latest)` Linux-tests check
+was not a configured required status in this repository when verified
+through the API (branch protection 404, rulesets empty); a fork that did
+require it must point that rule at the CI x86-64 check rather than
+accepting the removal as a bypass.
 
-Platform tests, PR checks, Go MCP runtime compatibility, and Release
-keep their existing triggers and responsibilities. Platform tests still
-owns the Windows/macOS native legs, Go runtime still repeats
-`go_runtime_policy` beside the Go fixture and uploads its probe
-artifacts with `if: always()`, and Release still calls CI, Platform
-tests, Container tests, and Go runtime — but not Linux tests.
-Guard-rail targets such as `docs_check` and `capability_matrix` remain
-in CI and both Linux tests matrix legs deliberately: their presence
-makes each dispatched leg self-contained and, for `capability_matrix`,
-exercises the native architecture row.
+Platform tests, PR checks, Go MCP runtime compatibility, and Release keep
+their existing triggers and responsibilities. Platform tests still owns
+the Windows/macOS native legs, Go runtime still repeats
+`go_runtime_policy` beside the Go fixture and uploads its probe artifacts
+with `if: always()`, and Release still calls CI, Platform tests,
+Container tests, and Go runtime — but not Linux tests. Guard-rail targets
+such as `docs_check` and `capability_matrix` remain in the CI x86-64 leg
+and the Linux tests AArch64 leg deliberately: their presence makes each
+dispatched leg self-contained and, for `capability_matrix`, exercises the
+native architecture row.
 
 ## Test target ownership
 
@@ -171,7 +163,7 @@ not listed per target.
 | `integration` | CI, Platform tests, Linux tests | spawns the built binary unsandboxed (`MCP_WRIT_SKIP_SANDBOX=1`) |
 | `kdl_policy_e2e` | CI, Platform tests, Linux tests | spawns the built binary unsandboxed (`MCP_WRIT_SKIP_SANDBOX=1`) |
 | `kata_vm_e2e` | VM tests `kata` job / `scripts/validate-kata.sh` (manual; see `docs/validation/kata.md`) — the direct `docker run --runtime kata` harness plus the product `run-image --isolation kata` path (stdio session, SIGINT teardown, non-docker refusal) | Docker daemon with a registered `kata` runtime, `/dev/kvm`, `/dev/vhost-vsock`, rustc fixture build; `MCP_WRIT_REQUIRE_KATA_TESTS` |
-| `linux_mechanism_e2e` | CI (new Linux x86-64 execution path) and Linux tests `ubuntu-latest` x86-64 leg during the RF-T05b evidence-retention transition — the namespaced route is adopted on Linux x86-64 in the capability matrix, and the legacy Linux-tests copy is removed only after a successful hosted CI run on the same commit proves the new path; the workflow steps disable Ubuntu's `kernel.apparmor_restrict_unprivileged_userns` and assert `/dev/net/tun` before running, since unprivileged GA runners deny userns by default and `MCP_WRIT_REQUIRE_E2E_TESTS=1` turns a capability skip into a failure | Linux-only (`#![cfg(target_os = "linux")]`, empty elsewhere): drives the real `run` command on a capable kernel — rustc-compiled `net_probe` fixture (`tests/fixtures/namespaced/`); `auto` selects `linux-namespaced` for a destination-scoped UDP allow, and a flag-absent `run` records `requested="auto"` while preferring namespaced even for a native-satisfiable port-scoped TCP allow; namespaced per-datagram UDP allow/deny and per-flow TCP allow/deny carry `udp_datagrams`/`udp_denied`/`tcp_accepted`/`tcp_denied` stats plus `sandbox.network_allowed`/`network_denied` audit; `native` refuses a dead-policy UDP allow before spawn (no `server.connected`); explicit `namespaced` refuses a `/run`-masked fs grant without fallback; injected proxy end mid-`udp-loop` is a fail-closed supervision loss (nonzero exit, `proxy_lost=true`, `reason=supervision_lost`). PR-26a dual-stack legs: v6 DNS/AAAA through the embedded gate mints a grant that then authorizes the v6 connect (`basis=allowlist-grant` audit) via a mock resolver on `[::1]`; `deny host=<v6>` drops the datagram and audits the verdict; an open-posture v6 allow on a host without the route fails the flow closed (allow verdict + durable record, then dial reset); a v6-scoped allow the host cannot route is a selection refusal; and one env-dependent leg exercises a real v6 splice to a host-owned routable v6 address, skipping silently where none exists. Skips via `common::skip_e2e_test` when rustc, a non-loopback IPv4, or the `namespaced-probe` capability verdict is missing — `MCP_WRIT_REQUIRE_E2E_TESTS=1` fails the skip instead of passing unexecuted |
+| `linux_mechanism_e2e` | CI (Linux x86-64 — the namespaced route is adopted on Linux x86-64 in the capability matrix; the workflow step disables Ubuntu's `kernel.apparmor_restrict_unprivileged_userns` and asserts `/dev/net/tun` before running, since unprivileged GA runners deny userns by default and `MCP_WRIT_REQUIRE_E2E_TESTS=1` turns a capability skip into a failure) | Linux-only (`#![cfg(target_os = "linux")]`, empty elsewhere): drives the real `run` command on a capable kernel — rustc-compiled `net_probe` fixture (`tests/fixtures/namespaced/`); `auto` selects `linux-namespaced` for a destination-scoped UDP allow, and a flag-absent `run` records `requested="auto"` while preferring namespaced even for a native-satisfiable port-scoped TCP allow; namespaced per-datagram UDP allow/deny and per-flow TCP allow/deny carry `udp_datagrams`/`udp_denied`/`tcp_accepted`/`tcp_denied` stats plus `sandbox.network_allowed`/`network_denied` audit; `native` refuses a dead-policy UDP allow before spawn (no `server.connected`); explicit `namespaced` refuses a `/run`-masked fs grant without fallback; injected proxy end mid-`udp-loop` is a fail-closed supervision loss (nonzero exit, `proxy_lost=true`, `reason=supervision_lost`). PR-26a dual-stack legs: v6 DNS/AAAA through the embedded gate mints a grant that then authorizes the v6 connect (`basis=allowlist-grant` audit) via a mock resolver on `[::1]`; `deny host=<v6>` drops the datagram and audits the verdict; an open-posture v6 allow on a host without the route fails the flow closed (allow verdict + durable record, then dial reset); a v6-scoped allow the host cannot route is a selection refusal; and one env-dependent leg exercises a real v6 splice to a host-owned routable v6 address, skipping silently where none exists. Skips via `common::skip_e2e_test` when rustc, a non-loopback IPv4, or the `namespaced-probe` capability verdict is missing — `MCP_WRIT_REQUIRE_E2E_TESTS=1` fails the skip instead of passing unexecuted |
 | `manifest_fixtures` | CI, Platform tests, Linux tests | host-independent fixture parsing; plus the public-server `tools/list` corpus (`tests/fixtures/manifest_corpus/`, captured by `cargo run --example capture_manifest_corpus`) scanned with all CC-001–015 rules against `expected-findings.json`; see note below |
 | `macos_proxy_e2e` | Platform tests (macOS host) | macOS-only (`#![cfg(target_os = "macos")]`, empty elsewhere): drives the real `macos-proxy-run` command — CONNECT allow via host-interface echo listener + splice + `sandbox.network_allowed`, `deny cidr=` → 403 + `sandbox.network_denied` `layer=ip`, `deny host=` → `layer=name`, protected-dest (SSRF) loopback refusal under an allow rule, missing-credential 407, workload-side direct/loopback egress kernel-denied (loopback pin), UDP `sendto` + in-sandbox `getaddrinfo` denied, pipelined-bytes relay, oversized head → 431, `--listen` port reported, unresolvable allowed name → 502 + `decision=resolve-error`, allowed-but-refused name flow leaves no `sandbox.network_allowed` (the event means "established"), WHATWG-number authority judged as its folded IP literal, SIGTERM forwarded to the sandboxed workload group (exit 143), `--report` capability/egress-layers/proxy stats, native `run` unaffected. Target is the host's own non-loopback interface address — no internet required. Skips via `common::skip_e2e_test` when `sandbox-exec`/`/usr/bin/python3`/a non-loopback interface is absent — `MCP_WRIT_REQUIRE_E2E_TESTS=1` fails the skip instead of passing unexecuted. Evidence: [macos-connect-proxy.md](validation/macos-connect-proxy.md) |
 | `mcp_wire_e2e` | CI, Platform tests, Linux tests | `python3`/`py` scripted stdio fixture; spawns the built binary unsandboxed (`MCP_WRIT_SKIP_SANDBOX=1`); `MCP_WRIT_REQUIRE_E2E_TESTS` |
@@ -205,11 +197,10 @@ not listed per target.
   files without spawning a workload or applying a sandbox; results are
   host-independent. `capability_matrix` additionally asserts the plan's
   `egress_layers` against the catalog row for the *native* host, so the
-  CI x86-64 leg, the transitional Linux tests x86-64 leg, and the Linux
-  tests AArch64 leg exercise the native Linux rows (x86-64 deliberately
-  duplicated while evidence is gathered). PR-17 registered all three in
-  Linux tests for the same self-contained-evidence reason, and RF-T05b
-  keeps them there rather than treating "host-independent" as removable.
+  CI x86-64 leg and the Linux tests AArch64 leg together cover both
+  native Linux rows. PR-17 registered all three in Linux tests for the
+  same self-contained-evidence reason, and RF-T05b keeps them on the
+  AArch64 leg rather than treating "host-independent" as removable.
 - `environment_e2e` and `workload_hash_e2e` spawn real processes (the
   former also applies the real OS sandbox), so they run on every OS —
   including the AArch64 runner, where `workload_hash_e2e` also exercises
@@ -256,9 +247,7 @@ When a PR adds a `tests/*.rs` target (or removes one):
    carry the evidence (CI for Linux x86-64, Platform tests for
    Windows/macOS, Linux tests for Linux AArch64); real AArch64 or
    aarch64-specific enforcement paths → Linux tests; Linux x86-64-only
-   enforcement paths → CI (the legacy Linux tests x86-64 leg is
-   transitional and does not gain new long-term coverage);
-   host-independent repository/library analysis →
+   enforcement paths → CI; host-independent repository/library analysis →
    CI + Platform tests, plus Linux tests when a dispatched AArch64 run
    must remain self-contained or the target asserts the native catalog
    row; Docker image workflows → Container tests; pinned real servers →

@@ -4,8 +4,6 @@
 # main tip — `schedule` always targets the default branch.
 # This workflow carries the new hosted x86-64 Linux path, including
 # linux_mechanism_e2e; real-AArch64 evidence stays in linux-tests.yml.
-# RF-T05b keeps the legacy x86-64 leg there until this path passes in
-# hosted Actions on the same commit.
 name: CI
 
 on:
