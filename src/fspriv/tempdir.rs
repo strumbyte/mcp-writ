@@ -78,14 +78,29 @@ pub fn create_private_tempdir(label: &str) -> io::Result<PathBuf> {
 /// Restrict `dir` to the current user. Unix sets mode 0700 (and macOS
 /// refuses residual extended-ACL access grants — read/list/search as
 /// well as write/control, since a Darwin allow ACE overrides the mode
-/// bits instead of being bounded by them); Windows applies a protected
-/// DACL granting the current user and SYSTEM —
-/// the session credentials staged under a sandbox state directory must
-/// not be readable by other local users just because the user-chosen
-/// parent happens to have a permissive ACL. A failure refuses the
-/// directory rather than leaving shared-readable state behind.
+/// bits instead of being bounded by them); Windows refuses a final
+/// link/reparse object and otherwise applies a protected DACL granting the
+/// current user and SYSTEM — the session credentials staged under a sandbox
+/// state directory must not be readable by other local users just because
+/// the user-chosen parent happens to have a permissive ACL. A failure
+/// refuses the directory rather than leaving shared-readable state behind.
 pub fn restrict_owner_only(dir: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(dir)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to use link/reparse temp directory '{}'",
+                    dir.display()
+                ),
+            ));
+        }
+    }
     if meta.file_type().is_symlink() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -151,6 +166,12 @@ fn create_owner_private_dir_windows(dir: &Path) -> io::Result<()> {
     use windows::Win32::System::SystemServices::SECURITY_DESCRIPTOR_REVISION;
     use windows::core::PCWSTR;
 
+    let creation_path = super::winsec::win32_long_path_spelling(dir).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("prepare '{}' for directory creation: {e}", dir.display()),
+        )
+    })?;
     let (dacl, _user, _system) = protected_owner_dacl()?;
     let result = (|| {
         let mut descriptor = SECURITY_DESCRIPTOR::default();
@@ -192,7 +213,7 @@ fn create_owner_private_dir_windows(dir: &Path) -> io::Result<()> {
             lpSecurityDescriptor: relative.as_mut_ptr() as *mut c_void,
             bInheritHandle: windows::core::BOOL(0),
         };
-        let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+        let mut wide: Vec<u16> = creation_path.as_os_str().encode_wide().collect();
         if wide.contains(&0) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -233,52 +254,20 @@ pub(crate) fn create_owner_private_dir_windows_for_test(dir: &Path) -> io::Resul
 /// under `ro/` — get the same restriction.
 #[cfg(windows)]
 fn restrict_owner_only_windows(dir: &Path) -> io::Result<()> {
-    use std::ffi::c_void;
+    use windows::Win32::Storage::FileSystem::{READ_CONTROL, WRITE_DAC};
 
-    use windows::Win32::Foundation::{HLOCAL, LocalFree};
-    use windows::Win32::Security::Authorization::{SE_FILE_OBJECT, SetNamedSecurityInfoW};
-    use windows::Win32::Security::{
-        DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-    };
-    use windows::core::HSTRING;
-
-    let (dacl, _user, _system) = protected_owner_dacl()?;
-    // `\\?\` verbatim spellings fail the object-name lookup — strip
-    // the prefix the same way the warden's grant path does.
-    let text = dir.to_string_lossy();
-    let name = if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
-    } else {
-        text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
-    };
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    let result = unsafe {
-        SetNamedSecurityInfoW(
-            &HSTRING::from(name),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            None,
-            None,
-            Some(dacl),
-            None,
+    let object =
+        super::winsec::open_security_object_no_final_reparse(dir, READ_CONTROL.0 | WRITE_DAC.0)?;
+    restrict_handle_owner_only(&object).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("restrict '{}' to an owner-only DACL: {e}", dir.display()),
         )
-    };
-    if !dacl.is_null() {
-        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        unsafe {
-            LocalFree(Some(HLOCAL(dacl as *mut c_void)));
-        }
-    }
-    result.ok().map_err(|e| {
-        io::Error::other(format!(
-            "SetNamedSecurityInfoW for '{}': {e}",
-            dir.display()
-        ))
     })
 }
 
-/// Build the owner+SYSTEM protected DACL shared by the path-based and
-/// handle-based restrictors. Returns the DACL pointer plus the SID
+/// Build the owner+SYSTEM protected DACL shared by creation-time and
+/// handle-based restriction. Returns the DACL pointer plus the SID
 /// buffers that must outlive both the ACL build and its application —
 /// `EXPLICIT_ACCESS` entries store `PSID` *pointers* into those
 /// buffers. The caller frees the DACL with `LocalFree`.

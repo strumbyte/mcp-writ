@@ -261,8 +261,16 @@ The helper keeps the cache directory owner-controlled and non-shared-writable,
 and validates the artifact's write-restricted ancestry on every use. On
 Windows, cache, staging, and lease directories are created with a protected
 owner+SYSTEM DACL in the directory creation call itself, so inheritable parent
-ACEs never apply to those directories even transiently. On macOS those checks
-also inspect extended ACLs: write/control grants to untrusted principals make
+ACEs never apply to those directories even transiently. Each Windows owner or
+DACL check opens the target object once with extended-length path spelling
+and then reads or replaces security metadata on that handle, so the checks
+are not limited to the legacy MAX_PATH length and are not re-resolved by the
+name-based security APIs. DACL replacement uses a reparse-aware open and
+refuses a final link/reparse object rather than rewriting its target. The
+MSVC linker can still reject a rustc output path far beyond MAX_PATH; that
+toolchain limit is separate from cache security validation.
+On macOS those checks also inspect extended ACLs: write/control grants to
+untrusted principals make
 directories and ancestry fail closed, while cached output files reject any
 write/control ACE because an allow ACE can bypass the read-only permission
 bits. An inherited extended ACL that would violate the owner-only boundary

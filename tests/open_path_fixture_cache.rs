@@ -725,6 +725,41 @@ fn inherit_only_write_grants_do_not_make_new_cache_dirs_unusable() {
     }
 }
 
+/// A cache root beyond MAX_PATH still carries the same security contract:
+/// owner/DACL validation, creation-time inheritance protection, artifact
+/// validation, and post-create restriction all operate through object
+/// handles instead of the legacy name-based security APIs.
+#[cfg(windows)]
+#[test]
+fn long_cache_root_security_validation_uses_object_handles() {
+    use std::os::windows::ffi::OsStrExt;
+
+    let parent = RootGuard::new("lcr");
+    let mut root = parent.path().join("cache");
+    for _ in 0..8 {
+        root = root.join("component-name-padding-the-cache-path-past-max-path");
+    }
+    root = root.join("cache-root");
+    assert!(
+        root.as_os_str().encode_wide().count() > 260,
+        "cache root fixture must exceed MAX_PATH: {}",
+        root.display()
+    );
+
+    let fixture = ensure_open_path_fixture_at_root_with_test_artifact(
+        &root,
+        &test_identity(),
+        artifact_bytes(),
+    )
+    .unwrap_or_else(|e| panic!("fixture creation below a long cache root failed: {e}"));
+    assert_eq!(fixture.origin, OpenPathFixtureOrigin::CacheBuilt);
+    assert!(
+        fixture.path.is_file(),
+        "the validated artifact must be readable below the long cache root: {}",
+        fixture.path.display()
+    );
+}
+
 #[cfg(windows)]
 #[test]
 fn unc_cache_root_is_rejected_before_use() {

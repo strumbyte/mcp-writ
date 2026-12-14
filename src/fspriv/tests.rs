@@ -7,11 +7,19 @@ use super::winsec::{
     SdGuard, dacl_grants_replace_rights, dacl_has_untrusted_grant, dir_content_write_rights,
     dir_replace_rights, file_write_rights, handle_all_application_packages_rights,
     handle_all_application_packages_rights_by_deny_scope, on_disk_entry_name, process_user_sid,
+    win32_long_path_spelling,
 };
 #[cfg(unix)]
 use std::io;
 #[cfg(windows)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+#[cfg(windows)]
+fn plain_drive_spelling(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    text.strip_prefix(r"\\?\")
+        .map_or_else(|| path.to_path_buf(), PathBuf::from)
+}
 
 #[test]
 fn private_tempdir_is_directory() {
@@ -246,6 +254,167 @@ fn windows_create_owner_private_dir_blocks_inheritance_at_creation() {
         );
         windows::Win32::Foundation::LocalFree(Some(HLOCAL(sd.0)));
     }
+    let _ = fs::remove_dir_all(&parent);
+}
+
+/// The conversion used for direct Win32 object calls must preserve an
+/// explicitly verbatim spelling while normalizing a plain long spelling
+/// before adding the extended-length prefix. The latter is what keeps a
+/// long path containing `..` bound to the same object ordinary Win32
+/// normalization would have chosen.
+#[cfg(windows)]
+#[test]
+fn win32_long_path_spelling_preserves_verbatim_and_normalizes_plain_long_paths() {
+    let long = PathBuf::from(format!(r"C:\{}\..\leaf", "a".repeat(260)));
+    assert_eq!(
+        win32_long_path_spelling(&long).expect("canonicalize a plain long path"),
+        PathBuf::from(r"\\?\C:\leaf")
+    );
+    let verbatim = PathBuf::from(r"\\?\C:\foo\bar.");
+    assert_eq!(
+        win32_long_path_spelling(&verbatim).expect("preserve a verbatim path"),
+        verbatim
+    );
+    let short = PathBuf::from(r"C:\short");
+    assert_eq!(
+        win32_long_path_spelling(&short).expect("keep a short absolute path"),
+        short
+    );
+}
+
+/// Owner/DACL queries and DACL replacement must work beyond MAX_PATH in
+/// both canonical verbatim and plain spellings. The inherited Everyone
+/// grant proves the query is reading the real object DACL rather than
+/// succeeding vacuously; the child created beneath it proves the direct
+/// `CreateDirectoryW` path is converted without losing creation-time
+/// inheritance protection.
+#[cfg(windows)]
+#[test]
+fn windows_security_metadata_handles_long_plain_and_verbatim_paths() {
+    use std::os::windows::ffi::OsStrExt;
+
+    let parent = create_private_tempdir("acl-long").unwrap();
+    let shared = parent.join("shared");
+    fs::create_dir(&shared).unwrap();
+    crate::testutil::set_dacl_from_sddl(&shared, "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;OICIIO;FA;;;WD)");
+
+    let mut deep = shared.clone();
+    for _ in 0..10 {
+        deep = deep.join("component-name-padding-the-path-past-max-path");
+    }
+    fs::create_dir_all(&deep).unwrap();
+    let plain_deep = plain_drive_spelling(&deep);
+    assert!(
+        plain_deep.as_os_str().encode_wide().count() > 260,
+        "fixture must exceed MAX_PATH without the verbatim prefix: {plain_deep:?}"
+    );
+
+    assert!(
+        dir_dacl_grants_content_write(&deep, true).expect("query verbatim deep DACL"),
+        "the inherited Everyone grant must be visible through the verbatim spelling"
+    );
+    assert!(
+        dir_dacl_grants_content_write(&plain_deep, true).expect("query plain deep DACL"),
+        "the inherited Everyone grant must be visible through the plain long spelling"
+    );
+    assert!(
+        path_owner_is_trusted(&plain_deep, true).expect("query plain deep owner"),
+        "the current user's deep directory must remain owner-trusted"
+    );
+    let missing = plain_deep.join("missing-child");
+    assert_eq!(
+        path_owner_is_trusted(&missing, true)
+            .expect_err("a missing deep path must not have a trusted owner")
+            .kind(),
+        std::io::ErrorKind::NotFound,
+        "ancestor walks depend on missing components remaining NotFound"
+    );
+    assert_eq!(
+        dir_dacl_grants_content_write(&missing, true)
+            .expect_err("a missing deep path must not have a DACL")
+            .kind(),
+        std::io::ErrorKind::NotFound,
+        "ancestor walks depend on missing components remaining NotFound"
+    );
+
+    let leaf = deep.join("leaf.txt");
+    fs::write(&leaf, b"x").unwrap();
+    let plain_leaf = plain_deep.join("leaf.txt");
+    assert!(
+        file_dacl_grants_write(&plain_leaf, true).expect("query plain deep file DACL"),
+        "the inherited Everyone grant must be visible on a deep file"
+    );
+
+    let plain_child = plain_deep.join("created-child");
+    create_owner_private_dir(&plain_child).expect("create an owner-private deep directory");
+    assert!(
+        !dir_dacl_grants_content_write(&plain_child, true).expect("query created deep child DACL"),
+        "creation-time protection must block the inherited Everyone grant beyond MAX_PATH"
+    );
+
+    restrict_owner_only(&plain_deep).expect("restrict a plain long directory");
+    assert!(
+        !dir_dacl_grants_content_write(&plain_deep, true).expect("query restricted deep DACL"),
+        "handle-based restriction must replace the deep directory DACL"
+    );
+    let _ = fs::remove_dir_all(&parent);
+}
+
+/// Directory security queries keep the legacy named-API behavior of
+/// following a final junction to its target. DACL replacement is stricter:
+/// the pre-open check and the reparse-aware open both refuse to retarget a
+/// junction instead of rewriting the target object's DACL.
+#[cfg(windows)]
+#[test]
+fn security_queries_follow_junctions_but_restriction_refuses_to_retarget() {
+    let parent = create_private_tempdir("acl-junction").unwrap();
+    let grant_parent = parent.join("grant-parent");
+    fs::create_dir(&grant_parent).unwrap();
+    crate::testutil::set_dacl_from_sddl(
+        &grant_parent,
+        "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;OICIIO;FA;;;WD)",
+    );
+    let target = grant_parent.join("target");
+    fs::create_dir(&target).unwrap();
+    assert!(
+        dir_dacl_grants_content_write(&target, true).expect("query junction target DACL"),
+        "fixture target must inherit the Everyone grant"
+    );
+
+    let junction = parent.join("junction");
+    let status = std::process::Command::new("cmd")
+        .args([
+            "/c",
+            "mklink",
+            "/J",
+            junction.to_str().expect("junction path must be Unicode"),
+            target.to_str().expect("junction target must be Unicode"),
+        ])
+        .output()
+        .expect("run mklink for junction fixture");
+    if !status.status.success() {
+        crate::testutil::skip_unless_required(&format!(
+            "junction fixture unavailable: {}",
+            String::from_utf8_lossy(&status.stderr)
+        ));
+        let _ = fs::remove_dir_all(&parent);
+        return;
+    }
+
+    assert!(
+        dir_dacl_grants_content_write(&junction, true).expect("query DACL through junction"),
+        "security queries must keep following the junction to its target"
+    );
+    let err =
+        restrict_owner_only(&junction).expect_err("DACL replacement must not retarget a junction");
+    assert!(
+        err.to_string().contains("link/reparse"),
+        "the junction rejection must be explicit: {err}"
+    );
+    assert!(
+        dir_dacl_grants_content_write(&target, true).expect("requery junction target DACL"),
+        "the rejected restriction must not rewrite the junction target"
+    );
     let _ = fs::remove_dir_all(&parent);
 }
 
@@ -1099,6 +1268,16 @@ fn on_disk_entry_name_resolves_verbatim_long_path() {
         "fixture must exceed MAX_PATH: {leaf:?}"
     );
     assert_eq!(on_disk_entry_name(&leaf).as_deref(), Some("leaf-entry.txt"));
+    let plain_leaf = plain_drive_spelling(&leaf);
+    assert!(
+        plain_leaf.as_os_str().encode_wide().count() > 260,
+        "the plain spelling must still exceed MAX_PATH: {plain_leaf:?}"
+    );
+    assert_eq!(
+        on_disk_entry_name(&plain_leaf).as_deref(),
+        Some("leaf-entry.txt"),
+        "the directory-entry query must convert plain long paths"
+    );
     let _ = fs::remove_dir_all(dir.canonicalize().unwrap());
 }
 

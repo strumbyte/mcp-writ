@@ -755,7 +755,7 @@ pub fn require_trusted_source_file(path: &Path) -> io::Result<()> {
             ),
         ));
     }
-    if super::winsec::dacl_grants_file_write(&resolved, true)? {
+    if super::winsec::handle_dacl_grants_file_write(&file, true)? {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
