@@ -1,13 +1,14 @@
-# On-demand Linux verification, complementing ci.yml / platform-tests.yml:
+# On-demand real-AArch64 Linux verification, complementing ci.yml /
+# platform-tests.yml:
 #   - real aarch64 Linux (ubuntu-24.04-arm, free for public repos)
-#   - Linux-only Warden enforcement paths (seccomp + Landlock) on x86_64
 #   - aarch64-gated unit tests (e.g. the aarch64 seccomp name resolution)
 #     running on real ARM hardware
 #
-# Manual dispatch plus the weekly schedule (PR-07): the aarch64 leg
-# leaves real-hardware evidence on the unreleased main tip. No
-# automatic PR triggers, matching the repo policy of limiting GitHub
-# Actions usage.
+# ci.yml owns the x86-64 Linux leg, including linux_mechanism_e2e, so the
+# weekly schedule no longer runs the same x86-64 suite twice. Manual
+# dispatch plus the weekly schedule here (PR-07) leaves real-hardware
+# AArch64 evidence on the unreleased main tip. No automatic PR triggers,
+# matching the repo policy of limiting GitHub Actions usage.
 
 name: Linux tests
 
@@ -38,13 +39,23 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm]
+        # Keep the matrix shape so the existing check name
+        # `Test (ubuntu-24.04-arm)` remains stable without the x86-64 leg.
+        os: [ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # This workflow owns the real-AArch64 Linux leg. Fail closed rather
+      # than recording x86-64 results under the AArch64 responsibility if
+      # the hosted label is ever repointed.
+      - name: Assert AArch64 Linux runner
+        run: |
+          test "${{ runner.os }}" = "Linux"
+          test "${{ runner.arch }}" = "ARM64"
 
       - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
         with:
@@ -114,10 +125,10 @@ jobs:
         # The inspector_contracts, docs_check, module_layering, manifest_fixtures,
         # common_kdl, and capability_matrix targets are host-independent
         # guard-rails;
-        # PR-17 registered them here so a dispatched Linux run carries the
-        # same evidence as CI rather than leaving the checks to another
-        # workflow (capability_matrix also asserts the plan's egress
-        # layers against the catalog row for each native matrix host).
+        # PR-17 registered them here so a dispatched AArch64 run carries
+        # the shared target inventory as a self-contained leg rather than
+        # leaving the checks to another workflow (capability_matrix also
+        # asserts the plan's egress layers against the native AArch64 row).
         run: >-
           cargo test --locked --no-fail-fast
           --test integration --test kdl_policy_e2e
@@ -134,21 +145,3 @@ jobs:
           --test dns_gate_e2e --test unotify_e2e
           --test denial_audit_e2e --test policy_check_e2e
           --test denial_classification
-
-      - name: Namespaced e2e TUN prerequisite (x86_64)
-        # linux_mechanism_e2e drives the real userns+netns+TUN path and
-        # runs under MCP_WRIT_REQUIRE_E2E_TESTS=1, so a capability skip
-        # fails the job. User namespaces are enabled before the unit-test
-        # leg above; /dev/net/tun can still be absent until the module is
-        # loaded. The namespaced route is adopted on Linux x86-64 only
-        # (capability matrix), so the ARM leg does not carry this target —
-        # the runner.arch pin keeps that true even if the 'ubuntu-latest'
-        # label is ever re-pointed at ARM hardware.
-        if: matrix.os == 'ubuntu-latest' && runner.arch == 'X64'
-        run: |
-          sudo modprobe tun
-          test -c /dev/net/tun
-
-      - name: Namespaced mechanism e2e (x86_64)
-        if: matrix.os == 'ubuntu-latest' && runner.arch == 'X64'
-        run: cargo test --locked --test linux_mechanism_e2e

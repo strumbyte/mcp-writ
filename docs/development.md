@@ -105,7 +105,7 @@ sandboxed child. Current coverage and known gaps:
 
 | OS | Verified environment | What is exercised | Not covered |
 |---|---|---|---|
-| Linux | `ubuntu-latest` CI (unit/integration tests), `linux-tests` workflow (`ubuntu-latest` + `ubuntu-24.04-arm`, real AArch64 hardware), `go-runtime` workflow (sandboxed Go fixture) | Landlock ruleset/seccomp compile, spawn-path checks, sandboxed fixture execution incl. the sandboxed path-resolution and environment e2e on aarch64 | Kernels without Landlock and ABI-difference coverage (V1–V4) are not CI targets; `sandbox.allow_degraded` is an opt-in some integration fixtures enable so they still run on weaker kernels — those tests verify the guarded run, not the enforcement level, so degraded enforcement itself is not a tested configuration |
+| Linux | `ubuntu-latest` CI (x86-64 unit/integration tests incl. `linux_mechanism_e2e`), `linux-tests` workflow (`ubuntu-24.04-arm`, real AArch64 hardware), `go-runtime` workflow (sandboxed Go fixture) | Landlock ruleset/seccomp compile, spawn-path checks, sandboxed fixture execution incl. the sandboxed path-resolution and environment e2e on aarch64 | Kernels without Landlock and ABI-difference coverage (V1–V4) are not CI targets; `sandbox.allow_degraded` is an opt-in some integration fixtures enable so they still run on weaker kernels — those tests verify the guarded run, not the enforcement level, so degraded enforcement itself is not a tested configuration |
 | macOS | `macos-latest` CI, local Apple Silicon (macOS 26.6.2) | `generate_sbpl` string tests plus real `sandbox-exec` spawns: write denial, private `TMPDIR`, loopback denial (`warden::` tests); all integration targets incl. the sandboxed path-resolution e2e on the local machine | SBPL is not a stable third-party contract ([Apple DTS](https://developer.apple.com/forums/thread/661939)); behavior on OS versions other than the current runner image and the recorded local version is unverified |
 | Windows | `windows-latest` CI, `go-runtime` workflow (sandboxed Go fixture), local Windows 11 (builds 26200, 26300) | AppContainer profile create/delete, capability and DACL grant paths, sandboxed spawn tests, and a spawned descendant's containment (same AppContainer token and Job, write denial, outbound-connect denial — `spawned_descendant_inherits_appcontainer_job_and_denials`) | Other Windows builds/editions; hosts where the user cannot create AppContainer profiles |
 
@@ -468,11 +468,11 @@ Pull requests and ordinary branch pushes do not start verification workflows.
 
 | Workflow | When it runs | Checks |
 |---|---|---|
-| CI | Manual runs, releases | Linux formatting, Clippy, rustdoc, unit and protocol/policy tests |
+| CI | Manual runs, releases | x86-64 Linux formatting, Clippy, rustdoc, unit and protocol/policy tests, incl. the namespaced mechanism e2e |
 | Platform tests | Manual runs, releases | Windows/macOS Clippy and unit/protocol/policy tests |
 | Container tests | Manual runs, releases | Docker E2E tests with missing prerequisites treated as failures |
 | Go MCP runtime compatibility | Manual runs, releases | Direct and sandboxed Go fixture execution on Linux/Windows |
-| Linux tests | Manual runs only | Linux unit/integration tests on `ubuntu-latest` and real AArch64 (`ubuntu-24.04-arm`), incl. Warden enforcement paths |
+| Linux tests | Manual runs only | Linux unit/integration tests on real AArch64 (`ubuntu-24.04-arm`); x86-64 Linux, incl. the namespaced mechanism e2e, is owned by CI |
 | MCP server verification | Manual runs only | Pinned real MCP servers on Ubuntu/macOS/Windows: six-stage e2e plus `check-server` against the filesystem server |
 | VM tests | Manual dispatch only, self-hosted virtualization runners | Per-method `scripts/validate-*` jobs (Kata, Apple `container`, Hyper-V, Windows Sandbox, WSLC, Windows native mechanisms); evidence bundles uploaded as artifacts; never called by Release |
 | Release | A pushed `v*` tag | Runs all four verification workflows before building and publishing artifacts |
