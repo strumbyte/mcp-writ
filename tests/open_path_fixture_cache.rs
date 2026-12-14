@@ -65,6 +65,36 @@ fn parent_rustup_home() -> Option<PathBuf> {
         .clone()
 }
 
+fn probe_default_rustup_toolchain() -> Result<PathBuf, String> {
+    let output = std::process::Command::new("rustc")
+        .args(["--print", "sysroot"])
+        .env_remove("RUSTUP_HOME")
+        .env_remove("HOME")
+        .env_remove("USERPROFILE")
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .output()
+        .map_err(|e| format!("spawn rustc probe: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "rustc --print sysroot exited with {:?}: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let stdout = String::from_utf8(output.stdout)
+        .map_err(|_| "rustc sysroot output is not UTF-8".to_owned())?;
+    let sysroot = PathBuf::from(stdout.trim());
+    if sysroot.parent().and_then(|parent| parent.file_name())
+        != Some(std::ffi::OsStr::new("toolchains"))
+    {
+        return Err(format!(
+            "rustc sysroot {} is not a rustup toolchain",
+            sysroot.display()
+        ));
+    }
+    Ok(sysroot)
+}
+
 fn preserve_rustup_home(command: &mut std::process::Command) {
     if let Some(home) = parent_rustup_home() {
         command.env("RUSTUP_HOME", home);
@@ -461,6 +491,11 @@ fn process_lookup_reuses_retained_staging_without_compiling_again() {
             .unwrap_or_else(|e| panic!("cache-hit fixture lookup failed: {e}"));
         assert_eq!(hit.origin, OpenPathFixtureOrigin::CacheHit);
         assert_eq!(hit.path, first.path);
+        assert_eq!(
+            compile_count(),
+            first_compiles,
+            "the cache hit must lease the published fixture without compiling again"
+        );
 
         let final_dir = PathBuf::from(
             std::env::var_os(open_path_fixture::OPEN_PATH_FIXTURE_CACHE_ENV)
@@ -474,13 +509,14 @@ fn process_lookup_reuses_retained_staging_without_compiling_again() {
         std::fs::rename(&final_dir, &preserved).expect("move valid cache entry aside");
         std::fs::write(&final_dir, b"not a cache entry").expect("block final cache entry");
 
+        let compiles_before_staging = compile_count();
         let second = open_path_fixture::compiled_open_path_fixture_detailed()
             .unwrap_or_else(|e| panic!("staging fallback lookup failed: {e}"));
         assert_eq!(second.origin, OpenPathFixtureOrigin::PrivateFallback);
         assert_ne!(second.path, first.path);
         let compiles_before_reuse = compile_count();
         assert!(
-            compiles_before_reuse > first_compiles,
+            compiles_before_reuse > compiles_before_staging,
             "the staging fallback must record at least one compile"
         );
         let third = open_path_fixture::compiled_open_path_fixture_detailed()
@@ -749,6 +785,13 @@ fn invalid_home_rustup_inference_supports_preserved_child_proxy_resolution() {
         return;
     }
 
+    if let Err(reason) = probe_default_rustup_toolchain() {
+        env::skip_e2e_test(&format!(
+            "default rustup installation cannot resolve the selected toolchain: {reason}"
+        ));
+        return;
+    }
+
     let root = RootGuard::new("invalid-home-rustup");
     let invalid_home = root.path().join("home-is-a-file");
     std::fs::write(&invalid_home, b"not a directory").expect("write invalid home file");
@@ -764,6 +807,7 @@ fn invalid_home_rustup_inference_supports_preserved_child_proxy_resolution() {
         .env("TMP", root.path())
         .env("TEMP", root.path())
         .env("TMPDIR", root.path())
+        .env("RUSTUP_AUTO_INSTALL", "0")
         .env_remove("RUSTUP_HOME")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -2387,7 +2431,7 @@ fn rejected_missing_cache_suffix_on_noexec_is_not_created() {
         open_path_fixture::OpenPathFixtureError::CacheUnavailable(_)
     ));
     assert!(
-        err.to_string().contains("noexec"),
+        err.to_string().contains("is on a noexec mount"),
         "the precreation rejection must identify the noexec mount: {err}"
     );
     assert!(
@@ -2418,7 +2462,7 @@ fn noexec_cache_root_is_rejected() {
         open_path_fixture::OpenPathFixtureError::CacheUnavailable(_)
     ));
     assert!(
-        err.to_string().contains("noexec"),
+        err.to_string().contains("is on a noexec mount"),
         "the rejection must identify the noexec mount: {err}"
     );
 }

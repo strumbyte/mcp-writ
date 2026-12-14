@@ -206,6 +206,19 @@ fn rustc_executable_name() -> String {
     format!("rustc{}", std::env::consts::EXE_SUFFIX)
 }
 
+#[cfg(unix)]
+fn rustc_candidate_is_executable(candidate: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::metadata(candidate)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn rustc_candidate_is_executable(candidate: &Path) -> bool {
+    candidate.is_file()
+}
+
 fn resolve_path_rustc() -> Result<PathBuf, OpenPathFixtureError> {
     let executable = rustc_executable_name();
     let Some(path) = std::env::var_os("PATH") else {
@@ -219,7 +232,7 @@ fn resolve_path_rustc() -> Result<PathBuf, OpenPathFixtureError> {
         } else {
             dir.join(&executable)
         };
-        if candidate.is_file() {
+        if rustc_candidate_is_executable(&candidate) {
             return std::path::absolute(&candidate).map_err(|e| {
                 OpenPathFixtureError::Prerequisite(format!(
                     "resolve rustc candidate {}: {e}",
@@ -251,7 +264,7 @@ fn rustup_toolchain_compiler(rustc: &Path) -> Option<PathBuf> {
         return None;
     }
     let compiler = sysroot.join("bin").join(rustc_executable_name());
-    compiler.is_file().then_some(compiler)
+    (compiler.is_absolute() && rustc_candidate_is_executable(&compiler)).then_some(compiler)
 }
 
 fn resolve_fixture_compiler() -> Result<PathBuf, OpenPathFixtureError> {
