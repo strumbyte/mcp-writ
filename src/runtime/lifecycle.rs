@@ -376,7 +376,10 @@ async fn launch_failed_shutdown(
     }
 }
 
-#[cfg(test)]
+// Test entry point for the launch-failure shutdown consumer. Only the
+// fault-injection probes use it, and they run where a backend can prove
+// descendant termination — hence the platform gate.
+#[cfg(all(test, any(target_os = "linux", windows)))]
 pub(crate) async fn launch_failed_shutdown_for_test(
     logger: &AuditLogger,
     ctx: &SessionAuditContext,

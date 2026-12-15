@@ -29,7 +29,12 @@ pub(super) enum LaunchFaultInjection {
 #[cfg(test)]
 static LAUNCH_FAULT_INJECTION: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-#[cfg(test)]
+// Arming exists only where the injected probes run: the probes need a
+// backend that can prove descendant termination (the Linux lifetime
+// cgroup or the Windows Job), so macOS — best-effort only — has no
+// probe and no use for the entry point. The consumption points below
+// stay compiled on every test build; unarmed they are a no-op.
+#[cfg(all(test, any(target_os = "linux", windows)))]
 pub(super) fn arm_launch_fault_injection(fault: LaunchFaultInjection) {
     let armed = LAUNCH_FAULT_INJECTION.compare_exchange(
         0,

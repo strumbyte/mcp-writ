@@ -1,5 +1,6 @@
 use super::error::FailCtx;
 use super::observations::weakened_os_tokens;
+#[cfg(any(target_os = "linux", windows))]
 use super::session::{LaunchFaultInjection, arm_launch_fault_injection};
 use super::*;
 use crate::audit_log::AuditLogger;
@@ -7,8 +8,12 @@ use crate::enforcement::{
     ControlPhase, ControlState, EnforcementObservation, ObservationBasis, SandboxBackend,
 };
 use crate::execution::ExecutionTarget;
-use crate::policy::{HashEntry, HashType, Policy};
+use crate::policy::Policy;
+#[cfg(any(target_os = "linux", windows))]
+use crate::policy::{HashEntry, HashType};
+#[cfg(any(target_os = "linux", windows))]
 use crate::runtime::lifecycle::SessionAuditContext;
+#[cfg(any(target_os = "linux", windows))]
 use crate::runtime::wait::ReportTarget;
 use crate::verifier::identity::LaunchIdentity;
 use crate::warden::Warden;
@@ -483,6 +488,7 @@ async fn into_report_reaps_the_take_io_child() {
     );
 }
 
+#[cfg(any(target_os = "linux", windows))]
 async fn wait_for_descendant_pid(path: &std::path::Path) -> u32 {
     for _ in 0..200 {
         if let Ok(text) = std::fs::read_to_string(path)
@@ -495,6 +501,7 @@ async fn wait_for_descendant_pid(path: &std::path::Path) -> u32 {
     panic!("the blocking descendant fixture did not publish its descendant pid");
 }
 
+#[cfg(any(target_os = "linux", windows))]
 struct FaultProbeFixture {
     _dir: tempfile::TempDir,
     audit_path: std::path::PathBuf,
@@ -665,6 +672,7 @@ fn assert_windows_cleanup_restored(baseline: &WindowsCleanupBaseline) {
     }
 }
 
+#[cfg(any(target_os = "linux", windows))]
 fn compile_blocking_descendant_fixture(output: &std::path::Path) {
     let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/blocking_descendant_workload.rs");
@@ -762,6 +770,7 @@ fn allow_rust_fixture_syscalls(policy: &mut Policy) {
     .collect();
 }
 
+#[cfg(any(target_os = "linux", windows))]
 fn pinned_fixture_config(
     launch_id: uuid::Uuid,
     exe: &std::path::Path,
@@ -802,12 +811,8 @@ fn pinned_fixture_config(
         policy,
         fail_on: FailOn::None,
         dry_run: false,
-        skip_sandbox: cfg!(target_os = "macos"),
-        skip_reason: if cfg!(target_os = "macos") {
-            Some("launch fault-injection probe")
-        } else {
-            None
-        },
+        skip_sandbox: false,
+        skip_reason: None,
         spawned_log_label: "blocking descendant fixture spawned",
         policy_context: None,
         launch_id: Some(launch_id),
@@ -820,6 +825,7 @@ fn pinned_fixture_config(
     }
 }
 
+#[cfg(any(target_os = "linux", windows))]
 fn fault_probe_fixture() -> Option<FaultProbeFixture> {
     #[cfg(windows)]
     if !crate::testutil::require_appcontainer() {
@@ -914,7 +920,7 @@ impl FaultProcessProbe {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 struct FaultProcessProbe {
     child_pid: u32,
     descendant_pid: u32,
@@ -923,16 +929,12 @@ struct FaultProcessProbe {
     descendant_guard: DescendantCleanupGuard,
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 impl FaultProcessProbe {
     fn new(child_pid: u32, descendant_pid: u32) -> Self {
-        #[cfg(target_os = "linux")]
         let descendant_pidfd = linux_pidfd(descendant_pid);
-        #[cfg(all(unix, not(target_os = "linux")))]
-        let descendant_pidfd = None::<std::os::fd::OwnedFd>;
         let descendant_guard = DescendantCleanupGuard {
             pid: descendant_pid,
-            #[cfg(target_os = "linux")]
             pidfd: linux_pidfd(descendant_pid),
         };
         Self {
@@ -982,6 +984,7 @@ impl FaultProcessProbe {
     }
 }
 
+#[cfg(any(target_os = "linux", windows))]
 fn json_member<'text, 'raw>(
     value: nojson::RawJsonValue<'text, 'raw>,
     name: &str,
@@ -989,6 +992,7 @@ fn json_member<'text, 'raw>(
     value.to_member(name).unwrap().required().unwrap()
 }
 
+#[cfg(any(target_os = "linux", windows))]
 fn report_result_fields(path: &std::path::Path) -> (String, String, String) {
     let json = std::fs::read_to_string(path).expect("read the fault-injection probe report");
     let parsed = nojson::RawJson::parse(&json).expect("parse the fault-injection probe report");
@@ -1009,6 +1013,7 @@ fn report_result_fields(path: &std::path::Path) -> (String, String, String) {
     )
 }
 
+#[cfg(any(target_os = "linux", windows))]
 fn audit_lines(path: &std::path::Path) -> Vec<String> {
     std::fs::read_to_string(path)
         .expect("read the fault-injection probe audit log")
@@ -1017,6 +1022,7 @@ fn audit_lines(path: &std::path::Path) -> Vec<String> {
         .collect()
 }
 
+#[cfg(any(target_os = "linux", windows))]
 fn audit_event_types(lines: &[String]) -> Vec<String> {
     lines
         .iter()
@@ -1028,7 +1034,16 @@ fn audit_event_types(lines: &[String]) -> Vec<String> {
         .collect()
 }
 
-#[cfg(any(unix, windows))]
+// The injected probes verify pin/descendant/temporary-resource cleanup
+// through a backend that can *prove* termination — the Linux lifetime
+// cgroup or the Windows Job. macOS has no kernel-enforced descendant
+// lifetime boundary, so the same launch there can only report the honest
+// `descendant cleanup unconfirmed` suffix: running the probe on macOS
+// would either fail the exact-detail assertion or, with a relaxed
+// expectation, verify a weaker contract than RF-T06 requires. The
+// unsandboxed macOS cleanup path itself stays covered by
+// `into_report_reaps_the_take_io_child` above.
+#[cfg(any(target_os = "linux", windows))]
 #[tokio::test]
 async fn injected_take_io_failure_follows_launch_error_cleanup_path() {
     if crate::testutil::run_in_isolated_test_process(
@@ -1126,7 +1141,7 @@ async fn injected_take_io_failure_follows_launch_error_cleanup_path() {
         .expect("the TakeIo probe temporary directory must be collectable");
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(any(target_os = "linux", windows))]
 #[tokio::test]
 async fn injected_auditor_first_poll_failure_is_observed_by_shutdown_reporting() {
     if crate::testutil::run_in_isolated_test_process(

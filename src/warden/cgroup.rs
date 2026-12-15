@@ -298,16 +298,33 @@ pub(crate) fn probe_native_host_lifetime_prerequisites() -> Result<(), String> {
              prerequisite gap: {error}"
         ),
     };
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .open(cg.dir.join("cgroup.procs"))
-    {
-        Ok(_) => Ok(()),
+    // Opening `cgroup.procs` for write is not the operation the launch
+    // needs: cgroup v2 decides process-migration permission at write(2)
+    // time — from the opener's credentials, the target task's credentials,
+    // and write access on the common ancestor. An openable file whose
+    // writes are denied must still read as a prerequisite gap, so probe
+    // the real migration with a throwaway child — the same shape
+    // `tests/common/binaries.rs` uses for the integration-side waiver
+    // decision.
+    let mut child = match std::process::Command::new("/bin/sleep").arg("30").spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            return Err(format!(
+                "native host lifetime boundary probe cannot spawn /bin/sleep: {error}"
+            ));
+        }
+    };
+    let migration = std::fs::write(cg.dir.join("cgroup.procs"), child.id().to_string());
+    let _ = child.kill();
+    let _ = child.wait();
+    match migration {
+        Ok(()) => Ok(()),
         Err(error) if cgroup_prerequisite_gap(&error) => Err(format!(
-            "native host lifetime boundary requires a writable cgroup.procs: {error}"
+            "native host lifetime boundary requires process migration into a \
+             writable cgroup v2 hierarchy: {error}"
         )),
         Err(error) => panic!(
-            "unexpected cgroup.procs prerequisite probe failure — not a known \
+            "unexpected cgroup migration prerequisite probe failure — not a known \
              prerequisite gap: {error}"
         ),
     }
