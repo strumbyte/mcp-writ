@@ -88,6 +88,29 @@ pub fn load_kdl_policy_for_target_scanned_rules(
     Ok((policy, diagnostics))
 }
 
+/// Same scanned load as [`load_kdl_policy_for_target_scanned_rules`],
+/// but validated at the document level rather than against one workload
+/// target. This is the inspection contract `policy resolve` needs: the
+/// approval hash it prints must be producible for every enforcement
+/// surface the operator reviews — a native launch, a cross-OS guest
+/// export, the `dns-gate` resolver — and those targets do not share the
+/// host's enforceability limits. Refusing a name-ruled or per-destination
+/// policy here would make the documented digest workflow unusable on
+/// exactly the hosts that need it, while every enforcement consumer
+/// re-validates for its real target at launch, export, or listener
+/// startup regardless of what an inspector accepted.
+pub fn load_kdl_policy_document_scanned_rules(
+    path: &Path,
+    env: &str,
+    rules: Option<u32>,
+) -> Result<(Policy, LoadDiagnostics), PolicyError> {
+    let mut visited = HashSet::new();
+    let (policy, diagnostics) =
+        super::kdl_inherit::load_kdl_policy_internal_rules(path, &mut visited, env, rules)?;
+    super::validator::validate_policy_document(&policy)?;
+    Ok((policy, diagnostics))
+}
+
 /// Load a KDL policy for a policy-evaluating component that is not the
 /// workload's OS sandbox — the `dns-gate` resolver.
 ///

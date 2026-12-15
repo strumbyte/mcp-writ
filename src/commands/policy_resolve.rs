@@ -1,11 +1,15 @@
 //! `mcp-writ policy resolve` — the composed-policy inspector (PR-24).
 //!
-//! Loads a KDL policy exactly the way a launch does — `extends`,
+//! Composes a KDL policy exactly the way a launch does — `extends`,
 //! `include`, and matching `when` blocks resolved — then prints the
 //! effective document via [`Policy::to_kdl`](crate::policy::Policy::to_kdl) together with the
-//! provenance the load recorded: for every field the composition
+//! provenance the composition recorded: for every field the composition
 //! wrote, which file wrote it and what the write did
-//! (`set`/`union`/`replace`/`prune`). The load's warnings (schema
+//! (`set`/`union`/`replace`/`prune`). Validation is document-level
+//! rather than tied to one workload target, so the approval hash stays
+//! producible for a native launch, a cross-OS guest export, and the
+//! `dns-gate` resolver alike; each enforcement consumer re-validates
+//! for its real target before enforcing. The load's warnings (schema
 //! laxity, replacements that dropped inherited entries, weakened
 //! postures, inbound notes) ride along — on stderr in `kdl` mode,
 //! in-band in `json` mode.
@@ -24,8 +28,7 @@ use std::path::Path;
 
 use crate::cli::{PolicyResolveArgs, ResolveFormat};
 use crate::error::PolicyError;
-use crate::execution::ExecutionTarget;
-use crate::policy::kdl_loader::load_kdl_policy_for_target_scanned;
+use crate::policy::kdl_loader::load_kdl_policy_document_scanned_rules;
 use crate::policy::provenance::{LoadDiagnostics, ProvRecord};
 use crate::policy::version_diff::{VersionDiff, compute_version_diff};
 
@@ -58,13 +61,19 @@ pub fn run_policy_resolve(args: PolicyResolveArgs) -> ! {
     // The scanned load returns the warnings an enforcing loader would
     // print — `resolve` surfaces them but never enforces
     // `MCP_WRIT_REPLACE_MODE`/`MCP_WRIT_REVIEW_MODE`: an inspector that
-    // died at load would hide the findings it exists to show.
+    // died at load would hide the findings it exists to show. Validation
+    // is document-level rather than native-target: the approval hash
+    // this command prints must be producible for every enforcement
+    // surface the operator reviews (a native launch, a cross-OS guest
+    // export, the `dns-gate` resolver), and each of those re-validates
+    // for its real workload target at launch, export, or listener
+    // startup.
     let env = args
         .env
         .clone()
         .unwrap_or_else(|| std::env::var("MCP_WRIT_ENV").unwrap_or_default());
     let (policy, diagnostics) =
-        match load_kdl_policy_for_target_scanned(policy_path, &env, &ExecutionTarget::native()) {
+        match load_kdl_policy_document_scanned_rules(policy_path, &env, None) {
             Ok(loaded) => loaded,
             Err(e) => emit_failure(&args, policy_path, &e),
         };

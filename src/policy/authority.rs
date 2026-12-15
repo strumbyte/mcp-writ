@@ -47,6 +47,27 @@ pub fn require_native_launch_policy_authority_for_workload(
     policy: &super::Policy,
     workload_uid: u32,
 ) -> Result<(), PolicyError> {
+    require_policy_authority_with_provenance(policy, |policy| {
+        require_operator_provenance(policy, workload_uid)
+    })
+}
+
+/// Require operator provenance for a policy consumed by a host-side
+/// enforcement component that does not itself spawn the host workload it
+/// constrains — a container/VM export or the DNS resolver. Digest approval
+/// has the same meaning as for a native launch. Without one, the sources
+/// must be operator-controlled, but the enforcement component's own uid is
+/// not the workload credential: a root-owned Unix store therefore remains
+/// meaningful even when the resolver or container launcher itself runs as
+/// root.
+pub fn require_host_side_policy_authority(policy: &super::Policy) -> Result<(), PolicyError> {
+    require_policy_authority_with_provenance(policy, require_operator_controlled_sources)
+}
+
+fn require_policy_authority_with_provenance(
+    policy: &super::Policy,
+    require_provenance: impl FnOnce(&super::Policy) -> Result<(), PolicyError>,
+) -> Result<(), PolicyError> {
     if policy.source_files().is_empty() {
         return Ok(());
     }
@@ -66,7 +87,7 @@ pub fn require_native_launch_policy_authority_for_workload(
     if crate::fspriv::replaceable_paths_permitted() {
         return Ok(());
     }
-    require_operator_provenance(policy, workload_uid)
+    require_provenance(policy)
 }
 
 /// Effective hash used for operator approval. Unlike the diagnostic audit
@@ -186,12 +207,153 @@ fn normalize_policy_approval(value: &str) -> Result<String, PolicyError> {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn require_operator_provenance(
-    _policy: &super::Policy,
+    policy: &super::Policy,
     _workload_uid: u32,
 ) -> Result<(), PolicyError> {
+    require_operator_controlled_sources(policy)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn require_operator_controlled_sources(_policy: &super::Policy) -> Result<(), PolicyError> {
+    Err(PolicyError::Validation(
+        "cannot prove operator provenance for a file-backed policy on this OS; set a \
+         review-time effective-policy digest in MCP_WRIT_POLICY_APPROVAL_SHA256 or arm \
+         MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1 as the audited compatibility downgrade"
+            .to_string(),
+    ))
+}
+
+/// Windows provenance without a digest: the file and every replacement
+/// component must be controlled by an administrator-class principal, with
+/// no DACL write/replace grant to the invoking user. The workload token
+/// carries that same user SID even inside AppContainer, so caller-owned
+/// files cannot distinguish operator bytes from workload-planted bytes.
+#[cfg(windows)]
+fn require_operator_provenance(
+    policy: &super::Policy,
+    _workload_uid: u32,
+) -> Result<(), PolicyError> {
+    require_operator_controlled_sources(policy)
+}
+
+#[cfg(windows)]
+fn require_operator_controlled_sources(policy: &super::Policy) -> Result<(), PolicyError> {
+    for source in policy.source_files() {
+        require_windows_operator_controlled_source(&source)?;
+    }
     Ok(())
+}
+
+#[cfg(windows)]
+fn require_windows_operator_controlled_source(source: &std::path::Path) -> Result<(), PolicyError> {
+    let resolved = std::fs::canonicalize(source).map_err(|e| {
+        PolicyError::FileRead(std::io::Error::new(
+            e.kind(),
+            format!(
+                "policy source '{}' cannot be resolved: {e}",
+                source.display()
+            ),
+        ))
+    })?;
+    require_windows_admin_controlled_chain(&resolved)
+        .map_err(|e| windows_provenance_failure(source, e.to_string()))?;
+    let spelled = if source.is_absolute() {
+        source.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(PolicyError::FileRead)?
+            .join(source)
+    };
+    if spelled != resolved {
+        require_windows_admin_controlled_chain(&spelled)
+            .map_err(|e| windows_provenance_failure(source, e.to_string()))?;
+    }
+
+    let file = std::fs::File::open(&resolved).map_err(|e| {
+        PolicyError::FileRead(std::io::Error::new(
+            e.kind(),
+            format!(
+                "policy source '{}' cannot be opened for provenance validation: {e}",
+                source.display()
+            ),
+        ))
+    })?;
+    if !file.metadata().map_err(PolicyError::FileRead)?.is_file() {
+        return Err(windows_provenance_failure(
+            source,
+            "it is not a regular file".to_string(),
+        ));
+    }
+    let owner_trusted = crate::fspriv::handle_owner_is_trusted(&file, false)
+        .map_err(|e| windows_provenance_failure(source, e.to_string()))?;
+    if !owner_trusted {
+        return Err(windows_provenance_failure(
+            source,
+            "its owner is not an administrator-class principal; a sandboxed workload running \
+             under the same user account could have planted it"
+                .to_string(),
+        ));
+    }
+    let untrusted_write = crate::fspriv::handle_dacl_grants_file_write(&file, false)
+        .map_err(|e| windows_provenance_failure(source, e.to_string()))?;
+    if untrusted_write {
+        return Err(windows_provenance_failure(
+            source,
+            "its DACL grants write, delete, or protection control to a non-administrator \
+             principal"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn require_windows_admin_controlled_chain(path: &std::path::Path) -> std::io::Result<()> {
+    let mut ancestor = path.parent();
+    while let Some(parent) = ancestor {
+        let owner = match crate::fspriv::path_owner_is_trusted(parent, false) {
+            Ok(owner) => Some(owner),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        if let Some(owner) = owner {
+            if !owner {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "replacement-chain component '{}' is not owned by an administrator-class principal",
+                        parent.display()
+                    ),
+                ));
+            }
+            if crate::fspriv::dir_dacl_grants_replace_rights(parent, false)? {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "replacement-chain component '{}' grants replace or protection control to a non-administrator principal",
+                        parent.display()
+                    ),
+                ));
+            }
+        }
+        ancestor = parent.parent();
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn windows_provenance_failure(source: &std::path::Path, reason: String) -> PolicyError {
+    PolicyError::Validation(format!(
+        "cannot prove operator provenance for policy source '{}': {reason}. Move the \
+         policy and its extends/include/@file sources into an administrator-controlled \
+         policy store whose owner and replacement-chain DACLs deny write and replace \
+         access to the workload user, or review the effective policy and set its digest \
+         in MCP_WRIT_POLICY_APPROVAL_SHA256. MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1 is the \
+         audited legacy-compatibility downgrade",
+        source.display()
+    ))
 }
 
 /// Unix provenance without a digest: root must control every file the load
@@ -211,8 +373,6 @@ fn require_operator_provenance_as(
     policy: &super::Policy,
     workload_uid: libc::uid_t,
 ) -> Result<(), PolicyError> {
-    use std::os::unix::fs::MetadataExt;
-
     if workload_uid == 0 {
         return Err(PolicyError::Validation(
             "cannot prove operator provenance for a file-backed policy: the workload runs as \
@@ -222,6 +382,12 @@ fn require_operator_provenance_as(
                 .to_string(),
         ));
     }
+    require_operator_controlled_sources(policy)
+}
+
+#[cfg(unix)]
+fn require_operator_controlled_sources(policy: &super::Policy) -> Result<(), PolicyError> {
+    use std::os::unix::fs::MetadataExt;
 
     for source in policy.source_files() {
         let resolved = std::fs::canonicalize(&source).map_err(|e| {
@@ -463,7 +629,6 @@ mod tests {
             .expect("the embedded default has no file-backed source to authenticate");
     }
 
-    #[cfg(unix)]
     fn policy_with_sources(paths: Vec<std::path::PathBuf>) -> super::super::Policy {
         let mut source_identities = std::collections::BTreeMap::new();
         for path in &paths {
@@ -782,6 +947,57 @@ mod tests {
             err.to_string().contains("cannot prove operator provenance"),
             "{err}"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn same_user_owned_policy_without_digest_or_downgrade_is_refused() {
+        if crate::testutil::run_in_isolated_test_process(
+            "policy::authority::tests::same_user_owned_policy_without_digest_or_downgrade_is_refused",
+        ) {
+            return;
+        }
+        let Some(dir) = crate::testutil::restricted_tempdir() else {
+            crate::testutil::skip_unless_required("no write-restricted root for policy fixture");
+            return;
+        };
+        let path = write_policy(dir.path());
+        let policy = super::super::loader::load_policy(&path).unwrap();
+
+        let err = require_native_launch_policy_authority(&policy)
+            .expect_err("same-user ownership is not operator provenance on Windows");
+        assert!(
+            err.to_string().contains("cannot prove operator provenance"),
+            "{err}"
+        );
+        assert!(
+            err.to_string()
+                .contains("administrator-controlled policy store"),
+            "{err}"
+        );
+    }
+
+    /// An administrator-owned system file stands in for the source object:
+    /// the check is path/ownership/DACL provenance, not KDL parsing, so it
+    /// need not be a policy document.
+    #[cfg(windows)]
+    #[test]
+    fn admin_controlled_system_source_is_accepted() {
+        if crate::testutil::run_in_isolated_test_process(
+            "policy::authority::tests::admin_controlled_system_source_is_accepted",
+        ) {
+            return;
+        }
+        let Some(path) = [r"C:\Windows\system.ini", r"C:\Windows\win.ini"]
+            .iter()
+            .map(std::path::PathBuf::from)
+            .find(|path| path.is_file())
+        else {
+            crate::testutil::skip_unless_required("no administrator-owned Windows system file");
+            return;
+        };
+        require_native_launch_policy_authority(&policy_with_sources(vec![path]))
+            .expect("an administrator-controlled source chain carries operator provenance");
     }
 
     /// Filesystem validation must apply to the object whose bytes were

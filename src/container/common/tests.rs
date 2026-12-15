@@ -13,6 +13,24 @@ fn make_temp_dir(label: &str) -> PathBuf {
     dir
 }
 
+/// Pin the exact effective policy a `copy_policy` test is about to export.
+/// The fixtures are user-owned even under a write-restricted root, so the
+/// host-side export provenance gate would correctly refuse them without an
+/// operator approval digest.
+fn approve_policy_for_target(path: &Path, target: &crate::execution::ExecutionTarget) {
+    let policy = crate::policy::loader::load_policy_for_target(path, target)
+        .unwrap()
+        .bind_to_server(None)
+        .unwrap();
+    let digest = crate::policy::authority::effective_hash_for_approval(&policy).unwrap();
+    // Safety: every caller runs in an isolated test process, so no
+    // sibling test can observe this process-environment mutation.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        std::env::set_var(crate::policy::authority::POLICY_APPROVAL_SHA256_ENV, digest);
+    }
+}
+
 // -- inspect_error_is_absent -------------------------------------------------
 
 /// Engine-specific "the inspected reference does not exist" answers
@@ -330,6 +348,11 @@ fn test_digest_pin_enforces_env() {
 
 #[test]
 fn test_build_context_copy_policy() {
+    if crate::testutil::run_in_isolated_test_process(
+        "container::common::tests::test_build_context_copy_policy",
+    ) {
+        return;
+    }
     // `copy_policy` loads and binds the source — the trusted-source
     // gate applies, so the fixture must sit under a write-
     // restricted root, not shared %TEMP%.
@@ -340,12 +363,10 @@ fn test_build_context_copy_policy() {
     let policy = tmp.path().join("test.kdl");
     fs::write(&policy, "policy version=1").unwrap();
 
+    let target = crate::execution::ExecutionTarget::linux_container(None, None);
+    approve_policy_for_target(&policy, &target);
     let ctx = BuildContext::new("test_cp_policy").unwrap();
-    ctx.copy_policy(
-        &policy,
-        &crate::execution::ExecutionTarget::linux_container(None, None),
-    )
-    .unwrap();
+    ctx.copy_policy(&policy, &target).unwrap();
     assert!(ctx.dir().join("policy.kdl").exists());
 
     ctx.cleanup();
@@ -723,6 +744,11 @@ fn test_copy_file_skips_symlink_at_root() {
 
 #[test]
 fn test_copy_policy_exports_self_contained_kdl() {
+    if crate::testutil::run_in_isolated_test_process(
+        "container::common::tests::test_copy_policy_exports_self_contained_kdl",
+    ) {
+        return;
+    }
     // Same trusted-source gate as `copy_policy` above — the
     // extends/schema tree must live under a write-restricted root.
     let Some(tmp) = crate::testutil::restricted_tempdir() else {
@@ -762,11 +788,9 @@ tool "child_tool" args_schema="@schema.json"
     .unwrap();
 
     let ctx = BuildContext::new("self_contained_test").unwrap();
-    ctx.copy_policy(
-        &child_kdl,
-        &crate::execution::ExecutionTarget::linux_container(None, None),
-    )
-    .unwrap();
+    let target = crate::execution::ExecutionTarget::linux_container(None, None);
+    approve_policy_for_target(&child_kdl, &target);
+    ctx.copy_policy(&child_kdl, &target).unwrap();
 
     let generated_policy_file = ctx.dir().join("policy.kdl");
     assert!(generated_policy_file.exists());

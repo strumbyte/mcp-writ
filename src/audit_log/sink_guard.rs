@@ -85,12 +85,15 @@ fn protected_path_write_conflict(
     // The object's own open reports an unresolvable path; nothing to
     // compare against here.
     let protected = resolve_grant_spelling(&protected_path.to_string_lossy())?;
-    // The spelled form is compared alongside the resolved target: a
-    // protected path named through a symlink inside a writable
-    // directory resolves outside the grant today, yet the workload
-    // can repoint the link and seize the spelled location on the
-    // next open — so coverage is refused on both spellings.
-    let spelled = crate::fsoverlap::absolutize_lexical(protected_path);
+    // The verbatim spelling is compared alongside the resolved target:
+    // a protected path named through a symlink inside a writable
+    // directory resolves outside the grant today, yet the workload can
+    // repoint the link and seize the spelled location on the next open.
+    // `..` must not be collapsed away either: the kernel resolves each
+    // link first and only then interprets the parent component beneath
+    // the link target, so a writable directory that appears only in a
+    // canceled-away portion of the spelling can still control resolution.
+    let spelled = crate::fsoverlap::absolutize_verbatim(protected_path);
     for grant in write_grants {
         let Some((g, g_spelled)) = grant_spellings(&grant) else {
             // A root-glob spelling (`/*`, `/**`) reduces to an empty
@@ -108,13 +111,18 @@ fn protected_path_write_conflict(
             ));
         };
         // Compare like with like: resolved grant against the resolved
-        // target, lexical grant against the lexical spelling — a
+        // target, lexical grant against the verbatim spelling — a
         // system-symlinked ancestor (macOS `/var` → `/private/var`)
         // makes the resolved and lexical prefixes differ, and mixing
-        // the bases misses the spelled location under the grant.
+        // the bases misses the spelled location under the grant. The
+        // ordered-resolution check then catches paths that enter the
+        // grant only transiently, including spellings whose `..` would
+        // lexically erase the hop.
         if path_covers(&g, &protected)
             || path_covers(&g, &spelled)
             || path_covers(&g_spelled, &spelled)
+            || crate::fsoverlap::resolution_enters_or_unproven(&g, &spelled)
+            || crate::fsoverlap::resolution_enters_or_unproven(&g_spelled, &spelled)
         {
             return Some(format!(
                 "grant '{grant}' (resolves to '{}') covers {label} '{}'",
@@ -286,6 +294,35 @@ mod tests {
         );
         // The canonical target sits outside the grant — clean.
         assert!(policy_source_write_conflict(grants, &target).is_none());
+    }
+
+    /// A spelled source can pass through the writable tree and then
+    /// escape it lexically through `..`. The canceled-away component is
+    /// still part of filesystem resolution: replacing it with a link
+    /// changes where the following `..` lands, so coverage must refuse.
+    #[test]
+    fn policy_source_dotdot_through_write_grant_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let writable = dir.path().join("writable");
+        std::fs::create_dir_all(writable.join("policies")).unwrap();
+        std::fs::create_dir_all(dir.path().join("shared")).unwrap();
+        let target = dir.path().join("shared").join("base.kdl");
+        std::fs::write(&target, b"policy").unwrap();
+        let spelled = writable
+            .join("policies")
+            .join("..")
+            .join("..")
+            .join("shared")
+            .join("base.kdl");
+
+        // Sanity: the final object is honestly outside the writable grant.
+        let resolved = std::fs::canonicalize(&spelled).unwrap();
+        assert!(!resolved.starts_with(std::fs::canonicalize(&writable).unwrap()));
+        let grants = vec![writable.to_string_lossy().into_owned()];
+        assert!(
+            policy_source_write_conflict(grants, &spelled).is_some(),
+            "a verbatim spelling traversing the writable tree must conflict even when .. escapes it"
+        );
     }
 
     #[test]

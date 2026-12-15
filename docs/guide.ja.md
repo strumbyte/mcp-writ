@@ -317,7 +317,7 @@ graph LR
 - **macOS:** Homebrew の `/opt/homebrew/bin` は導入ユーザーの所有になるため、そこに置いたエンジンは管理者プロビナンスを満たさず、フォールスルーではなく拒否される。管理者制御のルート下に入るパッケージで導入するか、ドライバーごとに正確なバイナリをピン留めする — `MCP_WRIT_DOCKER_EXE` / `MCP_WRIT_PODMAN_EXE` / `MCP_WRIT_BUILDAH_EXE` / `MCP_WRIT_CONTAINER_EXE` はそれぞれ絶対パスを 1 つ名指し、呼び出し側クラスで検証される — 解決後パスの全構成要素が呼び出し側または root の所有であることに加え、world-write はリーフでは常に拒否、祖先でも sticky ビットを持たない限り拒否される（`/tmp` のような sticky な world-write 祖先は許容）— ただし Unix ではグループ書込みの構成要素も「呼び出し側のグループは呼び出し側と権限を共有する」として受理されるため、同一グループの*別メンバー*がバイナリを置換し得る。解決はスペルを先に正規化して対象を検査する — グループに他ユーザーがいるときは、スペルどおりのオーバーライド側の連鎖と解決先の祖先の両方からグループ書込みを外しておくこと。無効・相対指定はそのドライバーに対してはエラーとなり、PATH へのフォールスルーにはならない — ただし自動検出ではそのエンジン候補が外れるだけなので、無効な `MCP_WRIT_DOCKER_EXE` があっても podman や buildah が選ばれ得る。Docker を必須とする場合は `--engine docker` を指定すること。`apple-container` ドライバーである Apple の `container` ツールも同じ規則に従う
 - **Windows:** エンジンは `%ProgramFiles%`（Docker Desktop の既定導入先）または Administrators / SYSTEM / TrustedInstaller が制御するツリーに置く。OS ヘルパーはそもそも PATH を解決しない — `wsl`/`wslc`/`wsb` は `%ProgramFiles%\WSL`・Store パッケージ位置・System32 のみから来る — ため、WSL は Store/`winget` 経路で導入し、`wslc.exe` の手動コピーはしない。ヘルパーにもフィクスチャ上書き `MCP_WRIT_WSL_EXE` / `MCP_WRIT_WSLC_EXE` / `MCP_WRIT_WSB_EXE`（診断プローブ用の `MCP_WRIT_REG_EXE` / `MCP_WRIT_PWSH_EXE` を含む）があり、エンジンの上書きと同じ呼び出し側クラスの検証を受ける
 
-2 つの opt-out は残す痕跡が異なる: `MCP_WRIT_ALLOW_REPLACEABLE_PATHS`（認可パス・ポリシー/`@file` ソース・entrypoint スクリプト・監査シンク・レポート出力先に対する置換可能祖先／信頼ソース検査の放棄、およびポリシーソースに対する Unix ネイティブ起動プロビナンス判定の放棄 — ドライバーのプロビナンスは対象外）は記録に*残る* — 起動レポートに `allow_replaceable_paths` フィールド（`true` を書けるのはネイティブ `run` のレポートのみ — `run-image`／ゲストのレポートは、ホスト側の検査が変数を尊重していても無条件に `false` を書くため、そこでの `false` は opt-out 不使用の証明にならない）として、`server.connected` に `allow_replaceable_paths=true` トークンとして記録される（これもネイティブ `run` のみ — `run-image` の同レコードは opt-out 名を除去した後のゲストが発行するため、トークンが無くてもホスト側の検査が有効だった証明にはならない）— 一方、`MCP_WRIT_ALLOW_REPLACEABLE_DRIVERS` に専用のレポート欄はなく、プロビナンスが拒否するはずの呼び出し側管理ドライバーが受理・解決されたこと自体だけが痕跡になる。`plan` の `engine.resolve` チェックが記録するのは受理したエンジンの*名前*だけで、ドライバーのパスやどの信頼クラスで検証されたかは証明できない — 起動環境と解決済みパスは個別に確認すること。どちらの opt-out も本番の起動では設定しない。
+2 つの opt-out は残す痕跡が異なる: `MCP_WRIT_ALLOW_REPLACEABLE_PATHS`（認可パス・ポリシー/`@file` ソース・entrypoint スクリプト・監査シンク・レポート出力先に対する置換可能祖先／信頼ソース検査の放棄、およびネイティブ／ホスト側 enforcement 経路におけるポリシーソースのファイルシステムプロビナンス判定の放棄 — ドライバーのプロビナンスは対象外）は記録に*残る* — 起動レポートに `allow_replaceable_paths` フィールド（`true` を書けるのはネイティブ `run` のレポートのみ — `run-image`／ゲストのレポートは、ホスト側の検査が変数を尊重していても無条件に `false` を書くため、そこでの `false` は opt-out 不使用の証明にならない）として、`server.connected` に `allow_replaceable_paths=true` トークンとして記録される（これもネイティブ `run` のみ — `run-image` の同レコードは opt-out 名を除去した後のゲストが発行するため、トークンが無くてもホスト側の検査が有効だった証明にはならない）— 一方、`MCP_WRIT_ALLOW_REPLACEABLE_DRIVERS` に専用のレポート欄はなく、プロビナンスが拒否するはずの呼び出し側管理ドライバーが受理・解決されたこと自体だけが痕跡になる。`plan` の `engine.resolve` チェックが記録するのは受理したエンジンの*名前*だけで、ドライバーのパスやどの信頼クラスで検証されたかは証明できない — 起動環境と解決済みパスは個別に確認すること。どちらの opt-out も本番の起動では設定しない。
 
 **Unix ネイティブ起動におけるポリシープロビナンス。** ファイル由来のポリシーは通常入力ではなく起動権限である。Unix のネイティブワークロードは通常ランチャーと同じ uid で実行されるため、mode 0644 ファイルの current-euid 所有は、その内容がオペレーター由来か、許可済みツリーへ書き込んだ以前のサンドボックス内ワークロード由来かを区別できない。サーバー選択へ bind した後、ネイティブ `run` とホスト側 Unix 適用ランチャー（`unotify-run`、`ebpf-run`、`namespaced-run`、`macos-proxy-run`）は、次の独立したプロビナンス根拠のどれかがある場合だけファイル由来ポリシーを受理する。
 
@@ -328,6 +328,10 @@ graph LR
 `MCP_WRIT_POLICY_APPROVAL_SHA256` が存在するのに malformed または不一致なら、旧互換ダウングレードが同時に有効でも起動は拒否される。オペレーターが特定の effective policy を承認対象として設定した以上、異なるバイト列を弱いファイルシステムプロビナンスへ黙ってフォールバックさせてはならない。
 
 root 所有ファイルをユーザー書込み可能ディレクトリへ置くだけでは第 2 の条件を満たさない — ディレクトリ所有者はファイル本文を書き換えられなくてもエントリを置換できる。したがって、サンドボックス内ワークロードが書き込めるツリー内のプロジェクトローカルなポリシーは、exact effective content をダイジェストで承認しない限り（または意図的に文書化ダウングレードを有効にしない限り）、Unix ネイティブ起動では信頼されない。埋め込みデフォルトポリシーにはファイルソースがなく影響を受けない。`plan` の `policy.placement` チェックは起動前に同じ判定を警告として示す。
+
+**Windows ネイティブ起動におけるポリシープロビナンス。** Windows にも同じ cross-session planting の問題がある。AppContainer はワークロードの package/capability SID を変えるが、トークンには起動ユーザーの SID が残り、そのワークロードが作ったファイルも通常は同じユーザー所有になる。したがって current-user 所有だけでは、オペレーターのバイト列とワークロードが置いたバイト列を区別できない。サーバー選択へ bind した後、Windows ネイティブ `run` は、exact effective digest が一致するか、ロードで取り込まれた全ファイルと canonical/spelled 両方の置換チェーン上の全構成要素が管理者制御下にある場合だけファイル由来ポリシーを受理する。管理者制御とは、SYSTEM・Administrators・TrustedInstaller が所有し、非管理者プリンシパルへ write・delete・replace・ACL control を与える DACL grant がないことである。reparse point は基底の trusted-source 検査で拒否される。`MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1` は引き続き明示的で監査されるダウングレードである。
+
+**ホスト側 enforcement コンポーネントのポリシープロビナンス。** コンテナ／VM 起動はホスト側のプロビナンスをゲスト内の権限として引き渡さないが、自己完結した enforcement contract を生成・注入する前にホスト側でポリシーを認証する。これは `wrap-image` / `containerize` がポリシーをイメージへ埋め込む場合、`run-image` / `hyperv` / `apple-container` / `wslc` / `windows-sandbox` がゲスト向け export を準備する場合、および `dns-gate` が enforcement に使うポリシーを bind する場合に適用される。同じ承認ダイジェストをサーバー選択への bind 後、export・注入・listener 開始前に評価する。ダイジェストがない場合、Unix のソースは上記の root 制御ストア、Windows のソースは上記の管理者制御ストアが必要である。これらのコンポーネントは制約対象のホストワークロードを自分では spawn しないため、コンポーネント自身の uid はワークロードの資格情報ではない。したがって、リゾルバやコンテナランチャーが root で実行されていても、それだけでは root 所有の Unix ストアは拒否されない。承認変数とダウングレード変数はゲスト環境から除去される — これらはホスト側の権限入力にすぎない。
 
 **機械可読マトリクス。** `mcp-writ capability-matrix` は同じ内容を JSON で出力する — サンドボックス機構ごとの egress 層の適用状況・要求条件 id・不足機能・拒否条件の行と、`--isolation` 境界ごとの行。[capability-matrix.json](capability-matrix.json) はコミット済みの写しであり、`tests/capability_matrix.rs` が実装との差分を照合するため、本表と起動経路の報告が乖離することはない。同じカタログが `plan` の `egress_layers` の文字列と、PoC `--report` の `capability_id`/`missing` メンバにも供給される。
 
@@ -363,7 +367,7 @@ mcp-writ run [OPTIONS] -- <command> [args...]
 | `--dns-upstream <ip>` | | *(`/etc/resolv.conf` で到達可能な先頭のネームサーバー)* | Linux ネイティブ起動専用: namespaced 経路の内蔵 DNS ゲートが許可クエリを転送するリゾルバ（IP リテラル — v4/v6、port 53）。名前層の要求があるのに利用可能な upstream が無い場合は弱化せず拒否する |
 | `--max-frame-bytes <n>` | | `10485760`（10 MiB） | 中継両方向の 1 JSON-RPC フレームの上限 — MCP TypeScript SDK と同じ境界。上限超過のフレームはその要求だけ失敗し、セッションは落ちない。拒否は `mcp_message.denied` の `reason=frame-too-large` として監査される。0・非数値・値なしは拒否 |
 
-**Unix のポリシープロビナンス:** `--policy` のバイト列は起動権限である。Unix ネイティブ起動では、ランチャー uid の所有だけを根拠にするファイル由来ポリシーは拒否される。root 制御下のポリシーストアを使うか、[セキュリティモデル](#2-セキュリティモデル)に記載するとおりレビュー時の effective hash を `MCP_WRIT_POLICY_APPROVAL_SHA256` に固定すること。`MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1` は監査される旧互換ダウングレードにすぎない。
+**ポリシープロビナンス:** `--policy` のバイト列は起動権限である。Unix／Windows のネイティブ起動では、起動ユーザーの所有だけを根拠にするファイル由来ポリシーは拒否される。Unix では root 制御下、Windows では管理者制御下のポリシーストアを使うか、[セキュリティモデル](#2-セキュリティモデル)に記載するとおりレビュー時の effective hash を `MCP_WRIT_POLICY_APPROVAL_SHA256` に固定すること。`MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1` は監査される旧互換ダウングレードにすぎない。
 
 **例:**
 
@@ -676,6 +680,8 @@ mcp-writ run-image [OPTIONS] <image>
 | `--verbose` | `-v` | off | 詳細出力を有効にする |
 | `--max-frame-bytes <n>` | | `10485760`（10 MiB） | ゲスト Auditor の JSON-RPC フレーム上限。`run --max-frame-bytes` と同義。`MCP_WRIT_MAX_FRAME_BYTES` でランナーへ渡る — イメージに焼き込まれた値は起動時にクリアされ、ホストが選んだ上限だけが適用される |
 
+**ポリシープロビナンス:** ホストは自己完結したゲスト contract を export する前に、ファイル由来ポリシーを bind して認証する。[セキュリティモデル](#2-セキュリティモデル)に記載するとおり、レビュー済み exact effective digest か、root／管理者制御下のオペレーターストアを使うこと。ダイジェストはゲスト内の権限として転送されない。
+
 **例:**
 
 ```bash
@@ -841,6 +847,8 @@ mcp-writ dns-gate --policy <path> --upstream <ip>[:port] [OPTIONS]
 | `--verbose` | `-v` | off | ログ詳細度を上げる |
 
 **ポリシーの読み込みは意図的に `run` と異なる:** ゲートはポリシーの*文書*（バージョン・構造・整合性）を検証するが、ワークロード実行 OS の強制可能性は検証しない。「AppContainer は宛先別の許可リストを固定できない」のようなチェックは、ワークロードを*起動する*サンドボックスが規則を表現できるかを問うものであり、ゲートは何も起動せず、それ自身が名前層の強制機構である。そのため Windows で `run` が拒否する `host=` 許可リストでも `dns-gate` はそのホストで読み込める。実際にワークロードを起動する側が、実ターゲットで改めて検証する。
+
+**ポリシープロビナンス:** ゲートはワークロードを spawn しないが、ポリシーは依然としてその enforcement authority である。サーバー選択へ bind した後、listener を開始する前に、`MCP_WRIT_POLICY_APPROVAL_SHA256` のレビュー済み exact effective digest が一致するか、[セキュリティモデル](#2-セキュリティモデル)に記載する root／管理者制御下のポリシーストアが必要である。malformed・不一致のダイジェストは fail-closed で拒否され、従来互換のダウングレードは `MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1` のみである。
 
 **クエリごとの動作:**
 
@@ -1073,7 +1081,7 @@ mcp-writ check --policy policy.kdl --report check-report.json
 
 ### 4.16 `policy` — 合成ポリシーの検査
 
-`policy resolve` は起動時と同じ方法で KDL ポリシーを読み込み — `extends`、`include`、条件に合った `when` ブロックを解決し — 実効ドキュメントと、合成が記録した出所を出力する: 各フィールドをどのファイルが書いたか、その書き込みが先行する宣言を `set` / `union` / `replace` / `prune` のどれで扱ったか。
+`policy resolve` は起動時と同じ方法で KDL ポリシーを合成し — `extends`、`include`、条件に合った `when` ブロックを解決し — 実効ドキュメントと、合成が記録した出所を出力する: 各フィールドをどのファイルが書いたか、その書き込みが先行する宣言を `set` / `union` / `replace` / `prune` のどれで扱ったか。検証はホストのネイティブ enforcement 面ではなくドキュメントレベルに留まる — 検査コマンドは、別のターゲットでだけ表現できるルールを持つポリシー（Linux ゲスト向け export の宛先別 egress や、Windows ホストで `dns-gate` 自体が強制する名前ルール）でも使えなければならず、各 enforcement コンシューマは起動・export・listener 開始時に実ターゲット向けの検証をやり直す。
 
 **使い方:**
 
@@ -1092,7 +1100,7 @@ mcp-writ policy resolve --policy policy.kdl --server svc-b
 mcp-writ policy resolve --policy policy.kdl --version-diff
 ```
 
-`--format kdl`（既定）は合成ドキュメントのみを stdout に書く — `to_kdl` と同じシリアライズ — ため、出力は diff・コミット・再読み込みができる。出所ログ、ロード時の警告（後のファイルが置換した継承項目、スキーマ緩和の注記、弱められた posture）、未解消の `// REVIEW` マーカーは stderr に出る。`--format json` は 1 つのオブジェクトを出力する: `schema_version`（`"1"`）、`status`、`policy`（`version`、`hash` — 承認グレードの正規ハッシュを算出できない場合、または出力ドキュメントが同じ強制契約へ往復復元できない場合は `null`）、`kdl`（合成ドキュメント）、`provenance[]`（`field`、`file`、`line`、`op`、`items`、`replaced[]` — 貢献したファイルごとに、その書き込みが捨てた項目数）、`review_markers[]`（`{file, line, text}` — ロードで見つかった未解消の `// REVIEW` マーカー）、`warnings[]`（`{kind, file, line, message}`）。Unix ネイティブ起動の承認では、レビューした同じ JSON スナップショットから `policy.hash` を `MCP_WRIT_POLICY_APPROVAL_SHA256` に写す — 起動と同じ環境・サーバー選択で計算し、1 テキストファイルのバイト列ではなく実効的な強制契約への承認として扱う。
+`--format kdl`（既定）は合成ドキュメントのみを stdout に書く — `to_kdl` と同じシリアライズ — ため、出力は diff・コミット・再読み込みができる。出所ログ、ロード時の警告（後のファイルが置換した継承項目、スキーマ緩和の注記、弱められた posture）、未解消の `// REVIEW` マーカーは stderr に出る。`--format json` は 1 つのオブジェクトを出力する: `schema_version`（`"1"`）、`status`、`policy`（`version`、`hash` — 承認グレードの正規ハッシュを算出できない場合、または出力ドキュメントが同じ強制契約へ往復復元できない場合は `null`）、`kdl`（合成ドキュメント）、`provenance[]`（`field`、`file`、`line`、`op`、`items`、`replaced[]` — 貢献したファイルごとに、その書き込みが捨てた項目数）、`review_markers[]`（`{file, line, text}` — ロードで見つかった未解消の `// REVIEW` マーカー）、`warnings[]`（`{kind, file, line, message}`）。ネイティブ起動またはホスト側 enforcement の承認では、レビューした同じ JSON スナップショットから `policy.hash` を `MCP_WRIT_POLICY_APPROVAL_SHA256` に写す — 起動・export・リゾルバ開始と同じ環境・サーバー選択で計算し、1 テキストファイルのバイト列ではなく実効的な強制契約への承認として扱う。このハッシュはターゲット非依存である — ここの検証はドキュメントレベルなので、ホスト自身のネイティブ enforcement では表現できないルールを持つ Linux ゲスト向け export や `dns-gate` リゾルバ宛てのポリシーでも、利用可能なダイジェストを得られる。ダイジェストは内容を認証し、そのターゲットで何を強制できるかは消費側の起動・export・リゾルバ開始が決める。
 
 `--version-diff`（`policy version=3` への移行補助）は同じ文書をもう一方の合成規則バージョンでもう一度解決し — v3 宣言のポリシーは v2 の規則で、その逆も同様 — 規則変更で動く実効フィールドをすべて報告する: 置換だった箇所の和集合、それを取り除く deny、置き換えではなく積み上がるツールスコープ。`--format kdl` では差分はドキュメント先頭の `//` コメント行に入り、`--format json` では `version_diff` メンバ（`{declared_version, simulated_version, fields[]}` — `field`・`declared`・`simulated`。もう一方の規則で文書を合成できない場合は `simulated_error`）を追加する。シミュレーション側のロードはマージ規則だけを変える — 文法は宣言されたバージョンのまま — ので、ファイルを書き換えずに「version=3 に上げる（または戻す）と何が変わるか」に答える。
 

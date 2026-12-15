@@ -78,14 +78,15 @@ stays fail-closed until you add `allow` entries for your own data root
 (`list_allowed_directories` takes no path and already works). Use
 `--server <name>` when the policy declares multiple servers.
 
-### Approve the Unix launch policy
+### Approve the launch policy
 
-On Linux and macOS, a project-local `policy.kdl` is not trusted merely
-because it is owned by the launching user: a sandboxed workload runs under
-that same uid and could have planted a replacement in a writable project
-tree. After reviewing the exact policy, pin its effective digest in the
-launcher environment. The digest covers `policy.kdl` and the content it
-incorporates through `extends`/`include` and `@file` schemas:
+A project-local `policy.kdl` is not trusted merely because it is owned by
+the launching user: on Linux and macOS a sandboxed workload runs under
+that same uid, and on Windows an AppContainer workload still carries that
+user's SID, so a workload could have planted a replacement in a writable
+project tree. After reviewing the exact policy, pin its effective digest
+in the launcher environment. The digest covers `policy.kdl` and the
+content it incorporates through `extends`/`include` and `@file` schemas:
 
 ```sh
 # Resolve once into an operator-private file outside every workload write grant.
@@ -118,10 +119,17 @@ Use the same `--server` selection and `MCP_WRIT_ENV` for resolve and
 launch, and repeat the review snapshot after every policy edit. Store
 the digest only in launcher or client configuration outside every
 workload-writable tree — the approval channel is itself policy authority.
-The alternative deployment shape is a root-controlled policy store whose
-files and replacement-chain directories cannot be written by the workload
-uid; when using that alternative, run `unset MCP_WRIT_POLICY_APPROVAL_SHA256`
-first so a stale digest cannot take precedence.
+The alternative deployment shape is an operator-controlled policy store
+whose files and replacement-chain directories are root-controlled on Unix
+or administrator-controlled on Windows — though a native Unix launch can
+rely on the store alone only when the workload does not run as uid 0,
+because a root workload shares the identity ownership relies on; approve
+by digest or demote the workload instead. When using the store
+alternative, run
+`unset MCP_WRIT_POLICY_APPROVAL_SHA256` first so a stale digest cannot
+take precedence. Container/VM export (`run-image`, `wrap-image`,
+`containerize`) and `dns-gate` apply the same digest-or-store decision on
+the host before the policy becomes enforcement authority.
 `MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1` preserves the old user-owned-source
 behavior only as an audited compatibility downgrade.
 

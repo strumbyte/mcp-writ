@@ -210,6 +210,128 @@ pub fn absolutize_verbatim(path: &Path) -> PathBuf {
     }
 }
 
+/// Total symlink expansions one ordered resolution may perform before
+/// the traversal is reported as unproven. The kernel itself refuses a
+/// resolution past its own ceiling (`ELOOP` after 40 total traversals
+/// on Linux, a similar reparse budget on Windows), so anything beyond
+/// this point cannot resolve anyway. A per-branch depth cap is not
+/// sufficient: a doubling link tree (`a` → `b/../b`, `b` → `c/../c`,
+/// …) revisits the same links across sibling branches without ever
+/// forming a cycle — the `..` pops resolution back to where the next
+/// link exists, so every level doubles the expansions below it —
+/// turning depth-bounded recursion into exponential work. The shared
+/// total budget — decremented once per expansion, across every
+/// recursive call — keeps the traversal linear in the spelling no
+/// matter how links nest.
+const SYMLINK_EXPANSION_BUDGET: u32 = 64;
+
+/// Whether resolving `path` traverses a link or object located inside
+/// `root`, or whether that traversal cannot be proven safe. The
+/// spelling's components are inspected in filesystem-resolution order —
+/// a `..` pops a *resolved* component, never a spelled one, so
+/// `a_link/../x` where `a_link` points inside `root` still counts as
+/// traversing it, and a link target carrying `..` resolves against the
+/// link's real parent rather than its spelling. An intermediate inside
+/// `root` is repointable by the workload and redirects whatever reads
+/// through `path` on the next open. A link cycle — or a traversal whose
+/// total expansion count passes the kernel's own ceiling — cannot
+/// establish a safe resolution and is reported as a conflict rather
+/// than passing uninspected.
+///
+/// `root` must be an absolute, component-normalized spelling. The
+/// resolved form returned by [`grant_spellings`] is preferred; callers
+/// can also evaluate the lexical grant spelling when they need the
+/// caller-written chain.
+pub(crate) fn resolution_enters_or_unproven(root: &Path, path: &Path) -> bool {
+    let spelled = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        match std::env::current_dir().and_then(|d| d.canonicalize()) {
+            Ok(cwd) => cwd.join(path),
+            // No base to resolve `..` against — no safe traversal.
+            Err(_) => return true,
+        }
+    };
+    let mut budget = SYMLINK_EXPANSION_BUDGET;
+    resolve_ordered(
+        root,
+        PathBuf::new(),
+        spelled.components(),
+        &mut std::collections::HashSet::new(),
+        &mut budget,
+    )
+    .is_none()
+}
+
+/// Resolve `comps` against `base` in filesystem order, returning the
+/// resolved location — `None` the moment a component, a link, or a
+/// link target lands inside `root`, or traversal cannot be proven safe
+/// (a link cycle, or exhaustion of the shared expansion budget).
+/// `base` is canonical and link-free by construction: every `Normal`
+/// component is probed for a link before it joins, and a followed link
+/// resumes at its resolved target — so `..` always pops a resolved
+/// component. `budget` is the total expansion allowance shared by
+/// every recursive expansion of this resolution, not a per-branch
+/// depth: a doubling link tree revisits the same link objects across
+/// sibling branches without cycling, and only a shared total keeps
+/// that shape linear.
+fn resolve_ordered(
+    root: &Path,
+    mut base: PathBuf,
+    comps: std::path::Components<'_>,
+    expanding: &mut std::collections::HashSet<PathBuf>,
+    budget: &mut u32,
+) -> Option<PathBuf> {
+    for comp in comps {
+        match comp {
+            std::path::Component::Prefix(_) => base = PathBuf::from(comp.as_os_str()),
+            // `RootDir` follows `Prefix` on Windows (`C:` + `\`) —
+            // append, so the drive is not lost.
+            std::path::Component::RootDir => base.push(comp.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                base.pop();
+            }
+            std::path::Component::Normal(name) => {
+                let cand = base.join(name);
+                if path_covers(root, &cand) {
+                    return None;
+                }
+                match std::fs::read_link(&cand) {
+                    Ok(target) => {
+                        // A cycle cannot resolve — and cannot be proven
+                        // disjoint either.
+                        if !expanding.insert(cand.clone()) {
+                            return None;
+                        }
+                        // Each followed link is one kernel traversal.
+                        // Exhaustion means the resolution is past the
+                        // kernel's own ceiling — or inside a doubling
+                        // link tree whose remaining work grows
+                        // exponentially — so no safe traversal can be
+                        // established either way.
+                        if *budget == 0 {
+                            return None;
+                        }
+                        *budget -= 1;
+                        let tbase = if target.is_absolute() {
+                            PathBuf::new()
+                        } else {
+                            base.clone()
+                        };
+                        let resolved =
+                            resolve_ordered(root, tbase, target.components(), expanding, budget);
+                        expanding.remove(&cand);
+                        base = resolved?;
+                    }
+                    Err(_) => base = cand,
+                }
+            }
+        }
+    }
+    Some(base)
+}
+
 /// Absolutize `path` against the cwd and collapse `.`/`..` — the
 /// *spelled* form of the path, with no symlink resolution. Kept
 /// alongside the canonical target wherever a protected-path check must
@@ -365,4 +487,117 @@ fn verbatim_prefix_len(s: &str) -> usize {
 #[cfg(not(target_os = "windows"))]
 fn verbatim_prefix_len(_s: &str) -> usize {
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn symlink_dir(target: &Path, link: &Path) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link)
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_dir(target, link)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (target, link);
+            Err(std::io::Error::other("symlinks unsupported on this OS"))
+        }
+    }
+
+    /// Create `link` pointing at `target`, going through the shared
+    /// prerequisite gate: only a recognized host symlink gap skips —
+    /// any other creation error fails the test as a broken fixture.
+    fn symlink_dir_or_skip(target: &Path, link: &Path) -> bool {
+        crate::testutil::symlink_fixture_available(symlink_dir(target, link))
+    }
+
+    /// A doubling link tree — `l0` → `l1/../l1`, `l1` → `l2/../l2`, … —
+    /// revisits the same link objects across sibling branches without
+    /// ever forming a cycle. The `..` after each doubled hop is what
+    /// makes the shape dangerous: it pops resolution back to the tree
+    /// root, so the repeated component is looked up where the link
+    /// actually exists and every level doubles the expansion count of
+    /// the level below (resolving through `l0` expands 2^7-1 = 127
+    /// links) — exponential under a per-branch depth cap, and past the
+    /// kernel's own traversal ceiling. The shared total budget must
+    /// terminate the traversal as unproven; with every component
+    /// outside `root`, a completed resolution would instead report no
+    /// conflict.
+    #[test]
+    fn doubling_link_tree_exhausts_the_shared_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("grant");
+        let tree = dir.path().join("tree");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::create_dir_all(tree.join("leaf")).unwrap();
+
+        // l0 → l1/../l1, …, l5 → l6/../l6, l6 → leaf/../leaf — the
+        // deepest level lands on a real directory so resolution never
+        // dies early on a missing component.
+        for level in 0..=6u8 {
+            let link = tree.join(format!("l{level}"));
+            let base_name = if level == 6 {
+                "leaf".to_string()
+            } else {
+                format!("l{}", level + 1)
+            };
+            let relative = std::path::PathBuf::from(&base_name)
+                .join("..")
+                .join(&base_name);
+            if !symlink_dir_or_skip(&relative, &link) {
+                return;
+            }
+        }
+
+        let probe = tree.join("l0").join("x");
+        assert!(
+            resolution_enters_or_unproven(&root, &probe),
+            "a doubling link tree must end unproven once the shared budget is exhausted"
+        );
+    }
+
+    /// Ordinary resolution must survive the budget: a short link chain
+    /// well under the ceiling resolves linearly, and with nothing under
+    /// `root` the traversal is proven disjoint rather than unproven.
+    #[test]
+    fn ordinary_link_chain_still_resolves() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("grant");
+        let tree = dir.path().join("tree");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(tree.join("real")).unwrap();
+        if !symlink_dir_or_skip(Path::new("real"), &tree.join("link")) {
+            return;
+        }
+
+        let probe = tree.join("link").join("x");
+        assert!(
+            !resolution_enters_or_unproven(&root, &probe),
+            "a short honest chain outside the root must resolve as disjoint"
+        );
+    }
+
+    /// Cycle rejection is preserved: `a` ↔ `a` can never resolve, so
+    /// the traversal is unproven rather than disjoint.
+    #[test]
+    fn link_cycle_is_unproven() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("grant");
+        std::fs::create_dir_all(&root).unwrap();
+        if !symlink_dir_or_skip(Path::new("a"), &dir.path().join("a")) {
+            return;
+        }
+
+        let probe = dir.path().join("a").join("x");
+        assert!(
+            resolution_enters_or_unproven(&root, &probe),
+            "a link cycle must be unproven"
+        );
+    }
 }

@@ -215,12 +215,13 @@ server "filesystem" {
 EOF
 ```
 
-**3. Approve the reviewed policy for Unix launch.**
+**3. Approve the reviewed policy for launch.**
 
-Linux and macOS workloads run under the launcher's uid, so a project-local
-`policy.kdl` is not operator-proven merely because that user owns it. Pin
-the reviewed effective digest (it covers the `extends`/`include`/`@file`
-composition) in the launcher environment:
+Linux and macOS workloads run under the launcher's uid, and Windows
+AppContainer workloads still carry the launching user's SID, so a
+project-local `policy.kdl` is not operator-proven merely because that user
+owns it. Pin the reviewed effective digest (it covers the
+`extends`/`include`/`@file` composition) in the launcher environment:
 
 ```sh
 # Resolve once into an operator-private file outside every workload write grant.
@@ -252,11 +253,19 @@ fi
 Use the same `--server` selection and `MCP_WRIT_ENV` at resolve and launch,
 and repeat the review snapshot after each policy edit. Keep the digest in
 launcher or client configuration outside every workload-writable tree —
-the approval channel is itself policy authority. The alternative is a
-root-controlled policy store whose files and replacement-chain directories
-are not writable by the workload uid; when using that alternative, run
+the approval channel is itself policy authority. The alternative is an
+operator-controlled policy store whose files and replacement-chain
+directories are root-controlled on Unix or administrator-controlled on
+Windows — though for a native Unix launch the store alone suffices only
+when the workload does not run as uid 0: a root workload shares that
+same root identity, so ownership cannot separate operator bytes from
+workload-planted bytes; approve by digest or demote the workload
+instead. When using the store
+alternative, run
 `unset MCP_WRIT_POLICY_APPROVAL_SHA256` first so a stale digest cannot take
-precedence. `MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1` is only the audited
+precedence. Container/VM export and `dns-gate` apply the same
+digest-or-store decision on the host; the digest is not forwarded into a
+guest. `MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1` is only the audited
 legacy-compatibility downgrade.
 
 **4. Dry-run, then enforce.**
@@ -331,12 +340,13 @@ the policy declares `inherit-parent #true` (an explicit downgrade that is
 recorded on the launch). `TMPDIR`, `TMP`, and `TEMP` are injected automatically
 only on launch paths that assign a dedicated private temporary directory;
 on other launch paths, list them in the allowlist to pass the parent's
-values. On Unix, `MCP_WRIT_POLICY_APPROVAL_SHA256` approves the exact
-reviewed effective policy content (compute `.policy.hash` with
+values. `MCP_WRIT_POLICY_APPROVAL_SHA256` approves the exact reviewed
+effective policy content (compute `.policy.hash` with
 `mcp-writ policy resolve --format json`); it is a guard-only variable and
 is stripped before the workload spawns. It can be omitted when every
-file-backed policy source is in a root-controlled store and the launcher
-is not root. If the client cannot find `mcp-writ` on
+file-backed policy source is in a root-controlled Unix store (with a
+non-root native workload) or an administrator-controlled Windows store.
+If the client cannot find `mcp-writ` on
 `PATH`, put the absolute executable path in `command`.
 
 ## Subcommands
@@ -470,12 +480,15 @@ container), never a silent substitute.
   `MCP_WRIT_SKIP_SANDBOX` runs — whether or not a `defaults.environment`
   node exists; its `allow` entries pass named parent variables through,
   and ambient inheritance returns only via `inherit-parent #true`.
-- **Policy authority on native Unix:** a file-backed policy is accepted only
-  when its bound effective digest matches operator configuration
+- **Policy authority:** a file-backed policy is accepted only when its
+  bound effective digest matches operator configuration
   (`MCP_WRIT_POLICY_APPROVAL_SHA256`), or when its sources and replacement
-  chains are root-controlled and the workload does not run as uid 0.
-  Ownership by the launcher's uid alone is not provenance for ordinary
-  launchers because the workload shares that uid;
+  chains are operator-controlled — root-controlled on Unix (with a non-root
+  native workload) or administrator-controlled on Windows. Ownership by the
+  launching user alone is not provenance because Unix workloads share that
+  uid and Windows AppContainer workloads retain that user SID. Container/VM
+  export and `dns-gate` authenticate the same bound policy on the host;
+  approval input is never forwarded into a guest.
   `MCP_WRIT_ALLOW_REPLACEABLE_PATHS` is the explicit audited downgrade.
 - **Before spawn:** `binary-hash` / `entrypoint-hash` pins on the launch
   target are verified once through a held handle, bound to the resolved

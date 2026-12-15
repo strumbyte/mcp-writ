@@ -155,6 +155,116 @@ fn operator_approved_effective_digest_allows_project_local_policy() {
     );
 }
 
+/// A mismatched approval is not merely another provenance failure mode:
+/// once the operator names an exact effective policy, different bytes must
+/// fail closed at the real command layer rather than fall back to ownership.
+#[test]
+fn mismatched_operator_digest_is_refused_before_spawn() {
+    let Some(dir) = common::restricted_tempdir() else {
+        common::skip_e2e_test("no write-restricted root for policy fixture");
+        return;
+    };
+    let policy = write_planted_policy(dir.path());
+    let audit = dir.path().join("audit.jsonl");
+
+    let output = provenance_scrubbed_command(&policy, &audit, true)
+        .env(
+            mcp_writ::policy::authority::POLICY_APPROVAL_SHA256_ENV,
+            format!("sha256:{}", "0".repeat(64)),
+        )
+        .arg("--")
+        .args(["/bin/cat"])
+        .output()
+        .expect("run mcp-writ");
+
+    assert!(
+        !output.status.success(),
+        "mismatched digest unexpectedly launched: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("does not match"),
+        "refusal must name the digest mismatch, got: {stderr}"
+    );
+}
+
+/// The compatibility downgrade must not rescue a malformed approval: the
+/// variable's presence is itself an operator decision, and accepting a
+/// misspelled value would silently weaken that decision to legacy ownership.
+#[test]
+fn malformed_operator_digest_precedes_the_legacy_downgrade() {
+    let Some(dir) = common::restricted_tempdir() else {
+        common::skip_e2e_test("no write-restricted root for policy fixture");
+        return;
+    };
+    let policy = write_planted_policy(dir.path());
+    let audit = dir.path().join("audit.jsonl");
+
+    let output = provenance_scrubbed_command(&policy, &audit, true)
+        .env(
+            mcp_writ::policy::authority::POLICY_APPROVAL_SHA256_ENV,
+            "not-a-digest",
+        )
+        .env("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1")
+        .arg("--")
+        .args(["/bin/cat"])
+        .output()
+        .expect("run mcp-writ");
+
+    assert!(
+        !output.status.success(),
+        "malformed digest unexpectedly launched under the downgrade: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("must be sha256:<64 hex chars>"),
+        "refusal must name the malformed digest, got: {stderr}"
+    );
+}
+
+/// Digestless filesystem provenance also has to be positive coverage, not
+/// only a unit-test abstraction: when CI provisions a root-owned policy in a
+/// root-controlled store, the real launch must accept it for a non-root
+/// workload. Local runs without that provisioned fixture skip through the
+/// same prerequisite gate as other environment-dependent e2e legs.
+#[test]
+fn root_controlled_store_policy_launches_without_digest() {
+    if mcp_writ::fspriv::running_as_root() {
+        common::skip_e2e_test(
+            "root-launched test process cannot exercise non-root workload provenance",
+        );
+        return;
+    }
+    let Ok(fixture) = std::env::var("MCP_WRIT_ROOT_STORE_POLICY_FIXTURE") else {
+        common::skip_e2e_test("MCP_WRIT_ROOT_STORE_POLICY_FIXTURE is not provisioned");
+        return;
+    };
+    let policy = std::path::PathBuf::from(fixture);
+    if !policy.is_file() {
+        common::skip_e2e_test("root-controlled policy fixture is absent");
+        return;
+    }
+    let Some(dir) = common::restricted_tempdir() else {
+        common::skip_e2e_test("no write-restricted root for audit fixture");
+        return;
+    };
+    let audit = dir.path().join("audit.jsonl");
+
+    let output = provenance_scrubbed_command(&policy, &audit, true)
+        .arg("--")
+        .args(["/bin/sh", "-c", "exit 0"])
+        .output()
+        .expect("run mcp-writ");
+
+    assert!(
+        output.status.success(),
+        "root-controlled store policy must launch without a digest: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// The full cross-session shape: a first, operator-approved launch lets its
 /// workload write inside the granted tree; that workload plants the future
 /// policy there; a second launch selecting exactly those bytes must refuse

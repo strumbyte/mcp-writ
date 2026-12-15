@@ -126,19 +126,29 @@ Use absolute paths for filesystem permissions. On Windows, forward slashes such 
 Permissions inside a container use paths inside that container. The file passed to `--policy` is a path on the side launching the guard.
 Create directories that need OS grants, including output directories, before starting the server.
 
-**Policy-source provenance on Unix.** Treat the policy as launch authority,
+**Policy-source provenance.** Treat the policy as launch authority,
 not as just another project file. A native Unix workload runs under the
-launcher's uid, so a policy that user owns could have been planted by a
-prior workload inside a granted write tree. For a production native launch,
-either keep the root document and every `extends`/`include`/`@file` source
-in a root-controlled store whose replacement chain is not writable by the
-workload uid, or review the composed policy in a saved
+launcher's uid, and a Windows AppContainer workload still carries the
+launching user's SID, so a policy that user owns could have been planted
+by a prior workload inside a granted write tree. For a production native
+launch, either keep the root document and every `extends`/`include`/`@file`
+source in an operator-controlled store — root-controlled on Unix,
+administrator-controlled on Windows, including the replacement chain — or
+review the composed policy in a saved
 `mcp-writ policy resolve --format json` snapshot and pin the `.policy.hash`
 extracted from that same snapshot in `MCP_WRIT_POLICY_APPROVAL_SHA256`
 (using the same `--server` selection and `MCP_WRIT_ENV` as the launch).
-Keep that approval configuration outside
-every workload-writable tree, and recompute the digest after every reviewed
-edit. `MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1` preserves the legacy
+The root-controlled Unix store is not sufficient by itself when the native
+workload runs as root: a uid-0 workload shares the same root identity, so
+ownership cannot separate operator bytes from planted ones — approve by
+digest or run the workload as a non-root user instead.
+The same digest-or-store decision applies before `wrap-image` /
+`containerize` embeds the policy, before `run-image` and the VM backends
+export it into a guest, and before `dns-gate` starts enforcing it; the
+digest itself is consumed on the host and is not forwarded into the guest.
+Keep approval configuration outside every workload-writable tree, and
+recompute the digest after every reviewed edit.
+`MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1` preserves the legacy
 user-owned-source decision only as an audited downgrade. Project-local
 policies are convenient drafting artifacts; they are not production
 provenance by themselves when any sandboxed workload can write their tree.

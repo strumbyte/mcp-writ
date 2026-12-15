@@ -1761,6 +1761,52 @@ fn test_policy_resolve_reports_review_markers() {
     );
 }
 
+// The approval workflow is target-independent: a per-destination
+// allowlist that Windows native enforcement cannot express must still
+// resolve to a usable hash on a Windows host, because the operator may
+// be reviewing it for a Linux-guest export or the `dns-gate` resolver —
+// both of which authenticate exactly this digest. Target enforceability
+// stays the launch/export path's own re-validation, not the inspector's.
+#[test]
+fn test_policy_resolve_host_allowlist_produces_approval_hash_on_any_host() {
+    let dir = make_test_dir("resolve_host_allowlist_hash");
+    let policy = write_policy(
+        dir.path(),
+        "policy.kdl",
+        r#"
+            policy version=1
+            defaults {
+                network {
+                    allow host="api.example.com"
+                }
+            }
+            server "s" {
+                tool "t"
+            }
+        "#,
+    );
+
+    let (code, stdout, stderr) = resolve_policy(&policy, &["--format", "json"], &[]);
+    assert_eq!(
+        code, 0,
+        "document-valid policy must resolve on every host: {stderr}"
+    );
+    let json = resolve_json(&stdout);
+    assert_eq!(
+        resolve_json_member(json.value(), "status")
+            .as_string_str()
+            .unwrap(),
+        "resolved"
+    );
+    let hash = resolve_json_member(resolve_json_member(json.value(), "policy"), "hash")
+        .as_string_str()
+        .expect("the approval hash must be produced for resolver/export review");
+    assert!(
+        hash.starts_with("sha256:") && hash.len() == 7 + 64,
+        "hash is the sha256 digest: {hash}"
+    );
+}
+
 // `--version-diff` (PR-28): the same documents resolve under both
 // composition-rules versions and the report names every effective
 // field the rule change moves. A v3 union document simulating v2 must

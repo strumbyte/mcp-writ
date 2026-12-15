@@ -359,7 +359,7 @@ pub(crate) fn container_run_args_ext(
     // temp) are channel vars too — a baked value could redirect the runner
     // to a hostile in-image path, so every launch clears them; `options`
     // re-sets the mount-backed values. The trusted-source opt-out and the
-    // host-native policy approval digest are cleared the same way: only
+    // host-side policy approval digest are cleared the same way: only
     // this launch's explicit setting may arm the documented downgrade, and
     // host provenance input never becomes guest policy authority.
     // `MCP_WRIT_SHARE_ROOTS`

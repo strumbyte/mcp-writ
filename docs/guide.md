@@ -450,8 +450,9 @@ The two opt-outs differ in what they leave behind:
 `MCP_WRIT_ALLOW_REPLACEABLE_PATHS` — the waiver for
 replaceable-ancestry and trusted-source checks on authorized paths,
 policy/`@file` sources, entrypoint scripts, the audit sink, and
-report destinations, including the native Unix launch-provenance
-decision for policy sources (never driver provenance) — *is* recorded: the
+report destinations, including the filesystem-provenance decision for
+policy sources on native and host-side enforcement paths (never driver
+provenance) — *is* recorded: the
 launch report carries the `allow_replaceable_paths` field (`true`
 only on the native `run` report — `run-image` and guest reports
 write `false` unconditionally, and host-side checks still honor the
@@ -520,6 +521,38 @@ downgrade is deliberately armed). The embedded default policy has no file
 source and is unaffected. `plan`'s `policy.placement` check mirrors the
 same decision as a warning before launch.
 
+**Windows policy provenance for native launches.** Windows has the same
+cross-session planting problem even though AppContainer changes the
+workload's package and capability SIDs: the token still carries the
+launching user's SID, and a file created by that workload is normally
+owned by that user. Current-user ownership therefore cannot separate
+operator bytes from workload-planted bytes. After server binding, native
+Windows `run` accepts a file-backed policy when the exact effective digest
+matches, or when every incorporated file and every component in both its
+canonical and spelled replacement chains is administrator-controlled:
+owned by SYSTEM, Administrators, or TrustedInstaller, with no DACL grant
+that gives a non-administrator principal write, delete, replace, or ACL
+control. Reparse points are rejected by the underlying trusted-source
+walk. `MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1` remains the explicit audited
+downgrade.
+
+**Policy provenance for host-side enforcement components.** A container
+or VM launch does not forward host provenance into the guest as authority,
+but the host still authenticates the policy before minting or injecting a
+self-contained enforcement contract. This applies when `wrap-image` or
+`containerize` embeds the policy, when `run-image`, `hyperv`,
+`apple-container`, `wslc`, or `windows-sandbox` prepares the guest export,
+and when `dns-gate` binds the policy it will enforce. The same approval
+digest is evaluated after server binding and before export, injection, or
+listener startup. Without a digest, Unix sources must use the
+root-controlled store described above and Windows sources the
+administrator-controlled store described above. Because these components
+do not themselves spawn the host workload being constrained, their own
+uid is not the workload credential: a root-owned Unix store is not
+rejected merely because the resolver or container launcher runs as root.
+The approval and downgrade variables are cleared from the guest
+environment; they are host-side authority inputs only.
+
 **Machine-readable matrix.** `mcp-writ capability-matrix` prints the
 same claims as JSON — one row per sandbox mechanism with its egress-layer
 dispositions, requirement ids, deficiency and refusal lists, plus one row
@@ -562,11 +595,12 @@ mcp-writ run [OPTIONS] -- <command> [args...]
 | `--dns-upstream <ip>` | | *(first dialable nameserver in `/etc/resolv.conf`)* | Native Linux launch only: resolver the namespaced route's embedded DNS gate forwards allowed queries to (IP literal — v4 or v6, port 53). A name-layer requirement with no usable upstream refuses rather than weakening |
 | `--max-frame-bytes <n>` | | `10485760` (10 MiB) | Cap on one JSON-RPC frame in either relay direction — the same bound the MCP TypeScript SDK applies. A frame over the cap fails *its request only*, never the session: the refusal audits as `mcp_message.denied` with `reason=frame-too-large`. Zero, non-numeric, and missing values are rejected |
 
-**Policy provenance on Unix:** `--policy` bytes are launch authority. A
-native Unix launch refuses a file-backed policy whose provenance is only
-ownership by the launcher's uid; use a root-controlled policy store or pin
-the review-time effective hash in `MCP_WRIT_POLICY_APPROVAL_SHA256` as
-described in the [security model](#2-security-model).
+**Policy provenance:** `--policy` bytes are launch authority. A native
+Unix or Windows launch refuses a file-backed policy whose provenance is
+only ownership by the launching user; use a root-controlled Unix store or
+an administrator-controlled Windows store, or pin the review-time
+effective hash in `MCP_WRIT_POLICY_APPROVAL_SHA256` as described in the
+[security model](#2-security-model).
 `MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1` is only the audited legacy downgrade.
 
 **Example:**
@@ -891,6 +925,12 @@ mcp-writ run-image [OPTIONS] <image>
 | `--report <path>` | | *(none)* | Write the launch report (plan + host observations + final result, same schema as `run --report`) to `<path>` as JSON. The destination is validated before any engine call; an unwritable path fails the run. Guest-side enforcement is never assumed on the host: when the runner carries the `guest-report-1` capability, the validated guest report is attached under `guest`. With `--report` requested, images whose runner lacks that capability are refused before launch |
 | `--verbose` | `-v` | off | Enable verbose output |
 | `--max-frame-bytes <n>` | | `10485760` (10 MiB) | The guest Auditor's JSON-RPC frame cap, same meaning as `run --max-frame-bytes`. Carried to the runner via `MCP_WRIT_MAX_FRAME_BYTES`; an image-baked value is cleared at launch so only the host-selected bound applies |
+
+**Policy provenance:** the host binds and authenticates the file-backed
+policy before exporting the self-contained guest contract. Use the exact
+reviewed effective digest or an operator-controlled root/administrator
+store as described in the [security model](#2-security-model). The digest
+is not forwarded into the guest as authority.
 
 **Example:**
 
@@ -1253,6 +1293,14 @@ the name-layer enforcement, so a `host=` allow list that `run` would
 refuse on Windows still loads for `dns-gate` on that host. Whichever
 component actually launches the workload re-validates under the real
 execution target.
+
+**Policy provenance:** although the gate spawns no workload, the policy is
+still its enforcement authority. After server binding and before the
+listener starts, the host requires either the exact reviewed effective
+digest in `MCP_WRIT_POLICY_APPROVAL_SHA256` or an operator-controlled
+root/administrator policy store as described in the [security
+model](#2-security-model). A malformed or mismatched digest fails closed;
+the legacy downgrade is only `MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1`.
 
 **What the gate does per query:**
 
@@ -2126,11 +2174,17 @@ then keeps the load path enforcing what the review completed.
 
 ### 4.16 `policy` — Composed-Policy Inspection
 
-`policy resolve` loads a KDL policy exactly the way a launch does —
+`policy resolve` composes a KDL policy exactly the way a launch does —
 `extends`, `include`, and matching `when` blocks resolved — and prints
 the effective document plus the provenance the composition recorded:
 which file wrote each field, and whether the write `set`, `union`ed,
-`replace`d, or `prune`d what an earlier file declared.
+`replace`d, or `prune`d what an earlier file declared. Validation stops
+at the document level rather than the host's native enforcement surface:
+the inspector must stay usable for a policy whose rules only another
+target expresses (a Linux-guest export's per-destination egress, or the
+name rules `dns-gate` itself enforces on a Windows host), and every
+enforcement consumer re-validates for its real workload target at
+launch, export, or listener startup.
 
 **Usage:**
 
@@ -2164,11 +2218,16 @@ contract), `kdl`
 how many entries the write dropped), `review_markers[]` (`{file,
 line, text}` — the unresolved `// REVIEW` markers the load found), and
 `warnings[]` (`{kind, file,
-line, message}`). For native Unix launch approval, copy `policy.hash`
-into `MCP_WRIT_POLICY_APPROVAL_SHA256` from the same reviewed JSON
-snapshot — use the same environment and server selection as the launch,
-and treat it as approval of the effective enforcement contract rather
-than of one text file's bytes.
+line, message}`). For native-launch or host-side enforcement approval,
+copy `policy.hash` into `MCP_WRIT_POLICY_APPROVAL_SHA256` from the same
+reviewed JSON snapshot — use the same environment and server selection as
+the launch, export, or resolver start, and treat it as approval of the
+effective enforcement contract rather than of one text file's bytes. The
+hash is target-independent: because validation here is document-level, a
+policy destined for a Linux-guest export or the `dns-gate` resolver still
+produces a usable digest on a host whose own native enforcement could not
+express its rules — the digest authenticates content, and the consuming
+launch, export, or resolver start decides what its target can enforce.
 
 `--version-diff` (a `policy version=3` migration aid) resolves the
 same documents a second time under the other composition-rules
