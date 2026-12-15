@@ -268,6 +268,51 @@ impl LifetimeCgroup {
     }
 }
 
+#[cfg(test)]
+fn cgroup_prerequisite_gap(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::PermissionDenied || error.raw_os_error() == Some(libc::EROFS)
+}
+
+#[cfg(test)]
+pub(crate) fn probe_native_host_lifetime_prerequisites() -> Result<(), String> {
+    let abi = super::landlock_impl::kernel_abi();
+    if abi < 4 {
+        return Err(format!(
+            "native host lifetime boundary requires Landlock ABI 4 or newer \
+             (kernel reports v{abi})"
+        ));
+    }
+    if !Path::new(CGROUP_ROOT).join("cgroup.controllers").exists() {
+        return Err("native host lifetime boundary requires a mounted cgroup v2 hierarchy".into());
+    }
+    let cg = match LifetimeCgroup::create("prereq-probe") {
+        Ok(cg) => cg,
+        Err(error) if cgroup_prerequisite_gap(&error) => {
+            return Err(format!(
+                "native host lifetime boundary requires a writable cgroup v2 \
+                 hierarchy: {error}"
+            ));
+        }
+        Err(error) => panic!(
+            "unexpected cgroup prerequisite probe failure — not a known \
+             prerequisite gap: {error}"
+        ),
+    };
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .open(cg.dir.join("cgroup.procs"))
+    {
+        Ok(_) => Ok(()),
+        Err(error) if cgroup_prerequisite_gap(&error) => Err(format!(
+            "native host lifetime boundary requires a writable cgroup.procs: {error}"
+        )),
+        Err(error) => panic!(
+            "unexpected cgroup.procs prerequisite probe failure — not a known \
+             prerequisite gap: {error}"
+        ),
+    }
+}
+
 impl CgroupView {
     /// Every pid listed by `cgroup.procs` under `dir`, recursing into
     /// descendant cgroups (a workload with write access could have

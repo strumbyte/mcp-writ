@@ -821,6 +821,15 @@ fn pinned_fixture_config(
 }
 
 fn fault_probe_fixture() -> Option<FaultProbeFixture> {
+    #[cfg(windows)]
+    if !crate::testutil::require_appcontainer() {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    if let Err(reason) = crate::warden::cgroup::probe_native_host_lifetime_prerequisites() {
+        crate::testutil::skip_unless_required(&reason);
+        return None;
+    }
     let Some(dir) = crate::testutil::restricted_tempdir() else {
         crate::testutil::skip_unless_required(
             "no write-restricted root for the fault-injection probe",
