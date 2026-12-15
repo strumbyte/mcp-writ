@@ -1,5 +1,7 @@
 use super::error::FailCtx;
 use super::observations::weakened_os_tokens;
+#[cfg(any(target_os = "linux", windows))]
+use super::session::{LaunchFaultInjection, arm_launch_fault_injection};
 use super::*;
 use crate::audit_log::AuditLogger;
 use crate::enforcement::{
@@ -7,6 +9,12 @@ use crate::enforcement::{
 };
 use crate::execution::ExecutionTarget;
 use crate::policy::Policy;
+#[cfg(any(target_os = "linux", windows))]
+use crate::policy::{HashEntry, HashType};
+#[cfg(any(target_os = "linux", windows))]
+use crate::runtime::lifecycle::SessionAuditContext;
+#[cfg(any(target_os = "linux", windows))]
+use crate::runtime::wait::ReportTarget;
 use crate::verifier::identity::LaunchIdentity;
 use crate::warden::Warden;
 
@@ -373,10 +381,7 @@ async fn into_report_reaps_the_take_io_child() {
     let mut descendant_guard = DescendantCleanupGuard {
         pid: descendant,
         #[cfg(target_os = "linux")]
-        pidfd: descendant_pidfd.as_ref().map(|fd| {
-            use std::os::fd::AsRawFd;
-            fd.as_raw_fd()
-        }),
+        pidfd: linux_pidfd(descendant),
     };
     // A `SYNCHRONIZE`-only handle to the *original* process object,
     // opened before cleanup hands the child to the error — after
@@ -483,11 +488,773 @@ async fn into_report_reaps_the_take_io_child() {
     );
 }
 
+#[cfg(any(target_os = "linux", windows))]
+async fn wait_for_descendant_pid(path: &std::path::Path) -> u32 {
+    for _ in 0..200 {
+        if let Ok(text) = std::fs::read_to_string(path)
+            && let Ok(pid) = text.trim().parse::<u32>()
+        {
+            return pid;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("the blocking descendant fixture did not publish its descendant pid");
+}
+
+#[cfg(any(target_os = "linux", windows))]
+struct FaultProbeFixture {
+    _dir: tempfile::TempDir,
+    audit_path: std::path::PathBuf,
+    report_path: std::path::PathBuf,
+    descendant_pid_path: std::path::PathBuf,
+    #[cfg(windows)]
+    exe_path: std::path::PathBuf,
+    #[cfg(windows)]
+    write_root: std::path::PathBuf,
+    logger: AuditLogger,
+    ctx: SessionAuditContext,
+    config: LaunchConfig,
+}
+
+#[cfg(windows)]
+fn assert_windows_sandbox_applied(report: &crate::enforcement::LaunchReport) {
+    let process = report
+        .observations
+        .iter()
+        .find(|observation| observation.control == "os.process")
+        .expect("a sandboxed Windows launch must observe os.process");
+    assert_eq!(process.state, ControlState::Verified);
+    let fs = report
+        .observations
+        .iter()
+        .find(|observation| observation.control == "os.fs")
+        .expect("a sandboxed Windows launch must observe os.fs");
+    assert!(
+        matches!(fs.state, ControlState::Verified | ControlState::Unknown),
+        "the Windows filesystem ACL observations must report successful DACL writes: {fs:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn assert_linux_sandbox_applied(report: &crate::enforcement::LaunchReport) {
+    for control in ["os.privileges", "os.fs", "os.syscalls"] {
+        let observation = report
+            .observations
+            .iter()
+            .find(|observation| observation.control == control)
+            .unwrap_or_else(|| panic!("a sandboxed Linux launch must observe {control}"));
+        assert_eq!(
+            observation.state,
+            ControlState::Verified,
+            "the Linux {control} sandbox control must be verified: {observation:?}"
+        );
+    }
+}
+
+#[cfg(windows)]
+struct WindowsCleanupBaseline {
+    exe_path: std::path::PathBuf,
+    write_root: std::path::PathBuf,
+    exe_dacl: String,
+    write_root_dacl: String,
+    profile_prefix: String,
+    profiles: std::collections::BTreeSet<String>,
+}
+
+#[cfg(windows)]
+fn windows_profile_prefix(exe_path: &std::path::Path) -> String {
+    let object_name = exe_path
+        .file_name()
+        .expect("fixture executable name")
+        .to_string_lossy()
+        .replace('.', "_");
+    // Profile creation truncates the sandbox stem to 28 chars (the
+    // 50-char AppContainer bound minus `mcp-writ-` and the 12-hex
+    // suffix). The scan prefix is a true prefix of the profile name only
+    // while the object name fits that stem — a longer exe name would
+    // silently never match and the leak scan would pass vacuously.
+    assert!(
+        object_name.len() <= 28,
+        "the fixture executable name must fit the 28-char AppContainer profile stem budget: {object_name}"
+    );
+    format!("mcp-writ-{object_name}-")
+}
+
+#[cfg(windows)]
+fn windows_profile_dirs(profile_prefix: &str) -> std::collections::BTreeSet<String> {
+    let Some(base) = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .map(|dir| dir.join("Packages"))
+    else {
+        panic!("LOCALAPPDATA must be set — without it the AppContainer profile scan cannot run");
+    };
+    let entries = std::fs::read_dir(&base).unwrap_or_else(|error| {
+        panic!(
+            "enumerate the AppContainer profile directory {}: {error}",
+            base.display()
+        )
+    });
+    entries
+        .map(|entry| {
+            entry
+                .expect("read an AppContainer profile directory entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| name.starts_with(profile_prefix))
+        .collect()
+}
+
+#[cfg(windows)]
+fn capture_windows_cleanup_baseline(fixture: &FaultProbeFixture) -> WindowsCleanupBaseline {
+    WindowsCleanupBaseline {
+        exe_path: fixture.exe_path.clone(),
+        write_root: fixture.write_root.clone(),
+        exe_dacl: crate::testutil::stored_dacl_sddl(&fixture.exe_path),
+        write_root_dacl: crate::testutil::stored_dacl_sddl(&fixture.write_root),
+        profile_prefix: windows_profile_prefix(&fixture.exe_path),
+        profiles: windows_profile_dirs(&windows_profile_prefix(&fixture.exe_path)),
+    }
+}
+
+#[cfg(windows)]
+fn assert_windows_rename_probe(path: &std::path::Path, expect_blocked: bool) {
+    let probe = path.with_file_name(format!(
+        "{}.rename-probe",
+        path.file_name().expect("probe file name").to_string_lossy()
+    ));
+    assert!(
+        !probe.exists(),
+        "the rename-probe destination must be unique: {}",
+        probe.display()
+    );
+    match std::fs::rename(path, &probe) {
+        Ok(()) => {
+            std::fs::rename(&probe, path).expect("restore the rename probe");
+            assert!(
+                !expect_blocked,
+                "renaming {} must remain possible after pin cleanup",
+                path.display()
+            );
+        }
+        Err(error) => assert!(
+            expect_blocked,
+            "renaming {} must be possible after pin cleanup, got {error}",
+            path.display()
+        ),
+    }
+}
+
+#[cfg(windows)]
+fn assert_windows_cleanup_restored(baseline: &WindowsCleanupBaseline) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let exe_dacl = crate::testutil::stored_dacl_sddl(&baseline.exe_path);
+        let write_root_dacl = crate::testutil::stored_dacl_sddl(&baseline.write_root);
+        let leaked_profiles = windows_profile_dirs(&baseline.profile_prefix)
+            .difference(&baseline.profiles)
+            .cloned()
+            .collect::<Vec<_>>();
+        if exe_dacl == baseline.exe_dacl
+            && write_root_dacl == baseline.write_root_dacl
+            && leaked_profiles.is_empty()
+        {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Windows cleanup did not restore the pre-launch state: exe_dacl={exe_dacl} expected={} write_root_dacl={write_root_dacl} expected={} leaked_profiles={leaked_profiles:?}",
+            baseline.exe_dacl,
+            baseline.write_root_dacl
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn compile_blocking_descendant_fixture(output: &std::path::Path) {
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/blocking_descendant_workload.rs");
+    let compiler = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let build = std::process::Command::new(compiler)
+        .arg("--edition=2021")
+        .arg(source)
+        .arg("-o")
+        .arg(output)
+        .output()
+        .expect("compile the blocking descendant fixture");
+    assert!(
+        build.status.success(),
+        "compile the blocking descendant fixture: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn allow_rust_fixture_syscalls(policy: &mut Policy) {
+    policy.syscalls.allowed = [
+        "read",
+        "write",
+        "close",
+        "openat",
+        "open",
+        "newfstatat",
+        "stat",
+        "fstat",
+        "lstat",
+        "lseek",
+        "mmap",
+        "mprotect",
+        "munmap",
+        "brk",
+        "rt_sigaction",
+        "rt_sigprocmask",
+        "rt_sigreturn",
+        "ioctl",
+        "pread64",
+        "pwrite64",
+        "readv",
+        "writev",
+        "getcwd",
+        "chdir",
+        "fcntl",
+        "flock",
+        "fsync",
+        "dup",
+        "dup2",
+        "dup3",
+        "pipe",
+        "pipe2",
+        "clone",
+        "clone3",
+        "execve",
+        "exit",
+        "exit_group",
+        "wait4",
+        "kill",
+        "getpid",
+        "getppid",
+        "getuid",
+        "getgid",
+        "geteuid",
+        "getegid",
+        "setsid",
+        "sigaltstack",
+        "futex",
+        "nanosleep",
+        "clock_gettime",
+        "clock_nanosleep",
+        "getrandom",
+        "prctl",
+        "arch_prctl",
+        "set_tid_address",
+        "set_robust_list",
+        "sched_getaffinity",
+        "sched_yield",
+        "madvise",
+        "prlimit64",
+        "rseq",
+        "getdents64",
+        "access",
+        "readlink",
+        "epoll_create1",
+        "epoll_ctl",
+        "epoll_pwait",
+        "epoll_wait",
+        "poll",
+        "select",
+    ]
+    .iter()
+    .map(|name| (*name).to_string())
+    .collect();
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn pinned_fixture_config(
+    launch_id: uuid::Uuid,
+    exe: &std::path::Path,
+    descendant_pid_path: &std::path::Path,
+    write_root: &std::path::Path,
+) -> LaunchConfig {
+    let exe_string = exe.to_string_lossy().into_owned();
+    let mut policy = Policy::default();
+    #[cfg(target_os = "linux")]
+    allow_rust_fixture_syscalls(&mut policy);
+    policy.fs.executable.push(exe_string.clone());
+    #[cfg(target_os = "linux")]
+    for dir in [
+        "/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc", "/proc", "/dev",
+    ] {
+        if std::path::Path::new(dir).is_dir() {
+            policy.fs.read_only.push(dir.to_string());
+        }
+    }
+    policy
+        .fs
+        .read_write
+        .push(write_root.to_string_lossy().into_owned());
+    policy.fs.allow_specified = true;
+    policy.hash_entries.push(HashEntry {
+        server_name: "blocking-descendant".to_string(),
+        hash_type: HashType::Binary,
+        hash_value: crate::verifier::hash::hash_file(exe)
+            .expect("hash the blocking descendant fixture"),
+        target: exe_string.clone(),
+        approved: None,
+    });
+    LaunchConfig {
+        argv: vec![
+            exe_string,
+            descendant_pid_path.to_string_lossy().into_owned(),
+        ],
+        policy,
+        fail_on: FailOn::None,
+        dry_run: false,
+        skip_sandbox: false,
+        skip_reason: None,
+        spawned_log_label: "blocking descendant fixture spawned",
+        policy_context: None,
+        launch_id: Some(launch_id),
+        workload_tmpdir: None,
+        windows_mechanism: None,
+        linux_mechanism: None,
+        dns_upstream: None,
+        component: Emitter::Host,
+        max_frame_bytes: crate::framing::DEFAULT_MAX_FRAME_BYTES,
+    }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn fault_probe_fixture() -> Option<FaultProbeFixture> {
+    #[cfg(windows)]
+    if !crate::testutil::require_appcontainer() {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    if let Err(reason) = crate::warden::cgroup::probe_native_host_lifetime_prerequisites() {
+        crate::testutil::skip_unless_required(&reason);
+        return None;
+    }
+    let Some(dir) = crate::testutil::restricted_tempdir() else {
+        crate::testutil::skip_unless_required(
+            "no write-restricted root for the fault-injection probe",
+        );
+        return None;
+    };
+    let audit_path = dir.path().join("audit.jsonl");
+    let report_path = dir.path().join("report.json");
+    let exe_dir = dir.path().join("exe");
+    let write_root = dir.path().join("work");
+    std::fs::create_dir_all(&exe_dir).expect("create the fixture executable directory");
+    std::fs::create_dir_all(&write_root).expect("create the fixture writable directory");
+    let descendant_pid_path = write_root.join("descendant.pid");
+    let launch_id = uuid::Uuid::now_v7();
+    let unique = &launch_id.simple().to_string()[24..];
+    let exe = exe_dir.join(format!(
+        "blocking-leader-{unique}{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    compile_blocking_descendant_fixture(&exe);
+    let logger = AuditLogger::to_file(&audit_path).expect("open the fixture audit log");
+    let ctx = SessionAuditContext::pre_policy(launch_id, Emitter::Host.as_str());
+    crate::runtime::lifecycle::guard_started(&logger, &ctx, None);
+    let config = pinned_fixture_config(launch_id, &exe, &descendant_pid_path, &write_root);
+    Some(FaultProbeFixture {
+        _dir: dir,
+        audit_path,
+        report_path,
+        descendant_pid_path,
+        #[cfg(windows)]
+        exe_path: exe,
+        #[cfg(windows)]
+        write_root,
+        logger,
+        ctx,
+        config,
+    })
+}
+
+#[cfg(windows)]
+struct FaultProcessProbe {
+    child: TakeIoExitProbe,
+    descendant: TakeIoExitProbe,
+}
+
+#[cfg(windows)]
+impl FaultProcessProbe {
+    fn new(child_pid: u32, descendant_pid: u32) -> Self {
+        Self {
+            child: take_io_test_exit_probe(child_pid),
+            descendant: take_io_test_exit_probe(descendant_pid),
+        }
+    }
+
+    fn assert_running(&self) {
+        assert!(
+            !self.child.exited() && !self.descendant.exited(),
+            "the fixture processes must be running before cleanup"
+        );
+    }
+
+    fn assert_exited(&self) {
+        for _ in 0..30 {
+            if self.child.exited() && self.descendant.exited() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(
+            self.child.exited(),
+            "the launched fixture child survived cleanup"
+        );
+        assert!(
+            self.descendant.exited(),
+            "the fixture descendant survived cleanup"
+        );
+    }
+
+    fn disarm(&mut self) {
+        self.child.disarm();
+        self.descendant.disarm();
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct FaultProcessProbe {
+    child_pid: u32,
+    descendant_pid: u32,
+    descendant_pidfd: Option<std::os::fd::OwnedFd>,
+    child_guard: TakeIoCleanupGuard,
+    descendant_guard: DescendantCleanupGuard,
+}
+
+#[cfg(target_os = "linux")]
+impl FaultProcessProbe {
+    fn new(child_pid: u32, descendant_pid: u32) -> Self {
+        let descendant_pidfd = linux_pidfd(descendant_pid);
+        let descendant_guard = DescendantCleanupGuard {
+            pid: descendant_pid,
+            pidfd: linux_pidfd(descendant_pid),
+        };
+        Self {
+            child_pid,
+            descendant_pid,
+            descendant_pidfd,
+            child_guard: TakeIoCleanupGuard::new(child_pid),
+            descendant_guard,
+        }
+    }
+
+    fn descendant_exited(&self) -> bool {
+        descendant_exited(self.descendant_pid, self.descendant_pidfd.as_ref())
+    }
+
+    fn assert_running(&self) {
+        assert!(
+            take_io_test_process_alive(self.child_pid),
+            "the launched fixture child must be running before cleanup"
+        );
+        assert!(
+            !self.descendant_exited(),
+            "the fixture descendant must be running before cleanup"
+        );
+    }
+
+    fn assert_exited(&self) {
+        assert!(
+            !take_io_test_process_alive(self.child_pid),
+            "the launched fixture child survived cleanup"
+        );
+        for _ in 0..30 {
+            if self.descendant_exited() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(
+            self.descendant_exited(),
+            "the fixture descendant survived cleanup"
+        );
+    }
+
+    fn disarm(&mut self) {
+        self.child_guard.disarm();
+        self.descendant_guard.disarm();
+    }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn json_member<'text, 'raw>(
+    value: nojson::RawJsonValue<'text, 'raw>,
+    name: &str,
+) -> nojson::RawJsonValue<'text, 'raw> {
+    value.to_member(name).unwrap().required().unwrap()
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn report_result_fields(path: &std::path::Path) -> (String, String, String) {
+    let json = std::fs::read_to_string(path).expect("read the fault-injection probe report");
+    let parsed = nojson::RawJson::parse(&json).expect("parse the fault-injection probe report");
+    let result = json_member(parsed.value(), "result");
+    (
+        json_member(result, "status")
+            .as_string_str()
+            .unwrap()
+            .to_string(),
+        json_member(result, "detail")
+            .as_string_str()
+            .unwrap()
+            .to_string(),
+        json_member(result, "exit_code")
+            .as_number_str()
+            .unwrap()
+            .to_string(),
+    )
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn audit_lines(path: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .expect("read the fault-injection probe audit log")
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn audit_event_types(lines: &[String]) -> Vec<String> {
+    lines
+        .iter()
+        .filter_map(|line| {
+            let start = line.find("\"event_type\":\"")? + "\"event_type\":\"".len();
+            let end = line[start..].find('"')? + start;
+            Some(line[start..end].to_string())
+        })
+        .collect()
+}
+
+// The injected probes verify pin/descendant/temporary-resource cleanup
+// through a backend that can *prove* termination — the Linux lifetime
+// cgroup or the Windows Job. macOS has no kernel-enforced descendant
+// lifetime boundary, so the same launch there can only report the honest
+// `descendant cleanup unconfirmed` suffix: running the probe on macOS
+// would either fail the exact-detail assertion or, with a relaxed
+// expectation, verify a weaker contract than RF-T06 requires. The
+// unsandboxed macOS cleanup path itself stays covered by
+// `into_report_reaps_the_take_io_child` above.
+#[cfg(any(target_os = "linux", windows))]
+#[tokio::test]
+async fn injected_take_io_failure_follows_launch_error_cleanup_path() {
+    if crate::testutil::run_in_isolated_test_process(
+        "runtime::launch::tests::injected_take_io_failure_follows_launch_error_cleanup_path",
+    ) {
+        return;
+    }
+    let Some(fixture) = fault_probe_fixture() else {
+        return;
+    };
+    #[cfg(windows)]
+    let cleanup_baseline = capture_windows_cleanup_baseline(&fixture);
+    arm_launch_fault_injection(LaunchFaultInjection::TakeIo);
+    let err = launch(fixture.config, &fixture.logger)
+        .await
+        .err()
+        .expect("the injected stdio acquisition failure must reject the launch");
+    let (child_pid, pin_weak) = match &err.kind {
+        LaunchErrorKind::TakeIo { child, keeps } => (
+            child.id().expect("the spawned child must carry a pid"),
+            keeps._spawn_pin.as_ref().map(std::sync::Arc::downgrade),
+        ),
+        _ => panic!(
+            "expected the injected TakeIo stage, got: {}",
+            err.describe()
+        ),
+    };
+    let descendant_pid = wait_for_descendant_pid(&fixture.descendant_pid_path).await;
+    let mut processes = FaultProcessProbe::new(child_pid, descendant_pid);
+    processes.assert_running();
+    assert!(
+        pin_weak.is_some(),
+        "the fixture must exercise a pinned launch"
+    );
+    #[cfg(windows)]
+    assert_windows_rename_probe(&cleanup_baseline.exe_path, true);
+
+    let report = err.into_report().await;
+
+    processes.assert_exited();
+    processes.disarm();
+    assert!(
+        pin_weak.as_ref().is_none_or(|pin| pin.upgrade().is_none()),
+        "the TakeIo cleanup must not retain the launch pin"
+    );
+    #[cfg(windows)]
+    assert_windows_rename_probe(&cleanup_baseline.exe_path, false);
+    #[cfg(windows)]
+    assert_windows_cleanup_restored(&cleanup_baseline);
+    let result = report.result.as_ref().expect("TakeIo report result");
+    assert_eq!(result.status, "failed");
+    assert_eq!(
+        result.detail.as_deref(),
+        Some("failed to capture child process stdin/stdout")
+    );
+    assert_eq!(result.exit_code, Some(1));
+    #[cfg(windows)]
+    assert_windows_sandbox_applied(&report);
+    #[cfg(target_os = "linux")]
+    assert_linux_sandbox_applied(&report);
+    report
+        .write_to(&fixture.report_path)
+        .expect("publish the TakeIo probe report");
+    crate::runtime::lifecycle::launch_failed_shutdown_for_test(
+        &fixture.logger,
+        &fixture.ctx,
+        &report,
+    )
+    .await;
+
+    assert_eq!(
+        report_result_fields(&fixture.report_path),
+        (
+            "failed".to_string(),
+            "failed to capture child process stdin/stdout".to_string(),
+            "1".to_string()
+        )
+    );
+    let audit = audit_lines(&fixture.audit_path);
+    assert_eq!(
+        audit_event_types(&audit).join(","),
+        "guard.started,hash.verified,server.error,guard.stopped"
+    );
+    let server_error = audit
+        .iter()
+        .find(|line| line.contains("\"event_type\":\"server.error\""))
+        .expect("the TakeIo failure must emit one server.error");
+    assert!(
+        server_error.contains("failed to capture child process stdin/stdout"),
+        "server.error must carry the TakeIo stage detail: {server_error}"
+    );
+    fixture
+        ._dir
+        .close()
+        .expect("the TakeIo probe temporary directory must be collectable");
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[tokio::test]
+async fn injected_auditor_first_poll_failure_is_observed_by_shutdown_reporting() {
+    if crate::testutil::run_in_isolated_test_process(
+        "runtime::launch::tests::injected_auditor_first_poll_failure_is_observed_by_shutdown_reporting",
+    ) {
+        return;
+    }
+    let Some(fixture) = fault_probe_fixture() else {
+        return;
+    };
+    #[cfg(windows)]
+    let cleanup_baseline = capture_windows_cleanup_baseline(&fixture);
+    arm_launch_fault_injection(LaunchFaultInjection::AuditorFirstPoll);
+    let launched = match launch(fixture.config, &fixture.logger).await {
+        Ok(launched) => launched,
+        Err(err) => panic!(
+            "a first-poll relay failure happens after launch publication; launch failed: {}",
+            err.describe()
+        ),
+    };
+    #[cfg(windows)]
+    assert_windows_rename_probe(&cleanup_baseline.exe_path, true);
+    let child_pid = launched
+        .child
+        .id()
+        .expect("the spawned child must carry a pid");
+    let descendant_pid = wait_for_descendant_pid(&fixture.descendant_pid_path).await;
+    let mut processes = FaultProcessProbe::new(child_pid, descendant_pid);
+    processes.assert_running();
+    let pin_weak = launched
+        .keeps
+        ._spawn_pin
+        .as_ref()
+        .map(std::sync::Arc::downgrade);
+    assert!(
+        pin_weak.is_some(),
+        "the fixture must exercise a pinned launch"
+    );
+    #[cfg(windows)]
+    assert_windows_sandbox_applied(&launched.report);
+    #[cfg(target_os = "linux")]
+    assert_linux_sandbox_applied(&launched.report);
+    let Launched {
+        child,
+        auditor_handle,
+        report,
+        session_audit,
+        keeps,
+        call_tally,
+        declared_tools,
+    } = launched;
+    let report_target = ReportTarget {
+        report,
+        path: fixture.report_path.clone(),
+        cross_uid_channel: false,
+        call_tally: Some(call_tally),
+        declared_tools,
+    };
+
+    let code = crate::runtime::wait::wait_for_session_shutdown_code_for_test(
+        crate::runtime::wait::ShutdownPolicy::Host,
+        child,
+        auditor_handle,
+        fixture.logger.clone(),
+        session_audit,
+        Some(report_target),
+        keeps,
+    )
+    .await;
+
+    assert_eq!(code, 1);
+    processes.assert_exited();
+    processes.disarm();
+    assert!(
+        pin_weak.as_ref().is_none_or(|pin| pin.upgrade().is_none()),
+        "the auditor-failure shutdown must not retain the launch pin"
+    );
+    #[cfg(windows)]
+    assert_windows_rename_probe(&cleanup_baseline.exe_path, false);
+    #[cfg(windows)]
+    assert_windows_cleanup_restored(&cleanup_baseline);
+    assert_eq!(
+        report_result_fields(&fixture.report_path),
+        (
+            "failed".to_string(),
+            "auditor relay finished first".to_string(),
+            "1".to_string()
+        )
+    );
+    let audit = audit_lines(&fixture.audit_path);
+    assert_eq!(
+        audit_event_types(&audit).join(","),
+        "guard.started,hash.verified,session.started,server.connected,server.disconnected,session.ended,guard.stopped"
+    );
+    let disconnected = audit
+        .iter()
+        .find(|line| line.contains("\"event_type\":\"server.disconnected\""))
+        .expect("the auditor failure must close the server link exactly once");
+    assert!(
+        disconnected.contains("reason=auditor_closed"),
+        "server.disconnected must name the auditor shutdown stage: {disconnected}"
+    );
+    fixture
+        ._dir
+        .close()
+        .expect("the auditor probe temporary directory must be collectable");
+}
+
 #[cfg(unix)]
 struct DescendantCleanupGuard {
     pid: u32,
     #[cfg(target_os = "linux")]
-    pidfd: Option<i32>,
+    pidfd: Option<std::os::fd::OwnedFd>,
 }
 
 #[cfg(unix)]
@@ -504,12 +1271,13 @@ impl Drop for DescendantCleanupGuard {
             return;
         }
         #[cfg(target_os = "linux")]
-        if let Some(fd) = self.pidfd {
+        if let Some(fd) = self.pidfd.take() {
+            use std::os::fd::AsRawFd;
             // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             unsafe {
                 libc::syscall(
                     libc::SYS_pidfd_send_signal,
-                    fd,
+                    fd.as_raw_fd(),
                     libc::SIGKILL,
                     std::ptr::null_mut::<libc::siginfo_t>(),
                     0,

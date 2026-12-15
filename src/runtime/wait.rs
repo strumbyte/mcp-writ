@@ -691,6 +691,28 @@ pub async fn wait_for_session_shutdown(
     report: Option<ReportTarget>,
     keeps: crate::runtime::launch::SessionKeeps,
 ) -> ! {
+    let code = wait_for_session_shutdown_code(
+        policy,
+        child,
+        auditor_handle,
+        audit_logger,
+        session,
+        report,
+        keeps,
+    )
+    .await;
+    std::process::exit(code);
+}
+
+async fn wait_for_session_shutdown_code(
+    policy: ShutdownPolicy,
+    child: RunningChild,
+    auditor_handle: JoinHandle<Result<(), AuditorError>>,
+    audit_logger: AuditLogger,
+    session: SessionAuditContext,
+    report: Option<ReportTarget>,
+    keeps: crate::runtime::launch::SessionKeeps,
+) -> i32 {
     let session = ShutdownSession {
         audit: session,
         keeps,
@@ -727,9 +749,34 @@ pub async fn wait_for_session_shutdown(
     let owners = crate::runtime::launch::wait_for_retained_pins().await;
     if let Err(e) = producers.and(owners.map_err(str::to_owned)) {
         eprintln!("cleanup drain failed: {e}");
-        std::process::exit(1);
+        return 1;
     }
-    std::process::exit(code);
+    code
+}
+
+// Test entry point for the session shutdown consumer, used by the
+// fault-injection probes — platform-gated for the same reason as
+// `arm_launch_fault_injection`.
+#[cfg(all(test, any(target_os = "linux", windows)))]
+pub(crate) async fn wait_for_session_shutdown_code_for_test(
+    policy: ShutdownPolicy,
+    child: RunningChild,
+    auditor_handle: JoinHandle<Result<(), AuditorError>>,
+    audit_logger: AuditLogger,
+    session: SessionAuditContext,
+    report: Option<ReportTarget>,
+    keeps: crate::runtime::launch::SessionKeeps,
+) -> i32 {
+    wait_for_session_shutdown_code(
+        policy,
+        child,
+        auditor_handle,
+        audit_logger,
+        session,
+        report,
+        keeps,
+    )
+    .await
 }
 
 type RelayResult = Result<Result<(), AuditorError>, tokio::task::JoinError>;
