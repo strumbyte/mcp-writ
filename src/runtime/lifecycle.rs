@@ -347,6 +347,15 @@ pub async fn launch_failed_exit(
     ctx: &SessionAuditContext,
     report: &LaunchReport,
 ) -> ! {
+    launch_failed_shutdown(logger, ctx, report).await;
+    std::process::exit(1);
+}
+
+async fn launch_failed_shutdown(
+    logger: &AuditLogger,
+    ctx: &SessionAuditContext,
+    report: &LaunchReport,
+) {
     guard_stopped(
         logger,
         ctx,
@@ -365,7 +374,15 @@ pub async fn launch_failed_exit(
     if let Err(error) = crate::runtime::launch::wait_for_retained_pins().await {
         eprintln!("cleanup drain failed: {error}");
     }
-    std::process::exit(1);
+}
+
+#[cfg(test)]
+pub(crate) async fn launch_failed_shutdown_for_test(
+    logger: &AuditLogger,
+    ctx: &SessionAuditContext,
+    report: &LaunchReport,
+) {
+    launch_failed_shutdown(logger, ctx, report).await;
 }
 
 /// Bracketed lifecycle record for a failure that precedes the session

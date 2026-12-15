@@ -951,14 +951,21 @@ cargo test --locked --lib go_runtime_syscalls_are_mapped_but_not_implicitly_allo
 
 **目的・依存:** RF09の段階表で、自然発生させる安全な手段がなくレビュー確認に留まった失敗箇所を、制御された故障注入で実行検証する。RF09完了後に実施する。製品の外部契約は変えない。
 
-**現状・主な変更先:** RF09で`Launched::abort`と`FailCtx`に集約した失敗経路のうち、post-launch `--report`書込失敗は実probeで検証済みである。`runtime::launch::tests::into_report_reaps_the_take_io_child`は`TakeIo` errorを直接構成して`into_report`を呼ぶprobeであり、既に起動した子とdescendantの回収だけを証拠にする。`take_io`自体からcallerを経る失敗経路はstdio取得失敗の自然誘発手段がないため、auditor relay起動失敗と同じく未検証のまま残す。対象は[runtime/launch.rs](../src/runtime/launch.rs)の`into_session`周辺と、それを使う`tests`／probe fixture。
+**現状・主な変更先:** RF09で`Launched::abort`と`FailCtx`に集約した失敗経路のうち、post-launch `--report`書込失敗は実probeで検証済みである。`runtime::launch::tests::into_report_reaps_the_take_io_child`は`TakeIo` errorを直接構成して`into_report`を呼ぶprobeであり、既に起動した子とdescendantの回収だけを証拠にする。`take_io`自体からcallerを経る失敗経路はstdio取得失敗の自然誘発手段がないため、auditor relay起動失敗と同じくRF-T06の注入probe対象とする。対象は[runtime/launch.rs](../src/runtime/launch.rs)の`into_session`周辺と、それを使う`tests`／probe fixture。
 
 **タスク**
 
-- [ ] auditor起動失敗・stdio取得失敗を、`#[cfg(test)]`等のテスト専用ビルド経路にある注入点で確実に誘発する方法を決める。auditor relay注入はrelayの**最初のpoll**でエラーを返し、その結果を通常のshutdown consumer（`wait_for_shutdown`／report finalize経路）で観測する。テストだけ`into_session`を早期returnして既存エラー経路の実行証拠とみなさない。起動acknowledgment失敗を必須にする場合は、現在の`Auditor::run` task経路が提供しないことを明示し、別のbehavior changeとして仕様化する。環境変数・フラグ等で本番経路の注入を有効化する手段は設けない。probeにrunnerバイナリが必要なら、注入点を含む専用のテスト用runnerを別途用意し、製品runnerは使わない。
-- [ ] 誘発した各失敗について、既に起動した子が成功状態で残らないこと、reportが`failed`+該当stageを記録すること、pin・ACL・子孫・一時物の回収が二重実行されないことを旧新で比較する。
-- [ ] `TakeIo`／`into_report`系の既存検証と合わせ、段階表の全失敗行が「実probe」または「注入probe」で検証済みとなる対応表を残す。注入に依存しない段階は自然誘発のままにする。
-- [ ] 注入点がOFFの通常経路の外部結果（exit・audit列・report）が注入導入前と一致することを確認する。
+- [x] auditor起動失敗・stdio取得失敗を、`#[cfg(test)]`等のテスト専用ビルド経路にある注入点で確実に誘発する方法を決める。auditor relay注入はrelayの**最初のpoll**でエラーを返し、その結果を通常のshutdown consumer（`wait_for_shutdown`／report finalize経路）で観測する。テストだけ`into_session`を早期returnして既存エラー経路の実行証拠とみなさない。起動acknowledgment失敗を必須にする場合は、現在の`Auditor::run` task経路が提供しないことを明示し、別のbehavior changeとして仕様化する。環境変数・フラグ等で本番経路の注入を有効化する手段は設けない。probeにrunnerバイナリが必要なら、注入点を含む専用のテスト用runnerを別途用意し、製品runnerは使わない。
+- [x] 誘発した各失敗について、既に起動した子が成功状態で残らないこと、reportが`failed`+該当stageを記録すること、pin・ACL・子孫・一時物の回収が二重実行されないことを旧新で比較する。
+- [x] `TakeIo`／`into_report`系の既存検証と合わせ、段階表の全失敗行が「実probe」または「注入probe」で検証済みとなる対応表を残す。注入に依存しない段階は自然誘発のままにする。
+- [x] 注入点がOFFの通常経路の外部結果（exit・audit列・report）が注入導入前と一致することを確認する。
+
+**実施記録（2026-12-15）:**
+
+- 注入は`src/runtime/launch/session.rs`の`#[cfg(test)]`限定one-shot atomicに置き、stdio取得失敗はspawn後の`take_io`結果だけを置き換え、auditor失敗はrelay taskの最初のpollで返した。probeは`run_in_isolated_test_process`で隔離し、製品runner・製品binary向けの有効化手段は作らなかった。製品binaryに注入文字列がないことも確認した。
+- `tests/fixtures/blocking_descendant_workload.rs`はleaderとdescendantを起動するblocking workloadである。Windows x86-64（AppContainer）とWSL2 Ubuntu x86-64（Landlock+seccomp）で、現行版とRF09親版`7e258dd`の2注入probeがともに2/2成功、`into_report_reaps_the_take_io_child`も両OSで成功した。いずれも`MCP_WRIT_REQUIRE_E2E_TESTS=1`でskip 0。
+- 両probeともreport `failed`・stage detail・exit code 1・単一のaudit列・child/descendant終了・tempdir回収を検証した。Windowsではpin保持/解放のrename probe、DACLの実行前後一致、AppContainer profile非残留を確認し、Linuxではprobe前後の`mcp-writ-*` cgroupが0件→0件だった。parentのTakeIoだけはpinをerrorへ運ばない旧所有権形状のためcleanup前pin状態がcurrentと異なり、その差は比較記録に明記した。
+- 段階表の対応表は`.local/refactoring/RF-T06/run-20261215-02/failure-stage-probe-map.md`、注入probe比較は同`injected-probe-comparison.md`にある。注入OFFの製品binary A/Bはpinなしdry-runとpin付きAppContainerの2ケースでexit・report・audit列・stdout・stderr・residueが正規化後一致した（同`injection-off-final/comparison.md`）。
 
 **検証・完了条件:** 段階表の全失敗箇所に実行証拠があり、`MCP_WRIT_REQUIRE_E2E_TESTS=1`下でskipがない。RF09が未検証として記録したauditor relay起動失敗とstdio取得失敗の2件は、本PRで注入probeを実行して記録するまで失敗段階表を完了とみなさない。注入機構自体が無効時に副作用を持たないこと。
 
