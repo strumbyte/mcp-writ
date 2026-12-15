@@ -589,9 +589,8 @@ fn apply_overrides_from_doc(
                     })?;
                     let (resolved, source) = resolve_tool_args_schema(s, base_dir)?;
                     existing.args_schema = Some(resolved);
-                    if let Some((spelled, canonical)) = source {
-                        prov.record_source(canonical);
-                        prov.record_source_spelling(spelled);
+                    if let Some(source) = source {
+                        prov.record_loaded_source(source);
                     }
                     prov.set(format!("{tkey}.args_schema"), path, tline);
                 }
@@ -858,7 +857,7 @@ fn apply_overrides_from_doc(
                     &mut schema_sources,
                 )?;
                 for source in schema_sources {
-                    prov.record_source(source);
+                    prov.record_loaded_source(source);
                 }
                 for t in new_tools {
                     prov.set(tkey.clone(), path, tline);

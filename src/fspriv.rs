@@ -36,7 +36,9 @@ pub use pinned::{
 pub use pinned::{dir_dacl_grants_content_write, file_dacl_grants_write, path_owner_is_trusted};
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
-pub use pinned::{path_acl_grants_untrusted_write, path_acl_grants_write};
+pub use pinned::{
+    path_acl_grants_nonroot_write, path_acl_grants_untrusted_write, path_acl_grants_write,
+};
 pub(crate) use pinned::{path_under_share_root, replaceable_permitted_for};
 #[cfg(windows)]
 pub use tempdir::restrict_handle_owner_only;

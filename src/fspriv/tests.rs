@@ -120,6 +120,40 @@ fn macos_restrict_owner_only_distinguishes_deny_and_write() {
     let _ = fs::remove_dir_all(&writable);
 }
 
+/// Policy provenance trusts uid 0 alone, not the invoking user. An ACL
+/// write grant to that invoking user therefore remains a provenance
+/// hazard even though the generic caller-aware ACL helper treats it as
+/// trusted.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_policy_acl_check_does_not_trust_the_invoking_user() {
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let dir = create_private_tempdir("macacl-provenance").unwrap();
+    let file = dir.join("policy.kdl");
+    fs::write(&file, "policy version=1\n").unwrap();
+    assert!(!path_acl_grants_nonroot_write(&file).expect("initial ACL query"));
+
+    let user = std::process::Command::new("id")
+        .arg("-un")
+        .output()
+        .expect("spawn id -un for macOS ACL fixture");
+    assert!(
+        user.status.success(),
+        "id -un failed: {}",
+        String::from_utf8_lossy(&user.stderr)
+    );
+    let user = String::from_utf8(user.stdout).expect("id output utf-8");
+    chmod_plus_acl(&file, &format!("user:{} allow write", user.trim_end()));
+
+    assert!(path_acl_grants_write(&file).expect("any-trustee ACL query"));
+    assert!(!path_acl_grants_untrusted_write(&file).expect("caller-aware ACL query"));
+    assert!(path_acl_grants_nonroot_write(&file).expect("provenance ACL query"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn skip_nested_secrets() {
     assert!(should_skip_build_entry(".env"));

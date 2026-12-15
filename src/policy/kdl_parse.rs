@@ -5,6 +5,7 @@ use kdl::KdlDocument;
 
 use super::kdl_inherit::rematerialize_inherited_defaults;
 use super::merge::PolicyLayer;
+use super::provenance::LoadedSource;
 use super::{
     EnvironmentPolicy, FsPolicy, FsToolPolicy, LoggingPolicy, NetworkPolicy, Policy, SideEffect,
     SyscallPolicy, ToolNetworkPolicy, ToolSyscallPolicy, TrajectoryRule, TransportConfig,
@@ -50,7 +51,7 @@ pub fn parse_kdl_policy_with_profiles(
     content: &str,
     profiles: &HashMap<String, PolicyLayer>,
     base_dir: Option<&Path>,
-    schema_sources: &mut Vec<std::path::PathBuf>,
+    schema_sources: &mut Vec<LoadedSource>,
     rules: Option<u32>,
 ) -> Result<Policy, PolicyError> {
     let doc: KdlDocument = content
@@ -750,16 +751,16 @@ pub(crate) fn parse_profiles(
 /// Resolve an `args_schema` spelling: `@file` reads the document
 /// relative to `base_dir` (or absolutely); anything else is returned
 /// verbatim. The second tuple element is the file actually read, when
-/// one was, as `(spelled, canonical)`: the absolute path exactly as
-/// spelled — symlinks left unresolved — plus the opened file's real
-/// path, captured from the same handle the content streamed from so a
-/// repointed link cannot split the recorded source from the bytes.
-/// Callers record both as policy sources so a workload write grant
-/// covering either refuses the launch.
+/// one was: the absolute path exactly as spelled — symlinks and
+/// `.`/`..` left unresolved — plus the opened file's real path and
+/// identity, captured from the same handle the content streamed from
+/// so a repointed link cannot split the recorded source from the bytes.
+/// Callers record both spellings as policy sources so a workload write
+/// grant covering either refuses the launch.
 pub(crate) fn resolve_tool_args_schema(
     schema_ref: &str,
     base_dir: Option<&Path>,
-) -> Result<(String, Option<(PathBuf, PathBuf)>), PolicyError> {
+) -> Result<(String, Option<LoadedSource>), PolicyError> {
     if let Some(file_path) = schema_ref.strip_prefix('@') {
         let file_path = file_path.trim();
         if let Some(base) = base_dir {
@@ -768,16 +769,17 @@ pub(crate) fn resolve_tool_args_schema(
             } else {
                 base.join(file_path)
             };
-            let (content, canonical) = crate::fspriv::read_text_bounded_follow_links_resolved(
-                &resolved,
-                super::MAX_SCHEMA_FILE_BYTES,
-            )
-            .map_err(|e| {
-                PolicyError::FileRead(std::io::Error::new(
-                    e.kind(),
-                    format!("failed to read schema file '{}': {e}", resolved.display()),
-                ))
-            })?;
+            let (content, canonical, identity) =
+                crate::fspriv::read_text_bounded_follow_links_resolved(
+                    &resolved,
+                    super::MAX_SCHEMA_FILE_BYTES,
+                )
+                .map_err(|e| {
+                    PolicyError::FileRead(std::io::Error::new(
+                        e.kind(),
+                        format!("failed to read schema file '{}': {e}", resolved.display()),
+                    ))
+                })?;
             // Validate JSON syntax (or boolean as per JSON schema 2020-12)
             if let Err(e) = nojson::RawJson::parse(&content) {
                 return Err(PolicyError::KdlParse(format!(
@@ -785,8 +787,15 @@ pub(crate) fn resolve_tool_args_schema(
                     resolved.display()
                 )));
             }
-            let spelled = crate::fsoverlap::absolutize_lexical(&resolved);
-            Ok((content, Some((spelled, canonical))))
+            let spelled = crate::fsoverlap::absolutize_verbatim(&resolved);
+            Ok((
+                content,
+                Some(LoadedSource {
+                    spelled,
+                    canonical,
+                    identity,
+                }),
+            ))
         } else {
             Ok((schema_ref.to_string(), None))
         }

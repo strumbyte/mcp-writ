@@ -87,6 +87,16 @@ pub fn path_acl_grants_untrusted_write(path: &Path) -> io::Result<bool> {
     super::macacl::path_acl_grants_untrusted_write(path)
 }
 
+/// True when a macOS extended ACL grants write, delete, metadata-write, or
+/// protection-control authority to any trustee other than uid 0. The
+/// invoking user deliberately does not count as trusted: native-launch
+/// policy provenance must remain independent of a workload running under
+/// that same uid.
+#[cfg(target_os = "macos")]
+pub fn path_acl_grants_nonroot_write(path: &Path) -> io::Result<bool> {
+    super::macacl::path_acl_grants_nonroot_write(path)
+}
+
 /// The identity of the object an open `file` handle names.
 pub fn file_identity(file: &fs::File) -> io::Result<FileIdentity> {
     #[cfg(unix)]

@@ -2,6 +2,9 @@
 
 use std::path::PathBuf;
 
+pub(crate) const ISOLATED_TEST_POLICY_APPROVAL_ENV: &str = "MCP_WRIT_POLICY_APPROVAL_SHA256";
+pub(crate) const ISOLATED_TEST_REPLACEABLE_PATHS_ENV: &str = "MCP_WRIT_ALLOW_REPLACEABLE_PATHS";
+
 /// Path of the test binary Cargo already launched. Re-opening or re-spawning
 /// it does not extend trust beyond the binary Cargo is already executing, and
 /// it is never used to discover production trusted artifacts.
@@ -26,6 +29,8 @@ pub(crate) fn run_in_isolated_test_process_with_env(
     }
     let mut command = std::process::Command::new(current_test_exe());
     command.args(["--exact", name, "--nocapture"]);
+    command.env_remove(ISOLATED_TEST_POLICY_APPROVAL_ENV);
+    command.env_remove(ISOLATED_TEST_REPLACEABLE_PATHS_ENV);
     for (key, value) in envs {
         command.env(key, value);
     }
@@ -609,6 +614,69 @@ pub(crate) fn require_appcontainer() -> bool {
             skip_unless_required(reason);
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod isolated_process_tests {
+    use super::{
+        ISOLATED_TEST_POLICY_APPROVAL_ENV, ISOLATED_TEST_REPLACEABLE_PATHS_ENV,
+        run_in_isolated_test_process, run_in_isolated_test_process_with_env,
+    };
+
+    const PARENT: &str =
+        "testutil::isolated_process_tests::approval_digest_is_not_forwarded_to_isolated_child";
+    const CHILD: &str =
+        "testutil::isolated_process_tests::approval_digest_is_absent_in_isolated_child";
+    const EXPLICIT: &str =
+        "testutil::isolated_process_tests::explicit_isolated_env_can_set_approval_digest";
+    const ZERO_DIGEST: &str =
+        "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+
+    #[test]
+    fn approval_digest_is_absent_in_isolated_child() {
+        if run_in_isolated_test_process(CHILD) {
+            return;
+        }
+        assert!(std::env::var_os(ISOLATED_TEST_POLICY_APPROVAL_ENV).is_none());
+        assert!(std::env::var_os(ISOLATED_TEST_REPLACEABLE_PATHS_ENV).is_none());
+    }
+
+    #[test]
+    fn approval_digest_is_not_forwarded_to_isolated_child() {
+        if run_in_isolated_test_process_with_env(
+            PARENT,
+            &[
+                (
+                    ISOLATED_TEST_POLICY_APPROVAL_ENV,
+                    std::ffi::OsStr::new(ZERO_DIGEST),
+                ),
+                (
+                    ISOLATED_TEST_REPLACEABLE_PATHS_ENV,
+                    std::ffi::OsStr::new("1"),
+                ),
+            ],
+        ) {
+            return;
+        }
+        assert!(run_in_isolated_test_process(CHILD));
+    }
+
+    #[test]
+    fn explicit_isolated_env_can_set_approval_digest() {
+        if run_in_isolated_test_process_with_env(
+            EXPLICIT,
+            &[(
+                ISOLATED_TEST_POLICY_APPROVAL_ENV,
+                std::ffi::OsStr::new(ZERO_DIGEST),
+            )],
+        ) {
+            return;
+        }
+        assert_eq!(
+            std::env::var(ISOLATED_TEST_POLICY_APPROVAL_ENV).as_deref(),
+            Ok(ZERO_DIGEST)
+        );
     }
 }
 

@@ -14,7 +14,9 @@
 //! KDL to stdout so it can be piped to a file or re-loaded;
 //! `--format json` writes one object `{schema_version, policy, kdl,
 //! provenance, review_markers, warnings}` — `policy.hash` is `null`
-//! when the canonical hash could not be computed. Exit codes match
+//! when the approval-grade canonical hash could not be computed or the
+//! emitted effective document does not round-trip the same enforcement
+//! contract. Exit codes match
 //! `plan`'s convention — `0` resolved, `1` load/bind failure,
 //! `2` invalid input.
 
@@ -208,7 +210,7 @@ fn resolved_json(
     let kdl = policy.to_kdl();
     // A hash failure must not masquerade as an empty-string digest —
     // `null` keeps the field truthful about what the emitter produced.
-    let hash = policy.effective_hash().ok();
+    let hash = crate::policy::authority::effective_hash_for_approval(policy).ok();
     let records: &[ProvRecord] = policy
         .provenance
         .as_deref()

@@ -36,6 +36,23 @@ fn warnings_of_kind(
     diag.warnings.iter().filter(|w| w.kind == kind).collect()
 }
 
+#[test]
+fn source_files_preserve_dotdot_spelling() {
+    let dir = tempfile::tempdir().unwrap();
+    let through = dir.path().join("through");
+    std::fs::create_dir(&through).unwrap();
+    std::fs::write(dir.path().join("policy.kdl"), "policy version=2\n").unwrap();
+    let spelled = through.join("..").join("policy.kdl");
+
+    let policy = crate::policy::loader::load_policy(&spelled).expect("policy loads");
+    assert!(
+        policy.source_files().iter().any(|p| p == &spelled),
+        "source_files must retain the unresolved absolute spelling {:?}: {:?}",
+        spelled,
+        policy.source_files()
+    );
+}
+
 // F-13: a child's `defaults.syscalls` replaces the parent's whole
 // allow list — the load warns and the provenance names both files.
 // (A child list that *contains* every parent entry drops nothing and

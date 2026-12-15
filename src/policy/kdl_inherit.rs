@@ -125,7 +125,7 @@ fn load_kdl_policy_recursive_with_decl(
     // the same handle — a link repointed between resolution and the
     // read cannot split the source a launch protects from the content
     // actually parsed. `canonical` is the opened object's real path.
-    let (content, canonical) =
+    let (content, canonical, identity) =
         crate::fspriv::read_text_bounded_follow_links_resolved(path, MAX_POLICY_FILE_BYTES)
             .map_err(PolicyError::FileRead)?;
     if !visited.insert(canonical.clone()) {
@@ -139,9 +139,12 @@ fn load_kdl_policy_recursive_with_decl(
     // The spelled path is recorded alongside the canonical target: a
     // symlink inside a writable directory resolves out of the grant,
     // yet the workload can repoint it and own this spelling's reads.
-    cx.prov.record_source(canonical.clone());
     cx.prov
-        .record_source_spelling(crate::fsoverlap::absolutize_lexical(path));
+        .record_loaded_source(super::provenance::LoadedSource {
+            spelled: crate::fsoverlap::absolutize_verbatim(path),
+            canonical: canonical.clone(),
+            identity,
+        });
     let result = load_kdl_policy_subtree(path, &content, visited, env, cx, budget, depth);
     visited.remove(&canonical);
     result
@@ -304,7 +307,7 @@ fn load_kdl_policy_subtree(
         cx.rules,
     )?;
     for source in schema_sources {
-        cx.prov.record_source(source);
+        cx.prov.record_loaded_source(source);
     }
 
     // Every file in the chain declares a supported `policy version` —

@@ -195,6 +195,21 @@ fn lexical_normalize(path: &Path) -> PathBuf {
     normalized
 }
 
+/// Absolutize `path` against the cwd without collapsing `.`/`..` or
+/// resolving links. Lexically removing a parent component before a
+/// symlink is incorrect: the kernel resolves the link first and then
+/// interprets `..` beneath the link target.
+pub fn absolutize_verbatim(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(path),
+            Err(_) => path.to_path_buf(),
+        }
+    }
+}
+
 /// Absolutize `path` against the cwd and collapse `.`/`..` — the
 /// *spelled* form of the path, with no symlink resolution. Kept
 /// alongside the canonical target wherever a protected-path check must

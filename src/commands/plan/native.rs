@@ -572,21 +572,22 @@ fn policy_placement_check_inner(
             Some("policy has no file sources (embedded default)".to_string()),
         );
     }
-    // `MCP_WRIT_ALLOW_REPLACEABLE_PATHS` makes the trusted-source gate
-    // vacuous — `require_trusted_policy_sources` would pass anything,
-    // so the source's trust is unverified rather than established.
-    if !replaceable_permitted
-        && let Err(e) = crate::policy::loader::require_trusted_policy_sources(policy)
-    {
+    // Mirror the ordinary native launch, including operator-approved
+    // effective digests and Unix same-uid provenance. The authority gate
+    // itself decides how MCP_WRIT_ALLOW_REPLACEABLE_PATHS applies — in
+    // particular, a mismatched digest remains a refusal even when that
+    // downgrade is armed.
+    if let Err(e) = crate::policy::authority::require_native_launch_policy_authority(policy) {
         return PlanCheck {
             id: "policy.placement",
             status: PlanCheckStatus::Warn,
             detail: Some(format!("{e}")),
             remediation: Some(
-                "move the policy and its extends/include files to a location that \
-                 is not group/world-writable, or set \
-                 MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1 to accept the substitution \
-                 risk explicitly — `run` refuses an untrusted policy source"
+                "move the policy and its extends/include files into a root-controlled \
+                 policy store, or pin the review-time effective hash in \
+                 MCP_WRIT_POLICY_APPROVAL_SHA256; \
+                 MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1 is the audited legacy \
+                 compatibility downgrade — `run` refuses an unproven policy source"
                     .to_string(),
             ),
         };
@@ -633,7 +634,10 @@ fn policy_placement_check_inner(
     check(
         "policy.placement",
         PlanCheckStatus::Pass,
-        Some("policy sources are trusted and outside the policy's write grants".to_string()),
+        Some(
+            "policy sources carry launch provenance and are outside the policy's write grants"
+                .to_string(),
+        ),
     )
 }
 
@@ -696,6 +700,15 @@ mod tests {
     /// never mutates process-wide env state other tests observe.
     #[test]
     fn placement_reports_unverified_under_replaceable_opt_out() {
+        if crate::testutil::run_in_isolated_test_process_with_env(
+            "commands::plan::native::tests::placement_reports_unverified_under_replaceable_opt_out",
+            &[(
+                "MCP_WRIT_ALLOW_REPLACEABLE_PATHS",
+                std::ffi::OsStr::new("1"),
+            )],
+        ) {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("policy.kdl");
         std::fs::write(&path, "policy version=2\n").unwrap();

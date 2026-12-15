@@ -1,3 +1,4 @@
+pub mod authority;
 pub mod deputy;
 pub(crate) mod host;
 pub mod kdl_canon;
@@ -727,7 +728,8 @@ impl Policy {
     /// Every file the policy load read — the root document, each
     /// `extends`/`include` ancestor, and each resolved `@file`
     /// `args_schema` — canonicalized and deduplicated, plus each file's
-    /// spelled absolute path alongside its canonical target. A workload
+    /// spelled absolute path (links and `.`/`..` left unresolved)
+    /// alongside its canonical target. A workload
     /// write grant covering any of them — or a directory whose symlink
     /// a spelled path resolves through — would let it rewrite what a
     /// *later* launch loads, so launchers refuse that overlap before

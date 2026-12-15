@@ -138,24 +138,9 @@ mod imp {
                 std::process::exit(1);
             }
         };
-        // A policy source a lower-trust principal could swap or rewrite
-        // grants launch authority the operator never reviewed —
-        // require trusted (owned, write-restricted, replacement-
-        // resistant) paths for the root document and every file it
-        // reached.
-        if let Err(e) = crate::policy::loader::require_trusted_policy_sources(&policy) {
-            let detail = format!("refusing launch: {e}");
-            eprintln!("Error: {detail}");
-            write_report("failed", Some(&detail), None, None, None, &[]);
-            lifecycle::prelaunch_abort(
-                args.audit_log.as_deref(),
-                &session_audit,
-                Some("load"),
-                &detail,
-            )
-            .await;
-            std::process::exit(1);
-        }
+        // Policy provenance is checked after binding below: the approval
+        // digest names the exact effective policy that is about to become
+        // launch authority.
         let policy = match policy.bind_to_server(args.server.as_deref()) {
             Ok(p) => p,
             Err(e) => {
@@ -206,6 +191,38 @@ mod imp {
                 std::process::exit(1);
             }
         };
+
+        // The credential plan is fixed before this check. Digestless
+        // Unix filesystem provenance is meaningful only for the workload
+        // uid the child will actually exec as: a root workload shares
+        // uid 0 with root-owned policy bytes, while a demoted workload
+        // cannot replace the root-controlled chain.
+        let workload_uid = demote.as_ref().map_or(0, |cred| cred.uid);
+        if let Err(e) =
+            crate::policy::authority::require_native_launch_policy_authority_for_workload(
+                &policy,
+                workload_uid,
+            )
+        {
+            let detail = format!("refusing launch: {e}");
+            eprintln!("Error: {detail}");
+            write_report(
+                "failed",
+                Some(&detail),
+                Some(&policy),
+                policy_context.as_ref(),
+                None,
+                &[],
+            );
+            lifecycle::prelaunch_abort(
+                args.audit_log.as_deref(),
+                &session_audit,
+                Some("load"),
+                &detail,
+            )
+            .await;
+            std::process::exit(1);
+        }
 
         // Fail-closed write-grant conflicts: a grant covering a file
         // this policy load read lets the workload rewrite what every

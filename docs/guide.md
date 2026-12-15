@@ -450,7 +450,8 @@ The two opt-outs differ in what they leave behind:
 `MCP_WRIT_ALLOW_REPLACEABLE_PATHS` — the waiver for
 replaceable-ancestry and trusted-source checks on authorized paths,
 policy/`@file` sources, entrypoint scripts, the audit sink, and
-report destinations (never driver provenance) — *is* recorded: the
+report destinations, including the native Unix launch-provenance
+decision for policy sources (never driver provenance) — *is* recorded: the
 launch report carries the `allow_replaceable_paths` field (`true`
 only on the native `run` report — `run-image` and guest reports
 write `false` unconditionally, and host-side checks still honor the
@@ -466,6 +467,58 @@ check records the accepted engine's *name* only — it cannot attest
 the driver path or which trust class validated it, so review the
 launch environment and resolved path separately. Keep both opt-outs
 out of production launches.
+
+**Unix policy provenance for native launches.** A file-backed policy is
+launch authority, not ordinary input. Native Unix workloads normally
+execute under the launcher's uid, so current-euid ownership of a mode
+0644 file cannot prove that the operator — rather than a prior sandboxed
+workload writing inside an authorized tree — authored those bytes. After
+server binding, native `run` and the host-side Unix enforcement launchers
+(`unotify-run`, `ebpf-run`, `namespaced-run`, and `macos-proxy-run`)
+accept a file-backed policy only when one of these independent provenance
+roots holds:
+
+1. `MCP_WRIT_POLICY_APPROVAL_SHA256` exactly matches the bound policy's
+   effective hash (`sha256:<64 hex chars>`). The hash is the
+   `.policy.hash` field in `mcp-writ policy resolve --format json`
+   output; extract it from the same reviewed JSON snapshot produced with
+   the `--server` selection and `MCP_WRIT_ENV` the launch will use, store
+   it in operator configuration outside every workload-writable tree, and
+   repeat the review snapshot after every policy change. The effective
+   hash covers the composed root document and the content incorporated through
+   `extends`/`include` and `@file` schemas.
+   `policy resolve` reports `null` rather than a digest whose emitted
+   document cannot round-trip the same enforcement contract. The variable
+   is consumed by the guard and stripped before the workload spawns.
+2. Without a digest, every file the load incorporated is root-owned and
+   every file, directory, and symlink component in its canonical and
+   spelled replacement chains is root-controlled (root-owned, not
+   group/world-writable except for the sticky-directory rename rule, and
+   on macOS without a non-root extended-ACL write/control grant). The
+   workload must not run as uid 0: then it shares the same root identity
+   and Unix ownership cannot separate the two. Most native launchers use
+   the launcher's uid, so a root launcher fails this rule. `ebpf-run`
+   resolves its credential plan before authorization and may use this
+   rule only when the workload is demoted to a non-root uid;
+   `--privileged-workload` remains uid 0 and is refused.
+3. `MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1` is armed as the explicit legacy
+   compatibility downgrade. It preserves the old caller-owned-source
+   acceptance and is recorded as `allow_replaceable_paths`; never use it
+   as the production provenance mechanism.
+
+A present but malformed or mismatched `MCP_WRIT_POLICY_APPROVAL_SHA256`
+refuses the launch even when the legacy downgrade is also armed: the
+operator configured a specific approved effective policy, and different
+bytes must not silently fall back to weaker filesystem provenance.
+
+A root-owned file placed in a user-writable directory does **not** satisfy
+the second rule — the directory owner can replace the entry even when it
+cannot rewrite the file. Project-local policies in a tree any sandboxed
+workload can write are therefore untrusted for native Unix launches unless
+their exact effective content is approved by digest (or the documented
+downgrade is deliberately armed). The embedded default policy has no file
+source and is unaffected. `plan`'s `policy.placement` check mirrors the
+same decision as a warning before launch.
 
 **Machine-readable matrix.** `mcp-writ capability-matrix` prints the
 same claims as JSON — one row per sandbox mechanism with its egress-layer
@@ -508,6 +561,13 @@ mcp-writ run [OPTIONS] -- <command> [args...]
 | `--linux-mechanism <kind>` | | `auto` | Native Linux launch only: `auto` prefers the namespaced TUN-proxy route when the launch-time capability probe passes and the policy is fully satisfiable, else selects native Landlock+seccomp when *it* satisfies the policy, else refuses the launch. `namespaced` and `native` pin the route — an unavailable or unsatisfiable request refuses and never silently substitutes. Selection, probe evidence (including the `/proc` remount stage, `probe.proc_mount`), and refusal reasons are recorded in `plan`/`--report`/JSONL under `plan.mechanism`. See [`namespaced-run`](#411-namespaced-run--namespace--tun-tcpudp-proxy-poc) for the route's architecture |
 | `--dns-upstream <ip>` | | *(first dialable nameserver in `/etc/resolv.conf`)* | Native Linux launch only: resolver the namespaced route's embedded DNS gate forwards allowed queries to (IP literal — v4 or v6, port 53). A name-layer requirement with no usable upstream refuses rather than weakening |
 | `--max-frame-bytes <n>` | | `10485760` (10 MiB) | Cap on one JSON-RPC frame in either relay direction — the same bound the MCP TypeScript SDK applies. A frame over the cap fails *its request only*, never the session: the refusal audits as `mcp_message.denied` with `reason=frame-too-large`. Zero, non-numeric, and missing values are rejected |
+
+**Policy provenance on Unix:** `--policy` bytes are launch authority. A
+native Unix launch refuses a file-backed policy whose provenance is only
+ownership by the launcher's uid; use a root-controlled policy store or pin
+the review-time effective hash in `MCP_WRIT_POLICY_APPROVAL_SHA256` as
+described in the [security model](#2-security-model).
+`MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1` is only the audited legacy downgrade.
 
 **Example:**
 
@@ -2096,13 +2156,19 @@ warnings (inherited entries a later file replaced, schema-laxity
 notes, weakened postures), and any unresolved `// REVIEW` markers go
 to stderr. `--format json` emits one
 object: `schema_version` (`"1"`), `status`, `policy` (`version`,
-`hash` — `null` when the canonical hash could not be computed), `kdl`
+`hash` — `null` when the approval-grade canonical hash could not be
+computed or the emitted document did not round-trip the same enforcement
+contract), `kdl`
 (the composed document), `provenance[]` (`field`,
 `file`, `line`, `op`, `items`, `replaced[]` — per contributing file,
 how many entries the write dropped), `review_markers[]` (`{file,
 line, text}` — the unresolved `// REVIEW` markers the load found), and
 `warnings[]` (`{kind, file,
-line, message}`).
+line, message}`). For native Unix launch approval, copy `policy.hash`
+into `MCP_WRIT_POLICY_APPROVAL_SHA256` from the same reviewed JSON
+snapshot — use the same environment and server selection as the launch,
+and treat it as approval of the effective enforcement contract rather
+than of one text file's bytes.
 
 `--version-diff` (a `policy version=3` migration aid) resolves the
 same documents a second time under the other composition-rules

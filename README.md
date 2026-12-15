@@ -97,9 +97,10 @@ server's behavior under `--dry-run`, then enforces:
 flowchart LR
     A["1. inspect"] --> B["2. generate-policy"]
     B --> C["3. review policy.kdl"]
-    C --> D["4. run --dry-run"]
+    C --> H["4. approve policy provenance"]
+    H --> D["5. run --dry-run"]
     D -->|adjust| C
-    D --> E["5. run (enforce)"]
+    D --> E["6. run (enforce)"]
 ```
 
 ### Install
@@ -214,7 +215,51 @@ server "filesystem" {
 EOF
 ```
 
-**3. Dry-run, then enforce.**
+**3. Approve the reviewed policy for Unix launch.**
+
+Linux and macOS workloads run under the launcher's uid, so a project-local
+`policy.kdl` is not operator-proven merely because that user owns it. Pin
+the reviewed effective digest (it covers the `extends`/`include`/`@file`
+composition) in the launcher environment:
+
+```sh
+# Resolve once into an operator-private file outside every workload write grant.
+review_dir="${XDG_RUNTIME_DIR:-$HOME}/mcp-writ-review"
+mkdir -p "$review_dir" && chmod 700 "$review_dir"
+review_json="$review_dir/policy-review.json"
+if ! mcp-writ policy resolve --policy policy.kdl --server filesystem --format json >"$review_json"; then
+    echo "policy resolution failed; not approving it" >&2
+else
+    chmod 600 "$review_json" 2>/dev/null || true
+
+    # Review the effective KDL and provenance in that same snapshot.
+    jq -r '.kdl' "$review_json" | less
+
+    # Approve only when that file reports a successful resolution and a valid digest.
+    if approval="$(jq -er '
+        select(.status == "resolved")
+        | .policy.hash
+        | select(type == "string")
+        | select(test("^sha256:[0-9a-f]{64}$"))
+    ' "$review_json")"; then
+        export MCP_WRIT_POLICY_APPROVAL_SHA256="$approval"
+    else
+        echo "no valid approval digest in the reviewed resolution" >&2
+    fi
+fi
+```
+
+Use the same `--server` selection and `MCP_WRIT_ENV` at resolve and launch,
+and repeat the review snapshot after each policy edit. Keep the digest in
+launcher or client configuration outside every workload-writable tree —
+the approval channel is itself policy authority. The alternative is a
+root-controlled policy store whose files and replacement-chain directories
+are not writable by the workload uid; when using that alternative, run
+`unset MCP_WRIT_POLICY_APPROVAL_SHA256` first so a stale digest cannot take
+precedence. `MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1` is only the audited
+legacy-compatibility downgrade.
+
+**4. Dry-run, then enforce.**
 
 ```sh
 mcp-writ run --dry-run --policy policy.kdl --audit-log ./audit.jsonl -- mcp-server-filesystem /srv/mcp-data
@@ -268,7 +313,9 @@ Claude Desktop (`claude_desktop_config.json`) and Cursor
         "--audit-log", "/opt/mcp-logs/audit.jsonl",
         "--", "mcp-server-filesystem", "/srv/mcp-data"
       ],
-      "env": {}
+      "env": {
+        "MCP_WRIT_POLICY_APPROVAL_SHA256": "sha256:<reviewed-effective-policy-hash>"
+      }
     }
   }
 }
@@ -284,7 +331,12 @@ the policy declares `inherit-parent #true` (an explicit downgrade that is
 recorded on the launch). `TMPDIR`, `TMP`, and `TEMP` are injected automatically
 only on launch paths that assign a dedicated private temporary directory;
 on other launch paths, list them in the allowlist to pass the parent's
-values. If the client cannot find `mcp-writ` on
+values. On Unix, `MCP_WRIT_POLICY_APPROVAL_SHA256` approves the exact
+reviewed effective policy content (compute `.policy.hash` with
+`mcp-writ policy resolve --format json`); it is a guard-only variable and
+is stripped before the workload spawns. It can be omitted when every
+file-backed policy source is in a root-controlled store and the launcher
+is not root. If the client cannot find `mcp-writ` on
 `PATH`, put the absolute executable path in `command`.
 
 ## Subcommands
@@ -418,6 +470,13 @@ container), never a silent substitute.
   `MCP_WRIT_SKIP_SANDBOX` runs — whether or not a `defaults.environment`
   node exists; its `allow` entries pass named parent variables through,
   and ambient inheritance returns only via `inherit-parent #true`.
+- **Policy authority on native Unix:** a file-backed policy is accepted only
+  when its bound effective digest matches operator configuration
+  (`MCP_WRIT_POLICY_APPROVAL_SHA256`), or when its sources and replacement
+  chains are root-controlled and the workload does not run as uid 0.
+  Ownership by the launcher's uid alone is not provenance for ordinary
+  launchers because the workload shares that uid;
+  `MCP_WRIT_ALLOW_REPLACEABLE_PATHS` is the explicit audited downgrade.
 - **Before spawn:** `binary-hash` / `entrypoint-hash` pins on the launch
   target are verified once through a held handle, bound to the resolved
   executable / first payload argument, and re-verified immediately

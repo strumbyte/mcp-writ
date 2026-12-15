@@ -80,6 +80,53 @@ EOF
 （`list_allowed_directories` はパスを取らず、そのまま呼べます）。複数の
 サーバーを定義したポリシーでは `--server <名前>` を指定してください。
 
+### Unix 起動用ポリシーを承認する
+
+Linux と macOS では、プロジェクト内の `policy.kdl` が起動ユーザー所有
+であるだけでは信頼されません。サンドボックス内ワークロードも同じ uid
+で実行され、書込み可能なプロジェクトツリーへ以前のワークロードが
+代替ファイルを置いた可能性を区別できないためです。レビューした exact
+policy に対し、effective digest をランチャー環境へ固定します。この
+ダイジェストは `policy.kdl` 本体と、`extends`/`include`・`@file`
+スキーマ経由で取り込まれた内容を覆います。
+
+```sh
+# ワークロードの書込み許可の外にある、オペレーター専用ファイルへ1回だけ resolve します。
+review_dir="${XDG_RUNTIME_DIR:-$HOME}/mcp-writ-review"
+mkdir -p "$review_dir" && chmod 700 "$review_dir"
+review_json="$review_dir/policy-review.json"
+if ! mcp-writ policy resolve --policy policy.kdl --server filesystem --format json >"$review_json"; then
+    echo "policy resolution failed; not approving it" >&2
+else
+    chmod 600 "$review_json" 2>/dev/null || true
+
+    # 同じスナップショット内の effective KDL と provenance をレビューします。
+    jq -r '.kdl' "$review_json" | less
+
+    # そのファイルが正常な resolve と有効なダイジェストを示す場合だけ承認します。
+    if approval="$(jq -er '
+        select(.status == "resolved")
+        | .policy.hash
+        | select(type == "string")
+        | select(test("^sha256:[0-9a-f]{64}$"))
+    ' "$review_json")"; then
+        export MCP_WRIT_POLICY_APPROVAL_SHA256="$approval"
+    else
+        echo "no valid approval digest in the reviewed resolution" >&2
+    fi
+fi
+```
+
+resolve と起動では同じ `--server` 選択と `MCP_WRIT_ENV` を使い、
+ポリシーを変更するたびにレビュー用スナップショットを取り直してください。
+ダイジェストを保存するランチャー/クライアント設定は、ワークロードが
+書き込めるどのツリーにも置かないでください — 承認チャネル自体が
+ポリシー権限です。代替となる配置は、ファイルと置換チェーン上のディレクトリのどちらにも
+ワークロード uid から書き込めない root 制御下のポリシーストアです。この代替策を使う場合は、
+古いダイジェストが優先されないよう先に `unset MCP_WRIT_POLICY_APPROVAL_SHA256` を実行してください。
+`MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1` は、従来の user-owned source の
+挙動を残す監査済み互換ダウングレードにすぎません。
+
 ## 3. ツール一覧の検出
 
 `generate-policy --live-discovery` は Warden サンドボックス内でサーバー

@@ -181,24 +181,9 @@ mod imp {
                 std::process::exit(1);
             }
         };
-        // A policy source a lower-trust principal could swap or rewrite
-        // grants launch authority the operator never reviewed —
-        // require trusted (owned, write-restricted, replacement-
-        // resistant) paths for the root document and every file it
-        // reached.
-        if let Err(e) = crate::policy::loader::require_trusted_policy_sources(&policy) {
-            let detail = format!("refusing launch: {e}");
-            eprintln!("Error: {detail}");
-            write_report("failed", Some(&detail), None, None);
-            lifecycle::prelaunch_abort(
-                args.audit_log.as_deref(),
-                &session_audit,
-                Some("load"),
-                &detail,
-            )
-            .await;
-            std::process::exit(1);
-        }
+        // Policy provenance is checked after binding below: the approval
+        // digest names the exact effective policy that is about to become
+        // launch authority.
         let policy = match policy.bind_to_server(args.server.as_deref()) {
             Ok(p) => p,
             Err(e) => {
@@ -215,6 +200,19 @@ mod imp {
                 std::process::exit(1);
             }
         };
+        if let Err(e) = crate::policy::authority::require_native_launch_policy_authority(&policy) {
+            let detail = format!("refusing launch: {e}");
+            eprintln!("Error: {detail}");
+            write_report("failed", Some(&detail), None, None);
+            lifecycle::prelaunch_abort(
+                args.audit_log.as_deref(),
+                &session_audit,
+                Some("load"),
+                &detail,
+            )
+            .await;
+            std::process::exit(1);
+        }
         let policy_context = match policy.audit_context() {
             Ok(ctx) => Some(ctx),
             Err(e) => {

@@ -346,17 +346,17 @@ pub fn read_text_bounded_follow_links(path: &Path, limit: u64) -> io::Result<Str
 }
 
 /// [`read_text_bounded_follow_links`] plus the opened file's real
-/// path: identity and bytes come from the same open handle, so a link
-/// repointed between an earlier canonicalization and this read
-/// resolves to the path reported here — the identity the caller
-/// records is the object actually read.
+/// path and filesystem identity: identity and bytes come from the same
+/// open handle, so a link repointed between an earlier canonicalization
+/// and this read resolves to the object reported here.
 pub fn read_text_bounded_follow_links_resolved(
     path: &Path,
     limit: u64,
-) -> io::Result<(String, PathBuf)> {
+) -> io::Result<(String, PathBuf, super::FileIdentity)> {
     use std::io::Read;
     let file = open_text_file(path)?;
     let real = real_path_of(&file)?;
+    let identity = super::file_identity(&file)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(io::Error::new(
@@ -378,7 +378,7 @@ pub fn read_text_bounded_follow_links_resolved(
             format!("file '{}' exceeds the {}-byte limit", path.display(), limit),
         ));
     }
-    Ok((text, real))
+    Ok((text, real, identity))
 }
 
 /// [`read_no_follow_bounded`] plus the containment proof

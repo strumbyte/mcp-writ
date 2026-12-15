@@ -78,9 +78,10 @@ CLI 本体は Windows / Linux / macOS の x86-64 と ARM64 でビルド・実行
 flowchart LR
     A["1. inspect"] --> B["2. generate-policy"]
     B --> C["3. policy.kdl をレビュー"]
-    C --> D["4. run --dry-run"]
+    C --> H["4. ポリシーのプロビナンスを承認"]
+    H --> D["5. run --dry-run"]
     D -->|調整| C
-    D --> E["5. run（本適用）"]
+    D --> E["6. run（本適用）"]
 ```
 
 ### インストール
@@ -195,7 +196,51 @@ server "filesystem" {
 EOF
 ```
 
-**3. dry-run で検証し、本適用する。**
+**3. レビュー済みポリシーを Unix 起動用に承認する。**
+
+Linux と macOS のワークロードはランチャーと同じ uid で実行されるため、
+プロジェクト内の `policy.kdl` はそのユーザー所有であるだけでは
+オペレーター由来と証明されません。レビューした effective digest
+（`extends`/`include`/`@file` の合成内容を含む）をランチャー環境へ
+固定します:
+
+```sh
+# ワークロードの書込み許可の外にある、オペレーター専用ファイルへ1回だけ resolve します。
+review_dir="${XDG_RUNTIME_DIR:-$HOME}/mcp-writ-review"
+mkdir -p "$review_dir" && chmod 700 "$review_dir"
+review_json="$review_dir/policy-review.json"
+if ! mcp-writ policy resolve --policy policy.kdl --server filesystem --format json >"$review_json"; then
+    echo "policy resolution failed; not approving it" >&2
+else
+    chmod 600 "$review_json" 2>/dev/null || true
+
+    # 同じスナップショット内の effective KDL と provenance をレビューします。
+    jq -r '.kdl' "$review_json" | less
+
+    # そのファイルが正常な resolve と有効なダイジェストを示す場合だけ承認します。
+    if approval="$(jq -er '
+        select(.status == "resolved")
+        | .policy.hash
+        | select(type == "string")
+        | select(test("^sha256:[0-9a-f]{64}$"))
+    ' "$review_json")"; then
+        export MCP_WRIT_POLICY_APPROVAL_SHA256="$approval"
+    else
+        echo "no valid approval digest in the reviewed resolution" >&2
+    fi
+fi
+```
+
+resolve と起動では同じ `--server` 選択と `MCP_WRIT_ENV` を使い、
+ポリシーを変更するたびにレビュー用スナップショットを取り直してください。ダイジェストを
+保存するランチャー/クライアント設定は、ワークロードが書き込めるどの
+ツリーにも置かないでください — 承認チャネル自体がポリシー権限です。
+代替策は、ファイルと置換チェーン上のディレクトリへワークロード uid から書き込めない
+root 制御下のポリシーストアです。この代替策を使う場合は、古いダイジェストが
+優先されないよう先に `unset MCP_WRIT_POLICY_APPROVAL_SHA256` を実行してください。
+`MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1` は監査される旧互換ダウングレードにすぎません。
+
+**4. dry-run で検証し、本適用する。**
 
 ```sh
 mcp-writ run --dry-run --policy policy.kdl --audit-log ./audit.jsonl -- mcp-server-filesystem /srv/mcp-data
@@ -251,7 +296,9 @@ Claude Desktop（`claude_desktop_config.json`）と Cursor
         "--audit-log", "/opt/mcp-logs/audit.jsonl",
         "--", "mcp-server-filesystem", "/srv/mcp-data"
       ],
-      "env": {}
+      "env": {
+        "MCP_WRIT_POLICY_APPROVAL_SHA256": "sha256:<reviewed-effective-policy-hash>"
+      }
     }
   }
 }
@@ -266,7 +313,12 @@ VS Code の `.vscode/mcp.json` では、同じ 3 項目に必須の `"type": "st
 宣言して親の環境をそのまま継承する明示的な緩和（起動記録に残ります）の
 場合だけです。`TMPDIR`・`TMP`・`TEMP` が自動設定されるのは
 起動経路が専用の一時ディレクトリを割り当てる場合だけで、それ以外の
-起動経路で親の値を使うには許可リストに名前を列挙します。クライアントが PATH 上の
+起動経路で親の値を使うには許可リストに名前を列挙します。Unix では、
+`MCP_WRIT_POLICY_APPROVAL_SHA256` がレビュー済みの exact effective
+policy content を承認します（`mcp-writ policy resolve --format json` の
+`.policy.hash` を計算）。これはガード専用の変数で、ワークロードの spawn
+前に除去されます。ファイル由来の全ポリシーソースが root 制御下のストアに
+あり、ランチャーが root でない場合は省略できます。クライアントが PATH 上の
 `mcp-writ` を見つけられない場合は、`command` に実行ファイルの絶対パスを
 指定します。
 
@@ -388,6 +440,13 @@ server "my-mcp-server" {
   `MCP_WRIT_SKIP_SANDBOX` の実行でも適用されます。`allow` エントリは
   列挙した親変数だけを子へ渡し、`inherit-parent #true` を宣言した
   場合だけ親の環境をそのまま継承します。
+- **Unix ネイティブでのポリシー権限:** ファイル由来ポリシーは、bind
+  済み effective digest がオペレーター設定
+  （`MCP_WRIT_POLICY_APPROVAL_SHA256`）と一致するか、ソースと置換
+  チェーンが root 制御下でワークロードが uid 0 で実行されない場合だけ
+  受理されます。通常のランチャーではワークロードが同じ uid を共有するため、
+  ランチャー uid の所有だけはプロビナンスになりません。
+  `MCP_WRIT_ALLOW_REPLACEABLE_PATHS` は明示的で監査されるダウングレードです。
 - **spawn 前:** 起動対象への `binary-hash` / `entrypoint-hash` ピンを
   保持ハンドル経由で 1 回検証し、解決済み実行ファイル / 第 1
   ペイロード引数へ束縛し、`exec` 直前に再検証します。各段階は

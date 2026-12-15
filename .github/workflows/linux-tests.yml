@@ -144,4 +144,4 @@ jobs:
           --test audit_durability_e2e --test audit_reopen_e2e
           --test dns_gate_e2e --test unotify_e2e
           --test denial_audit_e2e --test policy_check_e2e
-          --test denial_classification
+          --test denial_classification --test policy_provenance_e2e

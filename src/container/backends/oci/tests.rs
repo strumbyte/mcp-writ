@@ -209,6 +209,8 @@ fn hardening_prefix() -> Vec<&'static str> {
         "-e",
         "MCP_WRIT_ALLOW_REPLACEABLE_PATHS=",
         "-e",
+        "MCP_WRIT_POLICY_APPROVAL_SHA256=",
+        "-e",
         "MCP_WRIT_SHARE_ROOTS=",
     ]
 }

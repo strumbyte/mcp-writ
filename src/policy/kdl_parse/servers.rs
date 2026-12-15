@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use kdl::KdlDocument;
 
@@ -10,6 +10,7 @@ use super::{
 };
 use crate::error::PolicyError;
 use crate::policy::merge::{PolicyLayer, merge_policy, validate_merged};
+use crate::policy::provenance::LoadedSource;
 use crate::policy::{HashEntry, HashType, InputResponsesMode, ToolPolicy, ToolsListHashEntry};
 
 /// `schema_sources` collects every `@file` document resolved here —
@@ -29,7 +30,7 @@ pub(crate) fn parse_servers(
     base_dir: Option<&Path>,
     version: u32,
     rules: u32,
-    schema_sources: &mut Vec<PathBuf>,
+    schema_sources: &mut Vec<LoadedSource>,
 ) -> Result<Vec<ToolPolicy>, PolicyError> {
     let mut tools = Vec::new();
 
@@ -101,9 +102,8 @@ pub(crate) fn parse_servers(
                 match val.as_string() {
                     Some(s) => {
                         let (content, source) = resolve_tool_args_schema(s, base_dir)?;
-                        if let Some((spelled, canonical)) = source {
-                            schema_sources.push(spelled);
-                            schema_sources.push(canonical);
+                        if let Some(source) = source {
+                            schema_sources.push(source);
                         }
                         Some(content)
                     }

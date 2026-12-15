@@ -78,6 +78,53 @@ stays fail-closed until you add `allow` entries for your own data root
 (`list_allowed_directories` takes no path and already works). Use
 `--server <name>` when the policy declares multiple servers.
 
+### Approve the Unix launch policy
+
+On Linux and macOS, a project-local `policy.kdl` is not trusted merely
+because it is owned by the launching user: a sandboxed workload runs under
+that same uid and could have planted a replacement in a writable project
+tree. After reviewing the exact policy, pin its effective digest in the
+launcher environment. The digest covers `policy.kdl` and the content it
+incorporates through `extends`/`include` and `@file` schemas:
+
+```sh
+# Resolve once into an operator-private file outside every workload write grant.
+review_dir="${XDG_RUNTIME_DIR:-$HOME}/mcp-writ-review"
+mkdir -p "$review_dir" && chmod 700 "$review_dir"
+review_json="$review_dir/policy-review.json"
+if ! mcp-writ policy resolve --policy policy.kdl --server filesystem --format json >"$review_json"; then
+    echo "policy resolution failed; not approving it" >&2
+else
+    chmod 600 "$review_json" 2>/dev/null || true
+
+    # Review the effective KDL and provenance in that same snapshot.
+    jq -r '.kdl' "$review_json" | less
+
+    # Approve only when that file reports a successful resolution and a valid digest.
+    if approval="$(jq -er '
+        select(.status == "resolved")
+        | .policy.hash
+        | select(type == "string")
+        | select(test("^sha256:[0-9a-f]{64}$"))
+    ' "$review_json")"; then
+        export MCP_WRIT_POLICY_APPROVAL_SHA256="$approval"
+    else
+        echo "no valid approval digest in the reviewed resolution" >&2
+    fi
+fi
+```
+
+Use the same `--server` selection and `MCP_WRIT_ENV` for resolve and
+launch, and repeat the review snapshot after every policy edit. Store
+the digest only in launcher or client configuration outside every
+workload-writable tree — the approval channel is itself policy authority.
+The alternative deployment shape is a root-controlled policy store whose
+files and replacement-chain directories cannot be written by the workload
+uid; when using that alternative, run `unset MCP_WRIT_POLICY_APPROVAL_SHA256`
+first so a stale digest cannot take precedence.
+`MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1` preserves the old user-owned-source
+behavior only as an audited compatibility downgrade.
+
 ## 3. Discover the tool surface
 
 `generate-policy --live-discovery` launches the server inside the Warden

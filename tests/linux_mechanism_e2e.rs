@@ -427,6 +427,17 @@ fn launch(
     )
 }
 
+/// Digest the bound fixture policy exactly as the launch will bind it.
+/// These legs are not policy-provenance tests, but they still use the
+/// production approval mechanism rather than arming the broad
+/// replaceable-path downgrade merely because the fixture lives in a
+/// user-owned temporary tree.
+fn fixture_policy_approval(policy: &Path) -> Option<String> {
+    let loaded = mcp_writ::policy::loader::load_policy(policy).ok()?;
+    let bound = loaded.bind_to_server(Some("probe")).ok()?;
+    mcp_writ::policy::authority::effective_hash_for_approval(&bound).ok()
+}
+
 /// `launch` with the workload image and extra supervisor-environment
 /// members spelled out — the PR-05 masked-tree legs need both (a
 /// fixture copy under `/tmp`, `MCP_WRIT_NS_FORCE_TMP_MASK=1`).
@@ -460,7 +471,15 @@ fn launch_env(
     }
     cmd.arg("--").arg(&workload_exe).args(workload_args);
     cmd.env_remove("MCP_WRIT_SKIP_SANDBOX")
-        .env_remove(PROXY_KILL_ENV);
+        .env_remove(PROXY_KILL_ENV)
+        .env_remove("MCP_WRIT_ALLOW_REPLACEABLE_PATHS")
+        .env_remove(mcp_writ::policy::authority::POLICY_APPROVAL_SHA256_ENV);
+    if let Some(digest) = fixture_policy_approval(policy) {
+        cmd.env(
+            mcp_writ::policy::authority::POLICY_APPROVAL_SHA256_ENV,
+            digest,
+        );
+    }
     if let Some(ms) = kill_after_ms {
         cmd.env(PROXY_KILL_ENV, ms.to_string());
     }

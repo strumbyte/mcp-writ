@@ -280,8 +280,11 @@ async fn main() {
         std::env::remove_var("MCP_WRIT_LAUNCH_ID");
         // An inherited or image-baked global opt-out would waive the
         // trusted-source gate on the workload entrypoint too — only
-        // the per-path exemptions registered above may relax it.
+        // the per-path exemptions registered above may relax it. The
+        // host-native effective-policy approval is likewise not guest
+        // provenance and must never steer a nested launch.
         std::env::remove_var("MCP_WRIT_ALLOW_REPLACEABLE_PATHS");
+        std::env::remove_var(mcp_writ::policy::authority::POLICY_APPROVAL_SHA256_ENV);
         std::env::remove_var("MCP_WRIT_MAX_FRAME_BYTES");
         std::env::remove_var(guest_report::REPORT_OUT_ENV);
         std::env::remove_var(GUEST.policy_path_env);
