@@ -37,9 +37,9 @@
 //!   (`review_markers`) — `check` never reads `MCP_WRIT_REVIEW_MODE`;
 //!   a marked policy is `drifted` here regardless.
 //! - a `version < 3` bound policy additionally carries a version-3
-//!   migration preview in-band (`migration`) — the same
-//!   [`crate::policy::version_diff::compute_version_diff`] computation
-//!   `policy resolve --version-diff` runs, informational like
+//!   migration preview in-band (`migration`) — the target-aware form of
+//!   the [`crate::policy::version_diff::compute_version_diff`]
+//!   computation `policy resolve --version-diff` runs, informational like
 //!   `warnings` and never moving `status`/`reason_code`/the exit code.
 //!
 //! The machine-readable [`CheckReport`] goes to stdout, the human
@@ -60,7 +60,7 @@ use crate::error::PolicyError;
 use crate::execution::ExecutionTarget;
 use crate::legislator::tools_list::{DiscoveryOptions, fetch_tools_list_detailed_with};
 use crate::policy::kdl_loader::load_kdl_policy_for_target_scanned;
-use crate::policy::version_diff::{VersionDiff, compute_version_diff};
+use crate::policy::version_diff::{VersionDiff, compute_version_diff_for_target};
 use crate::policy::{HashType, Policy};
 use crate::termutil::sanitize_for_terminal;
 
@@ -221,14 +221,18 @@ async fn evaluate(args: CheckArgs) -> CheckReport {
 }
 
 /// The version-3 migration preview — `None` when the bound policy
-/// already declares `version=3`. Otherwise the same
-/// [`compute_version_diff`] `policy resolve --version-diff` runs,
-/// pinned to candidate version 3: `unchanged` says the document can be
-/// declared `version=3` without a semantics change, `fields_differ`
-/// lists the effective fields that move, `simulation_failed` reports
-/// that the v3 rules cannot compose the document. Field values carry
-/// declared spellings — sanitize before they land in the report, same
-/// as the load warnings and marker text.
+/// already declares `version=3`. Otherwise the same computation
+/// `policy resolve --version-diff` runs, but in its target-aware form
+/// ([`compute_version_diff_for_target`]): pinned to candidate version 3
+/// and validated against the same native target the check's own load
+/// used. `unchanged` says the document can be declared `version=3`
+/// without a semantics change, `fields_differ` lists the effective
+/// fields that move, `simulation_failed` reports that the v3 rules
+/// cannot compose the document for this target — including a unioned
+/// inherited deny landing beneath an inherited allow, which the
+/// target-aware validator refuses. Field values carry declared
+/// spellings — sanitize before they land in the report, same as the
+/// load warnings and marker text.
 fn migration_preview(
     policy_path: &Path,
     env: &str,
@@ -239,7 +243,13 @@ fn migration_preview(
         return None;
     }
     Some(
-        match compute_version_diff(policy_path, env, server, bound) {
+        match compute_version_diff_for_target(
+            policy_path,
+            env,
+            server,
+            bound,
+            &ExecutionTarget::native(),
+        ) {
             VersionDiff::Diff {
                 declared,
                 simulated,

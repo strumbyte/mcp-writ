@@ -64,6 +64,30 @@ pub fn require_host_side_policy_authority(policy: &super::Policy) -> Result<(), 
     require_policy_authority_with_provenance(policy, require_operator_controlled_sources)
 }
 
+/// Which authority branch admitted `policy` — `"digest"`, `"downgrade"`,
+/// or `"store"` — or `None` when the policy carries no file sources (the
+/// embedded default) and needed no provenance. Meaningful only on a path
+/// that already passed [`require_native_launch_policy_authority`]: the
+/// gate is fail-closed, so reaching spawn proves exactly one branch
+/// applied. The digest branch is evaluated first there, so a present
+/// approval variable means the digest matched — a malformed or
+/// mismatched value aborts the launch before this inference is ever
+/// observed. In-guest components must not use it: the runner strips the
+/// input variables and never runs this gate, so the inference would
+/// mislabel the launch as `"store"`.
+pub fn authority_method(policy: &super::Policy) -> Option<&'static str> {
+    if policy.source_files().is_empty() {
+        return None;
+    }
+    if std::env::var_os(POLICY_APPROVAL_SHA256_ENV).is_some() {
+        return Some("digest");
+    }
+    if crate::fspriv::replaceable_paths_permitted() {
+        return Some("downgrade");
+    }
+    Some("store")
+}
+
 fn require_policy_authority_with_provenance(
     policy: &super::Policy,
     require_provenance: impl FnOnce(&super::Policy) -> Result<(), PolicyError>,
@@ -1145,5 +1169,54 @@ mod tests {
         }
         require_native_launch_policy_authority(&policy)
             .expect("the documented replaceable-path downgrade keeps legacy source trust");
+    }
+
+    /// The audit inference names exactly the branch the fail-closed gate
+    /// would have admitted: no file sources need none, a present approval
+    /// variable means the digest matched (a mismatch aborts the launch
+    /// first), the armed downgrade is what waived provenance, and
+    /// otherwise operator-controlled filesystem provenance stood.
+    #[test]
+    fn authority_method_reports_the_admitting_branch() {
+        if crate::testutil::run_in_isolated_test_process(
+            "policy::authority::tests::authority_method_reports_the_admitting_branch",
+        ) {
+            return;
+        }
+        assert_eq!(
+            authority_method(&super::super::default_policy()),
+            None,
+            "the embedded default has no file-backed source to authenticate"
+        );
+        let (_dir, policy) = load_temp_policy();
+        assert_eq!(
+            authority_method(&policy),
+            Some("store"),
+            "clean environment: operator-controlled provenance is what stood"
+        );
+        // Safety: isolated test process; no sibling test can observe this
+        // process-environment mutation.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            std::env::set_var("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1");
+        }
+        assert_eq!(
+            authority_method(&policy),
+            Some("downgrade"),
+            "an armed downgrade is the admitting branch even over a sound store"
+        );
+        // Safety: same isolated test process.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            std::env::set_var(
+                POLICY_APPROVAL_SHA256_ENV,
+                format!("sha256:{}", "0".repeat(64)),
+            );
+        }
+        assert_eq!(
+            authority_method(&policy),
+            Some("digest"),
+            "the digest branch is evaluated first, so a present variable means it matched"
+        );
     }
 }

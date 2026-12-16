@@ -578,18 +578,22 @@ fn policy_placement_check_inner(
     // particular, a mismatched digest remains a refusal even when that
     // downgrade is armed.
     if let Err(e) = crate::policy::authority::require_native_launch_policy_authority(policy) {
+        let store_guidance = if cfg!(windows) {
+            "an administrator-controlled"
+        } else {
+            "a root-controlled"
+        };
         return PlanCheck {
             id: "policy.placement",
             status: PlanCheckStatus::Warn,
             detail: Some(format!("{e}")),
-            remediation: Some(
-                "move the policy and its extends/include files into a root-controlled \
+            remediation: Some(format!(
+                "move the policy and its extends/include files into {store_guidance} \
                  policy store, or pin the review-time effective hash in \
                  MCP_WRIT_POLICY_APPROVAL_SHA256; \
                  MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1 is the audited legacy \
                  compatibility downgrade — `run` refuses an unproven policy source"
-                    .to_string(),
-            ),
+            )),
         };
     }
     let grants = policy.write_grant_spellings();

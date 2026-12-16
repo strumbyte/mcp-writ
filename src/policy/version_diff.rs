@@ -13,8 +13,11 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use crate::execution::ExecutionTarget;
 use crate::policy::Policy;
-use crate::policy::kdl_loader::load_kdl_policy_document_scanned_rules;
+use crate::policy::kdl_loader::{
+    load_kdl_policy_document_scanned_rules, load_kdl_policy_for_target_scanned_rules,
+};
 
 /// One effective-field difference between the declared-rules load and
 /// the simulated other-rules load.
@@ -98,17 +101,53 @@ impl VersionDiff {
 /// moves — composition without overlaps looks identical either way.
 /// `server` is the same binding selector the caller applied to
 /// `declared` so the simulated policy is compared at the same scope.
+///
+/// Validation is document-level, matching `policy resolve`'s
+/// target-independent inspection contract. Callers reporting on what
+/// one enforcement target can actually compose — `check`'s migration
+/// preview — use [`compute_version_diff_for_target`] instead.
 pub fn compute_version_diff(
     policy_path: &Path,
     env: &str,
     server: Option<&str>,
     declared: &Policy,
 ) -> VersionDiff {
+    compute_version_diff_inner(policy_path, env, server, declared, None)
+}
+
+/// [`compute_version_diff`] validated against one workload target.
+/// `check`'s migration preview uses this form: the preview answers
+/// "can *this* target compose and enforce the document under the other
+/// rules version?", so the simulated load must apply the same
+/// target-aware validation the enforcing load does — a v3 union that
+/// lands an inherited deny beneath an inherited allow is a failed
+/// migration (`simulation_failed`), not a field diff. `policy resolve`
+/// keeps the document-level form because its approval-hash contract
+/// must stay target-independent.
+pub fn compute_version_diff_for_target(
+    policy_path: &Path,
+    env: &str,
+    server: Option<&str>,
+    declared: &Policy,
+    target: &ExecutionTarget,
+) -> VersionDiff {
+    compute_version_diff_inner(policy_path, env, server, declared, Some(target))
+}
+
+fn compute_version_diff_inner(
+    policy_path: &Path,
+    env: &str,
+    server: Option<&str>,
+    declared: &Policy,
+    target: Option<&ExecutionTarget>,
+) -> VersionDiff {
     let declared_version = declared.version;
     let sim_version = if declared_version >= 3 { 2 } else { 3 };
-    match load_kdl_policy_document_scanned_rules(policy_path, env, Some(sim_version))
-        .and_then(|(p, _)| p.bind_to_server(server))
-    {
+    let simulated_load = match target {
+        Some(t) => load_kdl_policy_for_target_scanned_rules(policy_path, env, t, Some(sim_version)),
+        None => load_kdl_policy_document_scanned_rules(policy_path, env, Some(sim_version)),
+    };
+    match simulated_load.and_then(|(p, _)| p.bind_to_server(server)) {
         Ok(simulated) => {
             let a = effective_field_map(declared);
             let b = effective_field_map(&simulated);

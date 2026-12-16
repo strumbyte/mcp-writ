@@ -1044,6 +1044,16 @@ async fn run_image_inner(
     // 4. The typed launch spec the backend translates into its own
     //    argument shape — shares, channel env vars, and the unit-id
     //    record — never a string list assembled by the caller.
+    //
+    //    The policy/runner/report shares carry `pin: None` on purpose:
+    //    they live inside this launch's private tempdir (`create_private_tempdir`,
+    //    owner-only), which did not exist before the launch — a cross-session
+    //    plant is impossible, and a rename-swap inside it requires a
+    //    *concurrent* same-uid process on the host, which is outside the
+    //    containment model (such a process could rewrite the operator's
+    //    policy sources directly). The operator-supplied `--log-dir`
+    //    instead names a pre-existing path a lower-trust principal may
+    //    control, so it is the one share that is pinned and re-verified.
     let policy_mount = if layout.guest_os == TargetOs::Windows {
         // Windows containers take directory binds, so the mount source
         // is the policy's own subdirectory and the guest path is the

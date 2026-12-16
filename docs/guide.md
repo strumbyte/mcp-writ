@@ -460,8 +460,15 @@ variable there, so `false` does not prove the opt-out was unarmed)
 and `server.connected` carries the `allow_replaceable_paths=true`
 token — again native `run` only, since `run-image`'s record comes
 from the guest runner, which strips the opt-out names before
-emitting it, so a missing token does not prove host checks stood —
-while `MCP_WRIT_ALLOW_REPLACEABLE_DRIVERS` has no dedicated
+emitting it, so a missing token does not prove host checks stood.
+The same record's `policy_authority=digest|store|downgrade` token
+names the branch that actually admitted the policy, closing the gap
+the armed-flag alone left: `store` proves operator-controlled
+filesystem provenance was verified (the downgrade was not what
+admitted the launch), `digest` proves the operator-approved effective
+hash matched, and `downgrade` means the armed opt-out is what waived
+provenance verification.
+`MCP_WRIT_ALLOW_REPLACEABLE_DRIVERS` has no dedicated
 report field: its only trace is a caller-managed driver resolving
 where provenance would have refused. `plan`'s `engine.resolve`
 check records the accepted engine's *name* only — it cannot attest
@@ -2141,8 +2148,9 @@ stdout is always safe to consume as the JSON result.
 
 **Version-3 migration preview.** When the bound policy declares
 `version < 3`, `check` replays the same documents under the v3
-composition rules — the same computation `policy resolve
---version-diff` performs — and reports the outcome as `migration`:
+composition rules — the `policy resolve --version-diff` computation,
+but validated against the host's native enforcement target rather than
+stopping at the document level — and reports the outcome as `migration`:
 `{declared_version, candidate_version: 3, status, fields[], reason}`.
 `status` is `unchanged` (no effective field moves — declaring
 `version=3` changes nothing), `fields_differ` (`fields[]` lists each
@@ -2154,8 +2162,13 @@ or the exit code. The preview re-reads and re-loads the documents —
 a file that changes between the two reads can produce a stale diff —
 and its member names differ from `--version-diff`'s JSON (`migration`
 uses `candidate_version`/`status`/`reason`; `version_diff` uses
-`simulated_version`/`simulated_error`) although both render the same
-computation. Migrating is optional — inspect the diff with
+`simulated_version`/`simulated_error`). The validation depth differs
+too: the preview answers whether *this* host's enforcement target can
+compose the document under the candidate rules, so a composition only
+target-aware validation rejects — a unioned inherited deny landing
+beneath an inherited allow — reports `simulation_failed` here while
+the target-independent `--version-diff` still renders it as a field
+diff. Migrating is optional — inspect the diff with
 `policy resolve --version-diff`, then rewrite the file to `policy
 version=3` when the composed result suits you.
 
@@ -3044,7 +3057,12 @@ lifecycle records:
   `env_path_missing=<names>` under an `allow`-list environment
   restriction — comma-separated names (percent-encoded, values never
   recorded) of listed variables the parent environment lacked or whose
-  single-absolute-path value did not exist — plus `session_id`.
+  single-absolute-path value did not exist —
+  `allow_replaceable_paths=true` when the replaceable-ancestry opt-out
+  was armed, `policy_authority=digest|store|downgrade` naming the
+  provenance branch that admitted the policy (host `run` records only —
+  absent for the embedded default policy, which needs no provenance,
+  and never emitted by the in-guest runner) — plus `session_id`.
   Tokens come from the same `observations` the `--report` carries;
   `unknown` states are not listed (they record an observation limit,
   not an accepted weakening). Token-free therefore means only *no

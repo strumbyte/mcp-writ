@@ -454,9 +454,12 @@ pub fn resolve_backend(
 /// guest. Engine-backed backends (`oci`/`kata`/`hyperv`) and the apple
 /// driver run this at the top of `launch`, before the share spelling
 /// reaches the substrate CLI; `windows_sandbox` performs the same check
-/// inside its own launch body. A share with no pin (read-only mounts)
-/// needs no verification — only identities the caller asserted are
-/// checked.
+/// inside its own launch body. A share with no pin needs no
+/// verification — only identities the caller asserted are checked.
+/// Which mounts stay unpinned, and why, is the caller's decision:
+/// `runner` pins only the operator-supplied log directory and leaves
+/// the per-launch private-tempdir shares unpinned (documented at the
+/// `ShareMount` construction there).
 ///
 /// Engine CLIs accept only path spellings — no fd/handle mount
 /// mechanism exists (a `/proc/<pid>/fd/<n>` source is refused by the
