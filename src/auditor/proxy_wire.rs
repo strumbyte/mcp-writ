@@ -318,6 +318,25 @@ pub(crate) async fn read_proxy_frame<R: tokio::io::AsyncBufRead + Unpin>(
         .map_err(framing_err)
 }
 
+/// [`read_proxy_frame`] whose in-progress cursor lives in the caller's
+/// [`crate::framing::FrameReadState`]. When a proxy loop preempts this
+/// read on an abort edge, the bytes of the half-consumed frame survive
+/// the dropped future there, so the abort drain can reconstruct the
+/// frame from prefix + remaining input instead of losing everything the
+/// client wrote before the edge; a re-polled read resumes with its byte
+/// count and recovery budget intact rather than re-initialized. See
+/// [`framing::read_frame_bounded_tracked`] for the completion-path
+/// invariant that keeps the cursor meaningful.
+pub(crate) async fn read_proxy_frame_tracked<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+    state: &mut crate::framing::FrameReadState,
+) -> Result<Option<BoundedFrame>, AuditorError> {
+    framing::read_frame_bounded_tracked(reader, max_bytes, state)
+        .await
+        .map_err(framing_err)
+}
+
 /// The client-facing message for a frame refused on size. The
 /// `frame-too-large` suffix is the stable reason code the audit record
 /// carries, so diagnostics and the wire error stay searchable together.

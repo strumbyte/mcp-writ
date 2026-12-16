@@ -1601,3 +1601,121 @@ fn scoped_exemption_covers_only_the_registered_path() {
     );
     let _ = fs::remove_dir_all(&root);
 }
+
+/// The replacement-chain walk validates objects that exist: a missing
+/// component must surface as `NotFound`, never as a skipped check. The
+/// leaf itself is the discriminating case — before the propagation fix
+/// its absence was swallowed and the walk continued into the ancestors,
+/// so the error kind was whatever the user-owned fixture ancestry
+/// produced (`PermissionDenied`) instead of the true cause.
+#[cfg(unix)]
+#[test]
+fn root_controlled_chain_propagates_notfound() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("no-such-component");
+    let err = require_root_controlled_chain(&missing, &missing)
+        .expect_err("a missing chain component must refuse validation");
+    assert_eq!(
+        err.kind(),
+        io::ErrorKind::NotFound,
+        "the missing component itself must be the error, not a later ancestor check: {err}"
+    );
+}
+/// The pre-read containment proof: the handle's real path is compared
+/// before a single byte is consumed, so a mismatch refuses the read
+/// outright — and a match reads through the same handle the comparison
+/// ran on, which is what closes the validate-then-open substitution
+/// window for confined schema resolution.
+#[test]
+fn read_text_bounded_follow_links_expecting_enforces_before_reading() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("schema.json");
+    fs::write(&target, br#"{"type":"object"}"#).unwrap();
+    let canonical = target.canonicalize().unwrap();
+
+    let (content, real, _identity) =
+        read_text_bounded_follow_links_expecting(&target, 4096, &canonical)
+            .expect("the handle's own real path must accept");
+    assert!(content.contains("object"));
+    assert_eq!(real, canonical);
+
+    // A mismatched expectation is exactly the retargeted-open shape:
+    // the object the handle names is not the object containment
+    // validated, so not one byte of it may be consumed.
+    let elsewhere = dir.path().join("elsewhere.json");
+    fs::write(&elsewhere, b"{}").unwrap();
+    let wrong = elsewhere.canonicalize().unwrap();
+    let err = read_text_bounded_follow_links_expecting(&target, 4096, &wrong)
+        .expect_err("a real path other than the validated one must refuse before reading");
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+
+    // The ordering proof needs a read that *would* fail on its own:
+    // undecodable bytes surface their decode error when the expectation
+    // matches — the read genuinely happens — while the same file with a
+    // mismatched expectation still returns PermissionDenied, so the
+    // containment refusal provably precedes the first byte consumed.
+    let undecodable = dir.path().join("undecodable.json");
+    fs::write(&undecodable, [0xff, 0xfe, 0xfd, 0xfa]).unwrap();
+    let undecodable_canonical = undecodable.canonicalize().unwrap();
+    let err = read_text_bounded_follow_links_expecting(&undecodable, 4096, &undecodable_canonical)
+        .expect_err("invalid UTF-8 must fail the read when the expectation matches");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+    let err = read_text_bounded_follow_links_expecting(&undecodable, 4096, &wrong)
+        .expect_err("a mismatched expectation must refuse even an unreadable file");
+    assert_eq!(
+        err.kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "the containment refusal must precede the read that would have failed: {err}"
+    );
+}
+
+// ---- finding D: user-controlled filesystem detection (Linux) ----
+
+#[cfg(target_os = "linux")]
+fn fuse_mountinfo() -> &'static str {
+    // A realistic table: root ext4, a root-served fuseblk ntfs-3g drive,
+    // a user sshfs mount, and a user plain fuse mount with an escaped
+    // space in its mountpoint.
+    "20 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw,errors=remount-ro\n\
+     30 20 0:30 / /mnt/data rw,relatime shared:1 - fuseblk /dev/sdb1 rw,user_id=0,group_id=0,allow_other\n\
+     31 20 0:31 / /home/u/sshfs rw,nosuid,nodev,relatime - fuse.sshfs /home/u/sshfs rw,user_id=1000,group_id=1000\n\
+     32 20 0:32 / /home/u/my\\040mnt rw,nosuid,nodev,relatime - fuse /dev/fuse rw,user_id=1000,group_id=1000\n"
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn user_controlled_fs_detects_user_fuse() {
+    use super::canonical_on_user_controlled_fs;
+    let table = fuse_mountinfo();
+    assert!(canonical_on_user_controlled_fs(
+        b"/home/u/sshfs/proj/script.sh",
+        table
+    ));
+    assert!(canonical_on_user_controlled_fs(b"/home/u/my mnt/x", table));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn user_controlled_fs_passes_kernel_and_root_served() {
+    use super::canonical_on_user_controlled_fs;
+    let table = fuse_mountinfo();
+    assert!(!canonical_on_user_controlled_fs(b"/usr/bin/env", table));
+    assert!(!canonical_on_user_controlled_fs(b"/mnt/data/file", table));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn user_controlled_fs_missing_user_id_fails_closed() {
+    use super::canonical_on_user_controlled_fs;
+    let table = "40 20 0:40 / /f rw - fuse /dev/fuse rw\n";
+    assert!(canonical_on_user_controlled_fs(b"/f/x", table));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn user_controlled_fs_component_prefix_not_string_prefix() {
+    use super::canonical_on_user_controlled_fs;
+    // /home/u/sshfs2 must NOT match the /home/u/sshfs mountpoint.
+    let table = fuse_mountinfo();
+    assert!(!canonical_on_user_controlled_fs(b"/home/u/sshfs2/x", table));
+}

@@ -623,15 +623,19 @@ mod imp {
                     Some(&mut verified),
                 )
                 .map_err(|e| format!("supply chain verification failed: {e}"))?;
-                crate::verifier::hash::reverify_immediately_before_spawn(
+                crate::verifier::hash::reverify_immediately_before_spawn_for_workload(
                     &command_argv,
                     &resolved_exe,
                     &policy.hash_entries,
                     &audit_logger,
                     // No mount handoff on this route — the entrypoint's
-                    // trusted-source gate stays required.
+                    // trusted-source gate stays required. It is judged
+                    // against the workload uid the child will exec as —
+                    // a demoted launch is exactly as confined as its
+                    // invoking user, not as the root verifier.
                     false,
                     Some(&mut verified),
+                    workload_uid,
                 )
                 .map_err(|e| format!("supply chain verification failed at spawn: {e}"))
             };

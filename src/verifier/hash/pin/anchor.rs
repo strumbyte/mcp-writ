@@ -16,6 +16,26 @@ use std::path::Path;
 /// mandatory path locking, so the held fd anchors
 /// [`same_open_object`]'s final identity re-check.
 pub(crate) fn open_pinned(path: &Path) -> io::Result<std::fs::File> {
+    // A pin is only as strong as the filesystem serving it: on a
+    // user-controlled (FUSE) mount the server authors the inode
+    // identity, the ownership the spawn gates read, and the bytes
+    // every open returns — so the held fd proves nothing about what
+    // the loader or interpreter later re-opens. Refuse the pin rather
+    // than anchor a verification whose comparison is server-rewritable.
+    #[cfg(target_os = "linux")]
+    if let Ok(canonical) = std::fs::canonicalize(path)
+        && crate::fspriv::path_on_user_controlled_fs(&canonical)?
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to pin '{}': a user-controlled filesystem (FUSE) authors the \
+                 identity and bytes verification would compare — move the target onto a \
+                 kernel-enforced filesystem",
+                path.display()
+            ),
+        ));
+    }
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(windows)]
