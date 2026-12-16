@@ -2059,7 +2059,19 @@ mcp-writ check --policy policy.kdl --server svc-b
 
 # Keep stdout clean for piping: write the JSON result to a file
 mcp-writ check --policy policy.kdl --report check-report.json
+
+# Explicitly permit args_schema @file references outside the root policy directory
+mcp-writ check --policy policy.kdl --allow-external-schema
 ```
+
+By default `check` confines `args_schema="@file"` reads to the root
+policy document's directory: the reference must be relative, must not
+use `..`, and its canonical target must remain inside that directory
+(including when the reference comes from an `include`d file or a
+`when` block). This keeps inspection of an untrusted policy tree from
+becoming a confused-deputy read of unrelated host files.
+`--allow-external-schema` is the deliberate opt-in for a controlled
+deployment that shares schema files elsewhere.
 
 **What gets re-verified:** every `binary-hash`, `entrypoint-hash`,
 `lockfile-hash`, `docker-manifest-hash`, and `tools-list-hash` pin in
@@ -2214,7 +2226,16 @@ mcp-writ policy resolve --policy policy.kdl --server svc-b
 
 # Show which effective fields move between v2 and v3 composition rules
 mcp-writ policy resolve --policy policy.kdl --version-diff
+
+# Explicitly permit args_schema @file references outside the root policy directory
+mcp-writ policy resolve --policy policy.kdl --allow-external-schema
 ```
+
+Like `check`, `policy resolve` confines `args_schema="@file"` reads to
+the root policy document's directory unless `--allow-external-schema`
+is present. Relative references still resolve beside the file that
+writes them, but absolute spellings, `..`, and canonical targets outside
+the root directory are refused in the default inspection mode.
 
 `--format kdl` (the default) writes only the composed document to
 stdout — the same serialization `to_kdl` produces — so the output can
@@ -3732,20 +3753,16 @@ regenerate when the package or interpreter is updated —
 pins in CI.
 
 On native Unix the pinned script launches through its real path, so the
-launch is gated on that path being a trusted source
-(`fspriv::require_trusted_source_file`): the script must be a regular
-file owned by root or the effective user with no group/other write, and
-every ancestor directory — on both the spelled and the canonical path —
-must refuse replacement or write by a lower-trust principal (no foreign
-owner, no non-sticky group/world-writable directory). A launch that
-cannot prove this fails closed: a foreign-owned file or ancestor, or a
-group/world-writable directory without the sticky bit (a group-shared
-checkout, a world-writable install), is refused outright. A location
-the current user owns and can write qualifies on the same contract —
-a script under user- or root-controlled ancestors, including a sticky
-shared one such as `/tmp`, needs no opt-out —
+launch must prove that no admitted workload can replace that path. User
+ownership is not sufficient: admitted workloads normally run under the
+launcher's uid, which puts every user-owned file inside their control
+domain. The script must be a regular file whose leaf and every component
+of both the spelled and canonical replacement chains is root-controlled,
+and the launcher itself must not be uid 0 — a root workload could replace
+even root-owned files. A launch that cannot prove this fails closed.
+Keep natively pinned scripts in a root-controlled store;
 `MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1` is the explicit, audited opt-out
-for intentionally shared trees. The namespaced
+for intentionally shared trees. The Linux namespaced
 route is the one exception: init bind-mounts the re-verified bytes over
 the path inside the namespace, so the interpreter opens an object the
 host side can no longer swap. On Windows the share-mode pin held for the

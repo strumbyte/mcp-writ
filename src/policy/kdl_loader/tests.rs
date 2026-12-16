@@ -2055,3 +2055,152 @@ fn test_arguments_opaque_non_string_entry_rejected() {
     let err = parse_kdl_policy(kdl).unwrap_err();
     assert!(err.to_string().contains("must be a string"), "got: {err}");
 }
+
+fn write_schema(schema: &std::path::Path) {
+    std::fs::write(schema, "{\"type\":\"object\"}\n").unwrap();
+}
+
+fn write_policy_with_schema_ref(root: &std::path::Path, schema_ref: &str) -> std::path::PathBuf {
+    let policy_path = root.join("policy.kdl");
+    std::fs::write(
+        &policy_path,
+        format!(
+            "policy version=2\nserver \"svc\" {{\n    tool \"read\" args_schema=\"{schema_ref}\"\n}}\n"
+        ),
+    )
+    .unwrap();
+    policy_path
+}
+
+fn load_document_with_schema_access(
+    path: &std::path::Path,
+    access: crate::policy::SchemaFileAccess,
+) -> Result<(crate::policy::Policy, LoadDiagnostics), PolicyError> {
+    load_kdl_policy_document_scanned_rules_with_schema_access(path, "", None, access)
+}
+
+#[test]
+fn confined_schema_load_accepts_a_schema_inside_the_root_policy_directory() {
+    let dir = crate::testutil::real_tempdir().unwrap();
+    write_schema(&dir.path().join("schema.json"));
+    let policy_path = write_policy_with_schema_ref(dir.path(), "@schema.json");
+    let (policy, _diagnostics) =
+        load_document_with_schema_access(&policy_path, crate::policy::SchemaFileAccess::Confined)
+            .unwrap();
+    assert_eq!(
+        policy.tools[0].args_schema.as_deref(),
+        Some("{\"type\":\"object\"}\n")
+    );
+}
+
+#[test]
+fn confined_schema_load_rejects_parent_traversal() {
+    let base = crate::testutil::real_tempdir().unwrap();
+    let root = base.path().join("policy-root");
+    let outside = base.path().join("outside");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    write_schema(&outside.join("schema.json"));
+    let policy_path = write_policy_with_schema_ref(&root, "@../outside/schema.json");
+    let err =
+        load_document_with_schema_access(&policy_path, crate::policy::SchemaFileAccess::Confined)
+            .unwrap_err();
+    assert!(err.to_string().contains("uses '..'"), "{err}");
+}
+
+#[test]
+fn confined_schema_load_rejects_an_absolute_reference() {
+    let base = crate::testutil::real_tempdir().unwrap();
+    let root = base.path().join("policy-root");
+    let outside = base.path().join("outside");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let schema = outside.join("schema.json");
+    write_schema(&schema);
+    let escaped = schema.display().to_string().replace('\\', "\\\\");
+    let policy_path = write_policy_with_schema_ref(&root, &format!("@{escaped}"));
+    let err =
+        load_document_with_schema_access(&policy_path, crate::policy::SchemaFileAccess::Confined)
+            .unwrap_err();
+    assert!(
+        err.to_string().contains("absolute schema file reference"),
+        "{err}"
+    );
+}
+
+/// External references remain available, but only when the caller makes
+/// the inspection-time opt-in explicit.
+#[test]
+fn external_schema_access_still_loads_outside_the_root_policy_directory() {
+    let base = crate::testutil::real_tempdir().unwrap();
+    let root = base.path().join("policy-root");
+    let outside = base.path().join("outside");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    write_schema(&outside.join("schema.json"));
+    let policy_path = write_policy_with_schema_ref(&root, "@../outside/schema.json");
+    let (policy, _diagnostics) = load_document_with_schema_access(
+        &policy_path,
+        crate::policy::SchemaFileAccess::AllowExternal,
+    )
+    .unwrap();
+    assert_eq!(
+        policy.tools[0].args_schema.as_deref(),
+        Some("{\"type\":\"object\"}\n")
+    );
+}
+
+/// An included file outside the root does not become a fresh schema
+/// trust root: confinement is anchored at the root policy document.
+#[test]
+fn confined_schema_load_applies_the_root_boundary_through_include() {
+    let base = crate::testutil::real_tempdir().unwrap();
+    let root = base.path().join("policy-root");
+    let outside = base.path().join("outside");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    write_schema(&outside.join("schema.json"));
+    std::fs::write(
+        outside.join("child.kdl"),
+        "policy version=2\nserver \"svc\" {\n    tool \"read\" args_schema=\"@schema.json\"\n}\n",
+    )
+    .unwrap();
+    let policy_path = root.join("policy.kdl");
+    std::fs::write(
+        &policy_path,
+        "policy version=2\ninclude \"../outside/child.kdl\"\n",
+    )
+    .unwrap();
+    let err =
+        load_document_with_schema_access(&policy_path, crate::policy::SchemaFileAccess::Confined)
+            .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("outside the root policy directory"),
+        "{err}"
+    );
+}
+
+/// A symlink spelled inside the root but canonicalizing outside it is
+/// an escape even though its lexical reference contains no `..`.
+#[cfg(unix)]
+#[test]
+fn confined_schema_load_rejects_a_symlink_escaping_the_root() {
+    let base = crate::testutil::real_tempdir().unwrap();
+    let root = base.path().join("policy-root");
+    let outside = base.path().join("outside");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let target = outside.join("schema.json");
+    write_schema(&target);
+    std::os::unix::fs::symlink(&target, root.join("link.json")).unwrap();
+    let policy_path = write_policy_with_schema_ref(&root, "@link.json");
+    let err =
+        load_document_with_schema_access(&policy_path, crate::policy::SchemaFileAccess::Confined)
+            .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("outside the root policy directory"),
+        "{err}"
+    );
+}

@@ -10,14 +10,22 @@ use tokio::time::{Duration, timeout};
 use crate::common;
 use crate::support::*;
 
-/// `run --max-frame-bytes 1048576` — the fixture's `big_*` modes pad to
-/// ~2 MiB, comfortably over this cap and comfortably under the 10 MiB
-/// default.
-const SMALL_CAP: &[&str] = &["--max-frame-bytes", "1048576"];
+/// `run --max-frame-bytes 2080768` (2 MiB − 16 KiB) — the fixture's
+/// `big_*` modes pad to ~2 MiB, so their frames cross this cap with an
+/// overshoot of roughly 16 KiB. The overshoot matters because oversized
+/// recovery is bounded: the terminating newline must arrive within 64
+/// KiB past the cap (and promptly) or the read is a fatal framing error
+/// that ends the session — the continuation tests below exercise the
+/// recoverable shape, while `oversized_frame_beyond_recovery_budget_…`
+/// exercises the fatal one. Under the 10 MiB default the same frames
+/// forward untouched.
+const SMALL_CAP: &[&str] = &["--max-frame-bytes", "2080768"];
 
-/// Padding that keeps a request frame just over the 1 MiB test cap.
+/// Padding that keeps a client-written request frame in the same
+/// geometry as the fixture's `big_*` modes: over the test cap, with
+/// its newline inside the bounded recovery allowance.
 fn pad() -> String {
-    "x".repeat(1_500_000)
+    "x".repeat(2 * 1024 * 1024)
 }
 
 /// Child EOF can arrive while the final response is still backpressured
@@ -224,6 +232,62 @@ async fn oversized_response_with_unprovable_tail_id_aborts_the_session() {
             .any(|l| l.contains("dir=s2c") && l.contains("frame-too-large")),
         "s2c frame-too-large denial must be audited:\n{audit}"
     );
+}
+
+/// The same ~2 MiB response against a 1 MiB cap can never
+/// resynchronize: its newline lands a full MiB past the cap, far
+/// outside the 64 KiB bounded recovery allowance, so the read is a
+/// fatal framing error rather than attacker-controlled work continuing
+/// indefinitely — the session fails closed instead of answering.
+#[tokio::test]
+async fn oversized_frame_beyond_recovery_budget_aborts_the_session() {
+    let dir = make_test_dir("oversize_fatal");
+    let policy = write_policy(dir.path(), WIRE_POLICY);
+    let audit_log = common::next_audit_log_path();
+    let mut child = spawn_guard_with_args(
+        &policy,
+        false,
+        &["--max-frame-bytes", "1048576"],
+        common::scripted_stdio_argv("big_reply"),
+        &audit_log,
+    );
+    let mut stdin = child.stdin.take().expect("stdin");
+    let stdout = child.stdout.take().expect("stdout");
+    let mut guard = ChildGuard(child);
+    let mut reader = BufReader::new(stdout).lines();
+    handshake_2025(&mut stdin, &mut reader).await;
+
+    stdin
+        .write_all(format!("{}\n", call("read_file", 46)).as_bytes())
+        .await
+        .expect("write request");
+    stdin.flush().await.expect("flush");
+    // No answer may arrive for the call: the recovery scan burns its
+    // byte allowance long before the newline and the session ends —
+    // stdout EOFs and the launch fails.
+    let reached_eof = timeout(Duration::from_secs(TIMEOUT_SECS), async {
+        loop {
+            match reader.next_line().await {
+                Ok(Some(line)) if line.starts_with("{\"jsonrpc\"") => {
+                    panic!("no response may follow a fatal oversize frame: {line}")
+                }
+                Ok(Some(_)) => continue,
+                Ok(None) => return true,
+                Err(e) => panic!("the stdout read must not error: {e}"),
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        reached_eof,
+        "an unrecoverable oversized frame must end the session"
+    );
+    let status = timeout(Duration::from_secs(TIMEOUT_SECS), guard.0.wait())
+        .await
+        .expect("guard must exit")
+        .expect("wait");
+    assert!(!status.success(), "the aborted launch must fail: {status}");
 }
 
 /// The same ~2 MiB response under the default 10 MiB cap forwards
@@ -516,7 +580,9 @@ async fn oversized_client_listing_errors_and_continues() {
     let mut child = spawn_guard_with_args(
         &policy,
         false,
-        &["--max-frame-bytes", "1048576", "--fail-on", "none"],
+        // SMALL_CAP's value inline — the extra `--fail-on` argument
+        // keeps this from sharing the constant's two-element shape.
+        &["--max-frame-bytes", "2080768", "--fail-on", "none"],
         common::scripted_stdio_argv("big_list"),
         &audit_log,
     );
@@ -651,11 +717,13 @@ async fn oversized_request_with_unrecovered_id_errors_null() {
     let mut reader = BufReader::new(stdout).lines();
     handshake_2025(&mut stdin, &mut reader).await;
 
-    // `id` ~1.4 MiB from the head and ~600 KiB from the tail — outside
-    // both 8 KiB recovery windows; `method` sits in the head.
+    // `id` ~1.5 MiB from the head and ~600 KiB from the tail — outside
+    // both 8 KiB recovery windows; `method` sits in the head. The total
+    // lands in SMALL_CAP's geometry: over the cap with the terminating
+    // newline inside the bounded recovery allowance.
     let big_req = format!(
         r#"{{"jsonrpc":"2.0","method":"tools/call","params":{{"name":"read_file","pad":"{}"}},"id":71,"z":"{}"}}"#,
-        "x".repeat(1_400_000),
+        "x".repeat(1_500_000),
         "y".repeat(600_000),
     );
     let err = send_and_recv(&mut stdin, &mut reader, &big_req).await;

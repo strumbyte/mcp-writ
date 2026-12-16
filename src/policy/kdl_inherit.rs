@@ -3,10 +3,12 @@ use std::path::{Path, PathBuf};
 
 use kdl::KdlDocument;
 
-use super::Policy;
-use super::kdl_parse::{parse_kdl_policy_with_profiles, parse_profiles, parse_version};
+use super::kdl_parse::{
+    SchemaFileScope, parse_kdl_policy_with_profiles, parse_profiles, parse_version,
+};
 use super::merge::PolicyLayer;
 use super::provenance::{LoadDiagnostics, Provenance};
+use super::{Policy, SchemaFileAccess};
 use crate::error::PolicyError;
 
 use super::{MAX_POLICY_FILE_BYTES, MAX_SUPPORTED_VERSION, MIN_SUPPORTED_VERSION};
@@ -42,6 +44,35 @@ struct LoadCx<'a> {
     /// simulates the same documents under another rules version. `None`
     /// means each document merges under its own declared version.
     rules: Option<u32>,
+    /// The boundary every `@file` args-schema read in this load must
+    /// satisfy. The root is fixed once from the root policy document;
+    /// inherited files receive the same scope rather than a fresh trust
+    /// domain of their own.
+    schema_scope: SchemaFileScope<'a>,
+}
+
+/// Canonical directory that confines one load's `@file` args-schema
+/// references. The root is the directory containing the *spelled* root
+/// policy document (itself canonicalized as a directory), so selecting a
+/// symlinked policy file does not move the inspection boundary to the
+/// link target's tree.
+fn schema_root_dir(path: &Path) -> Result<PathBuf, PolicyError> {
+    let spelled = crate::fsoverlap::absolutize_verbatim(path);
+    let parent = spelled.parent().ok_or_else(|| {
+        PolicyError::Validation(format!(
+            "root policy path '{}' has no containing directory",
+            path.display()
+        ))
+    })?;
+    std::fs::canonicalize(parent).map_err(|e| {
+        PolicyError::FileRead(std::io::Error::new(
+            e.kind(),
+            format!(
+                "failed to resolve root policy directory '{}': {e}",
+                parent.display()
+            ),
+        ))
+    })
 }
 
 /// Internal recursive loader that handles extends, include, and when directives
@@ -54,7 +85,7 @@ pub(crate) fn load_kdl_policy_internal(
     visited: &mut HashSet<PathBuf>,
     env: &str,
 ) -> Result<(Policy, LoadDiagnostics), PolicyError> {
-    load_kdl_policy_internal_rules(path, visited, env, None)
+    load_kdl_policy_internal_rules(path, visited, env, None, SchemaFileAccess::AllowExternal)
 }
 
 /// Same load as [`load_kdl_policy_internal`], but every merge runs
@@ -67,7 +98,10 @@ pub(crate) fn load_kdl_policy_internal_rules(
     visited: &mut HashSet<PathBuf>,
     env: &str,
     rules: Option<u32>,
+    schema_access: SchemaFileAccess,
 ) -> Result<(Policy, LoadDiagnostics), PolicyError> {
+    let schema_root = schema_root_dir(path)?;
+    let schema_scope = SchemaFileScope::new(&schema_root, schema_access);
     let mut profiles = HashMap::new();
     let mut profile_files = HashMap::new();
     let mut budget = InheritBudget::default();
@@ -81,6 +115,7 @@ pub(crate) fn load_kdl_policy_internal_rules(
             prov: &mut prov,
             profile_files: &mut profile_files,
             rules,
+            schema_scope,
         };
         load_kdl_policy_recursive_with_decl(path, visited, env, &mut cx, &mut budget, 0)?
     };
@@ -303,6 +338,7 @@ fn load_kdl_policy_subtree(
         content,
         cx.profiles,
         Some(base_dir),
+        cx.schema_scope,
         &mut schema_sources,
         cx.rules,
     )?;
@@ -376,6 +412,7 @@ fn load_kdl_policy_subtree(
         env,
         cx.profiles,
         Some(base_dir),
+        cx.schema_scope,
         path,
         content,
         &mut pending,

@@ -6,7 +6,9 @@
 //! loops use [`read_frame_bounded`] instead — same contract plus a
 //! recoverable oversize outcome, so a frame that exceeds the configured
 //! cap fails *that* request while the framing boundary survives and the
-//! session continues on the next line.
+//! session continues on the next line. Recovery itself is bounded in
+//! both bytes and time: a newline-free stream cannot keep the trusted
+//! proxy draining forever.
 
 use std::collections::VecDeque;
 
@@ -25,6 +27,19 @@ pub const DEFAULT_MAX_FRAME_BYTES: usize = 10 * 1024 * 1024;
 /// SDK serializes `id` last), so two bounded windows recover it without
 /// holding the refused frame in memory.
 const OVERSIZE_WINDOW_BYTES: usize = 8 * 1024;
+
+/// Additional frame bytes the proxy scans while looking for the newline
+/// that lets it resynchronize after an oversized frame. The allowance is
+/// measured after the configured frame cap, not as another frame-size
+/// cap: once it is exhausted the read is a fatal framing error rather
+/// than attacker-controlled work continuing indefinitely.
+pub const OVERSIZE_RECOVERY_BYTES: usize = 64 * 1024;
+
+/// Maximum time the proxy waits for an oversized frame's terminating
+/// newline after the frame first crosses its configured cap. Continuous
+/// output reaches [`OVERSIZE_RECOVERY_BYTES`] deterministically; a peer
+/// that trickles bytes or stalls mid-drain hits this deadline instead.
+pub const OVERSIZE_RECOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Bytes kept from both ends of a frame that exceeded the configured
 /// cap — the payload itself is dropped byte at a time, not buffered.
@@ -112,52 +127,176 @@ fn lossy_string_from_owned(bytes: Vec<u8>) -> String {
 /// - `Ok(Some(BoundedFrame::Line))` for a frame within `max_bytes` —
 ///   the trailing newline and a `\r` are stripped.
 /// - `Ok(Some(BoundedFrame::Oversize))` when the frame exceeds
-///   `max_bytes`: the whole frame is still consumed through its
-///   terminating newline (bounded memory — only the head/tail windows
-///   are kept) so the next call starts at the following frame.  EOF
-///   without a newline also returns `Oversize` once `max_bytes` was
-///   crossed, with `terminated: false`.
-/// - `Err` on underlying I/O failure only.
+///   `max_bytes` and its terminating newline arrives inside the
+///   bounded recovery budget: the whole frame is consumed through that
+///   newline (bounded memory — only the head/tail windows are kept) so
+///   the next call starts at the following frame. EOF without a newline
+///   also returns `Oversize` when it arrives inside the same budget,
+///   with `terminated: false`.
+/// - `Err` on underlying I/O failure, or when an oversized frame's
+///   newline does not arrive within [`OVERSIZE_RECOVERY_BYTES`] after
+///   the configured cap or [`OVERSIZE_RECOVERY_TIMEOUT`] after the
+///   cap is first crossed. That error is fatal to the session: the
+///   reader may be left mid-frame and must not be reused.
 ///
 /// Newline-free input is accumulated until the limit is crossed, after
-/// which the same oversize drain applies — memory stays bounded
-/// regardless of whether a newline ever arrives.
+/// which the bounded oversize drain applies — memory, CPU, drained
+/// bytes, and elapsed time all stay bounded regardless of whether a
+/// newline ever arrives.
 pub async fn read_frame_bounded<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     max_bytes: usize,
 ) -> Result<Option<BoundedFrame>, FramingError> {
-    let mut acc: Vec<u8> = Vec::new();
-    let mut tail: VecDeque<u8> = VecDeque::new();
-    // One byte of context past the head window: without it a literal
-    // scanned to the head's edge can only be proven a prefix.
-    let mut head_next: Option<u8> = None;
-    let mut total: usize = 0;
-    let mut oversize = false;
+    let mut state = FrameReadState::default();
+    read_frame_bounded_tracked(reader, max_bytes, &mut state).await
+}
+
+/// Caller-owned progress of a tracked frame read. A plain byte buffer
+/// cannot express what a cancelled read knew: the byte count beyond the
+/// head window, the oversize flip, and the recovery deadline all decide
+/// how the next byte is treated, so a resume that re-created them as
+/// local initializers would read the rest of the frame under different
+/// rules than an uninterrupted read — a frame cancelled mid-drain would
+/// come back with a fresh recovery budget and no memory of having
+/// crossed the cap. The whole cursor lives here instead, and every
+/// completion path resets it, so a caller observes exactly two states:
+/// untouched/finished (no in-progress frame) or cancelled mid-frame
+/// ([`Self::accumulated`] carries the consumed prefix). A proxy that
+/// preempts the read on an abort edge hands that prefix to its drain so
+/// the in-flight frame is reconstructed from prefix + remaining input
+/// rather than silently lost; a proxy that re-polls the same read after
+/// a spurious wakeup gets the uninterrupted read's result because
+/// nothing was re-initialized.
+#[derive(Default)]
+pub struct FrameReadState {
+    accumulated: Vec<u8>,
+    tail: VecDeque<u8>,
+    head_next: Option<u8>,
+    total: usize,
+    oversize: bool,
+    drain_deadline: Option<tokio::time::Instant>,
+}
+
+impl FrameReadState {
+    /// Bytes of the in-progress frame already consumed from the wire.
+    /// Empty unless the last read was cancelled mid-frame — completion
+    /// paths consume or finalize the buffer before returning. After the
+    /// oversize flip only the head window is retained (the middle bytes
+    /// are gone by design), so the prefix can be shorter than the true
+    /// consumed count; frame boundaries still realign because newline
+    /// positions do not depend on the dropped middle.
+    pub fn accumulated(&self) -> &[u8] {
+        &self.accumulated
+    }
+
+    /// Back to the no-frame-in-progress state. Completion paths do this
+    /// on their way out; callers never need to.
+    fn reset(&mut self) {
+        self.accumulated = Vec::new();
+        self.tail = VecDeque::new();
+        self.head_next = None;
+        self.total = 0;
+        self.oversize = false;
+        self.drain_deadline = None;
+    }
+}
+
+/// [`read_frame_bounded`] whose in-progress cursor lives in the
+/// caller's `state` instead of inside the future — see
+/// [`FrameReadState`] for the cancellation and resume contract.
+pub async fn read_frame_bounded_tracked<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+    state: &mut FrameReadState,
+) -> Result<Option<BoundedFrame>, FramingError> {
+    read_frame_bounded_with_recovery(
+        reader,
+        max_bytes,
+        OVERSIZE_RECOVERY_BYTES,
+        OVERSIZE_RECOVERY_TIMEOUT,
+        state,
+    )
+    .await
+}
+
+/// [`read_frame_bounded`] with explicit recovery budgets. Tests use
+/// small values; production callers use the public constants so every
+/// proxy direction applies the same ceiling.
+async fn read_frame_bounded_with_recovery<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+    recovery_bytes: usize,
+    recovery_time: std::time::Duration,
+    state: &mut FrameReadState,
+) -> Result<Option<BoundedFrame>, FramingError> {
+    let FrameReadState {
+        accumulated: acc,
+        tail,
+        head_next,
+        total,
+        oversize,
+        drain_deadline,
+    } = state;
+    let recovery_limit = max_bytes.saturating_add(recovery_bytes);
     loop {
-        let available = reader.fill_buf().await?;
+        let available = match *drain_deadline {
+            // Once the frame is already oversized, waiting for more of
+            // it is recovery work rather than protocol progress. The
+            // deadline makes a trickled or stalled newline-free drain as
+            // bounded as the byte ceiling makes a continuously streaming
+            // one. Dropping the partially consumed frame is correct here:
+            // this timeout is a fatal framing error and the session ends.
+            Some(deadline) => match tokio::time::timeout_at(deadline, reader.fill_buf()).await {
+                Ok(result) => result?,
+                Err(_) => {
+                    return Err(FramingError::TooLarge {
+                        bytes: *total,
+                        limit: max_bytes,
+                    });
+                }
+            },
+            None => reader.fill_buf().await?,
+        };
         if available.is_empty() {
-            if oversize {
-                return Ok(Some(BoundedFrame::Oversize(OversizeFrame {
-                    head: acc,
-                    tail: tail.into(),
-                    head_next,
-                    bytes: total,
+            if *oversize {
+                let frame = BoundedFrame::Oversize(OversizeFrame {
+                    head: std::mem::take(acc),
+                    tail: std::mem::take(tail).into(),
+                    head_next: head_next.take(),
+                    bytes: *total,
                     terminated: false,
-                })));
+                });
+                state.reset();
+                return Ok(Some(frame));
             }
             if acc.is_empty() {
                 return Ok(None);
             }
-            let line = lossy_string_from_owned(acc);
+            let line = lossy_string_from_owned(std::mem::take(acc));
+            state.reset();
             return Ok(Some(BoundedFrame::Line(line)));
         }
 
         let nl = available.iter().position(|&b| b == b'\n');
         let seg_end = nl.unwrap_or(available.len());
         let seg = &available[..seg_end];
+        let projected_total = (*total).saturating_add(seg_end);
 
-        if !oversize && total + seg_end > max_bytes {
-            oversize = true;
+        // The recovery allowance is a hard ceiling even when the newline
+        // is already present in this buffer: a peer cannot put the
+        // terminator arbitrarily far into one large chunk and make the
+        // trusted side scan an unbounded rejected frame. The error is
+        // fatal, so not consuming the remainder is intentional.
+        if projected_total > recovery_limit {
+            return Err(FramingError::TooLarge {
+                bytes: projected_total,
+                limit: max_bytes,
+            });
+        }
+
+        if !*oversize && projected_total > max_bytes {
+            *oversize = true;
+            *drain_deadline = Some(tokio::time::Instant::now() + recovery_time);
             // `acc` holds every byte of the frame so far: the head is
             // its first window, and the tail seeds from its last one —
             // bytes seen before the flip still belong to the frame's
@@ -170,11 +309,11 @@ pub async fn read_frame_bounded<R: AsyncBufRead + Unpin>(
             // When `acc` already overflows the head window, the first
             // truncated byte is the lookahead past the head's edge.
             if acc.len() > OVERSIZE_WINDOW_BYTES {
-                head_next = Some(acc[OVERSIZE_WINDOW_BYTES]);
+                *head_next = Some(acc[OVERSIZE_WINDOW_BYTES]);
             }
             acc.truncate(OVERSIZE_WINDOW_BYTES);
         }
-        if oversize {
+        if *oversize {
             // Head keeps the frame's first OVERSIZE_WINDOW_BYTES — the
             // first segment may itself cross the cap, so `acc` can
             // still have room to fill. Tail tracks the last window; a
@@ -184,7 +323,7 @@ pub async fn read_frame_bounded<R: AsyncBufRead + Unpin>(
             // The first byte a full head cannot take is the lookahead
             // for literals scanned to the window boundary.
             if head_next.is_none() && seg.len() > head_room {
-                head_next = Some(seg[head_room]);
+                *head_next = Some(seg[head_room]);
             }
             tail.extend(seg.iter().copied());
             while tail.len() > OVERSIZE_WINDOW_BYTES {
@@ -193,24 +332,28 @@ pub async fn read_frame_bounded<R: AsyncBufRead + Unpin>(
         } else {
             acc.extend_from_slice(seg);
         }
-        total += seg_end;
+        *total = projected_total;
         reader.consume(seg_end);
 
         if nl.is_some() {
             reader.consume(1);
-            if oversize {
-                return Ok(Some(BoundedFrame::Oversize(OversizeFrame {
-                    head: acc,
-                    tail: tail.into(),
-                    head_next,
-                    bytes: total,
+            if *oversize {
+                let frame = BoundedFrame::Oversize(OversizeFrame {
+                    head: std::mem::take(acc),
+                    tail: std::mem::take(tail).into(),
+                    head_next: head_next.take(),
+                    bytes: *total,
                     terminated: true,
-                })));
+                });
+                state.reset();
+                return Ok(Some(frame));
             }
             if acc.last() == Some(&b'\r') {
                 acc.pop();
             }
-            return Ok(Some(BoundedFrame::Line(lossy_string_from_owned(acc))));
+            let line = lossy_string_from_owned(std::mem::take(acc));
+            state.reset();
+            return Ok(Some(BoundedFrame::Line(line)));
         }
     }
 }
@@ -508,6 +651,318 @@ mod tests {
         assert_eq!(f.bytes, 300);
         // EOF already consumed everything — the next read sees None.
         assert!(read_frame_bounded(&mut r, 64).await.unwrap().is_none());
+    }
+
+    /// Poll the tracked read once against a duplex whose write side
+    /// stays open: the future consumes everything written so far and
+    /// then pends — the deterministic cancellation point. Returns the
+    /// poll outcome; `true` when it pended mid-frame as scripted.
+    async fn poll_tracked_once<R: AsyncBufRead + Unpin>(
+        reader: &mut R,
+        max_bytes: usize,
+        state: &mut FrameReadState,
+    ) -> bool {
+        use std::future::Future;
+        use std::task::Context;
+        // The production recovery budgets are far larger than anything
+        // these fixtures approach, so the plain tracked read and the
+        // small-budget resume agree on the outcome — the budget only
+        // sets where recovery turns fatal, never how bytes are counted.
+        let fut = read_frame_bounded_tracked(reader, max_bytes, state);
+        tokio::pin!(fut);
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        fut.as_mut().poll(&mut cx).is_pending()
+    }
+
+    fn assert_same_oversize(a: &OversizeFrame, b: &OversizeFrame) {
+        assert_eq!(a.bytes, b.bytes);
+        assert_eq!(a.terminated, b.terminated);
+        assert_eq!(a.head, b.head);
+        assert_eq!(a.tail, b.tail);
+        assert_eq!(a.head_next, b.head_next);
+    }
+
+    #[tokio::test]
+    async fn cancelled_partial_line_resumes_identically_to_uninterrupted() {
+        use tokio::io::AsyncWriteExt;
+        let data = b"partial line payload\nnext\n".to_vec();
+        let mut reference_reader = BufReader::new(&data[..]);
+        let reference =
+            read_frame_bounded_tracked(&mut reference_reader, 4096, &mut FrameReadState::default())
+                .await
+                .unwrap()
+                .unwrap();
+
+        let (mut tx, rx) = tokio::io::duplex(4096);
+        let mut rx = BufReader::new(rx);
+        tx.write_all(&data[..9]).await.unwrap();
+        let mut state = FrameReadState::default();
+        // The first attempt consumes the available prefix and pends on
+        // the unwritten suffix; dropping it there is the cancellation.
+        assert!(poll_tracked_once(&mut rx, 4096, &mut state).await);
+        assert_eq!(state.accumulated(), &data[..9]);
+        tx.write_all(&data[9..]).await.unwrap();
+        let resumed = read_frame_bounded_tracked(&mut rx, 4096, &mut state)
+            .await
+            .unwrap()
+            .unwrap();
+        let (BoundedFrame::Line(a), BoundedFrame::Line(b)) = (reference, resumed) else {
+            panic!("both reads must complete as lines");
+        };
+        assert_eq!(
+            a, b,
+            "a resumed partial frame must read exactly as an uninterrupted one"
+        );
+        // Completion reset the cursor — the next read starts clean.
+        let second = read_frame_bounded_tracked(&mut rx, 4096, &mut state)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(second, BoundedFrame::Line(line) if line == "next"));
+    }
+
+    #[tokio::test]
+    async fn cancelled_oversize_drain_resumes_identically_to_uninterrupted() {
+        use tokio::io::AsyncWriteExt;
+        // 80 payload bytes + newline against a 64 cap: the flip happens
+        // mid-frame, the newline lands inside the 32-byte recovery
+        // allowance. Cancelling *after* the flip is the case a plain
+        // byte buffer could not represent — the byte count past the
+        // head window, the oversize flag itself, and the drain deadline
+        // all decide how the rest of the frame must be read.
+        let data = format!("{}\nnext\n", "x".repeat(80)).into_bytes();
+        let budget = std::time::Duration::from_secs(30);
+        let mut reference_reader = BufReader::new(&data[..]);
+        let reference = read_frame_bounded_with_recovery(
+            &mut reference_reader,
+            64,
+            32,
+            budget,
+            &mut FrameReadState::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let (mut tx, rx) = tokio::io::duplex(4096);
+        let mut rx = BufReader::new(rx);
+        // 70 bytes: past the cap, so the first attempt flips into the
+        // oversize drain before pending.
+        tx.write_all(&data[..70]).await.unwrap();
+        let mut state = FrameReadState::default();
+        assert!(poll_tracked_once(&mut rx, 64, &mut state).await);
+        assert!(
+            !state.accumulated().is_empty(),
+            "the cancelled drain must leave its progress in the state"
+        );
+        tx.write_all(&data[70..]).await.unwrap();
+        let resumed = read_frame_bounded_with_recovery(&mut rx, 64, 32, budget, &mut state)
+            .await
+            .unwrap()
+            .unwrap();
+        let (BoundedFrame::Oversize(a), BoundedFrame::Oversize(b)) = (reference, resumed) else {
+            panic!("both reads must complete oversize");
+        };
+        assert_same_oversize(&a, &b);
+        assert_eq!(
+            b.bytes, 80,
+            "the resumed drain counts every byte of the frame"
+        );
+        let second = read_frame_bounded_with_recovery(&mut rx, 64, 32, budget, &mut state)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(second, BoundedFrame::Line(line) if line == "next"));
+    }
+
+    #[tokio::test]
+    async fn oversize_newline_inside_recovery_budget_still_resynchronizes() {
+        // Explicit small budget: the newline arrives 16 bytes after the
+        // frame cap is crossed, inside a 32-byte recovery allowance.
+        let data = format!("{}\nnext\n", "x".repeat(80)).into_bytes();
+        let mut r = BufReader::new(&data[..]);
+        let BoundedFrame::Oversize(f) = read_frame_bounded_with_recovery(
+            &mut r,
+            64,
+            32,
+            std::time::Duration::from_secs(1),
+            &mut FrameReadState::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap() else {
+            panic!("expected Oversize");
+        };
+        assert!(f.terminated);
+        assert_eq!(f.bytes, 80);
+        let second = read_frame_bounded_with_recovery(
+            &mut r,
+            64,
+            32,
+            std::time::Duration::from_secs(1),
+            &mut FrameReadState::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(second, BoundedFrame::Line(line) if line == "next"));
+    }
+
+    #[tokio::test]
+    async fn oversize_newline_beyond_recovery_budget_is_fatal_even_when_buffered() {
+        // The terminator is already in the same buffered chunk, but it
+        // is outside the recovery allowance. Recovery is not a second,
+        // unbounded scan merely because the bytes happen to be local.
+        let data = format!("{}\nnext\n", "x".repeat(128)).into_bytes();
+        let mut r = BufReader::new(&data[..]);
+        match read_frame_bounded_with_recovery(
+            &mut r,
+            64,
+            32,
+            std::time::Duration::from_secs(1),
+            &mut FrameReadState::default(),
+        )
+        .await
+        {
+            Err(FramingError::TooLarge { bytes, limit }) => {
+                assert_eq!(bytes, 128);
+                assert_eq!(limit, 64);
+            }
+            _ => panic!("expected fatal TooLarge"),
+        }
+    }
+
+    #[tokio::test]
+    async fn oversize_byte_budget_bounds_consumed_bytes() {
+        // Force one 16-byte chunk per fill so consumption is observable.
+        // With cap 64 and allowance 32 the reader consumes through byte
+        // 96 and refuses before consuming the chunk that would cross it.
+        let data = format!("{}\n", "x".repeat(1_000)).into_bytes();
+        let mut r = Chunked {
+            data: &data,
+            pos: 0,
+            window: 16,
+        };
+        match read_frame_bounded_with_recovery(
+            &mut r,
+            64,
+            32,
+            std::time::Duration::from_secs(1),
+            &mut FrameReadState::default(),
+        )
+        .await
+        {
+            Err(FramingError::TooLarge { bytes, limit }) => {
+                assert_eq!(bytes, 112);
+                assert_eq!(limit, 64);
+            }
+            _ => panic!("expected fatal TooLarge"),
+        }
+        assert!(
+            r.pos <= 64 + 32,
+            "fatal oversize recovery consumed {} bytes beyond its budget",
+            r.pos
+        );
+    }
+
+    /// A reader that supplies its finite prefix and then never becomes
+    /// readable again. Returning `Pending` without a wake is deliberate:
+    /// only the recovery deadline can complete the wait.
+    struct StallAfter<'a> {
+        data: &'a [u8],
+        pos: usize,
+    }
+    impl AsyncBufRead for StallAfter<'_> {
+        fn poll_fill_buf(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<&[u8]>> {
+            if self.pos < self.data.len() {
+                std::task::Poll::Ready(Ok(&self.data[self.pos..]))
+            } else {
+                std::task::Poll::Pending
+            }
+        }
+        fn consume(mut self: std::pin::Pin<&mut Self>, amt: usize) {
+            self.pos += amt;
+        }
+    }
+    impl tokio::io::AsyncRead for StallAfter<'_> {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn newline_free_oversize_stall_hits_the_time_budget() {
+        // The first 80 bytes cross a 64-byte cap and then the peer
+        // stalls forever. A generous byte allowance must not rescue the
+        // drain: the time budget is what bounds this attack shape.
+        let data = "x".repeat(80).into_bytes();
+        let mut r = StallAfter {
+            data: &data,
+            pos: 0,
+        };
+        let started = std::time::Instant::now();
+        match read_frame_bounded_with_recovery(
+            &mut r,
+            64,
+            1024,
+            std::time::Duration::from_millis(30),
+            &mut FrameReadState::default(),
+        )
+        .await
+        {
+            Err(FramingError::TooLarge { bytes, limit }) => {
+                assert_eq!(bytes, 80);
+                assert_eq!(limit, 64);
+            }
+            _ => panic!("expected fatal TooLarge"),
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "the stalled newline-free drain escaped its recovery deadline"
+        );
+    }
+
+    #[tokio::test]
+    async fn stalled_oversize_recovery_does_not_starve_independent_valid_traffic() {
+        // Model the proxy's separate directions as two tasks. While the
+        // attacker-controlled direction is parked in newline-free
+        // recovery, a valid frame on the independent direction must
+        // complete before the attacker's recovery deadline expires.
+        let attack = "x".repeat(80).into_bytes();
+        let mut stalled = StallAfter {
+            data: &attack,
+            pos: 0,
+        };
+        let attack_read = async move {
+            read_frame_bounded_with_recovery(
+                &mut stalled,
+                64,
+                1024,
+                std::time::Duration::from_millis(100),
+                &mut FrameReadState::default(),
+            )
+            .await
+        };
+        let valid = b"ok\n";
+        let mut valid_reader = BufReader::new(&valid[..]);
+        let valid_read = async move { read_frame_bounded(&mut valid_reader, 1024).await };
+        let (attack_result, valid_result) = tokio::join!(attack_read, valid_read);
+        assert!(matches!(
+            valid_result,
+            Ok(Some(BoundedFrame::Line(ref line))) if line == "ok"
+        ));
+        assert!(matches!(
+            attack_result,
+            Err(FramingError::TooLarge { limit: 64, .. })
+        ));
     }
 
     #[tokio::test]

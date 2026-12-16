@@ -180,6 +180,11 @@ pub struct CheckArgs {
     /// cannot provide one the fetch runs with best-effort child
     /// cleanup instead of refusing.
     pub unsafe_discovery_best_effort_lifetime: bool,
+    /// `--allow-external-schema` — permit `args_schema="@file"` to
+    /// leave the root policy document's directory. Without this opt-in
+    /// `check` confines schema reads to that directory so inspection of
+    /// an untrusted tree cannot be used as a confused-deputy file read.
+    pub allow_external_schema: bool,
     pub verbose: u8,
     /// Trailing `-- <command>` — the server's launch argv. The server
     /// is spawned exactly like `generate-policy` live discovery —
@@ -235,6 +240,10 @@ pub struct PolicyResolveArgs {
     /// it shows what adopting `version=3` (or reverting to `version=2`)
     /// does to each composed grant.
     pub version_diff: bool,
+    /// `--allow-external-schema` — permit `args_schema="@file"` to
+    /// leave the root policy document's directory. Without this opt-in
+    /// `policy resolve` confines schema reads to that directory.
+    pub allow_external_schema: bool,
     pub verbose: u8,
     /// A parse/semantic error captured for the machine-readable
     /// `invalid` result.
@@ -250,6 +259,7 @@ impl Default for PolicyResolveArgs {
             env: None,
             format: ResolveFormat::Kdl,
             version_diff: false,
+            allow_external_schema: false,
             verbose: 0,
             invalid_input: None,
         }

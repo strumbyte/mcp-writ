@@ -442,7 +442,7 @@ fn require_operator_controlled_sources(policy: &super::Policy) -> Result<(), Pol
                 ),
             ));
         }
-        require_root_controlled_chain(&resolved, &source)
+        crate::fspriv::require_root_controlled_chain(&resolved, &source)
             .map_err(|e| provenance_failure(&source, e.to_string()))?;
         let spelled = if source.is_absolute() {
             source.clone()
@@ -452,7 +452,7 @@ fn require_operator_controlled_sources(policy: &super::Policy) -> Result<(), Pol
                 .join(&source)
         };
         if spelled != resolved {
-            require_root_controlled_chain(&spelled, &source)
+            crate::fspriv::require_root_controlled_chain(&spelled, &source)
                 .map_err(|e| provenance_failure(&source, e.to_string()))?;
         }
     }
@@ -472,117 +472,6 @@ fn provenance_failure(source: &std::path::Path, reason: String) -> PolicyError {
          MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1 is the audited legacy-compatibility downgrade",
         source.display()
     ))
-}
-
-/// Walk one Unix path chain — including the leaf, lexical ancestors, and
-/// symlink target chains — requiring root control at every component that
-/// can alter or replace the policy source. This is deliberately stricter
-/// than the generic trusted-source walk: the launcher's own uid is not
-/// trusted here because admitted workloads execute under that uid.
-#[cfg(unix)]
-fn require_root_controlled_chain(
-    path: &std::path::Path,
-    origin: &std::path::Path,
-) -> std::io::Result<()> {
-    use std::os::unix::fs::MetadataExt;
-
-    let mut visited = std::collections::HashSet::new();
-    let mut pending = vec![(path.to_path_buf(), 0u32)];
-    while let Some((current, depth)) = pending.pop() {
-        let current = current.components().collect::<std::path::PathBuf>();
-        let path = current.as_path();
-        if depth > 40 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!(
-                    "too many symlink hops in the replacement chain for '{}'",
-                    origin.display()
-                ),
-            ));
-        }
-        if path.as_os_str().is_empty() || !visited.insert(path.to_path_buf()) {
-            continue;
-        }
-        match std::fs::symlink_metadata(path) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                if meta.uid() != 0 {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        format!(
-                            "replacement-chain link '{}' is owned by uid {} instead of root",
-                            path.display(),
-                            meta.uid()
-                        ),
-                    ));
-                }
-                // XNU authorizes unlink against the victim vnode's own DELETE
-                // ACE before the parent directory's DELETE_CHILD ACE, and
-                // APFS can store an extended ACL on a symlink object. Root
-                // ownership alone therefore does not prove a non-root
-                // workload cannot remove this chain component.
-                #[cfg(target_os = "macos")]
-                if crate::fspriv::path_acl_grants_nonroot_write(path)? {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        format!(
-                            "replacement-chain link '{}' has an extended ACL write or control grant",
-                            path.display()
-                        ),
-                    ));
-                }
-                let target = std::fs::read_link(path)?;
-                let resolved = if target.is_absolute() {
-                    target
-                } else {
-                    match path.parent() {
-                        Some(base) if !base.as_os_str().is_empty() => base.join(&target),
-                        _ => target,
-                    }
-                };
-                pending.push((resolved, depth + 1));
-            }
-            Ok(meta) => {
-                if meta.uid() != 0 {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        format!(
-                            "replacement-chain component '{}' is owned by uid {} instead of root",
-                            path.display(),
-                            meta.uid()
-                        ),
-                    ));
-                }
-                let mode = meta.mode() & 0o1777;
-                if mode & 0o022 != 0 && (!meta.is_dir() || mode & 0o1000 == 0) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        format!(
-                            "replacement-chain component '{}' is group/world-writable without \
-                             the sticky bit",
-                            path.display()
-                        ),
-                    ));
-                }
-                #[cfg(target_os = "macos")]
-                if crate::fspriv::path_acl_grants_nonroot_write(path)? {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        format!(
-                            "replacement-chain component '{}' has an extended ACL write or \
-                             control grant",
-                            path.display()
-                        ),
-                    ));
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-        if let Some(parent) = path.parent() {
-            pending.push((parent.to_path_buf(), depth));
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -811,7 +700,7 @@ mod tests {
             "fixture spelling must resolve through the symlink: {}",
             spelled.display()
         );
-        let err = require_root_controlled_chain(&spelled, &spelled).expect_err(
+        let err = crate::fspriv::require_root_controlled_chain(&spelled, &spelled).expect_err(
             "the user-controlled symlink component must remain visible to chain validation",
         );
         assert!(

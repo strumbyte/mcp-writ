@@ -15,7 +15,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll};
 
 // --------------------------------------------------------------------
 // framing — stdio JSON-RPC frames
@@ -23,18 +23,22 @@ use std::task::{Context, Poll, Waker};
 
 /// Drive a future that only ever polls synchronous in-memory readers.
 /// The fuzz harness drives `&[u8]`-backed readers, which never park —
-/// a `Pending` here means a sleeping/syscall future escaped into the
-/// boundary, which is a bug, not a state to wait on.
+/// so even though `read_frame_bounded`'s oversize recovery deadline is
+/// tokio-time machinery, its timer never actually elapses here: the
+/// first poll of `fill_buf` is always ready and the future completes
+/// in one pass. A thread-local current-thread runtime exists purely so
+/// the deadline construction can find a reactor; if a genuinely
+/// sleeping future ever escaped into the boundary, `block_on` hanging
+/// is the fuzz-visible symptom, as it was with the noop-waker panic
+/// this replaced.
 fn block_on<F: Future>(fut: F) -> F::Output {
-    let waker = Waker::noop();
-    let mut cx = Context::from_waker(waker);
-    let mut fut = std::pin::pin!(fut);
-    match fut.as_mut().poll(&mut cx) {
-        Poll::Ready(v) => v,
-        // A noop waker can never be re-polled, so a Pending here is a
-        // bug escaping into the boundary — not a state to wait on.
-        Poll::Pending => panic!("boundary reader parked on an in-memory reader"),
+    std::thread_local! {
+        static RT: tokio::runtime::Runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("fuzz boundary runtime");
     }
+    RT.with(|rt| rt.block_on(fut))
 }
 
 /// In-memory `AsyncBufRead` that records consumption so the harness can

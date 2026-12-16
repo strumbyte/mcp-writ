@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use super::Policy;
+use super::{Policy, SchemaFileAccess};
 use crate::error::PolicyError;
 use crate::execution::ExecutionTarget;
 
@@ -66,7 +66,31 @@ pub fn load_kdl_policy_for_target_scanned(
     env: &str,
     target: &ExecutionTarget,
 ) -> Result<(Policy, LoadDiagnostics), PolicyError> {
-    load_kdl_policy_for_target_scanned_rules(path, env, target, None)
+    load_kdl_policy_for_target_scanned_with_schema_access(
+        path,
+        env,
+        target,
+        SchemaFileAccess::AllowExternal,
+    )
+}
+
+/// [`load_kdl_policy_for_target_scanned`] with an explicit boundary for
+/// `@file` args-schema reads. Inspection commands pass
+/// [`SchemaFileAccess::Confined`]; enforcement callers retain the
+/// historical external-file behavior through the unqualified variant.
+pub fn load_kdl_policy_for_target_scanned_with_schema_access(
+    path: &Path,
+    env: &str,
+    target: &ExecutionTarget,
+    schema_access: SchemaFileAccess,
+) -> Result<(Policy, LoadDiagnostics), PolicyError> {
+    load_kdl_policy_for_target_scanned_rules_with_schema_access(
+        path,
+        env,
+        target,
+        None,
+        schema_access,
+    )
 }
 
 /// Same scanned load as [`load_kdl_policy_for_target_scanned`], but
@@ -81,9 +105,32 @@ pub fn load_kdl_policy_for_target_scanned_rules(
     target: &ExecutionTarget,
     rules: Option<u32>,
 ) -> Result<(Policy, LoadDiagnostics), PolicyError> {
+    load_kdl_policy_for_target_scanned_rules_with_schema_access(
+        path,
+        env,
+        target,
+        rules,
+        SchemaFileAccess::AllowExternal,
+    )
+}
+
+/// [`load_kdl_policy_for_target_scanned_rules`] with an explicit
+/// `@file` args-schema filesystem boundary.
+pub fn load_kdl_policy_for_target_scanned_rules_with_schema_access(
+    path: &Path,
+    env: &str,
+    target: &ExecutionTarget,
+    rules: Option<u32>,
+    schema_access: SchemaFileAccess,
+) -> Result<(Policy, LoadDiagnostics), PolicyError> {
     let mut visited = HashSet::new();
-    let (policy, diagnostics) =
-        super::kdl_inherit::load_kdl_policy_internal_rules(path, &mut visited, env, rules)?;
+    let (policy, diagnostics) = super::kdl_inherit::load_kdl_policy_internal_rules(
+        path,
+        &mut visited,
+        env,
+        rules,
+        schema_access,
+    )?;
     super::validator::validate_policy_for_target(&policy, target)?;
     Ok((policy, diagnostics))
 }
@@ -104,9 +151,30 @@ pub fn load_kdl_policy_document_scanned_rules(
     env: &str,
     rules: Option<u32>,
 ) -> Result<(Policy, LoadDiagnostics), PolicyError> {
+    load_kdl_policy_document_scanned_rules_with_schema_access(
+        path,
+        env,
+        rules,
+        SchemaFileAccess::AllowExternal,
+    )
+}
+
+/// [`load_kdl_policy_document_scanned_rules`] with an explicit `@file`
+/// args-schema filesystem boundary.
+pub fn load_kdl_policy_document_scanned_rules_with_schema_access(
+    path: &Path,
+    env: &str,
+    rules: Option<u32>,
+    schema_access: SchemaFileAccess,
+) -> Result<(Policy, LoadDiagnostics), PolicyError> {
     let mut visited = HashSet::new();
-    let (policy, diagnostics) =
-        super::kdl_inherit::load_kdl_policy_internal_rules(path, &mut visited, env, rules)?;
+    let (policy, diagnostics) = super::kdl_inherit::load_kdl_policy_internal_rules(
+        path,
+        &mut visited,
+        env,
+        rules,
+        schema_access,
+    )?;
     super::validator::validate_policy_document(&policy)?;
     Ok((policy, diagnostics))
 }

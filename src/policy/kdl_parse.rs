@@ -7,9 +7,9 @@ use super::kdl_inherit::rematerialize_inherited_defaults;
 use super::merge::PolicyLayer;
 use super::provenance::LoadedSource;
 use super::{
-    EnvironmentPolicy, FsPolicy, FsToolPolicy, LoggingPolicy, NetworkPolicy, Policy, SideEffect,
-    SyscallPolicy, ToolNetworkPolicy, ToolSyscallPolicy, TrajectoryRule, TransportConfig,
-    TransportType,
+    EnvironmentPolicy, FsPolicy, FsToolPolicy, LoggingPolicy, NetworkPolicy, Policy,
+    SchemaFileAccess, SideEffect, SyscallPolicy, ToolNetworkPolicy, ToolSyscallPolicy,
+    TrajectoryRule, TransportConfig, TransportType,
 };
 use crate::error::PolicyError;
 
@@ -28,6 +28,27 @@ pub(crate) use servers::{
     parse_server_hashes, parse_servers, parse_tools_list_hashes, resolve_tool_profile_names,
 };
 
+/// The filesystem boundary applied to one load's `args_schema="@file"`
+/// references. `root_dir` is the canonical directory containing the root
+/// policy document, not merely the directory of the file currently being
+/// parsed: `extends`/`include` composition cannot use inclusion as a
+/// confused-deputy escape hatch.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub enum SchemaFileScope<'a> {
+    Confined { root_dir: &'a Path },
+    AllowExternal,
+}
+
+impl<'a> SchemaFileScope<'a> {
+    pub(crate) fn new(root_dir: &'a Path, access: SchemaFileAccess) -> Self {
+        match access {
+            SchemaFileAccess::Confined => Self::Confined { root_dir },
+            SchemaFileAccess::AllowExternal => Self::AllowExternal,
+        }
+    }
+}
+
 /// Parse KDL content string into a Policy struct.
 pub fn parse_kdl_policy(content: &str) -> Result<Policy, PolicyError> {
     let doc: KdlDocument = content
@@ -38,7 +59,14 @@ pub fn parse_kdl_policy(content: &str) -> Result<Policy, PolicyError> {
     // No `base_dir` means `@file` references stay unresolved — nothing
     // is read, nothing to record.
     let mut schema_sources = Vec::new();
-    parse_kdl_policy_with_profiles(content, &profiles, None, &mut schema_sources, None)
+    parse_kdl_policy_with_profiles(
+        content,
+        &profiles,
+        None,
+        SchemaFileScope::AllowExternal,
+        &mut schema_sources,
+        None,
+    )
 }
 
 /// Parse KDL content string with existing profiles and base directory.
@@ -51,6 +79,7 @@ pub fn parse_kdl_policy_with_profiles(
     content: &str,
     profiles: &HashMap<String, PolicyLayer>,
     base_dir: Option<&Path>,
+    schema_scope: SchemaFileScope<'_>,
     schema_sources: &mut Vec<LoadedSource>,
     rules: Option<u32>,
 ) -> Result<Policy, PolicyError> {
@@ -70,6 +99,7 @@ pub fn parse_kdl_policy_with_profiles(
         &defaults_layer,
         profiles,
         base_dir,
+        schema_scope,
         version,
         rules,
         schema_sources,
@@ -749,37 +779,105 @@ pub(crate) fn parse_profiles(
 }
 
 /// Resolve an `args_schema` spelling: `@file` reads the document
-/// relative to `base_dir` (or absolutely); anything else is returned
-/// verbatim. The second tuple element is the file actually read, when
-/// one was: the absolute path exactly as spelled — symlinks and
-/// `.`/`..` left unresolved — plus the opened file's real path and
-/// identity, captured from the same handle the content streamed from
-/// so a repointed link cannot split the recorded source from the bytes.
-/// Callers record both spellings as policy sources so a workload write
-/// grant covering either refuses the launch.
+/// relative to `base_dir` (or, in the historical external mode,
+/// absolutely); anything else is returned verbatim. The second tuple
+/// element is the file actually read, when one was: the absolute path
+/// exactly as spelled — symlinks and `.`/`..` left unresolved — plus
+/// the opened file's real path and identity, captured from the same
+/// handle the content streamed from so a repointed link cannot split
+/// the recorded source from the bytes. Callers record both spellings
+/// as policy sources so a workload write grant covering either refuses
+/// the launch.
+///
+/// In [`SchemaFileScope::Confined`] mode the reference must be relative,
+/// must not contain `..`, and its opened canonical object must remain
+/// beneath the root policy document's canonical directory. The pre-open
+/// canonical path is the path actually opened, and the canonical path
+/// observed on that open must match it: a retargeted link fails closed
+/// instead of turning policy inspection into an out-of-tree read.
 pub(crate) fn resolve_tool_args_schema(
     schema_ref: &str,
     base_dir: Option<&Path>,
+    schema_scope: SchemaFileScope<'_>,
 ) -> Result<(String, Option<LoadedSource>), PolicyError> {
     if let Some(file_path) = schema_ref.strip_prefix('@') {
         let file_path = file_path.trim();
         if let Some(base) = base_dir {
-            let resolved = if Path::new(file_path).is_absolute() {
-                PathBuf::from(file_path)
-            } else {
-                base.join(file_path)
+            let reference = Path::new(file_path);
+            let (resolved, read_path, expected_canonical) = match schema_scope {
+                SchemaFileScope::AllowExternal => {
+                    let resolved = if reference.is_absolute() {
+                        PathBuf::from(file_path)
+                    } else {
+                        base.join(file_path)
+                    };
+                    (resolved.clone(), resolved, None)
+                }
+                SchemaFileScope::Confined { root_dir } => {
+                    if reference.is_absolute()
+                        || reference
+                            .components()
+                            .any(|c| matches!(c, std::path::Component::Prefix(_)))
+                    {
+                        return Err(PolicyError::Validation(format!(
+                            "absolute schema file reference '{file_path}' is refused while \
+                             schema files are confined to the root policy directory"
+                        )));
+                    }
+                    if reference
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                    {
+                        return Err(PolicyError::Validation(format!(
+                            "schema file reference '{file_path}' uses '..' while schema files \
+                             are confined to the root policy directory"
+                        )));
+                    }
+                    let resolved = base.join(file_path);
+                    let canonical = std::fs::canonicalize(&resolved).map_err(|e| {
+                        PolicyError::FileRead(std::io::Error::new(
+                            e.kind(),
+                            format!(
+                                "failed to resolve schema file '{}': {e}",
+                                resolved.display()
+                            ),
+                        ))
+                    })?;
+                    if !canonical.starts_with(root_dir) {
+                        return Err(PolicyError::Validation(format!(
+                            "schema file reference '{file_path}' resolves to '{}', outside the \
+                             root policy directory '{}'",
+                            canonical.display(),
+                            root_dir.display()
+                        )));
+                    }
+                    (resolved, canonical.clone(), Some(canonical))
+                }
             };
-            let (content, canonical, identity) =
-                crate::fspriv::read_text_bounded_follow_links_resolved(
-                    &resolved,
+            // Confined mode opens through the expecting variant: the
+            // opened handle's real path must equal the validated
+            // canonical target *before any byte is read*, so an
+            // intermediate directory swapped in after the containment
+            // check cannot stream out-of-root content even transiently.
+            // The external mode keeps the post-hoc identity report —
+            // the operator explicitly accepted outside reads there.
+            let (content, canonical, identity) = match &expected_canonical {
+                Some(expected) => crate::fspriv::read_text_bounded_follow_links_expecting(
+                    &read_path,
                     super::MAX_SCHEMA_FILE_BYTES,
-                )
-                .map_err(|e| {
-                    PolicyError::FileRead(std::io::Error::new(
-                        e.kind(),
-                        format!("failed to read schema file '{}': {e}", resolved.display()),
-                    ))
-                })?;
+                    expected,
+                ),
+                None => crate::fspriv::read_text_bounded_follow_links_resolved(
+                    &read_path,
+                    super::MAX_SCHEMA_FILE_BYTES,
+                ),
+            }
+            .map_err(|e| {
+                PolicyError::FileRead(std::io::Error::new(
+                    e.kind(),
+                    format!("failed to read schema file '{}': {e}", resolved.display()),
+                ))
+            })?;
             // Validate JSON syntax (or boolean as per JSON schema 2020-12)
             if let Err(e) = nojson::RawJson::parse(&content) {
                 return Err(PolicyError::KdlParse(format!(

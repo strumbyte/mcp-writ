@@ -475,16 +475,16 @@ server "my-mcp-server" {
   entrypoint スクリプトは実パスで起動します — インタプリタが再オープン
   して相対 import・兄弟 import（Node では `node_modules` の祖先探索）
   を解決する必要があり、スナップショットのパス表記では担えないためです。
-  native Unix でその実パスを開くのは `fspriv` の trusted-source ゲートの
-  下でのみ安全です — スクリプトが root または実行ユーザーの所有で
-  group/other の書き込みがなく、すべての祖先が下位の主体による置換・
-  書き込みを拒否すること — これを証明できない起動は fail-closed で
-  拒否します（`MCP_WRIT_ALLOW_REPLACEABLE_PATHS` が監査される明示的な
-  opt-out）。pin するスクリプトは他者所有や group/other 共有の
-  ディレクトリではなく所有者制御のツリーに置いてください —
-  ユーザーまたは root の制御する祖先（sticky な `/tmp` を含む）の
-  下にあるユーザー所有のスクリプトは受理されます。
-  namespaced 経路で init が検証して bind-mount した場合だけがこの
+  native Unix でその実パスを開くには、通常のユーザー所有より強い
+  証明が必要です — 許可されたワークロードは通常ランチャーと同じ uid
+  で動くため、ユーザー所有スクリプトはそのワークロードの置換域に
+  入ります。葉と、解決後・表記後両方の置換チェーンの全構成要素が
+  root 制御下になければならず、ランチャー自身も uid 0 であっては
+  なりません — これを証明できない起動は fail-closed で拒否します
+  （`MCP_WRIT_ALLOW_REPLACEABLE_PATHS` は監査される明示的な opt-out
+  のままです）。native 経路で pin するスクリプトは root 制御の
+  ストアに置いてください。Linux namespaced 経路で init が検証して
+  bind-mount した場合だけがこの
   ゲートの例外で、Windows ではセッション中保持される share-mode ピンが
   変更・リネーム・置換を拒否します。これらのピンを宣言したポリシーでは、
   ハッシュ不一致と inline eval の起動は fail-closed で拒否します。

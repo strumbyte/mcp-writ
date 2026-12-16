@@ -506,15 +506,15 @@ container), never a silent substitute.
   launches through its real path instead: the interpreter re-opens it
   to resolve relative and sibling imports (and Node's `node_modules`
   ancestor walk), which a snapshot path cannot carry. On native Unix
-  that real-path open is gated by `fspriv`'s trusted-source check: the
-  script must be owned by root or the current user with no group/other
-  write, and its ancestors must not be replaceable or writable by
-  lower-trust principals — a launch that cannot prove this fails closed
-  (`MCP_WRIT_ALLOW_REPLACEABLE_PATHS` is the explicit, audited opt-out),
-  so keep pinned scripts on an owner-controlled path — a user-owned
-  script under user- or root-controlled ancestors, sticky `/tmp`
-  included, qualifies — rather than a group/other-shared directory.
-  The namespaced route's verified
+  that real-path open needs a stronger proof than ordinary user
+  ownership: admitted workloads normally share the launcher's uid, so a
+  user-owned script sits inside their replacement domain. The leaf and
+  every component of both its resolved and spelled replacement chains
+  must be root-controlled, and the launcher must not itself be uid 0 —
+  a launch that cannot prove this fails closed
+  (`MCP_WRIT_ALLOW_REPLACEABLE_PATHS` remains the explicit, audited
+  opt-out). Keep natively pinned scripts in a root-controlled store.
+  The Linux namespaced route's verified
   init bind-mount is the one exception to that gate; on Windows the
   share-mode pin held for the session blocks modification, rename, and
   replacement. With such pins declared, a hash mismatch or an

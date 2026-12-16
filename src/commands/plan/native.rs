@@ -174,14 +174,7 @@ pub(super) async fn diagnose_native(args: &PlanArgs) -> PlanReport {
             } else {
                 use crate::policy::HashType;
                 use std::path::Path;
-                let payload_arg = crate::workload::first_payload_arg_with_exe(argv, Some(exe));
-                let payload_bound = policy.hash_entries.iter().any(|e| {
-                    e.hash_type == HashType::Entrypoint
-                        && !crate::workload::same_file(Path::new(&e.target), exe)
-                        && payload_arg.is_some_and(|arg| {
-                            crate::workload::same_file(Path::new(arg), Path::new(&e.target))
-                        })
-                });
+                let payload_bound = pinned_entrypoint_spelling(&policy, argv, exe).is_some();
                 let binary_covers_exe = policy.hash_entries.iter().any(|e| {
                     e.hash_type == HashType::Binary
                         && crate::workload::same_file(Path::new(&e.target), exe)
@@ -444,6 +437,23 @@ pub(super) async fn diagnose_native(args: &PlanArgs) -> PlanReport {
         }
     }
 
+    // hash.entrypoint_placement — native Unix cannot close the
+    // interpreter's post-spawn reopen window with a held fd. Diagnose
+    // the same root-control contract the spawn-time verifier enforces,
+    // with the namespaced bind-mount handoff as the positive exception.
+    #[cfg(target_os = "linux")]
+    let namespaced_entrypoint_handoff = linux_selection.as_ref().and_then(|sel| sel.selected)
+        == Some(crate::execution::LinuxNativeMechanism::Namespaced);
+    #[cfg(all(unix, not(target_os = "linux")))]
+    let namespaced_entrypoint_handoff = false;
+    #[cfg(unix)]
+    if let Some((argv, exe)) = launch.as_ref()
+        && let Some(c) =
+            entrypoint_placement_check(&policy, argv, exe, namespaced_entrypoint_handoff)
+    {
+        report.checks.push(c);
+    }
+
     // Compute the enforcement plan — the same builders the spawn path
     // uses, so its Failed controls are exactly what a launch would fail
     // on. Nothing is applied and no process is spawned.
@@ -549,6 +559,122 @@ fn policy_posture_check(policy: &crate::policy::Policy) -> PlanCheck {
         }
     } else {
         check("policy.posture", PlanCheckStatus::Pass, Some(detail))
+    }
+}
+
+/// The payload spelling an entrypoint pin binds for this launch. This
+/// is the argv spelling the interpreter will reopen, not merely the
+/// policy entry's target spelling — the distinction matters when one
+/// is a symlink or contains a replaceable ancestor.
+fn pinned_entrypoint_spelling<'a>(
+    policy: &crate::policy::Policy,
+    argv: &'a [String],
+    exe: &std::path::Path,
+) -> Option<&'a str> {
+    use crate::policy::HashType;
+    use std::path::Path;
+    let payload_arg = crate::workload::first_payload_arg_with_exe(argv, Some(exe))?;
+    policy
+        .hash_entries
+        .iter()
+        .any(|e| {
+            e.hash_type == HashType::Entrypoint
+                && !crate::workload::same_file(Path::new(&e.target), exe)
+                && crate::workload::same_file(Path::new(payload_arg), Path::new(&e.target))
+        })
+        .then_some(payload_arg)
+}
+
+/// The `hash.entrypoint_placement` record for native Unix launches.
+/// User ownership is not a trust boundary there because every admitted
+/// workload normally runs under the launcher's uid. Without the
+/// namespaced bind-mount handoff, only a root-controlled leaf and
+/// replacement chain can prove the interpreter's post-spawn reopen
+/// still reads the verified bytes.
+#[cfg(unix)]
+fn entrypoint_placement_check(
+    policy: &crate::policy::Policy,
+    argv: &[String],
+    exe: &std::path::Path,
+    namespaced_handoff: bool,
+) -> Option<PlanCheck> {
+    let payload = pinned_entrypoint_spelling(policy, argv, exe)?;
+    let payload_path = std::path::Path::new(payload);
+    if namespaced_handoff {
+        return Some(check(
+            "hash.entrypoint_placement",
+            PlanCheckStatus::Pass,
+            Some(
+                "the Linux namespaced route re-verifies and bind-mounts the pinned entrypoint, \
+                 so host-path ownership is not the immutability mechanism"
+                    .to_string(),
+            ),
+        ));
+    }
+    if crate::fspriv::replaceable_permitted_for(payload_path) {
+        return Some(PlanCheck {
+            id: "hash.entrypoint_placement",
+            status: PlanCheckStatus::Warn,
+            detail: Some(format!(
+                "entrypoint '{}' is not verified immutable — the explicit replaceable-path \
+                 downgrade applies",
+                payload_path.display()
+            )),
+            remediation: Some(
+                "unset MCP_WRIT_ALLOW_REPLACEABLE_PATHS (or remove the per-path exemption) to \
+                 restore root-controlled entrypoint verification"
+                    .to_string(),
+            ),
+        });
+    }
+    if crate::fspriv::running_as_root() {
+        // The namespaced handoff exists only on Linux — recommending it
+        // on macOS would send the operator after a route the build does
+        // not have.
+        let remediation = if cfg!(target_os = "linux") {
+            "launch unprivileged, or use the Linux namespaced route whose init bind-mounts \
+             the verified entrypoint bytes"
+        } else {
+            "launch unprivileged — a native uid-0 launch cannot keep any entrypoint immutable"
+        };
+        return Some(failing_check(
+            "hash.entrypoint_placement",
+            format!(
+                "entrypoint '{}' cannot be pinned safely on a native Unix launch running as \
+                 uid 0 — the workload can replace even root-owned files",
+                payload_path.display()
+            ),
+            remediation.to_string(),
+        ));
+    }
+    match crate::fspriv::require_root_controlled_file(payload_path) {
+        Ok(()) => Some(check(
+            "hash.entrypoint_placement",
+            PlanCheckStatus::Pass,
+            Some(
+                "the pinned entrypoint's leaf and replacement chains are root-controlled"
+                    .to_string(),
+            ),
+        )),
+        Err(e) => {
+            let route = if cfg!(target_os = "linux") {
+                "pin it through the Linux namespaced route, or move it"
+            } else {
+                "move it"
+            };
+            Some(failing_check(
+                "hash.entrypoint_placement",
+                format!(
+                    "cannot prove that no admitted workload can replace entrypoint '{}': {e}",
+                    payload_path.display()
+                ),
+                format!(
+                    "{route} into a root-controlled store whose replacement chain is not \
+                     writable by the workload uid — user ownership is inside the workload's \
+                     own control domain on a native Unix launch"
+                ),
+            ))
+        }
     }
 }
 

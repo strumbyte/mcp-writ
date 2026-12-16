@@ -14,10 +14,11 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::execution::ExecutionTarget;
-use crate::policy::Policy;
 use crate::policy::kdl_loader::{
-    load_kdl_policy_document_scanned_rules, load_kdl_policy_for_target_scanned_rules,
+    load_kdl_policy_document_scanned_rules_with_schema_access,
+    load_kdl_policy_for_target_scanned_rules_with_schema_access,
 };
+use crate::policy::{Policy, SchemaFileAccess};
 
 /// One effective-field difference between the declared-rules load and
 /// the simulated other-rules load.
@@ -111,8 +112,9 @@ pub fn compute_version_diff(
     env: &str,
     server: Option<&str>,
     declared: &Policy,
+    schema_access: SchemaFileAccess,
 ) -> VersionDiff {
-    compute_version_diff_inner(policy_path, env, server, declared, None)
+    compute_version_diff_inner(policy_path, env, server, declared, None, schema_access)
 }
 
 /// [`compute_version_diff`] validated against one workload target.
@@ -130,8 +132,16 @@ pub fn compute_version_diff_for_target(
     server: Option<&str>,
     declared: &Policy,
     target: &ExecutionTarget,
+    schema_access: SchemaFileAccess,
 ) -> VersionDiff {
-    compute_version_diff_inner(policy_path, env, server, declared, Some(target))
+    compute_version_diff_inner(
+        policy_path,
+        env,
+        server,
+        declared,
+        Some(target),
+        schema_access,
+    )
 }
 
 fn compute_version_diff_inner(
@@ -140,12 +150,24 @@ fn compute_version_diff_inner(
     server: Option<&str>,
     declared: &Policy,
     target: Option<&ExecutionTarget>,
+    schema_access: SchemaFileAccess,
 ) -> VersionDiff {
     let declared_version = declared.version;
     let sim_version = if declared_version >= 3 { 2 } else { 3 };
     let simulated_load = match target {
-        Some(t) => load_kdl_policy_for_target_scanned_rules(policy_path, env, t, Some(sim_version)),
-        None => load_kdl_policy_document_scanned_rules(policy_path, env, Some(sim_version)),
+        Some(t) => load_kdl_policy_for_target_scanned_rules_with_schema_access(
+            policy_path,
+            env,
+            t,
+            Some(sim_version),
+            schema_access,
+        ),
+        None => load_kdl_policy_document_scanned_rules_with_schema_access(
+            policy_path,
+            env,
+            Some(sim_version),
+            schema_access,
+        ),
     };
     match simulated_load.and_then(|(p, _)| p.bind_to_server(server)) {
         Ok(simulated) => {

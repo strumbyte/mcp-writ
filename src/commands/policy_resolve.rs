@@ -28,7 +28,8 @@ use std::path::Path;
 
 use crate::cli::{PolicyResolveArgs, ResolveFormat};
 use crate::error::PolicyError;
-use crate::policy::kdl_loader::load_kdl_policy_document_scanned_rules;
+use crate::policy::SchemaFileAccess;
+use crate::policy::kdl_loader::load_kdl_policy_document_scanned_rules_with_schema_access;
 use crate::policy::provenance::{LoadDiagnostics, ProvRecord};
 use crate::policy::version_diff::{VersionDiff, compute_version_diff};
 
@@ -72,11 +73,20 @@ pub fn run_policy_resolve(args: PolicyResolveArgs) -> ! {
         .env
         .clone()
         .unwrap_or_else(|| std::env::var("MCP_WRIT_ENV").unwrap_or_default());
-    let (policy, diagnostics) =
-        match load_kdl_policy_document_scanned_rules(policy_path, &env, None) {
-            Ok(loaded) => loaded,
-            Err(e) => emit_failure(&args, policy_path, &e),
-        };
+    let schema_access = if args.allow_external_schema {
+        SchemaFileAccess::AllowExternal
+    } else {
+        SchemaFileAccess::Confined
+    };
+    let (policy, diagnostics) = match load_kdl_policy_document_scanned_rules_with_schema_access(
+        policy_path,
+        &env,
+        None,
+        schema_access,
+    ) {
+        Ok(loaded) => loaded,
+        Err(e) => emit_failure(&args, policy_path, &e),
+    };
 
     // Bind exactly like `run`/`plan`/`check` do — `--server` selects
     // the identity a multi-server policy resolves for.
@@ -98,6 +108,7 @@ pub fn run_policy_resolve(args: PolicyResolveArgs) -> ! {
             &env,
             args.server.as_deref(),
             &bound,
+            schema_access,
         ))
     } else {
         None

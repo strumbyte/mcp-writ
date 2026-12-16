@@ -14,6 +14,27 @@ pub mod provenance;
 pub(crate) const MAX_POLICY_FILE_BYTES: u64 = 1024 * 1024;
 /// Byte budget for `@file` tool-args schemas loaded beside policies.
 pub(crate) const MAX_SCHEMA_FILE_BYTES: u64 = 1024 * 1024;
+
+/// How a policy load may resolve `args_schema="@file"` references.
+///
+/// Inspection commands confine them to the root policy document's
+/// directory by default: the operator is often validating a tree that an
+/// admitted workload could have influenced, so merely spelling `@../../
+/// sensitive.json` must not turn the inspector into a confused-deputy
+/// file reader. Enforcement paths keep the historical external-file
+/// behavior unless their caller explicitly chooses confinement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchemaFileAccess {
+    /// Relative references must stay lexically inside their referencing
+    /// file's directory (no absolute spelling or `..`) and the opened
+    /// object's canonical path must remain under the canonical root
+    /// policy directory. Absolute references are refused outright.
+    Confined,
+    /// Historical behavior: relative references resolve beside their
+    /// referencing file and absolute references are accepted. This is an
+    /// explicit operator opt-in for inspection commands.
+    AllowExternal,
+}
 pub mod loader;
 pub mod mcp;
 pub mod merge;

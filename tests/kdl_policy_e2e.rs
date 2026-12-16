@@ -1994,6 +1994,62 @@ fn test_policy_resolve_version_diff_kdl_comments() {
     );
 }
 
+/// An untrusted policy must not turn review output into a file
+/// disclosure channel: without `--allow-external-schema` a reference
+/// escaping the root policy directory fails the load — so the schema
+/// bytes never reach stdout — and only the explicit opt-in resolves
+/// (and inline-emits) the external document.
+#[test]
+fn test_policy_resolve_confines_external_schema_by_default() {
+    let dir = make_test_dir("resolve_schema_confined");
+    let policy_dir = dir.path().join("policy");
+    let shared_dir = dir.path().join("shared");
+    std::fs::create_dir_all(&policy_dir).unwrap();
+    std::fs::create_dir_all(&shared_dir).unwrap();
+    const MARKER: &str = "EXTERNAL_SCHEMA_MARKER_7f3a9";
+    std::fs::write(
+        shared_dir.join("schema.json"),
+        format!(r#"{{"type":"object","$comment":"{MARKER}"}}"#),
+    )
+    .unwrap();
+    let policy = write_policy(
+        &policy_dir,
+        "policy.kdl",
+        r#"
+            policy version=1
+            server "s" {
+                tool "read_file" side_effect="read_only" args_schema="@../shared/schema.json" {
+                    filesystem {
+                        allow "/data"
+                    }
+                }
+            }
+        "#,
+    );
+
+    // Default: the parent-traversing reference is refused — the load
+    // fails, and the external file's bytes never reach stdout.
+    let (code, stdout, stderr) = resolve_policy(&policy, &[], &[]);
+    assert_ne!(code, 0, "confined load must refuse the escape: {stdout}");
+    assert!(
+        !stdout.contains(MARKER),
+        "default output must not leak the external schema: {stdout}"
+    );
+    assert!(
+        stderr.contains("uses '..'"),
+        "the refusal must name the parent-traversal shape exactly: {stderr}"
+    );
+
+    // Explicit opt-in: the external schema resolves and is emitted
+    // inline — the disclosure channel exists only behind the flag.
+    let (code, stdout, _) = resolve_policy(&policy, &["--allow-external-schema"], &[]);
+    assert_eq!(code, 0, "opt-in load resolves the schema: {stdout}");
+    assert!(
+        stdout.contains(MARKER),
+        "opt-in output carries the external schema inline: {stdout}"
+    );
+}
+
 // ═══════════════════════════════════════════════════════════════════
 // Example policies: tool-network deny coverage
 // ═══════════════════════════════════════════════════════════════════

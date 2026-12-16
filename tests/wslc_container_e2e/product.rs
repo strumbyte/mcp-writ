@@ -82,6 +82,28 @@ fn run_image_args(dirs: &SessionDirs, report: &Path, image: &str, runner: &Path)
     ]
 }
 
+/// Pin the fixture policy's effective content through the
+/// operator-approval digest rather than weakening path checks merely
+/// because the staged copy lives in a user-owned temporary tree.
+/// These legs exercise the wired product path, not policy provenance —
+/// the same separation `ebpf_e2e`'s `approve_fixture_policy` makes,
+/// bound to this suite's one declared server the way `--server
+/// wslc-probe` binds it at launch.
+fn fixture_policy_approval_digest(policy: &Path) -> String {
+    let bound = mcp_writ::policy::loader::load_policy(policy)
+        .expect("load fixture policy")
+        .bind_to_server(Some("wslc-probe"))
+        .expect("bind fixture policy");
+    mcp_writ::policy::authority::effective_hash_for_approval(&bound).expect("hash fixture policy")
+}
+
+fn approve_fixture_policy(cmd: &mut Command, policy: &Path) {
+    cmd.env(
+        mcp_writ::policy::authority::POLICY_APPROVAL_SHA256_ENV,
+        fixture_policy_approval_digest(policy),
+    );
+}
+
 /// The full product path: resolve the engine off-PATH (install-dir
 /// fallback), warm/attach the session, wire the MCP exchange over
 /// `wslc run -i`, end on stdin EOF — then assert the report records
@@ -120,14 +142,14 @@ async fn wslc_product_run_image() {
     };
     let report = dirs.report.join("report.json");
 
-    let mut child = Command::new(product())
-        .args(run_image_args(&dirs, &report, &secure, &runner))
+    let mut cmd = Command::new(product());
+    cmd.args(run_image_args(&dirs, &report, &secure, &runner))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("mcp-writ run-image failed to spawn");
+        .kill_on_drop(true);
+    approve_fixture_policy(&mut cmd, &dirs.policy);
+    let mut child = cmd.spawn().expect("mcp-writ run-image failed to spawn");
     let mut wire = Wire {
         lines: Vec::new(),
         reader: BufReader::new(child.stdout.take().unwrap()),
@@ -263,8 +285,8 @@ async fn wslc_product_refuses_unwrapped_image() {
     };
     let report = dirs.report.join("report.json");
 
-    let out = bounded_cli(
-        product(),
+    let out = bounded_product_cli(
+        &dirs.policy,
         &run_image_args(&dirs, &report, &image, &runner),
         SESSION_TIMEOUT_SECS,
     )
@@ -328,14 +350,14 @@ async fn wslc_product_external_sigint_ends_session() {
     };
     let report = dirs.report.join("report.json");
 
-    let mut child = Command::new(product())
-        .args(run_image_args(&dirs, &report, &secure, &runner))
+    let mut cmd = Command::new(product());
+    cmd.args(run_image_args(&dirs, &report, &secure, &runner))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("mcp-writ run-image failed to spawn");
+        .kill_on_drop(true);
+    approve_fixture_policy(&mut cmd, &dirs.policy);
+    let mut child = cmd.spawn().expect("mcp-writ run-image failed to spawn");
     let mut wire = Wire {
         lines: Vec::new(),
         reader: BufReader::new(child.stdout.take().unwrap()),
@@ -424,8 +446,8 @@ async fn wslc_product_plan_diagnostics() {
     let Some(dirs) = blocking(product_session_dirs).await else {
         return;
     };
-    let out = bounded_cli(
-        product(),
+    let out = bounded_product_cli(
+        &dirs.policy,
         &[
             "plan".to_string(),
             "--engine".to_string(),
@@ -460,15 +482,25 @@ async fn wslc_product_plan_diagnostics() {
     }
 }
 
-/// `run_cli` over an arbitrary program with the suite's bounded-spawn
-/// contract (the `wslc_bounded` shape generalized — product invocations
-/// need the same kill-on-timeout discipline).
-async fn bounded_cli(prog: &str, args: &[String], secs: u64) -> Option<std::process::Output> {
-    let prog = prog.to_string();
+/// `run_cli` over the product binary with the suite's bounded-spawn
+/// contract plus the fixture policy's operator-approval digest — the
+/// staged copy lives in a user-owned temporary tree, so the same
+/// separation `approve_fixture_policy` makes for the tokio spawns is
+/// needed on every bounded one-shot product invocation too.
+async fn bounded_product_cli(
+    policy: &Path,
+    args: &[String],
+    secs: u64,
+) -> Option<std::process::Output> {
+    let mut cmd = std::process::Command::new(product());
+    cmd.env(
+        mcp_writ::policy::authority::POLICY_APPROVAL_SHA256_ENV,
+        fixture_policy_approval_digest(policy),
+    );
     let args = args.to_vec();
     blocking(move || {
         let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-        run_cli(&prog, &refs, secs)
+        run_command(cmd, &refs, secs)
     })
     .await
 }

@@ -41,6 +41,21 @@ pub fn running_as_root() -> bool {
     }
 }
 
+/// The effective uid a same-credentials workload inherits on unix —
+/// the launcher's own. Off unix there is no uid domain; the value is
+/// meaningless but nonzero, and every consumer of it is `cfg(unix)`.
+pub fn launcher_uid() -> u32 {
+    #[cfg(unix)]
+    {
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe { libc::geteuid() }
+    }
+    #[cfg(not(unix))]
+    {
+        1
+    }
+}
+
 /// Windows owner check for filesystem validation consumers outside the
 /// crate: true only when `path` is owned by an administrator-class
 /// principal, or by the invoking user when `caller_ok` is true. Owners
@@ -703,6 +718,276 @@ pub fn require_trusted_source_file(path: &Path) -> io::Result<()> {
                 ),
             ));
         }
+    }
+    Ok(())
+}
+
+/// Unescape the octal `\0xx` sequences mountinfo uses for space, tab,
+/// newline, and backslash in path fields.
+#[cfg(target_os = "linux")]
+fn mountinfo_unescape(field: &str) -> Vec<u8> {
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            let oct = &bytes[i + 1..i + 4];
+            if oct.iter().all(|b| (b'0'..=b'7').contains(b)) {
+                let v = (oct[0] - b'0') as u32 * 64
+                    + (oct[1] - b'0') as u32 * 8
+                    + (oct[2] - b'0') as u32;
+                out.push(v as u8);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+/// The mount `(mountpoint, fstype, super-options)` entries of one
+/// mountinfo table, with octal escapes decoded. Shared between the live
+/// `/proc/self/mountinfo` read and fixture-driven tests.
+#[cfg(target_os = "linux")]
+fn parse_mountinfo(content: &str) -> Vec<(Vec<u8>, String, String)> {
+    let mut out = Vec::new();
+    for line in content.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        // Fields before the " - " separator: id, parent, dev, root,
+        // mountpoint, options, then zero or more optional fields. The
+        // separator's position is the only reliable alignment.
+        let Some(sep) = fields.iter().position(|f| *f == "-") else {
+            continue;
+        };
+        if sep < 5 || fields.len() < sep + 3 {
+            continue;
+        }
+        out.push((
+            mountinfo_unescape(fields[4]),
+            fields[sep + 1].to_string(),
+            fields[sep + 3].to_string(),
+        ));
+    }
+    out
+}
+
+/// Whether `canonical` — an already-resolved absolute path — is hosted
+/// on a user-controlled filesystem: a FUSE-family mount whose server
+/// runs outside the root trust domain. A userspace filesystem server
+/// decides the uid ownership it reports, the inode identity it keeps
+/// stable, and the bytes each read returns — so a "root-owned" file
+/// there proves nothing, the pinned fd's dev+inode anchor is
+/// server-rewritable, and the interpreter's post-spawn reopen can be
+/// served bytes the verification never saw. Kernel-enforced ownership
+/// is the contract every trusted-source and root-control gate rests
+/// on; this check is where that contract refuses a filesystem that
+/// does not enforce it. Root-served FUSE mounts (`user_id=0` — the
+/// daemon is inside the root trust domain like any kernel fs) and
+/// non-FUSE filesystems pass.
+#[cfg(target_os = "linux")]
+pub(crate) fn path_on_user_controlled_fs(canonical: &Path) -> io::Result<bool> {
+    use std::os::unix::ffi::OsStrExt;
+    let content = fs::read_to_string("/proc/self/mountinfo")?;
+    Ok(canonical_on_user_controlled_fs(
+        canonical.as_os_str().as_bytes(),
+        &content,
+    ))
+}
+
+/// The longest-prefix mountpoint match over a parsed table — separate
+/// from the live read so tests drive fixture tables.
+#[cfg(target_os = "linux")]
+pub(crate) fn canonical_on_user_controlled_fs(canonical: &[u8], mountinfo: &str) -> bool {
+    let table = parse_mountinfo(mountinfo);
+    let mut best: Option<usize> = None;
+    for (idx, (mp, _, _)) in table.iter().enumerate() {
+        let matches = if mp.as_slice() == b"/" {
+            true
+        } else if canonical.len() > mp.len() {
+            canonical.starts_with(mp.as_slice()) && canonical[mp.len()] == b'/'
+        } else {
+            canonical == mp.as_slice()
+        };
+        if matches && best.is_none_or(|b| mp.len() > table[b].0.len()) {
+            best = Some(idx);
+        }
+    }
+    let Some(idx) = best else {
+        return false;
+    };
+    let (_, fstype, super_opts) = &table[idx];
+    let fuse_family = fstype == "fuse" || fstype == "fuseblk" || fstype.starts_with("fuse.");
+    if !fuse_family {
+        return false;
+    }
+    // The kernel always stamps fuse superblocks with the mounting
+    // user_id — a missing stamp is not evidence of root service, so
+    // the fail-closed branch treats it as user-controlled too.
+    !matches!(
+        super_opts
+            .split(',')
+            .find_map(|o| o.strip_prefix("user_id="))
+            .map(str::parse::<u32>),
+        Some(Ok(0))
+    )
+}
+/// Walk one Unix path chain — including the leaf, lexical ancestors, and
+/// symlink target chains — requiring root control at every component that
+/// can alter or replace the object. This is deliberately stricter than
+/// the generic trusted-source walk: the launcher's own uid is not trusted
+/// here because admitted workloads execute under that uid.
+#[cfg(unix)]
+pub fn require_root_controlled_chain(path: &Path, origin: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut visited = std::collections::HashSet::new();
+    let mut pending = vec![(path.to_path_buf(), 0u32)];
+    while let Some((current, depth)) = pending.pop() {
+        let current = current.components().collect::<PathBuf>();
+        let path = current.as_path();
+        if depth > 40 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "too many symlink hops in the replacement chain for '{}'",
+                    origin.display()
+                ),
+            ));
+        }
+        if path.as_os_str().is_empty() || !visited.insert(path.to_path_buf()) {
+            continue;
+        }
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if meta.uid() != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "replacement-chain link '{}' is owned by uid {} instead of root",
+                            path.display(),
+                            meta.uid()
+                        ),
+                    ));
+                }
+                // XNU authorizes unlink against the victim vnode's own DELETE
+                // ACE before the parent directory's DELETE_CHILD ACE, and
+                // APFS can store an extended ACL on a symlink object. Root
+                // ownership alone therefore does not prove a non-root
+                // workload cannot remove this chain component.
+                #[cfg(target_os = "macos")]
+                if super::macacl::path_acl_grants_nonroot_write(path)? {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "replacement-chain link '{}' has an extended ACL write or control grant",
+                            path.display()
+                        ),
+                    ));
+                }
+                let target = fs::read_link(path)?;
+                let resolved = if target.is_absolute() {
+                    target
+                } else {
+                    match path.parent() {
+                        Some(base) if !base.as_os_str().is_empty() => base.join(&target),
+                        _ => target,
+                    }
+                };
+                pending.push((resolved, depth + 1));
+            }
+            Ok(meta) => {
+                if meta.uid() != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "replacement-chain component '{}' is owned by uid {} instead of root",
+                            path.display(),
+                            meta.uid()
+                        ),
+                    ));
+                }
+                let mode = meta.mode() & 0o1777;
+                if mode & 0o022 != 0 && (!meta.is_dir() || mode & 0o1000 == 0) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "replacement-chain component '{}' is group/world-writable without \
+                             the sticky bit",
+                            path.display()
+                        ),
+                    ));
+                }
+                #[cfg(target_os = "macos")]
+                if super::macacl::path_acl_grants_nonroot_write(path)? {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "replacement-chain component '{}' has an extended ACL write or \
+                             control grant",
+                            path.display()
+                        ),
+                    ));
+                }
+            }
+            // A missing component is not a skip: this walk validates
+            // objects that exist — an entrypoint or a policy source — so
+            // every component of both chains must too. Skipping NotFound
+            // would let a mid-walk deletion drop the ownership and
+            // permission checks for the rest of the chain, and no caller
+            // validates a not-yet-created path through this gate.
+            Err(e) => return Err(e),
+        }
+        if let Some(parent) = path.parent() {
+            pending.push((parent.to_path_buf(), depth));
+        }
+    }
+    Ok(())
+}
+
+/// Require `path` to name a regular file whose resolved and spelled
+/// replacement chains are root-controlled end to end. Unlike
+/// [`require_trusted_source_file`], ownership by the launcher's uid is
+/// not sufficient: workloads admitted by the launcher ordinarily share
+/// that uid and can replace anything it owns.
+#[cfg(unix)]
+pub fn require_root_controlled_file(path: &Path) -> io::Result<()> {
+    let resolved = fs::canonicalize(path)?;
+    let meta = fs::metadata(&resolved)?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("'{}' is not a regular file", path.display()),
+        ));
+    }
+    // Root ownership is only meaningful where the kernel enforces it:
+    // on a user-controlled filesystem server the reported uid-0 leaf,
+    // the stable inode identity, and the bytes themselves are all
+    // server-authored, so neither the ownership check below nor the
+    // verification's reopen comparison means anything. Refuse before
+    // the chain walk rather than after — a forged chain would only
+    // produce a misleading ownership diagnostic otherwise.
+    #[cfg(target_os = "linux")]
+    if path_on_user_controlled_fs(&resolved)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing '{}': it is hosted on a user-controlled filesystem (FUSE) whose \
+                 server authors the ownership, identity, and bytes this check would rely on — \
+                 copy the entrypoint onto a kernel-enforced filesystem",
+                path.display()
+            ),
+        ));
+    }
+    require_root_controlled_chain(&resolved, path)?;
+    let spelled = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    if spelled != resolved {
+        require_root_controlled_chain(&spelled, path)?;
     }
     Ok(())
 }

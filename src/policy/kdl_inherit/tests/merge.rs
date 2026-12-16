@@ -886,6 +886,7 @@ fn test_include_onto_default_base_records_no_weakening() {
             prov: &mut prov,
             profile_files: &mut profile_files,
             rules: None,
+            schema_scope: crate::policy::kdl_parse::SchemaFileScope::AllowExternal,
         };
         load_kdl_policy_recursive_with_decl(
             &dir.join("main.kdl"),

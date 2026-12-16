@@ -59,9 +59,9 @@ use crate::enforcement::{
 use crate::error::PolicyError;
 use crate::execution::ExecutionTarget;
 use crate::legislator::tools_list::{DiscoveryOptions, fetch_tools_list_detailed_with};
-use crate::policy::kdl_loader::load_kdl_policy_for_target_scanned;
+use crate::policy::kdl_loader::load_kdl_policy_for_target_scanned_with_schema_access;
 use crate::policy::version_diff::{VersionDiff, compute_version_diff_for_target};
-use crate::policy::{HashType, Policy};
+use crate::policy::{HashType, Policy, SchemaFileAccess};
 use crate::termutil::sanitize_for_terminal;
 
 /// Run `check` and exit the process with the status-mapped code.
@@ -116,31 +116,40 @@ async fn evaluate(args: CheckArgs) -> CheckReport {
     // MCP_WRIT_REPLACE_MODE: a drift report that dies at load would
     // hide the findings it exists to surface.
     let env = std::env::var("MCP_WRIT_ENV").unwrap_or_default();
-    let (policy, diagnostics) =
-        match load_kdl_policy_for_target_scanned(policy_path, &env, &ExecutionTarget::native()) {
-            Ok(loaded) => loaded,
-            Err(e) => {
-                let mut report = base_report();
-                report.status = CheckStatus::Invalid;
-                match &e {
-                    PolicyError::FileRead(_) => {
-                        report.reason_code = Some("policy_not_found");
-                    }
-                    _ => {
-                        report.reason_code = Some("policy_invalid");
-                    }
+    let schema_access = if args.allow_external_schema {
+        SchemaFileAccess::AllowExternal
+    } else {
+        SchemaFileAccess::Confined
+    };
+    let (policy, diagnostics) = match load_kdl_policy_for_target_scanned_with_schema_access(
+        policy_path,
+        &env,
+        &ExecutionTarget::native(),
+        schema_access,
+    ) {
+        Ok(loaded) => loaded,
+        Err(e) => {
+            let mut report = base_report();
+            report.status = CheckStatus::Invalid;
+            match &e {
+                PolicyError::FileRead(_) => {
+                    report.reason_code = Some("policy_not_found");
                 }
-                let detail = format!("{}: {e}", policy_path.display());
-                report.reason = Some(detail.clone());
-                report.remediation = vec![match report.reason_code {
-                    Some("policy_not_found") => {
-                        format!("restore the policy file or fix --policy: {detail}")
-                    }
-                    _ => format!("fix the policy so it loads: {detail}"),
-                }];
-                return report;
+                _ => {
+                    report.reason_code = Some("policy_invalid");
+                }
             }
-        };
+            let detail = format!("{}: {e}", policy_path.display());
+            report.reason = Some(detail.clone());
+            report.remediation = vec![match report.reason_code {
+                Some("policy_not_found") => {
+                    format!("restore the policy file or fix --policy: {detail}")
+                }
+                _ => format!("fix the policy so it loads: {detail}"),
+            }];
+            return report;
+        }
+    };
 
     // Bind exactly like `run`/`plan` do — a multi-server policy needs
     // `--server`, and the bound view is the honest scope of the check.
@@ -205,7 +214,13 @@ async fn evaluate(args: CheckArgs) -> CheckReport {
     // declares `version < 3`, replay the load under the v3 composition
     // rules and report what would move — informational like `warnings`,
     // never touching `status`/`reason_code`/the exit code.
-    report.migration = migration_preview(policy_path, &env, args.server.as_deref(), &bound);
+    report.migration = migration_preview(
+        policy_path,
+        &env,
+        args.server.as_deref(),
+        &bound,
+        schema_access,
+    );
 
     check_hash_pins(&bound, args.engine, &mut report.pins).await;
     check_launch_binding(&bound, &args.command, &mut report.pins);
@@ -238,6 +253,7 @@ fn migration_preview(
     env: &str,
     server: Option<&str>,
     bound: &Policy,
+    schema_access: SchemaFileAccess,
 ) -> Option<MigrationRecord> {
     if bound.version >= 3 {
         return None;
@@ -249,6 +265,7 @@ fn migration_preview(
             server,
             bound,
             &ExecutionTarget::native(),
+            schema_access,
         ) {
             VersionDiff::Diff {
                 declared,

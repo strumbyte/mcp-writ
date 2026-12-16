@@ -72,18 +72,16 @@ pub fn pe_arch_path(path: &Path) -> Option<TargetArch> {
 
 /// Returns `true` when the file at `path` starts with the PE signature's
 /// `MZ` magic. Non-existent files, files shorter than 2 bytes, and
-/// non-PE files all return `false` (never an error).
+/// non-PE files all return `false` (never an error). Links are
+/// followed (a command path may legitimately be linked), but the open
+/// is nonblocking and the opened object must be a regular file: an
+/// entry raced to a FIFO between the caller's type check and this open
+/// cannot stall the scan waiting for a writer.
 pub fn looks_like_pe(path: &Path) -> bool {
-    use std::io::Read;
-    let Ok(file) = std::fs::File::open(path) else {
+    let Ok(Some(bytes)) = crate::fspriv::read_prefix_follow_links(path, 2) else {
         return false;
     };
-    let mut buf = [0u8; 2];
-    let mut reader = std::io::BufReader::new(file);
-    if reader.read_exact(&mut buf).is_err() {
-        return false;
-    }
-    buf == *b"MZ"
+    bytes == *b"MZ"
 }
 
 /// Machine architecture of a PE image, or `None` when `data` is not a

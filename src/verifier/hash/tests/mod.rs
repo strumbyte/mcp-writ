@@ -207,6 +207,41 @@ fn test_spawn_pin_detects_renamed_swap() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Renaming the parent directory away and recreating it swaps every
+/// path beneath it at once — even when the replacement leaf is a
+/// byte-for-byte copy, the pathname now resolves to a different
+/// object, so the pin's identity re-check must fail. The scan report
+/// called out parent-directory replacement as a distinct swap shape;
+/// the detection primitive is the same full-path re-resolution, but
+/// the geometry is its own test. Windows cannot perform this swap
+/// against a pinned tree at all (the held share mode blocks the
+/// parent rename), so this exercises Unix semantics.
+#[cfg(unix)]
+#[test]
+fn test_spawn_pin_detects_parent_directory_replacement() {
+    let dir = make_test_dir("pin_parent_swap");
+    let sub = dir.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let exe = sub.join("server.bin");
+    std::fs::write(&exe, b"good").unwrap();
+
+    let exe_file = open_pinned(&exe).unwrap();
+    let pin = SpawnPin::for_test(exe_file);
+    std::fs::rename(&sub, dir.join("sub-original")).unwrap();
+    std::fs::create_dir(&sub).unwrap();
+    // Verbatim bytes in the replacement tree: content equality must
+    // not satisfy the pin — the object identity differs.
+    std::fs::write(&exe, b"good").unwrap();
+
+    assert!(
+        pin.verify_spawn_path(&exe).is_err(),
+        "a parent-directory replacement must fail the identity check"
+    );
+
+    drop(pin);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A held fd does not block writers on Unix — a rewrite through
 /// the same inode leaves device+inode intact, so the recorded
 /// metadata stamp is what catches the swapped bytes.
@@ -432,6 +467,16 @@ async fn test_reverify_respells_normalized_entrypoint_path() {
 #[cfg(unix)]
 #[tokio::test]
 async fn test_reverify_rejects_payload_spelled_through_shared_dir() {
+    // The refusal premise is environmental: an inherited
+    // `MCP_WRIT_ALLOW_REPLACEABLE_PATHS` downgrade would turn the
+    // expected rejections into acceptances, so the body runs in an
+    // isolated process with the variable stripped rather than racing
+    // the shared test process's environment.
+    if crate::testutil::run_in_isolated_test_process(
+        "verifier::hash::tests::test_reverify_rejects_payload_spelled_through_shared_dir",
+    ) {
+        return;
+    }
     use std::os::unix::fs::PermissionsExt;
     let dir = make_test_dir("pin_shared_spell");
     // Restrictive fixture modes keep the trusted-source gate the
@@ -472,17 +517,381 @@ async fn test_reverify_rejects_payload_spelled_through_shared_dir() {
         "a payload spelling through a replaceable ancestor must refuse"
     );
 
-    // A link under the private test root cannot be retargeted by a
-    // lower-trust principal — the same spelling is acceptable.
+    // A write-restricted parent is no longer sufficient by itself on a
+    // native launch: the private test root is still owned by the same
+    // uid admitted workloads run under, so the spelling remains inside
+    // their replacement domain and must be refused without the
+    // namespaced bind-mount handoff.
     let private_link = dir.join("private_link.py");
     std::os::unix::fs::symlink(&script, &private_link).unwrap();
     let argv = vec![
         "python3".to_string(),
         private_link.to_string_lossy().into_owned(),
     ];
-    reverify_immediately_before_spawn(&argv, &exe, &entries, &logger, false, None)
-        .expect("a link under a write-restricted parent stays acceptable");
+    assert!(
+        reverify_immediately_before_spawn(&argv, &exe, &entries, &logger, false, None).is_err(),
+        "a user-controlled replacement chain must refuse even when its parent is not shared"
+    );
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+fn binary_and_entrypoint_entries(
+    exe: &std::path::Path,
+    script: &std::path::Path,
+) -> Vec<HashEntry> {
+    vec![
+        HashEntry {
+            server_name: "s".to_string(),
+            hash_type: HashType::Binary,
+            hash_value: hash_file(exe).unwrap(),
+            target: exe.to_string_lossy().into_owned(),
+            approved: None,
+        },
+        HashEntry {
+            server_name: "s".to_string(),
+            hash_type: HashType::Entrypoint,
+            hash_value: hash_file(script).unwrap(),
+            target: script.to_string_lossy().into_owned(),
+            approved: None,
+        },
+    ]
+}
+
+/// Native Unix user ownership is inside the workload's own control
+/// domain: even a mode-0644 script in an otherwise private user tree
+/// cannot prove immutability against another admitted workload sharing
+/// that uid, so the pin must fail closed.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_native_reverify_rejects_user_owned_entrypoint() {
+    // Same isolation premise as the shared-dir spelling test: the
+    // refusal must hold with the replaceable-paths downgrade stripped
+    // from the environment, not merely in shells that never set it.
+    if crate::testutil::run_in_isolated_test_process(
+        "verifier::hash::tests::test_native_reverify_rejects_user_owned_entrypoint",
+    ) {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let dir = make_test_dir("pin_user_owned");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let exe = dir.join("python3");
+    let script = dir.join("server.py");
+    std::fs::write(&exe, b"interp bytes").unwrap();
+    std::fs::write(&script, b"entry").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let entries = binary_and_entrypoint_entries(&exe, &script);
+    let argv = vec!["python3".to_string(), script.to_string_lossy().into_owned()];
+    let logger = AuditLogger::to_tracing();
+    let err = match reverify_immediately_before_spawn(&argv, &exe, &entries, &logger, false, None) {
+        Err(err) => err,
+        Ok(_) => panic!("a user-owned entrypoint must be rejected on a native Unix launch"),
+    };
+    let text = err.to_string();
+    if crate::fspriv::running_as_root() {
+        assert!(text.contains("uid 0"), "{text}");
+    } else {
+        assert!(
+            text.contains("cannot prove that no admitted workload can replace"),
+            "{text}"
+        );
+        assert!(text.contains("instead of root"), "{text}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The Linux namespaced route is the positive control for user-owned
+/// scripts: init re-verifies the pinned bytes and bind-mounts them over
+/// the path inside the private mount namespace, so filesystem ownership
+/// of the host path is no longer the immutability mechanism.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_namespaced_handoff_accepts_user_owned_entrypoint() {
+    let dir = make_test_dir("pin_handoff_user");
+    let exe = dir.join("python3");
+    let script = dir.join("server.py");
+    std::fs::write(&exe, b"interp bytes").unwrap();
+    std::fs::write(&script, b"entry").unwrap();
+    let entries = binary_and_entrypoint_entries(&exe, &script);
+    let argv = vec!["python3".to_string(), script.to_string_lossy().into_owned()];
+    let logger = AuditLogger::to_tracing();
+    reverify_immediately_before_spawn(&argv, &exe, &entries, &logger, true, None)
+        .expect("the verified bind-mount handoff exempts a user-owned entrypoint");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Fixture-selection evidence for the root-controlled acceptance test,
+/// written independently of the verifier under test: ownership and
+/// mode bits read straight out of `lstat`/`stat`. Selecting through
+/// `require_root_controlled_file` would let a verifier regression
+/// silently empty the fixture set and read as a pass — with
+/// independent evidence the same regression fails the test loudly.
+/// Stricter than the production contract in one place (canonical
+/// chains are expected to carry no symlinks at all), which is safe for
+/// selection: a fixture passing here must be accepted by a correct
+/// verifier.
+#[cfg(unix)]
+fn independently_root_controlled(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let Ok(resolved) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    let Ok(leaf) = std::fs::metadata(&resolved) else {
+        return false;
+    };
+    if !leaf.is_file() || leaf.uid() != 0 || leaf.mode() & 0o022 != 0 {
+        return false;
+    }
+    selection_chain_ok(&resolved, true) && selection_chain_ok(path, false)
+}
+
+/// The chain half of the fixture-selection evidence: mirrors the
+/// production replacement-chain contract — root ownership, mode bits,
+/// macOS extended-ACL write/control grants, and *intermediate symlink
+/// target chains* — read straight out of `lstat`/`readlink` plus the
+/// low-level ACL primitive rather than the verifier under test. The
+/// ancestors-only walk this replaces could select a fixture whose
+/// root-owned link resolves into user-writable ancestry, which a
+/// correct verifier must refuse — the positive test would then read
+/// red on a healthy verifier, or worse, pass against one missing its
+/// target-chain walk. Selection-side strictness stays safe: anything
+/// passing here is inside the contract a correct verifier accepts.
+#[cfg(unix)]
+fn selection_chain_ok(start: &std::path::Path, canonical: bool) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut visited = std::collections::HashSet::new();
+    let mut pending = vec![(start.components().collect::<std::path::PathBuf>(), 0u32)];
+    while let Some((current, depth)) = pending.pop() {
+        if depth > 40 || current.as_os_str().is_empty() || !visited.insert(current.clone()) {
+            if depth > 40 {
+                return false;
+            }
+            continue;
+        }
+        let Ok(md) = std::fs::symlink_metadata(&current) else {
+            return false;
+        };
+        if md.uid() != 0 {
+            return false;
+        }
+        // The macOS extended-ACL evidence uses the same leaf primitive
+        // the contract composes — the circularity the test must avoid
+        // is selecting through the *verifier* (the chain walk and its
+        // composition), not the primitive that reads one object's ACL.
+        // An unreadable ACL disqualifies rather than reasons further.
+        #[cfg(target_os = "macos")]
+        let acl_blocks = crate::fspriv::path_acl_grants_nonroot_write(&current).unwrap_or(true);
+        if md.file_type().is_symlink() {
+            // Spelled chains carry links (`/bin/sh` → `dash` on
+            // Debian); a link in the *canonical* chain is impossible by
+            // construction — treat it as disqualifying rather than
+            // reason about it. The link target's chain is walked with
+            // the same contract the verifier would apply: ownership,
+            // modes, and ACLs along the resolution, not just at the
+            // link object itself.
+            if canonical {
+                return false;
+            }
+            #[cfg(target_os = "macos")]
+            if acl_blocks {
+                return false;
+            }
+            let Ok(target) = std::fs::read_link(&current) else {
+                return false;
+            };
+            let resolved = if target.is_absolute() {
+                target
+            } else {
+                match current.parent() {
+                    Some(base) if !base.as_os_str().is_empty() => base.join(&target),
+                    _ => target,
+                }
+            };
+            pending.push((resolved.components().collect(), depth + 1));
+        } else {
+            let mode = md.mode() & 0o1777;
+            if mode & 0o022 != 0 && !(md.is_dir() && mode & 0o1000 != 0) {
+                return false;
+            }
+            #[cfg(target_os = "macos")]
+            if acl_blocks {
+                return false;
+            }
+        }
+        if let Some(parent) = current.parent() {
+            pending.push((parent.to_path_buf(), depth));
+        }
+    }
+    true
+}
+
+/// Positive native control where the host provides a root-controlled
+/// executable object: the leaf and its resolved/spelled replacement
+/// chains are outside every non-root workload's control. This test is
+/// necessarily skipped when the suite itself runs as uid 0 — the new
+/// contract refuses native root launches because root workloads can
+/// replace even root-owned files — and on rare systems without a
+/// suitable root-owned `/bin` object.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_native_reverify_accepts_root_controlled_entrypoint_when_unprivileged() {
+    // The acceptance must be the verifier's own decision: an inherited
+    // replaceable-paths downgrade would accept even a broken chain, so
+    // the body runs with the variable stripped.
+    if crate::testutil::run_in_isolated_test_process(
+        "verifier::hash::tests::test_native_reverify_accepts_root_controlled_entrypoint_when_unprivileged",
+    ) {
+        return;
+    }
+    if crate::fspriv::running_as_root() {
+        crate::testutil::skip_unless_required(
+            "the suite runs as uid 0, and native root launches are refused by contract",
+        );
+        return;
+    }
+    let script = ["/bin/sh", "/usr/bin/env", "/bin/echo"]
+        .iter()
+        .map(PathBuf::from)
+        .find(|path| path.is_file() && independently_root_controlled(path));
+    let Some(script) = script else {
+        crate::testutil::skip_unless_required(
+            "no root-controlled fixture among /bin/sh, /usr/bin/env, /bin/echo on this host",
+        );
+        return;
+    };
+    let dir = make_test_dir("pin_root_controlled");
+    let exe = dir.join("python3");
+    std::fs::write(&exe, b"interp bytes").unwrap();
+    let entries = binary_and_entrypoint_entries(&exe, &script);
+    let argv = vec!["python3".to_string(), script.to_string_lossy().into_owned()];
+    let logger = AuditLogger::to_tracing();
+    reverify_immediately_before_spawn(&argv, &exe, &entries, &logger, false, None)
+        .expect("a root-controlled entrypoint chain is immutable to non-root workloads");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The argv-spelling contrast for the native gate: the *same*
+/// root-controlled target object must pass when the argv spelling
+/// reaches it directly, and refuse when reached through a
+/// user-controlled link. The refusal-only fixtures cannot separate
+/// "spawn evaluates the argv spelling's replacement chain" from
+/// "spawn rejects user-owned targets wholesale" — only the paired
+/// acceptance of the identical bytes through the clean spelling
+/// isolates the spelling check itself.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_native_reverify_distinguishes_argv_spelling() {
+    if crate::testutil::run_in_isolated_test_process(
+        "verifier::hash::tests::test_native_reverify_distinguishes_argv_spelling",
+    ) {
+        return;
+    }
+    if crate::fspriv::running_as_root() {
+        crate::testutil::skip_unless_required(
+            "the suite runs as uid 0, and native root launches are refused by contract",
+        );
+        return;
+    }
+    let script = ["/bin/sh", "/usr/bin/env", "/bin/echo"]
+        .iter()
+        .map(PathBuf::from)
+        .find(|path| path.is_file() && independently_root_controlled(path));
+    let Some(script) = script else {
+        crate::testutil::skip_unless_required(
+            "no root-controlled fixture among /bin/sh, /usr/bin/env, /bin/echo on this host",
+        );
+        return;
+    };
+    let dir = make_test_dir("pin_argv_spell");
+    let exe = dir.join("python3");
+    std::fs::write(&exe, b"interp bytes").unwrap();
+    let entries = binary_and_entrypoint_entries(&exe, &script);
+    let logger = AuditLogger::to_tracing();
+
+    // Positive control: the clean spelling of the root-controlled
+    // object must be accepted — without it the refusal below says
+    // nothing about which path the verifier examined.
+    let argv_direct = vec!["python3".to_string(), script.to_string_lossy().into_owned()];
+    reverify_immediately_before_spawn(&argv_direct, &exe, &entries, &logger, false, None)
+        .expect("the directly spelled root-controlled target must be accepted");
+
+    // The identical target object reached through a user-controlled
+    // spelling: the resolved chain is the same root-controlled chain
+    // the direct case just passed, so a refusal here can only come
+    // from evaluating the argv spelling itself.
+    let link = dir.join("spelled.py");
+    std::os::unix::fs::symlink(&script, &link).unwrap();
+    let argv_linked = vec!["python3".to_string(), link.to_string_lossy().into_owned()];
+    assert!(
+        reverify_immediately_before_spawn(&argv_linked, &exe, &entries, &logger, false, None)
+            .is_err(),
+        "the same target reached through a user-controlled spelling must refuse"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The workload-uid parameter — not the verifier process's own euid —
+/// is what the entrypoint immutability gate reads. The ebpf launch
+/// demotes a root invoker to the invoking user before exec, so a
+/// privileged verifier must not judge immutability against uid 0.
+/// This fixture drives `for_workload` with explicit uids from an
+/// unprivileged process: uid 0 must refuse even though the process
+/// itself is not root, and the launcher's own uid must accept — the
+/// pair proving the parameter wires the decision.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_native_reverify_for_workload_uid_reads_workload_uid() {
+    if crate::testutil::run_in_isolated_test_process(
+        "verifier::hash::tests::test_native_reverify_for_workload_uid_reads_workload_uid",
+    ) {
+        return;
+    }
+    if crate::fspriv::running_as_root() {
+        crate::testutil::skip_unless_required(
+            "the suite runs as uid 0, so the unprivileged positive control cannot run",
+        );
+        return;
+    }
+    let script = ["/bin/sh", "/usr/bin/env", "/bin/echo"]
+        .iter()
+        .map(PathBuf::from)
+        .find(|path| path.is_file() && independently_root_controlled(path));
+    let Some(script) = script else {
+        crate::testutil::skip_unless_required(
+            "no root-controlled fixture among /bin/sh, /usr/bin/env, /bin/echo on this host",
+        );
+        return;
+    };
+    let dir = make_test_dir("pin_workload_uid");
+    let exe = dir.join("python3");
+    std::fs::write(&exe, b"interp bytes").unwrap();
+    let entries = binary_and_entrypoint_entries(&exe, &script);
+    let argv = vec!["python3".to_string(), script.to_string_lossy().into_owned()];
+    let logger = AuditLogger::to_tracing();
+
+    // A workload that will exec as uid 0 must be refused — the process
+    // running this test is unprivileged, so the refusal can only come
+    // from the workload uid parameter.
+    let err = reverify_immediately_before_spawn_for_workload(
+        &argv, &exe, &entries, &logger, false, None, 0,
+    );
+    assert!(
+        err.is_err(),
+        "a workload exec'ing as uid 0 must be refused even from an unprivileged verifier"
+    );
+
+    // Positive control with the launcher's own uid — same fixture,
+    // same process — must accept, isolating the uid as the decision
+    // input rather than any ambient property of the launch.
+    let euid = crate::fspriv::launcher_uid();
+    reverify_immediately_before_spawn_for_workload(
+        &argv, &exe, &entries, &logger, false, None, euid,
+    )
+    .expect("a workload exec'ing as the launcher uid must pass the root-controlled fixture");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

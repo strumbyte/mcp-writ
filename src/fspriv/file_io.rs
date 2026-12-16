@@ -334,6 +334,41 @@ pub fn read_no_follow_bounded(path: &Path, limit: u64) -> io::Result<Option<Vec<
     Ok(Some(bytes))
 }
 
+/// [`read_no_follow_bounded`] for callers that explicitly want a prefix:
+/// at most `limit` bytes are returned and a longer regular file is not an
+/// error. The opened object is still the no-follow, nonblocking,
+/// regular-file-only handle, so FIFOs, devices, and raced links neither
+/// block nor substitute bytes. `Ok(None)` for links and other
+/// non-regular entries.
+pub fn read_no_follow_prefix(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let Some(file) = open_no_follow(path)? else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    file.take(limit).read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+/// [`read_no_follow_prefix`] for callers whose input may legitimately
+/// be spelled through a link (an operator-named command path, or a
+/// linked entry whose bytes only feed a sniff rather than a trust
+/// decision): links are followed, but the open is nonblocking and the
+/// *opened object itself* must be a regular file before any byte is
+/// read — a FIFO, device, or an entry raced into place after a
+/// caller-side type check can neither stall the open nor supply the
+/// prefix. `Ok(None)` when the resolved object is not a regular file.
+pub fn read_prefix_follow_links(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let file = open_text_file(path)?;
+    if !file.metadata()?.is_file() {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    file.take(limit).read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
 /// Open `path` and read it as UTF-8 text under `limit` bytes — the
 /// metadata length is checked before allocation and `take` bounds the
 /// read itself, so a file growing between the two cannot overrun the
@@ -353,9 +388,50 @@ pub fn read_text_bounded_follow_links_resolved(
     path: &Path,
     limit: u64,
 ) -> io::Result<(String, PathBuf, super::FileIdentity)> {
-    use std::io::Read;
     let file = open_text_file(path)?;
     let real = real_path_of(&file)?;
+    read_open_text_bounded(file, path, limit, real)
+}
+
+/// [`read_text_bounded_follow_links_resolved`] with the opened object's
+/// real path proven against `expected_canonical` *before a single byte
+/// is read*. A caller confining reads beneath a root validates the
+/// canonical spelling first; without this proof an intermediate
+/// directory swapped between that validation and the open would stream
+/// out-of-root bytes across the boundary before the post-read
+/// comparison could discard them. Here a retargeted open fails at the
+/// handle and no byte of the wrong object is ever consumed.
+pub fn read_text_bounded_follow_links_expecting(
+    path: &Path,
+    limit: u64,
+    expected_canonical: &Path,
+) -> io::Result<(String, PathBuf, super::FileIdentity)> {
+    let file = open_text_file(path)?;
+    let real = real_path_of(&file)?;
+    if real != expected_canonical {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "file '{}' changed target while it was being opened; refusing a \
+                 possible out-of-tree substitution",
+                path.display()
+            ),
+        ));
+    }
+    read_open_text_bounded(file, path, limit, real)
+}
+
+/// The bounded regular-file read shared by the follow-links variants:
+/// identity and metadata come off the already-open handle, the length
+/// is checked before allocation, and `take` bounds the stream so a
+/// file growing mid-read cannot overrun the budget.
+fn read_open_text_bounded(
+    file: fs::File,
+    path: &Path,
+    limit: u64,
+    real: PathBuf,
+) -> io::Result<(String, PathBuf, super::FileIdentity)> {
+    use std::io::Read;
     let identity = super::file_identity(&file)?;
     let meta = file.metadata()?;
     if !meta.is_file() {

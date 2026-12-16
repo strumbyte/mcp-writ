@@ -19,6 +19,63 @@ use super::bind::bind_launched_workload;
 use super::stamp::{OpenStamp, record_stamp, stamp_unchanged};
 use super::workload::{HeldTarget, VerifiedWorkload};
 
+/// Native Unix has no mechanism that lets the launcher keep a pathname
+/// immutable for an interpreter's post-spawn reopen. The only sound
+/// filesystem argument is therefore stricter than the generic
+/// trusted-source check: every object and replacement-chain component
+/// must be root-controlled while the workload runs as a non-root uid.
+/// Ownership by the launcher's own uid is not evidence here — every
+/// admitted workload normally shares that uid and can replace the file.
+#[cfg(unix)]
+fn require_native_entrypoint_immutable(path: &Path, workload_uid: u32) -> std::io::Result<()> {
+    if crate::fspriv::replaceable_permitted_for(path) {
+        return Ok(());
+    }
+    // The uid that matters is the one the *workload* execs under, not
+    // the launcher's: routes that demote before exec (the ebpf launch
+    // drops a root launcher to the invoking user) run the untrusted
+    // process as a non-root uid even though the verifier itself is
+    // privileged, and root-controlled paths are immutable to exactly
+    // the workload's uid domain.
+    if workload_uid == 0 {
+        // The namespaced bind-mount handoff exists only on Linux; on
+        // macOS the only correct guidance is the unprivileged launch.
+        let alternative = if cfg!(target_os = "linux") {
+            "launch unprivileged or use the Linux namespaced route's verified \
+             bind-mount handoff"
+        } else {
+            "launch unprivileged"
+        };
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing '{}': a native Unix launch runs the workload as uid 0, so \
+                 filesystem ownership cannot keep the verified entrypoint immutable; \
+                 {alternative}",
+                path.display()
+            ),
+        ));
+    }
+    crate::fspriv::require_root_controlled_file(path).map_err(|error| {
+        let route = if cfg!(target_os = "linux") {
+            "pin it through the Linux namespaced route, or use"
+        } else {
+            "use"
+        };
+        std::io::Error::new(
+            error.kind(),
+            format!(
+                "cannot prove that no admitted workload can replace entrypoint '{}': \
+                 {error}. Move it into a root-controlled store whose replacement chain \
+                 is not writable by the workload uid, {route} \
+                 MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1 as the explicit audited \
+                 downgrade",
+                path.display()
+            ),
+        )
+    })
+}
+
 /// The verified workload objects, held open across the spawn.
 ///
 /// `reverify_immediately_before_spawn` returns this: the executable —
@@ -48,10 +105,10 @@ use super::workload::{HeldTarget, VerifiedWorkload};
 /// only moves the failure to the sibling imports) or a staged copy in
 /// an empty directory cannot carry the launch. The script's exec-time
 /// guarantee is `verify_spawn_path`'s same-object + stamp re-check as
-/// the last gate before spawn, on a path the pin's
-/// `require_trusted_source_file` gate proved no lower-trust principal
-/// can swap or rewrite — or, on the Linux namespaced route, the
-/// stronger anchoring the init helper gives that path inside its
+/// the last gate before spawn, on a path whose root-controlled leaf
+/// and replacement chain proved no admitted workload can swap or
+/// rewrite it — or, on the Linux namespaced route, the stronger
+/// anchoring the init helper gives that path inside its
 /// mount namespace (the pinned object's bytes re-hashed, staged onto
 /// the namespace's private tmpfs, and mounted over the path).
 pub struct SpawnPin {
@@ -335,6 +392,35 @@ pub fn reverify_immediately_before_spawn(
     entrypoint_mount_handoff: bool,
     verified: Option<&mut VerifiedWorkload>,
 ) -> Result<SpawnPin, VerifyError> {
+    reverify_immediately_before_spawn_for_workload(
+        argv,
+        resolved_exe,
+        hash_entries,
+        audit_logger,
+        entrypoint_mount_handoff,
+        verified,
+        crate::fspriv::launcher_uid(),
+    )
+}
+
+/// [`reverify_immediately_before_spawn`] for a launch route that
+/// already resolved the uid the untrusted process will exec under —
+/// the ebpf launch demotes a root invoker to the invoking user before
+/// exec, so the entrypoint's immutability gate must be judged against
+/// that workload uid rather than the verifier's own. Routes without a
+/// demotion pass the launcher uid, which is what the base function
+/// resolves. See `require_native_launch_policy_authority_for_workload`
+/// for the same distinction on the policy-provenance side.
+#[cfg_attr(not(unix), allow(unused_variables))]
+pub fn reverify_immediately_before_spawn_for_workload(
+    argv: &[String],
+    resolved_exe: &Path,
+    hash_entries: &[HashEntry],
+    audit_logger: &AuditLogger,
+    entrypoint_mount_handoff: bool,
+    verified: Option<&mut VerifiedWorkload>,
+    workload_uid: u32,
+) -> Result<SpawnPin, VerifyError> {
     let mut verified = verified;
     bind_launched_workload(
         argv,
@@ -425,23 +511,22 @@ pub fn reverify_immediately_before_spawn(
         // (the Linux namespaced route mounts a re-verified copy over
         // the path; Windows's held share mode blocks every mutation).
         // On a native Unix launch the guarantee that the child's open
-        // sees the verified bytes is that no lower-trust principal can
+        // sees the verified bytes is that no admitted workload can
         // swap the path nor rewrite the object between
-        // `verify_spawn_path` and that open — the file must be
-        // owner/root-owned without group/other write, and every
-        // ancestor of the *spelled* payload path — the chain the
-        // interpreter's open re-traverses — as well as the resolved
-        // object's chain must deny untrusted replacement, the same
-        // contract a policy source stands under. A script a
-        // lower-trust principal could replace carries unverified
-        // bytes past the pin — refuse rather than narrow the window.
-        // The Linux namespaced route is the documented exception:
-        // init's verified bind-mount over the path closes the window
-        // without a permission argument, so the gate is skipped
-        // there.
+        // `verify_spawn_path` and that open. Workloads ordinarily run
+        // under the launcher's uid, so user ownership is inside their
+        // control rather than a trust boundary: the leaf and every
+        // replacement-chain component of both the spelled and resolved
+        // payload path must be root-controlled, and the launcher must
+        // not itself be uid 0. A script outside that proof carries
+        // unverified bytes past the pin — refuse rather than narrow
+        // the window. The Linux namespaced route is the documented
+        // exception: init's verified bind-mount over the path closes
+        // the window without a permission argument, so the gate is
+        // skipped there.
         #[cfg(unix)]
         if !entrypoint_mount_handoff {
-            crate::fspriv::require_trusted_source_file(&payload_path).map_err(|error| {
+            require_native_entrypoint_immutable(&payload_path, workload_uid).map_err(|error| {
                 VerifyError::FileError {
                     hash_type: HashType::Entrypoint,
                     target: entry.target.clone(),

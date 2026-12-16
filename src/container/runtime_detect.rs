@@ -250,6 +250,50 @@ mod tests {
         assert!(!looks_like_elf(&path));
     }
 
+    /// A symlink spelling of the binary must still sniff as ELF — the
+    /// open follows links precisely because command paths are
+    /// legitimately linked (alternatives systems, versioned installs).
+    #[cfg(unix)]
+    #[test]
+    fn test_looks_like_elf_through_symlink() {
+        let dir = std::env::temp_dir()
+            .join("mcp_writ_rt_test")
+            .join(format!("link_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("real-binary");
+        std::fs::write(&target, [0x7f, b'E', b'L', b'F', 0, 0]).unwrap();
+        let link = dir.join("linked-binary");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(looks_like_elf(&link));
+    }
+
+    /// A writerless FIFO at the sniffed path must return promptly —
+    /// the open is nonblocking and rejects the non-regular object, so
+    /// an entry planted or raced into a scanned tree cannot stall the
+    /// containerize flow waiting for a writer that never comes.
+    #[cfg(unix)]
+    #[test]
+    fn test_looks_like_elf_fifo_does_not_block() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = std::env::temp_dir()
+            .join("mcp_writ_rt_test")
+            .join(format!("fifo_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fifo-binary");
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // Safety: `c_path` is a live NUL-terminated path buffer for the
+        // duration of the call; mkfifo only reads it.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+        let started = std::time::Instant::now();
+        assert!(!looks_like_elf(&path));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "ELF sniff blocked on a writerless FIFO"
+        );
+    }
+
     // ── RuntimeType::as_str ─────────────────────────────────────
 
     #[test]

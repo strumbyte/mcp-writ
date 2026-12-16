@@ -90,7 +90,7 @@ where
     let shared_s2c = shared;
 
     // Client → Server direction
-    let client_to_server = proxy_c2s::c2s_loop(shared_c2s, abort_rx);
+    let client_to_server = proxy_c2s::c2s_loop(shared_c2s, abort_rx, tokio::io::stdin());
 
     // Server → Client direction
     let server_to_client = proxy_s2c::s2c_loop(shared_s2c, child_stdout);

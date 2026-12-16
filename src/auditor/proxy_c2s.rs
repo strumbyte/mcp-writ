@@ -15,9 +15,9 @@ use super::proxy_state::ProxyShared;
 use super::proxy_wire::{
     FrameRoot, build_jsonrpc_error, build_tools_list_error_response, extract_raw_id_json,
     extract_tool_name_from_json, frame_too_large_message, oversize_extra, read_proxy_frame,
-    recover_id_candidates, recover_id_candidates_proven, recover_last_root_id_candidates,
-    recover_method, recover_response_shape, rpc_id_from_raw_id, write_child_frame,
-    write_client_frame,
+    read_proxy_frame_tracked, recover_id_candidates, recover_id_candidates_proven,
+    recover_last_root_id_candidates, recover_method, recover_response_shape, rpc_id_from_raw_id,
+    write_child_frame, write_client_frame,
 };
 use super::session::RpcId;
 use crate::error::AuditorError;
@@ -39,25 +39,40 @@ const V26: SupportedProtocolVersion = SupportedProtocolVersion::Mcp2026July28;
 /// Allowed
 /// notifications are forwarded; dropped ones are audited only. Responses
 /// must answer a tracked server→client request or they are dropped.
-pub(crate) async fn c2s_loop<W>(
+pub(crate) async fn c2s_loop<W, R>(
     shared: ProxyShared<W>,
     mut abort_rx: tokio::sync::watch::Receiver<bool>,
+    client_input: R,
 ) -> Result<(), AuditorError>
 where
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+    R: tokio::io::AsyncRead + Unpin,
 {
-    let mut reader = BufReader::new(tokio::io::stdin());
+    let mut reader = BufReader::new(client_input);
     let mut fail_watch = shared.audit.failure_watch();
+    // Accumulation buffer for the in-progress frame read. The tracked
+    // framing read leaves it empty on every completion path, so bytes
+    // here after a preemption are exactly the cancelled frame's
+    // consumed prefix — the abort drain chains them ahead of the pipe
+    // so a frame the client finished writing before the abort edge is
+    // still seen whole.
+    let mut frame_scratch = crate::framing::FrameReadState::default();
 
     loop {
         shared.audit.ensure_available()?;
         // Peek before committing to a frame read — the same contract the
         // S2C loop follows (F-31): `fill_buf` only peeks, so a fail/abort
         // edge observed while idle loses no input. Once bytes are
-        // buffered the frame read — including an oversized frame's drain
-        // to its newline — runs to completion uninterruptibly, so a
-        // watch edge can never strand a half-consumed line in the
-        // reader's buffer.
+        // buffered the frame read — including an oversized frame's
+        // bounded recovery drain — runs inside a nested select that a
+        // fail/abort edge preempts. A fatal edge ends the session
+        // outright, so the half-consumed line it strands in the reader
+        // is never resynchronized against — but the abort drain still
+        // receives its accumulated prefix, so a coalesced tools/list in
+        // that frame is answered instead of silently lost. A *nonfatal*
+        // notification (auditing degraded without enforcement, or a
+        // spurious abort edge) never abandons the pinned frame future —
+        // the loop re-polls the same read, so no consumed byte is lost.
         let read = tokio::select! {
             biased;
             _ = fail_watch.changed() => {
@@ -74,14 +89,71 @@ where
             res = abort_rx.changed() => {
                 if res.is_ok() && *abort_rx.borrow() {
                     tracing::error!("session aborted due to S2C verification failure; stopping C2S immediately");
-                    answer_inflight_client_list(&shared, &mut reader).await?;
+                    answer_inflight_client_list(&shared, &mut reader, frame_scratch.accumulated()).await?;
                     return Err(AuditorError::VerificationFailed("session aborted on server→client verification".to_string()));
                 }
                 continue;
             }
             avail = reader.fill_buf() => match avail {
                 Err(e) => return Err(AuditorError::Io(e)),
-                Ok(_) => read_proxy_frame(&mut reader, shared.max_frame_bytes).await,
+                Ok(_) => {
+                    // Pin the frame read outside the inner select: when
+                    // a notification edge wins but carries no fatal
+                    // condition the loop re-polls the *same* future, so
+                    // the partial frame it already consumed is never
+                    // dropped with a cancelled read. The scope ends
+                    // before the outcome is handled, releasing the
+                    // reader/scratch borrows for the drain.
+                    enum NestedRead {
+                        Frame(Result<Option<BoundedFrame>, AuditorError>),
+                        AuditDied,
+                        Aborted,
+                    }
+                    let outcome = {
+                        let frame =
+                            read_proxy_frame_tracked(&mut reader, shared.max_frame_bytes, &mut frame_scratch);
+                        tokio::pin!(frame);
+                        loop {
+                            break tokio::select! {
+                                biased;
+                                _ = fail_watch.changed() => {
+                                    // Mirror the idle branch: only a
+                                    // fatal audit failure preempts the
+                                    // read — a nonfatal notification
+                                    // (auditing stays advisory) falls
+                                    // through and the same frame future
+                                    // is polled again.
+                                    if shared.audit.is_failed() {
+                                        NestedRead::AuditDied
+                                    } else {
+                                        continue;
+                                    }
+                                }
+                                abort = abort_rx.changed() => {
+                                    if abort.is_ok() && *abort_rx.borrow() {
+                                        NestedRead::Aborted
+                                    } else {
+                                        continue;
+                                    }
+                                }
+                                frame = &mut frame => NestedRead::Frame(frame),
+                            };
+                        }
+                    };
+                    match outcome {
+                        NestedRead::AuditDied => Err(AuditorError::AuditUnavailable(
+                            "audit writer failed during frame read".into(),
+                        )),
+                        NestedRead::Aborted => {
+                            answer_inflight_client_list(&shared, &mut reader, frame_scratch.accumulated())
+                                .await?;
+                            Err(AuditorError::VerificationFailed(
+                                "session aborted on server→client verification".to_string(),
+                            ))
+                        }
+                        NestedRead::Frame(frame) => frame,
+                    }
+                }
             },
         };
 
@@ -149,14 +221,79 @@ where
 /// observable. The scan window is bounded — a frame the client has not
 /// written yet dies with the session, as before.
 ///
+/// An `AsyncBufRead` that serves `prefix` bytes before delegating to
+/// `inner` — the abort drain's view of a frame the preempted read had
+/// already partly consumed. `fill_buf` never mixes sources in one
+/// return, so a consume never straddles the boundary: while the prefix
+/// is non-empty every consume applies to it alone, and once it empties
+/// everything reaches the inner reader unchanged. With an empty prefix
+/// the wrapper is transparent — pre-input-consumption aborts drain
+/// exactly the bytes they used to.
+struct PrefixedReader<'a, R> {
+    prefix: &'a [u8],
+    inner: &'a mut R,
+}
+
+impl<R: tokio::io::AsyncBufRead + Unpin> tokio::io::AsyncRead for PrefixedReader<'_, R> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if !this.prefix.is_empty() {
+            let n = this.prefix.len().min(buf.remaining());
+            buf.put_slice(&this.prefix[..n]);
+            this.prefix = &this.prefix[n..];
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut *this.inner).poll_read(cx, buf)
+    }
+}
+
+impl<R: tokio::io::AsyncBufRead + Unpin> tokio::io::AsyncBufRead for PrefixedReader<'_, R> {
+    fn poll_fill_buf(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<&[u8]>> {
+        let this = self.get_mut();
+        if !this.prefix.is_empty() {
+            return std::task::Poll::Ready(Ok(this.prefix));
+        }
+        std::pin::Pin::new(&mut *this.inner).poll_fill_buf(cx)
+    }
+
+    fn consume(self: std::pin::Pin<&mut Self>, amt: usize) {
+        let this = self.get_mut();
+        if !this.prefix.is_empty() {
+            // `fill_buf` only ever returned prefix bytes, so `amt` is
+            // bounded by the prefix — a larger consume means the
+            // framing layer broke its own window contract.
+            this.prefix = &this.prefix[amt..];
+        } else {
+            std::pin::Pin::new(&mut *this.inner).consume(amt)
+        }
+    }
+}
+
 /// Non-listing aborts carry no recorded failure: the S2C site already
 /// emitted whatever the client sees, so this returns without scanning.
-async fn answer_inflight_client_list<W>(
+///
+/// `frame_prefix` carries the bytes a preempted frame read had already
+/// consumed when the abort edge won: the drain scans them ahead of the
+/// pipe, so a tools/list the client finished writing before the edge —
+/// even one whose newline never made it into the abandoned read — is
+/// reconstructed and answered rather than lost with the cancelled
+/// future. An empty prefix is the pre-input-consumption case and scans
+/// the pipe exactly as before.
+async fn answer_inflight_client_list<W, R>(
     shared: &ProxyShared<W>,
-    reader: &mut BufReader<tokio::io::Stdin>,
+    reader: &mut BufReader<R>,
+    frame_prefix: &[u8],
 ) -> Result<(), AuditorError>
 where
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+    R: tokio::io::AsyncRead + Unpin,
 {
     // The recorded reason stays off the wire — the drain's error
     // responses are the constant text from `build_tools_list_error_response`.
@@ -176,10 +313,29 @@ where
     // flushed into the OS pipe — anything later legitimately dies with
     // the session.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(150);
+    let mut drain_reader = PrefixedReader {
+        prefix: frame_prefix,
+        inner: reader,
+    };
     loop {
-        let read = match tokio::time::timeout_at(deadline, reader.fill_buf()).await {
+        let read = match tokio::time::timeout_at(deadline, drain_reader.fill_buf()).await {
             Ok(Ok(buf)) if !buf.is_empty() => {
-                read_proxy_frame(reader, shared.max_frame_bytes).await
+                // The whole frame read — not only the peek — stays inside
+                // the drain deadline: a client that flushed a newline-free
+                // fragment before the abort must not hold the drain open
+                // past its window, so expiry stops the scan and falls
+                // through to the `id: null` fallback exactly like a
+                // missing frame. Frames that complete inside the window
+                // are still answered on their own ids.
+                match tokio::time::timeout_at(
+                    deadline,
+                    read_proxy_frame(&mut drain_reader, shared.max_frame_bytes),
+                )
+                .await
+                {
+                    Ok(read) => read,
+                    Err(_) => break,
+                }
             }
             Ok(Ok(_)) => break,
             Ok(Err(e)) => return Err(AuditorError::Io(e)),

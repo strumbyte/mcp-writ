@@ -2559,6 +2559,7 @@ fn compose(
         kdl,
         &HashMap::new(),
         None,
+        crate::policy::kdl_parse::SchemaFileScope::AllowExternal,
         &mut Vec::new(),
         rules,
     )

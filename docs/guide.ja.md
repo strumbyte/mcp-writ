@@ -1057,7 +1057,12 @@ mcp-writ check --policy policy.kdl --server svc-b
 
 # stdout を配管向けに清潔に保つ: JSON 結果をファイルへ書く
 mcp-writ check --policy policy.kdl --report check-report.json
+
+# ルートポリシーディレクトリ外の args_schema @file 参照を明示的に許可する
+mcp-writ check --policy policy.kdl --allow-external-schema
 ```
+
+`check` は既定で `args_schema="@file"` の読み取りをルートポリシー文書のディレクトリ内に限定する。参照は相対パスでなければならず、`..` を使えず、canonical な対象がそのディレクトリ内に残る必要がある（`include` されたファイルや `when` ブロック内の参照でも同じ）。これにより、信頼できないポリシーツリーの検査が、無関係なホストファイルを読む confused deputy になることを防ぐ。管理されたデプロイで外部のスキーマファイルを共有する場合は、`--allow-external-schema` が意図的な opt-in である。
 
 **再検証されるもの:** *束縛済み*ポリシー（`extends` / `include` / `when` 解決、`--server` 適用済み — `run` が強制するのと同じポリシー）の `binary-hash`、`entrypoint-hash`、`lockfile-hash`、`docker-manifest-hash`、`tools-list-hash` の全 pin。ファイル pin は起動時検証器と同じ SHA-256 で再ハッシュされる。イメージ pin はローカルの `engine inspect` を使う（`--engine` で docker / podman / buildah / wslc を選択、省略時は自動検出）。inspect は `plan` の `image.inspect` と同じく時間上限付き — 応答しないデーモンはチェックをハングさせず、その pin は `unreadable` として報告される。`tools-list-hash` は `-- <command>` で新しい `tools/list` を取得する必要がある。実行できなかった pin は `unverified` であり、暗黙にスキップされない — drift として数えられる（inspect が成功しても repo digest を持たないイメージは `mismatch` ではなく `unverified`: ローカルビルドのイメージには比較対象のマニフェストダイジェストがない）。
 
@@ -1098,7 +1103,12 @@ mcp-writ policy resolve --policy policy.kdl --server svc-b
 
 # v2/v3 の合成規則で動く実効フィールドを比較する
 mcp-writ policy resolve --policy policy.kdl --version-diff
+
+# ルートポリシーディレクトリ外の args_schema @file 参照を明示的に許可する
+mcp-writ policy resolve --policy policy.kdl --allow-external-schema
 ```
+
+`check` と同様、`policy resolve` も `--allow-external-schema` がない限り `args_schema="@file"` の読み取りをルートポリシー文書のディレクトリ内に限定する。相対参照は引き続きそれを書いたファイルのそばで解決されるが、既定の検査モードでは絶対パス、`..`、canonical な対象がルートディレクトリ外へ出る参照を拒否する。
 
 `--format kdl`（既定）は合成ドキュメントのみを stdout に書く — `to_kdl` と同じシリアライズ — ため、出力は diff・コミット・再読み込みができる。出所ログ、ロード時の警告（後のファイルが置換した継承項目、スキーマ緩和の注記、弱められた posture）、未解消の `// REVIEW` マーカーは stderr に出る。`--format json` は 1 つのオブジェクトを出力する: `schema_version`（`"1"`）、`status`、`policy`（`version`、`hash` — 承認グレードの正規ハッシュを算出できない場合、または出力ドキュメントが同じ強制契約へ往復復元できない場合は `null`）、`kdl`（合成ドキュメント）、`provenance[]`（`field`、`file`、`line`、`op`、`items`、`replaced[]` — 貢献したファイルごとに、その書き込みが捨てた項目数）、`review_markers[]`（`{file, line, text}` — ロードで見つかった未解消の `// REVIEW` マーカー）、`warnings[]`（`{kind, file, line, message}`）。ネイティブ起動またはホスト側 enforcement の承認では、レビューした同じ JSON スナップショットから `policy.hash` を `MCP_WRIT_POLICY_APPROVAL_SHA256` に写す — 起動・export・リゾルバ開始と同じ環境・サーバー選択で計算し、1 テキストファイルのバイト列ではなく実効的な強制契約への承認として扱う。このハッシュはターゲット非依存である — ここの検証はドキュメントレベルなので、ホスト自身のネイティブ enforcement では表現できないルールを持つ Linux ゲスト向け export や `dns-gate` リゾルバ宛てのポリシーでも、利用可能なダイジェストを得られる。ダイジェストは内容を認証し、そのターゲットで何を強制できるかは消費側の起動・export・リゾルバ開始が決める。
 
@@ -1966,7 +1976,7 @@ server "acme" {
 
 この組み合わせは助言ではなく強制される: ペイロード引数に束縛される `entrypoint-hash` は、解決済みインタプリタを束縛する `binary-hash` が無ければ起動を失敗させ、解決済み実行ファイルにモデル化済みオプション文法が無い場合（リネーム・未認識のインタプリタではペイロード境界を証明できない）も同様に失敗する — pin 済みスクリプトが pin なしインタプリタで走ることはない。`lockfile-hash` は依存マニフェスト自身の内容を検証するがプロセスは束縛しない — レビュー済み依存集合の記録として保持する。ダイジェストはデプロイ先ホストで再計算し、パッケージやインタプリタの更新時に再生成する — [`check`](#415-check--ポリシードリフト再検証) が同じ pin を CI で再検証する。
 
-native Unix では、pin 済みスクリプトは実パスで起動するため、そのパスが信頼できるソースであることが起動の条件になる（`fspriv::require_trusted_source_file`）。スクリプトは通常ファイルで root または実効ユーザーの所有、group/other の書き込みが無いこと、さらにすべての祖先ディレクトリ — 表記パスと正規化パスの両方について — が下位の信頼主体による置換・書き込みを拒否すること（他者所有や、sticky でない group/world 書き込み可ディレクトリを含まない）が求められる。これを証明できない起動は fail-closed で拒否される — 拒否されるのは他者所有のファイルや祖先、あるいは sticky でない group/world 書き込み可ディレクトリ（グループ共有のチェックアウト、world-writable なインストール先）の下にある配置である。呼び出しユーザー自身が所有し書き込める場所は同じ条件を満たす — ユーザーまたは root だけが制御する祖先（`/tmp` のような sticky な共有祖先を含む）の下にあるユーザー所有のスクリプトは opt-out なしで受理される。意図的に共有するツリー向けに `MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1` が監査される明示的な opt-out としてある。namespaced 経路だけが例外で、init が検証済みバイトを名前空間の内側でそのパスへ bind-mount するため、インタプリタが開く対象はホスト側から差し替えられない。Windows ではセッション中保持される share-mode ピンが同じ役割を果たし、pin 済みファイルはサーバー実行中に変更・リネーム・置換できない。
+native Unix では、pin 済みスクリプトは実パスで起動するため、許可されたどのワークロードもそのパスを置換できないという証明が起動の条件になる。ユーザー所有だけでは不十分である — 許可されたワークロードは通常ランチャーと同じ uid で動き、ユーザー所有ファイルはすべてその制御域に入る。スクリプトは通常ファイルで、葉と表記・正規化両方の置換チェーンの全構成要素が root 制御下になければならず、ランチャー自身も uid 0 であってはならない — root のワークロードは root 所有ファイルでも置換できるためである。これを証明できない起動は fail-closed で拒否される。native 経路で pin するスクリプトは root 制御のストアに置くこと。意図的に共有するツリー向けに `MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1` が監査される明示的な opt-out としてある。Linux namespaced 経路だけが例外で、init が検証済みバイトを名前空間の内側でそのパスへ bind-mount するため、インタプリタが開く対象はホスト側から差し替えられない。Windows ではセッション中保持される share-mode ピンが同じ役割を果たし、pin 済みファイルはサーバー実行中に変更・リネーム・置換できない。
 
 どちらの形でも pin されずに残るもの: インタプリタが実行時にロードするモジュール（import、`--require`/`--import` ペイロード、プラグイン、ダウンロード）、およびスクリプトを直接起動したとき `#!` 行が選ぶインタプリタ — 後者は `generate-policy` が `// REVIEW:` で指摘し、これらの残存はすべて起動レポートの `code_identity.mutable` で列挙できる。
 
