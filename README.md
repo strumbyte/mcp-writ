@@ -484,7 +484,11 @@ container), never a silent substitute.
   bound effective digest matches operator configuration
   (`MCP_WRIT_POLICY_APPROVAL_SHA256`), or when its sources and replacement
   chains are operator-controlled — root-controlled on Unix (with a non-root
-  native workload) or administrator-controlled on Windows. Ownership by the
+  native workload) or administrator-controlled on Windows. On Linux the
+  root-control proof is filesystem-aware: a policy leaf or replacement-chain
+  component hosted on a FUSE-family filesystem is refused because its
+  userspace server authors the ownership, identity, and bytes the check would
+  otherwise trust. Ownership by the
   launching user alone is not provenance because Unix workloads share that
   uid and Windows AppContainer workloads retain that user SID. Container/VM
   export and `dns-gate` authenticate the same bound policy on the host;
@@ -505,19 +509,20 @@ container), never a silent substitute.
   substitute unverified bytes. A payload-bound entrypoint script
   launches through its real path instead: the interpreter re-opens it
   to resolve relative and sibling imports (and Node's `node_modules`
-  ancestor walk), which a snapshot path cannot carry. On native Unix
+  ancestor walk), which a snapshot path cannot carry. On Unix
   that real-path open needs a stronger proof than ordinary user
   ownership: admitted workloads normally share the launcher's uid, so a
   user-owned script sits inside their replacement domain. The leaf and
   every component of both its resolved and spelled replacement chains
-  must be root-controlled, and the launcher must not itself be uid 0 —
+  must be root-controlled, and the workload must not run as uid 0 —
   a launch that cannot prove this fails closed
   (`MCP_WRIT_ALLOW_REPLACEABLE_PATHS` remains the explicit, audited
-  opt-out). Keep natively pinned scripts in a root-controlled store.
-  The Linux namespaced route's verified
-  init bind-mount is the one exception to that gate; on Windows the
-  share-mode pin held for the session blocks modification, rename, and
-  replacement. With such pins declared, a hash mismatch or an
+  opt-out). Keep Unix-pinned scripts in a root-controlled store. That
+  contract is the same on every Unix route, including the Linux namespaced
+  route: its verified copy mount is defense in depth, not a substitute,
+  because host-side renames can move the dentry a bind mount follows. On
+  Windows the share-mode pin held for the session blocks modification,
+  rename, and replacement. With such pins declared, a hash mismatch or an
   inline-eval launch fails closed.
   Payloads that cannot be bound from argv (`python -m`, `npx`) are not
   pinned; `generate-policy` records the gap as a `// REVIEW:` comment

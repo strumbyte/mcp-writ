@@ -141,9 +141,11 @@ pub(crate) mod init_env {
     /// exe pins but *not* a `KEEPFDS` member: init re-reads the pinned
     /// object through it, re-hashes the bytes against `ENTRYPIN_SHA`,
     /// and mounts the verified copy over `ENTRYPIN_TARGET` inside its
-    /// mount namespace, after which the mount holds the pinned content
-    /// and the fd scrub closes the descriptor before the workload
-    /// exec. Set only by the spawn path.
+    /// mount namespace as defense in depth. Host-side renames can
+    /// still move the dentry that bind mount follows, so the parent's
+    /// root-controlled-path gate remains the immutability proof. The fd
+    /// scrub closes the descriptor before the workload exec. Set only
+    /// by the spawn path.
     pub const ENTRYPIN_FD: &str = "MCP_WRIT_NS_ENTRYPIN_FD";
     /// The payload path the verified copy is mounted over — the
     /// resolved real path the interpreter opens (the pin's

@@ -964,7 +964,7 @@ impl IsolationBackend for AppleContainerBackend {
             }
             // Apple stores mount spellings in the stopped unit and the
             // VM resolves them as startup binds the shares. Re-open and
-            // compare every pinned directory at that point: a directory
+            // compare every pinned share at that point: an object or input
             // replaced after create must not be mounted under the pinned
             // share's identity.
             if let Err(e) = super::verify_share_pins(spec) {

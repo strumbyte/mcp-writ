@@ -252,9 +252,10 @@ impl Launched {
 /// an unpinned executable launches through its resolved path; and a
 /// payload-bound entrypoint script launches through its real path so
 /// the interpreter can resolve sibling/relative imports (and Node's
-/// `node_modules` ancestor walk), protected on native Unix by the
-/// `fspriv` trusted-source gate and on the namespaced route by init's
-/// verified bind mount.
+/// `node_modules` ancestor walk), protected on Unix by the root-controlled
+/// entrypoint gate; the namespaced route's verified copy mount is defense
+/// in depth only because host-side renames move the dentry a bind mount
+/// follows.
 ///
 /// Ordering is fixed: verify → bind → reverify reruns the binding
 /// immediately before spawn, narrowing but not closing the

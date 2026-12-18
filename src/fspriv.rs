@@ -27,13 +27,11 @@ pub use file_io::{
     read_text_bounded_follow_links_expecting, read_text_bounded_follow_links_resolved,
     write_file_atomic,
 };
-#[cfg(all(test, target_os = "linux"))]
-pub(crate) use pinned::canonical_on_user_controlled_fs;
 #[cfg(target_os = "linux")]
-pub(crate) use pinned::path_on_user_controlled_fs;
+pub(crate) use pinned::path_on_fuse_fs;
 pub use pinned::{
     FileIdentity, PinnedDir, dir_shared_writable, file_identity, launcher_uid, open_dir_pinned,
-    permit_replaceable_path, register_share_root, replaceable_paths_permitted,
+    open_file_pinned, permit_replaceable_path, register_share_root, replaceable_paths_permitted,
     require_parent_write_restricted, require_trusted_source_file, require_unreplaceable_ancestry,
     running_as_root,
 };
@@ -54,9 +52,10 @@ pub(crate) use tempdir::unique_suffix;
 pub use tempdir::{create_owner_private_dir, create_private_tempdir, restrict_owner_only};
 #[cfg(windows)]
 pub(crate) use winsec::{
-    dacl_grants_file_write, dir_dacl_grants_replace_rights, handle_all_application_packages_rights,
-    handle_all_application_packages_rights_by_deny_scope, handle_dacl_grants_file_write,
-    handle_owner_is_trusted, opened_at_literal_path, require_no_reparse_ancestors,
+    OnDiskEntryLookupCache, dacl_grants_file_write, dir_dacl_grants_replace_rights,
+    handle_all_application_packages_rights, handle_all_application_packages_rights_by_deny_scope,
+    handle_dacl_grants_file_write, handle_owner_is_trusted, opened_at_literal_path,
+    require_no_reparse_ancestors, windows_trimmed_component, windows_verbatim_path,
 };
 
 #[cfg(test)]

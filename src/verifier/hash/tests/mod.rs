@@ -422,6 +422,17 @@ fn test_spawn_pin_entrypoint_swap_fails() {
 #[cfg(unix)]
 #[tokio::test]
 async fn test_reverify_respells_normalized_entrypoint_path() {
+    if crate::testutil::run_in_isolated_test_process(
+        "verifier::hash::tests::test_reverify_respells_normalized_entrypoint_path",
+    ) {
+        return;
+    }
+    // Safety: isolated test process; the downgrade is deliberate so this
+    // test exercises argv respelling rather than the immutability gate.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        std::env::set_var("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1");
+    }
     let dir = make_test_dir("pin_norm");
     let exe = dir.join("python3");
     let script = dir.join("server.py");
@@ -447,8 +458,7 @@ async fn test_reverify_respells_normalized_entrypoint_path() {
     let spelled = format!("{}/./server.py", dir.display());
     let argv = vec!["python3".to_string(), spelled];
     let logger = AuditLogger::to_tracing();
-    let pin =
-        reverify_immediately_before_spawn(&argv, &exe, &entries, &logger, true, None).unwrap();
+    let pin = reverify_immediately_before_spawn(&argv, &exe, &entries, &logger, None).unwrap();
     let plan = pin.fd_exec_plan(&argv, &exe).unwrap();
     let rewritten = plan.exec_argv(&argv);
     assert_eq!(rewritten[1], script.display().to_string());
@@ -513,15 +523,15 @@ async fn test_reverify_rejects_payload_spelled_through_shared_dir() {
     let logger = AuditLogger::to_tracing();
     let argv = vec!["python3".to_string(), link.to_string_lossy().into_owned()];
     assert!(
-        reverify_immediately_before_spawn(&argv, &exe, &entries, &logger, false, None).is_err(),
+        reverify_immediately_before_spawn(&argv, &exe, &entries, &logger, None).is_err(),
         "a payload spelling through a replaceable ancestor must refuse"
     );
 
     // A write-restricted parent is no longer sufficient by itself on a
     // native launch: the private test root is still owned by the same
     // uid admitted workloads run under, so the spelling remains inside
-    // their replacement domain and must be refused without the
-    // namespaced bind-mount handoff.
+    // their replacement domain and must be refused; the namespaced copy
+    // mount does not lift that contract.
     let private_link = dir.join("private_link.py");
     std::os::unix::fs::symlink(&script, &private_link).unwrap();
     let argv = vec![
@@ -529,7 +539,7 @@ async fn test_reverify_rejects_payload_spelled_through_shared_dir() {
         private_link.to_string_lossy().into_owned(),
     ];
     assert!(
-        reverify_immediately_before_spawn(&argv, &exe, &entries, &logger, false, None).is_err(),
+        reverify_immediately_before_spawn(&argv, &exe, &entries, &logger, None).is_err(),
         "a user-controlled replacement chain must refuse even when its parent is not shared"
     );
 
@@ -585,7 +595,7 @@ async fn test_native_reverify_rejects_user_owned_entrypoint() {
     let entries = binary_and_entrypoint_entries(&exe, &script);
     let argv = vec!["python3".to_string(), script.to_string_lossy().into_owned()];
     let logger = AuditLogger::to_tracing();
-    let err = match reverify_immediately_before_spawn(&argv, &exe, &entries, &logger, false, None) {
+    let err = match reverify_immediately_before_spawn(&argv, &exe, &entries, &logger, None) {
         Err(err) => err,
         Ok(_) => panic!("a user-owned entrypoint must be rejected on a native Unix launch"),
     };
@@ -602,13 +612,18 @@ async fn test_native_reverify_rejects_user_owned_entrypoint() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The Linux namespaced route is the positive control for user-owned
-/// scripts: init re-verifies the pinned bytes and bind-mounts them over
-/// the path inside the private mount namespace, so filesystem ownership
-/// of the host path is no longer the immutability mechanism.
+/// Regression coverage for the namespaced rename race: there is no
+/// handoff flag a caller can use to exempt a user-owned script from the
+/// immutability gate. The in-namespace copy mount is defense in depth
+/// only because host-side renames move the dentry a bind mount follows.
 #[cfg(unix)]
 #[tokio::test]
-async fn test_namespaced_handoff_accepts_user_owned_entrypoint() {
+async fn test_user_owned_entrypoint_has_no_namespaced_exception() {
+    if crate::testutil::run_in_isolated_test_process(
+        "verifier::hash::tests::test_user_owned_entrypoint_has_no_namespaced_exception",
+    ) {
+        return;
+    }
     let dir = make_test_dir("pin_handoff_user");
     let exe = dir.join("python3");
     let script = dir.join("server.py");
@@ -617,8 +632,16 @@ async fn test_namespaced_handoff_accepts_user_owned_entrypoint() {
     let entries = binary_and_entrypoint_entries(&exe, &script);
     let argv = vec!["python3".to_string(), script.to_string_lossy().into_owned()];
     let logger = AuditLogger::to_tracing();
-    reverify_immediately_before_spawn(&argv, &exe, &entries, &logger, true, None)
-        .expect("the verified bind-mount handoff exempts a user-owned entrypoint");
+    let err = match reverify_immediately_before_spawn(&argv, &exe, &entries, &logger, None) {
+        Err(err) => err,
+        Ok(_) => panic!("a user-owned entrypoint must remain rejected on every Unix route"),
+    };
+    assert!(
+        err.to_string()
+            .contains("cannot prove that no admitted workload can replace")
+            || err.to_string().contains("uid 0"),
+        "{err}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -769,7 +792,7 @@ async fn test_native_reverify_accepts_root_controlled_entrypoint_when_unprivileg
     let entries = binary_and_entrypoint_entries(&exe, &script);
     let argv = vec!["python3".to_string(), script.to_string_lossy().into_owned()];
     let logger = AuditLogger::to_tracing();
-    reverify_immediately_before_spawn(&argv, &exe, &entries, &logger, false, None)
+    reverify_immediately_before_spawn(&argv, &exe, &entries, &logger, None)
         .expect("a root-controlled entrypoint chain is immutable to non-root workloads");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -816,7 +839,7 @@ async fn test_native_reverify_distinguishes_argv_spelling() {
     // object must be accepted — without it the refusal below says
     // nothing about which path the verifier examined.
     let argv_direct = vec!["python3".to_string(), script.to_string_lossy().into_owned()];
-    reverify_immediately_before_spawn(&argv_direct, &exe, &entries, &logger, false, None)
+    reverify_immediately_before_spawn(&argv_direct, &exe, &entries, &logger, None)
         .expect("the directly spelled root-controlled target must be accepted");
 
     // The identical target object reached through a user-controlled
@@ -827,8 +850,7 @@ async fn test_native_reverify_distinguishes_argv_spelling() {
     std::os::unix::fs::symlink(&script, &link).unwrap();
     let argv_linked = vec!["python3".to_string(), link.to_string_lossy().into_owned()];
     assert!(
-        reverify_immediately_before_spawn(&argv_linked, &exe, &entries, &logger, false, None)
-            .is_err(),
+        reverify_immediately_before_spawn(&argv_linked, &exe, &entries, &logger, None).is_err(),
         "the same target reached through a user-controlled spelling must refuse"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -876,9 +898,8 @@ async fn test_native_reverify_for_workload_uid_reads_workload_uid() {
     // A workload that will exec as uid 0 must be refused — the process
     // running this test is unprivileged, so the refusal can only come
     // from the workload uid parameter.
-    let err = reverify_immediately_before_spawn_for_workload(
-        &argv, &exe, &entries, &logger, false, None, 0,
-    );
+    let err =
+        reverify_immediately_before_spawn_for_workload(&argv, &exe, &entries, &logger, None, 0);
     assert!(
         err.is_err(),
         "a workload exec'ing as uid 0 must be refused even from an unprivileged verifier"
@@ -888,10 +909,8 @@ async fn test_native_reverify_for_workload_uid_reads_workload_uid() {
     // same process — must accept, isolating the uid as the decision
     // input rather than any ambient property of the launch.
     let euid = crate::fspriv::launcher_uid();
-    reverify_immediately_before_spawn_for_workload(
-        &argv, &exe, &entries, &logger, false, None, euid,
-    )
-    .expect("a workload exec'ing as the launcher uid must pass the root-controlled fixture");
+    reverify_immediately_before_spawn_for_workload(&argv, &exe, &entries, &logger, None, euid)
+        .expect("a workload exec'ing as the launcher uid must pass the root-controlled fixture");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1044,6 +1063,17 @@ fn test_hash_open_file_matches_path_hash() {
 /// while the spawn pin keeps the same shape and the same checks.
 #[tokio::test]
 async fn test_verified_workload_carries_pins_across_stages() {
+    if crate::testutil::run_in_isolated_test_process(
+        "verifier::hash::tests::test_verified_workload_carries_pins_across_stages",
+    ) {
+        return;
+    }
+    // Safety: isolated test process; the downgrade is deliberate because
+    // this pipeline test is not measuring the immutability gate.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        std::env::set_var("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1");
+    }
     let dir = make_test_dir("wl_carry");
     let exe = dir.join("python3");
     let script = dir.join("server.py");
@@ -1074,17 +1104,11 @@ async fn test_verified_workload_carries_pins_across_stages() {
         .expect("verify mints the held pins");
     bind_launched_workload(&argv, &exe, &entries, &logger, Some(&mut verified))
         .expect("bind proves the held pins fresh");
-    // `true` — the namespaced handoff — keeps the trusted-source gate
-    // out of a test focused on the pin pipeline.
-    let pin = reverify_immediately_before_spawn(
-        &argv,
-        &exe,
-        &entries,
-        &logger,
-        true,
-        Some(&mut verified),
-    )
-    .expect("reverify consumes the pins into the spawn pin");
+    // The pin-pipeline focus is not the trusted-source gate; this test
+    // therefore runs under the explicit replaceable-paths downgrade.
+    let pin =
+        reverify_immediately_before_spawn(&argv, &exe, &entries, &logger, Some(&mut verified))
+            .expect("reverify consumes the pins into the spawn pin");
     assert!(pin.verify_spawn_path(&exe).is_ok());
 
     drop(pin);
@@ -1253,15 +1277,9 @@ async fn test_verified_workload_retarget_same_bytes_reanchors() {
     std::fs::write(&exe, b"good").unwrap();
     bind_launched_workload(&argv, &exe, &entries, &logger, Some(&mut verified))
         .expect("identical bytes re-anchor the pin");
-    let pin = reverify_immediately_before_spawn(
-        &argv,
-        &exe,
-        &entries,
-        &logger,
-        true,
-        Some(&mut verified),
-    )
-    .expect("reverify keeps the re-anchored pin");
+    let pin =
+        reverify_immediately_before_spawn(&argv, &exe, &entries, &logger, Some(&mut verified))
+            .expect("reverify keeps the re-anchored pin");
     assert!(pin.verify_spawn_path(&exe).is_ok());
 
     drop(pin);

@@ -557,14 +557,14 @@ async fn launch_refuses_share_replaced_before_mount() {
     let dir = stage.path().join("logs");
     let backup = stage.path().join("logs-backup");
     std::fs::create_dir(&dir).unwrap();
-    let (_check, identity) = crate::fspriv::open_dir_pinned(&dir).unwrap();
+    let pin = crate::container::backends::pin_output_directory_share(&dir).unwrap();
 
     let mut s = spec("img");
     s.shares.push(ShareMount {
         host: dir.clone(),
         guest: "/var/log/mcp-secure".to_string(),
         writable: true,
-        pin: Some(identity),
+        pin: Some(pin),
     });
     s.unit_name = Some("mcp-writ-test-share-swap".to_string());
 
@@ -593,14 +593,14 @@ async fn launch_refuses_share_swapped_back_in_window() {
     let dir = stage.path().join("logs");
     let backup = stage.path().join("logs-backup");
     std::fs::create_dir(&dir).unwrap();
-    let (_check, identity) = crate::fspriv::open_dir_pinned(&dir).unwrap();
+    let pin = crate::container::backends::pin_output_directory_share(&dir).unwrap();
 
     let mut s = spec("img");
     s.shares.push(ShareMount {
         host: dir.clone(),
         guest: "/var/log/mcp-secure".to_string(),
         writable: true,
-        pin: Some(identity),
+        pin: Some(pin),
     });
     s.unit_name = Some("mcp-writ-test-share-swapback".to_string());
 
@@ -629,14 +629,14 @@ async fn launch_refuses_share_ancestor_repoint() {
     let stage = tempfile::tempdir().unwrap();
     let dir = stage.path().join("outer").join("inner").join("logs");
     std::fs::create_dir_all(&dir).unwrap();
-    let (_check, identity) = crate::fspriv::open_dir_pinned(&dir).unwrap();
+    let pin = crate::container::backends::pin_output_directory_share(&dir).unwrap();
 
     let mut s = spec("img");
     s.shares.push(ShareMount {
         host: dir.clone(),
         guest: "/var/log/mcp-secure".to_string(),
         writable: true,
-        pin: Some(identity),
+        pin: Some(pin),
     });
     s.unit_name = Some("mcp-writ-test-share-ancestor".to_string());
 
@@ -662,14 +662,14 @@ async fn share_watch_drain_retains_first_failure() {
     let stage = tempfile::tempdir().unwrap();
     let dir = stage.path().join("logs");
     std::fs::create_dir(&dir).unwrap();
-    let (_check, identity) = crate::fspriv::open_dir_pinned(&dir).unwrap();
+    let pin = crate::container::backends::pin_output_directory_share(&dir).unwrap();
 
     let mut s = spec("img");
     s.shares.push(ShareMount {
         host: dir.clone(),
         guest: "/var/log/mcp-secure".to_string(),
         writable: true,
-        pin: Some(identity),
+        pin: Some(pin),
     });
 
     let mut watch = crate::container::backends::begin_share_pin_watch(&s).unwrap();
@@ -693,14 +693,14 @@ async fn launch_with_stable_pinned_share_proceeds() {
     let dir = stage.path().join("logs");
     let backup = stage.path().join("logs-backup");
     std::fs::create_dir(&dir).unwrap();
-    let (_check, identity) = crate::fspriv::open_dir_pinned(&dir).unwrap();
+    let pin = crate::container::backends::pin_output_directory_share(&dir).unwrap();
 
     let mut s = spec("img");
     s.shares.push(ShareMount {
         host: dir.clone(),
         guest: "/var/log/mcp-secure".to_string(),
         writable: true,
-        pin: Some(identity),
+        pin: Some(pin),
     });
     s.unit_name = Some("mcp-writ-test-share-stable".to_string());
 

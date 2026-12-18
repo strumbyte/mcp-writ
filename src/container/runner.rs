@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use crate::container::backends::{self, LaunchSpec, ShareMount};
+use crate::container::backends::{self, LaunchSpec, ShareMount, SharePin};
 use crate::container::engine::{ContainerEngine, EngineError, EngineKind, resolve_engine};
 use crate::container::guest_report::{self, GuestReportRead};
 use crate::container::options::RunImageOptions;
@@ -1045,15 +1045,14 @@ async fn run_image_inner(
     //    argument shape — shares, channel env vars, and the unit-id
     //    record — never a string list assembled by the caller.
     //
-    //    The policy/runner/report shares carry `pin: None` on purpose:
-    //    they live inside this launch's private tempdir (`create_private_tempdir`,
-    //    owner-only), which did not exist before the launch — a cross-session
-    //    plant is impossible, and a rename-swap inside it requires a
-    //    *concurrent* same-uid process on the host, which is outside the
-    //    containment model (such a process could rewrite the operator's
-    //    policy sources directly). The operator-supplied `--log-dir`
-    //    instead names a pre-existing path a lower-trust principal may
-    //    control, so it is the one share that is pinned and re-verified.
+    //    The policy/runner/report shares are launch-private, but private
+    //    ownership is only a DACL boundary — it does not detect a concurrent
+    //    same-uid host process renaming or rewriting the staged input after
+    //    validation. They therefore carry object/content pins: file shares
+    //    re-verify identity and bytes, input directory shares additionally
+    //    re-verify their staged file manifest, and output directories pin
+    //    the directory object itself. The remaining backend/host-dependent
+    //    race window is documented with the share-pin watch contract.
     let policy_mount = if layout.guest_os == TargetOs::Windows {
         // Windows containers take directory binds, so the mount source
         // is the policy's own subdirectory and the guest path is the
@@ -1062,14 +1061,20 @@ async fn run_image_inner(
             host: policy_share_host.clone(),
             guest: layout.policy_dir.to_string(),
             writable: false,
-            pin: None,
+            pin: Some(
+                backends::pin_input_directory_share(&policy_share_host)
+                    .map_err(|e| format!("failed to pin staged policy directory: {e}"))?,
+            ),
         }
     } else {
         ShareMount {
             host: policy_abs.clone(),
             guest: crate::container::guest_layout::policy_file(layout),
             writable: false,
-            pin: None,
+            pin: Some(
+                backends::pin_file_share(&policy_abs)
+                    .map_err(|e| format!("failed to pin staged policy file: {e}"))?,
+            ),
         }
     };
     let mut spec = LaunchSpec {
@@ -1124,20 +1129,24 @@ async fn run_image_inner(
             }
             let stage_abs = std::fs::canonicalize(&stage)
                 .map_err(|e| format!("failed to canonicalize runner staging dir: {e}"))?;
+            let pin = backends::pin_input_directory_share(&stage_abs)
+                .map_err(|e| format!("failed to pin staged runner directory: {e}"))?;
             spec.shares.push(ShareMount {
                 host: stage_abs,
                 guest: guest_dir.to_string(),
                 writable: false,
-                pin: None,
+                pin: Some(pin),
             });
         } else {
             let staged = std::fs::canonicalize(stage.join(guest_name))
                 .map_err(|e| format!("failed to canonicalize staged runner binary: {e}"))?;
+            let pin = backends::pin_file_share(&staged)
+                .map_err(|e| format!("failed to pin staged runner file: {e}"))?;
             spec.shares.push(ShareMount {
                 host: staged,
                 guest: layout.runner_path.to_string(),
                 writable: false,
-                pin: None,
+                pin: Some(pin),
             });
         }
     }
@@ -1150,7 +1159,10 @@ async fn run_image_inner(
             host: pinned.path.clone(),
             guest: layout.log_dir.to_string(),
             writable: true,
-            pin: Some(pinned.identity()),
+            pin: Some(SharePin::Directory {
+                identity: pinned.identity(),
+                entries: None,
+            }),
         });
         spec.env
             .push((layout.audit_dir_env.to_string(), layout.log_dir.to_string()));
@@ -1160,11 +1172,13 @@ async fn run_image_inner(
     // there, the host reads it back after the container exits. Kept
     // separate from the read-only policy mount and the log mount.
     if let Some(report_dir) = &report_dir_abs {
+        let pin = backends::pin_output_directory_share(report_dir)
+            .map_err(|e| format!("failed to pin guest report directory: {e}"))?;
         spec.shares.push(ShareMount {
             host: report_dir.clone(),
             guest: layout.report_dir.to_string(),
             writable: true,
-            pin: None,
+            pin: Some(pin),
         });
         spec.env.push((
             guest_report::REPORT_OUT_ENV.to_string(),

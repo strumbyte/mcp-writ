@@ -778,7 +778,7 @@ mod tests {
     fn locked_share_keeps_guest_handoffs_writable() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().canonicalize().unwrap();
-        let pin = crate::fspriv::open_dir_pinned(&path).unwrap().1;
+        let pin = crate::container::backends::pin_output_directory_share(&path).unwrap();
         let mut spec = spec("windows-fixture");
         spec.shares.push(crate::container::backends::ShareMount {
             host: path.clone(),

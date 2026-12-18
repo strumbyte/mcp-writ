@@ -69,6 +69,43 @@ pub struct BackendCapabilities {
     pub observations: &'static [&'static str],
 }
 
+/// One content-pinned regular file inside a directory share. Directory
+/// identities do not change when a child file is replaced or rewritten,
+/// so input-bearing directory shares carry a flat manifest of the files
+/// staged into them; verification re-opens each child without following
+/// a final link, compares its object identity, and rehashes its bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharePinEntry {
+    /// Path relative to the shared directory. The staging callers use
+    /// flat directories, so this is a single file name in production.
+    pub relative_path: PathBuf,
+    pub identity: crate::fspriv::FileIdentity,
+    /// Lowercase hex SHA-256 of the file bytes captured at staging.
+    pub sha256: String,
+}
+
+/// The object/content identity a share must continue to present until
+/// the substrate has resolved its mount. Directory pins cover path
+/// replacement of the directory itself. Input-bearing staging
+/// directories additionally carry a complete immediate-file manifest in
+/// `entries`: verification rejects added, removed, replaced, or
+/// rewritten children rather than letting an unauthenticated file ride
+/// into the guest. File pins cover both rename replacement and in-place
+/// content modification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SharePin {
+    Directory {
+        identity: crate::fspriv::FileIdentity,
+        /// `Some` is the complete immediate input-file manifest;
+        /// `None` marks an output directory whose contents may change.
+        entries: Option<Vec<SharePinEntry>>,
+    },
+    File {
+        identity: crate::fspriv::FileIdentity,
+        sha256: String,
+    },
+}
+
 /// A host→guest shared path in a [`LaunchSpec`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShareMount {
@@ -79,12 +116,12 @@ pub struct ShareMount {
     pub guest: String,
     /// Writable share (`false` mounts read-only).
     pub writable: bool,
-    /// The platform identity the caller pinned `host` to, when it
-    /// verified the object before building the spec. A backend that
-    /// writes into the share or turns it into an engine mapping
-    /// re-opens `host` and compares identities first, so a renamed-away
-    /// staging directory cannot redirect the mount to a replacement.
-    pub pin: Option<crate::fspriv::FileIdentity>,
+    /// The object/content pin the caller captured before building the
+    /// spec. A backend that writes into the share or turns it into an
+    /// engine mapping re-opens `host` and compares identities first, so
+    /// a renamed-away staging object cannot redirect the mount; pinned
+    /// input files are also rehashed so an in-place rewrite is refused.
+    pub pin: Option<SharePin>,
 }
 
 /// The typed launch conditions handed to a backend. The backend turns
@@ -447,19 +484,105 @@ pub fn resolve_backend(
     }
 }
 
-/// Re-verify every share that carries a caller-pinned identity: the
-/// pinned object is re-opened without following reparse and compared
-/// against the identity recorded at staging, so a path renamed away
-/// between staging and launch cannot mount a replacement into the
-/// guest. Engine-backed backends (`oci`/`kata`/`hyperv`) and the apple
-/// driver run this at the top of `launch`, before the share spelling
-/// reaches the substrate CLI; `windows_sandbox` performs the same check
-/// inside its own launch body. A share with no pin needs no
-/// verification — only identities the caller asserted are checked.
-/// Which mounts stay unpinned, and why, is the caller's decision:
-/// `runner` pins only the operator-supplied log directory and leaves
-/// the per-launch private-tempdir shares unpinned (documented at the
-/// `ShareMount` construction there).
+fn hash_open_file(file: &mut std::fs::File) -> std::io::Result<String> {
+    use sha2::Digest;
+    use std::io::Read;
+
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(out, "{byte:02x}");
+    }
+    Ok(out)
+}
+
+fn pin_file_object(
+    path: &std::path::Path,
+) -> std::io::Result<(crate::fspriv::FileIdentity, String)> {
+    let (mut file, identity) = crate::fspriv::open_file_pinned(path)?;
+    let sha256 = hash_open_file(&mut file)?;
+    Ok((identity, sha256))
+}
+
+/// Pin a share mounted as one regular file, including a content digest.
+/// The digest is what makes an in-place rewrite visible; the object
+/// identity covers rename replacement even when the bytes are restored.
+pub(crate) fn pin_file_share(path: &std::path::Path) -> std::io::Result<SharePin> {
+    let (identity, sha256) = pin_file_object(path)?;
+    Ok(SharePin::File { identity, sha256 })
+}
+
+/// Pin only the directory object itself. This is the right shape for
+/// output handoff directories (logs/reports), whose contents are meant
+/// to change after launch and therefore cannot carry an input manifest.
+pub(crate) fn pin_output_directory_share(path: &std::path::Path) -> std::io::Result<SharePin> {
+    let (_handle, identity) = crate::fspriv::open_dir_pinned(path)?;
+    Ok(SharePin::Directory {
+        identity,
+        entries: None,
+    })
+}
+
+/// Pin a staging directory plus every immediate regular file currently
+/// inside it. The launch-owned policy and Windows runner staging dirs
+/// are flat by construction; a subdirectory, link, or other non-file is
+/// refused rather than silently left outside the input manifest.
+pub(crate) fn pin_input_directory_share(path: &std::path::Path) -> std::io::Result<SharePin> {
+    let (_handle, identity) = crate::fspriv::open_dir_pinned(path)?;
+    let mut entries = Vec::new();
+    for item in std::fs::read_dir(path)? {
+        let item = item?;
+        let file_type = item.file_type()?;
+        if !file_type.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "input share '{}' contains non-file entry '{}'",
+                    path.display(),
+                    item.path().display()
+                ),
+            ));
+        }
+        let (file_identity, sha256) = pin_file_object(&item.path())?;
+        entries.push(SharePinEntry {
+            relative_path: item.file_name().into(),
+            identity: file_identity,
+            sha256,
+        });
+    }
+    entries.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
+    Ok(SharePin::Directory {
+        identity,
+        entries: Some(entries),
+    })
+}
+
+/// Re-verify every share that carries a caller pin: the pinned object
+/// is re-opened without following reparse and compared against the
+/// identity recorded at staging, so a path renamed away between staging
+/// and launch cannot mount a replacement into the guest. Pinned input
+/// files are rehashed as well, making an in-place rewrite visible even
+/// when the object identity survives; input directory pins additionally
+/// require the exact staged immediate-file manifest, so a planted DLL
+/// or config cannot enter through a wholesale directory mount.
+/// Engine-backed backends (`oci`/`kata`/`hyperv`) and the apple driver
+/// run this at the top of `launch`, before the share spelling reaches
+/// the substrate CLI; `windows_sandbox` performs the same check inside
+/// its own launch body. A share with no pin needs no verification —
+/// only identities the caller asserted are checked. `runner` pins the
+/// exported policy, staged runner/CRT inputs, guest-report handoff, and
+/// operator-supplied log directory; the exact pin shape is recorded at
+/// each `ShareMount` construction.
 ///
 /// Engine CLIs accept only path spellings — no fd/handle mount
 /// mechanism exists (a `/proc/<pid>/fd/<n>` source is refused by the
@@ -474,22 +597,130 @@ pub fn resolve_backend(
 /// `hyperv` locks the pinned directory paths across the Windows engine
 /// launch and rechecks the identity before returning the session).
 /// A post-create check cannot prove which object an already-running VM
-/// bound, so it is evidence only while still before startup.
+/// bound, so it is evidence only while still before startup. Even after a
+/// successful check the substrate mounts the live host object rather than a
+/// byte snapshot; a host-side in-place rewrite after the final watch window
+/// is the documented residual, not something this verification claims to
+/// exclude.
 pub(crate) fn verify_share_pins(spec: &LaunchSpec) -> Result<(), BackendError> {
     for share in &spec.shares {
-        let Some(expected) = share.pin else { continue };
-        let (_handle, identity) = crate::fspriv::open_dir_pinned(&share.host).map_err(|e| {
+        let Some(expected) = &share.pin else { continue };
+        match expected {
+            SharePin::Directory { identity, entries } => {
+                let (_handle, actual) =
+                    crate::fspriv::open_dir_pinned(&share.host).map_err(|e| {
+                        BackendError::LaunchFailed(format!(
+                            "share '{}' could not be re-verified: {e}",
+                            share.host.display()
+                        ))
+                    })?;
+                if actual != *identity {
+                    return Err(BackendError::LaunchFailed(format!(
+                        "share '{}' was replaced since staging",
+                        share.host.display()
+                    )));
+                }
+                if let Some(entries) = entries {
+                    verify_input_directory_manifest(&share.host, entries)?;
+                    for entry in entries {
+                        verify_file_pin_entry(share, entry)?;
+                    }
+                }
+            }
+            SharePin::File { identity, sha256 } => {
+                verify_file_pin(
+                    &share.host,
+                    *identity,
+                    sha256,
+                    &format!("share '{}'", share.host.display()),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_input_directory_manifest(
+    path: &std::path::Path,
+    entries: &[SharePinEntry],
+) -> Result<(), BackendError> {
+    let mut expected = std::collections::BTreeSet::new();
+    for entry in entries {
+        expected.insert(entry.relative_path.clone());
+    }
+    let mut actual = std::collections::BTreeSet::new();
+    let items = std::fs::read_dir(path).map_err(|e| {
+        BackendError::LaunchFailed(format!(
+            "share '{}' input manifest could not be read: {e}",
+            path.display()
+        ))
+    })?;
+    for item in items {
+        let item = item.map_err(|e| {
             BackendError::LaunchFailed(format!(
-                "share '{}' could not be re-verified: {e}",
-                share.host.display()
+                "share '{}' input manifest could not be read: {e}",
+                path.display()
             ))
         })?;
-        if identity != expected {
+        let file_type = item.file_type().map_err(|e| {
+            BackendError::LaunchFailed(format!(
+                "share '{}' input entry '{}' could not be typed: {e}",
+                path.display(),
+                item.path().display()
+            ))
+        })?;
+        if !file_type.is_file() {
             return Err(BackendError::LaunchFailed(format!(
-                "share '{}' was replaced since staging",
-                share.host.display()
+                "share '{}' input entry '{}' is not a regular file",
+                path.display(),
+                item.path().display()
             )));
         }
+        actual.insert(std::path::PathBuf::from(item.file_name()));
+    }
+    if actual != expected {
+        return Err(BackendError::LaunchFailed(format!(
+            "share '{}' input entries changed since staging",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn verify_file_pin_entry(share: &ShareMount, entry: &SharePinEntry) -> Result<(), BackendError> {
+    let path = share.host.join(&entry.relative_path);
+    verify_file_pin(
+        &path,
+        entry.identity,
+        &entry.sha256,
+        &format!(
+            "share '{}' input '{}'",
+            share.host.display(),
+            entry.relative_path.display()
+        ),
+    )
+}
+
+fn verify_file_pin(
+    path: &std::path::Path,
+    expected_identity: crate::fspriv::FileIdentity,
+    expected_sha256: &str,
+    label: &str,
+) -> Result<(), BackendError> {
+    let (mut file, actual) = crate::fspriv::open_file_pinned(path).map_err(|e| {
+        BackendError::LaunchFailed(format!("{label} could not be re-verified: {e}"))
+    })?;
+    if actual != expected_identity {
+        return Err(BackendError::LaunchFailed(format!(
+            "{label} was replaced since staging"
+        )));
+    }
+    let actual_sha = hash_open_file(&mut file)
+        .map_err(|e| BackendError::LaunchFailed(format!("{label} could not be rehashed: {e}")))?;
+    if actual_sha != expected_sha256 {
+        return Err(BackendError::LaunchFailed(format!(
+            "{label} content changed since staging"
+        )));
     }
     Ok(())
 }
@@ -512,7 +743,14 @@ pub(crate) fn verify_share_pins(spec: &LaunchSpec) -> Result<(), BackendError> {
 /// directory itself moves, is deleted, or unmounts — so a repoint of
 /// any component, not just the leaf, is detected (a watch on the leaf's
 /// parent alone follows the renamed object and misses an ancestor
-/// swap). Other hosts have no watch — [`begin_share_pin_watch`]
+/// swap). File shares and pinned input files inside a directory share
+/// are also watched for modify/close-write events: the digest
+/// re-check proves the bytes at each verification point, while the
+/// event stream catches a rewrite-and-restore made through the watched
+/// spelling between those points. A same-uid writer using another
+/// hardlink outside that spelling remains part of the documented
+/// host-compromise residual rather than something inotify can prove away.
+/// Other hosts have no watch — [`begin_share_pin_watch`]
 /// returns an empty detector and the pre/post `verify_share_pins`
 /// checks remain the coverage there.
 pub(crate) struct SharePinWatch {
@@ -524,7 +762,7 @@ pub(crate) struct SharePinWatch {
     watches: Vec<PinWatchLinux>,
 }
 
-/// Arm a watch on every pinned share's parent directory. Call before
+/// Arm watches for every pinned share and its pinned input files. Call before
 /// [`verify_share_pins`] so the covered window spans the entire launch;
 /// a spec with no pins — or a host without inotify — yields an empty
 /// detector whose drains always pass.
@@ -534,8 +772,12 @@ pub(crate) fn begin_share_pin_watch(spec: &LaunchSpec) -> Result<SharePinWatch, 
     {
         let mut watches = Vec::new();
         for share in &spec.shares {
+            let entries = match &share.pin {
+                Some(SharePin::Directory { entries, .. }) => entries.as_deref().unwrap_or(&[]),
+                _ => &[],
+            };
             if share.pin.is_some() {
-                watches.push(PinWatchLinux::begin(&share.host)?);
+                watches.push(PinWatchLinux::begin(&share.host, entries)?);
             }
         }
         Ok(SharePinWatch {
@@ -588,13 +830,15 @@ impl PinWatchLinux {
     /// path stayed put. The spelled (lexically absolutized) path is
     /// walked rather than the canonical one, because the spelled
     /// spelling is what the engine resolves — including any symlink
-    /// an attacker could swap mid-window.
-    fn begin(share: &std::path::Path) -> Result<Self, BackendError> {
+    /// an attacker could swap mid-window. `entries` additionally names
+    /// the input files pinned inside a directory share, so content
+    /// rewrites of those files are observed on the leaf directory itself.
+    fn begin(share: &std::path::Path, entries: &[SharePinEntry]) -> Result<Self, BackendError> {
         use std::os::unix::ffi::OsStrExt;
         let share_abs = crate::fsoverlap::absolutize_lexical(share);
         // (directory to watch, component name that must stay put)
         let mut pairs: Vec<(std::path::PathBuf, std::ffi::OsString)> = Vec::new();
-        let mut cur = share_abs;
+        let mut cur = share_abs.clone();
         while let Some(name) = cur.file_name().map(|n| n.to_os_string()) {
             let dir = match cur.parent() {
                 Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
@@ -608,6 +852,14 @@ impl PinWatchLinux {
                 "share '{}' has no path components to watch",
                 share.display()
             )));
+        }
+        for entry in entries {
+            let mut components = entry.relative_path.components();
+            if let (Some(name), None) = (components.next(), components.next())
+                && matches!(name, std::path::Component::Normal(_))
+            {
+                pairs.push((share_abs.clone(), name.as_os_str().to_os_string()));
+            }
         }
         // Safety: inotify_init1 has no preconditions; CLOEXEC|NONBLOCK
         // keep the fd out of spawned children and make drain reads
@@ -625,6 +877,8 @@ impl PinWatchLinux {
             | libc::IN_DELETE
             | libc::IN_MOVED_FROM
             | libc::IN_MOVED_TO
+            | libc::IN_MODIFY
+            | libc::IN_CLOSE_WRITE
             | libc::IN_MOVE_SELF
             | libc::IN_DELETE_SELF;
         let mut names = Vec::with_capacity(pairs.len());
@@ -720,15 +974,14 @@ impl PinWatchLinux {
                         None => name,
                     };
                     !trimmed.is_empty()
-                        && self.names.iter().find(|(wd, _)| *wd == ev.wd).is_some_and(
-                            |(_, expected)| {
-                                std::ffi::OsStr::from_bytes(trimmed) == expected.as_os_str()
-                            },
-                        )
+                        && self.names.iter().any(|(wd, expected)| {
+                            *wd == ev.wd
+                                && std::ffi::OsStr::from_bytes(trimmed) == expected.as_os_str()
+                        })
                 };
                 if hit {
                     return Err(BackendError::LaunchFailed(format!(
-                        "share '{}' was repointed while the mount resolved",
+                        "share '{}' was repointed or modified while the mount resolved",
                         self.share.display()
                     )));
                 }
@@ -1109,6 +1362,150 @@ mod tests {
             unit_id_file: None,
             unit_name: None,
         }
+    }
+
+    // -- share pins: file identity, input content, and watch events ----
+
+    fn pinned_share(host: PathBuf, pin: SharePin) -> ShareMount {
+        ShareMount {
+            host,
+            guest: "/share".to_string(),
+            writable: false,
+            pin: Some(pin),
+        }
+    }
+
+    /// A file-mounted policy/runner input must fail closed when its
+    /// bytes are rewritten in place: the object identity still matches,
+    /// so only the content digest can catch the substitution.
+    #[test]
+    fn file_share_pin_detects_in_place_content_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("policy.kdl");
+        std::fs::write(&file, b"policy-v1").unwrap();
+        let pin = pin_file_share(&file).unwrap();
+        let mut spec = spec_for(IsolationKind::Container);
+        spec.shares.push(pinned_share(file.clone(), pin));
+        verify_share_pins(&spec).expect("the untouched staged file verifies");
+
+        std::fs::write(&file, b"policy-v2").unwrap();
+        let err = verify_share_pins(&spec).expect_err("rewritten bytes must refuse");
+        assert!(
+            err.to_string().contains("content changed"),
+            "unexpected refusal: {err}"
+        );
+    }
+
+    /// The identity half remains necessary even when the replacement
+    /// carries identical bytes: the path no longer names the object the
+    /// launch staged, so the mount decision is refused rather than
+    /// re-anchored silently.
+    #[test]
+    fn file_share_pin_detects_same_content_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("runner.bin");
+        std::fs::write(&file, b"same bytes").unwrap();
+        let pin = pin_file_share(&file).unwrap();
+        let mut spec = spec_for(IsolationKind::Container);
+        spec.shares.push(pinned_share(file.clone(), pin));
+
+        std::fs::rename(&file, dir.path().join("runner-original")).unwrap();
+        std::fs::write(&file, b"same bytes").unwrap();
+        let err = verify_share_pins(&spec).expect_err("a replaced object must refuse");
+        assert!(
+            err.to_string().contains("was replaced"),
+            "unexpected refusal: {err}"
+        );
+    }
+
+    /// Input-bearing directory shares pin their flat file manifest:
+    /// modifying one staged child leaves the directory identity intact,
+    /// so verification must rehash the child and refuse.
+    #[test]
+    fn input_directory_share_pin_detects_child_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let share = dir.path().join("runner-stage");
+        std::fs::create_dir(&share).unwrap();
+        let child = share.join("runner.bin");
+        std::fs::write(&child, b"runner-v1").unwrap();
+        let pin = pin_input_directory_share(&share).unwrap();
+        let mut spec = spec_for(IsolationKind::Container);
+        spec.shares.push(pinned_share(share.clone(), pin));
+        verify_share_pins(&spec).expect("the untouched input directory verifies");
+
+        std::fs::write(&child, b"runner-v2").unwrap();
+        let err = verify_share_pins(&spec).expect_err("a child rewrite must refuse");
+        assert!(
+            err.to_string().contains("content changed"),
+            "unexpected refusal: {err}"
+        );
+    }
+
+    /// The input manifest is complete, not just a list of files to
+    /// sample: a newly planted DLL/config in a wholesale-mounted staging
+    /// directory must refuse even though every original file still
+    /// verifies byte-for-byte.
+    #[test]
+    fn input_directory_share_pin_detects_added_input_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let share = dir.path().join("runner-stage");
+        std::fs::create_dir(&share).unwrap();
+        std::fs::write(share.join("runner.bin"), b"runner-v1").unwrap();
+        let pin = pin_input_directory_share(&share).unwrap();
+        let mut spec = spec_for(IsolationKind::Container);
+        spec.shares.push(pinned_share(share.clone(), pin));
+        verify_share_pins(&spec).expect("the exact staged input set verifies");
+
+        std::fs::write(share.join("planted.dll"), b"planted").unwrap();
+        let err = verify_share_pins(&spec).expect_err("an added input file must refuse");
+        assert!(
+            err.to_string().contains("input entries changed"),
+            "unexpected refusal: {err}"
+        );
+    }
+
+    /// Linux's window watch sees content modification as well as
+    /// repointing. A write-and-restore could otherwise leave both the
+    /// object identity and final bytes looking plausible at the next
+    /// path check.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn share_watch_detects_file_content_modification() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("policy.kdl");
+        std::fs::write(&file, b"policy-v1").unwrap();
+        let pin = pin_file_share(&file).unwrap();
+        let mut spec = spec_for(IsolationKind::Container);
+        spec.shares.push(pinned_share(file.clone(), pin));
+
+        let mut watch = begin_share_pin_watch(&spec).unwrap();
+        std::fs::write(&file, b"policy-v2").unwrap();
+        assert!(
+            watch.drain().is_err(),
+            "an in-place write to a pinned file must poison the launch window"
+        );
+    }
+
+    /// The directory-input extension watches the pinned child names in
+    /// the leaf directory, not just the directory object's own path.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn share_watch_detects_input_directory_child_modification() {
+        let dir = tempfile::tempdir().unwrap();
+        let share = dir.path().join("runner-stage");
+        std::fs::create_dir(&share).unwrap();
+        let child = share.join("runner.bin");
+        std::fs::write(&child, b"runner-v1").unwrap();
+        let pin = pin_input_directory_share(&share).unwrap();
+        let mut spec = spec_for(IsolationKind::Container);
+        spec.shares.push(pinned_share(share.clone(), pin));
+
+        let mut watch = begin_share_pin_watch(&spec).unwrap();
+        std::fs::write(&child, b"runner-v2").unwrap();
+        assert!(
+            watch.drain().is_err(),
+            "an in-place write to a pinned input child must poison the launch window"
+        );
     }
 
     // -- contract: normal exit, stdin EOF, exit code -------------------

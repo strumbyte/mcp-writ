@@ -138,6 +138,77 @@ fn protected_path_write_conflict(
 mod tests {
     use super::*;
 
+    fn symlink_dir(target: &Path, link: &Path) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link)
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_dir(target, link)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (target, link);
+            Err(std::io::Error::other("symlinks unsupported on this OS"))
+        }
+    }
+
+    fn symlink_dir_or_skip(target: &Path, link: &Path) -> bool {
+        crate::testutil::symlink_fixture_available(symlink_dir(target, link))
+    }
+
+    /// Exercise only the ordered-resolution leg: the spelled path never
+    /// carries the grant as a lexical prefix and its final object is
+    /// outside it, but a link outside the grant has a target that
+    /// transiently enters the grant before its own `..` escapes again.
+    fn assert_outside_link_transient_conflict(dir: &Path, prefix: &str) {
+        let writable = dir.join(format!("{prefix}-writable"));
+        let outside = dir.join(format!("{prefix}-outside"));
+        let shared = dir.join(format!("{prefix}-shared"));
+        let writable_child = writable.join("child");
+        std::fs::create_dir_all(&writable_child).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join("base.kdl"), b"policy").unwrap();
+        let link = outside.join("link");
+        let link_target = Path::new("..")
+            .join(writable.file_name().unwrap())
+            .join("child")
+            .join("..")
+            .join("..")
+            .join(shared.file_name().unwrap());
+        if !symlink_dir_or_skip(&link_target, &link) {
+            return;
+        }
+        let spelled = link.join("base.kdl");
+
+        let canonical = std::fs::canonicalize(&spelled).unwrap();
+        assert!(
+            !canonical.starts_with(std::fs::canonicalize(&writable).unwrap()),
+            "the fixture's final object must resolve outside the grant"
+        );
+        let grant = writable.to_string_lossy().into_owned();
+        let (resolved_grant, lexical_grant) = grant_spellings(&grant).unwrap();
+        let protected = resolve_grant_spelling(&spelled.to_string_lossy()).unwrap();
+        let verbatim = crate::fsoverlap::absolutize_verbatim(&spelled);
+        assert!(
+            !path_covers(&resolved_grant, &protected)
+                && !path_covers(&resolved_grant, &verbatim)
+                && !path_covers(&lexical_grant, &verbatim),
+            "direct comparisons must be disjoint so only ordered resolution can see the traversal"
+        );
+        assert!(
+            crate::fsoverlap::resolution_enters_or_unproven(&resolved_grant, &verbatim),
+            "ordered resolution must see the outside link enter the grant"
+        );
+
+        assert!(
+            policy_source_write_conflict(vec![grant], &spelled).is_some(),
+            "a spelled path transiently resolving through the grant must conflict"
+        );
+    }
+
     #[test]
     fn write_grant_covering_audit_parent_conflicts() {
         let dir = tempfile::tempdir().unwrap();
@@ -294,6 +365,8 @@ mod tests {
         );
         // The canonical target sits outside the grant — clean.
         assert!(policy_source_write_conflict(grants, &target).is_none());
+
+        assert_outside_link_transient_conflict(dir.path(), "ordered");
     }
 
     /// A spelled source can pass through the writable tree and then
@@ -323,6 +396,39 @@ mod tests {
             policy_source_write_conflict(grants, &spelled).is_some(),
             "a verbatim spelling traversing the writable tree must conflict even when .. escapes it"
         );
+
+        assert_outside_link_transient_conflict(dir.path(), "ordered");
+    }
+
+    /// Windows ordinary-path regression for the trailing-dot bypass:
+    /// `writable.` resolves as `writable`, so a protected spelling that
+    /// transiently enters it must conflict even when `..` later escapes
+    /// to a disjoint object. The verbatim exception is tested in
+    /// `fsoverlap`; this leg proves the guard consumes the fold.
+    #[cfg(windows)]
+    #[test]
+    fn policy_source_trailing_dot_transient_write_grant_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let writable = dir.path().join("writable");
+        std::fs::create_dir_all(writable.join("policies")).unwrap();
+        std::fs::create_dir_all(dir.path().join("shared")).unwrap();
+        let target = dir.path().join("shared").join("base.kdl");
+        std::fs::write(&target, b"policy").unwrap();
+        let dotted = dir.path().join("writable.");
+        let spelled = dotted
+            .join("policies")
+            .join("..")
+            .join("..")
+            .join("shared")
+            .join("base.kdl");
+
+        let grants = vec![writable.to_string_lossy().into_owned()];
+        assert!(
+            policy_source_write_conflict(grants, &spelled).is_some(),
+            "a trailing-dot alias through the writable tree must conflict"
+        );
+
+        assert_outside_link_transient_conflict(dir.path(), "ordered");
     }
 
     #[test]

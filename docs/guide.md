@@ -502,7 +502,12 @@ roots holds:
    every file, directory, and symlink component in its canonical and
    spelled replacement chains is root-controlled (root-owned, not
    group/world-writable except for the sticky-directory rename rule, and
-   on macOS without a non-root extended-ACL write/control grant). The
+   on macOS without a non-root extended-ACL write/control grant). On Linux,
+   any leaf or replacement-chain component hosted on a FUSE-family
+   filesystem is refused: its userspace server authors the ownership, inode
+   identity, and bytes this rule would otherwise trust. That negative check
+   does not make every remote filesystem a provenance boundary — use digest
+   approval when storage trust is uncertain. The
    workload must not run as uid 0: then it shares the same root identity
    and Unix ownership cannot separate the two. Most native launchers use
    the launcher's uid, so a root launcher fails this rule. `ebpf-run`
@@ -634,7 +639,7 @@ mcp-writ run --policy policy.kdl --audit-log /var/log/mcp-audit.jsonl -- ./my-se
 
 **Hash v4 re-pin:** Canonical bytes are prefixed with `mcp-guard-tools-list-v4:`. The digest includes `name`, `description`, optional `title`, `inputSchema`, `outputSchema`, `annotations`, `icons`, `execution`, and `_meta` (key-sorted JSON per tool). There is no v3 compatibility. `generate-policy --live-discovery` emits a v4 `tools-list-hash` with a re-pin comment. Existing policies pinned under v3 must be regenerated.
 
-**Launch-target hash verification:** When the policy's `server` block carries `binary-hash` / `entrypoint-hash` / `lockfile-hash` / `docker-manifest-hash` entries, `run` verifies them before the server process exists. The order is fixed: (1) `argv[0]` is resolved to a canonical path, (2) every configured target file is hashed and compared (`hash.verified` / `hash.mismatch` audit events) — the `binary-hash` / `entrypoint-hash` targets under a held handle kept open for the later stages, `lockfile-hash` / `docker-manifest-hash` verified once by path with no handle held — (3) the workload is **bound** — a `binary-hash` target must canonicalize to the launched executable (a mismatch is `hash.mismatch` and fails the launch), an `entrypoint-hash` target must be the launched executable or its first payload argument (`server.py` in `python server.py`), and (4) the binding re-runs immediately before spawn — each stage's content proof is the held object's identity plus its recorded stamp, re-hashing through the held handle when the object provably changed — or when the stamp shortcut is inconclusive and the held object is re-hashed even if unchanged: a recorded timestamp inside the filesystem's timestamp granularity cannot rule out a same-tick rewrite, and a filesystem clock that is not kernel-owned can have its recorded ctime restored — so a file swapped in after the initial verification is caught fail-closed. The spawn then execs the *pinned object* for the executable rather than the pathname — an inherited `/proc/self/fd` descriptor on Linux, a staged copy in an owner-only directory on other Unixes, the real path under the share-mode pin held for the session on Windows — so a pathname swap or an in-place rewrite after the last check cannot substitute unverified bytes. A payload-bound `entrypoint-hash` script launches differently — through its real path: the interpreter opens the script by name, realpaths it, and resolves sibling/relative imports (and Node's `node_modules` ancestor walk) from that directory, which an fd pseudo-path or a sibling-less staged copy cannot carry — so its exec-time guarantee is the pre-spawn same-object + stamp re-check (on Windows the share-mode pin also stays held for the session, blocking a swap outright — the pinned files cannot be modified, renamed, or replaced for the session's duration, so an in-place upgrade while the server runs fails the same way as a swap; on the Linux namespaced route init re-hashes the pinned object through the inherited fd, stages the verified bytes on the namespace's private tmpfs, and mounts that copy read-only over the script's path — anchoring the pinned content for the session). The audit record distinguishes the two: `server.connected` carries `exe_exec=fd|staged|path` (`path` on Windows, where the real path launches under the share-mode pin) and `entrypoint_exec=path`. What stays unpinned is code the workload opens later by name (imports, plugins, downloads) — see [the inspection boundary](#81-the-inspection-boundary--checked-arguments-vs-server-behavior). The launch report's `code_identity` records which check points each pin passed. Any verification failure exits `run` with `Supply chain verification failed` and never reaches spawn. Hash entries that are only `lockfile-hash` / `docker-manifest-hash` cannot bind a process, and inline evaluation (`-c` / `-e` / `--eval` / `--command`; `-p` / `--print` on node, `-E` on perl — including attached spellings like `-c'…'` and `--eval=…` / `--print=…`, and clusters like `-Ec'…'` or `-pe'…'`) is never hash-bindable — both fail closed. `python -m <module>` and `npx <pkg>` cannot bind their payload from argv either; `generate-policy` therefore emits `binary-hash` for the interpreter plus a `// REVIEW:` comment naming the unbound payload, and never fabricates a hash for it. The *first payload argument* is the first non-option token after the interpreter once the operands of known value-taking options (`--require` / `-r`, `--import`, `--loader`, `--input-type`, `-W`, `-X`, and similar) are skipped; an unlisted option that takes a value can still leave its operand pinned as the entrypoint, so confirm the emitted `target=` names the real script. A script launched directly (`./server.py` or a PATH-installed entry script) is pinned itself, but the interpreter its `#!` line selects is not — the draft flags that with a `// REVIEW:` comment. Delegating launchers (`env`, `py`, `npx`, `uvx` / `uv run`, `npm exec`, `docker run`, `sudo`, `timeout`, and similar) pin only the launcher binary — the draft records that the command they select is unbound. Because the digests cover this host's files (interpreter paths, virtualenv pythons, script locations), recompute them on the deployment host — `generate-policy` emits that reminder as a REVIEW comment — and regenerate the draft when the server or its interpreter is updated.
+**Launch-target hash verification:** When the policy's `server` block carries `binary-hash` / `entrypoint-hash` / `lockfile-hash` / `docker-manifest-hash` entries, `run` verifies them before the server process exists. The order is fixed: (1) `argv[0]` is resolved to a canonical path, (2) every configured target file is hashed and compared (`hash.verified` / `hash.mismatch` audit events) — the `binary-hash` / `entrypoint-hash` targets under a held handle kept open for the later stages, `lockfile-hash` / `docker-manifest-hash` verified once by path with no handle held — (3) the workload is **bound** — a `binary-hash` target must canonicalize to the launched executable (a mismatch is `hash.mismatch` and fails the launch), an `entrypoint-hash` target must be the launched executable or its first payload argument (`server.py` in `python server.py`), and (4) the binding re-runs immediately before spawn — each stage's content proof is the held object's identity plus its recorded stamp, re-hashing through the held handle when the object provably changed — or when the stamp shortcut is inconclusive and the held object is re-hashed even if unchanged: a recorded timestamp inside the filesystem's timestamp granularity cannot rule out a same-tick rewrite, and a filesystem clock that is not kernel-owned can have its recorded ctime restored — so a file swapped in after the initial verification is caught fail-closed. The spawn then execs the *pinned object* for the executable rather than the pathname — an inherited `/proc/self/fd` descriptor on Linux, a staged copy in an owner-only directory on other Unixes, the real path under the share-mode pin held for the session on Windows — so a pathname swap or an in-place rewrite after the last check cannot substitute unverified bytes. A payload-bound `entrypoint-hash` script launches differently — through its real path: the interpreter opens the script by name, realpaths it, and resolves sibling/relative imports (and Node's `node_modules` ancestor walk) from that directory, which an fd pseudo-path or a sibling-less staged copy cannot carry — so its exec-time guarantee is the pre-spawn same-object + stamp re-check (on Windows the share-mode pin also stays held for the session, blocking a swap outright — the pinned files cannot be modified, renamed, or replaced for the session's duration, so an in-place upgrade while the server runs fails the same way as a swap; on the Linux namespaced route init re-hashes the pinned object through the inherited fd, stages the verified bytes on the namespace's private tmpfs, and mounts that copy read-only over the script's path — defense in depth only: host-side renames can move the dentry a bind mount follows, so the root-controlled-path proof below remains the trust contract). The audit record distinguishes the two: `server.connected` carries `exe_exec=fd|staged|path` (`path` on Windows, where the real path launches under the share-mode pin) and `entrypoint_exec=path`. What stays unpinned is code the workload opens later by name (imports, plugins, downloads) — see [the inspection boundary](#81-the-inspection-boundary--checked-arguments-vs-server-behavior). The launch report's `code_identity` records which check points each pin passed. Any verification failure exits `run` with `Supply chain verification failed` and never reaches spawn. Hash entries that are only `lockfile-hash` / `docker-manifest-hash` cannot bind a process, and inline evaluation (`-c` / `-e` / `--eval` / `--command`; `-p` / `--print` on node, `-E` on perl — including attached spellings like `-c'…'` and `--eval=…` / `--print=…`, and clusters like `-Ec'…'` or `-pe'…'`) is never hash-bindable — both fail closed. `python -m <module>` and `npx <pkg>` cannot bind their payload from argv either; `generate-policy` therefore emits `binary-hash` for the interpreter plus a `// REVIEW:` comment naming the unbound payload, and never fabricates a hash for it. The *first payload argument* is the first non-option token after the interpreter once the operands of known value-taking options (`--require` / `-r`, `--import`, `--loader`, `--input-type`, `-W`, `-X`, and similar) are skipped; an unlisted option that takes a value can still leave its operand pinned as the entrypoint, so confirm the emitted `target=` names the real script. A script launched directly (`./server.py` or a PATH-installed entry script) is pinned itself, but the interpreter its `#!` line selects is not — the draft flags that with a `// REVIEW:` comment. Delegating launchers (`env`, `py`, `npx`, `uvx` / `uv run`, `npm exec`, `docker run`, `sudo`, `timeout`, and similar) pin only the launcher binary — the draft records that the command they select is unbound. Because the digests cover this host's files (interpreter paths, virtualenv pythons, script locations), recompute them on the deployment host — `generate-policy` emits that reminder as a REVIEW comment — and regenerate the draft when the server or its interpreter is updated.
 
 **Stdio Proxy Flow:**
 
@@ -2371,7 +2376,7 @@ Warden on Windows uses an AppContainer, not Landlock/seccomp. The default is a r
 | Outbound network (OS) | Coarse capability SIDs only (`internetClient`, `internetClientServer`, `privateNetworkClientServer`). There is **no** per-host or per-port filter at the AppContainer layer. |
 | `defaults.network` allowlist + `deny host="*"` | **Rejected at policy load** under `appcontainer`. Choose OS deny-all (empty `allow` list) or OS unrestricted (`allow host="*"` / `deny_all_others=false`). Under `psec` the combination is expressible for bare IPv4 destinations only — other entry forms refuse; see below. |
 | Per-tool `network` | Auditor-only on every platform, including Windows. It inspects `tools/call` arguments; it does not mediate raw sockets. |
-| Filesystem paths | Comparison is **case-insensitive**. POSIX-style roots such as `/workspace` stay POSIX and are **not** rewritten to the current drive (`D:/workspace`). Per-tool `filesystem` is an Auditor check; AppContainer ACLs use the **global** filesystem lists. |
+| Filesystem paths | Comparison is **case-insensitive**. Ordinary Win32 spellings also fold the trailing dot/space run of a final component (`f...` and `f ` both name `f`), fold a single terminal dot in an intermediate component (`work.` names `work`; intermediate trailing spaces and multi-dot suffixes remain literal object names), and fold existing 8.3 short-name aliases to the on-disk long component for overlap/trusted-path decisions; verbatim `\\?\` components stay literal because Windows treats those spellings as distinct objects, and an alias that cannot be resolved fails closed. POSIX-style roots such as `/workspace` stay POSIX and are **not** rewritten to the current drive (`D:/workspace`). Per-tool `filesystem` is an Auditor check; AppContainer ACLs use the **global** filesystem lists. |
 | Process lifetime | The child is assigned to a Job Object with `KILL_ON_JOB_CLOSE`, so closing the job handle terminates every process in it — descendants included. That flag does not *prevent* descendant creation, and the spawn does not set `PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY`/`PROCESS_CREATION_CHILD_PROCESS_RESTRICTED`; a child of an AppContainer process normally inherits the container token. Under the observed launch conditions — an inherited working directory outside the container's grants, no console, and handle inheritance restricted to the stdio pipes — the workload's attempts to spawn a child were denied. Treat that denial as a property of this launch configuration, not a guaranteed restriction. |
 | Handle inheritance | Only the stdio pipe handles are inherited (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`). |
 | DACL grants | Access granted to the AppContainer SID is restored when the sandbox is dropped. A failed grant (for example an unmodifiable system path) logs a warning and continues — it never widens access, but it does not guarantee denial either: effective access follows the object's existing ACL, and a pre-existing ALL_APPLICATION_PACKAGES ACE can still allow the container to reach the path. The failed grant is recorded `Failed` in the launch report. |
@@ -3440,6 +3445,31 @@ and `MCP_WRIT_WSB_RELAY_SHA256` (Windows Sandbox artifacts) optionally pin an
 approved release digest; a set pin that does not match fails closed — the
 embedded version/capability markers prove compatibility, not provenance.
 
+The container/VM share handoff carries the same binding forward. The exported
+policy and staged runner/CRT inputs carry object-identity plus SHA-256 pins;
+input directory mounts (used where a Windows container engine cannot bind a
+single file) additionally carry the exact staged immediate-file manifest, so
+an added, removed, replaced, or rewritten runner/CRT/policy file refuses the
+launch. The guest-report handoff and operator-selected log directory pin the
+directory object itself while leaving their contents writable. Backends
+re-verify before the share spelling reaches the substrate and again around
+unit creation. On Linux an inotify watch covers the spelled path components
+and pinned input files through mount resolution, catching repoint-and-restore
+and rewrites made through the watched spelling inside that window.
+Non-Linux hosts have no equivalent continuous watch in this implementation;
+only the discrete pre/post checks remain. Even on Linux the engine APIs
+mount live host objects rather than byte snapshots: a concurrent same-uid
+host process can still rewrite an input after the final mount-resolution
+check, or through a hardlink or other path outside the watched spelling.
+That host-compromise shape is outside the containment model — the pins
+narrow and detect the launch window, but they are not a control against an
+already-compromised host user context.
+This is deliberately different from the native Unix entrypoint rule: a
+native workload is itself a same-uid host process, whereas a container/VM
+workload is not one while the isolation boundary holds.
+The read-only guest mount is what prevents the sandboxed workload itself
+from altering those input shares through the mount.
+
 
 ### How `mcp-secure-runner` Works (PID 1)
 
@@ -3681,9 +3711,10 @@ Where use-time enforcement exists, the gap closes:
   resolves its module and imports relative to that path, which a
   snapshot spelling cannot carry — behind the same-object + stamp
   re-check immediately before spawn (with the Windows share-mode pin
-  held for the session, and the namespaced route's init mounting a
-  re-verified copy of the pinned bytes over the path so a later
-  host-side swap or rewrite cannot reach the interpreter's open);
+  held for the session; the namespaced route's init may mount a
+  re-verified copy over the path as defense in depth, but host-side
+  renames move the dentry a bind mount follows, so the root-controlled
+  path proof remains the trust contract);
   `server.connected` records the method
   split as `exe_exec=fd|staged|path` / `entrypoint_exec=path`. The
   residual is
@@ -3752,22 +3783,24 @@ regenerate when the package or interpreter is updated —
 [`check`](#415-check--policy-drift-re-verification) re-verifies the same
 pins in CI.
 
-On native Unix the pinned script launches through its real path, so the
-launch must prove that no admitted workload can replace that path. User
-ownership is not sufficient: admitted workloads normally run under the
-launcher's uid, which puts every user-owned file inside their control
-domain. The script must be a regular file whose leaf and every component
-of both the spelled and canonical replacement chains is root-controlled,
-and the launcher itself must not be uid 0 — a root workload could replace
-even root-owned files. A launch that cannot prove this fails closed.
-Keep natively pinned scripts in a root-controlled store;
-`MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1` is the explicit, audited opt-out
-for intentionally shared trees. The Linux namespaced
-route is the one exception: init bind-mounts the re-verified bytes over
-the path inside the namespace, so the interpreter opens an object the
-host side can no longer swap. On Windows the share-mode pin held for the
-session plays the same role — the pinned files cannot be modified,
-renamed, or replaced while the server runs.
+On Unix the pinned script launches through its real path, so the launch
+must prove that no admitted workload can replace that path. User ownership
+is not sufficient: admitted workloads normally run under the launcher's uid,
+which puts every user-owned file inside their control domain. The script
+must be a regular file whose leaf and every component of both the spelled
+and canonical replacement chains is root-controlled, and the workload itself
+must not run as uid 0 — a root workload could replace even root-owned files.
+On Linux, a FUSE-hosted leaf or chain component does not satisfy that proof
+because the userspace filesystem server authors the ownership, identity, and
+bytes being trusted. A launch that cannot prove this fails closed. Keep
+Unix-pinned scripts in a root-controlled store; `MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1` is the explicit,
+audited opt-out for intentionally shared trees. This requirement is the same
+on every Unix route, including the Linux namespaced route: init bind-mounts
+the re-verified bytes over the path inside the namespace as defense in
+depth, but host-side renames can move the dentry that bind mount follows,
+so the mount is not the immutability proof. On Windows the share-mode pin
+held for the session plays the stronger role — the pinned files cannot be
+modified, renamed, or replaced while the server runs.
 
 What stays unpinned either way: modules the interpreter loads at run time
 (imports, `--require`/`--import` payloads, plugins, downloads) and the

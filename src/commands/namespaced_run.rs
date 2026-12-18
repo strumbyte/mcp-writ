@@ -500,9 +500,6 @@ mod imp {
                     &resolved_exe,
                     &policy.hash_entries,
                     &audit_logger,
-                    // init bind-mounts the verified bytes over the
-                    // entrypoint path — the no-permission contract.
-                    true,
                     Some(&mut verified),
                 )
                 .map_err(|e| format!("supply chain verification failed at spawn: {e}"))
@@ -543,11 +540,11 @@ mod imp {
         // inside the namespace opens it by name and resolves imports
         // relative to it — and the pin's verified bytes are mounted
         // over that path inside the mountns (the `entry_pin` handoff:
-        // init re-hashes the pinned object and binds a staged copy),
-        // so the spelling resolves to the pinned content for the
-        // session: a host-side swap or rewrite after
-        // `verify_spawn_path` cannot reach the interpreter's open —
-        // the window closes rather than narrows.
+        // init re-hashes the pinned object and binds a staged copy).
+        // That copy mount is defense in depth, not the immutability
+        // proof: a host-side rename can move the dentry the bind mount
+        // follows and a recreated original spelling can bypass it, so
+        // the root-controlled-path gate above remains load-bearing.
         let fd_exec_plan = match &_held_spawn_pin {
             Some(pin) => match pin.fd_exec_plan(&command_argv, &resolved_exe) {
                 Ok(plan) => Some(plan),

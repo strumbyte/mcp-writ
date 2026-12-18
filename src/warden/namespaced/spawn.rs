@@ -39,9 +39,10 @@ pub struct SpawnConfig {
     /// in this spawn's `pre_exec` like the exe pins but is *not*
     /// keep-listed — init re-hashes the bytes it reads through the
     /// descriptor and mounts the verified copy over the path inside
-    /// its mount namespace (`MCP_WRIT_NS_ENTRYPIN_*`), after which the
-    /// mount holds the pinned content and init's scrub closes the
-    /// descriptor before the workload exec.
+    /// its mount namespace (`MCP_WRIT_NS_ENTRYPIN_*`) as defense in
+    /// depth; init's scrub then closes the descriptor before the
+    /// workload exec. Host-side renames can still move the dentry the
+    /// bind mount follows, so this is not the immutability proof.
     pub entry_pin: Option<(std::os::fd::RawFd, std::path::PathBuf, String)>,
     /// Owner for the entrypoint pin descriptor in `entry_pin`.
     pub entry_pin_owner: Option<std::sync::Arc<std::fs::File>>,
@@ -541,9 +542,9 @@ fn build_init_command(
     // pre_exec — never in the parent — so they survive init's re-exec.
     // `KEEPFDS` lists only the exe's fds (init's scrub keeps them open
     // for the workload exec); the entrypoint pin fd rides the same
-    // uncloak list but is *not* keep-listed — the staged copy mount
-    // holds the verified content, so init's scrub closes the
-    // descriptor before the workload exec.
+    // uncloak list but is *not* keep-listed — the staged copy has
+    // already been minted from the verified bytes, so init's scrub
+    // closes the descriptor before the workload exec.
     let mut uncloak = cfg.exec_uncloak_fds.clone();
     if let Some((fd, _, _)) = &cfg.entry_pin {
         uncloak.push(*fd);

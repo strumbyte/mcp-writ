@@ -44,10 +44,11 @@
 //!    exist we leave resolution broken (fail-closed — a workload that
 //!    cannot resolve cannot turn name rules into flows). A pinned
 //!    entrypoint script then has its verified content staged and
-//!    mounted read-only over its payload path (`MCP_WRIT_NS_ENTRYPIN_*`):
-//!    the real-path spelling stays while the bytes behind it are anchored
-//!    to the pinned object for the session — the verify→exec window a
-//!    pathname launch can only narrow elsewhere closes here.
+//!    mounted read-only over its payload path (`MCP_WRIT_NS_ENTRYPIN_*`).
+//!    This is defense in depth, not the immutability proof: host-side
+//!    renames move the dentry a bind mount follows, so the parent still
+//!    requires the entrypoint's root-controlled-path contract before
+//!    spawn unless the explicit replaceable-paths downgrade is armed.
 //! 7. Handshake: `READY` + the TUN fd via `SCM_RIGHTS`; wait for `GO`.
 //! 8. Linux sandbox: the effective policy is re-loaded from the
 //!    serialized KDL the parent passed (`MCP_WRIT_NS_POLICY`) and the
@@ -495,11 +496,14 @@ fn entry_pin_from_env() -> std::io::Result<Option<(RawFd, std::path::PathBuf, St
 /// this — the fd's `vfsmount` belongs to the parent's mount table,
 /// and `do_loopback` rejects a source foreign to this namespace
 /// with EINVAL — while a file on the in-namespace tmpfs binds
-/// cleanly. From the mount on, the interpreter's `open(2)` and every
-/// later resolution land on the pinned content even if the host
-/// pathname — or the object's own bytes — changed after the parent's
-/// check: the verify→exec window other routes can only narrow closes
-/// here. The bind is remounted `MS_RDONLY` and the staged name is
+/// cleanly. This mount is defense in depth, not the entrypoint
+/// immutability proof: a host-side rename of the leaf or an ancestor
+/// moves the dentry the bind mount is attached to, and a recreated
+/// original spelling then bypasses the verified copy. The parent's
+/// root-controlled-path gate therefore remains required on every Unix
+/// route; this copy still narrows simple in-place mutation and preserves
+/// some protection when the explicit replaceable-paths downgrade is
+/// armed. The bind is remounted `MS_RDONLY` and the staged name is
 /// then unlinked: the read-only flag binds the target spelling only,
 /// and the staged copy shares the workload's owner — with its path
 /// still linked the workload could chmod +w the source and rewrite
@@ -982,13 +986,14 @@ pub(crate) fn init_main() -> i32 {
     if let Err(e) = resolv.and_then(|(target, contents)| redirect_resolv_conf(&target, &contents)) {
         tracing::warn!("namespaced-init: resolv.conf redirect failed: {e}");
     }
-    // The pinned entrypoint's exec-time binding: init re-hashes the
-    // object the inherited fd names, stages the verified bytes on this
-    // namespace's private `/run`, and mounts the copy over the payload
-    // path — the ordinary spelling keeps resolving to the pinned
-    // content inside this mountns, so a host-side swap or rewrite
-    // after the parent's last check can no longer reach the
-    // interpreter's open. After the tmpfs masks: a payload rooted
+    // The pinned entrypoint's defense-in-depth copy: init re-hashes
+    // the object the inherited fd names, stages the verified bytes on
+    // this namespace's private `/run`, and mounts the copy over the
+    // payload path. While that mount remains attached it blunts simple
+    // in-place mutation, but host-side renames can move the dentry it
+    // follows and a recreated spelling can bypass it — the parent's
+    // root-controlled-path proof remains the trust contract. After the
+    // tmpfs masks: a payload rooted
     // under `/run` or a masked `/tmp` fails the mount cleanly (the
     // parent's `masked_namespace_root` screen refuses it earlier).
     if let Err(e) = pin_entrypoint_mount() {

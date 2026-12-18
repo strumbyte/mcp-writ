@@ -453,7 +453,11 @@ server "my-mcp-server" {
   digest がオペレーター設定（`MCP_WRIT_POLICY_APPROVAL_SHA256`）と
   一致するか、ソースと置換チェーンがオペレーター制御下 — Unix では
   root 制御下（ネイティブワークロードが非 root）、Windows では管理者
-  制御下 — である場合だけ受理されます。Unix のワークロードは同じ uid を
+  制御下 — である場合だけ受理されます。Linux では root 制御の証明が
+  ファイルシステムを区別します — FUSE 系ファイルシステム上のポリシー葉や
+  置換チェーン構成要素は拒否されます。ユーザースペースサーバーが、この
+  チェックが信頼するはずの所有権・同一性・バイト列そのものを作れるためです。
+  Unix のワークロードは同じ uid を
   共有し、Windows の AppContainer ワークロードはそのユーザーの SID を
   引き継ぐため、起動したユーザーの所有だけではプロビナンスになりません。
   コンテナ/VM エクスポートと `dns-gate` も同じ bind 済みポリシーを
@@ -475,17 +479,18 @@ server "my-mcp-server" {
   entrypoint スクリプトは実パスで起動します — インタプリタが再オープン
   して相対 import・兄弟 import（Node では `node_modules` の祖先探索）
   を解決する必要があり、スナップショットのパス表記では担えないためです。
-  native Unix でその実パスを開くには、通常のユーザー所有より強い
+  Unix でその実パスを開くには、通常のユーザー所有より強い
   証明が必要です — 許可されたワークロードは通常ランチャーと同じ uid
   で動くため、ユーザー所有スクリプトはそのワークロードの置換域に
   入ります。葉と、解決後・表記後両方の置換チェーンの全構成要素が
-  root 制御下になければならず、ランチャー自身も uid 0 であっては
+  root 制御下になければならず、ワークロードが uid 0 であっては
   なりません — これを証明できない起動は fail-closed で拒否します
   （`MCP_WRIT_ALLOW_REPLACEABLE_PATHS` は監査される明示的な opt-out
-  のままです）。native 経路で pin するスクリプトは root 制御の
-  ストアに置いてください。Linux namespaced 経路で init が検証して
-  bind-mount した場合だけがこの
-  ゲートの例外で、Windows ではセッション中保持される share-mode ピンが
+  のままです）。Unix 経路で pin するスクリプトは root 制御の
+  ストアに置いてください。この契約は Linux namespaced 経路を含む全 Unix
+  経路で同じです — init の検証済みコピー mount は多層防御であって代替では
+  ありません。ホスト側の rename は bind mount が従う dentry ごと動かせる
+  ためです。Windows ではセッション中保持される share-mode ピンが
   変更・リネーム・置換を拒否します。これらのピンを宣言したポリシーでは、
   ハッシュ不一致と inline eval の起動は fail-closed で拒否します。
   argv から束縛できないペイロード（`python -m`、`npx`）

@@ -714,13 +714,19 @@ async fn run_inner(
                 // both dirs into the WSB config — the pinned identities
                 // let it prove the names still resolve to these staged
                 // objects at that point.
-                pin: Some(ro_pin.identity()),
+                pin: Some(backends::SharePin::Directory {
+                    identity: ro_pin.identity(),
+                    entries: None,
+                }),
             },
             ShareMount {
                 host: rw.clone(),
                 guest: r"C:\relay-rw".into(),
                 writable: true,
-                pin: Some(rw_pin.identity()),
+                pin: Some(backends::SharePin::Directory {
+                    identity: rw_pin.identity(),
+                    entries: None,
+                }),
             },
         ],
         env,

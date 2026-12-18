@@ -38,36 +38,22 @@ fn require_native_entrypoint_immutable(path: &Path, workload_uid: u32) -> std::i
     // privileged, and root-controlled paths are immutable to exactly
     // the workload's uid domain.
     if workload_uid == 0 {
-        // The namespaced bind-mount handoff exists only on Linux; on
-        // macOS the only correct guidance is the unprivileged launch.
-        let alternative = if cfg!(target_os = "linux") {
-            "launch unprivileged or use the Linux namespaced route's verified \
-             bind-mount handoff"
-        } else {
-            "launch unprivileged"
-        };
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             format!(
-                "refusing '{}': a native Unix launch runs the workload as uid 0, so \
-                 filesystem ownership cannot keep the verified entrypoint immutable; \
-                 {alternative}",
+                "refusing '{}': a Unix launch runs the workload as uid 0, so filesystem \
+                 ownership cannot keep the verified entrypoint immutable; launch unprivileged",
                 path.display()
             ),
         ));
     }
     crate::fspriv::require_root_controlled_file(path).map_err(|error| {
-        let route = if cfg!(target_os = "linux") {
-            "pin it through the Linux namespaced route, or use"
-        } else {
-            "use"
-        };
         std::io::Error::new(
             error.kind(),
             format!(
                 "cannot prove that no admitted workload can replace entrypoint '{}': \
                  {error}. Move it into a root-controlled store whose replacement chain \
-                 is not writable by the workload uid, {route} \
+                 is not writable by the workload uid, or use \
                  MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1 as the explicit audited \
                  downgrade",
                 path.display()
@@ -107,10 +93,10 @@ fn require_native_entrypoint_immutable(path: &Path, workload_uid: u32) -> std::i
 /// guarantee is `verify_spawn_path`'s same-object + stamp re-check as
 /// the last gate before spawn, on a path whose root-controlled leaf
 /// and replacement chain proved no admitted workload can swap or
-/// rewrite it — or, on the Linux namespaced route, the stronger
-/// anchoring the init helper gives that path inside its
-/// mount namespace (the pinned object's bytes re-hashed, staged onto
-/// the namespace's private tmpfs, and mounted over the path).
+/// rewrite it. The Linux namespaced route may additionally mount a
+/// verified copy over that path, but this is defense in depth rather
+/// than the trust contract: a host-side rename can move the dentry a
+/// bind mount is attached to, so the permission proof stays required.
 pub struct SpawnPin {
     pub(super) exe: std::fs::File,
     pub(super) exe_stamp: OpenStamp,
@@ -203,11 +189,11 @@ impl SpawnPin {
     /// path after the spawn returns, and this is the last proof that
     /// path still names the verified object (the residual — the
     /// interpreter's `open(2)` itself — is the window every import the
-    /// workload loads already lives at). The Linux namespaced route
-    /// closes even that residual: init re-hashes the pinned object and
-    /// mounts a verified copy over the path inside its mount
-    /// namespace, so the spelling resolves to the pinned content for
-    /// the whole session. For the executable image the
+    /// workload loads already lives at). The Linux namespaced route's
+    /// in-namespace copy mount is only defense in depth here: a
+    /// host-side parent or leaf rename can move the dentry the bind
+    /// mount is attached to, so it cannot substitute for the
+    /// root-controlled-path contract. For the executable image the
     /// pathname is not exec'd at all: `fd_exec_plan` names the
     /// hash-verified snapshot, so the kernel maps the held object —
     /// this check pins the *decision* (a retargeted path still fails
@@ -371,25 +357,22 @@ pub(crate) fn simplify_verbatim(path: PathBuf) -> PathBuf {
 /// (`/proc/self/fd` descriptor spelling on Linux, staged owner-only
 /// copy elsewhere) so the kernel maps the held object itself, while a
 /// payload-bound entrypoint launches by its real path — the same gate
-/// every runtime import stands at, except on the Linux namespaced
-/// route where init mounts a re-verified copy of the pinned bytes
-/// over that path — with `verify_spawn_path`'s identity re-check
-/// last so a retargeted path fails the launch rather than silently
-/// mismatching `argv`'s own resolution. Code the workload loads at
-/// run time stays unpinned.
+/// every runtime import stands at — with `verify_spawn_path`'s
+/// identity re-check last so a retargeted path fails the launch rather
+/// than silently mismatching `argv`'s own resolution. Code the
+/// workload loads at run time stays unpinned.
 ///
-/// `entrypoint_mount_handoff` marks that namespaced route: the caller
-/// asserts init will bind the verified copy over the script's path
-/// inside the child's mount namespace, so the host-side trusted-source
-/// contract is not load-bearing for this launch and is skipped (the
-/// pin, freshness proof, and mount handoff still bind the bytes).
-/// Every other route passes `false` and keeps the full gate.
+/// There is no namespaced-route exception to the Unix entrypoint
+/// immutability gate: a bind mount follows the dentry it is attached
+/// to when a host-side parent or leaf is renamed, so the in-namespace
+/// copy mount cannot prove the spelling the interpreter later opens.
+/// Every route therefore requires the root-controlled-path contract
+/// unless the explicit replaceable-paths downgrade is armed.
 pub fn reverify_immediately_before_spawn(
     argv: &[String],
     resolved_exe: &Path,
     hash_entries: &[HashEntry],
     audit_logger: &AuditLogger,
-    entrypoint_mount_handoff: bool,
     verified: Option<&mut VerifiedWorkload>,
 ) -> Result<SpawnPin, VerifyError> {
     reverify_immediately_before_spawn_for_workload(
@@ -397,7 +380,6 @@ pub fn reverify_immediately_before_spawn(
         resolved_exe,
         hash_entries,
         audit_logger,
-        entrypoint_mount_handoff,
         verified,
         crate::fspriv::launcher_uid(),
     )
@@ -417,7 +399,6 @@ pub fn reverify_immediately_before_spawn_for_workload(
     resolved_exe: &Path,
     hash_entries: &[HashEntry],
     audit_logger: &AuditLogger,
-    entrypoint_mount_handoff: bool,
     verified: Option<&mut VerifiedWorkload>,
     workload_uid: u32,
 ) -> Result<SpawnPin, VerifyError> {
@@ -429,9 +410,6 @@ pub fn reverify_immediately_before_spawn_for_workload(
         audit_logger,
         verified.as_deref_mut(),
     )?;
-    #[cfg(not(unix))]
-    let _ = entrypoint_mount_handoff;
-
     let identity_entries: Vec<(usize, &HashEntry)> = hash_entries
         .iter()
         .enumerate()
@@ -510,30 +488,28 @@ pub fn reverify_immediately_before_spawn_for_workload(
         // spawn — the held fd cannot close that residual natively
         // (the Linux namespaced route mounts a re-verified copy over
         // the path; Windows's held share mode blocks every mutation).
-        // On a native Unix launch the guarantee that the child's open
-        // sees the verified bytes is that no admitted workload can
-        // swap the path nor rewrite the object between
-        // `verify_spawn_path` and that open. Workloads ordinarily run
-        // under the launcher's uid, so user ownership is inside their
-        // control rather than a trust boundary: the leaf and every
-        // replacement-chain component of both the spelled and resolved
-        // payload path must be root-controlled, and the launcher must
-        // not itself be uid 0. A script outside that proof carries
+        // On Unix the guarantee that the child's open sees the
+        // verified bytes is that no admitted workload can swap the path
+        // nor rewrite the object between `verify_spawn_path` and that
+        // open. Workloads ordinarily run under the launcher's uid, so
+        // user ownership is inside their control rather than a trust
+        // boundary: the leaf and every replacement-chain component of
+        // both the spelled and resolved payload path must be
+        // root-controlled, and the workload must not run as uid 0. A
+        // script outside that proof carries
         // unverified bytes past the pin — refuse rather than narrow
-        // the window. The Linux namespaced route is the documented
-        // exception: init's verified bind-mount over the path closes
-        // the window without a permission argument, so the gate is
-        // skipped there.
+        // the window. The Linux namespaced route's verified copy mount
+        // cannot replace this proof: host-side renames move the dentry a
+        // bind mount is attached to, so every Unix route applies the same
+        // gate.
         #[cfg(unix)]
-        if !entrypoint_mount_handoff {
-            require_native_entrypoint_immutable(&payload_path, workload_uid).map_err(|error| {
-                VerifyError::FileError {
-                    hash_type: HashType::Entrypoint,
-                    target: entry.target.clone(),
-                    error,
-                }
-            })?;
-        }
+        require_native_entrypoint_immutable(&payload_path, workload_uid).map_err(|error| {
+            VerifyError::FileError {
+                hash_type: HashType::Entrypoint,
+                target: entry.target.clone(),
+                error,
+            }
+        })?;
         let held = match verified.as_deref_mut().and_then(|w| w.take_pin(i)) {
             // The pin was minted on the manifest target; the child's
             // spawn opens the argv spelling — it must still name the

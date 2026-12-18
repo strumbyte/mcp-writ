@@ -445,9 +445,6 @@ mod imp {
                     &resolved_exe,
                     &policy.hash_entries,
                     &audit_logger,
-                    // No mount handoff on this route — the entrypoint's
-                    // trusted-source gate stays required.
-                    false,
                     Some(&mut verified),
                 )
                 .map_err(|e| format!("supply chain verification failed at spawn: {e}"))

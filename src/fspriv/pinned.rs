@@ -188,6 +188,24 @@ pub fn open_dir_pinned(path: &Path) -> io::Result<(fs::File, FileIdentity)> {
     Ok((file, identity))
 }
 
+/// Open a regular file *as a pinned object*: unix uses `O_NOFOLLOW`
+/// and Windows opens the reparse point itself and rejects it by
+/// attribute, so a final-component link is never traversed. This is
+/// the file counterpart of [`open_dir_pinned`] for shares the engine
+/// mounts as a single file rather than as a directory.
+pub fn open_file_pinned(path: &Path) -> io::Result<(fs::File, FileIdentity)> {
+    let file = open_file_no_link(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("'{}' is not a regular file", path.display()),
+        ));
+    }
+    let identity = file_identity(&file)?;
+    Ok((file, identity))
+}
+
 #[cfg(unix)]
 fn open_dir_no_link(path: &Path) -> io::Result<fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -221,6 +239,41 @@ fn open_dir_no_link(path: &Path) -> io::Result<fs::File> {
 
 #[cfg(not(any(unix, windows)))]
 fn open_dir_no_link(path: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new().read(true).open(path)
+}
+
+#[cfg(unix)]
+fn open_file_no_link(path: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+}
+
+#[cfg(windows)]
+fn open_file_no_link(path: &Path) -> io::Result<fs::File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)?;
+    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "'{}' is a reparse point, not a regular file",
+                path.display()
+            ),
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_file_no_link(path: &Path) -> io::Result<fs::File> {
     fs::OpenOptions::new().read(true).open(path)
 }
 
@@ -722,117 +775,47 @@ pub fn require_trusted_source_file(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Unescape the octal `\0xx` sequences mountinfo uses for space, tab,
-/// newline, and backslash in path fields.
+/// Linux `statfs` magic shared by every FUSE-family superblock. The
+/// kernel fills this value itself in `convert_fuse_statfs`; a userspace
+/// filesystem server cannot choose a different one.
 #[cfg(target_os = "linux")]
-fn mountinfo_unescape(field: &str) -> Vec<u8> {
-    let bytes = field.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 3 < bytes.len() {
-            let oct = &bytes[i + 1..i + 4];
-            if oct.iter().all(|b| (b'0'..=b'7').contains(b)) {
-                let v = (oct[0] - b'0') as u32 * 64
-                    + (oct[1] - b'0') as u32 * 8
-                    + (oct[2] - b'0') as u32;
-                out.push(v as u8);
-                i += 4;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    out
-}
+pub(crate) const FUSE_SUPER_MAGIC: u64 = 0x6573_5546;
 
-/// The mount `(mountpoint, fstype, super-options)` entries of one
-/// mountinfo table, with octal escapes decoded. Shared between the live
-/// `/proc/self/mountinfo` read and fixture-driven tests.
+/// Whether `path` is hosted on a FUSE-family filesystem. Every FUSE
+/// server authors the uid ownership it reports, the inode identity it
+/// keeps stable, and the bytes each read returns — so a "root-owned"
+/// file there proves nothing, the pinned fd's dev+inode anchor is
+/// server-rewritable, and a later reopen can be served bytes the
+/// verification never saw. Mountinfo's `user_id` cannot rescue the
+/// distinction between a root-served and user-served mount: the kernel
+/// prints it in the filesystem's own user namespace, so root inside an
+/// unprivileged user namespace can also appear as `user_id=0`. These
+/// provenance checks therefore fail closed for the whole FUSE family.
+///
+/// `statfs` follows a final symlink. Callers that need the filesystem
+/// hosting the link object itself must validate its parent instead;
+/// [`require_root_controlled_chain`] walks that parent as a separate
+/// component.
 #[cfg(target_os = "linux")]
-fn parse_mountinfo(content: &str) -> Vec<(Vec<u8>, String, String)> {
-    let mut out = Vec::new();
-    for line in content.lines() {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        // Fields before the " - " separator: id, parent, dev, root,
-        // mountpoint, options, then zero or more optional fields. The
-        // separator's position is the only reliable alignment.
-        let Some(sep) = fields.iter().position(|f| *f == "-") else {
-            continue;
-        };
-        if sep < 5 || fields.len() < sep + 3 {
-            continue;
-        }
-        out.push((
-            mountinfo_unescape(fields[4]),
-            fields[sep + 1].to_string(),
-            fields[sep + 3].to_string(),
-        ));
-    }
-    out
-}
-
-/// Whether `canonical` — an already-resolved absolute path — is hosted
-/// on a user-controlled filesystem: a FUSE-family mount whose server
-/// runs outside the root trust domain. A userspace filesystem server
-/// decides the uid ownership it reports, the inode identity it keeps
-/// stable, and the bytes each read returns — so a "root-owned" file
-/// there proves nothing, the pinned fd's dev+inode anchor is
-/// server-rewritable, and the interpreter's post-spawn reopen can be
-/// served bytes the verification never saw. Kernel-enforced ownership
-/// is the contract every trusted-source and root-control gate rests
-/// on; this check is where that contract refuses a filesystem that
-/// does not enforce it. Root-served FUSE mounts (`user_id=0` — the
-/// daemon is inside the root trust domain like any kernel fs) and
-/// non-FUSE filesystems pass.
-#[cfg(target_os = "linux")]
-pub(crate) fn path_on_user_controlled_fs(canonical: &Path) -> io::Result<bool> {
+pub(crate) fn path_on_fuse_fs(path: &Path) -> io::Result<bool> {
     use std::os::unix::ffi::OsStrExt;
-    let content = fs::read_to_string("/proc/self/mountinfo")?;
-    Ok(canonical_on_user_controlled_fs(
-        canonical.as_os_str().as_bytes(),
-        &content,
-    ))
+
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("path '{}' contains NUL", path.display()),
+        )
+    })?;
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let mut stat = unsafe { std::mem::zeroed::<libc::statfs>() };
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let rc = unsafe { libc::statfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(stat.f_type as u64 == FUSE_SUPER_MAGIC)
 }
 
-/// The longest-prefix mountpoint match over a parsed table — separate
-/// from the live read so tests drive fixture tables.
-#[cfg(target_os = "linux")]
-pub(crate) fn canonical_on_user_controlled_fs(canonical: &[u8], mountinfo: &str) -> bool {
-    let table = parse_mountinfo(mountinfo);
-    let mut best: Option<usize> = None;
-    for (idx, (mp, _, _)) in table.iter().enumerate() {
-        let matches = if mp.as_slice() == b"/" {
-            true
-        } else if canonical.len() > mp.len() {
-            canonical.starts_with(mp.as_slice()) && canonical[mp.len()] == b'/'
-        } else {
-            canonical == mp.as_slice()
-        };
-        if matches && best.is_none_or(|b| mp.len() > table[b].0.len()) {
-            best = Some(idx);
-        }
-    }
-    let Some(idx) = best else {
-        return false;
-    };
-    let (_, fstype, super_opts) = &table[idx];
-    let fuse_family = fstype == "fuse" || fstype == "fuseblk" || fstype.starts_with("fuse.");
-    if !fuse_family {
-        return false;
-    }
-    // The kernel always stamps fuse superblocks with the mounting
-    // user_id — a missing stamp is not evidence of root service, so
-    // the fail-closed branch treats it as user-controlled too.
-    !matches!(
-        super_opts
-            .split(',')
-            .find_map(|o| o.strip_prefix("user_id="))
-            .map(str::parse::<u32>),
-        Some(Ok(0))
-    )
-}
 /// Walk one Unix path chain — including the leaf, lexical ancestors, and
 /// symlink target chains — requiring root control at every component that
 /// can alter or replace the object. This is deliberately stricter than
@@ -842,8 +825,20 @@ pub(crate) fn canonical_on_user_controlled_fs(canonical: &[u8], mountinfo: &str)
 pub fn require_root_controlled_chain(path: &Path, origin: &Path) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
 
+    // Ownership metadata is meaningful only when the filesystem hosting
+    // each component enforces it. Absolute spelling guarantees every
+    // symlink has its parent in the pending walk, and non-symlink
+    // components are tested with `statfs` before their uid/mode is
+    // trusted. A symlink object's own hosting filesystem is exactly its
+    // parent's filesystem, so the parent check covers the link even
+    // though `statfs` would follow it.
+    let start = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
     let mut visited = std::collections::HashSet::new();
-    let mut pending = vec![(path.to_path_buf(), 0u32)];
+    let mut pending = vec![(start, 0u32)];
     while let Some((current, depth)) = pending.pop() {
         let current = current.components().collect::<PathBuf>();
         let path = current.as_path();
@@ -898,6 +893,17 @@ pub fn require_root_controlled_chain(path: &Path, origin: &Path) -> io::Result<(
                 pending.push((resolved, depth + 1));
             }
             Ok(meta) => {
+                #[cfg(target_os = "linux")]
+                if path_on_fuse_fs(path)? {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "replacement-chain component '{}' is hosted on a FUSE filesystem; \
+                             its userspace server authors the ownership this check would rely on",
+                            path.display()
+                        ),
+                    ));
+                }
                 if meta.uid() != 0 {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
@@ -962,20 +968,20 @@ pub fn require_root_controlled_file(path: &Path) -> io::Result<()> {
         ));
     }
     // Root ownership is only meaningful where the kernel enforces it:
-    // on a user-controlled filesystem server the reported uid-0 leaf,
-    // the stable inode identity, and the bytes themselves are all
-    // server-authored, so neither the ownership check below nor the
-    // verification's reopen comparison means anything. Refuse before
-    // the chain walk rather than after — a forged chain would only
-    // produce a misleading ownership diagnostic otherwise.
+    // on a FUSE filesystem the reported uid-0 leaf, the stable inode
+    // identity, and the bytes themselves are all server-authored, so
+    // neither the ownership check below nor the verification's reopen
+    // comparison means anything. Refuse before the chain walk rather
+    // than after — a forged chain would only produce a misleading
+    // ownership diagnostic otherwise.
     #[cfg(target_os = "linux")]
-    if path_on_user_controlled_fs(&resolved)? {
+    if path_on_fuse_fs(&resolved)? {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
-                "refusing '{}': it is hosted on a user-controlled filesystem (FUSE) whose \
-                 server authors the ownership, identity, and bytes this check would rely on — \
-                 copy the entrypoint onto a kernel-enforced filesystem",
+                "refusing '{}': it is hosted on a FUSE filesystem whose userspace server \
+                 authors the ownership, identity, and bytes this check would rely on — copy \
+                 the entrypoint onto a kernel-enforced filesystem",
                 path.display()
             ),
         ));

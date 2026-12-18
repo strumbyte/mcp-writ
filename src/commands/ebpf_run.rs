@@ -628,12 +628,10 @@ mod imp {
                     &resolved_exe,
                     &policy.hash_entries,
                     &audit_logger,
-                    // No mount handoff on this route — the entrypoint's
-                    // trusted-source gate stays required. It is judged
-                    // against the workload uid the child will exec as —
-                    // a demoted launch is exactly as confined as its
-                    // invoking user, not as the root verifier.
-                    false,
+                    // The entrypoint gate is judged against the workload
+                    // uid the child will exec as — a demoted launch is
+                    // exactly as confined as its invoking user, not as
+                    // the root verifier.
                     Some(&mut verified),
                     workload_uid,
                 )

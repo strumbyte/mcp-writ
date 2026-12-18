@@ -4,9 +4,10 @@ use super::*;
 
 #[cfg(windows)]
 use super::winsec::{
-    SdGuard, dacl_grants_replace_rights, dacl_has_untrusted_grant, dir_content_write_rights,
-    dir_replace_rights, file_write_rights, handle_all_application_packages_rights,
-    handle_all_application_packages_rights_by_deny_scope, on_disk_entry_name, process_user_sid,
+    OnDiskEntryLookupCache, SdGuard, dacl_grants_replace_rights, dacl_has_untrusted_grant,
+    dir_content_write_rights, dir_replace_rights, file_write_rights,
+    handle_all_application_packages_rights, handle_all_application_packages_rights_by_deny_scope,
+    on_disk_entry_name_in_parent, opened_at_literal_path, process_user_sid,
     win32_long_path_spelling,
 };
 #[cfg(unix)]
@@ -1263,25 +1264,169 @@ fn inherit_only_grants_do_not_replace_the_directory_itself() {
     );
 }
 
-/// `on_disk_entry_name` folds a spelled component to the real
+/// Parent enumeration folds a spelled component to the real
 /// directory-entry name — a case-only variant resolves to the on-disk
 /// casing, while a missing entry or a wildcard-shaped spelling returns
 /// `None` rather than folding to an unrelated entry.
 #[cfg(windows)]
 #[test]
-fn on_disk_entry_name_resolves_and_refuses() {
+fn on_disk_entry_name_in_parent_resolves_and_refuses() {
     let dir = create_private_tempdir("entry-name").unwrap();
     fs::write(dir.join("MixedCase.txt"), b"x").unwrap();
     assert_eq!(
-        on_disk_entry_name(&dir.join("mixedcase.txt")).as_deref(),
+        on_disk_entry_name_in_parent(&dir, std::ffi::OsStr::new("mixedcase.txt"))
+            .unwrap()
+            .as_deref(),
         Some("MixedCase.txt")
     );
-    assert_eq!(on_disk_entry_name(&dir.join("absent.txt")), None);
+    assert_eq!(
+        on_disk_entry_name_in_parent(&dir, std::ffi::OsStr::new("absent.txt")).unwrap(),
+        None
+    );
     // `*`/`?` are FindFirstFileW metacharacters, never real names —
     // the spelled component must not fold to a sibling.
-    assert_eq!(on_disk_entry_name(&dir.join("*.txt")), None);
-    assert_eq!(on_disk_entry_name(&dir.join("Mixed?.txt")), None);
+    assert_eq!(
+        on_disk_entry_name_in_parent(&dir, std::ffi::OsStr::new("*.txt")).unwrap(),
+        None
+    );
+    assert_eq!(
+        on_disk_entry_name_in_parent(&dir, std::ffi::OsStr::new("Mixed?.txt")).unwrap(),
+        None
+    );
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// The scoped enumeration cache is a per-invocation snapshot of each
+/// completed parent scan: a cached miss stays a miss and a cached error
+/// stays distinct from it, while a newly-created cache sees the current
+/// directory contents. This pins both reuse and the absence of any
+/// cross-invocation persistence.
+#[cfg(windows)]
+#[test]
+fn on_disk_entry_lookup_cache_scopes_misses_and_errors() {
+    let dir = create_private_tempdir("entry-cache").unwrap();
+    let parent = dir.join("parent");
+    fs::create_dir(&parent).unwrap();
+
+    let mut cache = OnDiskEntryLookupCache::default();
+    assert_eq!(
+        cache
+            .lookup(&parent, std::ffi::OsStr::new("created-later.txt"))
+            .unwrap(),
+        None
+    );
+    fs::write(parent.join("created-later.txt"), b"x").unwrap();
+    let alternate_parent = if parent.to_string_lossy().starts_with(r"\\?\") {
+        plain_drive_spelling(&parent)
+    } else {
+        PathBuf::from(format!(r"\\?\{}", parent.display()))
+    };
+    assert_eq!(
+        cache
+            .lookup(&alternate_parent, std::ffi::OsStr::new("created-later.txt"))
+            .unwrap(),
+        None,
+        "plain and verbatim spellings of the parent must share the cached miss"
+    );
+    assert_eq!(
+        OnDiskEntryLookupCache::default()
+            .lookup(&parent, std::ffi::OsStr::new("created-later.txt"))
+            .unwrap()
+            .as_deref(),
+        Some("created-later.txt"),
+        "a new scope must enumerate the current directory"
+    );
+
+    let file_parent = dir.join("not-a-directory");
+    fs::write(&file_parent, b"x").unwrap();
+    assert!(
+        cache
+            .lookup(&file_parent, std::ffi::OsStr::new("child.txt"))
+            .is_err(),
+        "a non-directory parent is an enumeration error, not a miss"
+    );
+    fs::remove_file(&file_parent).unwrap();
+    fs::create_dir(&file_parent).unwrap();
+    fs::write(file_parent.join("child.txt"), b"x").unwrap();
+    assert!(
+        cache
+            .lookup(&file_parent, std::ffi::OsStr::new("child.txt"))
+            .is_err(),
+        "the enumeration error must be cached within its scope"
+    );
+    assert_eq!(
+        OnDiskEntryLookupCache::default()
+            .lookup(&file_parent, std::ffi::OsStr::new("child.txt"))
+            .unwrap()
+            .as_deref(),
+        Some("child.txt"),
+        "a new scope must re-enumerate after the error is gone"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Parent enumeration must preserve literal intermediate names that an
+/// exact-path `FindFirstFileW` query would fold as though they were the
+/// final component: trailing-space and dot-only directory entries are
+/// distinct objects in the middle of a path.
+#[cfg(windows)]
+#[test]
+fn on_disk_entry_name_in_parent_preserves_literal_names() {
+    let dir = create_private_tempdir("entry-parent").unwrap();
+    let plain_dir = plain_drive_spelling(&dir);
+    for name in ["child ", "..."] {
+        let literal = plain_dir.join(name);
+        let verbatim_literal = PathBuf::from(format!(r"\\?\{}", literal.display()));
+        fs::create_dir(&verbatim_literal).unwrap();
+        assert_eq!(
+            on_disk_entry_name_in_parent(&dir, std::ffi::OsStr::new(name))
+                .unwrap()
+                .as_deref(),
+            Some(name),
+            "literal parent entry '{name}' must not fold away"
+        );
+        fs::remove_dir(&verbatim_literal).unwrap();
+    }
+    let _ = fs::remove_dir_all(&plain_dir);
+}
+
+/// The literal-path proof must model the same position-dependent Win32
+/// normalization as the open it validates: a single terminal dot folds
+/// in an intermediate component, the whole trailing dot run folds in a
+/// final component, and an intermediate trailing-space directory remains
+/// a literal object rather than collapsing into its parent.
+#[cfg(windows)]
+#[test]
+fn opened_at_literal_path_uses_position_dependent_win32_names() {
+    let dir = create_private_tempdir("literal-open").unwrap();
+    let plain_dir = plain_drive_spelling(&dir);
+    let work = plain_dir.join("work");
+    fs::create_dir(&work).unwrap();
+    fs::write(work.join("f.txt"), b"x").unwrap();
+
+    let alias_open = plain_dir.join("work.").join("f.txt...");
+    let file = fs::File::open(&alias_open).unwrap();
+    assert!(
+        opened_at_literal_path(&file, &alias_open).unwrap(),
+        "intermediate `work.` and final `f.txt...` must both fold"
+    );
+
+    for (dir_name, file_name) in [("space ", "inner.txt"), ("dots...", "inner.txt")] {
+        let literal = plain_dir.join(dir_name);
+        let verbatim_literal = PathBuf::from(format!(r"\\?\{}", literal.display()));
+        fs::create_dir(&verbatim_literal).unwrap();
+        let verbatim_file = PathBuf::from(format!(r"\\?\{}", literal.join(file_name).display()));
+        fs::write(&verbatim_file, b"x").unwrap();
+        let ordinary_open = plain_dir.join(dir_name).join(file_name);
+        let file = fs::File::open(&ordinary_open).unwrap();
+        assert!(
+            opened_at_literal_path(&file, &ordinary_open).unwrap(),
+            "intermediate literal `{dir_name}` must not fold away"
+        );
+        fs::remove_file(&verbatim_file).unwrap();
+        fs::remove_dir(&verbatim_literal).unwrap();
+    }
+    let _ = fs::remove_dir_all(&plain_dir);
 }
 
 /// A path past MAX_PATH resolves under its verbatim `\\?\` spelling —
@@ -1289,7 +1434,7 @@ fn on_disk_entry_name_resolves_and_refuses() {
 /// driver/audit trees.
 #[cfg(windows)]
 #[test]
-fn on_disk_entry_name_resolves_verbatim_long_path() {
+fn on_disk_entry_name_in_parent_resolves_verbatim_long_path() {
     use std::os::windows::ffi::OsStrExt;
     let dir = create_private_tempdir("entry-long").unwrap();
     let mut p = dir.canonicalize().unwrap();
@@ -1303,14 +1448,22 @@ fn on_disk_entry_name_resolves_verbatim_long_path() {
         leaf.as_os_str().encode_wide().count() > 260,
         "fixture must exceed MAX_PATH: {leaf:?}"
     );
-    assert_eq!(on_disk_entry_name(&leaf).as_deref(), Some("leaf-entry.txt"));
+    assert_eq!(
+        on_disk_entry_name_in_parent(&p, leaf.file_name().unwrap())
+            .unwrap()
+            .as_deref(),
+        Some("leaf-entry.txt")
+    );
     let plain_leaf = plain_drive_spelling(&leaf);
+    let plain_parent = plain_drive_spelling(&p);
     assert!(
         plain_leaf.as_os_str().encode_wide().count() > 260,
         "the plain spelling must still exceed MAX_PATH: {plain_leaf:?}"
     );
     assert_eq!(
-        on_disk_entry_name(&plain_leaf).as_deref(),
+        on_disk_entry_name_in_parent(&plain_parent, leaf.file_name().unwrap())
+            .unwrap()
+            .as_deref(),
         Some("leaf-entry.txt"),
         "the directory-entry query must convert plain long paths"
     );
@@ -1671,51 +1824,24 @@ fn read_text_bounded_follow_links_expecting_enforces_before_reading() {
 
 // ---- finding D: user-controlled filesystem detection (Linux) ----
 
-#[cfg(target_os = "linux")]
-fn fuse_mountinfo() -> &'static str {
-    // A realistic table: root ext4, a root-served fuseblk ntfs-3g drive,
-    // a user sshfs mount, and a user plain fuse mount with an escaped
-    // space in its mountpoint.
-    "20 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw,errors=remount-ro\n\
-     30 20 0:30 / /mnt/data rw,relatime shared:1 - fuseblk /dev/sdb1 rw,user_id=0,group_id=0,allow_other\n\
-     31 20 0:31 / /home/u/sshfs rw,nosuid,nodev,relatime - fuse.sshfs /home/u/sshfs rw,user_id=1000,group_id=1000\n\
-     32 20 0:32 / /home/u/my\\040mnt rw,nosuid,nodev,relatime - fuse /dev/fuse rw,user_id=1000,group_id=1000\n"
-}
-
+/// The statfs magic is kernel-selected rather than server-selected.
+/// Keep the exact Linux UAPI value pinned: misreading it as decimal or
+/// dropping a digit would silently disable every FUSE rejection.
 #[cfg(target_os = "linux")]
 #[test]
-fn user_controlled_fs_detects_user_fuse() {
-    use super::canonical_on_user_controlled_fs;
-    let table = fuse_mountinfo();
-    assert!(canonical_on_user_controlled_fs(
-        b"/home/u/sshfs/proj/script.sh",
-        table
-    ));
-    assert!(canonical_on_user_controlled_fs(b"/home/u/my mnt/x", table));
+fn fuse_statfs_magic_matches_linux_uapi() {
+    assert_eq!(super::pinned::FUSE_SUPER_MAGIC, 0x6573_5546);
 }
 
+/// Exercise the syscall plumbing on a kernel-enforced filesystem. The
+/// positive half is covered by the live snapfuse probe: unit tests
+/// cannot assume an unprivileged FUSE mount facility is present.
 #[cfg(target_os = "linux")]
 #[test]
-fn user_controlled_fs_passes_kernel_and_root_served() {
-    use super::canonical_on_user_controlled_fs;
-    let table = fuse_mountinfo();
-    assert!(!canonical_on_user_controlled_fs(b"/usr/bin/env", table));
-    assert!(!canonical_on_user_controlled_fs(b"/mnt/data/file", table));
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn user_controlled_fs_missing_user_id_fails_closed() {
-    use super::canonical_on_user_controlled_fs;
-    let table = "40 20 0:40 / /f rw - fuse /dev/fuse rw\n";
-    assert!(canonical_on_user_controlled_fs(b"/f/x", table));
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn user_controlled_fs_component_prefix_not_string_prefix() {
-    use super::canonical_on_user_controlled_fs;
-    // /home/u/sshfs2 must NOT match the /home/u/sshfs mountpoint.
-    let table = fuse_mountinfo();
-    assert!(!canonical_on_user_controlled_fs(b"/home/u/sshfs2/x", table));
+fn fuse_statfs_passes_an_ordinary_kernel_filesystem() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(
+        !path_on_fuse_fs(dir.path()).unwrap(),
+        "a normal temporary-directory filesystem must not be classified as FUSE"
+    );
 }

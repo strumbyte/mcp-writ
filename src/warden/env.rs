@@ -1186,10 +1186,17 @@ mod tests {
             tmpdir: Some(tmp_fixture.path().to_path_buf()),
             ..Default::default()
         };
+        let approval = crate::policy::authority::POLICY_APPROVAL_SHA256_ENV;
         let pairs = spawn_env_pairs(&inherit_opts).expect("tmpdir override");
         assert!(
             pairs.iter().all(|(k, _)| !is_guard_env_var(k)),
             "inherited block must drop guard-internal vars: {pairs:?}"
+        );
+        assert!(
+            pairs
+                .iter()
+                .all(|(k, _)| k.as_os_str() != std::ffi::OsStr::new(approval)),
+            "inherited block must drop the operator approval variable itself: {pairs:?}"
         );
 
         // Restricted path: the allowlist lookup skips guard names
@@ -1209,6 +1216,12 @@ mod tests {
             pairs.iter().all(|(k, _)| !is_guard_env_var(k)),
             "allowlist must not inject guard vars: {pairs:?}"
         );
+        assert!(
+            pairs
+                .iter()
+                .all(|(k, _)| k.as_os_str() != std::ffi::OsStr::new(approval)),
+            "allowlist must not inject the operator approval variable itself: {pairs:?}"
+        );
         let report = env_contract_report(&opts).expect("restricted env is consulted");
         assert!(
             report
@@ -1220,6 +1233,15 @@ mod tests {
                     .iter()
                     .all(|n| !GUARD_ENV_VARS.contains(&n.as_str())),
             "report must not claim a stripped var reaches the child: {report:?}"
+        );
+        assert!(
+            report
+                .present
+                .iter()
+                .chain(report.missing.iter())
+                .chain(report.path_missing.iter())
+                .all(|n| n != approval),
+            "report must not mention the stripped operator approval variable: {report:?}"
         );
     }
 }
