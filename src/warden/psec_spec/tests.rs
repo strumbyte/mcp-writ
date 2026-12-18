@@ -211,6 +211,83 @@ fn refuses_glob_and_relative_fs_paths() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn approved_psec_junction_targets_match_the_launch_pins_in_all_buckets() {
+    use crate::policy::grant_binding::{GrantBindings, windows::LaunchPins};
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let data = root.join("data");
+    std::fs::create_dir(&data).unwrap();
+    let result = std::process::Command::new("cmd.exe")
+        .current_dir(root)
+        .args(["/d", "/c", "mklink", "/J", "alias", "data"])
+        .output()
+        .unwrap();
+    if !result.status.success() {
+        crate::testutil::skip_unless_required("junction fixture unavailable");
+        return;
+    }
+    let mut policy = base_policy();
+    for (bucket, name) in [
+        (&mut policy.fs.read_only, "read"),
+        (&mut policy.fs.read_write, "write"),
+        (&mut policy.fs.executable, "exec"),
+        (&mut policy.fs.denied_paths, "deny"),
+    ] {
+        std::fs::create_dir(data.join(name)).unwrap();
+        bucket.push(root.join("alias").join(name).to_str().unwrap().into());
+    }
+    policy.grant_bindings = GrantBindings::capture(&policy).unwrap();
+    let pins = LaunchPins::acquire(&policy).unwrap();
+    let build = build_launch_spec(&policy, None, "", &SpawnOptions::default()).unwrap();
+    let bytes = &build.spec;
+    let table = u32at(bytes, 0) as usize;
+    let list = |field| strvec_at(bytes, follow(bytes, field_at(bytes, table, field)));
+    let target = |name| {
+        let canonical = data.join(name).canonicalize().unwrap();
+        assert!(pins.contains(&canonical));
+        canonical.to_str().unwrap().to_owned()
+    };
+    assert_eq!(list(4), [target("write")]);
+    assert_eq!(list(5), [target("read"), target("exec")]);
+    assert_eq!(list(6), [target("deny")]);
+}
+
+#[cfg(windows)]
+#[test]
+fn approved_psec_grants_use_canonical_names_without_expanding_globs() {
+    let fixture = tempfile::tempdir().unwrap();
+    let literal = fixture.path().to_str().unwrap().to_owned();
+    let canonical = fixture
+        .path()
+        .canonicalize()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let mut policy = base_policy();
+    policy.fs.read_write.push(literal.clone());
+    policy.grant_bindings = crate::policy::grant_binding::GrantBindings::capture(&policy).unwrap();
+    let build = build_launch_spec(&policy, None, "", &SpawnOptions::default()).unwrap();
+    let root = u32at(&build.spec, 0) as usize;
+    assert_eq!(
+        strvec_at(
+            &build.spec,
+            follow(&build.spec, field_at(&build.spec, root, 4))
+        ),
+        vec![canonical]
+    );
+
+    policy.fs.read_only.push(format!(r"{literal}\**"));
+    policy.grant_bindings = crate::policy::grant_binding::GrantBindings::capture(&policy).unwrap();
+    assert!(
+        refusal(&policy, &SpawnOptions::default())
+            .iter()
+            .any(|reason| reason.contains("glob"))
+    );
+}
+
 #[test]
 fn refuses_allow_entries_recorded_as_port_qualified() {
     // Parse folds `host:port` to the host and records the source

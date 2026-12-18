@@ -215,8 +215,8 @@ if ! mcp-writ policy resolve --policy policy.kdl --server filesystem --format js
 else
     chmod 600 "$review_json" 2>/dev/null || true
 
-    # 同じスナップショット内の effective KDL と provenance をレビューします。
-    jq -r '.kdl' "$review_json" | less
+    # 合成済み KDL、作業ディレクトリ、各パスの解決先、出所を確認します。
+    jq -r '.kdl, (.policy | {trusted_root, filesystem, approval_error}), .provenance' "$review_json" | less
 
     # そのファイルが正常な resolve と有効なダイジェストを示す場合だけ承認します。
     if approval="$(jq -er '
@@ -232,9 +232,11 @@ else
 fi
 ```
 
-resolve と起動では同じ `--server` 選択と `MCP_WRIT_ENV` を使い、
-ポリシーを変更するたびにレビュー用スナップショットを取り直してください。ダイジェストを
-保存するランチャー/クライアント設定は、ワークロードが書き込めるどの
+resolve と起動には同じ作業ディレクトリ、`--server`、`MCP_WRIT_ENV` を使います。
+ポリシー、作業ディレクトリ、パスの解決先が変わったら、新しいスナップショットで
+再承認してください。相対パスや差し替え可能なリンクを使うファイルシステムルールには、
+オペレーター制御下のストアを使う場合もダイジェストが必要です。
+ダイジェストを保存するランチャー/クライアント設定は、ワークロードが書き込めるどの
 ツリーにも置かないでください — 承認チャネル自体がポリシー権限です。
 代替策はオペレーター制御下のポリシーストアで、ファイルと置換チェーン上の
 ディレクトリが Unix では root 制御下、Windows では管理者制御下にあるものです。
@@ -244,8 +246,8 @@ resolve と起動では同じ `--server` 選択と `MCP_WRIT_ENV` を使い、
 その場合はダイジェストで承認するか、ワークロードを非 root へ降格してください。
 この代替策を使う場合は、古いダイジェストが
 優先されないよう先に `unset MCP_WRIT_POLICY_APPROVAL_SHA256` を実行してください。
-コンテナ/VM エクスポートと `dns-gate` も同じダイジェストまたはストアの判定を
-ホスト側で適用します。ダイジェストがゲスト内へ転送されることはありません。
+コンテナ/VM エクスポートと `dns-gate` では、ホスト側で `.policy.document_hash`
+またはストアを検証します。ダイジェストはゲストへ転送されません。
 `MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1` は監査される旧互換ダウングレードにすぎません。
 
 **4. dry-run で検証し、本適用する。**

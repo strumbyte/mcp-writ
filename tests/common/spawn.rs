@@ -5,6 +5,35 @@ use std::path::Path;
 
 use super::paths::policy_path_str;
 
+/// The Auditor fixtures inherit this process's cwd. On Windows the
+/// /workspace/** pattern also inherits its drive, so approve that binding
+/// explicitly without changing the provenance of unrelated fixtures.
+#[cfg(windows)]
+pub fn approve_workspace_fixture(
+    cmd: &mut tokio::process::Command,
+    policy_path: &Path,
+    server: Option<&str>,
+) {
+    use mcp_writ::policy::authority::{POLICY_APPROVAL_SHA256_ENV, effective_hash_for_approval};
+
+    let policy = mcp_writ::policy::loader::load_policy(policy_path)
+        .expect("load Auditor fixture policy")
+        .bind_to_server(server)
+        .expect("bind Auditor fixture server");
+    if policy
+        .tools
+        .iter()
+        .filter(|tool| tool.allowed)
+        .filter_map(|tool| tool.fs.as_ref())
+        .any(|fs| fs.allowed_paths.iter().any(|path| path == "/workspace/**"))
+    {
+        cmd.env(
+            POLICY_APPROVAL_SHA256_ENV,
+            effective_hash_for_approval(&policy).expect("approve workspace fixture"),
+        );
+    }
+}
+
 /// Serializes sandboxed test sessions within a test binary.
 ///
 /// A Warden spawn mutates the filesystem DACL of every granted path

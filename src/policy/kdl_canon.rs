@@ -24,7 +24,7 @@ pub fn hash_canonical_kdl(src: &str) -> Result<String, PolicyError> {
     Ok(format_sha256_digest(digest))
 }
 
-fn format_sha256_digest(digest: impl AsRef<[u8]>) -> String {
+pub(super) fn format_sha256_digest(digest: impl AsRef<[u8]>) -> String {
     let bytes = digest.as_ref();
     let mut out = String::with_capacity(7 + bytes.len() * 2);
     out.push_str("sha256:");

@@ -22,8 +22,7 @@ fn resolver_approval_hash(policy: &Path) -> String {
     let loaded = mcp_writ::policy::loader::load_policy_or_default_for_resolver(Some(policy))
         .expect("load resolver policy");
     let bound = loaded.bind_to_server(None).expect("bind resolver policy");
-    mcp_writ::policy::authority::effective_hash_for_approval(&bound)
-        .expect("resolver approval hash")
+    mcp_writ::policy::authority::document_hash_for_approval(&bound).expect("resolver approval hash")
 }
 
 fn dns_gate_command(policy: &Path, listen: &str) -> Command {

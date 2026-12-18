@@ -141,7 +141,7 @@ mod imp {
         // Policy provenance is checked after binding below: the approval
         // digest names the exact effective policy that is about to become
         // launch authority.
-        let policy = match policy.bind_to_server(args.server.as_deref()) {
+        let mut policy = match policy.bind_to_server(args.server.as_deref()) {
             Ok(p) => p,
             Err(e) => {
                 let detail = format!("failed to bind policy to server: {e}");
@@ -198,12 +198,10 @@ mod imp {
         // uid 0 with root-owned policy bytes, while a demoted workload
         // cannot replace the root-controlled chain.
         let workload_uid = demote.as_ref().map_or(0, |cred| cred.uid);
-        if let Err(e) =
-            crate::policy::authority::require_native_launch_policy_authority_for_workload(
-                &policy,
-                workload_uid,
-            )
-        {
+        if let Err(e) = crate::policy::authority::authorize_native_launch_for_workload(
+            &mut policy,
+            workload_uid,
+        ) {
             let detail = format!("refusing launch: {e}");
             eprintln!("Error: {detail}");
             write_report(

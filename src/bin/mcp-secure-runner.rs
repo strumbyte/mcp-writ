@@ -432,7 +432,7 @@ async fn main() {
         None => mcp_writ::framing::DEFAULT_MAX_FRAME_BYTES,
     };
 
-    let policy = match policy.bind_to_server(host_server.as_deref()) {
+    let mut policy = match policy.bind_to_server(host_server.as_deref()) {
         Ok(p) => p,
         Err(e) => {
             let detail = format!("failed to bind policy to server: {e}");
@@ -448,6 +448,21 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    if let Err(e) =
+        mcp_writ::policy::grant_binding::bind_guest(&mut policy, Path::new(GUEST.app_dir))
+    {
+        let detail = format!("refusing guest filesystem grants: {e}");
+        eprintln!("mcp-secure-runner: {detail}");
+        write_early_failure_report(report_dir.as_deref(), launch_id, detail.clone());
+        lifecycle::prelaunch_abort(
+            prelaunch_audit_log.as_deref(),
+            &session_audit,
+            Some("bind"),
+            &detail,
+        )
+        .await;
+        std::process::exit(1);
+    }
     let policy_context = match policy.audit_context() {
         Ok(ctx) => Some(ctx),
         Err(e) => {

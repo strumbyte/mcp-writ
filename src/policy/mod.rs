@@ -1,5 +1,6 @@
 pub mod authority;
 pub mod deputy;
+pub mod grant_binding;
 pub(crate) mod host;
 pub mod kdl_canon;
 pub(crate) mod kdl_emit;
@@ -80,6 +81,10 @@ pub struct Policy {
     /// directly or from the legacy JSON path. Shared via `Arc` so
     /// `bind_to_server` and launch-path clones keep it cheaply.
     pub provenance: Option<std::sync::Arc<provenance::PolicyProvenance>>,
+    /// Launch-only handles and reviewed paths, shared by Warden and Auditor.
+    /// These never become KDL or cross a host/guest boundary.
+    #[doc(hidden)]
+    pub grant_bindings: Option<std::sync::Arc<grant_binding::GrantBindings>>,
 }
 
 /// One deterministic cross-tool trajectory rule (`after` child of `trajectory`).
@@ -802,6 +807,18 @@ impl Policy {
                     .cloned(),
             );
         }
+        if let Some(bindings) = self.grant_bindings.as_deref() {
+            // Preserve the spelling for overlap checks on mutable aliases and
+            // check the object actually granted even if the alias has moved.
+            let resolved = v
+                .iter()
+                .filter_map(|s| {
+                    let resolved = bindings.get(s)?.resolved_pattern();
+                    (resolved != *s).then_some(resolved)
+                })
+                .collect::<Vec<_>>();
+            v.extend(resolved);
+        }
         v
     }
 
@@ -987,6 +1004,7 @@ pub fn default_policy() -> Policy {
         tools_list_hashes: Vec::new(),
         mcp_rules: Vec::new(),
         provenance: None,
+        grant_bindings: None,
     }
 }
 

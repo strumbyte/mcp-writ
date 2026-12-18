@@ -648,14 +648,7 @@ fn finish_with_sandbox(sock: RawFd, exe: &CString, argv: &[CString]) -> ! {
         let policy: Result<crate::policy::Policy, crate::error::PolicyError> =
             std::fs::read_to_string(&path)
                 .map_err(crate::error::PolicyError::FileRead)
-                .and_then(|content| {
-                    let p = crate::policy::kdl_parse::parse_kdl_policy(&content)?;
-                    crate::policy::validator::validate_policy_for_target(
-                        &p,
-                        &crate::execution::ExecutionTarget::native(),
-                    )?;
-                    Ok(p)
-                });
+                .and_then(|content| super::spawn::read_init_policy(&content));
         let policy = match policy {
             Ok(p) => p,
             Err(e) => {

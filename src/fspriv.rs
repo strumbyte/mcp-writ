@@ -10,7 +10,7 @@
 mod copy;
 mod file_io;
 mod handle;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub(crate) use handle::real_path_of;
 #[cfg(target_os = "macos")]
 mod macacl;

@@ -161,7 +161,7 @@ mod imp {
         // Policy provenance is checked after binding below: the approval
         // digest names the exact effective policy that is about to become
         // launch authority.
-        let policy = match policy.bind_to_server(args.server.as_deref()) {
+        let mut policy = match policy.bind_to_server(args.server.as_deref()) {
             Ok(p) => p,
             Err(e) => {
                 let detail = format!("failed to bind policy to server: {e}");
@@ -194,7 +194,7 @@ mod imp {
                 .await;
             std::process::exit(1);
         }
-        if let Err(e) = crate::policy::authority::require_native_launch_policy_authority(&policy) {
+        if let Err(e) = crate::policy::authority::authorize_native_launch(&mut policy) {
             let detail = format!("refusing launch: {e}");
             eprintln!("Error: {detail}");
             write_report("failed", Some(&detail), None, None);

@@ -8,6 +8,7 @@
 //! stdio MCP session; only its network sits inside the namespace.
 
 use super::NamespaceLifetime;
+use crate::policy::grant_binding::GrantBindings;
 use std::io;
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
@@ -758,6 +759,37 @@ pub(super) fn spawn_namespaced_child_tokio(
     }
 }
 
+// Init re-execs and cannot use the parent's Rust File handles. Put a
+// commitment to the parent's exact targets in the same sealed memfd,
+// never in workload-controlled environment variables or policy fields.
+fn grant_commitment(bindings: Option<&GrantBindings>) -> String {
+    bindings.map_or_else(
+        || "none".to_owned(),
+        |bindings| bindings.digest("mcp-writ/namespaced-init/v1"),
+    )
+}
+
+pub(super) fn read_init_policy(
+    content: &str,
+) -> Result<crate::policy::Policy, crate::error::PolicyError> {
+    use crate::error::PolicyError;
+    let (expected, kdl) = content
+        .split_once('\n')
+        .ok_or_else(|| PolicyError::Validation("missing namespaced grant commitment".into()))?;
+    let mut policy = crate::policy::kdl_parse::parse_kdl_policy(kdl)?;
+    crate::policy::validator::validate_policy_for_target(
+        &policy,
+        &crate::execution::ExecutionTarget::native(),
+    )?;
+    policy.grant_bindings = GrantBindings::capture(&policy).map_err(PolicyError::Validation)?;
+    if grant_commitment(policy.grant_bindings.as_deref()) != expected {
+        return Err(PolicyError::Validation(
+            "filesystem grants changed before namespaced launch".into(),
+        ));
+    }
+    Ok(policy)
+}
+
 /// Serialize the effective policy into a sealed read-only memfd init
 /// inherits. `memfd_create` with `MFD_ALLOW_SEALING` (needed to seal
 /// at all) and without `MFD_CLOEXEC` — the fd must survive the exec
@@ -767,6 +799,20 @@ pub(super) fn spawn_namespaced_child_tokio(
 /// dispatch — one policy-serialization source, never two.
 pub(crate) fn policy_memfd(policy: &crate::policy::Policy) -> io::Result<std::fs::File> {
     use std::io::{Seek, Write};
+    // The CLI retains its approved snapshot. A programmatic launch can
+    // supply a policy without one. Capture those static grants before
+    // sealing, never refreshing an existing approval or accepting a
+    // cwd-dependent grant without one.
+    let bindings = match &policy.grant_bindings {
+        Some(approved) => Some(approved.clone()),
+        None => {
+            let captured = GrantBindings::capture(policy).map_err(io::Error::other)?;
+            if let Some(b) = &captured {
+                b.require_static(None).map_err(io::Error::other)?;
+            }
+            captured
+        }
+    };
     const MFD_ALLOW_SEALING: u32 = 0x0002;
     // SAFETY: the name is a NUL-terminated static C string and the flag
     // a scalar — memfd_create takes no writable pointers.
@@ -786,6 +832,7 @@ pub(crate) fn policy_memfd(policy: &crate::policy::Policy) -> io::Result<std::fs
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let mut f = unsafe { std::fs::File::from_raw_fd(fd) };
     let kdl = crate::policy::kdl_emit::to_kdl(policy);
+    writeln!(f, "{}", grant_commitment(bindings.as_deref()))?;
     f.write_all(kdl.as_bytes())?;
     f.seek(std::io::SeekFrom::Start(0))?;
     // Freeze the content: no writes, growth, shrink, or further
@@ -799,6 +846,47 @@ pub(crate) fn policy_memfd(policy: &crate::policy::Policy) -> io::Result<std::fs
         return Err(io::Error::last_os_error());
     }
     Ok(f)
+}
+
+#[test]
+fn namespaced_memfd_captures_unbound_static_grants() {
+    let dir = crate::testutil::real_tempdir().unwrap();
+    let mut policy = crate::policy::Policy::default();
+    policy
+        .fs
+        .read_only
+        .push(dir.path().to_str().unwrap().to_owned());
+    policy.fs.allow_specified = true;
+    assert!(policy.grant_bindings.is_none());
+    let content = std::io::read_to_string(policy_memfd(&policy).unwrap()).unwrap();
+    let child = read_init_policy(&content).unwrap();
+    assert!(child.grant_bindings.is_some());
+    assert_eq!(
+        child.grant_bindings,
+        GrantBindings::capture(&policy).unwrap()
+    );
+    policy.fs.read_only = vec!["relative/**".into()];
+    assert!(policy_memfd(&policy).is_err());
+}
+
+#[test]
+fn namespaced_grant_commitment_survives_reexec_and_refuses_new_objects() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    let mut policy = crate::policy::Policy::default();
+    policy.fs.read_only.push(data.to_str().unwrap().to_owned());
+    policy.fs.allow_specified = true;
+    policy.grant_bindings = GrantBindings::capture(&policy).unwrap();
+    let content = std::io::read_to_string(policy_memfd(&policy).unwrap()).unwrap();
+    let child = read_init_policy(&content).unwrap();
+    assert_eq!(child.grant_bindings, policy.grant_bindings);
+    std::fs::rename(&data, dir.path().join("moved")).unwrap();
+    std::fs::create_dir(&data).unwrap();
+    assert!(read_init_policy(&content).is_err());
+    // Re-serializing must not replace the previously approved identity.
+    let stale = std::io::read_to_string(policy_memfd(&policy).unwrap()).unwrap();
+    assert!(read_init_policy(&stale).is_err());
 }
 
 /// The skip-sandbox hatch is honored only as an explicit parent-side

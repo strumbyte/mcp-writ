@@ -93,6 +93,8 @@ fn spawn_guard_with_options(
     // tests exercise — set the opt-out as a default so an explicit
     // `envs` entry can still override it.
     cmd.env("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1");
+    #[cfg(windows)]
+    common::approve_workspace_fixture(&mut cmd, policy_path, server);
 
     cmd.args([
         "run",

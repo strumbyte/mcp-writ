@@ -1,6 +1,46 @@
 use super::*;
 
 #[test]
+fn approved_tool_patterns_keep_globs_and_reject_a_replaced_directory() {
+    use crate::policy::grant_binding::GrantBindings;
+    use std::fs;
+    if crate::testutil::run_in_isolated_test_process_with_env(
+        "auditor::checker::tests::url_overlay::approved_tool_patterns_keep_globs_and_reject_a_replaced_directory",
+        &[(
+            "MCP_WRIT_ALLOW_REPLACEABLE_PATHS",
+            std::ffi::OsStr::new("1"),
+        )],
+    ) {
+        return;
+    }
+    let old = std::env::current_dir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    std::env::set_current_dir(project.path()).unwrap();
+    fs::create_dir_all("data/group").unwrap();
+    let mut tool = ToolPolicy::named("read_file", true);
+    tool.fs = Some(FsToolPolicy::new(
+        vec!["data/*/public/**".into()],
+        vec!["data/*/public/blocked/**".into()],
+    ));
+    let mut policy = Policy::default();
+    policy.tools.push(tool);
+    policy.grant_bindings = GrantBindings::capture(&policy).unwrap();
+    let allowed = |path: &str| {
+        let request = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"read_file","arguments":{{"path":"{path}"}}}}}}"#
+        );
+        check_request(&request, &policy).is_ok()
+    };
+    assert!(allowed("data/group/public/note"));
+    assert!(!allowed("data/group/private/note"));
+    assert!(!allowed("data/group/public/blocked/note"));
+    fs::rename("data", "previous").unwrap();
+    fs::create_dir_all("data/group").unwrap();
+    assert!(!allowed("data/group/public/note"));
+    std::env::set_current_dir(old).unwrap();
+}
+
+#[test]
 fn test_r02_empty_allow_after_deny_blocks_other_resources() {
     let mut policy = Policy::default();
     let mut read = ToolPolicy::named("read_file", true);
@@ -506,6 +546,39 @@ fn test_secret_overlay_follows_symlink() {
             ));
         }
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn binding_preserves_absolute_denials_for_literal_stars_in_the_first_component() {
+    use crate::policy::grant_binding::GrantBindings;
+
+    let mut tool = ToolPolicy::named("read_file", true);
+    tool.fs = Some(FsToolPolicy::new(
+        vec![],
+        vec!["reports*/**".into(), "*notes/**".into()],
+    ));
+    let mut policy = Policy::default();
+    policy.tools.push(tool);
+    let request = |path: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"read_file","arguments":{{"path":"{path}"}}}}}}"#
+        )
+    };
+    let check = |policy: &Policy| {
+        for path in ["/reports*/file", "/*notes/file"] {
+            let err = check_request(&request(path), policy).unwrap_err();
+            assert!(
+                err.reason.contains("denied by tool fs sub-policy"),
+                "{err:?}"
+            );
+        }
+        // An embedded star matches only that literal filename.
+        assert!(check_request(&request("/reports-other/file"), policy).is_ok());
+    };
+    check(&policy);
+    policy.grant_bindings = GrantBindings::capture(&policy).unwrap();
+    check(&policy);
 }
 
 #[cfg(unix)]

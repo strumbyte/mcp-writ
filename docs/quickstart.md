@@ -98,8 +98,8 @@ if ! mcp-writ policy resolve --policy policy.kdl --server filesystem --format js
 else
     chmod 600 "$review_json" 2>/dev/null || true
 
-    # Review the effective KDL and provenance in that same snapshot.
-    jq -r '.kdl' "$review_json" | less
+    # Check the effective KDL, working directory, resolved targets and provenance.
+    jq -r '.kdl, (.policy | {trusted_root, filesystem, approval_error}), .provenance' "$review_json" | less
 
     # Approve only when that file reports a successful resolution and a valid digest.
     if approval="$(jq -er '
@@ -115,9 +115,11 @@ else
 fi
 ```
 
-Use the same `--server` selection and `MCP_WRIT_ENV` for resolve and
-launch, and repeat the review snapshot after every policy edit. Store
-the digest only in launcher or client configuration outside every
+Resolve and launch from the same working directory with the same `--server`
+and `MCP_WRIT_ENV`. Review a new snapshot and reapprove if the policy,
+working directory or a resolved target changes. Relative filesystem rules
+and mutable links require a digest even with an operator-controlled store.
+Store the digest only in launcher or client configuration outside every
 workload-writable tree — the approval channel is itself policy authority.
 The alternative deployment shape is an operator-controlled policy store
 whose files and replacement-chain directories are root-controlled on Unix
@@ -128,8 +130,8 @@ by digest or demote the workload instead. When using the store
 alternative, run
 `unset MCP_WRIT_POLICY_APPROVAL_SHA256` first so a stale digest cannot
 take precedence. Container/VM export (`run-image`, `wrap-image`,
-`containerize`) and `dns-gate` apply the same digest-or-store decision on
-the host before the policy becomes enforcement authority.
+`containerize`) and `dns-gate` check `.policy.document_hash` or the
+policy store on the host.
 `MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1` preserves the old user-owned-source
 behavior only as an audited compatibility downgrade.
 

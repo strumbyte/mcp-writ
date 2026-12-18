@@ -34,6 +34,7 @@ use windows::core::{PCSTR, PCWSTR};
 use crate::enforcement::ProcessGrant;
 use crate::error::{SandboxStage, WardenError};
 use crate::policy::Policy;
+use crate::policy::grant_binding::windows::LaunchPins;
 
 use super::SpawnOptions;
 use super::psec_spec::{self, PsecBuild, PsecRefusal};
@@ -132,6 +133,7 @@ impl PsecProbe {
             env,
             close_env: self.close_env,
             module: self.module,
+            _grant_pins: None,
         };
         // Ownership moved into the environment — the probe's drop must
         // not free a module the env still closes handles through.
@@ -161,6 +163,9 @@ pub(super) struct PsecEnvironment {
     env: HANDLE,
     close_env: CloseEnvFn,
     module: HMODULE,
+    // The PSEC wire carries names, not handles. Keep the canonical
+    // components reserved through environment teardown.
+    _grant_pins: Option<Box<LaunchPins>>,
 }
 
 // HANDLE/HMODULE are process-global values; the environment is handed
@@ -465,10 +470,18 @@ pub(super) fn spawn_sandboxed(
     };
     let mut grants = build.grants;
 
+    let pins = LaunchPins::acquire(policy).map_err(|reason| {
+        skip_unapplied_grants(&mut grants);
+        grants_out.append(&mut grants);
+        WinSpawnError {
+            stage: WinStage::PolicyCheck,
+            source: WardenError::sandbox_setup(SandboxStage::Policy, reason),
+        }
+    })?;
     for path in &build.fs_paths {
         warm_path(path);
     }
-    let env = match probe.create_environment(&build.spec) {
+    let mut env = match probe.create_environment(&build.spec) {
         Ok(env) => env,
         Err(first) => {
             // The measured transient: a cold name resolution can answer
@@ -513,6 +526,7 @@ pub(super) fn spawn_sandboxed(
         }
     };
 
+    env._grant_pins = Some(Box::new(pins));
     // The environment exists — the spec it encodes is what the child
     // runs under; grants are applied by construction.
     for grant in &mut grants {

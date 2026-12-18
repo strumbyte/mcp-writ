@@ -90,6 +90,9 @@ pub(crate) const MAX_RETAINED_GRANT_RESOURCES: usize = 32_768;
 pub(crate) const WINDOWS_DISCOVERY_SETUP_GRANT_RESERVE: usize = 1_024;
 
 pub struct AppContainerSandbox {
+    /// Approved canonical policy targets and their traverse-only parents.
+    /// Held through the launch-time ACL writes.
+    pub(in crate::warden) launch_pins: crate::policy::grant_binding::windows::LaunchPins,
     /// Unique profile name (used for identification and cleanup).
     pub(in crate::warden) profile_name: String,
     profile_deleted: bool,

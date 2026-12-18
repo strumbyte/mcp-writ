@@ -428,7 +428,7 @@ fn seg_eq(a: &str, b: &str) -> bool {
     }
 }
 
-fn to_match_string(path: &Path) -> String {
+pub(crate) fn to_match_string(path: &Path) -> String {
     let mut s = if cfg!(windows) {
         path.to_string_lossy().replace('\\', "/")
     } else {

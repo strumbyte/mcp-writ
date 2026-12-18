@@ -7,8 +7,10 @@
 //! accept file-backed policies only when their effective content is pinned
 //! by an operator-approved digest, when Unix root ownership can separate
 //! the operator from the workload, or when the documented replaceable-path
-//! downgrade is explicitly armed.
+//! downgrade is explicitly armed. Relative grants and mutable aliases
+//! additionally require an approved filesystem snapshot in all cases.
 
+use super::grant_binding::GrantBindings;
 use crate::error::PolicyError;
 
 /// Environment variable carrying the operator-approved effective-policy
@@ -16,27 +18,19 @@ use crate::error::PolicyError;
 /// operator configuration, not from a file a workload can write.
 pub const POLICY_APPROVAL_SHA256_ENV: &str = "MCP_WRIT_POLICY_APPROVAL_SHA256";
 
-/// Require the policy representation that is about to become native-launch
-/// authority to carry operator provenance independent of same-uid workload
-/// writes.
+/// Inspect the authority of a native policy. Launchers must call
+/// [`authorize_native_launch`] to retain the verified objects.
 ///
 /// The digest branch is checked first because cryptographic content approval
 /// is sufficient provenance by itself: the loaded policy has already been
-/// composed, so `effective_hash` covers the root document and the content of
-/// every `extends`/`include`/`@file` source it incorporated. Without a
+/// composed, so the digest covers the effective document, including
+/// `extends`/`include`/`@file`, and any resolved grant targets. Without a
 /// digest, the ordinary trusted-source gate still applies; on Unix every
 /// source must then be root-owned and the workload must not run as uid 0.
 /// `MCP_WRIT_ALLOW_REPLACEABLE_PATHS` remains the explicit, launch-audited
 /// compatibility downgrade and preserves the legacy ownership decision.
 pub fn require_native_launch_policy_authority(policy: &super::Policy) -> Result<(), PolicyError> {
-    #[cfg(unix)]
-    let workload_uid = {
-        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        unsafe { libc::geteuid() }
-    };
-    #[cfg(not(unix))]
-    let workload_uid = 0;
-    require_native_launch_policy_authority_for_workload(policy, workload_uid)
+    require_native_launch_policy_authority_for_workload(policy, crate::fspriv::launcher_uid())
 }
 
 /// [`require_native_launch_policy_authority`] for a launch route that
@@ -47,21 +41,48 @@ pub fn require_native_launch_policy_authority_for_workload(
     policy: &super::Policy,
     workload_uid: u32,
 ) -> Result<(), PolicyError> {
-    require_policy_authority_with_provenance(policy, |policy| {
+    authorize_native_launch_for_workload(&mut policy.clone(), workload_uid)
+}
+
+/// Authenticate and retain the exact filesystem objects the launch will
+/// consume. Inspection-only checks can discard the handles after checking.
+pub fn authorize_native_launch(policy: &mut super::Policy) -> Result<(), PolicyError> {
+    authorize_native_launch_for_workload(policy, crate::fspriv::launcher_uid())
+}
+
+pub fn authorize_native_launch_for_workload(
+    policy: &mut super::Policy,
+    workload_uid: u32,
+) -> Result<(), PolicyError> {
+    policy.grant_bindings = None;
+    let bindings = GrantBindings::capture(policy).map_err(PolicyError::Validation)?;
+    check_native_snapshot(policy, bindings.as_deref(), workload_uid)?;
+    policy.grant_bindings = bindings;
+    Ok(())
+}
+
+/// The plan must describe the same objects it checked for approval.
+pub(crate) fn check_native_snapshot(
+    policy: &super::Policy,
+    bindings: Option<&GrantBindings>,
+    workload_uid: u32,
+) -> Result<(), PolicyError> {
+    require_policy_authority_with_provenance(policy, bindings, |policy| {
         require_operator_provenance(policy, workload_uid)
     })
 }
 
 /// Require operator provenance for a policy consumed by a host-side
 /// enforcement component that does not itself spawn the host workload it
-/// constrains — a container/VM export or the DNS resolver. Digest approval
-/// has the same meaning as for a native launch. Without one, the sources
+/// constrains — a container/VM export or the DNS resolver. An export
+/// authenticates the portable document, never host objects as guest
+/// filesystem authority. Without a digest, the sources
 /// must be operator-controlled, but the enforcement component's own uid is
 /// not the workload credential: a root-owned Unix store therefore remains
 /// meaningful even when the resolver or container launcher itself runs as
 /// root.
 pub fn require_host_side_policy_authority(policy: &super::Policy) -> Result<(), PolicyError> {
-    require_policy_authority_with_provenance(policy, require_operator_controlled_sources)
+    require_policy_authority_with_provenance(policy, None, require_operator_controlled_sources)
 }
 
 /// Which authority branch admitted `policy` — `"digest"`, `"downgrade"`,
@@ -90,13 +111,15 @@ pub fn authority_method(policy: &super::Policy) -> Option<&'static str> {
 
 fn require_policy_authority_with_provenance(
     policy: &super::Policy,
+    bindings: Option<&GrantBindings>,
     require_provenance: impl FnOnce(&super::Policy) -> Result<(), PolicyError>,
 ) -> Result<(), PolicyError> {
-    if policy.source_files().is_empty() {
+    if policy.source_files().is_empty() && bindings.is_none() {
         return Ok(());
     }
     if let Some(expected) = configured_policy_approval()? {
-        let actual = effective_hash_for_approval(policy)?;
+        let document = document_hash_for_approval(policy)?;
+        let actual = approval_digest(&document, bindings)?;
         if actual == expected {
             return Ok(());
         }
@@ -106,6 +129,11 @@ fn require_policy_authority_with_provenance(
         )));
     }
 
+    if let Some(bindings) = bindings {
+        bindings
+            .require_static(None)
+            .map_err(PolicyError::Validation)?;
+    }
     super::loader::require_trusted_policy_sources(policy)?;
     require_loaded_source_objects(policy)?;
     if crate::fspriv::replaceable_paths_permitted() {
@@ -114,14 +142,34 @@ fn require_policy_authority_with_provenance(
     require_provenance(policy)
 }
 
-/// Effective hash used for operator approval. Unlike the diagnostic audit
+/// Review a native policy under the current working directory. A launch
+/// takes a fresh snapshot and retains its handles on a digest match.
+pub fn effective_hash_for_approval(policy: &super::Policy) -> Result<String, PolicyError> {
+    let document = document_hash_for_approval(policy)?;
+    let bindings = GrantBindings::capture(policy).map_err(PolicyError::Validation)?;
+    approval_digest(&document, bindings.as_deref())
+}
+
+pub(crate) fn approval_digest(
+    document: &str,
+    bindings: Option<&GrantBindings>,
+) -> Result<String, PolicyError> {
+    match bindings {
+        Some(bindings) => bindings
+            .approval_digest(document)
+            .map_err(PolicyError::Validation),
+        None => Ok(document.to_owned()),
+    }
+}
+
+/// Portable approval for DNS and guest export. Unlike the diagnostic audit
 /// hash, this first proves the self-contained KDL round-trips the same
 /// enforcement contract: a serialization gap must fail approval closed
 /// rather than leave runtime semantics outside the authenticated bytes.
 /// Review surfaces that print the operator-copyable approval digest use this
 /// same function so a printed digest is never one launch validation would
 /// reject for an export round-trip failure.
-pub fn effective_hash_for_approval(policy: &super::Policy) -> Result<String, PolicyError> {
+pub fn document_hash_for_approval(policy: &super::Policy) -> Result<String, PolicyError> {
     let kdl = policy.to_kdl();
     let reparsed = super::kdl_loader::parse_kdl_policy(&kdl).map_err(|e| {
         PolicyError::Validation(format!(

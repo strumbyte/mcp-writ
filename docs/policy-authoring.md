@@ -122,9 +122,11 @@ Start with one policy file per server so that its permissions are easy to follow
 | Write destinations | Create a dedicated output directory only when writes are needed |
 | Network destinations | Whether outbound access is needed, the URL/host arguments tools accept, and their actual destinations |
 
-Use absolute paths for filesystem permissions. On Windows, forward slashes such as `C:/mcp/data/**` avoid backslash escaping in KDL.
+Prefer absolute paths for filesystem permissions. On Windows use verifiable local drive paths. Writing `C:/mcp/data/**` with forward slashes avoids backslash escaping in KDL.
+On Windows, `/workspace` starts at the root of the working directory's drive and requires digest approval.
 Permissions inside a container use paths inside that container. The file passed to `--policy` is a path on the side launching the guard.
-Create directories that need OS grants, including output directories, before starting the server.
+Create directories that need OS grants, including output directories, before review.
+A missing target never grants access to its parent.
 
 **Policy-source provenance.** Treat the policy as launch authority,
 not as just another project file. A native Unix workload runs under the
@@ -137,7 +139,23 @@ administrator-controlled on Windows, including the replacement chain — or
 review the composed policy in a saved
 `mcp-writ policy resolve --format json` snapshot and pin the `.policy.hash`
 extracted from that same snapshot in `MCP_WRIT_POLICY_APPROVAL_SHA256`
-(using the same `--server` selection and `MCP_WRIT_ENV` as the launch).
+(using the launch host, working directory, `--server` and `MCP_WRIT_ENV`).
+
+Relative filesystem rules and mutable links require this digest even with
+an operator-controlled store or `MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1`.
+Check `.policy.trusted_root`, the working directory at review. A relative
+grant such as `workspace-data/**` may follow links within that root.
+Declare outside targets separately with absolute paths. Compare
+`declared`, `resolved`, `identity` and `exists` in `.policy.filesystem[]`.
+If path resolution fails, `.policy.hash` is `null`. Check
+`.policy.approval_error` and resolve again after correcting the rule.
+
+For policies with filesystem allows or denies, replace old native digests
+after review. The digest includes the OS, working directory identity and
+each resolved fixed prefix and its identity, even for absolute paths.
+For a missing prefix, it covers the nearest existing ancestor and the remaining
+components. Reapprove if the working directory or a bound target changes.
+
 The root-controlled Unix store is not sufficient by itself when the native
 workload runs as root: a uid-0 workload shares the same root identity, so
 ownership cannot separate operator bytes from planted ones — approve by
@@ -147,10 +165,11 @@ FUSE-family filesystem is refused because the userspace server authors the
 ownership, inode identity, and bytes being trusted. That negative check does
 not prove every remote filesystem trustworthy — when storage provenance is
 uncertain, approve the effective digest instead.
-The same digest-or-store decision applies before `wrap-image` /
-`containerize` embeds the policy, before `run-image` and the VM backends
-export it into a guest, and before `dns-gate` starts enforcing it; the
-digest itself is consumed on the host and is not forwarded into the guest.
+For `wrap-image`, `containerize`, `run-image`, VM exports and `dns-gate`,
+use an operator-controlled store or pin `.policy.document_hash` on the
+host. The guest receives no approval variable. Guest relative paths must
+refer directly to locations inside the fixed `app_dir`, which must also
+be the guest working directory.
 Keep approval configuration outside every workload-writable tree, and
 recompute the digest after every reviewed edit.
 `MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1` preserves the legacy

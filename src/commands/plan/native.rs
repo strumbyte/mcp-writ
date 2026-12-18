@@ -25,7 +25,7 @@ pub(super) async fn diagnose_native(args: &PlanArgs) -> PlanReport {
     let argv0 = args.command.first().cloned().unwrap_or_default();
 
     // policy.load
-    let Some(policy) = load_policy_check(
+    let Some(mut policy) = load_policy_check(
         &mut report,
         args.policy.as_deref(),
         args.server.as_deref(),
@@ -35,6 +35,36 @@ pub(super) async fn diagnose_native(args: &PlanArgs) -> PlanReport {
     };
 
     report.checks.push(policy_posture_check(&policy));
+    match crate::policy::grant_binding::GrantBindings::capture(&policy) {
+        Ok(Some(snapshot)) => {
+            let mut paths = vec![format!(
+                "trusted working directory {:?}",
+                snapshot.cwd.resolved
+            )];
+            for (name, grant) in &snapshot.entries {
+                paths.push(format!(
+                    "{name:?} -> {:?} ({})",
+                    grant.resolved_pattern(),
+                    grant.identity_label()
+                ));
+            }
+            report.checks.push(check(
+                "policy.filesystem",
+                PlanCheckStatus::Pass,
+                Some(paths.join(", ")),
+            ));
+            policy.grant_bindings = Some(snapshot);
+        }
+        Ok(None) => {}
+        Err(reason) => {
+            report.checks.push(failing_check(
+                "policy.filesystem",
+                reason,
+                "review the grant targets in the launch working directory with policy resolve --format json".to_string(),
+            ));
+            return finalize(report);
+        }
+    }
     report.checks.push(policy_placement_check(&policy));
     report.checks.push(enforcement_artifact_check(&policy));
 
@@ -704,7 +734,11 @@ fn policy_placement_check_inner(
     // itself decides how MCP_WRIT_ALLOW_REPLACEABLE_PATHS applies — in
     // particular, a mismatched digest remains a refusal even when that
     // downgrade is armed.
-    if let Err(e) = crate::policy::authority::require_native_launch_policy_authority(policy) {
+    if let Err(e) = crate::policy::authority::check_native_snapshot(
+        policy,
+        policy.grant_bindings.as_deref(),
+        crate::fspriv::launcher_uid(),
+    ) {
         let store_guidance = if cfg!(windows) {
             "an administrator-controlled"
         } else {

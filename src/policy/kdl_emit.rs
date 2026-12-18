@@ -624,6 +624,7 @@ fn normalized_for_export(policy: &Policy) -> Policy {
     // none — it is metadata about *how* the policy was composed, never
     // part of the effective policy being compared.
     p.provenance = None;
+    p.grant_bindings = None;
     {
         let out = &mut p.network.outbound;
         let mut rules = out.egress_rules();

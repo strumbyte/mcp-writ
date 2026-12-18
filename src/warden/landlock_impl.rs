@@ -4,11 +4,13 @@ use landlock::{
     RulesetCreatedAttr, RulesetStatus, Scope,
 };
 
+use std::os::fd::{AsFd, BorrowedFd};
 use std::path::PathBuf;
 
 use crate::enforcement::{ControlState, FsAccess, GrantOrigin, GrantSubject, ProcessGrant};
 use crate::error::{SandboxStage, WardenError};
 use crate::policy::Policy;
+use crate::policy::grant_binding::GrantBindings;
 
 /// The ruleset built for a policy together with the process-wide grant
 /// entries it produced — the launch report describes exactly this data.
@@ -192,6 +194,12 @@ fn create_landlock_ruleset_inner(
     net_mode: NetMode,
     discovery: Option<&super::DiscoveryGrants>,
 ) -> Result<LandlockBuild, WardenError> {
+    let bindings = policy.grant_bindings.as_deref();
+    if let Some(bindings) = bindings {
+        bindings.verify().map_err(|e| {
+            WardenError::sandbox_setup(SandboxStage::Policy, format!("Landlock: {e}"))
+        })?;
+    }
     let mut grants = Vec::new();
     let read_access = AccessFs::from_read(ABI::V3);
     // Narrower access mask for read-write paths: read + write + truncate (V3)
@@ -362,7 +370,7 @@ fn create_landlock_ruleset_inner(
             .chain(policy.fs.executable.iter())
         {
             if crate::policy::validator::covers_or_same(allowed, denied)
-                || resolved_covers(allowed, denied)
+                || resolved_covers(bindings, allowed, denied)
             {
                 return Err(WardenError::sandbox_setup(
                     SandboxStage::Policy,
@@ -379,13 +387,14 @@ fn create_landlock_ruleset_inner(
             let spelling = dir.to_string_lossy();
             // A READ_DIR rule includes subdirectories. An explicit nested
             // deny takes precedence even when it was spelled via an alias.
-            if deny_covers_grant(policy.fs.denied_paths.iter(), &spelling)
+            if deny_covers_grant(bindings, policy.fs.denied_paths.iter(), &spelling)
                 || policy
                     .fs
                     .denied_paths
                     .iter()
-                    .any(|d| resolved_covers(&spelling, d))
+                    .any(|d| resolved_covers(bindings, &spelling, d))
                 || deny_intersects_recursive_grant(
+                    bindings,
                     policy.fs.denied_paths.iter(),
                     &[RecursiveGrantSpelling::Literal(spelling.as_ref())],
                 )
@@ -436,7 +445,7 @@ fn create_landlock_ruleset_inner(
     {
         let literal = std::path::Path::new(path);
         if discovery.is_some_and(|scopes| scopes.files.contains(literal)) {
-            if deny_covers_open_file_grant(policy.fs.denied_paths.iter(), path) {
+            if deny_covers_open_file_grant(bindings, policy.fs.denied_paths.iter(), path) {
                 grants.push(fs_grant(
                     path,
                     access,
@@ -467,7 +476,7 @@ fn create_landlock_ruleset_inner(
             ));
             continue;
         }
-        if deny_covers_grant(policy.fs.denied_paths.iter(), path) {
+        if deny_covers_grant(bindings, policy.fs.denied_paths.iter(), path) {
             grants.push(fs_grant(
                 path,
                 access,
@@ -479,6 +488,7 @@ fn create_landlock_ruleset_inner(
         }
         if discovery.is_some_and(|scopes| scopes.collapsed.contains(literal)) {
             if deny_intersects_recursive_grant(
+                bindings,
                 policy.fs.denied_paths.iter(),
                 &[RecursiveGrantSpelling::Policy(path.as_str())],
             ) {
@@ -517,9 +527,10 @@ fn create_landlock_ruleset_inner(
             ));
             continue;
         }
-        match open_landlock_path(path) {
+        match open_landlock_path(bindings, path) {
             Ok((fd, resolved)) => {
                 if deny_intersects_open_recursive_grant(
+                    bindings,
                     policy.fs.denied_paths.iter(),
                     path,
                     &fd,
@@ -565,7 +576,7 @@ fn create_landlock_ruleset_inner(
 
     // Allow read-write access to specified paths (denied paths excluded).
     for path in &policy.fs.read_write {
-        if deny_covers_grant(policy.fs.denied_paths.iter(), path) {
+        if deny_covers_grant(bindings, policy.fs.denied_paths.iter(), path) {
             grants.push(fs_grant(
                 path,
                 FsAccess::ReadWrite,
@@ -575,9 +586,10 @@ fn create_landlock_ruleset_inner(
             ));
             continue;
         }
-        match open_landlock_path(path) {
+        match open_landlock_path(bindings, path) {
             Ok((fd, resolved)) => {
                 if deny_intersects_open_recursive_grant(
+                    bindings,
                     policy.fs.denied_paths.iter(),
                     path,
                     &fd,
@@ -650,6 +662,7 @@ fn create_landlock_ruleset_inner(
             // Read-only paths from tool
             for path in &fs.read_only_paths {
                 if deny_covers_grant(
+                    bindings,
                     fs.denied_paths.iter().chain(policy.fs.denied_paths.iter()),
                     path,
                 ) {
@@ -662,9 +675,10 @@ fn create_landlock_ruleset_inner(
                     ));
                     continue;
                 }
-                match open_landlock_path(path) {
+                match open_landlock_path(bindings, path) {
                     Ok((fd, resolved)) => {
                         if deny_intersects_open_recursive_grant(
+                            bindings,
                             fs.denied_paths.iter().chain(policy.fs.denied_paths.iter()),
                             path,
                             &fd,
@@ -717,6 +731,7 @@ fn create_landlock_ruleset_inner(
             // Read-write paths from tool
             for path in &fs.read_write_paths {
                 if deny_covers_grant(
+                    bindings,
                     fs.denied_paths.iter().chain(policy.fs.denied_paths.iter()),
                     path,
                 ) {
@@ -729,9 +744,10 @@ fn create_landlock_ruleset_inner(
                     ));
                     continue;
                 }
-                match open_landlock_path(path) {
+                match open_landlock_path(bindings, path) {
                     Ok((fd, resolved)) => {
                         if deny_intersects_open_recursive_grant(
+                            bindings,
                             fs.denied_paths.iter().chain(policy.fs.denied_paths.iter()),
                             path,
                             &fd,
@@ -786,6 +802,7 @@ fn create_landlock_ruleset_inner(
                 if fs.read_only_paths.contains(path)
                     || fs.read_write_paths.contains(path)
                     || deny_covers_grant(
+                        bindings,
                         fs.denied_paths.iter().chain(policy.fs.denied_paths.iter()),
                         path,
                     )
@@ -801,9 +818,10 @@ fn create_landlock_ruleset_inner(
                     }
                     continue;
                 }
-                match open_landlock_path(path) {
+                match open_landlock_path(bindings, path) {
                     Ok((fd, resolved)) => {
                         if deny_intersects_open_recursive_grant(
+                            bindings,
                             fs.denied_paths.iter().chain(policy.fs.denied_paths.iter()),
                             path,
                             &fd,
@@ -1454,17 +1472,28 @@ fn landlock_base_path(path: &str) -> Option<&str> {
 /// rule can carve it back out. Comparison runs on the pattern identity
 /// the Auditor applies plus the resolved base the rule builder opens,
 /// so a deny of the symlink target suppresses a spelled alias too.
-fn deny_covers_grant<'a>(mut denies: impl Iterator<Item = &'a String>, spelling: &str) -> bool {
+fn deny_covers_grant<'a>(
+    bindings: Option<&GrantBindings>,
+    mut denies: impl Iterator<Item = &'a String>,
+    spelling: &str,
+) -> bool {
     denies.any(|d| {
-        crate::policy::validator::deny_pattern_covers(d, spelling) || resolved_covers(d, spelling)
+        crate::policy::validator::deny_pattern_covers(d, spelling)
+            || resolved_covers(bindings, d, spelling)
     })
 }
 
-fn resolved_covers(deny: &str, allow: &str) -> bool {
-    let (Some(d), Some(a)) = (
-        crate::fsoverlap::resolve_grant_spelling(deny),
-        crate::fsoverlap::resolve_grant_spelling(allow),
-    ) else {
+fn resolved_covers(bindings: Option<&GrantBindings>, deny: &str, allow: &str) -> bool {
+    let base = |path: &str| {
+        if let Some(bound) = bindings.and_then(|b| b.get(path)) {
+            // An interior wildcard names no single subtree. Its deny
+            // pattern is checked separately, retaining the suffix.
+            landlock_base_path(path).map(|_| bound.resolved.clone())
+        } else {
+            crate::fsoverlap::resolve_grant_spelling(path)
+        }
+    };
+    let (Some(d), Some(a)) = (base(deny), base(allow)) else {
         return false;
     };
     crate::fsoverlap::path_covers(&d, &a)
@@ -1478,11 +1507,12 @@ enum RecursiveGrantSpelling<'a> {
 }
 
 fn deny_intersects_recursive_grant<'a>(
+    bindings: Option<&GrantBindings>,
     mut denies: impl Iterator<Item = &'a String>,
     grant_spellings: &[RecursiveGrantSpelling<'_>],
 ) -> bool {
     denies.any(|deny| {
-        deny_spellings(deny).iter().any(|deny| {
+        deny_spellings(bindings, deny).iter().any(|deny| {
             grant_spellings.iter().any(|grant| match grant {
                 RecursiveGrantSpelling::Policy(grant) => {
                     crate::policy::validator::deny_pattern_intersects_recursive_grant(deny, grant)
@@ -1497,9 +1527,13 @@ fn deny_intersects_recursive_grant<'a>(
     })
 }
 
-fn deny_spellings(deny: &str) -> Vec<String> {
+fn deny_spellings(bindings: Option<&GrantBindings>, deny: &str) -> Vec<String> {
     let mut spellings = vec![deny.to_owned()];
-    if let Some(resolved) = resolve_deny_pattern_spelling(deny)
+    let resolved = match bindings.and_then(|b| b.get(deny)) {
+        Some(bound) => Some(bound.resolved_pattern()),
+        None => resolve_deny_pattern_spelling(deny),
+    };
+    if let Some(resolved) = resolved
         && resolved != deny
     {
         spellings.push(resolved);
@@ -1508,16 +1542,28 @@ fn deny_spellings(deny: &str) -> Vec<String> {
 }
 
 fn deny_covers_open_file_grant<'a>(
+    bindings: Option<&GrantBindings>,
     mut denies: impl Iterator<Item = &'a String>,
     resolved: &str,
 ) -> bool {
     denies.any(|deny| {
         crate::policy::validator::deny_pattern_covers(deny, resolved)
-            || resolved_deny_covers_open_file_grant(deny, resolved)
+            || resolved_deny_covers_open_file_grant(bindings, deny, resolved)
     })
 }
 
-fn resolved_deny_covers_open_file_grant(deny: &str, resolved: &str) -> bool {
+fn resolved_deny_covers_open_file_grant(
+    bindings: Option<&GrantBindings>,
+    deny: &str,
+    resolved: &str,
+) -> bool {
+    if let Some(bound) = bindings.and_then(|b| b.get(deny)) {
+        return crate::policy::validator::deny_pattern_with_literal_prefix_covers(
+            &bound.resolved.to_string_lossy(),
+            bound.suffix.as_deref(),
+            resolved,
+        );
+    }
     let Some(parts) = crate::fsoverlap::resolve_deny_pattern_parts(deny) else {
         return false;
     };
@@ -1542,17 +1588,19 @@ fn resolve_deny_pattern_spelling(deny: &str) -> Option<String> {
 /// the resolved object path; a non-directory grant is suppressed when a deny
 /// covers the resolved object itself.
 fn deny_intersects_open_recursive_grant<'a>(
+    bindings: Option<&GrantBindings>,
     denies: impl Iterator<Item = &'a String>,
     spelling: &str,
-    fd: &PathFd,
+    fd: &impl AsFd,
     resolved: &std::path::Path,
 ) -> bool {
     let resolved = resolved.to_string_lossy();
     if fd_is_non_dir(fd) {
-        return deny_covers_open_file_grant(denies, resolved.as_ref());
+        return deny_covers_open_file_grant(bindings, denies, resolved.as_ref());
     }
     let lexical = landlock_base_path(spelling).unwrap_or(spelling);
     deny_intersects_recursive_grant(
+        bindings,
         denies,
         &[
             RecursiveGrantSpelling::Policy(lexical),
@@ -1561,20 +1609,41 @@ fn deny_intersects_open_recursive_grant<'a>(
     )
 }
 
-/// Open the object a grant spelling names. The base is resolved to the
-/// canonical object identity before opening — the same resolution the
-/// Auditor applies to request paths — so a symlinked allow root grants
-/// the tree the operator's spelling resolves to (and keeps granting
-/// exactly that object if the link is repointed after launch) rather
-/// than whatever the live spelling happens to follow.
-fn open_landlock_path(path: &str) -> Result<(PathFd, PathBuf), String> {
+/// Borrow the approved O_PATH handle for the rule itself. Runtime grants
+/// outside the approval set still own a freshly opened PathFd.
+enum GrantFd<'a> {
+    Approved(&'a std::fs::File),
+    Opened(PathFd),
+}
+
+impl AsFd for GrantFd<'_> {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        match self {
+            Self::Approved(file) => file.as_fd(),
+            Self::Opened(fd) => fd.as_fd(),
+        }
+    }
+}
+
+fn open_landlock_path<'a>(
+    bindings: Option<&'a GrantBindings>,
+    path: &str,
+) -> Result<(GrantFd<'a>, PathBuf), String> {
     if landlock_base_path(path).is_none() {
         return Err(format!("cannot map glob path to a directory: {path}"));
+    }
+    if let Some(bound) = bindings.and_then(|b| b.get(path)) {
+        // A missing target pins its closest existing ancestor for change
+        // detection only. Granting that fd would expose its entire tree.
+        if bound.identity.is_none() {
+            return Err(format!("grant base did not exist at approval: {path}"));
+        }
+        return Ok((GrantFd::Approved(&bound.pin), bound.resolved.clone()));
     }
     let resolved = crate::fsoverlap::resolve_grant_spelling(path)
         .ok_or_else(|| format!("cannot resolve grant base for '{path}'"))?;
     PathFd::new(&resolved)
-        .map(|fd| (fd, resolved))
+        .map(|fd| (GrantFd::Opened(fd), resolved))
         .map_err(|e| format!("{e}"))
 }
 
@@ -1642,7 +1711,7 @@ fn grant_reason(path: &str, resolved: &std::path::Path) -> Option<String> {
 /// Masking up front keeps the ruleset `FullyEnforced`; the effective
 /// kernel rights are identical either way. On stat failure the full set
 /// is kept — matching the crate's own `path_beneath_rules` behaviour.
-fn path_beneath(fd: PathFd, access: BitFlags<AccessFs>) -> PathBeneath<PathFd> {
+fn path_beneath<F: AsFd>(fd: F, access: BitFlags<AccessFs>) -> PathBeneath<F> {
     let access = if fd_is_non_dir(&fd) {
         access & AccessFs::from_file(ABI::V3)
     } else {
@@ -1654,8 +1723,8 @@ fn path_beneath(fd: PathFd, access: BitFlags<AccessFs>) -> PathBeneath<PathFd> {
 /// `fstat` check matching the landlock crate's `is_file`: every
 /// non-directory inode (regular file, device node, socket, fifo) may carry
 /// only the `ACCESS_FILE` subset of rights.
-fn fd_is_non_dir(fd: &PathFd) -> bool {
-    use std::os::fd::{AsFd, AsRawFd};
+fn fd_is_non_dir(fd: &impl AsFd) -> bool {
+    use std::os::fd::AsRawFd;
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage

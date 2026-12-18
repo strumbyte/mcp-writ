@@ -329,7 +329,7 @@ async fn real_main(output: CliOutput) {
             std::process::exit(1);
         }
     };
-    let policy = match policy.bind_to_server(args.server.as_deref()) {
+    let mut policy = match policy.bind_to_server(args.server.as_deref()) {
         Ok(p) => p,
         Err(e) => {
             let detail = format!("failed to bind policy to server: {e}");
@@ -350,7 +350,7 @@ async fn real_main(output: CliOutput) {
     // bytes. The gate also proves replacement-resistant sources and, on
     // Unix, provenance independent of a same-uid workload before the
     // policy becomes launch authority.
-    if let Err(e) = mcp_writ::policy::authority::require_native_launch_policy_authority(&policy) {
+    if let Err(e) = mcp_writ::policy::authority::authorize_native_launch(&mut policy) {
         let detail = format!("refusing launch: {e}");
         eprintln!("Error: {detail}");
         write_prelaunch_failure(detail.clone(), None);

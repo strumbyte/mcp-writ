@@ -8,6 +8,57 @@ use super::super::grants::{grant_intents_for_spawn, grant_intents_for_spawn_with
 use super::super::{grant_intents, spawn_sandboxed};
 use super::require_appcontainer;
 
+#[test]
+fn approved_literal_uses_canonical_target_and_glob_stays_unexpanded() {
+    let fixture = tempfile::tempdir().unwrap();
+    let mut policy = default_policy();
+    let literal = fixture.path().to_str().unwrap().to_owned();
+    let glob = fixture.path().join("**").to_str().unwrap().to_owned();
+    policy.fs.read_write = vec![literal.clone(), glob.clone()];
+    policy.grant_bindings = crate::policy::grant_binding::GrantBindings::capture(&policy).unwrap();
+    let intents = grant_intents(&policy, None, "", &SpawnOptions::default());
+    let canonical = fixture.path().canonicalize().unwrap();
+    assert!(intents.iter().any(|(grant, apply)| {
+        matches!(&grant.subject, GrantSubject::FsPath {path, ..} if path == &literal)
+            && matches!(apply, Some(super::super::WinApply::GrantPath {path, read_only: false}) if path == &canonical)
+    }));
+    assert!(intents.iter().any(|(grant, apply)| {
+        matches!(&grant.subject, GrantSubject::FsPath {path, ..} if path == &glob)
+            && grant.state == ControlState::Skipped
+            && apply.is_none()
+    }));
+}
+
+#[test]
+fn changed_approved_grant_aborts_before_profile_or_acl_setup() {
+    let fixture = tempfile::tempdir().unwrap();
+    let path = fixture.path().join("data");
+    std::fs::create_dir(&path).unwrap();
+    let mut policy = default_policy();
+    policy.fs.read_write.push(path.to_str().unwrap().into());
+    policy.grant_bindings = crate::policy::grant_binding::GrantBindings::capture(&policy).unwrap();
+    std::fs::rename(&path, fixture.path().join("old")).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let mut grants = Vec::new();
+    let Err(err) = spawn_sandboxed(
+        &policy,
+        None,
+        "cmd.exe",
+        &[],
+        &SpawnOptions::default(),
+        &mut grants,
+    ) else {
+        panic!("replaced policy grant must not launch");
+    };
+    assert_eq!(err.stage, super::super::WinStage::PolicyCheck);
+    assert!(
+        err.source.to_string().contains("changed after approval"),
+        "{}",
+        err.source
+    );
+    assert!(grants.is_empty());
+}
+
 struct RestoreTestEnv(&'static str, Option<std::ffi::OsString>);
 impl Drop for RestoreTestEnv {
     fn drop(&mut self) {

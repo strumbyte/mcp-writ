@@ -59,6 +59,33 @@ use crate::policy::validator::{
     NAME_LAYER_GUIDANCE, entry_needs_name_layer, psec_fs_path_expressible, psec_ipv4_expressible,
 };
 
+fn spec_path(policy: &Policy, spelling: &str) -> Result<Option<String>, String> {
+    // Binding must never make a previously inexpressible relative or
+    // wildcard rule acceptable to this literal-only mechanism.
+    psec_fs_path_expressible(spelling)?;
+    let Some(grant) = policy
+        .grant_bindings
+        .as_deref()
+        .and_then(|b| b.get(spelling))
+    else {
+        return Ok(std::path::Path::new(spelling)
+            .exists()
+            .then(|| spelling.to_owned()));
+    };
+    if grant.suffix.is_some() {
+        return Err("PSEC cannot expand a bound filesystem pattern".to_string());
+    }
+    if grant.identity.is_none() {
+        return Ok(None);
+    }
+    let resolved = grant
+        .resolved
+        .to_str()
+        .ok_or("invalid resolved Windows grant encoding")?;
+    psec_fs_path_expressible(resolved)?;
+    Ok(Some(resolved.to_owned()))
+}
+
 /// Translate the policy into a PSEC v1.0 spec plus grant records —
 /// `Ok` carries the encoded bytes; `Err` lists every inexpressible
 /// requirement (the launch refuses before any environment is created).
@@ -67,7 +94,8 @@ use crate::policy::validator::{
 /// `docs/validation/windows-isolation.md`):
 ///
 /// - **Filesystem**: `fs.read_only`/`read_write`/`denied_paths` map to
-///   the spec's fs lists verbatim; the launch image and its parent
+///   the spec's fs lists using the approved canonical names when bound;
+///   the launch image and its parent
 ///   directory are appended read-only. Globs and relative paths refuse;
 ///   a path that does not exist is a `Skipped` grant (nothing to
 ///   protect yet — same convention as the DACL path).
@@ -486,8 +514,10 @@ pub(crate) fn build_launch_spec(
     let mut ro: Vec<String> = Vec::new();
     let mut rw: Vec<String> = Vec::new();
     let mut deny: Vec<String> = Vec::new();
-    let mut fs_path_grant = |subject: GrantSubject, path_str: &str, bucket: &mut Vec<String>| {
-        match psec_fs_path_expressible(path_str) {
+    let mut fs_path_grant =
+        |subject: GrantSubject, path_str: &str, bucket: &mut Vec<String>| match spec_path(
+            policy, path_str,
+        ) {
             Err(reason) => {
                 problems.push(format!("fs path '{path_str}': {reason}"));
                 push(
@@ -497,11 +527,11 @@ pub(crate) fn build_launch_spec(
                     Some(reason),
                 );
             }
-            Ok(()) if std::path::Path::new(path_str).exists() => {
-                bucket.push(path_str.to_string());
+            Ok(Some(path)) => {
+                bucket.push(path);
                 push(subject, GrantOrigin::Policy, ControlState::Planned, None);
             }
-            Ok(()) => {
+            Ok(None) => {
                 push(
                     subject,
                     GrantOrigin::Policy,
@@ -509,8 +539,7 @@ pub(crate) fn build_launch_spec(
                     Some("path does not exist; no spec entry is emitted".to_string()),
                 );
             }
-        }
-    };
+        };
     for (list, access, writable) in [
         (&policy.fs.read_only, FsAccess::Read, false),
         (&policy.fs.read_write, FsAccess::ReadWrite, true),

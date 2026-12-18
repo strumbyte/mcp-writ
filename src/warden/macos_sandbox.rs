@@ -812,6 +812,23 @@ pub(super) fn sbpl_profile_for_spawn(
     exec_map_dirs: &[PathBuf],
     discovery: Option<&super::DiscoveryGrants>,
 ) -> Result<(String, Vec<ProcessGrant>), WardenError> {
+    let bindings = policy.grant_bindings.as_deref();
+    let verify = || -> Result<(), WardenError> {
+        if let Some(bindings) = bindings {
+            bindings.verify().map_err(|e| {
+                WardenError::sandbox_setup(SandboxStage::Policy, format!("macOS SBPL: {e}"))
+            })?;
+        }
+        Ok(())
+    };
+    verify()?;
+    // SBPL subpaths are literal path strings. Use the same approved
+    // spelling for both conflict checks and emission, retaining any
+    // suffix instead of broadening a glob into a grant on its prefix.
+    let grant_path = |spelling: &str| match bindings.and_then(|b| b.get(spelling)) {
+        Some(bound) => bound.resolved_pattern(),
+        None => canonical_grant_path(spelling),
+    };
     let mut p = String::with_capacity(2048);
     let mut grants: Vec<ProcessGrant> = Vec::new();
 
@@ -1096,7 +1113,7 @@ pub(super) fn sbpl_profile_for_spawn(
         .fs
         .denied_paths
         .iter()
-        .map(|d| canonical_grant_path(d))
+        .map(|d| grant_path(d))
         .collect();
 
     // The same canonical-form argument applies to the writable set: the
@@ -1109,7 +1126,7 @@ pub(super) fn sbpl_profile_for_spawn(
         .fs
         .read_write
         .iter()
-        .map(|w| canonical_grant_path(w))
+        .map(|w| grant_path(w))
         .chain(std::iter::once(canonical_grant_path(tmpdir)))
         .collect();
     // Writable paths sitting strictly inside an exec grant — carved out
@@ -1120,7 +1137,7 @@ pub(super) fn sbpl_profile_for_spawn(
         .iter()
         .map(|d| {
             let path = d.to_string_lossy();
-            let canon = canonical_grant_path(&path);
+            let canon = grant_path(&path);
             (path.into_owned(), canon)
         })
         .collect();
@@ -1147,7 +1164,7 @@ pub(super) fn sbpl_profile_for_spawn(
         let canon = if exact || collapsed {
             path.clone()
         } else {
-            canonical_grant_path(path)
+            grant_path(path)
         };
         reject_denied_grant(path, &canon, &denied_canon, !exact)?;
         let escaped = escape_sbpl_path(&canon)?;
@@ -1326,7 +1343,7 @@ pub(super) fn sbpl_profile_for_spawn(
 
     // --- Policy: read-write paths ---
     for path in &policy.fs.read_write {
-        let canon = canonical_grant_path(path);
+        let canon = grant_path(path);
         reject_denied_grant(path, &canon, &denied_canon, true)?;
         let escaped = escape_sbpl_path(&canon)?;
         p.push_str(&sbpl_read_write_subpath_rule(&escaped));
@@ -1347,7 +1364,7 @@ pub(super) fn sbpl_profile_for_spawn(
     // keeps exec disjoint from mode="write" so the profile's
     // writable-never-executable invariant cannot be escaped by policy.
     for path in &policy.fs.executable {
-        let canon = canonical_grant_path(path);
+        let canon = grant_path(path);
         reject_denied_grant(path, &canon, &denied_canon, true)?;
         reject_exec_in_writable(path, &canon, &writable_canon, &mut writable_carves)?;
         let escaped = escape_sbpl_path(&canon)?;
@@ -1429,16 +1446,18 @@ pub(super) fn sbpl_profile_for_spawn(
     let mut ancestors = std::collections::BTreeSet::new();
     let mut links = std::collections::BTreeSet::new();
     for spelled in &walk_inputs {
-        for anc in Path::new(&canonical_grant_path(spelled))
-            .ancestors()
-            .skip(1)
-        {
+        for anc in Path::new(&grant_path(spelled)).ancestors().skip(1) {
             let s = anc.to_string_lossy().into_owned();
             if s != "/" {
                 ancestors.insert(s);
             }
         }
-        let spelled_path = Path::new(spelled.as_str());
+        // Keep the symlink hops from the authored spelling (e.g. /tmp),
+        // but spell a relative hop as a literal under the approved cwd.
+        let absolute = bindings
+            .filter(|b| Path::new(spelled).is_relative() && b.get(spelled).is_some())
+            .map(|b| b.cwd.resolved.join(spelled));
+        let spelled_path = absolute.as_deref().unwrap_or_else(|| Path::new(spelled));
         for anc in spelled_path.ancestors() {
             if anc.parent().is_none() {
                 continue;
@@ -1794,6 +1813,9 @@ pub(super) fn sbpl_profile_for_spawn(
         ));
     }
 
+    // The auxiliary traversal rules inspect link metadata. Refuse a
+    // changed binding before this profile can be handed to sandbox-exec.
+    verify()?;
     Ok((p, grants))
 }
 

@@ -94,7 +94,7 @@ fn fixture_policy_approval_digest(policy: &Path) -> String {
         .expect("load fixture policy")
         .bind_to_server(Some("wslc-probe"))
         .expect("bind fixture policy");
-    mcp_writ::policy::authority::effective_hash_for_approval(&bound).expect("hash fixture policy")
+    mcp_writ::policy::authority::document_hash_for_approval(&bound).expect("hash fixture policy")
 }
 
 fn approve_fixture_policy(cmd: &mut Command, policy: &Path) {

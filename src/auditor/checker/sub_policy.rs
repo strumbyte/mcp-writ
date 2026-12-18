@@ -2,6 +2,7 @@
 //! lists, the `read_only` side-effect guard, and the secret-path overlay
 //! applied to extracted argument targets.
 
+use crate::policy::grant_binding::GrantBindings;
 use crate::policy::host::extract_host_from_url;
 use crate::policy::opaque::OpaqueMatcher;
 use crate::policy::prepared::ToolHit;
@@ -227,7 +228,8 @@ pub(super) fn check_tool_sub_policy(
             // The policy side is fixed for the whole request — resolve
             // its patterns once instead of canonicalizing per target.
             if !extracted.paths.is_empty() {
-                let patterns = resolve_fs_patterns(tool, fs_policy)?;
+                let patterns =
+                    resolve_fs_patterns(tool, fs_policy, policy.grant_bindings.as_deref())?;
                 for path in &extracted.paths {
                     authorize_one_path_prepared(tool, fs_policy, &patterns, path)?;
                 }
@@ -504,9 +506,19 @@ pub(super) struct ResolvedFsPatterns {
 fn resolve_fs_patterns(
     tool: &ToolPolicy,
     fs_policy: &crate::policy::FsToolPolicy,
+    bindings: Option<&GrantBindings>,
 ) -> Result<ResolvedFsPatterns, PolicyViolation> {
-    let resolve = |pattern: &String| -> Result<String, PolicyViolation> {
-        crate::pathutil::resolve_policy_pattern(pattern).map_err(|e| {
+    if let Some(bindings) = bindings {
+        bindings
+            .verify_cwd()
+            .map_err(|reason| PolicyViolation::new(tool.name.clone(), DenialKind::Other, reason))?;
+    }
+    let resolve = |pattern: &str, bindings: Option<&GrantBindings>| {
+        let result = match bindings {
+            Some(snapshot) => snapshot.approved_pattern(pattern),
+            None => crate::pathutil::resolve_policy_pattern(pattern),
+        };
+        result.map_err(|e| {
             PolicyViolation::new(
                 tool.name.clone(),
                 DenialKind::Other,
@@ -514,16 +526,27 @@ fn resolve_fs_patterns(
             )
         })
     };
+    let mut denied = Vec::new();
+    for pattern in &fs_policy.denied_paths {
+        denied.push(resolve(pattern, bindings)?);
+        // resolve_policy_pattern leaves any first component containing
+        // '*' unrooted. Preserve its absolute-path denial as well, even
+        // for a literal Unix name such as "reports*".
+        if bindings.is_some()
+            && pattern
+                .split(std::path::is_separator)
+                .next()
+                .is_some_and(|name| name.contains('*'))
+        {
+            denied.push(resolve(pattern, None)?);
+        }
+    }
     Ok(ResolvedFsPatterns {
-        denied: fs_policy
-            .denied_paths
-            .iter()
-            .map(resolve)
-            .collect::<Result<_, _>>()?,
+        denied,
         allowed: fs_policy
             .allowed_paths
             .iter()
-            .map(resolve)
+            .map(|pattern| resolve(pattern, bindings))
             .collect::<Result<_, _>>()?,
     })
 }
@@ -590,7 +613,7 @@ pub(super) fn authorize_one_path(
     fs_policy: &crate::policy::FsToolPolicy,
     path: &str,
 ) -> Result<(), PolicyViolation> {
-    let patterns = resolve_fs_patterns(tool, fs_policy)?;
+    let patterns = resolve_fs_patterns(tool, fs_policy, None)?;
     authorize_one_path_prepared(tool, fs_policy, &patterns, path)
 }
 

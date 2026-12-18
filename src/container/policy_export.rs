@@ -185,7 +185,7 @@ mod tests {
             .unwrap()
             .bind_to_server(None)
             .unwrap();
-        let digest = crate::policy::authority::effective_hash_for_approval(&policy).unwrap();
+        let digest = crate::policy::authority::document_hash_for_approval(&policy).unwrap();
         // Safety: every caller runs in an isolated test process, so no
         // sibling test can observe this process-environment mutation.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage

@@ -351,8 +351,17 @@ fn grant_intents_detailed(
         (&policy.fs.executable, FsAccess::Execute, true),
     ] {
         for path_str in list {
-            let path = Path::new(path_str);
-            let discovery_exact_file = read_only
+            // Keep the authored spelling in the report and in deny
+            // precedence. Only an approved literal may name an ACL target.
+            // In particular, a bound glob is not a grant on its prefix.
+            let bound = policy
+                .grant_bindings
+                .as_deref()
+                .and_then(|b| b.get(path_str));
+            let literal = bound.is_none_or(|g| g.suffix.is_none() && g.identity.is_some());
+            let path = bound.map_or_else(|| Path::new(path_str), |g| g.resolved.as_path());
+            let discovery_exact_file = literal
+                && read_only
                 && opts.discovery_grants.as_ref().is_some_and(|g| {
                     g.files.contains(path) || scan_paths_contain(g.files.iter(), path)
                 });
@@ -389,7 +398,8 @@ fn grant_intents_detailed(
                     Some("exact file from the discovery scan".to_string()),
                     Some(WinApply::CarvedFile(path.to_path_buf())),
                 );
-            } else if read_only
+            } else if literal
+                && read_only
                 && opts.discovery_grants.as_ref().is_some_and(|g| {
                     g.collapsed.contains(path) || scan_paths_contain(g.collapsed.iter(), path)
                 })
@@ -419,7 +429,7 @@ fn grant_intents_detailed(
                         Some(WinApply::CollapsedDirectory(path.to_path_buf())),
                     );
                 }
-            } else if path.exists() {
+            } else if literal && path.exists() {
                 if path.is_dir()
                     && policy.fs.denied_paths.iter().any(|denied| {
                         crate::policy::validator::deny_pattern_intersects_recursive_grant(

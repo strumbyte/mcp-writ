@@ -422,12 +422,12 @@ fn test_deny_covers_descendant_allow() {
     // F86: a parent deny suppresses a descendant allow — the
     // additive ruleset has no negative rule to carve it out.
     let denies = ["/srv".to_string()];
-    assert!(deny_covers_grant(denies.iter(), "/srv/child"));
-    assert!(deny_covers_grant(denies.iter(), "/srv"));
-    assert!(!deny_covers_grant(denies.iter(), "/other"));
+    assert!(deny_covers_grant(None, denies.iter(), "/srv/child"));
+    assert!(deny_covers_grant(None, denies.iter(), "/srv"));
+    assert!(!deny_covers_grant(None, denies.iter(), "/other"));
     // Literal-star spellings do not prefix-cover a sibling path.
     let denies = ["/srv/foo*".to_string()];
-    assert!(!deny_covers_grant(denies.iter(), "/srv/foo"));
+    assert!(!deny_covers_grant(None, denies.iter(), "/srv/foo"));
 }
 
 #[test]
@@ -440,9 +440,150 @@ fn test_open_landlock_path_binds_resolved_object() {
     std::fs::create_dir_all(&real).unwrap();
     let link = dir.join("link");
     std::os::unix::fs::symlink(&real, &link).unwrap();
-    let (_fd, resolved) = open_landlock_path(&link.to_string_lossy()).unwrap();
+    let (_fd, resolved) = open_landlock_path(None, &link.to_string_lossy()).unwrap();
     assert_eq!(resolved, real.canonicalize().unwrap());
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn approved_grant_uses_the_pinned_fd_even_after_a_name_swap() {
+    use std::os::fd::AsRawFd;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let other = dir.path().join("other");
+    std::fs::create_dir(&data).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    let spelling = format!("{}/**", data.display());
+    let mut policy = Policy::default();
+    policy.fs.read_write.push(spelling.clone());
+    policy.grant_bindings = GrantBindings::capture(&policy).unwrap();
+    let bindings = policy.grant_bindings.as_deref().unwrap();
+    bindings.verify().unwrap();
+
+    // Force the race between verification and rule installation. The
+    // pathname now resolves to a different directory, but the rule uses
+    // the original descriptor. A fresh build must reject the stale set.
+    std::fs::rename(&data, dir.path().join("moved")).unwrap();
+    std::os::unix::fs::symlink(&other, &data).unwrap();
+    let (fd, resolved) = open_landlock_path(Some(bindings), &spelling).unwrap();
+    let bound = bindings.get(&spelling).unwrap();
+    assert_eq!(fd.as_fd().as_raw_fd(), bound.pin.as_raw_fd());
+    assert_eq!(resolved, bound.resolved);
+    assert_ne!(resolved, data.canonicalize().unwrap());
+    assert!(bindings.verify().is_err());
+    assert!(matches!(
+        create_landlock_ruleset(&policy),
+        Err(WardenError::SandboxSetup {
+            stage: SandboxStage::Policy,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn approved_relative_tool_write_stays_on_the_original_tree() {
+    if kernel_abi() < 4 {
+        crate::testutil::skip_unless_required("Landlock ABI 4 is unavailable");
+        return;
+    }
+    if crate::testutil::run_in_isolated_test_process(
+        "warden::landlock_impl::tests::approved_relative_tool_write_stays_on_the_original_tree",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    let data = project.join("workspace-data");
+    let moved = project.join("moved");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("file"), b"protected").unwrap();
+    let cwd = std::env::current_dir().unwrap();
+    std::env::set_current_dir(&project).unwrap();
+
+    let mut policy = Policy::default();
+    let mut tool = crate::policy::ToolPolicy::named("writer", true);
+    tool.fs = Some(crate::policy::FsToolPolicy {
+        allowed_paths: vec!["workspace-data/**".into()],
+        read_write_paths: vec!["workspace-data/**".into()],
+        allow_specified: true,
+        ..Default::default()
+    });
+    policy.tools.push(tool);
+    policy.grant_bindings = GrantBindings::capture(&policy).unwrap();
+    let build = create_landlock_ruleset(&policy).unwrap();
+    std::fs::rename(&data, &moved).unwrap();
+    std::os::unix::fs::symlink(&outside, &data).unwrap();
+    assert!(create_landlock_ruleset(&policy).is_err());
+
+    // Apply the already built ruleset in a fresh thread, keeping the
+    // parent unrestricted for fixture cleanup.
+    std::thread::spawn(move || {
+        enforcement_gate(&restrict_self_observed(build.ruleset).unwrap(), false).unwrap();
+        std::fs::write(moved.join("file"), b"allowed").unwrap();
+        let err = std::fs::write(data.join("file"), b"not allowed").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    })
+    .join()
+    .unwrap();
+    std::env::set_current_dir(cwd).unwrap();
+    assert_eq!(std::fs::read(outside.join("file")).unwrap(), b"protected");
+}
+
+#[test]
+fn missing_or_interior_glob_grants_never_grant_the_pinned_ancestor() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = format!("{}/missing/**", dir.path().display());
+    let interior = format!("{}/*/private", dir.path().display());
+    let mut policy = Policy::default();
+    policy.fs.read_only = vec![missing.clone(), interior.clone()];
+    policy.grant_bindings = GrantBindings::capture(&policy).unwrap();
+    let bindings = policy.grant_bindings.as_deref().unwrap();
+    assert!(bindings.get(&missing).unwrap().identity.is_none());
+    std::fs::create_dir(dir.path().join("missing")).unwrap();
+    assert!(open_landlock_path(Some(bindings), &missing).is_err());
+    assert!(open_landlock_path(Some(bindings), &interior).is_err());
+}
+
+#[test]
+fn approved_deny_pattern_keeps_its_original_prefix_and_suffix() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let data = root.join("data");
+    let other = root.join("other");
+    let alias = root.join("alias");
+    std::fs::create_dir(&data).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    std::os::unix::fs::symlink(&data, &alias).unwrap();
+    let mut policy = Policy::default();
+    policy
+        .fs
+        .read_only
+        .push(data.to_string_lossy().into_owned());
+    policy
+        .fs
+        .denied_paths
+        .push(format!("{}/*/private", alias.display()));
+    policy.grant_bindings = GrantBindings::capture(&policy).unwrap();
+    let bindings = policy.grant_bindings.as_deref().unwrap();
+    std::fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(&other, &alias).unwrap();
+    let denied = |name: &str| {
+        deny_covers_open_file_grant(
+            Some(bindings),
+            policy.fs.denied_paths.iter(),
+            &format!("{}/nested/{name}", data.display()),
+        )
+    };
+    assert!(denied("private"));
+    assert!(!denied("public"));
+    assert!(deny_intersects_recursive_grant(
+        Some(bindings),
+        policy.fs.denied_paths.iter(),
+        &[RecursiveGrantSpelling::Literal(data.to_str().unwrap())],
+    ));
 }
 
 #[test]
@@ -457,6 +598,7 @@ fn test_deny_of_target_suppresses_symlinked_allow() {
     std::os::unix::fs::symlink(&real, &link).unwrap();
     let denies = [real.to_string_lossy().to_string()];
     assert!(deny_covers_grant(
+        None,
         denies.iter(),
         &format!("{}/inside", link.display())
     ));
@@ -481,11 +623,13 @@ fn test_symlinked_allow_covers_denied_real_child() {
     // `resolved_covers(allow, deny)` — allow's resolved object covers
     // the deny's resolved spelling.
     assert!(resolved_covers(
+        None,
         &link.to_string_lossy(),
         &format!("{}/not-created-yet", real.display())
     ));
     // Spelling-equality direction still holds as well.
     assert!(resolved_covers(
+        None,
         &real.to_string_lossy(),
         &format!("{}/inside", real.display())
     ));
@@ -493,6 +637,7 @@ fn test_symlinked_allow_covers_denied_real_child() {
     let other = dir.path().join("other");
     std::fs::create_dir_all(&other).unwrap();
     assert!(!resolved_covers(
+        None,
         &other.to_string_lossy(),
         &format!("{}/inside", real.display())
     ));
@@ -738,10 +883,12 @@ fn test_unix_path_optin_abi_floor() {
 fn test_recursive_deny_glob_intersection_uses_the_recursive_grant_root() {
     let denies = ["/a/**/private".to_string()];
     assert!(deny_intersects_recursive_grant(
+        None,
         denies.iter(),
         &[RecursiveGrantSpelling::Policy("/a/b")]
     ));
     assert!(!deny_intersects_recursive_grant(
+        None,
         denies.iter(),
         &[RecursiveGrantSpelling::Policy("/other/b")]
     ));
@@ -893,8 +1040,8 @@ fn test_resolved_literal_deny_prefix_star_stays_literal_for_file_grants() {
     let matched = literal_star.join("private").to_string_lossy().into_owned();
     let other = sibling.join("private").to_string_lossy().into_owned();
     let denies = [format!("{}/private", link.display())];
-    assert!(deny_covers_open_file_grant(denies.iter(), &matched));
-    assert!(!deny_covers_open_file_grant(denies.iter(), &other));
+    assert!(deny_covers_open_file_grant(None, denies.iter(), &matched));
+    assert!(!deny_covers_open_file_grant(None, denies.iter(), &other));
 }
 
 #[test]
@@ -919,8 +1066,8 @@ fn test_resolved_deny_prefix_star_stays_literal_before_wildcard_suffix() {
         .to_string_lossy()
         .into_owned();
     let denies = [format!("{}/*/private", link.display())];
-    assert!(deny_covers_open_file_grant(denies.iter(), &matched));
-    assert!(!deny_covers_open_file_grant(denies.iter(), &other));
+    assert!(deny_covers_open_file_grant(None, denies.iter(), &matched));
+    assert!(!deny_covers_open_file_grant(None, denies.iter(), &other));
 }
 
 #[test]

@@ -487,11 +487,11 @@ accept a file-backed policy only when one of these independent provenance
 roots holds:
 
 1. `MCP_WRIT_POLICY_APPROVAL_SHA256` exactly matches the bound policy's
-   effective hash (`sha256:<64 hex chars>`). The hash is the
+   native approval digest (`sha256:<64 hex chars>`). The hash is the
    `.policy.hash` field in `mcp-writ policy resolve --format json`
-   output; extract it from the same reviewed JSON snapshot produced with
-   the `--server` selection and `MCP_WRIT_ENV` the launch will use, store
-   it in operator configuration outside every workload-writable tree, and
+   output. Generate the snapshot on the launch host from the intended
+   working directory with the same `--server` and `MCP_WRIT_ENV`. Review
+   it, pin its digest outside every workload-writable tree, and
    repeat the review snapshot after every policy change. The effective
    hash covers the composed root document and the content incorporated through
    `extends`/`include` and `@file` schemas.
@@ -548,22 +548,50 @@ control. Reparse points are rejected by the underlying trusted-source
 walk. `MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1` remains the explicit audited
 downgrade.
 
+**Filesystem approval for native launches on Unix and Windows.** Relative
+filesystem rules and mutable links require `.policy.hash` even with an
+operator-controlled policy store or `MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1`.
+The working directory at review is the trusted root for relative paths.
+For `workspace-data/**`, a link to another directory inside that root is
+valid. To authorize access outside it, review and declare the external
+absolute path separately. On Windows use verifiable local drive paths.
+A path such as `/workspace` omits the drive letter. It starts at the root of the
+working directory's drive and requires a digest. PSEC still requires
+literal absolute paths for OS grants.
+
+With any filesystem allow or deny in the defaults or an enabled tool,
+the native digest covers the OS, the working directory's path and identity,
+and the resolved path and identity of each fixed prefix, including absolute
+ones. For a missing prefix it covers the nearest existing ancestor and
+the missing components. The ancestor receives no additional access.
+Review and replace older digests for these policies. Repeat the review
+when the working directory or a bound target changes. Adding files below
+an existing directory grant leaves its identity unchanged.
+
+To detect file ID reuse, the digest also includes birth time or filesystem
+generation information from the open object, or both. If neither is available,
+`.policy.hash` is `null`. On filesystems that supply only birth time alongside
+the ID, a replacement with the same ID and birth time is indistinguishable.
+
 **Policy provenance for host-side enforcement components.** A container
 or VM launch does not forward host provenance into the guest as authority,
 but the host still authenticates the policy before minting or injecting a
 self-contained enforcement contract. This applies when `wrap-image` or
 `containerize` embeds the policy, when `run-image`, `hyperv`,
 `apple-container`, `wslc`, or `windows-sandbox` prepares the guest export,
-and when `dns-gate` binds the policy it will enforce. The same approval
-digest is evaluated after server binding and before export, injection, or
-listener startup. Without a digest, Unix sources must use the
+and when `dns-gate` binds the policy it will enforce. For these operations
+pin `.policy.document_hash` from the reviewed snapshot. The host checks this
+digest after server binding and before export, injection, or listener
+startup. Without a digest, Unix sources must use the
 root-controlled store described above and Windows sources the
 administrator-controlled store described above. Because these components
 do not themselves spawn the host workload being constrained, their own
 uid is not the workload credential: a root-owned Unix store is not
 rejected merely because the resolver or container launcher runs as root.
 The approval and downgrade variables are cleared from the guest
-environment; they are host-side authority inputs only.
+environment. The guest runner accepts relative paths only when its working
+directory is the fixed `app_dir` and those paths refer directly to locations
+within that directory.
 
 **Machine-readable matrix.** `mcp-writ capability-matrix` prints the
 same claims as JSON — one row per sandbox mechanism with its egress-layer
@@ -607,13 +635,14 @@ mcp-writ run [OPTIONS] -- <command> [args...]
 | `--dns-upstream <ip>` | | *(first dialable nameserver in `/etc/resolv.conf`)* | Native Linux launch only: resolver the namespaced route's embedded DNS gate forwards allowed queries to (IP literal — v4 or v6, port 53). A name-layer requirement with no usable upstream refuses rather than weakening |
 | `--max-frame-bytes <n>` | | `10485760` (10 MiB) | Cap on one JSON-RPC frame in either relay direction — the same bound the MCP TypeScript SDK applies. A frame over the cap fails *its request only*, never the session: the refusal audits as `mcp_message.denied` with `reason=frame-too-large`. Zero, non-numeric, and missing values are rejected |
 
-**Policy provenance:** `--policy` bytes are launch authority. A native
+**Policy provenance.** `--policy` bytes are launch authority. A native
 Unix or Windows launch refuses a file-backed policy whose provenance is
-only ownership by the launching user; use a root-controlled Unix store or
+only ownership by the launching user. Use a root-controlled Unix store or
 an administrator-controlled Windows store, or pin the review-time
-effective hash in `MCP_WRIT_POLICY_APPROVAL_SHA256` as described in the
+`.policy.hash` in `MCP_WRIT_POLICY_APPROVAL_SHA256` as described in the
 [security model](#2-security-model).
-`MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1` is only the audited legacy downgrade.
+Relative filesystem rules and mutable links require the digest even with
+the audited legacy downgrade `MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1`.
 
 **Example:**
 
@@ -1308,8 +1337,8 @@ execution target.
 
 **Policy provenance:** although the gate spawns no workload, the policy is
 still its enforcement authority. After server binding and before the
-listener starts, the host requires either the exact reviewed effective
-digest in `MCP_WRIT_POLICY_APPROVAL_SHA256` or an operator-controlled
+listener starts, the host requires either the reviewed `.policy.document_hash`
+in `MCP_WRIT_POLICY_APPROVAL_SHA256` or an operator-controlled
 root/administrator policy store as described in the [security
 model](#2-security-model). A malformed or mismatched digest fails closed;
 the legacy downgrade is only `MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1`.
@@ -2257,25 +2286,29 @@ be diffed, committed, or re-loaded. The provenance log, the load's
 warnings (inherited entries a later file replaced, schema-laxity
 notes, weakened postures), and any unresolved `// REVIEW` markers go
 to stderr. `--format json` emits one
-object: `schema_version` (`"1"`), `status`, `policy` (`version`,
-`hash` — `null` when the approval-grade canonical hash could not be
-computed or the emitted document did not round-trip the same enforcement
-contract), `kdl`
+object with `schema_version` (`"1"`), `status`, `policy` (including
+`version`, `hash` and `document_hash`), `kdl`
 (the composed document), `provenance[]` (`field`,
 `file`, `line`, `op`, `items`, `replaced[]` — per contributing file,
 how many entries the write dropped), `review_markers[]` (`{file,
 line, text}` — the unresolved `// REVIEW` markers the load found), and
 `warnings[]` (`{kind, file,
-line, message}`). For native-launch or host-side enforcement approval,
-copy `policy.hash` into `MCP_WRIT_POLICY_APPROVAL_SHA256` from the same
-reviewed JSON snapshot — use the same environment and server selection as
-the launch, export, or resolver start, and treat it as approval of the
-effective enforcement contract rather than of one text file's bytes. The
-hash is target-independent: because validation here is document-level, a
-policy destined for a Linux-guest export or the `dns-gate` resolver still
-produces a usable digest on a host whose own native enforcement could not
-express its rules — the digest authenticates content, and the consuming
-launch, export, or resolver start decides what its target can enforce.
+line, message}`). Review the snapshot with the same server selection and
+environment as the intended operation. Set `MCP_WRIT_POLICY_APPROVAL_SHA256`
+from that saved snapshot.
+
+- For native launch use `.policy.hash`. Check `.policy.trusted_root` and
+  compare `declared` with `resolved` in each `.policy.filesystem[]` entry.
+  Inspect `identity` and `exists` for the fixed prefix. When `exists` is
+  false, `identity` identifies the nearest existing ancestor. A filesystem
+  resolution failure sets `.policy.hash` to `null` and reports
+  `.policy.approval_error`.
+- For `dns-gate` and host-side guest export use `.policy.document_hash`.
+  It authenticates the composed document independently of the host's
+  filesystem. The consuming backend checks what its target can enforce.
+
+Both digests are `null` if the exported document fails to reproduce the
+enforcement contract. The audit log keeps its existing policy hash.
 
 `--version-diff` (a `policy version=3` migration aid) resolves the
 same documents a second time under the other composition-rules
