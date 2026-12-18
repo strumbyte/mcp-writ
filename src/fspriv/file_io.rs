@@ -400,7 +400,16 @@ pub fn read_text_bounded_follow_links_resolved(
 /// directory swapped between that validation and the open would stream
 /// out-of-root bytes across the boundary before the post-read
 /// comparison could discard them. Here a retargeted open fails at the
-/// handle and no byte of the wrong object is ever consumed.
+/// handle and no byte of a swapped-in object is ever consumed. The
+/// proof binds the spelled *path*, though — it cannot see that the
+/// canonical target itself is hard-linked and shares its bytes with a
+/// second name outside the root. The schema-file confinement this
+/// serves accepts that residual deliberately: the bytes are inlined
+/// into the effective policy the operator reviews and the approval
+/// hash authenticates, so what they *are* is always visible in the
+/// emitted contract — but they can have originated outside the tree,
+/// which is why the review guidance is to inspect the emitted schema
+/// text rather than assume its provenance.
 pub fn read_text_bounded_follow_links_expecting(
     path: &Path,
     limit: u64,
@@ -462,7 +471,15 @@ fn read_open_text_bounded(
 /// object's real path must resolve inside `canonical_root`, checked on
 /// the same open handle the bytes stream from. A link, non-regular
 /// entry, out-of-root object, or oversized file is a hard error —
-/// callers staging validated bytes never want a silent skip.
+/// callers staging validated bytes never want a silent skip. Like
+/// `safe_copy_file` the proof binds the *path* the object was opened
+/// through; it cannot see a hard-linked object's second name outside
+/// the root. That is acceptable for its callers — validated artifacts
+/// whose bytes are digest-pinned downstream, and the cwd-scoped schema
+/// read whose content feeds only validation — because no byte boundary
+/// is crossed on the strength of the object's identity. Callers that
+/// need tree membership of the *content* must account aliases the way
+/// [`safe_copy_dir`](super::copy::safe_copy_dir) does.
 pub fn read_no_follow_bounded_in(
     path: &Path,
     limit: u64,

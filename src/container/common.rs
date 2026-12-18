@@ -737,8 +737,10 @@ impl Drop for BuildContext {
 /// Staging cannot be raced out of the source tree: each copied file is
 /// opened without following a final-component link and proven to resolve
 /// inside the canonicalized `src` before its bytes stream from that same
-/// open handle (`fspriv::safe_copy_dir`). Links and other non-regular
-/// entries are skipped — never followed — which also prevents:
+/// open handle, and a hard-linked file copies only when the tree accounts
+/// for every name its object carries (`fspriv::safe_copy_dir`). Links
+/// and other non-regular entries are skipped — never followed — which
+/// also prevents:
 /// - Infinite loops from circular symlinks
 /// - Path traversal attacks via symlinks pointing outside the source tree
 /// - Errors from broken (dangling) symlinks

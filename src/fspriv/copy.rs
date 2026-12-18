@@ -3,14 +3,22 @@
 //! link and proven to resolve inside the canonicalized source root,
 //! and the bytes stream from that same open handle — a pathname
 //! swapped for a link mid-copy can never redirect the read to an
-//! out-of-tree target. Entry and byte budgets make the traversal's
-//! cost bounded rather than attacker-proportional.
+//! out-of-tree target. The tree walk additionally accounts hard links:
+//! a pathname containment proof cannot see that the object it opened
+//! carries a second name outside the tree, so [`safe_copy_dir`] defers
+//! every multiply-linked file until the walk has counted its in-tree
+//! names and admits it only when the tree accounts for *every* alias.
+//! Entry and byte budgets make the traversal's cost bounded rather
+//! than attacker-proportional.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use super::FileIdentity;
 use super::handle::{open_dir_handle, open_no_follow, real_path_of};
+use super::pinned::{file_identity, link_count};
 
 /// What [`safe_copy_file`] did with one source entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,8 +40,14 @@ const MAX_COPY_DEPTH: usize = 64;
 /// The containment proof and the copy act on the same open handle, so a
 /// pathname swapped for a link between the check and the read can never
 /// pull in an out-of-tree file: the handle still names the object that
-/// was verified. `Ok(SafeCopyOutcome::Skipped)` for links, devices,
-/// pipes and other non-regular entries.
+/// was verified. The proof binds the *path* the object was opened
+/// through, though — it cannot see a hard-linked object's second name
+/// outside the root — so this single-file form is for operands whose
+/// bytes are validated or digest-pinned downstream (staged artifacts),
+/// not for deciding whether content belongs to a tree. Tree copies
+/// that must refuse out-of-tree-aliased bytes go through
+/// [`safe_copy_dir`], which accounts every alias. `Ok(SafeCopyOutcome::Skipped)`
+/// for links, devices, pipes and other non-regular entries.
 pub fn safe_copy_file(
     src: &Path,
     dst: &Path,
@@ -68,6 +82,17 @@ pub fn safe_copy_file_bounded(
     let Some(file) = open_verified_source(src, canonical_root)? else {
         return Ok(SafeCopyOutcome::Skipped);
     };
+    Ok(SafeCopyOutcome::Copied(copy_stream_bounded(
+        file, src, dst, max_bytes,
+    )?))
+}
+
+/// Stream at most `max_bytes` from an already-verified open handle into
+/// `dst`, enforcing the ceiling on the bytes actually read: a source
+/// that still yields data past `max_bytes` grew beyond its allowance —
+/// the partial destination is removed and the copy fails. The source's
+/// mode is carried over so executables stay executable.
+fn copy_stream_bounded(file: fs::File, src: &Path, dst: &Path, max_bytes: u64) -> io::Result<u64> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -90,7 +115,7 @@ pub fn safe_copy_file_bounded(
         ));
     }
     fs::set_permissions(dst, from.metadata()?.permissions())?;
-    Ok(SafeCopyOutcome::Copied(bytes))
+    Ok(bytes)
 }
 
 /// The open + in-root containment proof shared by the copy variants —
@@ -148,15 +173,51 @@ impl CopyBudget {
     }
 }
 
+/// Hard-link alias accounting shared across one [`safe_copy_dir`] walk.
+/// A pathname containment proof cannot see that the object it opened
+/// carries further names — a hard-linked file can spell inside the tree
+/// while sharing its bytes with a name outside it — so multiply-linked
+/// files are not copied on sight. Every encounter at an in-tree,
+/// non-skipped name is counted per object identity, the copy itself is
+/// escrowed, and the object is admitted only when the tree accounts for
+/// *every* name it carries: all of its bytes are then genuinely in-tree
+/// content. Single-linked files — the overwhelming majority — have no
+/// second name anywhere by definition and copy inline as before.
+#[derive(Default)]
+struct AliasEscrow {
+    /// Object identity → number of in-tree, non-skipped names counted.
+    counts: HashMap<FileIdentity, u64>,
+    /// Files whose copy awaits the end-of-walk accounting.
+    deferred: Vec<DeferredCopy>,
+}
+
+/// One multiply-linked file held back until the walk completes.
+/// `identity` and `links` were read off the handle the walk opened;
+/// both are re-proved on the fresh handle the copy streams from.
+struct DeferredCopy {
+    src: PathBuf,
+    dst: PathBuf,
+    identity: FileIdentity,
+    links: u64,
+}
+
 /// Recursively copy `src_dir`'s regular files into `dst_dir`, never
-/// following links. Every leaf is verified and byte-limited by
-/// [`safe_copy_file_bounded`]: a directory swapped for a link mid-walk
+/// following links. Every leaf is verified and byte-limited through
+/// [`copy_stream_bounded`]: a directory swapped for a link mid-walk
 /// cannot smuggle an out-of-tree file in — its children fail the
 /// per-file containment proof even when the enumeration itself was
 /// redirected — and a file grown after enumeration cannot exceed the
-/// shared byte budget. `skip_name` filters basenames (e.g.
-/// `should_skip_build_entry`); `budget` makes entry, aggregate-byte,
-/// and per-file limits mandatory rather than caller-optional.
+/// shared byte budget. Multiply-linked files copy only after the walk's
+/// alias accounting proves every name the object carries lives inside
+/// the tree — a hard link planted to a file outside the tree (a byte
+/// channel the pathname containment proof cannot see) fails the staging
+/// outright instead of streaming out-of-tree bytes into the copy.
+/// `skip_name` filters basenames (e.g. `should_skip_build_entry`);
+/// skipped names never count as in-tree aliases, so a hard link
+/// sharing bytes with a filtered entry (a planted `visible.txt` naming
+/// `.env`'s object) is refused rather than laundered past the filter.
+/// `budget` makes entry, aggregate-byte, and per-file limits mandatory
+/// rather than caller-optional.
 pub fn safe_copy_dir(
     src_dir: &Path,
     dst_dir: &Path,
@@ -164,6 +225,31 @@ pub fn safe_copy_dir(
     depth: usize,
     skip_name: &dyn Fn(&str) -> bool,
     budget: &mut CopyBudget,
+) -> io::Result<()> {
+    let mut escrow = AliasEscrow::default();
+    copy_dir_level(
+        src_dir,
+        dst_dir,
+        canonical_root,
+        depth,
+        skip_name,
+        budget,
+        &mut escrow,
+    )?;
+    copy_deferred_files(&escrow, canonical_root, budget)
+}
+
+/// The recursive body of [`safe_copy_dir`]: copies single-linked files
+/// inline and escrows multiply-linked ones for the post-walk accounting.
+#[expect(clippy::too_many_arguments)]
+fn copy_dir_level(
+    src_dir: &Path,
+    dst_dir: &Path,
+    canonical_root: &Path,
+    depth: usize,
+    skip_name: &dyn Fn(&str) -> bool,
+    budget: &mut CopyBudget,
+    escrow: &mut AliasEscrow,
 ) -> io::Result<()> {
     if depth > MAX_COPY_DEPTH {
         return Err(io::Error::new(
@@ -188,15 +274,85 @@ pub fn safe_copy_dir(
         let src = entry.path();
         let dst = dst_dir.join(&name);
         if kind.is_dir() {
-            safe_copy_dir(&src, &dst, canonical_root, depth + 1, skip_name, budget)?;
+            copy_dir_level(
+                &src,
+                &dst,
+                canonical_root,
+                depth + 1,
+                skip_name,
+                budget,
+                escrow,
+            )?;
         } else if kind.is_file() {
-            let allowance = budget.per_file.min(budget.bytes_left);
-            match safe_copy_file_bounded(&src, &dst, canonical_root, allowance)? {
-                SafeCopyOutcome::Copied(n) => budget.bytes_left -= n,
-                SafeCopyOutcome::Skipped => {}
+            let Some(file) = open_verified_source(&src, canonical_root)? else {
+                continue;
+            };
+            let links = link_count(&file)?;
+            if links <= 1 {
+                // A single name exists anywhere — no alias inside or
+                // outside the tree is possible, so the containment
+                // proof on this handle is the whole story.
+                let allowance = budget.per_file.min(budget.bytes_left);
+                budget.bytes_left -= copy_stream_bounded(file, &src, &dst, allowance)?;
+            } else {
+                let identity = file_identity(&file)?;
+                *escrow.counts.entry(identity).or_insert(0) += 1;
+                escrow.deferred.push(DeferredCopy {
+                    src,
+                    dst,
+                    identity,
+                    links,
+                });
             }
         }
         // Anything else — links, sockets, devices — is never followed.
+    }
+    Ok(())
+}
+
+/// Admit or refuse the walk's escrowed multiply-linked files. An object
+/// whose in-tree, non-skipped name count does not equal its link count
+/// carries at least one name outside the staged tree — its bytes are
+/// shared with that out-of-tree object, so the copy fails closed. An
+/// admitted file is re-opened through the same containment proof and
+/// re-checked for the identity and link count the walk recorded, so a
+/// mid-walk substitution cannot slip different bytes into the copy.
+fn copy_deferred_files(
+    escrow: &AliasEscrow,
+    canonical_root: &Path,
+    budget: &mut CopyBudget,
+) -> io::Result<()> {
+    for deferred in &escrow.deferred {
+        let seen = escrow.counts.get(&deferred.identity).copied().unwrap_or(0);
+        if seen != deferred.links {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to copy '{}': the object carries {} names but only {} \
+                     resolve inside the staged tree — a hard link to out-of-tree bytes \
+                     would smuggle them into the copy; replace it with a fresh regular \
+                     copy if the content belongs in the tree",
+                    deferred.src.display(),
+                    deferred.links,
+                    seen
+                ),
+            ));
+        }
+        let Some(file) = open_verified_source(&deferred.src, canonical_root)? else {
+            continue;
+        };
+        if file_identity(&file)? != deferred.identity || link_count(&file)? != deferred.links {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to copy '{}': the object was substituted while the tree \
+                     was being staged",
+                    deferred.src.display()
+                ),
+            ));
+        }
+        let allowance = budget.per_file.min(budget.bytes_left);
+        budget.bytes_left -= copy_stream_bounded(file, &deferred.src, &deferred.dst, allowance)?;
     }
     Ok(())
 }

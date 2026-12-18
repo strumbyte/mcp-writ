@@ -3,7 +3,9 @@
 //! every copied file is opened without following a final-component link
 //! and proven to resolve inside the canonicalized source root, and the
 //! bytes stream from that same open handle — a pathname swapped for a
-//! link mid-copy can never redirect the read to an out-of-tree target.
+//! link mid-copy can never redirect the read to an out-of-tree target,
+//! and the tree walk refuses hard-linked objects whose names the tree
+//! does not fully account for.
 
 mod copy;
 mod file_io;

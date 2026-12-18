@@ -2076,7 +2076,16 @@ use `..`, and its canonical target must remain inside that directory
 `when` block). This keeps inspection of an untrusted policy tree from
 becoming a confused-deputy read of unrelated host files.
 `--allow-external-schema` is the deliberate opt-in for a controlled
-deployment that shares schema files elsewhere.
+deployment that shares schema files elsewhere. The confinement binds
+the spelled path, not the object behind it: a hard link planted inside
+the policy tree can name an object that also spells outside it, so
+bytes originating outside the reviewed tree can be read through an
+in-tree spelling. Integrity is not at stake — schema bytes are inlined
+at load, `policy resolve` prints them verbatim in its canonical output,
+and the effective-policy hash authenticates exactly the content that
+was read — but when the policy tree is writable by anything besides
+the operator, review the *emitted* schema text rather than assuming it
+originated inside the tree.
 
 **What gets re-verified:** every `binary-hash`, `entrypoint-hash`,
 `lockfile-hash`, `docker-manifest-hash`, and `tools-list-hash` pin in
@@ -3440,6 +3449,19 @@ Sandbox relay are opened once without following links, checked (format,
 architecture, markers) on those same bytes, and staged from that buffer — a
 source swapped after validation cannot reach the build context, bind mount, or
 sandbox share, and the staged copy's SHA-256 is re-verified before launch.
+Recursive tree staging (the `containerize` source copy and directory copies
+into a build context) applies the same handle-bound containment to every
+file, and additionally accounts hard links: a multiply-linked file copies
+only when every name its object carries resolves inside the staged tree —
+a hard link planted to a file outside the tree fails the staging outright,
+since the pathname containment proof alone cannot see that the opened
+object shares its bytes with an out-of-tree name. Skipped names (dotfiles,
+`.env`, `node_modules`, `target`, …) never count as in-tree aliases either,
+so a hard link cannot launder filtered content into the copy under a
+visible name; replace such a file with a fresh regular copy if its content
+legitimately belongs in the tree. Single-file artifact copies are not
+alias-checked: their bytes are validated and digest-pinned downstream, so
+where they were read from does not cross a trust boundary.
 `MCP_WRIT_RUNNER_SHA256` (all runner paths) plus `MCP_WRIT_WSB_RUNNER_SHA256`
 and `MCP_WRIT_WSB_RELAY_SHA256` (Windows Sandbox artifacts) optionally pin an
 approved release digest; a set pin that does not match fails closed — the

@@ -505,7 +505,9 @@ fn collect_source_copies(
 /// The untrusted tree cannot redirect the copy mid-walk: each file is
 /// opened without following its final-component link and proven to
 /// resolve inside the canonicalized `source_dir` before its bytes are
-/// read from that open handle (`fspriv::safe_copy_dir`).
+/// read from that open handle, and multiply-linked files copy only when
+/// the tree accounts for every name the object carries — a hard link
+/// planted to out-of-tree content fails the build (`fspriv::safe_copy_dir`).
 fn copy_source_to_context(source_dir: &Path, ctx: &BuildContext) -> Result<(), ContainerError> {
     let ctx_source = ctx.dir().join("source");
     let root = crate::fspriv::canonical_root(source_dir).map_err(|e| {

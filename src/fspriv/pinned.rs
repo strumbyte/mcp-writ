@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 /// filesystem-specific and may be reused over time, so comparing a
 /// previously recorded ID after its handle closes is not an absolute
 /// guarantee that a recreated entry has a different ID.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FileIdentity {
     pub device: u64,
     #[cfg(windows)]
@@ -151,6 +151,47 @@ pub fn file_identity(file: &fs::File) -> io::Result<FileIdentity> {
     {
         let _ = file;
         Err(io::Error::other("file identity is unsupported on this OS"))
+    }
+}
+
+/// The number of names (hard links) the object an open `file` handle
+/// names carries, read off that same handle. A link count of 1 proves
+/// the object has no second name anywhere — no alias inside or outside
+/// any tree — which is what lets tree copies fast-path single-linked
+/// files without further alias accounting.
+pub fn link_count(file: &fs::File) -> io::Result<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(file.metadata()?.nlink())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: `info` is a live, correctly-sized
+        // BY_HANDLE_FILE_INFORMATION out-buffer.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            GetFileInformationByHandle(
+                HANDLE(file.as_raw_handle() as _),
+                &mut info as *mut BY_HANDLE_FILE_INFORMATION,
+            )
+            .map_err(|e| io::Error::other(format!("GetFileInformationByHandle: {e}")))?;
+        }
+        Ok(u64::from(info.nNumberOfLinks))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        // No portable link count: report a single link so tree copies
+        // keep the pre-accounting behavior rather than refusing every
+        // file on a platform where hard links may not even exist.
+        let _ = file;
+        Ok(1)
     }
 }
 

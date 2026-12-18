@@ -878,6 +878,97 @@ fn safe_copy_dir_skips_links_and_filtered_names() {
 }
 
 #[test]
+fn safe_copy_dir_copies_internal_hardlink_pairs() {
+    let dir = create_private_tempdir("cp-hl-internal").unwrap();
+    let src = dir.join("src");
+    fs::create_dir_all(src.join("sub")).unwrap();
+    fs::write(src.join("a.txt"), "shared-bytes").unwrap();
+    // Both names of the object live inside the tree — its bytes are
+    // genuinely in-tree content, so the copy admits them (once per name).
+    fs::hard_link(src.join("a.txt"), src.join("sub").join("b.txt")).unwrap();
+
+    let dst = dir.join("dst");
+    let root = canonical_root(&src).unwrap();
+    safe_copy_dir(
+        &src,
+        &dst,
+        &root,
+        0,
+        &|name| should_skip_build_entry(name),
+        &mut CopyBudget::new(1024, 1 << 20, 1 << 20),
+    )
+    .unwrap();
+
+    assert_eq!(fs::read(dst.join("a.txt")).unwrap(), b"shared-bytes");
+    assert_eq!(
+        fs::read(dst.join("sub").join("b.txt")).unwrap(),
+        b"shared-bytes"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn safe_copy_dir_refuses_hardlink_to_outside_tree_object() {
+    let dir = create_private_tempdir("cp-hl-outside").unwrap();
+    let src = dir.join("src");
+    fs::create_dir_all(&src).unwrap();
+    // A second name for this object lives outside the staged tree: its
+    // bytes are out-of-tree content the pathname containment proof
+    // cannot see. The walk must refuse the whole copy rather than
+    // stream them into the staging area.
+    let outside = dir.join("outside.txt");
+    fs::write(&outside, "OUTSIDE-SECRET").unwrap();
+    fs::hard_link(&outside, src.join("alias.txt")).unwrap();
+    fs::write(src.join("normal.txt"), "fine").unwrap();
+
+    let dst = dir.join("dst");
+    let root = canonical_root(&src).unwrap();
+    let err = safe_copy_dir(
+        &src,
+        &dst,
+        &root,
+        0,
+        &|name| should_skip_build_entry(name),
+        &mut CopyBudget::new(1024, 1 << 20, 1 << 20),
+    )
+    .expect_err("a hardlink to out-of-tree bytes must fail the staging");
+
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(!dst.join("alias.txt").exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn safe_copy_dir_refuses_hardlink_laundering_a_skipped_name() {
+    let dir = create_private_tempdir("cp-hl-skip").unwrap();
+    let src = dir.join("src");
+    fs::create_dir_all(&src).unwrap();
+    // `.env` is filtered out of image contexts by name — but a hard
+    // link at a visible name shares the same object. Skipped names do
+    // not count as in-tree aliases, so the laundering attempt fails
+    // closed instead of baking the filtered bytes into the copy.
+    fs::write(src.join(".env"), "TOKEN=secret").unwrap();
+    fs::hard_link(src.join(".env"), src.join("visible.txt")).unwrap();
+
+    let dst = dir.join("dst");
+    let root = canonical_root(&src).unwrap();
+    let err = safe_copy_dir(
+        &src,
+        &dst,
+        &root,
+        0,
+        &|name| should_skip_build_entry(name),
+        &mut CopyBudget::new(1024, 1 << 20, 1 << 20),
+    )
+    .expect_err("a hardlink laundering a filtered file must fail the staging");
+
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(!dst.join("visible.txt").exists());
+    assert!(!dst.join(".env").exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn read_file_bounded_refuses_oversize() {
     let dir = create_private_tempdir("bounded").unwrap();
     let path = dir.join("f.bin");
