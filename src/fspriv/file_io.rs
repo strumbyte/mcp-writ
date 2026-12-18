@@ -334,6 +334,39 @@ pub fn read_no_follow_bounded(path: &Path, limit: u64) -> io::Result<Option<Vec<
     Ok(Some(bytes))
 }
 
+/// [`read_no_follow_bounded`] plus handle-bound provenance: before a
+/// single byte is read, the opened object itself is validated as a
+/// trusted installation source through
+/// [`super::pinned::require_trusted_open_source_file`] — leaf facts off
+/// the open handle, ancestry off the handle's real path. The bytes
+/// therefore provably stream from the artifact provenance
+/// authenticated; a spelling raced or retargeted after the open cannot
+/// bless a different object than the one read. `Ok(None)` for links
+/// and other non-regular entries.
+pub fn read_trusted_source_no_follow_bounded(
+    path: &Path,
+    limit: u64,
+) -> io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let Some(file) = open_no_follow(path)? else {
+        return Ok(None);
+    };
+    super::pinned::require_trusted_open_source_file(&file, path)?;
+    let mut bytes = Vec::new();
+    let n = file.take(limit + 1).read_to_end(&mut bytes)?;
+    if n as u64 > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "file '{}' exceeds the {}-byte analysis limit",
+                path.display(),
+                limit
+            ),
+        ));
+    }
+    Ok(Some(bytes))
+}
+
 /// [`read_no_follow_bounded`] for callers that explicitly want a prefix:
 /// at most `limit` bytes are returned and a longer regular file is not an
 /// error. The opened object is still the no-follow, nonblocking,

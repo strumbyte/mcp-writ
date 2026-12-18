@@ -329,7 +329,10 @@ fn test_sbpl_contains_tmp_paths() {
 
 #[test]
 fn test_sbpl_contains_mach_services() {
-    let policy = default_policy();
+    let mut policy = default_policy();
+    // The resolver lookup belongs only to an open outbound posture;
+    // the base services are posture-independent.
+    policy.network.outbound.deny_all_others = false;
     let sbpl = generate_sbpl(&policy).unwrap();
     assert!(sbpl.contains("com.apple.system.logger"));
     assert!(sbpl.contains("com.apple.mDNSResponder"));
@@ -1204,6 +1207,10 @@ fn test_sbpl_network_deny_all_no_allowed() {
     let sbpl = generate_sbpl(&policy).unwrap();
     assert!(!sbpl.contains("(allow network-outbound)"));
     assert!(!sbpl.contains("(allow network-bind)"));
+    assert!(
+        !sbpl.contains("com.apple.mDNSResponder"),
+        "deny-all egress must not leave an unmediated DNS channel open"
+    );
 }
 
 #[test]
@@ -1523,15 +1530,15 @@ fn test_proxy_mode_allow_listen_is_loopback_only() {
 
 #[test]
 fn test_native_mode_unchanged_under_egress_split() {
-    // The native path must behave exactly as before the
-    // EgressProfile split — same rules, same mDNS grant, same
-    // remote-host refusal.
+    // The native path keeps its direct loopback rules and remote-host
+    // refusal; under deny-all egress it must not retain the resolver
+    // loophole the proxy mode already omits.
     let mut policy = default_policy();
     policy.network.outbound.allowed = vec!["localhost:443".to_string()];
     let (sbpl, grants) = sbpl_profile(&policy, "/private/tmp/mcp-writ-proxy-test", &[]).unwrap();
     assert!(sbpl.contains("(allow network-outbound (remote tcp \"localhost:443\"))"));
     assert!(!sbpl.contains("localhost:18099"));
-    assert!(sbpl.contains("mDNSResponder"));
+    assert!(!sbpl.contains("mDNSResponder"));
     assert!(grants.iter().all(
         |g| !matches!(&g.subject, GrantSubject::Rule { kind, .. } if *kind == "connect_proxy")
     ));

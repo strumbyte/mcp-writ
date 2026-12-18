@@ -395,6 +395,29 @@ async fn real_main(output: CliOutput) {
             std::process::exit(1);
         }
     }
+    match mcp_writ::container::runner_resolve::enforcement_artifact_write_conflict(
+        &launch_write_grants,
+    ) {
+        Ok(Some(conflict)) => {
+            let detail = format!("refusing launch: {conflict}");
+            eprintln!("Error: {detail}");
+            write_prelaunch_failure(detail.clone(), policy_context.clone());
+            lifecycle::prelaunch_abort(args.audit_log.as_deref(), &session_audit, None, &detail)
+                .await;
+            std::process::exit(1);
+        }
+        Ok(None) => {}
+        Err(e) => {
+            let detail = format!(
+                "refusing launch: cannot prove enforcement artifacts disjoint from write grants: {e}"
+            );
+            eprintln!("Error: {detail}");
+            write_prelaunch_failure(detail.clone(), policy_context.clone());
+            lifecycle::prelaunch_abort(args.audit_log.as_deref(), &session_audit, None, &detail)
+                .await;
+            std::process::exit(1);
+        }
+    }
     if let Some(ref report) = args.report
         && let Some(conflict) =
             mcp_writ::audit_log::report_write_conflict(launch_write_grants.iter().cloned(), report)

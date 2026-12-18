@@ -73,6 +73,74 @@ pub fn policy_source_write_conflict(
     protected_path_write_conflict(write_grants, source_path, "policy source")
 }
 
+/// `Some(conflict)` when a host enforcement artifact falls under a
+/// workload write grant. Runners, relays, and the launcher executable
+/// are authority for later sessions exactly like policy sources are
+/// for later policy loads.
+pub fn enforcement_artifact_write_conflict(
+    write_grants: impl IntoIterator<Item = String>,
+    artifact_path: &Path,
+) -> Option<String> {
+    protected_path_write_conflict(write_grants, artifact_path, "enforcement artifact")
+}
+
+/// `Some(conflict)` when a workload write grant overlaps the reserved
+/// runner-installation tree in either direction. Unlike a single
+/// protected file, the tree itself is reserved: a grant to one leaf in
+/// it is still write authority over a runner name the next launch may
+/// auto-discover, even when that file does not exist yet.
+pub fn runner_tree_write_conflict(
+    write_grants: impl IntoIterator<Item = String>,
+    runner_dir: &Path,
+) -> Option<String> {
+    // A protected path the resolver cannot reduce is not "clear": with
+    // no resolved form the comparisons below cannot prove disjointness,
+    // so the first grant that needs judging reports the overlap as
+    // unproven — the same refuse side unresolvable grant spellings take.
+    let protected = resolve_grant_spelling(&runner_dir.to_string_lossy());
+    let spelled = crate::fsoverlap::absolutize_verbatim(runner_dir);
+    for grant in write_grants {
+        let Some(protected) = protected.as_ref() else {
+            return Some(format!(
+                "runner directory '{}' cannot be resolved — overlap with grant '{grant}' is unproven",
+                runner_dir.display()
+            ));
+        };
+        let Some((g, g_spelled)) = grant_spellings(&grant) else {
+            if crate::fsoverlap::reduces_to_empty_base(&grant) {
+                continue;
+            }
+            return Some(format!(
+                "grant '{grant}' cannot be resolved against runner directory '{}'",
+                protected.display()
+            ));
+        };
+        let grant_forms = [&g, &g_spelled];
+        let protected_forms = [protected, &spelled];
+        let static_overlap = grant_forms.iter().any(|g| {
+            protected_forms
+                .iter()
+                .any(|p| path_covers(g, p) || path_covers(p, g))
+        });
+        // Ordered resolution is directional. A protected spelling that
+        // traverses the grant is replaceable by the workload, and a
+        // grant spelling that traverses the reserved tree reaches a
+        // runner even when its final lexical path appears outside it.
+        let resolution_overlap = crate::fsoverlap::resolution_enters_or_unproven(&g, &spelled)
+            || crate::fsoverlap::resolution_enters_or_unproven(&g_spelled, &spelled)
+            || crate::fsoverlap::resolution_enters_or_unproven(protected, &g_spelled)
+            || crate::fsoverlap::resolution_enters_or_unproven(protected, &g);
+        if static_overlap || resolution_overlap {
+            return Some(format!(
+                "grant '{grant}' (resolves to '{}') overlaps reserved runner directory '{}'",
+                g.display(),
+                protected.display()
+            ));
+        }
+    }
+    None
+}
+
 /// Shared coverage check: `Some(conflict)` when `protected_path`
 /// (resolved the way a grant spelling resolves) falls under any
 /// workload write grant, or when a grant spelling cannot be proven
@@ -82,9 +150,15 @@ fn protected_path_write_conflict(
     protected_path: &Path,
     label: &str,
 ) -> Option<String> {
-    // The object's own open reports an unresolvable path; nothing to
-    // compare against here.
-    let protected = resolve_grant_spelling(&protected_path.to_string_lossy())?;
+    // A protected path the resolver cannot reduce is not "clear": an
+    // unresolvable spelling (a mid-path wildcard-shaped component, or a
+    // relative path with no cwd to absolutize against) leaves the
+    // resolved-target comparison below without its input, so overlap
+    // cannot be proven and the first grant that needs judging reports
+    // it — the same refuse side unresolvable grant spellings take. A
+    // legitimate sink is never spelled that way; a workload-controlled
+    // one must not pass uninspected.
+    let protected = resolve_grant_spelling(&protected_path.to_string_lossy());
     // The verbatim spelling is compared alongside the resolved target:
     // a protected path named through a symlink inside a writable
     // directory resolves outside the grant today, yet the workload can
@@ -95,6 +169,12 @@ fn protected_path_write_conflict(
     // canceled-away portion of the spelling can still control resolution.
     let spelled = crate::fsoverlap::absolutize_verbatim(protected_path);
     for grant in write_grants {
+        let Some(protected) = protected.as_ref() else {
+            return Some(format!(
+                "{label} '{}' cannot be resolved — overlap with grant '{grant}' is unproven",
+                protected_path.display()
+            ));
+        };
         let Some((g, g_spelled)) = grant_spellings(&grant) else {
             // A root-glob spelling (`/*`, `/**`) reduces to an empty
             // base — every grant builder skips it, so it contributes
@@ -118,7 +198,7 @@ fn protected_path_write_conflict(
         // ordered-resolution check then catches paths that enter the
         // grant only transiently, including spellings whose `..` would
         // lexically erase the hop.
-        if path_covers(&g, &protected)
+        if path_covers(&g, protected)
             || path_covers(&g, &spelled)
             || path_covers(&g_spelled, &spelled)
             || crate::fsoverlap::resolution_enters_or_unproven(&g, &spelled)
@@ -439,5 +519,98 @@ mod tests {
         let audit = dir.path().join("audit.jsonl");
 
         assert!(audit_sink_write_conflict(Vec::new(), &audit).is_none());
+    }
+
+    /// A protected path the resolver cannot reduce — here a literal `*`
+    /// component, a legal Unix filename the grant-spelling grammar cannot
+    /// represent — must report overlap as unproven once any grant needs
+    /// judging, never silently clear.
+    #[test]
+    fn unresolvable_protected_path_reports_unproven() {
+        let dir = tempfile::tempdir().unwrap();
+        let grant_root = dir.path().join("work");
+        std::fs::create_dir_all(&grant_root).unwrap();
+        let audit = dir.path().join("*").join("audit.jsonl");
+
+        let grants = vec![grant_root.to_string_lossy().into_owned()];
+        let conflict = audit_sink_write_conflict(grants, &audit);
+        assert!(
+            conflict.is_some(),
+            "an unresolvable protected path must report unproven, not clear"
+        );
+        assert!(
+            conflict.unwrap().contains("unproven"),
+            "the diagnostic must name the unproven overlap"
+        );
+
+        // With no write grants there is nothing to be disjoint from —
+        // vacuously clean, no matter how the protected spelling reduces.
+        assert!(audit_sink_write_conflict(Vec::new(), &audit).is_none());
+    }
+
+    /// The runner-directory reservation is held to the same standard:
+    /// an unresolvable tree spelling cannot prove disjointness and must
+    /// not wave a grant through.
+    #[test]
+    fn unresolvable_runner_directory_reports_unproven() {
+        let dir = tempfile::tempdir().unwrap();
+        let grant_root = dir.path().join("work");
+        std::fs::create_dir_all(&grant_root).unwrap();
+        let runner_dir = dir.path().join("*").join("runners");
+
+        let grants = vec![grant_root.to_string_lossy().into_owned()];
+        assert!(
+            runner_tree_write_conflict(grants, &runner_dir).is_some(),
+            "an unresolvable runner directory must report unproven, not clear"
+        );
+        assert!(runner_tree_write_conflict(Vec::new(), &runner_dir).is_none());
+    }
+
+    /// A workload write grant spelled through a directory symlink that
+    /// resolves into the installation tree must conflict: the grant
+    /// never names the reserved objects lexically, yet its effective
+    /// write surface covers both the runner directory the next launch
+    /// may auto-discover and the launcher executable itself — the
+    /// replacement path admission exists to refuse.
+    #[test]
+    fn grant_through_directory_symlink_cannot_cover_enforcement_artifacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let install = dir.path().join("install");
+        let runners = install.join("runners");
+        std::fs::create_dir_all(&runners).unwrap();
+        let launcher = install.join(if cfg!(windows) {
+            "mcp-writ.exe"
+        } else {
+            "mcp-writ"
+        });
+        std::fs::write(&launcher, b"").unwrap();
+        let shared = dir.path().join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        let link = shared.join("link");
+        if !symlink_dir_or_skip(&install, &link) {
+            return;
+        }
+
+        // Fixture proof: resolution — never the lexical spelling — is
+        // what lands the grant inside the installation tree.
+        let canonical_grant = std::fs::canonicalize(&link).unwrap();
+        assert!(
+            canonical_grant.starts_with(std::fs::canonicalize(&install).unwrap()),
+            "the fixture's resolved grant must land inside the install tree"
+        );
+        assert!(
+            !link.starts_with(&install),
+            "the fixture's lexical grant must not name the install tree"
+        );
+
+        let grant = link.to_string_lossy().into_owned();
+        assert!(
+            runner_tree_write_conflict([grant.clone()], &runners).is_some(),
+            "a grant resolving into the reserved runner tree must conflict"
+        );
+        assert!(
+            enforcement_artifact_write_conflict([grant], &launcher).is_some(),
+            "a grant resolving over the launcher executable must conflict"
+        );
     }
 }

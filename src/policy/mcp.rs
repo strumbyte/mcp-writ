@@ -476,6 +476,10 @@ pub struct SubscriptionFacts<'a> {
 pub struct RequestParams<'a> {
     /// `initialize` params shape (2025).
     pub initialize: InitializeShape,
+    /// `params.capabilities` exceeded the parser's expansion budget —
+    /// malformed for authorization purposes even though the member is
+    /// object-shaped.
+    pub initialize_capabilities_overrun: bool,
     /// `params.uri` verbatim (`resources/*`).
     pub uri: Option<&'a str>,
     /// `params.level` (`logging/setLevel`, 2025).
@@ -572,6 +576,8 @@ pub struct ResponseMessage<'a> {
     pub cache_scope: SchemaField,
     /// `result.inputRequests` member present.
     pub input_requests: bool,
+    /// `result.capabilities` exceeded the parser's expansion budget.
+    pub initialize_capabilities_overrun: bool,
     /// The tracked request this response answers.
     pub answered: Option<AnsweredFacts<'a>>,
 }

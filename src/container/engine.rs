@@ -382,6 +382,22 @@ pub(crate) fn container_run_args_ext(
     args
 }
 
+/// Spawn an engine CLI whose stderr must stay visible without becoming a
+/// terminal-control injection channel. Piping without draining can deadlock
+/// the CLI, so the pipe is drained line-wise onto the host stderr through the
+/// terminal sanitizer; control sequences become text instead of reaching the
+/// operator's terminal.
+pub(crate) fn spawn_with_terminal_safe_stderr(
+    cmd: &mut tokio::process::Command,
+) -> std::io::Result<tokio::process::Child> {
+    cmd.stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn()?;
+    if let Some(stderr) = child.stderr.take() {
+        crate::termutil::relay_child_stderr(stderr);
+    }
+    Ok(child)
+}
+
 /// Shared implementation for `ContainerEngine::run` used by Docker and Podman.
 fn spawn_container_run<'a>(
     engine: &'a dyn ContainerEngine,
@@ -401,8 +417,7 @@ fn spawn_container_run<'a>(
             cmd.stdin(std::process::Stdio::piped());
         }
         cmd.stdout(std::process::Stdio::piped());
-        cmd.stderr(std::process::Stdio::inherit());
-        Ok(cmd.spawn()?)
+        spawn_with_terminal_safe_stderr(&mut cmd).map_err(EngineError::from)
     })
 }
 

@@ -518,11 +518,16 @@ async fn main() {
     // full argv needs explicit `MCP_WRIT_LOG_ARGV=1` consent.
     tracing::info!(
         "Restored command: {} ({} args)",
-        argv.first().map(String::as_str).unwrap_or("(empty)"),
+        mcp_writ::termutil::sanitize_for_terminal(
+            argv.first().map(String::as_str).unwrap_or("(empty)")
+        ),
         argv.len()
     );
     if log_argv_consent {
-        tracing::debug!("Restored argv: {argv:?}");
+        tracing::debug!(
+            "Restored argv: {}",
+            mcp_writ::termutil::sanitize_for_terminal(&format!("{argv:?}"))
+        );
     }
 
     // Set up audit logger (file in the guest contract's log directory —

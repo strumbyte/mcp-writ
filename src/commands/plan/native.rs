@@ -36,6 +36,7 @@ pub(super) async fn diagnose_native(args: &PlanArgs) -> PlanReport {
 
     report.checks.push(policy_posture_check(&policy));
     report.checks.push(policy_placement_check(&policy));
+    report.checks.push(enforcement_artifact_check(&policy));
 
     // command.resolve — a missing executable blocks the launch, so it
     // blocks the plan's `ready`. With hash entries configured, `run`
@@ -635,6 +636,46 @@ fn entrypoint_placement_check(
             ),
             "move it into a root-controlled store whose replacement chain is not writable by the workload uid — user ownership is inside the workload's own control domain on a Unix launch".to_string(),
         )),
+    }
+}
+
+/// Whether this policy's write grants can reach the executables a later
+/// launch depends on for its own enforcement. `run` refuses the overlap;
+/// the plan surfaces it early because the usual repair is to narrow a
+/// deliberately broad workspace grant.
+fn enforcement_artifact_check(policy: &crate::policy::Policy) -> PlanCheck {
+    let grants = policy.write_grant_spellings();
+    match crate::container::runner_resolve::enforcement_artifact_write_conflict(&grants) {
+        Ok(Some(conflict)) => PlanCheck {
+            id: "enforcement.artifacts",
+            status: PlanCheckStatus::Warn,
+            detail: Some(conflict),
+            remediation: Some(
+                "narrow the write grant so it cannot reach the mcp-writ executable, \
+                 sibling runner artifacts, or the runners/ auto-discovery directory — \
+                 `run` refuses this launch"
+                    .to_string(),
+            ),
+        },
+        Ok(None) => check(
+            "enforcement.artifacts",
+            PlanCheckStatus::Pass,
+            Some(
+                "write grants are disjoint from the launcher, runner artifacts, and runner auto-discovery directory"
+                    .to_string(),
+            ),
+        ),
+        Err(e) => PlanCheck {
+            id: "enforcement.artifacts",
+            status: PlanCheckStatus::Warn,
+            detail: Some(format!(
+                "cannot prove enforcement artifacts disjoint from write grants: {e}"
+            )),
+            remediation: Some(
+                "ensure the mcp-writ executable path is resolvable; `run` fails closed on this condition"
+                    .to_string(),
+            ),
+        },
     }
 }
 

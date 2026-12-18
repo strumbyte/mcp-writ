@@ -1488,12 +1488,11 @@ fn on_disk_component_names(path: &Path) -> PathBuf {
                 if expand_existing {
                     // Query the parent dir for this entry's on-disk
                     // name; a miss keeps the normalized component.
-                    if let Some(parent) = out.parent().map(Path::to_path_buf) {
-                        if let Ok(Some(on_disk)) =
+                    if let Some(parent) = out.parent().map(Path::to_path_buf)
+                        && let Ok(Some(on_disk)) =
                             on_disk_entry_name_in_parent(&parent, &normalized)
-                        {
-                            out.set_file_name(on_disk);
-                        }
+                    {
+                        out.set_file_name(on_disk);
                     }
                 }
             }

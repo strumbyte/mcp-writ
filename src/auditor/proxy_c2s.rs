@@ -874,7 +874,7 @@ async fn c2s_response<W>(
 where
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let ext = proxy_rpc::extract_response(view.value());
+    let mut ext = proxy_rpc::extract_response(view.value());
     // A response can race its own request's dispatch: `s2c_request`
     // registers the (S2C,id) entry before the client write and marks it
     // dispatched only after the write lands, so a fast answer can
@@ -909,13 +909,14 @@ where
             // Consume only the registration the `waited_seq` probe
             // resolved — a same-id replacement or an already-answered
             // subscription under the id is not this response's request.
-            let entry = if answered.is_some() {
+            let mut entry = if answered.is_some() {
                 wire.take(S2C, id)
             } else {
                 None
             };
-            if let Some(ref e) = entry {
-                wire.on_response_forwarded(C2S, e, &ext, ext.has_result && !ext.is_error);
+            if let Some(e) = entry.as_mut() {
+                let is_result = ext.has_result && !ext.is_error;
+                wire.on_response_forwarded(C2S, e, &mut ext, is_result);
             }
             drop(wire);
             proxy_rpc::audit_forwarded_decision(

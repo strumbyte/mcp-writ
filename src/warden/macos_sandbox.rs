@@ -746,18 +746,21 @@ pub fn generate_sbpl_for_spawn(
 
 /// How the profile's network section is built.
 ///
-/// `Native` is the historical behavior: under `deny_all_others` only
+/// `Native` is the direct-egress behavior: under `deny_all_others` only
 /// `localhost:port` entries extracted from `allow host=` rules emit
-/// remote-TCP allows, everything else is kernel-denied; without it the
-/// profile grants unrestricted `network-outbound` (+ `network-bind`
-/// when `allow_listen` is set). `ConnectProxy` is the PR-11 opt-in:
-/// the only remote-TCP endpoint the kernel lets the workload reach is
-/// the loopback CONNECT proxy (plus any `localhost:port` rules the
-/// policy declares) — the policy's real destination rules are enforced
-/// by the proxy, not by SBPL, so `deny_all_others` never widens to
-/// unrestricted outbound and the OS resolver (mDNSResponder) is not
-/// granted at all (an OS-resolved name could reach an external DNS
-/// server the policy never judged — resolution is the proxy's job).
+/// remote-TCP allows, everything else is kernel-denied, and the OS
+/// resolver stays denied because unmediated DNS is itself an egress
+/// channel; without it the profile grants unrestricted
+/// `network-outbound` (+ `network-bind` when `allow_listen` is set) and
+/// keeps the mDNSResponder lookup needed by ordinary resolution.
+/// `ConnectProxy` is the PR-11 opt-in: the only remote-TCP endpoint the
+/// kernel lets the workload reach is the loopback CONNECT proxy (plus
+/// any `localhost:port` rules the policy declares) — the policy's real
+/// destination rules are enforced by the proxy, not by SBPL, so
+/// `deny_all_others` never widens to unrestricted outbound and the OS
+/// resolver (mDNSResponder) is not granted at all either (an OS-resolved
+/// name could reach an external DNS server the policy never judged —
+/// resolution is the proxy's job).
 pub(super) enum EgressProfile {
     Native,
     ConnectProxy { proxy_port: u16 },
@@ -1749,14 +1752,17 @@ pub(super) fn sbpl_profile_for_spawn(
         }
     }
 
-    // --- DNS resolution (allow mDNSResponder for name resolution) ---
+    // --- DNS resolution (allow mDNSResponder only when egress is open) ---
     // In CONNECT-proxy mode the OS resolver stays denied: an
     // OS-resolved name could reach an upstream DNS server the policy
     // never judged (a covert egress channel), and proxied clients do
     // not need it — they hand the hostname to the proxy, which resolves
-    // outside the sandbox. `getaddrinfo` inside the workload simply
-    // fails — the fail-closed posture the improvement plan prescribes.
-    if !proxied {
+    // outside the sandbox. Native deny-all egress makes the same
+    // trade-off: the resolver is itself an unmediated network service,
+    // so `getaddrinfo` fails closed rather than punching a DNS-shaped
+    // hole through the denied outbound posture. Open native egress keeps
+    // the lookup because ordinary resolution is part of that posture.
+    if !proxied && !policy.network.outbound.deny_all_others {
         emit_rule(
             &mut p,
             &mut grants,

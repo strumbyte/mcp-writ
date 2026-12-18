@@ -649,13 +649,14 @@ impl AppleContainerEngine {
         cmd.args(["start", "-a", "-i", unit]);
         cmd.stdin(std::process::Stdio::piped());
         cmd.stdout(std::process::Stdio::piped());
-        // stderr inherits — the CLI's progress/diagnostic lines stay
-        // visible and a piped-but-undrained stderr cannot deadlock the
-        // session. The attached workload stderr is multiplexed by the
-        // CLI's own stdio protocol, not this process-level stream.
-        cmd.stderr(std::process::Stdio::inherit())
-            .kill_on_drop(true);
-        Ok(cmd.spawn()?)
+        // stderr is relayed through the terminal sanitizer — the CLI's
+        // progress/diagnostic lines stay visible, a piped stderr cannot
+        // deadlock the session, and image-controlled text cannot inject
+        // terminal controls. The attached workload stderr is multiplexed
+        // by the CLI's own stdio protocol, not this process-level stream.
+        cmd.kill_on_drop(true);
+        crate::container::engine::spawn_with_terminal_safe_stderr(&mut cmd)
+            .map_err(EngineError::from)
     }
 }
 
@@ -810,11 +811,12 @@ impl ContainerEngine for AppleContainerEngine {
                 cmd.stdin(std::process::Stdio::piped());
             }
             cmd.stdout(std::process::Stdio::piped());
-            // stderr inherits — the CLI's progress/diagnostic lines stay
-            // visible and a piped-but-undrained stderr cannot deadlock
-            // the guest.
-            cmd.stderr(std::process::Stdio::inherit());
-            Ok(cmd.spawn()?)
+            // stderr is relayed through the terminal sanitizer — the
+            // CLI's progress/diagnostic lines stay visible without giving
+            // image-controlled text a terminal-control channel, and the
+            // drained pipe cannot deadlock the guest.
+            crate::container::engine::spawn_with_terminal_safe_stderr(&mut cmd)
+                .map_err(EngineError::from)
         })
     }
 

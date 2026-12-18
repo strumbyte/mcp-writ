@@ -27,15 +27,15 @@ pub use file_io::{
     read_file_bounded, read_no_follow_bounded, read_no_follow_bounded_in, read_no_follow_prefix,
     read_prefix_follow_links, read_text_bounded, read_text_bounded_follow_links,
     read_text_bounded_follow_links_expecting, read_text_bounded_follow_links_resolved,
-    write_file_atomic,
+    read_trusted_source_no_follow_bounded, write_file_atomic,
 };
 #[cfg(target_os = "linux")]
 pub(crate) use pinned::path_on_fuse_fs;
 pub use pinned::{
     FileIdentity, PinnedDir, dir_shared_writable, file_identity, launcher_uid, open_dir_pinned,
     open_file_pinned, permit_replaceable_path, register_share_root, replaceable_paths_permitted,
-    require_parent_write_restricted, require_trusted_source_file, require_unreplaceable_ancestry,
-    running_as_root,
+    require_parent_write_restricted, require_trusted_open_source_file, require_trusted_source_file,
+    require_unreplaceable_ancestry, running_as_root,
 };
 #[cfg(windows)]
 #[doc(hidden)]

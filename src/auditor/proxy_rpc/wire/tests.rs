@@ -283,6 +283,40 @@ fn elicit_complete(id: &str) -> ExtractedNotification {
     }
 }
 
+/// The initialize capabilities admitted with the request move through
+/// the tracked entry into session state; neither the extraction nor the
+/// response object keeps a second copy after commit.
+#[test]
+fn initialize_response_transfers_capability_vectors() {
+    let mut wire = WireState::new();
+    let mut ext = ExtractedRequest {
+        initialize_client_capabilities: vec!["roots".to_string(), "roots.listChanged".to_string()],
+        ..ExtractedRequest::default()
+    };
+    let tracked = TrackedRequest::take_extracted("initialize", V25, true, false, &mut ext);
+    wire.register(C2S, num(1), tracked).unwrap();
+    wire.mark_dispatched(C2S, &num(1));
+
+    let mut entry = wire.take(C2S, &num(1)).unwrap();
+    let mut response = ExtractedResponse {
+        has_result: true,
+        initialize_server_capabilities: vec!["tools".to_string(), "tools.listChanged".to_string()],
+        ..ExtractedResponse::default()
+    };
+    wire.on_response_forwarded(S2C, &mut entry, &mut response, true);
+
+    assert_eq!(
+        wire.client_capabilities,
+        ["roots".to_string(), "roots.listChanged".to_string()]
+    );
+    assert_eq!(
+        wire.server_capabilities,
+        ["tools".to_string(), "tools.listChanged".to_string()]
+    );
+    assert!(entry.initialize_client_capabilities.is_empty());
+    assert!(response.initialize_server_capabilities.is_empty());
+}
+
 /// A forwarded URL-mode `elicitation/create` registers its
 /// `elicitationId`; the client's answer only acknowledges consent —
 /// completion is the `notifications/elicitation/complete` that names
@@ -297,16 +331,12 @@ fn elicitation_id_lifecycle() {
 
     // The client's accept/decline/cancel answer does not complete the
     // out-of-band flow — the pending id stays.
-    let entry = wire.take(S2C, &num(1)).unwrap();
-    wire.on_response_forwarded(
-        C2S,
-        &entry,
-        &ExtractedResponse {
-            has_result: true,
-            ..Default::default()
-        },
-        true,
-    );
+    let mut entry = wire.take(S2C, &num(1)).unwrap();
+    let mut response = ExtractedResponse {
+        has_result: true,
+        ..Default::default()
+    };
+    wire.on_response_forwarded(C2S, &mut entry, &mut response, true);
     assert_eq!(wire.pending_elicitations, ["el-1".to_string()]);
 
     // An unmatched id leaves the pending set alone; the matching one
@@ -376,16 +406,13 @@ fn elicitation_forward_rollback() {
 #[test]
 fn elicitation_ids_from_required_error() {
     let mut wire = WireState::new();
-    wire.on_response_forwarded(
-        S2C,
-        &req("tools/call"),
-        &ExtractedResponse {
-            is_error: true,
-            elicitation_ids: vec!["el-a".to_string(), "el-b".to_string()],
-            ..Default::default()
-        },
-        false,
-    );
+    let mut entry = req("tools/call");
+    let mut response = ExtractedResponse {
+        is_error: true,
+        elicitation_ids: vec!["el-a".to_string(), "el-b".to_string()],
+        ..Default::default()
+    };
+    wire.on_response_forwarded(S2C, &mut entry, &mut response, false);
     assert_eq!(
         wire.pending_elicitations,
         ["el-a".to_string(), "el-b".to_string()]

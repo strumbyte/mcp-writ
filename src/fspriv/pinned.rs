@@ -1120,6 +1120,123 @@ pub fn require_trusted_source_file(path: &Path) -> io::Result<()> {
     ))
 }
 
+/// Handle-bound counterpart of [`require_trusted_source_file`]: prove
+/// the object an already-open `file` names is a trusted installation
+/// source. The leaf ownership, mode, and DACL/ACL facts come off the
+/// open handle itself and the ancestry walk covers the handle's *real*
+/// path, so the proof authenticates exactly the object the caller's
+/// bytes stream from — a spelling raced or retargeted after the open
+/// cannot substitute a different artifact for validation to bless, and
+/// no use-time re-traversal exists for a mid-chain swap to confuse.
+/// Because nothing re-traverses the spelled path, its own chain needs
+/// no inspection: how the object was reached does not change what its
+/// bytes are. `display_path` is the operator-visible spelling used in
+/// diagnostics and the replaceable-path exemption lookup.
+#[cfg(unix)]
+pub fn require_trusted_open_source_file(file: &fs::File, display_path: &Path) -> io::Result<()> {
+    if replaceable_permitted_for(display_path) {
+        return Ok(());
+    }
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("'{}' is not a regular file", display_path.display()),
+        ));
+    }
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != 0 && meta.uid() != euid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing '{}': owned by foreign uid {} — that principal \
+                 can rewrite it between verification and use",
+                display_path.display(),
+                meta.uid()
+            ),
+        ));
+    }
+    if meta.mode() & 0o022 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing '{}': group/world-writable — another principal \
+                 can rewrite it between verification and use (set \
+                 MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1 to accept)",
+                display_path.display()
+            ),
+        ));
+    }
+    let real = super::handle::real_path_of(file)?;
+    #[cfg(target_os = "macos")]
+    if super::macacl::path_acl_grants_untrusted_write(&real)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing '{}': its ACL grants write or control access to an untrusted \
+                 principal — another session could rewrite it between verification and use \
+                 (set MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1 to accept)",
+                display_path.display()
+            ),
+        ));
+    }
+    require_parent_write_restricted(&real)?;
+    Ok(())
+}
+
+/// Windows counterpart of the Unix [`require_trusted_open_source_file`]:
+/// owner and DACL facts come off the open handle, and the reparse-free,
+/// replace-restricted ancestry proof covers the handle's real path, so
+/// the artifact validated is the artifact opened.
+#[cfg(windows)]
+pub fn require_trusted_open_source_file(file: &fs::File, display_path: &Path) -> io::Result<()> {
+    if replaceable_permitted_for(display_path) {
+        return Ok(());
+    }
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("'{}' is not a regular file", display_path.display()),
+        ));
+    }
+    if !super::winsec::handle_owner_is_trusted(file, true)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing '{}': owned by an untrusted principal",
+                display_path.display()
+            ),
+        ));
+    }
+    if super::winsec::handle_dacl_grants_file_write(file, true)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing '{}': its DACL grants write access to an untrusted \
+                 principal — another session could rewrite it between \
+                 verification and use (set MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1 \
+                 to accept)",
+                display_path.display()
+            ),
+        ));
+    }
+    let real = super::handle::real_path_of(file)?;
+    super::winsec::require_no_reparse_ancestors(&real)?;
+    require_parent_write_restricted(&real)?;
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn require_trusted_open_source_file(file: &fs::File, display_path: &Path) -> io::Result<()> {
+    let _ = (file, display_path);
+    Err(io::Error::other(
+        "source-file trust cannot be verified on this OS",
+    ))
+}
+
 /// True when `dir` grants write access to a principal other than its
 /// owner — group/other permission bits on Unix (plus extended-ACL write
 /// or control grants on macOS), a broad-trustee DACL allow on Windows.

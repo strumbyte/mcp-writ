@@ -331,8 +331,7 @@ impl ContainerEngine for WslcEngine {
                 cmd.stdin(std::process::Stdio::piped());
             }
             cmd.stdout(std::process::Stdio::piped());
-            cmd.stderr(std::process::Stdio::inherit());
-            Ok(cmd.spawn()?)
+            super::spawn_with_terminal_safe_stderr(&mut cmd).map_err(EngineError::from)
         })
     }
 

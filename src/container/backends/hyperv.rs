@@ -173,9 +173,9 @@ async fn launch_owned(
         cmd.args(["start", "--attach", "--interactive", &id])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
             .kill_on_drop(true);
-        Ok(cmd.spawn()?)
+        crate::container::engine::spawn_with_terminal_safe_stderr(&mut cmd)
+            .map_err(BackendError::from)
     })();
     let child = match start {
         Ok(child) => child,

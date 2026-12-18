@@ -1846,6 +1846,176 @@ fn scoped_exemption_covers_only_the_registered_path() {
     let _ = fs::remove_dir_all(&root);
 }
 
+// -- handle-bound trusted-source reads -------------------------------------
+
+/// The handle-bound read authenticates the opened object: an unchanged
+/// trusted installation — a regular file in a write-restricted private
+/// tree — passes, and the retained bytes are the file's own.
+#[cfg(unix)]
+#[test]
+fn trusted_open_source_accepts_unchanged_installation() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = create_private_tempdir("open-trusted").unwrap();
+    let real = root.join("runner");
+    fs::write(&real, b"genuine-bytes").unwrap();
+    // Pin the leaf's mode so the no-group/other-write contract does
+    // not depend on the process umask.
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let bytes = read_trusted_source_no_follow_bounded(&real, 4096)
+        .expect("a write-restricted owner file is a trusted source")
+        .expect("a regular file is not a link");
+    assert_eq!(bytes, b"genuine-bytes");
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A group/world-writable leaf fails the leaf check read off the open
+/// handle, exactly as the path-based gate refuses it.
+#[cfg(unix)]
+#[test]
+fn trusted_open_source_rejects_writable_leaf() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = create_private_tempdir("open-writable").unwrap();
+    let leaf = root.join("runner");
+    fs::write(&leaf, b"bytes").unwrap();
+    fs::set_permissions(&leaf, fs::Permissions::from_mode(0o666)).unwrap();
+
+    assert!(
+        read_trusted_source_no_follow_bounded(&leaf, 4096).is_err(),
+        "a group/world-writable artifact must be refused"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Validation follows the *opened object*, not the spelling's
+/// appearance: a spelling that traverses only private directories
+/// still fails when the object it reaches lives under a
+/// shared-writable ancestor — the ancestry walk covers the opened
+/// object's real chain.
+#[cfg(unix)]
+#[test]
+fn trusted_open_source_validates_the_opened_object() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = create_private_tempdir("open-object").unwrap();
+    let shared = root.join("shared");
+    fs::create_dir(&shared).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+    let target = shared.join("runner");
+    fs::write(&target, b"bytes").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+    let linkdir = root.join("clean-looking-linkdir");
+    std::os::unix::fs::symlink(&shared, &linkdir).unwrap();
+
+    assert!(
+        read_trusted_source_no_follow_bounded(&linkdir.join("runner"), 4096).is_err(),
+        "an object under a shared-writable ancestor must be refused \
+         however clean the spelling looks"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// The complement of the object-binding semantics: because nothing
+/// re-traverses the spelling, a symlinked directory inside a
+/// *shared-writable* directory cannot confuse validation either — the
+/// proof covers the opened object, and the bytes returned are that
+/// object's. A target that is itself fully trusted passes however the
+/// path was spelled.
+#[cfg(unix)]
+#[test]
+fn trusted_open_source_binds_object_not_spelling() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = create_private_tempdir("open-binding").unwrap();
+    let real_dir = root.join("real");
+    fs::create_dir(&real_dir).unwrap();
+    fs::set_permissions(&real_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let real = real_dir.join("runner");
+    fs::write(&real, b"genuine-bytes").unwrap();
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+    let shared = root.join("shared");
+    fs::create_dir(&shared).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+    let linkdir = shared.join("linkdir");
+    std::os::unix::fs::symlink(&real_dir, &linkdir).unwrap();
+
+    let bytes = read_trusted_source_no_follow_bounded(&linkdir.join("runner"), 4096)
+        .expect("the opened object is trusted — the spelling chain is never re-traversed")
+        .expect("the target is a regular file");
+    assert_eq!(bytes, b"genuine-bytes");
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A final-component link is never opened through: the read reports
+/// the entry as a non-regular object rather than validating either
+/// side of it.
+#[cfg(unix)]
+#[test]
+fn trusted_open_source_leaf_link_is_not_opened() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = create_private_tempdir("open-leaflink").unwrap();
+    let real = root.join("real-runner");
+    fs::write(&real, b"bytes").unwrap();
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+    let link = root.join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+
+    // `link` *is* the final component here — never followed.
+    assert!(
+        read_trusted_source_no_follow_bounded(&link, 4096)
+            .expect("the open itself succeeds")
+            .is_none(),
+        "a final-component link must report as a non-regular entry"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// The byte budget is enforced after validation: an over-limit trusted
+/// file is a hard error, never a silent truncation.
+#[cfg(unix)]
+#[test]
+fn trusted_open_source_enforces_the_byte_limit() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = create_private_tempdir("open-limit").unwrap();
+    let real = root.join("runner");
+    fs::write(&real, vec![b'x'; 64]).unwrap();
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o644)).unwrap();
+
+    assert!(
+        read_trusted_source_no_follow_bounded(&real, 16).is_err(),
+        "an over-limit artifact must be refused"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Windows counterpart of the broad-ancestor refusal for the
+/// handle-bound read: the leaf DACL is owner/SYSTEM-only, so the
+/// refusal can only come from the real-path ancestry walk — proof the
+/// walk covers the opened object's true location. The owner/SYSTEM
+/// parent then passes and yields the file's bytes.
+#[cfg(windows)]
+#[test]
+fn windows_trusted_open_source_follows_dacl_ancestry() {
+    let Some(root) = crate::testutil::restricted_tempdir() else {
+        crate::testutil::skip_unless_required("no write-restricted root for DACL fixture");
+        return;
+    };
+    let shared = root.path().join("shared");
+    fs::create_dir(&shared).unwrap();
+    crate::testutil::set_dacl_from_sddl(&shared, "D:P(A;;FA;;;WD)");
+    let leaf = shared.join("runner.exe");
+    fs::write(&leaf, b"genuine-bytes").unwrap();
+    crate::testutil::set_dacl_from_sddl(&leaf, "D:P(A;;FA;;;OW)(A;;FA;;;SY)");
+
+    assert!(
+        read_trusted_source_no_follow_bounded(&leaf, 4096).is_err(),
+        "an artifact under a broadly replaceable ancestor must be refused"
+    );
+    crate::testutil::set_dacl_from_sddl(&shared, "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)");
+    let bytes = read_trusted_source_no_follow_bounded(&leaf, 4096)
+        .expect("the same artifact under an owner/SYSTEM-only parent must pass")
+        .expect("a regular file is not a link");
+    assert_eq!(bytes, b"genuine-bytes");
+}
+
 /// The replacement-chain walk validates objects that exist: a missing
 /// component must surface as `NotFound`, never as a skipped check. The
 /// leaf itself is the discriminating case — before the propagation fix

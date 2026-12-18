@@ -8,7 +8,6 @@ pub(crate) struct RequestForwardUndo {
     direction: MessageDirection,
     id: RpcId,
     version: Option<SupportedProtocolVersion>,
-    pending_init_capabilities: Option<Vec<String>>,
     /// `elicitationId` this forward newly registered — rollback removes
     /// exactly it, leaving ids other forwards added alone.
     elicitation_inserted: Option<String>,
@@ -26,9 +25,6 @@ pub(crate) struct WireState {
     version: Option<SupportedProtocolVersion>,
     /// 2025-11-25 lifecycle stage.
     init: InitStage,
-    /// Client capabilities of an in-flight `initialize` request, committed
-    /// when its response forwards.
-    pending_init_capabilities: Option<Vec<String>>,
     client_capabilities: Vec<String>,
     server_capabilities: Vec<String>,
     /// Active `resources/subscribe` URIs (2025).
@@ -89,6 +85,7 @@ impl WireState {
         n += entry
             .client_capabilities
             .iter()
+            .chain(entry.initialize_client_capabilities.iter())
             .map(|name| name.len())
             .sum::<usize>();
         if let Some(uri) = &entry.uri {
@@ -130,6 +127,7 @@ impl WireState {
             || entry
                 .client_capabilities
                 .iter()
+                .chain(entry.initialize_client_capabilities.iter())
                 .any(|v| v.len() > MAX_RETAINED_VALUE_BYTES)
             || entry.subscription.as_ref().is_some_and(|sub| {
                 sub.acked_uris
@@ -563,15 +561,11 @@ impl WireState {
             direction,
             id: id.clone(),
             version: self.version,
-            pending_init_capabilities: self.pending_init_capabilities.clone(),
             elicitation_inserted: None,
         };
         if direction == C2S {
             if self.version.is_none() {
                 self.version = Some(version);
-            }
-            if method == "initialize" {
-                self.set_pending_init(Some(ext.initialize_client_capabilities.clone()));
             }
         } else if method == "elicitation/create"
             && let Some(el_id) = &ext.elicitation_id
@@ -587,27 +581,9 @@ impl WireState {
     pub(crate) fn rollback_forwarded_request(&mut self, undo: RequestForwardUndo) {
         self.unregister(undo.direction, &undo.id);
         self.version = undo.version;
-        self.set_pending_init(undo.pending_init_capabilities);
         if let Some(el_id) = undo.elicitation_inserted {
             self.drop_elicitation(&el_id);
         }
-    }
-
-    /// Replace `pending_init_capabilities` under the byte ledger —
-    /// oversized names are dropped (never retained) and a full ledger
-    /// leaves the slot empty so dependent checks fail closed.
-    fn set_pending_init(&mut self, caps: Option<Vec<String>>) {
-        if let Some(old) = &self.pending_init_capabilities {
-            self.refund_bytes(old.iter().map(|name| name.len()).sum());
-        }
-        let caps = caps.map(bounded_names);
-        if let Some(new) = &caps
-            && !self.charge_bytes(new.iter().map(|name| name.len()).sum())
-        {
-            self.pending_init_capabilities = Some(Vec::new());
-            return;
-        }
-        self.pending_init_capabilities = caps;
     }
 
     /// Remove `el_id` from `pending_elicitations`, refunding its bytes.
@@ -739,8 +715,8 @@ impl WireState {
     pub(crate) fn on_response_forwarded(
         &mut self,
         response_direction: MessageDirection,
-        entry: &TrackedRequest,
-        ext: &ExtractedResponse,
+        entry: &mut TrackedRequest,
+        ext: &mut ExtractedResponse,
         is_result: bool,
     ) {
         if response_direction == C2S {
@@ -757,13 +733,18 @@ impl WireState {
         }
         match entry.method.as_str() {
             "initialize" => {
-                // Client caps were charged when `pending_init_capabilities`
-                // was set — the move transfers ownership without a new
-                // charge; a re-initialize refunds the displaced list.
+                // The tracked entry is already owned here. Move both
+                // capability vectors into session state and charge their
+                // new home under the ledger — the request entry itself
+                // was refunded when the response consumed it.
+                let client =
+                    bounded_names(std::mem::take(&mut entry.initialize_client_capabilities));
                 self.refund_bytes(self.client_capabilities.iter().map(|name| name.len()).sum());
-                self.client_capabilities =
-                    self.pending_init_capabilities.take().unwrap_or_default();
-                let server = bounded_names(ext.initialize_server_capabilities.clone());
+                self.client_capabilities = Vec::new();
+                if self.charge_bytes(client.iter().map(|name| name.len()).sum()) {
+                    self.client_capabilities = client;
+                }
+                let server = bounded_names(std::mem::take(&mut ext.initialize_server_capabilities));
                 self.refund_bytes(self.server_capabilities.iter().map(|name| name.len()).sum());
                 self.server_capabilities = Vec::new();
                 if self.charge_bytes(server.iter().map(|name| name.len()).sum()) {

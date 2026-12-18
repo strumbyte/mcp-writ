@@ -241,7 +241,6 @@ pub fn safe_copy_dir(
 
 /// The recursive body of [`safe_copy_dir`]: copies single-linked files
 /// inline and escrows multiply-linked ones for the post-walk accounting.
-#[expect(clippy::too_many_arguments)]
 fn copy_dir_level(
     src_dir: &Path,
     dst_dir: &Path,

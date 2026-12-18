@@ -280,7 +280,9 @@ pub fn jsonrpc_line(line: &str) -> JsonrpcSummary {
             .ok()
             .and_then(|m| m.optional())
         {
-            s.capability_names += fields::capability_names(caps).len();
+            s.capability_names += fields::capability_names(caps)
+                .map(|names| names.len())
+                .unwrap_or(0);
         }
     }
     s.initialize_shape_complete = fields::initialize_shape(params).complete();

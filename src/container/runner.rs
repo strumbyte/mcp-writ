@@ -775,21 +775,47 @@ async fn run_image_inner(
         )
     };
     let host_runner = match &options.runner_binary {
-        Some(path) => Some(
-            resolve_checked(Some(path.as_path())).map_err(|e| format!("--runner-binary: {e}"))?,
-        ),
+        Some(path) => resolve_checked(Some(path.as_path()))
+            .map(Some)
+            .map_err(|e| format!("--runner-binary: {e}")),
         None => {
             // An explicitly set MCP_SECURE_RUNNER_PATH is asserted
             // config — a bad value is an error, not a silent fall
-            // back to the untrusted embedded runner.
+            // back to the untrusted embedded runner. Likewise, only the
+            // absence of an auto-discovered file may fall back: a file
+            // that exists but fails format, provenance, or digest
+            // validation must fail closed rather than be skipped.
             let env_set = std::env::var_os("MCP_SECURE_RUNNER_PATH").is_some_and(|v| !v.is_empty());
-            match resolve_checked(None) {
-                Ok(pair) => Some(pair),
-                Err(e) if env_set => {
-                    return Err(format!("MCP_SECURE_RUNNER_PATH: {e}").into());
+            crate::container::common::resolve_runner_checked_if_present(
+                None,
+                layout,
+                &rec.target.workload_arch,
+            )
+            .map_err(|e| {
+                if env_set {
+                    format!("MCP_SECURE_RUNNER_PATH: {e}")
+                } else {
+                    format!("auto-discovered mcp-secure-runner is unusable: {e}")
                 }
-                Err(_) => None,
-            }
+            })
+        }
+    };
+    let host_runner = match host_runner {
+        Ok(runner) => runner,
+        Err(detail) => {
+            // Every runner-resolution failure branch — explicit path,
+            // environment override, or the auto-discovery digest/format/
+            // provenance checks — records `launch.runner` as failed
+            // before returning, mirroring the verified observation a
+            // successful selection emits below.
+            rec.observe(
+                "launch.runner",
+                ControlState::Failed,
+                ObservationBasis::MechanismResult,
+                ControlPhase::Build,
+                Some(detail.clone()),
+            );
+            return Err(detail.into());
         }
     };
     let (mounted_runner, runner_caps) = match host_runner {

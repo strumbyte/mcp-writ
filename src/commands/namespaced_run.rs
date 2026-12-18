@@ -252,6 +252,49 @@ mod imp {
                 std::process::exit(1);
             }
         }
+        match crate::container::runner_resolve::enforcement_artifact_write_conflict(
+            &launch_write_grants,
+        ) {
+            Ok(Some(conflict)) => {
+                let detail = format!("refusing launch: {conflict}");
+                eprintln!("Error: {detail}");
+                write_report(
+                    "failed",
+                    Some(&detail),
+                    Some(&policy),
+                    policy_context.as_ref(),
+                );
+                lifecycle::prelaunch_abort(
+                    args.audit_log.as_deref(),
+                    &session_audit,
+                    None,
+                    &detail,
+                )
+                .await;
+                std::process::exit(1);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                let detail = format!(
+                    "refusing launch: cannot prove enforcement artifacts disjoint from write grants: {e}"
+                );
+                eprintln!("Error: {detail}");
+                write_report(
+                    "failed",
+                    Some(&detail),
+                    Some(&policy),
+                    policy_context.as_ref(),
+                );
+                lifecycle::prelaunch_abort(
+                    args.audit_log.as_deref(),
+                    &session_audit,
+                    None,
+                    &detail,
+                )
+                .await;
+                std::process::exit(1);
+            }
+        }
         if let Some(ref report) = args.report
             && let Some(conflict) =
                 crate::audit_log::report_write_conflict(launch_write_grants.iter().cloned(), report)

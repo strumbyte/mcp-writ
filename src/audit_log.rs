@@ -17,8 +17,8 @@ pub use event::{
 };
 pub use event::{MAX_AUDIT_FIELD_BYTES, bound_audit_field, encode_audit_field_value};
 pub use sink_guard::{
-    audit_sink_write_conflict, policy_source_write_conflict, report_write_conflict,
-    snapshot_write_conflict,
+    audit_sink_write_conflict, enforcement_artifact_write_conflict, policy_source_write_conflict,
+    report_write_conflict, runner_tree_write_conflict, snapshot_write_conflict,
 };
 use writer::{
     FileSink, FileWriterSpawn, SinkAnchor, TokioClock, WriterCore, spawn_file_writer,

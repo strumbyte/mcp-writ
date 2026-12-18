@@ -308,6 +308,9 @@ fn meta_check(meta: Option<&RequestMeta>) -> Result<(), DenyReason> {
     if meta.malformed {
         return Err(DenyReason::MetaMalformed);
     }
+    if meta.client_capabilities_error.is_some() {
+        return Err(DenyReason::Shape);
+    }
     match meta.protocol_version.as_deref() {
         Some(crate::protocol::MCP_VERSION_2026_07_28) => {}
         _ => return Err(DenyReason::MetaVersion),
@@ -369,8 +372,12 @@ fn decide_request(rules: &RuleMap, m: &RequestMessage<'_>, facts: &SessionFacts<
 
     match behavior {
         RequestBehavior::Initialize => {
+            let overrun = m
+                .params
+                .map(|p| p.initialize_capabilities_overrun)
+                .unwrap_or(false);
             let complete = m.params.map(|p| p.initialize.complete()).unwrap_or(false);
-            if complete {
+            if complete && !overrun {
                 McpVerdict::Allow(AllowReason::ProtocolPass)
             } else {
                 McpVerdict::Deny(DenyReason::Shape)
@@ -738,6 +745,13 @@ fn decide_response(_rules: &RuleMap, m: &ResponseMessage<'_>) -> McpVerdict {
     // resolve with one.
     if m.is_error {
         return McpVerdict::Allow(AllowReason::ProtocolPass);
+    }
+
+    // A capability object that overran expansion never negotiates a
+    // truncated subset: the initialize result is malformed for
+    // authorization purposes even when its outer JSON-RPC shape is valid.
+    if m.initialize_capabilities_overrun {
+        return McpVerdict::Deny(DenyReason::Shape);
     }
 
     match m.version {

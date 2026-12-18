@@ -40,6 +40,7 @@ fn meta26() -> RequestMeta {
         protocol_version: Some(MCP_VERSION_2026_07_28.to_string()),
         client_capabilities_shape: SchemaField::Valid,
         client_capabilities: Vec::new(),
+        client_capabilities_error: None,
         log_level: None,
         subscription_id: None,
     }
@@ -101,6 +102,7 @@ fn resp<'a>(
         ttl_ms: SchemaField::Absent,
         cache_scope: SchemaField::Absent,
         input_requests: false,
+        initialize_capabilities_overrun: false,
         answered: Some(AnsweredFacts {
             request_direction: match d {
                 C2S => S2C,
@@ -272,6 +274,18 @@ fn v26_meta_is_mandatory() {
         r.decide(&req(V26, C2S, "tools/list", Some(&meta), Some(&params)), &f),
         McpVerdict::Deny(DenyReason::MetaMalformed)
     );
+    // A structurally valid capability object that overran flattening is
+    // fail-closed shape, never a truncated capability declaration.
+    let meta = RequestMeta {
+        client_capabilities_error: Some(
+            crate::protocol::fields::CapabilityBudgetError::TooManyNames,
+        ),
+        ..meta26()
+    };
+    assert_eq!(
+        r.decide(&req(V26, C2S, "tools/list", Some(&meta), Some(&params)), &f),
+        McpVerdict::Deny(DenyReason::Shape)
+    );
 }
 
 #[test]
@@ -432,6 +446,25 @@ fn v25_init_ordering() {
     // Malformed initialize params.
     assert_eq!(
         r.decide(&req(V25, C2S, "initialize", None, Some(&params)), &f),
+        McpVerdict::Deny(DenyReason::Shape)
+    );
+
+    // A syntactically complete capability object that overran flattening
+    // is likewise malformed for authorization — never a truncated allow.
+    let overrun_params = RequestParams {
+        initialize: InitializeShape {
+            has_protocol_version: true,
+            has_capabilities: true,
+            has_client_info: true,
+        },
+        initialize_capabilities_overrun: true,
+        ..RequestParams::default()
+    };
+    assert_eq!(
+        r.decide(
+            &req(V25, C2S, "initialize", None, Some(&overrun_params)),
+            &f
+        ),
         McpVerdict::Deny(DenyReason::Shape)
     );
 
@@ -1169,6 +1202,14 @@ fn responses() {
     assert_eq!(
         r.decide(&TrafficMessage::Response(resp(V25, S2C, "tools/call")), &f),
         A_PROTOCOL
+    );
+    // An initialize result whose capabilities overran flattening never
+    // negotiates a truncated subset.
+    let mut m = resp(V25, S2C, "initialize");
+    m.initialize_capabilities_overrun = true;
+    assert_eq!(
+        r.decide(&TrafficMessage::Response(m), &f),
+        McpVerdict::Deny(DenyReason::Shape)
     );
     let mut m = resp(V25, S2C, "tools/call");
     m.result_type = Some("complete");

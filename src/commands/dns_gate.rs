@@ -130,6 +130,27 @@ pub async fn run_dns_gate(args: DnsGateArgs) -> ! {
             std::process::exit(1);
         }
     }
+    match crate::container::runner_resolve::enforcement_artifact_write_conflict(
+        &launch_write_grants,
+    ) {
+        Ok(Some(conflict)) => {
+            let detail = format!("refusing launch: {conflict}");
+            eprintln!("Error: {detail}");
+            lifecycle::prelaunch_abort(args.audit_log.as_deref(), &session_audit, None, &detail)
+                .await;
+            std::process::exit(1);
+        }
+        Ok(None) => {}
+        Err(e) => {
+            let detail = format!(
+                "refusing launch: cannot prove enforcement artifacts disjoint from write grants: {e}"
+            );
+            eprintln!("Error: {detail}");
+            lifecycle::prelaunch_abort(args.audit_log.as_deref(), &session_audit, None, &detail)
+                .await;
+            std::process::exit(1);
+        }
+    }
 
     let trace_level = if args.verbose > 0 {
         match args.verbose {

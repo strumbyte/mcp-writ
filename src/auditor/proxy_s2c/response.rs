@@ -39,7 +39,7 @@ pub(super) async fn s2c_response<W>(
 where
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let ext = proxy_rpc::extract_response(value);
+    let mut ext = proxy_rpc::extract_response(value);
     let mut wire = shared.wire.lock().await;
     let mut answered = wire.answered(S2C, id);
     // A response can race its own request's dispatch: registration
@@ -201,6 +201,11 @@ where
     match deny_reason {
         None => {
             let is_result = ext.has_result && !ext.is_error;
+            let initialize_result_advertises_tools = is_result
+                && ext
+                    .initialize_server_capabilities
+                    .iter()
+                    .any(|cap| cap == "tools");
             // A `subscriptions/listen` entry outlives its *result*
             // response — the subscription keeps resolving under the same
             // id. An error response means the subscription never started.
@@ -211,15 +216,15 @@ where
             // probe resolved — a stale frame the policy happens to
             // allow must not retire a same-id replacement (or an
             // already-answered subscription) sitting under the id.
-            let entry = if answered.is_none() {
+            let mut entry = if answered.is_none() {
                 None
             } else if is_listen && is_result {
                 wire.mark_responded(C2S, id)
             } else {
                 wire.take(C2S, id)
             };
-            if let Some(ref e) = entry {
-                wire.on_response_forwarded(S2C, e, &ext, is_result);
+            if let Some(e) = entry.as_mut() {
+                wire.on_response_forwarded(S2C, e, &mut ext, is_result);
             }
             let method_label = answered
                 .as_ref()
@@ -311,12 +316,8 @@ where
                     // `tools` capability: a server without one has no
                     // list to verify and its error would abort the
                     // session over a listing nobody needed.
-                    if is_result
+                    if initialize_result_advertises_tools
                         && entry.as_ref().is_some_and(|e| e.method == "initialize")
-                        && ext
-                            .initialize_server_capabilities
-                            .iter()
-                            .any(|cap| cap == "tools")
                         && proxy_state::list_verification_required(&shared.policy, shared.fail_on)
                         && shared.list_generation.load(Ordering::SeqCst) == 0
                         && st.idle()
