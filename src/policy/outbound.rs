@@ -201,6 +201,16 @@ pub struct OutboundPolicy {
     /// equivalent rule set for policies built without parsing, so
     /// consumers always read through the accessor.
     pub egress_rules: Vec<EgressRule>,
+    /// Trusted site-specific NAT64 prefixes (`nat64` children of
+    /// `defaults.network`), canonicalized as RFC 6052 `addr/prefix`
+    /// strings. These are deployment routing facts, not allow rules: a
+    /// spelling under one canonicalizes to its embedded IPv4 endpoint
+    /// before denies, protected-endpoint classification, grant minting,
+    /// and grant lookup. The well-known `64:ff9b::/96` prefix is always
+    /// recognized by proxy-dial and protected-endpoint classification;
+    /// declaring it additionally makes syscall/packet paths treat it as
+    /// routed translation space.
+    pub nat64_prefixes: Vec<String>,
 }
 
 impl Default for OutboundPolicy {
@@ -214,11 +224,19 @@ impl Default for OutboundPolicy {
             denied_cidrs: Vec::new(),
             deny_all_others: true,
             egress_rules: Vec::new(),
+            nat64_prefixes: Vec::new(),
         }
     }
 }
 
 impl OutboundPolicy {
+    /// The configured trusted NAT64 prefixes in validated form. The KDL
+    /// parser and document validator reject bad spellings; this remains
+    /// fallible because a policy can also be assembled programmatically.
+    pub(crate) fn trusted_nat64_prefixes(&self) -> Result<Vec<host::Nat64Prefix>, String> {
+        host::parse_nat64_prefixes(&self.nat64_prefixes)
+    }
+
     /// The effective IP-layer allow set in canonical `addr/prefix`
     /// form: declared `allowed_cidrs` plus a host route (`/32` or
     /// `/128`) for every `allowed` entry that is an IP literal —

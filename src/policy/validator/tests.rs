@@ -48,6 +48,23 @@ fn test_version_four_rejected() {
     assert!(err.to_string().contains("unsupported policy version 4"));
 }
 
+#[test]
+fn test_nat64_prefix_validation_and_version_gate() {
+    let mut policy = default_policy();
+    policy.version = 3;
+    policy.network.outbound.nat64_prefixes = vec!["64:ff9c::/96".to_string()];
+    validate_policy(&policy).expect("v3 accepts a valid NAT64 prefix");
+
+    policy.network.outbound.nat64_prefixes = vec!["64:ff9c::/95".to_string()];
+    let err = validate_policy(&policy).unwrap_err().to_string();
+    assert!(err.contains("invalid 'nat64' prefix"), "got: {err}");
+
+    policy.network.outbound.nat64_prefixes = vec!["64:ff9c::/96".to_string()];
+    policy.version = 2;
+    let err = validate_policy(&policy).unwrap_err().to_string();
+    assert!(err.contains("requires 'policy version=3'"), "got: {err}");
+}
+
 // --- required fields ---
 
 #[test]

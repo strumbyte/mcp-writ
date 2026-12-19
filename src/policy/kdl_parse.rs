@@ -301,7 +301,7 @@ fn parse_defaults(doc: &KdlDocument, version: u32) -> Result<Defaults, PolicyErr
     let network = if let Some(n) = unique_child(children, "network", "'defaults'")? {
         network_replace = parse_replace_flag(n, "defaults.network", version)?;
         if let Some(c) = n.children() {
-            parse_network_rules(c)?
+            parse_network_rules(c, version)?
         } else {
             NetworkPolicy::default()
         }

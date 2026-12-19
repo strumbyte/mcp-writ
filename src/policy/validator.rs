@@ -85,6 +85,7 @@ fn validate_policy_inner(
         validate_psec_expressibility(policy, target)?;
     }
     validate_per_tool_syscalls(policy)?;
+    validate_nat64_prefixes(policy)?;
     validate_v3_declarations(policy)?;
     validate_per_tool_environment(policy)?;
     validate_environment_names(policy)?;
@@ -543,6 +544,21 @@ fn validate_per_tool_syscalls(policy: &Policy) -> Result<(), PolicyError> {
     Ok(())
 }
 
+/// Trusted NAT64 prefixes are security-sensitive routing facts: a bad
+/// spelling must never degrade to "no translation configured". The KDL
+/// parser validates the same grammar; this guards policies assembled
+/// programmatically or materialized through a merge.
+fn validate_nat64_prefixes(policy: &Policy) -> Result<(), PolicyError> {
+    policy
+        .network
+        .outbound
+        .trusted_nat64_prefixes()
+        .map_err(|e| {
+            PolicyError::Validation(format!("invalid 'nat64' prefix in defaults.network: {e}"))
+        })?;
+    Ok(())
+}
+
 /// `policy version=3` declarations — `deny` under `defaults.syscalls`
 /// and `replace=#true` on tool sub-blocks — must not appear in a policy
 /// an earlier version produced. The parser gates them for KDL input;
@@ -554,6 +570,11 @@ fn validate_v3_declarations(policy: &Policy) -> Result<(), PolicyError> {
     if !policy.syscalls.denied.is_empty() {
         return Err(PolicyError::Validation(
             "'deny' under 'defaults.syscalls' requires 'policy version=3'".into(),
+        ));
+    }
+    if !policy.network.outbound.nat64_prefixes.is_empty() {
+        return Err(PolicyError::Validation(
+            "'nat64' under 'defaults.network' requires 'policy version=3'".into(),
         ));
     }
     for tool in &policy.tools {

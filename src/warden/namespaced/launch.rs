@@ -490,6 +490,7 @@ pub(crate) async fn spawn_namespaced_attempt(
                 ..Default::default()
             },
             Arc::new(policy.network.outbound.clone()),
+            evaluator.nat64_prefixes().to_vec(),
             allowlist.clone(),
             ctx.audit.clone(),
             ctx.launch_id,

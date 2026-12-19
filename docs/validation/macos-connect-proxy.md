@@ -142,14 +142,15 @@ pass since.
   destination verdicts, and an unresolvable name is the one
   refusal-without-verdict that does record (`decision=resolve-error`).
 - **Transition spellings are judged as the endpoint the dial reaches —
-  well-known prefixes only.** v4-mapped and NAT64 (`64:ff9b::/96`)
-  addresses unwrap to the embedded IPv4 for the protected-destination
-  guard, the deny/allow evaluation, and the dial itself; a translation
-  spelling under a non-well-known prefix is undetectable and is judged
-  as the IPv6 it spells. 6to4 and Teredo embed a relay-router or
-  client-mapped IPv4 — never the endpoint — so they are judged and
-  dialed as the IPv6 they spell (a `deny` written on those v6 ranges
-  still binds).
+  well-known and configured trusted prefixes.** v4-mapped, NAT64
+  (`64:ff9b::/96`), and configured trusted NAT64-prefix addresses
+  unwrap to the embedded IPv4 for the protected-destination guard, the
+  deny/allow evaluation, and the dial itself; a translation spelling
+  under an undeclared non-well-known prefix is indistinguishable from
+  ordinary IPv6 and is judged as the IPv6 it spells. 6to4 and Teredo
+  embed a relay-router or client-mapped IPv4 — never the endpoint — so
+  they are judged and dialed as the IPv6 they spell (a `deny` written
+  on those v6 ranges still binds).
 - **Minted-grant TTL cap.** `getaddrinfo` returns no TTLs; name→IP
   grants the proxy mints live at most 5 minutes. The DNS gate's
   answer-accurate TTLs remain the stronger mechanism where it runs.

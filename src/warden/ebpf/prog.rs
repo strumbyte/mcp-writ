@@ -29,12 +29,18 @@ pub fn ins(code: u8, dst: u8, src: u8, off: i16, imm: i32) -> u64 {
 
 const BPF_MOV64_REG: u8 = 0xbf;
 const BPF_MOV64_IMM: u8 = 0xb7;
+const BPF_MOV32_IMM: u8 = 0xb4;
 const BPF_ALU64_AND_REG: u8 = 0x5f;
 const BPF_ALU64_ADD_IMM: u8 = 0x07;
 const BPF_ALU64_ADD_REG: u8 = 0x0f;
+const BPF_LDX_MEM_B: u8 = 0x71;
+const BPF_LDX_MEM_H: u8 = 0x69;
 const BPF_LDX_MEM_W: u8 = 0x61;
 const BPF_LDX_MEM_DW: u8 = 0x79;
+const BPF_ST_MEM_B: u8 = 0x72;
 const BPF_ST_MEM_W: u8 = 0x62;
+const BPF_ST_MEM_DW: u8 = 0x7a;
+const BPF_STX_MEM_B: u8 = 0x73;
 const BPF_STX_MEM_W: u8 = 0x63;
 const BPF_STX_MEM_DW: u8 = 0x7b;
 const BPF_STX_XADD_DW: u8 = 0xdb; // lock *(u64*)(dst+off) += src
@@ -152,6 +158,16 @@ enum Mark {
     NoSeq,
     /// Grant seqlock snapshot acquired — continue.
     HaveSeq,
+    /// Start of the untranslated-flow static scan (the genuine-v6 allow
+    /// phase). Untranslated spellings fall through into the translated
+    /// endpoint phase after it.
+    Scan,
+    /// Start of the scan phase valid for a canonicalized IPv4 endpoint —
+    /// both configured-NAT64 rewrites and the kernel's own v4-mapped
+    /// spelling enter here.
+    TranslatedScan,
+    /// The destination is not already in v4-mapped shape.
+    NotMapped,
     /// The policy-default position — right after the grant scan; a
     /// seqlock bail or a failed grant-match re-check lands here.
     Default,
@@ -218,6 +234,169 @@ fn ld_map(b: &mut Builder, reg: u8, fd: i32) {
     b.emit(ins(0, 0, 0, 0, 0));
 }
 
+/// Static-scan shape that depends on the policy rather than only the
+/// hook family.
+#[derive(Clone, Copy)]
+pub struct ScanConfig<'a> {
+    /// Leading run of `entries` that must be compared against the
+    /// pre-translation IPv6 spelling. `rules::compile` places every
+    /// genuine-v6 deny there.
+    pub(crate) raw_v6_deny_len: usize,
+    /// Index where entries valid for the post-canonicalization IPv4
+    /// endpoint begin. Entries between `raw_v6_deny_len` and this index
+    /// are genuine-v6 allows scanned only by an untranslated flow.
+    pub(crate) translated_scan_start: usize,
+    /// Deployment NAT64 prefixes canonicalized to their embedded
+    /// `::ffff:a.b.c.d` endpoint before the remaining entries and grants
+    /// are scanned. Callers pass them longest-prefix-first.
+    pub(crate) nat64_prefixes: &'a [crate::policy::host::Nat64Prefix],
+}
+
+impl ScanConfig<'static> {
+    /// No translation prefixes and no pre-translation deny run.
+    pub const NONE: Self = Self {
+        raw_v6_deny_len: 0,
+        translated_scan_start: 0,
+        nat64_prefixes: &[],
+    };
+}
+
+/// `lddw reg, imm64` (a genuine immediate, not a map-fd pseudo load).
+fn ld_imm64(b: &mut Builder, reg: u8, value: u64) {
+    b.emit(ins(BPF_LDDW_IMM, reg, 0, 0, value as u32 as i32));
+    b.emit(ins(0, 0, 0, 0, (value >> 32) as u32 as i32));
+}
+
+/// Emit `if ctx.memory[off..off+len] != bytes { goto next }` for a
+/// 1/2/4/8-byte naturally aligned chunk. Chunk bytes are compared in
+/// memory order; the native-endian load constant is therefore host-
+/// endian dependent in exactly the same way as the static rule words.
+fn emit_mem_ne(b: &mut Builder, next: Mark, off: i16, bytes: &[u8]) {
+    let len = bytes.len();
+    let (load, value) = match len {
+        1 => (BPF_LDX_MEM_B, u64::from(bytes[0])),
+        2 => (
+            BPF_LDX_MEM_H,
+            u64::from(u16::from_ne_bytes([bytes[0], bytes[1]])),
+        ),
+        4 => (
+            BPF_LDX_MEM_W,
+            u64::from(u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
+        ),
+        8 => (
+            BPF_LDX_MEM_DW,
+            u64::from_ne_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]),
+        ),
+        _ => unreachable!("NAT64 prefix compare chunks are power-of-two width"),
+    };
+    b.emit(ins(load, 1, 6, off, 0));
+    if len == 8 {
+        ld_imm64(b, 2, value);
+    } else {
+        // A 32-bit write zero-extends into r2, so constants with the
+        // top byte set compare exactly (unlike a sign-extended K or
+        // mov64 immediate).
+        b.emit(ins(BPF_MOV32_IMM, 2, 0, 0, value as u32 as i32));
+    }
+    b.jump(BPF_JNE_X, 1, 2, next, 0);
+}
+
+/// Emit the per-prefix rewrite:
+///
+///   prefix/u-match fail → next prefix; match → replace the scanned v6
+///   address with `::ffff:<embedded-v4>` and jump to the post-scan mark.
+///
+/// All RFC 6052 prefix lengths are byte-aligned, so both the prefix
+/// compare and extraction are byte/chunk operations. Nonzero suffix
+/// bits are deliberately ignored, matching the host extractor and the
+/// translator behavior RFC 6052 specifies.
+fn emit_nat64_rewrite(b: &mut Builder, index: usize, prefix: crate::policy::host::Nat64Prefix) {
+    let next = Mark::Next(2_000_000 + index);
+    let len = prefix.prefix_len();
+    let network = prefix.network_bits().to_be_bytes();
+    let prefix_bytes = usize::from(len / 8);
+    let mut at = 0usize;
+    while at < prefix_bytes {
+        let rem = prefix_bytes - at;
+        let width = if rem >= 8 {
+            8
+        } else if rem >= 4 {
+            4
+        } else if rem >= 2 {
+            2
+        } else {
+            1
+        };
+        emit_mem_ne(
+            b,
+            next,
+            sys::ctx::USER_IP6 + at as i16,
+            &network[at..at + width],
+        );
+        at += width;
+    }
+    if len != 96 {
+        // Bits 64-71 are the reserved 'u' octet. RFC 6052 requires it
+        // to be zero; a nonzero value is not an IPv4-embedded spelling.
+        b.emit(ins(BPF_LDX_MEM_B, 1, 6, sys::ctx::USER_IP6 + 8, 0));
+        b.emit(ins(BPF_MOV32_IMM, 2, 0, 0, 0));
+        b.jump(BPF_JNE_X, 1, 2, next, 0);
+    }
+
+    // Build the high u64 in memory order directly in its stack slot:
+    // [0, 0, ff, ff, v4.0, v4.1, v4.2, v4.3]. Byte stores avoid every
+    // host-endian shift; the scan's later u64 load sees the same memory
+    // order the rule words use. The low u64 (bytes 0-7) is zero.
+    b.emit(ins(BPF_ST_MEM_DW, 10, 0, SLOT_ADDR_HI, 0));
+    for byte_index in [2i16, 3] {
+        b.emit(ins(BPF_ST_MEM_B, 10, 0, SLOT_ADDR_HI + byte_index, 0xff));
+    }
+    let start = usize::from(len / 8);
+    for i in 0..4usize {
+        let mut pos = start + i;
+        if len != 96 && pos >= 8 {
+            // Shorter layouts split the embedded v4 around the 'u'
+            // octet rather than moving it: skip byte 8.
+            pos += 1;
+        }
+        b.emit(ins(BPF_LDX_MEM_B, 2, 6, sys::ctx::USER_IP6 + pos as i16, 0));
+        b.emit(ins(BPF_STX_MEM_B, 10, 2, SLOT_ADDR_HI + 4 + i as i16, 0));
+    }
+    b.emit(ins(BPF_MOV64_IMM, 7, 0, 0, 0));
+    b.jump(BPF_JA, 0, 0, Mark::TranslatedScan, 0);
+    b.mark(next);
+}
+
+/// The kernel folds a v4-mapped IPv6 connect to the embedded IPv4
+/// endpoint even though the AF_INET6 hook still observes the mapped
+/// spelling. That spelling is already in the scan representation the v4
+/// projections use, so no byte rewrite is needed — but it must enter the
+/// translated-endpoint scan phase rather than match genuine-v6 allows.
+fn emit_mapped_v4_detection(b: &mut Builder) {
+    emit_mem_ne(b, Mark::NotMapped, sys::ctx::USER_IP6, &[0; 8]);
+    emit_mem_ne(
+        b,
+        Mark::NotMapped,
+        sys::ctx::USER_IP6 + 8,
+        &[0, 0, 0xff, 0xff],
+    );
+    b.jump(BPF_JA, 0, 0, Mark::TranslatedScan, 0);
+    b.mark(Mark::NotMapped);
+}
+
+/// Emit canonicalization longest-first. The untranslated scan resumes
+/// at `Mark::Scan` when neither the kernel's mapped form nor any
+/// configured NAT64 prefix matched; a canonicalized endpoint jumps
+/// straight to `Mark::TranslatedScan`, bypassing genuine-v6 allows.
+fn emit_nat64_canonicalization(b: &mut Builder, prefixes: &[crate::policy::host::Nat64Prefix]) {
+    emit_mapped_v4_detection(b);
+    for (index, prefix) in prefixes.iter().copied().enumerate() {
+        emit_nat64_rewrite(b, index, prefix);
+    }
+}
+
 /// Build the connect program for `kind`.
 ///
 /// Entry blocks are emitted by `rule_block_ex`. Register use across
@@ -239,16 +418,18 @@ fn ld_map(b: &mut Builder, reg: u8, fd: i32) {
 /// the drain refreshes) + `ktime_get_boot_ns`.
 ///
 /// Folding keeps even the largest table-shaped program under the
-/// legacy 4096-insn bound (pre-5.2 kernels) — the worst case is 96
-/// generic-ish v6 static blocks + 64 grant blocks ≈ 4.1K insns, where
-/// the un-folded form could exceed it and `prog_load` would refuse
-/// `E2BIG`.
+/// legacy 4096-insn bound (pre-5.2 kernels) — `rules::compile` reserves
+/// static-table slots for the v6 endpoint-detection/rewrite prologue,
+/// so the largest accepted table plus 64 grant blocks stays below it;
+/// the un-folded form could exceed the bound and `prog_load` would
+/// refuse `E2BIG`.
 pub fn build(
     kind: ProgKind,
     maps: ProgMaps,
     entries: &[super::rules::RuleEntry],
     grant_slots: usize,
     default_allow: bool,
+    scan: ScanConfig<'_>,
 ) -> Vec<u64> {
     let mut b = Builder::new();
     // prologue — ctx-derived values into callee-saved regs.
@@ -311,11 +492,64 @@ pub fn build(
         super::rules::RULE_IDX_NONE as i32,
     ));
 
-    // static rules — each entry's verdict comes from its own `action`
+    // Static rules — each entry's verdict comes from its own `action`
     // field, not its position (`rules::compile`'s deny-first ordering
     // is what gives denies precedence; an unexpected action value
-    // reads as deny — fail closed).
-    for (i, e) in entries.iter().enumerate() {
+    // reads as deny — fail closed). Genuine-v6 denies run once against
+    // the spelling as written. Canonicalization then chooses the scan
+    // phase: the kernel's v4-mapped spelling and a configured NAT64
+    // spelling jump straight to the entries valid for their IPv4
+    // endpoint, while an untranslated v6 flow first scans genuine-v6
+    // allows and then falls through into that endpoint phase. This is
+    // what keeps even a broad `allow cidr="::/0"` from minting IPv4
+    // authority merely because the pre-translation spelling was IPv6.
+    let raw_v6_deny_len = if kind.is_v6() {
+        scan.raw_v6_deny_len.min(entries.len())
+    } else {
+        0
+    };
+    let translated_scan_start = scan
+        .translated_scan_start
+        .clamp(raw_v6_deny_len, entries.len());
+    for (i, e) in entries.iter().enumerate().take(raw_v6_deny_len) {
+        rule_block_ex(
+            &mut b,
+            kind,
+            maps,
+            i as u32,
+            Some(e),
+            if e.action == super::rules::ACTION_ALLOW {
+                Mark::Allow
+            } else {
+                Mark::Deny
+            },
+        );
+    }
+    if kind.is_v6() {
+        emit_nat64_canonicalization(&mut b, scan.nat64_prefixes);
+    }
+    b.mark(Mark::Scan);
+    for (i, e) in entries
+        .iter()
+        .enumerate()
+        .take(translated_scan_start)
+        .skip(raw_v6_deny_len)
+    {
+        rule_block_ex(
+            &mut b,
+            kind,
+            maps,
+            i as u32,
+            Some(e),
+            if e.action == super::rules::ACTION_ALLOW {
+                Mark::Allow
+            } else {
+                Mark::Deny
+            },
+        );
+    }
+    b.mark(Mark::TranslatedScan);
+    for (i, e) in entries.iter().enumerate().skip(translated_scan_start) {
         rule_block_ex(
             &mut b,
             kind,
@@ -433,8 +667,13 @@ pub fn build(
             b.emit(ins(BPF_ST_MEM_W, 4, 0, 28, 0));
         }
         true => {
-            b.emit(ins(BPF_STX_MEM_DW, 4, 7, 16, 0)); // words 0-1
-            b.emit(ins(BPF_LDX_MEM_DW, 1, 10, SLOT_ADDR_HI, 0));
+            // Report the spelling the socket actually used. A
+            // configured NAT64 rewrite canonicalizes only the scan
+            // registers/stack copy — the context still carries the
+            // original destination.
+            b.emit(ins(BPF_LDX_MEM_DW, 1, 6, sys::ctx::USER_IP6, 0));
+            b.emit(ins(BPF_STX_MEM_DW, 4, 1, 16, 0)); // words 0-1
+            b.emit(ins(BPF_LDX_MEM_DW, 1, 6, sys::ctx::USER_IP6 + 8, 0));
             b.emit(ins(BPF_STX_MEM_DW, 4, 1, 24, 0)); // words 2-3
         }
     }

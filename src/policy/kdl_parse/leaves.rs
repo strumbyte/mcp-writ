@@ -840,6 +840,44 @@ fn parse_rule_quals(
     Ok((proto, port))
 }
 
+/// Parse one `nat64` child of `defaults.network`: one or more positional
+/// string prefixes, no properties or children. Each spelling must be an
+/// RFC 6052 embeddable prefix; the canonical spellings deduplicate.
+fn parse_nat64_node(node: &kdl::KdlNode) -> Result<Vec<String>, PolicyError> {
+    if node.children().is_some() {
+        return Err(PolicyError::KdlParse(
+            "'nat64' node in network takes no children".into(),
+        ));
+    }
+    let mut out = Vec::new();
+    for entry in node.entries() {
+        if let Some(prop) = entry.name() {
+            return Err(PolicyError::KdlParse(format!(
+                "unexpected property '{}' on 'nat64' node in network",
+                prop.value()
+            )));
+        }
+        let value = entry.value().as_string().ok_or_else(|| {
+            PolicyError::KdlParse(format!(
+                "'nat64' prefix must be a string, got {:?}",
+                entry.value()
+            ))
+        })?;
+        let prefix = crate::policy::host::Nat64Prefix::parse(value)
+            .map_err(PolicyError::KdlParse)?
+            .canonical();
+        if !out.contains(&prefix) {
+            out.push(prefix);
+        }
+    }
+    if out.is_empty() {
+        return Err(PolicyError::KdlParse(
+            "'nat64' node in network takes at least one prefix string".into(),
+        ));
+    }
+    Ok(out)
+}
+
 /// Parse network allow/deny nodes into NetworkPolicy.
 ///
 /// `host=` entries are name-layer rules (evaluated on names — Auditor
@@ -849,7 +887,10 @@ fn parse_rule_quals(
 /// stored in separate fields and never fold into one another. Every
 /// declared rule also lands in `egress_rules` with its `proto=`/`port=`
 /// qualifiers preserved for mechanisms that can express them.
-pub(crate) fn parse_network_rules(doc: &KdlDocument) -> Result<NetworkPolicy, PolicyError> {
+pub(crate) fn parse_network_rules(
+    doc: &KdlDocument,
+    version: u32,
+) -> Result<NetworkPolicy, PolicyError> {
     let mut allowed = Vec::new();
     let mut allowed_port_qualified = Vec::new();
     let mut allowed_cidrs = Vec::new();
@@ -857,6 +898,7 @@ pub(crate) fn parse_network_rules(doc: &KdlDocument) -> Result<NetworkPolicy, Po
     let mut denied_hosts = Vec::new();
     let mut denied_cidrs = Vec::new();
     let mut egress_rules = Vec::new();
+    let mut nat64_prefixes = Vec::new();
     // Secure by default: deny all others unless explicitly opened with `allow host="*"`.
     let mut deny_all = true;
     let mut inbound = crate::policy::InboundPolicy::default();
@@ -910,6 +952,18 @@ pub(crate) fn parse_network_rules(doc: &KdlDocument) -> Result<NetworkPolicy, Po
                     egress_rules.push(rule);
                 }
             }
+            "nat64" => {
+                if version < 3 {
+                    return Err(PolicyError::KdlParse(
+                        "'nat64' in 'defaults.network' requires 'policy version=3'".into(),
+                    ));
+                }
+                for prefix in parse_nat64_node(node)? {
+                    if !nat64_prefixes.contains(&prefix) {
+                        nat64_prefixes.push(prefix);
+                    }
+                }
+            }
             "inbound" => {
                 if inbound_seen {
                     return Err(PolicyError::KdlParse(
@@ -926,26 +980,32 @@ pub(crate) fn parse_network_rules(doc: &KdlDocument) -> Result<NetworkPolicy, Po
             }
             _ => {
                 return Err(PolicyError::KdlParse(format!(
-                    "unexpected node '{name}' in network block; expected 'allow', 'deny', or 'inbound'"
+                    "unexpected node '{name}' in network block; expected 'allow', 'deny', 'nat64', or 'inbound'"
                 )));
             }
         }
     }
 
     crate::policy::sort_egress_rules(&mut egress_rules);
-    Ok(NetworkPolicy {
-        outbound: OutboundPolicy {
-            allowed,
-            allowed_port_qualified,
-            allowed_cidrs,
-            allowed_cidrs_port_qualified,
-            denied_hosts,
-            denied_cidrs,
-            deny_all_others: deny_all,
-            egress_rules,
-        },
-        inbound,
-    })
+    let outbound = OutboundPolicy {
+        allowed,
+        allowed_port_qualified,
+        allowed_cidrs,
+        allowed_cidrs_port_qualified,
+        denied_hosts,
+        denied_cidrs,
+        deny_all_others: deny_all,
+        egress_rules,
+        nat64_prefixes,
+    };
+    // Individual spellings were canonicalized above, but the set-level
+    // embedding constraints live behind the model accessor (notably the
+    // well-known-prefix overlap rule). Validate them before this network
+    // layer can be returned or composed away by a later replacement.
+    outbound.trusted_nat64_prefixes().map_err(|e| {
+        PolicyError::KdlParse(format!("invalid 'nat64' prefix in defaults.network: {e}"))
+    })?;
+    Ok(NetworkPolicy { outbound, inbound })
 }
 
 /// Parse the `opaque` children of a tool's `arguments` block into the

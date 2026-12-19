@@ -350,6 +350,7 @@ fn test_network_policy_ports_are_collectable() {
             denied_cidrs: vec![],
             deny_all_others: true,
             egress_rules: vec![],
+            nat64_prefixes: Vec::new(),
         },
         inbound: Default::default(),
     };

@@ -3,7 +3,7 @@
 //! IP-literal queries evaluated against CIDR rules.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use mcp_writ::dnsgate::Refusal;
 
@@ -159,6 +159,175 @@ async fn protected_addr_mints_no_grant() {
         assert!(r.contains("grants=0") || !r.contains("grants="), "{r}");
     }
     assert_eq!(resolved.len(), 4);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn configured_nat64_protected_addr_mints_no_grant() {
+    // Regression for the site-specific NAT64 bypass: once
+    // `64:ff9c::/96` is declared as trusted translation space, an
+    // allowed answer spelling 169.254.169.254 through it is classified
+    // as the metadata endpoint and mints no name-derived grant —
+    // neither on the embedded v4 nor on the pre-translation spelling.
+    let spelling: Ipv6Addr = "64:ff9c::a9fe:a9fe".parse().unwrap();
+    let mut table = HashMap::new();
+    table.insert(
+        "meta.example".to_string(),
+        MockAnswer {
+            rcode: 0,
+            tc_on_udp: false,
+            answers: vec![Answ::Aaaa {
+                owner: "meta.example".into(),
+                ip: spelling,
+                ttl: 60,
+            }],
+            silent: false,
+            corrupt_id: false,
+        },
+    );
+    let mut outbound = outbound(&["meta.example"], &[], &[], &[], true);
+    outbound.nat64_prefixes = vec!["64:ff9c::/96".to_string()];
+    let mut policy = policy_with(outbound);
+    policy.version = 3;
+    let Some(gate) = start_gate(policy, table, Refusal::Refused, None, false).await else {
+        common::skip_e2e_test("no write-restricted audit root");
+        return;
+    };
+
+    let resp = udp_query(gate.listen, &dns_query(1, "meta.example", 28))
+        .await
+        .expect("answer");
+    assert_eq!(rcode(&resp), 0, "the answer itself still relays");
+    let metadata = IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254));
+    for addr in [metadata, IpAddr::V6(spelling)] {
+        assert!(
+            !gate
+                .allowlist
+                .is_allowed(&addr, mcp_writ::policy::EgressProto::Tcp, 443),
+            "no grant may mint for {addr}"
+        );
+        assert!(
+            gate.allowlist.names_for(&addr).is_empty(),
+            "no name may register for {addr}"
+        );
+    }
+    let lines = stop_gate(gate).await;
+    let resolved = resolved_ok(&lines);
+    assert_eq!(resolved.len(), 1);
+    assert!(resolved[0].contains("protected_refused=1"), "{resolved:?}");
+    assert!(
+        resolved[0].contains("grants=0") || !resolved[0].contains("grants="),
+        "{resolved:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn configured_nat64_public_addr_mints_only_embedded_endpoint_grant() {
+    // Positive half of the registration contract: a public configured
+    // NAT64 answer still mints, but only under the embedded IPv4 form
+    // downstream enforcement canonicalizes to — never under the
+    // pre-translation IPv6 spelling policy did not judge as the endpoint.
+    let spelling: Ipv6Addr = "64:ff9c::cb00:7105".parse().unwrap(); // 203.0.113.5
+    let mut table = HashMap::new();
+    table.insert(
+        "svc.example".to_string(),
+        MockAnswer {
+            rcode: 0,
+            tc_on_udp: false,
+            answers: vec![Answ::Aaaa {
+                owner: "svc.example".into(),
+                ip: spelling,
+                ttl: 60,
+            }],
+            silent: false,
+            corrupt_id: false,
+        },
+    );
+    let mut outbound = outbound(&["svc.example"], &[], &[], &[], true);
+    outbound.nat64_prefixes = vec!["64:ff9c::/96".to_string()];
+    let mut policy = policy_with(outbound);
+    policy.version = 3;
+    let Some(gate) = start_gate(policy, table, Refusal::Refused, None, false).await else {
+        common::skip_e2e_test("no write-restricted audit root");
+        return;
+    };
+
+    let resp = udp_query(gate.listen, &dns_query(1, "svc.example", 28))
+        .await
+        .expect("answer");
+    assert_eq!(rcode(&resp), 0, "the public answer relays");
+    let endpoint = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5));
+    assert!(
+        gate.allowlist
+            .is_allowed(&endpoint, mcp_writ::policy::EgressProto::Tcp, 443),
+        "the embedded endpoint must carry the grant"
+    );
+    assert!(
+        !gate.allowlist.is_allowed(
+            &IpAddr::V6(spelling),
+            mcp_writ::policy::EgressProto::Tcp,
+            443
+        ),
+        "the pre-translation spelling must not carry grant authority"
+    );
+    assert_eq!(gate.allowlist.names_for(&endpoint), vec!["svc.example"]);
+    assert!(gate.allowlist.names_for(&IpAddr::V6(spelling)).is_empty());
+    let lines = stop_gate(gate).await;
+    let resolved = resolved_ok(&lines);
+    assert_eq!(resolved.len(), 1);
+    assert!(resolved[0].contains("grants=1"), "{resolved:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn configured_nat64_v4_deny_refuses_answer() {
+    // IPv4 denies bind the endpoint a configured NAT64 spelling
+    // translates to, not merely the visible global-v6 spelling.
+    let spelling: Ipv6Addr = "64:ff9c::cb00:7105".parse().unwrap(); // 203.0.113.5
+    let mut table = HashMap::new();
+    table.insert(
+        "allowed.example".to_string(),
+        MockAnswer {
+            rcode: 0,
+            tc_on_udp: false,
+            answers: vec![Answ::Aaaa {
+                owner: "allowed.example".into(),
+                ip: spelling,
+                ttl: 60,
+            }],
+            silent: false,
+            corrupt_id: false,
+        },
+    );
+    let mut outbound = outbound(&["allowed.example"], &[], &[], &["203.0.113.0/24"], true);
+    outbound.nat64_prefixes = vec!["64:ff9c::/96".to_string()];
+    let mut policy = policy_with(outbound);
+    policy.version = 3;
+    let Some(gate) = start_gate(policy, table, Refusal::Refused, None, false).await else {
+        common::skip_e2e_test("no write-restricted audit root");
+        return;
+    };
+
+    let resp = udp_query(gate.listen, &dns_query(1, "allowed.example", 28))
+        .await
+        .expect("refusal answer");
+    assert_eq!(rcode(&resp), 5, "the embedded v4 deny must refuse");
+    assert!(!gate.allowlist.is_allowed(
+        &IpAddr::V6(spelling),
+        mcp_writ::policy::EgressProto::Tcp,
+        443
+    ));
+    assert!(!gate.allowlist.is_allowed(
+        &IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 5)),
+        mcp_writ::policy::EgressProto::Tcp,
+        443
+    ));
+    let lines = stop_gate(gate).await;
+    let denied = details_for(&lines, "sandbox.network_denied");
+    assert!(
+        denied.iter().any(|d| d.contains("decision=deny-cidr")
+            && d.contains("rule=203.0.113.0/24")
+            && d.contains("resolved-addr=64:ff9c::cb00:7105")),
+        "denial must name the translated spelling: {denied:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

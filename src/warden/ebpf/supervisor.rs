@@ -114,6 +114,7 @@ impl Drain {
         let clock_map = rt.clock_fd();
         let meta4 = rt.meta4.clone();
         let meta6 = rt.meta6.clone();
+        let nat64_prefixes = rt.nat64_prefixes.clone();
         // The drain thread needs a runtime handle for the committed
         // audit write — capture it here, on the spawning context,
         // rather than relying on `Handle::current()` resolving inside
@@ -132,6 +133,7 @@ impl Drain {
                 clock_last: Instant::now(),
                 meta4,
                 meta6,
+                nat64_prefixes,
                 allowlist: cfg.allowlist,
                 allow_sig: None,
                 logger: cfg.logger,
@@ -176,6 +178,7 @@ impl Drain {
 /// denied: fail-closed). `pub(super)` for the unit test.
 pub(super) fn flatten_grants(
     grants: &[crate::warden::unotify::SnapshotGrant],
+    nat64_prefixes: &[crate::policy::host::Nat64Prefix],
 ) -> (
     Vec<super::rules::RuleEntry>,
     Vec<super::rules::RuleEntry>,
@@ -185,7 +188,9 @@ pub(super) fn flatten_grants(
     let mut e6 = Vec::new();
     let mut dropped = 0u64;
     for g in grants {
-        for (fam, entry) in super::rules::grant_entries(g.addr, &g.quals, g.expires_at_unix_secs) {
+        for (fam, entry) in
+            super::rules::grant_entries(g.addr, &g.quals, g.expires_at_unix_secs, nat64_prefixes)
+        {
             match fam {
                 Family::V4 if e4.len() < super::rules::GRANT_SLOTS => e4.push(entry),
                 Family::V6 if e6.len() < super::rules::GRANT_SLOTS => e6.push(entry),
@@ -233,8 +238,9 @@ fn write_grant_maps(
     maps: (i32, i32),
     seq_map: i32,
     grants: &[crate::warden::unotify::SnapshotGrant],
+    nat64_prefixes: &[crate::policy::host::Nat64Prefix],
 ) -> Option<(usize, u64)> {
-    let (e4, e6, dropped) = flatten_grants(grants);
+    let (e4, e6, dropped) = flatten_grants(grants, nat64_prefixes);
     let sentinel = super::rules::grant_sentinel();
     // `expires_at_ns = 1` is always in the past — the dead marker the
     // sentinel and the transition phases share.
@@ -336,12 +342,13 @@ fn write_grant_maps(
 /// and the dropped grant adds nothing. A snapshot still carrying a
 /// protected entry means it did not come from a current gate —
 /// warn, never silently accept.
-fn load_grants_filtered(path: &std::path::Path) -> Vec<crate::warden::unotify::SnapshotGrant> {
+pub(super) fn load_grants_filtered(
+    path: &std::path::Path,
+    nat64_prefixes: &[crate::policy::host::Nat64Prefix],
+) -> Vec<crate::warden::unotify::SnapshotGrant> {
     let grants = crate::warden::unotify::load_snapshot(path);
     let (kept, dropped): (Vec<_>, Vec<_>) = grants.into_iter().partition(|g| {
-        !crate::policy::host::endpoint_is_protected(&crate::warden::ip_eval::dialed_endpoint(
-            g.addr,
-        ))
+        !crate::policy::host::endpoint_is_protected_with_prefixes(&g.addr, nat64_prefixes)
     });
     if !dropped.is_empty() {
         tracing::warn!(
@@ -364,11 +371,12 @@ fn load_grants_filtered(path: &std::path::Path) -> Vec<crate::warden::unotify::S
 /// absent grants.
 pub fn sync_grants_once(rt: &Runtime, allowlist: Option<&std::path::Path>) -> bool {
     let Some(path) = allowlist else { return true };
-    let grants = load_grants_filtered(path);
+    let grants = load_grants_filtered(path, &rt.nat64_prefixes);
     write_grant_maps(
         (rt.grant_map(Family::V4), rt.grant_map(Family::V6)),
         rt.seq_fd(),
         &grants,
+        &rt.nat64_prefixes,
     )
     .is_some()
 }
@@ -388,6 +396,7 @@ struct Loop {
     clock_last: Instant,
     meta4: Vec<super::rules::RuleMeta>,
     meta6: Vec<super::rules::RuleMeta>,
+    nat64_prefixes: Vec<crate::policy::host::Nat64Prefix>,
     allowlist: Option<PathBuf>,
     allow_sig: Option<(std::time::SystemTime, u64)>,
     logger: AuditLogger,
@@ -530,10 +539,10 @@ impl Loop {
             return;
         }
         let grants = match sig {
-            Some(_) => load_grants_filtered(path),
+            Some(_) => load_grants_filtered(path, &self.nat64_prefixes),
             None => Vec::new(),
         };
-        match write_grant_maps(self.grants, self.seq_map, &grants) {
+        match write_grant_maps(self.grants, self.seq_map, &grants, &self.nat64_prefixes) {
             Some((n, dropped)) => {
                 // Commit the signature only after every slot wrote —
                 // a mid-rewrite failure must retry on the next tick,

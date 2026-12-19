@@ -30,7 +30,9 @@ use crate::policy::{EgressDest, EgressProto, OutboundPolicy, host};
 ///  32  u32 proto          0 = any transport, else IPPROTO_* (6/17)
 ///  36  u32 port_raw       0 = any port, else the raw ctx->user_port value
 ///  40  u32 action         0 = deny, 1 = allow
-///  44  u32 pad            (alignment)
+///  44  u32 pad            alignment (zero in the kernel map image;
+///                         bit 0 is used only transiently while the
+///                         compile partition below orders v6 scan phases)
 ///  48  u64 expires_at_ns  unix *nanoseconds* (the program compares
 ///                         against ktime_get_boot_ns + boot-epoch —
 ///                         same clock domain); 0 = never expires;
@@ -57,6 +59,16 @@ const _: () = assert!(RULE_ENTRY_SIZE == 56);
 pub const ACTION_DENY: u32 = 0;
 pub const ACTION_ALLOW: u32 = 1;
 
+/// `pad` bit marking a static v6 entry that remains valid after the
+/// scanned destination canonicalizes to its IPv4 endpoint. The generated
+/// program consumes the bit only while ordering blocks at build time;
+/// it never reads the field at runtime. Two entry shapes carry it:
+/// the mapped-v6 projection of an IPv4 rule, and `allow host="*"`,
+/// whose authority is endpoint-family agnostic. A genuine IPv6 CIDR —
+/// even `::/0` — does not: it names IPv6 space, not the translated v4
+/// endpoint.
+const RULE_FLAG_TRANSLATED_ENDPOINT: u32 = 1;
+
 /// Rule index the kernel writes when the default action fired (no rule
 /// or grant matched). `usize::MAX`-safe: never indexes the meta table.
 pub const RULE_IDX_NONE: u32 = u32::MAX;
@@ -70,6 +82,12 @@ pub const RULE_IDX_GRANT: u32 = 0x8000_0000;
 /// generated with one lookup per slot, so this bound keeps generated
 /// code under the verifier's instruction limit.
 pub const MAX_RULES_PER_MAP: usize = 96;
+/// Static v6 slots reserved for the mapped-v4 endpoint detection every
+/// generated v6 program performs before its rule scan.
+pub(crate) const V6_ENDPOINT_SCAN_SLOTS_RESERVED: usize = 1;
+/// Static v6 slots reserved per configured NAT64 prefix for the
+/// straight-line translation rewrite in the legacy instruction budget.
+pub(crate) const NAT64_STATIC_SLOTS_RESERVED_PER_PREFIX: usize = 2;
 /// Slots reserved in each grant map for dynamic allowlist entries
 /// (one entry per `(addr, qual)` pair).
 pub const GRANT_SLOTS: usize = 64;
@@ -79,14 +97,25 @@ pub const GRANT_SLOTS: usize = 64;
 pub struct RuleTable {
     /// Static rules (denies first, then allows), v4 map order.
     pub v4: Vec<RuleEntry>,
-    /// Same for v6.
+    /// Same for v6. Genuine IPv6 deny entries are ordered first: the
+    /// generated program evaluates exactly this leading run against the
+    /// pre-translation spelling before canonicalizing configured NAT64.
     pub v6: Vec<RuleEntry>,
+    /// Number of leading genuine-v6 deny entries in `v6`.
+    pub v6_raw_deny_len: usize,
+    /// Index in `v6` where entries valid for a translated/mapped IPv4
+    /// endpoint begin. Entries between `v6_raw_deny_len` and this index
+    /// are genuine-v6 allows scanned only when no canonicalization fired.
+    pub v6_translated_scan_start: usize,
     /// Default verdict when nothing matched (`!deny_all_others`).
     pub default_allow: bool,
     /// Per-entry audit metadata parallel to `v4`/`v6`
     /// (`v4[i]` ↔ `meta_v4[i]`).
     pub meta_v4: Vec<RuleMeta>,
     pub meta_v6: Vec<RuleMeta>,
+    /// Validated deployment NAT64 prefixes the generated v6 programs
+    /// canonicalize before the post-translation scan.
+    pub(crate) nat64_prefixes: Vec<host::Nat64Prefix>,
 }
 
 /// Audit text for one map entry — what a deny event's `rule=` and
@@ -189,6 +218,18 @@ fn v4_mapped(addr: [u32; 4], mask: [u32; 4]) -> ([u32; 4], [u32; 4]) {
     )
 }
 
+/// The v6-hook twin of a v4 static entry, tagged as valid for the
+/// endpoint after NAT64/mapped-v4 canonicalization.
+fn v4_mapped_entry(entry: &RuleEntry) -> RuleEntry {
+    let (addr, mask) = v4_mapped(entry.addr, entry.mask);
+    RuleEntry {
+        addr,
+        mask,
+        pad: entry.pad | RULE_FLAG_TRANSLATED_ENDPOINT,
+        ..*entry
+    }
+}
+
 /// Compile the policy's IP-layer projection into rule tables.
 ///
 /// Semantics preserved from `IpLayerEvaluator::evaluate`:
@@ -208,21 +249,37 @@ fn v4_mapped(addr: [u32; 4], mask: [u32; 4]) -> ([u32; 4], [u32; 4]) {
 /// Fails closed: an over-limit rule set or an unparseable CIDR refuses
 /// the launch instead of silently dropping rules.
 pub fn compile(outbound: &OutboundPolicy) -> Result<RuleTable, String> {
+    let mut nat64_prefixes = outbound.trusted_nat64_prefixes()?;
+    // Longest match first — the same tie-break the evaluator's RFC 6052
+    // extraction applies when configured prefixes nest.
+    nat64_prefixes.sort_by_key(|p| std::cmp::Reverse(p.prefix_len()));
     let mut v4 = Vec::new();
     let mut v6 = Vec::new();
     let mut meta_v4 = Vec::new();
     let mut meta_v6 = Vec::new();
+
+    // Every v6 program emits the kernel-mapped-endpoint detection; each
+    // configured NAT64 prefix then emits a straight-line rewrite in the
+    // legacy 4096-instruction form. Reserve roughly worst-case static
+    // slots for both; the v4 programs have no scan rewrite and keep the
+    // full capacity.
+    let v4_limit = MAX_RULES_PER_MAP;
+    let v6_limit = MAX_RULES_PER_MAP.saturating_sub(
+        V6_ENDPOINT_SCAN_SLOTS_RESERVED
+            + nat64_prefixes.len() * NAT64_STATIC_SLOTS_RESERVED_PER_PREFIX,
+    );
 
     fn push(
         table: &mut Vec<RuleEntry>,
         meta: &mut Vec<RuleMeta>,
         entry: RuleEntry,
         m: RuleMeta,
+        limit: usize,
     ) -> Result<(), String> {
-        if table.len() >= MAX_RULES_PER_MAP {
+        if table.len() >= limit {
             return Err(format!(
-                "too many IP-layer rules for the cgroup-eBPF route (>{MAX_RULES_PER_MAP} \
-                 per family) — reduce the rule set"
+                "too many IP-layer rules for the cgroup-eBPF route (>{limit} \
+                 for this family) — reduce the rule set"
             ));
         }
         table.push(entry);
@@ -244,7 +301,10 @@ pub fn compile(outbound: &OutboundPolicy) -> Result<RuleTable, String> {
             pad: 0,
             expires_at_ns: 0,
         };
-        for (t, m) in [(&mut v4, &mut meta_v4), (&mut v6, &mut meta_v6)] {
+        for (t, m, limit) in [
+            (&mut v4, &mut meta_v4, v4_limit),
+            (&mut v6, &mut meta_v6, v6_limit),
+        ] {
             push(
                 t,
                 m,
@@ -253,6 +313,7 @@ pub fn compile(outbound: &OutboundPolicy) -> Result<RuleTable, String> {
                     decision: "deny-host",
                     rule: "*".to_string(),
                 },
+                limit,
             )?;
         }
     }
@@ -316,20 +377,10 @@ pub fn compile(outbound: &OutboundPolicy) -> Result<RuleTable, String> {
             Family::V4 => {
                 // IPv4-mapped v6 destinations reach the v6 hook — the
                 // same deny must live there too, in the same order.
-                let (maddr, mmask) = v4_mapped(addr, mask);
-                push(&mut v4, &mut meta_v4, entry, m.clone())?;
-                push(
-                    &mut v6,
-                    &mut meta_v6,
-                    RuleEntry {
-                        addr: maddr,
-                        mask: mmask,
-                        ..entry
-                    },
-                    m,
-                )?;
+                push(&mut v4, &mut meta_v4, entry, m.clone(), v4_limit)?;
+                push(&mut v6, &mut meta_v6, v4_mapped_entry(&entry), m, v6_limit)?;
             }
-            Family::V6 => push(&mut v6, &mut meta_v6, entry, m)?,
+            Family::V6 => push(&mut v6, &mut meta_v6, entry, m, v6_limit)?,
         }
     }
 
@@ -371,20 +422,10 @@ pub fn compile(outbound: &OutboundPolicy) -> Result<RuleTable, String> {
                 };
                 match fam {
                     Family::V4 => {
-                        let (maddr, mmask) = v4_mapped(addr, mask);
-                        push(&mut v4, &mut meta_v4, entry, m.clone())?;
-                        push(
-                            &mut v6,
-                            &mut meta_v6,
-                            RuleEntry {
-                                addr: maddr,
-                                mask: mmask,
-                                ..entry
-                            },
-                            m,
-                        )?;
+                        push(&mut v4, &mut meta_v4, entry, m.clone(), v4_limit)?;
+                        push(&mut v6, &mut meta_v6, v4_mapped_entry(&entry), m, v6_limit)?;
                     }
-                    Family::V6 => push(&mut v6, &mut meta_v6, entry, m)?,
+                    Family::V6 => push(&mut v6, &mut meta_v6, entry, m, v6_limit)?,
                 }
             }
             EgressDest::Host(h) if h == "*" => {
@@ -400,12 +441,16 @@ pub fn compile(outbound: &OutboundPolicy) -> Result<RuleTable, String> {
                         proto,
                         port_raw,
                         action: ACTION_ALLOW,
-                        pad: 0,
+                        pad: if fam == Family::V6 {
+                            RULE_FLAG_TRANSLATED_ENDPOINT
+                        } else {
+                            0
+                        },
                         expires_at_ns: 0,
                     };
                     match fam {
-                        Family::V4 => push(&mut v4, &mut meta_v4, entry, m.clone())?,
-                        Family::V6 => push(&mut v6, &mut meta_v6, entry, m.clone())?,
+                        Family::V4 => push(&mut v4, &mut meta_v4, entry, m.clone(), v4_limit)?,
+                        Family::V6 => push(&mut v6, &mut meta_v6, entry, m.clone(), v6_limit)?,
                     }
                 }
             }
@@ -427,20 +472,10 @@ pub fn compile(outbound: &OutboundPolicy) -> Result<RuleTable, String> {
                     };
                     match fam {
                         Family::V4 => {
-                            let (maddr, mmask) = v4_mapped(addr, mask);
-                            push(&mut v4, &mut meta_v4, entry, m.clone())?;
-                            push(
-                                &mut v6,
-                                &mut meta_v6,
-                                RuleEntry {
-                                    addr: maddr,
-                                    mask: mmask,
-                                    ..entry
-                                },
-                                m,
-                            )?;
+                            push(&mut v4, &mut meta_v4, entry, m.clone(), v4_limit)?;
+                            push(&mut v6, &mut meta_v6, v4_mapped_entry(&entry), m, v6_limit)?;
                         }
-                        Family::V6 => push(&mut v6, &mut meta_v6, entry, m)?,
+                        Family::V6 => push(&mut v6, &mut meta_v6, entry, m, v6_limit)?,
                     }
                 }
             }
@@ -448,12 +483,69 @@ pub fn compile(outbound: &OutboundPolicy) -> Result<RuleTable, String> {
         }
     }
 
+    // Lay the v6 table out in the three scan phases the generated
+    // program needs:
+    //
+    //   1. genuine-v6 denies, evaluated against the spelling as written
+    //      before any canonicalization;
+    //   2. genuine-v6 allows, valid only when the destination was not
+    //      canonicalized (a genuine IPv6 flow);
+    //   3. entries that bind the post-canonicalization IPv4 endpoint —
+    //      mapped projections of v4 rules plus endpoint-agnostic
+    //      wildcard allows.
+    //
+    // A rewritten configured-NAT64 destination and the kernel's own
+    // v4-mapped form both enter the program at phase 3. An untranslated
+    // v6 destination enters at phase 2 and falls through into phase 3;
+    // the phase-3 mapped projections cannot match a genuine v6 spelling,
+    // so moving them after the genuine-v6 allows does not weaken deny
+    // precedence. Stable partitioning preserves the compile order inside
+    // every phase (in particular all translated denies precede its
+    // allows).
+    let mut raw_v6_denies = Vec::new();
+    let mut untranslated_v6_entries = Vec::new();
+    let mut translated_endpoint_entries = Vec::new();
+    for pair in v6.into_iter().zip(meta_v6) {
+        let translated_valid = pair.0.pad & RULE_FLAG_TRANSLATED_ENDPOINT != 0;
+        if pair.0.action == ACTION_DENY && !translated_valid {
+            raw_v6_denies.push(pair);
+        } else if translated_valid {
+            // The bit only carries the entry through this partitioning
+            // step. Clear it before the table becomes the kernel map
+            // image — the generated program consumes scan phases, never
+            // the padding word.
+            let (mut entry, meta) = pair;
+            entry.pad &= !RULE_FLAG_TRANSLATED_ENDPOINT;
+            translated_endpoint_entries.push((entry, meta));
+        } else {
+            untranslated_v6_entries.push(pair);
+        }
+    }
+    let v6_raw_deny_len = raw_v6_denies.len();
+    let v6_translated_scan_start = v6_raw_deny_len + untranslated_v6_entries.len();
+    let entry_count = v6_translated_scan_start + translated_endpoint_entries.len();
+    let mut ordered_v6 = Vec::with_capacity(entry_count);
+    let mut ordered_meta_v6 = Vec::with_capacity(entry_count);
+    for (entry, meta) in raw_v6_denies
+        .into_iter()
+        .chain(untranslated_v6_entries)
+        .chain(translated_endpoint_entries)
+    {
+        ordered_v6.push(entry);
+        ordered_meta_v6.push(meta);
+    }
+    let v6 = ordered_v6;
+    let meta_v6 = ordered_meta_v6;
+
     Ok(RuleTable {
         v4,
         v6,
+        v6_raw_deny_len,
+        v6_translated_scan_start,
         default_allow: !outbound.deny_all_others,
         meta_v4,
         meta_v6,
+        nat64_prefixes,
     })
 }
 
@@ -461,13 +553,25 @@ pub fn compile(outbound: &OutboundPolicy) -> Result<RuleTable, String> {
 /// pair so the program's compare stays a straight line. `expires_at`
 /// is unix secs; the program enforces it against boot-time-adjusted
 /// `ktime_get_boot_ns`.
-pub fn grant_entries(
+///
+/// A grant written in a configured trusted-NAT64 spelling is flattened
+/// as the embedded endpoint: the program applies the same rewrite before
+/// the translated-endpoint scan, so the written IPv6 key is not the
+/// authority the data path asks for.
+pub(crate) fn grant_entries(
     addr: IpAddr,
     quals: &[crate::policy::GrantQual],
     expires_at: u64,
+    nat64_prefixes: &[host::Nat64Prefix],
 ) -> Vec<(Family, RuleEntry)> {
-    let fam = family_of_ip(addr);
-    let (_, a, _) = parse_cidr_words(&host::ip_literal_cidr(addr))
+    let endpoint = match addr {
+        IpAddr::V6(v6) => {
+            host::trusted_nat64_embedded_v4(&v6, nat64_prefixes).map_or(addr, IpAddr::V4)
+        }
+        IpAddr::V4(_) => addr,
+    };
+    let fam = family_of_ip(endpoint);
+    let (_, a, _) = parse_cidr_words(&host::ip_literal_cidr(endpoint))
         .unwrap_or_else(|_| unreachable!("literal CIDR always parses"));
     let mask = full_mask(fam);
     let expires_ns = expires_at.saturating_mul(1_000_000_000);

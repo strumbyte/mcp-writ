@@ -283,6 +283,136 @@ fn test_extends_network_posture_and_inbound_override() {
     assert!(!policy.network.inbound.allow_listen);
 }
 
+// Trusted NAT64 prefixes are a coherent deployment-topology set: a
+// child that declares one replaces the inherited set, while a network
+// block without one inherits it unchanged.
+#[test]
+fn test_extends_network_nat64_replaces_only_when_declared() {
+    let dir = make_test_dir("nat64_overlay");
+    std::fs::write(
+        dir.join("base.kdl"),
+        r#"
+            policy version=3
+            defaults {
+                network {
+                    nat64 "64:ff9c::/96"
+                }
+            }
+        "#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("inherit.kdl"),
+        r#"
+            extends "base.kdl"
+            policy version=3
+            defaults {
+                network {
+                    allow host="svc.example.com"
+                }
+            }
+        "#,
+    )
+    .unwrap();
+    let policy = crate::policy::kdl_loader::load_kdl_policy_for_target(
+        &dir.join("inherit.kdl"),
+        "",
+        &linux_target(),
+    )
+    .unwrap();
+    assert_eq!(policy.network.outbound.nat64_prefixes, vec!["64:ff9c::/96"]);
+
+    std::fs::write(
+        dir.join("replace.kdl"),
+        r#"
+            extends "base.kdl"
+            policy version=3
+            defaults {
+                network {
+                    nat64 "2001:db8:1234:5678::/64"
+                }
+            }
+        "#,
+    )
+    .unwrap();
+    let policy = load_kdl_policy(&dir.join("replace.kdl")).unwrap();
+    assert_eq!(
+        policy.network.outbound.nat64_prefixes,
+        vec!["2001:db8:1234:5678::/64"],
+        "a later topology declaration replaces rather than unioning unrelated translation space"
+    );
+}
+
+#[test]
+fn test_extends_network_nat64_invalid_base_rejected_before_replacement() {
+    let dir = make_test_dir("nat64_invalid_base");
+    std::fs::write(
+        dir.join("base.kdl"),
+        r#"
+            policy version=3
+            defaults {
+                network {
+                    nat64 "64:ff9b::/64"
+                }
+            }
+        "#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("child.kdl"),
+        r#"
+            extends "base.kdl"
+            policy version=3
+            defaults {
+                network {
+                    nat64 "2001:db8:1234:5678::/64"
+                }
+            }
+        "#,
+    )
+    .unwrap();
+    let err = load_kdl_policy(&dir.join("child.kdl")).unwrap_err();
+    assert!(
+        err.to_string().contains("overlaps the well-known"),
+        "the invalid base declaration must fail before replacement can discard it: {err}"
+    );
+}
+
+// A matching `when` block is the deployment-specific topology decision:
+// its NAT64 set replaces the inherited one; a nonmatching block leaves
+// the base set intact.
+#[test]
+fn test_when_network_nat64_replaces_only_when_matched() {
+    let dir = make_test_dir("when_nat64");
+    std::fs::write(
+        dir.join("policy.kdl"),
+        r#"
+            policy version=3
+            defaults {
+                network {
+                    nat64 "64:ff9c::/96"
+                }
+            }
+            when environment="prod" {
+                defaults {
+                    network {
+                        nat64 "2001:db8:1234:5678::/64"
+                    }
+                }
+            }
+        "#,
+    )
+    .unwrap();
+
+    let policy = load_kdl_policy_with_env(&dir.join("policy.kdl"), "prod").unwrap();
+    assert_eq!(
+        policy.network.outbound.nat64_prefixes,
+        vec!["2001:db8:1234:5678::/64"]
+    );
+    let policy = load_kdl_policy_with_env(&dir.join("policy.kdl"), "dev").unwrap();
+    assert_eq!(policy.network.outbound.nat64_prefixes, vec!["64:ff9c::/96"]);
+}
+
 // `when` must apply `secret-overlay` like the extends/include merge
 // does — a matching block that re-enables the overlay (or turns it
 // off) is not dropped.

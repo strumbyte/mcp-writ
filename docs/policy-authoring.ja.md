@@ -355,6 +355,7 @@ Windows と macOS の OS 用ファイル権限はグローバル設定からの�
 | `defaults.environment` | 置換 — `restrict`・`inherit-parent`・allow リストが一体で移る |
 | `defaults.network` allow（`host=`/`cidr=`/rules） | **置換** — allow が 1 つでも宣言されると先行する allow 側全体を置き換える |
 | `defaults.network` deny | 和集合。deny 優先がそれを包含する allow を取り除く |
+| `defaults.network` `nat64` | 宣言時に置換。省略時は継承済みの translation-prefix 集合を変更しない |
 | `defaults.network` posture（`deny-all-others`）、`inbound` | そのプロパティが宣言された場合のみ設定 |
 | `logging`、`sandbox`、`confused_deputy_protection`、`trajectory` | 設定 — 宣言されるとブロック全体が置き換わる |
 | `transport` | 宣言された場合に設定 |
@@ -399,6 +400,24 @@ defaults {
 v3 ではツールの各層が `defaults → profile(複数可) → server-defaults → tool` の順に加算的に合成されます。各層の allow 側は蓄積済みの集合に追加され、その層のブロックが `replace=#true` を持つときだけ、それ以前を消去します。
 
 v2 の文書を移行するには `policy version` を `3` に上げてから `mcp-writ policy resolve --policy <file> --version-diff` を実行してください — 同じ文書を両方の規則バージョンで解決し、動く実効フィールドをすべて列挙するため、v2 の暗黙の置換が捨てていた許可を、挙動が変わる前に確認できます。差分で意図した絞り込みが見えた箇所には `replace=#true` を、継承した syscall を外したい箇所には `deny` を追加します。
+
+#### 信頼する NAT64 translation prefix
+
+サイト固有 NAT64 をルーティングするネットワークでは、合成された IPv6 表記が実際に到達する IPv4 終端へポリシーを適用できるよう、信頼する translation prefix を `defaults.network` に宣言します:
+
+```kdl
+policy version=3
+
+defaults {
+    network {
+        nat64 "2001:db8:1234:5678::/64"
+    }
+}
+```
+
+これは許可ルールではなく、経路の事実の宣言であり、`policy version=3` が必要です。宣言後は、deny が書かれた IPv6 表記と embedded IPv4 終端の両方に結び付き、protected-endpoint 判定でもその表記を展開し、DNS 由来の grant は下流の enforcement が参照する終端形で発行されます。allow と grant は終端の権威であり、変換前 IPv6 表記だけに一致する rule は embedded IPv4 終端を許可しません。宣言がなければ、同じビット列は見えている IPv6 アドレスとしてだけ扱われます。RFC 6052 で有効な長さは `/32`、`/40`、`/48`、`/56`、`/64`、`/96` です。zero `u` octet（ビット 64–71）はすべての layout で予約され、その位置を横断する layout では embedded IPv4 が `u` octet を挟んで分割されます。`u` octet が非 zero の `/96` prefix は拒否されます。
+
+well-known な `64:ff9b::/96` は、CONNECT-proxy の dial と protected-endpoint 判定では常に展開されます。supervised-connect、namespaced-packet、cgroup-eBPF の各経路では、その経路だけでは deployment の事実を判断できないため、operator が宣言した場合にだけ routed translation space として扱います。well-known embedding と重複できるのは同一の `/96` 宣言だけであり、それより広い重複 prefix は曖昧なものとして拒否されます。後の文書または条件に合った `when` ブロックが `nat64` を宣言すると継承済み集合を置換します。`nat64` を宣言しない network ブロックは、その集合を変更しません。
 
 `profile` はトップレベルで宣言する、名前付きの再利用可能なツール層です:
 

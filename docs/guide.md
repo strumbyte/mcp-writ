@@ -1426,8 +1426,9 @@ the legacy downgrade is only `MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1`.
    (loopback, unspecified, `0.0.0.0/8`, link-local including cloud
    metadata `169.254.169.254`, RFC1918, carrier-grade NAT `100.64/10`,
    IPv6 unique-local and link-local, multicast, broadcast — plus the
-   v4-mapped / NAT64 `64:ff9b::/96` / 6to4 spellings that embed such
-   addresses) **never mints from a name allow**: a name rule
+   v4-mapped / NAT64 `64:ff9b::/96` / configured trusted NAT64-prefix /
+   6to4 spellings that embed such addresses) **never mints from a name
+   allow**: a name rule
    authorizes a hostname, not destinations the operator could not
    have enumerated. Only an explicit `allow cidr=` or IP-literal
    `allow host=` covering that address opts it in, and the grant then
@@ -1989,8 +1990,9 @@ reproducible diagnostics only.
   policy judged — and evaluates the IP layer —
   `cidr=` rules, IP-literal `host=` rules, and minted grants — before
   dialing. IP spellings are judged — and dialed — as the endpoint
-  they reach: v4-mapped and NAT64 (`64:ff9b::/96`) spellings unwrap
-  to the embedded IPv4, so a `deny cidr=` on the v4 endpoint cannot
+  they reach: v4-mapped, NAT64 (`64:ff9b::/96`), and configured
+  trusted NAT64-prefix spellings unwrap to the embedded IPv4, so a
+  `deny cidr=` on the v4 endpoint cannot
   be sidestepped by a transition spelling, and a `deny` written on
   the translation spelling itself still binds. 6to4/Teredo spellings
   embed a router or client-mapped IPv4 — never the endpoint — so they
@@ -2035,9 +2037,10 @@ exists only through the host resolver's search domains does not
 resolve (the policy judged the queried name, never the expansion);
 IP destinations are judged as their embedded
 endpoint only where the embedded address is the endpoint (v4-mapped,
-NAT64 `64:ff9b::/96`) — other translation spellings (6to4, Teredo,
-non-well-known prefixes) are judged and dialed as the IPv6 they
-spell; `sandbox-exec` is deprecated with no kernel
+NAT64 `64:ff9b::/96`, or a configured trusted NAT64 prefix) — other
+translation spellings (6to4, Teredo, undeclared prefixes) are judged
+and dialed as the IPv6 they spell; `sandbox-exec` is deprecated with
+no kernel
 acceptance signal — this route adds a proxy, it does not strengthen
 the boundary; **no fallback** — if the route cannot start it refuses
 rather than substituting the `sandbox-exec`-only path.

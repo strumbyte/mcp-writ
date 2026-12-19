@@ -456,6 +456,7 @@ The same order applies when whole documents compose. `extends` merges a base fil
 | `defaults.environment` | Replace — `restrict`, `inherit-parent`, and the allow list move together |
 | `defaults.network` allow (`host=`/`cidr=`/rules) | **Replace** — any declared allow replaces the whole earlier allow side |
 | `defaults.network` deny | Union; deny precedence prunes covering allows |
+| `defaults.network` `nat64` | Replace when declared; omitted means the inherited translation-prefix set is unchanged |
 | `defaults.network` posture (`deny-all-others`), `inbound` | Set only when that property is declared |
 | `logging`, `sandbox`, `confused_deputy_protection`, `trajectory` | Set — the whole block is replaced when declared |
 | `transport` | Set when declared |
@@ -500,6 +501,24 @@ defaults {
 Under v3 a tool's layers compose additively in order: `defaults → profile(s) → server-defaults → tool`. Each layer's allow side adds to the accumulated set unless that layer's block carries `replace=#true`, which clears what came before it.
 
 Migrating a v2 document: bump `policy version` to `3`, then run `mcp-writ policy resolve --policy <file> --version-diff` — it resolves the same documents under both rules versions and lists every effective field that moves, so the allowances v2's implicit replacement used to drop are visible before they change behavior. Add `replace=#true` where the diff shows a narrowing you meant to keep, and add `deny` entries where an inherited syscall must be removed.
+
+#### Trusted NAT64 translation prefixes
+
+On a network that routes site-specific NAT64, declare each trusted translation prefix under `defaults.network` so policy is applied to the IPv4 endpoint a synthesized IPv6 spelling actually reaches:
+
+```kdl
+policy version=3
+
+defaults {
+    network {
+        nat64 "2001:db8:1234:5678::/64"
+    }
+}
+```
+
+This is a routing fact, not an allow rule, and the declaration requires `policy version=3`. Once declared, denies bind both the written IPv6 spelling and its embedded IPv4 endpoint, protected-endpoint classification unwraps the spelling, and DNS-derived grants are minted for the endpoint downstream enforcement looks up. Allows and grants are endpoint authority: a rule covering only the pre-translation IPv6 spelling does not authorize the embedded IPv4 endpoint. Without the declaration the same bits are only the visible IPv6 address. Valid RFC 6052 lengths are `/32`, `/40`, `/48`, `/56`, `/64`, and `/96`; the zero `u` octet (bits 64–71) is reserved in every layout, layouts that cross it split the embedded IPv4 around it, and a `/96` prefix whose `u` octet is nonzero is rejected.
+
+The well-known `64:ff9b::/96` spelling is always unwrapped for CONNECT-proxy dials and protected-endpoint classification. Supervised-connect, namespaced-packet, and cgroup-eBPF paths treat it as routed translation space only when the operator declares it, because they cannot infer that deployment fact. Only the identical `/96` declaration may overlap that well-known embedding; a broader overlapping prefix is rejected as ambiguous. A later document or matching `when` block that declares `nat64` replaces the inherited set; a network block with no `nat64` declaration leaves it unchanged.
 
 A `profile` is a named, reusable tool layer declared at top level:
 

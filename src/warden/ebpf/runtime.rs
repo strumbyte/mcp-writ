@@ -70,6 +70,10 @@ pub struct Runtime {
     /// Rule-entry audit metadata parallel to each map (idx → rule).
     pub meta4: Vec<super::rules::RuleMeta>,
     pub meta6: Vec<super::rules::RuleMeta>,
+    /// Trusted NAT64 translation prefixes the generated v6 programs
+    /// canonicalize before rule/grant lookup — the drain needs the same
+    /// deployment knowledge when filtering snapshot grants.
+    pub(crate) nat64_prefixes: Vec<crate::policy::host::Nat64Prefix>,
 }
 
 /// Which preparation step a [`PrepareError`] names.
@@ -362,6 +366,11 @@ impl Runtime {
                 if kind.is_v6() { &table.v6 } else { &table.v4 },
                 GRANT_SLOTS,
                 table.default_allow,
+                prog::ScanConfig {
+                    raw_v6_deny_len: table.v6_raw_deny_len,
+                    translated_scan_start: table.v6_translated_scan_start,
+                    nat64_prefixes: &table.nat64_prefixes,
+                },
             );
             let fd = Fd(sys::prog_load(&insns, kind.attach_type(), &mut vlog)
                 .map_err(|e| err(load_step, e))?);
@@ -391,6 +400,7 @@ impl Runtime {
             progs,
             meta4: table.meta_v4.clone(),
             meta6: table.meta_v6.clone(),
+            nat64_prefixes: table.nat64_prefixes.clone(),
         })
     }
 

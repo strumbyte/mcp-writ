@@ -22,6 +22,15 @@ struct NetTarget {
     proto: EgressProto,
 }
 
+/// The endpoint a normal connect to one literal target reaches once the
+/// deployment's configured NAT64 translation is taken into account.
+fn translated_target_ip(
+    host: &str,
+    prefixes: &[crate::policy::host::Nat64Prefix],
+) -> Option<std::net::IpAddr> {
+    crate::policy::host::translated_ip_literal(host, prefixes)
+}
+
 /// URL scheme → transport. Everything not recognizably datagram-based
 /// is TCP — the pre-schema `allow` contract described TCP reachability.
 fn scheme_proto(scheme: &str) -> EgressProto {
@@ -56,14 +65,37 @@ fn scheme_default_port(scheme: &str) -> Option<u16> {
     }
 }
 
-fn egress_dest_matches(dest: &EgressDest, target: &NetTarget) -> bool {
+fn egress_dest_matches(
+    dest: &EgressDest,
+    target: &NetTarget,
+    prefixes: &[crate::policy::host::Nat64Prefix],
+) -> bool {
     match dest {
-        EgressDest::Host(h) => host_matches(&target.host, h),
-        EgressDest::Cidr(c) => crate::policy::host::normalize_policy_host(&target.host)
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| crate::policy::host::cidr_contains(c, &ip)),
+        EgressDest::Host(h) => {
+            crate::policy::host::allow_host_matches_endpoint(&target.host, h, prefixes)
+        }
+        EgressDest::Cidr(c) => translated_target_ip(&target.host, prefixes)
+            .is_some_and(|ip| crate::policy::host::cidr_contains(c, &ip)),
         // An AF_UNIX opt-in never matches a host/IP egress target — it
         // binds a socket path, not a network flow.
+        EgressDest::Unix(_) => false,
+    }
+}
+
+/// Deny-side structured destination match: a deny written on either
+/// the argument spelling or its translated endpoint binds the flow.
+fn egress_dest_matches_written_or_endpoint(
+    dest: &EgressDest,
+    target: &NetTarget,
+    prefixes: &[crate::policy::host::Nat64Prefix],
+) -> bool {
+    match dest {
+        EgressDest::Host(h) => {
+            crate::policy::host::deny_host_matches_written_or_endpoint(&target.host, h, prefixes)
+        }
+        EgressDest::Cidr(c) => {
+            crate::policy::host::cidr_matches_written_or_endpoint(c, &target.host, prefixes)
+        }
         EgressDest::Unix(_) => false,
     }
 }
@@ -137,6 +169,16 @@ pub(super) fn check_tool_sub_policy(
     policy: &Policy,
 ) -> Result<SubPolicyOutcome, PolicyViolation> {
     let tool = hit.tool;
+    let nat64_prefixes = match policy.network.outbound.trusted_nat64_prefixes() {
+        Ok(prefixes) => prefixes,
+        Err(e) => {
+            return Err(PolicyViolation::new(
+                tool.name.clone(),
+                DenialKind::Other,
+                format!("invalid trusted NAT64 prefix configuration: {e}"),
+            ));
+        }
+    };
     let mut has_sub = false;
     // The tool's `arguments { opaque }` declarations: leaves under the
     // named members stay out of the unrecognized-argument refusal —
@@ -312,7 +354,11 @@ pub(super) fn check_tool_sub_policy(
     for target in &targets {
         let host = &target.host;
         for denied in &policy.network.outbound.denied_hosts {
-            if host_matches(host, denied) {
+            if crate::policy::host::deny_host_matches_written_or_endpoint(
+                host,
+                denied,
+                &nat64_prefixes,
+            ) {
                 return Err(PolicyViolation::new(
                     tool.name.clone(),
                     DenialKind::DeniedTarget,
@@ -321,21 +367,17 @@ pub(super) fn check_tool_sub_policy(
             }
         }
         // IP layer: a literal-IP argument is also evaluated against the
-        // `cidr` rules — `denied_hosts` IP literals already match
-        // exactly via `host_matches` above. The argument is normalized
-        // first so a bracketed `[v6]` spelling reaches the same check.
-        let ip = crate::policy::host::normalize_policy_host(host)
-            .parse::<std::net::IpAddr>()
-            .ok();
-        if let Some(ip) = ip {
-            for denied in &policy.network.outbound.denied_cidrs {
-                if crate::policy::host::cidr_contains(denied, &ip) {
-                    return Err(PolicyViolation::new(
-                        tool.name.clone(),
-                        DenialKind::DeniedTarget,
-                        format!("host '{host}' denied by global network cidr rule '{denied}'"),
-                    ));
-                }
+        // `cidr` rules. Denies bind both the written spelling and the
+        // endpoint configured NAT64 translation reaches.
+        let endpoint = translated_target_ip(host, &nat64_prefixes);
+        for denied in &policy.network.outbound.denied_cidrs {
+            if crate::policy::host::cidr_matches_written_or_endpoint(denied, host, &nat64_prefixes)
+            {
+                return Err(PolicyViolation::new(
+                    tool.name.clone(),
+                    DenialKind::DeniedTarget,
+                    format!("host '{host}' denied by global network cidr rule '{denied}'"),
+                ));
             }
         }
         // `deny_all_others` is a closed posture, not an allow-list gate:
@@ -343,20 +385,16 @@ pub(super) fn check_tool_sub_policy(
         // host — an empty allow-list is the default deny, not the
         // absence of one.
         if policy.network.outbound.deny_all_others {
-            let allowed = policy
-                .network
-                .outbound
-                .allowed
-                .iter()
-                .any(|a| host_matches(host, a))
-                || ip.is_some_and(|ip| {
-                    policy
-                        .network
-                        .outbound
-                        .allowed_cidrs
-                        .iter()
-                        .any(|c| crate::policy::host::cidr_contains(c, &ip))
-                });
+            let allowed = policy.network.outbound.allowed.iter().any(|a| {
+                crate::policy::host::allow_host_matches_endpoint(host, a, &nat64_prefixes)
+            }) || endpoint.is_some_and(|ip| {
+                policy
+                    .network
+                    .outbound
+                    .allowed_cidrs
+                    .iter()
+                    .any(|c| crate::policy::host::cidr_contains(c, &ip))
+            });
             if !allowed {
                 return Err(PolicyViolation::new(
                     tool.name.clone(),
@@ -401,7 +439,11 @@ pub(super) fn check_tool_sub_policy(
         for target in &targets {
             let host = &target.host;
             for denied in &net_policy.denied_hosts {
-                if host_matches(host, denied) {
+                if crate::policy::host::deny_host_matches_written_or_endpoint(
+                    host,
+                    denied,
+                    &nat64_prefixes,
+                ) {
                     return Err(PolicyViolation::new(
                         tool.name.clone(),
                         DenialKind::DeniedTarget,
@@ -409,25 +451,25 @@ pub(super) fn check_tool_sub_policy(
                     ));
                 }
             }
-            let ip = crate::policy::host::normalize_policy_host(host)
-                .parse::<std::net::IpAddr>()
-                .ok();
-            if let Some(ip) = ip {
-                for denied in &net_policy.denied_cidrs {
-                    if crate::policy::host::cidr_contains(denied, &ip) {
-                        return Err(PolicyViolation::new(
-                            tool.name.clone(),
-                            DenialKind::DeniedTarget,
-                            format!("host '{host}' denied by tool network cidr rule '{denied}'"),
-                        ));
-                    }
+            let endpoint = translated_target_ip(host, &nat64_prefixes);
+            for denied in &net_policy.denied_cidrs {
+                if crate::policy::host::cidr_matches_written_or_endpoint(
+                    denied,
+                    host,
+                    &nat64_prefixes,
+                ) {
+                    return Err(PolicyViolation::new(
+                        tool.name.clone(),
+                        DenialKind::DeniedTarget,
+                        format!("host '{host}' denied by tool network cidr rule '{denied}'"),
+                    ));
                 }
             }
             if has_qualified {
                 // Deny rules overlap a flow whose qualifiers are unknown —
                 // an unpinned port cannot prove it is not the denied one.
                 let denied_qualified = qualified.iter().filter(|r| !r.allow).any(|rule| {
-                    egress_dest_matches(&rule.dest, target)
+                    egress_dest_matches_written_or_endpoint(&rule.dest, target, &nat64_prefixes)
                         && rule.proto.covers(target.proto)
                         && (rule.port.is_none()
                             || target.port.is_none()
@@ -441,7 +483,7 @@ pub(super) fn check_tool_sub_policy(
                     ));
                 }
                 let allowed_qualified = qualified.iter().filter(|r| r.allow).any(|rule| {
-                    egress_dest_matches(&rule.dest, target)
+                    egress_dest_matches(&rule.dest, target, &nat64_prefixes)
                         && rule.proto.covers(target.proto)
                         && rule.port.is_none_or(|p| target.port == Some(p))
                 });
@@ -459,16 +501,14 @@ pub(super) fn check_tool_sub_policy(
                 || !net_policy.allowed_hosts.is_empty()
                 || !net_policy.allowed_cidrs.is_empty()
             {
-                let allowed = net_policy
-                    .allowed_hosts
-                    .iter()
-                    .any(|a| host_matches(host, a))
-                    || ip.is_some_and(|ip| {
-                        net_policy
-                            .allowed_cidrs
-                            .iter()
-                            .any(|c| crate::policy::host::cidr_contains(c, &ip))
-                    });
+                let allowed = net_policy.allowed_hosts.iter().any(|a| {
+                    crate::policy::host::allow_host_matches_endpoint(host, a, &nat64_prefixes)
+                }) || endpoint.is_some_and(|ip| {
+                    net_policy
+                        .allowed_cidrs
+                        .iter()
+                        .any(|c| crate::policy::host::cidr_contains(c, &ip))
+                });
                 if !allowed {
                     return Err(PolicyViolation::new(
                         tool.name.clone(),
@@ -627,12 +667,4 @@ pub(super) fn normalize_path(path: &str) -> String {
 #[cfg(test)]
 pub(super) fn path_matches(path: &str, pattern: &str) -> bool {
     crate::pathutil::path_matches(path, pattern)
-}
-
-/// Check if a hostname matches a policy host pattern — delegates to the
-/// shared name-layer matcher in `policy::host` so the Auditor's RPC
-/// argument checks and the DNS gate's query-name evaluation decide the
-/// same way for the same spelling.
-pub(super) fn host_matches(host: &str, pattern: &str) -> bool {
-    crate::policy::host::host_matches(host, pattern)
 }

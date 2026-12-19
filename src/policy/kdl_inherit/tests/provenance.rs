@@ -506,6 +506,35 @@ fn v2_error(dir: &Path) -> String {
 }
 
 #[test]
+fn test_strict_duplicate_nat64_error_does_not_claim_ignored() {
+    let dir = make_test_dir("strict_dup_nat64");
+    std::fs::write(
+        dir.join("v3.kdl"),
+        r#"policy version=3
+defaults {
+    network {
+        nat64 "64:ff9c::1/96"
+        nat64 "64:ff9c::/96"
+    }
+}
+"#,
+    )
+    .unwrap();
+    let err = load_kdl_policy_for_target_scanned(&dir.join("v3.kdl"), "", &linux_target())
+        .map(|_| ())
+        .expect_err("v3 must refuse the canonical duplicate")
+        .to_string();
+    assert!(
+        err.contains("duplicate 'nat64 \"64:ff9c::/96\"'"),
+        "got: {err}"
+    );
+    assert!(
+        !err.contains("ignored"),
+        "a hard parse error must not claim the duplicate is ignored: {err}"
+    );
+}
+
+#[test]
 fn test_strict_unknown_top_level_node() {
     let dir = make_test_dir("strict_top_level");
     write_both(&dir, "bogus {}\n");

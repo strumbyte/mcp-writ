@@ -158,9 +158,19 @@ pub(crate) fn to_kdl(policy: &Policy) -> String {
         || !policy.network.outbound.denied_cidrs.is_empty()
         || !policy.network.outbound.deny_all_others
         || !policy.network.outbound.egress_rules.is_empty()
+        || !policy.network.outbound.nat64_prefixes.is_empty()
         || policy.network.inbound.allow_listen;
     if has_net {
         out.push_str("    network {\n");
+        for prefix in &policy.network.outbound.nat64_prefixes {
+            // Parsed policies already carry the canonical spelling;
+            // canonicalize here too so a programmatically assembled
+            // policy emits the same enforcement-visible form it means.
+            let canonical = crate::policy::host::Nat64Prefix::parse(prefix)
+                .map(|p| p.canonical())
+                .unwrap_or_else(|_| prefix.clone());
+            out.push_str(&format!("        nat64 \"{}\"\n", escape_kdl(&canonical)));
+        }
         // Every declared rule with its proto/port qualifiers — ports
         // ride the `port=` attribute (the wildcard bare-port spelling
         // is the one exception; see `emit_network_rule`).
@@ -629,6 +639,17 @@ fn normalized_for_export(policy: &Policy) -> Policy {
     p.grant_bindings = None;
     {
         let out = &mut p.network.outbound;
+        out.nat64_prefixes = out
+            .nat64_prefixes
+            .iter()
+            .map(|prefix| {
+                crate::policy::host::Nat64Prefix::parse(prefix)
+                    .map(|p| p.canonical())
+                    .unwrap_or_else(|_| prefix.clone())
+            })
+            .collect();
+        out.nat64_prefixes.sort();
+        out.nat64_prefixes.dedup();
         let mut rules = out.egress_rules();
         crate::policy::sort_egress_rules(&mut rules);
         out.egress_rules = rules;

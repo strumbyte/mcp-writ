@@ -142,6 +142,7 @@ impl Default for GateConfig {
 struct Core {
     config: Arc<GateConfig>,
     outbound: Arc<crate::policy::OutboundPolicy>,
+    nat64_prefixes: Arc<Vec<crate::policy::host::Nat64Prefix>>,
     allowlist: Arc<DynamicAllowList>,
     logger: AuditLogger,
     /// Launch correlation id stamped on every emitted record.
@@ -308,6 +309,7 @@ impl QueryCore {
     pub(crate) fn new(
         config: GateConfig,
         outbound: Arc<crate::policy::OutboundPolicy>,
+        nat64_prefixes: Vec<crate::policy::host::Nat64Prefix>,
         allowlist: Arc<DynamicAllowList>,
         logger: AuditLogger,
         launch_id: Uuid,
@@ -317,6 +319,7 @@ impl QueryCore {
             core: Core {
                 config: Arc::new(config),
                 outbound,
+                nat64_prefixes: Arc::new(nat64_prefixes),
                 allowlist,
                 logger,
                 launch_id,
@@ -365,9 +368,17 @@ pub async fn serve(
     shutdown: impl std::future::Future<Output = ()>,
 ) -> std::io::Result<()> {
     let config = Arc::new(config);
+    let outbound = Arc::new(policy.network.outbound.clone());
+    let nat64_prefixes = Arc::new(outbound.trusted_nat64_prefixes().map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid trusted NAT64 prefix configuration: {e}"),
+        )
+    })?);
     let core = Arc::new(Core {
         config: config.clone(),
-        outbound: Arc::new(policy.network.outbound.clone()),
+        outbound,
+        nat64_prefixes,
         allowlist,
         logger,
         launch_id,
@@ -796,7 +807,7 @@ async fn process_query(
     // an answer must never hand the workload an endpoint policy
     // already forbids, whatever alias resolved to it.
     for (addr, _) in &parsed.addrs {
-        if let Some((decision, rule)) = denied_addr(&core.outbound, addr) {
+        if let Some((decision, rule)) = denied_addr(&core.outbound, addr, &core.nat64_prefixes) {
             core.emit_denied(
                 &eval.canonical,
                 Some(q.qtype),
@@ -837,7 +848,7 @@ async fn process_query(
         }
     }
     for addr in &parsed.extra_addrs {
-        if let Some((decision, rule)) = denied_addr(&core.outbound, addr) {
+        if let Some((decision, rule)) = denied_addr(&core.outbound, addr, &core.nat64_prefixes) {
             core.emit_denied(
                 &eval.canonical,
                 Some(q.qtype),
@@ -871,9 +882,10 @@ async fn process_query(
     // Grants key on the judged endpoint forms consumers look up — the
     // kernel's own fold (`socket_endpoint`, unotify/namespaced) and the
     // translator-unwrapped form (`dialed_endpoint`, a proxy dial): a
-    // v4-mapped or DNS64-synthesized spelling must authorize the
-    // endpoint a flow actually reaches, so both forms register when
-    // they differ.
+    // v4-mapped or unconfigured DNS64-synthesized spelling must authorize
+    // the endpoint a flow actually reaches, so both forms register when
+    // they differ. A configured NAT64 spelling instead has one canonical
+    // endpoint everywhere; the narrower registration below keys only it.
     //
     // An endpoint in protected space (`host::endpoint_is_protected` —
     // loopback, link-local metadata, RFC1918, CGNAT, ULA, multicast)
@@ -900,9 +912,13 @@ async fn process_query(
     if let Some(grant_ttl) = parsed.min_ttl.filter(|t| *t > 0) {
         for (addr, _) in &parsed.addrs {
             let socket_ep = crate::policy::host::socket_endpoint(*addr);
-            let dial_ep = crate::policy::host::dialed_endpoint(*addr);
+            let dial_ep =
+                crate::policy::host::dialed_endpoint_with_prefixes(*addr, &core.nat64_prefixes);
             let quals;
-            if crate::policy::host::endpoint_is_protected(&dial_ep) {
+            if crate::policy::host::endpoint_is_protected_with_prefixes(
+                &dial_ep,
+                &core.nat64_prefixes,
+            ) {
                 match addr_opt_in_quals(&core.outbound, &dial_ep) {
                     Some(q) => quals = q,
                     None => {
@@ -913,15 +929,32 @@ async fn process_query(
             } else {
                 quals = eval.quals.clone();
             }
+            // A configured site-specific translation spelling has one
+            // judged endpoint across every consumer: the embedded v4.
+            // Registering its pre-translation v6 spelling as well would
+            // leave grant authority keyed to an address the IP layer no
+            // longer looks up — and would let a consumer that missed the
+            // translation config accept the spelling policy never judged.
+            let configured_translation = matches!(
+                socket_ep,
+                std::net::IpAddr::V6(v6)
+                    if crate::policy::host::trusted_nat64_embedded_v4(&v6, &core.nat64_prefixes)
+                        .is_some()
+            );
+            let candidates: &[std::net::IpAddr] = if configured_translation {
+                std::slice::from_ref(&dial_ep)
+            } else {
+                &[socket_ep, dial_ep]
+            };
             let mut seen = std::collections::HashSet::new();
-            for ep in [socket_ep, dial_ep] {
-                if !seen.insert(ep) {
+            for ep in candidates {
+                if !seen.insert(*ep) {
                     continue;
                 }
                 if core.allowlist.register_staged(
                     staging,
                     &eval.canonical,
-                    ep,
+                    *ep,
                     &quals,
                     Duration::from_secs(u64::from(grant_ttl)),
                 ) {
@@ -994,11 +1027,12 @@ async fn process_query(
 fn denied_addr(
     outbound: &crate::policy::OutboundPolicy,
     addr: &std::net::IpAddr,
+    nat64_prefixes: &[crate::policy::host::Nat64Prefix],
 ) -> Option<(&'static str, String)> {
     let mut spellings = vec![*addr];
     for ep in [
         crate::policy::host::socket_endpoint(*addr),
-        crate::policy::host::dialed_endpoint(*addr),
+        crate::policy::host::dialed_endpoint_with_prefixes(*addr, nat64_prefixes),
     ] {
         if !spellings.contains(&ep) {
             spellings.push(ep);

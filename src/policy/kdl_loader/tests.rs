@@ -736,6 +736,67 @@ fn test_network_cidr_to_kdl_roundtrip() {
 }
 
 #[test]
+fn test_network_nat64_to_kdl_roundtrip() {
+    let kdl = r#"
+        policy version=3
+
+        defaults {
+            network {
+                nat64 "64:ff9c::1/96" "2001:db8:1234:5678::/64"
+                allow host="api.example.com"
+            }
+        }
+    "#;
+    let policy = parse_kdl_policy(kdl).unwrap();
+    assert_eq!(
+        policy.network.outbound.nat64_prefixes,
+        vec![
+            "64:ff9c::/96".to_string(),
+            "2001:db8:1234:5678::/64".to_string()
+        ]
+    );
+    let emitted = policy.to_kdl();
+    assert!(emitted.contains("nat64 \"64:ff9c::/96\""), "got: {emitted}");
+    assert!(
+        emitted.contains("nat64 \"2001:db8:1234:5678::/64\""),
+        "got: {emitted}"
+    );
+    let reparsed = parse_kdl_policy(&emitted).expect("to_kdl output re-parses");
+    assert_eq!(policy.network, reparsed.network);
+}
+
+#[test]
+fn test_network_nat64_version_and_shape_validation() {
+    // NAT64 trust is a v3 declaration.
+    let v2 = r#"
+        policy version=2
+        defaults {
+            network {
+                nat64 "64:ff9c::/96"
+            }
+        }
+    "#;
+    let err = parse_kdl_policy(v2).unwrap_err().to_string();
+    assert!(err.contains("requires 'policy version=3'"), "got: {err}");
+
+    for rule in [
+        r#"nat64"#,                        // needs a prefix
+        r#"nat64 "64:ff9c::/95"#,          // not an RFC 6052 length
+        r#"nat64 "64:ff9c::/96" extra=1"#, // no properties
+        r#"nat64 "64:ff9b::/64"#,          // overlaps WKP embedding
+        r#"nat64 "2001:db8:0:0:100::/96"#, // nonzero u octet
+    ] {
+        let kdl = format!(
+            "policy version=3\n\ndefaults {{\n    network {{\n        {rule}\n    }}\n}}\n"
+        );
+        assert!(
+            parse_kdl_policy(&kdl).is_err(),
+            "rule '{rule}' should be rejected"
+        );
+    }
+}
+
+#[test]
 fn test_server_with_tools() {
     let kdl = r#"
         policy version=1

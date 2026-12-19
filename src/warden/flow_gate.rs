@@ -55,6 +55,13 @@ impl FlowGate {
         }
     }
 
+    /// The endpoint this gate's evaluator binds `dest` to. CONNECT-proxy
+    /// grant minting and candidate dialing key on the same canonical
+    /// form as grant lookup inside [`Self::verdict`].
+    pub fn judged_endpoint(&self, dest: IpAddr) -> IpAddr {
+        self.evaluator.judged_endpoint(dest)
+    }
+
     /// Evaluate one flow. `proto`/`port` are the packet's transport
     /// and destination port; grants covering `dest` are consulted with
     /// their proto/port qualifiers. A dead audit sink denies before
@@ -72,7 +79,7 @@ impl FlowGate {
         // endpoint: a DNS64-synthesized AAAA (`64:ff9b::x`) mints a
         // grant on the v4 the proxy will dial, so a later CONNECT to
         // the same spelling finds it under the judged form.
-        let endpoint = self.evaluator.judged_endpoint(dest);
+        let endpoint = self.judged_endpoint(dest);
         let view = self.grants.grant_view(&endpoint, proto, port);
         self.evaluator
             .evaluate(&dest, proto, port, &view.names, view.covered)
@@ -275,6 +282,7 @@ mod tests {
             denied_cidrs: Vec::new(),
             deny_all_others: false,
             egress_rules: Vec::new(),
+            nat64_prefixes: Vec::new(),
         };
         FlowGate::new(
             // Per-platform evaluator constructor — `new` is the Linux

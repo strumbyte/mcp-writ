@@ -20,14 +20,6 @@ use crate::policy::OutboundPolicy;
 use crate::policy::host;
 use crate::policy::{EgressDest, EgressProto};
 
-// The endpoint canonicalization this evaluator applies —
-// `socket_endpoint` (the kernel's own fold) and `dialed_endpoint`
-// (the proxy-translator unwrap) — lives in `policy::host` so the
-// DNS-derived grant path (`dnsgate`, platform-independent) judges
-// resolved addresses with the same spellings this layer judges
-// connects.
-pub(crate) use crate::policy::host::{dialed_endpoint, socket_endpoint};
-
 /// One connect verdict — `rule` is the matching policy text when one
 /// exists, `decision` the `sandbox.network_denied` vocabulary
 /// (`deny-host`/`deny-cidr`/`not-allowed`, mirroring
@@ -113,6 +105,7 @@ pub struct IpLayerEvaluator {
     denied_literals: Vec<IpAddr>,
     denied_cidrs: Vec<String>,
     allows: Vec<AllowRule>,
+    nat64_prefixes: Vec<host::Nat64Prefix>,
 }
 
 impl IpLayerEvaluator {
@@ -144,6 +137,7 @@ impl IpLayerEvaluator {
     }
 
     fn build(outbound: &OutboundPolicy, ctx: Context) -> Result<Self, String> {
+        let nat64_prefixes = outbound.trusted_nat64_prefixes()?;
         // A `deny host=` on a name (or wildcard suffix) is inert at this
         // layer — a connect arrives as an address, never a hostname, and
         // grants only ever *allow*. Say so instead of leaving the rule
@@ -243,22 +237,31 @@ impl IpLayerEvaluator {
                 .collect(),
             denied_cidrs: outbound.denied_cidrs.clone(),
             allows,
+            nat64_prefixes,
         })
+    }
+
+    /// Trusted site-specific NAT64 prefixes this evaluator canonicalizes.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // the dns-gate launch wiring is Linux-only
+    pub(crate) fn nat64_prefixes(&self) -> &[host::Nat64Prefix] {
+        &self.nat64_prefixes
     }
 
     /// The endpoint this consumer's verdict binds `dest` to. A
     /// supervised `connect(2)` (and the namespaced packet path)
     /// connects to the `sockaddr` as written — the judged address is
-    /// the kernel's own fold ([`socket_endpoint`]). The CONNECT
-    /// proxy *dials* the destination itself, so its judged address is
-    /// the address the dial reaches ([`dialed_endpoint`]) — a NAT64
-    /// well-known spelling unwraps to the v4 the proxy's socket
-    /// connects to. Grants key on this same form, so a
-    /// DNS64-synthesized answer mints a grant on the judged endpoint.
+    /// the kernel's fold plus every operator-declared NAT64 translation
+    /// ([`host::translated_endpoint`]). The CONNECT proxy *dials* the
+    /// destination itself, so its judged address additionally unwraps
+    /// the well-known NAT64 prefix ([`host::dialed_endpoint_with_prefixes`]).
+    /// Grants key on this same form, so a synthesized answer mints a
+    /// grant on the endpoint every downstream lookup uses.
     pub(crate) fn judged_endpoint(&self, dest: IpAddr) -> IpAddr {
         match self.ctx {
-            Context::ConnectProxy => dialed_endpoint(dest),
-            _ => socket_endpoint(dest),
+            Context::ConnectProxy => {
+                host::dialed_endpoint_with_prefixes(dest, &self.nat64_prefixes)
+            }
+            _ => host::translated_endpoint(dest, &self.nat64_prefixes),
         }
     }
 
@@ -318,7 +321,7 @@ impl IpLayerEvaluator {
                 };
             }
         }
-        let protected = host::endpoint_is_protected(&endpoint);
+        let protected = host::endpoint_is_protected_with_prefixes(&endpoint, &self.nat64_prefixes);
         if let Some(rule) = self.allows.iter().find(|r| {
             r.dest.matches(&endpoint) && r.proto.covers(proto) && r.port.is_none_or(|p| p == port)
         }) {
@@ -399,6 +402,7 @@ impl IpLayerEvaluator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::policy::host::{dialed_endpoint, socket_endpoint};
 
     #[test]
     fn socket_endpoint_folds_only_what_the_kernel_folds() {
@@ -529,6 +533,162 @@ mod tests {
                 "{dest} must hit the deny written on its own spelling"
             );
         }
+    }
+
+    #[test]
+    fn evaluate_configured_nat64_applies_v4_rules_and_protection() {
+        // A site-specific NAT64 spelling is judged as the embedded v4
+        // endpoint on syscall/packet paths once the operator declares
+        // the prefix: v4 denies bind it, v4 allows cover it, and a
+        // DNS-derived grant still cannot reach protected space.
+        let outbound = OutboundPolicy {
+            allowed_cidrs: vec!["8.8.8.0/24".to_string()],
+            denied_cidrs: vec!["203.0.113.0/24".to_string()],
+            deny_all_others: true,
+            nat64_prefixes: vec!["64:ff9c::/96".to_string()],
+            ..OutboundPolicy::default()
+        };
+        let ev = IpLayerEvaluator::build(&outbound, Context::Namespaced).unwrap();
+        let denied = ev.evaluate(
+            &"64:ff9c::cb00:7105".parse().unwrap(), // 203.0.113.5
+            EgressProto::Tcp,
+            443,
+            &[],
+            false,
+        );
+        assert!(matches!(
+            denied,
+            IpVerdict::Deny {
+                decision: "deny-cidr",
+                ..
+            }
+        ));
+        let allowed = ev.evaluate(
+            &"64:ff9c::808:808".parse().unwrap(), // 8.8.8.8
+            EgressProto::Tcp,
+            443,
+            &[],
+            false,
+        );
+        assert!(matches!(
+            allowed,
+            IpVerdict::Allow {
+                basis: "allow-cidr",
+                ..
+            }
+        ));
+
+        // The pre-translation v6 spelling is not endpoint authority:
+        // even an allow for the whole configured translation prefix
+        // cannot carry the embedded v4 endpoint.
+        let outbound = OutboundPolicy {
+            allowed_cidrs: vec!["64:ff9c::/96".to_string()],
+            deny_all_others: true,
+            nat64_prefixes: vec!["64:ff9c::/96".to_string()],
+            ..OutboundPolicy::default()
+        };
+        let ev = IpLayerEvaluator::build(&outbound, Context::Namespaced).unwrap();
+        assert!(matches!(
+            ev.evaluate(
+                &"64:ff9c::808:808".parse().unwrap(),
+                EgressProto::Tcp,
+                443,
+                &[],
+                false,
+            ),
+            IpVerdict::Deny {
+                decision: "not-allowed",
+                ..
+            }
+        ));
+
+        let outbound = OutboundPolicy {
+            deny_all_others: true,
+            nat64_prefixes: vec!["64:ff9c::/96".to_string()],
+            ..OutboundPolicy::default()
+        };
+        let ev = IpLayerEvaluator::build(&outbound, Context::Namespaced).unwrap();
+        let metadata = "64:ff9c::a9fe:a9fe".parse().unwrap(); // 169.254.169.254
+        let verdict = ev.evaluate(
+            &metadata,
+            EgressProto::Tcp,
+            443,
+            &["svc.example".to_string()],
+            true,
+        );
+        assert!(
+            matches!(
+                verdict,
+                IpVerdict::Deny {
+                    decision: "protected-endpoint",
+                    ..
+                }
+            ),
+            "a configured NAT64 spelling of metadata must not use a name-derived grant"
+        );
+
+        // The declaration is what makes syscall/packet paths unwrap:
+        // without it the same bits remain the visible v6 spelling.
+        let outbound = OutboundPolicy {
+            deny_all_others: true,
+            ..OutboundPolicy::default()
+        };
+        let ev = IpLayerEvaluator::build(&outbound, Context::Namespaced).unwrap();
+        assert_eq!(ev.judged_endpoint(metadata), metadata);
+    }
+
+    #[test]
+    fn connect_proxy_configured_nat64_judges_the_embedded_endpoint() {
+        // The CONNECT-proxy evaluator must use the same configured
+        // translation topology as the supervised-connect paths:
+        // `64:ff9c::/96` makes the written AAAA spelling judge (and
+        // register grants) as the embedded IPv4 endpoint.
+        let outbound = OutboundPolicy {
+            allowed_cidrs: vec!["8.8.8.0/24".to_string()],
+            deny_all_others: true,
+            nat64_prefixes: vec!["64:ff9c::/96".to_string()],
+            ..OutboundPolicy::default()
+        };
+        let ev = IpLayerEvaluator::build(&outbound, Context::ConnectProxy).unwrap();
+        let written: IpAddr = "64:ff9c::808:808".parse().unwrap();
+        assert_eq!(
+            ev.judged_endpoint(written),
+            IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8))
+        );
+        assert!(matches!(
+            ev.evaluate(&written, EgressProto::Tcp, 443, &[], false),
+            IpVerdict::Allow {
+                basis: "allow-cidr",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn evaluate_configured_nat64_still_binds_denies_on_the_written_spelling() {
+        // Canonicalization never erases an operator's deny on the
+        // translation-space spelling itself.
+        let outbound = OutboundPolicy {
+            denied_cidrs: vec!["64:ff9c::/96".to_string()],
+            deny_all_others: false,
+            nat64_prefixes: vec!["64:ff9c::/96".to_string()],
+            ..OutboundPolicy::default()
+        };
+        let ev = IpLayerEvaluator::build(&outbound, Context::Namespaced).unwrap();
+        let verdict = ev.evaluate(
+            &"64:ff9c::808:808".parse().unwrap(),
+            EgressProto::Tcp,
+            443,
+            &[],
+            false,
+        );
+        assert!(matches!(
+            verdict,
+            IpVerdict::Deny {
+                decision: "deny-cidr",
+                ..
+            }
+        ));
     }
 
     #[test]

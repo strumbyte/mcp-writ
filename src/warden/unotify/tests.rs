@@ -33,6 +33,7 @@ fn outbound(
         denied_cidrs: denied_cidrs.iter().map(|s| s.to_string()).collect(),
         deny_all_others: deny_all,
         egress_rules: Vec::new(),
+        nat64_prefixes: Vec::new(),
     }
 }
 
@@ -118,6 +119,37 @@ fn evaluator_dynamic_grants_and_deny_all() {
     assert!(matches!(
         ev.evaluate(&dest, EgressProto::Tcp, 443, &names, true),
         IpVerdict::Deny { .. }
+    ));
+}
+
+/// The supervisor's grant lookup must canonicalize exactly like the
+/// verdict: dns-gate mints a configured NAT64 answer only under the
+/// embedded IPv4 endpoint, never under the pre-translation spelling.
+#[test]
+fn supervisor_grant_lookup_uses_configured_nat64_endpoint() {
+    let mut p = outbound(&[], &[], &[], &[], true);
+    p.nat64_prefixes = vec!["64:ff9c::/96".to_string()];
+    let ev = IpLayerEvaluator::new(&p).unwrap();
+    let endpoint: IpAddr = "8.8.8.8".parse().unwrap();
+    let list = std::sync::Arc::new(crate::dnsgate::DynamicAllowList::new(16));
+    assert!(list.register(
+        "svc.example",
+        endpoint,
+        &[crate::policy::GrantQual::TCP_ANY],
+        std::time::Duration::from_secs(60),
+    ));
+    let mut grants = Grants::new(super::grants::GrantSource::InProcess(list));
+    let written: IpAddr = "64:ff9c::808:808".parse().unwrap();
+    let (names, covered) =
+        super::supervisor::flow_grant_view(&ev, &mut grants, written, EgressProto::Tcp, 443);
+    assert!(covered);
+    assert_eq!(names, vec!["svc.example".to_string()]);
+    assert!(matches!(
+        ev.evaluate(&written, EgressProto::Tcp, 443, &names, covered),
+        IpVerdict::Allow {
+            basis: "allowlist-grant",
+            ..
+        }
     ));
 }
 
