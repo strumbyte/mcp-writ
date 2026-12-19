@@ -419,17 +419,14 @@ mod tests {
 
     #[test]
     fn looks_like_pe_mz_only() {
-        let dir = std::env::temp_dir() // nosemgrep: rust.lang.security.temp-dir.temp-dir
-            .join("mcp_writ_pe_test")
-            .join(format!("mz_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("a.exe");
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.exe");
         std::fs::write(&p, b"MZ").unwrap();
         assert!(looks_like_pe(&p));
-        let p2 = dir.join("b.exe");
+        let p2 = dir.path().join("b.exe");
         std::fs::write(&p2, [0x7f, b'E', b'L', b'F']).unwrap();
         assert!(!looks_like_pe(&p2));
-        assert!(!looks_like_pe(&dir.join("nonexistent")));
+        assert!(!looks_like_pe(&dir.path().join("nonexistent")));
     }
 
     #[test]
@@ -448,28 +445,21 @@ mod tests {
 
     #[test]
     fn pe_arch_path_reads_headers_only() {
-        let dir = std::env::temp_dir()
-            .join("mcp_writ_pe_test")
-            .join(format!("path_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let pe = dir.join("arch.exe");
+        let dir = tempfile::tempdir().unwrap();
+        let pe = dir.path().join("arch.exe");
         std::fs::write(&pe, synthetic_pe(0x8664, &[])).unwrap();
         assert_eq!(pe_arch_path(&pe), Some(TargetArch::X86_64));
         std::fs::write(&pe, synthetic_pe(0xAA64, &[])).unwrap();
         assert_eq!(pe_arch_path(&pe), Some(TargetArch::Aarch64));
         std::fs::write(&pe, b"not a pe").unwrap();
         assert_eq!(pe_arch_path(&pe), None);
-        assert_eq!(pe_arch_path(&dir.join("missing.exe")), None);
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(pe_arch_path(&dir.path().join("missing.exe")), None);
     }
 
     #[test]
     fn redist_imports_detected_from_path() {
-        let dir = std::env::temp_dir()
-            .join("mcp_writ_pe_test")
-            .join(format!("pathredist_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let pe = dir.join("imports.exe");
+        let dir = tempfile::tempdir().unwrap();
+        let pe = dir.path().join("imports.exe");
         std::fs::write(
             &pe,
             synthetic_pe(
@@ -487,17 +477,16 @@ mod tests {
         assert_eq!(required_redist_dlls_path(&pe), Some(vec![]));
         std::fs::write(&pe, b"nope").unwrap();
         assert_eq!(required_redist_dlls_path(&pe), None);
-        assert_eq!(required_redist_dlls_path(&dir.join("missing.exe")), None);
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            required_redist_dlls_path(&dir.path().join("missing.exe")),
+            None
+        );
     }
 
     #[test]
     fn import_names_scan_returns_every_static_import() {
-        let dir = std::env::temp_dir()
-            .join("mcp_writ_pe_test")
-            .join(format!("imports_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let pe = dir.join("imports.exe");
+        let dir = tempfile::tempdir().unwrap();
+        let pe = dir.path().join("imports.exe");
         std::fs::write(
             &pe,
             synthetic_pe(
@@ -523,16 +512,12 @@ mod tests {
         );
         std::fs::write(&pe, b"nope").unwrap();
         assert_eq!(imported_library_names_path(&pe), None);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn malformed_export_table_does_not_mask_valid_imports() {
-        let dir = std::env::temp_dir()
-            .join("mcp_writ_pe_test")
-            .join(format!("bad_exports_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let pe = dir.join("imports.exe");
+        let dir = tempfile::tempdir().unwrap();
+        let pe = dir.path().join("imports.exe");
         let mut data = synthetic_pe(0x8664, &["one.dll"]);
         let opt = 0x80usize + 4 + 20;
         data[opt + 112..opt + 116].copy_from_slice(&0x1000u32.to_le_bytes());
@@ -547,7 +532,6 @@ mod tests {
         let refs = library_references_file(&file).expect("imports remain scannable");
         assert_eq!(refs.imports, vec!["one.dll".to_string()]);
         assert!(refs.forwarded.is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -599,15 +583,12 @@ mod tests {
     #[test]
     fn pe_and_elf_magic_do_not_confuse_each_other() {
         let pe = synthetic_pe(0x8664, &[]);
-        let dir = std::env::temp_dir()
-            .join("mcp_writ_pe_test")
-            .join(format!("x_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let pe_path = dir.join("runner.exe");
+        let dir = tempfile::tempdir().unwrap();
+        let pe_path = dir.path().join("runner.exe");
         std::fs::write(&pe_path, &pe).unwrap();
         assert!(looks_like_pe(&pe_path));
         assert!(!looks_like_elf(&pe_path));
-        let elf_path = dir.join("runner");
+        let elf_path = dir.path().join("runner");
         std::fs::write(&elf_path, [0x7f, b'E', b'L', b'F']).unwrap();
         assert!(looks_like_elf(&elf_path));
         assert!(!looks_like_pe(&elf_path));
