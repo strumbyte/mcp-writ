@@ -69,18 +69,28 @@ use crate::policy::validator::{
     NAME_LAYER_GUIDANCE, entry_needs_name_layer, psec_fs_path_expressible, psec_ipv4_expressible,
 };
 
+fn spec_fs_spelling(spelling: &str) -> String {
+    if cfg!(not(target_os = "windows")) && spelling.starts_with('/') && !spelling.starts_with("//")
+    {
+        format!("/{spelling}")
+    } else {
+        spelling.to_owned()
+    }
+}
+
 fn spec_path(policy: &Policy, spelling: &str) -> Result<Option<String>, String> {
     // Binding must never make a previously inexpressible relative or
     // wildcard rule acceptable to this literal-only mechanism.
-    psec_fs_path_expressible(spelling)?;
+    let spec_spelling = spec_fs_spelling(spelling);
+    psec_fs_path_expressible(&spec_spelling)?;
     let Some(grant) = policy
         .grant_bindings
         .as_deref()
         .and_then(|b| b.get(spelling))
     else {
-        return Ok(std::path::Path::new(spelling)
+        return Ok(std::path::Path::new(&spec_spelling)
             .exists()
-            .then(|| spelling.to_owned()));
+            .then_some(spec_spelling));
     };
     if grant.suffix.is_some() {
         return Err("PSEC cannot expand a bound filesystem pattern".to_string());
@@ -92,8 +102,9 @@ fn spec_path(policy: &Policy, spelling: &str) -> Result<Option<String>, String> 
         .resolved
         .to_str()
         .ok_or("invalid resolved Windows grant encoding")?;
-    psec_fs_path_expressible(resolved)?;
-    Ok(Some(resolved.to_owned()))
+    let resolved = spec_fs_spelling(resolved);
+    psec_fs_path_expressible(&resolved)?;
+    Ok(Some(resolved))
 }
 
 /// Bound on the exact app-local dependency files a launch image may add
@@ -859,7 +870,8 @@ pub(crate) fn build_launch_spec(
     let mut runtime_pe_dependencies = Vec::new();
     match exe {
         Some(exe) if exe.is_file() => {
-            let exe_s = exe.to_string_lossy().into_owned();
+            let exe_host_s = exe.to_string_lossy().into_owned();
+            let exe_spec_s = spec_fs_spelling(&exe_host_s);
             if let Some(denied) = explicit_deny_covering(&exe, &deny) {
                 // The measured initial-image load does not consume the fs
                 // grant at all, so encoding a conflicting ro/deny pair would
@@ -871,7 +883,7 @@ pub(crate) fn build_launch_spec(
                 ));
                 push(
                     GrantSubject::FsPath {
-                        path: exe_s.clone(),
+                        path: exe_host_s.clone(),
                         access: FsAccess::Read,
                     },
                     GrantOrigin::Runtime,
@@ -881,10 +893,10 @@ pub(crate) fn build_launch_spec(
                     )),
                 );
             } else {
-                ro.push(exe_s.clone());
+                ro.push(exe_spec_s.clone());
                 push(
                     GrantSubject::FsPath {
-                        path: exe_s.clone(),
+                        path: exe_host_s.clone(),
                         access: FsAccess::Read,
                     },
                     GrantOrigin::Runtime,
@@ -895,11 +907,12 @@ pub(crate) fn build_launch_spec(
             match app_local_pe_dependencies(&exe) {
                 Ok(deps) => {
                     for dep in deps {
-                        let dep_s = dep.path.to_string_lossy().into_owned();
+                        let dep_host_s = dep.path.to_string_lossy().into_owned();
+                        let dep_spec_s = spec_fs_spelling(&dep_host_s);
                         if let Some(denied) = explicit_deny_covering(&dep.path, &deny) {
                             push(
                                 GrantSubject::FsPath {
-                                    path: dep_s,
+                                    path: dep_host_s,
                                     access: FsAccess::Read,
                                 },
                                 GrantOrigin::Runtime,
@@ -914,13 +927,13 @@ pub(crate) fn build_launch_spec(
                         // file, it is still the scanned runtime object that
                         // must not be replaceable before launch.
                         runtime_pe_dependencies.push(dep.clone());
-                        if ro.iter().any(|p| p.eq_ignore_ascii_case(&dep_s)) {
+                        if ro.iter().any(|p| p.eq_ignore_ascii_case(&dep_spec_s)) {
                             continue;
                         }
-                        ro.push(dep_s.clone());
+                        ro.push(dep_spec_s.clone());
                         push(
                             GrantSubject::FsPath {
-                                path: dep_s,
+                                path: dep_host_s,
                                 access: FsAccess::Read,
                             },
                             GrantOrigin::Runtime,
@@ -938,7 +951,7 @@ pub(crate) fn build_launch_spec(
                     push(
                         GrantSubject::Rule {
                             kind: "runtime_pe_dependencies",
-                            name: exe_s,
+                            name: exe_host_s,
                         },
                         GrantOrigin::Runtime,
                         ControlState::NotApplied,

@@ -241,6 +241,10 @@ fn dependency_paths(deps: Vec<RuntimePeDependency>) -> Vec<std::path::PathBuf> {
     deps.into_iter().map(|dep| dep.path).collect()
 }
 
+fn spec_string(path: &std::path::Path) -> String {
+    spec_fs_spelling(path.to_string_lossy().as_ref())
+}
+
 fn refusal(policy: &Policy, opts: &SpawnOptions) -> Vec<String> {
     match build_launch_spec(policy, None, "child", opts) {
         Ok(_) => panic!("expected refusal"),
@@ -670,8 +674,9 @@ fn launch_image_parent_and_siblings_are_never_encoded() {
         &SpawnOptions::default(),
     )
     .expect("a simple image beside a secret is expressible");
-    let exe_s = exe.to_string_lossy().into_owned();
-    assert_eq!(ro_list(&build.spec), vec![exe_s.clone()]);
+    let exe_spec_s = spec_string(&exe);
+    let exe_host_s = exe.to_string_lossy().into_owned();
+    assert_eq!(ro_list(&build.spec), vec![exe_spec_s]);
     assert!(!build.grants.iter().any(|g| matches!(
         &g.subject,
         GrantSubject::FsPath { path, .. } if path == &root.to_string_lossy()
@@ -679,7 +684,7 @@ fn launch_image_parent_and_siblings_are_never_encoded() {
     assert!(build.grants.iter().any(|g| matches!(
         &g.subject,
         GrantSubject::FsPath { path, access }
-            if path == &exe_s && *access == FsAccess::Read
+            if path == &exe_host_s && *access == FsAccess::Read
     ) && g.state == ControlState::Planned));
 }
 
@@ -743,20 +748,18 @@ fn app_local_pe_dependencies_encode_as_exact_files_only() {
     .expect("validated app-local PE dependencies are expressible");
     let expected: Vec<String> = [&exe, &one, &two]
         .into_iter()
-        .map(|p| p.to_string_lossy().into_owned())
+        .map(|p| spec_string(p))
         .collect();
     let ro = ro_list(&build.spec);
     assert_eq!(ro, expected);
     for forbidden in [
-        root.to_string_lossy().into_owned(),
-        root.join("secret.dll").to_string_lossy().into_owned(),
-        root.join("arm.dll").to_string_lossy().into_owned(),
-        root.join("secret.txt").to_string_lossy().into_owned(),
-        root.join("plugins")
-            .join("path-qualified.dll")
-            .to_string_lossy()
-            .into_owned(),
+        root.clone(),
+        root.join("secret.dll"),
+        root.join("arm.dll"),
+        root.join("secret.txt"),
+        root.join("plugins").join("path-qualified.dll"),
     ] {
+        let forbidden = spec_string(&forbidden);
         assert!(
             !ro.contains(&forbidden),
             "forbidden entry encoded: {forbidden}"
@@ -794,11 +797,11 @@ fn policy_covered_dependency_remains_a_runtime_pin() {
 
     let build = build_launch_spec(&policy, Some(&exe), "server.exe", &SpawnOptions::default())
         .expect("a policy-covered dependency is expressible");
-    let one_s = one.to_string_lossy().into_owned();
+    let one_spec_s = spec_string(&one);
     assert_eq!(
         ro_list(&build.spec)
             .iter()
-            .filter(|path| **path == one_s)
+            .filter(|path| **path == one_spec_s)
             .count(),
         1,
         "the exact file must not be duplicated"
@@ -885,7 +888,7 @@ fn forwarded_exports_close_to_exact_backend_files() {
         );
     }
     assert!(
-        ro_list(&build.spec).contains(&backend.to_string_lossy().into_owned()),
+        ro_list(&build.spec).contains(&spec_string(&backend)),
         "backend exact file missing"
     );
 }
@@ -955,13 +958,14 @@ fn explicit_deny_blocks_automatic_dependency_grants() {
 
     let build = build_launch_spec(&policy, Some(&exe), "server.exe", &SpawnOptions::default())
         .expect("an explicit deny is honored without refusing the launch");
-    let blocked_s = blocked.to_string_lossy().into_owned();
-    assert!(!ro_list(&build.spec).contains(&blocked_s));
+    let blocked_spec_s = spec_string(&blocked);
+    let blocked_host_s = blocked.to_string_lossy().into_owned();
+    assert!(!ro_list(&build.spec).contains(&blocked_spec_s));
     assert!(build.grants.iter().any(|g| {
         matches!(
             &g.subject,
             GrantSubject::FsPath { path, access }
-                if path == &blocked_s && *access == FsAccess::Read
+                if path == &blocked_host_s && *access == FsAccess::Read
         ) && g.state == ControlState::NotApplied
             && g.reason
                 .as_deref()
