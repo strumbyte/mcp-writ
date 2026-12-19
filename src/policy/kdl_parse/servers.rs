@@ -1,15 +1,17 @@
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use kdl::KdlDocument;
 
 use super::{
-    check_none_needs_replace, parse_deputy_node, parse_layer_children, parse_process_exec_allowed,
-    parse_replace_flag, parse_tool_arguments_node, parse_tool_fs, parse_tool_network,
-    parse_tool_syscalls, resolve_tool_args_schema, unique_child, validate_tool_shape_v2,
+    SchemaFileScope, check_none_needs_replace, parse_deputy_node, parse_layer_children,
+    parse_process_exec_allowed, parse_replace_flag, parse_tool_arguments_node, parse_tool_fs,
+    parse_tool_network, parse_tool_syscalls, resolve_tool_args_schema, unique_child,
+    validate_tool_shape_v2,
 };
 use crate::error::PolicyError;
 use crate::policy::merge::{PolicyLayer, merge_policy, validate_merged};
+use crate::policy::provenance::LoadedSource;
 use crate::policy::{HashEntry, HashType, InputResponsesMode, ToolPolicy, ToolsListHashEntry};
 
 /// `schema_sources` collects every `@file` document resolved here —
@@ -22,14 +24,19 @@ use crate::policy::{HashEntry, HashType, InputResponsesMode, ToolPolicy, ToolsLi
 /// the layer merge runs under — normally equal to `version`; the
 /// `--version-diff` resolution path passes a simulated version so the
 /// same declarations can be composed under v2 versus v3 rules.
+// Arity is the parse pipeline's plumbing: the document, layer inputs,
+// schema-resolution context, and both versions all flow through the
+// one boundary every caller shares.
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn parse_servers(
     doc: &KdlDocument,
     defaults_layer: &PolicyLayer,
     profiles: &HashMap<String, PolicyLayer>,
     base_dir: Option<&Path>,
+    schema_scope: SchemaFileScope<'_>,
     version: u32,
     rules: u32,
-    schema_sources: &mut Vec<PathBuf>,
+    schema_sources: &mut Vec<LoadedSource>,
 ) -> Result<Vec<ToolPolicy>, PolicyError> {
     let mut tools = Vec::new();
 
@@ -100,10 +107,10 @@ pub(crate) fn parse_servers(
             let args_schema = if let Some(val) = child.get("args_schema") {
                 match val.as_string() {
                     Some(s) => {
-                        let (content, source) = resolve_tool_args_schema(s, base_dir)?;
-                        if let Some((spelled, canonical)) = source {
-                            schema_sources.push(spelled);
-                            schema_sources.push(canonical);
+                        let (content, source) =
+                            resolve_tool_args_schema(s, base_dir, schema_scope)?;
+                        if let Some(source) = source {
+                            schema_sources.push(source);
                         }
                         Some(content)
                     }

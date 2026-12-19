@@ -35,7 +35,7 @@ type AclEntryT = *mut c_void;
 type AclFlagsetT = *mut c_void;
 
 unsafe extern "C" {
-    fn acl_get_file(path: *const c_char, acl_type: c_uint) -> AclT;
+    fn acl_get_link_np(path: *const c_char, acl_type: c_uint) -> AclT;
     fn acl_get_entry(acl: AclT, entry_id: c_int, entry: *mut AclEntryT) -> c_int;
     fn acl_get_tag_type(entry: AclEntryT, tag_type: *mut c_uint) -> c_int;
     fn acl_get_permset_mask_np(entry: AclEntryT, mask: *mut u64) -> c_int;
@@ -71,18 +71,23 @@ fn extended_acl(path: &Path) -> io::Result<Option<AclGuard>> {
             format!("path '{}' contains NUL", path.display()),
         )
     })?;
+    // `acl_get_link_np` differs from `acl_get_file` only at a final
+    // symlink: it reads the link object's own ACL. XNU authorizes unlink
+    // against that vnode's DELETE ACE before the parent directory's
+    // DELETE_CHILD ACE, so following the link here would validate the
+    // wrong object.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    let acl = unsafe { acl_get_file(c_path.as_ptr(), ACL_TYPE_EXTENDED) };
+    let acl = unsafe { acl_get_link_np(c_path.as_ptr(), ACL_TYPE_EXTENDED) };
     if !acl.is_null() {
         return Ok(Some(AclGuard(acl)));
     }
     let error = io::Error::last_os_error();
     // Darwin uses ENOENT both for a missing path and for an existing object
     // with no extended ACL; confirming the object avoids conflating the two.
-    if error.raw_os_error() == Some(libc::ENOENT) && fs::metadata(path).is_ok() {
+    if error.raw_os_error() == Some(libc::ENOENT) && fs::symlink_metadata(path).is_ok() {
         return Ok(None);
     }
-    Err(last_error("acl_get_file", path))
+    Err(last_error("acl_get_link_np", path))
 }
 
 fn free_qualifier(qualifier: *mut c_void, path: &Path) -> io::Result<()> {
@@ -194,12 +199,15 @@ fn entry_grants_relevant(
     Ok(!entry_trustee_is_trusted_user(entry, euid, path)?)
 }
 
-fn acl_grants_masked(path: &Path, untrusted_only: bool, relevant: u64) -> io::Result<bool> {
+fn acl_grants_masked_impl(
+    path: &Path,
+    trusted_uid: libc::uid_t,
+    untrusted_only: bool,
+    relevant: u64,
+) -> io::Result<bool> {
     let Some(acl) = extended_acl(path)? else {
         return Ok(false);
     };
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    let euid = unsafe { libc::geteuid() };
     let mut entry_id = ACL_FIRST_ENTRY;
     loop {
         let mut entry: AclEntryT = ptr::null_mut();
@@ -218,12 +226,18 @@ fn acl_grants_masked(path: &Path, untrusted_only: bool, relevant: u64) -> io::Re
                 path.display()
             )));
         }
-        if entry_grants_relevant(entry, euid, path, untrusted_only, relevant)? {
+        if entry_grants_relevant(entry, trusted_uid, path, untrusted_only, relevant)? {
             return Ok(true);
         }
         entry_id = ACL_NEXT_ENTRY;
     }
     Ok(false)
+}
+
+fn acl_grants_masked(path: &Path, untrusted_only: bool, relevant: u64) -> io::Result<bool> {
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let euid = unsafe { libc::geteuid() };
+    acl_grants_masked_impl(path, euid, untrusted_only, relevant)
 }
 
 pub(crate) fn path_acl_grants_write(path: &Path) -> io::Result<bool> {
@@ -232,6 +246,14 @@ pub(crate) fn path_acl_grants_write(path: &Path) -> io::Result<bool> {
 
 pub(crate) fn path_acl_grants_untrusted_write(path: &Path) -> io::Result<bool> {
     acl_grants_masked(path, true, !ACL_NON_WRITE_MASK)
+}
+
+/// True when an extended ACL grants write or control authority to any
+/// trustee other than uid 0. Unlike the generic caller-aware check, the
+/// invoking user is not trusted here: policy provenance must separate the
+/// operator from a workload that runs under that same uid.
+pub(crate) fn path_acl_grants_nonroot_write(path: &Path) -> io::Result<bool> {
+    acl_grants_masked_impl(path, 0, true, !ACL_NON_WRITE_MASK)
 }
 
 /// True when the ACL grants an untrusted trustee *any* object access —

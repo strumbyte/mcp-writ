@@ -169,6 +169,22 @@ struct Run {
     stderr: String,
 }
 
+/// Pin the fixture's bound effective policy for launch-authority
+/// provenance. These legs exercise seccomp networking, not filesystem
+/// provenance; the digest keeps the user-owned temporary policy precise
+/// without arming the broad replaceable-path downgrade.
+fn approve_fixture_policy(cmd: &mut Command, policy: &Path, server: Option<&str>) {
+    let bound = mcp_writ::policy::loader::load_policy(policy)
+        .expect("load fixture policy")
+        .bind_to_server(server)
+        .expect("bind fixture policy");
+    cmd.env(
+        mcp_writ::policy::authority::POLICY_APPROVAL_SHA256_ENV,
+        mcp_writ::policy::authority::effective_hash_for_approval(&bound)
+            .expect("hash fixture policy"),
+    );
+}
+
 /// Run `mcp-writ unotify-run … -- <fixture> <addr>` with a hard
 /// timeout — a wedged supervisor must surface as a failure, not a hang.
 fn unotify_run(dir: &Path, policy: &Path, extra: &[&str], addr: &str) -> Run {
@@ -193,6 +209,7 @@ fn unotify_run_within(
         .current_dir(dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    approve_fixture_policy(&mut cmd, policy, Some("probe"));
     run_with_timeout(&mut cmd, timeout)
 }
 
@@ -584,6 +601,7 @@ fn denied_without_explicit_server_binding() {
         .current_dir(&dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    approve_fixture_policy(&mut cmd, &policy, None);
     let run = run_with_timeout(&mut cmd, TEST_TIMEOUT);
     assert_eq!(run.code, 10, "stderr: {}", run.stderr);
 }
@@ -612,6 +630,7 @@ fn fail_closed_policy_requires_audit_log() {
         .current_dir(&dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    approve_fixture_policy(&mut cmd, &policy, Some("probe"));
     let run = run_with_timeout(&mut cmd, TEST_TIMEOUT);
     assert_eq!(run.code, 1, "stderr: {}", run.stderr);
     assert!(
@@ -665,6 +684,7 @@ fn sigterm_terminates_supervised_child() {
         .current_dir(&dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    approve_fixture_policy(&mut cmd, &policy, Some("probe"));
     let mut child = cmd.spawn().expect("spawn");
     std::thread::sleep(Duration::from_millis(800));
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
@@ -760,6 +780,7 @@ fn environment_allowlist_filters_child_environment() {
             .current_dir(&dir)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        approve_fixture_policy(&mut cmd, &policy, Some("probe"));
         run_with_timeout(&mut cmd, TEST_TIMEOUT)
     };
     let kept = spawn("MCP_WRIT_UNOTIFY_KEEP");

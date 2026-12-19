@@ -16,6 +16,7 @@ pub use pin::FdExecPlan;
 pub(crate) use pin::simplify_verbatim;
 pub use pin::{
     SpawnPin, VerifiedWorkload, bind_launched_workload, reverify_immediately_before_spawn,
+    reverify_immediately_before_spawn_for_workload,
 };
 
 /// Legacy CLR resolves assemblies relative to its image's Win32 spelling.

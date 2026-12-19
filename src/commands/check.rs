@@ -37,9 +37,9 @@
 //!   (`review_markers`) — `check` never reads `MCP_WRIT_REVIEW_MODE`;
 //!   a marked policy is `drifted` here regardless.
 //! - a `version < 3` bound policy additionally carries a version-3
-//!   migration preview in-band (`migration`) — the same
-//!   [`crate::policy::version_diff::compute_version_diff`] computation
-//!   `policy resolve --version-diff` runs, informational like
+//!   migration preview in-band (`migration`) — the target-aware form of
+//!   the [`crate::policy::version_diff::compute_version_diff`]
+//!   computation `policy resolve --version-diff` runs, informational like
 //!   `warnings` and never moving `status`/`reason_code`/the exit code.
 //!
 //! The machine-readable [`CheckReport`] goes to stdout, the human
@@ -59,9 +59,9 @@ use crate::enforcement::{
 use crate::error::PolicyError;
 use crate::execution::ExecutionTarget;
 use crate::legislator::tools_list::{DiscoveryOptions, fetch_tools_list_detailed_with};
-use crate::policy::kdl_loader::load_kdl_policy_for_target_scanned;
-use crate::policy::version_diff::{VersionDiff, compute_version_diff};
-use crate::policy::{HashType, Policy};
+use crate::policy::kdl_loader::load_kdl_policy_for_target_scanned_with_schema_access;
+use crate::policy::version_diff::{VersionDiff, compute_version_diff_for_target};
+use crate::policy::{HashType, Policy, SchemaFileAccess};
 use crate::termutil::sanitize_for_terminal;
 
 /// Run `check` and exit the process with the status-mapped code.
@@ -116,31 +116,40 @@ async fn evaluate(args: CheckArgs) -> CheckReport {
     // MCP_WRIT_REPLACE_MODE: a drift report that dies at load would
     // hide the findings it exists to surface.
     let env = std::env::var("MCP_WRIT_ENV").unwrap_or_default();
-    let (policy, diagnostics) =
-        match load_kdl_policy_for_target_scanned(policy_path, &env, &ExecutionTarget::native()) {
-            Ok(loaded) => loaded,
-            Err(e) => {
-                let mut report = base_report();
-                report.status = CheckStatus::Invalid;
-                match &e {
-                    PolicyError::FileRead(_) => {
-                        report.reason_code = Some("policy_not_found");
-                    }
-                    _ => {
-                        report.reason_code = Some("policy_invalid");
-                    }
+    let schema_access = if args.allow_external_schema {
+        SchemaFileAccess::AllowExternal
+    } else {
+        SchemaFileAccess::Confined
+    };
+    let (policy, diagnostics) = match load_kdl_policy_for_target_scanned_with_schema_access(
+        policy_path,
+        &env,
+        &ExecutionTarget::native(),
+        schema_access,
+    ) {
+        Ok(loaded) => loaded,
+        Err(e) => {
+            let mut report = base_report();
+            report.status = CheckStatus::Invalid;
+            match &e {
+                PolicyError::FileRead(_) => {
+                    report.reason_code = Some("policy_not_found");
                 }
-                let detail = format!("{}: {e}", policy_path.display());
-                report.reason = Some(detail.clone());
-                report.remediation = vec![match report.reason_code {
-                    Some("policy_not_found") => {
-                        format!("restore the policy file or fix --policy: {detail}")
-                    }
-                    _ => format!("fix the policy so it loads: {detail}"),
-                }];
-                return report;
+                _ => {
+                    report.reason_code = Some("policy_invalid");
+                }
             }
-        };
+            let detail = format!("{}: {e}", policy_path.display());
+            report.reason = Some(detail.clone());
+            report.remediation = vec![match report.reason_code {
+                Some("policy_not_found") => {
+                    format!("restore the policy file or fix --policy: {detail}")
+                }
+                _ => format!("fix the policy so it loads: {detail}"),
+            }];
+            return report;
+        }
+    };
 
     // Bind exactly like `run`/`plan` do — a multi-server policy needs
     // `--server`, and the bound view is the honest scope of the check.
@@ -205,7 +214,13 @@ async fn evaluate(args: CheckArgs) -> CheckReport {
     // declares `version < 3`, replay the load under the v3 composition
     // rules and report what would move — informational like `warnings`,
     // never touching `status`/`reason_code`/the exit code.
-    report.migration = migration_preview(policy_path, &env, args.server.as_deref(), &bound);
+    report.migration = migration_preview(
+        policy_path,
+        &env,
+        args.server.as_deref(),
+        &bound,
+        schema_access,
+    );
 
     check_hash_pins(&bound, args.engine, &mut report.pins).await;
     check_launch_binding(&bound, &args.command, &mut report.pins);
@@ -221,25 +236,37 @@ async fn evaluate(args: CheckArgs) -> CheckReport {
 }
 
 /// The version-3 migration preview — `None` when the bound policy
-/// already declares `version=3`. Otherwise the same
-/// [`compute_version_diff`] `policy resolve --version-diff` runs,
-/// pinned to candidate version 3: `unchanged` says the document can be
-/// declared `version=3` without a semantics change, `fields_differ`
-/// lists the effective fields that move, `simulation_failed` reports
-/// that the v3 rules cannot compose the document. Field values carry
-/// declared spellings — sanitize before they land in the report, same
-/// as the load warnings and marker text.
+/// already declares `version=3`. Otherwise the same computation
+/// `policy resolve --version-diff` runs, but in its target-aware form
+/// ([`compute_version_diff_for_target`]): pinned to candidate version 3
+/// and validated against the same native target the check's own load
+/// used. `unchanged` says the document can be declared `version=3`
+/// without a semantics change, `fields_differ` lists the effective
+/// fields that move, `simulation_failed` reports that the v3 rules
+/// cannot compose the document for this target — including a unioned
+/// inherited deny landing beneath an inherited allow, which the
+/// target-aware validator refuses. Field values carry declared
+/// spellings — sanitize before they land in the report, same as the
+/// load warnings and marker text.
 fn migration_preview(
     policy_path: &Path,
     env: &str,
     server: Option<&str>,
     bound: &Policy,
+    schema_access: SchemaFileAccess,
 ) -> Option<MigrationRecord> {
     if bound.version >= 3 {
         return None;
     }
     Some(
-        match compute_version_diff(policy_path, env, server, bound) {
+        match compute_version_diff_for_target(
+            policy_path,
+            env,
+            server,
+            bound,
+            &ExecutionTarget::native(),
+            schema_access,
+        ) {
             VersionDiff::Diff {
                 declared,
                 simulated,

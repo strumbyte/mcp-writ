@@ -5,7 +5,7 @@ use kdl::KdlDocument;
 
 use crate::error::PolicyError;
 use crate::policy::kdl_parse::{
-    Defaults, check_none_needs_replace, defaults_to_layer, parse_deputy_node,
+    Defaults, SchemaFileScope, check_none_needs_replace, defaults_to_layer, parse_deputy_node,
     parse_environment_node, parse_fs_allows, parse_logging_fail_closed, parse_network_rules,
     parse_process_exec_allowed, parse_replace_flag, parse_server_hashes, parse_server_mcp_rules,
     parse_servers, parse_syscall_allows, parse_tool_arguments_node, parse_tool_fs,
@@ -52,6 +52,7 @@ pub(in crate::policy::kdl_inherit) fn apply_when_overrides(
     env_value: &str,
     profiles: &HashMap<String, PolicyLayer>,
     base_dir: Option<&Path>,
+    schema_scope: SchemaFileScope<'_>,
     path: &Path,
     content: &str,
     pending: &mut PendingWarnings,
@@ -80,7 +81,16 @@ pub(in crate::policy::kdl_inherit) fn apply_when_overrides(
 
         // Apply overrides from the when block
         apply_overrides_from_doc(
-            children, policy, profiles, base_dir, path, content, pending, prov, rules,
+            children,
+            policy,
+            profiles,
+            base_dir,
+            schema_scope,
+            path,
+            content,
+            pending,
+            prov,
+            rules,
         )?;
         decl.merge(&OverlayDecl::for_when_children(
             children,
@@ -102,6 +112,7 @@ fn apply_overrides_from_doc(
     policy: &mut Policy,
     profiles: &HashMap<String, PolicyLayer>,
     base_dir: Option<&Path>,
+    schema_scope: SchemaFileScope<'_>,
     path: &Path,
     content: &str,
     pending: &mut PendingWarnings,
@@ -587,11 +598,10 @@ fn apply_overrides_from_doc(
                             tool_name
                         ))
                     })?;
-                    let (resolved, source) = resolve_tool_args_schema(s, base_dir)?;
+                    let (resolved, source) = resolve_tool_args_schema(s, base_dir, schema_scope)?;
                     existing.args_schema = Some(resolved);
-                    if let Some((spelled, canonical)) = source {
-                        prov.record_source(canonical);
-                        prov.record_source_spelling(spelled);
+                    if let Some(source) = source {
+                        prov.record_loaded_source(source);
                     }
                     prov.set(format!("{tkey}.args_schema"), path, tline);
                 }
@@ -853,12 +863,13 @@ fn apply_overrides_from_doc(
                     &defaults_layer,
                     profiles,
                     base_dir,
+                    schema_scope,
                     policy.version,
                     rules,
                     &mut schema_sources,
                 )?;
                 for source in schema_sources {
-                    prov.record_source(source);
+                    prov.record_loaded_source(source);
                 }
                 for t in new_tools {
                     prov.set(tkey.clone(), path, tline);

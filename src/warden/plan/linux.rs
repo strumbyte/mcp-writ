@@ -707,14 +707,15 @@ pub(crate) fn os_limitations(
                     .to_string(),
             );
         } else if abi >= 9 {
-            let parent = Path::new(&u)
-                .parent()
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_else(|| u.to_string());
             out.push(format!(
-                "'allow unix={u}' grants AF_UNIX connect/sendto beneath \
-                 '{parent}' via Landlock ResolveUnix — a socket inode cannot \
-                 be pinned, so the parent directory carries the grant"
+                "'allow unix={u}' grants AF_UNIX connect/sendto only to the \
+                 socket object at that path via Landlock ResolveUnix — for \
+                 server sockets created outside the sandboxed Landlock domain \
+                 the rule is pinned to the socket inode present at launch, so \
+                 a replacement socket at the same path stays denied; server \
+                 sockets created in the same or a more deeply nested domain \
+                 remain reachable without that path check; a missing or \
+                 non-socket object is skipped fail-closed"
             ));
         }
         // abi<9 + path opt-in is refused at selection — no limitation row.

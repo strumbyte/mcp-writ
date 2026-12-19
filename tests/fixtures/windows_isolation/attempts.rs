@@ -113,8 +113,13 @@ pub(crate) fn mode_attempts(args: &[String]) -> String {
         }
         items.push(attempt("fs_write_deny", &w.to_string_lossy(), &r, &d));
     }
-    // FS: a dir granted to nobody.
-    if let Some(dir) = env("WINISO_UNGRANTED_DIR", "--ungranted") {
+    // FS: a dir granted to nobody. The file form lets a product-path
+    // regression name the exact sibling whose contents must stay outside
+    // the spec rather than only the fixture's fixed filename.
+    if let Some(f) = arg("--ungranted-file").map(PathBuf::from) {
+        let (r, d) = try_read_file(&f);
+        items.push(attempt("fs_read_ungranted", &f.to_string_lossy(), &r, &d));
+    } else if let Some(dir) = env("WINISO_UNGRANTED_DIR", "--ungranted") {
         let f = dir.join("ungranted.txt");
         let (r, d) = try_read_file(&f);
         items.push(attempt("fs_read_ungranted", &f.to_string_lossy(), &r, &d));
@@ -368,9 +373,5 @@ fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
         out[i] = part.parse::<u8>().ok()?;
         i += 1;
     }
-    if i == 4 {
-        Some(out)
-    } else {
-        None
-    }
+    if i == 4 { Some(out) } else { None }
 }

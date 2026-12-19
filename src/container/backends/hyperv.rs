@@ -173,9 +173,9 @@ async fn launch_owned(
         cmd.args(["start", "--attach", "--interactive", &id])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
             .kill_on_drop(true);
-        Ok(cmd.spawn()?)
+        crate::container::engine::spawn_with_terminal_safe_stderr(&mut cmd)
+            .map_err(BackendError::from)
     })();
     let child = match start {
         Ok(child) => child,
@@ -778,7 +778,7 @@ mod tests {
     fn locked_share_keeps_guest_handoffs_writable() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().canonicalize().unwrap();
-        let pin = crate::fspriv::open_dir_pinned(&path).unwrap().1;
+        let pin = crate::container::backends::pin_output_directory_share(&path).unwrap();
         let mut spec = spec("windows-fixture");
         spec.shares.push(crate::container::backends::ShareMount {
             host: path.clone(),

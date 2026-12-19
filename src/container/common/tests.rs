@@ -13,6 +13,24 @@ fn make_temp_dir(label: &str) -> PathBuf {
     dir
 }
 
+/// Pin the exact effective policy a `copy_policy` test is about to export.
+/// The fixtures are user-owned even under a write-restricted root, so the
+/// host-side export provenance gate would correctly refuse them without an
+/// operator approval digest.
+fn approve_policy_for_target(path: &Path, target: &crate::execution::ExecutionTarget) {
+    let policy = crate::policy::loader::load_policy_for_target(path, target)
+        .unwrap()
+        .bind_to_server(None)
+        .unwrap();
+    let digest = crate::policy::authority::document_hash_for_approval(&policy).unwrap();
+    // Safety: every caller runs in an isolated test process, so no
+    // sibling test can observe this process-environment mutation.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        std::env::set_var(crate::policy::authority::POLICY_APPROVAL_SHA256_ENV, digest);
+    }
+}
+
 // -- inspect_error_is_absent -------------------------------------------------
 
 /// Engine-specific "the inspected reference does not exist" answers
@@ -330,6 +348,11 @@ fn test_digest_pin_enforces_env() {
 
 #[test]
 fn test_build_context_copy_policy() {
+    if crate::testutil::run_in_isolated_test_process(
+        "container::common::tests::test_build_context_copy_policy",
+    ) {
+        return;
+    }
     // `copy_policy` loads and binds the source — the trusted-source
     // gate applies, so the fixture must sit under a write-
     // restricted root, not shared %TEMP%.
@@ -340,12 +363,10 @@ fn test_build_context_copy_policy() {
     let policy = tmp.path().join("test.kdl");
     fs::write(&policy, "policy version=1").unwrap();
 
+    let target = crate::execution::ExecutionTarget::linux_container(None, None);
+    approve_policy_for_target(&policy, &target);
     let ctx = BuildContext::new("test_cp_policy").unwrap();
-    ctx.copy_policy(
-        &policy,
-        &crate::execution::ExecutionTarget::linux_container(None, None),
-    )
-    .unwrap();
+    ctx.copy_policy(&policy, &target).unwrap();
     assert!(ctx.dir().join("policy.kdl").exists());
 
     ctx.cleanup();
@@ -617,6 +638,164 @@ fn check_runner_format_accepts_matching_elf() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
+#[test]
+fn check_runner_format_refuses_unknown_format() {
+    let tmp = make_temp_dir("unknown_runner_format");
+    let runner = tmp.join("runner");
+    fs::write(&runner, "#!/bin/sh\necho hi\n").unwrap();
+    let analysis = analyze_runner_binary(&runner).unwrap();
+    assert!(matches!(analysis.format, RunnerFormat::Unknown));
+
+    let err = check_runner_for_guest(
+        &runner,
+        &analysis,
+        &crate::container::guest_layout::LINUX,
+        &TargetArch::X86_64,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("neither a parseable ELF nor PE"),
+        "unknown formats must be refused explicitly: {err}"
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// Finding-2 validation: even when a script is executable and carries a
+/// runner-looking name, an auto-discovered unknown format is refused
+/// before image build/run staging rather than warned through. The
+/// fixture lives in a write-restricted installation root so provenance
+/// passes and the refusal measured here is the format check's — an
+/// untrusted location is refused earlier, before format analysis.
+#[test]
+fn auto_discovered_script_runner_is_refused_without_digest_pin() {
+    let Some(tmp) = crate::testutil::restricted_tempdir() else {
+        crate::testutil::skip_unless_required("no write-restricted root for runner fixture");
+        return;
+    };
+    let runners = tmp.path().join("runners");
+    fs::create_dir_all(&runners).unwrap();
+    let runner = runners.join("mcp-secure-runner-linux-amd64");
+    fs::write(&runner, "#!/bin/sh\necho forged\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&runner, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let err = validate_resolved_runner(
+        &runner,
+        &crate::container::guest_layout::LINUX,
+        &TargetArch::X86_64,
+        false,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("neither a parseable ELF nor PE"),
+        "the auto-discovered script must not be accepted: {err}"
+    );
+}
+
+/// Finding-2 validation: once the approved digest names the genuine
+/// runner, replacing the file before launch fails the digest check during
+/// validation — before any staging copy is made.
+#[test]
+fn replaced_pinned_runner_fails_digest_before_staging() {
+    const NAME: &str =
+        "container::common::tests::replaced_pinned_runner_fails_digest_before_staging";
+    if crate::testutil::run_in_isolated_test_process(NAME) {
+        return;
+    }
+    let tmp = make_temp_dir("runner_digest_replacement");
+    let runner = tmp.join("runner");
+    let genuine = elf64_bytes(None);
+    fs::write(&runner, &genuine).unwrap();
+    // Safety: this test executes in an isolated process.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        std::env::set_var("MCP_WRIT_RUNNER_SHA256", sha256_hex(&genuine));
+    }
+
+    let mut replacement = genuine.clone();
+    replacement.push(0);
+    fs::write(&runner, replacement).unwrap();
+    let err = validate_resolved_runner(
+        &runner,
+        &crate::container::guest_layout::LINUX,
+        &TargetArch::X86_64,
+        false,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("does not match"),
+        "replacement bytes must fail the approved digest: {err}"
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// Packaged-installation provenance is the alternative to a digest pin:
+/// a format-valid auto-discovered runner under a write-restricted store
+/// remains usable without forcing operators of signed/release installs
+/// to configure a digest for the bundled artifact.
+#[test]
+fn trusted_auto_runner_provenance_is_accepted_without_pin() {
+    const NAME: &str =
+        "container::common::tests::trusted_auto_runner_provenance_is_accepted_without_pin";
+    if crate::testutil::run_in_isolated_test_process(NAME) {
+        return;
+    }
+    let Some(tmp) = crate::testutil::restricted_tempdir() else {
+        crate::testutil::skip_unless_required("no write-restricted root for runner fixture");
+        return;
+    };
+    let runner = tmp.path().join("runner");
+    fs::write(&runner, elf64_bytes(None)).unwrap();
+    // Safety: this test executes in an isolated process.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        std::env::remove_var("MCP_WRIT_RUNNER_SHA256");
+    }
+
+    validate_resolved_runner(
+        &runner,
+        &crate::container::guest_layout::LINUX,
+        &TargetArch::X86_64,
+        false,
+    )
+    .expect("a format-valid runner in a trusted installation store must pass");
+}
+
+/// Overrides are outside the packaged installation contract, so trusted
+/// path provenance is not enough: the operator must approve exact bytes.
+#[test]
+fn runner_override_requires_digest_pin() {
+    const NAME: &str = "container::common::tests::runner_override_requires_digest_pin";
+    if crate::testutil::run_in_isolated_test_process(NAME) {
+        return;
+    }
+    let tmp = make_temp_dir("runner_override_pin");
+    let runner = tmp.join("custom-runner");
+    fs::write(&runner, elf64_bytes(None)).unwrap();
+    // Safety: this test executes in an isolated process.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        std::env::remove_var("MCP_WRIT_RUNNER_SHA256");
+    }
+
+    let err = validate_resolved_runner(
+        &runner,
+        &crate::container::guest_layout::LINUX,
+        &TargetArch::X86_64,
+        true,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("requires an MCP_WRIT_RUNNER_SHA256 digest pin"),
+        "an unpinned override must be refused: {err}"
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}
+
 // -- validate_policy_path -------------------------------------------------
 
 #[test]
@@ -723,6 +902,11 @@ fn test_copy_file_skips_symlink_at_root() {
 
 #[test]
 fn test_copy_policy_exports_self_contained_kdl() {
+    if crate::testutil::run_in_isolated_test_process(
+        "container::common::tests::test_copy_policy_exports_self_contained_kdl",
+    ) {
+        return;
+    }
     // Same trusted-source gate as `copy_policy` above — the
     // extends/schema tree must live under a write-restricted root.
     let Some(tmp) = crate::testutil::restricted_tempdir() else {
@@ -762,11 +946,9 @@ tool "child_tool" args_schema="@schema.json"
     .unwrap();
 
     let ctx = BuildContext::new("self_contained_test").unwrap();
-    ctx.copy_policy(
-        &child_kdl,
-        &crate::execution::ExecutionTarget::linux_container(None, None),
-    )
-    .unwrap();
+    let target = crate::execution::ExecutionTarget::linux_container(None, None);
+    approve_policy_for_target(&child_kdl, &target);
+    ctx.copy_policy(&child_kdl, &target).unwrap();
 
     let generated_policy_file = ctx.dir().join("policy.kdl");
     assert!(generated_policy_file.exists());

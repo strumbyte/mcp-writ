@@ -393,13 +393,15 @@ fn apple_args(prefix: &[&str], options: &[String], image: &str) -> Vec<String> {
     ]);
     // Same reasoning as `container_run_args`: the channel path vars must
     // not survive into the workload's environment from a baked image ENV.
-    // The downgrade/boundary knobs are cleared the same way — only the
-    // launch's explicit settings may arm them, never a baked-in one.
+    // The downgrade/boundary knobs and the host-native approval digest are
+    // cleared the same way — only the launch's explicit settings may arm
+    // them, and host policy provenance never becomes guest authority.
     for var in [
         crate::container::guest_layout::LINUX.policy_path_env,
         crate::container::guest_layout::LINUX.audit_dir_env,
         crate::container::guest_layout::LINUX.temp_dir_env,
         "MCP_WRIT_ALLOW_REPLACEABLE_PATHS",
+        crate::policy::authority::POLICY_APPROVAL_SHA256_ENV,
         "MCP_WRIT_SHARE_ROOTS",
     ] {
         args.push("-e".to_string());
@@ -647,13 +649,14 @@ impl AppleContainerEngine {
         cmd.args(["start", "-a", "-i", unit]);
         cmd.stdin(std::process::Stdio::piped());
         cmd.stdout(std::process::Stdio::piped());
-        // stderr inherits — the CLI's progress/diagnostic lines stay
-        // visible and a piped-but-undrained stderr cannot deadlock the
-        // session. The attached workload stderr is multiplexed by the
-        // CLI's own stdio protocol, not this process-level stream.
-        cmd.stderr(std::process::Stdio::inherit())
-            .kill_on_drop(true);
-        Ok(cmd.spawn()?)
+        // stderr is relayed through the terminal sanitizer — the CLI's
+        // progress/diagnostic lines stay visible, a piped stderr cannot
+        // deadlock the session, and image-controlled text cannot inject
+        // terminal controls. The attached workload stderr is multiplexed
+        // by the CLI's own stdio protocol, not this process-level stream.
+        cmd.kill_on_drop(true);
+        crate::container::engine::spawn_with_terminal_safe_stderr(&mut cmd)
+            .map_err(EngineError::from)
     }
 }
 
@@ -808,11 +811,12 @@ impl ContainerEngine for AppleContainerEngine {
                 cmd.stdin(std::process::Stdio::piped());
             }
             cmd.stdout(std::process::Stdio::piped());
-            // stderr inherits — the CLI's progress/diagnostic lines stay
-            // visible and a piped-but-undrained stderr cannot deadlock
-            // the guest.
-            cmd.stderr(std::process::Stdio::inherit());
-            Ok(cmd.spawn()?)
+            // stderr is relayed through the terminal sanitizer — the
+            // CLI's progress/diagnostic lines stay visible without giving
+            // image-controlled text a terminal-control channel, and the
+            // drained pipe cannot deadlock the guest.
+            crate::container::engine::spawn_with_terminal_safe_stderr(&mut cmd)
+                .map_err(EngineError::from)
         })
     }
 
@@ -962,7 +966,7 @@ impl IsolationBackend for AppleContainerBackend {
             }
             // Apple stores mount spellings in the stopped unit and the
             // VM resolves them as startup binds the shares. Re-open and
-            // compare every pinned directory at that point: a directory
+            // compare every pinned share at that point: an object or input
             // replaced after create must not be mounted under the pinned
             // share's identity.
             if let Err(e) = super::verify_share_pins(spec) {

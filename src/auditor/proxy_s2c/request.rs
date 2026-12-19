@@ -28,7 +28,7 @@ where
     // `classify_frame` already rejected `method`+`result`/`error`
     // hybrids; the Malformed arm routes tracked tools/list ids on them to
     // the verification pipeline's fail-closed path.
-    let ext = proxy_rpc::extract_request(value, method);
+    let mut ext = proxy_rpc::extract_request(value, method);
     let params = ext.params();
     let mut wire = shared.wire.lock().await;
     let version = wire.passive_version();
@@ -50,7 +50,7 @@ where
             // `take` until the client write completes, so a response
             // frame cannot retire a request the client never saw.
             let tracked =
-                TrackedRequest::from_extracted(method, version, true, shared.dry_run, &ext);
+                TrackedRequest::take_extracted(method, version, true, shared.dry_run, &mut ext);
             let registered = wire
                 .register(S2C, id.clone(), tracked)
                 .map(|()| wire.on_request_forwarded(S2C, id, method, version, &ext));

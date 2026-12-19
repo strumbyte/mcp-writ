@@ -53,8 +53,10 @@ pub(crate) const MAX_RESOURCE_SUBSCRIPTIONS: usize = 256;
 pub(crate) const MAX_PENDING_ELICITATIONS: usize = 256;
 /// `-32042` — `URL_ELICITATION_REQUIRED` (2025-11-25).
 const URL_ELICITATION_REQUIRED_CODE: i64 = -32042;
-/// Recorded capability names per direction per negotiation.
-pub(crate) const MAX_CAPABILITY_NAMES: usize = 512;
+/// Recorded capability names per direction per negotiation — the same
+/// bound the parser enforces before allocation.
+#[cfg(test)]
+pub(crate) const MAX_CAPABILITY_NAMES: usize = fields::MAX_CAPABILITY_NAMES;
 /// Byte cap on each peer-controlled string retained by [`WireState`]
 /// (URIs, capability names, log levels, elicitation ids, subscription
 /// filter URIs). Canonical JSON-RPC ids carry their own tighter cap —
@@ -227,6 +229,10 @@ pub(crate) struct ExtractedRequest {
     pub initialize: InitializeShape,
     /// Flattened `params.capabilities` of an `initialize` request.
     pub initialize_client_capabilities: Vec<String>,
+    /// `params.capabilities` expansion exceeded a protocol budget. The
+    /// request must fail closed; treating the empty extraction as an
+    /// ordinary capability set would authorize a truncated declaration.
+    pub initialize_capabilities_overrun: bool,
     /// `params.uri` (`resources/*`).
     pub uri: Option<String>,
     /// `params.level` (`logging/setLevel`).
@@ -245,6 +251,7 @@ impl ExtractedRequest {
     pub(crate) fn params(&self) -> RequestParams<'_> {
         RequestParams {
             initialize: self.initialize,
+            initialize_capabilities_overrun: self.initialize_capabilities_overrun,
             uri: self.uri.as_deref(),
             level: self.level.as_deref(),
             notifications: self.notifications.as_ref(),
@@ -261,18 +268,19 @@ pub(crate) fn extract_request(
     let meta_member = meta_value(params);
     let meta_declares_version =
         meta_member.is_some_and(|m| member(m, META_PROTOCOL_VERSION).is_some());
-    let initialize_client_capabilities = if method == "initialize" {
-        params
-            .and_then(|p| member(p, "capabilities"))
-            .map(|v| {
-                let mut caps = fields::capability_names(v);
-                caps.truncate(MAX_CAPABILITY_NAMES);
-                caps
-            })
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+    let (initialize_client_capabilities, initialize_capabilities_overrun) =
+        if method == "initialize" {
+            match params
+                .and_then(|p| member(p, "capabilities"))
+                .map(fields::capability_names)
+            {
+                Some(Ok(caps)) => (caps, false),
+                Some(Err(_)) => (Vec::new(), true),
+                None => (Vec::new(), false),
+            }
+        } else {
+            (Vec::new(), false)
+        };
     let notifications = if method == "subscriptions/listen"
         && params.is_some_and(|p| member(p, "notifications").is_some())
     {
@@ -288,6 +296,7 @@ pub(crate) fn extract_request(
         meta_declares_version,
         initialize: fields::initialize_shape(params),
         initialize_client_capabilities,
+        initialize_capabilities_overrun,
         uri: fields::string_param(params, "uri"),
         level: fields::string_param(params, "level"),
         notifications,
@@ -362,6 +371,9 @@ pub(crate) struct ExtractedResponse {
     pub initialize_protocol_version: Option<String>,
     /// Flattened `result.capabilities` of an `initialize` result.
     pub initialize_server_capabilities: Vec<String>,
+    /// `result.capabilities` expansion exceeded a protocol budget. The
+    /// response must fail closed rather than negotiate a truncated set.
+    pub initialize_capabilities_overrun: bool,
     /// `elicitationId`s carried by a `-32042`
     /// (`URL_ELICITATION_REQUIRED`) error's `data.elicitations[]` — each
     /// out-of-band flow completes via `notifications/elicitation/complete`.
@@ -389,6 +401,14 @@ pub(crate) fn extract_response(value: nojson::RawJsonValue<'_, '_>) -> Extracted
                 .collect()
         })
         .unwrap_or_default();
+    let (initialize_server_capabilities, initialize_capabilities_overrun) = match result
+        .and_then(|r| member(r, "capabilities"))
+        .map(fields::capability_names)
+    {
+        Some(Ok(caps)) => (caps, false),
+        Some(Err(_)) => (Vec::new(), true),
+        None => (Vec::new(), false),
+    };
     ExtractedResponse {
         is_error,
         has_result,
@@ -398,14 +418,8 @@ pub(crate) fn extract_response(value: nojson::RawJsonValue<'_, '_>) -> Extracted
         input_requests: result.is_some_and(|r| member(r, "inputRequests").is_some()),
         initialize_protocol_version: result
             .and_then(|r| fields::string_param(Some(r), "protocolVersion")),
-        initialize_server_capabilities: result
-            .and_then(|r| member(r, "capabilities"))
-            .map(|v| {
-                let mut caps = fields::capability_names(v);
-                caps.truncate(MAX_CAPABILITY_NAMES);
-                caps
-            })
-            .unwrap_or_default(),
+        initialize_server_capabilities,
+        initialize_capabilities_overrun,
         elicitation_ids,
     }
 }
@@ -449,6 +463,10 @@ pub(crate) struct TrackedRequest {
     /// `input_required` gate compares each additional request against
     /// these, never the response's own claims.
     pub client_capabilities: Vec<String>,
+    /// `params.capabilities` of a 2025 `initialize` request, retained on
+    /// the request entry so its response can commit exactly the object
+    /// that was admitted — without a second copy in wire state.
+    pub initialize_client_capabilities: Vec<String>,
     /// `params.uri` — `resources/subscribe` / `unsubscribe`.
     pub uri: Option<String>,
     /// `params.level` — `logging/setLevel`.
@@ -511,6 +529,7 @@ impl TrackedRequest {
                 .as_ref()
                 .map(|m| m.client_capabilities.clone())
                 .unwrap_or_default(),
+            initialize_client_capabilities: ext.initialize_client_capabilities.clone(),
             uri: ext.uri.clone(),
             level: ext.level.clone(),
             cancelled: false,
@@ -518,6 +537,47 @@ impl TrackedRequest {
             // Born undispatched like `internal_list` — registration
             // precedes the write; `mark_dispatched` after it lands is
             // the boundary where a response may correlate.
+            dispatched: false,
+            seq: 0,
+            subscription,
+        }
+    }
+
+    /// A forwarded wire request that takes ownership of the bounded
+    /// vectors extraction already allocated. Registration happens after
+    /// the decision, so the accepted capability/listen state moves into
+    /// the table instead of amplifying through a second copy.
+    pub(crate) fn take_extracted(
+        method: &str,
+        version: SupportedProtocolVersion,
+        allowed: bool,
+        dry_run: bool,
+        ext: &mut ExtractedRequest,
+    ) -> Self {
+        let subscription = (method == "subscriptions/listen").then(|| SubTracker {
+            state: SubscriptionState::PendingAck,
+            requested: ext.notifications.take().unwrap_or_default(),
+            acked: Vec::new(),
+            acked_uris: Vec::new(),
+        });
+        Self {
+            method: method.to_string(),
+            version,
+            allowed,
+            dry_run,
+            internal: false,
+            progress_token: ext.progress_token.take(), // nosemgrep: codacy.yaml.security.hard-coded-tokens
+            log_level: ext.meta.as_mut().and_then(|m| m.log_level.take()),
+            client_capabilities: ext
+                .meta
+                .as_mut()
+                .map(|m| std::mem::take(&mut m.client_capabilities))
+                .unwrap_or_default(),
+            initialize_client_capabilities: std::mem::take(&mut ext.initialize_client_capabilities),
+            uri: ext.uri.take(),
+            level: ext.level.take(),
+            cancelled: false,
+            responded: false,
             dispatched: false,
             seq: 0,
             subscription,
@@ -539,6 +599,7 @@ impl TrackedRequest {
             progress_token: None, // nosemgrep: codacy.yaml.security.hard-coded-tokens
             log_level: None,
             client_capabilities: Vec::new(),
+            initialize_client_capabilities: Vec::new(),
             uri: None,
             level: None,
             cancelled: false,
@@ -889,6 +950,63 @@ pub(crate) fn response_message<'a>(
         ttl_ms: ext.ttl_ms,
         cache_scope: ext.cache_scope,
         input_requests: ext.input_requests,
+        initialize_capabilities_overrun: ext.initialize_capabilities_overrun,
         answered,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capability_overrun_is_explicit_on_initialize_frames() {
+        let long = "p".repeat(fields::MAX_CAPABILITY_NAME_BYTES + 1);
+        let request_src = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-11-25","capabilities":{{"{long}":{{"child":true}}}},"clientInfo":{{"name":"x"}}}}}}"#
+        );
+        let request = nojson::RawJson::parse(&request_src).unwrap();
+        let ext = extract_request(request.value(), "initialize");
+        assert!(ext.initialize_capabilities_overrun);
+        assert!(ext.initialize_client_capabilities.is_empty());
+        assert!(ext.params().initialize_capabilities_overrun);
+
+        let response_src = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":"2025-11-25","capabilities":{{"{long}":{{"child":true}}}}}}}}"#
+        );
+        let response = nojson::RawJson::parse(&response_src).unwrap();
+        let ext = extract_response(response.value());
+        assert!(ext.initialize_capabilities_overrun);
+        assert!(ext.initialize_server_capabilities.is_empty());
+        let TrafficMessage::Response(message) = response_message(C2S, V25, &ext, None) else {
+            panic!("response_message must build a response input");
+        };
+        assert!(message.initialize_capabilities_overrun);
+    }
+
+    #[test]
+    fn tracked_registration_moves_bounded_vectors() {
+        let mut ext = ExtractedRequest {
+            initialize_client_capabilities: vec!["roots".to_string()],
+            meta: Some(RequestMeta {
+                client_capabilities: vec!["elicitation".to_string()],
+                log_level: Some("debug".to_string()),
+                ..RequestMeta::default()
+            }),
+            uri: Some("file:///a".to_string()),
+            ..ExtractedRequest::default()
+        };
+        let tracked = TrackedRequest::take_extracted("initialize", V25, true, false, &mut ext);
+        assert_eq!(tracked.client_capabilities, ["elicitation".to_string()]);
+        assert_eq!(
+            tracked.initialize_client_capabilities,
+            ["roots".to_string()]
+        );
+        assert!(ext.initialize_client_capabilities.is_empty());
+        assert!(
+            ext.meta
+                .as_ref()
+                .is_some_and(|m| m.client_capabilities.is_empty() && m.log_level.is_none())
+        );
+    }
 }

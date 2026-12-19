@@ -246,7 +246,9 @@ pub(crate) fn mode_ac_run(args: &[String]) -> String {
                 listener.as_ref().map(|(_, a)| a.clone()),
             )
         };
-        let spawn_image = image.clone().unwrap_or_else(|| std::env::current_exe().unwrap());
+        let spawn_image = image
+            .clone()
+            .unwrap_or_else(|| std::env::current_exe().unwrap());
         let mut spawn = spawn_wrapped(&spawn_image, &child_args, &attrs);
         drop(listener);
         if !gc_note.is_empty() {
@@ -293,8 +295,14 @@ pub(crate) fn mode_ac_run(args: &[String]) -> String {
             spawn.ok,
             js(&spawn.detail),
             spawn.child_pid,
-            spawn.gc_pid.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
-            spawn.gc_killed.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            spawn
+                .gc_pid
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "null".into()),
+            spawn
+                .gc_killed
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "null".into()),
             child_json,
             dhr == 0,
             cleanup_error,

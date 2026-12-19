@@ -933,6 +933,7 @@ fn direct_number(name: &str) -> Option<i64> {
         "clock_gettime" => Some(libc::SYS_clock_gettime),
         "clock_nanosleep" => Some(libc::SYS_clock_nanosleep),
         "getrandom" => Some(libc::SYS_getrandom),
+        "umask" => Some(libc::SYS_umask),
         "prctl" => Some(libc::SYS_prctl),
         // Thread/process lifecycle (needed by glibc and tokio runtime).
         "set_tid_address" => Some(libc::SYS_set_tid_address),

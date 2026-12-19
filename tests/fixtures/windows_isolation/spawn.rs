@@ -36,11 +36,7 @@ pub(crate) struct SpawnOut {
 /// tabs, or quotes; otherwise wrap in quotes with backslashes doubled
 /// before a quote and at the end of the arg. Empty args always quote.
 fn quote_arg(arg: &str) -> String {
-    if !arg.is_empty()
-        && !arg
-            .chars()
-            .any(|c| c == ' ' || c == '\t' || c == '"')
-    {
+    if !arg.is_empty() && !arg.chars().any(|c| c == ' ' || c == '\t' || c == '"') {
         return arg.to_string();
     }
     let mut out = String::with_capacity(arg.len() + 2);

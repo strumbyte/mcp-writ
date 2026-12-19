@@ -43,17 +43,13 @@ impl SpawnPin {
     /// spawn, and the residual — the interpreter's `open(2)` after
     /// process creation — is closed by the trust contract
     /// `reverify_immediately_before_spawn` requires of the script's
-    /// path: owner/root-owned without group/other write, over
-    /// write-restricted ancestors, so no lower-trust principal can
-    /// swap the path nor rewrite the object in that window (the same
-    /// contract a policy source stands under — see
-    /// `fspriv::require_trusted_source_file`). The Linux namespaced
-    /// route needs no permission argument at all: init re-hashes the
-    /// pinned object and mounts a verified copy over the script's
-    /// path inside its mount namespace, so the spelling resolves to
-    /// the pinned content whatever the host pathname later names. On
-    /// Windows the session-held share-mode pin also makes the object
-    /// at that path unswappable.
+    /// path on Unix: a root-controlled leaf and replacement chain under
+    /// a non-root workload, so no admitted workload can swap the path
+    /// nor rewrite the object in that window. The Linux namespaced
+    /// route's copy mount is defense in depth only — host-side renames
+    /// move the dentry a bind mount follows — and never substitutes for
+    /// that permission contract. On Windows the session-held share-mode
+    /// pin also makes the object at that path unswappable.
     ///
     /// Non-Linux Unix has no exec'able fd spelling (`/dev/fd/N` cannot
     /// be `execve`'d on macOS), so the exe plan names the staged
@@ -118,10 +114,10 @@ impl SpawnPin {
         // On Linux a CLOEXEC dup of the entrypoint's pin also rides
         // the plan: the namespaced init re-hashes the bytes it reads
         // through this descriptor and mounts the verified copy over
-        // the payload path inside its mount namespace — the real-path
-        // spelling stays while the content behind it is anchored to
-        // the pinned object, closing the verify→exec window a
-        // pathname launch can otherwise only narrow. It is kept
+        // the payload path inside its mount namespace — defense in
+        // depth for the real-path spelling, not a replacement for the
+        // root-controlled-path contract because host-side renames move
+        // the dentry a bind mount follows. It is kept
         // separate from the exe's `_held` list so a non-namespaced
         // spawn never uncloaks it; other Unixes have no consumer.
         let entrypoint_fd = if cfg!(target_os = "linux") {

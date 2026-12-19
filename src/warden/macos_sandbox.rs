@@ -746,18 +746,21 @@ pub fn generate_sbpl_for_spawn(
 
 /// How the profile's network section is built.
 ///
-/// `Native` is the historical behavior: under `deny_all_others` only
+/// `Native` is the direct-egress behavior: under `deny_all_others` only
 /// `localhost:port` entries extracted from `allow host=` rules emit
-/// remote-TCP allows, everything else is kernel-denied; without it the
-/// profile grants unrestricted `network-outbound` (+ `network-bind`
-/// when `allow_listen` is set). `ConnectProxy` is the PR-11 opt-in:
-/// the only remote-TCP endpoint the kernel lets the workload reach is
-/// the loopback CONNECT proxy (plus any `localhost:port` rules the
-/// policy declares) — the policy's real destination rules are enforced
-/// by the proxy, not by SBPL, so `deny_all_others` never widens to
-/// unrestricted outbound and the OS resolver (mDNSResponder) is not
-/// granted at all (an OS-resolved name could reach an external DNS
-/// server the policy never judged — resolution is the proxy's job).
+/// remote-TCP allows, everything else is kernel-denied, and the OS
+/// resolver stays denied because unmediated DNS is itself an egress
+/// channel; without it the profile grants unrestricted
+/// `network-outbound` (+ `network-bind` when `allow_listen` is set) and
+/// keeps the mDNSResponder lookup needed by ordinary resolution.
+/// `ConnectProxy` is the PR-11 opt-in: the only remote-TCP endpoint the
+/// kernel lets the workload reach is the loopback CONNECT proxy (plus
+/// any `localhost:port` rules the policy declares) — the policy's real
+/// destination rules are enforced by the proxy, not by SBPL, so
+/// `deny_all_others` never widens to unrestricted outbound and the OS
+/// resolver (mDNSResponder) is not granted at all either (an OS-resolved
+/// name could reach an external DNS server the policy never judged —
+/// resolution is the proxy's job).
 pub(super) enum EgressProfile {
     Native,
     ConnectProxy { proxy_port: u16 },
@@ -809,6 +812,23 @@ pub(super) fn sbpl_profile_for_spawn(
     exec_map_dirs: &[PathBuf],
     discovery: Option<&super::DiscoveryGrants>,
 ) -> Result<(String, Vec<ProcessGrant>), WardenError> {
+    let bindings = policy.grant_bindings.as_deref();
+    let verify = || -> Result<(), WardenError> {
+        if let Some(bindings) = bindings {
+            bindings.verify().map_err(|e| {
+                WardenError::sandbox_setup(SandboxStage::Policy, format!("macOS SBPL: {e}"))
+            })?;
+        }
+        Ok(())
+    };
+    verify()?;
+    // SBPL subpaths are literal path strings. Use the same approved
+    // spelling for both conflict checks and emission, retaining any
+    // suffix instead of broadening a glob into a grant on its prefix.
+    let grant_path = |spelling: &str| match bindings.and_then(|b| b.get(spelling)) {
+        Some(bound) => bound.resolved_pattern(),
+        None => canonical_grant_path(spelling),
+    };
     let mut p = String::with_capacity(2048);
     let mut grants: Vec<ProcessGrant> = Vec::new();
 
@@ -1093,7 +1113,7 @@ pub(super) fn sbpl_profile_for_spawn(
         .fs
         .denied_paths
         .iter()
-        .map(|d| canonical_grant_path(d))
+        .map(|d| grant_path(d))
         .collect();
 
     // The same canonical-form argument applies to the writable set: the
@@ -1106,7 +1126,7 @@ pub(super) fn sbpl_profile_for_spawn(
         .fs
         .read_write
         .iter()
-        .map(|w| canonical_grant_path(w))
+        .map(|w| grant_path(w))
         .chain(std::iter::once(canonical_grant_path(tmpdir)))
         .collect();
     // Writable paths sitting strictly inside an exec grant — carved out
@@ -1117,7 +1137,7 @@ pub(super) fn sbpl_profile_for_spawn(
         .iter()
         .map(|d| {
             let path = d.to_string_lossy();
-            let canon = canonical_grant_path(&path);
+            let canon = grant_path(&path);
             (path.into_owned(), canon)
         })
         .collect();
@@ -1144,7 +1164,7 @@ pub(super) fn sbpl_profile_for_spawn(
         let canon = if exact || collapsed {
             path.clone()
         } else {
-            canonical_grant_path(path)
+            grant_path(path)
         };
         reject_denied_grant(path, &canon, &denied_canon, !exact)?;
         let escaped = escape_sbpl_path(&canon)?;
@@ -1323,7 +1343,7 @@ pub(super) fn sbpl_profile_for_spawn(
 
     // --- Policy: read-write paths ---
     for path in &policy.fs.read_write {
-        let canon = canonical_grant_path(path);
+        let canon = grant_path(path);
         reject_denied_grant(path, &canon, &denied_canon, true)?;
         let escaped = escape_sbpl_path(&canon)?;
         p.push_str(&sbpl_read_write_subpath_rule(&escaped));
@@ -1344,7 +1364,7 @@ pub(super) fn sbpl_profile_for_spawn(
     // keeps exec disjoint from mode="write" so the profile's
     // writable-never-executable invariant cannot be escaped by policy.
     for path in &policy.fs.executable {
-        let canon = canonical_grant_path(path);
+        let canon = grant_path(path);
         reject_denied_grant(path, &canon, &denied_canon, true)?;
         reject_exec_in_writable(path, &canon, &writable_canon, &mut writable_carves)?;
         let escaped = escape_sbpl_path(&canon)?;
@@ -1426,16 +1446,18 @@ pub(super) fn sbpl_profile_for_spawn(
     let mut ancestors = std::collections::BTreeSet::new();
     let mut links = std::collections::BTreeSet::new();
     for spelled in &walk_inputs {
-        for anc in Path::new(&canonical_grant_path(spelled))
-            .ancestors()
-            .skip(1)
-        {
+        for anc in Path::new(&grant_path(spelled)).ancestors().skip(1) {
             let s = anc.to_string_lossy().into_owned();
             if s != "/" {
                 ancestors.insert(s);
             }
         }
-        let spelled_path = Path::new(spelled.as_str());
+        // Keep the symlink hops from the authored spelling (e.g. /tmp),
+        // but spell a relative hop as a literal under the approved cwd.
+        let absolute = bindings
+            .filter(|b| Path::new(spelled).is_relative() && b.get(spelled).is_some())
+            .map(|b| b.cwd.resolved.join(spelled));
+        let spelled_path = absolute.as_deref().unwrap_or_else(|| Path::new(spelled));
         for anc in spelled_path.ancestors() {
             if anc.parent().is_none() {
                 continue;
@@ -1749,14 +1771,17 @@ pub(super) fn sbpl_profile_for_spawn(
         }
     }
 
-    // --- DNS resolution (allow mDNSResponder for name resolution) ---
+    // --- DNS resolution (allow mDNSResponder only when egress is open) ---
     // In CONNECT-proxy mode the OS resolver stays denied: an
     // OS-resolved name could reach an upstream DNS server the policy
     // never judged (a covert egress channel), and proxied clients do
     // not need it — they hand the hostname to the proxy, which resolves
-    // outside the sandbox. `getaddrinfo` inside the workload simply
-    // fails — the fail-closed posture the improvement plan prescribes.
-    if !proxied {
+    // outside the sandbox. Native deny-all egress makes the same
+    // trade-off: the resolver is itself an unmediated network service,
+    // so `getaddrinfo` fails closed rather than punching a DNS-shaped
+    // hole through the denied outbound posture. Open native egress keeps
+    // the lookup because ordinary resolution is part of that posture.
+    if !proxied && !policy.network.outbound.deny_all_others {
         emit_rule(
             &mut p,
             &mut grants,
@@ -1788,6 +1813,9 @@ pub(super) fn sbpl_profile_for_spawn(
         ));
     }
 
+    // The auxiliary traversal rules inspect link metadata. Refuse a
+    // changed binding before this profile can be handed to sandbox-exec.
+    verify()?;
     Ok((p, grants))
 }
 

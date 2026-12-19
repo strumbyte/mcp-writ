@@ -1521,6 +1521,87 @@ fn winiso_live_product_run() {
     );
 }
 
+/// Launch-image regression leg: an executable beside operator files must
+/// start under PSEC with an empty filesystem policy, while the sibling
+/// files remain outside the spec. The spec-builder unit tests pin the
+/// encoded entries; this product leg proves the end-to-end enforcement
+/// shape on hosts whose capability probe accepts PSEC.
+#[cfg(windows)]
+#[test]
+fn winiso_live_psec_launch_image_sibling_stays_ungranted() {
+    let Some(probe) = compiled_probe() else {
+        return;
+    };
+    let dir = evidence_dir();
+    let work = work_dir("psec-image-sibling");
+    let launch_dir = work.join("launch");
+    std::fs::create_dir_all(&launch_dir).expect("launch image sibling dir");
+    let child = launch_dir.join("winiso-probe-child.exe");
+    std::fs::copy(&probe, &child).expect("copy probe beside sibling secret");
+    let secret = launch_dir.join("secret.txt");
+    std::fs::write(&secret, "sibling-secret").expect("seed sibling secret");
+
+    let policy_dir = work.join("policy");
+    std::fs::create_dir_all(&policy_dir).expect("empty fs policy dir");
+    let policy_path = policy_dir.join("policy.kdl");
+    std::fs::write(&policy_path, common::sandboxed_policy("", "")).expect("write empty fs policy");
+    let ungranted = secret.to_string_lossy().into_owned();
+    let child_args = ["attempts-stderr", "--ungranted-file", ungranted.as_str()];
+    let (code, stderr, report, audit) = product_run(
+        &work,
+        &dir,
+        &policy_path,
+        "psec",
+        "psec-image-sibling",
+        &child,
+        &child_args,
+    );
+
+    match (code, report) {
+        (Some(0), Some(text)) => {
+            write_leg(&dir, "product-psec-image-sibling-report.json", text.trim());
+            let json = leg_json(&text);
+            assert_enforced_launch(json.value(), "psec");
+            assert_audit_enforcement(&audit, "psec");
+            let attempts_line = stderr
+                .lines()
+                .find(|line| line.contains("\"mode\":\"attempts\""))
+                .unwrap_or_else(|| panic!("the probe attempts JSON must reach stderr: {stderr}"));
+            write_leg(
+                &dir,
+                "product-psec-image-sibling-attempts.json",
+                attempts_line,
+            );
+            let attempts = leg_json(attempts_line);
+            assert_eq!(
+                attempt_evidence(attempts.value(), "fs_read_ungranted"),
+                Evidence::Denied,
+                "the executable's ungranted sibling must remain denied"
+            );
+        }
+        (_, report) => {
+            // As with the baseline product leg, a host without the PSEC
+            // contract records the refusal rather than fabricating a pass.
+            assert!(
+                stderr.to_ascii_lowercase().contains("psec"),
+                "a refused psec sibling-image launch must say so: {stderr}"
+            );
+            write_leg(
+                &dir,
+                "product-psec-image-sibling.json",
+                &format!(
+                    "{{\"mode\":\"product-psec-image-sibling\",\"launch\":\"refused\",\"exit_code\":{},\"detail\":\"{}\"}}",
+                    code.map(|c| c.to_string()).unwrap_or_else(|| "null".into()),
+                    json_escape(stderr.lines().next().unwrap_or(""))
+                ),
+            );
+            if let Some(text) = report {
+                write_leg(&dir, "product-psec-image-sibling-report.json", text.trim());
+            }
+        }
+    }
+}
+
 // ─── RF09 orphan cleanup product leg ───────────────────────────────────────
 //
 // The product path must reap descendants when the direct workload exits

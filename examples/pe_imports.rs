@@ -41,7 +41,7 @@ fn main() -> ExitCode {
         println!("  {lib}");
     }
 
-    let redist = mcp_writ::container::pe_magic::required_redist_dlls(&data).unwrap_or_default();
+    let redist = mcp_writ::pe_magic::required_redist_dlls(&data).unwrap_or_default();
     if redist.is_empty() {
         println!("redist: none");
         return ExitCode::SUCCESS;

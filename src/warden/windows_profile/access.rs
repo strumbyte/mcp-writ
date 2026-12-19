@@ -386,6 +386,7 @@ impl AppContainerSandbox {
         };
 
         Ok(AppContainerSandbox {
+            launch_pins: Default::default(),
             profile_name,
             profile_deleted: false,
             container_sid,
@@ -628,23 +629,39 @@ impl AppContainerSandbox {
         if matches!(target, GrantTarget::CollapsedDirectory) {
             self.last_collapsed_grant_mutated = false;
         }
-        let follow_reparse = matches!(target, GrantTarget::PolicyPath | GrantTarget::Traverse);
+        let discovery = !matches!(target, GrantTarget::PolicyPath | GrantTarget::Traverse);
+        let approved = self.launch_pins.contains(path);
+        let follow_reparse = !discovery && !approved;
         let open_error = |e: std::io::Error| {
-            WardenError::sandbox_setup(
-                SandboxStage::Apply,
-                format!("open for ACL grant '{path_str}': {e}"),
-            )
+            // System-owned objects often deny WRITE_DAC. A vanished or
+            // otherwise unopenable approved name must abort the launch.
+            let stage = if approved && e.raw_os_error() != Some(5) {
+                SandboxStage::Policy
+            } else {
+                SandboxStage::Apply
+            };
+            WardenError::sandbox_setup(stage, format!("open for ACL grant '{path_str}': {e}"))
         };
         let (file, writable_acl) = match open_acl_object(path, follow_reparse, true) {
             // OS-owned program files can already be readable by every
             // package while WRITE_DAC is reserved to TrustedInstaller.
-            Err(e) if !follow_reparse && e.raw_os_error() == Some(5) => (
+            Err(e) if discovery && e.raw_os_error() == Some(5) => (
                 open_acl_object(path, false, false).map_err(open_error)?,
                 false,
             ),
             result => (result.map_err(open_error)?, true),
         };
-        if !follow_reparse {
+        // Identity failures are fatal, distinct from best-effort WRITE_DAC
+        // errors on system paths that are already package-readable.
+        self.launch_pins
+            .verify_acl_target(path, &file)
+            .map_err(|e| {
+                WardenError::sandbox_setup(
+                    SandboxStage::Policy,
+                    format!("approved ACL target '{path_str}' changed: {e}"),
+                )
+            })?;
+        if discovery {
             // The no-follow open only redirects the final component — the
             // object must additionally not *be* a reparse point, or the ACE
             // would land on a link whose target resolution is outside the

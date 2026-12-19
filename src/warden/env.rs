@@ -44,6 +44,7 @@ pub(super) const GUARD_ENV_VARS: &[&str] = &[
     "MCP_WRIT_SKIP_SANDBOX",
     "MCP_WRIT_FAIL_ON",
     "MCP_WRIT_POLICY_PATH",
+    crate::policy::authority::POLICY_APPROVAL_SHA256_ENV,
     "MCP_WRIT_AUDIT_DIR",
     "MCP_WRIT_TEMP_DIR",
     "MCP_WRIT_LAUNCH_ID",
@@ -1166,29 +1167,36 @@ mod tests {
     /// diagnosis never claims a stripped variable reaches the child.
     #[test]
     fn guard_env_vars_never_reach_the_workload_block() {
-        let _env = lock_process_env();
-        // Inherit path: names whose setting cannot weaken a concurrent
-        // assertion — a channel var and a consent var — stand in for the
-        // whole GUARD_ENV_VARS list.
-        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        unsafe {
-            std::env::set_var("MCP_WRIT_WSB_HOST_IP", "10.0.0.2");
-            std::env::set_var("MCP_WRIT_LOG_ARGV", "1");
+        let zero_digest = format!("sha256:{}", "0".repeat(64));
+        if crate::testutil::run_in_isolated_test_process_with_env(
+            "warden::env::tests::guard_env_vars_never_reach_the_workload_block",
+            &[
+                ("MCP_WRIT_WSB_HOST_IP", std::ffi::OsStr::new("10.0.0.2")),
+                ("MCP_WRIT_LOG_ARGV", std::ffi::OsStr::new("1")),
+                (
+                    crate::policy::authority::POLICY_APPROVAL_SHA256_ENV,
+                    std::ffi::OsStr::new(&zero_digest),
+                ),
+            ],
+        ) {
+            return;
         }
         let tmp_fixture = crate::testutil::real_tempdir().expect("tempdir");
         let inherit_opts = SpawnOptions {
             tmpdir: Some(tmp_fixture.path().to_path_buf()),
             ..Default::default()
         };
+        let approval = crate::policy::authority::POLICY_APPROVAL_SHA256_ENV;
         let pairs = spawn_env_pairs(&inherit_opts).expect("tmpdir override");
-        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        unsafe {
-            std::env::remove_var("MCP_WRIT_WSB_HOST_IP");
-            std::env::remove_var("MCP_WRIT_LOG_ARGV");
-        }
         assert!(
             pairs.iter().all(|(k, _)| !is_guard_env_var(k)),
             "inherited block must drop guard-internal vars: {pairs:?}"
+        );
+        assert!(
+            pairs
+                .iter()
+                .all(|(k, _)| k.as_os_str() != std::ffi::OsStr::new(approval)),
+            "inherited block must drop the operator approval variable itself: {pairs:?}"
         );
 
         // Restricted path: the allowlist lookup skips guard names
@@ -1199,6 +1207,7 @@ mod tests {
             allowed_names: vec![
                 "MCP_WRIT_ALLOW_REPLACEABLE_PATHS".to_string(),
                 "MCP_WRIT_SKIP_SANDBOX".to_string(),
+                crate::policy::authority::POLICY_APPROVAL_SHA256_ENV.to_string(),
             ],
             ..Default::default()
         };
@@ -1206,6 +1215,12 @@ mod tests {
         assert!(
             pairs.iter().all(|(k, _)| !is_guard_env_var(k)),
             "allowlist must not inject guard vars: {pairs:?}"
+        );
+        assert!(
+            pairs
+                .iter()
+                .all(|(k, _)| k.as_os_str() != std::ffi::OsStr::new(approval)),
+            "allowlist must not inject the operator approval variable itself: {pairs:?}"
         );
         let report = env_contract_report(&opts).expect("restricted env is consulted");
         assert!(
@@ -1218,6 +1233,15 @@ mod tests {
                     .iter()
                     .all(|n| !GUARD_ENV_VARS.contains(&n.as_str())),
             "report must not claim a stripped var reaches the child: {report:?}"
+        );
+        assert!(
+            report
+                .present
+                .iter()
+                .chain(report.missing.iter())
+                .chain(report.path_missing.iter())
+                .all(|n| n != approval),
+            "report must not mention the stripped operator approval variable: {report:?}"
         );
     }
 }

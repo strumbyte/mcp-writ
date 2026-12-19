@@ -78,9 +78,10 @@ CLI 本体は Windows / Linux / macOS の x86-64 と ARM64 でビルド・実行
 flowchart LR
     A["1. inspect"] --> B["2. generate-policy"]
     B --> C["3. policy.kdl をレビュー"]
-    C --> D["4. run --dry-run"]
+    C --> H["4. ポリシーのプロビナンスを承認"]
+    H --> D["5. run --dry-run"]
     D -->|調整| C
-    D --> E["5. run（本適用）"]
+    D --> E["6. run（本適用）"]
 ```
 
 ### インストール
@@ -195,7 +196,65 @@ server "filesystem" {
 EOF
 ```
 
-**3. dry-run で検証し、本適用する。**
+**3. レビュー済みポリシーを起動用に承認する。**
+
+Linux と macOS のワークロードはランチャーと同じ uid で実行され、
+Windows の AppContainer ワークロードも起動したユーザーの SID を
+引き継ぐため、プロジェクト内の `policy.kdl` はそのユーザー所有である
+だけではオペレーター由来と証明されません。レビューした effective digest
+（`extends`/`include`/`@file` の合成内容を含む）をランチャー環境へ
+固定します:
+
+```sh
+# ワークロードの書込み許可の外にある、オペレーター専用ファイルへ1回だけ resolve します。
+review_dir="${XDG_RUNTIME_DIR:-$HOME}/mcp-writ-review"
+mkdir -p "$review_dir" && chmod 700 "$review_dir"
+review_json="$review_dir/policy-review.json"
+if ! mcp-writ policy resolve --policy policy.kdl --server filesystem --format json >"$review_json"; then
+    echo "policy resolution failed; not approving it" >&2
+else
+    chmod 600 "$review_json" 2>/dev/null || true
+
+    # 合成済み KDL、作業ディレクトリ、各パスの解決先、出所を確認します。
+    jq -r '.kdl, (.policy | {trusted_root, filesystem, approval_error}), .provenance' "$review_json" | less
+
+    # そのファイルが正常な resolve と有効なダイジェストを示す場合だけ承認します。
+    if approval="$(jq -er '
+        select(.status == "resolved")
+        | .policy.hash
+        | select(type == "string")
+        | select(test("^sha256:[0-9a-f]{64}$"))
+    ' "$review_json")"; then
+        export MCP_WRIT_POLICY_APPROVAL_SHA256="$approval"
+    else
+        echo "no valid approval digest in the reviewed resolution" >&2
+    fi
+fi
+```
+
+resolve と起動には同じ `--server`、`MCP_WRIT_ENV` を使います — ポリシーに
+相対ファイルシステムルールがある場合に限り、同じ作業ディレクトリも必要です
+（相対スペルは起動時に cwd オブジェクトへ解決されるためその同一性が認証対象に
+なります。絶対パスのみのポリシーは cwd の状態を束縛しません）。
+ポリシーやパスの解決先が変わったら — 相対ルールを持つポリシーでは作業
+ディレクトリが変わったときも — 新しいスナップショットで
+再承認してください。相対パスや差し替え可能なリンクを使うファイルシステムルールには、
+オペレーター制御下のストアを使う場合もダイジェストが必要です。
+ダイジェストを保存するランチャー/クライアント設定は、ワークロードが書き込めるどの
+ツリーにも置かないでください — 承認チャネル自体がポリシー権限です。
+代替策はオペレーター制御下のポリシーストアで、ファイルと置換チェーン上の
+ディレクトリが Unix では root 制御下、Windows では管理者制御下にあるものです。
+ただし Unix ネイティブ起動では、ワークロードが uid 0 で実行されない場合にだけ
+ストア単体が有効です — root ワークロードは同じ root 身分を共有するため、
+所有権ではオペレーターのバイト列とワークロードが置いたバイト列を区別できません。
+その場合はダイジェストで承認するか、ワークロードを非 root へ降格してください。
+この代替策を使う場合は、古いダイジェストが
+優先されないよう先に `unset MCP_WRIT_POLICY_APPROVAL_SHA256` を実行してください。
+コンテナ/VM エクスポートと `dns-gate` では、ホスト側で `.policy.document_hash`
+またはストアを検証します。ダイジェストはゲストへ転送されません。
+`MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1` は監査される旧互換ダウングレードにすぎません。
+
+**4. dry-run で検証し、本適用する。**
 
 ```sh
 mcp-writ run --dry-run --policy policy.kdl --audit-log ./audit.jsonl -- mcp-server-filesystem /srv/mcp-data
@@ -251,7 +310,9 @@ Claude Desktop（`claude_desktop_config.json`）と Cursor
         "--audit-log", "/opt/mcp-logs/audit.jsonl",
         "--", "mcp-server-filesystem", "/srv/mcp-data"
       ],
-      "env": {}
+      "env": {
+        "MCP_WRIT_POLICY_APPROVAL_SHA256": "sha256:<reviewed-effective-policy-hash>"
+      }
     }
   }
 }
@@ -266,7 +327,13 @@ VS Code の `.vscode/mcp.json` では、同じ 3 項目に必須の `"type": "st
 宣言して親の環境をそのまま継承する明示的な緩和（起動記録に残ります）の
 場合だけです。`TMPDIR`・`TMP`・`TEMP` が自動設定されるのは
 起動経路が専用の一時ディレクトリを割り当てる場合だけで、それ以外の
-起動経路で親の値を使うには許可リストに名前を列挙します。クライアントが PATH 上の
+起動経路で親の値を使うには許可リストに名前を列挙します。
+`MCP_WRIT_POLICY_APPROVAL_SHA256` がレビュー済みの exact effective
+policy content を承認します（`mcp-writ policy resolve --format json` の
+`.policy.hash` を計算）。これはガード専用の変数で、ワークロードの spawn
+前に除去されます。ファイル由来の全ポリシーソースが root 制御下の Unix ストア
+（ネイティブワークロードが非 root）または管理者制御下の Windows ストアに
+ある場合は省略できます。クライアントが PATH 上の
 `mcp-writ` を見つけられない場合は、`command` に実行ファイルの絶対パスを
 指定します。
 
@@ -388,6 +455,20 @@ server "my-mcp-server" {
   `MCP_WRIT_SKIP_SANDBOX` の実行でも適用されます。`allow` エントリは
   列挙した親変数だけを子へ渡し、`inherit-parent #true` を宣言した
   場合だけ親の環境をそのまま継承します。
+- **ポリシー権限:** ファイル由来ポリシーは、bind 済み effective
+  digest がオペレーター設定（`MCP_WRIT_POLICY_APPROVAL_SHA256`）と
+  一致するか、ソースと置換チェーンがオペレーター制御下 — Unix では
+  root 制御下（ネイティブワークロードが非 root）、Windows では管理者
+  制御下 — である場合だけ受理されます。Linux と macOS では root 制御の証明が
+  ファイルシステムを区別します — FUSE 系ファイルシステム上のポリシー葉や
+  置換チェーン構成要素は拒否されます。ユーザースペースサーバーが、この
+  チェックが信頼するはずの所有権・同一性・バイト列そのものを作れるためです。
+  Unix のワークロードは同じ uid を
+  共有し、Windows の AppContainer ワークロードはそのユーザーの SID を
+  引き継ぐため、起動したユーザーの所有だけではプロビナンスになりません。
+  コンテナ/VM エクスポートと `dns-gate` も同じ bind 済みポリシーを
+  ホスト側で認証し、承認入力がゲスト内へ転送されることはありません。
+  `MCP_WRIT_ALLOW_REPLACEABLE_PATHS` は明示的で監査されるダウングレードです。
 - **spawn 前:** 起動対象への `binary-hash` / `entrypoint-hash` ピンを
   保持ハンドル経由で 1 回検証し、解決済み実行ファイル / 第 1
   ペイロード引数へ束縛し、`exec` 直前に再検証します。各段階は
@@ -404,17 +485,18 @@ server "my-mcp-server" {
   entrypoint スクリプトは実パスで起動します — インタプリタが再オープン
   して相対 import・兄弟 import（Node では `node_modules` の祖先探索）
   を解決する必要があり、スナップショットのパス表記では担えないためです。
-  native Unix でその実パスを開くのは `fspriv` の trusted-source ゲートの
-  下でのみ安全です — スクリプトが root または実行ユーザーの所有で
-  group/other の書き込みがなく、すべての祖先が下位の主体による置換・
-  書き込みを拒否すること — これを証明できない起動は fail-closed で
-  拒否します（`MCP_WRIT_ALLOW_REPLACEABLE_PATHS` が監査される明示的な
-  opt-out）。pin するスクリプトは他者所有や group/other 共有の
-  ディレクトリではなく所有者制御のツリーに置いてください —
-  ユーザーまたは root の制御する祖先（sticky な `/tmp` を含む）の
-  下にあるユーザー所有のスクリプトは受理されます。
-  namespaced 経路で init が検証して bind-mount した場合だけがこの
-  ゲートの例外で、Windows ではセッション中保持される share-mode ピンが
+  Unix でその実パスを開くには、通常のユーザー所有より強い
+  証明が必要です — 許可されたワークロードは通常ランチャーと同じ uid
+  で動くため、ユーザー所有スクリプトはそのワークロードの置換域に
+  入ります。葉と、解決後・表記後両方の置換チェーンの全構成要素が
+  root 制御下になければならず、ワークロードが uid 0 であっては
+  なりません — これを証明できない起動は fail-closed で拒否します
+  （`MCP_WRIT_ALLOW_REPLACEABLE_PATHS` は監査される明示的な opt-out
+  のままです）。Unix 経路で pin するスクリプトは root 制御の
+  ストアに置いてください。この契約は Linux namespaced 経路を含む全 Unix
+  経路で同じです — init の検証済みコピー mount は多層防御であって代替では
+  ありません。ホスト側の rename は bind mount が従う dentry ごと動かせる
+  ためです。Windows ではセッション中保持される share-mode ピンが
   変更・リネーム・置換を拒否します。これらのピンを宣言したポリシーでは、
   ハッシュ不一致と inline eval の起動は fail-closed で拒否します。
   argv から束縛できないペイロード（`python -m`、`npx`）

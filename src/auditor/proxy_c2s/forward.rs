@@ -189,7 +189,7 @@ pub(super) async fn forward_allowed<W>(
     raw_id: &str,
     version: SupportedProtocolVersion,
     verdict: McpVerdict,
-    ext: ExtractedRequest,
+    mut ext: ExtractedRequest,
 ) -> Result<(), AuditorError>
 where
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -332,7 +332,7 @@ where
                     raw_id,
                     version,
                     verdict,
-                    &ext,
+                    &mut ext,
                     expected_list_gen,
                 )
                 .await
@@ -511,7 +511,7 @@ where
         // never observe the prior listing's params for this request,
         // and a refused or unwritten request can never seed it.
         return match register_and_forward(
-            shared, view, method, id, raw_id, version, verdict, &ext, None,
+            shared, view, method, id, raw_id, version, verdict, &mut ext, None,
         )
         .await
         {
@@ -528,7 +528,7 @@ where
     }
 
     register_and_forward(
-        shared, view, method, id, raw_id, version, verdict, &ext, None,
+        shared, view, method, id, raw_id, version, verdict, &mut ext, None,
     )
     .await
     .map(|_| ())

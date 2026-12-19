@@ -3,12 +3,14 @@
 //! every copied file is opened without following a final-component link
 //! and proven to resolve inside the canonicalized source root, and the
 //! bytes stream from that same open handle — a pathname swapped for a
-//! link mid-copy can never redirect the read to an out-of-tree target.
+//! link mid-copy can never redirect the read to an out-of-tree target,
+//! and the tree walk refuses hard-linked objects whose names the tree
+//! does not fully account for.
 
 mod copy;
 mod file_io;
 mod handle;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub(crate) use handle::real_path_of;
 #[cfg(target_os = "macos")]
 mod macacl;
@@ -22,31 +24,42 @@ pub use copy::{
     safe_copy_file_bounded, should_skip_build_entry,
 };
 pub use file_io::{
-    read_file_bounded, read_no_follow_bounded, read_no_follow_bounded_in, read_text_bounded,
-    read_text_bounded_follow_links, read_text_bounded_follow_links_resolved, write_file_atomic,
+    read_file_bounded, read_no_follow_bounded, read_no_follow_bounded_in, read_no_follow_prefix,
+    read_prefix_follow_links, read_text_bounded, read_text_bounded_follow_links,
+    read_text_bounded_follow_links_expecting, read_text_bounded_follow_links_resolved,
+    read_trusted_source_no_follow_bounded, write_file_atomic,
 };
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use pinned::fd_on_fuse_fs;
+#[cfg(all(target_os = "linux", test))]
+pub(crate) use pinned::path_on_fuse_fs;
 pub use pinned::{
-    FileIdentity, PinnedDir, dir_shared_writable, file_identity, open_dir_pinned,
-    permit_replaceable_path, register_share_root, replaceable_paths_permitted,
-    require_parent_write_restricted, require_trusted_source_file, require_unreplaceable_ancestry,
-    running_as_root,
+    FileIdentity, PinnedDir, dir_shared_writable, file_identity, launcher_uid, open_dir_pinned,
+    open_file_pinned, permit_replaceable_path, register_share_root, replaceable_paths_permitted,
+    require_parent_write_restricted, require_trusted_open_source_file, require_trusted_source_file,
+    require_unreplaceable_ancestry, running_as_root,
 };
 #[cfg(windows)]
 #[doc(hidden)]
 pub use pinned::{dir_dacl_grants_content_write, file_dacl_grants_write, path_owner_is_trusted};
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
-pub use pinned::{path_acl_grants_untrusted_write, path_acl_grants_write};
+pub use pinned::{
+    path_acl_grants_nonroot_write, path_acl_grants_untrusted_write, path_acl_grants_write,
+};
 pub(crate) use pinned::{path_under_share_root, replaceable_permitted_for};
+#[cfg(unix)]
+pub(crate) use pinned::{require_root_controlled_chain, require_root_controlled_file};
 #[cfg(windows)]
 pub use tempdir::restrict_handle_owner_only;
 pub(crate) use tempdir::unique_suffix;
 pub use tempdir::{create_owner_private_dir, create_private_tempdir, restrict_owner_only};
 #[cfg(windows)]
 pub(crate) use winsec::{
-    dacl_grants_file_write, dir_dacl_grants_replace_rights, handle_all_application_packages_rights,
-    handle_all_application_packages_rights_by_deny_scope, handle_dacl_grants_file_write,
-    handle_owner_is_trusted, opened_at_literal_path, require_no_reparse_ancestors,
+    OnDiskEntryLookupCache, dacl_grants_file_write, dir_dacl_grants_replace_rights,
+    handle_all_application_packages_rights, handle_all_application_packages_rights_by_deny_scope,
+    handle_dacl_grants_file_write, handle_owner_is_trusted, opened_at_literal_path,
+    require_no_reparse_ancestors, windows_trimmed_component, windows_verbatim_path,
 };
 
 #[cfg(test)]

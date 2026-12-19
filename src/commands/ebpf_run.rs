@@ -138,25 +138,10 @@ mod imp {
                 std::process::exit(1);
             }
         };
-        // A policy source a lower-trust principal could swap or rewrite
-        // grants launch authority the operator never reviewed —
-        // require trusted (owned, write-restricted, replacement-
-        // resistant) paths for the root document and every file it
-        // reached.
-        if let Err(e) = crate::policy::loader::require_trusted_policy_sources(&policy) {
-            let detail = format!("refusing launch: {e}");
-            eprintln!("Error: {detail}");
-            write_report("failed", Some(&detail), None, None, None, &[]);
-            lifecycle::prelaunch_abort(
-                args.audit_log.as_deref(),
-                &session_audit,
-                Some("load"),
-                &detail,
-            )
-            .await;
-            std::process::exit(1);
-        }
-        let policy = match policy.bind_to_server(args.server.as_deref()) {
+        // Policy provenance is checked after binding below: the approval
+        // digest names the exact effective policy that is about to become
+        // launch authority.
+        let mut policy = match policy.bind_to_server(args.server.as_deref()) {
             Ok(p) => p,
             Err(e) => {
                 let detail = format!("failed to bind policy to server: {e}");
@@ -207,6 +192,36 @@ mod imp {
             }
         };
 
+        // The credential plan is fixed before this check. Digestless
+        // Unix filesystem provenance is meaningful only for the workload
+        // uid the child will actually exec as: a root workload shares
+        // uid 0 with root-owned policy bytes, while a demoted workload
+        // cannot replace the root-controlled chain.
+        let workload_uid = demote.as_ref().map_or(0, |cred| cred.uid);
+        if let Err(e) = crate::policy::authority::authorize_native_launch_for_workload(
+            &mut policy,
+            workload_uid,
+        ) {
+            let detail = format!("refusing launch: {e}");
+            eprintln!("Error: {detail}");
+            write_report(
+                "failed",
+                Some(&detail),
+                Some(&policy),
+                policy_context.as_ref(),
+                None,
+                &[],
+            );
+            lifecycle::prelaunch_abort(
+                args.audit_log.as_deref(),
+                &session_audit,
+                Some("load"),
+                &detail,
+            )
+            .await;
+            std::process::exit(1);
+        }
+
         // Fail-closed write-grant conflicts: a grant covering a file
         // this policy load read lets the workload rewrite what every
         // later launch trusts; a grant covering --report lets it
@@ -220,6 +235,53 @@ mod imp {
                 let detail = format!(
                     "refusing launch: write grant reaches policy source '{}': {conflict}",
                     source.display()
+                );
+                eprintln!("Error: {detail}");
+                write_report(
+                    "failed",
+                    Some(&detail),
+                    Some(&policy),
+                    policy_context.as_ref(),
+                    None,
+                    &[],
+                );
+                lifecycle::prelaunch_abort(
+                    args.audit_log.as_deref(),
+                    &session_audit,
+                    None,
+                    &detail,
+                )
+                .await;
+                std::process::exit(1);
+            }
+        }
+        match crate::container::runner_resolve::enforcement_artifact_write_conflict(
+            &launch_write_grants,
+        ) {
+            Ok(Some(conflict)) => {
+                let detail = format!("refusing launch: {conflict}");
+                eprintln!("Error: {detail}");
+                write_report(
+                    "failed",
+                    Some(&detail),
+                    Some(&policy),
+                    policy_context.as_ref(),
+                    None,
+                    &[],
+                );
+                lifecycle::prelaunch_abort(
+                    args.audit_log.as_deref(),
+                    &session_audit,
+                    None,
+                    &detail,
+                )
+                .await;
+                std::process::exit(1);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                let detail = format!(
+                    "refusing launch: cannot prove enforcement artifacts disjoint from write grants: {e}"
                 );
                 eprintln!("Error: {detail}");
                 write_report(
@@ -606,15 +668,17 @@ mod imp {
                     Some(&mut verified),
                 )
                 .map_err(|e| format!("supply chain verification failed: {e}"))?;
-                crate::verifier::hash::reverify_immediately_before_spawn(
+                crate::verifier::hash::reverify_immediately_before_spawn_for_workload(
                     &command_argv,
                     &resolved_exe,
                     &policy.hash_entries,
                     &audit_logger,
-                    // No mount handoff on this route — the entrypoint's
-                    // trusted-source gate stays required.
-                    false,
+                    // The entrypoint gate is judged against the workload
+                    // uid the child will exec as — a demoted launch is
+                    // exactly as confined as its invoking user, not as
+                    // the root verifier.
                     Some(&mut verified),
+                    workload_uid,
                 )
                 .map_err(|e| format!("supply chain verification failed at spawn: {e}"))
             };

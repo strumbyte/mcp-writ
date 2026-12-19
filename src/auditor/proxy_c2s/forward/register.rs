@@ -41,12 +41,17 @@ pub(super) async fn register_and_forward<W>(
     raw_id: &str,
     version: SupportedProtocolVersion,
     verdict: McpVerdict,
-    ext: &ExtractedRequest,
+    ext: &mut ExtractedRequest,
     expected_list_gen: Option<u64>,
 ) -> Result<bool, AuditorError>
 where
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    // The audit detail is computed before the bounded extraction vectors
+    // move into the wire entry — after that move `ext` is only a shape
+    // view used for forward-time side effects.
+    let audit_extra = request_extra(ext);
+    let tracked = TrackedRequest::take_extracted(method, version, true, shared.dry_run, ext);
     register_and_forward_impl(
         shared,
         view,
@@ -55,7 +60,8 @@ where
         raw_id,
         version,
         ext,
-        true,
+        tracked,
+        audit_extra,
         Some(verdict),
         expected_list_gen,
     )
@@ -94,7 +100,8 @@ where
         raw_id,
         version,
         ext,
-        false,
+        TrackedRequest::from_extracted(method, version, false, shared.dry_run, ext),
+        request_extra(ext),
         None,
         expected_list_gen,
     )
@@ -120,13 +127,15 @@ pub(super) async fn register_and_forward_impl<W>(
     raw_id: &str,
     version: SupportedProtocolVersion,
     ext: &ExtractedRequest,
-    allowed: bool,
+    tracked: TrackedRequest,
+    audit_extra: Option<String>,
     audit_verdict: Option<McpVerdict>,
     expected_list_gen: Option<u64>,
 ) -> Result<bool, AuditorError>
 where
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    let allowed = tracked.allowed;
     let undo = {
         let mut wire = shared.wire.lock().await;
         // Born undispatched: the entry exists for rollback ahead of the
@@ -134,7 +143,6 @@ where
         // this id while the request still sits in the child-stdin pipe
         // is an anomaly that must not retire a request the server never
         // received. `mark_dispatched` runs when the write completes.
-        let tracked = TrackedRequest::from_extracted(method, version, allowed, shared.dry_run, ext);
         match wire.register(C2S, id.clone(), tracked) {
             Err(reason) => {
                 drop(wire);
@@ -190,7 +198,7 @@ where
             version,
             verdict,
             shared.dry_run,
-            request_extra(ext),
+            audit_extra.clone(),
         )
         .await
         {
@@ -286,7 +294,7 @@ where
                 version,
                 verdict,
                 shared.dry_run,
-                request_extra(ext),
+                audit_extra.clone(),
             );
         }
         // The refusal send is separate from the request's dispatch
@@ -327,7 +335,7 @@ where
             version,
             verdict,
             shared.dry_run,
-            request_extra(ext),
+            audit_extra.clone(),
         );
     }
     match result {

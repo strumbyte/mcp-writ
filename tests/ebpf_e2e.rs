@@ -140,6 +140,22 @@ struct Run {
     stderr: String,
 }
 
+/// Pin the fixture policy's effective content rather than weakening all
+/// path checks merely because the fixture lives in a user-owned temporary
+/// tree. These legs exercise cgroup-eBPF networking, not policy
+/// provenance.
+fn approve_fixture_policy(cmd: &mut Command, policy: &Path) {
+    let bound = mcp_writ::policy::loader::load_policy(policy)
+        .expect("load fixture policy")
+        .bind_to_server(None)
+        .expect("bind fixture policy");
+    cmd.env(
+        mcp_writ::policy::authority::POLICY_APPROVAL_SHA256_ENV,
+        mcp_writ::policy::authority::effective_hash_for_approval(&bound)
+            .expect("hash fixture policy"),
+    );
+}
+
 /// Run `mcp-writ ebpf-run … -- <fixture> <addr>` with a hard timeout.
 /// `--privileged-workload` keeps the launcher's credentials: these legs
 /// run in privileged environments (root without SUDO_UID) where the
@@ -158,6 +174,7 @@ fn ebpf_run(dir: &Path, policy: &Path, extra: &[&str], addr: &str) -> Run {
         .current_dir(dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    approve_fixture_policy(&mut cmd, policy);
     run_with_timeout(&mut cmd)
 }
 

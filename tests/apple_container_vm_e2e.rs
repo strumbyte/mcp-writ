@@ -1376,8 +1376,22 @@ fn spawn_run_image(
     if let Some(engine) = engine {
         cmd.args(["--engine", engine]);
     }
+    // The fixture policy lives in a user-owned temporary tree, so the
+    // provenance gate would refuse the launch before the VM substrate is
+    // ever reached. Pin its effective content through the review-time
+    // approval digest — the production-accurate authority — rather than
+    // the broad replaceable-path downgrade: these legs exercise the
+    // apple-container product path, not policy provenance.
+    cmd.env(
+        mcp_writ::policy::authority::POLICY_APPROVAL_SHA256_ENV,
+        common::fixture_document_digest(&dirs.policy, Some("kata-probe")),
+    );
     if let Some(runner) = runner {
         cmd.args(["--runner-binary", &runner.to_string_lossy()]);
+        // An operator-selected runner override is only admitted under a
+        // digest pin — there is no downgrade path for it — so the harness
+        // must pin the exact bytes it ships.
+        cmd.env("MCP_WRIT_RUNNER_SHA256", common::sha256_pin_of(runner));
     }
     cmd.arg(image)
         .stdin(Stdio::piped())

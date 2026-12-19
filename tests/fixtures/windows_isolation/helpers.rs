@@ -217,8 +217,8 @@ pub(crate) fn token_facts() -> String {
         let session_id = u32_at(12); // TokenSessionId
         let elev_type = u32_at(18); // TokenElevationType
         let elevated = u32_at(20).map(|v| v != 0); // TokenIsElevated
-                                                   // TokenIntegrityLevel (25) -> TOKEN_MANDATORY_LABEL { SID_AND_ATTRIBUTES };
-                                                   // the integrity level is the SID's last subauthority.
+        // TokenIntegrityLevel (25) -> TOKEN_MANDATORY_LABEL { SID_AND_ATTRIBUTES };
+        // the integrity level is the SID's last subauthority.
         let integrity_level = q(25).and_then(|b| {
             if b.len() < 12 {
                 return None;
@@ -246,11 +246,21 @@ pub(crate) fn token_facts() -> String {
         CloseHandle(token);
         format!(
             "{{\"queried\":true,\"is_appcontainer\":{},\"session_id\":{},\"elevation_type\":{},\"elevated\":{},\"integrity_level\":{},\"appcontainer_sid\":{}}}",
-            is_ac.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
-            session_id.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
-            elev_type.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
-            elevated.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
-            integrity_level.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            is_ac
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "null".into()),
+            session_id
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "null".into()),
+            elev_type
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "null".into()),
+            elevated
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "null".into()),
+            integrity_level
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "null".into()),
             jopt(ac_sid)
         )
     }

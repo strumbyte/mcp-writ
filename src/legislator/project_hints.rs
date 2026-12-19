@@ -226,15 +226,12 @@ fn has_shell_entry(dir: &Path) -> bool {
 /// The file's first line, read from a bounded prefix — a script of any
 /// size yields at most this many bytes for the shebang check.
 fn first_line(path: &Path) -> Option<String> {
-    use std::io::Read;
-    // A single `read` can return a short prefix (e.g. pipes, procfs) —
-    // take(4096).read_to_end reads up to the bound, not one read's worth.
-    let mut buf = Vec::new();
-    std::fs::File::open(path)
-        .ok()?
-        .take(4096)
-        .read_to_end(&mut buf)
-        .ok()?;
+    // Open the object itself with no-follow, nonblocking,
+    // regular-file-only semantics: a FIFO or symlink planted under a
+    // recognized entry-point name must not block or redirect inspection,
+    // and a pathname raced after `exists()` cannot substitute another
+    // object for the bytes this prefix comes from.
+    let buf = crate::fspriv::read_no_follow_prefix(path, 4096).ok()??;
     let end = buf.iter().position(|&b| b == b'\n').unwrap_or(buf.len());
     let line = buf[..end].strip_suffix(b"\r").unwrap_or(&buf[..end]);
     std::str::from_utf8(line).ok().map(str::to_string)
@@ -346,6 +343,107 @@ mod tests {
         let dir = setup_temp_dir();
         fs::write(dir.path().join("run.sh"), "#!/bin/bash\necho hi\n").unwrap();
         assert_eq!(detect_project_type(dir.path()), ProjectType::Shell);
+    }
+
+    #[test]
+    fn test_shell_shebang_survives_a_file_longer_than_the_prefix() {
+        let dir = setup_temp_dir();
+        let mut script = String::from("#!/bin/bash\n");
+        script.push_str(&"echo padded\n".repeat(600));
+        assert!(script.len() > 4096);
+        let path = dir.path().join("run.sh");
+        fs::write(&path, script).unwrap();
+        assert_eq!(first_line(&path).as_deref(), Some("#!/bin/bash"));
+        assert_eq!(detect_project_type(dir.path()), ProjectType::Shell);
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &Path) {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // Safety: `path` is a live NUL-terminated path buffer for the
+        // duration of the call; mkfifo only reads it.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let rc = unsafe { libc::mkfifo(path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+    }
+
+    /// A FIFO under every recognized shell-entry name must be classified
+    /// as a non-regular entry immediately — opening it must never wait
+    /// for a writer that the attacker never supplies.
+    #[cfg(unix)]
+    #[test]
+    fn test_fifo_entry_names_do_not_block_shell_detection() {
+        for name in ["run.sh", "start.sh", "main.sh", "entrypoint.sh", "index.sh"] {
+            let dir = setup_temp_dir();
+            make_fifo(&dir.path().join(name));
+            let started = std::time::Instant::now();
+            assert!(
+                !has_shell_entry(dir.path()),
+                "{name} must not count as a shell entry"
+            );
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(1),
+                "{name} classification blocked on a writerless FIFO"
+            );
+        }
+    }
+
+    /// The final-component no-follow open rejects a symlink even when its
+    /// target is a writerless FIFO — the link cannot route inspection to
+    /// a special file outside the validated entry object.
+    #[cfg(unix)]
+    #[test]
+    fn test_symlink_to_fifo_does_not_block_shell_detection() {
+        let dir = setup_temp_dir();
+        let fifo = dir.path().join("fifo-target");
+        make_fifo(&fifo);
+        std::os::unix::fs::symlink(&fifo, dir.path().join("run.sh")).unwrap();
+        let started = std::time::Instant::now();
+        assert!(!has_shell_entry(dir.path()));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    /// Exercise the regular-file → FIFO rename race directly. The reader
+    /// cannot control where the rename lands relative to `exists()`; the
+    /// safety property is that every `first_line` call returns because the
+    /// opened object itself is validated with nonblocking no-follow I/O.
+    #[cfg(unix)]
+    #[test]
+    fn test_regular_to_fifo_rename_race_never_blocks() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = setup_temp_dir();
+        let entry = dir.path().join("run.sh");
+        let regular = dir.path().join("regular-source");
+        let fifo = dir.path().join("fifo-source");
+        fs::write(&regular, "#!/bin/bash\necho ok\n").unwrap();
+        make_fifo(&fifo);
+        let stop = Arc::new(AtomicBool::new(false));
+        let renamer_stop = Arc::clone(&stop);
+        let regular_renamer = regular.clone();
+        let fifo_renamer = fifo.clone();
+        let entry_renamer = entry.clone();
+        let started = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                while !renamer_stop.load(Ordering::Relaxed) {
+                    let _ = fs::rename(&regular_renamer, &entry_renamer);
+                    let _ = fs::rename(&entry_renamer, &regular_renamer);
+                    let _ = fs::rename(&fifo_renamer, &entry_renamer);
+                    let _ = fs::rename(&entry_renamer, &fifo_renamer);
+                }
+            });
+            for _ in 0..200 {
+                let _ = first_line(&entry);
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "regular-file/FIFO rename race blocked project inspection"
+        );
     }
 
     #[test]

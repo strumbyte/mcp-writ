@@ -1398,14 +1398,14 @@ fn pr18_native_ipc_escape_legs() {
 }
 
 /// The `allow unix=` opt-in legs: `"*"` re-admits the whole family on
-/// any kernel, while a path-bound opt-in must reopen exactly its
-/// scope — connects beneath the socket's parent directory pass, and
-/// everything the pins close stays closed (other directories, datagram
-/// sockets, abstract names).
+/// any kernel, while a path-bound opt-in must reopen exactly the named
+/// socket object — sibling, descendant, outside, datagram, and abstract
+/// sockets stay closed.
 #[cfg(target_os = "linux")]
 #[test]
 fn pr18_native_unix_optin_legs() {
-    let dir = workdir("pr18-unix-optin");
+    let _dir_owner = common::real_tempdir();
+    let dir = _dir_owner.path().to_path_buf();
     let probe_src = compile_fixture(
         "tests/fixtures/denial_audit/kernel_deny_probe.rs",
         "kernel_deny_probe",
@@ -1479,14 +1479,23 @@ fn pr18_native_unix_optin_legs() {
         run.code, run.stderr
     );
 
-    // Legs 3–6 — a path-bound opt-in needs Landlock ABI v9
+    // Legs 3–8 — a path-bound opt-in needs Landlock ABI v9
     // (`ResolveUnix`): below it selection refuses the launch and the
     // probe never runs — on such kernels the refusal itself is the
     // honest outcome, asserted below rather than skipped.
     let optin_sock = dir.join("optin.sock");
     let _optin_listener =
         std::os::unix::net::UnixListener::bind(&optin_sock).expect("bind opt-in socket");
-    let outside_dir = workdir("pr18-unix-outside");
+    let sibling_sock = dir.join("sibling.sock");
+    let _sibling_listener =
+        std::os::unix::net::UnixListener::bind(&sibling_sock).expect("bind sibling socket");
+    let descendant_dir = dir.join("descendant");
+    std::fs::create_dir(&descendant_dir).expect("create descendant socket directory");
+    let descendant_sock = descendant_dir.join("child.sock");
+    let _descendant_listener =
+        std::os::unix::net::UnixListener::bind(&descendant_sock).expect("bind descendant socket");
+    let _outside_dir_owner = common::real_tempdir();
+    let outside_dir = _outside_dir_owner.path().to_path_buf();
     let outside_sock = outside_dir.join("outside.sock");
     let _outside_listener =
         std::os::unix::net::UnixListener::bind(&outside_sock).expect("bind outside socket");
@@ -1498,7 +1507,7 @@ fn pr18_native_unix_optin_legs() {
         optin_sock.display()
     );
 
-    // Leg 3 — connect to the opted-in socket beneath its granted parent.
+    // Leg 3 — connect to the exact opted-in socket object.
     let (run, report) = run_pr18_probe(
         &probe,
         &["unix-connect", optin_sock.to_str().unwrap()],
@@ -1521,7 +1530,7 @@ fn pr18_native_unix_optin_legs() {
             );
             eprintln!(
                 "PR-18 unix-path legs: kernel Landlock ABI < v9 — the \
-                 opt-in launch was refused (fail-closed); legs 4-6 are \
+                 opt-in launch was refused (fail-closed); legs 4-8 are \
                  unexercisable"
             );
             return;
@@ -1534,8 +1543,8 @@ fn pr18_native_unix_optin_legs() {
     }
     assert_eq!(
         run.code, 0,
-        "unix=<path> must allow connects beneath the socket's parent \
-         directory (exit {}; stderr: {})",
+        "unix=<path> must allow a connect to the exact socket object \
+         (exit {}; stderr: {})",
         run.code, run.stderr
     );
     assert!(
@@ -1544,7 +1553,31 @@ fn pr18_native_unix_optin_legs() {
         run.stderr
     );
 
-    // Leg 4 — a pathname connect outside the granted parent stays denied.
+    // Leg 4 — a sibling socket in the same directory stays denied: the
+    // rule must not inherit the parent directory's recursive scope.
+    let (run, _report) = run_pr18_probe(
+        &probe,
+        &["unix-connect", sibling_sock.to_str().unwrap()],
+        &dir,
+        "unix-path-sibling",
+        2,
+        &path_net,
+    );
+    assert_escape_denied(&run, "unix-connect");
+
+    // Leg 5 — a socket in a descendant directory stays denied for the
+    // same reason.
+    let (run, _report) = run_pr18_probe(
+        &probe,
+        &["unix-connect", descendant_sock.to_str().unwrap()],
+        &dir,
+        "unix-path-descendant",
+        2,
+        &path_net,
+    );
+    assert_escape_denied(&run, "unix-connect");
+
+    // Leg 6 — a pathname connect outside the socket's directory stays denied.
     let (run, _report) = run_pr18_probe(
         &probe,
         &["unix-connect", outside_sock.to_str().unwrap()],
@@ -1553,9 +1586,9 @@ fn pr18_native_unix_optin_legs() {
         2,
         &path_net,
     );
-    assert_escape_denied(&run, "unix-path-outside");
+    assert_escape_denied(&run, "unix-connect");
 
-    // Leg 5 — a datagram sendto stays denied: the opt-in re-admits
+    // Leg 7 — a datagram sendto stays denied: the opt-in re-admits
     // SOCK_STREAM only, so the dgram socket() call never happens.
     let (run, _report) = run_pr18_probe(
         &probe,
@@ -1565,9 +1598,9 @@ fn pr18_native_unix_optin_legs() {
         2,
         &path_net,
     );
-    assert_escape_denied(&run, "unix-path-dgram");
+    assert_escape_denied(&run, "dgram-sendto");
 
-    // Leg 6 — abstract sockets stay scoped: a path opt-in does not waive
+    // Leg 8 — abstract sockets stay scoped: a path opt-in does not waive
     // `Scope::AbstractUnixSocket` the way `"*"` does.
     let path_abstract = format!("mcp-writ-pr18-path-{}", std::process::id());
     let _path_listener = {
@@ -1584,11 +1617,11 @@ fn pr18_native_unix_optin_legs() {
         2,
         &path_net,
     );
-    assert_escape_denied(&run, "unix-path-abstract");
+    assert_escape_denied(&run, "abstract-connect");
 
     eprintln!(
         "PR-18 opt-in legs: '*' admitted pathname+abstract connects; the \
-         path opt-in allowed beneath its parent dir and denied \
-         outside/dgram/abstract"
+         path opt-in allowed only the exact socket object and denied \
+         sibling/descendant/outside/dgram/abstract sockets"
     );
 }

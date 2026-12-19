@@ -280,8 +280,11 @@ async fn main() {
         std::env::remove_var("MCP_WRIT_LAUNCH_ID");
         // An inherited or image-baked global opt-out would waive the
         // trusted-source gate on the workload entrypoint too — only
-        // the per-path exemptions registered above may relax it.
+        // the per-path exemptions registered above may relax it. The
+        // host-native effective-policy approval is likewise not guest
+        // provenance and must never steer a nested launch.
         std::env::remove_var("MCP_WRIT_ALLOW_REPLACEABLE_PATHS");
+        std::env::remove_var(mcp_writ::policy::authority::POLICY_APPROVAL_SHA256_ENV);
         std::env::remove_var("MCP_WRIT_MAX_FRAME_BYTES");
         std::env::remove_var(guest_report::REPORT_OUT_ENV);
         std::env::remove_var(GUEST.policy_path_env);
@@ -429,7 +432,7 @@ async fn main() {
         None => mcp_writ::framing::DEFAULT_MAX_FRAME_BYTES,
     };
 
-    let policy = match policy.bind_to_server(host_server.as_deref()) {
+    let mut policy = match policy.bind_to_server(host_server.as_deref()) {
         Ok(p) => p,
         Err(e) => {
             let detail = format!("failed to bind policy to server: {e}");
@@ -445,6 +448,21 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    if let Err(e) =
+        mcp_writ::policy::grant_binding::bind_guest(&mut policy, Path::new(GUEST.app_dir))
+    {
+        let detail = format!("refusing guest filesystem grants: {e}");
+        eprintln!("mcp-secure-runner: {detail}");
+        write_early_failure_report(report_dir.as_deref(), launch_id, detail.clone());
+        lifecycle::prelaunch_abort(
+            prelaunch_audit_log.as_deref(),
+            &session_audit,
+            Some("bind"),
+            &detail,
+        )
+        .await;
+        std::process::exit(1);
+    }
     let policy_context = match policy.audit_context() {
         Ok(ctx) => Some(ctx),
         Err(e) => {
@@ -515,11 +533,16 @@ async fn main() {
     // full argv needs explicit `MCP_WRIT_LOG_ARGV=1` consent.
     tracing::info!(
         "Restored command: {} ({} args)",
-        argv.first().map(String::as_str).unwrap_or("(empty)"),
+        mcp_writ::termutil::sanitize_for_terminal(
+            argv.first().map(String::as_str).unwrap_or("(empty)")
+        ),
         argv.len()
     );
     if log_argv_consent {
-        tracing::debug!("Restored argv: {argv:?}");
+        tracing::debug!(
+            "Restored argv: {}",
+            mcp_writ::termutil::sanitize_for_terminal(&format!("{argv:?}"))
+        );
     }
 
     // Set up audit logger (file in the guest contract's log directory —

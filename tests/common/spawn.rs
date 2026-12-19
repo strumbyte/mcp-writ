@@ -5,6 +5,88 @@ use std::path::Path;
 
 use super::paths::policy_path_str;
 
+/// The Auditor fixtures inherit this process's cwd. On Windows the
+/// /workspace/** pattern also inherits its drive, so approve that binding
+/// explicitly without changing the provenance of unrelated fixtures.
+#[cfg(windows)]
+pub fn approve_workspace_fixture(
+    cmd: &mut tokio::process::Command,
+    policy_path: &Path,
+    server: Option<&str>,
+) {
+    use mcp_writ::policy::authority::{POLICY_APPROVAL_SHA256_ENV, effective_hash_for_approval};
+
+    let policy = mcp_writ::policy::loader::load_policy(policy_path)
+        .expect("load Auditor fixture policy")
+        .bind_to_server(server)
+        .expect("bind Auditor fixture server");
+    if policy
+        .tools
+        .iter()
+        .filter(|tool| tool.allowed)
+        .filter_map(|tool| tool.fs.as_ref())
+        .any(|fs| fs.allowed_paths.iter().any(|path| path == "/workspace/**"))
+    {
+        cmd.env(
+            POLICY_APPROVAL_SHA256_ENV,
+            effective_hash_for_approval(&policy).expect("approve workspace fixture"),
+        );
+    }
+}
+
+/// Load `policy_path`, bind it to `server`, and return the review-time
+/// approval digest the launch gate expects in
+/// `MCP_WRIT_POLICY_APPROVAL_SHA256`. Fixture policies live in
+/// user-owned temporary trees, so without this pin (or the broad
+/// replaceable-path downgrade) the provenance gate refuses the launch
+/// before the substrate under test is ever reached — the digest is the
+/// production-accurate way through, and grants in these fixtures are
+/// absolute, so the digest carries no cwd dependency.
+///
+/// This is the *native launch* digest (`.policy.hash`): correct for
+/// `run`/`macos-proxy-run`-style host launches. Container/VM exports
+/// compare the portable document hash instead — use
+/// [`fixture_document_digest`] there.
+pub fn fixture_approval_digest(policy_path: &Path, server: Option<&str>) -> String {
+    use mcp_writ::policy::authority::effective_hash_for_approval;
+
+    let policy = mcp_writ::policy::loader::load_policy(policy_path)
+        .expect("load fixture policy")
+        .bind_to_server(server)
+        .expect("bind fixture server");
+    effective_hash_for_approval(&policy).expect("approve fixture policy")
+}
+
+/// The portable document digest (`.policy.document_hash`) of the bound
+/// fixture policy — the authority `run-image`/container/VM export gates
+/// compare, since host-side filesystem bindings cannot attest guest
+/// objects. Same provenance motivation as [`fixture_approval_digest`].
+pub fn fixture_document_digest(policy_path: &Path, server: Option<&str>) -> String {
+    use mcp_writ::policy::authority::document_hash_for_approval;
+
+    let policy = mcp_writ::policy::loader::load_policy(policy_path)
+        .expect("load fixture policy")
+        .bind_to_server(server)
+        .expect("bind fixture server");
+    document_hash_for_approval(&policy).expect("approve fixture document")
+}
+
+/// The `sha256:<hex>` digest pin of a file's bytes — the spelling
+/// `MCP_WRIT_RUNNER_SHA256` expects for an operator-selected
+/// `--runner-binary` override.
+pub fn sha256_pin_of(path: &Path) -> String {
+    use sha2::Digest;
+
+    let bytes = std::fs::read(path).expect("read artifact for digest pin");
+    let digest = sha2::Sha256::digest(&bytes);
+    let mut out = String::with_capacity(71);
+    out.push_str("sha256:");
+    for byte in digest {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
 /// Serializes sandboxed test sessions within a test binary.
 ///
 /// A Warden spawn mutates the filesystem DACL of every granted path

@@ -3,9 +3,10 @@ use std::path::{Path, PathBuf};
 
 use super::backends::windows_sandbox::WindowsSandboxBackend;
 use super::backends::{self, IsolationBackend, LaunchSpec, ShareMount};
-use super::{guest_report, pe_magic, policy_export};
+use super::{guest_report, policy_export};
 use crate::enforcement::*;
 use crate::execution::{ExecutionTarget, IsolationKind, IsolationUnit, TargetArch, TargetOs};
+use crate::pe_magic;
 use crate::verifier::fail_on::FailOn;
 
 /// Host paths for the explicit command backend. Bulk state has no C: default.
@@ -714,13 +715,19 @@ async fn run_inner(
                 // both dirs into the WSB config — the pinned identities
                 // let it prove the names still resolve to these staged
                 // objects at that point.
-                pin: Some(ro_pin.identity()),
+                pin: Some(backends::SharePin::Directory {
+                    identity: ro_pin.identity(),
+                    entries: None,
+                }),
             },
             ShareMount {
                 host: rw.clone(),
                 guest: r"C:\relay-rw".into(),
                 writable: true,
-                pin: Some(rw_pin.identity()),
+                pin: Some(backends::SharePin::Directory {
+                    identity: rw_pin.identity(),
+                    entries: None,
+                }),
             },
         ],
         env,

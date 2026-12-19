@@ -9,6 +9,55 @@
 
 use crate::protocol::{META_CLIENT_CAPABILITIES, META_PROTOCOL_VERSION};
 
+/// Flattened capability names one frame may mint. The bound is enforced
+/// while the object iterates — never by truncating an already-expanded
+/// vector — so a long parent name cannot amplify inside the guard.
+pub const MAX_CAPABILITY_NAMES: usize = 512;
+
+/// Byte cap on one flattened capability name. This intentionally matches
+/// the Auditor's retained peer-string budget; enforcement happens before
+/// the string is allocated, not after it lands in the ledger.
+pub const MAX_CAPABILITY_NAME_BYTES: usize = 1024;
+
+/// Aggregate byte budget across all flattened names in one capability
+/// object. Count and per-name caps alone still permit roughly half a
+/// megabyte of expansion per frame; this tighter aggregate keeps the
+/// transient expansion small even before the wire ledger judges it.
+pub const MAX_CAPABILITY_AGGREGATE_BYTES: usize = 64 * 1024;
+
+/// Which capability-expansion budget a frame exceeded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapabilityBudgetError {
+    /// More than [`MAX_CAPABILITY_NAMES`] flattened names.
+    TooManyNames,
+    /// One flattened name exceeded [`MAX_CAPABILITY_NAME_BYTES`].
+    OversizedName,
+    /// The flattened names together exceeded
+    /// [`MAX_CAPABILITY_AGGREGATE_BYTES`].
+    AggregateBytes,
+}
+
+impl std::fmt::Display for CapabilityBudgetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooManyNames => write!(
+                f,
+                "capability expansion exceeds {MAX_CAPABILITY_NAMES} names"
+            ),
+            Self::OversizedName => write!(
+                f,
+                "capability name exceeds {MAX_CAPABILITY_NAME_BYTES} bytes"
+            ),
+            Self::AggregateBytes => write!(
+                f,
+                "capability expansion exceeds {MAX_CAPABILITY_AGGREGATE_BYTES} aggregate bytes"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CapabilityBudgetError {}
+
 /// `params._meta` / `result._meta` key that correlates a subscription
 /// notification with the owning `subscriptions/listen` request id
 /// (`2026-07-28`).
@@ -138,8 +187,13 @@ pub struct RequestMeta {
     /// Capability names flattened one level: `{"roots":{"listChanged":true}}`
     /// becomes `["roots", "roots.listChanged"]`. Only `true` nested
     /// members flatten; deeper objects keep the parent name only.
-    /// Empty unless `client_capabilities_shape` is `Valid`.
+    /// Empty unless `client_capabilities_shape` is `Valid` and expansion
+    /// stayed inside budget.
     pub client_capabilities: Vec<String>,
+    /// Expansion overran a protocol budget. This is distinct from a
+    /// non-object member: the frame is fail-closed because authorizing a
+    /// truncated subset would rewrite the peer's declaration.
+    pub client_capabilities_error: Option<CapabilityBudgetError>,
     /// `io.modelcontextprotocol/logLevel` the request asked for.
     pub log_level: Option<String>,
     /// `io.modelcontextprotocol/subscriptionId` raw member text — the
@@ -190,7 +244,12 @@ pub fn request_meta(holder: nojson::RawJsonValue<'_, '_>) -> Option<RequestMeta>
         Some(c) if c.to_object().is_err() => SchemaField::Invalid,
         Some(_) => SchemaField::Valid,
     };
-    let client_capabilities = caps_member.map(flatten_capabilities).unwrap_or_default();
+    let (client_capabilities, client_capabilities_error) =
+        match caps_member.map(flatten_capabilities) {
+            Some(Ok(caps)) => (caps, None),
+            Some(Err(e)) => (Vec::new(), Some(e)),
+            None => (Vec::new(), None),
+        };
     let log_level = meta
         .to_member(META_LOG_LEVEL)
         .ok()
@@ -207,18 +266,46 @@ pub fn request_meta(holder: nojson::RawJsonValue<'_, '_>) -> Option<RequestMeta>
         protocol_version,
         client_capabilities_shape,
         client_capabilities,
+        client_capabilities_error,
         log_level,
         subscription_id,
     })
 }
 
+/// Reserve one flattened name before allocating it. `existing` is the
+/// number of names already accepted; every budget decision happens at
+/// this boundary so an overrun never first materializes as heap memory.
+fn reserve_capability_name(
+    existing: usize,
+    total_bytes: &mut usize,
+    name_bytes: usize,
+) -> Result<(), CapabilityBudgetError> {
+    if existing >= MAX_CAPABILITY_NAMES {
+        return Err(CapabilityBudgetError::TooManyNames);
+    }
+    if name_bytes > MAX_CAPABILITY_NAME_BYTES {
+        return Err(CapabilityBudgetError::OversizedName);
+    }
+    let next_total = total_bytes.saturating_add(name_bytes);
+    if next_total > MAX_CAPABILITY_AGGREGATE_BYTES {
+        return Err(CapabilityBudgetError::AggregateBytes);
+    }
+    *total_bytes = next_total;
+    Ok(())
+}
+
 /// Flatten a capability object one level: each member whose value is an
 /// object is a capability and contributes `name.subName` for every
-/// nested `true` member; a scalar-valued member declares nothing.
-fn flatten_capabilities(caps: nojson::RawJsonValue<'_, '_>) -> Vec<String> {
+/// nested `true` member; a scalar-valued member declares nothing. The
+/// iteration itself is budget-aware: the first over-limit name is an
+/// explicit error and no partially flattened authority is returned.
+fn flatten_capabilities(
+    caps: nojson::RawJsonValue<'_, '_>,
+) -> Result<Vec<String>, CapabilityBudgetError> {
     let mut out = Vec::new();
+    let mut total_bytes = 0usize;
     let Ok(members) = caps.to_object() else {
-        return out;
+        return Ok(out);
     };
     for (key, value) in members {
         let Ok(name) = key.to_unquoted_string_str() else {
@@ -230,6 +317,7 @@ fn flatten_capabilities(caps: nojson::RawJsonValue<'_, '_>) -> Vec<String> {
         let Ok(nested) = value.to_object() else {
             continue;
         };
+        reserve_capability_name(out.len(), &mut total_bytes, name.len())?;
         let name = name.into_owned();
         out.push(name.clone());
         for (sub_key, sub_value) in nested {
@@ -237,17 +325,22 @@ fn flatten_capabilities(caps: nojson::RawJsonValue<'_, '_>) -> Vec<String> {
                 continue;
             };
             if sub_value.as_boolean_str().ok() == Some("true") {
-                out.push(format!("{name}.{}", sub_name.into_owned()));
+                let child_len = name.len() + 1 + sub_name.len();
+                reserve_capability_name(out.len(), &mut total_bytes, child_len)?;
+                out.push(format!("{name}.{}", sub_name.as_ref()));
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Flattened capability names of a capabilities-shaped member
 /// (`initialize` params/result `capabilities`, `_meta` clientCapabilities).
-/// Returns an empty list when the member is absent, null, or not an object.
-pub fn capability_names(caps: nojson::RawJsonValue<'_, '_>) -> Vec<String> {
+/// Returns an empty list when the member is absent, null, or not an object;
+/// a budget overrun is an explicit error rather than a truncated list.
+pub fn capability_names(
+    caps: nojson::RawJsonValue<'_, '_>,
+) -> Result<Vec<String>, CapabilityBudgetError> {
     flatten_capabilities(caps)
 }
 
@@ -633,8 +726,64 @@ mod tests {
             r#"{"roots":{"listChanged":true},"sampling":{},"logging":true,"elicitation":"yes"}"#,
         );
         assert_eq!(
-            capability_names(json.value()),
+            capability_names(json.value()).unwrap(),
             vec!["roots", "roots.listChanged", "sampling"]
+        );
+    }
+
+    #[test]
+    fn capability_expansion_enforces_budgets_before_allocation() {
+        // Count: the parent consumes one slot, so 512 nested true
+        // members already exceed the 512-name ceiling.
+        let nested = (0..MAX_CAPABILITY_NAMES)
+            .map(|n| format!(r#""n{n}":true"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let src = format!(r#"{{"p":{{{nested}}}}}"#);
+        let json = parse(&src);
+        assert_eq!(
+            capability_names(json.value()),
+            Err(CapabilityBudgetError::TooManyNames)
+        );
+
+        // Per-name bytes: an overlong parent is rejected before the
+        // parser allocates or repeats it into child names.
+        let long = "p".repeat(MAX_CAPABILITY_NAME_BYTES + 1);
+        let src = format!(r#"{{"{long}":{{"child":true}}}}"#);
+        let json = parse(&src);
+        assert_eq!(
+            capability_names(json.value()),
+            Err(CapabilityBudgetError::OversizedName)
+        );
+
+        // Aggregate bytes: many individually legal expansions still
+        // stop at the frame-level expansion budget.
+        let parent = "p".repeat(900);
+        let nested = (0..70)
+            .map(|n| format!(r#""{}{n}":true"#, "c".repeat(96)))
+            .collect::<Vec<_>>()
+            .join(",");
+        let src = format!(r#"{{"{parent}":{{{nested}}}}}"#);
+        let json = parse(&src);
+        assert_eq!(
+            capability_names(json.value()),
+            Err(CapabilityBudgetError::AggregateBytes)
+        );
+    }
+
+    #[test]
+    fn request_meta_reports_capability_overrun_as_fail_closed() {
+        let long = "p".repeat(MAX_CAPABILITY_NAME_BYTES + 1);
+        let src = format!(
+            r#"{{"_meta":{{"io.modelcontextprotocol/clientCapabilities":{{"{long}":{{"child":true}}}}}}}}"#
+        );
+        let json = parse(&src);
+        let meta = request_meta(json.value()).unwrap();
+        assert_eq!(meta.client_capabilities_shape, SchemaField::Valid);
+        assert!(meta.client_capabilities.is_empty());
+        assert_eq!(
+            meta.client_capabilities_error,
+            Some(CapabilityBudgetError::OversizedName)
         );
     }
 

@@ -11,6 +11,62 @@ use std::path::{Path, PathBuf};
 
 use super::handle::real_path_of;
 
+/// Whether `path` is spelled through the Windows verbatim namespace,
+/// where trailing dots and spaces are literal filename characters.
+/// Ordinary Win32 spellings apply position-dependent normalization
+/// instead; a `\\?\` spelling deliberately does not.
+#[cfg(windows)]
+pub(crate) fn windows_verbatim_path(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix))
+            if matches!(
+                prefix.kind(),
+                Prefix::Verbatim(_) | Prefix::VerbatimUNC(_, _) | Prefix::VerbatimDisk(_)
+            )
+    )
+}
+
+/// Apply the trailing dot/space normalization ordinary Win32 resolution
+/// performs on one component. The final component loses the whole
+/// trailing dot/space run (`f...` and `f ` both name `f`); when that
+/// erases the component the path names its parent instead. Intermediate
+/// components are stricter literal names: spaces and multi-dot suffixes
+/// do not fold there, because such directories can be created through
+/// the verbatim namespace and are still reached by ordinary spellings.
+/// An intermediate single terminal dot does fold: `work.\\x` traverses
+/// `work`, while a multi-dot or trailing-space directory there remains a
+/// distinct literal component.
+#[cfg(windows)]
+pub(crate) fn windows_trimmed_component(
+    name: &std::ffi::OsStr,
+    final_component: bool,
+) -> std::ffi::OsString {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    let mut wide: Vec<u16> = name.encode_wide().collect();
+    if final_component {
+        while let Some(&last) = wide.last() {
+            if last == b'.' as u16 || last == b' ' as u16 {
+                wide.pop();
+            } else {
+                break;
+            }
+        }
+    } else if wide.last() == Some(&(b'.' as u16))
+        && wide
+            .len()
+            .checked_sub(2)
+            .map(|index| wide[index] != b'.' as u16)
+            .unwrap_or(true)
+    {
+        wide.pop();
+    }
+    std::ffi::OsString::from_wide(&wide)
+}
+
 /// Convert `path` to the spelling a direct Win32 object open can use
 /// past the legacy MAX_PATH limit. This mirrors the standard library's
 /// Windows `maybe_verbatim` conversion: already-verbatim spellings are
@@ -1166,24 +1222,69 @@ pub(crate) fn literal_normalized_path(path: &Path) -> PathBuf {
     on_disk_component_names(&spelled)
 }
 
-/// The on-disk directory-entry name for `path`'s final component —
-/// `None` when the entry cannot be queried or the spelled name is a
-/// pattern rather than a real name. `FindFirstFileW` reads the entry
-/// in its parent without traversing it, so a junction keeps its own
-/// name here while an open handle's path shows the reparse target.
-/// The returned handle is validated (`Err` on `INVALID_HANDLE_VALUE`)
-/// and the search handle is [`FindGuard`]ed so `FindClose` runs on
-/// every exit; `cFileName` is bounded by its NUL terminator or the
-/// fixed field length, and an empty name resolves to `None`.
+/// Convert an absolute local or UNC path to a verbatim spelling without
+/// normalizing its components. Unlike an ordinary object open — and
+/// unlike `GetFullPathNameW` — this preserves intermediate trailing-space
+/// and multi-dot directory names exactly so parent enumeration sees the
+/// same object ordered resolution would traverse.
 #[cfg(windows)]
-pub(crate) fn on_disk_entry_name(path: &Path) -> Option<String> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::Storage::FileSystem::{FindFirstFileW, WIN32_FIND_DATAW};
-    use windows::core::HSTRING;
+fn verbatim_preserving_absolute_path(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
 
-    // FindFirstFileW pattern metacharacters — none can appear in a real
-    // on-disk name, so a spelled component containing one is a pattern
-    // that would fold to an unrelated entry: refuse it.
+    if !path.is_absolute() {
+        return None;
+    }
+    const SEP: u16 = b'\\' as u16;
+    const ALT_SEP: u16 = b'/' as u16;
+    const QUERY: u16 = b'?' as u16;
+    const COLON: u16 = b':' as u16;
+    let wide = path
+        .as_os_str()
+        .encode_wide()
+        .map(|c| if c == ALT_SEP { SEP } else { c })
+        .collect::<Vec<_>>();
+    if wide.starts_with(&[SEP, SEP, QUERY, SEP]) || wide.starts_with(&[SEP, QUERY, QUERY, SEP]) {
+        return Some(PathBuf::from(std::ffi::OsString::from_wide(&wide)));
+    }
+    let mut out = Vec::new();
+    if wide.len() >= 3 && wide[1] == COLON && wide[2] == SEP {
+        out.extend([SEP, SEP, QUERY, SEP]);
+        out.extend_from_slice(&wide);
+    } else if wide.starts_with(&[SEP, SEP]) {
+        out.extend([
+            SEP,
+            SEP,
+            QUERY,
+            SEP,
+            b'U' as u16,
+            b'N' as u16,
+            b'C' as u16,
+            SEP,
+        ]);
+        out.extend_from_slice(&wide[2..]);
+    } else {
+        return None;
+    }
+    Some(PathBuf::from(std::ffi::OsString::from_wide(&out)))
+}
+
+#[cfg(windows)]
+fn utf16_field_text(field: &[u16]) -> Option<String> {
+    let end = field.iter().position(|&c| c == 0).unwrap_or(field.len());
+    (end != 0).then(|| String::from_utf16_lossy(&field[..end]))
+}
+
+#[cfg(windows)]
+type ParentEntryAliases = std::collections::HashMap<String, String>;
+
+/// The lookup key Windows parent enumeration must answer, or `None`
+/// when the spelling can never be a single directory entry. Wildcard
+/// characters are not literal entry names in this query API and are
+/// treated as absent rather than allowed to widen the enumeration.
+#[cfg(windows)]
+fn on_disk_lookup_key(name: &std::ffi::OsStr) -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+
     const WILDCARDS: [u16; 5] = [
         b'*' as u16,
         b'?' as u16,
@@ -1191,49 +1292,212 @@ pub(crate) fn on_disk_entry_name(path: &Path) -> Option<String> {
         b'>' as u16,
         b'"' as u16,
     ];
-    let name = path.file_name()?;
     if name.encode_wide().any(|c| WILDCARDS.contains(&c)) {
         return None;
     }
-    let spelling = win32_long_path_spelling(path).ok()?;
+    let wanted = name.to_string_lossy().to_lowercase();
+    (!wanted.is_empty()).then_some(wanted)
+}
+
+/// Enumerate every long-name and 8.3-alternate key in `parent` once.
+/// Completing the enumeration is what makes a later miss meaningful: a
+/// partial scan cannot distinguish "absent" from "not reached yet", and
+/// a mid-scan error makes the whole parent unproven rather than partially
+/// authoritative.
+#[cfg(windows)]
+fn enumerate_parent_entry_aliases(parent: &Path) -> io::Result<ParentEntryAliases> {
+    use windows::Win32::Foundation::{
+        ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, ERROR_PATH_NOT_FOUND,
+    };
+    use windows::Win32::Storage::FileSystem::{FindFirstFileW, FindNextFileW, WIN32_FIND_DATAW};
+    use windows::core::HSTRING;
+
+    let Some(verbatim_parent) = verbatim_preserving_absolute_path(parent) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "parent '{}' cannot be converted to an absolute verbatim enumeration path",
+                parent.display()
+            ),
+        ));
+    };
+    let pattern = verbatim_parent.join("*");
     let mut data = WIN32_FIND_DATAW::default();
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    let handle = unsafe { FindFirstFileW(&HSTRING::from(spelling.as_os_str()), &mut data) }.ok()?;
+    let handle = match unsafe { FindFirstFileW(&HSTRING::from(pattern.as_os_str()), &mut data) } {
+        Ok(handle) => handle,
+        Err(e)
+            if e.code() == ERROR_FILE_NOT_FOUND.to_hresult()
+                || e.code() == ERROR_PATH_NOT_FOUND.to_hresult() =>
+        {
+            return match std::fs::metadata(parent) {
+                // The usual not-found meanings are an empty existing
+                // directory or a missing ancestor; both mean there is no
+                // existing alias to fold. If the supposed parent exists
+                // but is not a directory, however, the spelling cannot be
+                // interpreted as an absent directory entry — report the
+                // component as unproven rather than silently unchecked.
+                Ok(meta) if meta.is_dir() => Ok(ParentEntryAliases::new()),
+                Ok(_) => Err(io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    format!(
+                        "parent '{}' is not a directory while proving its on-disk entries",
+                        parent.display()
+                    ),
+                )),
+                Err(_) => Ok(ParentEntryAliases::new()),
+            };
+        }
+        Err(e) => {
+            return Err(io::Error::other(format!(
+                "cannot enumerate '{}' to prove its on-disk entries: {e}",
+                parent.display()
+            )));
+        }
+    };
     let _guard = FindGuard(handle);
-    let end = data
-        .cFileName
-        .iter()
-        .position(|&c| c == 0)
-        .unwrap_or(data.cFileName.len());
-    if end == 0 {
-        return None;
+    let mut entries = ParentEntryAliases::new();
+    loop {
+        if let Some(long) = utf16_field_text(&data.cFileName) {
+            entries
+                .entry(long.to_lowercase())
+                .or_insert_with(|| long.clone());
+            if let Some(alternate) = utf16_field_text(&data.cAlternateFileName) {
+                entries
+                    .entry(alternate.to_lowercase())
+                    .or_insert_with(|| long.clone());
+            }
+        }
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        match unsafe { FindNextFileW(handle, &mut data) } {
+            Ok(()) => {}
+            Err(e) if e.code() == ERROR_NO_MORE_FILES.to_hresult() => return Ok(entries),
+            Err(e) => {
+                return Err(io::Error::other(format!(
+                    "cannot finish enumerating '{}' to prove its on-disk entries: {e}",
+                    parent.display()
+                )));
+            }
+        }
     }
-    Some(String::from_utf16_lossy(&data.cFileName[..end]))
+}
+
+/// Per-invocation parent-enumerator cache. The map is keyed by parent
+/// directory and stores either the completed alias table or the
+/// enumeration error, so repeated misses remain misses while errors stay
+/// distinct and fail closed. The cache is deliberately just a value owned
+/// by one comparison/resolution operation — there is no static or
+/// cross-launch state that could carry a stale directory snapshot into a
+/// later launch.
+#[cfg(windows)]
+#[derive(Default)]
+pub(crate) struct OnDiskEntryLookupCache {
+    parents: std::collections::HashMap<PathBuf, Result<std::rc::Rc<ParentEntryAliases>, String>>,
+}
+
+#[cfg(windows)]
+impl OnDiskEntryLookupCache {
+    pub(crate) fn lookup(
+        &mut self,
+        parent: &Path,
+        name: &std::ffi::OsStr,
+    ) -> io::Result<Option<String>> {
+        let Some(wanted) = on_disk_lookup_key(name) else {
+            return Ok(None);
+        };
+        // Key by the same verbatim spelling the enumeration itself uses:
+        // plain and canonical `\\?\` spellings of one parent then share
+        // the completed scan inside this operation, while component bytes
+        // (including literal trailing-space names) stay distinct.
+        let key = verbatim_preserving_absolute_path(parent).unwrap_or_else(|| parent.to_path_buf());
+        if !self.parents.contains_key(&key) {
+            let entries = enumerate_parent_entry_aliases(parent)
+                .map(std::rc::Rc::new)
+                .map_err(|e| e.to_string());
+            self.parents.insert(key.clone(), entries);
+        }
+        match self.parents.get(&key) {
+            Some(Ok(entries)) => Ok(entries.get(&wanted).cloned()),
+            Some(Err(error)) => Err(io::Error::other(format!(
+                "cannot enumerate '{}' to prove the on-disk name of '{}': {error}",
+                parent.display(),
+                name.to_string_lossy()
+            ))),
+            None => unreachable!("the parent entry was inserted before lookup"),
+        }
+    }
+}
+
+/// Resolve `name` inside `parent` to the exact on-disk long entry name,
+/// accepting either the long name or its 8.3 alternate name. The parent
+/// is enumerated through a verbatim spelling: exact-path `FindFirstFileW`
+/// would treat the queried component as the final component and fold
+/// trailing spaces/multi-dot suffixes that are literal when the component
+/// is intermediate in the caller's path. `parent` must already be the
+/// normalized absolute directory spelling used by the caller. `Ok(None)`
+/// means the entry is absent (or cannot have an alias because the parent
+/// itself is absent); an enumeration error is `Err`, so security
+/// comparisons can treat an unproven component as a conflict instead of
+/// silently keeping the unchecked spelling.
+#[cfg(windows)]
+pub(crate) fn on_disk_entry_name_in_parent(
+    parent: &Path,
+    name: &std::ffi::OsStr,
+) -> io::Result<Option<String>> {
+    let Some(wanted) = on_disk_lookup_key(name) else {
+        return Ok(None);
+    };
+    let entries = enumerate_parent_entry_aliases(parent)?;
+    Ok(entries.get(&wanted).cloned())
 }
 
 /// Windows: fold each existing component of `path` to its on-disk
 /// directory-entry name — the same names a `FILE_NAME_NORMALIZED`
 /// handle path reports — so an 8.3 (`RUNNER~1`) or case-only variant
 /// of the spelled chain still compares equal to the open handle's
-/// real path. [`on_disk_entry_name`] reads each entry in its parent
-/// without traversing it, so a junction keeps its own name here while
-/// the handle path shows the reparse target — the substitution proof
-/// is preserved. Components that do not resolve (absent leaf, remote
-/// share, wildcard-shaped spelling) keep their spelled form.
+/// real path. Parent enumeration keeps literal intermediate trailing
+/// space/multi-dot names intact while a final component receives the
+/// Win32 normalization an ordinary open applies. A junction keeps its
+/// own directory-entry name here while the handle path shows the
+/// reparse target, preserving the substitution proof. Components that
+/// do not resolve (absent leaf, remote share, wildcard-shaped spelling)
+/// keep their normalized spelling.
 #[cfg(windows)]
 fn on_disk_component_names(path: &Path) -> PathBuf {
     use std::path::Component;
 
+    let verbatim = windows_verbatim_path(path);
+    let components = path.components().collect::<Vec<_>>();
+    let expand_existing = !components
+        .iter()
+        .any(|component| matches!(component, Component::ParentDir));
+    let last_index = components.len().saturating_sub(1);
     let mut out = PathBuf::new();
-    for comp in path.components() {
-        out.push(comp.as_os_str());
-        if !matches!(comp, Component::Normal(_)) {
-            continue;
-        }
-        // Query the parent dir for this entry's on-disk name; a miss
-        // keeps the spelled component.
-        if let Some(name) = on_disk_entry_name(&out) {
-            out.set_file_name(name);
+    for (index, component) in components.into_iter().enumerate() {
+        match component {
+            Component::Normal(name) => {
+                let normalized = if verbatim {
+                    name.to_os_string()
+                } else {
+                    windows_trimmed_component(name, index == last_index)
+                };
+                if normalized.is_empty() {
+                    continue;
+                }
+                out.push(&normalized);
+                if expand_existing {
+                    // Query the parent dir for this entry's on-disk
+                    // name; a miss keeps the normalized component.
+                    if let Some(parent) = out.parent().map(Path::to_path_buf)
+                        && let Ok(Some(on_disk)) =
+                            on_disk_entry_name_in_parent(&parent, &normalized)
+                    {
+                        out.set_file_name(on_disk);
+                    }
+                }
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
         }
     }
     out

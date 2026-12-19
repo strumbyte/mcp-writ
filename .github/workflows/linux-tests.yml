@@ -121,6 +121,18 @@ jobs:
       - name: Documentation tests
         run: cargo test --locked --doc
 
+      - name: Provision root-controlled policy fixture
+        run: |
+          set -euo pipefail
+          fixture_dir=/etc/mcp-writ-policy-provenance
+          fixture="$fixture_dir/policy.kdl"
+          sudo mkdir -p "$fixture_dir"
+          sudo chmod 755 "$fixture_dir"
+          printf 'policy version=1\nlogging level="info" fail_closed=#false\n' | sudo tee "$fixture" >/dev/null
+          sudo chown root:0 "$fixture_dir" "$fixture"
+          sudo chmod 644 "$fixture"
+          echo "MCP_WRIT_ROOT_STORE_POLICY_FIXTURE=$fixture" >> "$GITHUB_ENV"
+
       - name: Integration tests
         # The inspector_contracts, docs_check, module_layering, manifest_fixtures,
         # common_kdl, and capability_matrix targets are host-independent
@@ -142,6 +154,7 @@ jobs:
           --test capability_matrix --test common_kdl
           --test plan_report_e2e --test windows_probe_e2e
           --test audit_durability_e2e --test audit_reopen_e2e
-          --test dns_gate_e2e --test unotify_e2e
-          --test denial_audit_e2e --test policy_check_e2e
-          --test denial_classification
+          --test dns_gate_e2e --test dns_gate_policy_authority_e2e
+          --test unotify_e2e --test denial_audit_e2e --test policy_check_e2e
+          --test denial_classification --test policy_provenance_e2e
+          --test windows_policy_provenance_e2e

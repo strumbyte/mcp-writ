@@ -73,11 +73,14 @@ impl std::error::Error for PolicyExportError {}
 /// accepts rules the `target` workload OS can represent, so a Windows host
 /// can validate a policy for a Linux container guest.
 ///
-/// The trusted-source gate runs between load and bind: the guest-side
-/// runner exempts the host-mounted contract path from its own ancestry
-/// check, so the *host-side* spelling and every file the load reached
-/// (root document, `extends`/`include`, `@file` schemas) must prove
-/// unreplaceable here or the export mints authority from a swapped tree.
+/// Binding selects the exact server ruleset before authority is proven:
+/// the operator-approved effective digest is meaningful only for that
+/// bound contract. The authority gate then runs on the host before any
+/// self-contained export exists: the guest-side runner exempts the
+/// host-mounted contract path from its own ancestry check, so the
+/// *host-side* spelling and every file the load reached (root document,
+/// `extends`/`include`, `@file` schemas) must prove operator provenance
+/// here or the export mints authority from a swapped tree.
 /// Does not inline schemas: callers that need to inspect the bound
 /// policy (e.g. docker-manifest-hash checks) run this before inlining.
 pub fn load_and_bind_policy(
@@ -87,11 +90,12 @@ pub fn load_and_bind_policy(
 ) -> Result<Policy, PolicyBindError> {
     let effective_policy = crate::policy::loader::load_policy_for_target(policy_path, target)
         .map_err(|e| PolicyBindError::Load(e.to_string()))?;
-    crate::policy::loader::require_trusted_policy_sources(&effective_policy)
-        .map_err(|e| PolicyBindError::Load(e.to_string()))?;
-    effective_policy
+    let bound = effective_policy
         .bind_to_server(server)
-        .map_err(|e| PolicyBindError::Bind(e.to_string()))
+        .map_err(|e| PolicyBindError::Bind(e.to_string()))?;
+    crate::policy::authority::require_host_side_policy_authority(&bound)
+        .map_err(|e| PolicyBindError::Load(e.to_string()))?;
+    Ok(bound)
 }
 
 /// Inline `@file` args_schema references relative to `base_dir` and
@@ -172,12 +176,100 @@ mod tests {
         write_policy(dir, name, &body)
     }
 
+    /// Pin the exact effective policy the export test is about to load.
+    /// Export tests intentionally use operator-controlled digest approval:
+    /// their temp fixtures are user-owned, so filesystem provenance would
+    /// correctly refuse them on both Unix and Windows.
+    fn approve_policy_for_target(path: &Path, target: &ExecutionTarget) {
+        let policy = crate::policy::loader::load_policy_for_target(path, target)
+            .unwrap()
+            .bind_to_server(None)
+            .unwrap();
+        let digest = crate::policy::authority::document_hash_for_approval(&policy).unwrap();
+        // Safety: every caller runs in an isolated test process, so no
+        // sibling test can observe this process-environment mutation.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            std::env::set_var(crate::policy::authority::POLICY_APPROVAL_SHA256_ENV, digest);
+        }
+    }
+
+    /// A user-owned fixture is exactly the cross-session planting shape the
+    /// host-side export must not mint into guest authority without an
+    /// independent provenance root. Under root the negative shape cannot
+    /// exist: every fixture the test creates is root-owned in a
+    /// root-controlled chain, which *is* the legitimate provenance shape
+    /// for a host-side component — so the refusal premise is exercised
+    /// only by non-root runs.
+    #[test]
+    fn user_owned_policy_without_provenance_is_refused_before_export() {
+        if crate::testutil::run_in_isolated_test_process(
+            "container::policy_export::tests::user_owned_policy_without_provenance_is_refused_before_export",
+        ) {
+            return;
+        }
+        if crate::fspriv::running_as_root() {
+            crate::testutil::skip_unless_required(
+                "root-created fixtures are operator-controlled, so the planting shape cannot exist",
+            );
+            return;
+        }
+        let Some(dir) = fixture_dir() else {
+            crate::testutil::skip_unless_required("no write-restricted root for policy fixture");
+            return;
+        };
+        let path = write_policy(dir.path(), "policy.kdl", "policy version=1\n");
+        let err = export_self_contained_kdl(&path, None, &linux_target())
+            .expect_err("same-user policy bytes must not become guest authority by default");
+        assert!(
+            err.to_string().contains("cannot prove operator provenance"),
+            "{err}"
+        );
+    }
+
+    /// The same user-owned bytes are legitimate when the operator pins the
+    /// reviewed effective digest; a different digest must fail closed rather
+    /// than fall back to filesystem provenance.
+    #[test]
+    fn export_honors_and_enforces_the_operator_approval_digest() {
+        if crate::testutil::run_in_isolated_test_process(
+            "container::policy_export::tests::export_honors_and_enforces_the_operator_approval_digest",
+        ) {
+            return;
+        }
+        let Some(dir) = fixture_dir() else {
+            crate::testutil::skip_unless_required("no write-restricted root for policy fixture");
+            return;
+        };
+        let path = write_policy(dir.path(), "policy.kdl", "policy version=1\n");
+        approve_policy_for_target(&path, &linux_target());
+        export_self_contained_kdl(&path, None, &linux_target())
+            .expect("an exact operator-approved digest must authorize the export");
+
+        // Safety: same isolated test process.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            std::env::set_var(
+                crate::policy::authority::POLICY_APPROVAL_SHA256_ENV,
+                format!("sha256:{}", "0".repeat(64)),
+            );
+        }
+        let err = export_self_contained_kdl(&path, None, &linux_target())
+            .expect_err("a mismatched approval digest must refuse the export");
+        assert!(err.to_string().contains("does not match"), "{err}");
+    }
+
     /// A per-destination allowlist (`allow host=...` while `deny_all_others`
     /// holds) is representable on a Linux guest — accepted even when the
     /// host OS doing the export is Windows. This is the core cross-target
     /// case: the guest contract, not `cfg!(windows)`, decides acceptance.
     #[test]
     fn linux_guest_accepts_per_destination_allowlist_on_any_host() {
+        if crate::testutil::run_in_isolated_test_process(
+            "container::policy_export::tests::linux_guest_accepts_per_destination_allowlist_on_any_host",
+        ) {
+            return;
+        }
         let Some(dir) = fixture_dir() else {
             crate::testutil::skip_unless_required("no write-restricted root for policy fixture");
             return;
@@ -196,6 +288,7 @@ server "test" {
 }
 "#,
         );
+        approve_policy_for_target(&path, &linux_target());
         export_self_contained_kdl(&path, None, &linux_target())
             .expect("per-destination allowlist must be accepted for a Linux guest");
     }
@@ -283,6 +376,11 @@ server "test" {
     /// target and accept for a Linux guest.
     #[test]
     fn inherited_constraint_is_validated_against_the_target() {
+        if crate::testutil::run_in_isolated_test_process(
+            "container::policy_export::tests::inherited_constraint_is_validated_against_the_target",
+        ) {
+            return;
+        }
         let Some(dir) = fixture_dir() else {
             crate::testutil::skip_unless_required("no write-restricted root for policy fixture");
             return;
@@ -312,6 +410,7 @@ server "test" {
 "#,
         );
 
+        approve_policy_for_target(&child, &linux_target());
         export_self_contained_kdl(&child, None, &linux_target())
             .expect("inherited allowlist must be accepted for a Linux guest");
         let err = export_self_contained_kdl(&child, None, &windows_target())
@@ -328,6 +427,11 @@ server "test" {
     /// must keep it.
     #[test]
     fn explicit_empty_tool_filesystem_block_is_preserved_on_export() {
+        if crate::testutil::run_in_isolated_test_process(
+            "container::policy_export::tests::explicit_empty_tool_filesystem_block_is_preserved_on_export",
+        ) {
+            return;
+        }
         let Some(dir) = fixture_dir() else {
             crate::testutil::skip_unless_required("no write-restricted root for policy fixture");
             return;
@@ -350,6 +454,7 @@ server "test" {
 }
 "#,
         );
+        approve_policy_for_target(&path, &linux_target());
         let kdl = export_self_contained_kdl(&path, None, &linux_target()).unwrap();
         assert!(
             kdl.contains("none=#true"),
@@ -370,6 +475,11 @@ server "test" {
     /// rejects. The repo's container fixture is the canonical shape.
     #[test]
     fn fixture_with_read_only_tools_exports_for_linux_guest() {
+        if crate::testutil::run_in_isolated_test_process(
+            "container::policy_export::tests::fixture_with_read_only_tools_exports_for_linux_guest",
+        ) {
+            return;
+        }
         let Some(dir) = fixture_dir() else {
             crate::testutil::skip_unless_required("no write-restricted root for policy fixture");
             return;
@@ -379,6 +489,7 @@ server "test" {
             "tests/fixtures/test_container_policy.kdl",
             "test_container_policy.kdl",
         );
+        approve_policy_for_target(&path, &linux_target());
         let kdl = export_self_contained_kdl(&path, None, &linux_target())
             .expect("fixture policy must export for a Linux guest");
         // No tool needs a network block (the defaults posture re-parses to
@@ -401,11 +512,17 @@ server "test" {
     /// deny-all default) and must export cleanly.
     #[test]
     fn example_policy_exports_for_linux_guest() {
+        if crate::testutil::run_in_isolated_test_process(
+            "container::policy_export::tests::example_policy_exports_for_linux_guest",
+        ) {
+            return;
+        }
         let Some(dir) = fixture_dir() else {
             crate::testutil::skip_unless_required("no write-restricted root for policy fixture");
             return;
         };
         let path = stage_repo_policy(dir.path(), "policy.example.kdl", "policy.example.kdl");
+        approve_policy_for_target(&path, &linux_target());
         export_self_contained_kdl(&path, None, &linux_target())
             .expect("policy.example.kdl must export for a Linux guest");
     }
@@ -415,6 +532,11 @@ server "test" {
     /// re-parse to the deny-all default and silently tighten the policy.
     #[test]
     fn open_outbound_posture_is_preserved_on_export() {
+        if crate::testutil::run_in_isolated_test_process(
+            "container::policy_export::tests::open_outbound_posture_is_preserved_on_export",
+        ) {
+            return;
+        }
         let Some(dir) = fixture_dir() else {
             crate::testutil::skip_unless_required("no write-restricted root for policy fixture");
             return;
@@ -433,6 +555,7 @@ server "test" {
 }
 "#,
         );
+        approve_policy_for_target(&path, &linux_target());
         let kdl = export_self_contained_kdl(&path, None, &linux_target())
             .expect("open outbound policy must export");
         assert!(kdl.contains("allow host=\"*\""), "got:\n{kdl}");
@@ -451,6 +574,11 @@ server "test" {
     /// transport, not enforcement).
     #[test]
     fn udp_allow_rule_round_trips_proto_port_and_dest() {
+        if crate::testutil::run_in_isolated_test_process(
+            "container::policy_export::tests::udp_allow_rule_round_trips_proto_port_and_dest",
+        ) {
+            return;
+        }
         let Some(dir) = fixture_dir() else {
             crate::testutil::skip_unless_required("no write-restricted root for policy fixture");
             return;
@@ -469,6 +597,7 @@ server "test" {
 }
 "#,
         );
+        approve_policy_for_target(&path, &linux_target());
         let kdl = export_self_contained_kdl(&path, None, &linux_target())
             .expect("a UDP allow must export for a Linux guest");
         assert!(
@@ -498,6 +627,11 @@ server "test" {
     /// so the child's export carries the parent's rule verbatim.
     #[test]
     fn udp_allow_survives_inheritance_on_export() {
+        if crate::testutil::run_in_isolated_test_process(
+            "container::policy_export::tests::udp_allow_survives_inheritance_on_export",
+        ) {
+            return;
+        }
         let Some(dir) = fixture_dir() else {
             crate::testutil::skip_unless_required("no write-restricted root for policy fixture");
             return;
@@ -527,6 +661,7 @@ server "test" {
 }
 "#,
         );
+        approve_policy_for_target(&child, &linux_target());
         let kdl = export_self_contained_kdl(&child, None, &linux_target())
             .expect("inherited UDP allow must export");
         let reparsed = crate::policy::kdl_loader::parse_kdl_policy(&kdl).unwrap();
@@ -555,6 +690,11 @@ server "test" {
     /// must yield `proto="tcp"`, never `udp`/`any` coverage.
     #[test]
     fn tcp_allow_does_not_gain_udp_on_export() {
+        if crate::testutil::run_in_isolated_test_process(
+            "container::policy_export::tests::tcp_allow_does_not_gain_udp_on_export",
+        ) {
+            return;
+        }
         let Some(dir) = fixture_dir() else {
             crate::testutil::skip_unless_required("no write-restricted root for policy fixture");
             return;
@@ -573,6 +713,7 @@ server "test" {
 }
 "#,
         );
+        approve_policy_for_target(&path, &linux_target());
         let kdl = export_self_contained_kdl(&path, None, &linux_target()).unwrap();
         assert!(!kdl.contains("proto=\"udp\""), "got:\n{kdl}");
         let reparsed = crate::policy::kdl_loader::parse_kdl_policy(&kdl).unwrap();

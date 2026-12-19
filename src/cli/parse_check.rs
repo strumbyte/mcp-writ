@@ -106,6 +106,15 @@ pub(super) fn parse_check_args(
             .take(&mut raw)
             .is_present();
 
+    // --allow-external-schema: explicit opt-in for args_schema @file
+    // reads outside the root policy document's directory. The default
+    // confined mode keeps inspection of an untrusted tree from becoming
+    // a confused-deputy read of host files.
+    args.allow_external_schema = noargs::flag("allow-external-schema")
+        .doc("Allow args_schema @file references outside the root policy directory")
+        .take(&mut raw)
+        .is_present();
+
     // -v / --verbose
     args.verbose = if noargs::flag("verbose")
         .short('v')

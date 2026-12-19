@@ -22,7 +22,9 @@ pub use bind::bind_launched_workload;
 pub use plan::FdExecPlan;
 #[cfg(any(target_os = "linux", windows))]
 pub(crate) use spawn::simplify_verbatim;
-pub use spawn::{SpawnPin, reverify_immediately_before_spawn};
+pub use spawn::{
+    SpawnPin, reverify_immediately_before_spawn, reverify_immediately_before_spawn_for_workload,
+};
 #[cfg(all(unix, test))]
 pub(crate) use stamp::FileStamp;
 #[cfg(all(target_os = "linux", test))]

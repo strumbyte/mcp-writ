@@ -156,6 +156,31 @@ Measured (`contracts.json`, `psec-spec.json`, `psec.json`):
     all (the PSEC fs lists are deltas on the AppContainer-derived base,
     which already covers Program Files). So `node -e` survives PSEC;
     env-dependent configuration still does not (row above);
+  - **launch-image file entries**: the executable's parent directory is
+    not needed for traversal. Exact file entries for the image and each
+    statically imported app-local DLL are sufficient (`dep-value=42` in
+    the DLL probe); without the DLL entry the image starts but the
+    dependency does not load. Verbatim `\\?\…` spellings behave the
+    same, an exact image grant permits reading that file itself, and a
+    sibling file outside the list stays `err:5`. The product regression
+    leg is `winiso_live_psec_launch_image_sibling_stays_ungranted`;
+  - **export forwarders**: a `server.exe -> facade.dll!Foo -> backend.Foo`
+    chain starts when only `server.exe` and `facade.dll` are granted, but
+    forward resolution fails; adding the exact `backend.dll` entry makes
+    the same enforced launch print `forwarded=42`. The product path now
+    discovers that transitive backend itself — the empty-filesystem-policy
+    launch exited 0 with exact verified entries for the image, facade,
+    and backend;
+  - **loader resolution order**: with same-directory decoy copies of
+    `kernel32.dll`, `ntdll.dll`, `kernelbase.dll`, and an
+    `api-ms-win-core-*` contract DLL beside the workload, the enforced
+    product launch exited 0 and the report carried grants for only the
+    image, facade, and backend — the decoys were never granted, because
+    KnownDLL/API-set resolution happens before the application directory
+    (evidence in `.local/psec-loader-order-probe/`). Automatic runtime
+    entries are re-pinned against their scan-time file identity before
+    the environment is created, so a replaced dependency fails the launch
+    at policy-check rather than receiving the grant;
   - stdio pipes work (the child's JSON arrived over the inherited
     pipe);
   - cleanup: `env_closed=true`, and the run's SIDs leave **no**
@@ -269,9 +294,10 @@ is available and turn prerequisite skips into failures under
 - Privilege: non-elevated only. Session 0 / service context: unverified
   (script gates on interactive session).
 - PSEC: `capabilities` string, `ui_restrictions`, `disallow_win32k`,
-  ingress policy, `fs_enumerate`, LearningModeTrace audit records,
-  behaviors when the spec is *too strict* to launch (e.g. denying the
-  exe's own directory) — all unprobed.
+  ingress policy, `fs_enumerate`, and LearningModeTrace audit records
+  remain unprobed. Exact-file launch-image behavior is now measured as
+  above; delay-loaded/plugin DLL selection and data-resource behavior
+  remain workload-dependent rather than platform-unknown.
 - AC: external (non-loopback) egress policy — `internetClient` leg was
   loopback-only on this host.
 - IsolationSession: everything past activation is unverified by design

@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use crate::container::backends::{self, LaunchSpec, ShareMount};
+use crate::container::backends::{self, LaunchSpec, ShareMount, SharePin};
 use crate::container::engine::{ContainerEngine, EngineError, EngineKind, resolve_engine};
 use crate::container::guest_report::{self, GuestReportRead};
 use crate::container::options::RunImageOptions;
@@ -775,21 +775,47 @@ async fn run_image_inner(
         )
     };
     let host_runner = match &options.runner_binary {
-        Some(path) => Some(
-            resolve_checked(Some(path.as_path())).map_err(|e| format!("--runner-binary: {e}"))?,
-        ),
+        Some(path) => resolve_checked(Some(path.as_path()))
+            .map(Some)
+            .map_err(|e| format!("--runner-binary: {e}")),
         None => {
             // An explicitly set MCP_SECURE_RUNNER_PATH is asserted
             // config — a bad value is an error, not a silent fall
-            // back to the untrusted embedded runner.
+            // back to the untrusted embedded runner. Likewise, only the
+            // absence of an auto-discovered file may fall back: a file
+            // that exists but fails format, provenance, or digest
+            // validation must fail closed rather than be skipped.
             let env_set = std::env::var_os("MCP_SECURE_RUNNER_PATH").is_some_and(|v| !v.is_empty());
-            match resolve_checked(None) {
-                Ok(pair) => Some(pair),
-                Err(e) if env_set => {
-                    return Err(format!("MCP_SECURE_RUNNER_PATH: {e}").into());
+            crate::container::common::resolve_runner_checked_if_present(
+                None,
+                layout,
+                &rec.target.workload_arch,
+            )
+            .map_err(|e| {
+                if env_set {
+                    format!("MCP_SECURE_RUNNER_PATH: {e}")
+                } else {
+                    format!("auto-discovered mcp-secure-runner is unusable: {e}")
                 }
-                Err(_) => None,
-            }
+            })
+        }
+    };
+    let host_runner = match host_runner {
+        Ok(runner) => runner,
+        Err(detail) => {
+            // Every runner-resolution failure branch — explicit path,
+            // environment override, or the auto-discovery digest/format/
+            // provenance checks — records `launch.runner` as failed
+            // before returning, mirroring the verified observation a
+            // successful selection emits below.
+            rec.observe(
+                "launch.runner",
+                ControlState::Failed,
+                ObservationBasis::MechanismResult,
+                ControlPhase::Build,
+                Some(detail.clone()),
+            );
+            return Err(detail.into());
         }
     };
     let (mounted_runner, runner_caps) = match host_runner {
@@ -1044,6 +1070,15 @@ async fn run_image_inner(
     // 4. The typed launch spec the backend translates into its own
     //    argument shape — shares, channel env vars, and the unit-id
     //    record — never a string list assembled by the caller.
+    //
+    //    The policy/runner/report shares are launch-private, but private
+    //    ownership is only a DACL boundary — it does not detect a concurrent
+    //    same-uid host process renaming or rewriting the staged input after
+    //    validation. They therefore carry object/content pins: file shares
+    //    re-verify identity and bytes, input directory shares additionally
+    //    re-verify their staged file manifest, and output directories pin
+    //    the directory object itself. The remaining backend/host-dependent
+    //    race window is documented with the share-pin watch contract.
     let policy_mount = if layout.guest_os == TargetOs::Windows {
         // Windows containers take directory binds, so the mount source
         // is the policy's own subdirectory and the guest path is the
@@ -1052,14 +1087,20 @@ async fn run_image_inner(
             host: policy_share_host.clone(),
             guest: layout.policy_dir.to_string(),
             writable: false,
-            pin: None,
+            pin: Some(
+                backends::pin_input_directory_share(&policy_share_host)
+                    .map_err(|e| format!("failed to pin staged policy directory: {e}"))?,
+            ),
         }
     } else {
         ShareMount {
             host: policy_abs.clone(),
             guest: crate::container::guest_layout::policy_file(layout),
             writable: false,
-            pin: None,
+            pin: Some(
+                backends::pin_file_share(&policy_abs)
+                    .map_err(|e| format!("failed to pin staged policy file: {e}"))?,
+            ),
         }
     };
     let mut spec = LaunchSpec {
@@ -1114,20 +1155,24 @@ async fn run_image_inner(
             }
             let stage_abs = std::fs::canonicalize(&stage)
                 .map_err(|e| format!("failed to canonicalize runner staging dir: {e}"))?;
+            let pin = backends::pin_input_directory_share(&stage_abs)
+                .map_err(|e| format!("failed to pin staged runner directory: {e}"))?;
             spec.shares.push(ShareMount {
                 host: stage_abs,
                 guest: guest_dir.to_string(),
                 writable: false,
-                pin: None,
+                pin: Some(pin),
             });
         } else {
             let staged = std::fs::canonicalize(stage.join(guest_name))
                 .map_err(|e| format!("failed to canonicalize staged runner binary: {e}"))?;
+            let pin = backends::pin_file_share(&staged)
+                .map_err(|e| format!("failed to pin staged runner file: {e}"))?;
             spec.shares.push(ShareMount {
                 host: staged,
                 guest: layout.runner_path.to_string(),
                 writable: false,
-                pin: None,
+                pin: Some(pin),
             });
         }
     }
@@ -1140,7 +1185,10 @@ async fn run_image_inner(
             host: pinned.path.clone(),
             guest: layout.log_dir.to_string(),
             writable: true,
-            pin: Some(pinned.identity()),
+            pin: Some(SharePin::Directory {
+                identity: pinned.identity(),
+                entries: None,
+            }),
         });
         spec.env
             .push((layout.audit_dir_env.to_string(), layout.log_dir.to_string()));
@@ -1150,11 +1198,13 @@ async fn run_image_inner(
     // there, the host reads it back after the container exits. Kept
     // separate from the read-only policy mount and the log mount.
     if let Some(report_dir) = &report_dir_abs {
+        let pin = backends::pin_output_directory_share(report_dir)
+            .map_err(|e| format!("failed to pin guest report directory: {e}"))?;
         spec.shares.push(ShareMount {
             host: report_dir.clone(),
             guest: layout.report_dir.to_string(),
             writable: true,
-            pin: None,
+            pin: Some(pin),
         });
         spec.env.push((
             guest_report::REPORT_OUT_ENV.to_string(),
@@ -1454,97 +1504,7 @@ fn log_share_conflicts_artifact(log_resolved: &Path, artifact: &Path) -> bool {
                 .unwrap_or_else(|| a.to_path_buf());
             crate::fsoverlap::path_covers(log_resolved, &real)
         })
-        || link_chain_enters(log_resolved, artifact)
-}
-
-/// Whether resolving `path` traverses a link or object located inside
-/// `root`. The spelling's components are inspected in
-/// filesystem-resolution order — a `..` pops a *resolved* component,
-/// never a spelled one, so `a_link/../x` where `a_link` points inside
-/// the share still counts as traversing it, and a link target carrying
-/// `..` resolves against the link's real parent rather than its
-/// spelling. An intermediate inside the share is repointable by the
-/// workload and redirects whatever reads through `path` on the next
-/// launch. A link cycle — or a chain deeper than the kernel's own
-/// symlink ceiling — cannot establish a safe traversal and conflicts
-/// rather than passing uninspected.
-fn link_chain_enters(root: &Path, path: &Path) -> bool {
-    let spelled = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        match std::env::current_dir().and_then(|d| d.canonicalize()) {
-            Ok(cwd) => cwd.join(path),
-            // No base to resolve `..` against — no safe traversal.
-            Err(_) => return true,
-        }
-    };
-    resolve_ordered(
-        root,
-        PathBuf::new(),
-        spelled.components(),
-        &mut std::collections::HashSet::new(),
-        0,
-    )
-    .is_none()
-}
-
-/// Resolve `comps` against `base` in filesystem order, returning the
-/// resolved location — `None` the moment a component, a link, or a
-/// link target lands inside `root`, or traversal cannot be proven safe
-/// (a link cycle, or a chain past the depth ceiling). `base` is
-/// canonical and link-free by construction: every `Normal` component
-/// is probed for a link before it joins, and a followed link resumes
-/// at its resolved target — so `..` always pops a resolved component.
-fn resolve_ordered(
-    root: &Path,
-    mut base: PathBuf,
-    comps: std::path::Components<'_>,
-    expanding: &mut std::collections::HashSet<PathBuf>,
-    depth: u8,
-) -> Option<PathBuf> {
-    // A chain this deep cannot resolve under the kernel's own symlink
-    // ceiling — no safe traversal to establish.
-    if depth > 63 {
-        return None;
-    }
-    for comp in comps {
-        match comp {
-            std::path::Component::Prefix(_) => base = PathBuf::from(comp.as_os_str()),
-            // `RootDir` follows `Prefix` on Windows (`C:` + `\`) —
-            // append, so the drive is not lost.
-            std::path::Component::RootDir => base.push(comp.as_os_str()),
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                base.pop();
-            }
-            std::path::Component::Normal(name) => {
-                let cand = base.join(name);
-                if crate::fsoverlap::path_covers(root, &cand) {
-                    return None;
-                }
-                match std::fs::read_link(&cand) {
-                    Ok(target) => {
-                        // A cycle cannot resolve — and cannot be proven
-                        // disjoint either.
-                        if !expanding.insert(cand.clone()) {
-                            return None;
-                        }
-                        let tbase = if target.is_absolute() {
-                            PathBuf::new()
-                        } else {
-                            base.clone()
-                        };
-                        let resolved =
-                            resolve_ordered(root, tbase, target.components(), expanding, depth + 1);
-                        expanding.remove(&cand);
-                        base = resolved?;
-                    }
-                    Err(_) => base = cand,
-                }
-            }
-        }
-    }
-    Some(base)
+        || crate::fsoverlap::resolution_enters_or_unproven(log_resolved, artifact)
 }
 
 /// The running CLI's own image joins `sensitive` — runner

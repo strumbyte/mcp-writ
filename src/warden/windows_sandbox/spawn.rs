@@ -215,6 +215,14 @@ pub fn spawn_sandboxed(
         });
     }
 
+    let pins =
+        crate::policy::grant_binding::windows::LaunchPins::acquire(policy).map_err(|reason| {
+            WinSpawnError {
+                stage: WinStage::PolicyCheck,
+                source: WardenError::sandbox_setup(SandboxStage::Policy, reason),
+            }
+        })?;
+
     // Generate a unique sandbox name from the command
     let sanitized_cmd = command
         .rsplit(['/', '\\'])
@@ -240,7 +248,21 @@ pub fn spawn_sandboxed(
         );
         err
     })?;
-    sandbox.set_discovery_denied_paths(&policy.fs.denied_paths);
+    sandbox.launch_pins = pins;
+    // Check the approved deny targets even if a mutable alias changes
+    // while ACLs are being applied. Keep the original spellings too.
+    let mut denies = policy.fs.denied_paths.clone();
+    if let Some(bindings) = policy.grant_bindings.as_deref() {
+        for spelling in &policy.fs.denied_paths {
+            if let Some(bound) = bindings.get(spelling) {
+                let resolved = bound.resolved_pattern();
+                if resolved != *spelling {
+                    denies.push(resolved);
+                }
+            }
+        }
+    }
+    sandbox.set_discovery_denied_paths(&denies);
 
     if let Some(scopes) = opts.discovery_grants.as_ref() {
         sandbox.set_scan_identities(
@@ -308,7 +330,7 @@ pub fn spawn_sandboxed(
         let result = match &apply {
             WinApply::Capability(name) => sandbox.add_capability(name).map(|_| true),
             WinApply::GrantPath { path, read_only } => sandbox
-                .grant_path_with_denied_paths(path, *read_only, &policy.fs.denied_paths)
+                .grant_path_with_denied_paths(path, *read_only, &denies)
                 .map(|_| true),
             WinApply::Traverse(path) => sandbox.grant_traverse(path).map(|_| true),
             WinApply::CarvedFile(path) => {
@@ -491,14 +513,31 @@ pub fn spawn_sandboxed(
                 grant.state = ControlState::Failed;
                 grant.reason = Some(e.to_string());
                 pending.push(grant);
+                let binding_failure = matches!(
+                    &e,
+                    WardenError::SandboxSetup {
+                        stage: SandboxStage::Policy,
+                        ..
+                    }
+                );
                 match apply {
+                    // An existing package ACE may already cover this path.
+                    // Keep ordinary ACL errors best-effort, never a failure
+                    // to verify the approved object.
+                    WinApply::GrantPath { path, read_only } if !binding_failure => {
+                        tracing::warn!(
+                            "{} ACL grant failed for '{}': {e}",
+                            if read_only { "read" } else { "read-write" },
+                            path.display()
+                        );
+                    }
+                    WinApply::Traverse(path) if !binding_failure => {
+                        tracing::warn!("traverse ACL grant failed for '{}': {e}", path.display());
+                    }
                     // Discovery must refuse changed types and reparse targets
                     // before launch. Drop also revokes preceding grants on
                     // every other mandatory-stage failure.
-                    WinApply::Capability(_)
-                    | WinApply::ListDirectory(_)
-                    | WinApply::CollapsedDirectory(_)
-                    | WinApply::CarvedFile(_) => {
+                    _ => {
                         // Record the intents the abort leaves unreached —
                         // they were planned but never applied, which the
                         // report must distinguish from intents that never
@@ -526,19 +565,6 @@ pub fn spawn_sandboxed(
                             err.source
                         );
                         return Err(err);
-                    }
-                    // ACL grant failures stay best-effort — the requested
-                    // access is not guaranteed, but a pre-existing ACE may
-                    // still allow it; the grant is recorded Failed.
-                    WinApply::GrantPath { path, read_only } => {
-                        tracing::warn!(
-                            "{} ACL grant failed for '{}': {e}",
-                            if read_only { "read" } else { "read-write" },
-                            path.display()
-                        );
-                    }
-                    WinApply::Traverse(path) => {
-                        tracing::warn!("traverse ACL grant failed for '{}': {e}", path.display());
                     }
                 }
             }
@@ -578,6 +604,9 @@ pub fn spawn_sandboxed(
     // stage; `AppContainerSandbox::drop` still restores the granted DACLs
     // and deletes the profile on the way out.
     let spawned = sandbox.spawn(program, command, args, opts);
+    // AppContainer grants live on the pinned ACL objects. Once applied,
+    // the launch-time name reservations must not prevent ordinary renames.
+    sandbox.launch_pins = Default::default();
     for ((index, acl_written), result) in existing_access
         .into_iter()
         .zip(sandbox.existing_access_results())

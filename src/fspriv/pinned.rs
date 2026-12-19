@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 /// filesystem-specific and may be reused over time, so comparing a
 /// previously recorded ID after its handle closes is not an absolute
 /// guarantee that a recreated entry has a different ID.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FileIdentity {
     pub device: u64,
     #[cfg(windows)]
@@ -38,6 +38,21 @@ pub fn running_as_root() -> bool {
     #[cfg(not(unix))]
     {
         false
+    }
+}
+
+/// The effective uid a same-credentials workload inherits on unix —
+/// the launcher's own. Off unix there is no uid domain; the value is
+/// meaningless but nonzero, and every consumer of it is `cfg(unix)`.
+pub fn launcher_uid() -> u32 {
+    #[cfg(unix)]
+    {
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe { libc::geteuid() }
+    }
+    #[cfg(not(unix))]
+    {
+        1
     }
 }
 
@@ -87,6 +102,16 @@ pub fn path_acl_grants_untrusted_write(path: &Path) -> io::Result<bool> {
     super::macacl::path_acl_grants_untrusted_write(path)
 }
 
+/// True when a macOS extended ACL grants write, delete, metadata-write, or
+/// protection-control authority to any trustee other than uid 0. The
+/// invoking user deliberately does not count as trusted: native-launch
+/// policy provenance must remain independent of a workload running under
+/// that same uid.
+#[cfg(target_os = "macos")]
+pub fn path_acl_grants_nonroot_write(path: &Path) -> io::Result<bool> {
+    super::macacl::path_acl_grants_nonroot_write(path)
+}
+
 /// The identity of the object an open `file` handle names.
 pub fn file_identity(file: &fs::File) -> io::Result<FileIdentity> {
     #[cfg(unix)]
@@ -129,6 +154,47 @@ pub fn file_identity(file: &fs::File) -> io::Result<FileIdentity> {
     }
 }
 
+/// The number of names (hard links) the object an open `file` handle
+/// names carries, read off that same handle. A link count of 1 proves
+/// the object has no second name anywhere — no alias inside or outside
+/// any tree — which is what lets tree copies fast-path single-linked
+/// files without further alias accounting.
+pub fn link_count(file: &fs::File) -> io::Result<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(file.metadata()?.nlink())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: `info` is a live, correctly-sized
+        // BY_HANDLE_FILE_INFORMATION out-buffer.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            GetFileInformationByHandle(
+                HANDLE(file.as_raw_handle() as _),
+                &mut info as *mut BY_HANDLE_FILE_INFORMATION,
+            )
+            .map_err(|e| io::Error::other(format!("GetFileInformationByHandle: {e}")))?;
+        }
+        Ok(u64::from(info.nNumberOfLinks))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        // No portable link count: report a single link so tree copies
+        // keep the pre-accounting behavior rather than refusing every
+        // file on a platform where hard links may not even exist.
+        let _ = file;
+        Ok(1)
+    }
+}
+
 /// A host directory pinned by an open handle and its platform identity.
 /// The share/mount argument still names `path` (the engine CLI has no
 /// handle-passing channel), but [`verify_current`](Self::verify_current)
@@ -157,6 +223,24 @@ pub fn open_dir_pinned(path: &Path) -> io::Result<(fs::File, FileIdentity)> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("'{}' is not a directory", path.display()),
+        ));
+    }
+    let identity = file_identity(&file)?;
+    Ok((file, identity))
+}
+
+/// Open a regular file *as a pinned object*: unix uses `O_NOFOLLOW`
+/// and Windows opens the reparse point itself and rejects it by
+/// attribute, so a final-component link is never traversed. This is
+/// the file counterpart of [`open_dir_pinned`] for shares the engine
+/// mounts as a single file rather than as a directory.
+pub fn open_file_pinned(path: &Path) -> io::Result<(fs::File, FileIdentity)> {
+    let file = open_file_no_link(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("'{}' is not a regular file", path.display()),
         ));
     }
     let identity = file_identity(&file)?;
@@ -196,6 +280,41 @@ fn open_dir_no_link(path: &Path) -> io::Result<fs::File> {
 
 #[cfg(not(any(unix, windows)))]
 fn open_dir_no_link(path: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new().read(true).open(path)
+}
+
+#[cfg(unix)]
+fn open_file_no_link(path: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+}
+
+#[cfg(windows)]
+fn open_file_no_link(path: &Path) -> io::Result<fs::File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)?;
+    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "'{}' is a reparse point, not a regular file",
+                path.display()
+            ),
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_file_no_link(path: &Path) -> io::Result<fs::File> {
     fs::OpenOptions::new().read(true).open(path)
 }
 
@@ -697,6 +816,322 @@ pub fn require_trusted_source_file(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Linux `statfs` magic shared by every FUSE-family superblock. The
+/// kernel fills this value itself in `convert_fuse_statfs`; a userspace
+/// filesystem server cannot choose a different one.
+#[cfg(target_os = "linux")]
+pub(crate) const FUSE_SUPER_MAGIC: u64 = 0x6573_5546;
+
+/// Whether `path` is hosted on a FUSE-family filesystem. Every FUSE
+/// server authors the uid ownership it reports, the inode identity it
+/// keeps stable, and the bytes each read returns — so a "root-owned"
+/// file there proves nothing, the pinned fd's dev+inode anchor is
+/// server-rewritable, and a later reopen can be served bytes the
+/// verification never saw. Mountinfo's `user_id` cannot rescue the
+/// distinction between a root-served and user-served mount: the kernel
+/// prints it in the filesystem's own user namespace, so root inside an
+/// unprivileged user namespace can also appear as `user_id=0`. These
+/// provenance checks therefore fail closed for the whole FUSE family.
+///
+/// `statfs` follows a final symlink. Callers that need the filesystem
+/// hosting the link object itself must validate its parent instead;
+/// [`require_root_controlled_chain`] walks that parent as a separate
+/// component.
+#[cfg(target_os = "linux")]
+pub(crate) fn path_on_fuse_fs(path: &Path) -> io::Result<bool> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("path '{}' contains NUL", path.display()),
+        )
+    })?;
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let mut stat = unsafe { std::mem::zeroed::<libc::statfs>() };
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let rc = unsafe { libc::statfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(stat.f_type as u64 == FUSE_SUPER_MAGIC)
+}
+
+/// Whether the filesystem hosting the object `file` is served by a
+/// userspace FUSE server. Unlike [`path_on_fuse_fs`] this runs on the
+/// opened descriptor itself, so no swap of the resolution chain can
+/// redirect the check away from the object verification actually
+/// pinned — and no canonicalize failure can silently skip it.
+#[cfg(target_os = "linux")]
+pub(crate) fn fd_on_fuse_fs(file: &fs::File) -> io::Result<bool> {
+    use std::os::unix::io::AsRawFd;
+
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let mut stat = unsafe { std::mem::zeroed::<libc::statfs>() };
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let rc = unsafe { libc::fstatfs(file.as_raw_fd(), &mut stat) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(stat.f_type as u64 == FUSE_SUPER_MAGIC)
+}
+
+/// macOS has no superblock magic distinguishing kernel from userspace
+/// filesystems, but the macFUSE kernel extension stamps every mount's
+/// `f_fstypename` with a prefix the server cannot remove: `macfuse` /
+/// `macfuse_<suffix>` on modern releases (the kernel prepends the
+/// prefix even when the mounter overrides the type name), `osxfuse` /
+/// `osxfusefs` on legacy osxfuse, `fusefs` on the original Google
+/// MacFUSE. A userspace server authors the ownership, inode identity,
+/// and bytes these checks rely on exactly as on Linux, so the whole
+/// family fails closed here.
+///
+/// This is necessarily name-based: FSKit-era userspace filesystems
+/// (macOS 15+) declare arbitrary type names and are not covered — the
+/// strict replacement-chain contract still applies to them through
+/// honest root-controlled ancestry, but a fully FSKit-hosted chain
+/// forged end to end is outside what statfs can distinguish.
+#[cfg(target_os = "macos")]
+fn fstypename_is_userspace_fs(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name == "fuse"
+        || name.starts_with("macfuse")
+        || name.starts_with("osxfuse")
+        || name.starts_with("fusefs")
+}
+
+/// Read the NUL-terminated `f_fstypename` out of a filled statfs.
+#[cfg(target_os = "macos")]
+fn statfs_typename(stat: &libc::statfs) -> String {
+    stat.f_fstypename
+        .iter()
+        .take_while(|c| **c != 0)
+        .map(|c| *c as u8 as char)
+        .collect()
+}
+
+/// macOS counterpart of Linux [`path_on_fuse_fs`] — see
+/// [`fstypename_is_userspace_fs`] for coverage and its limits. The
+/// same final-symlink-following caveat applies.
+#[cfg(target_os = "macos")]
+pub(crate) fn path_on_fuse_fs(path: &Path) -> io::Result<bool> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("path '{}' contains NUL", path.display()),
+        )
+    })?;
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let mut stat = unsafe { std::mem::zeroed::<libc::statfs>() };
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let rc = unsafe { libc::statfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(fstypename_is_userspace_fs(&statfs_typename(&stat)))
+}
+
+/// macOS counterpart of Linux [`fd_on_fuse_fs`]: the check runs on the
+/// opened descriptor itself, so no swap of the resolution chain can
+/// redirect it and no canonicalize failure can skip it.
+#[cfg(target_os = "macos")]
+pub(crate) fn fd_on_fuse_fs(file: &fs::File) -> io::Result<bool> {
+    use std::os::unix::io::AsRawFd;
+
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let mut stat = unsafe { std::mem::zeroed::<libc::statfs>() };
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let rc = unsafe { libc::fstatfs(file.as_raw_fd(), &mut stat) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(fstypename_is_userspace_fs(&statfs_typename(&stat)))
+}
+
+/// Walk one Unix path chain — including the leaf, lexical ancestors, and
+/// symlink target chains — requiring root control at every component that
+/// can alter or replace the object. This is deliberately stricter than
+/// the generic trusted-source walk: the launcher's own uid is not trusted
+/// here because admitted workloads execute under that uid.
+#[cfg(unix)]
+pub fn require_root_controlled_chain(path: &Path, origin: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    // Ownership metadata is meaningful only when the filesystem hosting
+    // each component enforces it. Absolute spelling guarantees every
+    // symlink has its parent in the pending walk, and non-symlink
+    // components are tested with `statfs` before their uid/mode is
+    // trusted. A symlink object's own hosting filesystem is exactly its
+    // parent's filesystem, so the parent check covers the link even
+    // though `statfs` would follow it.
+    let start = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut visited = std::collections::HashSet::new();
+    let mut pending = vec![(start, 0u32)];
+    while let Some((current, depth)) = pending.pop() {
+        let current = current.components().collect::<PathBuf>();
+        let path = current.as_path();
+        if depth > 40 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "too many symlink hops in the replacement chain for '{}'",
+                    origin.display()
+                ),
+            ));
+        }
+        if path.as_os_str().is_empty() || !visited.insert(path.to_path_buf()) {
+            continue;
+        }
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if meta.uid() != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "replacement-chain link '{}' is owned by uid {} instead of root",
+                            path.display(),
+                            meta.uid()
+                        ),
+                    ));
+                }
+                // XNU authorizes unlink against the victim vnode's own DELETE
+                // ACE before the parent directory's DELETE_CHILD ACE, and
+                // APFS can store an extended ACL on a symlink object. Root
+                // ownership alone therefore does not prove a non-root
+                // workload cannot remove this chain component.
+                #[cfg(target_os = "macos")]
+                if super::macacl::path_acl_grants_nonroot_write(path)? {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "replacement-chain link '{}' has an extended ACL write or control grant",
+                            path.display()
+                        ),
+                    ));
+                }
+                let target = fs::read_link(path)?;
+                let resolved = if target.is_absolute() {
+                    target
+                } else {
+                    match path.parent() {
+                        Some(base) if !base.as_os_str().is_empty() => base.join(&target),
+                        _ => target,
+                    }
+                };
+                pending.push((resolved, depth + 1));
+            }
+            Ok(meta) => {
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                if path_on_fuse_fs(path)? {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "replacement-chain component '{}' is hosted on a FUSE filesystem; \
+                             its userspace server authors the ownership this check would rely on",
+                            path.display()
+                        ),
+                    ));
+                }
+                if meta.uid() != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "replacement-chain component '{}' is owned by uid {} instead of root",
+                            path.display(),
+                            meta.uid()
+                        ),
+                    ));
+                }
+                let mode = meta.mode() & 0o1777;
+                if mode & 0o022 != 0 && (!meta.is_dir() || mode & 0o1000 == 0) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "replacement-chain component '{}' is group/world-writable without \
+                             the sticky bit",
+                            path.display()
+                        ),
+                    ));
+                }
+                #[cfg(target_os = "macos")]
+                if super::macacl::path_acl_grants_nonroot_write(path)? {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "replacement-chain component '{}' has an extended ACL write or \
+                             control grant",
+                            path.display()
+                        ),
+                    ));
+                }
+            }
+            // A missing component is not a skip: this walk validates
+            // objects that exist — an entrypoint or a policy source — so
+            // every component of both chains must too. Skipping NotFound
+            // would let a mid-walk deletion drop the ownership and
+            // permission checks for the rest of the chain, and no caller
+            // validates a not-yet-created path through this gate.
+            Err(e) => return Err(e),
+        }
+        if let Some(parent) = path.parent() {
+            pending.push((parent.to_path_buf(), depth));
+        }
+    }
+    Ok(())
+}
+
+/// Require `path` to name a regular file whose resolved and spelled
+/// replacement chains are root-controlled end to end. Unlike
+/// [`require_trusted_source_file`], ownership by the launcher's uid is
+/// not sufficient: workloads admitted by the launcher ordinarily share
+/// that uid and can replace anything it owns.
+#[cfg(unix)]
+pub fn require_root_controlled_file(path: &Path) -> io::Result<()> {
+    let resolved = fs::canonicalize(path)?;
+    let meta = fs::metadata(&resolved)?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("'{}' is not a regular file", path.display()),
+        ));
+    }
+    // Root ownership is only meaningful where the kernel enforces it:
+    // on a FUSE filesystem the reported uid-0 leaf, the stable inode
+    // identity, and the bytes themselves are all server-authored, so
+    // neither the ownership check below nor the verification's reopen
+    // comparison means anything. Refuse before the chain walk rather
+    // than after — a forged chain would only produce a misleading
+    // ownership diagnostic otherwise.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if path_on_fuse_fs(&resolved)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing '{}': it is hosted on a FUSE filesystem whose userspace server \
+                 authors the ownership, identity, and bytes this check would rely on — copy \
+                 the entrypoint onto a kernel-enforced filesystem",
+                path.display()
+            ),
+        ));
+    }
+    require_root_controlled_chain(&resolved, path)?;
+    let spelled = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    if spelled != resolved {
+        require_root_controlled_chain(&spelled, path)?;
+    }
+    Ok(())
+}
+
 /// Windows counterpart of the Unix [`require_trusted_source_file`]: a
 /// source document must resolve through reparse-free ancestry whose
 /// DACLs deny untrusted principals replace access, and the leaf itself
@@ -773,6 +1208,123 @@ pub fn require_trusted_source_file(path: &Path) -> io::Result<()> {
 #[cfg(not(any(unix, windows)))]
 pub fn require_trusted_source_file(path: &Path) -> io::Result<()> {
     let _ = path;
+    Err(io::Error::other(
+        "source-file trust cannot be verified on this OS",
+    ))
+}
+
+/// Handle-bound counterpart of [`require_trusted_source_file`]: prove
+/// the object an already-open `file` names is a trusted installation
+/// source. The leaf ownership, mode, and DACL/ACL facts come off the
+/// open handle itself and the ancestry walk covers the handle's *real*
+/// path, so the proof authenticates exactly the object the caller's
+/// bytes stream from — a spelling raced or retargeted after the open
+/// cannot substitute a different artifact for validation to bless, and
+/// no use-time re-traversal exists for a mid-chain swap to confuse.
+/// Because nothing re-traverses the spelled path, its own chain needs
+/// no inspection: how the object was reached does not change what its
+/// bytes are. `display_path` is the operator-visible spelling used in
+/// diagnostics and the replaceable-path exemption lookup.
+#[cfg(unix)]
+pub fn require_trusted_open_source_file(file: &fs::File, display_path: &Path) -> io::Result<()> {
+    if replaceable_permitted_for(display_path) {
+        return Ok(());
+    }
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("'{}' is not a regular file", display_path.display()),
+        ));
+    }
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != 0 && meta.uid() != euid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing '{}': owned by foreign uid {} — that principal \
+                 can rewrite it between verification and use",
+                display_path.display(),
+                meta.uid()
+            ),
+        ));
+    }
+    if meta.mode() & 0o022 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing '{}': group/world-writable — another principal \
+                 can rewrite it between verification and use (set \
+                 MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1 to accept)",
+                display_path.display()
+            ),
+        ));
+    }
+    let real = super::handle::real_path_of(file)?;
+    #[cfg(target_os = "macos")]
+    if super::macacl::path_acl_grants_untrusted_write(&real)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing '{}': its ACL grants write or control access to an untrusted \
+                 principal — another session could rewrite it between verification and use \
+                 (set MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1 to accept)",
+                display_path.display()
+            ),
+        ));
+    }
+    require_parent_write_restricted(&real)?;
+    Ok(())
+}
+
+/// Windows counterpart of the Unix [`require_trusted_open_source_file`]:
+/// owner and DACL facts come off the open handle, and the reparse-free,
+/// replace-restricted ancestry proof covers the handle's real path, so
+/// the artifact validated is the artifact opened.
+#[cfg(windows)]
+pub fn require_trusted_open_source_file(file: &fs::File, display_path: &Path) -> io::Result<()> {
+    if replaceable_permitted_for(display_path) {
+        return Ok(());
+    }
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("'{}' is not a regular file", display_path.display()),
+        ));
+    }
+    if !super::winsec::handle_owner_is_trusted(file, true)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing '{}': owned by an untrusted principal",
+                display_path.display()
+            ),
+        ));
+    }
+    if super::winsec::handle_dacl_grants_file_write(file, true)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing '{}': its DACL grants write access to an untrusted \
+                 principal — another session could rewrite it between \
+                 verification and use (set MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1 \
+                 to accept)",
+                display_path.display()
+            ),
+        ));
+    }
+    let real = super::handle::real_path_of(file)?;
+    super::winsec::require_no_reparse_ancestors(&real)?;
+    require_parent_write_restricted(&real)?;
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn require_trusted_open_source_file(file: &fs::File, display_path: &Path) -> io::Result<()> {
+    let _ = (file, display_path);
     Err(io::Error::other(
         "source-file trust cannot be verified on this OS",
     ))

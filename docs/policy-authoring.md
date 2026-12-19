@@ -122,9 +122,64 @@ Start with one policy file per server so that its permissions are easy to follow
 | Write destinations | Create a dedicated output directory only when writes are needed |
 | Network destinations | Whether outbound access is needed, the URL/host arguments tools accept, and their actual destinations |
 
-Use absolute paths for filesystem permissions. On Windows, forward slashes such as `C:/mcp/data/**` avoid backslash escaping in KDL.
+Prefer absolute paths for filesystem permissions. On Windows use verifiable local drive paths. Writing `C:/mcp/data/**` with forward slashes avoids backslash escaping in KDL.
+On Windows, `/workspace` starts at the root of the working directory's drive and requires digest approval.
 Permissions inside a container use paths inside that container. The file passed to `--policy` is a path on the side launching the guard.
-Create directories that need OS grants, including output directories, before starting the server.
+Create directories that need OS grants, including output directories, before review.
+A missing target never grants access to its parent.
+
+**Policy-source provenance.** Treat the policy as launch authority,
+not as just another project file. A native Unix workload runs under the
+launcher's uid, and a Windows AppContainer workload still carries the
+launching user's SID, so a policy that user owns could have been planted
+by a prior workload inside a granted write tree. For a production native
+launch, either keep the root document and every `extends`/`include`/`@file`
+source in an operator-controlled store — root-controlled on Unix,
+administrator-controlled on Windows, including the replacement chain — or
+review the composed policy in a saved
+`mcp-writ policy resolve --format json` snapshot and pin the `.policy.hash`
+extracted from that same snapshot in `MCP_WRIT_POLICY_APPROVAL_SHA256`
+(using the launch host, `--server` and `MCP_WRIT_ENV` — and, only when the
+policy carries a relative filesystem rule, the launch working directory).
+
+Relative filesystem rules and mutable links require this digest even with
+an operator-controlled store or `MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1`.
+Check `.policy.trusted_root`, the working directory at review. A relative
+grant such as `workspace-data/**` may follow links within that root.
+Declare outside targets separately with absolute paths. Compare
+`declared`, `resolved`, `identity` and `exists` in `.policy.filesystem[]`.
+If path resolution fails, `.policy.hash` is `null`. Check
+`.policy.approval_error` and resolve again after correcting the rule.
+
+For policies with filesystem allows or denies, replace old native digests
+after review. The digest includes the OS and each resolved fixed prefix and
+its identity, even for absolute paths; the working directory's own identity
+is included only when at least one relative filesystem rule exists, since a
+relative spelling resolves against the cwd object at launch.
+For a missing prefix, it covers the nearest existing ancestor and the remaining
+components. Reapprove if a bound target changes — or, with relative rules,
+if the working directory changes.
+
+The root-controlled Unix store is not sufficient by itself when the native
+workload runs as root: a uid-0 workload shares the same root identity, so
+ownership cannot separate operator bytes from planted ones — approve by
+digest or run the workload as a non-root user instead. On Linux and macOS
+the store check is filesystem-aware: a policy leaf or replacement-chain
+component on a FUSE-family filesystem is refused because the userspace server authors the
+ownership, inode identity, and bytes being trusted. That negative check does
+not prove every remote filesystem trustworthy — when storage provenance is
+uncertain, approve the effective digest instead.
+For `wrap-image`, `containerize`, `run-image`, VM exports and `dns-gate`,
+use an operator-controlled store or pin `.policy.document_hash` on the
+host. The guest receives no approval variable. Guest relative paths must
+refer directly to locations inside the fixed `app_dir`, which must also
+be the guest working directory.
+Keep approval configuration outside every workload-writable tree, and
+recompute the digest after every reviewed edit.
+`MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1` preserves the legacy
+user-owned-source decision only as an audited downgrade. Project-local
+policies are convenient drafting artifacts; they are not production
+provenance by themselves when any sandboxed workload can write their tree.
 
 ## 2. Start from a narrow default-deny policy
 
@@ -265,7 +320,7 @@ Check a generated draft for the following before adopting it as the base:
 - For an interpreted server (`-- node server.js`, `-- python server.py`, `python -m <module>` — any argv naming a modeled interpreter), the draft's `syscalls` block is pre-seeded with the interpreter's shared Linux baseline — the same allowlist as `examples/policies/runtime/node.kdl` / `python.kdl`, inlined so the draft needs no `extends`. The `// REVIEW` note under it still applies: workload-specific syscalls can be missing, and `unknown syscall` or EPERM in stderr or the audit log names what to add.
 - The same launches seed `defaults.filesystem` with read grants derived from the resolved argv — the resolved interpreter's directory and install prefix, the `argv[0]`-spelled prefix (a venv `bin/python` names the tree holding `site-packages`, and `pyvenv.cfg`'s `home=` names the base prefix a copied `python.exe` hides), the package tree the payload's imports resolve from, and the host paths the shared runtime file lists. Each carries a `// seeded from …` provenance comment plus a `// REVIEW: runtime-seed:` marker — keep the grants the server reads under and delete the rest. Data/work directories are never inferred: grant them by hand.
 - A commented-out `// environment { allow "…" }` line lists fixed per-runtime variable candidates. The draft enables none — the child's restricted environment is unchanged until you uncomment the names the server actually reads.
-- The draft also pins the launch target inside `server "auto-generated"`: `binary-hash` covers the resolved `argv[0]` (the native binary, or the interpreter for `python server.py` / `node index.js`), and `entrypoint-hash` covers a script payload's first argument. These digests cover **this host's** files — the REVIEW comments beside them tell you to recompute the hashes on the deployment host (`generate-policy` there again, or hash the same targets) and to regenerate the draft whenever the server or its interpreter is updated. When the launch target cannot be bound — `python -m <module>`, `npx <pkg>`, or inline eval (`-c` / `-e` / `--eval` / `--command`; `-p` / `--print` on node, `-E` on perl — incl. attached and `=` spellings) — no hash is emitted for the payload; a `// REVIEW:` comment records the reason instead. Never fill in a guessed hash: when the policy declares launch-target hash entries, `run` fails closed when a `binary-hash` target does not canonicalize to the launched executable, when an `entrypoint-hash` target is neither the executable nor its first payload argument, when a digest mismatches, and when the only entries are `lockfile-hash` / `docker-manifest-hash` or the argv is inline eval. A policy with no hash entries performs no launch-target binding check. Both pins are re-verified — path correspondence and content — immediately before spawn. The executable then execs the pinned object itself (a `/proc/self/fd` descriptor on Linux, a staged copy elsewhere on Unix, the real path under the share-mode pin held for the session on Windows) rather than the pathname, so a swap after the last check cannot substitute unverified bytes; a payload-bound entrypoint script launches through its real path — the interpreter resolves its module and imports relative to it, which a snapshot spelling cannot carry — behind that same pre-spawn re-check (on Windows the share-mode pin stays held for the session, so the pinned files cannot be modified, renamed, or replaced while it runs; on the Linux namespaced route init re-hashes the pinned object and mounts a verified copy read-only over the script's path inside the mount namespace). On native Unix that real-path open additionally passes only when the script is a trusted source (`fspriv::require_trusted_source_file`): root- or current-user-owned with no group/other write, and no ancestor — on the spelled or the canonical path — a lower-trust principal can replace or write; a launch that cannot prove this fails closed — a foreign-owned file or ancestor, or a group/world-writable ancestor without the sticky bit, is refused; a script the current user owns under user- or root-controlled ancestors, including a sticky `/tmp` one, qualifies on the same contract — so keep pinned entrypoints on an owner-controlled path rather than a shared checkout (`MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1` is the explicit, audited opt-out for intentionally shared trees). Code loaded at run time (imports, plugins, downloads) is outside the pinned scope — `run --report` records the per-pin check points and the residual scope under `code_identity`, and `server.connected` records the exec method (`exe_exec=fd|staged|path`, `entrypoint_exec=path` — `path` names a pinned real-path launch, Windows' share-mode-held exe).
+- The draft also pins the launch target inside `server "auto-generated"`: `binary-hash` covers the resolved `argv[0]` (the native binary, or the interpreter for `python server.py` / `node index.js`), and `entrypoint-hash` covers a script payload's first argument. These digests cover **this host's** files — the REVIEW comments beside them tell you to recompute the hashes on the deployment host (`generate-policy` there again, or hash the same targets) and to regenerate the draft whenever the server or its interpreter is updated. When the launch target cannot be bound — `python -m <module>`, `npx <pkg>`, or inline eval (`-c` / `-e` / `--eval` / `--command`; `-p` / `--print` on node, `-E` on perl — incl. attached and `=` spellings) — no hash is emitted for the payload; a `// REVIEW:` comment records the reason instead. Never fill in a guessed hash: when the policy declares launch-target hash entries, `run` fails closed when a `binary-hash` target does not canonicalize to the launched executable, when an `entrypoint-hash` target is neither the executable nor its first payload argument, when a digest mismatches, and when the only entries are `lockfile-hash` / `docker-manifest-hash` or the argv is inline eval. A policy with no hash entries performs no launch-target binding check. Both pins are re-verified — path correspondence and content — immediately before spawn. The executable then execs the pinned object itself (a `/proc/self/fd` descriptor on Linux, a staged copy elsewhere on Unix, the real path under the share-mode pin held for the session on Windows) rather than the pathname, so a swap after the last check cannot substitute unverified bytes; a payload-bound entrypoint script launches through its real path — the interpreter resolves its module and imports relative to it, which a snapshot spelling cannot carry — behind that same pre-spawn re-check (on Windows the share-mode pin stays held for the session, so the pinned files cannot be modified, renamed, or replaced while it runs; on the Linux namespaced route init re-hashes the pinned object and mounts a verified copy read-only over the script's path inside the mount namespace). On Unix that real-path open additionally requires proof that no admitted workload can replace the script: the leaf and every component of both its spelled and canonical replacement chains must be root-controlled, and the workload must not run as uid 0. User ownership is not sufficient there because admitted workloads normally share the launcher's uid; a launch that cannot prove root control fails closed, so keep Unix-pinned entrypoints in a root-controlled store on every Unix route (`MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1` is the explicit, audited opt-out for intentionally shared trees). The Linux namespaced route may mount a verified copy as defense in depth, but host-side renames can move the dentry a bind mount follows, so it does not relax the root-control proof. Code loaded at run time (imports, plugins, downloads) is outside the pinned scope — `run --report` records the per-pin check points and the residual scope under `code_identity`, and `server.connected` records the exec method (`exe_exec=fd|staged|path`, `entrypoint_exec=path` — `path` names a pinned real-path launch, Windows' share-mode-held exe).
 
 Two gates keep that review honest once the draft is adopted. At load time, `MCP_WRIT_REVIEW_MODE=refuse` (alias `strict`) makes any policy that still carries `// REVIEW` markers — the root file and every `extends`/`include` ancestor — fail as a policy-validation error; the default `warn` prints each marker's file and line and continues, and `off` silences the reminder for an intentionally kept draft. After deployment, [`mcp-writ check --policy policy.kdl [-- <command>]`](guide.md#415-check--policy-drift-re-verification) re-verifies every declared pin (`binary`/`entrypoint`/`lockfile`/`docker-manifest`/`tools-list` hashes) against the current artifacts — and, when `-- <command>` names the launch argv, re-checks that the `binary-hash`/`entrypoint-hash` targets still bind the launch — and reports leftover markers in-band as drift, with CI-ready exit codes (0 clean / 1 drifted / 2 invalid).
 
@@ -625,7 +680,7 @@ On macOS, only loopback TCP ports can be pinned in deny-all mode and a remote ho
 
 To match literal IP destinations instead of names, use the IP-layer attribute `allow cidr="ADDR/PREFIX"` (and `deny cidr=`): `cidr` rules are kept distinct from `host=` name rules, canonicalized by masking host bits, and evaluated by the Auditor against IP-literal arguments. `deny cidr=` never matches a hostname — the Auditor does not resolve names — so it constrains `allow cidr=` and `allow host=` literal entries, not `allow host=` name entries. An IP literal in `allow host=` also reaches the IP layer as a `/32`/`/128` rule. No current native spawn enforces remote destinations at the OS layer except `--windows-mechanism psec` (IPv4 `/32` only) — `mcp-writ plan` reports under `plan.egress_layers` which layer each rule reaches.
 
-Schema v2 also adds `allow unix=`: an AF_UNIX opt-in for the restricted Linux native route. Under `deny host="*"` the seccomp family pin closes AF_UNIX entirely — a server that legitimately needs a unix socket (docker.sock, PostgreSQL) opts back in here. `"*"` opens the whole family on any kernel; an absolute socket path reopens connection-oriented unix sockets scoped by Landlock `ResolveUnix` (ABI v9, kernel 7.1 — an older kernel refuses the launch at selection rather than silently opening the family; note the grant binds the socket's *parent directory* because a socket inode cannot be pinned). `unix=` is allow-only and takes no `proto=`/`port=`; it refuses at load on non-Linux targets and at selection on the namespaced route, whose family pin is absolute.
+Schema v2 also adds `allow unix=`: an AF_UNIX opt-in for the restricted Linux native route. Under `deny host="*"` the seccomp family pin closes AF_UNIX entirely — a server that legitimately needs a unix socket (docker.sock, PostgreSQL) opts back in here. `"*"` opens the whole family on any kernel; an absolute socket path reopens connection-oriented unix sockets scoped by Landlock `ResolveUnix` (ABI v9, kernel 7.1 — an older kernel refuses the launch at selection rather than silently opening the family). For server sockets created outside the sandboxed Landlock domain, the path form pins the socket inode present at launch: sibling and descendant sockets stay denied, a socket that did not exist or was not a socket is skipped fail-closed, and a replacement socket later created at the same path is not covered. Server sockets created in the same or a more deeply nested domain remain reachable without this path check — Landlock does not isolate intra-domain IPC. `unix=` is allow-only and takes no `proto=`/`port=`; it refuses at load on non-Linux targets and at selection on the namespaced route, whose family pin is absolute.
 
 `host=` rules are also the name policy of the `mcp-writ dns-gate` resolver (see the [guide](guide.md#49-dns-gate--policy-evaluating-dns-resolver)): a workload pointed at a running gate resolves only allowed names — same wildcard and deny-precedence semantics as the Auditor — and denials answer `NXDOMAIN`/`REFUSED` plus a `sandbox.network_denied` record. Answer addresses enter a TTL-scoped dynamic allow list for an IP-layer consumer. The gate is opt-in — nothing rewires a workload's resolver — so name-layer coverage exists only where the resolver is actually pointed at it; a workload bypassing it (DoH, hardcoded resolver, literal IPs) sees no name-layer enforcement.
 See the [per-OS enforcement matrix](guide.md#per-os-enforcement-matrix) and the [reference](guide.md#field-reference) for OS and RPC network constraints.
@@ -697,7 +752,7 @@ tool "read_file" side_effect="read_only" args_schema="@schemas/read-file.json" {
 }
 ```
 
-Save the following as `schemas/read-file.json` in the policy's directory. Relative `@` paths are resolved against the directory of the policy being loaded.
+Save the following as `schemas/read-file.json` in the policy's directory. Relative `@` paths are resolved against the directory of the policy file that writes the reference (including an `include`d file or a matching `when` block). `policy resolve` and `check` confine those reads to the root policy document's directory by default: absolute references and `..` are refused, and a symlink whose canonical target leaves that directory is refused. Keep schemas beside the policy tree they belong to; if a controlled deployment intentionally shares one elsewhere, pass `--allow-external-schema` to the inspection command as an explicit opt-in.
 
 ```json
 {

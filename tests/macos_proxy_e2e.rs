@@ -286,6 +286,21 @@ struct Run {
     stderr: String,
 }
 
+/// Pin the fixture policy's bound effective content instead of arming
+/// the broad replaceable-path downgrade for a user-owned temporary tree.
+/// These legs exercise the CONNECT proxy, not policy provenance.
+fn approve_fixture_policy(cmd: &mut Command, policy: &Path) {
+    let bound = mcp_writ::policy::loader::load_policy(policy)
+        .expect("load fixture policy")
+        .bind_to_server(Some("probe"))
+        .expect("bind fixture policy");
+    cmd.env(
+        mcp_writ::policy::authority::POLICY_APPROVAL_SHA256_ENV,
+        mcp_writ::policy::authority::effective_hash_for_approval(&bound)
+            .expect("hash fixture policy"),
+    );
+}
+
 /// Spawn `cmd`, drain both pipes on reader threads, and wait up to
 /// `TEST_TIMEOUT` — a hang kills the child and panics rather than
 /// stalling the suite.
@@ -352,6 +367,7 @@ fn proxy_run_opts(
         .current_dir(dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    approve_fixture_policy(&mut cmd, policy);
     (run_with_timeout(&mut cmd), audit, report)
 }
 
@@ -1008,6 +1024,7 @@ fn proxy_sigterm_reaches_the_sandboxed_workload() {
         .current_dir(&dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    approve_fixture_policy(&mut cmd, &policy);
     let mut child = cmd.spawn().expect("spawn mcp-writ");
     let out_buf = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     let stdout_thr = {
@@ -1104,6 +1121,7 @@ fn native_run_path_unaffected_by_proxy_opt_in() {
         .current_dir(&dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    approve_fixture_policy(&mut cmd, &policy);
     let run = run_with_timeout(&mut cmd);
     assert_eq!(
         run.code, 0,

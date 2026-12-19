@@ -450,7 +450,9 @@ The two opt-outs differ in what they leave behind:
 `MCP_WRIT_ALLOW_REPLACEABLE_PATHS` — the waiver for
 replaceable-ancestry and trusted-source checks on authorized paths,
 policy/`@file` sources, entrypoint scripts, the audit sink, and
-report destinations (never driver provenance) — *is* recorded: the
+report destinations, including the filesystem-provenance decision for
+policy sources on native and host-side enforcement paths (never driver
+provenance) — *is* recorded: the
 launch report carries the `allow_replaceable_paths` field (`true`
 only on the native `run` report — `run-image` and guest reports
 write `false` unconditionally, and host-side checks still honor the
@@ -458,14 +460,161 @@ variable there, so `false` does not prove the opt-out was unarmed)
 and `server.connected` carries the `allow_replaceable_paths=true`
 token — again native `run` only, since `run-image`'s record comes
 from the guest runner, which strips the opt-out names before
-emitting it, so a missing token does not prove host checks stood —
-while `MCP_WRIT_ALLOW_REPLACEABLE_DRIVERS` has no dedicated
+emitting it, so a missing token does not prove host checks stood.
+The same record's `policy_authority=digest|store|downgrade` token
+names the branch that actually admitted the policy, closing the gap
+the armed-flag alone left: `store` proves operator-controlled
+filesystem provenance was verified (the downgrade was not what
+admitted the launch), `digest` proves the operator-approved effective
+hash matched, and `downgrade` means the armed opt-out is what waived
+provenance verification.
+`MCP_WRIT_ALLOW_REPLACEABLE_DRIVERS` has no dedicated
 report field: its only trace is a caller-managed driver resolving
 where provenance would have refused. `plan`'s `engine.resolve`
 check records the accepted engine's *name* only — it cannot attest
 the driver path or which trust class validated it, so review the
 launch environment and resolved path separately. Keep both opt-outs
 out of production launches.
+
+**Unix policy provenance for native launches.** A file-backed policy is
+launch authority, not ordinary input. Native Unix workloads normally
+execute under the launcher's uid, so current-euid ownership of a mode
+0644 file cannot prove that the operator — rather than a prior sandboxed
+workload writing inside an authorized tree — authored those bytes. After
+server binding, native `run` and the host-side Unix enforcement launchers
+(`unotify-run`, `ebpf-run`, `namespaced-run`, and `macos-proxy-run`)
+accept a file-backed policy only when one of these independent provenance
+roots holds:
+
+1. `MCP_WRIT_POLICY_APPROVAL_SHA256` exactly matches the bound policy's
+   native approval digest (`sha256:<64 hex chars>`). The hash is the
+   `.policy.hash` field in `mcp-writ policy resolve --format json`
+   output. Generate the snapshot on the launch host with the same
+   `--server` and `MCP_WRIT_ENV` — and, when the policy carries any
+   relative filesystem rule, from the same working directory the launch
+   will use: relative spellings resolve against the cwd object at
+   launch, so its identity is part of the authenticated state then (an
+   absolute-only policy binds no cwd state and the digest is independent
+   of where review and launch run). Review
+   it, pin its digest outside every workload-writable tree, and
+   repeat the review snapshot after every policy change. The effective
+   hash covers the composed root document and the content incorporated through
+   `extends`/`include` and `@file` schemas.
+   `policy resolve` reports `null` rather than a digest whose emitted
+   document cannot round-trip the same enforcement contract. The variable
+   is consumed by the guard and stripped before the workload spawns.
+2. Without a digest, every file the load incorporated is root-owned and
+   every file, directory, and symlink component in its canonical and
+   spelled replacement chains is root-controlled (root-owned, not
+   group/world-writable except for the sticky-directory rename rule, and
+   on macOS without a non-root extended-ACL write/control grant). On Linux
+   and macOS,
+   any leaf or replacement-chain component hosted on a FUSE-family
+   filesystem (macFUSE/osxfuse on macOS, where the kernel-stamped
+   filesystem type name always carries the `macfuse`/`osxfuse` prefix —
+   FSKit-era userspace filesystems that declare arbitrary type names are
+   not distinguishable this way) is refused: its userspace server authors
+   the ownership, inode
+   identity, and bytes this rule would otherwise trust. That negative check
+   does not make every remote filesystem a provenance boundary — use digest
+   approval when storage trust is uncertain. The
+   workload must not run as uid 0: then it shares the same root identity
+   and Unix ownership cannot separate the two. Most native launchers use
+   the launcher's uid, so a root launcher fails this rule. `ebpf-run`
+   resolves its credential plan before authorization and may use this
+   rule only when the workload is demoted to a non-root uid;
+   `--privileged-workload` remains uid 0 and is refused.
+3. `MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1` is armed as the explicit legacy
+   compatibility downgrade. It preserves the old caller-owned-source
+   acceptance and is recorded as `allow_replaceable_paths`; never use it
+   as the production provenance mechanism.
+
+A present but malformed or mismatched `MCP_WRIT_POLICY_APPROVAL_SHA256`
+refuses the launch even when the legacy downgrade is also armed: the
+operator configured a specific approved effective policy, and different
+bytes must not silently fall back to weaker filesystem provenance.
+
+A root-owned file placed in a user-writable directory does **not** satisfy
+the second rule — the directory owner can replace the entry even when it
+cannot rewrite the file. Project-local policies in a tree any sandboxed
+workload can write are therefore untrusted for native Unix launches unless
+their exact effective content is approved by digest (or the documented
+downgrade is deliberately armed). The embedded default policy has no file
+source and is unaffected. `plan`'s `policy.placement` check mirrors the
+same decision as a warning before launch.
+
+**Windows policy provenance for native launches.** Windows has the same
+cross-session planting problem even though AppContainer changes the
+workload's package and capability SIDs: the token still carries the
+launching user's SID, and a file created by that workload is normally
+owned by that user. Current-user ownership therefore cannot separate
+operator bytes from workload-planted bytes. After server binding, native
+Windows `run` accepts a file-backed policy when the exact effective digest
+matches, or when every incorporated file and every component in both its
+canonical and spelled replacement chains is administrator-controlled:
+owned by SYSTEM, Administrators, or TrustedInstaller, with no DACL grant
+that gives a non-administrator principal write, delete, replace, or ACL
+control. Reparse points are rejected by the underlying trusted-source
+walk. `MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1` remains the explicit audited
+downgrade.
+
+**Filesystem approval for native launches on Unix and Windows.** Relative
+filesystem rules and mutable links require `.policy.hash` even with an
+operator-controlled policy store or `MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1`.
+The working directory at review is the trusted root for relative paths.
+For `workspace-data/**`, a link to another directory inside that root is
+valid. To authorize access outside it, review and declare the external
+absolute path separately. On Windows use verifiable local drive paths.
+A path such as `/workspace` omits the drive letter. It starts at the root of the
+working directory's drive and requires a digest. PSEC still requires
+literal absolute paths for OS grants.
+
+With any filesystem allow or deny in the defaults or an enabled tool,
+the native digest covers the OS and the resolved path and identity of
+each fixed prefix, including absolute ones. The working directory's own
+path, identity, and generation are covered **only when at least one
+relative filesystem rule exists** — a relative spelling resolves against
+the cwd object at launch, so the approval must pin exactly which object
+that root was, while an absolute-only policy authenticates no cwd state
+and can be reviewed once and launched from any directory. For a missing
+prefix the digest covers the nearest existing ancestor and
+the missing components. The ancestor receives no additional access.
+Review and replace older digests for these policies. Repeat the review
+when a bound target changes — or, for a policy with relative rules, when
+the working directory changes. Adding files below
+an existing directory grant leaves its identity unchanged.
+
+To detect file ID reuse, the digest also includes birth time or filesystem
+generation information from the open object, or both. If neither is available,
+`.policy.hash` is `null`. On filesystems that supply only birth time alongside
+the ID, a replacement with the same ID and birth time is indistinguishable.
+On a FUSE-hosted grant target the generation evidence itself is
+server-authored — a userspace filesystem can keep birth time and inode
+generation stable across a rewrite, weakening the post-approval mutation
+signal for that object. The enforcement scope of the grant is unaffected
+(it is inode/tree-scoped either way, and file *contents* were never part
+of what a grant authenticates), but prefer kernel-enforced filesystems
+for trees whose mutation after review must be detected.
+
+**Policy provenance for host-side enforcement components.** A container
+or VM launch does not forward host provenance into the guest as authority,
+but the host still authenticates the policy before minting or injecting a
+self-contained enforcement contract. This applies when `wrap-image` or
+`containerize` embeds the policy, when `run-image`, `hyperv`,
+`apple-container`, `wslc`, or `windows-sandbox` prepares the guest export,
+and when `dns-gate` binds the policy it will enforce. For these operations
+pin `.policy.document_hash` from the reviewed snapshot. The host checks this
+digest after server binding and before export, injection, or listener
+startup. Without a digest, Unix sources must use the
+root-controlled store described above and Windows sources the
+administrator-controlled store described above. Because these components
+do not themselves spawn the host workload being constrained, their own
+uid is not the workload credential: a root-owned Unix store is not
+rejected merely because the resolver or container launcher runs as root.
+The approval and downgrade variables are cleared from the guest
+environment. The guest runner accepts relative paths only when its working
+directory is the fixed `app_dir` and those paths refer directly to locations
+within that directory.
 
 **Machine-readable matrix.** `mcp-writ capability-matrix` prints the
 same claims as JSON — one row per sandbox mechanism with its egress-layer
@@ -509,6 +658,15 @@ mcp-writ run [OPTIONS] -- <command> [args...]
 | `--dns-upstream <ip>` | | *(first dialable nameserver in `/etc/resolv.conf`)* | Native Linux launch only: resolver the namespaced route's embedded DNS gate forwards allowed queries to (IP literal — v4 or v6, port 53). A name-layer requirement with no usable upstream refuses rather than weakening |
 | `--max-frame-bytes <n>` | | `10485760` (10 MiB) | Cap on one JSON-RPC frame in either relay direction — the same bound the MCP TypeScript SDK applies. A frame over the cap fails *its request only*, never the session: the refusal audits as `mcp_message.denied` with `reason=frame-too-large`. Zero, non-numeric, and missing values are rejected |
 
+**Policy provenance.** `--policy` bytes are launch authority. A native
+Unix or Windows launch refuses a file-backed policy whose provenance is
+only ownership by the launching user. Use a root-controlled Unix store or
+an administrator-controlled Windows store, or pin the review-time
+`.policy.hash` in `MCP_WRIT_POLICY_APPROVAL_SHA256` as described in the
+[security model](#2-security-model).
+Relative filesystem rules and mutable links require the digest even with
+the audited legacy downgrade `MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1`.
+
 **Example:**
 
 ```bash
@@ -533,7 +691,7 @@ mcp-writ run --policy policy.kdl --audit-log /var/log/mcp-audit.jsonl -- ./my-se
 
 **Hash v4 re-pin:** Canonical bytes are prefixed with `mcp-guard-tools-list-v4:`. The digest includes `name`, `description`, optional `title`, `inputSchema`, `outputSchema`, `annotations`, `icons`, `execution`, and `_meta` (key-sorted JSON per tool). There is no v3 compatibility. `generate-policy --live-discovery` emits a v4 `tools-list-hash` with a re-pin comment. Existing policies pinned under v3 must be regenerated.
 
-**Launch-target hash verification:** When the policy's `server` block carries `binary-hash` / `entrypoint-hash` / `lockfile-hash` / `docker-manifest-hash` entries, `run` verifies them before the server process exists. The order is fixed: (1) `argv[0]` is resolved to a canonical path, (2) every configured target file is hashed and compared (`hash.verified` / `hash.mismatch` audit events) — the `binary-hash` / `entrypoint-hash` targets under a held handle kept open for the later stages, `lockfile-hash` / `docker-manifest-hash` verified once by path with no handle held — (3) the workload is **bound** — a `binary-hash` target must canonicalize to the launched executable (a mismatch is `hash.mismatch` and fails the launch), an `entrypoint-hash` target must be the launched executable or its first payload argument (`server.py` in `python server.py`), and (4) the binding re-runs immediately before spawn — each stage's content proof is the held object's identity plus its recorded stamp, re-hashing through the held handle when the object provably changed — or when the stamp shortcut is inconclusive and the held object is re-hashed even if unchanged: a recorded timestamp inside the filesystem's timestamp granularity cannot rule out a same-tick rewrite, and a filesystem clock that is not kernel-owned can have its recorded ctime restored — so a file swapped in after the initial verification is caught fail-closed. The spawn then execs the *pinned object* for the executable rather than the pathname — an inherited `/proc/self/fd` descriptor on Linux, a staged copy in an owner-only directory on other Unixes, the real path under the share-mode pin held for the session on Windows — so a pathname swap or an in-place rewrite after the last check cannot substitute unverified bytes. A payload-bound `entrypoint-hash` script launches differently — through its real path: the interpreter opens the script by name, realpaths it, and resolves sibling/relative imports (and Node's `node_modules` ancestor walk) from that directory, which an fd pseudo-path or a sibling-less staged copy cannot carry — so its exec-time guarantee is the pre-spawn same-object + stamp re-check (on Windows the share-mode pin also stays held for the session, blocking a swap outright — the pinned files cannot be modified, renamed, or replaced for the session's duration, so an in-place upgrade while the server runs fails the same way as a swap; on the Linux namespaced route init re-hashes the pinned object through the inherited fd, stages the verified bytes on the namespace's private tmpfs, and mounts that copy read-only over the script's path — anchoring the pinned content for the session). The audit record distinguishes the two: `server.connected` carries `exe_exec=fd|staged|path` (`path` on Windows, where the real path launches under the share-mode pin) and `entrypoint_exec=path`. What stays unpinned is code the workload opens later by name (imports, plugins, downloads) — see [the inspection boundary](#81-the-inspection-boundary--checked-arguments-vs-server-behavior). The launch report's `code_identity` records which check points each pin passed. Any verification failure exits `run` with `Supply chain verification failed` and never reaches spawn. Hash entries that are only `lockfile-hash` / `docker-manifest-hash` cannot bind a process, and inline evaluation (`-c` / `-e` / `--eval` / `--command`; `-p` / `--print` on node, `-E` on perl — including attached spellings like `-c'…'` and `--eval=…` / `--print=…`, and clusters like `-Ec'…'` or `-pe'…'`) is never hash-bindable — both fail closed. `python -m <module>` and `npx <pkg>` cannot bind their payload from argv either; `generate-policy` therefore emits `binary-hash` for the interpreter plus a `// REVIEW:` comment naming the unbound payload, and never fabricates a hash for it. The *first payload argument* is the first non-option token after the interpreter once the operands of known value-taking options (`--require` / `-r`, `--import`, `--loader`, `--input-type`, `-W`, `-X`, and similar) are skipped; an unlisted option that takes a value can still leave its operand pinned as the entrypoint, so confirm the emitted `target=` names the real script. A script launched directly (`./server.py` or a PATH-installed entry script) is pinned itself, but the interpreter its `#!` line selects is not — the draft flags that with a `// REVIEW:` comment. Delegating launchers (`env`, `py`, `npx`, `uvx` / `uv run`, `npm exec`, `docker run`, `sudo`, `timeout`, and similar) pin only the launcher binary — the draft records that the command they select is unbound. Because the digests cover this host's files (interpreter paths, virtualenv pythons, script locations), recompute them on the deployment host — `generate-policy` emits that reminder as a REVIEW comment — and regenerate the draft when the server or its interpreter is updated.
+**Launch-target hash verification:** When the policy's `server` block carries `binary-hash` / `entrypoint-hash` / `lockfile-hash` / `docker-manifest-hash` entries, `run` verifies them before the server process exists. The order is fixed: (1) `argv[0]` is resolved to a canonical path, (2) every configured target file is hashed and compared (`hash.verified` / `hash.mismatch` audit events) — the `binary-hash` / `entrypoint-hash` targets under a held handle kept open for the later stages, `lockfile-hash` / `docker-manifest-hash` verified once by path with no handle held — (3) the workload is **bound** — a `binary-hash` target must canonicalize to the launched executable (a mismatch is `hash.mismatch` and fails the launch), an `entrypoint-hash` target must be the launched executable or its first payload argument (`server.py` in `python server.py`), and (4) the binding re-runs immediately before spawn — each stage's content proof is the held object's identity plus its recorded stamp, re-hashing through the held handle when the object provably changed — or when the stamp shortcut is inconclusive and the held object is re-hashed even if unchanged: a recorded timestamp inside the filesystem's timestamp granularity cannot rule out a same-tick rewrite, and a filesystem clock that is not kernel-owned can have its recorded ctime restored — so a file swapped in after the initial verification is caught fail-closed. The spawn then execs the *pinned object* for the executable rather than the pathname — an inherited `/proc/self/fd` descriptor on Linux, a staged copy in an owner-only directory on other Unixes, the real path under the share-mode pin held for the session on Windows — so a pathname swap or an in-place rewrite after the last check cannot substitute unverified bytes. A payload-bound `entrypoint-hash` script launches differently — through its real path: the interpreter opens the script by name, realpaths it, and resolves sibling/relative imports (and Node's `node_modules` ancestor walk) from that directory, which an fd pseudo-path or a sibling-less staged copy cannot carry — so its exec-time guarantee is the pre-spawn same-object + stamp re-check (on Windows the share-mode pin also stays held for the session, blocking a swap outright — the pinned files cannot be modified, renamed, or replaced for the session's duration, so an in-place upgrade while the server runs fails the same way as a swap; on the Linux namespaced route init re-hashes the pinned object through the inherited fd, stages the verified bytes on the namespace's private tmpfs, and mounts that copy read-only over the script's path — defense in depth only: host-side renames can move the dentry a bind mount follows, so the root-controlled-path proof below remains the trust contract). The audit record distinguishes the two: `server.connected` carries `exe_exec=fd|staged|path` (`path` on Windows, where the real path launches under the share-mode pin) and `entrypoint_exec=path`. What stays unpinned is code the workload opens later by name (imports, plugins, downloads) — see [the inspection boundary](#81-the-inspection-boundary--checked-arguments-vs-server-behavior). The launch report's `code_identity` records which check points each pin passed. Any verification failure exits `run` with `Supply chain verification failed` and never reaches spawn. Hash entries that are only `lockfile-hash` / `docker-manifest-hash` cannot bind a process, and inline evaluation (`-c` / `-e` / `--eval` / `--command`; `-p` / `--print` on node, `-E` on perl — including attached spellings like `-c'…'` and `--eval=…` / `--print=…`, and clusters like `-Ec'…'` or `-pe'…'`) is never hash-bindable — both fail closed. `python -m <module>` and `npx <pkg>` cannot bind their payload from argv either; `generate-policy` therefore emits `binary-hash` for the interpreter plus a `// REVIEW:` comment naming the unbound payload, and never fabricates a hash for it. The *first payload argument* is the first non-option token after the interpreter once the operands of known value-taking options (`--require` / `-r`, `--import`, `--loader`, `--input-type`, `-W`, `-X`, and similar) are skipped; an unlisted option that takes a value can still leave its operand pinned as the entrypoint, so confirm the emitted `target=` names the real script. A script launched directly (`./server.py` or a PATH-installed entry script) is pinned itself, but the interpreter its `#!` line selects is not — the draft flags that with a `// REVIEW:` comment. Delegating launchers (`env`, `py`, `npx`, `uvx` / `uv run`, `npm exec`, `docker run`, `sudo`, `timeout`, and similar) pin only the launcher binary — the draft records that the command they select is unbound. Because the digests cover this host's files (interpreter paths, virtualenv pythons, script locations), recompute them on the deployment host — `generate-policy` emits that reminder as a REVIEW comment — and regenerate the draft when the server or its interpreter is updated.
 
 **Stdio Proxy Flow:**
 
@@ -832,6 +990,12 @@ mcp-writ run-image [OPTIONS] <image>
 | `--verbose` | `-v` | off | Enable verbose output |
 | `--max-frame-bytes <n>` | | `10485760` (10 MiB) | The guest Auditor's JSON-RPC frame cap, same meaning as `run --max-frame-bytes`. Carried to the runner via `MCP_WRIT_MAX_FRAME_BYTES`; an image-baked value is cleared at launch so only the host-selected bound applies |
 
+**Policy provenance:** the host binds and authenticates the file-backed
+policy before exporting the self-contained guest contract. Use the exact
+reviewed effective digest or an operator-controlled root/administrator
+store as described in the [security model](#2-security-model). The digest
+is not forwarded into the guest as authority.
+
 **Example:**
 
 ```bash
@@ -865,6 +1029,23 @@ env is never a basis for trust. The embedded runner runs only when the image
 digest matched a policy `docker-manifest-hash` pin — the policy's explicit
 authorization of the complete artifact. A launch that can satisfy neither
 refuses instead of executing image-supplied "enforcement".
+
+An operator-selected override (`--runner-binary` or `MCP_SECURE_RUNNER_PATH`)
+carries no installation-path provenance — the path is caller-chosen by
+construction — so it is admitted only under a matching
+`MCP_WRIT_RUNNER_SHA256` pin, and there is no downgrade variable that waives
+this. Compute the pin over the exact bytes being shipped and export it for
+the launch:
+
+```bash
+export MCP_WRIT_RUNNER_SHA256="sha256:$(shasum -a 256 /path/to/mcp-secure-runner | cut -d' ' -f1)"
+# Linux: sha256sum in place of shasum -a 256
+```
+
+A malformed or mismatched pin fails closed rather than falling back to path
+provenance. The auto-resolved `runners/` drop next to the mcp-writ binary
+needs no pin: its provenance is the packaged installation itself, verified
+through the trusted-path walk.
 
 `--report` additionally requires a runner with the `guest-report-1` capability
 (scanned from the mounted host binary, or — for a digest-authorized image —
@@ -1193,6 +1374,14 @@ the name-layer enforcement, so a `host=` allow list that `run` would
 refuse on Windows still loads for `dns-gate` on that host. Whichever
 component actually launches the workload re-validates under the real
 execution target.
+
+**Policy provenance:** although the gate spawns no workload, the policy is
+still its enforcement authority. After server binding and before the
+listener starts, the host requires either the reviewed `.policy.document_hash`
+in `MCP_WRIT_POLICY_APPROVAL_SHA256` or an operator-controlled
+root/administrator policy store as described in the [security
+model](#2-security-model). A malformed or mismatched digest fails closed;
+the legacy downgrade is only `MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1`.
 
 **What the gate does per query:**
 
@@ -1944,7 +2133,28 @@ mcp-writ check --policy policy.kdl --server svc-b
 
 # Keep stdout clean for piping: write the JSON result to a file
 mcp-writ check --policy policy.kdl --report check-report.json
+
+# Explicitly permit args_schema @file references outside the root policy directory
+mcp-writ check --policy policy.kdl --allow-external-schema
 ```
+
+By default `check` confines `args_schema="@file"` reads to the root
+policy document's directory: the reference must be relative, must not
+use `..`, and its canonical target must remain inside that directory
+(including when the reference comes from an `include`d file or a
+`when` block). This keeps inspection of an untrusted policy tree from
+becoming a confused-deputy read of unrelated host files.
+`--allow-external-schema` is the deliberate opt-in for a controlled
+deployment that shares schema files elsewhere. The confinement binds
+the spelled path, not the object behind it: a hard link planted inside
+the policy tree can name an object that also spells outside it, so
+bytes originating outside the reviewed tree can be read through an
+in-tree spelling. Integrity is not at stake — schema bytes are inlined
+at load, `policy resolve` prints them verbatim in its canonical output,
+and the effective-policy hash authenticates exactly the content that
+was read — but when the policy tree is writable by anything besides
+the operator, review the *emitted* schema text rather than assuming it
+originated inside the tree.
 
 **What gets re-verified:** every `binary-hash`, `entrypoint-hash`,
 `lockfile-hash`, `docker-manifest-hash`, and `tools-list-hash` pin in
@@ -2033,8 +2243,9 @@ stdout is always safe to consume as the JSON result.
 
 **Version-3 migration preview.** When the bound policy declares
 `version < 3`, `check` replays the same documents under the v3
-composition rules — the same computation `policy resolve
---version-diff` performs — and reports the outcome as `migration`:
+composition rules — the `policy resolve --version-diff` computation,
+but validated against the host's native enforcement target rather than
+stopping at the document level — and reports the outcome as `migration`:
 `{declared_version, candidate_version: 3, status, fields[], reason}`.
 `status` is `unchanged` (no effective field moves — declaring
 `version=3` changes nothing), `fields_differ` (`fields[]` lists each
@@ -2046,8 +2257,13 @@ or the exit code. The preview re-reads and re-loads the documents —
 a file that changes between the two reads can produce a stale diff —
 and its member names differ from `--version-diff`'s JSON (`migration`
 uses `candidate_version`/`status`/`reason`; `version_diff` uses
-`simulated_version`/`simulated_error`) although both render the same
-computation. Migrating is optional — inspect the diff with
+`simulated_version`/`simulated_error`). The validation depth differs
+too: the preview answers whether *this* host's enforcement target can
+compose the document under the candidate rules, so a composition only
+target-aware validation rejects — a unioned inherited deny landing
+beneath an inherited allow — reports `simulation_failed` here while
+the target-independent `--version-diff` still renders it as a field
+diff. Migrating is optional — inspect the diff with
 `policy resolve --version-diff`, then rewrite the file to `policy
 version=3` when the composed result suits you.
 
@@ -2066,11 +2282,17 @@ then keeps the load path enforcing what the review completed.
 
 ### 4.16 `policy` — Composed-Policy Inspection
 
-`policy resolve` loads a KDL policy exactly the way a launch does —
+`policy resolve` composes a KDL policy exactly the way a launch does —
 `extends`, `include`, and matching `when` blocks resolved — and prints
 the effective document plus the provenance the composition recorded:
 which file wrote each field, and whether the write `set`, `union`ed,
-`replace`d, or `prune`d what an earlier file declared.
+`replace`d, or `prune`d what an earlier file declared. Validation stops
+at the document level rather than the host's native enforcement surface:
+the inspector must stay usable for a policy whose rules only another
+target expresses (a Linux-guest export's per-destination egress, or the
+name rules `dns-gate` itself enforces on a Windows host), and every
+enforcement consumer re-validates for its real workload target at
+launch, export, or listener startup.
 
 **Usage:**
 
@@ -2087,7 +2309,16 @@ mcp-writ policy resolve --policy policy.kdl --server svc-b
 
 # Show which effective fields move between v2 and v3 composition rules
 mcp-writ policy resolve --policy policy.kdl --version-diff
+
+# Explicitly permit args_schema @file references outside the root policy directory
+mcp-writ policy resolve --policy policy.kdl --allow-external-schema
 ```
+
+Like `check`, `policy resolve` confines `args_schema="@file"` reads to
+the root policy document's directory unless `--allow-external-schema`
+is present. Relative references still resolve beside the file that
+writes them, but absolute spellings, `..`, and canonical targets outside
+the root directory are refused in the default inspection mode.
 
 `--format kdl` (the default) writes only the composed document to
 stdout — the same serialization `to_kdl` produces — so the output can
@@ -2095,14 +2326,29 @@ be diffed, committed, or re-loaded. The provenance log, the load's
 warnings (inherited entries a later file replaced, schema-laxity
 notes, weakened postures), and any unresolved `// REVIEW` markers go
 to stderr. `--format json` emits one
-object: `schema_version` (`"1"`), `status`, `policy` (`version`,
-`hash` — `null` when the canonical hash could not be computed), `kdl`
+object with `schema_version` (`"1"`), `status`, `policy` (including
+`version`, `hash` and `document_hash`), `kdl`
 (the composed document), `provenance[]` (`field`,
 `file`, `line`, `op`, `items`, `replaced[]` — per contributing file,
 how many entries the write dropped), `review_markers[]` (`{file,
 line, text}` — the unresolved `// REVIEW` markers the load found), and
 `warnings[]` (`{kind, file,
-line, message}`).
+line, message}`). Review the snapshot with the same server selection and
+environment as the intended operation. Set `MCP_WRIT_POLICY_APPROVAL_SHA256`
+from that saved snapshot.
+
+- For native launch use `.policy.hash`. Check `.policy.trusted_root` and
+  compare `declared` with `resolved` in each `.policy.filesystem[]` entry.
+  Inspect `identity` and `exists` for the fixed prefix. When `exists` is
+  false, `identity` identifies the nearest existing ancestor. A filesystem
+  resolution failure sets `.policy.hash` to `null` and reports
+  `.policy.approval_error`.
+- For `dns-gate` and host-side guest export use `.policy.document_hash`.
+  It authenticates the composed document independently of the host's
+  filesystem. The consuming backend checks what its target can enforce.
+
+Both digests are `null` if the exported document fails to reproduce the
+enforcement contract. The audit log keeps its existing policy hash.
 
 `--version-diff` (a `policy version=3` migration aid) resolves the
 same documents a second time under the other composition-rules
@@ -2146,7 +2392,7 @@ Policy files are written in [KDL](https://kdl.dev/). MCP Writ validates the poli
 | `defaults.filesystem` `secret-overlay` | bool | No | `#true` | Reserved secret paths stay denied even when an allow glob matches. `#false` opts out. Allow globs cannot override the reserved set. TOCTOU (swap between the Auditor check and the child's `open`) is Warden's job |
 | `defaults.syscalls` | `allow` names | No | empty | seccomp allowlist |
 | `defaults.environment` | `allow` names, `inherit-parent` | No | absent = restricted | Child-process environment policy. By default — including when the node is absent — the server gets `PATH`, the Windows system vars, TMPDIR/TMP/TEMP overridden to the private temp dir only when the spawn path assigns one (macOS sandboxed, self-test, discovery; AppContainer remaps to `AC\Temp`), and each `allow`ed name copied from the parent — a listed name absent on the parent stays unset (diagnosed by name — never value — on the `launch.env` control/observation, the `server.connected` `env_missing=`/`env_path_missing=` tokens, and stderr warnings; a single-absolute-path value that does not exist lands on `env_path_missing=`); every other variable is dropped. `inherit-parent #true` restores full ambient inheritance as an explicit downgrade opt-in (recorded on `server.connected` and the launch report; secrets reachable in the parent's environment reach the workload). `allow` and `inherit-parent` are mutually exclusive. Applied by the Warden at spawn on Linux/macOS/Windows, including `--dry-run` and `MCP_WRIT_SKIP_SANDBOX` runs. `environment` under a tool/profile/server-defaults/server is rejected at load. Names must be non-empty and contain no `=` or NUL; lookup is case-insensitive on Windows, exact elsewhere. Under `--windows-mechanism psec` a non-empty `allow` list and `inherit-parent #true` are both refused at load (PSEC manages the child environment itself — see Platform notes) |
-| `defaults.network` | `allow` / `deny` `host=` | No | empty | Outbound host check at the Auditor. Accepted `host` values are a hostname, `*`, `*.example.com`, IPv4, or IPv6 (`::1` or `[::1]`). A URL or `host:port` value **is accepted** and folded to that hostname by `normalize_policy_host` before comparison (scheme and port are not enforced separately). Linux Landlock ABI 4 TCP port controls do not cover hostnames or UDP. **Windows:** AppContainer cannot enforce a per-host allowlist — a nonempty `allow` list together with `deny host="*"` (`deny_all_others=true`) is rejected at load, so use an empty allow list (OS deny-all) or unrestricted outbound (`allow host="*"`) and keep destination checks on `tool.network` / Auditor. Under `--windows-mechanism psec` the combination loads when every `allow` entry is a bare IPv4 literal (real egress rules); hostnames, IPv6, and `host:port` forms refuse. `allow`/`deny` also take `cidr="ADDR/PREFIX"` (IPv4/IPv6): an IP-layer rule distinct from the `host=` name layer — canonicalized by masking host bits, matched against literal-IP destinations, and under `psec` only IPv4 `/32` entries are expressible. An IP literal in `host=` still projects onto the IP layer as a `/32`/`/128` rule. `host=` entries are also the name policy of the [`dns-gate` resolver](#49-dns-gate--policy-evaluating-dns-resolver) for workloads whose resolver is pointed at it. On Linux the opt-in [`unotify-run` PoC](#410-unotify-run--seccomp-user-notification-ip-layer-poc) enforces the IP-layer projection — `cidr=` rules, IP-literal `host=` rules, and live `dns-gate` grants — on `connect(2)`; the privileged opt-in [`ebpf-run` route](#412-ebpf-run--cgroup-ebpf-socket-addr-hooks-privileged-opt-in) enforces the same projection in-kernel. Schema v2 adds `allow unix=`: an AF_UNIX opt-in for the restricted Linux native route — `"*"` opens the whole family, an absolute socket path reopens connection-oriented unix sockets scoped by Landlock `ResolveUnix` (ABI v9, kernel 7.1; the launch refuses on older kernels rather than silently opening the family). `unix=` is allow-only, takes no `proto=`/`port=`, and is rejected at load on non-Linux targets and at selection on the namespaced route, which cannot express it |
+| `defaults.network` | `allow` / `deny` `host=` | No | empty | Outbound host check at the Auditor. Accepted `host` values are a hostname, `*`, `*.example.com`, IPv4, or IPv6 (`::1` or `[::1]`). A URL or `host:port` value **is accepted** and folded to that hostname by `normalize_policy_host` before comparison (scheme and port are not enforced separately). Linux Landlock ABI 4 TCP port controls do not cover hostnames or UDP. **Windows:** AppContainer cannot enforce a per-host allowlist — a nonempty `allow` list together with `deny host="*"` (`deny_all_others=true`) is rejected at load, so use an empty allow list (OS deny-all) or unrestricted outbound (`allow host="*"`) and keep destination checks on `tool.network` / Auditor. Under `--windows-mechanism psec` the combination loads when every `allow` entry is a bare IPv4 literal (real egress rules); hostnames, IPv6, and `host:port` forms refuse. `allow`/`deny` also take `cidr="ADDR/PREFIX"` (IPv4/IPv6): an IP-layer rule distinct from the `host=` name layer — canonicalized by masking host bits, matched against literal-IP destinations, and under `psec` only IPv4 `/32` entries are expressible. An IP literal in `host=` still projects onto the IP layer as a `/32`/`/128` rule. `host=` entries are also the name policy of the [`dns-gate` resolver](#49-dns-gate--policy-evaluating-dns-resolver) for workloads whose resolver is pointed at it. On Linux the opt-in [`unotify-run` PoC](#410-unotify-run--seccomp-user-notification-ip-layer-poc) enforces the IP-layer projection — `cidr=` rules, IP-literal `host=` rules, and live `dns-gate` grants — on `connect(2)`; the privileged opt-in [`ebpf-run` route](#412-ebpf-run--cgroup-ebpf-socket-addr-hooks-privileged-opt-in) enforces the same projection in-kernel. Schema v2 adds `allow unix=`: an AF_UNIX opt-in for the restricted Linux native route — `"*"` opens the whole family, an absolute socket path reopens connection-oriented unix sockets scoped by Landlock `ResolveUnix` to the exact socket inode present at launch (ABI v9, kernel 7.1; the launch refuses on older kernels rather than silently opening the family). The pin constrains server sockets created outside the sandboxed Landlock domain; server sockets created in the same or a more deeply nested domain remain reachable without that path check. `unix=` is allow-only, takes no `proto=`/`port=`, and is rejected at load on non-Linux targets and at selection on the namespaced route, which cannot express it |
 | `server` / `tool` | nodes | No | no tools | Tools not listed are denied (default-deny) |
 | `tool` `deny` | bool | No | `false` | `deny=#true` blocks the tool |
 | `tool` `args_schema` | string | No | — | JSON Schema for `params.arguments` only; an omitted `arguments` validates as `{}`. Supported subset: `type` (string or array of names), `properties`, `required`, `additionalProperties`, `items`, `enum`, `const`, `minimum`/`maximum`, `exclusiveMinimum`/`exclusiveMaximum`, `multipleOf`, `minLength`/`maxLength`, `pattern`, `minItems`/`maxItems`, `uniqueItems`, `anyOf`/`oneOf`/`allOf`, and same-document `$ref` (`#`, `#/…`) resolved via `$defs`/`definitions` (external references rejected; depth and combinator evaluation are bounded). `format`, `description`, `title`, `default`, `examples`, `$schema`, `$id`, `$comment` are accepted as annotations — `format` is not asserted (the draft-2020-12 default). Anything else fails closed: under `version=2` the load-time scan rejects the policy naming the tool and keyword; `version=1` loads with a warning and still fails per call |
@@ -2212,7 +2458,7 @@ Warden on Windows uses an AppContainer, not Landlock/seccomp. The default is a r
 | Outbound network (OS) | Coarse capability SIDs only (`internetClient`, `internetClientServer`, `privateNetworkClientServer`). There is **no** per-host or per-port filter at the AppContainer layer. |
 | `defaults.network` allowlist + `deny host="*"` | **Rejected at policy load** under `appcontainer`. Choose OS deny-all (empty `allow` list) or OS unrestricted (`allow host="*"` / `deny_all_others=false`). Under `psec` the combination is expressible for bare IPv4 destinations only — other entry forms refuse; see below. |
 | Per-tool `network` | Auditor-only on every platform, including Windows. It inspects `tools/call` arguments; it does not mediate raw sockets. |
-| Filesystem paths | Comparison is **case-insensitive**. POSIX-style roots such as `/workspace` stay POSIX and are **not** rewritten to the current drive (`D:/workspace`). Per-tool `filesystem` is an Auditor check; AppContainer ACLs use the **global** filesystem lists. |
+| Filesystem paths | Comparison is **case-insensitive**. Ordinary Win32 spellings also fold the trailing dot/space run of a final component (`f...` and `f ` both name `f`), fold a single terminal dot in an intermediate component (`work.` names `work`; intermediate trailing spaces and multi-dot suffixes remain literal object names), and fold existing 8.3 short-name aliases to the on-disk long component for overlap/trusted-path decisions; verbatim `\\?\` components stay literal because Windows treats those spellings as distinct objects, and an alias that cannot be resolved fails closed. POSIX-style roots such as `/workspace` stay POSIX and are **not** rewritten to the current drive (`D:/workspace`). Per-tool `filesystem` is an Auditor check; AppContainer ACLs use the **global** filesystem lists. |
 | Process lifetime | The child is assigned to a Job Object with `KILL_ON_JOB_CLOSE`, so closing the job handle terminates every process in it — descendants included. That flag does not *prevent* descendant creation, and the spawn does not set `PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY`/`PROCESS_CREATION_CHILD_PROCESS_RESTRICTED`; a child of an AppContainer process normally inherits the container token. Under the observed launch conditions — an inherited working directory outside the container's grants, no console, and handle inheritance restricted to the stdio pipes — the workload's attempts to spawn a child were denied. Treat that denial as a property of this launch configuration, not a guaranteed restriction. |
 | Handle inheritance | Only the stdio pipe handles are inherited (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`). |
 | DACL grants | Access granted to the AppContainer SID is restored when the sandbox is dropped. A failed grant (for example an unmodifiable system path) logs a warning and continues — it never widens access, but it does not guarantee denial either: effective access follows the object's existing ACL, and a pre-existing ALL_APPLICATION_PACKAGES ACE can still allow the container to reach the path. The failed grant is recorded `Failed` in the launch report. |
@@ -2223,7 +2469,7 @@ Loopback exemption still follows HTTP transport configuration; stdio remains the
 **PSEC (`--windows-mechanism psec`, opt-in).** ProcessSecurityEnvironment replaces the AppContainer machinery with a FlatBuffers v1.0 spec (`PSEC` identifier) passed to `CreateProcessW` via `PROC_THREAD_ATTRIBUTE_SECURITY_ENVIRONMENT`. Before anything is built, the launch gates on the machine architecture (`GetNativeSystemInfo`'s native processor architecture — the *machine's* arch, so an x64 binary under ARM64 emulation still reads ARM64) and refuses anything but x86-64, then probes `processmodel.dll` out of System32 (`LOAD_LIBRARY_SEARCH_SYSTEM32`), resolves the export set, and requires `QueryProcessSecurityEnvironmentSupport` plus `IsProcessSecurityEnvironmentVersionSupported` to accept schema 1.x — a host that fails any leg refuses the launch. The spec carries `fs_read_write`/`fs_read_only`/`fs_deny` path lists and an egress policy with an explicit default-deny and IPv4-destination allow rules; the Job Object, stdio piping, identity/hash verification, Auditor relay, and audit trail are unchanged, and the report records `target.native_windows_mechanism: "psec"`. Measured constraints that narrow the expressible policy surface — every one refuses at policy load or at the PSEC policy-check stage, never falls back:
 
 - **Environment is mechanism-managed.** A PSEC child does not inherit the parent environment, and `CreateProcessW` rejects a caller-supplied `lpEnvironment` (error 203). `defaults.environment` `allow` entries, `inherit-parent #true`, and `tmpdir` overrides are refused; a bare `environment` restriction node holds by construction (the child sees only the mechanism-managed set).
-- **Filesystem entries must be absolute paths** — globs and relative/drive-relative forms refuse. The same ro/rw/deny semantics apply, encoded in the spec instead of DACL writes.
+- **Filesystem entries must be absolute paths** — globs and relative/drive-relative forms refuse. The same ro/rw/deny semantics apply, encoded in the spec instead of DACL writes. The launch image itself is added as an exact read-only file; validated statically imported app-local PE DLLs, including transitive PE export-forwarder targets, are added the same way and pinned/rechecked before environment creation. KnownDLL, API-set, and already-resident bootstrap module names are never treated as app-local copies. The image's parent directory is never implicitly granted. Plugins, delay-loaded libraries, and data files need explicit policy grants.
 - **Outbound `allow` entries must be bare IPv4 literals.** Ports, hostnames, and IPv6 refuse; a `host:port` or protocol-qualified rule refuses as written rather than widening to the bare host; unrestricted egress (`allow host="*"` without `deny host="*"`), inbound/listen requirements, and HTTP transports refuse. Each encoded destination rule carries a TCP-only port rule (ports 1-65535) — an endpoint without a `ports` clause is transport-blind and would widen the TCP-only grant to UDP. Unlike the AppContainer `skipped` `net_destination` grants, a surviving IPv4 entry is a real OS egress rule — deny coverage is enforcement, not RPC-only.
 - **Name-based (FQDN) destinations have no native route at all.** PSEC carries no name rules, and there is no loopback exemption — a loopback DNS gate or CONNECT proxy is unreachable from the PSEC child (loopback TCP stays unreachable even when egress allows it, the same limitation the AC path shows, with no CheckNetIsolation equivalent to exempt it). A workload whose policy needs hostname rules must put a network broker *in front of* the sandbox or run on a guest network (`--isolation windows-sandbox`, `--engine wslc`) where a gate can be interposed — and those are exactly the routes the refusal message names.
 
@@ -2334,7 +2580,7 @@ never `verified`.
 |---|---|---|---|
 | Filesystem | **OS-enforced** (Landlock default-deny). Global `defaults.filesystem` **plus** the `filesystem` of every *allowed* tool merge into one process-wide ruleset — grants are not scoped per tool call. `mode="read"` maps to Landlock read rights including `Execute`; `mode="write"` adds write rights including `Truncate` (enforced on kernel ≥ 6.2). Trailing globs reduce to a real directory; mid-path globs such as `/home/*/.ssh` and missing paths → **warning**, the rule is skipped (default-deny still applies). A `deny` beneath an allowed parent → **rejected** at load on every OS (Landlock re-checks it at spawn). An `allow` rooted on a filesystem Landlock cannot mediate — pseudo-filesystems without persistent kernel inode identity, observed on 9p/v9fs mounts such as WSL2's `drvfs` — → **refused** at launch (the ruleset would report enforced yet never match the granted object); place the workload on a local filesystem. | **OS-enforced** (SBPL `subpath` rules) for the **global** lists only. Per-tool `filesystem` → **Auditor-checked**. `mode="exec"` adds `file-map-executable`, the grant dyld needs to map a non-system dylib. Independently of policy, every launch derives the workload's own code roots — an installed runtime's prefix (Homebrew/MacPorts/Nix/CLT tree or toolchain dir), the transitive Mach-O dylib closure (`@rpath`/`@loader_path`/`@executable_path` resolved), and an interpreted payload's project dir — and grants them read+map-executable, so a Homebrew/CLT interpreter or vendored native addon starts without any `mode="exec"` entry. A writable+executable overlap → **rejected** at load. | **OS-enforced** — under `appcontainer`, DACL grants to the AppContainer SID for global paths that exist at spawn; missing paths are skipped silently. Under `psec`, the same lists are encoded into the security-environment spec instead of DACL writes — entries must be literal absolute paths (globs and relative forms refuse at the policy-check stage) and missing paths are skipped. Per-tool `filesystem` → **Auditor-checked** under either mechanism. Matching is case-insensitive. |
 | Network (outbound) | **OS-enforced** per TCP *port* only: a bare numeric entry (`allow host="443"`) becomes a Landlock `ConnectTcp` rule for that port to **any** destination (kernel ≥ 6.7). Hostnames, URLs, and `host:port` entries → **warning**, skipped — they remain **Auditor-checked** host rules. `inbound allow` → **not applied** (TCP bind is never granted). | Deny-all mode: **OS-enforced** loopback TCP ports only; remote hostname → **rejected** at spawn; bare `localhost` without a port produces no OS rule. Unrestricted mode → blanket allow (+ `network-bind` if `inbound allow=#true`). | `appcontainer`: **OS-enforced** as deny-all (no capabilities) or unrestricted (`internetClient` + `privateNetworkClientServer`, plus `internetClientServer` when `inbound allow=#true`); deny-all plus a nonempty `allow` list → **rejected** at load; no per-destination OS control — host checks stay **Auditor-checked**. `psec`: **OS-enforced** egress is explicit default-deny plus per-destination allow rules — `allow` entries must be bare IPv4 literals; hostnames, IPv6, `host:port` forms, unrestricted egress, `inbound allow`, and HTTP transports → **rejected** at load / policy-check; no loopback exemption exists. |
-| Syscall | **OS-enforced**: seccomp-BPF allowlist from `defaults.syscalls`, applied in the child after `no_new_privs`. An allowlist without a usable `execve` (`execveat` is a different syscall and cannot carry the spawn) → **rejected** at spawn unless `sandbox allow_degraded=#true`. Per-tool `syscalls` → **rejected** at load on every platform. `socket` under `deny_all_others` is family-pinned to `AF_INET`/`AF_INET6` `SOCK_STREAM` — AF_UNIX, AF_VSOCK, AF_PACKET and datagram types fail closed; `socketpair(AF_UNIX, SOCK_DGRAM)` is refused on the namespaced route and under native deny-all (the native open posture leaves both calls unpinned); the schema-v2 `allow unix=` opt-in reopens AF_UNIX (`"*"` whole-family, an absolute path as connection-oriented sockets Landlock-scoped on ABI v9). | `defaults.syscalls` → **not applied** (no OS equivalent). | `defaults.syscalls` → **not applied** (no OS equivalent). |
+| Syscall | **OS-enforced**: seccomp-BPF allowlist from `defaults.syscalls`, applied in the child after `no_new_privs`. An allowlist without a usable `execve` (`execveat` is a different syscall and cannot carry the spawn) → **rejected** at spawn unless `sandbox allow_degraded=#true`. Per-tool `syscalls` → **rejected** at load on every platform. `socket` under `deny_all_others` is family-pinned to `AF_INET`/`AF_INET6` `SOCK_STREAM` — AF_UNIX, AF_VSOCK, AF_PACKET and datagram types fail closed; `socketpair(AF_UNIX, SOCK_DGRAM)` is refused on the namespaced route and under native deny-all (the native open posture leaves both calls unpinned); the schema-v2 `allow unix=` opt-in reopens AF_UNIX (`"*"` whole-family, an absolute path as connection-oriented sockets Landlock-scoped to the exact socket inode at launch on ABI v9 for server sockets created outside the sandboxed Landlock domain; server sockets created in the same or a more deeply nested domain are not subject to that path check). | `defaults.syscalls` → **not applied** (no OS equivalent). | `defaults.syscalls` → **not applied** (no OS equivalent). |
 | Environment | **Applied at launch** by the Warden: a `defaults.environment` allowlist restricts the child to `PATH`, temp vars, and the listed names. Applies identically with or without the OS sandbox (including `--dry-run` and `MCP_WRIT_SKIP_SANDBOX`). Per-tool `environment` → **rejected** at load. | Same — applied at launch by the Warden. | Same — applied at launch by the Warden under `appcontainer` (the AppContainer spawn additionally requires `LOCALAPPDATA`, which is always supplied in restricted mode). Under `psec` the child environment is mechanism-managed — a nonempty `allow` list, `inherit-parent #true`, or a `tmpdir` override → **rejected** at load. |
 | Apply failure | Landlock ruleset not fully enforced (kernel older than the requested ABI rights) → **rejected** at spawn unless `sandbox allow_degraded=#true`, which accepts the partially enforced sandbox — the tolerance is on the audit record (`policy.loaded` `allow_degraded=true`, `server.connected` `os.*` state) and in the report's `observations`, never promoted to `verified`. | `sandbox-exec` missing → spawn fails (**rejected**); a profile rejected at startup exits the child within milliseconds — the report records the exit on `os.sandbox` as `unknown` (an early exit cannot be distinguished from a workload that finished quickly), and the launch fails at the MCP handshake. | Under `appcontainer`: profile or capability setup failure → spawn fails (**rejected**). Individual DACL grant failures → **warning** — the grant is not guaranteed, but effective access still follows the object's existing ACL (a pre-existing ALL_APPLICATION_PACKAGES ACE may keep it reachable); the failure is recorded `Failed` in the report. Under `psec`: capability-probe, policy-translation, or environment-creation failure → launch refuses (**rejected**) at the named stage; there are no per-path best-effort grants. |
 | Non-isolated execution | `--dry-run` → **warning**, child runs unsandboxed and `tools/call` violations are forwarded (logged as `observed`, not blocked). `MCP_WRIT_SKIP_SANDBOX=1` → **warning**, child runs unsandboxed (side effects are possible), but Auditor `tools/call` checks still **block** violations (`denied`). Any OS other than Linux/macOS/Windows → **warning** ("sandbox not available on this platform"), child runs unconstrained. | Same — dry-run and the skip env bypass `sandbox-exec`. | Same — dry-run and the skip env bypass the sandbox under either mechanism. |
@@ -2919,7 +3165,12 @@ lifecycle records:
   `env_path_missing=<names>` under an `allow`-list environment
   restriction — comma-separated names (percent-encoded, values never
   recorded) of listed variables the parent environment lacked or whose
-  single-absolute-path value did not exist — plus `session_id`.
+  single-absolute-path value did not exist —
+  `allow_replaceable_paths=true` when the replaceable-ancestry opt-out
+  was armed, `policy_authority=digest|store|downgrade` naming the
+  provenance branch that admitted the policy (host `run` records only —
+  absent for the embedded default policy, which needs no provenance,
+  and never emitted by the in-guest runner) — plus `session_id`.
   Tokens come from the same `observations` the `--report` carries;
   `unknown` states are not listed (they record an observation limit,
   not an accepted weakening). Token-free therefore means only *no
@@ -3271,10 +3522,48 @@ Sandbox relay are opened once without following links, checked (format,
 architecture, markers) on those same bytes, and staged from that buffer — a
 source swapped after validation cannot reach the build context, bind mount, or
 sandbox share, and the staged copy's SHA-256 is re-verified before launch.
+Recursive tree staging (the `containerize` source copy and directory copies
+into a build context) applies the same handle-bound containment to every
+file, and additionally accounts hard links: a multiply-linked file copies
+only when every name its object carries resolves inside the staged tree —
+a hard link planted to a file outside the tree fails the staging outright,
+since the pathname containment proof alone cannot see that the opened
+object shares its bytes with an out-of-tree name. Skipped names (dotfiles,
+`.env`, `node_modules`, `target`, …) never count as in-tree aliases either,
+so a hard link cannot launder filtered content into the copy under a
+visible name; replace such a file with a fresh regular copy if its content
+legitimately belongs in the tree. Single-file artifact copies are not
+alias-checked: their bytes are validated and digest-pinned downstream, so
+where they were read from does not cross a trust boundary.
 `MCP_WRIT_RUNNER_SHA256` (all runner paths) plus `MCP_WRIT_WSB_RUNNER_SHA256`
 and `MCP_WRIT_WSB_RELAY_SHA256` (Windows Sandbox artifacts) optionally pin an
 approved release digest; a set pin that does not match fails closed — the
 embedded version/capability markers prove compatibility, not provenance.
+
+The container/VM share handoff carries the same binding forward. The exported
+policy and staged runner/CRT inputs carry object-identity plus SHA-256 pins;
+input directory mounts (used where a Windows container engine cannot bind a
+single file) additionally carry the exact staged immediate-file manifest, so
+an added, removed, replaced, or rewritten runner/CRT/policy file refuses the
+launch. The guest-report handoff and operator-selected log directory pin the
+directory object itself while leaving their contents writable. Backends
+re-verify before the share spelling reaches the substrate and again around
+unit creation. On Linux an inotify watch covers the spelled path components
+and pinned input files through mount resolution, catching repoint-and-restore
+and rewrites made through the watched spelling inside that window.
+Non-Linux hosts have no equivalent continuous watch in this implementation;
+only the discrete pre/post checks remain. Even on Linux the engine APIs
+mount live host objects rather than byte snapshots: a concurrent same-uid
+host process can still rewrite an input after the final mount-resolution
+check, or through a hardlink or other path outside the watched spelling.
+That host-compromise shape is outside the containment model — the pins
+narrow and detect the launch window, but they are not a control against an
+already-compromised host user context.
+This is deliberately different from the native Unix entrypoint rule: a
+native workload is itself a same-uid host process, whereas a container/VM
+workload is not one while the isolation boundary holds.
+The read-only guest mount is what prevents the sandboxed workload itself
+from altering those input shares through the mount.
 
 
 ### How `mcp-secure-runner` Works (PID 1)
@@ -3517,9 +3806,10 @@ Where use-time enforcement exists, the gap closes:
   resolves its module and imports relative to that path, which a
   snapshot spelling cannot carry — behind the same-object + stamp
   re-check immediately before spawn (with the Windows share-mode pin
-  held for the session, and the namespaced route's init mounting a
-  re-verified copy of the pinned bytes over the path so a later
-  host-side swap or rewrite cannot reach the interpreter's open);
+  held for the session; the namespaced route's init may mount a
+  re-verified copy over the path as defense in depth, but host-side
+  renames move the dentry a bind mount follows, so the root-controlled
+  path proof remains the trust contract);
   `server.connected` records the method
   split as `exe_exec=fd|staged|path` / `entrypoint_exec=path`. The
   residual is
@@ -3588,26 +3878,50 @@ regenerate when the package or interpreter is updated —
 [`check`](#415-check--policy-drift-re-verification) re-verifies the same
 pins in CI.
 
-On native Unix the pinned script launches through its real path, so the
-launch is gated on that path being a trusted source
-(`fspriv::require_trusted_source_file`): the script must be a regular
-file owned by root or the effective user with no group/other write, and
-every ancestor directory — on both the spelled and the canonical path —
-must refuse replacement or write by a lower-trust principal (no foreign
-owner, no non-sticky group/world-writable directory). A launch that
-cannot prove this fails closed: a foreign-owned file or ancestor, or a
-group/world-writable directory without the sticky bit (a group-shared
-checkout, a world-writable install), is refused outright. A location
-the current user owns and can write qualifies on the same contract —
-a script under user- or root-controlled ancestors, including a sticky
-shared one such as `/tmp`, needs no opt-out —
-`MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1` is the explicit, audited opt-out
-for intentionally shared trees. The namespaced
-route is the one exception: init bind-mounts the re-verified bytes over
-the path inside the namespace, so the interpreter opens an object the
-host side can no longer swap. On Windows the share-mode pin held for the
-session plays the same role — the pinned files cannot be modified,
-renamed, or replaced while the server runs.
+On Unix the pinned script launches through its real path, so the launch
+must prove that no admitted workload can replace that path. User ownership
+is not sufficient: admitted workloads normally run under the launcher's uid,
+which puts every user-owned file inside their control domain. The script
+must be a regular file whose leaf and every component of both the spelled
+and canonical replacement chains is root-controlled, and the workload itself
+must not run as uid 0 — a root workload could replace even root-owned files.
+On Linux and macOS, a FUSE-hosted leaf or chain component does not satisfy
+that proof
+because the userspace filesystem server authors the ownership, identity, and
+bytes being trusted. A launch that cannot prove this fails closed. Keep
+Unix-pinned scripts in a root-controlled store; `MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1` is the explicit,
+audited opt-out for intentionally shared trees. This requirement is the same
+on every Unix route, including the Linux namespaced route: init bind-mounts
+the re-verified bytes over the path inside the namespace as defense in
+depth, but host-side renames can move the dentry that bind mount follows,
+so the mount is not the immutability proof. On Windows the share-mode pin
+held for the session plays the stronger role — the pinned files cannot be
+modified, renamed, or replaced while the server runs.
+
+**What this means in practice: most real-world script entrypoints cannot
+be pinned on a native Unix launch.** A server installed with `npm`/`pip`
+/`uv` into a user-owned tree (`~/project/node_modules`, `~/.npm`,
+`~/.local`) is by definition replaceable by anything running as that
+user — including a previously sandboxed workload — so an `entrypoint-hash`
+on it fails closed at launch. The honest options, in order of preference:
+
+1. **Run the workload in a container/VM** (`run-image`, `containerize`):
+   the guest mount namespace, not host file ownership, becomes the
+   immutability boundary, and pinning works regardless of who owns the
+   host-side project tree.
+2. **Install the entrypoint into a root-controlled store** (e.g.
+   `/opt/mcp/…` root-owned, non-group/world-writable ancestry) when the
+   deployment genuinely has an operator-controlled install step.
+3. **Arm `MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1`** — the audited downgrade —
+   accepting that a same-uid process can then swap the script between
+   verification and exec. Pinning under the downgrade still detects
+   honest drift (a rebuilt package, an edited file) and is recorded in
+   the audit log, but it is **not** a boundary against a malicious
+   process already running as the same user — treating it as one
+   silently re-creates the exposure the root-control requirement exists
+   to close. Pinning the interpreter alone (`binary-hash` on a
+   root-owned `node`/`python`) is unaffected either way, because the
+   executable itself is snapshot-exec'd rather than re-opened by path.
 
 What stays unpinned either way: modules the interpreter loads at run time
 (imports, `--require`/`--import` payloads, plugins, downloads) and the
@@ -3810,10 +4124,15 @@ controls disclose which pieces actually applied.
   condition. Under an *open* posture `socket()` is unrestricted and the
   only mediation left is the Landlock scope check for abstract sockets
   (ABI v6+). `allow unix="<path>"` reopens connection-oriented unix
-  sockets scoped by `AccessFs::ResolveUnix` (ABI v9, kernel 7.1) — on
-  an older kernel the rule refuses at selection rather than silently
-  opening the family; `allow unix="*"` opens the whole family unscoped
-  and is expressible on every kernel.
+  sockets scoped by `AccessFs::ResolveUnix` (ABI v9, kernel 7.1): for
+  server sockets created outside the sandboxed Landlock domain, the rule
+  pins the socket inode present at launch, so sibling and descendant
+  sockets — and a replacement later created at the same path — stay
+  denied. Server sockets created in the same or a more deeply nested
+  domain remain reachable without that path check — Landlock does not
+  isolate intra-domain IPC. On an older kernel the rule refuses at
+  selection rather than silently opening the family; `allow unix="*"` opens
+  the whole family unscoped and is expressible on every kernel.
 - **Signals.** `Scope::Signal` confines `kill`/`tgkill`/
   `pidfd_send_signal` to the sandboxed domain — Landlock ABI v6
   (kernel 6.12) or newer only. Below v6 there is no signal mediation at

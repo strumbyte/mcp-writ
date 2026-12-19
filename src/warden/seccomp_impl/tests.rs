@@ -43,6 +43,69 @@ fn legacy_names_resolve_to_canonical_syscalls() {
     assert!(syscall_numbers("accept").contains(&libc::SYS_accept4));
 }
 
+fn wait_filtered_child(pid: libc::pid_t) -> Option<i32> {
+    let mut status = 0i32;
+    for _ in 0..50 {
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let r = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        if r == pid {
+            return libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+        libc::waitpid(pid, &mut status, 0);
+    }
+    None
+}
+
+#[test]
+fn explicit_umask_allow_is_effective_in_the_installed_filter() {
+    assert_eq!(syscall_numbers("umask"), vec![libc::SYS_umask]);
+    let mut policy = Policy::default();
+    policy.syscalls.allowed = vec!["umask".to_string()];
+    let rules = collect_syscall_rules(&policy, &policy.syscalls.allowed, false).unwrap();
+    assert!(
+        rules
+            .get(&libc::SYS_umask)
+            .is_some_and(|rules| rules.is_empty()),
+        "umask must compile to an unconditional allow rule"
+    );
+
+    for (allow_umask, expected) in [(true, 0), (false, 92)] {
+        let mut policy = Policy::default();
+        policy.syscalls.allowed = ["exit", "exit_group"]
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+        if allow_umask {
+            policy.syscalls.allowed.push("umask".to_string());
+        }
+        let program = compile_seccomp(&policy).unwrap();
+
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
+        if pid == 0 {
+            if set_no_new_privs().is_err() || apply_seccomp_program(&program).is_err() {
+                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+                unsafe { libc::_exit(90) };
+            }
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            let rc = unsafe { libc::syscall(libc::SYS_umask, 0o777 as libc::c_long) };
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            unsafe { libc::_exit(if rc >= 0 { 0 } else { 92 }) };
+        }
+        assert_eq!(
+            wait_filtered_child(pid),
+            Some(expected),
+            "umask allow={allow_umask} must produce exit {expected}"
+        );
+    }
+}
+
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn aarch64_has_no_legacy_nr_but_aliases_cover_them() {

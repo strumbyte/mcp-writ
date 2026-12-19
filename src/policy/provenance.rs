@@ -75,6 +75,18 @@ pub struct ProvRecord {
     pub dropped: Vec<(PathBuf, String)>,
 }
 
+/// One source document read during a policy load. `spelled` is the
+/// absolute operator spelling with no symlink or `.`/`..` resolution;
+/// `canonical` and `identity` come from the same open handle that
+/// supplied the document bytes.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedSource {
+    pub(crate) spelled: PathBuf,
+    pub(crate) canonical: PathBuf,
+    pub(crate) identity: crate::fspriv::FileIdentity,
+}
+
 /// The provenance log a policy load produced — attached to the loaded
 /// [`Policy`](crate::policy::Policy) so diagnostics issued downstream
 /// (the `execve` spawn requirement, `policy resolve`) can name the
@@ -86,12 +98,19 @@ pub struct PolicyProvenance {
     /// Every file the load read: the policy root, each `extends`/
     /// `include` ancestor, and each `@file` `args_schema` document —
     /// canonicalized, deduplicated, sorted, with each file's spelled
-    /// absolute path kept alongside its canonical target. A workload
+    /// absolute path (links and `.`/`..` left unresolved) kept alongside
+    /// its canonical target. A workload
     /// write grant covering any of these — or a directory whose
     /// symlink the spelled path passes through — can rewrite what a
     /// *later* launch loads, so launchers refuse the overlap before
     /// spawning.
     pub sources: Vec<PathBuf>,
+    /// Load-time filesystem identities by recorded canonical or spelled
+    /// source path. More than one distinct identity for the same path
+    /// means the source was replaced while the composition was being
+    /// read and no single current object can represent every incorporated byte stream.
+    #[doc(hidden)]
+    pub source_identities: std::collections::BTreeMap<PathBuf, Vec<crate::fspriv::FileIdentity>>,
 }
 
 impl PolicyProvenance {
@@ -176,9 +195,10 @@ pub struct DeclOrigin {
 pub(crate) struct Provenance {
     records: Vec<ProvRecord>,
     writers: HashMap<String, Vec<(PathBuf, String)>>,
-    /// Canonicalized source files the load read — the protected set
-    /// launchers check write grants against.
+    /// Canonicalized and spelled source files the load read — the
+    /// protected set launchers check write grants against.
     sources: std::collections::BTreeSet<PathBuf>,
+    source_identities: std::collections::BTreeMap<PathBuf, Vec<crate::fspriv::FileIdentity>>,
 }
 
 impl Provenance {
@@ -186,19 +206,15 @@ impl Provenance {
         self.records.push(record);
     }
 
-    /// `path` contributed content to this load — a policy file or an
-    /// `@file` schema document. Recorded so a launch can refuse when
-    /// the workload's write grants reach it.
-    pub(crate) fn record_source(&mut self, path: PathBuf) {
-        self.sources.insert(path);
-    }
-
-    /// The spelled absolute form of a recorded source — kept next to
-    /// its canonical target so the launch check can also refuse a
-    /// write grant covering a directory whose symlink the spelling
-    /// resolves through.
-    pub(crate) fn record_source_spelling(&mut self, path: PathBuf) {
-        self.sources.insert(path);
+    pub(crate) fn record_loaded_source(&mut self, source: LoadedSource) {
+        self.sources.insert(source.spelled.clone());
+        self.sources.insert(source.canonical.clone());
+        for path in [source.spelled, source.canonical] {
+            let identities = self.source_identities.entry(path).or_default();
+            if !identities.contains(&source.identity) {
+                identities.push(source.identity);
+            }
+        }
     }
 
     /// `file` wrote scalar/flag `field` — no entry tracking (the write
@@ -458,6 +474,7 @@ impl Provenance {
         PolicyProvenance {
             records: self.records,
             sources: self.sources.into_iter().collect(),
+            source_identities: self.source_identities,
         }
     }
 }

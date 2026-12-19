@@ -1724,3 +1724,27 @@ fn test_second_token_sibling_names_reach_the_parser() {
         other => panic!("expected PolicyResolve, got {other:?}"),
     }
 }
+
+#[test]
+fn test_external_schema_opt_in_defaults_off_and_parses() {
+    match parse_from(args("mcp-writ check --policy policy.kdl")) {
+        Ok(CliOutput::Check(a)) => assert!(!a.allow_external_schema),
+        other => panic!("expected Check, got {other:?}"),
+    }
+    match parse_from(args(
+        "mcp-writ check --policy policy.kdl --allow-external-schema",
+    )) {
+        Ok(CliOutput::Check(a)) => assert!(a.allow_external_schema),
+        other => panic!("expected Check, got {other:?}"),
+    }
+    match parse_from(args("mcp-writ policy resolve --policy policy.kdl")) {
+        Ok(CliOutput::PolicyResolve(a)) => assert!(!a.allow_external_schema),
+        other => panic!("expected PolicyResolve, got {other:?}"),
+    }
+    match parse_from(args(
+        "mcp-writ policy resolve --policy policy.kdl --allow-external-schema",
+    )) {
+        Ok(CliOutput::PolicyResolve(a)) => assert!(a.allow_external_schema),
+        other => panic!("expected PolicyResolve, got {other:?}"),
+    }
+}

@@ -80,6 +80,64 @@ EOF
 （`list_allowed_directories` はパスを取らず、そのまま呼べます）。複数の
 サーバーを定義したポリシーでは `--server <名前>` を指定してください。
 
+### 起動用ポリシーを承認する
+
+プロジェクト内の `policy.kdl` は起動ユーザー所有であるだけでは信頼
+されません。Linux と macOS ではサンドボックス内ワークロードも同じ uid
+で実行され、Windows では AppContainer ワークロードもそのユーザーの
+SID を引き継ぐため、書込み可能なプロジェクトツリーへ以前のワーク
+ロードが代替ファイルを置いた可能性を区別できないためです。レビュー
+した exact policy に対し、effective digest をランチャー環境へ固定
+します。このダイジェストは `policy.kdl` 本体と、`extends`/`include`・
+`@file` スキーマ経由で取り込まれた内容を覆います。
+
+```sh
+# ワークロードの書込み許可の外にある、オペレーター専用ファイルへ1回だけ resolve します。
+review_dir="${XDG_RUNTIME_DIR:-$HOME}/mcp-writ-review"
+mkdir -p "$review_dir" && chmod 700 "$review_dir"
+review_json="$review_dir/policy-review.json"
+if ! mcp-writ policy resolve --policy policy.kdl --server filesystem --format json >"$review_json"; then
+    echo "policy resolution failed; not approving it" >&2
+else
+    chmod 600 "$review_json" 2>/dev/null || true
+
+    # 合成済み KDL、作業ディレクトリ、各パスの解決先、出所を確認します。
+    jq -r '.kdl, (.policy | {trusted_root, filesystem, approval_error}), .provenance' "$review_json" | less
+
+    # そのファイルが正常な resolve と有効なダイジェストを示す場合だけ承認します。
+    if approval="$(jq -er '
+        select(.status == "resolved")
+        | .policy.hash
+        | select(type == "string")
+        | select(test("^sha256:[0-9a-f]{64}$"))
+    ' "$review_json")"; then
+        export MCP_WRIT_POLICY_APPROVAL_SHA256="$approval"
+    else
+        echo "no valid approval digest in the reviewed resolution" >&2
+    fi
+fi
+```
+
+resolve と起動には同じ `--server`、`MCP_WRIT_ENV` を使います — ポリシーに相対
+ファイルシステムルールがある場合に限り、同じ作業ディレクトリも必要です。
+ポリシーやパスの解決先が変わったら — 相対ルールを持つポリシーでは作業
+ディレクトリが変わったときも — 新しいスナップショットで
+再承認してください。相対パスや差し替え可能なリンクを使うファイルシステムルールには、
+オペレーター制御下のストアを使う場合もダイジェストが必要です。
+ダイジェストを保存するランチャー/クライアント設定は、ワークロードが
+書き込めるどのツリーにも置かないでください — 承認チャネル自体が
+ポリシー権限です。代替となる配置はオペレーター制御下のポリシーストアで、
+ファイルと置換チェーン上のディレクトリが Unix では root 制御下、Windows では
+管理者制御下にあるものです。ただし Unix ネイティブ起動でストア単体に依存
+できるのはワークロードが uid 0 で実行されない場合だけです — root ワーク
+ロードは所有権の前提となる身分を共有するためです。その場合はダイジェストで
+承認するか、ワークロードを非 root へ降格してください。この代替策を使う場合は、
+古いダイジェストが優先されないよう先に `unset MCP_WRIT_POLICY_APPROVAL_SHA256` を実行してください。
+コンテナ/VM エクスポート（`run-image`、`wrap-image`、`containerize`）と
+`dns-gate` では、ホスト側で `.policy.document_hash` またはストアを検証します。
+`MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1` は、従来の user-owned source の
+挙動を残す監査済み互換ダウングレードにすぎません。
+
 ## 3. ツール一覧の検出
 
 `generate-policy --live-discovery` は Warden サンドボックス内でサーバー

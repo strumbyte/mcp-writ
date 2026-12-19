@@ -25,7 +25,7 @@ pub(super) async fn diagnose_native(args: &PlanArgs) -> PlanReport {
     let argv0 = args.command.first().cloned().unwrap_or_default();
 
     // policy.load
-    let Some(policy) = load_policy_check(
+    let Some(mut policy) = load_policy_check(
         &mut report,
         args.policy.as_deref(),
         args.server.as_deref(),
@@ -35,7 +35,38 @@ pub(super) async fn diagnose_native(args: &PlanArgs) -> PlanReport {
     };
 
     report.checks.push(policy_posture_check(&policy));
+    match crate::policy::grant_binding::GrantBindings::capture(&policy) {
+        Ok(Some(snapshot)) => {
+            let mut paths = vec![format!(
+                "trusted working directory {:?}",
+                snapshot.cwd.resolved
+            )];
+            for (name, grant) in &snapshot.entries {
+                paths.push(format!(
+                    "{name:?} -> {:?} ({})",
+                    grant.resolved_pattern(),
+                    grant.identity_label()
+                ));
+            }
+            report.checks.push(check(
+                "policy.filesystem",
+                PlanCheckStatus::Pass,
+                Some(paths.join(", ")),
+            ));
+            policy.grant_bindings = Some(snapshot);
+        }
+        Ok(None) => {}
+        Err(reason) => {
+            report.checks.push(failing_check(
+                "policy.filesystem",
+                reason,
+                "review the grant targets in the launch working directory with policy resolve --format json".to_string(),
+            ));
+            return finalize(report);
+        }
+    }
     report.checks.push(policy_placement_check(&policy));
+    report.checks.push(enforcement_artifact_check(&policy));
 
     // command.resolve — a missing executable blocks the launch, so it
     // blocks the plan's `ready`. With hash entries configured, `run`
@@ -174,14 +205,7 @@ pub(super) async fn diagnose_native(args: &PlanArgs) -> PlanReport {
             } else {
                 use crate::policy::HashType;
                 use std::path::Path;
-                let payload_arg = crate::workload::first_payload_arg_with_exe(argv, Some(exe));
-                let payload_bound = policy.hash_entries.iter().any(|e| {
-                    e.hash_type == HashType::Entrypoint
-                        && !crate::workload::same_file(Path::new(&e.target), exe)
-                        && payload_arg.is_some_and(|arg| {
-                            crate::workload::same_file(Path::new(arg), Path::new(&e.target))
-                        })
-                });
+                let payload_bound = pinned_entrypoint_spelling(&policy, argv, exe).is_some();
                 let binary_covers_exe = policy.hash_entries.iter().any(|e| {
                     e.hash_type == HashType::Binary
                         && crate::workload::same_file(Path::new(&e.target), exe)
@@ -444,6 +468,18 @@ pub(super) async fn diagnose_native(args: &PlanArgs) -> PlanReport {
         }
     }
 
+    // hash.entrypoint_placement — Unix cannot close the interpreter's
+    // post-spawn reopen window with a held fd. Diagnose the same
+    // root-control contract the spawn-time verifier enforces on every
+    // Unix route; the namespaced copy mount is not a substitute because
+    // host-side renames move the dentry a bind mount follows.
+    #[cfg(unix)]
+    if let Some((argv, exe)) = launch.as_ref()
+        && let Some(c) = entrypoint_placement_check(&policy, argv, exe)
+    {
+        report.checks.push(c);
+    }
+
     // Compute the enforcement plan — the same builders the spawn path
     // uses, so its Failed controls are exactly what a launch would fail
     // on. Nothing is applied and no process is spawned.
@@ -552,6 +588,127 @@ fn policy_posture_check(policy: &crate::policy::Policy) -> PlanCheck {
     }
 }
 
+/// The payload spelling an entrypoint pin binds for this launch. This
+/// is the argv spelling the interpreter will reopen, not merely the
+/// policy entry's target spelling — the distinction matters when one
+/// is a symlink or contains a replaceable ancestor.
+fn pinned_entrypoint_spelling<'a>(
+    policy: &crate::policy::Policy,
+    argv: &'a [String],
+    exe: &std::path::Path,
+) -> Option<&'a str> {
+    use crate::policy::HashType;
+    use std::path::Path;
+    let payload_arg = crate::workload::first_payload_arg_with_exe(argv, Some(exe))?;
+    policy
+        .hash_entries
+        .iter()
+        .any(|e| {
+            e.hash_type == HashType::Entrypoint
+                && !crate::workload::same_file(Path::new(&e.target), exe)
+                && crate::workload::same_file(Path::new(payload_arg), Path::new(&e.target))
+        })
+        .then_some(payload_arg)
+}
+
+/// The `hash.entrypoint_placement` record for Unix launches. User
+/// ownership is not a trust boundary because every admitted workload
+/// normally runs under the launcher's uid. Only a root-controlled leaf
+/// and replacement chain can prove the interpreter's post-spawn reopen
+/// still reads the verified bytes; the namespaced copy mount is defense
+/// in depth, not a substitute.
+#[cfg(unix)]
+fn entrypoint_placement_check(
+    policy: &crate::policy::Policy,
+    argv: &[String],
+    exe: &std::path::Path,
+) -> Option<PlanCheck> {
+    let payload = pinned_entrypoint_spelling(policy, argv, exe)?;
+    let payload_path = std::path::Path::new(payload);
+    if crate::fspriv::replaceable_permitted_for(payload_path) {
+        return Some(PlanCheck {
+            id: "hash.entrypoint_placement",
+            status: PlanCheckStatus::Warn,
+            detail: Some(format!(
+                "entrypoint '{}' is not verified immutable — the explicit replaceable-path downgrade applies",
+                payload_path.display()
+            )),
+            remediation: Some(
+                "unset MCP_WRIT_ALLOW_REPLACEABLE_PATHS (or remove the per-path exemption) to restore root-controlled entrypoint verification"
+                    .to_string(),
+            ),
+        });
+    }
+    if crate::fspriv::running_as_root() {
+        return Some(failing_check(
+            "hash.entrypoint_placement",
+            format!(
+                "entrypoint '{}' cannot be pinned safely on a Unix launch running as uid 0 — the workload can replace even root-owned files",
+                payload_path.display()
+            ),
+            "launch unprivileged — a uid-0 launch cannot keep any entrypoint immutable".to_string(),
+        ));
+    }
+    match crate::fspriv::require_root_controlled_file(payload_path) {
+        Ok(()) => Some(check(
+            "hash.entrypoint_placement",
+            PlanCheckStatus::Pass,
+            Some(
+                "the pinned entrypoint's leaf and replacement chains are root-controlled"
+                    .to_string(),
+            ),
+        )),
+        Err(e) => Some(failing_check(
+            "hash.entrypoint_placement",
+            format!(
+                "cannot prove that no admitted workload can replace entrypoint '{}': {e}",
+                payload_path.display()
+            ),
+            "move it into a root-controlled store whose replacement chain is not writable by the workload uid — user ownership is inside the workload's own control domain on a Unix launch".to_string(),
+        )),
+    }
+}
+
+/// Whether this policy's write grants can reach the executables a later
+/// launch depends on for its own enforcement. `run` refuses the overlap;
+/// the plan surfaces it early because the usual repair is to narrow a
+/// deliberately broad workspace grant.
+fn enforcement_artifact_check(policy: &crate::policy::Policy) -> PlanCheck {
+    let grants = policy.write_grant_spellings();
+    match crate::container::runner_resolve::enforcement_artifact_write_conflict(&grants) {
+        Ok(Some(conflict)) => PlanCheck {
+            id: "enforcement.artifacts",
+            status: PlanCheckStatus::Warn,
+            detail: Some(conflict),
+            remediation: Some(
+                "narrow the write grant so it cannot reach the mcp-writ executable, \
+                 sibling runner artifacts, or the runners/ auto-discovery directory — \
+                 `run` refuses this launch"
+                    .to_string(),
+            ),
+        },
+        Ok(None) => check(
+            "enforcement.artifacts",
+            PlanCheckStatus::Pass,
+            Some(
+                "write grants are disjoint from the launcher, runner artifacts, and runner auto-discovery directory"
+                    .to_string(),
+            ),
+        ),
+        Err(e) => PlanCheck {
+            id: "enforcement.artifacts",
+            status: PlanCheckStatus::Warn,
+            detail: Some(format!(
+                "cannot prove enforcement artifacts disjoint from write grants: {e}"
+            )),
+            remediation: Some(
+                "ensure the mcp-writ executable path is resolvable; `run` fails closed on this condition"
+                    .to_string(),
+            ),
+        },
+    }
+}
+
 /// The `policy.placement` record — whether the policy's own source
 /// files sit where a launch can trust them: outside the ancestry the
 /// trust gate refuses, and outside the write grants the policy itself
@@ -572,23 +729,32 @@ fn policy_placement_check_inner(
             Some("policy has no file sources (embedded default)".to_string()),
         );
     }
-    // `MCP_WRIT_ALLOW_REPLACEABLE_PATHS` makes the trusted-source gate
-    // vacuous — `require_trusted_policy_sources` would pass anything,
-    // so the source's trust is unverified rather than established.
-    if !replaceable_permitted
-        && let Err(e) = crate::policy::loader::require_trusted_policy_sources(policy)
-    {
+    // Mirror the ordinary native launch, including operator-approved
+    // effective digests and Unix same-uid provenance. The authority gate
+    // itself decides how MCP_WRIT_ALLOW_REPLACEABLE_PATHS applies — in
+    // particular, a mismatched digest remains a refusal even when that
+    // downgrade is armed.
+    if let Err(e) = crate::policy::authority::check_native_snapshot(
+        policy,
+        policy.grant_bindings.as_deref(),
+        crate::fspriv::launcher_uid(),
+    ) {
+        let store_guidance = if cfg!(windows) {
+            "an administrator-controlled"
+        } else {
+            "a root-controlled"
+        };
         return PlanCheck {
             id: "policy.placement",
             status: PlanCheckStatus::Warn,
             detail: Some(format!("{e}")),
-            remediation: Some(
-                "move the policy and its extends/include files to a location that \
-                 is not group/world-writable, or set \
-                 MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1 to accept the substitution \
-                 risk explicitly — `run` refuses an untrusted policy source"
-                    .to_string(),
-            ),
+            remediation: Some(format!(
+                "move the policy and its extends/include files into {store_guidance} \
+                 policy store, or pin the review-time effective hash in \
+                 MCP_WRIT_POLICY_APPROVAL_SHA256; \
+                 MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1 is the audited legacy \
+                 compatibility downgrade — `run` refuses an unproven policy source"
+            )),
         };
     }
     let grants = policy.write_grant_spellings();
@@ -633,7 +799,10 @@ fn policy_placement_check_inner(
     check(
         "policy.placement",
         PlanCheckStatus::Pass,
-        Some("policy sources are trusted and outside the policy's write grants".to_string()),
+        Some(
+            "policy sources carry launch provenance and are outside the policy's write grants"
+                .to_string(),
+        ),
     )
 }
 
@@ -696,6 +865,15 @@ mod tests {
     /// never mutates process-wide env state other tests observe.
     #[test]
     fn placement_reports_unverified_under_replaceable_opt_out() {
+        if crate::testutil::run_in_isolated_test_process_with_env(
+            "commands::plan::native::tests::placement_reports_unverified_under_replaceable_opt_out",
+            &[(
+                "MCP_WRIT_ALLOW_REPLACEABLE_PATHS",
+                std::ffi::OsStr::new("1"),
+            )],
+        ) {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("policy.kdl");
         std::fs::write(&path, "policy version=2\n").unwrap();

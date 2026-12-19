@@ -136,8 +136,9 @@ pub struct SpawnOptions {
     /// `(CLOEXEC-dup fd, resolved real path, sha256)` — init re-reads
     /// the pinned object through the descriptor, re-hashes it against
     /// the digest, and mounts the verified bytes over the path inside
-    /// its mount namespace, so the interpreter's real-path open reaches
-    /// the pinned content whatever the host later does. Set from
+    /// its mount namespace as defense in depth. A host-side rename can
+    /// still move the dentry that bind mount follows, so the parent's
+    /// root-controlled-path gate remains the immutability proof. Set from
     /// `FdExecPlan::entrypoint_bind_pin`; unused on every other route.
     pub exec_entry_pin: Option<(SpawnFd, PathBuf, String)>,
     /// Shared owner for the entrypoint descriptor in `exec_entry_pin`.

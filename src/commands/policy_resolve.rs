@@ -1,11 +1,15 @@
 //! `mcp-writ policy resolve` — the composed-policy inspector (PR-24).
 //!
-//! Loads a KDL policy exactly the way a launch does — `extends`,
+//! Composes a KDL policy exactly the way a launch does — `extends`,
 //! `include`, and matching `when` blocks resolved — then prints the
 //! effective document via [`Policy::to_kdl`](crate::policy::Policy::to_kdl) together with the
-//! provenance the load recorded: for every field the composition
+//! provenance the composition recorded: for every field the composition
 //! wrote, which file wrote it and what the write did
-//! (`set`/`union`/`replace`/`prune`). The load's warnings (schema
+//! (`set`/`union`/`replace`/`prune`). Validation is document-level
+//! so the document hash stays available to cross-OS guest exports and
+//! DNS even when the native filesystem cannot supply an approval.
+//! Each enforcement consumer re-validates
+//! for its real target before enforcing. The load's warnings (schema
 //! laxity, replacements that dropped inherited entries, weakened
 //! postures, inbound notes) ride along — on stderr in `kdl` mode,
 //! in-band in `json` mode.
@@ -14,7 +18,9 @@
 //! KDL to stdout so it can be piped to a file or re-loaded;
 //! `--format json` writes one object `{schema_version, policy, kdl,
 //! provenance, review_markers, warnings}` — `policy.hash` is `null`
-//! when the canonical hash could not be computed. Exit codes match
+//! when the approval-grade canonical hash could not be computed or the
+//! emitted effective document does not round-trip the same enforcement
+//! contract. Exit codes match
 //! `plan`'s convention — `0` resolved, `1` load/bind failure,
 //! `2` invalid input.
 
@@ -22,8 +28,8 @@ use std::path::Path;
 
 use crate::cli::{PolicyResolveArgs, ResolveFormat};
 use crate::error::PolicyError;
-use crate::execution::ExecutionTarget;
-use crate::policy::kdl_loader::load_kdl_policy_for_target_scanned;
+use crate::policy::SchemaFileAccess;
+use crate::policy::kdl_loader::load_kdl_policy_document_scanned_rules_with_schema_access;
 use crate::policy::provenance::{LoadDiagnostics, ProvRecord};
 use crate::policy::version_diff::{VersionDiff, compute_version_diff};
 
@@ -56,16 +62,31 @@ pub fn run_policy_resolve(args: PolicyResolveArgs) -> ! {
     // The scanned load returns the warnings an enforcing loader would
     // print — `resolve` surfaces them but never enforces
     // `MCP_WRIT_REPLACE_MODE`/`MCP_WRIT_REVIEW_MODE`: an inspector that
-    // died at load would hide the findings it exists to show.
+    // died at load would hide the findings it exists to show. Validation
+    // is document-level rather than native-target: the document hash
+    // this command prints must be producible for every enforcement
+    // surface the operator reviews (a native launch, a cross-OS guest
+    // export, the `dns-gate` resolver), and each of those re-validates
+    // for its real workload target at launch, export, or listener
+    // startup.
     let env = args
         .env
         .clone()
         .unwrap_or_else(|| std::env::var("MCP_WRIT_ENV").unwrap_or_default());
-    let (policy, diagnostics) =
-        match load_kdl_policy_for_target_scanned(policy_path, &env, &ExecutionTarget::native()) {
-            Ok(loaded) => loaded,
-            Err(e) => emit_failure(&args, policy_path, &e),
-        };
+    let schema_access = if args.allow_external_schema {
+        SchemaFileAccess::AllowExternal
+    } else {
+        SchemaFileAccess::Confined
+    };
+    let (policy, diagnostics) = match load_kdl_policy_document_scanned_rules_with_schema_access(
+        policy_path,
+        &env,
+        None,
+        schema_access,
+    ) {
+        Ok(loaded) => loaded,
+        Err(e) => emit_failure(&args, policy_path, &e),
+    };
 
     // Bind exactly like `run`/`plan`/`check` do — `--server` selects
     // the identity a multi-server policy resolves for.
@@ -87,6 +108,7 @@ pub fn run_policy_resolve(args: PolicyResolveArgs) -> ! {
             &env,
             args.server.as_deref(),
             &bound,
+            schema_access,
         ))
     } else {
         None
@@ -208,7 +230,10 @@ fn resolved_json(
     let kdl = policy.to_kdl();
     // A hash failure must not masquerade as an empty-string digest —
     // `null` keeps the field truthful about what the emitter produced.
-    let hash = policy.effective_hash().ok();
+    let document = crate::policy::authority::document_hash_for_approval(policy);
+    // Show the exact snapshot we hash. A second filesystem lookup here
+    // could show a harmless target but authenticate a different one.
+    let snapshot = crate::policy::grant_binding::GrantBindings::capture(policy);
     let records: &[ProvRecord] = policy
         .provenance
         .as_deref()
@@ -221,10 +246,57 @@ fn resolved_json(
             "policy",
             nojson::object(|f| {
                 f.member("version", policy.version)?;
-                match &hash {
-                    Some(h) => f.member("hash", h.as_str()),
-                    None => f.member("hash", JsonNull),
+                match &document {
+                    Ok(h) => f.member("document_hash", h.as_str())?,
+                    Err(_) => f.member("document_hash", JsonNull)?,
                 }
+                match (&document, &snapshot) {
+                    (Ok(doc), Ok(bindings)) => {
+                        match crate::policy::authority::approval_digest(doc, bindings.as_deref()) {
+                            Ok(digest) => f.member("hash", digest.as_str())?,
+                            Err(error) => {
+                                f.member("hash", JsonNull)?;
+                                f.member("approval_error", error.to_string().as_str())?;
+                            }
+                        }
+                    }
+                    _ => f.member("hash", JsonNull)?,
+                }
+                match &snapshot {
+                    Ok(Some(bindings)) => {
+                        f.member(
+                            "trusted_root",
+                            bindings.cwd.resolved.to_string_lossy().as_ref(),
+                        )?;
+                        f.member(
+                            "trusted_root_identity",
+                            bindings.cwd.identity_label().as_str(),
+                        )?;
+                        f.member(
+                            "filesystem",
+                            nojson::array(|array| {
+                                for (spelling, grant) in &bindings.entries {
+                                    array.element(nojson::object(|o| {
+                                        o.member("declared", spelling.as_str())?;
+                                        o.member("resolved", grant.resolved_pattern().as_str())?;
+                                        o.member("exists", grant.identity.is_some())?;
+                                        if grant.identity.is_none() {
+                                            o.member(
+                                                "existing_ancestor",
+                                                grant.anchor.to_string_lossy().as_ref(),
+                                            )?;
+                                        }
+                                        o.member("identity", grant.identity_label().as_str())
+                                    }))?;
+                                }
+                                Ok(())
+                            }),
+                        )?;
+                    }
+                    Err(error) => f.member("approval_error", error.as_str())?,
+                    Ok(None) => {}
+                }
+                Ok(())
             }),
         )?;
         f.member("kdl", kdl.as_str())?;

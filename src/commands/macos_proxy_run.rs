@@ -158,25 +158,10 @@ mod imp {
                 std::process::exit(1);
             }
         };
-        // A policy source a lower-trust principal could swap or rewrite
-        // grants launch authority the operator never reviewed —
-        // require trusted (owned, write-restricted, replacement-
-        // resistant) paths for the root document and every file it
-        // reached.
-        if let Err(e) = crate::policy::loader::require_trusted_policy_sources(&policy) {
-            let detail = format!("refusing launch: {e}");
-            eprintln!("Error: {detail}");
-            write_report("failed", Some(&detail), None, None);
-            lifecycle::prelaunch_abort(
-                args.audit_log.as_deref(),
-                &session_audit,
-                Some("load"),
-                &detail,
-            )
-            .await;
-            std::process::exit(1);
-        }
-        let policy = match policy.bind_to_server(args.server.as_deref()) {
+        // Policy provenance is checked after binding below: the approval
+        // digest names the exact effective policy that is about to become
+        // launch authority.
+        let mut policy = match policy.bind_to_server(args.server.as_deref()) {
             Ok(p) => p,
             Err(e) => {
                 let detail = format!("failed to bind policy to server: {e}");
@@ -209,6 +194,19 @@ mod imp {
                 .await;
             std::process::exit(1);
         }
+        if let Err(e) = crate::policy::authority::authorize_native_launch(&mut policy) {
+            let detail = format!("refusing launch: {e}");
+            eprintln!("Error: {detail}");
+            write_report("failed", Some(&detail), None, None);
+            lifecycle::prelaunch_abort(
+                args.audit_log.as_deref(),
+                &session_audit,
+                Some("load"),
+                &detail,
+            )
+            .await;
+            std::process::exit(1);
+        }
         let policy_context = match policy.audit_context() {
             Ok(ctx) => Some(ctx),
             Err(e) => {
@@ -230,6 +228,49 @@ mod imp {
                 let detail = format!(
                     "refusing launch: write grant reaches policy source '{}': {conflict}",
                     source.display()
+                );
+                eprintln!("Error: {detail}");
+                write_report(
+                    "failed",
+                    Some(&detail),
+                    Some(&policy),
+                    policy_context.as_ref(),
+                );
+                lifecycle::prelaunch_abort(
+                    args.audit_log.as_deref(),
+                    &session_audit,
+                    None,
+                    &detail,
+                )
+                .await;
+                std::process::exit(1);
+            }
+        }
+        match crate::container::runner_resolve::enforcement_artifact_write_conflict(
+            &launch_write_grants,
+        ) {
+            Ok(Some(conflict)) => {
+                let detail = format!("refusing launch: {conflict}");
+                eprintln!("Error: {detail}");
+                write_report(
+                    "failed",
+                    Some(&detail),
+                    Some(&policy),
+                    policy_context.as_ref(),
+                );
+                lifecycle::prelaunch_abort(
+                    args.audit_log.as_deref(),
+                    &session_audit,
+                    None,
+                    &detail,
+                )
+                .await;
+                std::process::exit(1);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                let detail = format!(
+                    "refusing launch: cannot prove enforcement artifacts disjoint from write grants: {e}"
                 );
                 eprintln!("Error: {detail}");
                 write_report(
@@ -447,9 +488,6 @@ mod imp {
                     &resolved_exe,
                     &policy.hash_entries,
                     &audit_logger,
-                    // No mount handoff on this route — the entrypoint's
-                    // trusted-source gate stays required.
-                    false,
                     Some(&mut verified),
                 )
                 .map_err(|e| format!("supply chain verification failed at spawn: {e}"))

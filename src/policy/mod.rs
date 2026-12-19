@@ -1,4 +1,6 @@
+pub mod authority;
 pub mod deputy;
+pub mod grant_binding;
 pub(crate) mod host;
 pub mod kdl_canon;
 pub(crate) mod kdl_emit;
@@ -13,6 +15,27 @@ pub mod provenance;
 pub(crate) const MAX_POLICY_FILE_BYTES: u64 = 1024 * 1024;
 /// Byte budget for `@file` tool-args schemas loaded beside policies.
 pub(crate) const MAX_SCHEMA_FILE_BYTES: u64 = 1024 * 1024;
+
+/// How a policy load may resolve `args_schema="@file"` references.
+///
+/// Inspection commands confine them to the root policy document's
+/// directory by default: the operator is often validating a tree that an
+/// admitted workload could have influenced, so merely spelling `@../../
+/// sensitive.json` must not turn the inspector into a confused-deputy
+/// file reader. Enforcement paths keep the historical external-file
+/// behavior unless their caller explicitly chooses confinement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchemaFileAccess {
+    /// Relative references must stay lexically inside their referencing
+    /// file's directory (no absolute spelling or `..`) and the opened
+    /// object's canonical path must remain under the canonical root
+    /// policy directory. Absolute references are refused outright.
+    Confined,
+    /// Historical behavior: relative references resolve beside their
+    /// referencing file and absolute references are accepted. This is an
+    /// explicit operator opt-in for inspection commands.
+    AllowExternal,
+}
 pub mod loader;
 pub mod mcp;
 pub mod merge;
@@ -58,6 +81,10 @@ pub struct Policy {
     /// directly or from the legacy JSON path. Shared via `Arc` so
     /// `bind_to_server` and launch-path clones keep it cheaply.
     pub provenance: Option<std::sync::Arc<provenance::PolicyProvenance>>,
+    /// Launch-only handles and reviewed paths, shared by Warden and Auditor.
+    /// These never become KDL or cross a host/guest boundary.
+    #[doc(hidden)]
+    pub grant_bindings: Option<std::sync::Arc<grant_binding::GrantBindings>>,
 }
 
 /// One deterministic cross-tool trajectory rule (`after` child of `trajectory`).
@@ -727,7 +754,8 @@ impl Policy {
     /// Every file the policy load read — the root document, each
     /// `extends`/`include` ancestor, and each resolved `@file`
     /// `args_schema` — canonicalized and deduplicated, plus each file's
-    /// spelled absolute path alongside its canonical target. A workload
+    /// spelled absolute path (links and `.`/`..` left unresolved)
+    /// alongside its canonical target. A workload
     /// write grant covering any of them — or a directory whose symlink
     /// a spelled path resolves through — would let it rewrite what a
     /// *later* launch loads, so launchers refuse that overlap before
@@ -778,6 +806,18 @@ impl Policy {
                     })
                     .cloned(),
             );
+        }
+        if let Some(bindings) = self.grant_bindings.as_deref() {
+            // Preserve the spelling for overlap checks on mutable aliases and
+            // check the object actually granted even if the alias has moved.
+            let resolved = v
+                .iter()
+                .filter_map(|s| {
+                    let resolved = bindings.get(s)?.resolved_pattern();
+                    (resolved != *s).then_some(resolved)
+                })
+                .collect::<Vec<_>>();
+            v.extend(resolved);
         }
         v
     }
@@ -964,6 +1004,7 @@ pub fn default_policy() -> Policy {
         tools_list_hashes: Vec::new(),
         mcp_rules: Vec::new(),
         provenance: None,
+        grant_bindings: None,
     }
 }
 

@@ -700,6 +700,7 @@ fn run_args_use_the_apple_flag_set() {
     assert!(args.iter().any(|a| a == "MCP_WRIT_POLICY_PATH="));
     assert!(args.iter().any(|a| a == "MCP_WRIT_AUDIT_DIR="));
     assert!(args.iter().any(|a| a == "MCP_WRIT_TEMP_DIR="));
+    assert!(args.iter().any(|a| a == "MCP_WRIT_POLICY_APPROVAL_SHA256="));
     // Docker-specific flags are not carried over: Apple's CLI has no
     // `--no-healthcheck`.
     assert!(

@@ -4,9 +4,10 @@ use super::*;
 
 #[cfg(windows)]
 use super::winsec::{
-    SdGuard, dacl_grants_replace_rights, dacl_has_untrusted_grant, dir_content_write_rights,
-    dir_replace_rights, file_write_rights, handle_all_application_packages_rights,
-    handle_all_application_packages_rights_by_deny_scope, on_disk_entry_name, process_user_sid,
+    OnDiskEntryLookupCache, SdGuard, dacl_grants_replace_rights, dacl_has_untrusted_grant,
+    dir_content_write_rights, dir_replace_rights, file_write_rights,
+    handle_all_application_packages_rights, handle_all_application_packages_rights_by_deny_scope,
+    on_disk_entry_name_in_parent, opened_at_literal_path, process_user_sid,
     win32_long_path_spelling,
 };
 #[cfg(unix)]
@@ -118,6 +119,40 @@ fn macos_restrict_owner_only_distinguishes_deny_and_write() {
         "an untrusted write grant must still fail owner-only restriction"
     );
     let _ = fs::remove_dir_all(&writable);
+}
+
+/// Policy provenance trusts uid 0 alone, not the invoking user. An ACL
+/// write grant to that invoking user therefore remains a provenance
+/// hazard even though the generic caller-aware ACL helper treats it as
+/// trusted.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_policy_acl_check_does_not_trust_the_invoking_user() {
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let dir = create_private_tempdir("macacl-provenance").unwrap();
+    let file = dir.join("policy.kdl");
+    fs::write(&file, "policy version=1\n").unwrap();
+    assert!(!path_acl_grants_nonroot_write(&file).expect("initial ACL query"));
+
+    let user = std::process::Command::new("id")
+        .arg("-un")
+        .output()
+        .expect("spawn id -un for macOS ACL fixture");
+    assert!(
+        user.status.success(),
+        "id -un failed: {}",
+        String::from_utf8_lossy(&user.stderr)
+    );
+    let user = String::from_utf8(user.stdout).expect("id output utf-8");
+    chmod_plus_acl(&file, &format!("user:{} allow write", user.trim_end()));
+
+    assert!(path_acl_grants_write(&file).expect("any-trustee ACL query"));
+    assert!(!path_acl_grants_untrusted_write(&file).expect("caller-aware ACL query"));
+    assert!(path_acl_grants_nonroot_write(&file).expect("provenance ACL query"));
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -843,6 +878,97 @@ fn safe_copy_dir_skips_links_and_filtered_names() {
 }
 
 #[test]
+fn safe_copy_dir_copies_internal_hardlink_pairs() {
+    let dir = create_private_tempdir("cp-hl-internal").unwrap();
+    let src = dir.join("src");
+    fs::create_dir_all(src.join("sub")).unwrap();
+    fs::write(src.join("a.txt"), "shared-bytes").unwrap();
+    // Both names of the object live inside the tree — its bytes are
+    // genuinely in-tree content, so the copy admits them (once per name).
+    fs::hard_link(src.join("a.txt"), src.join("sub").join("b.txt")).unwrap();
+
+    let dst = dir.join("dst");
+    let root = canonical_root(&src).unwrap();
+    safe_copy_dir(
+        &src,
+        &dst,
+        &root,
+        0,
+        &|name| should_skip_build_entry(name),
+        &mut CopyBudget::new(1024, 1 << 20, 1 << 20),
+    )
+    .unwrap();
+
+    assert_eq!(fs::read(dst.join("a.txt")).unwrap(), b"shared-bytes");
+    assert_eq!(
+        fs::read(dst.join("sub").join("b.txt")).unwrap(),
+        b"shared-bytes"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn safe_copy_dir_refuses_hardlink_to_outside_tree_object() {
+    let dir = create_private_tempdir("cp-hl-outside").unwrap();
+    let src = dir.join("src");
+    fs::create_dir_all(&src).unwrap();
+    // A second name for this object lives outside the staged tree: its
+    // bytes are out-of-tree content the pathname containment proof
+    // cannot see. The walk must refuse the whole copy rather than
+    // stream them into the staging area.
+    let outside = dir.join("outside.txt");
+    fs::write(&outside, "OUTSIDE-SECRET").unwrap();
+    fs::hard_link(&outside, src.join("alias.txt")).unwrap();
+    fs::write(src.join("normal.txt"), "fine").unwrap();
+
+    let dst = dir.join("dst");
+    let root = canonical_root(&src).unwrap();
+    let err = safe_copy_dir(
+        &src,
+        &dst,
+        &root,
+        0,
+        &|name| should_skip_build_entry(name),
+        &mut CopyBudget::new(1024, 1 << 20, 1 << 20),
+    )
+    .expect_err("a hardlink to out-of-tree bytes must fail the staging");
+
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(!dst.join("alias.txt").exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn safe_copy_dir_refuses_hardlink_laundering_a_skipped_name() {
+    let dir = create_private_tempdir("cp-hl-skip").unwrap();
+    let src = dir.join("src");
+    fs::create_dir_all(&src).unwrap();
+    // `.env` is filtered out of image contexts by name — but a hard
+    // link at a visible name shares the same object. Skipped names do
+    // not count as in-tree aliases, so the laundering attempt fails
+    // closed instead of baking the filtered bytes into the copy.
+    fs::write(src.join(".env"), "TOKEN=secret").unwrap();
+    fs::hard_link(src.join(".env"), src.join("visible.txt")).unwrap();
+
+    let dst = dir.join("dst");
+    let root = canonical_root(&src).unwrap();
+    let err = safe_copy_dir(
+        &src,
+        &dst,
+        &root,
+        0,
+        &|name| should_skip_build_entry(name),
+        &mut CopyBudget::new(1024, 1 << 20, 1 << 20),
+    )
+    .expect_err("a hardlink laundering a filtered file must fail the staging");
+
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(!dst.join("visible.txt").exists());
+    assert!(!dst.join(".env").exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn read_file_bounded_refuses_oversize() {
     let dir = create_private_tempdir("bounded").unwrap();
     let path = dir.join("f.bin");
@@ -1229,25 +1355,169 @@ fn inherit_only_grants_do_not_replace_the_directory_itself() {
     );
 }
 
-/// `on_disk_entry_name` folds a spelled component to the real
+/// Parent enumeration folds a spelled component to the real
 /// directory-entry name — a case-only variant resolves to the on-disk
 /// casing, while a missing entry or a wildcard-shaped spelling returns
 /// `None` rather than folding to an unrelated entry.
 #[cfg(windows)]
 #[test]
-fn on_disk_entry_name_resolves_and_refuses() {
+fn on_disk_entry_name_in_parent_resolves_and_refuses() {
     let dir = create_private_tempdir("entry-name").unwrap();
     fs::write(dir.join("MixedCase.txt"), b"x").unwrap();
     assert_eq!(
-        on_disk_entry_name(&dir.join("mixedcase.txt")).as_deref(),
+        on_disk_entry_name_in_parent(&dir, std::ffi::OsStr::new("mixedcase.txt"))
+            .unwrap()
+            .as_deref(),
         Some("MixedCase.txt")
     );
-    assert_eq!(on_disk_entry_name(&dir.join("absent.txt")), None);
+    assert_eq!(
+        on_disk_entry_name_in_parent(&dir, std::ffi::OsStr::new("absent.txt")).unwrap(),
+        None
+    );
     // `*`/`?` are FindFirstFileW metacharacters, never real names —
     // the spelled component must not fold to a sibling.
-    assert_eq!(on_disk_entry_name(&dir.join("*.txt")), None);
-    assert_eq!(on_disk_entry_name(&dir.join("Mixed?.txt")), None);
+    assert_eq!(
+        on_disk_entry_name_in_parent(&dir, std::ffi::OsStr::new("*.txt")).unwrap(),
+        None
+    );
+    assert_eq!(
+        on_disk_entry_name_in_parent(&dir, std::ffi::OsStr::new("Mixed?.txt")).unwrap(),
+        None
+    );
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// The scoped enumeration cache is a per-invocation snapshot of each
+/// completed parent scan: a cached miss stays a miss and a cached error
+/// stays distinct from it, while a newly-created cache sees the current
+/// directory contents. This pins both reuse and the absence of any
+/// cross-invocation persistence.
+#[cfg(windows)]
+#[test]
+fn on_disk_entry_lookup_cache_scopes_misses_and_errors() {
+    let dir = create_private_tempdir("entry-cache").unwrap();
+    let parent = dir.join("parent");
+    fs::create_dir(&parent).unwrap();
+
+    let mut cache = OnDiskEntryLookupCache::default();
+    assert_eq!(
+        cache
+            .lookup(&parent, std::ffi::OsStr::new("created-later.txt"))
+            .unwrap(),
+        None
+    );
+    fs::write(parent.join("created-later.txt"), b"x").unwrap();
+    let alternate_parent = if parent.to_string_lossy().starts_with(r"\\?\") {
+        plain_drive_spelling(&parent)
+    } else {
+        PathBuf::from(format!(r"\\?\{}", parent.display()))
+    };
+    assert_eq!(
+        cache
+            .lookup(&alternate_parent, std::ffi::OsStr::new("created-later.txt"))
+            .unwrap(),
+        None,
+        "plain and verbatim spellings of the parent must share the cached miss"
+    );
+    assert_eq!(
+        OnDiskEntryLookupCache::default()
+            .lookup(&parent, std::ffi::OsStr::new("created-later.txt"))
+            .unwrap()
+            .as_deref(),
+        Some("created-later.txt"),
+        "a new scope must enumerate the current directory"
+    );
+
+    let file_parent = dir.join("not-a-directory");
+    fs::write(&file_parent, b"x").unwrap();
+    assert!(
+        cache
+            .lookup(&file_parent, std::ffi::OsStr::new("child.txt"))
+            .is_err(),
+        "a non-directory parent is an enumeration error, not a miss"
+    );
+    fs::remove_file(&file_parent).unwrap();
+    fs::create_dir(&file_parent).unwrap();
+    fs::write(file_parent.join("child.txt"), b"x").unwrap();
+    assert!(
+        cache
+            .lookup(&file_parent, std::ffi::OsStr::new("child.txt"))
+            .is_err(),
+        "the enumeration error must be cached within its scope"
+    );
+    assert_eq!(
+        OnDiskEntryLookupCache::default()
+            .lookup(&file_parent, std::ffi::OsStr::new("child.txt"))
+            .unwrap()
+            .as_deref(),
+        Some("child.txt"),
+        "a new scope must re-enumerate after the error is gone"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Parent enumeration must preserve literal intermediate names that an
+/// exact-path `FindFirstFileW` query would fold as though they were the
+/// final component: trailing-space and dot-only directory entries are
+/// distinct objects in the middle of a path.
+#[cfg(windows)]
+#[test]
+fn on_disk_entry_name_in_parent_preserves_literal_names() {
+    let dir = create_private_tempdir("entry-parent").unwrap();
+    let plain_dir = plain_drive_spelling(&dir);
+    for name in ["child ", "..."] {
+        let literal = plain_dir.join(name);
+        let verbatim_literal = PathBuf::from(format!(r"\\?\{}", literal.display()));
+        fs::create_dir(&verbatim_literal).unwrap();
+        assert_eq!(
+            on_disk_entry_name_in_parent(&dir, std::ffi::OsStr::new(name))
+                .unwrap()
+                .as_deref(),
+            Some(name),
+            "literal parent entry '{name}' must not fold away"
+        );
+        fs::remove_dir(&verbatim_literal).unwrap();
+    }
+    let _ = fs::remove_dir_all(&plain_dir);
+}
+
+/// The literal-path proof must model the same position-dependent Win32
+/// normalization as the open it validates: a single terminal dot folds
+/// in an intermediate component, the whole trailing dot run folds in a
+/// final component, and an intermediate trailing-space directory remains
+/// a literal object rather than collapsing into its parent.
+#[cfg(windows)]
+#[test]
+fn opened_at_literal_path_uses_position_dependent_win32_names() {
+    let dir = create_private_tempdir("literal-open").unwrap();
+    let plain_dir = plain_drive_spelling(&dir);
+    let work = plain_dir.join("work");
+    fs::create_dir(&work).unwrap();
+    fs::write(work.join("f.txt"), b"x").unwrap();
+
+    let alias_open = plain_dir.join("work.").join("f.txt...");
+    let file = fs::File::open(&alias_open).unwrap();
+    assert!(
+        opened_at_literal_path(&file, &alias_open).unwrap(),
+        "intermediate `work.` and final `f.txt...` must both fold"
+    );
+
+    for (dir_name, file_name) in [("space ", "inner.txt"), ("dots...", "inner.txt")] {
+        let literal = plain_dir.join(dir_name);
+        let verbatim_literal = PathBuf::from(format!(r"\\?\{}", literal.display()));
+        fs::create_dir(&verbatim_literal).unwrap();
+        let verbatim_file = PathBuf::from(format!(r"\\?\{}", literal.join(file_name).display()));
+        fs::write(&verbatim_file, b"x").unwrap();
+        let ordinary_open = plain_dir.join(dir_name).join(file_name);
+        let file = fs::File::open(&ordinary_open).unwrap();
+        assert!(
+            opened_at_literal_path(&file, &ordinary_open).unwrap(),
+            "intermediate literal `{dir_name}` must not fold away"
+        );
+        fs::remove_file(&verbatim_file).unwrap();
+        fs::remove_dir(&verbatim_literal).unwrap();
+    }
+    let _ = fs::remove_dir_all(&plain_dir);
 }
 
 /// A path past MAX_PATH resolves under its verbatim `\\?\` spelling —
@@ -1255,7 +1525,7 @@ fn on_disk_entry_name_resolves_and_refuses() {
 /// driver/audit trees.
 #[cfg(windows)]
 #[test]
-fn on_disk_entry_name_resolves_verbatim_long_path() {
+fn on_disk_entry_name_in_parent_resolves_verbatim_long_path() {
     use std::os::windows::ffi::OsStrExt;
     let dir = create_private_tempdir("entry-long").unwrap();
     let mut p = dir.canonicalize().unwrap();
@@ -1269,14 +1539,22 @@ fn on_disk_entry_name_resolves_verbatim_long_path() {
         leaf.as_os_str().encode_wide().count() > 260,
         "fixture must exceed MAX_PATH: {leaf:?}"
     );
-    assert_eq!(on_disk_entry_name(&leaf).as_deref(), Some("leaf-entry.txt"));
+    assert_eq!(
+        on_disk_entry_name_in_parent(&p, leaf.file_name().unwrap())
+            .unwrap()
+            .as_deref(),
+        Some("leaf-entry.txt")
+    );
     let plain_leaf = plain_drive_spelling(&leaf);
+    let plain_parent = plain_drive_spelling(&p);
     assert!(
         plain_leaf.as_os_str().encode_wide().count() > 260,
         "the plain spelling must still exceed MAX_PATH: {plain_leaf:?}"
     );
     assert_eq!(
-        on_disk_entry_name(&plain_leaf).as_deref(),
+        on_disk_entry_name_in_parent(&plain_parent, leaf.file_name().unwrap())
+            .unwrap()
+            .as_deref(),
         Some("leaf-entry.txt"),
         "the directory-entry query must convert plain long paths"
     );
@@ -1566,4 +1844,280 @@ fn scoped_exemption_covers_only_the_registered_path() {
         "an unregistered sibling under the same ancestor still refuses"
     );
     let _ = fs::remove_dir_all(&root);
+}
+
+// -- handle-bound trusted-source reads -------------------------------------
+
+/// The handle-bound read authenticates the opened object: an unchanged
+/// trusted installation — a regular file in a write-restricted private
+/// tree — passes, and the retained bytes are the file's own.
+#[cfg(unix)]
+#[test]
+fn trusted_open_source_accepts_unchanged_installation() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = create_private_tempdir("open-trusted").unwrap();
+    let real = root.join("runner");
+    fs::write(&real, b"genuine-bytes").unwrap();
+    // Pin the leaf's mode so the no-group/other-write contract does
+    // not depend on the process umask.
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let bytes = read_trusted_source_no_follow_bounded(&real, 4096)
+        .expect("a write-restricted owner file is a trusted source")
+        .expect("a regular file is not a link");
+    assert_eq!(bytes, b"genuine-bytes");
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A group/world-writable leaf fails the leaf check read off the open
+/// handle, exactly as the path-based gate refuses it.
+#[cfg(unix)]
+#[test]
+fn trusted_open_source_rejects_writable_leaf() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = create_private_tempdir("open-writable").unwrap();
+    let leaf = root.join("runner");
+    fs::write(&leaf, b"bytes").unwrap();
+    fs::set_permissions(&leaf, fs::Permissions::from_mode(0o666)).unwrap();
+
+    assert!(
+        read_trusted_source_no_follow_bounded(&leaf, 4096).is_err(),
+        "a group/world-writable artifact must be refused"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Validation follows the *opened object*, not the spelling's
+/// appearance: a spelling that traverses only private directories
+/// still fails when the object it reaches lives under a
+/// shared-writable ancestor — the ancestry walk covers the opened
+/// object's real chain.
+#[cfg(unix)]
+#[test]
+fn trusted_open_source_validates_the_opened_object() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = create_private_tempdir("open-object").unwrap();
+    let shared = root.join("shared");
+    fs::create_dir(&shared).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+    let target = shared.join("runner");
+    fs::write(&target, b"bytes").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+    let linkdir = root.join("clean-looking-linkdir");
+    std::os::unix::fs::symlink(&shared, &linkdir).unwrap();
+
+    assert!(
+        read_trusted_source_no_follow_bounded(&linkdir.join("runner"), 4096).is_err(),
+        "an object under a shared-writable ancestor must be refused \
+         however clean the spelling looks"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// The complement of the object-binding semantics: because nothing
+/// re-traverses the spelling, a symlinked directory inside a
+/// *shared-writable* directory cannot confuse validation either — the
+/// proof covers the opened object, and the bytes returned are that
+/// object's. A target that is itself fully trusted passes however the
+/// path was spelled.
+#[cfg(unix)]
+#[test]
+fn trusted_open_source_binds_object_not_spelling() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = create_private_tempdir("open-binding").unwrap();
+    let real_dir = root.join("real");
+    fs::create_dir(&real_dir).unwrap();
+    fs::set_permissions(&real_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let real = real_dir.join("runner");
+    fs::write(&real, b"genuine-bytes").unwrap();
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+    let shared = root.join("shared");
+    fs::create_dir(&shared).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+    let linkdir = shared.join("linkdir");
+    std::os::unix::fs::symlink(&real_dir, &linkdir).unwrap();
+
+    let bytes = read_trusted_source_no_follow_bounded(&linkdir.join("runner"), 4096)
+        .expect("the opened object is trusted — the spelling chain is never re-traversed")
+        .expect("the target is a regular file");
+    assert_eq!(bytes, b"genuine-bytes");
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A final-component link is never opened through: the read reports
+/// the entry as a non-regular object rather than validating either
+/// side of it.
+#[cfg(unix)]
+#[test]
+fn trusted_open_source_leaf_link_is_not_opened() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = create_private_tempdir("open-leaflink").unwrap();
+    let real = root.join("real-runner");
+    fs::write(&real, b"bytes").unwrap();
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+    let link = root.join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+
+    // `link` *is* the final component here — never followed.
+    assert!(
+        read_trusted_source_no_follow_bounded(&link, 4096)
+            .expect("the open itself succeeds")
+            .is_none(),
+        "a final-component link must report as a non-regular entry"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// The byte budget is enforced after validation: an over-limit trusted
+/// file is a hard error, never a silent truncation.
+#[cfg(unix)]
+#[test]
+fn trusted_open_source_enforces_the_byte_limit() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = create_private_tempdir("open-limit").unwrap();
+    let real = root.join("runner");
+    fs::write(&real, vec![b'x'; 64]).unwrap();
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o644)).unwrap();
+
+    assert!(
+        read_trusted_source_no_follow_bounded(&real, 16).is_err(),
+        "an over-limit artifact must be refused"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Windows counterpart of the broad-ancestor refusal for the
+/// handle-bound read: the leaf DACL is owner/SYSTEM-only, so the
+/// refusal can only come from the real-path ancestry walk — proof the
+/// walk covers the opened object's true location. The owner/SYSTEM
+/// parent then passes and yields the file's bytes.
+#[cfg(windows)]
+#[test]
+fn windows_trusted_open_source_follows_dacl_ancestry() {
+    let Some(root) = crate::testutil::restricted_tempdir() else {
+        crate::testutil::skip_unless_required("no write-restricted root for DACL fixture");
+        return;
+    };
+    let shared = root.path().join("shared");
+    fs::create_dir(&shared).unwrap();
+    crate::testutil::set_dacl_from_sddl(&shared, "D:P(A;;FA;;;WD)");
+    let leaf = shared.join("runner.exe");
+    fs::write(&leaf, b"genuine-bytes").unwrap();
+    crate::testutil::set_dacl_from_sddl(&leaf, "D:P(A;;FA;;;OW)(A;;FA;;;SY)");
+
+    assert!(
+        read_trusted_source_no_follow_bounded(&leaf, 4096).is_err(),
+        "an artifact under a broadly replaceable ancestor must be refused"
+    );
+    crate::testutil::set_dacl_from_sddl(&shared, "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)");
+    let bytes = read_trusted_source_no_follow_bounded(&leaf, 4096)
+        .expect("the same artifact under an owner/SYSTEM-only parent must pass")
+        .expect("a regular file is not a link");
+    assert_eq!(bytes, b"genuine-bytes");
+}
+
+/// The replacement-chain walk validates objects that exist: a missing
+/// component must surface as `NotFound`, never as a skipped check. The
+/// leaf itself is the discriminating case — before the propagation fix
+/// its absence was swallowed and the walk continued into the ancestors,
+/// so the error kind was whatever the user-owned fixture ancestry
+/// produced (`PermissionDenied`) instead of the true cause.
+#[cfg(unix)]
+#[test]
+fn root_controlled_chain_propagates_notfound() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("no-such-component");
+    let err = require_root_controlled_chain(&missing, &missing)
+        .expect_err("a missing chain component must refuse validation");
+    assert_eq!(
+        err.kind(),
+        io::ErrorKind::NotFound,
+        "the missing component itself must be the error, not a later ancestor check: {err}"
+    );
+}
+/// The pre-read containment proof: the handle's real path is compared
+/// before a single byte is consumed, so a mismatch refuses the read
+/// outright — and a match reads through the same handle the comparison
+/// ran on, which is what closes the validate-then-open substitution
+/// window for confined schema resolution.
+#[test]
+fn read_text_bounded_follow_links_expecting_enforces_before_reading() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("schema.json");
+    fs::write(&target, br#"{"type":"object"}"#).unwrap();
+    let canonical = target.canonicalize().unwrap();
+
+    let (content, real, _identity) =
+        read_text_bounded_follow_links_expecting(&target, 4096, &canonical)
+            .expect("the handle's own real path must accept");
+    assert!(content.contains("object"));
+    assert_eq!(real, canonical);
+
+    // A mismatched expectation is exactly the retargeted-open shape:
+    // the object the handle names is not the object containment
+    // validated, so not one byte of it may be consumed.
+    let elsewhere = dir.path().join("elsewhere.json");
+    fs::write(&elsewhere, b"{}").unwrap();
+    let wrong = elsewhere.canonicalize().unwrap();
+    let err = read_text_bounded_follow_links_expecting(&target, 4096, &wrong)
+        .expect_err("a real path other than the validated one must refuse before reading");
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+
+    // The ordering proof needs a read that *would* fail on its own:
+    // undecodable bytes surface their decode error when the expectation
+    // matches — the read genuinely happens — while the same file with a
+    // mismatched expectation still returns PermissionDenied, so the
+    // containment refusal provably precedes the first byte consumed.
+    let undecodable = dir.path().join("undecodable.json");
+    fs::write(&undecodable, [0xff, 0xfe, 0xfd, 0xfa]).unwrap();
+    let undecodable_canonical = undecodable.canonicalize().unwrap();
+    let err = read_text_bounded_follow_links_expecting(&undecodable, 4096, &undecodable_canonical)
+        .expect_err("invalid UTF-8 must fail the read when the expectation matches");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+    let err = read_text_bounded_follow_links_expecting(&undecodable, 4096, &wrong)
+        .expect_err("a mismatched expectation must refuse even an unreadable file");
+    assert_eq!(
+        err.kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "the containment refusal must precede the read that would have failed: {err}"
+    );
+}
+
+// ---- finding D: user-controlled filesystem detection (Linux) ----
+
+/// The statfs magic is kernel-selected rather than server-selected.
+/// Keep the exact Linux UAPI value pinned: misreading it as decimal or
+/// dropping a digit would silently disable every FUSE rejection.
+#[cfg(target_os = "linux")]
+#[test]
+fn fuse_statfs_magic_matches_linux_uapi() {
+    assert_eq!(super::pinned::FUSE_SUPER_MAGIC, 0x6573_5546);
+}
+
+/// Exercise the syscall plumbing on a kernel-enforced filesystem. The
+/// positive half is covered by the live snapfuse probe: unit tests
+/// cannot assume an unprivileged FUSE mount facility is present.
+#[cfg(target_os = "linux")]
+#[test]
+fn fuse_statfs_passes_an_ordinary_kernel_filesystem() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(
+        !path_on_fuse_fs(dir.path()).unwrap(),
+        "a normal temporary-directory filesystem must not be classified as FUSE"
+    );
+}
+
+/// Exercise the descriptor-based plumbing the pin anchor now relies on:
+/// the check runs on the opened object itself, so a swap of the
+/// resolution chain cannot redirect it. The positive (FUSE-hosted) half
+/// needs a live userspace mount, same as the path-based probe.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn fd_fuse_check_passes_an_ordinary_kernel_filesystem() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = std::fs::File::create(dir.path().join("f")).unwrap();
+    assert!(
+        !super::pinned::fd_on_fuse_fs(&file).unwrap(),
+        "a normal temporary-directory filesystem must not be classified as FUSE"
+    );
 }

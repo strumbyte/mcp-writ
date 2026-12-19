@@ -71,22 +71,6 @@ pub async fn run_dns_gate(args: DnsGateArgs) -> ! {
             std::process::exit(1);
         }
     };
-    // A policy source a lower-trust principal could swap or rewrite
-    // grants name-layer authority the operator never reviewed —
-    // require trusted (owned, write-restricted, replacement-resistant)
-    // paths for the root document and every file it reached.
-    if let Err(e) = crate::policy::loader::require_trusted_policy_sources(&policy) {
-        let detail = format!("refusing launch: {e}");
-        eprintln!("Error: {detail}");
-        lifecycle::prelaunch_abort(
-            args.audit_log.as_deref(),
-            &session_audit,
-            Some("load"),
-            &detail,
-        )
-        .await;
-        std::process::exit(1);
-    }
     let policy = match policy.bind_to_server(args.server.as_deref()) {
         Ok(p) => p,
         Err(e) => {
@@ -102,6 +86,23 @@ pub async fn run_dns_gate(args: DnsGateArgs) -> ! {
             std::process::exit(1);
         }
     };
+    // Binding selects the exact name-layer ruleset this service will
+    // enforce. Only then can the operator-approved effective digest
+    // authenticate the same contract; without one, the root document
+    // and every file it reached must carry filesystem provenance
+    // independent of lower-trust workload writes.
+    if let Err(e) = crate::policy::authority::require_host_side_policy_authority(&policy) {
+        let detail = format!("refusing launch: {e}");
+        eprintln!("Error: {detail}");
+        lifecycle::prelaunch_abort(
+            args.audit_log.as_deref(),
+            &session_audit,
+            Some("load"),
+            &detail,
+        )
+        .await;
+        std::process::exit(1);
+    }
     let policy_context = match policy.audit_context() {
         Ok(ctx) => Some(ctx),
         Err(e) => {
@@ -122,6 +123,27 @@ pub async fn run_dns_gate(args: DnsGateArgs) -> ! {
             let detail = format!(
                 "refusing launch: write grant reaches policy source '{}': {conflict}",
                 source.display()
+            );
+            eprintln!("Error: {detail}");
+            lifecycle::prelaunch_abort(args.audit_log.as_deref(), &session_audit, None, &detail)
+                .await;
+            std::process::exit(1);
+        }
+    }
+    match crate::container::runner_resolve::enforcement_artifact_write_conflict(
+        &launch_write_grants,
+    ) {
+        Ok(Some(conflict)) => {
+            let detail = format!("refusing launch: {conflict}");
+            eprintln!("Error: {detail}");
+            lifecycle::prelaunch_abort(args.audit_log.as_deref(), &session_audit, None, &detail)
+                .await;
+            std::process::exit(1);
+        }
+        Ok(None) => {}
+        Err(e) => {
+            let detail = format!(
+                "refusing launch: cannot prove enforcement artifacts disjoint from write grants: {e}"
             );
             eprintln!("Error: {detail}");
             lifecycle::prelaunch_abort(args.audit_log.as_deref(), &session_audit, None, &detail)

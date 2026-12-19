@@ -145,6 +145,14 @@ fn guard_command(policy_path: &Path, child_argv: &[String], extra: &[&str]) -> C
     // tests exercise. The entrypoint's own perms are still tightened
     // by `restrict_script` so the trust gate stays live where it can.
     cmd.env("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1");
+    // An approval digest inherited from the test shell would evaluate
+    // these generated policies against ambient state — the digest
+    // branch runs before the waiver and a mismatch refuses the launch,
+    // so the outcome would depend on the operator's environment rather
+    // than the fixture. Provenance here is the waiver's job; no test in
+    // this suite seeds the digest through `guard_command` (the native
+    // gate test builds its own command with an explicit fixture digest).
+    cmd.env_remove(mcp_writ::policy::authority::POLICY_APPROVAL_SHA256_ENV);
     // A timed-out `wait_with_output` drops the Child mid-poll — the
     // process must not be left running.
     cmd.kill_on_drop(true);
@@ -560,6 +568,250 @@ async fn interpreted_entrypoint_hash_binds_and_tamper_fails() {
     assert!(
         stderr.contains("Supply chain verification failed"),
         "tampered launch must report supply-chain refusal: {stderr}"
+    );
+}
+
+/// Windows share-mode pinning end to end: while a pinned session is
+/// live, the entrypoint script cannot be overwritten, renamed, or
+/// deleted — the OS itself refuses every replacement shape because the
+/// guard holds the pin open without write/delete sharing. Python
+/// closes the script after reading it, so the lockout can only come
+/// from the held pin: that is the mechanism that makes a post-verify
+/// replacement impossible rather than merely detected. The session is
+/// unaffected by the attempts, and once it ends the file is mutable
+/// again — proving the lockout is the session-held pin and not a
+/// filesystem artifact.
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_share_pin_blocks_mid_session_replacement() {
+    let Some(interp) = interpreter_or_skip("windows-share-pin") else {
+        return;
+    };
+    let dir = make_test_dir("win_share_pin");
+    let script_src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/mcp_servers/scripted_stdio.py");
+    let script = dir.path().join("server.py");
+    std::fs::copy(&script_src, &script).expect("copy script fixture");
+    restrict_script(&script);
+
+    let argv = vec![
+        interp.to_string(),
+        "-3".to_string(),
+        script.to_string_lossy().into_owned(),
+    ];
+    let (draft, _stderr) = generate_policy(&argv, &["--static-only"]).await;
+    assert!(
+        draft.contains("entrypoint-hash \"sha256:"),
+        "draft must pin the script: {draft}"
+    );
+    let policy_path = write_policy(dir.path(), &draft);
+    let mut child = spawn_guard(&policy_path, &argv);
+
+    // Drive the wire manually — unlike `drive_handshake` this keeps
+    // both pipes so the session stays open across the tamper attempts.
+    let mut stdin = child.stdin.take().expect("stdin");
+    let stdout = child.stdout.take().expect("stdout");
+    let mut reader = BufReader::new(stdout).lines();
+    // The response scan parses every candidate frame: the top-level
+    // `id` literal must be exactly the request's — a substring probe
+    // would accept `"id":1` inside `"id":11` or a string member — and
+    // the result check follows `drive_handshake`: a top-level `result`
+    // member proven by the parse, never a substring that a nested or
+    // error-member field could satisfy. `id` is the raw JSON literal
+    // (`1`, not `"\"id\":1"`).
+    let round_trip =
+        async |stdin: &mut tokio::process::ChildStdin,
+               reader: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+               request: &str,
+               id: &str,
+               child: &mut tokio::process::Child| {
+            stdin
+                .write_all(format!("{request}\n").as_bytes())
+                .await
+                .expect("write request");
+            stdin.flush().await.expect("flush request");
+            loop {
+                let Some(line) = reader.next_line().await.expect("read mcp-writ stdout") else {
+                    panic!("EOF before id {id}: {}", early_eof_detail(child).await);
+                };
+                let Ok(json) = nojson::RawJson::parse(&line) else {
+                    continue;
+                };
+                let response_id = json
+                    .value()
+                    .to_member("id")
+                    .ok()
+                    .and_then(|member| member.optional())
+                    .map(|id_member| id_member.as_raw_str().to_string());
+                if response_id.as_deref() == Some(id) {
+                    assert!(
+                        json.value()
+                            .to_member("result")
+                            .unwrap()
+                            .optional()
+                            .is_some(),
+                        "expected a top-level result for id {id}: {line}"
+                    );
+                    return line;
+                }
+            }
+        };
+    timeout(Duration::from_secs(TIMEOUT_SECS), async {
+        round_trip(&mut stdin, &mut reader, INITIALIZE, "1", &mut child).await;
+        // The session is live and the pin is held: every replacement
+        // shape must fail at the OS — overwrite, rename, delete.
+        assert!(
+            std::fs::write(&script, "# tampered\n").is_err(),
+            "the held share pin must refuse an overwrite mid-session"
+        );
+        assert!(
+            std::fs::rename(&script, dir.path().join("moved.py")).is_err(),
+            "the held share pin must refuse a rename mid-session"
+        );
+        assert!(
+            std::fs::remove_file(&script).is_err(),
+            "the held share pin must refuse a delete mid-session"
+        );
+        // The blocked attempts disturbed nothing: a tools/list round
+        // trip still completes through the pinned workload.
+        round_trip(
+            &mut stdin,
+            &mut reader,
+            concat!(
+                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}"
+            ),
+            "2",
+            &mut child,
+        )
+        .await;
+    })
+    .await
+    .expect("share-pin session drive timed out");
+
+    // After client EOF the session teardown drops the pin — the same
+    // write the pin refused a moment ago now succeeds.
+    drop(stdin);
+    wait_for_session_exit(child).await;
+    let mut released = false;
+    for _ in 0..(TIMEOUT_SECS * 20) {
+        if std::fs::write(&script, "# mutable after session\n").is_ok() {
+            released = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        released,
+        "the script must be mutable once the session releases the pin"
+    );
+    // The mid-session rename/delete assertions only mean the pin
+    // refused *delete sharing* if the very same operations succeed once
+    // the pin is gone — otherwise any permanent filesystem condition
+    // (an ACL, a read-only attribute) could have produced those errors
+    // and the lockout would be unproven. Same control-experiment shape
+    // as the write release above.
+    let moved = dir.path().join("moved.py");
+    std::fs::rename(&script, &moved)
+        .expect("the script must rename once the session releases the pin");
+    std::fs::remove_file(&moved).expect("the script must delete once the session releases the pin");
+}
+
+/// Finding-1's native Unix gate end to end: an interpreted payload
+/// owned by the launcher's own uid sits inside every admitted
+/// workload's replacement reach — they share that uid — so the launch
+/// must be refused before spawn rather than merely detected after a
+/// swap. The staged script in its user-owned temporary tree is exactly
+/// that shape. The rest of this suite arms
+/// `MCP_WRIT_ALLOW_REPLACEABLE_PATHS` because it exercises the pin
+/// mechanism rather than placement; this leg deliberately drops the
+/// waiver and spawns through the same native route, asserting the gate
+/// itself fires in the wired product path. A uid-0 launcher is refused
+/// for the stronger reason that ownership means nothing there — either
+/// refusal message proves the fail-closed gate.
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_native_launch_refuses_replaceable_entrypoint() {
+    // No `pinned_session_supported` gate here on purpose: the refusal
+    // under test belongs to the pre-spawn reverify, which runs before
+    // any sandbox capability matters — the launch must die at the
+    // gate even on a cgroup-less or Landlock-less host. If the
+    // pipeline ever reorders sandbox setup ahead of verification this
+    // test failing is exactly the signal that ordering regressed.
+    let Some(interp) = interpreter_or_skip("unix-entrypoint-gate") else {
+        return;
+    };
+    let dir = make_test_dir("unix_ep_gate");
+    let script_src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/mcp_servers/scripted_stdio.py");
+    let script = dir.path().join("server.py");
+    std::fs::copy(&script_src, &script).expect("copy script fixture");
+    restrict_script(&script);
+
+    // cfg(unix): `interpreter_or_skip` resolves `python3` directly —
+    // no py-launcher version flag the way Windows needs `-3`.
+    let argv: Vec<String> = vec![interp.to_string(), script.to_string_lossy().into_owned()];
+    let (draft, _stderr) = generate_policy(&argv, &["--static-only"]).await;
+    assert!(
+        draft.contains("entrypoint-hash \"sha256:"),
+        "draft must pin the script: {draft}"
+    );
+    let policy_path = write_policy(dir.path(), &draft);
+
+    let mut cmd = Command::new(mcp_writ());
+    cmd.args([
+        "run",
+        "--transport",
+        "stdio",
+        "--policy",
+        policy_path.to_str().expect("policy path utf-8"),
+        "--audit-log",
+        common::next_audit_log_path()
+            .to_str()
+            .expect("audit log path is utf-8"),
+    ]);
+    #[cfg(target_os = "linux")]
+    cmd.args(["--linux-mechanism", "native"])
+        .env_remove("MCP_WRIT_SKIP_SANDBOX");
+    #[cfg(not(target_os = "linux"))]
+    cmd.arg("--dry-run").env("MCP_WRIT_SKIP_SANDBOX", "1");
+    cmd.arg("--");
+    cmd.args(&argv);
+    // Deliberately *no* MCP_WRIT_ALLOW_REPLACEABLE_PATHS: the gate under
+    // test is what the waiver would switch off. Policy provenance is
+    // satisfied the operator way instead — the staged copy in its
+    // user-owned tree is exactly what the approval digest exists for —
+    // so the launch reaches the entrypoint gate rather than dying at
+    // the policy-source check first.
+    let bound = mcp_writ::policy::loader::load_policy(&policy_path)
+        .expect("load fixture policy")
+        .bind_to_server(None)
+        .expect("bind fixture policy");
+    cmd.env(
+        mcp_writ::policy::authority::POLICY_APPROVAL_SHA256_ENV,
+        mcp_writ::policy::authority::effective_hash_for_approval(&bound)
+            .expect("hash fixture policy"),
+    );
+    cmd.env_remove("MCP_WRIT_ALLOW_REPLACEABLE_PATHS");
+    cmd.kill_on_drop(true);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = cmd.spawn().expect("failed to spawn mcp-writ binary");
+
+    let out = timeout(Duration::from_secs(TIMEOUT_SECS), child.wait_with_output())
+        .await
+        .expect("gate-refused launch must exit promptly")
+        .expect("wait on mcp-writ");
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        !out.status.success(),
+        "a user-controlled entrypoint must be refused on a native Unix launch: {stderr}"
+    );
+    assert!(
+        stderr.contains("cannot prove that no admitted workload can replace entrypoint")
+            || stderr.contains("runs the workload as uid 0"),
+        "the refusal must come from the entrypoint immutability gate: {stderr}"
     );
 }
 

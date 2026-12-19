@@ -131,6 +131,17 @@ impl<'a> PreparedLaunch<'a> {
             .filter(|t| t.allowed)
             .map(|t| t.name.clone())
             .collect();
+        // The policy-authority branch that admitted this launch
+        // (`digest`/`store`/`downgrade`) — host launches only. The
+        // in-guest runner never evaluates host provenance (the decision
+        // was made before export) and strips the input variables, so an
+        // in-guest inference would always mislabel the launch. Computed
+        // before the policy moves into the Auditor.
+        let policy_authority = if matches!(self.fail.component, super::Emitter::Host) {
+            crate::policy::authority::authority_method(&self.policy)
+        } else {
+            None
+        };
         let auditor = Auditor::new(self.policy, self.fail.audit_logger.clone())
             .with_dry_run(self.fail.dry_run)
             .with_fail_on(self.fail_on)
@@ -264,6 +275,13 @@ impl<'a> PreparedLaunch<'a> {
         // launch waivers — its absence means the check stood.
         if crate::fspriv::replaceable_paths_permitted() {
             details.push_str(" allow_replaceable_paths=true");
+        }
+        // The authority branch rides the spawn record like the other
+        // launch waivers — `allow_replaceable_paths=true` says the
+        // downgrade was armed, this says it was what admitted the policy
+        // (versus a digest pin or operator-controlled provenance).
+        if let Some(method) = policy_authority {
+            details.push_str(&format!(" policy_authority={method}"));
         }
         // The exec method a hash pin produced is part of the launch's
         // security surface: the exe image is snapshot-exec'd (`fd` on

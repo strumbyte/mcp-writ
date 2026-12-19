@@ -97,9 +97,10 @@ server's behavior under `--dry-run`, then enforces:
 flowchart LR
     A["1. inspect"] --> B["2. generate-policy"]
     B --> C["3. review policy.kdl"]
-    C --> D["4. run --dry-run"]
+    C --> H["4. approve policy provenance"]
+    H --> D["5. run --dry-run"]
     D -->|adjust| C
-    D --> E["5. run (enforce)"]
+    D --> E["6. run (enforce)"]
 ```
 
 ### Install
@@ -214,7 +215,67 @@ server "filesystem" {
 EOF
 ```
 
-**3. Dry-run, then enforce.**
+**3. Approve the reviewed policy for launch.**
+
+Linux and macOS workloads run under the launcher's uid, and Windows
+AppContainer workloads still carry the launching user's SID, so a
+project-local `policy.kdl` is not operator-proven merely because that user
+owns it. Pin the reviewed effective digest (it covers the
+`extends`/`include`/`@file` composition) in the launcher environment:
+
+```sh
+# Resolve once into an operator-private file outside every workload write grant.
+review_dir="${XDG_RUNTIME_DIR:-$HOME}/mcp-writ-review"
+mkdir -p "$review_dir" && chmod 700 "$review_dir"
+review_json="$review_dir/policy-review.json"
+if ! mcp-writ policy resolve --policy policy.kdl --server filesystem --format json >"$review_json"; then
+    echo "policy resolution failed; not approving it" >&2
+else
+    chmod 600 "$review_json" 2>/dev/null || true
+
+    # Check the effective KDL, working directory, resolved targets and provenance.
+    jq -r '.kdl, (.policy | {trusted_root, filesystem, approval_error}), .provenance' "$review_json" | less
+
+    # Approve only when that file reports a successful resolution and a valid digest.
+    if approval="$(jq -er '
+        select(.status == "resolved")
+        | .policy.hash
+        | select(type == "string")
+        | select(test("^sha256:[0-9a-f]{64}$"))
+    ' "$review_json")"; then
+        export MCP_WRIT_POLICY_APPROVAL_SHA256="$approval"
+    else
+        echo "no valid approval digest in the reviewed resolution" >&2
+    fi
+fi
+```
+
+Resolve and launch with the same `--server` and `MCP_WRIT_ENV` — and, only
+when the policy carries a relative filesystem rule, from the same working
+directory (a relative spelling resolves against the cwd object at launch,
+so its identity is authenticated then; an absolute-only policy binds no cwd
+state). Review a new snapshot and reapprove if the policy or a resolved
+target changes — or, with relative rules, if the working directory changes.
+Relative filesystem rules
+and mutable links require a digest even with an operator-controlled store.
+Keep the digest in launcher or client configuration outside every
+workload-writable tree —
+the approval channel is itself policy authority. The alternative is an
+operator-controlled policy store whose files and replacement-chain
+directories are root-controlled on Unix or administrator-controlled on
+Windows — though for a native Unix launch the store alone suffices only
+when the workload does not run as uid 0: a root workload shares that
+same root identity, so ownership cannot separate operator bytes from
+workload-planted bytes; approve by digest or demote the workload
+instead. When using the store
+alternative, run
+`unset MCP_WRIT_POLICY_APPROVAL_SHA256` first so a stale digest cannot take
+precedence. For container/VM export and `dns-gate`, the host checks
+`.policy.document_hash` or the policy store. The guest receives no
+digest. `MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1` is only the audited
+legacy-compatibility downgrade.
+
+**4. Dry-run, then enforce.**
 
 ```sh
 mcp-writ run --dry-run --policy policy.kdl --audit-log ./audit.jsonl -- mcp-server-filesystem /srv/mcp-data
@@ -268,7 +329,9 @@ Claude Desktop (`claude_desktop_config.json`) and Cursor
         "--audit-log", "/opt/mcp-logs/audit.jsonl",
         "--", "mcp-server-filesystem", "/srv/mcp-data"
       ],
-      "env": {}
+      "env": {
+        "MCP_WRIT_POLICY_APPROVAL_SHA256": "sha256:<reviewed-effective-policy-hash>"
+      }
     }
   }
 }
@@ -284,7 +347,13 @@ the policy declares `inherit-parent #true` (an explicit downgrade that is
 recorded on the launch). `TMPDIR`, `TMP`, and `TEMP` are injected automatically
 only on launch paths that assign a dedicated private temporary directory;
 on other launch paths, list them in the allowlist to pass the parent's
-values. If the client cannot find `mcp-writ` on
+values. `MCP_WRIT_POLICY_APPROVAL_SHA256` approves the exact reviewed
+effective policy content (compute `.policy.hash` with
+`mcp-writ policy resolve --format json`); it is a guard-only variable and
+is stripped before the workload spawns. It can be omitted when every
+file-backed policy source is in a root-controlled Unix store (with a
+non-root native workload) or an administrator-controlled Windows store.
+If the client cannot find `mcp-writ` on
 `PATH`, put the absolute executable path in `command`.
 
 ## Subcommands
@@ -418,6 +487,21 @@ container), never a silent substitute.
   `MCP_WRIT_SKIP_SANDBOX` runs — whether or not a `defaults.environment`
   node exists; its `allow` entries pass named parent variables through,
   and ambient inheritance returns only via `inherit-parent #true`.
+- **Policy authority:** a file-backed policy is accepted only when its
+  bound effective digest matches operator configuration
+  (`MCP_WRIT_POLICY_APPROVAL_SHA256`), or when its sources and replacement
+  chains are operator-controlled — root-controlled on Unix (with a non-root
+  native workload) or administrator-controlled on Windows. On Linux and macOS
+  the root-control proof is filesystem-aware: a policy leaf or
+  replacement-chain
+  component hosted on a FUSE-family filesystem is refused because its
+  userspace server authors the ownership, identity, and bytes the check would
+  otherwise trust. Ownership by the
+  launching user alone is not provenance because Unix workloads share that
+  uid and Windows AppContainer workloads retain that user SID. Container/VM
+  export and `dns-gate` authenticate the same bound policy on the host;
+  approval input is never forwarded into a guest.
+  `MCP_WRIT_ALLOW_REPLACEABLE_PATHS` is the explicit audited downgrade.
 - **Before spawn:** `binary-hash` / `entrypoint-hash` pins on the launch
   target are verified once through a held handle, bound to the resolved
   executable / first payload argument, and re-verified immediately
@@ -433,19 +517,20 @@ container), never a silent substitute.
   substitute unverified bytes. A payload-bound entrypoint script
   launches through its real path instead: the interpreter re-opens it
   to resolve relative and sibling imports (and Node's `node_modules`
-  ancestor walk), which a snapshot path cannot carry. On native Unix
-  that real-path open is gated by `fspriv`'s trusted-source check: the
-  script must be owned by root or the current user with no group/other
-  write, and its ancestors must not be replaceable or writable by
-  lower-trust principals — a launch that cannot prove this fails closed
-  (`MCP_WRIT_ALLOW_REPLACEABLE_PATHS` is the explicit, audited opt-out),
-  so keep pinned scripts on an owner-controlled path — a user-owned
-  script under user- or root-controlled ancestors, sticky `/tmp`
-  included, qualifies — rather than a group/other-shared directory.
-  The namespaced route's verified
-  init bind-mount is the one exception to that gate; on Windows the
-  share-mode pin held for the session blocks modification, rename, and
-  replacement. With such pins declared, a hash mismatch or an
+  ancestor walk), which a snapshot path cannot carry. On Unix
+  that real-path open needs a stronger proof than ordinary user
+  ownership: admitted workloads normally share the launcher's uid, so a
+  user-owned script sits inside their replacement domain. The leaf and
+  every component of both its resolved and spelled replacement chains
+  must be root-controlled, and the workload must not run as uid 0 —
+  a launch that cannot prove this fails closed
+  (`MCP_WRIT_ALLOW_REPLACEABLE_PATHS` remains the explicit, audited
+  opt-out). Keep Unix-pinned scripts in a root-controlled store. That
+  contract is the same on every Unix route, including the Linux namespaced
+  route: its verified copy mount is defense in depth, not a substitute,
+  because host-side renames can move the dentry a bind mount follows. On
+  Windows the share-mode pin held for the session blocks modification,
+  rename, and replacement. With such pins declared, a hash mismatch or an
   inline-eval launch fails closed.
   Payloads that cannot be bound from argv (`python -m`, `npx`) are not
   pinned; `generate-policy` records the gap as a `// REVIEW:` comment

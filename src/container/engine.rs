@@ -358,9 +358,11 @@ pub(crate) fn container_run_args_ext(
     // The guest-contract channel paths (policy mount, audit dir, workload
     // temp) are channel vars too — a baked value could redirect the runner
     // to a hostile in-image path, so every launch clears them; `options`
-    // re-sets the mount-backed values. The trusted-source opt-out is
-    // cleared the same way: only this launch's explicit setting may arm
-    // the documented downgrade, never a baked-in one. `MCP_WRIT_SHARE_ROOTS`
+    // re-sets the mount-backed values. The trusted-source opt-out and the
+    // host-side policy approval digest are cleared the same way: only
+    // this launch's explicit setting may arm the documented downgrade, and
+    // host provenance input never becomes guest policy authority.
+    // `MCP_WRIT_SHARE_ROOTS`
     // likewise: an image-baked `/` would register the whole guest fs as
     // a mount boundary and silence the ancestry check — only the
     // launcher's declared mounts may arrive here.
@@ -369,6 +371,7 @@ pub(crate) fn container_run_args_ext(
         crate::container::guest_layout::LINUX.audit_dir_env,
         crate::container::guest_layout::LINUX.temp_dir_env,
         "MCP_WRIT_ALLOW_REPLACEABLE_PATHS",
+        crate::policy::authority::POLICY_APPROVAL_SHA256_ENV,
         "MCP_WRIT_SHARE_ROOTS",
     ] {
         args.push("-e".to_string());
@@ -377,6 +380,22 @@ pub(crate) fn container_run_args_ext(
     args.extend(options.iter().cloned());
     args.push(image.to_string());
     args
+}
+
+/// Spawn an engine CLI whose stderr must stay visible without becoming a
+/// terminal-control injection channel. Piping without draining can deadlock
+/// the CLI, so the pipe is drained line-wise onto the host stderr through the
+/// terminal sanitizer; control sequences become text instead of reaching the
+/// operator's terminal.
+pub(crate) fn spawn_with_terminal_safe_stderr(
+    cmd: &mut tokio::process::Command,
+) -> std::io::Result<tokio::process::Child> {
+    cmd.stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn()?;
+    if let Some(stderr) = child.stderr.take() {
+        crate::termutil::relay_child_stderr(stderr);
+    }
+    Ok(child)
 }
 
 /// Shared implementation for `ContainerEngine::run` used by Docker and Podman.
@@ -398,8 +417,7 @@ fn spawn_container_run<'a>(
             cmd.stdin(std::process::Stdio::piped());
         }
         cmd.stdout(std::process::Stdio::piped());
-        cmd.stderr(std::process::Stdio::inherit());
-        Ok(cmd.spawn()?)
+        spawn_with_terminal_safe_stderr(&mut cmd).map_err(EngineError::from)
     })
 }
 

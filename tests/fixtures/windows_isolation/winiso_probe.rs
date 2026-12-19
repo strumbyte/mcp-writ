@@ -24,10 +24,11 @@
 //! belong to the dedicated Insider lab (`-Lab` script legs) since they
 //! create local users and sessions.
 //!
-//! Modes: `facts` | `contracts` | `attempts` | `ac-run` | `psec-run` |
-//! `sleep <ms>` | `spec-file <out>` (write the PSEC spec bytes for
-//! offline inspection). All machine output is one JSON object on
-//! stdout; diagnostics go to stderr.
+//! Modes: `facts` | `contracts` | `attempts` | `attempts-stderr` |
+//! `ac-run` | `psec-run` | `sleep <ms>` | `spec-file <out>` (write the
+//! PSEC spec bytes for offline inspection). Machine output is one JSON
+//! object on stdout except `attempts-stderr`, which uses stderr because
+//! product launches own stdout as the MCP stream.
 //!
 //! Layout: this file is the crate root for the single `rustc -O` build;
 //! sibling modules resolve next to it — `ffi` (raw-dylib imports),
@@ -52,7 +53,7 @@ use std::io::Write;
 
 use crate::ffi::Sleep;
 use crate::helpers::js;
-use crate::psec_spec::{psec_spec, NetSpec};
+use crate::psec_spec::{NetSpec, psec_spec};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -60,6 +61,15 @@ fn main() {
         Some("facts") => println!("{}", facts::mode_facts()),
         Some("contracts") => println!("{}", contracts::mode_contracts()),
         Some("attempts") => println!("{}", attempts::mode_attempts(&args[1..])),
+        // Product-path observation channel: the host owns stdout as the
+        // MCP stream, while workload stderr is relayed as diagnostics.
+        // This mode is therefore byte-identical evidence on stderr only.
+        Some("attempts-stderr") => {
+            eprintln!("{}", attempts::mode_attempts(&args[1..]));
+            // The product-side relay is asynchronous; leave a short grace
+            // period so process exit cannot race the diagnostic line away.
+            unsafe { Sleep(100) };
+        }
         Some("ac-run") => println!("{}", ac_run::mode_ac_run(&args[1..])),
         Some("psec-run") => println!("{}", psec_run::mode_psec_run(&args[1..])),
         Some("sleep") => {
@@ -95,7 +105,9 @@ fn main() {
             );
         }
         _ => {
-            eprintln!("usage: winiso_probe facts|contracts|attempts [flags]|ac-run [--lpac] [--net]|psec-run [--ro D --rw D --deny P]|psec-spec-test|sleep <ms>|spec-file <out>");
+            eprintln!(
+                "usage: winiso_probe facts|contracts|attempts [flags]|attempts-stderr [flags]|ac-run [--lpac] [--net]|psec-run [--ro D --rw D --deny P]|psec-spec-test|sleep <ms>|spec-file <out>"
+            );
             std::process::exit(2);
         }
     }

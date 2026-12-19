@@ -64,9 +64,12 @@ where
         // `fill_buf` only peeks — a `list_kick` cancelled mid-wait loses
         // no input, unlike interrupting `read_proxy_frame` (its partial
         // line buffer would be dropped). Once bytes are buffered the
-        // frame read runs uninterruptibly — including an oversized
-        // frame's drain to its newline — so a kick can never tear a
-        // frame in half; at worst it waits for a complete frame.
+        // frame read — including an oversized frame's bounded recovery
+        // drain — runs inside a nested select an audit-failure edge
+        // preempts: the edge ends the session outright, so the
+        // half-consumed line it strands in the reader is never
+        // resynchronized against. Recovery expiry is fatal the same
+        // way rather than a resynchronization attempt on a torn frame.
         let read = tokio::select! {
             biased;
             _ = fail_watch.changed() => {
@@ -85,7 +88,42 @@ where
             }
             avail = reader.fill_buf() => match avail {
                 Err(e) => return Err(AuditorError::Io(e)),
-                Ok(_) => read_proxy_frame(&mut reader, shared.max_frame_bytes).await,
+                Ok(_) => {
+                    // Pin the frame read outside the inner select: the
+                    // fail edge mirrors the idle branch's policy check,
+                    // so a *nonfatal* notification (auditing advisory,
+                    // not enforced) falls through and the loop re-polls
+                    // the *same* future — abandoning it here would drop
+                    // the partial frame it already consumed and tear
+                    // the stream for a condition the session survives.
+                    enum NestedRead {
+                        Frame(Result<Option<BoundedFrame>, AuditorError>),
+                        AuditDied,
+                    }
+                    let outcome = {
+                        let frame = read_proxy_frame(&mut reader, shared.max_frame_bytes);
+                        tokio::pin!(frame);
+                        loop {
+                            break tokio::select! {
+                                biased;
+                                _ = fail_watch.changed() => {
+                                    if shared.audit.is_failed() {
+                                        NestedRead::AuditDied
+                                    } else {
+                                        continue;
+                                    }
+                                }
+                                frame = &mut frame => NestedRead::Frame(frame),
+                            };
+                        }
+                    };
+                    match outcome {
+                        NestedRead::AuditDied => Err(AuditorError::AuditUnavailable(
+                            "audit writer failed during frame read".into(),
+                        )),
+                        NestedRead::Frame(frame) => frame,
+                    }
+                }
             },
         };
         match read {

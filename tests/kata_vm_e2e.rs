@@ -1207,6 +1207,15 @@ fn spawn_run_image(
         &runner.to_string_lossy(),
         image,
     ])
+    // The fixture policy lives in a user-owned temporary tree and an
+    // operator-selected runner override requires a digest pin — wire
+    // both production-accurate authorities or the launch gates refuse
+    // before the kata substrate is ever reached.
+    .env(
+        mcp_writ::policy::authority::POLICY_APPROVAL_SHA256_ENV,
+        common::fixture_document_digest(&dirs.policy, Some("kata-probe")),
+    )
+    .env("MCP_WRIT_RUNNER_SHA256", common::sha256_pin_of(runner))
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());

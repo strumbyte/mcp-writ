@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use crate::container::engine::{ContainerEngine, EngineKind, resolve_engine};
 use crate::container::guest_layout::GuestLayout;
-use crate::container::runner_resolve::resolve_runner_binary;
+use crate::container::runner_resolve::{resolve_runner_binary, resolve_runner_binary_if_present};
 use crate::error::{ContainerError, McpWritError};
 use crate::execution::{TargetArch, TargetOs};
 
@@ -88,6 +88,34 @@ impl BoundArtifact {
             .map_err(|e| -> McpWritError {
                 ContainerError::BuildFailed(format!(
                     "failed to read {label} '{}': {e}",
+                    path.display()
+                ))
+                .into()
+            })?
+            .ok_or_else(|| -> McpWritError {
+                ContainerError::BuildFailed(format!(
+                    "{label} '{}' is a link or non-regular file — refusing to \
+                     stage bytes that could escape validation",
+                    path.display()
+                ))
+                .into()
+            })?;
+        Ok(Self::from_bytes(path.to_path_buf(), bytes))
+    }
+
+    /// [`Self::bind`] for artifacts the installation itself
+    /// authenticates: provenance is proven against the same open object
+    /// the bytes stream from — leaf facts off the open handle, ancestry
+    /// off the handle's real path — never against whatever the spelling
+    /// resolves to in a later, separate re-traversal. A raced or
+    /// retargeted path therefore cannot authenticate bytes validation
+    /// never saw, and an unchanged trusted installation is accepted
+    /// exactly as before.
+    pub fn bind_trusted(path: &Path, label: &str) -> Result<Self, McpWritError> {
+        let bytes = crate::fspriv::read_trusted_source_no_follow_bounded(path, ARTIFACT_MAX_BYTES)
+            .map_err(|e| -> McpWritError {
+                ContainerError::BuildFailed(format!(
+                    "failed to read {label} '{}' from a trusted installation source: {e}",
                     path.display()
                 ))
                 .into()
@@ -272,17 +300,95 @@ pub fn resolve_runner_checked(
     guest_arch: &TargetArch,
 ) -> Result<BoundRunner, McpWritError> {
     let path = resolve_runner_binary(runner_binary, layout, guest_arch)?;
-    let artifact = BoundArtifact::bind(&path, "runner binary")?;
-    let analysis = analyze_runner_bytes(&path, &artifact.bytes)?;
-    check_runner_for_guest(&path, &analysis, layout, guest_arch)?;
+    let override_runner = runner_binary.is_some()
+        || std::env::var("MCP_SECURE_RUNNER_PATH")
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false);
+    validate_resolved_runner(&path, layout, guest_arch, override_runner)
+}
+
+/// [`resolve_runner_checked`] preserving the difference between "no
+/// auto-discovered runner exists" and "a discovered runner failed
+/// validation". `run-image` may fall back to a policy-authorized embedded
+/// runner only in the former case; accepting the latter as absence would
+/// silently skip a poisoned artifact.
+pub fn resolve_runner_checked_if_present(
+    runner_binary: Option<&Path>,
+    layout: &GuestLayout,
+    guest_arch: &TargetArch,
+) -> Result<Option<BoundRunner>, McpWritError> {
+    let Some(path) = resolve_runner_binary_if_present(runner_binary, layout, guest_arch)? else {
+        return Ok(None);
+    };
+    let override_runner = runner_binary.is_some()
+        || std::env::var("MCP_SECURE_RUNNER_PATH")
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false);
+    validate_resolved_runner(&path, layout, guest_arch, override_runner).map(Some)
+}
+
+/// Validate one already-resolved runner path. `override_runner` marks
+/// operator-selected bytes (`--runner-binary` or `MCP_SECURE_RUNNER_PATH`):
+/// those must carry the approved digest because their path provenance is
+/// not the packaged installation's provenance.
+fn validate_resolved_runner(
+    path: &Path,
+    layout: &GuestLayout,
+    guest_arch: &TargetArch,
+    override_runner: bool,
+) -> Result<BoundRunner, McpWritError> {
+    let pinned = digest_pin_configured("MCP_WRIT_RUNNER_SHA256");
+    if override_runner && !pinned {
+        return Err(ContainerError::BuildFailed(format!(
+            "runner override '{}' requires an MCP_WRIT_RUNNER_SHA256 digest pin; \
+             installation-path provenance cannot authenticate an operator-selected override. \
+             Compute the pin with `sha256sum '{}'` (`shasum -a 256` on macOS) and export it as \
+             MCP_WRIT_RUNNER_SHA256=sha256:<hex>",
+            path.display(),
+            path.display()
+        ))
+        .into());
+    }
+    // A digest pin authenticates the bytes wherever they live, so the
+    // plain bind suffices. Without one the installation itself is the
+    // authority and the provenance proof must cover the very object the
+    // bytes stream from — validating whatever the path resolves to in a
+    // separate later re-traversal would let a raced spelling bless bytes
+    // the check never saw.
+    let artifact = if pinned {
+        BoundArtifact::bind(path, "runner binary")?
+    } else {
+        BoundArtifact::bind_trusted(path, "runner binary").map_err(|e| -> McpWritError {
+            ContainerError::BuildFailed(format!(
+                "{e} — or configure an MCP_WRIT_RUNNER_SHA256 digest pin to \
+                 authenticate the runner independent of its installation path"
+            ))
+            .into()
+        })?
+    };
+    let analysis = analyze_runner_bytes(path, &artifact.bytes)?;
+    check_runner_for_guest(path, &analysis, layout, guest_arch)?;
     check_digest_pin(&artifact, "MCP_WRIT_RUNNER_SHA256")?;
     Ok(BoundRunner { artifact, analysis })
 }
 
+/// Whether the operator supplied a non-empty digest pin value. A
+/// malformed non-empty value still counts as configured: the pin check
+/// below must reject it rather than silently falling back to path
+/// provenance.
+fn digest_pin_configured(env_name: &str) -> bool {
+    std::env::var_os(env_name).is_some_and(|raw| {
+        !raw.to_string_lossy()
+            .trim()
+            .trim_start_matches("sha256:")
+            .is_empty()
+    })
+}
+
 /// The runner's format must match the guest it will serve. `Unknown`
-/// format is not refused (the marker may still be embedded and the image
-/// built) but is warned loudly — the launch path re-checks the runner
-/// entrypoint either way.
+/// format is refused: compatibility markers are forgeable bytes, so only
+/// a parseable executable format can establish that the artifact can be
+/// the guest's entrypoint at all.
 fn check_runner_for_guest(
     path: &Path,
     analysis: &RunnerAnalysis,
@@ -315,13 +421,14 @@ fn check_runner_for_guest(
             .into());
         }
         (RunnerFormat::Unknown, os) => {
-            tracing::warn!(
-                path = %path.display(),
-                guest_os = %os.name(),
-                "runner binary format unrecognized; cannot verify it \
-                 matches the guest — the image may fail to launch"
-            );
-            return Ok(());
+            return Err(ContainerError::BuildFailed(format!(
+                "runner '{}' is neither a parseable ELF nor PE — unknown \
+                 executable formats are not accepted for a {} guest; use \
+                 the matching release runner or pass --runner-binary",
+                path.display(),
+                os.name(),
+            ))
+            .into());
         }
     };
     // Known-vs-known arch mismatches are an exec failure waiting to
@@ -395,11 +502,10 @@ pub fn analyze_runner_bytes(path: &Path, data: &[u8]) -> Result<RunnerAnalysis, 
             Ok(pe) => {
                 let machine = pe.header.coff_header.machine;
                 RunnerFormat::Pe {
-                    arch: crate::container::pe_magic::pe_arch(data).unwrap_or_else(|| {
+                    arch: crate::pe_magic::pe_arch(data).unwrap_or_else(|| {
                         TargetArch::Other(format!("pe-machine-0x{machine:04x}"))
                     }),
-                    redist_dlls: crate::container::pe_magic::required_redist_dlls(data)
-                        .unwrap_or_default(),
+                    redist_dlls: crate::pe_magic::required_redist_dlls(data).unwrap_or_default(),
                 }
             }
             Err(e) => {
@@ -510,7 +616,7 @@ pub fn stage_crt_dlls(
 fn bind_crt_dll(path: &Path, guest_arch: &TargetArch) -> Result<BoundArtifact, ContainerError> {
     let bound = BoundArtifact::bind(path, "CRT redistributable")
         .map_err(|e| ContainerError::BuildFailed(e.to_string()))?;
-    match crate::container::pe_magic::pe_arch(&bound.bytes) {
+    match crate::pe_magic::pe_arch(&bound.bytes) {
         Some(arch) if arch == *guest_arch => Ok(bound),
         Some(other) => Err(ContainerError::BuildFailed(format!(
             "CRT DLL '{}' targets {} but the guest architecture is {} — \
@@ -737,8 +843,10 @@ impl Drop for BuildContext {
 /// Staging cannot be raced out of the source tree: each copied file is
 /// opened without following a final-component link and proven to resolve
 /// inside the canonicalized `src` before its bytes stream from that same
-/// open handle (`fspriv::safe_copy_dir`). Links and other non-regular
-/// entries are skipped — never followed — which also prevents:
+/// open handle, and a hard-linked file copies only when the tree accounts
+/// for every name its object carries (`fspriv::safe_copy_dir`). Links
+/// and other non-regular entries are skipped — never followed — which
+/// also prevents:
 /// - Infinite loops from circular symlinks
 /// - Path traversal attacks via symlinks pointing outside the source tree
 /// - Errors from broken (dangling) symlinks

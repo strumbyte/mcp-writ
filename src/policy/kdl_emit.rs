@@ -232,10 +232,12 @@ pub(crate) fn to_kdl(policy: &Policy) -> String {
         }
     }
 
-    // Logging
+    // Logging — the level is a free-form string in the parsed model, so
+    // it takes the same escaping every other string property does: a
+    // quote or newline in it must not reshape the exported document.
     out.push_str(&format!(
         "logging level=\"{}\" fail_closed=#{}\n\n",
-        policy.logging.level,
+        escape_kdl(&policy.logging.level),
         if policy.logging.fail_closed {
             "true"
         } else {
@@ -624,6 +626,7 @@ fn normalized_for_export(policy: &Policy) -> Policy {
     // none — it is metadata about *how* the policy was composed, never
     // part of the effective policy being compared.
     p.provenance = None;
+    p.grant_bindings = None;
     {
         let out = &mut p.network.outbound;
         let mut rules = out.egress_rules();

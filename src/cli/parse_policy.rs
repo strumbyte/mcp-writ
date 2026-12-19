@@ -102,6 +102,15 @@ pub(super) fn parse_policy_args(
         .take(&mut raw)
         .is_present();
 
+    // --allow-external-schema — by default resolution confines
+    // args_schema @file reads to the root policy document's directory;
+    // this explicit operator opt-in restores external/absolute schema
+    // files for a controlled policy tree.
+    args.allow_external_schema = noargs::flag("allow-external-schema")
+        .doc("Allow args_schema @file references outside the root policy directory")
+        .take(&mut raw)
+        .is_present();
+
     // -v / --verbose
     args.verbose = if noargs::flag("verbose")
         .short('v')

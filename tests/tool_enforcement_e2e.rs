@@ -224,6 +224,8 @@ fn spawn_guard_at(
     // These tests exercise tool enforcement, not path hardening —
     // accept the swap race like a documented group-shared deployment.
     cmd.env("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1");
+    #[cfg(windows)]
+    common::approve_workspace_fixture(&mut cmd, policy_path, None);
     for (key, val) in extra_env {
         cmd.env(key, val);
     }

@@ -125,25 +125,7 @@ impl IsolationBackend for WindowsSandboxBackend {
             // is still the staged object: once before launch files are
             // written into `ro`, and again immediately before the XML is
             // generated and the VM starts.
-            let verify_shares = |spec: &LaunchSpec| -> Result<(), BackendError> {
-                for share in &spec.shares {
-                    let Some(expected) = share.pin else { continue };
-                    let (_handle, identity) =
-                        crate::fspriv::open_dir_pinned(&share.host).map_err(|e| {
-                            failed(format!(
-                                "share '{}' could not be re-verified: {e}",
-                                share.host.display()
-                            ))
-                        })?;
-                    if identity != expected {
-                        return Err(failed(format!(
-                            "share '{}' was replaced since staging",
-                            share.host.display()
-                        )));
-                    }
-                }
-                Ok(())
-            };
+            let verify_shares = |spec: &LaunchSpec| super::verify_share_pins(spec);
             verify_shares(spec)?;
             let command = spec
                 .command
