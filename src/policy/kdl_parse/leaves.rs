@@ -840,9 +840,11 @@ fn parse_rule_quals(
     Ok((proto, port))
 }
 
-/// Parse one `nat64` child of `defaults.network`: one or more positional
-/// string prefixes, no properties or children. Each spelling must be an
-/// RFC 6052 embeddable prefix; the canonical spellings deduplicate.
+/// Parse one `nat64` child of `defaults.network`: positional string
+/// prefixes, no properties or children. Each spelling must be an RFC 6052
+/// embeddable prefix; the canonical spellings deduplicate. Zero positional
+/// prefixes is the explicit empty set — meaningful when this layer replaces
+/// an inherited translation-prefix set.
 fn parse_nat64_node(node: &kdl::KdlNode) -> Result<Vec<String>, PolicyError> {
     if node.children().is_some() {
         return Err(PolicyError::KdlParse(
@@ -870,11 +872,6 @@ fn parse_nat64_node(node: &kdl::KdlNode) -> Result<Vec<String>, PolicyError> {
             out.push(prefix);
         }
     }
-    if out.is_empty() {
-        return Err(PolicyError::KdlParse(
-            "'nat64' node in network takes at least one prefix string".into(),
-        ));
-    }
     Ok(out)
 }
 
@@ -899,6 +896,8 @@ pub(crate) fn parse_network_rules(
     let mut denied_cidrs = Vec::new();
     let mut egress_rules = Vec::new();
     let mut nat64_prefixes = Vec::new();
+    let mut nat64_empty_nodes = 0usize;
+    let mut nat64_valued_nodes = 0usize;
     // Secure by default: deny all others unless explicitly opened with `allow host="*"`.
     let mut deny_all = true;
     let mut inbound = crate::policy::InboundPolicy::default();
@@ -958,7 +957,13 @@ pub(crate) fn parse_network_rules(
                         "'nat64' in 'defaults.network' requires 'policy version=3'".into(),
                     ));
                 }
-                for prefix in parse_nat64_node(node)? {
+                let parsed = parse_nat64_node(node)?;
+                if parsed.is_empty() {
+                    nat64_empty_nodes += 1;
+                } else {
+                    nat64_valued_nodes += 1;
+                }
+                for prefix in parsed {
                     if !nat64_prefixes.contains(&prefix) {
                         nat64_prefixes.push(prefix);
                     }
@@ -984,6 +989,12 @@ pub(crate) fn parse_network_rules(
                 )));
             }
         }
+    }
+
+    if nat64_empty_nodes > 1 || (nat64_empty_nodes == 1 && nat64_valued_nodes > 0) {
+        return Err(PolicyError::KdlParse(
+            "an empty 'nat64' declaration clears the inherited prefix set and must be the only 'nat64' node in its network block".into(),
+        ));
     }
 
     crate::policy::sort_egress_rules(&mut egress_rules);

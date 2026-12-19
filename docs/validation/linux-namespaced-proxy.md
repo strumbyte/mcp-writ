@@ -374,3 +374,31 @@ in the namespace needs both.
 Result: `MCP_WRIT_REQUIRE_E2E_TESTS=1 cargo test --test
 linux_mechanism_e2e` — 20/20 passed (`namespaced_ipv6_flows_allowed_on_v6_host`
 reports its env-skip via stderr on this v6-less host).
+
+## Configured-NAT64 regression addendum (2026-12-20)
+
+The namespaced path now has direct configured-NAT64 evidence. Two
+integration details mattered for the result:
+
+- The per-launch temporary root (the inherited working directory that
+  also holds the test policy/report/audit files) must stay outside the
+  private tmpfs masks.
+  When the host `/etc/resolv.conf` is itself a symlink into `/mnt/wsl`,
+  namespaced init masks `/tmp`; a launch whose inherited working
+  directory lives there fails closed as `working directory is missing`.
+  The e2e harness therefore places launch artifacts under `/var/tmp`
+  (falling back to the already-unmasked fixture output root on hosts
+  where `/var/tmp` itself links into a masked tree).
+- The mock AAAA resolver can return `2001:db8:ffff::cb00:7105`, the
+  configured documentation-prefix spelling for embedded IPv4
+  `203.0.113.5`.
+
+| Test | Verdict |
+|---|---|
+| `namespaced_configured_nat64_dns_grant_uses_embedded_endpoint` | `policy version=3` declares `nat64 "2001:db8:ffff::/96"` and allows only `nat64ok.example`; the mock AAAA answer is the NAT64 spelling, the gate mints the grant for embedded endpoint `203.0.113.5`, and the in-namespace connect to the written IPv6 spelling records `sandbox.network_allowed basis=allowlist-grant` rather than a default-deny miss |
+| `namespaced_configured_nat64_v4_deny_refuses_translation_spelling` | the same prefix plus `deny cidr="203.0.113.0/24"` under an otherwise open posture drops the UDP datagram and records `sandbox.network_denied decision=deny-cidr` for the written NAT64 spelling — the IPv4 endpoint deny binds after canonicalization |
+
+Result on WSL2 kernel `6.18.58.1-microsoft-standard-WSL2`:
+`MCP_WRIT_REQUIRE_E2E_TESTS=1 cargo test --test linux_mechanism_e2e` —
+**16/16 passed** in the current target (the external-v6 leg reports its
+environment-dependent skip on this v6-less host).

@@ -247,6 +247,38 @@ struct MockDns {
 
 const MOCK_DNS_A: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 const MOCK_DNS_AAAA: Ipv6Addr = Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 5);
+/// `2001:db8:ffff::cb00:7105` — the configured `/96` test prefix
+/// carrying 203.0.113.5 at the RFC 6052 `/96` position.
+const MOCK_NAT64_AAAA: Ipv6Addr = Ipv6Addr::new(0x2001, 0x0db8, 0xffff, 0, 0, 0, 0xcb00, 0x7105);
+const NAT64_QUERY_NAME: &str = "nat64ok.example";
+
+/// Decode the ASCII question name enough for the fixture's static
+/// answers. DNS names are case-insensitive; a compressed or non-UTF-8
+/// question is outside this fixture's contract and maps to no special
+/// case.
+fn mock_dns_qname(query: &[u8]) -> Option<String> {
+    let mut at = 12usize;
+    let mut out = String::new();
+    loop {
+        let len = *query.get(at)? as usize;
+        at += 1;
+        if len == 0 {
+            return Some(out);
+        }
+        // A question name cannot use compression; reject rather than
+        // following a pointer into attacker-controlled bytes.
+        if len & 0xc0 != 0 {
+            return None;
+        }
+        let end = at.checked_add(len)?;
+        let label = std::str::from_utf8(query.get(at..end)?).ok()?;
+        if !out.is_empty() {
+            out.push('.');
+        }
+        out.push_str(&label.to_ascii_lowercase());
+        at = end;
+    }
+}
 
 /// Build a DNS response for `query`: header + echoed question + one
 /// answer — the gate validates id/name echo before relaying, so the
@@ -269,6 +301,7 @@ fn mock_dns_response(query: &[u8]) -> Option<Vec<u8>> {
     let question_end = i.checked_add(4)?;
     let question = &query[12..question_end];
     let qtype = u16::from_be_bytes([*query.get(i)?, *query.get(i + 1)?]);
+    let qname = mock_dns_qname(query);
     let mut resp = Vec::with_capacity(question_end + 32);
     resp.extend_from_slice(&query[..2]); // id
     resp.extend_from_slice(&[0x81, 0x80]); // QR | RD | RA
@@ -288,11 +321,16 @@ fn mock_dns_response(query: &[u8]) -> Option<Vec<u8>> {
             resp.extend_from_slice(&MOCK_DNS_A.octets());
         }
         28 => {
+            let answer = if qname.as_deref() == Some(NAT64_QUERY_NAME) {
+                MOCK_NAT64_AAAA
+            } else {
+                MOCK_DNS_AAAA
+            };
             resp.extend_from_slice(&28u16.to_be_bytes());
             resp.extend_from_slice(&1u16.to_be_bytes());
             resp.extend_from_slice(&300u32.to_be_bytes());
             resp.extend_from_slice(&16u16.to_be_bytes());
-            resp.extend_from_slice(&MOCK_DNS_AAAA.octets());
+            resp.extend_from_slice(&answer.octets());
         }
         _ => {
             // No answer for other qtypes — the gate relays a NOERROR
@@ -332,6 +370,32 @@ fn start_mock_dns() -> Option<MockDns> {
 
 // ─── policy / run helpers ────────────────────────────────────────────
 
+/// Temporary root for one launch's policy/report/audit files. When the
+/// resolv.conf redirect masks `/tmp`, namespaced init covers that tree
+/// before policy binding resolves the inherited cwd by name. A launch
+/// rooted in the system tempdir would then fail closed as "working
+/// directory is missing" even though the object itself survives the
+/// mount. `/var/tmp` is outside both masked trees (`/run` always,
+/// `/tmp` conditionally), so the cwd name resolves to the same object
+/// inside the namespace.
+fn launch_tempdir() -> tempfile::TempDir {
+    let var_tmp = std::fs::canonicalize("/var/tmp").unwrap_or_else(|_| PathBuf::from("/var/tmp"));
+    let base = if var_tmp.starts_with("/tmp") || var_tmp.starts_with("/run") {
+        // A host that links /var/tmp into one of the masked trees needs
+        // another already-required unmasked root: the fixture output
+        // directory itself. That directory is outside /tmp and /run on
+        // supported layouts because the workload image must resolve
+        // inside the namespace too.
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/linux-mechanism-e2e")
+    } else {
+        var_tmp
+    };
+    std::fs::create_dir_all(&base).expect("create launch tempdir base");
+    tempfile::Builder::new()
+        .tempdir_in(base)
+        .expect("launch tempdir outside masked trees")
+}
+
 /// The fixture's syscall surface: the shared baseline plus the socket
 /// ops `net_probe` needs (`sendto`/`recvfrom`/`recvmsg`/`sendmsg` are
 /// the datagram verbs the namespaced route exists to cover). `socket`
@@ -361,9 +425,15 @@ const NET_PROBE_SYSCALLS: &str = concat!(
 /// leg's egress rules verbatim inside `network { }`; `fs_extra` adds
 /// fs allow lines for the refusal leg.
 fn write_policy(dir: &Path, fs_extra: &str, net_rules: &str) -> PathBuf {
+    write_policy_version(dir, fs_extra, net_rules, 1)
+}
+
+/// [`write_policy`] at an explicit schema version — NAT64 topology is a
+/// v3 declaration, while the legacy legs keep v1 coverage.
+fn write_policy_version(dir: &Path, fs_extra: &str, net_rules: &str, version: u32) -> PathBuf {
     let policy = dir.join("policy.kdl");
     let body = format!(
-        "policy version=1\n\ndefaults {{\n    filesystem {{\n        allow \"/\" mode=\"read\"\n{fs_extra}    }}\n{NET_PROBE_SYSCALLS}    network {{\n{net_rules}    }}\n}}\n\nlogging fail_closed=#false\n\nserver \"probe\" {{\n    tool \"probe\"\n}}\n"
+        "policy version={version}\n\ndefaults {{\n    filesystem {{\n        allow \"/\" mode=\"read\"\n{fs_extra}    }}\n{NET_PROBE_SYSCALLS}    network {{\n{net_rules}    }}\n}}\n\nlogging fail_closed=#false\n\nserver \"probe\" {{\n    tool \"probe\"\n}}\n"
     );
     std::fs::write(&policy, body).expect("write policy");
     policy
@@ -798,7 +868,7 @@ fn failed_release_write_reaps_the_live_namespaced_workload_and_supervisor() {
         return;
     }
     let Some(executable) = fixture() else { return };
-    let dir = common::real_tempdir();
+    let dir = launch_tempdir();
     let policy = write_policy(
         dir.path(),
         "",
@@ -890,7 +960,7 @@ fn auto_selects_namespaced_for_udp_policy() {
         return;
     };
     let Some(executable) = fixture() else { return };
-    let dir = common::real_tempdir();
+    let dir = launch_tempdir();
     let deny = denied_port(srv.udp_port);
     let policy = write_policy(dir.path(), "", &allow_deny_rules(ip, "udp", srv.udp_port));
     let cgroup_writable = !common::linux_cgroup_v2_unwritable();
@@ -1006,7 +1076,7 @@ fn namespaced_tcp_allow_and_deny() {
     if fixture().is_none() {
         return;
     }
-    let dir = common::real_tempdir();
+    let dir = launch_tempdir();
     // TEST-NET-3: a public spelling no `allow` rule names — the flow
     // passes the in-ns port rule and dies at the proxy's `deny host="*"`.
     let denied_dest = Ipv4Addr::new(203, 0, 113, 9);
@@ -1062,7 +1132,7 @@ fn run_default_is_auto_and_prefers_namespaced() {
     if fixture().is_none() {
         return;
     }
-    let dir = common::real_tempdir();
+    let dir = launch_tempdir();
     // `host="*"` + port is the shape the native netport rules express
     // — a satisfiable-but-less-preferred policy for the auto choice.
     let policy = write_policy(
@@ -1110,7 +1180,7 @@ fn native_refuses_udp_allow_before_spawn() {
     if fixture().is_none() {
         return;
     }
-    let dir = common::real_tempdir();
+    let dir = launch_tempdir();
     let policy = write_policy(dir.path(), "", &allow_deny_rules(ip, "udp", srv.udp_port));
     let run = launch(
         dir.path(),
@@ -1167,7 +1237,7 @@ fn namespaced_refuses_unsatisfiable_policy_without_fallback() {
     if fixture().is_none() {
         return;
     }
-    let dir = common::real_tempdir();
+    let dir = launch_tempdir();
     // `/run` is masked unconditionally (unlike `/tmp`, whose mask
     // depends on the resolv.conf redirect) — the violation fires on
     // every host, container or not.
@@ -1248,7 +1318,7 @@ fn masked_tmp_workload_is_screened_before_spawn() {
     // Leg 1 — explicit `namespaced`: refused before spawn, naming the
     // masked root; the workload never exists and no `server.connected`
     // audit record is written.
-    let dir = common::real_tempdir();
+    let dir = launch_tempdir();
     let policy = write_policy(dir.path(), "", &rules);
     let run = launch_env(
         dir.path(),
@@ -1295,7 +1365,7 @@ fn masked_tmp_workload_is_screened_before_spawn() {
     // the native launch itself, which is a separate environmental
     // verdict); on a native-capable host the workload also runs and
     // the spawn record names the masked root.
-    let dir = common::real_tempdir();
+    let dir = launch_tempdir();
     let policy = write_policy(dir.path(), "", &rules);
     let run = launch_env(
         dir.path(),
@@ -1373,7 +1443,7 @@ fn proxy_loss_during_active_udp_traffic_kills_workload() {
     if fixture().is_none() {
         return;
     }
-    let dir = common::real_tempdir();
+    let dir = launch_tempdir();
     let policy = write_policy(dir.path(), "", &allow_deny_rules(ip, "udp", srv.udp_port));
     // 3000 ms: the kill timer counts from proxy-task spawn — *before*
     // the GO handshake, init re-exec, and workload exec — while the
@@ -1453,7 +1523,7 @@ fn namespaced_ipv6_dns_aaaa_mints_and_consumes_grant() {
     if fixture().is_none() {
         return;
     }
-    let dir = common::real_tempdir();
+    let dir = launch_tempdir();
     let policy = write_policy(
         dir.path(),
         "",
@@ -1505,6 +1575,120 @@ fn namespaced_ipv6_dns_aaaa_mints_and_consumes_grant() {
     );
 }
 
+/// Configured NAT64, end to end through the embedded gate: the AAAA
+/// answer is the pre-translation spelling, but the minted grant is for
+/// the embedded IPv4 endpoint. The namespaced evaluator must canonicalize
+/// the packet destination to the same endpoint before grant lookup —
+/// without that shared canonical form the flow is denied even though DNS
+/// resolution succeeded.
+#[test]
+fn namespaced_configured_nat64_dns_grant_uses_embedded_endpoint() {
+    if !namespaced_capable() {
+        return;
+    }
+    let Some(dns) = start_mock_dns() else {
+        return;
+    };
+    if fixture().is_none() {
+        return;
+    }
+    let dir = launch_tempdir();
+    let policy = write_policy_version(
+        dir.path(),
+        "",
+        &format!(
+            "        nat64 \"2001:db8:ffff::/96\"\n        allow host=\"{NAT64_QUERY_NAME}\"\n        deny host=\"*\"\n"
+        ),
+        3,
+    );
+    let run = launch(
+        dir.path(),
+        &policy,
+        Some("namespaced"),
+        None,
+        Some(dns.addr.to_string()),
+        &["dns6-flow".to_string(), format!("{NAT64_QUERY_NAME}:443")],
+    );
+    assert!(
+        run.stderr.contains(&format!("RESOLVED {MOCK_NAT64_AAAA}")),
+        "the workload must receive the configured-NAT64 AAAA: {}",
+        run.stderr
+    );
+    assert!(
+        !audit_matching(
+            dir.path(),
+            "sandbox.network_resolved",
+            &format!("addrs=[{MOCK_NAT64_AAAA}")
+        )
+        .is_empty(),
+        "the gate must relay the configured-NAT64 answer"
+    );
+    let allowed = audit_matching(
+        dir.path(),
+        "sandbox.network_allowed",
+        &format!("dest={MOCK_NAT64_AAAA}"),
+    );
+    assert!(
+        !allowed.is_empty() && allowed.iter().any(|l| l.contains("basis=allowlist-grant")),
+        "the endpoint-keyed DNS grant must authorize the written NAT64 flow: {allowed:?}"
+    );
+    assert!(
+        audit_matching(
+            dir.path(),
+            "sandbox.network_denied",
+            &format!("dest={MOCK_NAT64_AAAA}")
+        )
+        .is_empty(),
+        "a successful endpoint grant must not be re-denied as a bare v6 spelling"
+    );
+}
+
+/// A v4 CIDR deny binds the embedded endpoint of a configured NAT64
+/// spelling in the namespaced packet path. The open v6 posture would
+/// carry the untranslated spelling, so the `deny-cidr` audit is the
+/// evidence that canonicalization ran before the verdict.
+#[test]
+fn namespaced_configured_nat64_v4_deny_refuses_translation_spelling() {
+    if !namespaced_capable() {
+        return;
+    }
+    if fixture().is_none() {
+        return;
+    }
+    let dir = launch_tempdir();
+    let policy = write_policy_version(
+        dir.path(),
+        "",
+        "        nat64 \"2001:db8:ffff::/96\"\n        allow host=\"*\"\n        deny cidr=\"203.0.113.0/24\"\n",
+        3,
+    );
+    let run = launch(
+        dir.path(),
+        &policy,
+        Some("namespaced"),
+        None,
+        None,
+        &["udp6-echo".to_string(), format!("[{MOCK_NAT64_AAAA}]:9")],
+    );
+    assert_eq!(
+        run.code, 11,
+        "the denied datagram must drop rather than reach a host-side dial: {}",
+        run.stderr
+    );
+    let denied = audit_matching(
+        dir.path(),
+        "sandbox.network_denied",
+        &format!("dest={MOCK_NAT64_AAAA}"),
+    );
+    assert!(
+        !denied.is_empty()
+            && denied
+                .iter()
+                .any(|l| l.contains("decision=deny-cidr") && l.contains("203.0.113.0/24")),
+        "the v4 endpoint deny must decide the NAT64 flow: {denied:?}"
+    );
+}
+
 /// `deny host=<v6>` on a UDP datagram — the v6 packet is classified,
 /// the verdict refuses it, and the drop is counted; the audit names
 /// the v6 spelling the workload dialed.
@@ -1516,7 +1700,7 @@ fn namespaced_ipv6_udp_deny_drops_and_audits() {
     if fixture().is_none() {
         return;
     }
-    let dir = common::real_tempdir();
+    let dir = launch_tempdir();
     let denied6 = "2001:db8::9".parse::<Ipv6Addr>().unwrap();
     let policy = write_policy(
         dir.path(),
@@ -1569,7 +1753,7 @@ fn namespaced_ipv6_allow_verdict_dial_fails_closed() {
     if fixture().is_none() {
         return;
     }
-    let dir = common::real_tempdir();
+    let dir = launch_tempdir();
     let dest6 = "2001:db8::5".parse::<Ipv6Addr>().unwrap();
     let policy = write_policy(dir.path(), "", "        allow host=\"*\"\n");
     let run = launch(
@@ -1625,7 +1809,7 @@ fn namespaced_refuses_v6_allow_when_host_cannot_route_it() {
     if fixture().is_none() {
         return;
     }
-    let dir = common::real_tempdir();
+    let dir = launch_tempdir();
     let policy = write_policy(
         dir.path(),
         "",
@@ -1727,7 +1911,7 @@ fn namespaced_ipv6_flows_allowed_on_v6_host() {
             });
         }
     });
-    let dir = common::real_tempdir();
+    let dir = launch_tempdir();
     let policy = write_policy(
         dir.path(),
         "",
@@ -1763,7 +1947,7 @@ fn namespaced_ipv6_flows_allowed_on_v6_host() {
         "audit must carry the denied v6 verdict"
     );
     // TCP allow: the v6 SYN splices to the echo server.
-    let dir = common::real_tempdir();
+    let dir = launch_tempdir();
     let policy = write_policy(
         dir.path(),
         "",

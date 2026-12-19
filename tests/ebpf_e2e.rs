@@ -227,12 +227,13 @@ fn run_with_timeout(cmd: &mut Command) -> Run {
     }
 }
 
-/// The errno the fixture reported (`connect-error errno=N`), or None.
+/// The errno the fixture reported (`connect-error errno=N`; `-1` is the
+/// fixture's no-raw-OS-error timeout sentinel), or None.
 fn fixture_errno(stdout: &str) -> Option<i64> {
     let at = stdout.find("errno=")? + 6;
     let digits: String = stdout[at..]
         .chars()
-        .take_while(|c| c.is_ascii_digit())
+        .take_while(|c| c.is_ascii_digit() || *c == '-')
         .collect();
     digits.parse().ok()
 }

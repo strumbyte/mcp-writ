@@ -366,9 +366,10 @@ pub(in crate::policy::kdl_inherit) fn merge_into_policy(
     // Trusted NAT64 prefixes are a deployment topology contract, not an
     // allow grant: the most recent declaration replaces the inherited
     // set rather than unioning translation spaces across environments.
-    // An overlay that declares none leaves the inherited recognition
-    // untouched, just like posture and inbound.
-    if !overlay.network.outbound.nat64_prefixes.is_empty() {
+    // The explicit empty form is still a declaration — it clears the
+    // inherited set — while an overlay with no `nat64` node leaves the
+    // inherited recognition untouched, just like posture and inbound.
+    if decl.network_nat64 {
         let (f, l) = decl.origin("defaults.network", file);
         base.network.outbound.nat64_prefixes = overlay.network.outbound.nat64_prefixes.clone();
         prov.replace(

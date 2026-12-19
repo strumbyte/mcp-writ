@@ -1222,6 +1222,26 @@ mod tests {
     }
 
     #[test]
+    fn test_nat64_suffix_bits_do_not_change_extraction() {
+        // RFC 6052 suffix bits are not part of the embedded IPv4. An
+        // attacker must not evade an endpoint deny merely by varying
+        // them; extraction canonicalizes every suffix form to the same
+        // IPv4 endpoint.
+        let v4 = Ipv4Addr::new(203, 0, 113, 5);
+        for prefix in ["2001:db8::/32", "2001:db8:1234:5678::/64"] {
+            let p = Nat64Prefix::parse(prefix).unwrap();
+            for tail in [0x00, 0x5a, 0xff] {
+                let spelled = rfc6052_spelling(prefix, v4, tail);
+                assert_eq!(
+                    p.embedded_v4(&spelled),
+                    Some(v4),
+                    "{prefix} suffix byte {tail:#04x} must still extract {v4}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_nat64_nonzero_u_octet_is_not_translation() {
         let prefix = "2001:db8::/32";
         let p = Nat64Prefix::parse(prefix).unwrap();

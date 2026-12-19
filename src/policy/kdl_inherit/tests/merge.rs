@@ -344,6 +344,138 @@ fn test_extends_network_nat64_replaces_only_when_declared() {
 }
 
 #[test]
+fn test_extends_network_nat64_empty_declaration_clears_inherited_set() {
+    let dir = make_test_dir("nat64_clear_overlay");
+    std::fs::write(
+        dir.join("base.kdl"),
+        r#"
+            policy version=3
+            defaults {
+                network {
+                    nat64 "64:ff9c::/96"
+                }
+            }
+        "#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("child.kdl"),
+        r#"
+            extends "base.kdl"
+            policy version=3
+            defaults {
+                network {
+                    nat64
+                }
+            }
+        "#,
+    )
+    .unwrap();
+    let policy = load_kdl_policy(&dir.join("child.kdl")).unwrap();
+    assert!(
+        policy.network.outbound.nat64_prefixes.is_empty(),
+        "the explicit empty declaration must clear, not inherit: {:?}",
+        policy.network.outbound.nat64_prefixes
+    );
+}
+
+#[test]
+fn test_include_network_nat64_empty_declaration_propagates_across_boundary() {
+    let dir = make_test_dir("nat64_clear_include");
+    std::fs::write(
+        dir.join("base.kdl"),
+        r#"
+            policy version=3
+            defaults {
+                network {
+                    nat64 "64:ff9c::/96"
+                }
+            }
+        "#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("clear.kdl"),
+        r#"
+            policy version=3
+            defaults {
+                network {
+                    nat64
+                }
+            }
+        "#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("main.kdl"),
+        r#"
+            extends "base.kdl"
+            include "clear.kdl"
+            policy version=3
+        "#,
+    )
+    .unwrap();
+    let policy = load_kdl_policy(&dir.join("main.kdl")).unwrap();
+    assert!(
+        policy.network.outbound.nat64_prefixes.is_empty(),
+        "an included explicit empty set must not regain the outer base set: {:?}",
+        policy.network.outbound.nat64_prefixes
+    );
+}
+
+#[test]
+fn test_include_network_nat64_when_clear_propagates_only_when_matched() {
+    let dir = make_test_dir("nat64_clear_when_include");
+    std::fs::write(
+        dir.join("base.kdl"),
+        r#"
+            policy version=3
+            defaults {
+                network {
+                    nat64 "64:ff9c::/96"
+                }
+            }
+        "#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("layer.kdl"),
+        r#"
+            policy version=3
+            when environment="plain-ipv6" {
+                defaults {
+                    network {
+                        nat64
+                    }
+                }
+            }
+        "#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("main.kdl"),
+        r#"
+            extends "base.kdl"
+            include "layer.kdl"
+            policy version=3
+        "#,
+    )
+    .unwrap();
+
+    let policy = load_kdl_policy_with_env(&dir.join("main.kdl"), "plain-ipv6").unwrap();
+    assert!(
+        policy.network.outbound.nat64_prefixes.is_empty(),
+        "a matching when-derived clear must cross the include boundary"
+    );
+    let policy = load_kdl_policy_with_env(&dir.join("main.kdl"), "prod").unwrap();
+    assert_eq!(
+        policy.network.outbound.nat64_prefixes,
+        vec!["64:ff9c::/96"],
+        "a nonmatching when-derived clear must not cross the include boundary"
+    );
+}
+
+#[test]
 fn test_extends_network_nat64_invalid_base_rejected_before_replacement() {
     let dir = make_test_dir("nat64_invalid_base");
     std::fs::write(
@@ -411,6 +543,42 @@ fn test_when_network_nat64_replaces_only_when_matched() {
     );
     let policy = load_kdl_policy_with_env(&dir.join("policy.kdl"), "dev").unwrap();
     assert_eq!(policy.network.outbound.nat64_prefixes, vec!["64:ff9c::/96"]);
+}
+
+#[test]
+fn test_when_network_nat64_empty_declaration_clears_only_when_matched() {
+    let dir = make_test_dir("when_nat64_clear");
+    std::fs::write(
+        dir.join("policy.kdl"),
+        r#"
+            policy version=3
+            defaults {
+                network {
+                    nat64 "64:ff9c::/96"
+                }
+            }
+            when environment="plain-ipv6" {
+                defaults {
+                    network {
+                        nat64
+                    }
+                }
+            }
+        "#,
+    )
+    .unwrap();
+
+    let policy = load_kdl_policy_with_env(&dir.join("policy.kdl"), "plain-ipv6").unwrap();
+    assert!(
+        policy.network.outbound.nat64_prefixes.is_empty(),
+        "a matching empty declaration must clear the base set"
+    );
+    let policy = load_kdl_policy_with_env(&dir.join("policy.kdl"), "prod").unwrap();
+    assert_eq!(
+        policy.network.outbound.nat64_prefixes,
+        vec!["64:ff9c::/96"],
+        "a nonmatching clear must leave the base set intact"
+    );
 }
 
 // `when` must apply `secret-overlay` like the extends/include merge

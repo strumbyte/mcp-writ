@@ -406,8 +406,9 @@ fn apply_overrides_from_doc(
             }
             // Trusted NAT64 prefixes are deployment topology, not an
             // allow grant: a `when`-scoped declaration replaces the
-            // inherited set; a network block without one inherits it.
-            if !net.outbound.nat64_prefixes.is_empty() {
+            // inherited set. The explicit empty form clears it; a network
+            // block without a `nat64` node inherits it.
+            if net_children.get("nat64").is_some() {
                 prov.replace(
                     "defaults.network.nat64",
                     path,

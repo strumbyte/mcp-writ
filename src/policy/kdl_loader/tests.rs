@@ -780,7 +780,6 @@ fn test_network_nat64_version_and_shape_validation() {
     assert!(err.contains("requires 'policy version=3'"), "got: {err}");
 
     for rule in [
-        r#"nat64"#,                        // needs a prefix
         r#"nat64 "64:ff9c::/95"#,          // not an RFC 6052 length
         r#"nat64 "64:ff9c::/96" extra=1"#, // no properties
         r#"nat64 "64:ff9b::/64"#,          // overlaps WKP embedding
@@ -792,6 +791,40 @@ fn test_network_nat64_version_and_shape_validation() {
         assert!(
             parse_kdl_policy(&kdl).is_err(),
             "rule '{rule}' should be rejected"
+        );
+    }
+}
+
+#[test]
+fn test_network_nat64_empty_declaration_shape() {
+    // The empty form is valid because inheritance needs an explicit
+    // "no trusted translation prefixes" replacement. In a standalone
+    // document it is the same empty set as an omitted declaration.
+    let policy = parse_kdl_policy(
+        r#"
+        policy version=3
+        defaults {
+            network {
+                nat64
+            }
+        }
+    "#,
+    )
+    .unwrap();
+    assert!(policy.network.outbound.nat64_prefixes.is_empty());
+
+    for body in [
+        "nat64\n        nat64",
+        "nat64\n        nat64 \"64:ff9c::/96\"",
+        "nat64 \"64:ff9c::/96\"\n        nat64",
+    ] {
+        let kdl = format!(
+            "policy version=3\n\ndefaults {{\n    network {{\n        {body}\n    }}\n}}\n"
+        );
+        let err = parse_kdl_policy(&kdl).unwrap_err().to_string();
+        assert!(
+            err.contains("must be the only 'nat64' node"),
+            "body '{body}' should be rejected, got: {err}"
         );
     }
 }
