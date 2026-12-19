@@ -13,8 +13,6 @@ use std::path::{Component, Path, PathBuf};
 
 #[cfg(target_os = "windows")]
 type AliasLookupCache = crate::fspriv::OnDiskEntryLookupCache;
-#[cfg(not(target_os = "windows"))]
-type AliasLookupCache = ();
 
 /// The spelling Windows filesystem resolution compares for `path`:
 /// ordinary-path trailing dot/space normalization plus the on-disk
@@ -338,6 +336,24 @@ pub fn absolutize_verbatim(path: &Path) -> PathBuf {
 /// matter how links nest.
 const SYMLINK_EXPANSION_BUDGET: u32 = 64;
 
+struct OrderedResolutionState {
+    expanding: std::collections::HashSet<PathBuf>,
+    budget: u32,
+    #[cfg(target_os = "windows")]
+    alias_cache: AliasLookupCache,
+}
+
+impl OrderedResolutionState {
+    fn new() -> Self {
+        Self {
+            expanding: std::collections::HashSet::new(),
+            budget: SYMLINK_EXPANSION_BUDGET,
+            #[cfg(target_os = "windows")]
+            alias_cache: AliasLookupCache::default(),
+        }
+    }
+}
+
 /// Whether resolving `path` traverses a link or object located inside
 /// `root`, or whether that traversal cannot be proven safe. The
 /// spelling's components are inspected in filesystem-resolution order —
@@ -365,29 +381,17 @@ pub(crate) fn resolution_enters_or_unproven(root: &Path, path: &Path) -> bool {
             Err(_) => return true,
         }
     };
+    let mut state = OrderedResolutionState::new();
     #[cfg(target_os = "windows")]
-    let mut alias_cache = AliasLookupCache::default();
-    #[cfg(not(target_os = "windows"))]
-    let mut alias_cache = ();
-    #[cfg(target_os = "windows")]
-    let (root, root_proven) = windows_comparable_path(root, &mut alias_cache);
+    let (root, root_proven) = windows_comparable_path(root, &mut state.alias_cache);
     #[cfg(target_os = "windows")]
     if !root_proven {
         return true;
     }
     #[cfg(not(target_os = "windows"))]
     let root = root.to_path_buf();
-    let mut budget = SYMLINK_EXPANSION_BUDGET;
     let comps = ordered_components(&spelled);
-    resolve_ordered(
-        &root,
-        PathBuf::new(),
-        &comps,
-        &mut std::collections::HashSet::new(),
-        &mut budget,
-        &mut alias_cache,
-    )
-    .is_none()
+    resolve_ordered(&root, PathBuf::new(), &comps, &mut state).is_none()
 }
 
 /// One path component carried through ordered resolution. Normal
@@ -464,7 +468,7 @@ fn windows_ordered_component_path(
 /// `base` is canonical and link-free by construction: every `Normal`
 /// component is probed for a link before it joins, and a followed link
 /// resumes at its resolved target — so `..` always pops a resolved
-/// component. `budget` is the total expansion allowance shared by
+/// component. `state.budget` is the total expansion allowance shared by
 /// every recursive expansion of this resolution, not a per-branch
 /// depth: a doubling link tree revisits the same link objects across
 /// sibling branches without cycling, and only a shared total keeps
@@ -473,9 +477,7 @@ fn resolve_ordered(
     root: &Path,
     mut base: PathBuf,
     comps: &[OrderedComponent],
-    expanding: &mut std::collections::HashSet<PathBuf>,
-    budget: &mut u32,
-    alias_cache: &mut AliasLookupCache,
+    state: &mut OrderedResolutionState,
 ) -> Option<PathBuf> {
     for (index, comp) in comps.iter().enumerate() {
         match comp {
@@ -496,7 +498,7 @@ fn resolve_ordered(
                     base.as_path(),
                     name,
                     *final_component,
-                    alias_cache,
+                    &mut state.alias_cache,
                 );
                 #[cfg(target_os = "windows")]
                 if !component_proven {
@@ -518,7 +520,7 @@ fn resolve_ordered(
                     Ok(target) => {
                         // A cycle cannot resolve — and cannot be proven
                         // disjoint either.
-                        if !expanding.insert(cand.clone()) {
+                        if !state.expanding.insert(cand.clone()) {
                             return None;
                         }
                         // Each followed link is one kernel traversal.
@@ -527,10 +529,10 @@ fn resolve_ordered(
                         // link tree whose remaining work grows
                         // exponentially — so no safe traversal can be
                         // established either way.
-                        if *budget == 0 {
+                        if state.budget == 0 {
                             return None;
                         }
-                        *budget -= 1;
+                        state.budget -= 1;
                         let tbase = if target.is_absolute() {
                             PathBuf::new()
                         } else {
@@ -551,15 +553,8 @@ fn resolve_ordered(
                                 }
                             }
                         }
-                        let resolved = resolve_ordered(
-                            root,
-                            tbase,
-                            &target_components,
-                            expanding,
-                            budget,
-                            alias_cache,
-                        );
-                        expanding.remove(&cand);
+                        let resolved = resolve_ordered(root, tbase, &target_components, state);
+                        state.expanding.remove(&cand);
                         base = resolved?;
                     }
                     Err(_) => base = cand,

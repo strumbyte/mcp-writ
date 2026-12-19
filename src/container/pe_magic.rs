@@ -81,6 +81,7 @@ pub fn pe_arch_path(path: &Path) -> Option<TargetArch> {
 /// Machine architecture of an already-open PE image. The file offset is
 /// rebuilt from the head through a cloned handle, so the caller's handle
 /// position is irrelevant.
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn pe_arch_file(file: &std::fs::File) -> Option<TargetArch> {
     let (_, machine, ..) = pe_head_file(file.try_clone().ok()?)?;
     Some(match machine {
