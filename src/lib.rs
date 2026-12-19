@@ -5,6 +5,7 @@ pub mod cli;
 pub mod commands;
 pub mod container;
 pub mod dnsgate;
+pub mod elf_magic;
 pub mod enforcement;
 pub mod error;
 pub mod execution;
@@ -20,6 +21,7 @@ pub mod legislator;
 #[doc(hidden)]
 pub mod measure;
 pub mod pathutil;
+pub mod pe_magic;
 pub mod policy;
 pub mod protocol;
 #[doc(hidden)]

@@ -338,7 +338,7 @@ fn redist_filter(libraries: impl Iterator<Item = String>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::container::elf_magic::looks_like_elf;
+    use crate::elf_magic::looks_like_elf;
 
     /// A minimal but structurally valid PE32+ image: DOS header with
     /// `e_lfanew`, PE signature, COFF header, PE32+ optional header, and

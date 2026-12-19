@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use crate::container::elf_magic::looks_like_elf;
+use crate::elf_magic::looks_like_elf;
 use crate::error::ContainerError;
 
 /// Detected runtime type for a command.

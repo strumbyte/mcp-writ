@@ -397,9 +397,7 @@ fn stage_ro_dir(
         let bytes = std::fs::read(src).expect("read fixture PE");
         // Clean guests may lack the MSVC redistributable. Keep it app-local
         // beside both the RO-share agent and the staged runner/probe.
-        for dll in
-            mcp_writ::container::pe_magic::required_redist_dlls(&bytes).expect("fixture must be PE")
-        {
+        for dll in mcp_writ::pe_magic::required_redist_dlls(&bytes).expect("fixture must be PE") {
             assert!(!dll.contains(['/', '\\']), "unexpected imported DLL path");
             let system =
                 PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot")).join("System32");

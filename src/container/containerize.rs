@@ -5,11 +5,11 @@ use crate::container::common::{
     resolve_runner_checked, validate_policy_path, write_dockerfile_to_path,
 };
 use crate::container::containerize_dockerfile::{ContainerizeDockerfileTemplate, CopyEntry};
-use crate::container::elf_magic::looks_like_elf;
 use crate::container::guest_layout::{self, GuestLayout};
 use crate::container::options::ContainerizeOptions;
 use crate::container::presenter::{BuildOutcome, format_project_hints_stderr};
 use crate::container::runtime_detect::RuntimeType;
+use crate::elf_magic::looks_like_elf;
 use crate::error::ContainerError;
 use crate::execution::{EngineName, TargetOs};
 
@@ -444,7 +444,7 @@ fn find_native_binary_in_dir(source_dir: &Path, guest_os: TargetOs) -> Option<st
             continue;
         }
         let matches = match guest_os {
-            TargetOs::Windows => crate::container::pe_magic::looks_like_pe(&path),
+            TargetOs::Windows => crate::pe_magic::looks_like_pe(&path),
             _ => looks_like_elf(&path),
         };
         if matches {

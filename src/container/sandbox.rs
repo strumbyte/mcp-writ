@@ -3,9 +3,10 @@ use std::path::{Path, PathBuf};
 
 use super::backends::windows_sandbox::WindowsSandboxBackend;
 use super::backends::{self, IsolationBackend, LaunchSpec, ShareMount};
-use super::{guest_report, pe_magic, policy_export};
+use super::{guest_report, policy_export};
 use crate::enforcement::*;
 use crate::execution::{ExecutionTarget, IsolationKind, IsolationUnit, TargetArch, TargetOs};
+use crate::pe_magic;
 use crate::verifier::fail_on::FailOn;
 
 /// Host paths for the explicit command backend. Bulk state has no C: default.

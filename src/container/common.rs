@@ -502,11 +502,10 @@ pub fn analyze_runner_bytes(path: &Path, data: &[u8]) -> Result<RunnerAnalysis, 
             Ok(pe) => {
                 let machine = pe.header.coff_header.machine;
                 RunnerFormat::Pe {
-                    arch: crate::container::pe_magic::pe_arch(data).unwrap_or_else(|| {
+                    arch: crate::pe_magic::pe_arch(data).unwrap_or_else(|| {
                         TargetArch::Other(format!("pe-machine-0x{machine:04x}"))
                     }),
-                    redist_dlls: crate::container::pe_magic::required_redist_dlls(data)
-                        .unwrap_or_default(),
+                    redist_dlls: crate::pe_magic::required_redist_dlls(data).unwrap_or_default(),
                 }
             }
             Err(e) => {
@@ -617,7 +616,7 @@ pub fn stage_crt_dlls(
 fn bind_crt_dll(path: &Path, guest_arch: &TargetArch) -> Result<BoundArtifact, ContainerError> {
     let bound = BoundArtifact::bind(path, "CRT redistributable")
         .map_err(|e| ContainerError::BuildFailed(e.to_string()))?;
-    match crate::container::pe_magic::pe_arch(&bound.bytes) {
+    match crate::pe_magic::pe_arch(&bound.bytes) {
         Some(arch) if arch == *guest_arch => Ok(bound),
         Some(other) => Err(ContainerError::BuildFailed(format!(
             "CRT DLL '{}' targets {} but the guest architecture is {} — \

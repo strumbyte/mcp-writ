@@ -293,14 +293,13 @@ fn app_local_pe_dependencies_with_known(
     let Ok(exe_file) = std::fs::File::open(exe) else {
         return Ok(Vec::new());
     };
-    let Some(exe_arch) = crate::container::pe_magic::pe_arch_file(&exe_file) else {
+    let Some(exe_arch) = crate::pe_magic::pe_arch_file(&exe_file) else {
         return Ok(Vec::new());
     };
     let exe_key = exe.canonicalize().unwrap_or_else(|_| exe.to_path_buf());
     let mut seen = std::collections::HashSet::new();
     seen.insert(path_key(&exe_key));
-    let Some(exe_references) = crate::container::pe_magic::library_references_file(&exe_file)
-    else {
+    let Some(exe_references) = crate::pe_magic::library_references_file(&exe_file) else {
         return Ok(Vec::new());
     };
     let mut pending = vec![exe_references.imports];
@@ -330,11 +329,10 @@ fn app_local_pe_dependencies_with_known(
             let Ok(file) = std::fs::File::open(&candidate) else {
                 continue;
             };
-            if crate::container::pe_magic::pe_arch_file(&file).as_ref() != Some(&exe_arch) {
+            if crate::pe_magic::pe_arch_file(&file).as_ref() != Some(&exe_arch) {
                 continue;
             }
-            let Some(references) = crate::container::pe_magic::library_references_file(&file)
-            else {
+            let Some(references) = crate::pe_magic::library_references_file(&file) else {
                 continue;
             };
             let Ok(identity) = crate::fspriv::file_identity(&file) else {

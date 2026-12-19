@@ -726,7 +726,7 @@ fn app_local_pe_dependencies_encode_as_exact_files_only() {
     std::fs::write(root.join("secret.txt"), b"secret").unwrap();
 
     assert_eq!(
-        crate::container::pe_magic::imported_library_names_path(&exe),
+        crate::pe_magic::imported_library_names_path(&exe),
         Some(vec![
             "one.dll".to_string(),
             "KERNEL32.dll".to_string(),
