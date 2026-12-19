@@ -250,9 +250,13 @@ else
 fi
 ```
 
-Resolve and launch from the same working directory with the same `--server`
-and `MCP_WRIT_ENV`. Review a new snapshot and reapprove if the policy,
-working directory or a resolved target changes. Relative filesystem rules
+Resolve and launch with the same `--server` and `MCP_WRIT_ENV` — and, only
+when the policy carries a relative filesystem rule, from the same working
+directory (a relative spelling resolves against the cwd object at launch,
+so its identity is authenticated then; an absolute-only policy binds no cwd
+state). Review a new snapshot and reapprove if the policy or a resolved
+target changes — or, with relative rules, if the working directory changes.
+Relative filesystem rules
 and mutable links require a digest even with an operator-controlled store.
 Keep the digest in launcher or client configuration outside every
 workload-writable tree —
@@ -487,8 +491,9 @@ container), never a silent substitute.
   bound effective digest matches operator configuration
   (`MCP_WRIT_POLICY_APPROVAL_SHA256`), or when its sources and replacement
   chains are operator-controlled — root-controlled on Unix (with a non-root
-  native workload) or administrator-controlled on Windows. On Linux the
-  root-control proof is filesystem-aware: a policy leaf or replacement-chain
+  native workload) or administrator-controlled on Windows. On Linux and macOS
+  the root-control proof is filesystem-aware: a policy leaf or
+  replacement-chain
   component hosted on a FUSE-family filesystem is refused because its
   userspace server authors the ownership, identity, and bytes the check would
   otherwise trust. Ownership by the

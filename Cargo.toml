@@ -154,6 +154,7 @@ windows = { version = "0.62.2", features = [
 
 [dev-dependencies]
 libc = "0.2.189"
+sha2 = { version = "0.11", default-features = false }
 tempfile = "3.27"
 
 [features]

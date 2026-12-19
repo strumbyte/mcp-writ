@@ -179,6 +179,21 @@ impl GrantBindings {
         self.approval_digest_with(document, generation::read)
     }
 
+    /// Whether the approval authenticates the working directory's object
+    /// identity. Only a relative grant spelling resolves against the cwd —
+    /// `cwd.join("/absolute")` is the absolute path itself at every rebind,
+    /// in `bind`, in `approved_pattern`, and in the sandbox backends —
+    /// so for an absolute-only policy the cwd object is state no
+    /// enforcement decision depends on. Binding it there would force
+    /// review and launch into the same directory (and the same cwd
+    /// generation) without authenticating anything the launch actually
+    /// reads. With at least one relative spelling the cwd object is the
+    /// root those spellings resolve against, and the approval must pin
+    /// exactly which object that root was.
+    pub(crate) fn binds_cwd(&self) -> bool {
+        self.entries.values().any(|grant| grant.relative)
+    }
+
     fn approval_digest_with(
         &self,
         document: &str,
@@ -187,7 +202,8 @@ impl GrantBindings {
         let mut h = Sha256::new();
         h.update(b"mcp-writ/native-filesystem-approval/v2");
         h.update(self.digest(document));
-        for grant in std::iter::once(&self.cwd).chain(self.entries.values()) {
+        let cwd = self.binds_cwd().then_some(&self.cwd);
+        for grant in cwd.into_iter().chain(self.entries.values()) {
             // Use the existing handle, including the ancestor of a missing
             // target. Reopening here would mix identities across a rename.
             h.update(generation(&grant.pin).map_err(|e| {
@@ -219,7 +235,9 @@ impl GrantBindings {
         field(&mut h, "mcp-writ/native-filesystem-approval/v1");
         field(&mut h, std::env::consts::OS);
         field(&mut h, document);
-        object(&mut h, &self.cwd);
+        if self.binds_cwd() {
+            object(&mut h, &self.cwd);
+        }
         for (spelling, grant) in &self.entries {
             field(&mut h, spelling);
             object(&mut h, grant);

@@ -341,7 +341,10 @@ fn validate_resolved_runner(
     if override_runner && !pinned {
         return Err(ContainerError::BuildFailed(format!(
             "runner override '{}' requires an MCP_WRIT_RUNNER_SHA256 digest pin; \
-             installation-path provenance cannot authenticate an operator-selected override",
+             installation-path provenance cannot authenticate an operator-selected override. \
+             Compute the pin with `sha256sum '{}'` (`shasum -a 256` on macOS) and export it as \
+             MCP_WRIT_RUNNER_SHA256=sha256:<hex>",
+            path.display(),
             path.display()
         ))
         .into());

@@ -1261,6 +1261,18 @@ async fn test_container_run_image_guest_report_attached() {
             &runner_path.to_string_lossy(),
             &secure_image,
         ])
+        // The fixture policy lives in a user-owned temporary tree and an
+        // operator-selected runner override requires a digest pin — wire
+        // both production-accurate authorities or the launch gates refuse
+        // before the container substrate is ever reached.
+        .env(
+            mcp_writ::policy::authority::POLICY_APPROVAL_SHA256_ENV,
+            common::fixture_document_digest(&policy_path, Some("test-server")),
+        )
+        .env(
+            "MCP_WRIT_RUNNER_SHA256",
+            common::sha256_pin_of(&runner_path),
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -1400,9 +1412,22 @@ async fn test_container_run_image_report_refuses_legacy_runner() {
         return;
     }
 
-    // A "legacy" runner: a shell script with no capability marker, and the
-    // image records no MCP_WRIT_RUNNER_CAPS — run-image cannot tell it
-    // from a pre-report-channel runner.
+    // A "legacy" runner: real guest-format runner bytes with the
+    // capability marker patched out, and the image records no
+    // MCP_WRIT_RUNNER_CAPS — run-image cannot tell it from a
+    // pre-report-channel runner. The fixture cannot be a bare shell
+    // script: runner validation (digest pin, then format/arch checks)
+    // runs before the capability gate this test asserts on, and unknown
+    // executable formats are refused there — a script would never reach
+    // the report-capability refusal.
+    let (real_runner, _runner_guard) = match get_linux_runner(engine).await {
+        Ok(v) => v,
+        Err(e) => {
+            delete_image(engine, &base_image).await;
+            common::skip_container_test(&format!("failed to get Linux runner: {e}"));
+            return;
+        }
+    };
     let fake_dir = match create_temp_dir() {
         Ok(d) => TestDirGuard(d),
         Err(e) => {
@@ -1411,7 +1436,31 @@ async fn test_container_run_image_report_refuses_legacy_runner() {
         }
     };
     let fake_runner = fake_dir.path().join("fake-runner");
-    std::fs::write(&fake_runner, "#!/bin/sh\nexec \"$@\"\n").unwrap();
+    let mut runner_bytes = std::fs::read(&real_runner)
+        .unwrap_or_else(|e| panic!("failed to read runner {}: {e}", real_runner.display()));
+    // Neutralize every marker prefix: the capability scan is byte-level,
+    // so flipping the magic leaves a valid static ELF of the right
+    // architecture that no longer advertises capabilities — exactly what
+    // a pre-report-channel runner looks like.
+    let magic = mcp_writ::container::guest_report::RUNNER_CAPS_MARKER_PREFIX.as_bytes();
+    assert!(
+        runner_bytes.windows(magic.len()).any(|w| w == magic),
+        "linux runner should carry the capability marker before patching"
+    );
+    let mut i = 0;
+    while i + magic.len() <= runner_bytes.len() {
+        if runner_bytes[i..i + magic.len()] == *magic {
+            runner_bytes[i] = b'X';
+            i += magic.len();
+        } else {
+            i += 1;
+        }
+    }
+    assert!(
+        mcp_writ::container::guest_report::scan_runner_caps(&runner_bytes).is_none(),
+        "marker patching must leave no scannable capability marker"
+    );
+    std::fs::write(&fake_runner, &runner_bytes).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1435,8 +1484,9 @@ async fn test_container_run_image_report_refuses_legacy_runner() {
     };
     let report_path = temp_dir.path().join("report.json");
     let policy_path = temp_dir.path().join("policy.kdl");
-    // No ABI probe — the fake runner is a shell script that cannot
-    // answer one; the kernel-version fallback still applies.
+    // No ABI probe for the launch policy — the kernel-version fallback
+    // is sufficient for a launch that must be refused before the
+    // container starts.
     if let Err(e) = copy_test_policy(&policy_path, engine, None).await {
         delete_image(engine, &base_image).await;
         delete_image(engine, &secure_image).await;
@@ -1458,6 +1508,17 @@ async fn test_container_run_image_report_refuses_legacy_runner() {
             &fake_runner.to_string_lossy(),
             &secure_image,
         ])
+        // Negative leg or not, the policy-provenance and runner-digest
+        // gates evaluate first — wire both so the launch reaches the
+        // capability validation this test actually asserts on.
+        .env(
+            mcp_writ::policy::authority::POLICY_APPROVAL_SHA256_ENV,
+            common::fixture_document_digest(&policy_path, Some("test-server")),
+        )
+        .env(
+            "MCP_WRIT_RUNNER_SHA256",
+            common::sha256_pin_of(&fake_runner),
+        )
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .output()

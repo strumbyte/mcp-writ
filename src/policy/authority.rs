@@ -123,9 +123,41 @@ fn require_policy_authority_with_provenance(
         if actual == expected {
             return Ok(());
         }
+        // The operator cannot tell which authenticated input drifted from
+        // an all-or-nothing digest comparison, so name the inputs here.
+        // The two gates authenticate different digests: host-side export
+        // components compare the portable document hash alone (host
+        // bindings cannot attest guest objects), while a native launch
+        // additionally binds every granted filesystem object — and the
+        // cwd object exactly when relative grants make the launch
+        // directory part of the reviewed state.
+        let inputs = match bindings {
+            Some(b) => {
+                let cwd_hint = if b.binds_cwd() {
+                    ", and the working directory's object identity and generation \
+                     (relative grants resolve against it — review and launch must \
+                     share the same launch directory)"
+                } else {
+                    ""
+                };
+                format!(
+                    "the effective policy document plus the identity and generation of \
+                     every granted filesystem object{cwd_hint}, all as they were at review \
+                     time. This is the `.policy.hash` field of 'policy resolve --format json'"
+                )
+            }
+            None => {
+                "the effective policy document alone — the portable `.policy.document_hash` \
+                 field of 'policy resolve --format json' (not `.policy.hash`, whose host \
+                 filesystem bindings cannot attest guest objects)"
+                    .to_string()
+            }
+        };
         return Err(PolicyError::Validation(format!(
             "effective policy hash {actual} does not match the operator-approved digest \
-             {expected} from {POLICY_APPROVAL_SHA256_ENV}; refusing launch"
+             {expected} from {POLICY_APPROVAL_SHA256_ENV}; refusing launch. The digest \
+             authenticates {inputs}. Re-review with 'policy resolve --format json' in the \
+             launch context and update the digest, or restore the reviewed state"
         )));
     }
 

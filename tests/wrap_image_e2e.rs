@@ -56,14 +56,42 @@ fn create_fake_runner(dir: &Path) -> PathBuf {
 /// Every invocation passes `--allow-mutable-tag`: the suite exercises
 /// wrap mechanics with tag-only fixtures (`alpine:3.19`), not the
 /// digest-pinning gate itself.
+///
+/// The harness wires the two production-accurate launch authorities for
+/// fixture paths that exist: the runner digest pin an operator-selected
+/// `--runner-binary` always requires, and the document approval digest
+/// for the user-owned temporary policy — without them the launch gates
+/// refuse before the wrap mechanics under test are ever reached. Legs
+/// that pass deliberately nonexistent paths keep them unpinned so the
+/// resolution failure surfaces instead.
 fn run_wrap_image(args: &[&str]) -> (String, String, i32) {
     let bin = common::mcp_writ_bin();
     let mut cmd_args = vec!["wrap-image"];
     cmd_args.extend_from_slice(args);
     cmd_args.push("--allow-mutable-tag");
 
-    let output = Command::new(&bin)
-        .args(&cmd_args)
+    let mut cmd = Command::new(&bin);
+    cmd.args(&cmd_args);
+    for (flag, set) in [
+        ("--runner-binary", "MCP_WRIT_RUNNER_SHA256"),
+        ("--policy", mcp_writ::policy::authority::POLICY_APPROVAL_SHA256_ENV),
+    ] {
+        if let Some(pos) = args.iter().position(|a| *a == flag)
+            && let Some(value) = args.get(pos + 1)
+        {
+            let path = Path::new(value);
+            if path.is_file() {
+                let pin = if flag == "--runner-binary" {
+                    common::sha256_pin_of(path)
+                } else {
+                    common::fixture_document_digest(path, None)
+                };
+                cmd.env(set, pin);
+            }
+        }
+    }
+
+    let output = cmd
         .output()
         .unwrap_or_else(|e| panic!("failed to run mcp-writ: {e}"));
 

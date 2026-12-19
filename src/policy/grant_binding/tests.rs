@@ -29,20 +29,88 @@ fn reused_file_id_is_not_sufficient_for_a_new_lifetime() {
     entry.identity = Some(id);
     entry.anchor_id = id;
     assert_eq!(launch.digest("policy"), old_id_only);
+    // The policy above is absolute-only, so the generation iteration
+    // covers exactly the grant entries — the same object lifetime
+    // evidence either way, just without the cwd object mixed in.
     let changed = launch
-        .approval_digest_with("policy", |file| {
-            Ok(if std::ptr::eq(file, launch.cwd.pin.as_ref()) {
-                [1; 32]
-            } else {
-                [2; 32]
-            })
-        })
+        .approval_digest_with("policy", |_| Ok([2; 32]))
         .unwrap();
     assert_ne!(changed, approved);
     assert!(
         launch
             .approval_digest_with("policy", |_| Err(io::Error::other("no generation")))
             .is_err()
+    );
+}
+
+/// The working directory is authenticated exactly when a relative
+/// spelling makes enforcement depend on it. An absolute-only approval
+/// must survive a cwd-object change; a relative one must not.
+#[test]
+fn cwd_is_bound_exactly_when_a_relative_grant_exists() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("data");
+    fs::create_dir(&dir).unwrap();
+    let mut policy = Policy::default();
+    policy.fs.read_write.push(dir.to_str().unwrap().into());
+
+    let bindings = GrantBindings::capture(&policy).unwrap().unwrap();
+    assert!(!bindings.binds_cwd());
+    let digest = bindings.digest("doc");
+    let mut moved = GrantBindings::capture(&policy).unwrap().unwrap();
+    let cwd = &mut Arc::get_mut(&mut moved).unwrap().cwd;
+    cwd.anchor_id = FileIdentity {
+        device: cwd.anchor_id.device ^ 1,
+        index: cwd.anchor_id.index ^ 1,
+    };
+    assert_eq!(
+        moved.digest("doc"),
+        digest,
+        "an absolute-only policy authenticates no cwd state"
+    );
+    let saw_cwd = std::cell::Cell::new(false);
+    bindings
+        .approval_digest_with("doc", |file| {
+            saw_cwd.set(saw_cwd.get() || std::ptr::eq(file, bindings.cwd.pin.as_ref()));
+            Ok([0; 32])
+        })
+        .unwrap();
+    assert!(
+        !saw_cwd.get(),
+        "the generation iteration must skip the cwd pin for absolute-only policies"
+    );
+
+    // A relative spelling resolves against the cwd object, so the same
+    // mutation must invalidate the approval there. The target need not
+    // exist — capture pins the nearest ancestor either way.
+    let mut relative_policy = Policy::default();
+    relative_policy
+        .fs
+        .read_write
+        .push("mcp-writ-test-missing-rel/out".into());
+    let rel = GrantBindings::capture(&relative_policy).unwrap().unwrap();
+    assert!(rel.binds_cwd());
+    let rel_digest = rel.digest("doc");
+    let mut rel_moved = GrantBindings::capture(&relative_policy).unwrap().unwrap();
+    let cwd = &mut Arc::get_mut(&mut rel_moved).unwrap().cwd;
+    cwd.anchor_id = FileIdentity {
+        device: cwd.anchor_id.device ^ 1,
+        index: cwd.anchor_id.index ^ 1,
+    };
+    assert_ne!(
+        rel_moved.digest("doc"),
+        rel_digest,
+        "relative grants resolve against the cwd object — its identity is authenticated"
+    );
+    let saw_cwd = std::cell::Cell::new(false);
+    rel.approval_digest_with("doc", |file| {
+        saw_cwd.set(saw_cwd.get() || std::ptr::eq(file, rel.cwd.pin.as_ref()));
+        Ok([0; 32])
+    })
+    .unwrap();
+    assert!(
+        saw_cwd.get(),
+        "the generation iteration must include the cwd pin when relative grants exist"
     );
 }
 

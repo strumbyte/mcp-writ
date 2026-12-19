@@ -2106,3 +2106,18 @@ fn fuse_statfs_passes_an_ordinary_kernel_filesystem() {
         "a normal temporary-directory filesystem must not be classified as FUSE"
     );
 }
+
+/// Exercise the descriptor-based plumbing the pin anchor now relies on:
+/// the check runs on the opened object itself, so a swap of the
+/// resolution chain cannot redirect it. The positive (FUSE-hosted) half
+/// needs a live userspace mount, same as the path-based probe.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn fd_fuse_check_passes_an_ordinary_kernel_filesystem() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = std::fs::File::create(dir.path().join("f")).unwrap();
+    assert!(
+        !super::pinned::fd_on_fuse_fs(&file).unwrap(),
+        "a normal temporary-directory filesystem must not be classified as FUSE"
+    );
+}

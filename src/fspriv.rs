@@ -29,7 +29,9 @@ pub use file_io::{
     read_text_bounded_follow_links_expecting, read_text_bounded_follow_links_resolved,
     read_trusted_source_no_follow_bounded, write_file_atomic,
 };
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use pinned::fd_on_fuse_fs;
+#[cfg(all(target_os = "linux", test))]
 pub(crate) use pinned::path_on_fuse_fs;
 pub use pinned::{
     FileIdentity, PinnedDir, dir_shared_writable, file_identity, launcher_uid, open_dir_pinned,

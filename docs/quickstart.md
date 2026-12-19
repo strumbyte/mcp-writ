@@ -115,9 +115,11 @@ else
 fi
 ```
 
-Resolve and launch from the same working directory with the same `--server`
-and `MCP_WRIT_ENV`. Review a new snapshot and reapprove if the policy,
-working directory or a resolved target changes. Relative filesystem rules
+Resolve and launch with the same `--server` and `MCP_WRIT_ENV` — and, only
+when the policy carries a relative filesystem rule, from the same working
+directory. Review a new snapshot and reapprove if the policy or a resolved
+target changes — or, with relative rules, if the working directory changes.
+Relative filesystem rules
 and mutable links require a digest even with an operator-controlled store.
 Store the digest only in launcher or client configuration outside every
 workload-writable tree — the approval channel is itself policy authority.

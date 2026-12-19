@@ -857,6 +857,99 @@ pub(crate) fn path_on_fuse_fs(path: &Path) -> io::Result<bool> {
     Ok(stat.f_type as u64 == FUSE_SUPER_MAGIC)
 }
 
+/// Whether the filesystem hosting the object `file` is served by a
+/// userspace FUSE server. Unlike [`path_on_fuse_fs`] this runs on the
+/// opened descriptor itself, so no swap of the resolution chain can
+/// redirect the check away from the object verification actually
+/// pinned — and no canonicalize failure can silently skip it.
+#[cfg(target_os = "linux")]
+pub(crate) fn fd_on_fuse_fs(file: &fs::File) -> io::Result<bool> {
+    use std::os::unix::io::AsRawFd;
+
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let mut stat = unsafe { std::mem::zeroed::<libc::statfs>() };
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let rc = unsafe { libc::fstatfs(file.as_raw_fd(), &mut stat) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(stat.f_type as u64 == FUSE_SUPER_MAGIC)
+}
+
+/// macOS has no superblock magic distinguishing kernel from userspace
+/// filesystems, but the macFUSE kernel extension stamps every mount's
+/// `f_fstypename` with a prefix the server cannot remove: `macfuse` /
+/// `macfuse_<suffix>` on modern releases (the kernel prepends the
+/// prefix even when the mounter overrides the type name), `osxfuse` /
+/// `osxfusefs` on legacy osxfuse, `fusefs` on the original Google
+/// MacFUSE. A userspace server authors the ownership, inode identity,
+/// and bytes these checks rely on exactly as on Linux, so the whole
+/// family fails closed here.
+///
+/// This is necessarily name-based: FSKit-era userspace filesystems
+/// (macOS 15+) declare arbitrary type names and are not covered — the
+/// strict replacement-chain contract still applies to them through
+/// honest root-controlled ancestry, but a fully FSKit-hosted chain
+/// forged end to end is outside what statfs can distinguish.
+#[cfg(target_os = "macos")]
+fn fstypename_is_userspace_fs(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name == "fuse"
+        || name.starts_with("macfuse")
+        || name.starts_with("osxfuse")
+        || name.starts_with("fusefs")
+}
+
+/// Read the NUL-terminated `f_fstypename` out of a filled statfs.
+#[cfg(target_os = "macos")]
+fn statfs_typename(stat: &libc::statfs) -> String {
+    stat.f_fstypename
+        .iter()
+        .take_while(|c| **c != 0)
+        .map(|c| *c as u8 as char)
+        .collect()
+}
+
+/// macOS counterpart of Linux [`path_on_fuse_fs`] — see
+/// [`fstypename_is_userspace_fs`] for coverage and its limits. The
+/// same final-symlink-following caveat applies.
+#[cfg(target_os = "macos")]
+pub(crate) fn path_on_fuse_fs(path: &Path) -> io::Result<bool> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("path '{}' contains NUL", path.display()),
+        )
+    })?;
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let mut stat = unsafe { std::mem::zeroed::<libc::statfs>() };
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let rc = unsafe { libc::statfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(fstypename_is_userspace_fs(&statfs_typename(&stat)))
+}
+
+/// macOS counterpart of Linux [`fd_on_fuse_fs`]: the check runs on the
+/// opened descriptor itself, so no swap of the resolution chain can
+/// redirect it and no canonicalize failure can skip it.
+#[cfg(target_os = "macos")]
+pub(crate) fn fd_on_fuse_fs(file: &fs::File) -> io::Result<bool> {
+    use std::os::unix::io::AsRawFd;
+
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let mut stat = unsafe { std::mem::zeroed::<libc::statfs>() };
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let rc = unsafe { libc::fstatfs(file.as_raw_fd(), &mut stat) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(fstypename_is_userspace_fs(&statfs_typename(&stat)))
+}
+
 /// Walk one Unix path chain — including the leaf, lexical ancestors, and
 /// symlink target chains — requiring root control at every component that
 /// can alter or replace the object. This is deliberately stricter than
@@ -934,7 +1027,7 @@ pub fn require_root_controlled_chain(path: &Path, origin: &Path) -> io::Result<(
                 pending.push((resolved, depth + 1));
             }
             Ok(meta) => {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 if path_on_fuse_fs(path)? {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
@@ -1015,7 +1108,7 @@ pub fn require_root_controlled_file(path: &Path) -> io::Result<()> {
     // comparison means anything. Refuse before the chain walk rather
     // than after — a forged chain would only produce a misleading
     // ownership diagnostic otherwise.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if path_on_fuse_fs(&resolved)? {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,

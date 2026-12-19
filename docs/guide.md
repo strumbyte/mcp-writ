@@ -489,8 +489,13 @@ roots holds:
 1. `MCP_WRIT_POLICY_APPROVAL_SHA256` exactly matches the bound policy's
    native approval digest (`sha256:<64 hex chars>`). The hash is the
    `.policy.hash` field in `mcp-writ policy resolve --format json`
-   output. Generate the snapshot on the launch host from the intended
-   working directory with the same `--server` and `MCP_WRIT_ENV`. Review
+   output. Generate the snapshot on the launch host with the same
+   `--server` and `MCP_WRIT_ENV` — and, when the policy carries any
+   relative filesystem rule, from the same working directory the launch
+   will use: relative spellings resolve against the cwd object at
+   launch, so its identity is part of the authenticated state then (an
+   absolute-only policy binds no cwd state and the digest is independent
+   of where review and launch run). Review
    it, pin its digest outside every workload-writable tree, and
    repeat the review snapshot after every policy change. The effective
    hash covers the composed root document and the content incorporated through
@@ -502,9 +507,14 @@ roots holds:
    every file, directory, and symlink component in its canonical and
    spelled replacement chains is root-controlled (root-owned, not
    group/world-writable except for the sticky-directory rename rule, and
-   on macOS without a non-root extended-ACL write/control grant). On Linux,
+   on macOS without a non-root extended-ACL write/control grant). On Linux
+   and macOS,
    any leaf or replacement-chain component hosted on a FUSE-family
-   filesystem is refused: its userspace server authors the ownership, inode
+   filesystem (macFUSE/osxfuse on macOS, where the kernel-stamped
+   filesystem type name always carries the `macfuse`/`osxfuse` prefix —
+   FSKit-era userspace filesystems that declare arbitrary type names are
+   not distinguishable this way) is refused: its userspace server authors
+   the ownership, inode
    identity, and bytes this rule would otherwise trust. That negative check
    does not make every remote filesystem a provenance boundary — use digest
    approval when storage trust is uncertain. The
@@ -560,18 +570,31 @@ working directory's drive and requires a digest. PSEC still requires
 literal absolute paths for OS grants.
 
 With any filesystem allow or deny in the defaults or an enabled tool,
-the native digest covers the OS, the working directory's path and identity,
-and the resolved path and identity of each fixed prefix, including absolute
-ones. For a missing prefix it covers the nearest existing ancestor and
+the native digest covers the OS and the resolved path and identity of
+each fixed prefix, including absolute ones. The working directory's own
+path, identity, and generation are covered **only when at least one
+relative filesystem rule exists** — a relative spelling resolves against
+the cwd object at launch, so the approval must pin exactly which object
+that root was, while an absolute-only policy authenticates no cwd state
+and can be reviewed once and launched from any directory. For a missing
+prefix the digest covers the nearest existing ancestor and
 the missing components. The ancestor receives no additional access.
 Review and replace older digests for these policies. Repeat the review
-when the working directory or a bound target changes. Adding files below
+when a bound target changes — or, for a policy with relative rules, when
+the working directory changes. Adding files below
 an existing directory grant leaves its identity unchanged.
 
 To detect file ID reuse, the digest also includes birth time or filesystem
 generation information from the open object, or both. If neither is available,
 `.policy.hash` is `null`. On filesystems that supply only birth time alongside
 the ID, a replacement with the same ID and birth time is indistinguishable.
+On a FUSE-hosted grant target the generation evidence itself is
+server-authored — a userspace filesystem can keep birth time and inode
+generation stable across a rewrite, weakening the post-approval mutation
+signal for that object. The enforcement scope of the grant is unaffected
+(it is inode/tree-scoped either way, and file *contents* were never part
+of what a grant authenticates), but prefer kernel-enforced filesystems
+for trees whose mutation after review must be detected.
 
 **Policy provenance for host-side enforcement components.** A container
 or VM launch does not forward host provenance into the guest as authority,
@@ -1006,6 +1029,23 @@ env is never a basis for trust. The embedded runner runs only when the image
 digest matched a policy `docker-manifest-hash` pin — the policy's explicit
 authorization of the complete artifact. A launch that can satisfy neither
 refuses instead of executing image-supplied "enforcement".
+
+An operator-selected override (`--runner-binary` or `MCP_SECURE_RUNNER_PATH`)
+carries no installation-path provenance — the path is caller-chosen by
+construction — so it is admitted only under a matching
+`MCP_WRIT_RUNNER_SHA256` pin, and there is no downgrade variable that waives
+this. Compute the pin over the exact bytes being shipped and export it for
+the launch:
+
+```bash
+export MCP_WRIT_RUNNER_SHA256="sha256:$(shasum -a 256 /path/to/mcp-secure-runner | cut -d' ' -f1)"
+# Linux: sha256sum in place of shasum -a 256
+```
+
+A malformed or mismatched pin fails closed rather than falling back to path
+provenance. The auto-resolved `runners/` drop next to the mcp-writ binary
+needs no pin: its provenance is the packaged installation itself, verified
+through the trusted-path walk.
 
 `--report` additionally requires a runner with the `guest-report-1` capability
 (scanned from the mounted host binary, or — for a digest-authorized image —
@@ -3845,7 +3885,8 @@ which puts every user-owned file inside their control domain. The script
 must be a regular file whose leaf and every component of both the spelled
 and canonical replacement chains is root-controlled, and the workload itself
 must not run as uid 0 — a root workload could replace even root-owned files.
-On Linux, a FUSE-hosted leaf or chain component does not satisfy that proof
+On Linux and macOS, a FUSE-hosted leaf or chain component does not satisfy
+that proof
 because the userspace filesystem server authors the ownership, identity, and
 bytes being trusted. A launch that cannot prove this fails closed. Keep
 Unix-pinned scripts in a root-controlled store; `MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1` is the explicit,
@@ -3856,6 +3897,31 @@ depth, but host-side renames can move the dentry that bind mount follows,
 so the mount is not the immutability proof. On Windows the share-mode pin
 held for the session plays the stronger role — the pinned files cannot be
 modified, renamed, or replaced while the server runs.
+
+**What this means in practice: most real-world script entrypoints cannot
+be pinned on a native Unix launch.** A server installed with `npm`/`pip`
+/`uv` into a user-owned tree (`~/project/node_modules`, `~/.npm`,
+`~/.local`) is by definition replaceable by anything running as that
+user — including a previously sandboxed workload — so an `entrypoint-hash`
+on it fails closed at launch. The honest options, in order of preference:
+
+1. **Run the workload in a container/VM** (`run-image`, `containerize`):
+   the guest mount namespace, not host file ownership, becomes the
+   immutability boundary, and pinning works regardless of who owns the
+   host-side project tree.
+2. **Install the entrypoint into a root-controlled store** (e.g.
+   `/opt/mcp/…` root-owned, non-group/world-writable ancestry) when the
+   deployment genuinely has an operator-controlled install step.
+3. **Arm `MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1`** — the audited downgrade —
+   accepting that a same-uid process can then swap the script between
+   verification and exec. Pinning under the downgrade still detects
+   honest drift (a rebuilt package, an edited file) and is recorded in
+   the audit log, but it is **not** a boundary against a malicious
+   process already running as the same user — treating it as one
+   silently re-creates the exposure the root-control requirement exists
+   to close. Pinning the interpreter alone (`binary-hash` on a
+   root-owned `node`/`python`) is unaffected either way, because the
+   executable itself is snapshot-exec'd rather than re-opened by path.
 
 What stays unpinned either way: modules the interpreter loads at run time
 (imports, `--require`/`--import` payloads, plugins, downloads) and the

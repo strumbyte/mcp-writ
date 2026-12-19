@@ -16,26 +16,6 @@ use std::path::Path;
 /// mandatory path locking, so the held fd anchors
 /// [`same_open_object`]'s final identity re-check.
 pub(crate) fn open_pinned(path: &Path) -> io::Result<std::fs::File> {
-    // A pin is only as strong as the filesystem serving it: on a FUSE
-    // mount the userspace server authors the inode identity, the
-    // ownership the spawn gates read, and the bytes every open returns
-    // — so the held fd proves nothing about what the loader or
-    // interpreter later re-opens. Refuse the pin rather than anchor a
-    // verification whose comparison is server-rewritable.
-    #[cfg(target_os = "linux")]
-    if let Ok(canonical) = std::fs::canonicalize(path)
-        && crate::fspriv::path_on_fuse_fs(&canonical)?
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "refusing to pin '{}': a FUSE filesystem's userspace server authors the \
-                 identity and bytes verification would compare — move the target onto a \
-                 kernel-enforced filesystem",
-                path.display()
-            ),
-        ));
-    }
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(windows)]
@@ -46,7 +26,31 @@ pub(crate) fn open_pinned(path: &Path) -> io::Result<std::fs::File> {
         // while the pin is held.
         opts.share_mode(FILE_SHARE_READ.0);
     }
-    opts.open(path)
+    let file = opts.open(path)?;
+    // A pin is only as strong as the filesystem serving it: on a FUSE
+    // mount the userspace server authors the inode identity, the
+    // ownership the spawn gates read, and the bytes every open returns
+    // — so the held fd proves nothing about what the loader or
+    // interpreter later re-opens. Refuse the pin rather than anchor a
+    // verification whose comparison is server-rewritable. The check
+    // runs on the opened descriptor itself: a path-based statfs ahead
+    // of the open would race a swap of the resolution chain, and a
+    // failed canonicalize would skip the check entirely — the opened
+    // object is the one verification pins, so it is the one whose
+    // hosting filesystem must be kernel-enforced.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if crate::fspriv::fd_on_fuse_fs(&file)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to pin '{}': a FUSE filesystem's userspace server authors the \
+                 identity and bytes verification would compare — move the target onto a \
+                 kernel-enforced filesystem",
+                path.display()
+            ),
+        ));
+    }
+    Ok(file)
 }
 
 /// Whether `path` still resolves to the same object as the open `file`

@@ -139,7 +139,8 @@ administrator-controlled on Windows, including the replacement chain — or
 review the composed policy in a saved
 `mcp-writ policy resolve --format json` snapshot and pin the `.policy.hash`
 extracted from that same snapshot in `MCP_WRIT_POLICY_APPROVAL_SHA256`
-(using the launch host, working directory, `--server` and `MCP_WRIT_ENV`).
+(using the launch host, `--server` and `MCP_WRIT_ENV` — and, only when the
+policy carries a relative filesystem rule, the launch working directory).
 
 Relative filesystem rules and mutable links require this digest even with
 an operator-controlled store or `MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1`.
@@ -151,17 +152,20 @@ If path resolution fails, `.policy.hash` is `null`. Check
 `.policy.approval_error` and resolve again after correcting the rule.
 
 For policies with filesystem allows or denies, replace old native digests
-after review. The digest includes the OS, working directory identity and
-each resolved fixed prefix and its identity, even for absolute paths.
+after review. The digest includes the OS and each resolved fixed prefix and
+its identity, even for absolute paths; the working directory's own identity
+is included only when at least one relative filesystem rule exists, since a
+relative spelling resolves against the cwd object at launch.
 For a missing prefix, it covers the nearest existing ancestor and the remaining
-components. Reapprove if the working directory or a bound target changes.
+components. Reapprove if a bound target changes — or, with relative rules,
+if the working directory changes.
 
 The root-controlled Unix store is not sufficient by itself when the native
 workload runs as root: a uid-0 workload shares the same root identity, so
 ownership cannot separate operator bytes from planted ones — approve by
-digest or run the workload as a non-root user instead. On Linux the store
-check is filesystem-aware: a policy leaf or replacement-chain component on a
-FUSE-family filesystem is refused because the userspace server authors the
+digest or run the workload as a non-root user instead. On Linux and macOS
+the store check is filesystem-aware: a policy leaf or replacement-chain
+component on a FUSE-family filesystem is refused because the userspace server authors the
 ownership, inode identity, and bytes being trusted. That negative check does
 not prove every remote filesystem trustworthy — when storage provenance is
 uncertain, approve the effective digest instead.
