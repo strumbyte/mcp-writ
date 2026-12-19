@@ -228,11 +228,12 @@ fn create_landlock_ruleset_inner(
     // family on any kernel — the abstract-socket scope must then stay
     // off or the opt-in would be denied at the scope check — and it
     // supersedes every path-bound opt-in declared beside it. An
-    // absolute path binds a `ResolveUnix` grant beneath the socket's
-    // parent directory (a socket inode cannot be pinned), which
-    // requires Landlock ABI v9 (kernel 7.1): a path opt-in that is not
-    // superseded is refused below v9 rather than silently opening the
-    // family. The opt-in only expresses when the route restricts the
+    // absolute path binds a `ResolveUnix` grant to the socket inode
+    // itself — `ResolveUnix` is file-compatible, so the rule need not
+    // inherit the parent directory's subtree — which requires Landlock
+    // ABI v9 (kernel 7.1): a path opt-in that is not superseded is
+    // refused below v9 rather than silently opening the family. The
+    // opt-in only expresses when the route restricts the
     // family (`deny_all_others` + the native/ebpf seccomp pin); under
     // an open posture or on the namespaced route the grants are
     // recorded but never expressed (the namespaced family pin stays
@@ -1043,61 +1044,33 @@ fn create_landlock_ruleset_inner(
             });
             continue;
         }
-        let parent = std::path::Path::new(u).parent().map(|p| p.to_path_buf());
-        let Some(parent) = parent else {
-            grants.push(ProcessGrant {
-                subject: GrantSubject::Rule {
-                    kind: "unix_connect",
-                    name: format!("unix={u}"),
-                },
-                origin: GrantOrigin::Policy,
-                state: ControlState::Skipped,
-                reason: Some(
-                    "the socket path has no parent directory to pin — \
-                     spell the path under a directory"
-                        .to_string(),
-                ),
-            });
-            continue;
-        };
-        let parent_s = parent.to_string_lossy().to_string();
-        // The rule binds the inode the kernel resolves, so a symlinked
-        // parent grants its target — resolve first and disclose the
+        // `ResolveUnix` is file-compatible: anchoring the rule at the
+        // socket inode itself grants exactly that object rather than its
+        // parent directory. Resolve the spelling first and disclose the
         // object actually carrying the grant (the same resolution
         // `open_landlock_path` applies to fs grants).
-        let opened = crate::fsoverlap::resolve_grant_spelling(&parent_s)
-            .ok_or_else(|| format!("cannot resolve '{parent_s}' to a directory"))
-            .and_then(|resolved| {
-                PathFd::new(&resolved)
-                    .map(|fd| (fd, resolved))
-                    .map_err(|e| e.to_string())
-            });
-        match opened {
+        match open_unix_grant_object(u) {
             Ok((fd, resolved)) => {
                 ruleset = ruleset
                     .add_rule(path_beneath(fd, BitFlags::from(AccessFs::ResolveUnix)))
                     .map_err(|e| {
                         WardenError::sandbox_setup(
                             SandboxStage::Prepare,
-                            format!(
-                                "Landlock: failed to add ResolveUnix rule for '{parent_s}': {e}"
-                            ),
+                            format!("Landlock: failed to add ResolveUnix rule for '{u}': {e}"),
                         )
                     })?;
                 let resolved_s = resolved.to_string_lossy().to_string();
                 let mut reason = format!(
-                    "Landlock ResolveUnix grants AF_UNIX connect/sendto \
-                     beneath '{parent_s}' — a socket inode cannot be \
-                     pinned, so the parent directory carries the grant"
+                    "Landlock ResolveUnix grants AF_UNIX connect/sendto to \
+                     the socket object '{u}' — for server sockets created \
+                     outside the sandboxed Landlock domain the rule is \
+                     pinned to the socket inode present at launch, so \
+                     replacement sockets at the same path stay denied; \
+                     server sockets created in the same or a more deeply \
+                     nested domain remain reachable without that path check"
                 );
-                if resolved_s != parent_s {
+                if resolved.as_path() != std::path::Path::new(u) {
                     reason.push_str(&format!("; bound to resolved object '{resolved_s}'"));
-                }
-                if resolved.as_path() == std::path::Path::new("/") {
-                    reason.push_str(
-                        "; the parent is the filesystem root — every \
-                         pathname unix connect is permitted beneath it",
-                    );
                 }
                 grants.push(ProcessGrant {
                     subject: GrantSubject::Rule {
@@ -1118,9 +1091,12 @@ fn create_landlock_ruleset_inner(
                     origin: GrantOrigin::Policy,
                     state: ControlState::Skipped,
                     reason: Some(format!(
-                        "cannot open the parent directory '{parent_s}' for a \
-                         Landlock rule: {e} — the opt-in is not applied and \
-                         connects beneath it stay denied"
+                        "cannot pin the exact socket object '{u}' for a \
+                         Landlock rule: {e} — the opt-in is not applied, so \
+                         connects to server sockets created outside the \
+                         sandboxed Landlock domain stay denied; server \
+                         sockets created in the same or a more deeply nested \
+                         domain remain reachable without needing this path rule"
                     )),
                 });
             }
@@ -1701,6 +1677,23 @@ fn grant_reason(path: &str, resolved: &std::path::Path) -> Option<String> {
     }
 }
 
+/// Open the exact object a pathname-AF_UNIX opt-in names. `ResolveUnix`
+/// is file-compatible, and the kernel's unix-connect check walks upward
+/// from the resolved leaf, so the rule can pin the socket inode itself
+/// rather than inheriting every socket beneath its parent directory.
+fn open_unix_grant_object(path: &str) -> Result<(PathFd, PathBuf), String> {
+    let resolved = crate::fsoverlap::resolve_grant_spelling(path)
+        .ok_or_else(|| format!("cannot resolve '{path}'"))?;
+    let fd = PathFd::new(&resolved).map_err(|e| e.to_string())?;
+    if !fd_is_socket(&fd) {
+        return Err(format!(
+            "resolved object '{}' is not a unix socket",
+            resolved.display()
+        ));
+    }
+    Ok((fd, resolved))
+}
+
 /// Build a `PathBeneath` rule, first dropping rights that are meaningless on
 /// non-directory targets (`ReadDir`, `Make*`, `Remove*`, `Refer`).
 ///
@@ -1709,27 +1702,48 @@ fn grant_reason(path: &str, resolved: &std::path::Path) -> Option<String> {
 /// partially applied, which marks the whole ruleset `PartiallyEnforced` —
 /// refused by the `enforcement_gate` unless `allow_degraded` is set.
 /// Masking up front keeps the ruleset `FullyEnforced`; the effective
-/// kernel rights are identical either way. On stat failure the full set
-/// is kept — matching the crate's own `path_beneath_rules` behaviour.
+/// kernel rights are identical either way. `ABI::V9` is only the newest
+/// file-right mask this crate can express — it does not add a right the
+/// caller did not request — and it is needed because `ResolveUnix` is
+/// file-compatible. On stat failure the full set is kept — matching the
+/// crate's own `path_beneath_rules` behaviour.
 fn path_beneath<F: AsFd>(fd: F, access: BitFlags<AccessFs>) -> PathBeneath<F> {
-    let access = if fd_is_non_dir(&fd) {
-        access & AccessFs::from_file(ABI::V3)
+    let access = path_beneath_access(&fd, access);
+    PathBeneath::new(fd, access)
+}
+
+fn path_beneath_access(fd: &impl AsFd, access: BitFlags<AccessFs>) -> BitFlags<AccessFs> {
+    if fd_is_non_dir(fd) {
+        access & AccessFs::from_file(ABI::V9)
     } else {
         access
-    };
-    PathBeneath::new(fd, access)
+    }
+}
+
+/// `fstat` file-type bits for an opened object.
+fn fd_file_type(fd: &impl AsFd) -> Option<libc::mode_t> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: libc::stat is a C integer aggregate for which the all-zero
+    // bit pattern is valid.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
+    // SAFETY: the fd borrow is alive for the call and `stat` is a valid,
+    // sized output buffer; fstat only writes through that pointer.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let stat_ok = unsafe { libc::fstat(fd.as_fd().as_raw_fd(), &mut stat) } == 0;
+    stat_ok.then_some(stat.st_mode & libc::S_IFMT)
 }
 
 /// `fstat` check matching the landlock crate's `is_file`: every
 /// non-directory inode (regular file, device node, socket, fifo) may carry
 /// only the `ACCESS_FILE` subset of rights.
 fn fd_is_non_dir(fd: &impl AsFd) -> bool {
-    use std::os::fd::AsRawFd;
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    let stat_ok = unsafe { libc::fstat(fd.as_fd().as_raw_fd(), &mut stat) } == 0;
-    stat_ok && (stat.st_mode & libc::S_IFMT) != libc::S_IFDIR
+    fd_file_type(fd).is_some_and(|kind| kind != libc::S_IFDIR)
+}
+
+/// Whether an opened object is a unix-domain socket inode.
+fn fd_is_socket(fd: &impl AsFd) -> bool {
+    fd_file_type(fd).is_some_and(|kind| kind == libc::S_IFSOCK)
 }
 
 #[cfg(test)]

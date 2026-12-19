@@ -849,7 +849,7 @@ fn test_unix_star_supersedes_path_optin() {
 }
 
 /// A non-superseded path opt-in still hard-refuses on kernels without
-/// `ResolveUnix` (ABI v9); on v9+ the unresolvable parent degrades to a
+/// `ResolveUnix` (ABI v9); on v9+ an unopenable socket degrades to a
 /// skipped grant rather than an error.
 #[test]
 #[cfg(unix)]
@@ -877,6 +877,52 @@ fn test_unix_path_optin_abi_floor() {
             .expect("grant record for the path opt-in");
         assert_eq!(grant.state, ControlState::Skipped);
     }
+}
+
+/// The exact-path opt-in opens the socket leaf itself. A directory —
+/// including `/` — must never become the rule anchor, because a directory
+/// anchor would make `ResolveUnix` recursive beneath it.
+#[test]
+#[cfg(unix)]
+fn test_unix_grant_object_pins_socket_leaf_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("allowed.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let (fd, resolved) = open_unix_grant_object(sock.to_str().unwrap())
+        .expect("an existing unix socket must be pinnable");
+    assert!(fd_is_socket(&fd));
+    assert_eq!(resolved, sock.canonicalize().unwrap());
+
+    let file = dir.path().join("regular");
+    std::fs::write(&file, b"not a socket").unwrap();
+    let err = open_unix_grant_object(file.to_str().unwrap()).unwrap_err();
+    assert!(
+        err.contains("is not a unix socket"),
+        "a regular file must not carry a ResolveUnix rule: {err}"
+    );
+    let err = open_unix_grant_object("/").unwrap_err();
+    assert!(
+        err.contains("is not a unix socket"),
+        "the filesystem root must never become a recursive unix grant: {err}"
+    );
+    assert!(
+        open_unix_grant_object(dir.path().to_str().unwrap()).is_err(),
+        "a directory anchor would be recursive and must be rejected"
+    );
+}
+
+/// Regression coverage for the file-compatible mask: `ResolveUnix` must
+/// survive the non-directory right reduction or the leaf rule would be
+/// empty. This check is ABI-independent — it does not install a ruleset.
+#[test]
+#[cfg(unix)]
+fn test_path_beneath_access_preserves_resolve_unix_on_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("allowed.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let fd = PathFd::new(&sock).unwrap();
+    let access = BitFlags::from(AccessFs::ResolveUnix);
+    assert_eq!(path_beneath_access(&fd, access), access);
 }
 
 #[test]

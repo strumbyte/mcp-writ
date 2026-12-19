@@ -423,8 +423,9 @@ fn parse_network_rule_node(
     if let Some(unix_val) = unix_prop {
         // `allow unix=` is a schema-v2 AF_UNIX opt-in (D-2): `"*"`
         // opens the family unscoped, an absolute path scopes the
-        // grant where the kernel can express it (Landlock ABI v9
-        // `ResolveUnix` — enforced at launch, which owns the ABI).
+        // grant to the socket object at that path where the kernel can
+        // express it (Landlock ABI v9 `ResolveUnix` — enforced at
+        // launch, which owns the ABI).
         // It is an allow-only opt-in: AF_UNIX is deny-by-default on
         // the restricted native route, so a `deny unix=` spelling
         // would describe a state the sandbox already holds.

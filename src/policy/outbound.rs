@@ -62,10 +62,10 @@ pub enum EgressDest {
     /// `unix=` — an AF_UNIX opt-in grant (schema v2, allow only). The
     /// value is the socket's filesystem path, or `"*"` for the whole
     /// family. On the Linux native route Landlock ABI v9
-    /// `ResolveUnix` binds pathname sockets beneath the parent
-    /// directory; below v9 only `"*"` is expressible and opens the
-    /// family without path scoping. No name- or IP-layer evaluation
-    /// ever reads this destination.
+    /// `ResolveUnix` pins the grant to the socket inode at that path;
+    /// below v9 only `"*"` is expressible and opens the family without
+    /// path scoping. No name- or IP-layer evaluation ever reads this
+    /// destination.
     Unix(String),
 }
 
