@@ -74,7 +74,10 @@ fn run_wrap_image(args: &[&str]) -> (String, String, i32) {
     cmd.args(&cmd_args);
     for (flag, set) in [
         ("--runner-binary", "MCP_WRIT_RUNNER_SHA256"),
-        ("--policy", mcp_writ::policy::authority::POLICY_APPROVAL_SHA256_ENV),
+        (
+            "--policy",
+            mcp_writ::policy::authority::POLICY_APPROVAL_SHA256_ENV,
+        ),
     ] {
         if let Some(pos) = args.iter().position(|a| *a == flag)
             && let Some(value) = args.get(pos + 1)

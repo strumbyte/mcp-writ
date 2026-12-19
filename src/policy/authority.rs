@@ -146,12 +146,10 @@ fn require_policy_authority_with_provenance(
                      time. This is the `.policy.hash` field of 'policy resolve --format json'"
                 )
             }
-            None => {
-                "the effective policy document alone — the portable `.policy.document_hash` \
+            None => "the effective policy document alone — the portable `.policy.document_hash` \
                  field of 'policy resolve --format json' (not `.policy.hash`, whose host \
                  filesystem bindings cannot attest guest objects)"
-                    .to_string()
-            }
+                .to_string(),
         };
         return Err(PolicyError::Validation(format!(
             "effective policy hash {actual} does not match the operator-approved digest \
