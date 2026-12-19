@@ -29,14 +29,17 @@ const REDIST_PREFIXES: &[&str] = &[
 /// belong to the MSVC redist (`msvcr120.dll` is the VS2013 runtime).
 const REDIST_NAMES: &[&str] = &["msvcr120.dll"];
 
-/// Read the fixed-size head of a PE from `path` — DOS `e_lfanew`, the
-/// `PE\0\0` signature and the 20-byte COFF header — and return the open
-/// file positioned at the optional header together with the COFF fields
-/// the bounded scans need: machine, section count, optional-header size.
-/// `None` on any IO or shape failure; never buffers the whole image.
-fn pe_head(path: &Path) -> Option<(std::fs::File, u16, u16, u16)> {
+/// Read the fixed-size head of a PE from an already-open `file` — DOS
+/// `e_lfanew`, the `PE\0\0` signature and the 20-byte COFF header — and
+/// return the file positioned at the optional header together with the
+/// COFF fields the bounded scans need: machine, section count,
+/// optional-header size. `None` on any IO or shape failure; never
+/// buffers the whole image.
+fn pe_head_file(mut file: std::fs::File) -> Option<(std::fs::File, u16, u16, u16)> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path).ok()?;
+    // Cloned file handles can share the OS-level cursor; make the
+    // documented "caller position is irrelevant" contract real.
+    file.seek(SeekFrom::Start(0)).ok()?;
     let mut dos = [0u8; 64];
     file.read_exact(&mut dos).ok()?;
     if dos[0..2] != *b"MZ" {
@@ -56,6 +59,11 @@ fn pe_head(path: &Path) -> Option<(std::fs::File, u16, u16, u16)> {
     Some((file, machine, num_sections, opt_size))
 }
 
+/// Open `path` and read its PE head. `None` on any IO or shape failure.
+fn pe_head(path: &Path) -> Option<(std::fs::File, u16, u16, u16)> {
+    pe_head_file(std::fs::File::open(path).ok()?)
+}
+
 /// Machine architecture of the PE at `path`, reading only its headers —
 /// DOS `e_lfanew`, `PE\0\0` signature and the COFF machine field — so
 /// the answer costs tens of bytes regardless of image size. `None` on
@@ -63,6 +71,18 @@ fn pe_head(path: &Path) -> Option<(std::fs::File, u16, u16, u16)> {
 /// [`pe_arch`] on a buffered image.
 pub fn pe_arch_path(path: &Path) -> Option<TargetArch> {
     let (_, machine, ..) = pe_head(path)?;
+    Some(match machine {
+        goblin::pe::header::COFF_MACHINE_X86_64 => TargetArch::X86_64,
+        goblin::pe::header::COFF_MACHINE_ARM64 => TargetArch::Aarch64,
+        _ => TargetArch::Other(format!("pe-machine-0x{machine:04x}")),
+    })
+}
+
+/// Machine architecture of an already-open PE image. The file offset is
+/// rebuilt from the head through a cloned handle, so the caller's handle
+/// position is irrelevant.
+pub(crate) fn pe_arch_file(file: &std::fs::File) -> Option<TargetArch> {
+    let (_, machine, ..) = pe_head_file(file.try_clone().ok()?)?;
     Some(match machine {
         goblin::pe::header::COFF_MACHINE_X86_64 => TargetArch::X86_64,
         goblin::pe::header::COFF_MACHINE_ARM64 => TargetArch::Aarch64,
@@ -112,15 +132,72 @@ pub fn required_redist_dlls(data: &[u8]) -> Option<Vec<String>> {
 }
 
 /// The MSVC-redistributable DLL imports of the PE at `path`, read
-/// without buffering the image: the headers, the section table, then
-/// only the byte ranges holding import descriptors and DLL name strings
-/// — a multi-hundred-MiB executable costs a few KiB of IO. Returns
-/// `None` on any IO or shape failure, the same "invalid PE" contract as
-/// [`required_redist_dlls`]. This is a bounded import scan, not a full
-/// parse; it trusts nothing outside the ranges it reads.
+/// without buffering the image. Returns `None` on any IO or shape
+/// failure, the same "invalid PE" contract as [`required_redist_dlls`].
 pub fn required_redist_dlls_path(path: &Path) -> Option<Vec<String>> {
+    Some(redist_filter(
+        imported_library_names_path(path)?.into_iter(),
+    ))
+}
+
+/// The static library references of a PE image. `imports` are the
+/// module names in its import table; `forwarded` are module names named
+/// by forwarder strings in its export table. Both scans are bounded and
+/// neither buffers the image.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PeLibraryReferences {
+    pub imports: Vec<String>,
+    pub forwarded: Vec<String>,
+}
+
+fn read_c_string_at(file: &mut std::fs::File, offset: u64) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
-    let (mut file, _machine, num_sections, opt_size) = pe_head(path)?;
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut raw = [0u8; 512];
+    let read = file.read(&mut raw).ok()?;
+    let end = raw[..read].iter().position(|&b| b == 0)?;
+    String::from_utf8(raw[..end].to_vec()).ok()
+}
+
+/// The DLL module half of an export forwarder string. The loader accepts
+/// the module without its conventional `.dll` suffix (`backend.Foo`),
+/// so normalize that form to the file name it searches for. A module
+/// already containing a dot is used exactly as written.
+fn forwarded_module_name(text: &str) -> Option<String> {
+    let (module, export) = text.rsplit_once('.')?;
+    if module.is_empty() || export.is_empty() {
+        return None;
+    }
+    if module.contains('.') {
+        Some(module.to_string())
+    } else {
+        Some(format!("{module}.dll"))
+    }
+}
+
+/// The static import-table library names of the PE at `path`, read
+/// without buffering the image. This is a bounded import scan, not a
+/// full parse; it trusts nothing outside the ranges it reads.
+pub(crate) fn imported_library_names_path(path: &Path) -> Option<Vec<String>> {
+    imported_library_names_file(&std::fs::File::open(path).ok()?)
+}
+
+/// The static import-table library names of an already-open PE image.
+pub(crate) fn imported_library_names_file(file: &std::fs::File) -> Option<Vec<String>> {
+    Some(library_references_file(file)?.imports)
+}
+
+/// Read the bounded import and export-forwarder library references of an
+/// already-open PE image: the headers, the section table, then only the
+/// byte ranges holding descriptors, tables and name strings — a
+/// multi-hundred-MiB image costs bounded metadata IO. Returns `None` when
+/// the headers, sections or import table cannot be scanned; a malformed
+/// export table yields no forwarder references rather than invalidating
+/// otherwise valid imports. Delay-load imports and names resolved through
+/// `LoadLibrary` are not import descriptors and are outside this scan.
+pub(crate) fn library_references_file(file: &std::fs::File) -> Option<PeLibraryReferences> {
+    use std::io::{Read, Seek, SeekFrom};
+    let (mut file, _machine, num_sections, opt_size) = pe_head_file(file.try_clone().ok()?)?;
     // The Windows loader refuses images with more than 96 sections; the
     // same bound keeps the per-section reads finite.
     if num_sections > 96 {
@@ -130,20 +207,29 @@ pub fn required_redist_dlls_path(path: &Path) -> Option<Vec<String>> {
     file.read_exact(&mut opt).ok()?;
     let magic = u16::from_le_bytes(opt.get(0..2)?.try_into().ok()?);
     // PE32 keeps the data-directory count at offset 92 and entries at 96;
-    // PE32+ at 108 and 112. Entry 1 (offset +8) is the import directory.
+    // PE32+ at 108 and 112. Entry 0 is the export directory, entry 1 the
+    // import directory.
     let (count_off, dir_off) = match magic {
         0x10B => (92usize, 96usize),
         0x20B => (108, 112),
         _ => return None,
     };
     let dir_count = u32::from_le_bytes(opt.get(count_off..count_off + 4)?.try_into().ok()?);
-    if dir_count < 2 {
-        return Some(Vec::new());
-    }
-    let import_rva = u32::from_le_bytes(opt.get(dir_off + 8..dir_off + 12)?.try_into().ok()?);
-    if import_rva == 0 {
-        return Some(Vec::new());
-    }
+    let export_rva = if dir_count >= 1 {
+        u32::from_le_bytes(opt.get(dir_off..dir_off + 4)?.try_into().ok()?)
+    } else {
+        0
+    };
+    let export_size = if dir_count >= 1 {
+        u32::from_le_bytes(opt.get(dir_off + 4..dir_off + 8)?.try_into().ok()?)
+    } else {
+        0
+    };
+    let import_rva = if dir_count >= 2 {
+        u32::from_le_bytes(opt.get(dir_off + 8..dir_off + 12)?.try_into().ok()?)
+    } else {
+        0
+    };
     let mut sections = Vec::with_capacity(num_sections as usize);
     for _ in 0..num_sections {
         let mut sh = [0u8; 40];
@@ -167,24 +253,69 @@ pub fn required_redist_dlls_path(path: &Path) -> Option<Vec<String>> {
     // Import descriptors are 20-byte entries ending in an all-zero one;
     // the count cap and the 512-byte name cap keep a corrupt image from
     // pinning the reader (a real DLL name never approaches either bound).
-    let mut names = Vec::new();
-    for i in 0..4096u32 {
-        let desc_rva = import_rva.checked_add(i.checked_mul(20)?)?;
-        file.seek(SeekFrom::Start(rva_to_off(desc_rva)?)).ok()?;
-        let mut desc = [0u8; 20];
-        file.read_exact(&mut desc).ok()?;
-        if desc == [0u8; 20] {
-            return Some(redist_filter(names.into_iter()));
+    let mut imports = Vec::new();
+    if import_rva != 0 {
+        let mut terminated = false;
+        for i in 0..4096u32 {
+            let desc_rva = import_rva.checked_add(i.checked_mul(20)?)?;
+            file.seek(SeekFrom::Start(rva_to_off(desc_rva)?)).ok()?;
+            let mut desc = [0u8; 20];
+            file.read_exact(&mut desc).ok()?;
+            if desc == [0u8; 20] {
+                terminated = true;
+                break;
+            }
+            let name_rva = u32::from_le_bytes(desc[12..16].try_into().ok()?);
+            imports.push(read_c_string_at(&mut file, rva_to_off(name_rva)?)?);
         }
-        let name_rva = u32::from_le_bytes(desc[12..16].try_into().ok()?);
-        file.seek(SeekFrom::Start(rva_to_off(name_rva)?)).ok()?;
-        let mut raw = [0u8; 512];
-        let read = file.read(&mut raw).ok()?;
-        let end = raw[..read].iter().position(|&b| b == 0)?;
-        names.push(String::from_utf8(raw[..end].to_vec()).ok()?);
+        if !terminated {
+            return None;
+        }
     }
-    // No terminator inside the cap — a corrupt table, not a huge one.
-    None
+
+    // Export-forwarder discovery is additive closure information. A
+    // malformed export table must not mask otherwise valid import names:
+    // missing a forwarder is fail-closed for the dependency grant, while
+    // the import scan keeps its established invalid-PE contract.
+    let forwarded = if export_rva == 0 {
+        Vec::new()
+    } else {
+        (|| {
+            if export_size < 40 {
+                return None;
+            }
+            file.seek(SeekFrom::Start(rva_to_off(export_rva)?)).ok()?;
+            let mut dir = [0u8; 40];
+            file.read_exact(&mut dir).ok()?;
+            let number_of_functions = u32::from_le_bytes(dir[20..24].try_into().ok()?);
+            let functions_rva = u32::from_le_bytes(dir[28..32].try_into().ok()?);
+            if number_of_functions > 65536 {
+                return None;
+            }
+            let export_start = u64::from(export_rva);
+            let export_end = export_start + u64::from(export_size);
+            let mut forwarded = Vec::new();
+            for i in 0..number_of_functions {
+                let entry_rva = functions_rva.checked_add(i.checked_mul(4)?)?;
+                file.seek(SeekFrom::Start(rva_to_off(entry_rva)?)).ok()?;
+                let mut entry = [0u8; 4];
+                file.read_exact(&mut entry).ok()?;
+                let target_rva = u32::from_le_bytes(entry);
+                let target = u64::from(target_rva);
+                // An export RVA inside the export directory is not code; it is
+                // the forwarder string `module.export` the loader follows.
+                if target >= export_start && target < export_end {
+                    let text = read_c_string_at(&mut file, rva_to_off(target_rva)?)?;
+                    if let Some(module) = forwarded_module_name(&text) {
+                        forwarded.push(module);
+                    }
+                }
+            }
+            Some(forwarded)
+        })()
+        .unwrap_or_default()
+    };
+    Some(PeLibraryReferences { imports, forwarded })
 }
 
 /// Filter imported library names down to the MSVC redist set that must
@@ -357,6 +488,83 @@ mod tests {
         assert_eq!(required_redist_dlls_path(&pe), None);
         assert_eq!(required_redist_dlls_path(&dir.join("missing.exe")), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_names_scan_returns_every_static_import() {
+        let dir = std::env::temp_dir()
+            .join("mcp_writ_pe_test")
+            .join(format!("imports_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pe = dir.join("imports.exe");
+        std::fs::write(
+            &pe,
+            synthetic_pe(
+                0x8664,
+                &["VCRUNTIME140.dll", "KERNEL32.dll", "msvcp140.dll"],
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            imported_library_names_path(&pe),
+            Some(vec![
+                "VCRUNTIME140.dll".to_string(),
+                "KERNEL32.dll".to_string(),
+                "msvcp140.dll".to_string()
+            ])
+        );
+        use std::io::{Seek, SeekFrom};
+        let mut file = std::fs::File::open(&pe).unwrap();
+        file.seek(SeekFrom::End(0)).unwrap();
+        assert_eq!(
+            imported_library_names_file(&file),
+            imported_library_names_path(&pe)
+        );
+        std::fs::write(&pe, b"nope").unwrap();
+        assert_eq!(imported_library_names_path(&pe), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn malformed_export_table_does_not_mask_valid_imports() {
+        let dir = std::env::temp_dir()
+            .join("mcp_writ_pe_test")
+            .join(format!("bad_exports_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pe = dir.join("imports.exe");
+        let mut data = synthetic_pe(0x8664, &["one.dll"]);
+        let opt = 0x80usize + 4 + 20;
+        data[opt + 112..opt + 116].copy_from_slice(&0x1000u32.to_le_bytes());
+        data[opt + 116..opt + 120].copy_from_slice(&1u32.to_le_bytes());
+        std::fs::write(&pe, data).unwrap();
+
+        assert_eq!(
+            imported_library_names_path(&pe),
+            Some(vec!["one.dll".to_string()])
+        );
+        let file = std::fs::File::open(&pe).unwrap();
+        let refs = library_references_file(&file).expect("imports remain scannable");
+        assert_eq!(refs.imports, vec!["one.dll".to_string()]);
+        assert!(refs.forwarded.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forwarder_module_names_follow_loader_suffix_rules() {
+        assert_eq!(
+            forwarded_module_name("backend.Foo"),
+            Some("backend.dll".to_string())
+        );
+        assert_eq!(
+            forwarded_module_name("backend.dll.Foo"),
+            Some("backend.dll".to_string())
+        );
+        assert_eq!(
+            forwarded_module_name("my.x64.Foo"),
+            Some("my.x64".to_string())
+        );
+        assert_eq!(forwarded_module_name("backend."), None);
+        assert_eq!(forwarded_module_name("backend"), None);
     }
 
     #[test]

@@ -14,7 +14,7 @@ use windows::Win32::Storage::FileSystem::{
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA,
 };
 
-use crate::fspriv::{file_identity, real_path_of};
+use crate::fspriv::{FileIdentity, file_identity, real_path_of};
 use crate::policy::Policy;
 
 fn disk(path: &Path) -> io::Result<u8> {
@@ -340,6 +340,45 @@ fn pin_name(path: &Path, parent: Option<&File>) -> io::Result<File> {
 pub(crate) struct LaunchPins(HashMap<PathBuf, File>);
 
 impl LaunchPins {
+    fn pin_chain(&mut self, path: &Path, kind: &str) -> Result<(), String> {
+        let chain: Vec<_> = path
+            .ancestors()
+            .take_while(|p| !self.0.contains_key(*p))
+            .collect();
+        for component in chain.into_iter().rev() {
+            let parent = component.parent().map(|p| &self.0[p]);
+            let file = pin_name(component, parent).map_err(|e| {
+                format!("cannot pin {kind} component '{}': {e}", component.display())
+            })?;
+            self.0.insert(component.to_owned(), file);
+        }
+        Ok(())
+    }
+
+    /// Pin a runtime dependency whose bytes were already scanned from a
+    /// live handle. Unlike policy grants there is no approval-time binding,
+    /// so the scanned identity itself is the replacement detector.
+    pub(crate) fn pin_runtime_file(
+        &mut self,
+        path: &Path,
+        expected: FileIdentity,
+    ) -> Result<(), String> {
+        self.pin_chain(path, "runtime PE dependency")?;
+        let Some(pin) = self.0.get(path) else {
+            return Err(format!(
+                "cannot pin runtime PE dependency '{}'",
+                path.display()
+            ));
+        };
+        if file_identity(pin).map_err(|e| e.to_string())? != expected {
+            return Err(format!(
+                "runtime PE dependency '{}' changed before launch",
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn acquire(policy: &Policy) -> Result<Self, String> {
         let mut pins = Self::default();
         let Some(bindings) = policy.grant_bindings.as_deref() else {
@@ -364,20 +403,7 @@ impl LaunchPins {
                 continue;
             };
             let path = &grant.resolved;
-            let chain: Vec<_> = path
-                .ancestors()
-                .take_while(|p| !pins.0.contains_key(*p))
-                .collect();
-            for component in chain.into_iter().rev() {
-                let parent = component.parent().map(|p| &pins.0[p]);
-                let file = pin_name(component, parent).map_err(|e| {
-                    format!(
-                        "cannot pin approved filesystem grant component '{}': {e}",
-                        component.display()
-                    )
-                })?;
-                pins.0.insert(component.to_owned(), file);
-            }
+            pins.pin_chain(path, "approved filesystem grant")?;
             // Compare both live handles with the value used for approval.
             if file_identity(&grant.pin).map_err(|e| e.to_string())? != expected
                 || file_identity(&pins.0[path]).map_err(|e| e.to_string())? != expected
@@ -477,6 +503,32 @@ mod tests {
         std::fs::rename(&file, &moved).unwrap();
         std::fs::write(&file, b"replacement").unwrap();
         assert!(LaunchPins::acquire(&policy).is_err());
+    }
+
+    #[test]
+    fn runtime_file_pinning_rejects_replacement_before_launch() {
+        let fixture = tempfile::tempdir().unwrap();
+        std::fs::write(fixture.path().join("dependency.dll"), b"scanned dependency").unwrap();
+        let path = fixture
+            .path()
+            .join("dependency.dll")
+            .canonicalize()
+            .unwrap();
+        let scanned = File::open(&path).unwrap();
+        let scanned_identity = file_identity(&scanned).unwrap();
+        drop(scanned);
+
+        let mut unchanged = LaunchPins::default();
+        unchanged.pin_runtime_file(&path, scanned_identity).unwrap();
+        drop(unchanged);
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        let mut pins = LaunchPins::default();
+        let err = pins
+            .pin_runtime_file(&path, scanned_identity)
+            .expect_err("a replacement object must not receive the scanned grant");
+        assert!(err.contains("changed before launch"), "{err}");
     }
 
     #[test]

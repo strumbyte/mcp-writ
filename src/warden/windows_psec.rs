@@ -470,14 +470,27 @@ pub(super) fn spawn_sandboxed(
     };
     let mut grants = build.grants;
 
-    let pins = LaunchPins::acquire(policy).map_err(|reason| {
-        skip_unapplied_grants(&mut grants);
-        grants_out.append(&mut grants);
-        WinSpawnError {
-            stage: WinStage::PolicyCheck,
-            source: WardenError::sandbox_setup(SandboxStage::Policy, reason),
+    let mut pins = match LaunchPins::acquire(policy) {
+        Ok(pins) => pins,
+        Err(reason) => {
+            skip_unapplied_grants(&mut grants);
+            grants_out.append(&mut grants);
+            return Err(WinSpawnError {
+                stage: WinStage::PolicyCheck,
+                source: WardenError::sandbox_setup(SandboxStage::Policy, reason),
+            });
         }
-    })?;
+    };
+    for dependency in &build.runtime_pe_dependencies {
+        if let Err(reason) = pins.pin_runtime_file(&dependency.path, dependency.identity) {
+            skip_unapplied_grants(&mut grants);
+            grants_out.append(&mut grants);
+            return Err(WinSpawnError {
+                stage: WinStage::PolicyCheck,
+                source: WardenError::sandbox_setup(SandboxStage::Policy, reason),
+            });
+        }
+    }
     for path in &build.fs_paths {
         warm_path(path);
     }

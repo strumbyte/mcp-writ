@@ -157,8 +157,14 @@ pub(crate) fn mode_psec_run(args: &[String]) -> String {
             child_args.push("--gc-exe".into());
             child_args.push(gc.to_string_lossy().into_owned());
         }
-        let child_args = if image.is_some() { image_argv } else { child_args };
-        let spawn_image = image.clone().unwrap_or_else(|| std::env::current_exe().unwrap());
+        let child_args = if image.is_some() {
+            image_argv
+        } else {
+            child_args
+        };
+        let spawn_image = image
+            .clone()
+            .unwrap_or_else(|| std::env::current_exe().unwrap());
         let spawn = spawn_wrapped(&spawn_image, &child_args, &attrs);
         drop(listener);
         close(env);
@@ -176,8 +182,14 @@ pub(crate) fn mode_psec_run(args: &[String]) -> String {
             spawn.ok,
             js(&spawn.detail),
             spawn.child_pid,
-            spawn.gc_pid.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
-            spawn.gc_killed.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            spawn
+                .gc_pid
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "null".into()),
+            spawn
+                .gc_killed
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "null".into()),
             child_json,
             child_stdout_field(&spawn.child_json)
         )

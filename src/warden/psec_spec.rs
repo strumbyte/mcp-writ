@@ -44,6 +44,15 @@ pub(crate) struct PsecRefusal {
     pub grants: Vec<ProcessGrant>,
 }
 
+/// One automatically granted app-local dependency and the identity of
+/// the object whose PE references were scanned. The Windows launch path
+/// pins and rechecks that identity before accepting the spec.
+#[derive(Debug, Clone)]
+pub(crate) struct RuntimePeDependency {
+    pub path: std::path::PathBuf,
+    pub identity: crate::fspriv::FileIdentity,
+}
+
 /// The encoded spec plus the launch-report grant entries describing it.
 pub(crate) struct PsecBuild {
     pub spec: Vec<u8>,
@@ -53,6 +62,7 @@ pub(crate) struct PsecBuild {
     /// reports them on failure.
     pub fs_paths: Vec<String>,
     pub grants: Vec<ProcessGrant>,
+    pub runtime_pe_dependencies: Vec<RuntimePeDependency>,
 }
 
 use crate::policy::validator::{
@@ -86,6 +96,273 @@ fn spec_path(policy: &Policy, spelling: &str) -> Result<Option<String>, String> 
     Ok(Some(resolved.to_owned()))
 }
 
+/// Bound on the exact app-local dependency files a launch image may add
+/// to the spec. Real statically-linked dependency closures are far below
+/// this; a hostile import table cannot make spec construction unbounded.
+const MAX_APP_LOCAL_PE_DEPENDENCIES: usize = 128;
+
+fn path_key(path: &std::path::Path) -> String {
+    path.to_string_lossy().to_lowercase()
+}
+
+fn link_or_reparse(metadata: &std::fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_REPARSE_POINT — symlinks, junctions and every
+        // other reparse-backed substitute stay out of the automatic set.
+        metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Whether `name` is a bare DLL filename the Windows loader would look
+/// up beside the executable. Path-qualified import spellings are never
+/// expanded automatically: when one is needed, the operator must grant
+/// that exact file explicitly.
+fn bare_dll_import(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".dll") && !name.contains(['/', '\\', ':', '\0'])
+}
+
+fn loader_selects_before_app_local(
+    name: &str,
+    known_dlls: &std::collections::HashSet<String>,
+) -> bool {
+    let lower = name.to_lowercase();
+    lower.starts_with("api-")
+        || lower.starts_with("ext-")
+        // Every Windows-subsystem process already has these modules when
+        // static imports resolve, so the loaded-module check selects the
+        // system copies before application-directory search.
+        || lower == "ntdll.dll"
+        || lower == "kernelbase.dll"
+        || known_dlls.contains(&lower)
+}
+
+#[cfg(windows)]
+fn host_known_dll_names() -> Option<std::collections::HashSet<String>> {
+    use windows::Win32::Foundation::ERROR_NO_MORE_ITEMS;
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ, RegCloseKey, RegEnumValueW, RegOpenKeyExW,
+    };
+    use windows::core::{PWSTR, w};
+
+    struct RegistryKey(HKEY);
+    impl Drop for RegistryKey {
+        fn drop(&mut self) {
+            // SAFETY: this wrapper is constructed only after a successful
+            // `RegOpenKeyExW`, and `Drop` closes the handle exactly once.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            unsafe {
+                let _ = RegCloseKey(self.0);
+            }
+        }
+    }
+
+    let mut raw_key = HKEY::default();
+    // SAFETY: `raw_key` is a live out-parameter; a successful open is
+    // immediately moved into the closing RAII wrapper below.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            w!("SYSTEM\\CurrentControlSet\\Control\\Session Manager\\KnownDLLs"),
+            None,
+            KEY_READ,
+            &mut raw_key,
+        )
+    }
+    .is_err()
+    {
+        return None;
+    }
+    let key = RegistryKey(raw_key);
+    let mut names = std::collections::HashSet::new();
+    let mut ok = true;
+    let mut index = 0u32;
+    loop {
+        let mut value_name = [0u16; 256];
+        let mut value_name_len = value_name.len() as u32;
+        let mut data = [0u8; 512];
+        let mut data_len = data.len() as u32;
+        let mut value_type = 0u32;
+        // SAFETY: the value-name and data buffers are live, writable and
+        // bounded by the lengths passed to the registry call.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let status = unsafe {
+            RegEnumValueW(
+                key.0,
+                index,
+                Some(PWSTR(value_name.as_mut_ptr())),
+                &mut value_name_len,
+                None,
+                Some(&mut value_type),
+                Some(data.as_mut_ptr()),
+                Some(&mut data_len),
+            )
+        };
+        if status == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        if status.is_err() {
+            ok = false;
+            break;
+        }
+        if value_type == REG_SZ.0 {
+            let units = data_len as usize / 2;
+            let wide: Vec<u16> = data[..units * 2]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| u16::from_le_bytes(*b))
+                .collect();
+            let end = wide.iter().position(|c| *c == 0).unwrap_or(wide.len());
+            let name = String::from_utf16_lossy(&wide[..end]).to_lowercase();
+            if !name.is_empty() {
+                names.insert(name);
+            }
+        }
+        index += 1;
+    }
+    ok.then_some(names)
+}
+
+#[cfg(not(windows))]
+fn host_known_dll_names() -> Option<std::collections::HashSet<String>> {
+    Some(std::collections::HashSet::new())
+}
+
+/// Exact files the executable's static PE import closure needs from its
+/// own directory. The automatic set is deliberately narrower than the
+/// loader's search order:
+///
+/// - only bare `*.dll` import names beside the executable are
+///   considered — never a parent-directory recursive grant, a relative
+///   path chosen by the workload, or a PATH/system lookup;
+/// - a KnownDLL, bootstrapped-module or API-set name is never treated as
+///   app-local, even when a same-named sibling exists — the loader selects
+///   its resident or redirected copy before application-directory search;
+/// - the candidate must be a non-reparse regular file and a PE for the
+///   same machine architecture (a data file merely named `.dll` is not
+///   a runtime dependency);
+/// - dependencies and export forwarders of those DLLs close recursively,
+///   with a hard count cap so a crafted import table cannot make
+///   construction unbounded.
+///
+/// Anything else — plugins, delay-loaded libraries, configuration and
+/// data resources — requires an explicit policy grant, exactly as any
+/// other sensitive file does.
+fn app_local_pe_dependencies(exe: &std::path::Path) -> Result<Vec<RuntimePeDependency>, String> {
+    // Without the host's KnownDLL list the loader's app-local selection
+    // cannot be modelled exactly; omit automatic dependency grants rather
+    // than risk granting a sibling the loader would never select.
+    let Some(known_dlls) = host_known_dll_names() else {
+        return Ok(Vec::new());
+    };
+    app_local_pe_dependencies_with_known(exe, &known_dlls)
+}
+
+fn app_local_pe_dependencies_with_known(
+    exe: &std::path::Path,
+    known_dlls: &std::collections::HashSet<String>,
+) -> Result<Vec<RuntimePeDependency>, String> {
+    let Some(root) = exe.parent().filter(|p| p.is_dir()) else {
+        return Ok(Vec::new());
+    };
+    let Ok(root) = root.canonicalize() else {
+        return Ok(Vec::new());
+    };
+    let Ok(exe_file) = std::fs::File::open(exe) else {
+        return Ok(Vec::new());
+    };
+    let Some(exe_arch) = crate::container::pe_magic::pe_arch_file(&exe_file) else {
+        return Ok(Vec::new());
+    };
+    let exe_key = exe.canonicalize().unwrap_or_else(|_| exe.to_path_buf());
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(path_key(&exe_key));
+    let Some(exe_references) = crate::container::pe_magic::library_references_file(&exe_file)
+    else {
+        return Ok(Vec::new());
+    };
+    let mut pending = vec![exe_references.imports];
+    let mut deps: Vec<RuntimePeDependency> = Vec::new();
+    while let Some(imports) = pending.pop() {
+        for import in imports {
+            if !bare_dll_import(&import) || loader_selects_before_app_local(&import, known_dlls) {
+                continue;
+            }
+            let candidate = root.join(&import);
+            let Ok(metadata) = std::fs::symlink_metadata(&candidate) else {
+                continue;
+            };
+            if !metadata.file_type().is_file() || link_or_reparse(&metadata) {
+                continue;
+            }
+            let Ok(candidate) = candidate.canonicalize() else {
+                continue;
+            };
+            if candidate.parent() != Some(root.as_path()) {
+                continue;
+            }
+            let key = path_key(&candidate);
+            if !seen.insert(key) {
+                continue;
+            }
+            let Ok(file) = std::fs::File::open(&candidate) else {
+                continue;
+            };
+            if crate::container::pe_magic::pe_arch_file(&file).as_ref() != Some(&exe_arch) {
+                continue;
+            }
+            let Some(references) = crate::container::pe_magic::library_references_file(&file)
+            else {
+                continue;
+            };
+            let Ok(identity) = crate::fspriv::file_identity(&file) else {
+                continue;
+            };
+            if deps.len() >= MAX_APP_LOCAL_PE_DEPENDENCIES {
+                return Err(format!(
+                    "app-local PE dependency closure exceeds \
+                     {MAX_APP_LOCAL_PE_DEPENDENCIES} exact file grants"
+                ));
+            }
+            deps.push(RuntimePeDependency {
+                path: candidate,
+                identity,
+            });
+            let mut next = references.imports;
+            next.extend(references.forwarded);
+            pending.push(next);
+        }
+    }
+    deps.sort_by_key(|a| path_key(&a.path));
+    Ok(deps)
+}
+
+/// The existing deny-list entry covering `path`, whether it names the
+/// file exactly or a directory ancestor. Runtime dependency discovery
+/// must never turn into a route around an operator's explicit deny.
+fn explicit_deny_covering(path: &std::path::Path, deny: &[String]) -> Option<String> {
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    deny.iter().find_map(|entry| {
+        let base = std::fs::canonicalize(entry).ok()?;
+        if target == base || (base.is_dir() && target.starts_with(&base)) {
+            Some(entry.clone())
+        } else {
+            None
+        }
+    })
+}
+
 /// Translate the policy into a PSEC v1.0 spec plus grant records —
 /// `Ok` carries the encoded bytes; `Err` lists every inexpressible
 /// requirement (the launch refuses before any environment is created).
@@ -95,10 +372,12 @@ fn spec_path(policy: &Policy, spelling: &str) -> Result<Option<String>, String> 
 ///
 /// - **Filesystem**: `fs.read_only`/`read_write`/`denied_paths` map to
 ///   the spec's fs lists using the approved canonical names when bound;
-///   the launch image and its parent
-///   directory are appended read-only. Globs and relative paths refuse;
-///   a path that does not exist is a `Skipped` grant (nothing to
-///   protect yet — same convention as the DACL path).
+///   the launch image and its validated app-local PE dependencies are
+///   appended as exact read-only files. The image's parent directory is
+///   never appended implicitly — a directory entry is recursive and
+///   would expose siblings the policy did not grant. Globs and relative
+///   paths refuse; a path that does not exist is a `Skipped` grant
+///   (nothing to protect yet — same convention as the DACL path).
 /// - **Egress**: `deny_all_others` is the only default action the
 ///   mechanism enforces — an unrestricted-egress policy refuses
 ///   (`default_action: allow` measured as inert). IPv4-literal
@@ -567,37 +846,105 @@ pub(crate) fn build_launch_spec(
         fs_path_grant(subject, path_str, &mut deny);
     }
 
-    // The launch image and its parent — readable inside the environment
-    // (the mechanism grants no implicit traversal for the child image's
-    // own directory).
+    // The launch image itself is an exact file entry. Its parent
+    // directory is never added: PSEC v1.0 has no traverse-only entry, and
+    // a directory in fs_read_only is recursively readable, so that spelling
+    // would expose every sibling and descendant the policy did not grant.
+    // Statically imported app-local PE dependencies are added as exact
+    // files instead; data, plugins and delay-loaded libraries require
+    // explicit policy authority.
     let exe = program
         .map(|p| Some(p.to_path_buf()))
         .unwrap_or_else(|| crate::workload::resolve_command_path(command).ok());
+    let mut runtime_pe_dependencies = Vec::new();
     match exe {
         Some(exe) if exe.is_file() => {
             let exe_s = exe.to_string_lossy().into_owned();
-            ro.push(exe_s.clone());
-            push(
-                GrantSubject::FsPath {
-                    path: exe_s,
-                    access: FsAccess::Read,
-                },
-                GrantOrigin::Runtime,
-                ControlState::Planned,
-                Some("executable image".to_string()),
-            );
-            if let Some(parent) = exe.parent().filter(|p| p.is_dir()) {
-                let parent_s = parent.to_string_lossy().into_owned();
-                ro.push(parent_s.clone());
+            if let Some(denied) = explicit_deny_covering(&exe, &deny) {
+                // The measured initial-image load does not consume the fs
+                // grant at all, so encoding a conflicting ro/deny pair would
+                // not make the operator's deny enforceable. Refuse instead.
+                problems.push(format!(
+                    "launch image '{}' is covered by explicit fs deny '{denied}' — \
+                     PSEC cannot enforce that deny against initial image load",
+                    exe.display()
+                ));
                 push(
                     GrantSubject::FsPath {
-                        path: parent_s,
+                        path: exe_s.clone(),
+                        access: FsAccess::Read,
+                    },
+                    GrantOrigin::Runtime,
+                    ControlState::NotApplied,
+                    Some(format!(
+                        "covered by explicit fs deny '{denied}' — the launch refuses"
+                    )),
+                );
+            } else {
+                ro.push(exe_s.clone());
+                push(
+                    GrantSubject::FsPath {
+                        path: exe_s.clone(),
                         access: FsAccess::Read,
                     },
                     GrantOrigin::Runtime,
                     ControlState::Planned,
-                    Some("ancestor of the executable image".to_string()),
+                    Some("executable image".to_string()),
                 );
+            }
+            match app_local_pe_dependencies(&exe) {
+                Ok(deps) => {
+                    for dep in deps {
+                        let dep_s = dep.path.to_string_lossy().into_owned();
+                        if let Some(denied) = explicit_deny_covering(&dep.path, &deny) {
+                            push(
+                                GrantSubject::FsPath {
+                                    path: dep_s,
+                                    access: FsAccess::Read,
+                                },
+                                GrantOrigin::Runtime,
+                                ControlState::NotApplied,
+                                Some(format!(
+                                    "covered by explicit fs deny '{denied}' — the dependency is not granted"
+                                )),
+                            );
+                            continue;
+                        }
+                        // Even when policy already grants the same exact
+                        // file, it is still the scanned runtime object that
+                        // must not be replaceable before launch.
+                        runtime_pe_dependencies.push(dep.clone());
+                        if ro.iter().any(|p| p.eq_ignore_ascii_case(&dep_s)) {
+                            continue;
+                        }
+                        ro.push(dep_s.clone());
+                        push(
+                            GrantSubject::FsPath {
+                                path: dep_s,
+                                access: FsAccess::Read,
+                            },
+                            GrantOrigin::Runtime,
+                            ControlState::Planned,
+                            Some(
+                                "app-local PE dependency of the executable image \
+                                 (exact file)"
+                                    .to_string(),
+                            ),
+                        );
+                    }
+                }
+                Err(reason) => {
+                    problems.push(format!("launch image '{}': {reason}", exe.display()));
+                    push(
+                        GrantSubject::Rule {
+                            kind: "runtime_pe_dependencies",
+                            name: exe_s,
+                        },
+                        GrantOrigin::Runtime,
+                        ControlState::NotApplied,
+                        Some(reason),
+                    );
+                }
             }
         }
         Some(_) => push(
@@ -638,6 +985,7 @@ pub(crate) fn build_launch_spec(
         spec,
         fs_paths,
         grants,
+        runtime_pe_dependencies,
     })
 }
 

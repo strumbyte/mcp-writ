@@ -304,6 +304,9 @@ pub(crate) fn mode_contracts() -> String {
     let reg = reg_read(HKLM, r"SOFTWARE\Microsoft\Windows\AppIsolation", "Enabled");
     format!(
         "{{\"mode\":\"contracts\",\"psec\":{},\"isolation_session\":{},\"win32_app_isolation\":{{\"service\":{},\"reg_enabled\":{},\"note\":\"packaging-level contract; host signal is preview-tier only\"}}}}",
-        psec, iso, svc, jopt(reg)
+        psec,
+        iso,
+        svc,
+        jopt(reg)
     )
 }

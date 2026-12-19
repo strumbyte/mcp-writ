@@ -271,11 +271,7 @@ unsafe extern "system" {
 
 #[link(name = "version", kind = "raw-dylib")]
 unsafe extern "system" {
-    pub(crate) fn GetFileVersionInfoSizeExW(
-        flags: u32,
-        name: *const u16,
-        handle: *mut u32,
-    ) -> u32;
+    pub(crate) fn GetFileVersionInfoSizeExW(flags: u32, name: *const u16, handle: *mut u32) -> u32;
     pub(crate) fn GetFileVersionInfoExW(
         flags: u32,
         name: *const u16,
@@ -299,11 +295,7 @@ unsafe extern "system" {
         iid: *const c_void,
         out: *mut *mut c_void,
     ) -> HRESULT;
-    pub(crate) fn WindowsCreateString(
-        src: *const u16,
-        len: u32,
-        out: *mut *mut c_void,
-    ) -> HRESULT;
+    pub(crate) fn WindowsCreateString(src: *const u16, len: u32, out: *mut *mut c_void) -> HRESULT;
     pub(crate) fn WindowsDeleteString(s: *mut c_void) -> HRESULT;
     pub(crate) fn WindowsGetStringRawBuffer(s: *const c_void, len: *mut u32) -> *const u16;
 }
