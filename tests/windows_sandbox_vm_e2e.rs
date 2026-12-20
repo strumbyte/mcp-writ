@@ -64,7 +64,7 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use mcp_writ::container::guest_report;
+use mcp_writ::guest_report;
 
 /// A first sandbox boot materializes the base image's runtime view and
 /// the LogonCommand then has to stage files and bind; budgets cover the

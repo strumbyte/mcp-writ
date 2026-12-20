@@ -341,19 +341,16 @@ pub(crate) fn container_run_args_ext(
         // Clear an image-baked report redirect target: the guest report
         // channel is only the host-mounted directory `options` re-sets.
         "-e".to_string(),
-        format!("{}=", crate::container::guest_report::REPORT_OUT_ENV),
+        format!("{}=", crate::guest_report::REPORT_OUT_ENV),
         // Clear an image-baked report key: only the host-generated
         // per-launch value in `options` may authenticate this launch's
         // report channel.
         "-e".to_string(),
-        format!("{}=", crate::container::guest_report::REPORT_KEY_ENV),
+        format!("{}=", crate::guest_report::REPORT_KEY_ENV),
         // Clear an image-baked probe flag: an empty value never triggers
         // the guest ABI probe, so this cannot divert a production launch.
         "-e".to_string(),
-        format!(
-            "{}=",
-            crate::container::guest_report::PROBE_LANDLOCK_ABI_ENV
-        ),
+        format!("{}=", crate::guest_report::PROBE_LANDLOCK_ABI_ENV),
         // Clear an image-baked frame-cap override: the guest Auditor's
         // bound is the host launch's choice (`-e` in `options` re-sets
         // it for `--max-frame-bytes`), never the image's.

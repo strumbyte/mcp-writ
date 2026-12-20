@@ -50,7 +50,7 @@ pub struct RunnerAnalysis {
     /// pre-report-channel runner. Image builds may record the value as
     /// informational metadata, but `run-image` decides capability only
     /// from the host-authenticated bytes it mounts.
-    pub caps: Option<crate::container::guest_report::RunnerCaps>,
+    pub caps: Option<crate::guest_report::RunnerCaps>,
 }
 
 /// Largest artifact a staged launch/build will carry — generous
@@ -471,7 +471,7 @@ pub fn analyze_runner_binary(path: &Path) -> Result<RunnerAnalysis, McpWritError
 /// redist imports, and scan for the `MCP_WRIT_RUNNER_CAPS` capability
 /// marker. A missing marker is a legacy runner, not an error.
 pub fn analyze_runner_bytes(path: &Path, data: &[u8]) -> Result<RunnerAnalysis, McpWritError> {
-    let caps = crate::container::guest_report::scan_runner_caps(data);
+    let caps = crate::guest_report::scan_runner_caps(data);
     let format = if data.starts_with(b"\x7fELF") {
         match goblin::elf::Elf::parse(data) {
             Ok(elf) => {

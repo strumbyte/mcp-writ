@@ -508,12 +508,12 @@ fn spawn_runner(cfg: &Cfg) -> Result<Child, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let report_dir = cfg.rw_dir.join("report");
-    let has_file_key = crate::container::guest_report::report_key_path(&report_dir).is_file();
+    let has_file_key = crate::guest_report::report_key_path(&report_dir).is_file();
     if cfg.product && !has_file_key {
         return Err("product relay launch lacks the one-shot guest report key file".into());
     }
     if has_file_key {
-        cmd.env(crate::container::guest_report::REPORT_OUT_ENV, &report_dir);
+        cmd.env(crate::guest_report::REPORT_OUT_ENV, &report_dir);
     }
     if let Some(max_frame_bytes) = &cfg.max_frame_bytes {
         cmd.env("MCP_WRIT_MAX_FRAME_BYTES", max_frame_bytes);

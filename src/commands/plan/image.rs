@@ -337,7 +337,7 @@ pub(super) async fn diagnose_image(args: &PlanArgs, image: &str) -> PlanReport {
     // substrate OS comes from `<cli> info` (read-only): an unprobeable
     // OS stays `unknown` rather than borrowing the CLI host's.
     if let Some(e) = engine.as_ref() {
-        if let Some(reason) = crate::container::guest_report::remote_daemon_hint(e.name()) {
+        if let Some(reason) = crate::guest_report::remote_daemon_hint(e.name()) {
             report.checks.push(failing_check(
                 "engine.locality",
                 reason,
@@ -538,7 +538,7 @@ pub(super) async fn diagnose_image(args: &PlanArgs, image: &str) -> PlanReport {
                 // backend can actually launch that guest is a separate
                 // check below. An unknown OS is refused rather than
                 // assumed Linux.
-                match crate::container::guest_report::check_guest_image_os(meta.os.as_deref()) {
+                match crate::guest_report::check_guest_image_os(meta.os.as_deref()) {
                     Ok(os) => {
                         report.target.workload_os = os;
                         report.checks.push(check(
@@ -562,7 +562,7 @@ pub(super) async fn diagnose_image(args: &PlanArgs, image: &str) -> PlanReport {
                     }
                 }
                 report.target.workload_arch =
-                    crate::container::guest_report::image_target_arch(meta.architecture.as_deref());
+                    crate::guest_report::image_target_arch(meta.architecture.as_deref());
 
                 // image.arch — the OCI substrate can bridge a foreign
                 // image arch via binfmt/qemu-user; a VM substrate cannot:

@@ -3,9 +3,10 @@ use std::path::{Path, PathBuf};
 
 use super::backends::windows_sandbox::WindowsSandboxBackend;
 use super::backends::{self, IsolationBackend, LaunchSpec, ShareMount};
-use super::{guest_audit, guest_report, policy_export};
+use super::{guest_audit, policy_export};
 use crate::enforcement::*;
 use crate::execution::{ExecutionTarget, IsolationKind, IsolationUnit, TargetArch, TargetOs};
+use crate::guest_report;
 use crate::pe_magic;
 use crate::verifier::fail_on::FailOn;
 
@@ -490,13 +491,18 @@ async fn collect(
                 .err()
                 .map(|e| format!("guest audit/report consistency check failed: {e}"))
             };
+            let state = if audit_error.is_some() {
+                GuestReportState::Invalid
+            } else {
+                GuestReportState::Received
+            };
             let error = [control_error, audit_error]
                 .into_iter()
                 .flatten()
                 .collect::<Vec<_>>()
                 .join("; ");
             let error = (!error.is_empty()).then_some(error);
-            (GuestReportState::Received, Some(text), error)
+            (state, Some(text), error)
         }
         guest_report::GuestReportRead::Missing(e) => (GuestReportState::Missing, None, Some(e)),
         guest_report::GuestReportRead::Invalid(e) => (GuestReportState::Invalid, None, Some(e)),
@@ -941,6 +947,65 @@ mod tests {
         // report verified.
         let process_unknown = r#"{"observations":[{"control":"os.process","state":"unknown"},{"control":"os.fs","state":"verified"},{"control":"os.net.outbound","state":"verified"}]}"#;
         assert!(validate_controls(process_unknown).is_err());
+    }
+
+    #[tokio::test]
+    async fn collect_marks_audit_inconsistent_report_invalid_but_preserves_text() {
+        let rw = tempfile::tempdir().unwrap();
+        let report_dir = rw.path().join("report");
+        std::fs::create_dir(&report_dir).unwrap();
+        std::fs::create_dir(rw.path().join("logs")).unwrap();
+        let launch_id = uuid::Uuid::now_v7();
+        let key = [7u8; guest_report::REPORT_KEY_LEN];
+        let identity = GuestRunnerIdentity {
+            version: "0.5.2".to_string(),
+            capabilities: vec![
+                guest_report::GUEST_REPORT_CAP.to_string(),
+                guest_report::GUEST_REPORT_AUTH_CAP.to_string(),
+            ],
+            sha256: "a".repeat(64),
+        };
+        let unsigned = format!(
+            r#"{{"schema_version":"{LAUNCH_REPORT_SCHEMA_VERSION}","launch_id":"{launch_id}","guest_runner":{{"version":"0.5.2","capabilities":["{}","{}"],"sha256":"{}"}}}}"#,
+            guest_report::GUEST_REPORT_CAP,
+            guest_report::GUEST_REPORT_AUTH_CAP,
+            identity.sha256
+        );
+        let signed = guest_report::sign_guest_report_json(&unsigned, &key).unwrap();
+        std::fs::write(
+            report_dir.join(guest_report::GUEST_REPORT_FILENAME),
+            &signed,
+        )
+        .unwrap();
+        let mut report = LaunchReport {
+            schema_version: LAUNCH_REPORT_SCHEMA_VERSION,
+            launch_id,
+            created_at: crate::audit_log::now_iso8601_millis(),
+            target: target(),
+            policy: None,
+            dry_run: false,
+            allow_replaceable_paths: false,
+            plan: plan(),
+            observations: Vec::new(),
+            result: None,
+            code_identity: None,
+            guest_runner: None,
+            guest: None,
+            isolation: None,
+            correction_candidates: None,
+        };
+
+        let err = collect(&mut report, rw.path(), &identity, &key, false, false)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("guest audit/report consistency check failed"),
+            "{err}"
+        );
+        let guest = report.guest.as_ref().unwrap();
+        assert_eq!(guest.state, GuestReportState::Invalid);
+        assert_eq!(guest.report_json.as_deref(), Some(signed.as_str()));
+        assert_eq!(guest.detail.as_deref(), Some(err.as_str()));
     }
 
     // -- bound artifact staging (F65/F78) ------------------------------------

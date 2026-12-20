@@ -351,7 +351,10 @@ pub async fn launch_failed_exit(
     std::process::exit(1);
 }
 
-async fn launch_failed_shutdown(
+/// The audit-close half of [`launch_failed_exit`], exposed for callers
+/// that must publish evidence copied from the just-closed audit sink
+/// before they exit the process themselves.
+pub async fn launch_failed_shutdown(
     logger: &AuditLogger,
     ctx: &SessionAuditContext,
     report: &LaunchReport,

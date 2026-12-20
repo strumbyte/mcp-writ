@@ -12,9 +12,9 @@ use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::time::{Duration, timeout};
 
-use mcp_writ::container::guest_report;
 use mcp_writ::container::windows_probe::{self, WSLC_MIN_WSL};
 use mcp_writ::execution::{TargetArch, TargetOs};
+use mcp_writ::guest_report;
 
 use crate::common;
 

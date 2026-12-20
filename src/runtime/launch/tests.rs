@@ -1198,6 +1198,7 @@ async fn injected_auditor_first_poll_failure_is_observed_by_shutdown_reporting()
         path: fixture.report_path.clone(),
         cross_uid_channel: false,
         guest_report_key: None,
+        audit_snapshot_source: None,
         call_tally: Some(call_tally),
         declared_tools,
     };

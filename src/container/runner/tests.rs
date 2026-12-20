@@ -1,6 +1,25 @@
 use super::*;
 
 #[test]
+fn audit_validation_path_prefers_snapshot_and_falls_back_to_live_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let report_dir = dir.path().join("report");
+    let audit_dir = dir.path().join("logs");
+    std::fs::create_dir(&report_dir).unwrap();
+    std::fs::create_dir(&audit_dir).unwrap();
+    let live = audit_dir.join("audit.jsonl");
+    std::fs::write(&live, b"live\n").unwrap();
+
+    let selected = guest_audit_validation_path(&report_dir, &audit_dir);
+    assert_eq!(selected, live);
+
+    let snapshot = guest_report::guest_audit_snapshot_path(&report_dir);
+    std::fs::write(&snapshot, b"snapshot\n").unwrap();
+    let selected = guest_audit_validation_path(&report_dir, &audit_dir);
+    assert_eq!(selected, snapshot);
+}
+
+#[test]
 fn unconfirmed_cleanup_retains_the_staged_launch_tree() {
     for (error, retained) in [
         (

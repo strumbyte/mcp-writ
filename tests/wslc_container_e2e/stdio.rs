@@ -7,7 +7,7 @@ use std::time::Instant;
 use tokio::io::BufReader;
 use tokio::time::{Duration, timeout};
 
-use mcp_writ::container::guest_report;
+use mcp_writ::guest_report;
 
 use crate::common;
 use crate::support::*;

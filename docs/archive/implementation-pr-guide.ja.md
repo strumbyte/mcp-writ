@@ -966,7 +966,7 @@ stdioクライアントの版交渉と旧版フォールバックの責務は、
 
 **目的:** Docker互換を推測せず、WSLCでMCPとゲスト内制御を実行できる範囲、共有単位、資源所有権を確定する。
 
-**主な変更先:** 新規WSLC検証fixture・結合試験・実機記録、[guest_report.rs](../../src/container/guest_report.rs)、[runner_resolve.rs](../../src/container/runner_resolve.rs)に関係する検証。試作は製品CLIへ接続しない。
+**主な変更先:** 新規WSLC検証fixture・結合試験・実機記録、[guest_report.rs](../../src/guest_report.rs)、[runner_resolve.rs](../../src/container/runner_resolve.rs)に関係する検証。試作は製品CLIへ接続しない。
 
 **タスク**
 

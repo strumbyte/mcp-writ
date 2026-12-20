@@ -522,7 +522,7 @@ fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> Result<()
 fn verify_runner_caps_marker(binary: PathBuf) -> Result<PathBuf, String> {
     let bytes =
         std::fs::read(&binary).map_err(|e| format!("read runner {}: {e}", binary.display()))?;
-    let caps = mcp_writ::container::guest_report::scan_runner_caps(&bytes).unwrap_or_else(|| {
+    let caps = mcp_writ::guest_report::scan_runner_caps(&bytes).unwrap_or_else(|| {
         panic!(
             "runner {} has no MCP_WRIT_RUNNER_CAPS marker",
             binary.display()
@@ -1444,7 +1444,7 @@ async fn test_container_run_image_report_refuses_legacy_runner() {
     // so flipping the magic leaves a valid static ELF of the right
     // architecture that no longer advertises capabilities — exactly what
     // a pre-report-channel runner looks like.
-    let magic = mcp_writ::container::guest_report::RUNNER_CAPS_MARKER_PREFIX.as_bytes();
+    let magic = mcp_writ::guest_report::RUNNER_CAPS_MARKER_PREFIX.as_bytes();
     assert!(
         runner_bytes.windows(magic.len()).any(|w| w == magic),
         "linux runner should carry the capability marker before patching"
@@ -1459,7 +1459,7 @@ async fn test_container_run_image_report_refuses_legacy_runner() {
         }
     }
     assert!(
-        mcp_writ::container::guest_report::scan_runner_caps(&runner_bytes).is_none(),
+        mcp_writ::guest_report::scan_runner_caps(&runner_bytes).is_none(),
         "marker patching must leave no scannable capability marker"
     );
     std::fs::write(&fake_runner, &runner_bytes).unwrap();
@@ -1533,7 +1533,7 @@ async fn test_container_run_image_report_refuses_legacy_runner() {
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("cannot produce a guest launch report"),
+        stderr.contains("cannot produce an authenticated guest launch report"),
         "refusal should name the missing capability: {stderr}"
     );
 

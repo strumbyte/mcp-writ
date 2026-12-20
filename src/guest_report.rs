@@ -31,11 +31,17 @@ use crate::execution::{TargetArch, TargetOs};
 /// Guest-side mount point for the report handoff directory. Kept
 /// separate from the read-only policy mount (`/etc/mcp-secure`) and the
 /// optional audit-log mount (`/var/log/mcp-secure`): the runner writes
-/// here, everything else it only reads.
+/// the report and its audit-evidence snapshot here, everything else it
+/// only reads.
 pub const GUEST_REPORT_MOUNT_PATH: &str = "/run/mcp-secure/report";
 
 /// File name the runner writes inside the report mount.
 pub const GUEST_REPORT_FILENAME: &str = "report.json";
+
+/// File name of the point-in-time audit copy the runner publishes inside
+/// the report mount. The live audit sink stays owner-only; this snapshot
+/// is the cross-uid handoff the host validates.
+pub const GUEST_AUDIT_SNAPSHOT_FILENAME: &str = "audit.jsonl";
 
 /// Runtime env var carrying the report directory to the runner. Cleared
 /// by `container_run_args` like every other `MCP_WRIT_*` channel var so
@@ -65,6 +71,33 @@ pub const REPORT_KEY_FILENAME: &str = "report.key";
 /// Path of [`REPORT_KEY_FILENAME`] inside a report handoff directory.
 pub fn report_key_path(dir: &Path) -> std::path::PathBuf {
     dir.join(REPORT_KEY_FILENAME)
+}
+
+/// Path of [`GUEST_AUDIT_SNAPSHOT_FILENAME`] inside a report handoff
+/// directory.
+pub fn guest_audit_snapshot_path(dir: &Path) -> std::path::PathBuf {
+    dir.join(GUEST_AUDIT_SNAPSHOT_FILENAME)
+}
+
+/// Publish a point-in-time copy of the guest audit stream into the
+/// report handoff directory. The copy is streamed from a no-follow open
+/// of the live sink and installed atomically; the live sink's owner-only
+/// permissions are not propagated. On Unix the snapshot is relaxed to
+/// 0644 for the same cross-uid reason as the report itself, while the
+/// launch-private parent directory remains the host-side confidentiality
+/// boundary.
+pub fn publish_guest_audit_snapshot(
+    audit_path: &Path,
+    report_dir: &Path,
+) -> std::io::Result<std::path::PathBuf> {
+    let snapshot = guest_audit_snapshot_path(report_dir);
+    crate::fspriv::copy_file_atomic(audit_path, &snapshot)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&snapshot, std::fs::Permissions::from_mode(0o644))?;
+    }
+    Ok(snapshot)
 }
 
 /// Stage `key` for the runner's one-shot file handoff. VM shares can
@@ -537,7 +570,19 @@ pub fn guest_report_write_conflict(
     write_grants: impl IntoIterator<Item = String>,
     report_dir: &Path,
 ) -> Option<String> {
-    crate::audit_log::report_write_conflict(write_grants, &report_dir.join(GUEST_REPORT_FILENAME))
+    let write_grants: Vec<String> = write_grants.into_iter().collect();
+    crate::audit_log::protected_path_write_conflict(
+        write_grants.iter().cloned(),
+        &report_dir.join(GUEST_REPORT_FILENAME),
+        "launch report",
+    )
+    .or_else(|| {
+        crate::audit_log::protected_path_write_conflict(
+            write_grants,
+            &guest_audit_snapshot_path(report_dir),
+            "guest audit snapshot",
+        )
+    })
 }
 
 /// Result of collecting the guest report file after container exit.
@@ -902,6 +947,34 @@ mod tests {
     }
 
     #[test]
+    fn audit_snapshot_publication_copies_bytes_without_reopening_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let audit_dir = dir.path().join("logs");
+        let report_dir = dir.path().join("report");
+        std::fs::create_dir(&audit_dir).unwrap();
+        std::fs::create_dir(&report_dir).unwrap();
+        let audit = audit_dir.join("audit.jsonl");
+        std::fs::write(&audit, b"audit-record\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&audit, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let snapshot = publish_guest_audit_snapshot(&audit, &report_dir).unwrap();
+        assert_eq!(snapshot, report_dir.join(GUEST_AUDIT_SNAPSHOT_FILENAME));
+        assert_eq!(std::fs::read(&snapshot).unwrap(), b"audit-record\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let snapshot_mode = std::fs::metadata(&snapshot).unwrap().permissions().mode() & 0o777;
+            let source_mode = std::fs::metadata(&audit).unwrap().permissions().mode() & 0o777;
+            assert_eq!(snapshot_mode, 0o644, "snapshot mode was {snapshot_mode:o}");
+            assert_eq!(source_mode, 0o600, "source mode was {source_mode:o}");
+        }
+    }
+
+    #[test]
     fn hmac_matches_rfc4231_vectors() {
         let expected =
             parse_fixed_hex_32("b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7")
@@ -999,6 +1072,23 @@ mod tests {
         let grants = vec![report_dir.to_string_lossy().into_owned()];
         let conflict = guest_report_write_conflict(grants, &report_dir);
         assert!(conflict.is_some(), "a writable report channel must refuse");
+    }
+
+    #[test]
+    fn audit_snapshot_file_write_grant_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let report_dir = dir.path().join("report");
+        std::fs::create_dir(&report_dir).unwrap();
+        let grants = vec![
+            guest_audit_snapshot_path(&report_dir)
+                .to_string_lossy()
+                .into_owned(),
+        ];
+        let conflict = guest_report_write_conflict(grants, &report_dir);
+        assert!(
+            conflict.is_some(),
+            "a writable audit snapshot must refuse the launch"
+        );
     }
 
     #[test]

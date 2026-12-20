@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 use crate::container::backends::{self, LaunchSpec, ShareMount, SharePin};
 use crate::container::engine::{ContainerEngine, EngineError, EngineKind, resolve_engine};
 use crate::container::guest_audit::{self, GuestAuditLogScope};
-use crate::container::guest_report::{self, GuestReportRead};
 use crate::container::options::RunImageOptions;
 use crate::container::policy_export::{self, PolicyBindError};
 use crate::enforcement::{
@@ -13,6 +12,7 @@ use crate::enforcement::{
     ToolDisposition,
 };
 use crate::execution::{ExecutionTarget, IsolationKind, TargetOs};
+use crate::guest_report::{self, GuestReportRead};
 
 /// True when the image reference is pinned to an immutable digest.
 pub fn image_ref_is_digest_pinned(image: &str) -> bool {
@@ -1512,7 +1512,7 @@ async fn run_image_inner_with_engine(
                 let audit_dir = audit_evidence_dir
                     .as_ref()
                     .expect("a mounted report channel always carries a guest audit evidence mount");
-                let audit_path = audit_dir.join("audit.jsonl");
+                let audit_path = guest_audit_validation_path(report_dir, audit_dir);
                 match guest_audit::validate_guest_audit_report_file(
                     &audit_path,
                     &text,
@@ -1579,6 +1579,20 @@ async fn run_image_inner_with_engine(
     }
 
     Ok(code)
+}
+
+/// Choose the audit artifact the host validates for this report channel.
+/// Current runners publish a cross-uid snapshot beside the report. The
+/// original sink remains the compatibility fallback when no snapshot
+/// entry exists; any present or inaccessible snapshot entry is validated
+/// instead of being silently bypassed.
+fn guest_audit_validation_path(report_dir: &Path, audit_dir: &Path) -> PathBuf {
+    let snapshot = guest_report::guest_audit_snapshot_path(report_dir);
+    match std::fs::symlink_metadata(&snapshot) {
+        Ok(_) => snapshot,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => audit_dir.join("audit.jsonl"),
+        Err(_) => snapshot,
+    }
 }
 
 /// One entry of the `--log-dir` overlap set: `true` when the canonical

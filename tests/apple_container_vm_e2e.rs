@@ -53,8 +53,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::time::{Duration, timeout};
 
-use mcp_writ::container::guest_report;
 use mcp_writ::execution::{TargetArch, TargetOs};
+use mcp_writ::guest_report;
 
 /// An Apple container launch takes seconds, not milliseconds; the budget
 /// covers VM boot on a loaded host without turning a hang into a pass.

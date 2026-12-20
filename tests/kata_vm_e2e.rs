@@ -33,7 +33,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::time::{Duration, timeout};
 
-use mcp_writ::container::guest_report;
+use mcp_writ::guest_report;
 
 /// A Kata VM launch takes seconds, not milliseconds; the budget covers
 /// image pulls on a cold cache and VM boot on a slow host without

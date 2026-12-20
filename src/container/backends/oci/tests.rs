@@ -303,13 +303,13 @@ fn spec_args_with_report_share_env_and_cidfile() {
     });
     spec.shares.push(ShareMount {
         host: PathBuf::from("/tmp/mcp-report"),
-        guest: crate::container::guest_report::GUEST_REPORT_MOUNT_PATH.to_string(),
+        guest: crate::guest_report::GUEST_REPORT_MOUNT_PATH.to_string(),
         writable: true,
         pin: None,
     });
     spec.env.push((
-        crate::container::guest_report::REPORT_OUT_ENV.to_string(),
-        crate::container::guest_report::GUEST_REPORT_MOUNT_PATH.to_string(),
+        crate::guest_report::REPORT_OUT_ENV.to_string(),
+        crate::guest_report::GUEST_REPORT_MOUNT_PATH.to_string(),
     ));
     spec.env
         .push(("MCP_WRIT_SERVER".to_string(), "srv".to_string()));

@@ -6,7 +6,6 @@ pub mod dockerfile;
 pub mod engine;
 pub mod guest_audit;
 pub mod guest_layout;
-pub mod guest_report;
 pub mod image_ref;
 pub mod inspect;
 pub mod options;

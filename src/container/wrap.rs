@@ -78,8 +78,7 @@ pub async fn wrap_image(options: &WrapOptions) -> Result<BuildOutcome, Container
     // The wslc session VM runs Linux guests only — a non-Linux guest
     // contract has no wslc build path, refused at entry.
     refuse_wslc_non_linux_guest(&engine_name, layout)?;
-    let guest_arch =
-        crate::container::guest_report::image_target_arch(metadata.architecture.as_deref());
+    let guest_arch = crate::guest_report::image_target_arch(metadata.architecture.as_deref());
 
     // 2. Resolve + type-check the runner for *this* guest — a PE for a
     //    Windows image, a static ELF for a Linux one; a cross-format or
@@ -196,7 +195,7 @@ pub async fn wrap_image(options: &WrapOptions) -> Result<BuildOutcome, Container
 
 /// Human note recording what the built image's runner can report —
 /// generation success is not an observation of applied controls.
-pub fn runner_capability_note(caps: &Option<crate::container::guest_report::RunnerCaps>) -> String {
+pub fn runner_capability_note(caps: &Option<crate::guest_report::RunnerCaps>) -> String {
     match caps {
         Some(c) if c.guest_report_capable() => format!(
             "runner v{}: guest report capability recorded as image metadata",

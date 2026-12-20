@@ -7,8 +7,8 @@ use std::path::{Component, Path, PathBuf};
 /// Fixed key for harnesses that launch the guest runner directly and
 /// validate the report themselves. Product launches generate a fresh
 /// key; the fixed value only removes irrelevant randomness from tests.
-pub fn guest_report_test_key() -> mcp_writ::container::guest_report::GuestReportKey {
-    [7u8; mcp_writ::container::guest_report::REPORT_KEY_LEN]
+pub fn guest_report_test_key() -> mcp_writ::guest_report::GuestReportKey {
+    [7u8; mcp_writ::guest_report::REPORT_KEY_LEN]
 }
 
 /// Full identity expected from the runner binary at `runner_path`.
@@ -20,16 +20,16 @@ pub fn guest_report_test_identity(
     let bytes = std::fs::read(runner_path)
         .unwrap_or_else(|e| panic!("runner '{}' is unreadable: {e}", runner_path.display()));
     let digest = mcp_writ::container::common::sha256_hex(&bytes);
-    mcp_writ::container::guest_report::this_runner_identity(&digest)
+    mcp_writ::guest_report::this_runner_identity(&digest)
 }
 
 /// Capability identity expected from this workspace's matching runner.
-pub fn guest_report_test_caps() -> mcp_writ::container::guest_report::RunnerCaps {
-    mcp_writ::container::guest_report::RunnerCaps {
+pub fn guest_report_test_caps() -> mcp_writ::guest_report::RunnerCaps {
+    mcp_writ::guest_report::RunnerCaps {
         version: env!("CARGO_PKG_VERSION").to_string(),
         capabilities: vec![
-            mcp_writ::container::guest_report::GUEST_REPORT_CAP.to_string(),
-            mcp_writ::container::guest_report::GUEST_REPORT_AUTH_CAP.to_string(),
+            mcp_writ::guest_report::GUEST_REPORT_CAP.to_string(),
+            mcp_writ::guest_report::GUEST_REPORT_AUTH_CAP.to_string(),
         ],
     }
 }

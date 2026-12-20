@@ -673,6 +673,7 @@ async fn real_main(output: CliOutput) {
             path,
             cross_uid_channel: false,
             guest_report_key: None,
+            audit_snapshot_source: None,
             call_tally: Some(launched.call_tally.clone()),
             declared_tools: launched.declared_tools.clone(),
         });
