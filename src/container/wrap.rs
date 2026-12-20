@@ -78,8 +78,7 @@ pub async fn wrap_image(options: &WrapOptions) -> Result<BuildOutcome, Container
     // The wslc session VM runs Linux guests only — a non-Linux guest
     // contract has no wslc build path, refused at entry.
     refuse_wslc_non_linux_guest(&engine_name, layout)?;
-    let guest_arch =
-        crate::container::guest_report::image_target_arch(metadata.architecture.as_deref());
+    let guest_arch = crate::guest_report::image_target_arch(metadata.architecture.as_deref());
 
     // 2. Resolve + type-check the runner for *this* guest — a PE for a
     //    Windows image, a static ELF for a Linux one; a cross-format or
@@ -104,8 +103,8 @@ pub async fn wrap_image(options: &WrapOptions) -> Result<BuildOutcome, Container
     let orig_cmd = vec_to_entrypoint(&metadata.cmd);
 
     // 5. Generate Dockerfile content — the embedded runner's capability
-    // marker is recorded on the image env so run-image can tell a
-    // report-capable build from a legacy one.
+    // marker is recorded on the image env as informational build metadata.
+    // Launch-time capability still comes only from the host-mounted runner.
     let crt_names: Vec<String> = crt_dlls.iter().map(|a| a.file_name()).collect();
     let tmpl = DockerfileTemplate {
         base_image: base_ref,
@@ -196,17 +195,17 @@ pub async fn wrap_image(options: &WrapOptions) -> Result<BuildOutcome, Container
 
 /// Human note recording what the built image's runner can report —
 /// generation success is not an observation of applied controls.
-pub fn runner_capability_note(caps: &Option<crate::container::guest_report::RunnerCaps>) -> String {
+pub fn runner_capability_note(caps: &Option<crate::guest_report::RunnerCaps>) -> String {
     match caps {
         Some(c) if c.guest_report_capable() => format!(
-            "runner v{}: guest report capability recorded on the image",
+            "runner v{}: guest report capability recorded as image metadata",
             c.version
         ),
         Some(c) => format!(
-            "runner v{}: no guest report capability (run-image --report will refuse this image)",
+            "runner v{}: no guest report capability (run-image --report will refuse this runner)",
             c.version
         ),
-        None => "runner: no capability marker (legacy; run-image --report will refuse this image)"
+        None => "runner: no capability marker (legacy; run-image --report will refuse this runner)"
             .to_string(),
     }
 }

@@ -724,9 +724,10 @@ fn test_parse_run_image_runner_binary_present() {
 }
 
 #[test]
-fn test_parse_run_image_runner_binary_absent_falls_back() {
-    // Genuinely absent → None: auto-detection / policy-authorized
-    // embedded runner fallback stays intact.
+fn test_parse_run_image_runner_binary_absent_defers_to_host_resolution() {
+    // Genuinely absent → None: launch-time resolution tries
+    // MCP_SECURE_RUNNER_PATH and the packaged runners/ drop, then refuses
+    // if no host-authenticated runner exists.
     let a = unwrap_run_image(parse_from(args("mcp-writ run-image my-image")));
     assert!(a.runner_binary.is_none());
 }
@@ -1094,7 +1095,29 @@ fn test_parse_plan_image_mode() {
     assert_eq!(plan.engine, Some(EngineKind::Docker));
     assert_eq!(plan.image.as_deref(), Some("app@sha256:abc"));
     assert_eq!(plan.policy, Some(PathBuf::from("/tmp/p.kdl")));
+    assert!(plan.runner_binary.is_none());
     assert!(plan.invalid_input.is_none());
+}
+
+#[test]
+fn test_parse_plan_image_runner_binary() {
+    let plan = unwrap_plan(parse_from(args(
+        "mcp-writ plan --image app@sha256:abc --runner-binary /opt/mcp-secure-runner",
+    )));
+    assert_eq!(
+        plan.runner_binary,
+        Some(PathBuf::from("/opt/mcp-secure-runner"))
+    );
+    assert!(plan.invalid_input.is_none());
+}
+
+#[test]
+fn test_parse_plan_runner_binary_without_image_is_invalid() {
+    let plan = unwrap_plan(parse_from(args(
+        "mcp-writ plan --runner-binary /opt/mcp-secure-runner -- node server.js",
+    )));
+    let msg = plan.invalid_input.expect("invalid_input must be recorded");
+    assert!(msg.contains("--runner-binary"), "got: {msg}");
 }
 
 /// A malformed plan invocation is not a parser error — it is recorded for

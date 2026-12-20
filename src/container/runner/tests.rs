@@ -1,6 +1,25 @@
 use super::*;
 
 #[test]
+fn audit_validation_path_prefers_snapshot_and_falls_back_to_live_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let report_dir = dir.path().join("report");
+    let audit_dir = dir.path().join("logs");
+    std::fs::create_dir(&report_dir).unwrap();
+    std::fs::create_dir(&audit_dir).unwrap();
+    let live = audit_dir.join("audit.jsonl");
+    std::fs::write(&live, b"live\n").unwrap();
+
+    let selected = guest_audit_validation_path(&report_dir, &audit_dir);
+    assert_eq!(selected, live);
+
+    let snapshot = guest_report::guest_audit_snapshot_path(&report_dir);
+    std::fs::write(&snapshot, b"snapshot\n").unwrap();
+    let selected = guest_audit_validation_path(&report_dir, &audit_dir);
+    assert_eq!(selected, snapshot);
+}
+
+#[test]
 fn unconfirmed_cleanup_retains_the_staged_launch_tree() {
     for (error, retained) in [
         (
@@ -690,6 +709,206 @@ fn log_share_verbatim_trailing_space_dir_is_not_trimmed_to_sibling() {
     assert!(
         !log_share_conflicts_artifact(&audit_plain_resolved, &artifact),
         "`audit` and `audit ` are different objects — no whitespace trimming"
+    );
+}
+
+/// Image reference/digest pair the fake engine inspects. The policy's
+/// docker-manifest pin matches it exactly, so the vulnerable embedded-runner
+/// fallback would be admissible if one existed.
+fn runner_trust_image() -> (String, String) {
+    let hex = "a".repeat(64);
+    (format!("img@sha256:{hex}"), format!("sha256:{hex}"))
+}
+
+/// Write the policy that admits the fake image digest, returning its path and
+/// the operator approval digest the launch-time authority gate requires.
+fn write_runner_trust_policy(dir: &Path) -> (PathBuf, String) {
+    let (_image, digest) = runner_trust_image();
+    let policy = dir.join("policy.kdl");
+    std::fs::write(
+        &policy,
+        format!(
+            "policy version=1\n\
+             server \"img-only\" {{\n\
+             \x20   tool \"read_file\"\n\
+             \x20   docker-manifest-hash \"{digest}\" target=\"img\"\n\
+             }}\n"
+        ),
+    )
+    .unwrap();
+    let loaded = crate::policy::loader::load_policy(&policy).unwrap();
+    let bound = loaded.bind_to_server(None).unwrap();
+    let approval = crate::policy::authority::document_hash_for_approval(&bound).unwrap();
+    (policy, approval)
+}
+
+/// Inspect metadata for the digest-admitted image. Its ENV deliberately
+/// claims report capability and a version no host runner ever emitted: image
+/// metadata must never authenticate the enforcement component.
+fn runner_trust_inspect_json() -> String {
+    let (_image, digest) = runner_trust_image();
+    let arch = std::env::consts::ARCH;
+    let inspect_json = format!(
+        "[{{\"Id\":\"{digest}\",\"RepoDigests\":[\"docker.io/library/img@{digest}\"],\
+         \"Os\":\"linux\",\"Architecture\":\"{arch}\",\"Config\":{{\
+         \"Entrypoint\":[\"/usr/local/bin/mcp-secure-runner\"],\
+         \"Env\":[\"MCP_WRIT_RUNNER_CAPS={{\\\"v\\\":\\\"9.9.9-image\\\",\\\"caps\\\":[\\\"guest-report-1\\\"]}}\"]\
+         }}}}]"
+    );
+    nojson::RawJson::parse(&inspect_json).expect("fake inspect JSON must parse");
+    inspect_json
+}
+
+/// Engine test double. It carries the launch through image inspection, and
+/// records whether a vulnerable fallback reached container execution.
+struct FakeDockerEngine {
+    inspect_json: String,
+    run_invoked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ContainerEngine for FakeDockerEngine {
+    fn name(&self) -> &str {
+        "docker"
+    }
+
+    fn build<'a>(
+        &'a self,
+        _dockerfile_path: &'a str,
+        _tag: &'a str,
+        _context_dir: &'a str,
+        _no_cache: bool,
+    ) -> crate::container::engine::BoxFuture<'a, Result<(), EngineError>> {
+        Box::pin(async move { Err(EngineError::Unsupported("test engine".into())) })
+    }
+
+    fn inspect<'a>(
+        &'a self,
+        _image: &'a str,
+    ) -> crate::container::engine::BoxFuture<'a, Result<String, EngineError>> {
+        Box::pin(async move { Ok(self.inspect_json.clone()) })
+    }
+
+    fn tag<'a>(
+        &'a self,
+        _source: &'a str,
+        _target: &'a str,
+    ) -> crate::container::engine::BoxFuture<'a, Result<(), EngineError>> {
+        Box::pin(async move { Err(EngineError::Unsupported("test engine".into())) })
+    }
+
+    fn remove_image<'a>(
+        &'a self,
+        _image: &'a str,
+    ) -> crate::container::engine::BoxFuture<'a, Result<(), EngineError>> {
+        Box::pin(async move { Err(EngineError::Unsupported("test engine".into())) })
+    }
+
+    fn info<'a>(&'a self) -> crate::container::engine::BoxFuture<'a, Result<String, EngineError>> {
+        Box::pin(async move { Ok("{\"OSType\":\"linux\"}".to_string()) })
+    }
+
+    fn run<'a>(
+        &'a self,
+        _image: &'a str,
+        _args: &'a [&'a str],
+        _stdin_pipe: bool,
+    ) -> crate::container::engine::BoxFuture<'a, Result<tokio::process::Child, EngineError>> {
+        Box::pin(async move {
+            self.run_invoked
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Err(EngineError::Unsupported(
+                "test engine reached container execution".into(),
+            ))
+        })
+    }
+
+    fn is_available(&self) -> bool {
+        true
+    }
+}
+
+/// A digest-admitted malicious image must not supply the enforcement runner:
+/// with no host-authenticated runner, launch refuses before the engine's `run`
+/// even though image ENV claims a report-capable runner and the digest pin
+/// matches exactly.
+#[tokio::test]
+async fn pinned_image_embedded_runner_never_substitutes_for_host_runner() {
+    const NAME: &str =
+        "container::runner::tests::pinned_image_embedded_runner_never_substitutes_for_host_runner";
+    const FIXTURE_ENV: &str = "MCP_WRIT_RUNNER_TRUST_FIXTURE";
+
+    if std::env::var("MCP_WRIT_ISOLATED_LIBTEST").as_deref() != Ok(NAME) {
+        let fixture = tempfile::tempdir().unwrap();
+        let (_policy, approval) = write_runner_trust_policy(fixture.path());
+        assert!(crate::testutil::run_in_isolated_test_process_with_env(
+            NAME,
+            &[
+                (
+                    crate::policy::authority::POLICY_APPROVAL_SHA256_ENV,
+                    std::ffi::OsStr::new(&approval),
+                ),
+                (FIXTURE_ENV, fixture.path().as_os_str()),
+                ("MCP_SECURE_RUNNER_PATH", std::ffi::OsStr::new("")),
+            ],
+        ));
+        return;
+    }
+
+    // Cargo unit-test executables live in target/*/deps without a sibling
+    // runners/ drop. Assert that layout: if one appears, this test no longer
+    // models the no-host-runner path and must be restructured rather than
+    // silently testing a mounted-host-runner launch.
+    let exe = crate::testutil::current_test_exe();
+    let runner_dir = exe.parent().unwrap().join("runners");
+    for name in [
+        "mcp-secure-runner-linux-amd64",
+        "mcp-secure-runner-linux-x86_64",
+        "mcp-secure-runner-linux-arm64",
+        "mcp-secure-runner-linux-aarch64",
+    ] {
+        assert!(
+            !runner_dir.join(name).exists(),
+            "test layout must not auto-discover {}",
+            runner_dir.join(name).display()
+        );
+    }
+
+    let fixture = PathBuf::from(std::env::var_os(FIXTURE_ENV).unwrap());
+    let (image, _) = runner_trust_image();
+    let report = fixture.join("report.json");
+    let options = RunImageOptions {
+        engine: Some(EngineKind::Docker),
+        isolation: None,
+        image,
+        policy: Some(fixture.join("policy.kdl")),
+        log_dir: None,
+        verbose: false,
+        allow_mutable_tag: false,
+        server: None,
+        report: Some(report),
+        runner_binary: None,
+        max_frame_bytes: None,
+    };
+    let run_invoked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let engine = Box::new(FakeDockerEngine {
+        inspect_json: runner_trust_inspect_json(),
+        run_invoked: run_invoked.clone(),
+    });
+    let mut rec = HostRunRec::new(
+        Some(crate::execution::EngineName::Docker),
+        IsolationKind::Container,
+    );
+    let err = run_image_inner_with_engine(&options, &mut rec, engine)
+        .await
+        .expect_err("a policy-admitted image must not authenticate its own runner");
+    let text = err.to_string();
+    assert!(
+        text.contains("no host-authenticated mcp-secure-runner"),
+        "refusal must name the missing host-authenticated runner: {text}"
+    );
+    assert!(
+        !run_invoked.load(std::sync::atomic::Ordering::SeqCst),
+        "the fake engine must never receive a container run invocation"
     );
 }
 

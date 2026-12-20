@@ -23,6 +23,7 @@ pub use copy::{
     CopyBudget, SafeCopyOutcome, canonical_root, safe_copy_dir, safe_copy_file,
     safe_copy_file_bounded, should_skip_build_entry,
 };
+pub(crate) use file_io::copy_file_atomic;
 pub use file_io::{
     read_file_bounded, read_no_follow_bounded, read_no_follow_bounded_in, read_no_follow_prefix,
     read_prefix_follow_links, read_text_bounded, read_text_bounded_follow_links,
@@ -58,8 +59,9 @@ pub use tempdir::{create_owner_private_dir, create_private_tempdir, restrict_own
 pub(crate) use winsec::{
     OnDiskEntryLookupCache, dacl_grants_file_write, dir_dacl_grants_replace_rights,
     handle_all_application_packages_rights, handle_all_application_packages_rights_by_deny_scope,
-    handle_dacl_grants_file_write, handle_owner_is_trusted, opened_at_literal_path,
-    require_no_reparse_ancestors, windows_trimmed_component, windows_verbatim_path,
+    handle_dacl_grants_file_write, handle_owner_is_trusted, literal_normalized_path,
+    opened_at_literal_path, require_no_reparse_ancestors, windows_trimmed_component,
+    windows_verbatim_path,
 };
 
 #[cfg(test)]

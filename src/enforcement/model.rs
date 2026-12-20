@@ -451,16 +451,18 @@ pub struct LaunchOutcome {
 }
 
 /// Identity of the `mcp-secure-runner` that wrote a report inside a
-/// container guest — the writer's self-declaration, matching the
-/// capability marker compiled into the runner binary and recorded on the
-/// image by `wrap-image`/`containerize`. Serialized on guest-written
-/// reports as `"guest_runner"`.
+/// container guest — the writer's self-declaration, checked against the
+/// capability marker and SHA-256 digest of the host-authenticated runner
+/// bytes the launch mounted. Serialized on guest-written reports as
+/// `"guest_runner"`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GuestRunnerIdentity {
     /// Crate version of the runner binary.
     pub version: String,
     /// Capability tokens the runner claims (e.g. `"guest-report-1"`).
     pub capabilities: Vec<String>,
+    /// Lowercase hex SHA-256 digest of the executing runner image.
+    pub sha256: String,
 }
 
 /// How the transfer of the in-guest launch report ended for a container
@@ -469,13 +471,14 @@ pub struct GuestRunnerIdentity {
 pub enum GuestReportState {
     /// No `--report` was requested, so no guest report was collected.
     NotRequested,
-    /// The image's runner does not claim the report capability.
+    /// The host-authenticated runner does not claim the report capability.
     UnsupportedRunner,
     /// A well-formed guest report arrived via the dedicated channel.
     Received,
     /// The runner claimed the capability but no report file appeared.
     Missing,
-    /// A file appeared but failed validation (id, version, format).
+    /// A file appeared but failed validation (id, authenticated transport,
+    /// runner identity, format, or audit consistency).
     Invalid,
 }
 
@@ -494,14 +497,16 @@ impl GuestReportState {
 /// Host-side record of the guest report handoff for a container launch.
 /// The embedded `report_json` is guest-self-reported data transported
 /// through the dedicated mount — validated for transfer integrity
-/// (launch id, runner identity, size, format) but never promoted to
-/// host-independent proof of guest-side enforcement.
+/// (per-launch HMAC, launch id, host-mounted runner identity and digest,
+/// size, format, and consistency with the guest audit stream) but never
+/// promoted to host-independent proof of guest-side enforcement.
 #[derive(Debug, Clone)]
 pub struct GuestReportLink {
     pub state: GuestReportState,
     /// Why the state is not `Received` (or extra context when it is).
     pub detail: Option<String>,
-    /// Runner identity declared on the image (capability marker env).
+    /// Runner identity scanned from the host-authenticated runner bytes
+    /// mounted for this launch.
     pub runner: Option<GuestRunnerIdentity>,
     /// Verbatim validated report JSON written by the guest runner.
     pub report_json: Option<String>,

@@ -47,10 +47,10 @@ pub struct RunnerAnalysis {
     /// The executable format the guest must match.
     pub format: RunnerFormat,
     /// Capability marker scanned from the binary. `None` means a
-    /// pre-report-channel runner — recorded on the image env so
-    /// `run-image` can tell a legacy build from a capable one instead
-    /// of assuming either.
-    pub caps: Option<crate::container::guest_report::RunnerCaps>,
+    /// pre-report-channel runner. Image builds may record the value as
+    /// informational metadata, but `run-image` decides capability only
+    /// from the host-authenticated bytes it mounts.
+    pub caps: Option<crate::guest_report::RunnerCaps>,
 }
 
 /// Largest artifact a staged launch/build will carry — generous
@@ -309,9 +309,8 @@ pub fn resolve_runner_checked(
 
 /// [`resolve_runner_checked`] preserving the difference between "no
 /// auto-discovered runner exists" and "a discovered runner failed
-/// validation". `run-image` may fall back to a policy-authorized embedded
-/// runner only in the former case; accepting the latter as absence would
-/// silently skip a poisoned artifact.
+/// validation". `run-image` refuses the launch in the former case; accepting
+/// the latter as the same absence would silently skip a poisoned artifact.
 pub fn resolve_runner_checked_if_present(
     runner_binary: Option<&Path>,
     layout: &GuestLayout,
@@ -472,7 +471,7 @@ pub fn analyze_runner_binary(path: &Path) -> Result<RunnerAnalysis, McpWritError
 /// redist imports, and scan for the `MCP_WRIT_RUNNER_CAPS` capability
 /// marker. A missing marker is a legacy runner, not an error.
 pub fn analyze_runner_bytes(path: &Path, data: &[u8]) -> Result<RunnerAnalysis, McpWritError> {
-    let caps = crate::container::guest_report::scan_runner_caps(data);
+    let caps = crate::guest_report::scan_runner_caps(data);
     let format = if data.starts_with(b"\x7fELF") {
         match goblin::elf::Elf::parse(data) {
             Ok(elf) => {

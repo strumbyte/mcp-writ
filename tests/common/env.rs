@@ -4,6 +4,36 @@
 
 use std::path::{Component, Path, PathBuf};
 
+/// Fixed key for harnesses that launch the guest runner directly and
+/// validate the report themselves. Product launches generate a fresh
+/// key; the fixed value only removes irrelevant randomness from tests.
+pub fn guest_report_test_key() -> mcp_writ::guest_report::GuestReportKey {
+    [7u8; mcp_writ::guest_report::REPORT_KEY_LEN]
+}
+
+/// Full identity expected from the runner binary at `runner_path`.
+/// Harnesses copy that exact file into the guest image/share, so hashing
+/// the source bytes matches the digest the executing runner reports.
+pub fn guest_report_test_identity(
+    runner_path: &Path,
+) -> mcp_writ::enforcement::GuestRunnerIdentity {
+    let bytes = std::fs::read(runner_path)
+        .unwrap_or_else(|e| panic!("runner '{}' is unreadable: {e}", runner_path.display()));
+    let digest = mcp_writ::container::common::sha256_hex(&bytes);
+    mcp_writ::guest_report::this_runner_identity(&digest)
+}
+
+/// Capability identity expected from this workspace's matching runner.
+pub fn guest_report_test_caps() -> mcp_writ::guest_report::RunnerCaps {
+    mcp_writ::guest_report::RunnerCaps {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        capabilities: vec![
+            mcp_writ::guest_report::GUEST_REPORT_CAP.to_string(),
+            mcp_writ::guest_report::GUEST_REPORT_AUTH_CAP.to_string(),
+        ],
+    }
+}
+
 /// Local development may omit Docker. The release verification job must
 /// fail when a prerequisite or fixture build is unavailable instead of
 /// reporting an unexecuted container test as successful.

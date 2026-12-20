@@ -187,6 +187,23 @@ pub(super) fn parse_plan_args(
         .take(&mut raw)
         .is_present();
 
+    // --runner-binary <path> (image mode only) — the host-authenticated
+    // runner whose bytes the planned launch would mount. Image-contained
+    // runner bytes are never a substitute.
+    let runner_taken = noargs::opt("runner-binary")
+        .doc(
+            "Host-side mcp-secure-runner to evaluate for the image launch \
+             (default: MCP_SECURE_RUNNER_PATH, then the packaged runners/ drop)",
+        )
+        .take(&mut raw);
+    if runner_taken.is_value_present() && !runner_taken.value().is_empty() {
+        args.runner_binary = Some(PathBuf::from(runner_taken.value()));
+    } else if runner_taken.is_present() {
+        missing_value.get_or_insert_with(|| {
+            "--runner-binary requires a path to the mcp-secure-runner binary".to_string()
+        });
+    }
+
     // --report <path> (optional; default: the JSON result goes to stdout)
     let report_taken = noargs::opt("report")
         .doc("Write the plan result JSON to this path instead of stdout")
@@ -317,6 +334,12 @@ pub(super) fn parse_plan_args(
         return Ok(invalid_args(
             args,
             "--allow-mutable-tag only applies together with --image".to_string(),
+        ));
+    }
+    if args.runner_binary.is_some() && args.image.is_none() {
+        return Ok(invalid_args(
+            args,
+            "--runner-binary only applies together with --image".to_string(),
         ));
     }
     if args.windows_mechanism.is_some() && args.image.is_some() {

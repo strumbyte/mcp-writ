@@ -188,7 +188,7 @@ fn reason_code_for(check_id: &str) -> &'static str {
         "image.inspect" => "image_not_available",
         "image.os" => "unsupported_guest_os",
         "image.arch" => "unsupported_guest_arch",
-        "runner.entrypoint" => "runner_missing",
+        "runner.entrypoint" | "runner.host" => "runner_missing",
         "runner.caps" => "runner_incapable",
         "image.digest_match" => "digest_mismatch",
         _ => "prerequisite_failed",

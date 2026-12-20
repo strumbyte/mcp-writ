@@ -145,7 +145,7 @@ pub fn runner_tree_write_conflict(
 /// (resolved the way a grant spelling resolves) falls under any
 /// workload write grant, or when a grant spelling cannot be proven
 /// disjoint. `label` names the protected object in the diagnostic.
-fn protected_path_write_conflict(
+pub(crate) fn protected_path_write_conflict(
     write_grants: impl IntoIterator<Item = String>,
     protected_path: &Path,
     label: &str,

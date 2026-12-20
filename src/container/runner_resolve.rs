@@ -167,9 +167,8 @@ pub fn resolve_runner_binary(
 /// [`resolve_runner_binary`] with the auto-discovery absence case kept
 /// distinct: `Ok(None)` means no candidate file exists, while a candidate
 /// that exists but cannot be trusted or executed remains an error. That
-/// distinction matters to `run-image`: absence may fall back to a
-/// policy-authorized embedded runner, but a present invalid runner must
-/// never be silently skipped.
+/// distinction matters to `run-image`: absence is a fail-closed missing-runner
+/// refusal, but a present invalid runner must never be silently skipped.
 pub fn resolve_runner_binary_if_present(
     explicit_path: Option<&Path>,
     layout: &GuestLayout,
@@ -228,8 +227,8 @@ pub fn resolve_runner_binary_if_present(
 }
 
 /// The auto-discovery scan of [`resolve_runner_binary_if_present`]:
-/// only a genuinely absent candidate (`Ok(None)` when none exists) may
-/// fall through to a fallback. A directory entry that exists but cannot
+/// only a genuinely absent candidate may fall through to the next spelling
+/// (`Ok(None)` when none exists). A directory entry that exists but cannot
 /// serve — a dangling symlink, an unexecutable or unreadable file, or
 /// one whose inspection itself fails — is a present-but-broken artifact
 /// and must error rather than be silently skipped: skipping it would
@@ -245,7 +244,7 @@ fn scan_runner_candidates(
             let p = dir.join(name);
             match probe_runner_candidate(&p, "runner binary candidate")? {
                 // Genuine absence is the only outcome that falls through
-                // to the next candidate — and to the `Ok(None)` fallback.
+                // to the next candidate — and to `Ok(None)` when none exists.
                 CandidateStatus::Absent => continue,
                 CandidateStatus::Usable => return Ok(Some(p)),
             }
@@ -624,8 +623,8 @@ mod tests {
     // -- auto-detect scan: presence semantics ---------------------------------
 
     /// Only genuine absence falls through: an empty scan tree reports
-    /// `Ok(None)`, preserving the embedded-runner fallback for missing
-    /// candidates.
+    /// `Ok(None)`, which the launcher then treats as a fail-closed
+    /// missing-runner refusal.
     #[test]
     fn test_scan_absent_candidates_report_none() {
         let dir = make_temp_dir("scan_absent");
@@ -640,8 +639,8 @@ mod tests {
     }
 
     /// A dangling symlink inside the auto-discovery tree is not absent:
-    /// the scan must error rather than skip to the next candidate or the
-    /// fallback.
+    /// the scan must error rather than skip to the next candidate or to
+    /// a missing-runner outcome.
     #[test]
     fn test_scan_dangling_symlink_errors() {
         let dir = make_temp_dir("scan_dangling");

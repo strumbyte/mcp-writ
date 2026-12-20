@@ -155,6 +155,9 @@ impl IsolationBackend for WindowsSandboxBackend {
             let mut config = format!(
                 "guest=true\nproduct=true\nlisten_port=49152\nlaunch_id={launch_id}\ntoken={token}\npeer_token={peer_token}\nallowed_peers={host_ip}\n"
             );
+            // The report key is deliberately absent here: the RO relay
+            // config persists in the share, while the key travels only in
+            // the launch-private RW report directory's one-shot file.
             for (env, key) in [
                 ("MCP_WRIT_SERVER", "server_name"),
                 ("MCP_WRIT_FAIL_ON", "fail_on"),

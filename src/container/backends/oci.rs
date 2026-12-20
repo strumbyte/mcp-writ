@@ -127,6 +127,16 @@ impl IsolationBackend for OciBackend {
                     "the OCI backend requires an image-defined workload".to_string(),
                 )
             })?;
+            // On Windows, pin prevention comes before detection: the
+            // input files and every ancestor directory are held with
+            // read-only sharing from before verification until unit
+            // removal is confirmed. The engine and verifier can still read
+            // them, but an ordinary write/rename/replace is refused by
+            // the filesystem rather than merely observed afterwards.
+            #[cfg(windows)]
+            let share_guards = super::lock_share_paths(spec)?;
+            #[cfg(not(windows))]
+            let share_guards = Vec::new();
             // Arm the parent-directory watch before the identity check
             // so the covered window spans verify→mount-resolve entirely
             // — an event on a pinned leaf refuses the launch even when
@@ -140,13 +150,14 @@ impl IsolationBackend for OciBackend {
             let option_refs: Vec<&str> = options.iter().map(String::as_str).collect();
             let removal = UnitRemovalWorker::shared()?;
             let child = self.engine.run(image, &option_refs, true).await?;
-            let mut handle = EngineRunHandle::attach(
+            let mut handle = EngineRunHandle::attach_with_share_guards(
                 child,
                 self.engine.clone(),
                 removal,
                 spec.unit_id_file.clone(),
                 spec.unit_name.clone(),
                 None,
+                share_guards,
             )
             .await;
             // `attach` can return before the substrate has finished
@@ -255,6 +266,11 @@ const SIGNAL_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 /// unresolvable.
 const REMOVAL_CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Delay before the last-resort worker retries a removal it could not
+/// confirm. A job is requeued instead of dropped because it owns the
+/// share locks until the unit is proven gone.
+const REMOVAL_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Bound on one `inspect` probe during the removal check — a wedged
 /// CLI must not stall teardown, so each probe is killed and retried
 /// until [`REMOVAL_CONFIRM_TIMEOUT`] elapses.
@@ -303,6 +319,11 @@ pub(crate) struct EngineRunHandle {
     /// `take_stdio` drains it once more so a swap landing between
     /// `attach` and actual unit creation still refuses the session.
     pub(crate) share_watch: Option<super::SharePinWatch>,
+    /// Windows input/path locks held until the unit is removed (empty on
+    /// other hosts). The mounts spell host paths, but these handles keep
+    /// the pinned input bytes immutable and their directory resolution
+    /// chain unrepointable while the isolated unit exists in this process.
+    share_guards: Vec<std::fs::File>,
     #[cfg(windows)]
     pub(super) guarded_owner: Option<guarded_cleanup::GuardedOwner>,
     cleaned: bool,
@@ -315,6 +336,8 @@ impl EngineRunHandle {
     /// to record the id — the `--cidfile` appears when the unit is
     /// created, which races the spawn return. A substrate that never
     /// writes one leaves `unit_id` empty rather than stalling the launch.
+    /// Windows launches that hold pinned-share locks must use
+    /// [`Self::attach_with_share_guards`] instead.
     pub(crate) async fn attach(
         child: tokio::process::Child,
         engine: std::sync::Arc<dyn ContainerEngine>,
@@ -322,6 +345,30 @@ impl EngineRunHandle {
         cid_path: Option<PathBuf>,
         unit_name: Option<String>,
         verified_unit_id: Option<String>,
+    ) -> Self {
+        Self::attach_with_share_guards(
+            child,
+            engine,
+            removal,
+            cid_path,
+            unit_name,
+            verified_unit_id,
+            Vec::new(),
+        )
+        .await
+    }
+
+    /// [`attach`] with the Windows share locks moved into the handle before
+    /// its first await. Cancellation during the cidfile poll therefore drops
+    /// a handle that already owns the locks and can hand them to teardown.
+    pub(crate) async fn attach_with_share_guards(
+        child: tokio::process::Child,
+        engine: std::sync::Arc<dyn ContainerEngine>,
+        removal: &'static UnitRemovalWorker,
+        cid_path: Option<PathBuf>,
+        unit_name: Option<String>,
+        verified_unit_id: Option<String>,
+        share_guards: Vec<std::fs::File>,
     ) -> Self {
         let verified = verified_unit_id.is_some();
         let mut handle = Self {
@@ -336,6 +383,7 @@ impl EngineRunHandle {
             unit_name,
             graceful_signal: None,
             share_watch: None,
+            share_guards,
             #[cfg(windows)]
             guarded_owner: None,
             cleaned: false,
@@ -733,6 +781,7 @@ impl IsolationHandle for EngineRunHandle {
             #[cfg(windows)]
             if let Some(owner) = &mut self.guarded_owner {
                 owner.cleanup().await?;
+                self.share_guards.clear();
                 self.cleaned = true;
                 return Ok(());
             }
@@ -768,9 +817,12 @@ impl IsolationHandle for EngineRunHandle {
             // Removal is only reported once `inspect` stops resolving
             // the unit — a still-resolvable id is a cleanup failure the
             // caller hears about, and `cleaned` stays false so `Drop`
-            // retries the teardown rather than leaking the unit.
+            // retries the teardown rather than leaking the unit. The
+            // pathname/content locks are released only after that proof;
+            // on failure they stay owned for a retry or worker handoff.
             match self.confirm_removed(&id).await {
                 Ok(()) => {
+                    self.share_guards.clear();
                     self.cleaned = true;
                     Ok(())
                 }
@@ -780,8 +832,26 @@ impl IsolationHandle for EngineRunHandle {
     }
 }
 
-/// Cancellation hands the bound engine and unit identity to a worker
-/// independent of the runtime which drove the session.
+/// Locks for a unit whose identity never became known cannot be released
+/// on a schedule: with nothing to `rm` or `inspect`, removal can never be
+/// proven. Retaining them for the process lifetime is the fail-closed
+/// residue of that already-erroring teardown path.
+#[cfg(windows)]
+static UNTRACKABLE_SHARE_GUARDS: std::sync::Mutex<Vec<std::fs::File>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(windows)]
+fn retain_untrackable_share_guards(guards: Vec<std::fs::File>) {
+    if !guards.is_empty() {
+        UNTRACKABLE_SHARE_GUARDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(guards);
+    }
+}
+
+/// Cancellation hands the bound engine, unit identity, and share locks to
+/// a worker independent of the runtime which drove the session.
 impl Drop for EngineRunHandle {
     fn drop(&mut self) {
         if self.cleaned {
@@ -802,8 +872,13 @@ impl Drop for EngineRunHandle {
                  no --name) — a detached engine unit may be running"
             );
         }
+        let share_guards = std::mem::take(&mut self.share_guards);
         if let Some(id) = id {
-            self.removal.schedule(self.engine.clone(), id);
+            self.removal
+                .schedule_with_share_guards(self.engine.clone(), id, share_guards);
+        } else {
+            #[cfg(windows)]
+            retain_untrackable_share_guards(share_guards);
         }
     }
 }
@@ -857,6 +932,11 @@ impl Drop for PendingUnitRemoval {
 struct UnitRemoval {
     engine: std::sync::Arc<dyn ContainerEngine>,
     id: String,
+    retry_at: std::time::Instant,
+    // Fields drop in declaration order: the locks close before the
+    // pending count is released, so a drain can never observe completion
+    // while this job's guards are still being dropped.
+    _share_guards: Vec<std::fs::File>,
     _pending: PendingUnitRemoval,
 }
 
@@ -878,35 +958,79 @@ impl UnitRemovalWorker {
     }
 
     pub(super) fn schedule(&self, engine: std::sync::Arc<dyn ContainerEngine>, id: String) {
-        self.jobs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push_back(UnitRemoval {
-                engine,
-                id,
-                _pending: PendingUnitRemoval::register(),
-            });
+        self.schedule_with_share_guards(engine, id, Vec::new());
+    }
+
+    fn schedule_with_share_guards(
+        &self,
+        engine: std::sync::Arc<dyn ContainerEngine>,
+        id: String,
+        share_guards: Vec<std::fs::File>,
+    ) {
+        self.enqueue(UnitRemoval {
+            engine,
+            id,
+            retry_at: std::time::Instant::now(),
+            _share_guards: share_guards,
+            _pending: PendingUnitRemoval::register(),
+        });
+    }
+
+    /// Insert in retry-time order so an immediate teardown is not stuck
+    /// behind a job waiting out its retry delay.
+    fn enqueue(&self, job: UnitRemoval) {
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let position = jobs
+            .iter()
+            .position(|queued| queued.retry_at > job.retry_at)
+            .unwrap_or(jobs.len());
+        jobs.insert(position, job);
+        drop(jobs);
         self.ready.notify_one();
+    }
+
+    fn next_job(&self) -> UnitRemoval {
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let Some(front) = jobs.front() else {
+                jobs = self.ready.wait(jobs).unwrap_or_else(|e| e.into_inner());
+                continue;
+            };
+            let delay = front
+                .retry_at
+                .saturating_duration_since(std::time::Instant::now());
+            if delay.is_zero() {
+                return jobs
+                    .pop_front()
+                    .expect("the queue is nonempty under the lock");
+            }
+            let (guard, _) = self
+                .ready
+                .wait_timeout(jobs, delay)
+                .unwrap_or_else(|e| e.into_inner());
+            jobs = guard;
+        }
     }
 
     fn run(&self) {
         loop {
-            let job = {
-                let jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
-                let mut jobs = self
-                    .ready
-                    .wait_while(jobs, |jobs| jobs.is_empty())
-                    .unwrap_or_else(|e| e.into_inner());
-                jobs.pop_front()
-                    .expect("the queue is nonempty under the lock")
-            };
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut job = self.next_job();
+            let removed = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 EngineRunHandle::remove_unit_blocking(&*job.engine, &job.id)
-            }))
-            .is_err()
-            {
-                tracing::error!("container unit {} removal worker panicked", job.id);
+            })) {
+                Ok(removed) => removed,
+                Err(_) => {
+                    tracing::error!("container unit {} removal worker panicked", job.id);
+                    false
+                }
+            };
+            if removed {
+                continue;
             }
+            // Dropping the job would release its share locks while removal
+            // is unproven. Keep ownership in the queue and retry instead.
+            job.retry_at = std::time::Instant::now() + REMOVAL_RETRY_DELAY;
+            self.enqueue(job);
         }
     }
 }

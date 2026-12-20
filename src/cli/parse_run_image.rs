@@ -104,15 +104,14 @@ pub(super) fn parse_run_image_args(mut raw: noargs::RawArgs) -> Result<CliOutput
     };
 
     // --runner-binary <path> (optional) — host-verified runner mounted
-    // read-only over the image's entrypoint. Without it the embedded
-    // runner is trusted only for policy-digest-authorized images.
+    // read-only over the image's entrypoint. Resolution is mandatory:
+    // image-contained runner bytes are never enforcement authority.
     let runner_taken = noargs::opt("runner-binary")
         .doc(
             "Path to a host-side mcp-secure-runner binary mounted read-only \
-             as the guest runner (default: auto-detect runners/<name> next \
-             to mcp-writ or MCP_SECURE_RUNNER_PATH; without one, the image's \
-             embedded runner is used only when its digest matches a policy \
-             docker-manifest-hash pin)",
+             as the guest runner (default: MCP_SECURE_RUNNER_PATH, then \
+             auto-detect runners/<name> next to mcp-writ; if none resolves, \
+             the launch refuses rather than execute image-controlled runner bytes)",
         )
         .take(&mut raw);
     let runner_binary = if runner_taken.is_value_present() && !runner_taken.value().is_empty() {

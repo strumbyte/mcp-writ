@@ -149,6 +149,10 @@ async fn wslc_product_run_image() {
         .stderr(Stdio::inherit())
         .kill_on_drop(true);
     approve_fixture_policy(&mut cmd, &dirs.policy);
+    // An operator-selected runner override is admitted only under a
+    // digest pin — wire the exact fixture bytes rather than weakening
+    // the production authentication gate for the test.
+    cmd.env("MCP_WRIT_RUNNER_SHA256", common::sha256_pin_of(&runner));
     let mut child = cmd.spawn().expect("mcp-writ run-image failed to spawn");
     let mut wire = Wire {
         lines: Vec::new(),
@@ -357,6 +361,10 @@ async fn wslc_product_external_sigint_ends_session() {
         .stderr(Stdio::inherit())
         .kill_on_drop(true);
     approve_fixture_policy(&mut cmd, &dirs.policy);
+    // An operator-selected runner override is admitted only under a
+    // digest pin — wire the exact fixture bytes rather than weakening
+    // the production authentication gate for the test.
+    cmd.env("MCP_WRIT_RUNNER_SHA256", common::sha256_pin_of(&runner));
     let mut child = cmd.spawn().expect("mcp-writ run-image failed to spawn");
     let mut wire = Wire {
         lines: Vec::new(),
@@ -459,6 +467,8 @@ async fn wslc_product_plan_diagnostics() {
             dirs.policy.display().to_string(),
             "--server".to_string(),
             "wslc-probe".to_string(),
+            "--runner-binary".to_string(),
+            runner.display().to_string(),
         ],
         SESSION_TIMEOUT_SECS,
     )
@@ -475,6 +485,7 @@ async fn wslc_product_plan_diagnostics() {
         "\"id\":\"wslc.cli\",\"status\":\"pass\"",
         "\"id\":\"engine.locality\",\"status\":\"pass\"",
         "\"id\":\"runner.entrypoint\",\"status\":\"pass\"",
+        "\"id\":\"runner.host\",\"status\":\"pass\"",
         "\"engine\":\"wslc\"",
         "\"substrate\":\"container\"",
     ] {
@@ -497,6 +508,15 @@ async fn bounded_product_cli(
         mcp_writ::policy::authority::POLICY_APPROVAL_SHA256_ENV,
         fixture_policy_approval_digest(policy),
     );
+    // The same production runner-override authentication applies to the
+    // bounded one-shot invocations. The argv builder owns the selected
+    // path; pin exactly those bytes whenever it supplies an override.
+    if let Some(runner) = args
+        .windows(2)
+        .find_map(|w| (w[0] == "--runner-binary").then(|| Path::new(w[1].as_str())))
+    {
+        cmd.env("MCP_WRIT_RUNNER_SHA256", common::sha256_pin_of(runner));
+    }
     let args = args.to_vec();
     blocking(move || {
         let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();

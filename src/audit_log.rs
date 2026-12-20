@@ -16,6 +16,7 @@ pub use event::{
     Severity,
 };
 pub use event::{MAX_AUDIT_FIELD_BYTES, bound_audit_field, encode_audit_field_value};
+pub(crate) use sink_guard::protected_path_write_conflict;
 pub use sink_guard::{
     audit_sink_write_conflict, enforcement_artifact_write_conflict, policy_source_write_conflict,
     report_write_conflict, runner_tree_write_conflict, snapshot_write_conflict,

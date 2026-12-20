@@ -996,6 +996,44 @@ fn write_file_atomic_writes_and_overwrites() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn copy_file_atomic_copies_regular_file() {
+    let dir = create_private_tempdir("atomic-copy").unwrap();
+    let source = dir.join("audit.jsonl");
+    let dest = dir.join("snapshot.jsonl");
+    let bytes = (0..100_000).map(|n| (n % 251) as u8).collect::<Vec<_>>();
+    fs::write(&source, &bytes).unwrap();
+
+    let copied = copy_file_atomic(&source, &dest).unwrap();
+    assert_eq!(copied, bytes.len() as u64);
+    assert_eq!(fs::read(&dest).unwrap(), bytes);
+    assert_eq!(
+        fs::read_dir(&dir).unwrap().count(),
+        2,
+        "temp file leaked alongside destination"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The copy must not propagate a loosely readable source mode: atomic
+/// publication owns the destination's initial restrictive mode.
+#[cfg(unix)]
+#[test]
+fn copy_file_atomic_uses_restrictive_destination_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = create_private_tempdir("atomic-copy-mode").unwrap();
+    let source = dir.join("audit.jsonl");
+    let dest = dir.join("snapshot.jsonl");
+    fs::write(&source, b"audit").unwrap();
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o644)).unwrap();
+
+    copy_file_atomic(&source, &dest).unwrap();
+    let mode = fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "snapshot mode was {mode:o}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// When the temp create itself fails (unwritable directory), the
 /// destination and every sibling must be left exactly as found —
 /// cleanup only runs on files we created.

@@ -197,6 +197,8 @@ fn hardening_prefix() -> Vec<&'static str> {
         "-e",
         "MCP_WRIT_REPORT_OUT=",
         "-e",
+        "MCP_WRIT_REPORT_KEY=",
+        "-e",
         "MCP_WRIT_PROBE_LANDLOCK_ABI=",
         "-e",
         "MCP_WRIT_MAX_FRAME_BYTES=",
@@ -301,13 +303,13 @@ fn spec_args_with_report_share_env_and_cidfile() {
     });
     spec.shares.push(ShareMount {
         host: PathBuf::from("/tmp/mcp-report"),
-        guest: crate::container::guest_report::GUEST_REPORT_MOUNT_PATH.to_string(),
+        guest: crate::guest_report::GUEST_REPORT_MOUNT_PATH.to_string(),
         writable: true,
         pin: None,
     });
     spec.env.push((
-        crate::container::guest_report::REPORT_OUT_ENV.to_string(),
-        crate::container::guest_report::GUEST_REPORT_MOUNT_PATH.to_string(),
+        crate::guest_report::REPORT_OUT_ENV.to_string(),
+        crate::guest_report::GUEST_REPORT_MOUNT_PATH.to_string(),
     ));
     spec.env
         .push(("MCP_WRIT_SERVER".to_string(), "srv".to_string()));
@@ -359,6 +361,332 @@ fn spec_args_emit_caller_unit_name() {
     assert_eq!(args[pos + 1], "mcp-writ-deadbeef");
     let without = container_run_args(&spec_run_options(&spec("img")), "img");
     assert!(!without.iter().any(|a| a == "--name"));
+}
+
+/// A Windows stub engine for the share-lock launch wiring test. Its
+/// lifecycle driver is a batch file invoked through `cmd.exe`; `run`
+/// publishes the cidfile the launch waits on and then keeps a real,
+/// killable client process alive.
+#[cfg(windows)]
+struct WindowsLockEngine {
+    cli: PathBuf,
+}
+
+#[cfg(windows)]
+impl WindowsLockEngine {
+    fn new(stage: &std::path::Path) -> Self {
+        let cli = stage.join("stub-engine.cmd");
+        std::fs::write(
+            &cli,
+            concat!(
+                "@echo off\r\n",
+                "if /i \"%1\"==\"rm\" (\r\n",
+                "    echo gone>\"%~dp0unit-gone\"\r\n",
+                "    exit /b 0\r\n",
+                ")\r\n",
+                "if /i \"%1\"==\"inspect\" (\r\n",
+                "    if not exist \"%~dp0unit-gone\" exit /b 0\r\n",
+                ")\r\n",
+                "echo Error: No such object: fake >&2\r\n",
+                "exit /b 1\r\n",
+            ),
+        )
+        .unwrap();
+        Self { cli }
+    }
+
+    /// Variant whose `rm` blocks until the test releases `rm-gate`, so
+    /// teardown observably remains in flight after the handle is dropped.
+    fn new_gated(stage: &std::path::Path) -> Self {
+        let cli = stage.join("gated-stub-engine.cmd");
+        std::fs::write(
+            &cli,
+            concat!(
+                "@echo off\r\n",
+                "if /i \"%1\"==\"rm\" goto remove\r\n",
+                "if /i \"%1\"==\"inspect\" (\r\n",
+                "    if not exist \"%~dp0unit-gone\" exit /b 0\r\n",
+                ")\r\n",
+                "echo Error: No such object: fake >&2\r\n",
+                "exit /b 1\r\n",
+                ":remove\r\n",
+                "echo started>\"%~dp0rm-started\"\r\n",
+                ":remove_wait\r\n",
+                "if exist \"%~dp0rm-gate\" goto remove_ready\r\n",
+                "ping -n 2 127.0.0.1 >nul\r\n",
+                "goto remove_wait\r\n",
+                ":remove_ready\r\n",
+                "echo gone>\"%~dp0unit-gone\"\r\n",
+                "exit /b 0\r\n",
+            ),
+        )
+        .unwrap();
+        Self { cli }
+    }
+}
+
+#[cfg(windows)]
+impl ContainerEngine for WindowsLockEngine {
+    fn name(&self) -> &str {
+        "stub"
+    }
+
+    fn program(&self) -> &str {
+        self.cli.to_str().unwrap()
+    }
+
+    fn driver_command(&self) -> std::io::Result<tokio::process::Command> {
+        let mut cmd = tokio::process::Command::new("cmd.exe");
+        cmd.args(["/d", "/q", "/c"]).arg(&self.cli);
+        Ok(cmd)
+    }
+
+    fn driver_std_command(&self) -> std::io::Result<std::process::Command> {
+        let mut cmd = std::process::Command::new("cmd.exe");
+        cmd.args(["/d", "/q", "/c"]).arg(&self.cli);
+        Ok(cmd)
+    }
+
+    fn build<'a>(
+        &'a self,
+        _d: &'a str,
+        _t: &'a str,
+        _c: &'a str,
+        _n: bool,
+    ) -> crate::container::engine::BoxFuture<'a, Result<(), crate::container::engine::EngineError>>
+    {
+        unreachable!("the windows lock engine never builds")
+    }
+
+    fn inspect<'a>(
+        &'a self,
+        _i: &'a str,
+    ) -> crate::container::engine::BoxFuture<
+        'a,
+        Result<String, crate::container::engine::EngineError>,
+    > {
+        unreachable!("the windows lock engine never inspects images")
+    }
+
+    fn tag<'a>(
+        &'a self,
+        _s: &'a str,
+        _t: &'a str,
+    ) -> crate::container::engine::BoxFuture<'a, Result<(), crate::container::engine::EngineError>>
+    {
+        unreachable!("the windows lock engine never tags")
+    }
+
+    fn remove_image<'a>(
+        &'a self,
+        _i: &'a str,
+    ) -> crate::container::engine::BoxFuture<'a, Result<(), crate::container::engine::EngineError>>
+    {
+        unreachable!("the windows lock engine never removes images")
+    }
+
+    fn info<'a>(
+        &'a self,
+    ) -> crate::container::engine::BoxFuture<
+        'a,
+        Result<String, crate::container::engine::EngineError>,
+    > {
+        unreachable!("the windows lock engine never reports info")
+    }
+
+    fn run<'a>(
+        &'a self,
+        _i: &'a str,
+        args: &'a [&'a str],
+        stdin_pipe: bool,
+    ) -> crate::container::engine::BoxFuture<
+        'a,
+        Result<tokio::process::Child, crate::container::engine::EngineError>,
+    > {
+        Box::pin(async move {
+            if let Some(pos) = args.iter().position(|arg| *arg == "--cidfile") {
+                std::fs::write(args[pos + 1], "windows-lock-unit\n").map_err(|e| {
+                    crate::container::engine::EngineError::CommandFailed {
+                        engine: "stub".to_string(),
+                        message: format!("stub cidfile write failed: {e}"),
+                    }
+                })?;
+            }
+            tokio::process::Command::new("cmd.exe")
+                .args(["/d", "/q"])
+                .stdin(if stdin_pipe {
+                    std::process::Stdio::piped()
+                } else {
+                    std::process::Stdio::null()
+                })
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(|e| crate::container::engine::EngineError::CommandFailed {
+                    engine: "stub".to_string(),
+                    message: format!("stub run spawn failed: {e}"),
+                })
+        })
+    }
+
+    fn is_available(&self) -> bool {
+        true
+    }
+}
+
+/// Assert the gated worker owns the input lock while its `rm` is blocked,
+/// then release the fake engine and require the lock to close only after
+/// the removal job is confirmed complete.
+#[cfg(windows)]
+async fn assert_gated_worker_retains_lock(stage: &std::path::Path, child: &std::path::Path) {
+    let started = stage.join("rm-started");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !started.exists() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        started.exists(),
+        "the removal worker should have started the gated rm"
+    );
+    assert!(
+        std::fs::OpenOptions::new().write(true).open(child).is_err(),
+        "the input lock must move to the removal worker, not close with the handle"
+    );
+
+    std::fs::write(stage.join("rm-gate"), b"go").unwrap();
+    assert!(
+        drain_removals(std::time::Duration::from_secs(5)),
+        "the gated removal should complete once released"
+    );
+    std::fs::write(child, b"runner-v2").unwrap();
+}
+
+/// The OCI launch must not merely calculate the Windows locks and drop
+/// them before the engine starts: the handle owns them for the unit's
+/// lifetime, so a pinned runner input remains unwritable until teardown
+/// has been confirmed — not merely until `rm` has been requested.
+#[cfg(windows)]
+#[tokio::test]
+async fn launch_holds_windows_input_locks_until_confirmed_cleanup() {
+    let stage = tempfile::tempdir().unwrap();
+    let share = stage.path().join("runner-stage");
+    std::fs::create_dir(&share).unwrap();
+    let child = share.join("mcp-secure-runner.exe");
+    std::fs::write(&child, b"runner-v1").unwrap();
+    let pin = crate::container::backends::pin_input_directory_share(&share).unwrap();
+
+    let mut s = spec("img");
+    s.shares.push(ShareMount {
+        host: share.clone(),
+        guest: "/runner".to_string(),
+        writable: false,
+        pin: Some(pin),
+    });
+    s.unit_id_file = Some(stage.path().join("container.id"));
+    s.unit_name = Some("mcp-writ-test-windows-lock".to_string());
+
+    let backend = OciBackend::new(Box::new(WindowsLockEngine::new(stage.path())));
+    let mut handle = backend
+        .launch(&s)
+        .await
+        .expect("a stable pinned share launches");
+    assert!(
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&child)
+            .is_err(),
+        "the launched input must stay write-locked while the handle lives"
+    );
+    assert_eq!(std::fs::read(&child).unwrap(), b"runner-v1");
+    handle.cleanup().await.unwrap();
+    std::fs::write(&child, b"runner-v2").unwrap();
+    drop(handle);
+}
+
+/// Dropping an uncleaned handle must not close the input locks while
+/// teardown is still in flight: ownership moves to the removal worker and
+/// is released only after its `inspect` proof drops the completed job.
+#[cfg(windows)]
+#[tokio::test]
+async fn uncleaned_drop_hands_windows_input_locks_to_removal_worker() {
+    let stage = tempfile::tempdir().unwrap();
+    let share = stage.path().join("runner-stage");
+    std::fs::create_dir(&share).unwrap();
+    let child = share.join("mcp-secure-runner.exe");
+    std::fs::write(&child, b"runner-v1").unwrap();
+    let pin = crate::container::backends::pin_input_directory_share(&share).unwrap();
+
+    let mut s = spec("img");
+    s.shares.push(ShareMount {
+        host: share.clone(),
+        guest: "/runner".to_string(),
+        writable: false,
+        pin: Some(pin),
+    });
+    s.unit_id_file = Some(stage.path().join("container.id"));
+    s.unit_name = Some("mcp-writ-test-windows-lock-drop".to_string());
+
+    let backend = OciBackend::new(Box::new(WindowsLockEngine::new_gated(stage.path())));
+    let handle = backend
+        .launch(&s)
+        .await
+        .expect("a stable pinned share launches");
+    drop(handle);
+
+    assert_gated_worker_retains_lock(stage.path(), &child).await;
+}
+
+/// Cancellation while `attach` is still waiting for the cidfile drops the
+/// partially attached handle. Because the locks are moved into that handle
+/// before its first await, teardown inherits them through the same worker
+/// handoff as an ordinary uncleaned drop.
+#[cfg(windows)]
+#[tokio::test]
+async fn cancelled_attach_hands_windows_input_locks_to_removal_worker() {
+    let stage = tempfile::tempdir().unwrap();
+    let share = stage.path().join("runner-stage");
+    std::fs::create_dir(&share).unwrap();
+    let child = share.join("mcp-secure-runner.exe");
+    std::fs::write(&child, b"runner-v1").unwrap();
+    let pin = crate::container::backends::pin_input_directory_share(&share).unwrap();
+
+    let mut s = spec("img");
+    s.shares.push(ShareMount {
+        host: share.clone(),
+        guest: "/runner".to_string(),
+        writable: false,
+        pin: Some(pin),
+    });
+    let guards = crate::container::backends::lock_share_paths(&s).unwrap();
+    assert!(!guards.is_empty());
+
+    let engine: std::sync::Arc<dyn ContainerEngine> =
+        std::sync::Arc::new(WindowsLockEngine::new_gated(stage.path()));
+    let client = tokio::process::Command::new("cmd.exe")
+        .args(["/d", "/q"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let attach = EngineRunHandle::attach_with_share_guards(
+        client,
+        engine,
+        UnitRemovalWorker::shared().unwrap(),
+        Some(stage.path().join("unpublished-container.id")),
+        Some("mcp-writ-test-windows-lock-cancel".to_string()),
+        None,
+        guards,
+    );
+    let mut attach = Box::pin(attach);
+    tokio::select! {
+        _ = attach.as_mut() => panic!("attach unexpectedly completed without a cidfile"),
+        _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+    }
+    drop(attach);
+
+    assert_gated_worker_retains_lock(stage.path(), &child).await;
 }
 
 /// A stub engine for the share-swap tests: `run` performs the

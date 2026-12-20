@@ -567,6 +567,157 @@ pub(crate) fn pin_input_directory_share(path: &std::path::Path) -> std::io::Resu
     })
 }
 
+/// Open one Windows directory as a share-path lock. `FILE_SHARE_READ`
+/// without write/delete sharing means the directory itself cannot be
+/// renamed, deleted, or replaced while the handle lives; entries inside
+/// it remain writable, which output handoff directories require. The
+/// reparse point itself is opened and rejected so a junction cannot be
+/// mistaken for the pinned directory.
+#[cfg(windows)]
+pub(crate) fn lock_share_directory(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    lock_share_directory_impl(path, false)
+}
+
+/// [`lock_share_directory`] for an output handoff leaf. Creating and
+/// rename-publishing files underneath a directory is write-shaped access
+/// to that directory on Windows; read-only sharing would break the
+/// report/log channel the mount exists for. Write sharing still closes
+/// delete sharing, so the directory itself remains unrenameable and
+/// undeletable while the handle lives.
+#[cfg(windows)]
+fn lock_output_share_directory(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    lock_share_directory_impl(path, true)
+}
+
+#[cfg(windows)]
+fn lock_share_directory_impl(
+    path: &std::path::Path,
+    share_write: bool,
+) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let mut sharing = FILE_SHARE_READ.0;
+    if share_write {
+        sharing |= FILE_SHARE_WRITE.0;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(sharing)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err(std::io::Error::other("not an ordinary directory"));
+    }
+    Ok(file)
+}
+
+/// Open one Windows input file as a content/path lock. Read sharing is
+/// preserved for the engine and for verification re-reads, but write
+/// and delete sharing stay closed: while the handle lives the pinned
+/// bytes cannot be rewritten, renamed, deleted, or replaced through any
+/// hardlink to the same object. A reparse point is opened as itself and
+/// refused rather than locking whatever it points at.
+#[cfg(windows)]
+fn lock_share_input_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+    };
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err(std::io::Error::other("not an ordinary input file"));
+    }
+    Ok(file)
+}
+
+/// Hold Windows pathname/content locks for every pinned share in `spec`.
+///
+/// Engine CLIs spell mounts by pathname, so the launch cannot pass the
+/// already-pinned objects by handle. Locking every ancestor directory —
+/// root excluded unless it is itself the share — keeps that spelled
+/// resolution chain from being repointed while the launch owns it.
+/// Pinned input files are locked as objects as well, closing not only
+/// the rename-and-restore window but also in-place rewrites through the
+/// spelled path or another hardlink. Output directory contents stay
+/// unlocked: the guest must be able to create and write reports/logs.
+///
+/// The returned handles are the lock; dropping them releases it. This
+/// is prevention rather than the Linux watch's after-the-fact detection,
+/// but it is still host-user containment, not a boundary against a host
+/// compromise that can manipulate or terminate this process itself.
+#[cfg(windows)]
+pub(crate) fn lock_share_paths(spec: &LaunchSpec) -> Result<Vec<std::fs::File>, BackendError> {
+    let mut seen_directories = std::collections::HashSet::new();
+    let mut seen_files = std::collections::HashSet::new();
+    let mut guards = Vec::new();
+    for share in spec.shares.iter().filter(|s| s.pin.is_some()) {
+        if !share.host.is_absolute() {
+            return Err(BackendError::LaunchFailed(
+                "pinned share requires an absolute path".into(),
+            ));
+        }
+        let ancestors: Vec<_> = share.host.ancestors().collect();
+        // A file share's leaf is locked as a file below; only its parent
+        // chain is a directory chain. A directory share includes its own
+        // leaf in the directory chain.
+        let file_leaf = matches!(&share.pin, Some(SharePin::File { .. }));
+        for path in ancestors.into_iter().skip(usize::from(file_leaf)).rev() {
+            if path.parent().is_none() && path != share.host
+                || !seen_directories.insert(path.to_path_buf())
+            {
+                continue;
+            }
+            let output_leaf = path == share.host
+                && matches!(&share.pin, Some(SharePin::Directory { entries: None, .. }));
+            let opened = if output_leaf {
+                lock_output_share_directory(path)
+            } else {
+                lock_share_directory(path)
+            };
+            let file = opened.map_err(|e| {
+                BackendError::LaunchFailed(format!(
+                    "could not lock share directory '{}': {e}",
+                    path.display()
+                ))
+            })?;
+            guards.push(file);
+        }
+        let input_files: Vec<PathBuf> = match &share.pin {
+            Some(SharePin::File { .. }) => vec![share.host.clone()],
+            Some(SharePin::Directory {
+                entries: Some(entries),
+                ..
+            }) => entries
+                .iter()
+                .map(|entry| share.host.join(&entry.relative_path))
+                .collect(),
+            _ => Vec::new(),
+        };
+        for path in input_files {
+            if !seen_files.insert(path.clone()) {
+                continue;
+            }
+            let file = lock_share_input_file(&path).map_err(|e| {
+                BackendError::LaunchFailed(format!(
+                    "could not lock share input '{}': {e}",
+                    path.display()
+                ))
+            })?;
+            guards.push(file);
+        }
+    }
+    Ok(guards)
+}
+
 /// Re-verify every share that carries a caller pin: the pinned object
 /// is re-opened without following reparse and compared against the
 /// identity recorded at staging, so a path renamed away between staging
@@ -1506,6 +1657,130 @@ mod tests {
             watch.drain().is_err(),
             "an in-place write to a pinned input child must poison the launch window"
         );
+    }
+
+    /// Windows turns the launch-window race into filesystem enforcement
+    /// for a file-mounted input: reads remain available to the engine and
+    /// verifier, while write/delete sharing is closed for the lock's
+    /// lifetime.
+    #[cfg(windows)]
+    #[test]
+    fn windows_share_lock_blocks_file_input_rewrite_and_repoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("policy.kdl");
+        std::fs::write(&file, b"policy-v1").unwrap();
+        let pin = pin_file_share(&file).unwrap();
+        let mut spec = spec_for(IsolationKind::Container);
+        spec.shares.push(pinned_share(file.clone(), pin));
+
+        let guards = lock_share_paths(&spec).unwrap();
+        assert!(!guards.is_empty());
+        assert_eq!(std::fs::read(&file).unwrap(), b"policy-v1");
+        assert!(
+            std::fs::OpenOptions::new().write(true).open(&file).is_err(),
+            "the pinned input must not open for write while locked"
+        );
+        assert!(
+            std::fs::rename(&file, dir.path().join("policy-away")).is_err(),
+            "the pinned input must not rename while locked"
+        );
+        verify_share_pins(&spec).expect("the locked original still verifies");
+        drop(guards);
+        std::fs::write(&file, b"policy-v2").unwrap();
+    }
+
+    /// Input-bearing directory shares extend the same object lock to each
+    /// pinned child; locking only the directory object would leave the
+    /// runner/CRT bytes rewritable in place.
+    #[cfg(windows)]
+    #[test]
+    fn windows_share_lock_blocks_input_directory_child_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let share = dir.path().join("runner-stage");
+        std::fs::create_dir(&share).unwrap();
+        let child = share.join("runner.bin");
+        std::fs::write(&child, b"runner-v1").unwrap();
+        let pin = pin_input_directory_share(&share).unwrap();
+        let mut spec = spec_for(IsolationKind::Container);
+        spec.shares.push(pinned_share(share.clone(), pin));
+
+        let guards = lock_share_paths(&spec).unwrap();
+        assert_eq!(std::fs::read(&child).unwrap(), b"runner-v1");
+        assert!(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&child)
+                .is_err(),
+            "a pinned input child must not open for write while locked"
+        );
+        verify_share_pins(&spec).expect("the locked input directory verifies");
+        drop(guards);
+        std::fs::write(&child, b"runner-v2").unwrap();
+    }
+
+    /// The pathname the engine receives is protected component by
+    /// component: an ancestor swap must fail, not merely fail verification
+    /// after the fact.
+    #[cfg(windows)]
+    #[test]
+    fn windows_share_lock_blocks_ancestor_directory_repoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let outer = dir.path().join("outer");
+        let share = outer.join("input");
+        std::fs::create_dir_all(&share).unwrap();
+        std::fs::write(share.join("runner.bin"), b"runner").unwrap();
+        let pin = pin_input_directory_share(&share).unwrap();
+        let mut spec = spec_for(IsolationKind::Container);
+        spec.shares.push(pinned_share(share.clone(), pin));
+
+        let guards = lock_share_paths(&spec).unwrap();
+        assert!(
+            std::fs::rename(&outer, dir.path().join("outer-away")).is_err(),
+            "a locked share ancestor must not rename"
+        );
+        verify_share_pins(&spec).expect("the unrepointed path verifies");
+        drop(guards);
+    }
+
+    /// Output handoffs need their path stabilized without freezing their
+    /// contents: the guest creates and rewrites report/log files inside
+    /// the locked directory throughout the session.
+    #[cfg(windows)]
+    #[test]
+    fn windows_share_lock_keeps_output_directory_contents_writable() {
+        let dir = tempfile::tempdir().unwrap();
+        let share = dir.path().join("report");
+        std::fs::create_dir(&share).unwrap();
+        let pin = pin_output_directory_share(&share).unwrap();
+        let mut spec = spec_for(IsolationKind::Container);
+        spec.shares.push(pinned_share(share.clone(), pin));
+
+        let guards = lock_share_paths(&spec).unwrap();
+        let output = share.join("report.json");
+        std::fs::write(&output, b"{}").unwrap();
+        std::fs::write(&output, b"ready-again").unwrap();
+        // Guest reports publish by rename, including a final rename over
+        // the startup report. That is write-shaped directory access the
+        // lock must still permit while continuing to block a repoint of
+        // the directory itself.
+        let pending = share.join("report.pending.json");
+        std::fs::write(&pending, b"startup").unwrap();
+        std::fs::rename(&pending, &output).unwrap();
+        std::fs::write(&pending, b"final").unwrap();
+        std::fs::rename(&pending, &output).unwrap();
+        // The one-shot report key is staged in the same output handoff
+        // directory and the runner must consume it before the workload
+        // exists. Deleting a child must remain possible while the output
+        // directory itself stays pinned.
+        let key = share.join("report.key");
+        std::fs::write(&key, b"key").unwrap();
+        std::fs::remove_file(&key).unwrap();
+        assert!(
+            std::fs::rename(&share, dir.path().join("report-away")).is_err(),
+            "even an output share's directory path must stay pinned"
+        );
+        verify_share_pins(&spec).expect("the output directory still verifies");
+        drop(guards);
     }
 
     // -- contract: normal exit, stdin EOF, exit code -------------------

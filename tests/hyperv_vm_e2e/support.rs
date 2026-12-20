@@ -9,7 +9,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::time::{Duration, timeout};
 
-use mcp_writ::container::guest_report;
+use mcp_writ::guest_report;
 
 use crate::common;
 
@@ -504,9 +504,9 @@ pub(crate) async fn build_image(runner: &Path, probe: &Path) -> Result<String, I
         ImageError::Defect("no vcruntime140.dll on the host to ship app-local".to_string())
     })?;
     std::fs::copy(crt, ctx.join("vcruntime140.dll")).map_err(copy_defect)?;
-    // Record the runner's capability marker as the image env — the same
-    // contract `wrap-image`/`containerize` emit — so the product
-    // `run-image --report` gate accepts the fixture image.
+    // Record the runner's capability marker as informational image
+    // metadata — the same contract `wrap-image`/`containerize` emit.
+    // Launch-time capability is scanned from the host-mounted runner.
     let caps = guest_report::scan_runner_caps(&std::fs::read(runner).map_err(copy_defect)?)
         .ok_or_else(|| ImageError::Defect("runner has no MCP_WRIT_RUNNER_CAPS marker".into()))?;
     let tag = format!("mcp-writ-hyperv-probe:{}", uuid::Uuid::new_v4().simple());
@@ -982,6 +982,8 @@ pub(crate) fn spawn_hyperv_session(
     name: Option<&str>,
     auto_remove: bool,
 ) -> tokio::process::Child {
+    guest_report::stage_report_key(&dirs.report, &common::guest_report_test_key())
+        .expect("stage guest report key");
     let mut cmd = Command::new("docker");
     // Mirrors `container_run_args`: `-i --rm --no-healthcheck`, the
     // channel-var clears, then the launch's own options.

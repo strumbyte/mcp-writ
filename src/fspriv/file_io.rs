@@ -36,22 +36,62 @@ use super::handle::{open_no_follow, real_path_of};
 /// `MCP_WRIT_ALLOW_REPLACEABLE_PATHS` waives those policy checks (not
 /// the pinned-fd mechanics) for intentionally shared trees.
 pub fn write_file_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
+    write_file_atomic_with(path, |file| {
+        use std::io::Write;
+        file.write_all(contents)
+    })
+}
+
+/// Copy a regular file's bytes into `dest` through the same atomic
+/// publication discipline as [`write_file_atomic`]. The source is opened
+/// without following a final-component link and streamed from that same
+/// handle, so an unbounded log never has to materialize in memory. The
+/// copy is fixed to the source length observed after that open: later
+/// appends do not make an actively written log unbounded, while
+/// truncation fails instead of silently publishing a shorter snapshot.
+/// The destination receives the atomic writer's restrictive permissions;
+/// the source's mode is deliberately not carried over.
+pub(crate) fn copy_file_atomic(source: &Path, dest: &Path) -> io::Result<u64> {
+    use std::io::Read;
+
+    let (mut input, _identity) = super::pinned::open_file_pinned(source)?;
+    let source_len = input.metadata()?.len();
+    let mut copied = 0u64;
+    write_file_atomic_with(dest, |output| {
+        copied = io::copy(&mut (&mut input).take(source_len), output)?;
+        if copied != source_len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("'{}' changed size during copy", source.display()),
+            ));
+        }
+        Ok(())
+    })?;
+    Ok(copied)
+}
+
+fn write_file_atomic_with(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
     #[cfg(unix)]
     {
-        write_file_atomic_pinned(path, contents)
+        write_file_atomic_pinned(path, write)
     }
     #[cfg(not(unix))]
     {
-        write_file_atomic_rename(path, contents)
+        write_file_atomic_rename(path, write)
     }
 }
 
 /// Unix publication through a pinned destination directory — see
 /// [`write_file_atomic`].
 #[cfg(unix)]
-fn write_file_atomic_pinned(path: &Path, contents: &[u8]) -> io::Result<()> {
+fn write_file_atomic_pinned(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
     use std::ffi::CString;
-    use std::io::Write;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::io::{AsRawFd, FromRawFd};
@@ -131,8 +171,14 @@ fn write_file_atomic_pinned(path: &Path, contents: &[u8]) -> io::Result<()> {
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let mut file = unsafe { fs::File::from_raw_fd(fd) };
     let result = (|| -> io::Result<()> {
-        file.write_all(contents)?;
+        write(&mut file)?;
         file.sync_data()?;
+        let ours = file.metadata()?;
+        // Close before the name swap: virtiofs/9p bridges can fail to
+        // resolve a just-renamed entry while its source fd is still
+        // open. Rename does not need that fd, and `ours` has already
+        // pinned the inode identity the post-rename check compares.
+        drop(file);
         // Same-directory rename through the pinned handle — a name
         // swap at the destination replaces it outright (links are not
         // written through), and the parent cannot be re-pointed under
@@ -164,7 +210,6 @@ fn write_file_atomic_pinned(path: &Path, contents: &[u8]) -> io::Result<()> {
         if unsafe { libc::fstatat(dir.as_raw_fd(), c_name.as_ptr(), &mut st, 0) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        let ours = file.metadata()?;
         // `dev_t` is `i32` on macOS — widen for the `u64` identity
         // compare (deliberate no-op cast on Linux).
         #[allow(clippy::unnecessary_cast)]
@@ -192,7 +237,10 @@ fn write_file_atomic_pinned(path: &Path, contents: &[u8]) -> io::Result<()> {
 /// The path-resolved rename implementation [`write_file_atomic`] uses
 /// on Windows and any platform without `openat`-style pinning.
 #[cfg(not(unix))]
-fn write_file_atomic_rename(path: &Path, contents: &[u8]) -> io::Result<()> {
+fn write_file_atomic_rename(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
     #[cfg(windows)]
     {
         super::winsec::require_no_reparse_ancestors(path)?;
@@ -226,7 +274,6 @@ fn write_file_atomic_rename(path: &Path, contents: &[u8]) -> io::Result<()> {
     #[cfg(windows)]
     let mut renamed = false;
     let result = (|| -> io::Result<()> {
-        use std::io::Write;
         #[cfg(windows)]
         {
             // Owner+SYSTEM protected DACL applied to the open handle —
@@ -240,7 +287,7 @@ fn write_file_atomic_rename(path: &Path, contents: &[u8]) -> io::Result<()> {
                 return Err(e);
             }
         }
-        file.write_all(contents)?;
+        write(&mut file)?;
         file.sync_data()?;
         fs::rename(&tmp, path)?;
         #[cfg(windows)]

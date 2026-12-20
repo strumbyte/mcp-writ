@@ -7,7 +7,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::time::{Duration, timeout};
 
-use mcp_writ::container::guest_report;
+use mcp_writ::guest_report;
 
 use crate::common;
 use crate::support::*;
@@ -555,10 +555,11 @@ async fn hyperv_vm_stdio_session() {
     let report_path = dirs.report.join("report.json");
     let report = std::fs::read_to_string(&report_path)
         .unwrap_or_else(|e| panic!("guest report missing at {}: {e}", report_path.display()));
-    guest_report::validate_guest_report_text(
+    guest_report::validate_signed_guest_report_text(
         &report,
         uuid::Uuid::parse_str(&launch_id).unwrap(),
-        Some(env!("CARGO_PKG_VERSION")),
+        &common::guest_report_test_identity(&runner),
+        &common::guest_report_test_key(),
     )
     .expect("guest report must carry this launch's id and runner identity");
     for needle in [
@@ -790,10 +791,11 @@ async fn hyperv_vm_child_exit_terminates_session() {
     let report_path = dirs.report.join("report.json");
     let report = std::fs::read_to_string(&report_path)
         .unwrap_or_else(|e| panic!("guest report missing at {}: {e}", report_path.display()));
-    guest_report::validate_guest_report_text(
+    guest_report::validate_signed_guest_report_text(
         &report,
         uuid::Uuid::parse_str(&launch_id).unwrap(),
-        Some(env!("CARGO_PKG_VERSION")),
+        &common::guest_report_test_identity(&runner),
+        &common::guest_report_test_key(),
     )
     .expect("guest report must carry this launch's id and runner identity");
     let parsed_report = nojson::RawJson::parse(&report).expect("guest report is valid JSON");
@@ -910,6 +912,9 @@ async fn hyperv_wrap_image_product_path() {
         // user-writable ancestor the trusted-source gate refuses;
         // same waiver used for `.local` in development docs.
         .env("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1")
+        // The operator-selected runner override is authenticated by
+        // exactly the bytes this fixture compiled.
+        .env("MCP_WRIT_RUNNER_SHA256", common::sha256_pin_of(&runner))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -933,8 +938,9 @@ async fn hyperv_wrap_image_product_path() {
         }
         panic!("wrap-image failed: {stderr}");
     }
-    // The runner embed is a PE with the capability marker — record it in
-    // the image env so run-image's capability gate accepts the image.
+    // The runner embed is a PE with the capability marker — the image
+    // records it as informational metadata, while the launch scans the
+    // host-mounted runner instead.
     let caps_env = inspect_image_field_result(wrapped_tag, "{{json .Config.Env}}")
         .await
         .unwrap_or_else(|e| panic!("wrapped image env inspection failed: {e}"))
@@ -1050,10 +1056,11 @@ async fn hyperv_wrap_image_product_path() {
     // current build, so the capability was recorded and honored.
     let report = std::fs::read_to_string(dirs.report.join("report.json"))
         .expect("wrapped session must leave a guest report");
-    guest_report::validate_guest_report_text(
+    guest_report::validate_signed_guest_report_text(
         &report,
         uuid::Uuid::parse_str(&launch_id).unwrap(),
-        Some(env!("CARGO_PKG_VERSION")),
+        &common::guest_report_test_identity(&runner),
+        &common::guest_report_test_key(),
     )
     .expect("wrapped session's guest report must validate");
 

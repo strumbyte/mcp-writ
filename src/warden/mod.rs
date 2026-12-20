@@ -472,6 +472,8 @@ pub use child::{
 pub use plan::{SpawnAttempt, WardenReport};
 
 pub(crate) use child::DescendantCleanupState;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use child::NamespacedRuntime;
 use child::{RunningChildInner, apply_unix_process_group, apply_unix_process_group_tokio};
 use env::apply_spawn_env;
 

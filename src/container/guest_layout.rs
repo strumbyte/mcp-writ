@@ -65,10 +65,10 @@ pub struct GuestLayout {
     /// Report-file name inside [`Self::report_dir`] the runner writes
     /// and the host reads back.
     pub report_name: &'static str,
-    /// Env var the runner embeds a JSON capability marker in —
-    /// `MCP_WRIT_RUNNER_CAPS`; the generated image ENV line records it
-    /// so `run-image` can tell a report-capable runner from a legacy
-    /// one without executing it.
+    /// Env var whose generated image entry records the runner's JSON
+    /// capability marker as informational build metadata —
+    /// `MCP_WRIT_RUNNER_CAPS`. Launch-time trust and capability decisions
+    /// scan host-authenticated runner bytes, never this image-controlled env.
     pub caps_env: &'static str,
     /// Runner distribution-name stem for this guest —
     /// `mcp-secure-runner-linux` / `mcp-secure-runner-windows`. The

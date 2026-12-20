@@ -25,6 +25,7 @@ See the [user guide](guide.md) for configuration and behavior.
 | `secret_paths` | Secret-overlay path classification | Deny decisions shared by the Auditor and the Verifier |
 | `workload` | Executable/path resolution and interpreter classification | `argv[0]` resolution, PATH search, file identity, payload-argument scanning, interpreter families and image-repository reference matching shared by Warden, Legislator, runtime, container inspect and Verifier |
 | `pe_magic` / `elf_magic` | Native executable-format probes | Leaf parsers: PE machine architecture, MSVC-redistributable import detection, static import-table and forwarded-export scanning, and the ELF magic-byte test — shared by container image wrapping and the Warden's PSEC launch-spec builder |
+| `guest_report` | Guest launch-report channel and runner capability contract | Leaf transport, signing, validation, and audit-snapshot helpers shared by container launchers and the in-guest runtime; backend orchestration and mount construction stay in `container` |
 
 `main.rs`, `bin/mcp-secure-runner.rs` and `bin/mcp-writ-wsb-relay.rs` are executable entry points.
 `container::sandbox` stages command payloads and assembles Windows Sandbox
@@ -57,7 +58,7 @@ may reference another.
 | 3 | `auditor`, `warden` |
 | 2 | `dnsgate`, `verifier`, `inspector` |
 | 1 | `policy` |
-| 0 | `error`, `termutil`, `pathutil`, `fspriv`, `tool_def`, `framing`, `protocol`, `audit_log`, `secret_paths`, `workload`, `execution`, `enforcement`, `fsoverlap`, `schema_spec`, `elf_magic`, `pe_magic`, `measure` (internal-counter façade — `#[cfg(feature = "measure")]`, compiled only for the sibling `bench/` package; every instrumented site is feature-gated so the default build is unaffected) |
+| 0 | `error`, `termutil`, `pathutil`, `fspriv`, `tool_def`, `framing`, `protocol`, `audit_log`, `secret_paths`, `workload`, `execution`, `enforcement`, `fsoverlap`, `schema_spec`, `elf_magic`, `pe_magic`, `guest_report`, `measure` (internal-counter façade — `#[cfg(feature = "measure")]`, compiled only for the sibling `bench/` package; every instrumented site is feature-gated so the default build is unaffected) |
 
 `tests/module_layering.rs` enforces the rule: it scans `src/` for
 `crate::<module>` and `mcp_writ::<module>` references (including grouped and

@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tokio::task::JoinHandle;
 
@@ -35,6 +35,15 @@ pub struct ReportTarget {
     /// unreadable to the host consumer it exists for. When set, the
     /// finished file is relaxed to 0644.
     pub cross_uid_channel: bool,
+    /// Per-launch key for the in-guest report channel. Host-native
+    /// reports are unsigned operator artifacts and leave this `None`;
+    /// a guest report rewrite must re-sign the finalized object or the
+    /// host-side transport check would read it as a replacement.
+    pub guest_report_key: Option<crate::guest_report::GuestReportKey>,
+    /// Live guest audit sink copied into the report channel after the
+    /// audit lifecycle closes and before the final report is published.
+    /// Host-native reports leave this `None`.
+    pub audit_snapshot_source: Option<PathBuf>,
     /// The Auditor's session call tally, when the launch had one —
     /// `finalize_report` computes the report's correction candidates
     /// from it together with `declared_tools`.
@@ -58,21 +67,42 @@ impl ReportTarget {
     pub fn finish(mut self, outcome: LaunchOutcome, code: i32) -> i32 {
         let status = outcome.status;
         self.report.result = Some(outcome);
-        let written = self.report.write_to(&self.path).and_then(|()| {
-            if self.cross_uid_channel {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o644))
-                }
-                #[cfg(not(unix))]
-                {
+        if let Some(source) = &self.audit_snapshot_source {
+            let report_dir = self
+                .path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            if let Err(e) = crate::guest_report::publish_guest_audit_snapshot(source, report_dir) {
+                eprintln!(
+                    "Error: failed to publish guest audit snapshot from '{}': {e}",
+                    source.display()
+                );
+            }
+        }
+        let unsigned = self.report.to_json();
+        let json = match self.guest_report_key {
+            Some(key) => crate::guest_report::sign_guest_report_json(&unsigned, &key)
+                .map_err(std::io::Error::other),
+            None => Ok(unsigned),
+        };
+        let written = json
+            .and_then(|json| crate::fspriv::write_file_atomic(&self.path, json.as_bytes()))
+            .and_then(|()| {
+                if self.cross_uid_channel {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o644))
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        Ok(())
+                    }
+                } else {
                     Ok(())
                 }
-            } else {
-                Ok(())
-            }
-        });
+            });
         match written {
             Ok(()) => {
                 eprintln!(
@@ -1155,6 +1185,7 @@ async fn signal_forward_exit(
     report: Option<ReportTarget>,
 ) -> i32 {
     let (status, natural) = forward_signal_with_grace(&mut child, sig, sig_name).await;
+    child.quiesce_namespaced_proxy().await;
     // A grace-expired SIGKILL reports the signal's policy code —
     // never the observed 137 the kill itself produced.
     let code = match (status, natural) {
@@ -1254,6 +1285,125 @@ async fn forward_signal_with_grace(
 
 #[cfg(test)]
 mod tests {
+    /// A guest report is rewritten at session end. The rewrite must
+    /// authenticate the finalized object again; publishing the unsigned
+    /// `LaunchReport::write_to` serialization would read as a replaced
+    /// report to the host-side transport check. The finalized audit
+    /// snapshot is published before that report.
+    #[test]
+    fn finish_resigns_report_and_publishes_audit_snapshot() {
+        use crate::enforcement::{
+            EnforcementPlan, GuestRunnerIdentity, LAUNCH_REPORT_SCHEMA_VERSION, LaunchOutcome,
+            LaunchReport,
+        };
+        use crate::execution::ExecutionTarget;
+
+        let launch_id = uuid::Uuid::now_v7();
+        let key = [7u8; crate::guest_report::REPORT_KEY_LEN];
+        let identity = GuestRunnerIdentity {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            capabilities: vec![
+                crate::guest_report::GUEST_REPORT_CAP.to_string(),
+                crate::guest_report::GUEST_REPORT_AUTH_CAP.to_string(),
+            ],
+            sha256: "a".repeat(64),
+        };
+        let report = LaunchReport {
+            schema_version: LAUNCH_REPORT_SCHEMA_VERSION,
+            launch_id,
+            created_at: crate::audit_log::now_iso8601_millis(),
+            target: ExecutionTarget::native(),
+            policy: None,
+            dry_run: false,
+            allow_replaceable_paths: false,
+            plan: EnforcementPlan {
+                controls: Vec::new(),
+                grants: Vec::new(),
+                tools: Vec::new(),
+                limitations: Vec::new(),
+                egress_layers: None,
+                mechanism: None,
+            },
+            observations: Vec::new(),
+            result: None,
+            code_identity: None,
+            guest_runner: Some(identity.clone()),
+            guest: None,
+            isolation: None,
+            correction_candidates: None,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let audit_dir = dir.path().join("logs");
+        std::fs::create_dir(&audit_dir).unwrap();
+        let audit_source = audit_dir.join("audit.jsonl");
+        std::fs::write(&audit_source, b"audit-record\n").unwrap();
+        let path = dir.path().join("report.json");
+        let target = super::ReportTarget {
+            report,
+            path: path.clone(),
+            cross_uid_channel: true,
+            guest_report_key: Some(key),
+            audit_snapshot_source: Some(audit_source),
+            call_tally: None,
+            declared_tools: Vec::new(),
+        };
+        let code = target.finish(
+            LaunchOutcome {
+                status: "exited",
+                detail: None,
+                exit_code: Some(0),
+            },
+            0,
+        );
+        assert_eq!(code, 0);
+        let text = std::fs::read_to_string(&path).unwrap();
+        crate::guest_report::validate_signed_guest_report_text(&text, launch_id, &identity, &key)
+            .expect("the finalized guest report must authenticate");
+        assert!(text.contains("\"status\":\"exited\""));
+        let snapshot = crate::guest_report::guest_audit_snapshot_path(dir.path());
+        assert_eq!(std::fs::read(&snapshot).unwrap(), b"audit-record\n");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn signal_forward_exit_quiesces_the_namespaced_proxy() {
+        let warden = crate::warden::Warden::new(crate::policy::Policy::default());
+        let mut child = warden
+            .spawn_unsandboxed_async(&["/bin/sh".into(), "-c".into(), "exec sleep 30".into()])
+            .unwrap();
+        let proxy = tokio::spawn(std::future::pending::<()>());
+        tokio::task::yield_now().await;
+        let proxy_state = proxy.abort_handle();
+        child.namespaced = Some(Box::new(crate::warden::NamespacedRuntime {
+            proxy,
+            tun: std::fs::File::open("/dev/null").unwrap(),
+            proxy_lost: Default::default(),
+            proxy_finished: false,
+        }));
+        let mut relay = tokio::spawn(async {
+            std::future::pending::<Result<(), crate::error::AuditorError>>().await
+        });
+        let session = super::ShutdownSession {
+            audit: crate::runtime::lifecycle::SessionAuditContext::pre_policy(
+                uuid::Uuid::now_v7(),
+                "test",
+            ),
+            keeps: Default::default(),
+        };
+        let code = super::signal_forward_exit(
+            child,
+            &mut relay,
+            libc::SIGTERM,
+            "SIGTERM",
+            crate::audit_log::AuditLogger::to_tracing(),
+            session,
+            None,
+        )
+        .await;
+        assert_eq!(code, 128 + libc::SIGTERM);
+        assert!(proxy_state.is_finished());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn expired_settle_recovers_the_exited_leaders_status() {

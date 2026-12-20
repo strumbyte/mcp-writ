@@ -1,12 +1,13 @@
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use mcp_writ::audit_log;
 use mcp_writ::container::guest_layout::{self, GuestLayout};
-use mcp_writ::container::guest_report;
 use mcp_writ::enforcement::{
     EnforcementPlan, GuestRunnerIdentity, LAUNCH_REPORT_SCHEMA_VERSION, LaunchOutcome, LaunchReport,
 };
 use mcp_writ::execution::ExecutionTarget;
+use mcp_writ::guest_report;
 use mcp_writ::policy::loader::load_policy_for_target;
 use mcp_writ::runtime::lifecycle::{self, SessionAuditContext};
 use mcp_writ::verifier::fail_on::{FailOn, NONE_STARTUP_WARNING};
@@ -26,9 +27,9 @@ fn default_policy_path() -> String {
     guest_layout::policy_file(GUEST)
 }
 
-/// Capability marker scanned for by `wrap-image`/`containerize` on the
-/// build host — the image records it so `run-image` can tell this
-/// runner from a pre-report-channel one without executing it.
+/// Capability marker scanned from host-authenticated runner bytes by
+/// `wrap-image`/`containerize` and again by `run-image` before mounting
+/// them — never from the image's copy of the metadata env.
 /// `#[used]` alone does not retain the string on every toolchain
 /// (MSVC-linked builds garbage-collect it), so `runner_identity()`
 /// additionally passes it through `black_box` — a real use the
@@ -70,13 +71,50 @@ fn probe_landlock_abi() -> i32 {
     0
 }
 
+static RUNNER_SHA256: OnceLock<String> = OnceLock::new();
+
+/// Hash the runner image that is executing. On Linux the procfs magic
+/// link names the executable inode even if its path was replaced after
+/// exec; elsewhere `current_exe` is the portable fallback — the only
+/// user-mode reference to the executing image those platforms offer.
+/// The fallback is sound for the security measurement it serves here:
+///
+/// - The invoker is the launch contract's trusted party (the container
+///   entrypoint or the VM startup/logon command), so the
+///   invoker-controlled argv[0]/`$PATH` resolution std warns about
+///   carries no attacker input — and on Windows `current_exe` is the
+///   kernel-reported image path, not an invoker-influenced lookup at
+///   all.
+/// - Windows locks the executing image for the process lifetime: the
+///   file cannot be overwritten, deleted, or renamed while it runs, so
+///   re-reading its path yields the executing bytes.
+/// - The digest is measured in the first statements of `main`, before
+///   the workload exists. What the measurement exists to catch —
+///   delivery-channel substitution such as a tampered share-to-NTFS
+///   staging copy — happens before exec, and no attacker-controlled
+///   code runs in the fresh guest during the measurement window.
+fn executing_runner_sha256() -> Result<String, String> {
+    #[cfg(target_os = "linux")]
+    let path = PathBuf::from("/proc/self/exe");
+    #[cfg(not(target_os = "linux"))]
+    let path = std::env::current_exe() // nosemgrep: rust.lang.security.current-exe.current-exe
+        .map_err(|e| format!("cannot resolve the executing runner path: {e}"))?;
+    let bytes = std::fs::read(&path).map_err(|e| {
+        format!(
+            "cannot read the executing runner image '{}': {e}",
+            path.display()
+        )
+    })?;
+    Ok(mcp_writ::container::common::sha256_hex(&bytes))
+}
+
 fn runner_identity() -> GuestRunnerIdentity {
     // The marker bytes and this identity are the same capability claim.
     // `black_box` is the load-bearing reference: without it the literal
     // is dead-stripped (observed on MSVC builds) and host-side
     // capability scans would misread this runner as a legacy one.
     std::hint::black_box(RUNNER_CAPS_MARKER);
-    guest_report::this_runner_identity()
+    guest_report::this_runner_identity(RUNNER_SHA256.get().map_or("", String::as_str))
 }
 
 /// The file `run-image` reads back through the dedicated report mount.
@@ -84,21 +122,81 @@ fn guest_report_path(report_dir: &Path) -> PathBuf {
     report_dir.join(guest_report::GUEST_REPORT_FILENAME)
 }
 
+/// Read and remove the one-shot report key file. Production launches use
+/// this file because the initial process environment remains visible as
+/// `/proc/<pid>/environ` on Linux even after the live environment is
+/// scrubbed. Removal is part of authentication: if the key cannot be
+/// deleted before the workload exists, the launch must fail closed.
+fn consume_report_key_file(
+    report_dir: Option<&Path>,
+) -> Result<Option<guest_report::GuestReportKey>, String> {
+    let Some(dir) = report_dir else {
+        return Ok(None);
+    };
+    let path = guest_report::report_key_path(dir);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "cannot read guest report key file '{}': {e}",
+                path.display()
+            ));
+        }
+    };
+    if let Err(e) = std::fs::remove_file(&path) {
+        return Err(format!(
+            "cannot consume guest report key file '{}': {e}",
+            path.display()
+        ));
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|e| {
+        format!(
+            "guest report key file '{}' is not UTF-8: {e}",
+            path.display()
+        )
+    })?;
+    let key = guest_report::parse_report_key_hex(text.trim()).ok_or_else(|| {
+        format!(
+            "guest report key file '{}' does not contain a valid key",
+            path.display()
+        )
+    })?;
+    Ok(Some(key))
+}
+
 /// Write `report` to the guest report channel; failures go to stderr —
 /// the missing file is itself the failure signal on the host side.
 // The second `and_then` can fail from `set_permissions` on unix and is
 // a constant `Ok` elsewhere — the lint only sees the local cfg.
 #[cfg_attr(not(unix), allow(clippy::bind_instead_of_map))]
-fn write_guest_report(report_dir: Option<&Path>, report: &LaunchReport) {
+fn write_guest_report(
+    report_dir: Option<&Path>,
+    report_key: Option<&guest_report::GuestReportKey>,
+    report: &LaunchReport,
+) {
     let Some(dir) = report_dir else {
+        return;
+    };
+    let Some(key) = report_key else {
+        eprintln!("mcp-secure-runner: refusing to write an unauthenticated guest launch report");
         return;
     };
     let path = guest_report_path(dir);
     // The host can read the startup report while the runner is still live.
     // Publish the complete JSON with a rename, never an empty/partial file.
+    // The MAC is embedded in the same object, so the authenticated content
+    // and its authentication tag update in the same atomic rename.
+    let unsigned = report.to_json();
+    let signed = match guest_report::sign_guest_report_json(&unsigned, key) {
+        Ok(signed) => signed,
+        Err(e) => {
+            eprintln!("mcp-secure-runner: failed to sign guest launch report: {e}");
+            return;
+        }
+    };
     let pending = dir.join("report.pending.json");
-    let written = report
-        .write_to(&pending)
+    let written = mcp_writ::fspriv::write_file_atomic(&pending, signed.as_bytes())
         .and_then(|()| std::fs::rename(&pending, &path));
     let written = written.and_then(|()| {
         // `write_to` pins mode 0600 for host-side reports, where writer
@@ -124,10 +222,45 @@ fn write_guest_report(report_dir: Option<&Path>, report: &LaunchReport) {
     }
 }
 
+/// Copy the just-closed audit stream into the private report channel.
+/// The live sink remains owner-only; the snapshot is the cross-uid
+/// artifact the host validates.
+fn publish_audit_snapshot(report_dir: Option<&Path>, audit_dir: &Path) {
+    let Some(dir) = report_dir else {
+        return;
+    };
+    let audit_path = audit_dir.join("audit.jsonl");
+    if let Err(e) = guest_report::publish_guest_audit_snapshot(&audit_path, dir) {
+        eprintln!(
+            "mcp-secure-runner: failed to publish guest audit snapshot '{}': {e}",
+            audit_path.display()
+        );
+    }
+}
+
+/// Close a prelaunch audit bracket, then hand its completed stream to
+/// the host through the report channel.
+async fn prelaunch_abort_with_snapshot(
+    audit_log: Option<&Path>,
+    session_audit: &SessionAuditContext,
+    policy_stage: Option<&'static str>,
+    detail: &str,
+    report_dir: Option<&Path>,
+    audit_dir: &Path,
+) {
+    lifecycle::prelaunch_abort(audit_log, session_audit, policy_stage, detail).await;
+    publish_audit_snapshot(report_dir, audit_dir);
+}
+
 /// A minimal failure report for exits that happen before a launch plan
 /// could be built — distinguishes "runner ran and failed early" from
 /// "runner never produced a report" on the host side.
-fn write_early_failure_report(report_dir: Option<&Path>, launch_id: uuid::Uuid, detail: String) {
+fn write_early_failure_report(
+    report_dir: Option<&Path>,
+    report_key: Option<&guest_report::GuestReportKey>,
+    launch_id: uuid::Uuid,
+    detail: String,
+) {
     let Some(_dir) = report_dir else {
         return;
     };
@@ -165,7 +298,7 @@ fn write_early_failure_report(report_dir: Option<&Path>, launch_id: uuid::Uuid, 
         isolation: None,
         correction_candidates: None,
     };
-    write_guest_report(report_dir, &report);
+    write_guest_report(report_dir, report_key, &report);
 }
 
 #[tokio::main]
@@ -191,6 +324,36 @@ async fn main() {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
+    let report_key = match consume_report_key_file(report_dir.as_deref()) {
+        Ok(key) => key,
+        Err(e) => {
+            eprintln!("mcp-secure-runner: {e}");
+            std::process::exit(1);
+        }
+    };
+    let runner_sha256 = executing_runner_sha256();
+    if let Ok(digest) = &runner_sha256 {
+        let _ = RUNNER_SHA256.set(digest.clone());
+    }
+    if report_dir.is_some()
+        && let Err(e) = &runner_sha256
+    {
+        eprintln!(
+            "mcp-secure-runner: guest report channel requires hashing the executing runner: {e}"
+        );
+        std::process::exit(1);
+    }
+    if report_dir.is_some() && report_key.is_none() {
+        // A report without the per-launch key cannot satisfy the host's
+        // transport check. There is no authenticated way to report this
+        // failure through that same channel, so fail closed here; the
+        // host reads the absent report as a failed channel.
+        eprintln!(
+            "mcp-secure-runner: guest report channel requires a consumable {} file",
+            guest_report::REPORT_KEY_FILENAME
+        );
+        std::process::exit(1);
+    }
     let host_server = std::env::var("MCP_WRIT_SERVER")
         .ok()
         .map(|s| s.trim().to_string())
@@ -230,6 +393,7 @@ async fn main() {
     if let Some(dir) = &report_dir {
         mcp_writ::fspriv::permit_replaceable_path(&dir.join("report.pending.json"));
         mcp_writ::fspriv::permit_replaceable_path(&guest_report_path(dir));
+        mcp_writ::fspriv::permit_replaceable_path(&guest_report::guest_audit_snapshot_path(dir));
     }
     // The launcher declares every host-mounted share root through
     // `MCP_WRIT_SHARE_ROOTS` (`;`-separated guest paths — `;` because
@@ -287,6 +451,7 @@ async fn main() {
         std::env::remove_var(mcp_writ::policy::authority::POLICY_APPROVAL_SHA256_ENV);
         std::env::remove_var("MCP_WRIT_MAX_FRAME_BYTES");
         std::env::remove_var(guest_report::REPORT_OUT_ENV);
+        std::env::remove_var(guest_report::REPORT_KEY_ENV);
         std::env::remove_var(GUEST.policy_path_env);
         std::env::remove_var(GUEST.audit_dir_env);
         std::env::remove_var(GUEST.temp_dir_env);
@@ -352,12 +517,19 @@ async fn main() {
         Err(e) => {
             let detail = format!("failed to load policy: {e}");
             eprintln!("mcp-secure-runner: {detail}");
-            write_early_failure_report(report_dir.as_deref(), launch_id, detail.clone());
-            lifecycle::prelaunch_abort(
+            write_early_failure_report(
+                report_dir.as_deref(),
+                report_key.as_ref(),
+                launch_id,
+                detail.clone(),
+            );
+            prelaunch_abort_with_snapshot(
                 prelaunch_audit_log.as_deref(),
                 &session_audit,
                 Some("load"),
                 &detail,
+                report_dir.as_deref(),
+                &audit_dir,
             )
             .await;
             std::process::exit(1);
@@ -371,12 +543,19 @@ async fn main() {
     if let Err(e) = mcp_writ::policy::loader::require_trusted_policy_sources(&policy) {
         let detail = format!("refusing launch: {e}");
         eprintln!("mcp-secure-runner: {detail}");
-        write_early_failure_report(report_dir.as_deref(), launch_id, detail.clone());
-        lifecycle::prelaunch_abort(
+        write_early_failure_report(
+            report_dir.as_deref(),
+            report_key.as_ref(),
+            launch_id,
+            detail.clone(),
+        );
+        prelaunch_abort_with_snapshot(
             prelaunch_audit_log.as_deref(),
             &session_audit,
             Some("load"),
             &detail,
+            report_dir.as_deref(),
+            &audit_dir,
         )
         .await;
         std::process::exit(1);
@@ -393,12 +572,19 @@ async fn main() {
         Err(e) => {
             let detail = e.to_string();
             eprintln!("mcp-secure-runner: {e}");
-            write_early_failure_report(report_dir.as_deref(), launch_id, detail.clone());
-            lifecycle::prelaunch_abort(
+            write_early_failure_report(
+                report_dir.as_deref(),
+                report_key.as_ref(),
+                launch_id,
+                detail.clone(),
+            );
+            prelaunch_abort_with_snapshot(
                 prelaunch_audit_log.as_deref(),
                 &session_audit,
                 None,
                 &detail,
+                report_dir.as_deref(),
+                &audit_dir,
             )
             .await;
             std::process::exit(1);
@@ -418,12 +604,19 @@ async fn main() {
                     "invalid MCP_WRIT_MAX_FRAME_BYTES '{v}' (positive byte count required)"
                 );
                 eprintln!("mcp-secure-runner: {detail}");
-                write_early_failure_report(report_dir.as_deref(), launch_id, detail.clone());
-                lifecycle::prelaunch_abort(
+                write_early_failure_report(
+                    report_dir.as_deref(),
+                    report_key.as_ref(),
+                    launch_id,
+                    detail.clone(),
+                );
+                prelaunch_abort_with_snapshot(
                     prelaunch_audit_log.as_deref(),
                     &session_audit,
                     None,
                     &detail,
+                    report_dir.as_deref(),
+                    &audit_dir,
                 )
                 .await;
                 std::process::exit(1);
@@ -437,12 +630,19 @@ async fn main() {
         Err(e) => {
             let detail = format!("failed to bind policy to server: {e}");
             eprintln!("mcp-secure-runner: {detail}");
-            write_early_failure_report(report_dir.as_deref(), launch_id, detail.clone());
-            lifecycle::prelaunch_abort(
+            write_early_failure_report(
+                report_dir.as_deref(),
+                report_key.as_ref(),
+                launch_id,
+                detail.clone(),
+            );
+            prelaunch_abort_with_snapshot(
                 prelaunch_audit_log.as_deref(),
                 &session_audit,
                 Some("bind"),
                 &detail,
+                report_dir.as_deref(),
+                &audit_dir,
             )
             .await;
             std::process::exit(1);
@@ -453,12 +653,19 @@ async fn main() {
     {
         let detail = format!("refusing guest filesystem grants: {e}");
         eprintln!("mcp-secure-runner: {detail}");
-        write_early_failure_report(report_dir.as_deref(), launch_id, detail.clone());
-        lifecycle::prelaunch_abort(
+        write_early_failure_report(
+            report_dir.as_deref(),
+            report_key.as_ref(),
+            launch_id,
+            detail.clone(),
+        );
+        prelaunch_abort_with_snapshot(
             prelaunch_audit_log.as_deref(),
             &session_audit,
             Some("bind"),
             &detail,
+            report_dir.as_deref(),
+            &audit_dir,
         )
         .await;
         std::process::exit(1);
@@ -487,12 +694,19 @@ async fn main() {
         Err(e) => {
             let detail = e.to_string();
             eprintln!("mcp-secure-runner: {e}");
-            write_early_failure_report(report_dir.as_deref(), launch_id, detail.clone());
-            lifecycle::prelaunch_abort(
+            write_early_failure_report(
+                report_dir.as_deref(),
+                report_key.as_ref(),
+                launch_id,
+                detail.clone(),
+            );
+            prelaunch_abort_with_snapshot(
                 prelaunch_audit_log.as_deref(),
                 &session_audit,
                 None,
                 &detail,
+                report_dir.as_deref(),
+                &audit_dir,
             )
             .await;
             std::process::exit(1);
@@ -503,12 +717,19 @@ async fn main() {
         Err(e) => {
             let detail = e.to_string();
             eprintln!("mcp-secure-runner: {e}");
-            write_early_failure_report(report_dir.as_deref(), launch_id, detail.clone());
-            lifecycle::prelaunch_abort(
+            write_early_failure_report(
+                report_dir.as_deref(),
+                report_key.as_ref(),
+                launch_id,
+                detail.clone(),
+            );
+            prelaunch_abort_with_snapshot(
                 prelaunch_audit_log.as_deref(),
                 &session_audit,
                 None,
                 &detail,
+                report_dir.as_deref(),
+                &audit_dir,
             )
             .await;
             std::process::exit(1);
@@ -519,12 +740,19 @@ async fn main() {
         let detail =
             "no command to run (MCP_ORIG_ENTRYPOINT and MCP_ORIG_CMD are both empty)".to_string();
         eprintln!("mcp-secure-runner: {detail}");
-        write_early_failure_report(report_dir.as_deref(), launch_id, detail.clone());
-        lifecycle::prelaunch_abort(
+        write_early_failure_report(
+            report_dir.as_deref(),
+            report_key.as_ref(),
+            launch_id,
+            detail.clone(),
+        );
+        prelaunch_abort_with_snapshot(
             prelaunch_audit_log.as_deref(),
             &session_audit,
             None,
             &detail,
+            report_dir.as_deref(),
+            &audit_dir,
         )
         .await;
         std::process::exit(1);
@@ -549,6 +777,33 @@ async fn main() {
     // /var/log/mcp-secure on Linux, C:/var/log/mcp-secure on Windows —
     // overridable by the launch's channel var; stderr tracing otherwise)
     let audit_log_dir = audit_dir;
+    // The report mount is writable for the runner, not for the workload.
+    // A grant covering it would let the workload replace the launch's own
+    // evidence directly; refuse before that workload exists.
+    if let Some(dir) = &report_dir
+        && let Some(conflict) =
+            guest_report::guest_report_write_conflict(policy.write_grant_spellings(), dir)
+    {
+        let detail =
+            format!("guest report channel conflicts with workload write grants: {conflict}");
+        eprintln!("mcp-secure-runner: {detail}");
+        write_early_failure_report(
+            report_dir.as_deref(),
+            report_key.as_ref(),
+            launch_id,
+            detail.clone(),
+        );
+        prelaunch_abort_with_snapshot(
+            prelaunch_audit_log.as_deref(),
+            &session_audit,
+            None,
+            &detail,
+            report_dir.as_deref(),
+            &audit_log_dir,
+        )
+        .await;
+        std::process::exit(1);
+    }
     // A workload whose write grants cover the audit sink can rewrite or
     // erase its own evidence — refuse before the file opens, whatever
     // logging.fail_closed says (the launch contract itself is broken).
@@ -559,8 +814,21 @@ async fn main() {
         {
             let detail = format!("audit log sink conflicts with workload write grants: {conflict}");
             eprintln!("mcp-secure-runner: {detail}");
-            write_early_failure_report(report_dir.as_deref(), launch_id, detail.clone());
-            lifecycle::prelaunch_abort(None, &session_audit, None, &detail).await;
+            write_early_failure_report(
+                report_dir.as_deref(),
+                report_key.as_ref(),
+                launch_id,
+                detail.clone(),
+            );
+            prelaunch_abort_with_snapshot(
+                prelaunch_audit_log.as_deref(),
+                &session_audit,
+                None,
+                &detail,
+                report_dir.as_deref(),
+                &audit_log_dir,
+            )
+            .await;
             std::process::exit(1);
         }
     }
@@ -578,7 +846,12 @@ async fn main() {
                 eprintln!("mcp-secure-runner: failed to open audit log: {e}");
                 if policy.logging.fail_closed {
                     let detail = format!("failed to open audit log: {e}");
-                    write_early_failure_report(report_dir.as_deref(), launch_id, detail.clone());
+                    write_early_failure_report(
+                        report_dir.as_deref(),
+                        report_key.as_ref(),
+                        launch_id,
+                        detail.clone(),
+                    );
                     // `log_file` just failed to open and the failure was
                     // already reported — the abort bracket goes to the
                     // tracing sink rather than re-opening the same path.
@@ -594,7 +867,12 @@ async fn main() {
             audit_log_dir.display()
         );
         eprintln!("mcp-secure-runner: {detail}");
-        write_early_failure_report(report_dir.as_deref(), launch_id, detail.clone());
+        write_early_failure_report(
+            report_dir.as_deref(),
+            report_key.as_ref(),
+            launch_id,
+            detail.clone(),
+        );
         lifecycle::prelaunch_abort(None, &session_audit, None, &detail).await;
         std::process::exit(1);
     } else {
@@ -665,10 +943,14 @@ async fn main() {
             // dedicated channel, never through the MCP stdout relay.
             report.guest_runner = Some(runner_identity());
             eprintln!("mcp-secure-runner: launch report: {}", report.to_json());
-            write_guest_report(report_dir.as_deref(), &report);
+            write_guest_report(report_dir.as_deref(), report_key.as_ref(), &report);
             // The launch already emitted `server.error`; close the guard
-            // bracket with the same failed outcome the report carries.
-            lifecycle::launch_failed_exit(&audit_logger, &session_audit, &report).await;
+            // bracket with the same failed outcome the report carries,
+            // then hand the completed audit stream to the host before
+            // exiting.
+            lifecycle::launch_failed_shutdown(&audit_logger, &session_audit, &report).await;
+            publish_audit_snapshot(report_dir.as_deref(), &audit_log_dir);
+            std::process::exit(1);
         }
     };
 
@@ -676,11 +958,13 @@ async fn main() {
     // signals, auditor failure) by the session shutdown handler.
     let mut report = launched.report;
     report.guest_runner = Some(runner_identity());
-    write_guest_report(report_dir.as_deref(), &report);
+    write_guest_report(report_dir.as_deref(), report_key.as_ref(), &report);
     let report_target = report_dir.map(|dir| mcp_writ::runtime::wait::ReportTarget {
         report,
         path: guest_report_path(&dir),
         cross_uid_channel: true,
+        guest_report_key: report_key,
+        audit_snapshot_source: Some(audit_log_dir.join("audit.jsonl")),
         call_tally: Some(launched.call_tally.clone()),
         declared_tools: launched.declared_tools.clone(),
     });

@@ -215,7 +215,7 @@ graph TD
         GUARD2 -->|"docker run -i"| RUNNER
     end
     POLICY[("policy.kdl<br/>(host)")] -.->|"-v :ro mount"| RUNNER
-    LOGS[("log-dir<br/>(host)")] -.->|"-v mount"| RUNNER
+    LOGS[("log-dir or audit evidence<br/>(host)")] -.->|"-v mount"| RUNNER
 
     style RUNNER fill:#e8f5e9
     style AUDIT2 fill:#fce4ec
@@ -226,7 +226,7 @@ graph TD
 - Host-side `mcp-writ` handles container lifecycle and I/O relay only
 - Inside the container, `mcp-secure-runner` (PID 1) applies all security layers
 - Policy file is mounted read-only from the host — the container cannot modify it
-- Log directory is optionally mounted for audit trail persistence
+- `--log-dir` is optionally mounted for audit trail persistence; `run-image --report` mounts launch-private audit evidence when it is absent
 
 ### Multi-Server Environment
 
@@ -729,8 +729,9 @@ options without launching a VM. Install the matching Windows runner and
 contract under the runner section).
 
 This path requires the ID-based Store `wsb` CLI, guest logon and no existing
-Sandbox. It keeps the guest Warden/Auditor, records audit and guest reports,
-and stops only its reserved VM ID. The host and Default Switch TCP path are
+Sandbox. It keeps the guest Warden/Auditor, records audit and guest reports
+whose transport and mutual consistency are validated, and stops only its
+reserved VM ID. The host and Default Switch TCP path are
 trusted; transport credentials are plaintext. See [setup, fixed paths,
 limits and product acceptance](validation/windows-sandbox-product.md).
 
@@ -983,10 +984,10 @@ mcp-writ run-image [OPTIONS] <image>
 | `--isolation <kind>` | | `container` | Isolation method for the workload, selected separately from the engine: `container` is the default OCI container on the resolved engine. `kata` runs the workload in a dedicated Kata Containers VM via `docker run --runtime kata` — a Linux host with the `kata` runtime registered with dockerd and `/dev/kvm` + `/dev/vhost-vsock` present (see [Kata validation](validation/kata.md)); only the docker engine serves it, and a missing prerequisite refuses the launch. `apple-container` boots the workload in its own Virtualization.framework Linux VM via Apple's `container` tool — a macOS 26+ Apple Silicon host with `container system` running and a linux/arm64 image (see [Apple container validation](validation/apple-container.md)); other OSes/architectures refuse rather than run emulated, and `image build` stays an explicit `container build` step, not part of `run-image`. `hyperv` runs the workload in a dedicated Hyper-V utility VM via `docker run --isolation hyperv` — a Windows x86-64 host with a docker engine in Windows-containers mode (`OSType=windows`) and the Hyper-V stack installed (`vmcompute`/`hns` services), carrying a windows/amd64 image whose recorded OS build is not newer than the host's (see [Hyper-V validation](validation/windows-hyperv.md)); the daemon-applied isolation is re-read from `HostConfig.Isolation` before the workload is trusted, so a silent process-isolation substitute refuses and tears the unit down. `windows-sandbox` uses `run` with a command payload; it is refused by `run-image` (see [Windows Sandbox](validation/windows-sandbox-product.md)) |
 | `--policy <path>` | `-p` | `./policy.kdl` | Path to policy KDL file (mounted read-only at `/etc/mcp-secure/policy.kdl`) |
 | `--server <name>` | | *(single declared server)* | Select the server policy to mount |
-| `--runner-binary <path>` | | *(auto-detect)* | Host-side `mcp-secure-runner` mounted read-only over the image's runner path — the bytes guest enforcement executes. Default resolution: `MCP_SECURE_RUNNER_PATH`, then `runners/<dist-name>` next to the mcp-writ binary. When no host runner resolves, the image's embedded runner is used only if the image digest matched a policy `docker-manifest-hash` pin; otherwise the launch refuses rather than execute enforcement code the image supplied |
+| `--runner-binary <path>` | | *(auto-detect)* | Host-side `mcp-secure-runner` mounted read-only over the image's runner path — the bytes guest enforcement executes. Default resolution: `MCP_SECURE_RUNNER_PATH`, then `runners/<dist-name>` next to the mcp-writ binary. When no host-authenticated runner resolves, the launch refuses: image-contained runner bytes are never enforcement authority, and an image digest pin does not authenticate them as the enforcement component |
 | `--allow-mutable-tag` | | off | Allow a tag instead of requiring an immutable `@sha256:<digest>` reference |
-| `--log-dir <path>` | | *(none)* | Directory for container log files (mounted at `/var/log/mcp-secure`) |
-| `--report <path>` | | *(none)* | Write the launch report (plan + host observations + final result, same schema as `run --report`) to `<path>` as JSON. The destination is validated before any engine call; an unwritable path fails the run. Guest-side enforcement is never assumed on the host: when the runner carries the `guest-report-1` capability, the validated guest report is attached under `guest`. With `--report` requested, images whose runner lacks that capability are refused before launch |
+| `--log-dir <path>` | | *(none)* | Directory for persistent container log files (mounted at `/var/log/mcp-secure`). When `--report` is requested without `--log-dir`, a launch-private audit-evidence directory is mounted at the same guest path solely so the host can validate report consistency; it is removed with the launch staging tree |
+| `--report <path>` | | *(none)* | Write the launch report (plan + host observations + final result, same schema as `run --report`) to `<path>` as JSON. The destination is validated before any engine call; an unwritable path fails the run. Guest-side enforcement is never assumed on the host: when the host-authenticated runner carries both the `guest-report-1` and `guest-report-auth-1` capabilities, the authenticated guest report is cross-checked against the guest audit stream and attached under `guest`. With `--report` requested, a runner lacking either capability is refused before launch |
 | `--verbose` | `-v` | off | Enable verbose output |
 | `--max-frame-bytes <n>` | | `10485760` (10 MiB) | The guest Auditor's JSON-RPC frame cap, same meaning as `run --max-frame-bytes`. Carried to the runner via `MCP_WRIT_MAX_FRAME_BYTES`; an image-baked value is cleared at launch so only the host-selected bound applies |
 
@@ -1019,16 +1020,16 @@ isolation backend. Windows images require the Hyper-V backend and its host
 prerequisites. Windows Sandbox uses the separate command/payload path above.
 
 The entrypoint path is a *path contract*, not an identity: a digest pin
-authenticates which image runs, not whether the bytes at that path are a
-genuine `mcp-secure-runner`. By default `run-image` resolves a runner on the
+authenticates which workload image runs, not whether the bytes at that path
+are a genuine `mcp-secure-runner`. `run-image` must resolve a runner on the
 host (`--runner-binary`, `MCP_SECURE_RUNNER_PATH`, or the `runners/` drop next
-to the binary), mounts it read-only over the runner path, and reads the
-capability marker from the mounted bytes — so guest enforcement always
-executes code the host authenticated and the image's `MCP_WRIT_RUNNER_CAPS`
-env is never a basis for trust. The embedded runner runs only when the image
-digest matched a policy `docker-manifest-hash` pin — the policy's explicit
-authorization of the complete artifact. A launch that can satisfy neither
-refuses instead of executing image-supplied "enforcement".
+to the binary). It mounts that runner read-only over the runner path and reads
+the capability marker from the mounted bytes, so guest enforcement always
+executes code the host authenticated. The image's `MCP_WRIT_RUNNER_CAPS` env is
+informational build metadata only and is never a basis for trust. If no
+host-authenticated runner resolves, the launch refuses; an embedded runner is
+never a fallback, even when the image digest matches a policy
+`docker-manifest-hash` pin.
 
 An operator-selected override (`--runner-binary` or `MCP_SECURE_RUNNER_PATH`)
 carries no installation-path provenance — the path is caller-chosen by
@@ -1047,10 +1048,11 @@ provenance. The auto-resolved `runners/` drop next to the mcp-writ binary
 needs no pin: its provenance is the packaged installation itself, verified
 through the trusted-path walk.
 
-`--report` additionally requires a runner with the `guest-report-1` capability
-(scanned from the mounted host binary, or — for a digest-authorized image —
-recorded in the image's `MCP_WRIT_RUNNER_CAPS` env by `wrap-image` /
-`containerize` when they embed a capable runner).
+`--report` additionally requires a runner with both the `guest-report-1` and
+`guest-report-auth-1` capabilities, scanned only from the mounted
+host-authenticated binary. `wrap-image` and `containerize` still record the
+embedded runner's marker in the image's `MCP_WRIT_RUNNER_CAPS` env as
+informational metadata; that env does not satisfy the requirement.
 
 **Exit code:** the workload's own. An `exited` outcome propagates the
 container's exit status — a nonzero workload exit is reported as that code,
@@ -1066,7 +1068,8 @@ error, a failed `--report` write — exit `1`. The report's
 |-----------|---------------|------|
 | `--policy` value | `/etc/mcp-secure/policy.kdl` | Read-only (`:ro`) |
 | `--runner-binary` value (or auto-detected runner) | runner path (`/usr/local/bin/mcp-secure-runner`, `C:/mcp-secure/` dir on Windows) | Read-only (`:ro`) |
-| `--log-dir` value | `/var/log/mcp-secure` | Read-write |
+| `--log-dir` value, when supplied | `/var/log/mcp-secure` | Read-write (persistent audit log) |
+| launch-private temp dir (only with `--report` when `--log-dir` is absent) | `/var/log/mcp-secure` | Read-write (guest audit evidence channel) |
 | private temp dir (only with `--report` on a capable runner) | `/run/mcp-secure/report` | Read-write (guest report channel) |
 
 ---
@@ -1123,6 +1126,7 @@ mcp-writ plan --image <ref> [OPTIONS]
 | `--linux-mechanism <kind>` | | `auto` | Native command-mode plans only: `auto`/`namespaced`/`native` — the plan runs the same selection and capability probe a launch would and reports the outcome in `plan.mechanism` (`requested`, `selected`, `reason`, `missing`, `violations`, `probe`); a route that cannot satisfy the policy comes back `blocked`. `missing` names the probe stage ids that failed — e.g. `proc_mount` on a host whose masked `/proc` (container, nested userns) blocks the remount the namespaced route performs at startup; `workload_masked:<root>` tokens (`workload_masked:/run`, `workload_masked:/tmp`) are not probe stages — they name a tree init covers that a workload path resolves under |
 | `--dns-upstream <ip>` | | *(first dialable nameserver in `/etc/resolv.conf`)* | Native command-mode plans only: the upstream the namespaced route's embedded DNS gate would forward to — recorded in `plan.mechanism.dns_upstream` |
 | `--allow-mutable-tag` | | off | Image mode: accept a tag instead of requiring `@sha256:<digest>` |
+| `--runner-binary <path>` | | *(auto-detect)* | Image mode: host-side `mcp-secure-runner` to evaluate for the planned launch. Uses the same resolution and authentication rules as `run-image`; image-contained runner bytes never satisfy it |
 | `--report <path>` | | *(stdout)* | Write the JSON result to `<path>` instead of stdout |
 
 **Results and exit codes:**
@@ -1183,12 +1187,18 @@ requirements, and hash-pin coverage as
 image inspection with no engine) come back `skipped`, never silently `pass`.
 Image mode additionally diagnoses engine locality (a remote `DOCKER_HOST` /
 `CONTAINER_HOST` endpoint cannot be reached by host bind mounts — `warn`),
-image OS (non-Linux is `fail` — the same contract `run-image` refuses on),
-and runner capability (without `guest-report-1` in `MCP_WRIT_RUNNER_CAPS`,
-`--report` is unusable — `warn`). The audit-log check is `warn`, not `fail`: `logging.fail_closed` (the
-policy default) makes `run` require `--audit-log <path>` and `run-image`
-require `--log-dir <dir>` — run-time flags `plan` cannot verify, so it
-reports them as warnings with remediation rather than blocking `ready`.
+image OS, host-runner resolution (`runner.host` — a missing or invalid
+host-authenticated runner is `fail`; image-contained bytes never satisfy it),
+and host-scanned runner capability (`runner.caps` — without both
+`guest-report-1` and `guest-report-auth-1`, `--report` is unusable and the
+check is `warn`). The image's `MCP_WRIT_RUNNER_CAPS` env is diagnostic
+metadata only and is not consumed as runner authority. The audit-log check is
+`warn`, not `fail`: `logging.fail_closed` (the policy default) makes `run`
+require `--audit-log <path>`. For `run-image`, `--report` automatically
+carries a launch-private audit evidence mount; a run without `--report` still
+requires `--log-dir <dir>` for a guest file sink. These are run-time flags
+`plan` cannot verify, so it reports them as warnings with remediation rather
+than blocking `ready`.
 
 Every `plan` report also names the diagnosed host: `host.os` records
 os/arch everywhere, and on Windows adds edition, display version, and
@@ -1281,19 +1291,50 @@ load/bind, the `fail_closed` `--audit-log` requirement — records a minimal
 `failed` report (empty plan, the stage named in `result.detail`) instead
 of leaving the pre-truncated file empty. On `run-image` the report covers
 the host side (container launch plan and host observations). When the
-runner supports `guest-report-1`, the guest's own LaunchReport — written
-by `mcp-secure-runner` to the dedicated `/run/mcp-secure/report` area
-(pointed to by `MCP_WRIT_REPORT_OUT`) — is validated and attached under
-`guest`: launch-id match, runner version, format, and size are checked,
-and a missing or mismatched report becomes `guest.state: "missing"` /
-`"invalid"` rather than a success. The runner version and capabilities
-read from the image's `MCP_WRIT_RUNNER_CAPS` are recorded at
-`guest.runner` (the image-recorded identity); the guest's own
-self-declaration lives inside the attached report at
-`guest.report.guest_runner`. The top-level `guest_runner` is always
-`null` in a host report — it is the guest writer's declaration slot, do
-not confuse the two. Guest-derived information is never promoted to
-host-independent proof — it does not enter `observations`. Guest audit events carry the host `launch_id` via
+host-authenticated runner supports `guest-report-1` and
+`guest-report-auth-1`, the guest's own LaunchReport — written by
+`mcp-secure-runner` to the dedicated `/run/mcp-secure/report` area (pointed
+to by `MCP_WRIT_REPORT_OUT`) — is validated and attached under `guest`.
+Transport validation covers format and size, launch-id match, exact runner
+version and capability-set equality, and SHA-256 equality against the
+host-mounted runner bytes. The runner must also append a final
+`integrity` object carrying HMAC-SHA256 over the exact preceding report
+bytes. The key is minted per launch on the host, staged only as a one-shot
+`report.key` file inside the dedicated report handoff directory, and read
+and deleted by the runner before any workload process exists; it is never
+passed in the runner environment or written to the report. The legacy
+`MCP_WRIT_REPORT_KEY` environment channel is still cleared, but is never
+accepted as a key source. A missing, malformed, or mismatched MAC is invalid. A missing or
+mismatched report becomes `guest.state: "missing"` / `"invalid"` rather
+than a success. The host-scanned runner version, capabilities, and digest
+are recorded at `guest.runner`; the image's `MCP_WRIT_RUNNER_CAPS` env
+never supplies this identity. The guest's own self-declaration lives inside
+the attached report at `guest.report.guest_runner`. The top-level
+`guest_runner` is always `null` in a host report — it is the guest writer's
+declaration slot, do not confuse the two.
+
+The authenticated report is then cross-checked against the guest audit
+JSONL stream. `run-image` mounts a launch-private audit evidence directory
+at `/var/log/mcp-secure` when `--log-dir` is absent; an operator-supplied
+`--log-dir` remains a shared append log, and only well-formed records for
+this launch's correlation id form its lifecycle bracket. The validator
+requires one guard start/stop pair for the launch, consistent session and
+server brackets in order, matching policy identity and runner
+`guard_version`, terminal `status`/`exit_code` equality with the report
+result, zero dropped audit records with no writer failure, and a structured
+`enforcement` digest matching the report's plan/observations. A truncated,
+reordered, mixed-up, lossy, or inconsistent stream makes the handoff
+`invalid` and fails the launch. The runner also refuses before workload
+spawn when a workload write grant overlaps either the report channel or the
+audit sink, so policy cannot accidentally authorize direct evidence
+replacement.
+
+These checks are consistency and transport integrity evidence, not
+host-independent attestation: both artifacts remain guest-self-reported,
+and a sufficiently compromised guest runner could in principle forge a
+consistent pair. Guest-derived information is therefore never promoted to
+host-independent proof — it does not enter `observations` as host-verified
+enforcement. Guest audit events carry the host `launch_id` via
 `MCP_WRIT_LAUNCH_ID`.
 
 **Report output rules:**
@@ -3122,8 +3163,10 @@ carries as `launch_id` — and `details.session_id`, the emitting logger's
 per-process id (also the top-level `session_id` member on every line).
 `run` writes them from the host guard; for `run-image`
 the in-guest `mcp-secure-runner` writes them (to the mounted `--log-dir`,
-or the guest's stderr when none is mounted), correlated by the
-host-minted `MCP_WRIT_LAUNCH_ID` — host-side steps before the guest
+to the launch-private audit evidence mount created for `run-image --report`
+when no log directory is supplied, or the guest's stderr when neither is
+mounted), correlated by the host-minted `MCP_WRIT_LAUNCH_ID` — host-side
+steps before the guest
 starts (image resolution, isolation check, container spawn) produce no
 lifecycle records:
 
@@ -3255,6 +3298,14 @@ workload — `server.connected` says the spawn happened; whether the
 sandbox actually applied is what the report's `plan`/`observations`
 answer, with the `enforcement` member carrying the same digest on the
 audit line itself.
+
+For `run-image --report`, this audit lifecycle is also part of the guest
+handoff validation described under launch reports: the final report is not
+accepted unless the audit stream closes exactly one consistent lifecycle
+for the same launch and its enforcement digest agrees with the report.
+Rotating, truncating, or rewriting the active audit file before collection
+is therefore fail-closed for that launch even though the rotation contract
+itself remains supported for ordinary audit retention.
 
 `validation.path_traversal` and `validation.argument_invalid` are live:
 a user-space validation refusal (the Confused-Deputy path check, or an
@@ -3509,6 +3560,14 @@ runner at `<mcp-writ-dir>/runners/mcp-secure-runner-<os>-<arch>[.exe]` —
 binary format (ELF vs PE), and C library must match the container image — a
 Windows PE is never embedded into a Linux image, nor an ELF into a Windows one.
 
+`run-image` requires this host-side runner. The bytes validated at launch are
+staged into a private temporary directory and mounted read-only over the
+image's runner path. The runner `wrap-image`/`containerize` copies into an
+image serves the path contract and build-time metadata; it is not enforcement
+authority at launch. When no host-authenticated runner exists, the launch
+refuses instead of substituting image-contained bytes or the image's
+`MCP_WRIT_RUNNER_CAPS` env.
+
 The release Windows runner is built `crt-static`, so it loads on a bare Server
 Core image without any MSVC redistributable. A user-supplied
 `--runner-binary` PE that imports `vcruntime140*`/`msvcp140*` needs those DLLs
@@ -3516,9 +3575,10 @@ app-local: `wrap-image`/`containerize` stage them from `--crt-dll`, a packaged
 `runners/crt/` directory, or the host's `System32` — a needed DLL that cannot
 be found fails the build instead of producing an image that cannot start.
 
-`wrap-image --runner-binary <path>` and `MCP_SECURE_RUNNER_PATH` allow an explicit
-runner location. Automatic discovery does not search the current working directory.
-Windows arm64 guests are out of contract — no runner artifact exists for them.
+`--runner-binary <path>` on `run-image`, `plan --image`, or `wrap-image`, and
+`MCP_SECURE_RUNNER_PATH`, allow an explicit runner location. Automatic discovery
+does not search the current working directory. Windows arm64 guests are out of
+contract — no runner artifact exists for them.
 
 Every artifact is bound at validation: the runner, each CRT DLL, and the Windows
 Sandbox relay are opened once without following links, checked (format,
@@ -3539,29 +3599,40 @@ legitimately belongs in the tree. Single-file artifact copies are not
 alias-checked: their bytes are validated and digest-pinned downstream, so
 where they were read from does not cross a trust boundary.
 `MCP_WRIT_RUNNER_SHA256` (all runner paths) plus `MCP_WRIT_WSB_RUNNER_SHA256`
-and `MCP_WRIT_WSB_RELAY_SHA256` (Windows Sandbox artifacts) optionally pin an
-approved release digest; a set pin that does not match fails closed — the
-embedded version/capability markers prove compatibility, not provenance.
+and `MCP_WRIT_WSB_RELAY_SHA256` (Windows Sandbox artifacts) pin approved release
+digests — required for operator-selected runner overrides, optional additional
+verification for packaged auto-discovery. A set pin that does not match fails
+closed — the embedded version/capability markers prove compatibility, not
+provenance.
 
 The container/VM share handoff carries the same binding forward. The exported
 policy and staged runner/CRT inputs carry object-identity plus SHA-256 pins;
 input directory mounts (used where a Windows container engine cannot bind a
 single file) additionally carry the exact staged immediate-file manifest, so
 an added, removed, replaced, or rewritten runner/CRT/policy file refuses the
-launch. The guest-report handoff and operator-selected log directory pin the
-directory object itself while leaving their contents writable. Backends
-re-verify before the share spelling reaches the substrate and again around
-unit creation. On Linux an inotify watch covers the spelled path components
-and pinned input files through mount resolution, catching repoint-and-restore
-and rewrites made through the watched spelling inside that window.
-Non-Linux hosts have no equivalent continuous watch in this implementation;
-only the discrete pre/post checks remain. Even on Linux the engine APIs
-mount live host objects rather than byte snapshots: a concurrent same-uid
-host process can still rewrite an input after the final mount-resolution
-check, or through a hardlink or other path outside the watched spelling.
-That host-compromise shape is outside the containment model — the pins
-narrow and detect the launch window, but they are not a control against an
-already-compromised host user context.
+launch. The guest-report handoff, launch-private audit evidence directory,
+and operator-selected log directory pin the directory object itself while
+leaving their contents writable. Backends re-verify before the share
+spelling reaches the substrate and again around unit creation. On Linux an
+inotify watch covers the spelled path components and pinned input files
+through mount resolution, catching repoint-and-restore and rewrites made
+through the watched spelling inside that window. On Windows engine-backed
+launches (OCI/WSL Containers and Hyper-V), the backend additionally holds
+pinned input files and their ancestor directories open with read-only
+sharing for the life of the launch handle; ordinary writes, renames,
+deletes, and replacements — including writes through another hardlink to a
+pinned input file — are refused by the filesystem rather than merely
+detected afterwards. Writable output leaf directories share write access so the
+guest can create reports and logs, but delete sharing remains closed for the
+pinned directory object. Other non-Linux hosts have no equivalent
+continuous watch in this implementation; only the discrete pre/post checks
+remain. Even with these mechanisms the engine APIs mount live host objects
+rather than byte snapshots: a concurrent same-uid host process can still
+rewrite an input after the final mount-resolution check where the platform
+cannot prevent it, or through a path outside the watched/locked object set.
+That host-compromise shape is outside the containment model — the pins,
+watches, and locks narrow the launch window, but they are not a control
+against an already-compromised host user context.
 This is deliberately different from the native Unix entrypoint rule: a
 native workload is itself a same-uid host process, whereas a container/VM
 workload is not one while the isolation boundary holds.

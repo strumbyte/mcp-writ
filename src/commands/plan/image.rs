@@ -74,7 +74,8 @@ pub(super) async fn diagnose_image(args: &PlanArgs, image: &str) -> PlanReport {
             state: ControlState::Planned,
             reason: Some(
                 "the in-guest runner writes its own launch report into the \
-                 dedicated mount when --report is requested"
+                 dedicated mount when --report is requested; the host authenticates \
+                 it and cross-checks it against the guest audit stream"
                     .to_string(),
             ),
         },
@@ -336,7 +337,7 @@ pub(super) async fn diagnose_image(args: &PlanArgs, image: &str) -> PlanReport {
     // substrate OS comes from `<cli> info` (read-only): an unprobeable
     // OS stays `unknown` rather than borrowing the CLI host's.
     if let Some(e) = engine.as_ref() {
-        if let Some(reason) = crate::container::guest_report::remote_daemon_hint(e.name()) {
+        if let Some(reason) = crate::guest_report::remote_daemon_hint(e.name()) {
             report.checks.push(failing_check(
                 "engine.locality",
                 reason,
@@ -537,7 +538,7 @@ pub(super) async fn diagnose_image(args: &PlanArgs, image: &str) -> PlanReport {
                 // backend can actually launch that guest is a separate
                 // check below. An unknown OS is refused rather than
                 // assumed Linux.
-                match crate::container::guest_report::check_guest_image_os(meta.os.as_deref()) {
+                match crate::guest_report::check_guest_image_os(meta.os.as_deref()) {
                     Ok(os) => {
                         report.target.workload_os = os;
                         report.checks.push(check(
@@ -561,7 +562,7 @@ pub(super) async fn diagnose_image(args: &PlanArgs, image: &str) -> PlanReport {
                     }
                 }
                 report.target.workload_arch =
-                    crate::container::guest_report::image_target_arch(meta.architecture.as_deref());
+                    crate::guest_report::image_target_arch(meta.architecture.as_deref());
 
                 // image.arch — the OCI substrate can bridge a foreign
                 // image arch via binfmt/qemu-user; a VM substrate cannot:
@@ -623,9 +624,9 @@ pub(super) async fn diagnose_image(args: &PlanArgs, image: &str) -> PlanReport {
                 // runner.entrypoint — the guest contract's runner path,
                 // per the image's guest OS (never a hardcoded literal).
                 let entrypoint = meta.entrypoint.as_deref().unwrap_or(&[]);
-                let runner_path =
-                    crate::container::guest_layout::for_guest_os(report.target.workload_os)
-                        .map(|l| l.runner_path);
+                let guest_layout =
+                    crate::container::guest_layout::for_guest_os(report.target.workload_os);
+                let runner_path = guest_layout.map(|l| l.runner_path);
                 match runner_path {
                     Some(path) if entrypoint.first().map(String::as_str) == Some(path) => {
                         report.checks.push(check(
@@ -728,51 +729,132 @@ pub(super) async fn diagnose_image(args: &PlanArgs, image: &str) -> PlanReport {
                     report.checks.push(entry);
                 }
 
-                // runner.caps — the capability marker env recorded at
-                // build time. An absent marker is a legacy runner: it
-                // still launches, but `run-image --report` refuses it —
-                // a warning here, not a block.
-                match crate::container::guest_report::caps_from_image_env(&meta.env) {
-                    Some(caps) if caps.guest_report_capable() => {
-                        report.checks.push(check(
-                            "runner.caps",
-                            PlanCheckStatus::Pass,
-                            Some(format!(
-                                "runner v{} claims the guest report capability",
-                                caps.version
-                            )),
-                        ));
-                    }
-                    Some(caps) => {
-                        report.checks.push(PlanCheck {
-                            id: "runner.caps",
-                            status: PlanCheckStatus::Warn,
-                            detail: Some(format!(
-                                "runner v{} does not claim the guest report capability",
-                                caps.version
-                            )),
-                            remediation: Some(
-                                "rebuild the image with a current mcp-secure-runner to \
-                                 enable `run-image --report` guest reports"
-                                    .to_string(),
-                            ),
-                        });
+                // runner.host / runner.caps — guest enforcement executes only
+                // a host-authenticated runner mounted over the image path.
+                // Image bytes and the image's capability ENV are workload-controlled
+                // compatibility metadata, never runner authority.
+                match guest_layout {
+                    Some(layout) => {
+                        match crate::container::common::resolve_runner_checked_if_present(
+                            args.runner_binary.as_deref(),
+                            layout,
+                            &report.target.workload_arch,
+                        ) {
+                            Ok(Some(host_runner)) => {
+                                report.checks.push(check(
+                                    "runner.host",
+                                    PlanCheckStatus::Pass,
+                                    Some(format!(
+                                        "host-authenticated runner '{}' will be mounted over \
+                                         the image entrypoint",
+                                        host_runner.artifact.source.display()
+                                    )),
+                                ));
+                                match &host_runner.analysis.caps {
+                                    Some(caps)
+                                        if caps.guest_report_capable()
+                                            && caps.guest_report_auth_capable() =>
+                                    {
+                                        report.checks.push(check(
+                                            "runner.caps",
+                                            PlanCheckStatus::Pass,
+                                            Some(format!(
+                                                "host runner v{} claims authenticated guest report transport",
+                                                caps.version
+                                            )),
+                                        ));
+                                    }
+                                    Some(caps) => {
+                                        let mut missing = Vec::new();
+                                        if !caps.guest_report_capable() {
+                                            missing.push("guest-report-1");
+                                        }
+                                        if !caps.guest_report_auth_capable() {
+                                            missing.push("guest-report-auth-1");
+                                        }
+                                        report.checks.push(PlanCheck {
+                                            id: "runner.caps",
+                                            status: PlanCheckStatus::Warn,
+                                            detail: Some(format!(
+                                                "host runner v{} lacks required capability token(s) {}; \
+                                                 `run-image --report` refuses it",
+                                                caps.version,
+                                                missing.join(", ")
+                                            )),
+                                            remediation: Some(
+                                                "install or select a current mcp-secure-runner to \
+                                                 enable `run-image --report` guest reports"
+                                                    .to_string(),
+                                            ),
+                                        });
+                                    }
+                                    None => {
+                                        report.checks.push(PlanCheck {
+                                            id: "runner.caps",
+                                            status: PlanCheckStatus::Warn,
+                                            detail: Some(
+                                                "the host runner carries no capability marker \
+                                                 (legacy build); `run-image --report` refuses it"
+                                                    .to_string(),
+                                            ),
+                                            remediation: Some(
+                                                "install or select a current mcp-secure-runner to \
+                                                 enable `run-image --report` guest reports"
+                                                    .to_string(),
+                                            ),
+                                        });
+                                    }
+                                }
+                            }
+                            Ok(None) => {
+                                report.checks.push(failing_check(
+                                    "runner.host",
+                                    "no host-authenticated mcp-secure-runner resolved; image-contained \
+                                     runners are never enforcement authority, so `run-image` refuses \
+                                     this launch"
+                                        .to_string(),
+                                    "install the matching release runner next to mcp-writ, or pass \
+                                     --runner-binary / set MCP_SECURE_RUNNER_PATH together with \
+                                     MCP_WRIT_RUNNER_SHA256 for both `plan` and `run-image`"
+                                        .to_string(),
+                                ));
+                                report.checks.push(check(
+                                    "runner.caps",
+                                    PlanCheckStatus::Skipped,
+                                    Some(
+                                        "no host-authenticated runner was available to scan"
+                                            .to_string(),
+                                    ),
+                                ));
+                            }
+                            Err(e) => {
+                                report.checks.push(failing_check(
+                                    "runner.host",
+                                    format!("the resolved host runner is unusable: {e}"),
+                                    "replace the runner with the matching authenticated release \
+                                     artifact and configure its digest pin when selecting an override"
+                                        .to_string(),
+                                ));
+                                report.checks.push(check(
+                                    "runner.caps",
+                                    PlanCheckStatus::Skipped,
+                                    Some("the host runner failed validation before capability scanning"
+                                        .to_string()),
+                                ));
+                            }
+                        }
                     }
                     None => {
-                        report.checks.push(PlanCheck {
-                            id: "runner.caps",
-                            status: PlanCheckStatus::Warn,
-                            detail: Some(
-                                "no runner capability marker on the image (legacy build); \
-                                 `run-image --report` refuses this image"
-                                    .to_string(),
-                            ),
-                            remediation: Some(
-                                "rebuild the image with a current mcp-secure-runner via \
-                                 wrap-image or containerize"
-                                    .to_string(),
-                            ),
-                        });
+                        report.checks.push(check(
+                            "runner.host",
+                            PlanCheckStatus::Skipped,
+                            Some("the image has no defined guest contract".to_string()),
+                        ));
+                        report.checks.push(check(
+                            "runner.caps",
+                            PlanCheckStatus::Skipped,
+                            Some("the image has no defined guest contract".to_string()),
+                        ));
                     }
                 }
 
@@ -864,6 +946,11 @@ pub(super) async fn diagnose_image(args: &PlanArgs, image: &str) -> PlanReport {
             Some(reason.to_string()),
         ));
         report.checks.push(check(
+            "runner.host",
+            PlanCheckStatus::Skipped,
+            Some(reason.to_string()),
+        ));
+        report.checks.push(check(
             "runner.caps",
             PlanCheckStatus::Skipped,
             Some(reason.to_string()),
@@ -871,22 +958,28 @@ pub(super) async fn diagnose_image(args: &PlanArgs, image: &str) -> PlanReport {
     }
 
     // audit.config — fail-closed logging requires a mounted
-    // /var/log/mcp-secure inside the guest (`run-image --log-dir`);
-    // mcp-secure-runner exits when it is absent. `plan` cannot verify a
-    // later invocation's flags, so this is a warning, not a block — the
-    // same treatment the native `audit.config` check gets.
+    // /var/log/mcp-secure inside the guest. `run-image --report` creates a
+    // launch-private evidence mount automatically; a launch without
+    // `--report` still needs the operator's `--log-dir`. `plan` cannot
+    // verify a later invocation's flags, so this is a warning, not a block —
+    // the same treatment the native `audit.config` check gets.
     match policy.as_ref() {
         Some(p) if p.logging.fail_closed => {
             report.checks.push(PlanCheck {
                 id: "audit.config",
                 status: PlanCheckStatus::Warn,
                 detail: Some(
-                    "policy logging.fail_closed is on: `run-image` requires \
-                     --log-dir <dir> mounted at /var/log/mcp-secure, which \
-                     `plan` cannot verify"
+                    "policy logging.fail_closed is on: `run-image --report` \
+                     mounts launch-private audit evidence automatically, but \
+                     a launch without `--report` requires --log-dir <dir>; \
+                     `plan` cannot verify those invocation flags"
                         .to_string(),
                 ),
-                remediation: Some("pass --log-dir <dir> to `run-image`".to_string()),
+                remediation: Some(
+                    "request `run-image --report` for launch-private audit evidence, or pass \
+                     --log-dir <dir> for a persistent mounted audit log"
+                        .to_string(),
+                ),
             });
         }
         Some(_) => {
@@ -894,7 +987,9 @@ pub(super) async fn diagnose_image(args: &PlanArgs, image: &str) -> PlanReport {
                 "audit.config",
                 PlanCheckStatus::Pass,
                 Some(
-                    "logging.fail_closed is off; guest audit events may go to tracing".to_string(),
+                    "logging.fail_closed is off; `run-image --report` still mounts \
+                     launch-private audit evidence for report consistency validation"
+                        .to_string(),
                 ),
             ));
         }
@@ -971,7 +1066,7 @@ pub(super) async fn diagnose_image(args: &PlanArgs, image: &str) -> PlanReport {
                 ) && k.status == PlanCheckStatus::Fail
             }),
             "launch.runner" => report.checks.iter().any(|k| {
-                matches!(k.id, "image.inspect" | "runner.entrypoint")
+                matches!(k.id, "image.inspect" | "runner.entrypoint" | "runner.host")
                     && k.status == PlanCheckStatus::Fail
             }),
             "launch.policy" => policy.is_none(),

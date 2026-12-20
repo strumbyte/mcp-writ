@@ -424,10 +424,18 @@ impl LaunchPins {
             if self.0.is_empty() || crate::fspriv::windows_verbatim_path(path) {
                 return None;
             }
-            let (drive, names) = local_components(path).ok()?;
-            let mut key = PathBuf::from(format!(r"\\?\{}:\", char::from(drive)));
-            key.extend(names);
-            self.0.get_key_value(&key)
+            let key_for = |candidate: &Path| {
+                let (drive, names) = local_components(candidate).ok()?;
+                let mut key = PathBuf::from(format!(r"\\?\{}:\", char::from(drive)));
+                key.extend(names);
+                Some(key)
+            };
+            let key = key_for(path)?;
+            self.0.get_key_value(&key).or_else(|| {
+                let on_disk = crate::fspriv::literal_normalized_path(path);
+                let key = key_for(&on_disk)?;
+                self.0.get_key_value(&key)
+            })
         })
     }
 
@@ -486,6 +494,11 @@ mod tests {
         assert!(pins.contains(&canonical));
         assert!(pins.contains(&file));
         assert!(pins.contains(canonical.parent().unwrap()));
+        let case_variant = fixture.path().join("APPROVED").join("DATA.TXT");
+        assert!(
+            pins.contains(&case_variant),
+            "a case-only spelling variant must resolve to the same pin"
+        );
         pins.verify_acl_target(&canonical, &File::open(&file).unwrap())
             .unwrap();
         assert!(

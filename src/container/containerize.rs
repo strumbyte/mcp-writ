@@ -131,8 +131,7 @@ pub async fn containerize(options: &ContainerizeOptions) -> Result<BuildOutcome,
                 crate::container::inspect::refuse_inherited_onbuild(&meta, &probe_base)?;
                 let layout = guest_layout::for_image_os(meta.os.as_deref())
                     .map_err(ContainerError::BuildFailed)?;
-                let arch =
-                    crate::container::guest_report::image_target_arch(meta.architecture.as_deref());
+                let arch = crate::guest_report::image_target_arch(meta.architecture.as_deref());
                 // Bind the generated FROM to the inspected object —
                 // a mutable tag could re-resolve between here and the
                 // engine build.

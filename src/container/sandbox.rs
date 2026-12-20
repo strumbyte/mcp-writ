@@ -3,9 +3,10 @@ use std::path::{Path, PathBuf};
 
 use super::backends::windows_sandbox::WindowsSandboxBackend;
 use super::backends::{self, IsolationBackend, LaunchSpec, ShareMount};
-use super::{guest_report, policy_export};
+use super::{guest_audit, policy_export};
 use crate::enforcement::*;
 use crate::execution::{ExecutionTarget, IsolationKind, IsolationUnit, TargetArch, TargetOs};
+use crate::guest_report;
 use crate::pe_magic;
 use crate::verifier::fail_on::FailOn;
 
@@ -70,6 +71,8 @@ struct Prepared {
     /// Validated runner bytes — the staged copy is written from this
     /// buffer, never a reopened source path.
     runner: crate::container::common::BoundArtifact,
+    /// Capabilities scanned from those validated runner bytes.
+    runner_caps: guest_report::RunnerCaps,
     /// Validated relay bytes — same binding contract as `runner`.
     relay: crate::container::common::BoundArtifact,
     /// Validated payload entrypoint bytes.
@@ -208,9 +211,13 @@ fn prepare(
         .map_err(|e| e.to_string())?;
     let caps = guest_report::scan_runner_caps(&runner.bytes)
         .ok_or("runner lacks guest report capability marker")?;
-    if caps.version != env!("CARGO_PKG_VERSION") || !caps.guest_report_capable() {
+    if caps.version != env!("CARGO_PKG_VERSION")
+        || !caps.guest_report_capable()
+        || !caps.guest_report_auth_capable()
+    {
         return Err(
-            "install runner, relay and CLI from the same release (guest-report-1 required)".into(),
+            "install runner, relay and CLI from the same release (guest-report-auth-1 required)"
+                .into(),
         );
     }
     let relay = artifact(
@@ -250,6 +257,7 @@ fn prepare(
         state,
         command,
         runner,
+        runner_caps: caps,
         relay,
         payload_exe,
         policy,
@@ -440,6 +448,8 @@ fn observation(report: &mut LaunchReport, id: &'static str, state: ControlState,
 async fn collect(
     report: &mut LaunchReport,
     rw: &Path,
+    expected_runner: &GuestRunnerIdentity,
+    report_key: &guest_report::GuestReportKey,
     require_controls: bool,
     startup: bool,
 ) -> Result<(), String> {
@@ -454,18 +464,45 @@ async fn collect(
     let read = guest_report::read_guest_report_within(
         &rw.join("report"),
         report.launch_id,
-        Some(env!("CARGO_PKG_VERSION")),
+        expected_runner,
+        report_key,
         wait,
     )
     .await;
     let (state, text, error) = match read {
         guest_report::GuestReportRead::Received(text) => {
-            let error = if require_controls {
+            let control_error = if require_controls {
                 validate_controls(&text).err()
             } else {
                 None
             };
-            (GuestReportState::Received, Some(text), error)
+            // The startup report is intentionally written before the
+            // session closes, so only the final read can require a complete
+            // audit lifecycle. `rw/logs` is a launch-private directory, not
+            // an operator's shared append log.
+            let audit_error = if startup {
+                None
+            } else {
+                guest_audit::validate_guest_audit_report_file(
+                    &rw.join("logs/audit.jsonl"),
+                    &text,
+                    guest_audit::GuestAuditLogScope::DedicatedLaunch,
+                )
+                .err()
+                .map(|e| format!("guest audit/report consistency check failed: {e}"))
+            };
+            let state = if audit_error.is_some() {
+                GuestReportState::Invalid
+            } else {
+                GuestReportState::Received
+            };
+            let error = [control_error, audit_error]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("; ");
+            let error = (!error.is_empty()).then_some(error);
+            (state, Some(text), error)
         }
         guest_report::GuestReportRead::Missing(e) => (GuestReportState::Missing, None, Some(e)),
         guest_report::GuestReportRead::Invalid(e) => (GuestReportState::Invalid, None, Some(e)),
@@ -474,7 +511,7 @@ async fn collect(
         state,
         report_json: text,
         detail: error.clone(),
-        runner: Some(guest_report::this_runner_identity()),
+        runner: Some(expected_runner.clone()),
     });
     error.map_or(Ok(()), Err)
 }
@@ -551,15 +588,33 @@ pub async fn run(options: &SandboxRunOptions) -> Result<i32, Box<dyn std::error:
         report.write_to(path)?;
     }
     let mut session_dir = None;
+    let mut session_runner_identity = None;
+    let report_key = guest_report::generate_report_key();
     // Register before any start, so Ctrl-C during staging/guest logon also
     // unwinds the owned-ID guard. The session driver uses the same signal.
     let mut result = tokio::select! {
-        result = run_inner(options, &mut report, &mut session_dir) => result,
+        result = run_inner(
+            options,
+            &mut report,
+            &mut session_dir,
+            &mut session_runner_identity,
+            &report_key,
+        ) => result,
         _ = tokio::signal::ctrl_c() => Ok(backends::SessionEnd::Interrupted),
     };
     if let Some(dir) = &session_dir {
-        if matches!(result, Ok(backends::SessionEnd::Interrupted)) {
-            let _ = collect(&mut report, &dir.join("rw"), false, false).await;
+        if matches!(result, Ok(backends::SessionEnd::Interrupted))
+            && let Some(identity) = &session_runner_identity
+        {
+            let _ = collect(
+                &mut report,
+                &dir.join("rw"),
+                identity,
+                &report_key,
+                false,
+                false,
+            )
+            .await;
         }
         let cleanup = match std::fs::read_to_string(dir.join("unit-id")) {
             Ok(id) => {
@@ -620,6 +675,8 @@ async fn run_inner(
     options: &SandboxRunOptions,
     report: &mut LaunchReport,
     session_dir: &mut Option<PathBuf>,
+    session_runner_identity: &mut Option<GuestRunnerIdentity>,
+    report_key: &guest_report::GuestReportKey,
 ) -> Result<backends::SessionEnd, String> {
     let host_ip = super::backends::windows_sandbox::prerequisites().await?;
     let prepared = prepare(
@@ -629,6 +686,10 @@ async fn run_inner(
         &options.command,
     )?;
     report.policy = Some(prepared.policy);
+    let runner_identity = prepared
+        .runner_caps
+        .identity_with_digest(&prepared.runner.digest);
+    *session_runner_identity = Some(runner_identity.clone());
     // The state root holds relay credentials and the staged policy for
     // every session beneath it — it must be owner-only, and it is pinned
     // so a swapped root cannot redirect the session dirs created next.
@@ -642,6 +703,13 @@ async fn run_inner(
     let rw = dir.join("rw");
     std::fs::create_dir(&ro).map_err(|e| e.to_string())?;
     std::fs::create_dir(&rw).map_err(|e| e.to_string())?;
+    // The report key never enters the RO relay config or the runner's
+    // initial environment. Stage it as the same one-shot file handoff the
+    // OCI path uses; the guest agent creates no workload before the runner
+    // consumes and deletes it.
+    let guest_report_dir = rw.join("report");
+    std::fs::create_dir(&guest_report_dir).map_err(|e| e.to_string())?;
+    guest_report::stage_report_key(&guest_report_dir, report_key).map_err(|e| e.to_string())?;
     // Pin the mapped destinations: the .wsb XML names these paths, and
     // Windows Sandbox maps whatever object the name resolves to — the
     // pins let launch verify the names still resolve to the staged dirs.
@@ -768,7 +836,7 @@ async fn run_inner(
         ControlState::Verified,
         "mutual launch credentials and protocol version accepted",
     );
-    let result = match collect(report, &rw, true, true).await {
+    let result = match collect(report, &rw, &runner_identity, report_key, true, true).await {
         Ok(()) => {
             observation(
                 report,
@@ -795,6 +863,8 @@ async fn run_inner(
     let collected = collect(
         report,
         &rw,
+        &runner_identity,
+        report_key,
         matches!(result, Ok(backends::SessionEnd::Exited(0))),
         false,
     )
@@ -803,9 +873,6 @@ async fn run_inner(
     let end = result?;
     if matches!(end, backends::SessionEnd::Exited(0)) {
         collected?;
-        if !rw.join("logs/audit.jsonl").is_file() {
-            return Err("required guest audit file is missing".into());
-        }
     }
     Ok(end)
 }
@@ -880,6 +947,65 @@ mod tests {
         // report verified.
         let process_unknown = r#"{"observations":[{"control":"os.process","state":"unknown"},{"control":"os.fs","state":"verified"},{"control":"os.net.outbound","state":"verified"}]}"#;
         assert!(validate_controls(process_unknown).is_err());
+    }
+
+    #[tokio::test]
+    async fn collect_marks_audit_inconsistent_report_invalid_but_preserves_text() {
+        let rw = tempfile::tempdir().unwrap();
+        let report_dir = rw.path().join("report");
+        std::fs::create_dir(&report_dir).unwrap();
+        std::fs::create_dir(rw.path().join("logs")).unwrap();
+        let launch_id = uuid::Uuid::now_v7();
+        let key = [7u8; guest_report::REPORT_KEY_LEN];
+        let identity = GuestRunnerIdentity {
+            version: "0.5.2".to_string(),
+            capabilities: vec![
+                guest_report::GUEST_REPORT_CAP.to_string(),
+                guest_report::GUEST_REPORT_AUTH_CAP.to_string(),
+            ],
+            sha256: "a".repeat(64),
+        };
+        let unsigned = format!(
+            r#"{{"schema_version":"{LAUNCH_REPORT_SCHEMA_VERSION}","launch_id":"{launch_id}","guest_runner":{{"version":"0.5.2","capabilities":["{}","{}"],"sha256":"{}"}}}}"#,
+            guest_report::GUEST_REPORT_CAP,
+            guest_report::GUEST_REPORT_AUTH_CAP,
+            identity.sha256
+        );
+        let signed = guest_report::sign_guest_report_json(&unsigned, &key).unwrap();
+        std::fs::write(
+            report_dir.join(guest_report::GUEST_REPORT_FILENAME),
+            &signed,
+        )
+        .unwrap();
+        let mut report = LaunchReport {
+            schema_version: LAUNCH_REPORT_SCHEMA_VERSION,
+            launch_id,
+            created_at: crate::audit_log::now_iso8601_millis(),
+            target: target(),
+            policy: None,
+            dry_run: false,
+            allow_replaceable_paths: false,
+            plan: plan(),
+            observations: Vec::new(),
+            result: None,
+            code_identity: None,
+            guest_runner: None,
+            guest: None,
+            isolation: None,
+            correction_candidates: None,
+        };
+
+        let err = collect(&mut report, rw.path(), &identity, &key, false, false)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("guest audit/report consistency check failed"),
+            "{err}"
+        );
+        let guest = report.guest.as_ref().unwrap();
+        assert_eq!(guest.state, GuestReportState::Invalid);
+        assert_eq!(guest.report_json.as_deref(), Some(signed.as_str()));
+        assert_eq!(guest.detail.as_deref(), Some(err.as_str()));
     }
 
     // -- bound artifact staging (F65/F78) ------------------------------------

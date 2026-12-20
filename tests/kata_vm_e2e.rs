@@ -33,7 +33,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::time::{Duration, timeout};
 
-use mcp_writ::container::guest_report;
+use mcp_writ::guest_report;
 
 /// A Kata VM launch takes seconds, not milliseconds; the budget covers
 /// image pulls on a cold cache and VM boot on a slow host without
@@ -325,7 +325,7 @@ async fn build_images(runner: &Path, probe: &Path) -> Result<String, String> {
     let base_tag = "mcp-writ-kata-probe-base:test";
     docker_build(&base_dir, base_tag, base_df_path.to_str().unwrap()).await?;
 
-    let caps = guest_report::this_runner_identity();
+    let caps = common::guest_report_test_caps();
     let caps_json = format!(
         "{{\"v\":\"{}\",\"caps\":[{}]}}",
         caps.version,
@@ -528,6 +528,8 @@ fn session_dirs() -> SessionDirs {
 /// mounts, workspace, launch id env. `--rm` owns container cleanup; the
 /// VM itself is torn down by the shim on exit.
 fn spawn_kata_session(image: &str, dirs: &SessionDirs, launch_id: &str) -> tokio::process::Child {
+    guest_report::stage_report_key(&dirs.report, &common::guest_report_test_key())
+        .expect("stage guest report key");
     let mut cmd = Command::new("docker");
     cmd.args([
         "run",
@@ -854,10 +856,11 @@ async fn kata_vm_stdio_session() {
     let report_path = dirs.report.join("report.json");
     let report = std::fs::read_to_string(&report_path)
         .unwrap_or_else(|e| panic!("guest report missing at {}: {e}", report_path.display()));
-    guest_report::validate_guest_report_text(
+    guest_report::validate_signed_guest_report_text(
         &report,
         uuid::Uuid::parse_str(&launch_id).unwrap(),
-        Some(env!("CARGO_PKG_VERSION")),
+        &common::guest_report_test_identity(&runner),
+        &common::guest_report_test_key(),
     )
     .expect("guest report must carry this launch's id and runner identity");
     for needle in [
@@ -1034,6 +1037,8 @@ async fn kata_vm_sigint_terminates_and_cleans_up() {
     let dirs_logs = dirs.logs.display().to_string();
     let dirs_report = dirs.report.display().to_string();
     let launch_id = uuid::Uuid::now_v7().to_string();
+    guest_report::stage_report_key(&dirs.report, &common::guest_report_test_key())
+        .expect("stage guest report key");
 
     // Attached container: piped stdin/stdout serve the guest runner's
     // stdio session, and the `initialize` handshake proves the runner is

@@ -64,7 +64,7 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use mcp_writ::container::guest_report;
+use mcp_writ::guest_report;
 
 /// A first sandbox boot materializes the base image's runtime view and
 /// the LogonCommand then has to stage files and bind; budgets cover the
@@ -369,6 +369,10 @@ fn session_dirs() -> WsbDirs {
     for d in [&ro, &rw] {
         std::fs::create_dir_all(d).expect("session dir");
     }
+    let report = rw.join("report");
+    std::fs::create_dir_all(&report).expect("session report dir");
+    guest_report::stage_report_key(&report, &common::guest_report_test_key())
+        .expect("stage guest report key");
     WsbDirs {
         _root: root,
         ro,
@@ -1245,10 +1249,11 @@ fn assert_report(dirs: &WsbDirs, launch_id: &str) {
             relay_status_lines(&dirs.rw)
         )
     });
-    guest_report::validate_guest_report_text(
+    guest_report::validate_signed_guest_report_text(
         &report,
         uuid::Uuid::parse_str(launch_id).unwrap(),
-        Some(env!("CARGO_PKG_VERSION")),
+        &common::guest_report_test_identity(&dirs.ro.join("mcp-secure-runner.exe")),
+        &common::guest_report_test_key(),
     )
     .expect("guest report must carry this launch's id and runner identity");
     let json = nojson::RawJson::parse(&report).unwrap();

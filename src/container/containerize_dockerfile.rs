@@ -22,8 +22,9 @@ pub struct ContainerizeDockerfileTemplate {
     /// Optional extra files/dirs to COPY into the image (relative to build context).
     pub extra_copies: Vec<CopyEntry>,
     /// Runner capability JSON recorded on the image
-    /// (`MCP_WRIT_RUNNER_CAPS`) so `run-image` can tell report-capable
-    /// builds from legacy ones. Empty records `""` — the legacy state.
+    /// (`MCP_WRIT_RUNNER_CAPS`) as informational build metadata. Empty
+    /// records `""` — the legacy state. Launch-time capability and identity
+    /// are scanned only from the host-authenticated runner instead.
     pub runner_caps: String,
     /// The guest contract the generated image serves — workdir /
     /// runner / policy path spellings and the Windows COPY-only
@@ -177,7 +178,7 @@ impl ContainerizeDockerfileTemplate {
 
         // ENV: store original command for mcp-secure-runner, clear the
         // channel vars a base image could bake in, and record the
-        // embedded runner's capability marker.
+        // embedded runner's capability marker as informational metadata.
         let cmd_json = command_to_json_array(&self.command);
         out.push_str("ENV MCP_ORIG_CMD=\"");
         out.push_str(&escape_dockerfile_env(&cmd_json));

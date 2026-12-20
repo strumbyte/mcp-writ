@@ -15,6 +15,7 @@ pub mod fspriv;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub mod fuzz;
+pub mod guest_report;
 pub mod inspector;
 pub mod legislator;
 #[cfg(feature = "measure")]
