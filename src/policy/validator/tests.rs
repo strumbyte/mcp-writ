@@ -48,6 +48,23 @@ fn test_version_four_rejected() {
     assert!(err.to_string().contains("unsupported policy version 4"));
 }
 
+#[test]
+fn test_nat64_prefix_validation_and_version_gate() {
+    let mut policy = default_policy();
+    policy.version = 3;
+    policy.network.outbound.nat64_prefixes = vec!["64:ff9c::/96".to_string()];
+    validate_policy(&policy).expect("v3 accepts a valid NAT64 prefix");
+
+    policy.network.outbound.nat64_prefixes = vec!["64:ff9c::/95".to_string()];
+    let err = validate_policy(&policy).unwrap_err().to_string();
+    assert!(err.contains("invalid 'nat64' prefix"), "got: {err}");
+
+    policy.network.outbound.nat64_prefixes = vec!["64:ff9c::/96".to_string()];
+    policy.version = 2;
+    let err = validate_policy(&policy).unwrap_err().to_string();
+    assert!(err.contains("requires 'policy version=3'"), "got: {err}");
+}
+
 // --- required fields ---
 
 #[test]
@@ -755,6 +772,18 @@ fn test_psec_target_rejects_deny_overlapping_allow_cidr() {
     policy.network.outbound.denied_cidrs = vec!["192.0.2.0/24".to_string()];
     validate_policy_for_target(&policy, &psec_target())
         .expect("a disjoint deny is covered by the default-deny");
+}
+
+#[test]
+fn test_psec_target_rejects_ipv4_allow_covered_by_translated_literal_deny() {
+    let mut policy = allowlist_plus_deny_all_policy();
+    policy.version = 3;
+    policy.network.outbound.allowed = vec!["192.0.2.7".to_string()];
+    policy.network.outbound.denied_hosts = vec!["64:ff9c::c000:207".to_string()];
+    policy.network.outbound.nat64_prefixes = vec!["64:ff9c::/96".to_string()];
+    let err = validate_policy_for_target(&policy, &psec_target())
+        .expect_err("the translated deny must reach its IPv4 endpoint under psec");
+    assert!(err.to_string().contains("overlap"), "{err}");
 }
 
 #[test]

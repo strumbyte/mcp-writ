@@ -27,6 +27,22 @@ use super::notif::{
 };
 use crate::warden::ip_eval::{IpLayerEvaluator, IpVerdict};
 
+/// Grant lookup for one supervised flow. Grants are minted on the
+/// endpoint the evaluator judges — in particular a configured NAT64
+/// spelling mints only its embedded v4 form — so the lookup must use
+/// that same canonical endpoint while `evaluate` still sees the written
+/// spelling for deny matching and audit.
+pub(super) fn flow_grant_view(
+    evaluator: &IpLayerEvaluator,
+    grants: &mut Grants,
+    dest: std::net::IpAddr,
+    proto: crate::policy::EgressProto,
+    port: u16,
+) -> (Vec<String>, bool) {
+    let endpoint = evaluator.judged_endpoint(dest);
+    grants.view(&endpoint, proto, port)
+}
+
 /// What the supervisor needs: the policy projection, the grant source,
 /// the audit sink and correlation context.
 pub struct SupervisorConfig {
@@ -467,7 +483,8 @@ impl Loop {
                 };
                 // Names and coverage come from one grant snapshot —
                 // the verdict and its audit names stay consistent.
-                let (grant_names, grant_covered) = self.grants.view(&dest, flow_proto, port);
+                let (grant_names, grant_covered) =
+                    flow_grant_view(&self.evaluator, &mut self.grants, dest, flow_proto, port);
                 let verdict =
                     self.evaluator
                         .evaluate(&dest, flow_proto, port, &grant_names, grant_covered);

@@ -803,6 +803,7 @@ mod imp {
                 ..Default::default()
             },
             Arc::new(policy.network.outbound.clone()),
+            evaluator.nat64_prefixes().to_vec(),
             allowlist.clone(),
             audit_logger.clone(),
             launch_id,

@@ -237,6 +237,7 @@ mod tests {
         let gate = Arc::new(QueryCore::new(
             crate::dnsgate::server::GateConfig::default(),
             Arc::new(crate::policy::OutboundPolicy::default()),
+            Vec::new(),
             Arc::new(DynamicAllowList::new(16)),
             logger,
             uuid::Uuid::new_v4(),

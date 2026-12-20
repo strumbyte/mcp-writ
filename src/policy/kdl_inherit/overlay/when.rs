@@ -303,7 +303,7 @@ fn apply_overrides_from_doc(
             && let Some(net_children) = net_node.children()
         {
             let net_replace = parse_replace_flag(net_node, "defaults.network", policy.version)?;
-            let net = parse_network_rules(net_children)?;
+            let net = parse_network_rules(net_children, policy.version)?;
             let line = node_line(content, net_node);
             // Same allow-replaces / deny-accumulates semantics as the
             // inheritance merge — including the qualified `egress_rules`
@@ -403,6 +403,19 @@ fn apply_overrides_from_doc(
                 if !r.allow && !policy.network.outbound.egress_rules.contains(r) {
                     policy.network.outbound.egress_rules.push(r.clone());
                 }
+            }
+            // Trusted NAT64 prefixes are deployment topology, not an
+            // allow grant: a `when`-scoped declaration replaces the
+            // inherited set. The explicit empty form clears it; a network
+            // block without a `nat64` node inherits it.
+            if net_children.get("nat64").is_some() {
+                prov.replace(
+                    "defaults.network.nat64",
+                    path,
+                    line,
+                    net.outbound.nat64_prefixes.clone(),
+                );
+                policy.network.outbound.nat64_prefixes = net.outbound.nat64_prefixes.clone();
             }
             // Posture moves only on a bare `host="*"` posture node — a
             // block that merely adds rules must not reset an inherited

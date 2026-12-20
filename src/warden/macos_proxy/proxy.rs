@@ -389,8 +389,9 @@ impl ConnectProxy {
                 // denies precede grants in `IpLayerEvaluator::evaluate`.
                 // Grants key on the judged endpoint — the same form
                 // `evaluate_ip` normalizes to — so a DNS64-synthesized
-                // AAAA (`64:ff9b::x`) mints a grant on the v4 endpoint
-                // the flow will be judged as and dialed to. A refusal
+                // AAAA or configured NAT64 spelling mints a grant on
+                // the v4 endpoint the flow will be judged as and dialed
+                // to. A refusal
                 // means the
                 // grant table is at capacity (`PROXY_GRANT_TTL` is
                 // nonzero and an allowed verdict always carries quals):
@@ -398,7 +399,7 @@ impl ConnectProxy {
                 // `not-allowed`, which must be distinguishable from a
                 // policy verdict in the audit stream.
                 for ip in &ips {
-                    let canon = crate::warden::ip_eval::dialed_endpoint(*ip);
+                    let canon = self.gate.judged_endpoint(*ip);
                     // `endpoint_is_protected`, not the narrower SSRF
                     // guard: a name-derived grant must never mint
                     // authority into RFC1918/ULA/CGNAT space — the
@@ -448,16 +449,16 @@ impl ConnectProxy {
     /// IP authority gets no grant authority (a resolved IP is not the
     /// hostname's identity).
     async fn evaluate_ip(&self, ip: IpAddr, port: u16, name_grants: bool) -> Option<Candidate> {
-        // The proxy is the translator for the one spelling whose
-        // embedded v4 IS the endpoint: a v4-mapped or NAT64
-        // well-known spelling dials — and is guarded as — the v4 it
+        // The proxy is the translator for spellings whose embedded v4
+        // IS the endpoint: a v4-mapped, NAT64 well-known, or configured
+        // trusted-prefix spelling dials — and is guarded as — the v4 it
         // reaches (`64:ff9b::127.0.0.1` refuses as the loopback it
         // would dial). 6to4/Teredo embed a router or client-mapped
         // v4, never the endpoint — they dial and judge as the v6 they
         // are. The verdict sees the *spelling*: its deny phase also
         // checks the endpoint, so a `deny cidr=` on either form binds,
         // while an `allow` covers only the endpoint the dial reaches.
-        let endpoint = crate::warden::ip_eval::dialed_endpoint(ip);
+        let endpoint = self.gate.judged_endpoint(ip);
         if is_protected_dest(&endpoint) {
             self.stats.denied_protected.fetch_add(1, Ordering::Relaxed);
             self.gate

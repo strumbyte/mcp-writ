@@ -736,6 +736,131 @@ fn test_network_cidr_to_kdl_roundtrip() {
 }
 
 #[test]
+fn test_network_nat64_to_kdl_roundtrip() {
+    let kdl = r#"
+        policy version=3
+
+        defaults {
+            network {
+                nat64 "64:ff9c::1/96" "2001:db8:1234:5678::/64"
+                allow host="api.example.com"
+            }
+        }
+    "#;
+    let policy = parse_kdl_policy(kdl).unwrap();
+    assert_eq!(
+        policy.network.outbound.nat64_prefixes,
+        vec![
+            "64:ff9c::/96".to_string(),
+            "2001:db8:1234:5678::/64".to_string()
+        ]
+    );
+    let emitted = policy.to_kdl();
+    assert!(emitted.contains("nat64 \"64:ff9c::/96\""), "got: {emitted}");
+    assert!(
+        emitted.contains("nat64 \"2001:db8:1234:5678::/64\""),
+        "got: {emitted}"
+    );
+    let reparsed = parse_kdl_policy(&emitted).expect("to_kdl output re-parses");
+    assert_eq!(policy.network, reparsed.network);
+}
+
+#[test]
+fn test_network_nat64_version_and_shape_validation() {
+    // NAT64 trust is a v3 declaration.
+    let v2 = r#"
+        policy version=2
+        defaults {
+            network {
+                nat64 "64:ff9c::/96"
+            }
+        }
+    "#;
+    let err = parse_kdl_policy(v2).unwrap_err().to_string();
+    assert!(err.contains("requires 'policy version=3'"), "got: {err}");
+
+    for (rule, expected) in [
+        (
+            r#"nat64 "64:ff9c::/95""#, // not an RFC 6052 length
+            "RFC 6052 embedding requires",
+        ),
+        (
+            r#"nat64 "64:ff9c::/96" extra=1"#, // no properties
+            "unexpected property 'extra' on 'nat64' node",
+        ),
+        (
+            r#"nat64 "64:ff9b::/64""#, // overlaps WKP embedding
+            "overlaps the well-known 64:ff9b::/96 embedding",
+        ),
+        (
+            r#"nat64 "2001:db8:0:0:100::/96""#, // nonzero u octet
+            "nonzero bits 64-71",
+        ),
+    ] {
+        let kdl = format!(
+            "policy version=3\n\ndefaults {{\n    network {{\n        {rule}\n    }}\n}}\n"
+        );
+        let err = parse_kdl_policy(&kdl).unwrap_err().to_string();
+        assert!(
+            err.contains(expected),
+            "rule '{rule}' should be rejected with '{expected}', got: {err}"
+        );
+    }
+}
+
+#[test]
+fn test_network_nat64_literal_deny_projection_includes_embedded_endpoint() {
+    let kdl = r#"
+        policy version=3
+        defaults {
+            network {
+                nat64 "64:ff9c::/96"
+                deny host="64:ff9c::c000:207"
+            }
+        }
+    "#;
+    let policy = parse_kdl_policy(kdl).unwrap();
+    assert_eq!(
+        policy.network.outbound.ip_layer_denies(),
+        vec!["64:ff9c::c000:207/128", "192.0.2.7/32"]
+    );
+}
+
+#[test]
+fn test_network_nat64_empty_declaration_shape() {
+    // The empty form is valid because inheritance needs an explicit
+    // "no trusted translation prefixes" replacement. In a standalone
+    // document it is the same empty set as an omitted declaration.
+    let policy = parse_kdl_policy(
+        r#"
+        policy version=3
+        defaults {
+            network {
+                nat64
+            }
+        }
+    "#,
+    )
+    .unwrap();
+    assert!(policy.network.outbound.nat64_prefixes.is_empty());
+
+    for body in [
+        "nat64\n        nat64",
+        "nat64\n        nat64 \"64:ff9c::/96\"",
+        "nat64 \"64:ff9c::/96\"\n        nat64",
+    ] {
+        let kdl = format!(
+            "policy version=3\n\ndefaults {{\n    network {{\n        {body}\n    }}\n}}\n"
+        );
+        let err = parse_kdl_policy(&kdl).unwrap_err().to_string();
+        assert!(
+            err.contains("must be the only 'nat64' node"),
+            "body '{body}' should be rejected, got: {err}"
+        );
+    }
+}
+
+#[test]
 fn test_server_with_tools() {
     let kdl = r#"
         policy version=1

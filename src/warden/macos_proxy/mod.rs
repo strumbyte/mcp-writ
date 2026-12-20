@@ -135,7 +135,7 @@ pub(crate) struct ProxyEndpoint {
 /// are guarded as the v6 they are.
 pub(crate) fn is_protected_dest(ip: &std::net::IpAddr) -> bool {
     use std::net::IpAddr;
-    match crate::warden::ip_eval::dialed_endpoint(*ip) {
+    match crate::policy::host::dialed_endpoint(*ip) {
         IpAddr::V4(v4) => {
             v4.is_loopback()
                 // 0.0.0.0/8 — "this host on this network" (RFC 1122);

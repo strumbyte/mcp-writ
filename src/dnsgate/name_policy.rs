@@ -80,9 +80,24 @@ pub(crate) struct EvalOutcome {
 /// empty, since nothing sits behind the gate to close that hole.
 pub(crate) fn evaluate(outbound: &crate::policy::OutboundPolicy, qname: &str) -> EvalOutcome {
     let canonical = super::canonical_name(qname);
+    // Trusted NAT64 configuration is security-critical routing input:
+    // if a programmatically assembled policy made it this far invalid,
+    // refuse rather than silently evaluating as though no translation
+    // were configured. Validated policies never take this branch.
+    let Ok(nat64_prefixes) = outbound.trusted_nat64_prefixes() else {
+        return EvalOutcome {
+            canonical,
+            verdict: Verdict::Deny(DenyReason::NotAllowed),
+            quals: Vec::new(),
+        };
+    };
 
     for denied in &outbound.denied_hosts {
-        if crate::policy::host::host_matches(&canonical, denied) {
+        if crate::policy::host::deny_host_matches_written_or_endpoint(
+            &canonical,
+            denied,
+            &nat64_prefixes,
+        ) {
             return EvalOutcome {
                 canonical,
                 verdict: Verdict::Deny(DenyReason::Host(denied.clone())),
@@ -91,23 +106,27 @@ pub(crate) fn evaluate(outbound: &crate::policy::OutboundPolicy, qname: &str) ->
         }
     }
     // IP layer: an IP-literal query name is also evaluated against the
-    // `cidr` rules — `denied_hosts` IP literals already matched exactly
-    // via `host_matches` above. Mirrors the Auditor's argument check.
-    let ip = canonical.parse::<std::net::IpAddr>().ok();
-    if let Some(ip) = ip {
-        for denied in &outbound.denied_cidrs {
-            if crate::policy::host::cidr_contains(denied, &ip) {
-                return EvalOutcome {
-                    canonical,
-                    verdict: Verdict::Deny(DenyReason::Cidr(denied.clone())),
-                    quals: Vec::new(),
-                };
-            }
+    // `cidr` rules. Denies bind both the written spelling and the
+    // endpoint configured NAT64 translation reaches, mirroring the
+    // Auditor's argument check.
+    let endpoint = crate::policy::host::translated_ip_literal(&canonical, &nat64_prefixes);
+    for denied in &outbound.denied_cidrs {
+        if crate::policy::host::cidr_matches_written_or_endpoint(
+            denied,
+            &canonical,
+            &nat64_prefixes,
+        ) {
+            return EvalOutcome {
+                canonical,
+                verdict: Verdict::Deny(DenyReason::Cidr(denied.clone())),
+                quals: Vec::new(),
+            };
         }
     }
     // The covering allow rules' qualifiers — what a minted grant
-    // authorizes. `host=` rules match names and `*` covers every
-    // name; `cidr=` rules cover IP-literal query names. A bare-port
+    // authorizes. `host=` rules match names and `*` covers every name;
+    // IP-literal host/CIDR rules cover only the endpoint a literal query
+    // name translates to, never the pre-translation spelling. A bare-port
     // rule (`allow host="443"`, `Host("*")` + port) resolves any name
     // and scopes the grant to its proto/port — resolving a name never
     // itself commits to a transport.
@@ -116,9 +135,11 @@ pub(crate) fn evaluate(outbound: &crate::policy::OutboundPolicy, qname: &str) ->
         .iter()
         .filter(|r| r.allow)
         .filter(|r| match &r.dest {
-            crate::policy::EgressDest::Host(h) => crate::policy::host::host_matches(&canonical, h),
+            crate::policy::EgressDest::Host(h) => {
+                crate::policy::host::allow_host_matches_endpoint(&canonical, h, &nat64_prefixes)
+            }
             crate::policy::EgressDest::Cidr(c) => {
-                ip.is_some_and(|ip| crate::policy::host::cidr_contains(c, &ip))
+                endpoint.is_some_and(|ip| crate::policy::host::cidr_contains(c, &ip))
             }
             // AF_UNIX opt-ins bind socket paths — the name layer never
             // mints grants for them.
@@ -173,6 +194,7 @@ mod tests {
             denied_cidrs: Vec::new(),
             deny_all_others: deny_all,
             egress_rules: Vec::new(),
+            nat64_prefixes: Vec::new(),
         }
     }
 
@@ -260,6 +282,42 @@ mod tests {
         assert_eq!(
             evaluate(&p, "10.9.9.9").verdict,
             Verdict::Deny(DenyReason::Cidr("10.9.0.0/16".into()))
+        );
+    }
+
+    #[test]
+    fn configured_nat64_literal_qname_uses_endpoint_rules() {
+        // An IP-literal qname is the same authority boundary as an
+        // answer spelling: the pre-translation v6 allow cannot mint
+        // embedded-v4 authority, while v4 endpoint allows and denies do
+        // bind the translated endpoint.
+        let mut p = outbound(&[], &[], &["64:ff9c::/96"], true);
+        p.nat64_prefixes = vec!["64:ff9c::/96".to_string()];
+        assert_eq!(
+            evaluate(&p, "64:ff9c::808:808").verdict,
+            Verdict::Deny(DenyReason::NotAllowed)
+        );
+
+        p.allowed_cidrs = vec!["8.8.8.0/24".to_string()];
+        assert_eq!(evaluate(&p, "64:ff9c::808:808").verdict, Verdict::Allow);
+
+        p.denied_cidrs = vec!["8.8.8.0/24".to_string()];
+        assert_eq!(
+            evaluate(&p, "64:ff9c::808:808").verdict,
+            Verdict::Deny(DenyReason::Cidr("8.8.8.0/24".into()))
+        );
+
+        p.denied_cidrs = vec!["64:ff9c::/96".to_string()];
+        assert_eq!(
+            evaluate(&p, "64:ff9c::808:808").verdict,
+            Verdict::Deny(DenyReason::Cidr("64:ff9c::/96".into()))
+        );
+
+        p.denied_cidrs = Vec::new();
+        p.denied_hosts = vec!["8.8.8.8".to_string()];
+        assert_eq!(
+            evaluate(&p, "64:ff9c::808:808").verdict,
+            Verdict::Deny(DenyReason::Host("8.8.8.8".into()))
         );
     }
 

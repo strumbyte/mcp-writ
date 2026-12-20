@@ -37,6 +37,9 @@ pub(in crate::policy::kdl_inherit) struct OverlayDecl {
     /// An `inbound` child inside `defaults.network` — the only
     /// declaration that moves `inbound.allow_listen`.
     pub(in crate::policy::kdl_inherit) network_inbound: bool,
+    /// A `nat64` child inside `defaults.network`, including the
+    /// explicit empty form that clears the inherited prefix set.
+    pub(in crate::policy::kdl_inherit) network_nat64: bool,
     /// Where each declared field's node lives — file plus the 1-based
     /// line of the declaring node. Keys: `policy`, `transport`,
     /// `logging`, `sandbox`, `confused_deputy_protection`, `trajectory`,
@@ -219,6 +222,7 @@ impl OverlayDecl {
             if let Some(net_children) = defaults.get("network").and_then(|n| n.children()) {
                 self.network = true;
                 self.network_inbound |= net_children.get("inbound").is_some();
+                self.network_nat64 |= net_children.get("nat64").is_some();
                 self.network_posture |= declares_network_posture(net_children);
             }
         }
@@ -237,6 +241,7 @@ impl OverlayDecl {
         self.network |= other.network;
         self.network_posture |= other.network_posture;
         self.network_inbound |= other.network_inbound;
+        self.network_nat64 |= other.network_nat64;
         // `replace` applies at the merge boundary of the document that
         // declared it — an ancestor's flag must not re-fire when a
         // descendant is itself overlaid. Like `origins`, each flag

@@ -514,6 +514,23 @@ fn check_network_entries(cx: &mut Check<'_>, node: &KdlNode) -> Result<(), Polic
     let mut seen: HashMap<String, ()> = HashMap::new();
     for child in children.nodes() {
         let name = child.name().value();
+        if name == "nat64" {
+            for entry in child.entries() {
+                let Some(value) = entry.value().as_string() else {
+                    continue;
+                };
+                let canonical = crate::policy::host::Nat64Prefix::parse(value)
+                    .map(|p| p.canonical())
+                    .unwrap_or_else(|_| value.to_string());
+                if seen.insert(format!("nat64 {canonical:?}"), ()).is_some() {
+                    cx.finding(
+                        child,
+                        format!("duplicate 'nat64 \"{canonical}\"' entry in 'network'"),
+                    )?;
+                }
+            }
+            continue;
+        }
         if !matches!(name, "allow" | "deny") {
             continue;
         }

@@ -3,7 +3,7 @@
 //! raw UDP/TCP client helpers used by every submodule.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -152,6 +152,11 @@ pub enum Answ {
         ip: Ipv4Addr,
         ttl: u32,
     },
+    Aaaa {
+        owner: String,
+        ip: Ipv6Addr,
+        ttl: u32,
+    },
 }
 
 pub struct MockAnswer {
@@ -201,6 +206,9 @@ pub fn mock_response(req: &[u8], spec: &MockAnswer, tcp: bool) -> Vec<u8> {
             }
             Answ::A { owner, ip, ttl } => {
                 push_rr(&mut out, owner, 1, *ttl, &ip.octets());
+            }
+            Answ::Aaaa { owner, ip, ttl } => {
+                push_rr(&mut out, owner, 28, *ttl, &ip.octets());
             }
         }
     }
@@ -324,6 +332,7 @@ pub fn outbound(
         denied_cidrs: denied_cidrs.iter().map(|s| s.to_string()).collect(),
         deny_all_others: deny_all,
         egress_rules: Vec::new(),
+        nat64_prefixes: Vec::new(),
     }
 }
 

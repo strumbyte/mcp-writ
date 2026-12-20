@@ -1,6 +1,7 @@
-use super::sub_policy::{host_matches, normalize_path, path_matches};
+use super::sub_policy::{normalize_path, path_matches};
 use super::*;
 use crate::policy::ToolPolicy;
+use crate::policy::host::host_matches;
 
 fn test_policy() -> Policy {
     Policy {
