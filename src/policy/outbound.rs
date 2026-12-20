@@ -281,8 +281,19 @@ impl OutboundPolicy {
     /// deny. A `*` in `denied_hosts` is the deny-all posture and is not
     /// an IP-layer entry.
     pub fn ip_layer_denies(&self) -> Vec<String> {
-        let mut out: Vec<String> = self.denied_cidrs.clone();
         let nat64_prefixes = self.trusted_nat64_prefixes().unwrap_or_default();
+        self.ip_layer_denies_with_nat64_prefixes(&nat64_prefixes)
+    }
+
+    fn ip_layer_denies_without_configured_nat64(&self) -> Vec<String> {
+        self.ip_layer_denies_with_nat64_prefixes(&[])
+    }
+
+    fn ip_layer_denies_with_nat64_prefixes(
+        &self,
+        nat64_prefixes: &[host::Nat64Prefix],
+    ) -> Vec<String> {
+        let mut out: Vec<String> = self.denied_cidrs.clone();
         for h in &self.denied_hosts {
             if let Ok(addr) = h.parse::<std::net::IpAddr>() {
                 let cidr = host::ip_literal_cidr(addr);
@@ -293,7 +304,7 @@ impl OutboundPolicy {
         }
         for h in &self.denied_hosts {
             if let Ok(addr) = h.parse::<std::net::IpAddr>()
-                && let Some(endpoint) = host::deny_literal_endpoint(addr, &nat64_prefixes)
+                && let Some(endpoint) = host::deny_literal_endpoint(addr, nat64_prefixes)
             {
                 let endpoint_cidr = host::ip_literal_cidr(endpoint);
                 if !out.contains(&endpoint_cidr) {
@@ -428,15 +439,20 @@ pub(crate) fn sort_egress_rules(rules: &mut [EgressRule]) {
     });
 }
 
-/// Remove allowed destinations that are covered by a deny rule.
+/// Remove allowed destinations that a topology-independent deny rule covers.
 ///
 /// `denied_hosts` prunes `allowed` (name layer); the IP-layer deny set
 /// — `denied_cidrs` plus IP literals in `denied_hosts` — prunes
-/// `allowed_cidrs` entries the deny range covers entirely. A denied
-/// rule that only *partially* overlaps an allowed range does not
-/// prune: deny-vs-allow is evaluated per destination at check time,
-/// and the overlap stays visible to mechanisms that must refuse
-/// carve-outs they cannot express (PSEC).
+/// `allowed_cidrs` entries the deny range covers entirely. Configured
+/// NAT64 endpoint expansion stays out of this destructive step: a later
+/// layer can replace or clear that topology while the policy composes,
+/// so pruning against an intermediate set would permanently drop a
+/// declaration the final written deny no longer covers. Effective
+/// evaluation still uses the full [`OutboundPolicy::ip_layer_denies`]
+/// projection. A denied rule that only *partially* overlaps an allowed
+/// range does not prune: deny-vs-allow is evaluated per destination at
+/// check time, and the overlap stays visible to mechanisms that must
+/// refuse carve-outs they cannot express (PSEC).
 pub fn apply_outbound_deny_precedence(outbound: &mut OutboundPolicy) {
     outbound.allowed.retain(|allowed| {
         !outbound
@@ -456,7 +472,7 @@ pub fn apply_outbound_deny_precedence(outbound: &mut OutboundPolicy) {
     // A programmatic `denied_hosts` `*` is the deny-all posture and
     // clears the IP layer the same way it clears `allowed`.
     let deny_all_ip = outbound.denied_hosts.iter().any(|d| d == "*");
-    let denied_ip = outbound.ip_layer_denies();
+    let denied_ip = outbound.ip_layer_denies_without_configured_nat64();
     outbound
         .allowed_cidrs
         .retain(|cidr| !deny_all_ip && !denied_ip.iter().any(|d| host::cidr_covers(d, cidr)));

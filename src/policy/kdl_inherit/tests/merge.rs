@@ -380,6 +380,69 @@ fn test_extends_network_nat64_empty_declaration_clears_inherited_set() {
 }
 
 #[test]
+fn test_extends_network_nat64_clear_preserves_endpoint_covered_allow() {
+    let dir = make_test_dir("nat64_clear_preserve_allow");
+    std::fs::write(
+        dir.join("base.kdl"),
+        r#"
+            policy version=3
+            defaults {
+                network {
+                    nat64 "64:ff9c::/96"
+                    allow cidr="192.0.2.7/32"
+                    deny host="64:ff9c::c000:207"
+                }
+            }
+        "#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("child.kdl"),
+        r#"
+            extends "base.kdl"
+            policy version=3
+            defaults {
+                network {
+                    nat64
+                }
+            }
+        "#,
+    )
+    .unwrap();
+
+    let policy = crate::policy::kdl_loader::load_kdl_policy_for_target(
+        &dir.join("child.kdl"),
+        "",
+        &linux_target(),
+    )
+    .unwrap();
+    assert!(policy.network.outbound.nat64_prefixes.is_empty());
+    assert_eq!(
+        policy.network.outbound.ip_layer_denies(),
+        vec!["64:ff9c::c000:207/128"],
+        "without trusted translation space the written IPv6 deny names no IPv4 endpoint"
+    );
+    assert_eq!(
+        policy.network.outbound.allowed_cidrs,
+        vec!["192.0.2.7/32"],
+        "the final topology must not lose an allow pruned only through intermediate NAT64 state"
+    );
+    assert!(
+        policy
+            .network
+            .outbound
+            .egress_rules()
+            .iter()
+            .any(|r| r.allow && r.dest.text() == "192.0.2.7/32"),
+        "the qualified rule projection must retain the same declaration"
+    );
+    assert_eq!(
+        policy.network.outbound.ip_layer_allows(),
+        vec!["192.0.2.7/32"]
+    );
+}
+
+#[test]
 fn test_include_network_nat64_empty_declaration_propagates_across_boundary() {
     let dir = make_test_dir("nat64_clear_include");
     std::fs::write(
@@ -389,6 +452,8 @@ fn test_include_network_nat64_empty_declaration_propagates_across_boundary() {
             defaults {
                 network {
                     nat64 "64:ff9c::/96"
+                    allow cidr="192.0.2.7/32"
+                    deny host="64:ff9c::c000:207"
                 }
             }
         "#,
@@ -415,11 +480,25 @@ fn test_include_network_nat64_empty_declaration_propagates_across_boundary() {
         "#,
     )
     .unwrap();
-    let policy = load_kdl_policy(&dir.join("main.kdl")).unwrap();
+    let policy = crate::policy::kdl_loader::load_kdl_policy_for_target(
+        &dir.join("main.kdl"),
+        "",
+        &linux_target(),
+    )
+    .unwrap();
     assert!(
         policy.network.outbound.nat64_prefixes.is_empty(),
         "an included explicit empty set must not regain the outer base set: {:?}",
         policy.network.outbound.nat64_prefixes
+    );
+    assert_eq!(
+        policy.network.outbound.allowed_cidrs,
+        vec!["192.0.2.7/32"],
+        "the include boundary must not lose an allow pruned only through intermediate NAT64 state"
+    );
+    assert_eq!(
+        policy.network.outbound.ip_layer_allows(),
+        vec!["192.0.2.7/32"]
     );
 }
 
@@ -433,6 +512,8 @@ fn test_include_network_nat64_when_clear_propagates_only_when_matched() {
             defaults {
                 network {
                     nat64 "64:ff9c::/96"
+                    allow cidr="192.0.2.7/32"
+                    deny host="64:ff9c::c000:207"
                 }
             }
         "#,
@@ -462,16 +543,39 @@ fn test_include_network_nat64_when_clear_propagates_only_when_matched() {
     )
     .unwrap();
 
-    let policy = load_kdl_policy_with_env(&dir.join("main.kdl"), "plain-ipv6").unwrap();
+    let policy = crate::policy::kdl_loader::load_kdl_policy_for_target(
+        &dir.join("main.kdl"),
+        "plain-ipv6",
+        &linux_target(),
+    )
+    .unwrap();
     assert!(
         policy.network.outbound.nat64_prefixes.is_empty(),
         "a matching when-derived clear must cross the include boundary"
     );
-    let policy = load_kdl_policy_with_env(&dir.join("main.kdl"), "prod").unwrap();
+    assert_eq!(
+        policy.network.outbound.allowed_cidrs,
+        vec!["192.0.2.7/32"],
+        "the when-derived clear must not lose an allow pruned only through intermediate NAT64 state"
+    );
+    assert_eq!(
+        policy.network.outbound.ip_layer_allows(),
+        vec!["192.0.2.7/32"]
+    );
+    let policy = crate::policy::kdl_loader::load_kdl_policy_for_target(
+        &dir.join("main.kdl"),
+        "prod",
+        &linux_target(),
+    )
+    .unwrap();
     assert_eq!(
         policy.network.outbound.nat64_prefixes,
         vec!["64:ff9c::/96"],
         "a nonmatching when-derived clear must not cross the include boundary"
+    );
+    assert!(
+        policy.network.outbound.ip_layer_allows().is_empty(),
+        "the endpoint projection must still make the allow ineffective while translation is trusted"
     );
 }
 
@@ -578,6 +682,75 @@ fn test_when_network_nat64_empty_declaration_clears_only_when_matched() {
         policy.network.outbound.nat64_prefixes,
         vec!["64:ff9c::/96"],
         "a nonmatching clear must leave the base set intact"
+    );
+}
+
+#[test]
+fn test_when_network_nat64_clear_preserves_endpoint_covered_allow() {
+    let dir = make_test_dir("when_nat64_clear_preserve_allow");
+    std::fs::write(
+        dir.join("policy.kdl"),
+        r#"
+            policy version=3
+            defaults {
+                network {
+                    nat64 "64:ff9c::/96"
+                    allow cidr="192.0.2.7/32"
+                    deny host="64:ff9c::c000:207"
+                }
+            }
+            when environment="plain-ipv6" {
+                defaults {
+                    network {
+                        nat64
+                    }
+                }
+            }
+        "#,
+    )
+    .unwrap();
+
+    let policy = crate::policy::kdl_loader::load_kdl_policy_for_target(
+        &dir.join("policy.kdl"),
+        "plain-ipv6",
+        &linux_target(),
+    )
+    .unwrap();
+    assert!(policy.network.outbound.nat64_prefixes.is_empty());
+    assert_eq!(
+        policy.network.outbound.allowed_cidrs,
+        vec!["192.0.2.7/32"],
+        "a matching topology clear must not lose an allow pruned only through intermediate NAT64 state"
+    );
+    assert!(
+        policy
+            .network
+            .outbound
+            .egress_rules()
+            .iter()
+            .any(|r| r.allow && r.dest.text() == "192.0.2.7/32"),
+        "the qualified rule projection must retain the same declaration"
+    );
+    assert_eq!(
+        policy.network.outbound.ip_layer_allows(),
+        vec!["192.0.2.7/32"]
+    );
+
+    let policy = crate::policy::kdl_loader::load_kdl_policy_for_target(
+        &dir.join("policy.kdl"),
+        "prod",
+        &linux_target(),
+    )
+    .unwrap();
+    assert_eq!(policy.network.outbound.nat64_prefixes, vec!["64:ff9c::/96"]);
+    assert_eq!(
+        policy.network.outbound.ip_layer_denies(),
+        vec!["64:ff9c::c000:207/128", "192.0.2.7/32"],
+        "the endpoint projection itself must remain intact"
+    );
+    assert!(
+        policy.network.outbound.ip_layer_allows().is_empty(),
+        "the endpoint projection must still make the allow ineffective while translation is trusted"
     );
 }
 
