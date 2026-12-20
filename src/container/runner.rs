@@ -97,7 +97,7 @@ struct HostRunRec {
     observations: Vec<EnforcementObservation>,
     /// The stage currently in flight — named in the failed result.
     stage: &'static str,
-    /// Runner identity declared on the image's capability marker env.
+    /// Runner identity scanned from the host-authenticated runner bytes.
     guest_runner: Option<GuestRunnerIdentity>,
     guest_state: GuestReportState,
     guest_detail: Option<String>,
@@ -424,6 +424,17 @@ async fn run_image_inner(
                 Some(format!("no usable launch driver: {e}")),
             );
         })?;
+    run_image_inner_with_engine(options, rec, engine).await
+}
+
+/// The engine-bound portion of the `run-image` flow. Keeping the resolved
+/// driver as a parameter lets tests exercise admission and launch-refusal
+/// decisions without depending on a host container installation.
+async fn run_image_inner_with_engine(
+    options: &RunImageOptions,
+    rec: &mut HostRunRec,
+    engine: Box<dyn ContainerEngine>,
+) -> Result<i32, Box<dyn std::error::Error>> {
     #[cfg(windows)]
     let engine = if rec.isolation.configured == IsolationKind::HyperV && engine.name() == "docker" {
         engine.bind_hyperv_daemon().await.inspect_err(|e| {
@@ -579,9 +590,9 @@ async fn run_image_inner(
         None,
     );
 
-    // Runner capability and the `--report` gate are decided below the
-    // policy stage: the capability's source depends on the runner-trust
-    // resolution, which needs the bound policy's digest pins.
+    // Runner capability and the `--report` gate are decided after the
+    // policy stage so runner-resolution failures are recorded with the
+    // bound-policy context already present in the launch report.
 
     // 2. Resolve policy file and generate self-contained KDL.
     //
@@ -756,16 +767,13 @@ async fn run_image_inner(
 
     // Guest-runner trust. `layout.runner_path` is the entrypoint
     // contract, but the bytes at that path inside the image are
-    // image-controlled: a digest pin authenticates the image's
-    // identity, not that its entrypoint file is a genuine
-    // mcp-secure-runner. Guest enforcement must execute code the host
-    // authenticated — a host-resolved runner is mounted read-only over
-    // the entrypoint and its capability marker is scanned from host
-    // bytes, never from the image's ENV. Only when the image digest
-    // matched a policy `docker-manifest-hash` pin — the policy's
-    // explicit authorization of the complete artifact — may the
-    // embedded runner stand in; the env marker is then a record inside
-    // an authorized image, not attacker-supplied metadata.
+    // image-controlled: a digest pin admits the workload image; it does
+    // not authenticate an enforcement component embedded in that same
+    // untrusted artifact. Guest enforcement must execute code the host
+    // authenticated, so a host-resolved runner is mandatory on every
+    // launch. It is mounted read-only over the entrypoint and its
+    // capability marker is scanned from host bytes — never from image
+    // ENV or any other workload-controlled metadata.
     rec.stage = "resolve guest runner";
     let resolve_checked = |explicit: Option<&std::path::Path>| {
         crate::container::common::resolve_runner_checked(
@@ -780,11 +788,10 @@ async fn run_image_inner(
             .map_err(|e| format!("--runner-binary: {e}")),
         None => {
             // An explicitly set MCP_SECURE_RUNNER_PATH is asserted
-            // config — a bad value is an error, not a silent fall
-            // back to the untrusted embedded runner. Likewise, only the
-            // absence of an auto-discovered file may fall back: a file
-            // that exists but fails format, provenance, or digest
-            // validation must fail closed rather than be skipped.
+            // config — a bad value is an error, not a silent fall-through
+            // to auto-discovery. Likewise, a file that exists but fails
+            // format, provenance, or digest validation must fail closed
+            // rather than be skipped as though no runner were present.
             let env_set = std::env::var_os("MCP_SECURE_RUNNER_PATH").is_some_and(|v| !v.is_empty());
             crate::container::common::resolve_runner_checked_if_present(
                 None,
@@ -818,32 +825,29 @@ async fn run_image_inner(
             return Err(detail.into());
         }
     };
-    let (mounted_runner, runner_caps) = match host_runner {
+    let (host_authenticated_runner, runner_caps) = match host_runner {
         Some(runner) => {
             let caps = runner.analysis.caps.clone();
-            (Some(runner), caps)
+            (runner, caps)
         }
         None => {
-            if !digest_matched {
-                let detail = format!(
-                    "no host mcp-secure-runner for a {} guest on '{}' is available \
-                     (pass --runner-binary or install runners/<dist-name> next to \
-                     the mcp-writ binary), and the image is not authorized by a \
-                     policy docker-manifest-hash pin — refusing to execute guest \
-                     enforcement from image-controlled bytes",
-                    layout.guest_os.name(),
-                    rec.target.workload_arch.name(),
-                );
-                rec.observe(
-                    "launch.runner",
-                    ControlState::Failed,
-                    ObservationBasis::MechanismResult,
-                    ControlPhase::Build,
-                    Some(detail.clone()),
-                );
-                return Err(detail.into());
-            }
-            (None, guest_report::caps_from_image_env(&meta.env))
+            let detail = format!(
+                "no host-authenticated mcp-secure-runner for a {} guest on '{}' is \
+                 available (install runners/<dist-name> next to the mcp-writ binary, \
+                 or pass --runner-binary / set MCP_SECURE_RUNNER_PATH together with \
+                 MCP_WRIT_RUNNER_SHA256); image-contained runners and image metadata \
+                 are not enforcement authority — refusing launch",
+                layout.guest_os.name(),
+                rec.target.workload_arch.name(),
+            );
+            rec.observe(
+                "launch.runner",
+                ControlState::Failed,
+                ObservationBasis::MechanismResult,
+                ControlPhase::Build,
+                Some(detail.clone()),
+            );
+            return Err(detail.into());
         }
     };
     rec.guest_runner = runner_caps.as_ref().map(|c| c.identity());
@@ -852,21 +856,17 @@ async fn run_image_inner(
         ControlState::Verified,
         ObservationBasis::MechanismResult,
         ControlPhase::Build,
-        Some(if mounted_runner.is_some() {
-            "guest runner is a host-resolved binary mounted read-only over \
+        Some(
+            "guest runner is a host-authenticated binary mounted read-only over \
              the image entrypoint"
-                .to_string()
-        } else {
-            "guest runner is the embedded runner of a policy-digest-authorized \
-             image"
-                .to_string()
-        }),
+                .to_string(),
+        ),
     );
 
-    // Runner capability decides the report channel — scanned from the
-    // mounted host binary or, for a digest-authorized image, read back
-    // from the image's recorded env. `--report` on a runner that cannot
-    // produce a guest report is refused before the container launches.
+    // Runner capability decides the report channel and is scanned only
+    // from the mounted host-authenticated binary. `--report` on a runner
+    // that cannot produce a guest report is refused before the container
+    // launches.
     rec.stage = "check runner capability";
     let report_capable = runner_caps
         .as_ref()
@@ -961,17 +961,16 @@ async fn run_image_inner(
     // sensitive set below, and the staging step uses these already-bound
     // bytes rather than re-reading a path the share could have
     // rewritten in the meantime.
-    let crt_dlls = match &mounted_runner {
-        Some(runner) if layout.guest_os == TargetOs::Windows => {
-            crate::container::common::stage_crt_dlls(
-                layout,
-                &runner.analysis,
-                &rec.target.workload_arch,
-                &[],
-            )
-            .map_err(|e| e.to_string())?
-        }
-        _ => Vec::new(),
+    let crt_dlls = if layout.guest_os == TargetOs::Windows {
+        crate::container::common::stage_crt_dlls(
+            layout,
+            &host_authenticated_runner.analysis,
+            &rec.target.workload_arch,
+            &[],
+        )
+        .map_err(|e| e.to_string())?
+    } else {
+        Vec::new()
     };
 
     // 3. Resolve optional log directory. The directory is pinned by an
@@ -1037,9 +1036,7 @@ async fn run_image_inner(
             // share covering it (or the running CLI's own image, which
             // auto-resolution also consults) would let the workload
             // substitute the bytes the *next* launch trusts.
-            if let Some(runner) = &mounted_runner {
-                sensitive.push(runner.artifact.source.clone());
-            }
+            sensitive.push(host_authenticated_runner.artifact.source.clone());
             // Every eligible CRT lookup directory — present or not —
             // is trusted input a later Windows-guest launch binds
             // app-local: a writable share covering one plants DLLs a
@@ -1132,49 +1129,46 @@ async fn run_image_inner(
     // under its own directory with the CRT redistributables its PE
     // imports (app-local placement — Server Core carries none) and
     // mounted at the runner's guest dir; Linux mounts the staged file.
-    if let Some(runner) = &mounted_runner {
-        // The guest executes the staged copy — never the source path:
-        // what was analyzed is what is mounted, and the staged digest
-        // is re-verified before the share is handed to the engine.
-        let (guest_dir, guest_name) = crate::container::guest_layout::runner_dir_and_name(layout);
-        let stage = temp_dir.runner_dir();
-        std::fs::create_dir(&stage)
-            .map_err(|e| format!("failed to create runner staging dir: {e}"))?;
-        runner
-            .artifact
-            .stage_to(&stage.join(guest_name), true)
-            .map_err(|e| format!("failed to stage validated runner: {e}"))?;
-        if layout.guest_os == TargetOs::Windows {
-            for dll in &crt_dlls {
-                let name = dll.file_name();
-                if name.is_empty() {
-                    return Err(format!("bad CRT DLL path '{}'", dll.source.display()).into());
-                }
-                dll.stage_to(&stage.join(&name), false)
-                    .map_err(|e| format!("failed to stage CRT DLL '{name}': {e}"))?;
+    // The guest executes the staged copy — never the source path:
+    // what was analyzed is what is mounted, and the staged digest
+    // is re-verified before the share is handed to the engine.
+    let (guest_dir, guest_name) = crate::container::guest_layout::runner_dir_and_name(layout);
+    let stage = temp_dir.runner_dir();
+    std::fs::create_dir(&stage).map_err(|e| format!("failed to create runner staging dir: {e}"))?;
+    host_authenticated_runner
+        .artifact
+        .stage_to(&stage.join(guest_name), true)
+        .map_err(|e| format!("failed to stage validated runner: {e}"))?;
+    if layout.guest_os == TargetOs::Windows {
+        for dll in &crt_dlls {
+            let name = dll.file_name();
+            if name.is_empty() {
+                return Err(format!("bad CRT DLL path '{}'", dll.source.display()).into());
             }
-            let stage_abs = std::fs::canonicalize(&stage)
-                .map_err(|e| format!("failed to canonicalize runner staging dir: {e}"))?;
-            let pin = backends::pin_input_directory_share(&stage_abs)
-                .map_err(|e| format!("failed to pin staged runner directory: {e}"))?;
-            spec.shares.push(ShareMount {
-                host: stage_abs,
-                guest: guest_dir.to_string(),
-                writable: false,
-                pin: Some(pin),
-            });
-        } else {
-            let staged = std::fs::canonicalize(stage.join(guest_name))
-                .map_err(|e| format!("failed to canonicalize staged runner binary: {e}"))?;
-            let pin = backends::pin_file_share(&staged)
-                .map_err(|e| format!("failed to pin staged runner file: {e}"))?;
-            spec.shares.push(ShareMount {
-                host: staged,
-                guest: layout.runner_path.to_string(),
-                writable: false,
-                pin: Some(pin),
-            });
+            dll.stage_to(&stage.join(&name), false)
+                .map_err(|e| format!("failed to stage CRT DLL '{name}': {e}"))?;
         }
+        let stage_abs = std::fs::canonicalize(&stage)
+            .map_err(|e| format!("failed to canonicalize runner staging dir: {e}"))?;
+        let pin = backends::pin_input_directory_share(&stage_abs)
+            .map_err(|e| format!("failed to pin staged runner directory: {e}"))?;
+        spec.shares.push(ShareMount {
+            host: stage_abs,
+            guest: guest_dir.to_string(),
+            writable: false,
+            pin: Some(pin),
+        });
+    } else {
+        let staged = std::fs::canonicalize(stage.join(guest_name))
+            .map_err(|e| format!("failed to canonicalize staged runner binary: {e}"))?;
+        let pin = backends::pin_file_share(&staged)
+            .map_err(|e| format!("failed to pin staged runner file: {e}"))?;
+        spec.shares.push(ShareMount {
+            host: staged,
+            guest: layout.runner_path.to_string(),
+            writable: false,
+            pin: Some(pin),
+        });
     }
     if let Some(pinned) = &log_dir_pin {
         // The share carries the pinned identity: a backend that writes
@@ -1429,7 +1423,10 @@ async fn run_image_inner(
     // run cannot succeed while a required report is absent.
     if let Some(report_dir) = &report_dir_abs {
         rec.stage = "collect guest report";
-        let expected_version = runner_caps.as_ref().map(|c| c.version.as_str());
+        let expected_version = runner_caps
+            .as_ref()
+            .map(|c| c.version.as_str())
+            .expect("a mounted report-capable runner always carries scanned capabilities");
         let read =
             guest_report::read_guest_report(report_dir, rec.launch_id, expected_version).await;
         match read {

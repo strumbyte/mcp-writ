@@ -454,7 +454,7 @@ async fn collect(
     let read = guest_report::read_guest_report_within(
         &rw.join("report"),
         report.launch_id,
-        Some(env!("CARGO_PKG_VERSION")),
+        env!("CARGO_PKG_VERSION"),
         wait,
     )
     .await;

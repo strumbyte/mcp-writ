@@ -65,9 +65,9 @@ pub struct RunImageOptions {
     /// summary to stderr, never MCP stdout).
     pub report: Option<PathBuf>,
     /// Host-side mcp-secure-runner mounted read-only over the image's
-    /// runner path — the bytes guest enforcement executes. Without it
-    /// the embedded runner runs only when the image digest matched a
-    /// policy `docker-manifest-hash` pin.
+    /// runner path — the bytes guest enforcement executes. A launch
+    /// refuses when none resolves; image-contained bytes are never a
+    /// substitute for host-authenticated enforcement.
     pub runner_binary: Option<PathBuf>,
     /// `--max-frame-bytes <n>` — JSON-RPC frame cap for the guest
     /// runner's Auditor relay, forwarded through the launch channel env

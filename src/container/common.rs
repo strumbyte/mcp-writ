@@ -47,9 +47,9 @@ pub struct RunnerAnalysis {
     /// The executable format the guest must match.
     pub format: RunnerFormat,
     /// Capability marker scanned from the binary. `None` means a
-    /// pre-report-channel runner — recorded on the image env so
-    /// `run-image` can tell a legacy build from a capable one instead
-    /// of assuming either.
+    /// pre-report-channel runner. Image builds may record the value as
+    /// informational metadata, but `run-image` decides capability only
+    /// from the host-authenticated bytes it mounts.
     pub caps: Option<crate::container::guest_report::RunnerCaps>,
 }
 
@@ -309,9 +309,8 @@ pub fn resolve_runner_checked(
 
 /// [`resolve_runner_checked`] preserving the difference between "no
 /// auto-discovered runner exists" and "a discovered runner failed
-/// validation". `run-image` may fall back to a policy-authorized embedded
-/// runner only in the former case; accepting the latter as absence would
-/// silently skip a poisoned artifact.
+/// validation". `run-image` refuses the launch in the former case; accepting
+/// the latter as the same absence would silently skip a poisoned artifact.
 pub fn resolve_runner_checked_if_present(
     runner_binary: Option<&Path>,
     layout: &GuestLayout,

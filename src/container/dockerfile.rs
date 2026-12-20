@@ -70,8 +70,9 @@ pub struct DockerfileTemplate {
     /// Original CMD from the base image.
     pub orig_cmd: EntrypointValue,
     /// Runner capability JSON recorded on the image
-    /// (`MCP_WRIT_RUNNER_CAPS`) so `run-image` can tell report-capable
-    /// builds from legacy ones. Empty records `""` — the legacy state.
+    /// (`MCP_WRIT_RUNNER_CAPS`) as informational build metadata. Empty
+    /// records `""` — the legacy state. Launch-time capability and identity
+    /// are scanned only from the host-authenticated runner instead.
     pub runner_caps: String,
     /// The guest contract the generated image serves — path spellings,
     /// the runner's destination, and the COPY-only emission rules a
@@ -149,7 +150,7 @@ impl DockerfileTemplate {
         // ENV with original entrypoint/cmd, clear every MCP_WRIT_*
         // channel var a base image could bake in (the launch re-sets
         // the real values with -e), and record the runner's capability
-        // marker.
+        // marker as informational build metadata.
         out.push_str("ENV MCP_ORIG_ENTRYPOINT=\"");
         out.push_str(&escape_dockerfile_env(&entrypoint_env));
         out.push_str("\" MCP_ORIG_CMD=\"");

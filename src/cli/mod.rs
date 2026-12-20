@@ -128,6 +128,10 @@ pub struct PlanArgs {
     pub image: Option<String>,
     /// Image mode: permit a tag-only (non-digest-pinned) image reference.
     pub allow_mutable_tag: bool,
+    /// Image mode: host-side `mcp-secure-runner` whose validated bytes the
+    /// planned `run-image` would mount over the image entrypoint. `None`
+    /// uses the same environment/auto-discovery resolution as `run-image`.
+    pub runner_binary: Option<PathBuf>,
     /// Native mode: trailing `-- <command>` argv.
     pub command: Vec<String>,
     /// `--report <path>` — write the plan result JSON here instead of
@@ -321,10 +325,10 @@ pub struct RunImageArgs {
     /// `--report <path>` — write the host-side launch report JSON here.
     pub report: Option<PathBuf>,
     /// `--runner-binary <path>` — host-side mcp-secure-runner mounted
-    /// read-only over the image's entrypoint path. Without it (and no
-    /// `MCP_SECURE_RUNNER_PATH` / auto-detected runner next to the
-    /// binary), the image's embedded runner is used only when the image
-    /// digest matches a policy `docker-manifest-hash` pin.
+    /// read-only over the image's entrypoint path. One must resolve from
+    /// this flag, `MCP_SECURE_RUNNER_PATH`, or the packaged runner next to
+    /// the binary; image-contained runner bytes are never enforcement
+    /// authority and cannot substitute for it.
     pub runner_binary: Option<PathBuf>,
     /// `--max-frame-bytes <n>` — JSON-RPC frame cap for the guest
     /// runner's Auditor relay (`None` keeps the runner's default).

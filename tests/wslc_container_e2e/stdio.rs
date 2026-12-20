@@ -369,7 +369,7 @@ async fn wslc_stdio_session() {
     guest_report::validate_guest_report_text(
         &report,
         uuid::Uuid::parse_str(&launch_id).unwrap(),
-        Some(env!("CARGO_PKG_VERSION")),
+        env!("CARGO_PKG_VERSION"),
     )
     .expect("guest report must carry this launch's id and runner identity");
     for needle in [

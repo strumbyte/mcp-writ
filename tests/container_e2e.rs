@@ -768,8 +768,8 @@ ENTRYPOINT ["/bin/sh", "/usr/local/bin/echo_server.sh"]
 /// Build a secure wrapper image using mcp-secure-runner.
 ///
 /// `runner_caps_env` records the runner's capability marker on the image
-/// the way `wrap-image`/`containerize` do — `run-image --report` requires
-/// it to accept the image.
+/// the way `wrap-image`/`containerize` do — informational metadata only;
+/// `run-image --report` scans the host-mounted runner instead.
 async fn build_secure_image(
     engine: &str,
     base_image: &str,
@@ -1356,7 +1356,8 @@ async fn test_container_run_image_guest_report_attached() {
     // The host-written report's top-level `guest_runner` stays null —
     // that slot is the guest writer's own declaration and lives inside
     // the attached report at guest.report.guest_runner. The identity the
-    // host read from the image env sits at guest.runner.
+    // host scanned from the mounted host-authenticated runner sits at
+    // guest.runner.
     assert!(
         root.to_member("guest_runner")
             .unwrap()
@@ -1413,8 +1414,9 @@ async fn test_container_run_image_report_refuses_legacy_runner() {
     }
 
     // A "legacy" runner: real guest-format runner bytes with the
-    // capability marker patched out, and the image records no
-    // MCP_WRIT_RUNNER_CAPS — run-image cannot tell it from a
+    // capability marker patched out. The image records no
+    // MCP_WRIT_RUNNER_CAPS either, but that metadata is not the gate —
+    // run-image scans the host-mounted bytes and cannot tell them from a
     // pre-report-channel runner. The fixture cannot be a bare shell
     // script: runner validation (digest pin, then format/arch checks)
     // runs before the capability gate this test asserts on, and unknown

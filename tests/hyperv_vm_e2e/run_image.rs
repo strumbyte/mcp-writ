@@ -61,7 +61,10 @@ fn spawn_run_image(
     // The staged policy/log/report dirs live under a dev checkout's
     // target dir — user-writable ancestors the trusted-source gate
     // would refuse. Same waiver the development docs use for `.local`.
+    // The runner override itself is never waived: pin the exact bytes
+    // this harness ships, as production operator-selected runners must.
     .env("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1")
+    .env("MCP_WRIT_RUNNER_SHA256", common::sha256_pin_of(runner))
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())

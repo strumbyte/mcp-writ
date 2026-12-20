@@ -623,9 +623,9 @@ pub(super) async fn diagnose_image(args: &PlanArgs, image: &str) -> PlanReport {
                 // runner.entrypoint — the guest contract's runner path,
                 // per the image's guest OS (never a hardcoded literal).
                 let entrypoint = meta.entrypoint.as_deref().unwrap_or(&[]);
-                let runner_path =
-                    crate::container::guest_layout::for_guest_os(report.target.workload_os)
-                        .map(|l| l.runner_path);
+                let guest_layout =
+                    crate::container::guest_layout::for_guest_os(report.target.workload_os);
+                let runner_path = guest_layout.map(|l| l.runner_path);
                 match runner_path {
                     Some(path) if entrypoint.first().map(String::as_str) == Some(path) => {
                         report.checks.push(check(
@@ -728,51 +728,120 @@ pub(super) async fn diagnose_image(args: &PlanArgs, image: &str) -> PlanReport {
                     report.checks.push(entry);
                 }
 
-                // runner.caps — the capability marker env recorded at
-                // build time. An absent marker is a legacy runner: it
-                // still launches, but `run-image --report` refuses it —
-                // a warning here, not a block.
-                match crate::container::guest_report::caps_from_image_env(&meta.env) {
-                    Some(caps) if caps.guest_report_capable() => {
-                        report.checks.push(check(
-                            "runner.caps",
-                            PlanCheckStatus::Pass,
-                            Some(format!(
-                                "runner v{} claims the guest report capability",
-                                caps.version
-                            )),
-                        ));
-                    }
-                    Some(caps) => {
-                        report.checks.push(PlanCheck {
-                            id: "runner.caps",
-                            status: PlanCheckStatus::Warn,
-                            detail: Some(format!(
-                                "runner v{} does not claim the guest report capability",
-                                caps.version
-                            )),
-                            remediation: Some(
-                                "rebuild the image with a current mcp-secure-runner to \
-                                 enable `run-image --report` guest reports"
-                                    .to_string(),
-                            ),
-                        });
+                // runner.host / runner.caps — guest enforcement executes only
+                // a host-authenticated runner mounted over the image path.
+                // Image bytes and the image's capability ENV are workload-controlled
+                // compatibility metadata, never runner authority.
+                match guest_layout {
+                    Some(layout) => {
+                        match crate::container::common::resolve_runner_checked_if_present(
+                            args.runner_binary.as_deref(),
+                            layout,
+                            &report.target.workload_arch,
+                        ) {
+                            Ok(Some(host_runner)) => {
+                                report.checks.push(check(
+                                    "runner.host",
+                                    PlanCheckStatus::Pass,
+                                    Some(format!(
+                                        "host-authenticated runner '{}' will be mounted over \
+                                         the image entrypoint",
+                                        host_runner.artifact.source.display()
+                                    )),
+                                ));
+                                match &host_runner.analysis.caps {
+                                    Some(caps) if caps.guest_report_capable() => {
+                                        report.checks.push(check(
+                                            "runner.caps",
+                                            PlanCheckStatus::Pass,
+                                            Some(format!(
+                                                "host runner v{} claims the guest report capability",
+                                                caps.version
+                                            )),
+                                        ));
+                                    }
+                                    Some(caps) => {
+                                        report.checks.push(PlanCheck {
+                                            id: "runner.caps",
+                                            status: PlanCheckStatus::Warn,
+                                            detail: Some(format!(
+                                                "host runner v{} does not claim the guest report capability",
+                                                caps.version
+                                            )),
+                                            remediation: Some(
+                                                "install or select a current mcp-secure-runner to \
+                                                 enable `run-image --report` guest reports"
+                                                    .to_string(),
+                                            ),
+                                        });
+                                    }
+                                    None => {
+                                        report.checks.push(PlanCheck {
+                                            id: "runner.caps",
+                                            status: PlanCheckStatus::Warn,
+                                            detail: Some(
+                                                "the host runner carries no capability marker \
+                                                 (legacy build); `run-image --report` refuses it"
+                                                    .to_string(),
+                                            ),
+                                            remediation: Some(
+                                                "install or select a current mcp-secure-runner to \
+                                                 enable `run-image --report` guest reports"
+                                                    .to_string(),
+                                            ),
+                                        });
+                                    }
+                                }
+                            }
+                            Ok(None) => {
+                                report.checks.push(failing_check(
+                                    "runner.host",
+                                    "no host-authenticated mcp-secure-runner resolved; image-contained \
+                                     runners are never enforcement authority, so `run-image` refuses \
+                                     this launch"
+                                        .to_string(),
+                                    "install the matching release runner next to mcp-writ, or pass \
+                                     --runner-binary / set MCP_SECURE_RUNNER_PATH together with \
+                                     MCP_WRIT_RUNNER_SHA256 for both `plan` and `run-image`"
+                                        .to_string(),
+                                ));
+                                report.checks.push(check(
+                                    "runner.caps",
+                                    PlanCheckStatus::Skipped,
+                                    Some(
+                                        "no host-authenticated runner was available to scan"
+                                            .to_string(),
+                                    ),
+                                ));
+                            }
+                            Err(e) => {
+                                report.checks.push(failing_check(
+                                    "runner.host",
+                                    format!("the resolved host runner is unusable: {e}"),
+                                    "replace the runner with the matching authenticated release \
+                                     artifact and configure its digest pin when selecting an override"
+                                        .to_string(),
+                                ));
+                                report.checks.push(check(
+                                    "runner.caps",
+                                    PlanCheckStatus::Skipped,
+                                    Some("the host runner failed validation before capability scanning"
+                                        .to_string()),
+                                ));
+                            }
+                        }
                     }
                     None => {
-                        report.checks.push(PlanCheck {
-                            id: "runner.caps",
-                            status: PlanCheckStatus::Warn,
-                            detail: Some(
-                                "no runner capability marker on the image (legacy build); \
-                                 `run-image --report` refuses this image"
-                                    .to_string(),
-                            ),
-                            remediation: Some(
-                                "rebuild the image with a current mcp-secure-runner via \
-                                 wrap-image or containerize"
-                                    .to_string(),
-                            ),
-                        });
+                        report.checks.push(check(
+                            "runner.host",
+                            PlanCheckStatus::Skipped,
+                            Some("the image has no defined guest contract".to_string()),
+                        ));
+                        report.checks.push(check(
+                            "runner.caps",
+                            PlanCheckStatus::Skipped,
+                            Some("the image has no defined guest contract".to_string()),
+                        ));
                     }
                 }
 
@@ -860,6 +929,11 @@ pub(super) async fn diagnose_image(args: &PlanArgs, image: &str) -> PlanReport {
         ));
         report.checks.push(check(
             "runner.entrypoint",
+            PlanCheckStatus::Skipped,
+            Some(reason.to_string()),
+        ));
+        report.checks.push(check(
+            "runner.host",
             PlanCheckStatus::Skipped,
             Some(reason.to_string()),
         ));
@@ -971,7 +1045,7 @@ pub(super) async fn diagnose_image(args: &PlanArgs, image: &str) -> PlanReport {
                 ) && k.status == PlanCheckStatus::Fail
             }),
             "launch.runner" => report.checks.iter().any(|k| {
-                matches!(k.id, "image.inspect" | "runner.entrypoint")
+                matches!(k.id, "image.inspect" | "runner.entrypoint" | "runner.host")
                     && k.status == PlanCheckStatus::Fail
             }),
             "launch.policy" => policy.is_none(),

@@ -104,8 +104,8 @@ pub async fn wrap_image(options: &WrapOptions) -> Result<BuildOutcome, Container
     let orig_cmd = vec_to_entrypoint(&metadata.cmd);
 
     // 5. Generate Dockerfile content — the embedded runner's capability
-    // marker is recorded on the image env so run-image can tell a
-    // report-capable build from a legacy one.
+    // marker is recorded on the image env as informational build metadata.
+    // Launch-time capability still comes only from the host-mounted runner.
     let crt_names: Vec<String> = crt_dlls.iter().map(|a| a.file_name()).collect();
     let tmpl = DockerfileTemplate {
         base_image: base_ref,
@@ -199,14 +199,14 @@ pub async fn wrap_image(options: &WrapOptions) -> Result<BuildOutcome, Container
 pub fn runner_capability_note(caps: &Option<crate::container::guest_report::RunnerCaps>) -> String {
     match caps {
         Some(c) if c.guest_report_capable() => format!(
-            "runner v{}: guest report capability recorded on the image",
+            "runner v{}: guest report capability recorded as image metadata",
             c.version
         ),
         Some(c) => format!(
-            "runner v{}: no guest report capability (run-image --report will refuse this image)",
+            "runner v{}: no guest report capability (run-image --report will refuse this runner)",
             c.version
         ),
-        None => "runner: no capability marker (legacy; run-image --report will refuse this image)"
+        None => "runner: no capability marker (legacy; run-image --report will refuse this runner)"
             .to_string(),
     }
 }

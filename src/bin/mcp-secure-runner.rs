@@ -26,9 +26,9 @@ fn default_policy_path() -> String {
     guest_layout::policy_file(GUEST)
 }
 
-/// Capability marker scanned for by `wrap-image`/`containerize` on the
-/// build host — the image records it so `run-image` can tell this
-/// runner from a pre-report-channel one without executing it.
+/// Capability marker scanned from host-authenticated runner bytes by
+/// `wrap-image`/`containerize` and again by `run-image` before mounting
+/// them — never from the image's copy of the metadata env.
 /// `#[used]` alone does not retain the string on every toolchain
 /// (MSVC-linked builds garbage-collect it), so `runner_identity()`
 /// additionally passes it through `black_box` — a real use the

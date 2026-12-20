@@ -11,11 +11,14 @@
 //!
 //! Capability discovery works across OS/arch without executing the
 //! runner: the runner binary embeds a NUL-terminated
-//! `MCP_WRIT_RUNNER_CAPS:` marker scanned by `wrap-image`/`containerize`
-//! at build time, recorded on the image as a `MCP_WRIT_RUNNER_CAPS` env
-//! entry, and read back by `run-image` via image inspect. An image with
-//! no parseable marker is treated as a *legacy* runner everywhere —
-//! never as "unknown but probably capable".
+//! `MCP_WRIT_RUNNER_CAPS:` marker scanned from host-authenticated runner
+//! bytes by `wrap-image`/`containerize` and again by `run-image` before
+//! those bytes are mounted. Generated images also record the marker as a
+//! `MCP_WRIT_RUNNER_CAPS` env entry, but that entry is workload-controlled
+//! compatibility metadata only: it is never runner authority, never decides
+//! report capability, and never participates in report validation. A host
+//! runner with no parseable marker is treated as a *legacy* runner — never
+//! as "unknown but probably capable".
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -47,7 +50,9 @@ pub const REPORT_OUT_ENV: &str = "MCP_WRIT_REPORT_OUT";
 /// cannot switch a production launch into probe mode.
 pub const PROBE_LANDLOCK_ABI_ENV: &str = "MCP_WRIT_PROBE_LANDLOCK_ABI";
 
-/// Image `ENV` name recording the embedded runner's capabilities.
+/// Image `ENV` name on which generated images record runner capabilities
+/// as informational build metadata. The value is image-controlled and is
+/// never accepted as enforcement or attestation authority.
 pub const RUNNER_CAPS_ENV: &str = "MCP_WRIT_RUNNER_CAPS";
 
 /// Prefix of the capability marker embedded in the runner binary.
@@ -91,8 +96,8 @@ pub const RUNNER_CAPS_MARKER: &str = concat!(
     "\",\"caps\":[\"guest-report-1\"]}\0"
 );
 
-/// Capabilities a runner binary claims, scanned from its marker or
-/// parsed back from an image's `MCP_WRIT_RUNNER_CAPS` env entry.
+/// Capabilities a runner binary claims, scanned from the marker in
+/// host-authenticated bytes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunnerCaps {
     /// Runner crate version (`v` field of the marker JSON).
@@ -107,7 +112,8 @@ impl RunnerCaps {
         self.capabilities.iter().any(|c| c == GUEST_REPORT_CAP)
     }
 
-    /// Canonical `KEY=value` env entry recorded on built images.
+    /// Canonical JSON value recorded on built images as informational
+    /// metadata.
     pub fn env_value(&self) -> String {
         nojson::object(|f| {
             f.member("v", self.version.as_str())?;
@@ -171,22 +177,6 @@ pub fn scan_runner_caps(binary: &[u8]) -> Option<RunnerCaps> {
         // scan stays linear; the capped window above bounds the extra
         // per-marker work this rescan costs.
         offset = start;
-    }
-    None
-}
-
-/// Runner capabilities recorded on the image by `wrap-image` /
-/// `containerize`. `None` when the marker env is absent, empty, or
-/// unparseable — all indistinguishable from a pre-report-channel build.
-pub fn caps_from_image_env(env: &[String]) -> Option<RunnerCaps> {
-    let prefix = format!("{RUNNER_CAPS_ENV}=");
-    for entry in env {
-        if let Some(value) = entry.strip_prefix(prefix.as_str()) {
-            if value.is_empty() {
-                return None;
-            }
-            return parse_caps_json(value);
-        }
     }
     None
 }
@@ -300,13 +290,13 @@ pub enum GuestReportRead {
 ///
 /// The bounded wait covers delayed mount visibility only — the guest
 /// process already exited when this runs. The size cap plus content
-/// checks (launch id, runner identity, schema) keep a hostile or
-/// crashing workload from flooding or spoofing the record; the content
-/// itself stays guest-self-reported regardless.
+/// checks (launch id, host-scanned runner identity, schema) keep a hostile
+/// or crashing workload from flooding or trivially spoofing the record;
+/// the content itself stays guest-self-reported regardless.
 pub async fn read_guest_report(
     dir: &Path,
     launch_id: uuid::Uuid,
-    expected_runner_version: Option<&str>,
+    expected_runner_version: &str,
 ) -> GuestReportRead {
     read_guest_report_within(dir, launch_id, expected_runner_version, GUEST_REPORT_WAIT).await
 }
@@ -317,7 +307,7 @@ pub async fn read_guest_report(
 pub async fn read_guest_report_within(
     dir: &Path,
     launch_id: uuid::Uuid,
-    expected_runner_version: Option<&str>,
+    expected_runner_version: &str,
     wait: Duration,
 ) -> GuestReportRead {
     let path = dir.join(GUEST_REPORT_FILENAME);
@@ -410,13 +400,14 @@ pub async fn read_guest_report_within(
 }
 
 /// Validate a guest report file's content: schema version, the launch id
-/// this host issued, and a runner self-declaration consistent with what
-/// the image recorded. Any mismatch is `Err(detail)` — the file was
-/// transported but cannot be trusted as this launch's record.
+/// this host issued, and a runner self-declaration consistent with the
+/// host-authenticated runner bytes selected for this launch. Any mismatch is
+/// `Err(detail)` — the file was transported but cannot be trusted as this
+/// launch's record.
 pub fn validate_guest_report_text(
     text: &str,
     launch_id: uuid::Uuid,
-    expected_runner_version: Option<&str>,
+    expected_runner_version: &str,
 ) -> Result<(), String> {
     let json =
         nojson::RawJson::parse(text).map_err(|e| format!("guest report is not valid JSON: {e}"))?;
@@ -446,11 +437,10 @@ pub fn validate_guest_report_text(
         .ok_or_else(|| "guest report carries no guest_runner identity".to_string())?;
     let version = string_member(&runner, "version")
         .ok_or_else(|| "guest_runner identity has no version".to_string())?;
-    if let Some(expected) = expected_runner_version
-        && expected != version
-    {
+    if expected_runner_version != version {
         return Err(format!(
-            "guest runner version '{version}' does not match the image-recorded '{expected}'"
+            "guest runner version '{version}' does not match the host-authenticated \
+             runner's '{expected_runner_version}'"
         ));
     }
     let mut claims_cap = false;
@@ -523,29 +513,14 @@ mod tests {
     }
 
     #[test]
-    fn caps_env_roundtrip() {
+    fn caps_value_roundtrip() {
         let caps = RunnerCaps {
             version: "0.5.0".to_string(),
             capabilities: vec![GUEST_REPORT_CAP.to_string()],
         };
-        let entry = format!("{RUNNER_CAPS_ENV}={}", caps.env_value());
-        let parsed = caps_from_image_env(&[entry]).expect("env value parses");
+        let parsed = parse_caps_json(&caps.env_value()).expect("capability value parses");
         assert_eq!(parsed, caps);
         assert_eq!(parsed.identity().version, "0.5.0");
-    }
-
-    #[test]
-    fn caps_env_absent_empty_and_broken_are_legacy() {
-        assert_eq!(caps_from_image_env(&[]), None);
-        assert_eq!(caps_from_image_env(&[format!("{RUNNER_CAPS_ENV}=")]), None);
-        assert_eq!(
-            caps_from_image_env(&[format!("{RUNNER_CAPS_ENV}=not-json")]),
-            None
-        );
-        assert_eq!(
-            caps_from_image_env(&[format!("{RUNNER_CAPS_ENV}={{\"v\":\"1\"}}")]),
-            None
-        );
     }
 
     #[test]
@@ -623,15 +598,24 @@ mod tests {
         let id = uuid::Uuid::now_v7().to_string();
         let text = guest_report_json(&id, "0.5.0");
         let uuid = uuid::Uuid::parse_str(&id).unwrap();
-        validate_guest_report_text(&text, uuid, Some("0.5.0")).unwrap();
-        validate_guest_report_text(&text, uuid, None).unwrap();
+        validate_guest_report_text(&text, uuid, "0.5.0").unwrap();
+    }
+
+    /// A hostile image can declare any version in ENV and echo it in a
+    /// self-written report, but attestation is anchored in the host-mounted
+    /// runner's scanned version instead.
+    #[test]
+    fn validate_rejects_image_env_echo_instead_of_host_runner_version() {
+        let id = uuid::Uuid::now_v7();
+        let text = guest_report_json(&id.to_string(), "9.9.9-image-env");
+        let err = validate_guest_report_text(&text, id, "0.5.0").unwrap_err();
+        assert!(err.contains("host-authenticated runner"), "{err}");
     }
 
     #[test]
     fn validate_rejects_wrong_launch_id() {
         let text = guest_report_json(&uuid::Uuid::now_v7().to_string(), "0.5.0");
-        let err =
-            validate_guest_report_text(&text, uuid::Uuid::now_v7(), Some("0.5.0")).unwrap_err();
+        let err = validate_guest_report_text(&text, uuid::Uuid::now_v7(), "0.5.0").unwrap_err();
         assert!(err.contains("different launch_id"), "{err}");
     }
 
@@ -639,7 +623,7 @@ mod tests {
     fn validate_rejects_runner_version_mismatch() {
         let id = uuid::Uuid::now_v7();
         let text = guest_report_json(&id.to_string(), "0.4.0");
-        let err = validate_guest_report_text(&text, id, Some("0.5.0")).unwrap_err();
+        let err = validate_guest_report_text(&text, id, "0.5.0").unwrap_err();
         assert!(err.contains("does not match"), "{err}");
     }
 
@@ -648,15 +632,15 @@ mod tests {
         let id = uuid::Uuid::now_v7();
         let bad_schema = guest_report_json(&id.to_string(), "0.5.0")
             .replace("\"schema_version\":\"1\"", "\"schema_version\":\"2\"");
-        assert!(validate_guest_report_text(&bad_schema, id, Some("0.5.0")).is_err());
-        assert!(validate_guest_report_text("[1,2]", id, None).is_err());
-        assert!(validate_guest_report_text("not json", id, None).is_err());
+        assert!(validate_guest_report_text(&bad_schema, id, "0.5.0").is_err());
+        assert!(validate_guest_report_text("[1,2]", id, "0.5.0").is_err());
+        assert!(validate_guest_report_text("not json", id, "0.5.0").is_err());
         // No capability claim → not a report-capable writer.
         let no_cap = format!(
             "{{\"schema_version\":\"1\",\"launch_id\":\"{id}\",\
              \"guest_runner\":{{\"version\":\"0.5.0\",\"capabilities\":[]}}}}"
         );
-        assert!(validate_guest_report_text(&no_cap, id, None).is_err());
+        assert!(validate_guest_report_text(&no_cap, id, "0.5.0").is_err());
     }
 
     #[tokio::test]
@@ -668,7 +652,7 @@ mod tests {
             guest_report_json(&id.to_string(), "0.5.0"),
         )
         .unwrap();
-        let read = read_guest_report(dir.path(), id, Some("0.5.0")).await;
+        let read = read_guest_report(dir.path(), id, "0.5.0").await;
         assert!(matches!(read, GuestReportRead::Received(_)), "{read:?}");
     }
 
@@ -679,7 +663,7 @@ mod tests {
         let id = uuid::Uuid::now_v7();
         std::os::unix::fs::symlink("/etc/hostname", dir.path().join(GUEST_REPORT_FILENAME))
             .unwrap();
-        let read = read_guest_report(dir.path(), id, None).await;
+        let read = read_guest_report(dir.path(), id, "0.5.0").await;
         match read {
             GuestReportRead::Invalid(d) => assert!(d.contains("symlink"), "{d}"),
             other => panic!("symlink must be refused, got {other:?}"),
@@ -691,7 +675,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let id = uuid::Uuid::now_v7();
         std::fs::create_dir(dir.path().join(GUEST_REPORT_FILENAME)).unwrap();
-        let read = read_guest_report(dir.path(), id, None).await;
+        let read = read_guest_report(dir.path(), id, "0.5.0").await;
         match read {
             GuestReportRead::Invalid(d) => assert!(d.contains("regular file"), "{d}"),
             other => panic!("a directory must be refused, got {other:?}"),
@@ -705,7 +689,7 @@ mod tests {
         let mut bytes = vec![b' '; MAX_GUEST_REPORT_BYTES as usize - 10];
         bytes.extend_from_slice(b"01234567890");
         std::fs::write(dir.path().join(GUEST_REPORT_FILENAME), bytes).unwrap();
-        let read = read_guest_report(dir.path(), id, None).await;
+        let read = read_guest_report(dir.path(), id, "0.5.0").await;
         match read {
             GuestReportRead::Invalid(d) => assert!(d.contains("limit"), "{d}"),
             other => panic!("oversized report must be refused, got {other:?}"),
@@ -715,7 +699,7 @@ mod tests {
     #[tokio::test]
     async fn read_missing_after_deadline() {
         let dir = tempfile::tempdir().unwrap();
-        let read = read_guest_report(dir.path(), uuid::Uuid::now_v7(), None).await;
+        let read = read_guest_report(dir.path(), uuid::Uuid::now_v7(), "0.5.0").await;
         match read {
             GuestReportRead::Missing(d) => {
                 assert!(d.contains(GUEST_REPORT_FILENAME), "{d}")
@@ -738,8 +722,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(80));
             std::fs::write(path, text).unwrap();
         });
-        let read =
-            read_guest_report_within(dir.path(), id, Some("0.5.0"), Duration::from_secs(2)).await;
+        let read = read_guest_report_within(dir.path(), id, "0.5.0", Duration::from_secs(2)).await;
         assert!(matches!(read, GuestReportRead::Received(_)), "{read:?}");
     }
 }
