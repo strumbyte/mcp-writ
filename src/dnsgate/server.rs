@@ -1042,10 +1042,23 @@ fn denied_addr(
         if outbound.denied_hosts.iter().any(|d| d == "*") {
             return Some(("deny-host", "*".to_string()));
         }
-        if let Some(rule) = outbound
-            .denied_hosts
-            .iter()
-            .find(|d| d.parse::<std::net::IpAddr>().ok() == Some(spelled))
+        // A literal deny binds its exact spelling *and* — when the
+        // literal is itself a translation spelling — the embedded
+        // endpoint it names (`deny_literal_endpoint`), so a resolution
+        // to the plain v4 form or a suffix variant cannot step around
+        // a deny written on the NAT64 spelling.
+        if let Some(rule) =
+            outbound
+                .denied_hosts
+                .iter()
+                .find(|d| match d.parse::<std::net::IpAddr>() {
+                    Ok(rule_ip) => {
+                        rule_ip == spelled
+                            || crate::policy::host::deny_literal_endpoint(rule_ip, nat64_prefixes)
+                                .is_some_and(|ep| ep == spelled)
+                    }
+                    Err(_) => false,
+                })
         {
             return Some(("deny-host", rule.clone()));
         }
@@ -1091,4 +1104,55 @@ fn addr_opt_in_quals(
     quals.sort();
     quals.dedup();
     (!quals.is_empty()).then_some(quals)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn outbound_with(denied: &[&str], nat64: &[&str]) -> crate::policy::OutboundPolicy {
+        crate::policy::OutboundPolicy {
+            denied_hosts: denied.iter().map(|s| s.to_string()).collect(),
+            nat64_prefixes: nat64.iter().map(|s| s.to_string()).collect(),
+            ..crate::policy::OutboundPolicy::default()
+        }
+    }
+
+    #[test]
+    fn denied_addr_binds_every_form_of_a_literal_translation_deny() {
+        // A resolution answer must be refused when a `deny host=` on the
+        // NAT64 spelling names its embedded endpoint — the plain v4 form
+        // of the same destination cannot step around it, exactly as the
+        // IP-layer evaluator decides.
+        let prefixes =
+            crate::policy::host::parse_nat64_prefixes(&["2001:db8::/32".to_string()]).unwrap();
+        let outbound = outbound_with(&["2001:db8:808:808::"], &["2001:db8::/32"]);
+        // The embedded endpoint, resolved as a plain A record.
+        let hit = denied_addr(&outbound, &"8.8.8.8".parse().unwrap(), &prefixes);
+        assert_eq!(
+            hit,
+            Some(("deny-host", "2001:db8:808:808::".to_string())),
+            "the plain endpoint form must hit the spelling's deny"
+        );
+        // A suffix-variant AAAA answer of the same endpoint.
+        let hit = denied_addr(
+            &outbound,
+            &"2001:db8:808:808::1".parse().unwrap(),
+            &prefixes,
+        );
+        assert!(
+            matches!(hit, Some(("deny-host", _))),
+            "a suffix-variant answer must hit the spelling's deny"
+        );
+        // An unrelated endpoint resolves free.
+        let miss = denied_addr(&outbound, &"8.8.4.4".parse().unwrap(), &prefixes);
+        assert!(miss.is_none(), "8.8.4.4 must not be denied: {miss:?}");
+        // Without the declaration the same deny binds only the exact v6
+        // spelling — the undeclared bits are plain IPv6.
+        let plain = denied_addr(&outbound, &"8.8.8.8".parse().unwrap(), &[]);
+        assert!(
+            plain.is_none(),
+            "undeclared translation must not bind the v4 endpoint: {plain:?}"
+        );
+    }
 }

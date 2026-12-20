@@ -348,9 +348,36 @@ pub fn compile(outbound: &OutboundPolicy) -> Result<RuleTable, String> {
             if !seen.contains(&(fam, a, m)) {
                 seen.push((fam, a, m));
                 // `rule=` is the literal's canonical spelling — the
-                // evaluator reports `dest.to_string()` for a literal
-                // deny, which is the same text (only the literal
-                // itself can match this exact-match entry).
+                // form the evaluator's stored attribution reports too.
+                denies.push((fam, a, m, "deny-host", addr.to_string()));
+            }
+        }
+    }
+    // Endpoint expansion pass — after every exact literal so a
+    // directly declared endpoint wins the dedup (and the audit
+    // attribution) over a spelling's expansion, matching the
+    // evaluator's two-pass load. A literal on a translation spelling
+    // (v4-mapped or configured NAT64) *names* its embedded endpoint —
+    // RFC 6052 suffix bits carry no identity — so the deny compiles to
+    // the endpoint too: the v4 hook binds the plain-v4 form, the
+    // mapped twin in scan phase 3 binds every rewritten spelling
+    // (suffix variants included), and the exact v6 row above keeps
+    // binding the written spelling in the pre-translation scan — a
+    // literal whose nonzero `u` octet refuses extraction gets no
+    // expansion row at all, so the exact row remains its only binding.
+    for h in &outbound.denied_hosts {
+        if h == "*" {
+            continue;
+        }
+        if let Ok(addr) = h.parse::<IpAddr>()
+            && let Some(ep) = host::deny_literal_endpoint(addr, &nat64_prefixes)
+        {
+            let (fam, a, m) = parse_cidr_words(&host::ip_literal_cidr(ep))?;
+            if !seen.contains(&(fam, a, m)) {
+                seen.push((fam, a, m));
+                // The audit attribution is the declared spelling — the
+                // rule the operator wrote — not the endpoint it
+                // compiled to; the evaluator reports the same text.
                 denies.push((fam, a, m, "deny-host", addr.to_string()));
             }
         }

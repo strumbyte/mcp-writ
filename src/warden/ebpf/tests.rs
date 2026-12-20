@@ -254,6 +254,62 @@ fn compile_nat64_partitions_untranslated_and_endpoint_scan_phases() {
 }
 
 #[test]
+fn compile_nat64_literal_deny_expands_to_the_embedded_endpoint() {
+    // A literal deny on a configured translation spelling *names* the
+    // embedded endpoint — suffix bits carry no identity — so the table
+    // binds the endpoint in every form: the exact v6 row in the raw
+    // phase, the plain v4 row in the v4 hook, and the v4 row's mapped
+    // twin in the translated-endpoint phase (which is what suffix
+    // variants and the canonical spelling hit after the rewrite).
+    let mut p = outbound(&[], &["2001:db8:808:808::"], &[], &[], true);
+    p.nat64_prefixes = vec!["2001:db8::/32".to_string()];
+    let t = rules::compile(&p).unwrap();
+    assert_eq!(t.v4.len(), 1);
+    assert_eq!(t.v4[0].action, ACTION_DENY);
+    assert_eq!(t.v4[0].addr[0].to_ne_bytes(), [8, 8, 8, 8]);
+    assert_eq!(t.v4[0].mask, [u32::MAX, 0, 0, 0]);
+    assert_eq!(
+        t.meta_v4[0].rule, "2001:db8:808:808::",
+        "the audit attribution is the declared spelling, not the endpoint it compiled to"
+    );
+    assert_eq!(t.v6.len(), 2);
+    assert_eq!(t.v6_raw_deny_len, 1);
+    assert_eq!(t.v6_translated_scan_start, 1);
+    // Phase 1: the exact written spelling, full mask.
+    assert_eq!(t.meta_v6[0].rule, "2001:db8:808:808::");
+    assert_eq!(t.v6[0].mask, [u32::MAX; 4]);
+    assert_eq!(t.v6[0].addr[0].to_ne_bytes(), [0x20, 0x01, 0x0d, 0xb8]);
+    // Phase 3: the endpoint's v4-mapped twin, valid post-canonicalization.
+    assert_eq!(t.meta_v6[1].rule, "2001:db8:808:808::");
+    assert_eq!(t.v6[1].addr[2], u32::from_ne_bytes([0, 0, 0xff, 0xff]));
+    assert_eq!(t.v6[1].addr[3].to_ne_bytes(), [8, 8, 8, 8]);
+    assert!(
+        t.v6.iter().all(|e| e.pad == 0),
+        "the phase classification bit must not leak into the kernel image"
+    );
+}
+
+#[test]
+fn compile_nat64_literal_deny_expansion_yields_to_a_direct_endpoint_declaration() {
+    // When the operator denies both the spelling and the endpoint
+    // outright, the endpoint's own row keeps the attribution — same
+    // first-match outcome the evaluator's two-pass load produces.
+    let mut p = outbound(&[], &["2001:db8:808:808::", "8.8.8.8"], &[], &[], true);
+    p.nat64_prefixes = vec!["2001:db8::/32".to_string()];
+    let t = rules::compile(&p).unwrap();
+    assert_eq!(t.v4.len(), 1);
+    assert_eq!(t.meta_v4[0].rule, "8.8.8.8");
+    // And a spelling whose extraction refuses (nonzero `u` octet)
+    // compiles no expansion at all — the exact v6 row stands alone.
+    let mut p = outbound(&[], &["2001:db8:808:808:100::"], &[], &[], true);
+    p.nat64_prefixes = vec!["2001:db8::/32".to_string()];
+    let t = rules::compile(&p).unwrap();
+    assert!(t.v4.is_empty());
+    assert_eq!(t.v6.len(), 1);
+    assert_eq!(t.v6_raw_deny_len, 1);
+}
+
+#[test]
 fn compile_name_only_allow_is_not_a_static_rule() {
     let p = outbound(&["example.com"], &[], &[], &[], true);
     let t = rules::compile(&p).unwrap();

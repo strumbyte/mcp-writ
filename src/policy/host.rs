@@ -523,6 +523,40 @@ impl Nat64Prefix {
                  the 'u' octet to be zero"
             ));
         }
+        // Translation space must be space the network can actually
+        // translate *to embedded endpoints* — reinterpreting special-use
+        // IPv6 space would either do nothing (v4-mapped: the kernel fold
+        // owns it) or reclassify traffic that is never NAT64-synthesized
+        // (unspecified/loopback, multicast, link-local), silently
+        // changing what those spellings mean to every consumer.
+        if network == 0 {
+            return Err(format!(
+                "NAT64 prefix '{v}' spans the unspecified/loopback space — \
+                 translation space must be routable unicast"
+            ));
+        }
+        if (network >> 120) == 0xff {
+            return Err(format!(
+                "NAT64 prefix '{v}' is inside multicast space (ff00::/8) — \
+                 translation space must be routable unicast"
+            ));
+        }
+        if (network >> 118) == 0b11_1111_1010 {
+            return Err(format!(
+                "NAT64 prefix '{v}' is inside link-local space (fe80::/10) — \
+                 translation space must be routable unicast"
+            ));
+        }
+        // `::ffff:0.0.0.0/96` — v4-mapped space. Any shorter prefix
+        // overlapping it is all-zero in its significant bits and was
+        // rejected above, so an exact overlap check suffices.
+        let v4_mapped = u128::from(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0));
+        if len == 96 && network == v4_mapped {
+            return Err(format!(
+                "NAT64 prefix '{v}' is the v4-mapped space — the kernel's own \
+                 fold already binds that spelling to its IPv4 endpoint"
+            ));
+        }
         Ok(Self { network, len })
     }
 
@@ -720,17 +754,43 @@ pub(crate) fn cidr_matches_written_or_endpoint(
     endpoint != written && cidr_contains(cidr, &endpoint)
 }
 
+/// The endpoint a literal `deny host=` rule binds beyond its own exact
+/// spelling, when the literal is itself a translated spelling — a
+/// v4-mapped form (the kernel's own fold) or an operator-declared NAT64
+/// spelling. RFC 6052's suffix bits carry no endpoint identity, so a
+/// translation-space literal *names* its embedded endpoint rather than
+/// one bit-exact spelling: the deny binds that endpoint in every form
+/// the flow can arrive — the exact spelling, any suffix variant of it,
+/// and the plain IPv4 endpoint itself. `None` when the literal is not
+/// a translated spelling (a plain v4, a genuine v6, or a NAT64 spelling
+/// whose nonzero `u` octet refuses extraction).
+pub(crate) fn deny_literal_endpoint(rule_ip: IpAddr, prefixes: &[Nat64Prefix]) -> Option<IpAddr> {
+    let endpoint = translated_endpoint(rule_ip, prefixes);
+    (endpoint != rule_ip).then_some(endpoint)
+}
+
 /// Whether a `host=` **deny** binds a host argument/query. Name and
 /// wildcard rules match the written host as before; an IP-literal deny
-/// additionally binds the translated endpoint.
+/// additionally binds the translated endpoint — and when the rule
+/// literal is itself a translated spelling, the endpoint *it* names
+/// ([`deny_literal_endpoint`]), so no suffix variant or address-family
+/// shift of the same destination steps around it.
 pub(crate) fn deny_host_matches_written_or_endpoint(
     host: &str,
     rule: &str,
     prefixes: &[Nat64Prefix],
 ) -> bool {
-    host_matches(host, rule)
-        || normalized_ip_literal(rule)
-            .is_some_and(|rule_ip| translated_ip_literal(host, prefixes) == Some(rule_ip))
+    if host_matches(host, rule) {
+        return true;
+    }
+    let (Some(rule_ip), Some(host_endpoint)) = (
+        normalized_ip_literal(rule),
+        translated_ip_literal(host, prefixes),
+    ) else {
+        return false;
+    };
+    host_endpoint == rule_ip
+        || deny_literal_endpoint(rule_ip, prefixes).is_some_and(|ep| ep == host_endpoint)
 }
 
 /// Whether a `host=` **allow** covers a host argument/query. Name and
@@ -1290,5 +1350,113 @@ mod tests {
     fn test_ip_literal_cidr() {
         assert_eq!(ip_literal_cidr("10.0.0.1".parse().unwrap()), "10.0.0.1/32");
         assert_eq!(ip_literal_cidr("::1".parse().unwrap()), "::1/128");
+    }
+
+    #[test]
+    fn test_nat64_prefix_rejects_special_use_space() {
+        for (bad, why) in [
+            ("::/96", "unspecified/loopback space"),
+            ("::/32", "all-zero space"),
+            ("ff00::/32", "multicast space"),
+            ("ff02::/48", "multicast space"),
+            ("fe80::/32", "link-local space"),
+            ("fe80::/64", "link-local space"),
+            ("::ffff:0.0.0.0/96", "v4-mapped space"),
+        ] {
+            assert!(
+                Nat64Prefix::parse(bad).is_err(),
+                "{bad} ({why}) must reject as translation space"
+            );
+        }
+        // Legitimate translation space stays declarable: global unicast,
+        // documentation space (the tests' stand-in), ULA (RFC 8215
+        // local-use prefixes are typically ULA /48s), and the well-known
+        // prefix itself.
+        for good in ["64:ff9b::/96", "64:ff9c::/96", "2001:db8::/32", "fd00::/32"] {
+            assert!(
+                Nat64Prefix::parse(good).is_ok(),
+                "{good} must stay declarable"
+            );
+        }
+    }
+
+    #[test]
+    fn test_deny_literal_endpoint_binds_translation_spellings() {
+        let prefixes = parse_nat64_prefixes(&["2001:db8::/32".to_string()]).unwrap();
+        let spelling: IpAddr = "2001:db8:808:808::".parse().unwrap(); // embeds 8.8.8.8
+        assert_eq!(
+            deny_literal_endpoint(spelling, &prefixes),
+            Some(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)))
+        );
+        // v4-mapped literals name their kernel-folded v4 endpoint even
+        // with no configured translation at all.
+        let mapped: IpAddr = "::ffff:8.8.8.8".parse().unwrap();
+        assert_eq!(
+            deny_literal_endpoint(mapped, &[]),
+            Some(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)))
+        );
+        // No extraction — no endpoint binding: a plain v4, a genuine v6
+        // outside translation space, an undeclared WKP spelling, and a
+        // spelling extraction refuses (nonzero `u` octet).
+        let v4: IpAddr = "8.8.8.8".parse().unwrap();
+        assert_eq!(deny_literal_endpoint(v4, &prefixes), None);
+        let genuine: IpAddr = "2001:4860:4860::8888".parse().unwrap();
+        assert_eq!(deny_literal_endpoint(genuine, &prefixes), None);
+        let wkp: IpAddr = "64:ff9b::808:808".parse().unwrap();
+        assert_eq!(deny_literal_endpoint(wkp, &prefixes), None);
+        // Segment 4 carries bytes 8-9 — the `u` octet is its high byte.
+        let nonzero_u: IpAddr = "2001:db8:808:808:100::".parse().unwrap();
+        assert_eq!(deny_literal_endpoint(nonzero_u, &prefixes), None);
+    }
+
+    #[test]
+    fn test_deny_host_matches_binds_every_form_of_the_named_endpoint() {
+        let prefixes = parse_nat64_prefixes(&["2001:db8::/32".to_string()]).unwrap();
+        let rule = "2001:db8:808:808::"; // embeds 8.8.8.8
+        // The exact spelling binds (written-form matching).
+        assert!(deny_host_matches_written_or_endpoint(
+            "2001:db8:808:808::",
+            rule,
+            &prefixes
+        ));
+        // A suffix variant of the same embedded endpoint binds — RFC
+        // 6052 suffix bits carry no identity.
+        assert!(deny_host_matches_written_or_endpoint(
+            "2001:db8:808:808::1",
+            rule,
+            &prefixes
+        ));
+        assert!(deny_host_matches_written_or_endpoint(
+            "2001:db8:808:808::ffff",
+            rule,
+            &prefixes
+        ));
+        // The plain IPv4 endpoint binds — the spelling names it.
+        assert!(deny_host_matches_written_or_endpoint(
+            "8.8.8.8", rule, &prefixes
+        ));
+        // An extraction-refusing spelling (nonzero `u` octet — the high
+        // byte of segment 4) is not the endpoint — it does not bind.
+        assert!(!deny_host_matches_written_or_endpoint(
+            "2001:db8:808:808:100::",
+            rule,
+            &prefixes
+        ));
+        // A different endpoint does not bind.
+        assert!(!deny_host_matches_written_or_endpoint(
+            "2001:db8:808:809::",
+            rule,
+            &prefixes
+        ));
+        assert!(!deny_host_matches_written_or_endpoint(
+            "8.8.4.4", rule, &prefixes
+        ));
+        // The reverse direction is unchanged: a v4 rule binds the
+        // translated spelling through the host-side endpoint check.
+        assert!(deny_host_matches_written_or_endpoint(
+            "2001:db8:808:808::1",
+            "8.8.8.8",
+            &prefixes
+        ));
     }
 }

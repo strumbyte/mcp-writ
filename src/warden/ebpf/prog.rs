@@ -503,6 +503,11 @@ pub fn build(
     // allows and then falls through into that endpoint phase. This is
     // what keeps even a broad `allow cidr="::/0"` from minting IPv4
     // authority merely because the pre-translation spelling was IPv6.
+    // The scan-phase indices describe the *v6* table. Non-v6 programs
+    // receive the same `ScanConfig` but emit no canonicalization jump,
+    // so their control flow falls through every phase linearly: the
+    // split degenerates to scanning all entries in order, and the
+    // (v6-shaped) index values are harmless wherever the clamp lands.
     let raw_v6_deny_len = if kind.is_v6() {
         scan.raw_v6_deny_len.min(entries.len())
     } else {

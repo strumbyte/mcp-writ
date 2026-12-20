@@ -102,7 +102,12 @@ pub struct IpLayerEvaluator {
     ctx: Context,
     deny_all_others: bool,
     denied_any: bool,
-    denied_literals: Vec<IpAddr>,
+    /// `(match address, audit rule text)` — one row per declared literal
+    /// plus one per endpoint a translation-space literal names
+    /// (`host::deny_literal_endpoint`): the suffix bits of a NAT64
+    /// spelling carry no endpoint identity, so the deny binds the
+    /// embedded endpoint in every spelling the flow can arrive.
+    denied_literals: Vec<(IpAddr, String)>,
     denied_cidrs: Vec<String>,
     allows: Vec<AllowRule>,
     nat64_prefixes: Vec<host::Nat64Prefix>,
@@ -226,15 +231,63 @@ impl IpLayerEvaluator {
                 Context::Namespaced => {}
             }
         }
+        // An `allow` on a NAT64/v4-mapped *spelling* can never match at
+        // all: allows judge only the endpoint the flow reaches, and a
+        // flow to the spelling reaches the embedded endpoint — never
+        // the written spelling — while spellings extraction refuses
+        // (a nonzero `u` octet) are different bit patterns the exact
+        // literal does not cover either. Say so: the operator almost
+        // certainly meant the endpoint.
+        let spelling_allows: Vec<IpAddr> = allows
+            .iter()
+            .filter_map(|r| match r.dest {
+                AllowDest::Literal(ip) if host::translated_endpoint(ip, &nat64_prefixes) != ip => {
+                    Some(ip)
+                }
+                _ => None,
+            })
+            .collect();
+        if !spelling_allows.is_empty() {
+            tracing::warn!(
+                rules = ?spelling_allows,
+                "allow host rules on translation spellings can never match — \
+                 allows judge only the endpoint the flow reaches, and a flow \
+                 to the spelling reaches the embedded endpoint, never the \
+                 written spelling; write the embedded IPv4 endpoint as the \
+                 literal/CIDR allow instead"
+            );
+        }
+        // A literal deny on a translation spelling binds the embedded
+        // endpoint the spelling *names*, not just the bit-exact written
+        // form — a suffix variant or the plain v4 endpoint is the same
+        // destination (RFC 6052 suffix bits carry no identity). Exact
+        // literals load first so a directly declared endpoint wins audit
+        // attribution over a spelling's expansion row; a literal whose
+        // nonzero `u` octet refuses extraction gets no expansion row at
+        // all, so the exact row remains its only binding.
+        let literals: Vec<IpAddr> = outbound
+            .denied_hosts
+            .iter()
+            .filter_map(|h| h.parse::<IpAddr>().ok())
+            .collect();
+        let mut denied_literals: Vec<(IpAddr, String)> = Vec::new();
+        for ip in literals.iter().copied() {
+            if !denied_literals.iter().any(|(a, _)| *a == ip) {
+                denied_literals.push((ip, ip.to_string()));
+            }
+        }
+        for ip in literals {
+            if let Some(ep) = host::deny_literal_endpoint(ip, &nat64_prefixes)
+                && !denied_literals.iter().any(|(a, _)| *a == ep)
+            {
+                denied_literals.push((ep, ip.to_string()));
+            }
+        }
         Ok(Self {
             ctx,
             deny_all_others: outbound.deny_all_others,
             denied_any: outbound.denied_hosts.iter().any(|d| d == "*"),
-            denied_literals: outbound
-                .denied_hosts
-                .iter()
-                .filter_map(|h| h.parse::<IpAddr>().ok())
-                .collect(),
+            denied_literals,
             denied_cidrs: outbound.denied_cidrs.clone(),
             allows,
             nat64_prefixes,
@@ -275,10 +328,11 @@ impl IpLayerEvaluator {
     /// `dest` is judged as the endpoint its flow actually reaches
     /// (`Self::judged_endpoint`). Deny rules bind on *every*
     /// spelling of the destination — a `deny` on the written spelling
-    /// and a `deny` on the endpoint it unwraps to both win, so a
-    /// transition form can neither step around a `deny` on the v4
-    /// endpoint nor silence a `deny` written on the v6 spelling
-    /// itself. Allow rules, grants, and the posture judge only the
+    /// and a `deny` on the endpoint it unwraps to both win, and a
+    /// `deny` written on a translation spelling additionally binds the
+    /// embedded endpoint that spelling *names* (`host::deny_literal_endpoint`),
+    /// so neither a suffix variant nor the plain v4 endpoint form steps
+    /// around it. Allow rules, grants, and the posture judge only the
     /// endpoint the flow reaches — an `allow` never covers a spelling
     /// whose reached endpoint the rule did not declare.
     ///
@@ -304,10 +358,10 @@ impl IpLayerEvaluator {
             };
         }
         for spelled in std::iter::once(dest).chain((endpoint != *dest).then_some(&endpoint)) {
-            if self.denied_literals.contains(spelled) {
+            if let Some((_, text)) = self.denied_literals.iter().find(|(a, _)| a == spelled) {
                 return IpVerdict::Deny {
                     decision: "deny-host",
-                    rule: Some(spelled.to_string()),
+                    rule: Some(text.clone()),
                 };
             }
             if let Some(rule) = self
@@ -532,6 +586,149 @@ mod tests {
                 ),
                 "{dest} must hit the deny written on its own spelling"
             );
+        }
+    }
+
+    #[test]
+    fn evaluate_literal_deny_on_translation_spelling_binds_the_named_endpoint() {
+        // A `deny host=` on a NAT64 spelling names the embedded
+        // endpoint — RFC 6052 suffix bits carry no identity — so the
+        // exact spelling, every suffix variant, and the plain v4
+        // endpoint all bind. Without this a workload on a NAT64-only
+        // network steps around the deny merely by varying the suffix.
+        let outbound = OutboundPolicy {
+            denied_hosts: vec!["2001:db8:808:808::".to_string()], // embeds 8.8.8.8
+            deny_all_others: false,
+            nat64_prefixes: vec!["2001:db8::/32".to_string()],
+            ..OutboundPolicy::default()
+        };
+        let ev = IpLayerEvaluator::build(&outbound, Context::Namespaced).unwrap();
+        for dest in [
+            "2001:db8:808:808::",     // the exact written spelling
+            "2001:db8:808:808::1",    // suffix variant — same endpoint
+            "2001:db8:808:808::ffff", // suffix variant — same endpoint
+            "8.8.8.8",                // the plain v4 endpoint it names
+        ] {
+            let verdict = ev.evaluate(&dest.parse().unwrap(), EgressProto::Tcp, 443, &[], false);
+            assert!(
+                matches!(
+                    verdict,
+                    IpVerdict::Deny {
+                        decision: "deny-host",
+                        ..
+                    }
+                ),
+                "{dest} must hit the endpoint-binding deny, got {verdict:?}"
+            );
+        }
+        // The audit attribution is the declared spelling even when the
+        // match came through the endpoint expansion.
+        let verdict = ev.evaluate(
+            &"8.8.8.8".parse().unwrap(),
+            EgressProto::Tcp,
+            443,
+            &[],
+            false,
+        );
+        assert_eq!(
+            verdict,
+            IpVerdict::Deny {
+                decision: "deny-host",
+                rule: Some("2001:db8:808:808::".to_string()),
+            }
+        );
+        // Different endpoints and extraction-refusing spellings do not bind.
+        for dest in [
+            "2001:db8:808:809::",     // embeds 8.8.8.9 — not the named endpoint
+            "2001:db8:808:808:100::", // nonzero `u` octet — extraction refuses
+            "8.8.4.4",
+        ] {
+            let verdict = ev.evaluate(&dest.parse().unwrap(), EgressProto::Tcp, 443, &[], false);
+            assert!(
+                matches!(verdict, IpVerdict::Allow { .. }),
+                "{dest} must not be denied by the 8.8.8.8-binding rule, got {verdict:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn evaluate_literal_deny_on_mapped_spelling_binds_the_folded_endpoint() {
+        // `::ffff:a.b.c.d` is the kernel's own fold — the spelling never
+        // has an identity separate from the v4 endpoint on any path.
+        let outbound = OutboundPolicy {
+            denied_hosts: vec!["::ffff:8.8.8.8".to_string()],
+            deny_all_others: false,
+            ..OutboundPolicy::default()
+        };
+        let ev = IpLayerEvaluator::build(&outbound, Context::Namespaced).unwrap();
+        for dest in ["::ffff:8.8.8.8", "8.8.8.8"] {
+            let verdict = ev.evaluate(&dest.parse().unwrap(), EgressProto::Tcp, 443, &[], false);
+            assert!(
+                matches!(
+                    verdict,
+                    IpVerdict::Deny {
+                        decision: "deny-host",
+                        ..
+                    }
+                ),
+                "{dest} must hit the mapped-spelling deny, got {verdict:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn literal_deny_matrix_agrees_between_helper_and_evaluator() {
+        // The two deny-matching implementations — `host::deny_host_matches_written_or_endpoint`
+        // (Auditor / DNS gate) and this evaluator's literal rows — must
+        // decide the same binding for the same inputs, or a flow the
+        // argument filter passed could be refused at the socket (and
+        // vice versa).
+        let prefixes =
+            crate::policy::host::parse_nat64_prefixes(&["2001:db8::/32".to_string()]).unwrap();
+        let rules = [
+            "2001:db8:808:808::", // NAT64 spelling embedding 8.8.8.8
+            "203.0.113.5",
+            "64:ff9b::808:808",     // undeclared WKP spelling — no expansion
+            "2001:4860:4860::8888", // genuine v6 — no expansion
+        ];
+        let hosts = [
+            "2001:db8:808:808::",
+            "2001:db8:808:808::1",
+            "2001:db8:808:808:100::", // nonzero `u` octet — extraction refuses
+            "8.8.8.8",
+            "203.0.113.5",
+            "2001:db8:cb00:7105::", // embeds 203.0.113.5
+            "64:ff9b::808:808",
+            "64:ff9c::808:808",
+            "2001:4860:4860::8888",
+            "8.8.4.4",
+        ];
+        for rule in rules {
+            let outbound = OutboundPolicy {
+                denied_hosts: vec![rule.to_string()],
+                deny_all_others: false,
+                nat64_prefixes: vec!["2001:db8::/32".to_string()],
+                ..OutboundPolicy::default()
+            };
+            let ev = IpLayerEvaluator::build(&outbound, Context::Namespaced).unwrap();
+            for host in hosts {
+                let helper = crate::policy::host::deny_host_matches_written_or_endpoint(
+                    host, rule, &prefixes,
+                );
+                let verdict =
+                    ev.evaluate(&host.parse().unwrap(), EgressProto::Tcp, 443, &[], false);
+                let evaluator = matches!(
+                    verdict,
+                    IpVerdict::Deny {
+                        decision: "deny-host",
+                        ..
+                    }
+                );
+                assert_eq!(
+                    helper, evaluator,
+                    "rule={rule} host={host}: helper={helper} evaluator={evaluator} ({verdict:?})"
+                );
+            }
         }
     }
 

@@ -303,6 +303,44 @@ fn test_configured_nat64_applies_qualified_tool_v4_deny_to_translated_spelling()
 }
 
 #[test]
+fn test_configured_nat64_literal_deny_binds_every_form_of_the_endpoint() {
+    // A `deny host=` on the NAT64 spelling names the embedded endpoint:
+    // the exact spelling, a suffix variant, and the plain IPv4 form of
+    // the same destination all refuse at argument-check time.
+    let mut policy = Policy {
+        version: 3,
+        ..Policy::default()
+    };
+    policy.network.outbound.deny_all_others = false;
+    policy.network.outbound.nat64_prefixes = vec!["2001:db8::/32".to_string()];
+    let mut fetch = ToolPolicy::named("fetch", true);
+    fetch.network = Some(ToolNetworkPolicy {
+        allowed_hosts: vec![],
+        allowed_cidrs: vec![],
+        denied_hosts: vec!["2001:db8:808:808::".into()], // embeds 8.8.8.8
+        denied_cidrs: vec![],
+        egress_rules: Vec::new(),
+        allow_specified: false,
+    });
+    policy.tools = vec![fetch];
+
+    for (id, host) in [
+        (1, "2001:db8:808:808::"),
+        (2, "2001:db8:808:808::1"), // suffix variant — same endpoint
+        (3, "8.8.8.8"),             // the plain v4 endpoint it names
+    ] {
+        let call = tools_call(id, "fetch", &format!(r#"{{"host":"{host}"}}"#));
+        assert!(
+            check_request(&call, &policy).is_err(),
+            "{host} must be denied by the endpoint-binding literal rule"
+        );
+    }
+    // A different embedded endpoint stays callable.
+    let ok = tools_call(4, "fetch", r#"{"host":"2001:db8:808:809::"}"#);
+    assert!(check_request(&ok, &policy).is_ok());
+}
+
+#[test]
 fn test_bracketed_v6_argument_reaches_cidr_rules() {
     // A `host` field carrying the URL-spelling `[::1]` is normalized
     // before the IP-layer check — the bracketed form must not escape a
