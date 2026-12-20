@@ -342,6 +342,11 @@ pub(crate) fn container_run_args_ext(
         // channel is only the host-mounted directory `options` re-sets.
         "-e".to_string(),
         format!("{}=", crate::container::guest_report::REPORT_OUT_ENV),
+        // Clear an image-baked report key: only the host-generated
+        // per-launch value in `options` may authenticate this launch's
+        // report channel.
+        "-e".to_string(),
+        format!("{}=", crate::container::guest_report::REPORT_KEY_ENV),
         // Clear an image-baked probe flag: an empty value never triggers
         // the guest ABI probe, so this cannot divert a production launch.
         "-e".to_string(),

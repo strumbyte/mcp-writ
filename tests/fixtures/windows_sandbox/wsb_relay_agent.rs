@@ -3,6 +3,19 @@
 mod agent;
 mod container {
     pub(crate) mod engine;
+
+    // Std-only stand-in for the two guest-report contract items the
+    // agent uses. The integration test stages and validates through the
+    // real `mcp-writ` constants, so a divergence fails the relay leg.
+    pub(crate) mod guest_report {
+        use std::path::{Path, PathBuf};
+
+        pub(crate) const REPORT_OUT_ENV: &str = "MCP_WRIT_REPORT_OUT";
+
+        pub(crate) fn report_key_path(dir: &Path) -> PathBuf {
+            dir.join("report.key")
+        }
+    }
 }
 mod fspriv;
 mod owned_job;

@@ -982,6 +982,8 @@ pub(crate) fn spawn_hyperv_session(
     name: Option<&str>,
     auto_remove: bool,
 ) -> tokio::process::Child {
+    guest_report::stage_report_key(&dirs.report, &common::guest_report_test_key())
+        .expect("stage guest report key");
     let mut cmd = Command::new("docker");
     // Mirrors `container_run_args`: `-i --rm --no-healthcheck`, the
     // channel-var clears, then the launch's own options.

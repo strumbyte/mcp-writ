@@ -555,10 +555,11 @@ async fn hyperv_vm_stdio_session() {
     let report_path = dirs.report.join("report.json");
     let report = std::fs::read_to_string(&report_path)
         .unwrap_or_else(|e| panic!("guest report missing at {}: {e}", report_path.display()));
-    guest_report::validate_guest_report_text(
+    guest_report::validate_signed_guest_report_text(
         &report,
         uuid::Uuid::parse_str(&launch_id).unwrap(),
-        env!("CARGO_PKG_VERSION"),
+        &common::guest_report_test_identity(&runner),
+        &common::guest_report_test_key(),
     )
     .expect("guest report must carry this launch's id and runner identity");
     for needle in [
@@ -790,10 +791,11 @@ async fn hyperv_vm_child_exit_terminates_session() {
     let report_path = dirs.report.join("report.json");
     let report = std::fs::read_to_string(&report_path)
         .unwrap_or_else(|e| panic!("guest report missing at {}: {e}", report_path.display()));
-    guest_report::validate_guest_report_text(
+    guest_report::validate_signed_guest_report_text(
         &report,
         uuid::Uuid::parse_str(&launch_id).unwrap(),
-        env!("CARGO_PKG_VERSION"),
+        &common::guest_report_test_identity(&runner),
+        &common::guest_report_test_key(),
     )
     .expect("guest report must carry this launch's id and runner identity");
     let parsed_report = nojson::RawJson::parse(&report).expect("guest report is valid JSON");
@@ -1054,10 +1056,11 @@ async fn hyperv_wrap_image_product_path() {
     // current build, so the capability was recorded and honored.
     let report = std::fs::read_to_string(dirs.report.join("report.json"))
         .expect("wrapped session must leave a guest report");
-    guest_report::validate_guest_report_text(
+    guest_report::validate_signed_guest_report_text(
         &report,
         uuid::Uuid::parse_str(&launch_id).unwrap(),
-        env!("CARGO_PKG_VERSION"),
+        &common::guest_report_test_identity(&runner),
+        &common::guest_report_test_key(),
     )
     .expect("wrapped session's guest report must validate");
 

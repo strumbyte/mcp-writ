@@ -417,6 +417,8 @@ fn session_dirs() -> SessionDirs {
 /// `--rm` owns cleanup — the Apple substrate destroys the VM when the
 /// unit exits.
 fn run_args(dirs: &SessionDirs, launch_id: &str, runner: &Path, probe: &Path) -> Vec<String> {
+    guest_report::stage_report_key(&dirs.report, &common::guest_report_test_key())
+        .expect("stage guest report key");
     vec![
         "run".into(),
         "-i".into(),
@@ -933,10 +935,11 @@ async fn apple_vm_stdio_session() {
     let report_path = dirs.report.join("report.json");
     let report = std::fs::read_to_string(&report_path)
         .unwrap_or_else(|e| panic!("guest report missing at {}: {e}", report_path.display()));
-    guest_report::validate_guest_report_text(
+    guest_report::validate_signed_guest_report_text(
         &report,
         uuid::Uuid::parse_str(&launch_id).unwrap(),
-        env!("CARGO_PKG_VERSION"),
+        &common::guest_report_test_identity(&runner),
+        &common::guest_report_test_key(),
     )
     .expect("guest report must carry this launch's id and runner identity");
     for needle in [
@@ -1278,7 +1281,7 @@ async fn build_secure_image(runner: &Path, probe: &Path) -> Result<String, Strin
         ctx.join("policy.kdl"),
     )
     .map_err(|e| e.to_string())?;
-    let caps = guest_report::this_runner_identity();
+    let caps = common::guest_report_test_caps();
     let caps_json = format!(
         "{{\"v\":\"{}\",\"caps\":[{}]}}",
         caps.version,

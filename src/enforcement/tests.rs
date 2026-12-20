@@ -654,12 +654,17 @@ fn guest_runner_identity_serializes_on_guest_report() {
     report.guest_runner = Some(GuestRunnerIdentity {
         version: "0.5.0".to_string(),
         capabilities: vec!["guest-report-1".to_string()],
+        sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
     });
     let json = report.to_json();
     let parsed = nojson::RawJson::parse(&json).expect("valid json");
     let root = parsed.value();
     let runner = member(root, "guest_runner");
     assert_eq!(member(runner, "version").as_string_str().unwrap(), "0.5.0");
+    assert_eq!(
+        member(runner, "sha256").as_string_str().unwrap(),
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    );
     let caps = member(runner, "capabilities");
     assert_eq!(
         caps.to_array()
@@ -686,13 +691,14 @@ fn guest_link_serializes_state_runner_and_embedded_report() {
     // the declared runner identity plus the verbatim guest report as
     // an embedded JSON object (not a string).
     let mut report = sample_report();
-    let inner = r#"{"schema_version":"1","launch_id":"00000000-0000-0000-0000-000000000000","guest_runner":{"version":"0.5.0","capabilities":["guest-report-1"]}}"#;
+    let inner = r#"{"schema_version":"1","launch_id":"00000000-0000-0000-0000-000000000000","guest_runner":{"version":"0.5.0","capabilities":["guest-report-1"],"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#;
     report.guest = Some(GuestReportLink {
         state: GuestReportState::Received,
         detail: None,
         runner: Some(GuestRunnerIdentity {
             version: "0.5.0".to_string(),
             capabilities: vec!["guest-report-1".to_string()],
+            sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
         }),
         report_json: Some(inner.to_string()),
     });

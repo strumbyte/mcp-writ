@@ -215,7 +215,7 @@ graph TD
         GUARD2 -->|"docker run -i"| RUNNER
     end
     POLICY[("policy.kdl<br/>(host)")] -.->|"-v :ro mount"| RUNNER
-    LOGS[("log-dir<br/>(host)")] -.->|"-v mount"| RUNNER
+    LOGS[("log-dir or audit evidence<br/>(host)")] -.->|"-v mount"| RUNNER
 
     style RUNNER fill:#e8f5e9
     style AUDIT2 fill:#fce4ec
@@ -226,7 +226,7 @@ graph TD
 - Host-side `mcp-writ` handles container lifecycle and I/O relay only
 - Inside the container, `mcp-secure-runner` (PID 1) applies all security layers
 - Policy file is mounted read-only from the host — the container cannot modify it
-- Log directory is optionally mounted for audit trail persistence
+- `--log-dir` is optionally mounted for audit trail persistence; `run-image --report` mounts launch-private audit evidence when it is absent
 
 ### Multi-Server Environment
 
@@ -729,8 +729,9 @@ options without launching a VM. Install the matching Windows runner and
 contract under the runner section).
 
 This path requires the ID-based Store `wsb` CLI, guest logon and no existing
-Sandbox. It keeps the guest Warden/Auditor, records audit and guest reports,
-and stops only its reserved VM ID. The host and Default Switch TCP path are
+Sandbox. It keeps the guest Warden/Auditor, records audit and guest reports
+whose transport and mutual consistency are validated, and stops only its
+reserved VM ID. The host and Default Switch TCP path are
 trusted; transport credentials are plaintext. See [setup, fixed paths,
 limits and product acceptance](validation/windows-sandbox-product.md).
 
@@ -985,8 +986,8 @@ mcp-writ run-image [OPTIONS] <image>
 | `--server <name>` | | *(single declared server)* | Select the server policy to mount |
 | `--runner-binary <path>` | | *(auto-detect)* | Host-side `mcp-secure-runner` mounted read-only over the image's runner path — the bytes guest enforcement executes. Default resolution: `MCP_SECURE_RUNNER_PATH`, then `runners/<dist-name>` next to the mcp-writ binary. When no host-authenticated runner resolves, the launch refuses: image-contained runner bytes are never enforcement authority, and an image digest pin does not authenticate them as the enforcement component |
 | `--allow-mutable-tag` | | off | Allow a tag instead of requiring an immutable `@sha256:<digest>` reference |
-| `--log-dir <path>` | | *(none)* | Directory for container log files (mounted at `/var/log/mcp-secure`) |
-| `--report <path>` | | *(none)* | Write the launch report (plan + host observations + final result, same schema as `run --report`) to `<path>` as JSON. The destination is validated before any engine call; an unwritable path fails the run. Guest-side enforcement is never assumed on the host: when the host-authenticated runner carries the `guest-report-1` capability, the validated guest report is attached under `guest`. With `--report` requested, a runner lacking that capability is refused before launch |
+| `--log-dir <path>` | | *(none)* | Directory for persistent container log files (mounted at `/var/log/mcp-secure`). When `--report` is requested without `--log-dir`, a launch-private audit-evidence directory is mounted at the same guest path solely so the host can validate report consistency; it is removed with the launch staging tree |
+| `--report <path>` | | *(none)* | Write the launch report (plan + host observations + final result, same schema as `run --report`) to `<path>` as JSON. The destination is validated before any engine call; an unwritable path fails the run. Guest-side enforcement is never assumed on the host: when the host-authenticated runner carries both the `guest-report-1` and `guest-report-auth-1` capabilities, the authenticated guest report is cross-checked against the guest audit stream and attached under `guest`. With `--report` requested, a runner lacking either capability is refused before launch |
 | `--verbose` | `-v` | off | Enable verbose output |
 | `--max-frame-bytes <n>` | | `10485760` (10 MiB) | The guest Auditor's JSON-RPC frame cap, same meaning as `run --max-frame-bytes`. Carried to the runner via `MCP_WRIT_MAX_FRAME_BYTES`; an image-baked value is cleared at launch so only the host-selected bound applies |
 
@@ -1047,11 +1048,11 @@ provenance. The auto-resolved `runners/` drop next to the mcp-writ binary
 needs no pin: its provenance is the packaged installation itself, verified
 through the trusted-path walk.
 
-`--report` additionally requires a runner with the `guest-report-1` capability,
-scanned only from the mounted host-authenticated binary. `wrap-image` and
-`containerize` still record the embedded runner's marker in the image's
-`MCP_WRIT_RUNNER_CAPS` env as informational metadata; that env does not satisfy
-the requirement.
+`--report` additionally requires a runner with both the `guest-report-1` and
+`guest-report-auth-1` capabilities, scanned only from the mounted
+host-authenticated binary. `wrap-image` and `containerize` still record the
+embedded runner's marker in the image's `MCP_WRIT_RUNNER_CAPS` env as
+informational metadata; that env does not satisfy the requirement.
 
 **Exit code:** the workload's own. An `exited` outcome propagates the
 container's exit status — a nonzero workload exit is reported as that code,
@@ -1067,7 +1068,8 @@ error, a failed `--report` write — exit `1`. The report's
 |-----------|---------------|------|
 | `--policy` value | `/etc/mcp-secure/policy.kdl` | Read-only (`:ro`) |
 | `--runner-binary` value (or auto-detected runner) | runner path (`/usr/local/bin/mcp-secure-runner`, `C:/mcp-secure/` dir on Windows) | Read-only (`:ro`) |
-| `--log-dir` value | `/var/log/mcp-secure` | Read-write |
+| `--log-dir` value, when supplied | `/var/log/mcp-secure` | Read-write (persistent audit log) |
+| launch-private temp dir (only with `--report` when `--log-dir` is absent) | `/var/log/mcp-secure` | Read-write (guest audit evidence channel) |
 | private temp dir (only with `--report` on a capable runner) | `/run/mcp-secure/report` | Read-write (guest report channel) |
 
 ---
@@ -1187,13 +1189,16 @@ Image mode additionally diagnoses engine locality (a remote `DOCKER_HOST` /
 `CONTAINER_HOST` endpoint cannot be reached by host bind mounts — `warn`),
 image OS, host-runner resolution (`runner.host` — a missing or invalid
 host-authenticated runner is `fail`; image-contained bytes never satisfy it),
-and host-scanned runner capability (`runner.caps` — without `guest-report-1`,
-`--report` is unusable and the check is `warn`). The image's
-`MCP_WRIT_RUNNER_CAPS` env is diagnostic metadata only and is not consumed as
-runner authority. The audit-log check is `warn`, not `fail`: `logging.fail_closed` (the
-policy default) makes `run` require `--audit-log <path>` and `run-image`
-require `--log-dir <dir>` — run-time flags `plan` cannot verify, so it
-reports them as warnings with remediation rather than blocking `ready`.
+and host-scanned runner capability (`runner.caps` — without both
+`guest-report-1` and `guest-report-auth-1`, `--report` is unusable and the
+check is `warn`). The image's `MCP_WRIT_RUNNER_CAPS` env is diagnostic
+metadata only and is not consumed as runner authority. The audit-log check is
+`warn`, not `fail`: `logging.fail_closed` (the policy default) makes `run`
+require `--audit-log <path>`. For `run-image`, `--report` automatically
+carries a launch-private audit evidence mount; a run without `--report` still
+requires `--log-dir <dir>` for a guest file sink. These are run-time flags
+`plan` cannot verify, so it reports them as warnings with remediation rather
+than blocking `ready`.
 
 Every `plan` report also names the diagnosed host: `host.os` records
 os/arch everywhere, and on Windows adds edition, display version, and
@@ -1286,20 +1291,50 @@ load/bind, the `fail_closed` `--audit-log` requirement — records a minimal
 `failed` report (empty plan, the stage named in `result.detail`) instead
 of leaving the pre-truncated file empty. On `run-image` the report covers
 the host side (container launch plan and host observations). When the
-host-authenticated runner supports `guest-report-1`, the guest's own LaunchReport — written
-by `mcp-secure-runner` to the dedicated `/run/mcp-secure/report` area
-(pointed to by `MCP_WRIT_REPORT_OUT`) — is validated and attached under
-`guest`: launch-id match, runner version (checked against the version
-scanned from the host-authenticated runner bytes), format, and size are
-checked, and a missing or mismatched report becomes `guest.state: "missing"`
-/ `"invalid"` rather than a success. The host-scanned runner version and
-capabilities are recorded at `guest.runner`; the image's
-`MCP_WRIT_RUNNER_CAPS` env never supplies this identity. The guest's own
-self-declaration lives inside the attached report at
-`guest.report.guest_runner`. The top-level `guest_runner` is always
-`null` in a host report — it is the guest writer's declaration slot, do
-not confuse the two. Guest-derived information is never promoted to
-host-independent proof — it does not enter `observations`. Guest audit events carry the host `launch_id` via
+host-authenticated runner supports `guest-report-1` and
+`guest-report-auth-1`, the guest's own LaunchReport — written by
+`mcp-secure-runner` to the dedicated `/run/mcp-secure/report` area (pointed
+to by `MCP_WRIT_REPORT_OUT`) — is validated and attached under `guest`.
+Transport validation covers format and size, launch-id match, exact runner
+version and capability-set equality, and SHA-256 equality against the
+host-mounted runner bytes. The runner must also append a final
+`integrity` object carrying HMAC-SHA256 over the exact preceding report
+bytes. The key is minted per launch on the host, staged only as a one-shot
+`report.key` file inside the dedicated report handoff directory, and read
+and deleted by the runner before any workload process exists; it is never
+passed in the runner environment or written to the report. The legacy
+`MCP_WRIT_REPORT_KEY` environment channel is still cleared, but is never
+accepted as a key source. A missing, malformed, or mismatched MAC is invalid. A missing or
+mismatched report becomes `guest.state: "missing"` / `"invalid"` rather
+than a success. The host-scanned runner version, capabilities, and digest
+are recorded at `guest.runner`; the image's `MCP_WRIT_RUNNER_CAPS` env
+never supplies this identity. The guest's own self-declaration lives inside
+the attached report at `guest.report.guest_runner`. The top-level
+`guest_runner` is always `null` in a host report — it is the guest writer's
+declaration slot, do not confuse the two.
+
+The authenticated report is then cross-checked against the guest audit
+JSONL stream. `run-image` mounts a launch-private audit evidence directory
+at `/var/log/mcp-secure` when `--log-dir` is absent; an operator-supplied
+`--log-dir` remains a shared append log, and only well-formed records for
+this launch's correlation id form its lifecycle bracket. The validator
+requires one guard start/stop pair for the launch, consistent session and
+server brackets in order, matching policy identity and runner
+`guard_version`, terminal `status`/`exit_code` equality with the report
+result, zero dropped audit records with no writer failure, and a structured
+`enforcement` digest matching the report's plan/observations. A truncated,
+reordered, mixed-up, lossy, or inconsistent stream makes the handoff
+`invalid` and fails the launch. The runner also refuses before workload
+spawn when a workload write grant overlaps either the report channel or the
+audit sink, so policy cannot accidentally authorize direct evidence
+replacement.
+
+These checks are consistency and transport integrity evidence, not
+host-independent attestation: both artifacts remain guest-self-reported,
+and a sufficiently compromised guest runner could in principle forge a
+consistent pair. Guest-derived information is therefore never promoted to
+host-independent proof — it does not enter `observations` as host-verified
+enforcement. Guest audit events carry the host `launch_id` via
 `MCP_WRIT_LAUNCH_ID`.
 
 **Report output rules:**
@@ -3128,8 +3163,10 @@ carries as `launch_id` — and `details.session_id`, the emitting logger's
 per-process id (also the top-level `session_id` member on every line).
 `run` writes them from the host guard; for `run-image`
 the in-guest `mcp-secure-runner` writes them (to the mounted `--log-dir`,
-or the guest's stderr when none is mounted), correlated by the
-host-minted `MCP_WRIT_LAUNCH_ID` — host-side steps before the guest
+to the launch-private audit evidence mount created for `run-image --report`
+when no log directory is supplied, or the guest's stderr when neither is
+mounted), correlated by the host-minted `MCP_WRIT_LAUNCH_ID` — host-side
+steps before the guest
 starts (image resolution, isolation check, container spawn) produce no
 lifecycle records:
 
@@ -3261,6 +3298,14 @@ workload — `server.connected` says the spawn happened; whether the
 sandbox actually applied is what the report's `plan`/`observations`
 answer, with the `enforcement` member carrying the same digest on the
 audit line itself.
+
+For `run-image --report`, this audit lifecycle is also part of the guest
+handoff validation described under launch reports: the final report is not
+accepted unless the audit stream closes exactly one consistent lifecycle
+for the same launch and its enforcement digest agrees with the report.
+Rotating, truncating, or rewriting the active audit file before collection
+is therefore fail-closed for that launch even though the rotation contract
+itself remains supported for ordinary audit retention.
 
 `validation.path_traversal` and `validation.argument_invalid` are live:
 a user-space validation refusal (the Confused-Deputy path check, or an
@@ -3565,20 +3610,29 @@ policy and staged runner/CRT inputs carry object-identity plus SHA-256 pins;
 input directory mounts (used where a Windows container engine cannot bind a
 single file) additionally carry the exact staged immediate-file manifest, so
 an added, removed, replaced, or rewritten runner/CRT/policy file refuses the
-launch. The guest-report handoff and operator-selected log directory pin the
-directory object itself while leaving their contents writable. Backends
-re-verify before the share spelling reaches the substrate and again around
-unit creation. On Linux an inotify watch covers the spelled path components
-and pinned input files through mount resolution, catching repoint-and-restore
-and rewrites made through the watched spelling inside that window.
-Non-Linux hosts have no equivalent continuous watch in this implementation;
-only the discrete pre/post checks remain. Even on Linux the engine APIs
-mount live host objects rather than byte snapshots: a concurrent same-uid
-host process can still rewrite an input after the final mount-resolution
-check, or through a hardlink or other path outside the watched spelling.
-That host-compromise shape is outside the containment model — the pins
-narrow and detect the launch window, but they are not a control against an
-already-compromised host user context.
+launch. The guest-report handoff, launch-private audit evidence directory,
+and operator-selected log directory pin the directory object itself while
+leaving their contents writable. Backends re-verify before the share
+spelling reaches the substrate and again around unit creation. On Linux an
+inotify watch covers the spelled path components and pinned input files
+through mount resolution, catching repoint-and-restore and rewrites made
+through the watched spelling inside that window. On Windows engine-backed
+launches (OCI/WSL Containers and Hyper-V), the backend additionally holds
+pinned input files and their ancestor directories open with read-only
+sharing for the life of the launch handle; ordinary writes, renames,
+deletes, and replacements — including writes through another hardlink to a
+pinned input file — are refused by the filesystem rather than merely
+detected afterwards. Writable output leaf directories share write access so the
+guest can create reports and logs, but delete sharing remains closed for the
+pinned directory object. Other non-Linux hosts have no equivalent
+continuous watch in this implementation; only the discrete pre/post checks
+remain. Even with these mechanisms the engine APIs mount live host objects
+rather than byte snapshots: a concurrent same-uid host process can still
+rewrite an input after the final mount-resolution check where the platform
+cannot prevent it, or through a path outside the watched/locked object set.
+That host-compromise shape is outside the containment model — the pins,
+watches, and locks narrow the launch window, but they are not a control
+against an already-compromised host user context.
 This is deliberately different from the native Unix entrypoint rule: a
 native workload is itself a same-uid host process, whereas a container/VM
 workload is not one while the isolation boundary holds.

@@ -66,6 +66,7 @@ ENV MCP_ORIG_ENTRYPOINT="[\"C:/probe/hyperv-probe.exe\"]" \
     MCP_WRIT_TEMP_DIR="" \
     MCP_WRIT_LAUNCH_ID="" \
     MCP_WRIT_REPORT_OUT="" \
+    MCP_WRIT_REPORT_KEY="" \
     MCP_WRIT_PROBE_LANDLOCK_ABI="" \
     MCP_WRIT_RUNNER_CAPS="${RUNNER_CAPS}"
 

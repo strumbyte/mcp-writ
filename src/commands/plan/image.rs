@@ -74,7 +74,8 @@ pub(super) async fn diagnose_image(args: &PlanArgs, image: &str) -> PlanReport {
             state: ControlState::Planned,
             reason: Some(
                 "the in-guest runner writes its own launch report into the \
-                 dedicated mount when --report is requested"
+                 dedicated mount when --report is requested; the host authenticates \
+                 it and cross-checks it against the guest audit stream"
                     .to_string(),
             ),
         },
@@ -750,23 +751,35 @@ pub(super) async fn diagnose_image(args: &PlanArgs, image: &str) -> PlanReport {
                                     )),
                                 ));
                                 match &host_runner.analysis.caps {
-                                    Some(caps) if caps.guest_report_capable() => {
+                                    Some(caps)
+                                        if caps.guest_report_capable()
+                                            && caps.guest_report_auth_capable() =>
+                                    {
                                         report.checks.push(check(
                                             "runner.caps",
                                             PlanCheckStatus::Pass,
                                             Some(format!(
-                                                "host runner v{} claims the guest report capability",
+                                                "host runner v{} claims authenticated guest report transport",
                                                 caps.version
                                             )),
                                         ));
                                     }
                                     Some(caps) => {
+                                        let mut missing = Vec::new();
+                                        if !caps.guest_report_capable() {
+                                            missing.push("guest-report-1");
+                                        }
+                                        if !caps.guest_report_auth_capable() {
+                                            missing.push("guest-report-auth-1");
+                                        }
                                         report.checks.push(PlanCheck {
                                             id: "runner.caps",
                                             status: PlanCheckStatus::Warn,
                                             detail: Some(format!(
-                                                "host runner v{} does not claim the guest report capability",
-                                                caps.version
+                                                "host runner v{} lacks required capability token(s) {}; \
+                                                 `run-image --report` refuses it",
+                                                caps.version,
+                                                missing.join(", ")
                                             )),
                                             remediation: Some(
                                                 "install or select a current mcp-secure-runner to \
@@ -945,22 +958,28 @@ pub(super) async fn diagnose_image(args: &PlanArgs, image: &str) -> PlanReport {
     }
 
     // audit.config — fail-closed logging requires a mounted
-    // /var/log/mcp-secure inside the guest (`run-image --log-dir`);
-    // mcp-secure-runner exits when it is absent. `plan` cannot verify a
-    // later invocation's flags, so this is a warning, not a block — the
-    // same treatment the native `audit.config` check gets.
+    // /var/log/mcp-secure inside the guest. `run-image --report` creates a
+    // launch-private evidence mount automatically; a launch without
+    // `--report` still needs the operator's `--log-dir`. `plan` cannot
+    // verify a later invocation's flags, so this is a warning, not a block —
+    // the same treatment the native `audit.config` check gets.
     match policy.as_ref() {
         Some(p) if p.logging.fail_closed => {
             report.checks.push(PlanCheck {
                 id: "audit.config",
                 status: PlanCheckStatus::Warn,
                 detail: Some(
-                    "policy logging.fail_closed is on: `run-image` requires \
-                     --log-dir <dir> mounted at /var/log/mcp-secure, which \
-                     `plan` cannot verify"
+                    "policy logging.fail_closed is on: `run-image --report` \
+                     mounts launch-private audit evidence automatically, but \
+                     a launch without `--report` requires --log-dir <dir>; \
+                     `plan` cannot verify those invocation flags"
                         .to_string(),
                 ),
-                remediation: Some("pass --log-dir <dir> to `run-image`".to_string()),
+                remediation: Some(
+                    "request `run-image --report` for launch-private audit evidence, or pass \
+                     --log-dir <dir> for a persistent mounted audit log"
+                        .to_string(),
+                ),
             });
         }
         Some(_) => {
@@ -968,7 +987,9 @@ pub(super) async fn diagnose_image(args: &PlanArgs, image: &str) -> PlanReport {
                 "audit.config",
                 PlanCheckStatus::Pass,
                 Some(
-                    "logging.fail_closed is off; guest audit events may go to tracing".to_string(),
+                    "logging.fail_closed is off; `run-image --report` still mounts \
+                     launch-private audit evidence for report consistency validation"
+                        .to_string(),
                 ),
             ));
         }

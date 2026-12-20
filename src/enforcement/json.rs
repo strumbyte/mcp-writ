@@ -44,7 +44,8 @@ fn write_runner_identity(
             }
             Ok(())
         }),
-    )
+    )?;
+    f.member("sha256", r.sha256.as_str())
 }
 
 fn write_guest_link(

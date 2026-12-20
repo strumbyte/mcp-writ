@@ -75,55 +75,6 @@ const INFO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// as unverifiable, which refuses like an absent one.
 const SC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Docker passes these sources to the Windows runtime by pathname. Hold the
-/// directory entries from root to leaf so a cold VM boot resolves the same
-/// object that we checked. Writes to files inside the directories still work.
-#[cfg(windows)]
-pub(super) fn lock_share_directory(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-    use windows::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_SHARE_READ,
-    };
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ.0)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
-        .open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-        return Err(std::io::Error::other("not an ordinary directory"));
-    }
-    Ok(file)
-}
-
-#[cfg(windows)]
-fn lock_share_paths(spec: &LaunchSpec) -> Result<Vec<std::fs::File>, BackendError> {
-    let mut seen = std::collections::HashSet::new();
-    let mut guards = Vec::new();
-    for share in spec.shares.iter().filter(|s| s.pin.is_some()) {
-        if !share.host.is_absolute() {
-            return Err(BackendError::LaunchFailed(
-                "pinned Hyper-V share requires an absolute path".into(),
-            ));
-        }
-        let ancestors: Vec<_> = share.host.ancestors().collect();
-        for path in ancestors.into_iter().rev() {
-            if path.parent().is_none() && path != share.host || !seen.insert(path) {
-                continue;
-            }
-            let file = lock_share_directory(path).map_err(|e| {
-                BackendError::LaunchFailed(format!(
-                    "could not lock Hyper-V share directory '{}': {e}",
-                    path.display()
-                ))
-            })?;
-            guards.push(file);
-        }
-    }
-    Ok(guards)
-}
-
 #[cfg(windows)]
 async fn launch_owned(
     engine: std::sync::Arc<dyn ContainerEngine>,
@@ -741,7 +692,7 @@ impl IsolationBackend for HypervBackend {
             }
             #[cfg(windows)]
             if self.engine.name() == VALIDATED_ENGINE {
-                let guards = lock_share_paths(spec)?;
+                let guards = super::lock_share_paths(spec)?;
                 super::verify_share_pins(spec)?;
                 return launch_owned(self.engine.clone(), spec, guards).await;
             }
@@ -786,7 +737,7 @@ mod tests {
             writable: true,
             pin: Some(pin),
         });
-        let guards = lock_share_paths(&spec).unwrap();
+        let guards = crate::container::backends::lock_share_paths(&spec).unwrap();
         assert!(!guards.is_empty());
         crate::container::backends::verify_share_pins(&spec).unwrap();
         std::fs::write(path.join("report"), b"ready").unwrap();

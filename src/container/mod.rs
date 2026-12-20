@@ -4,6 +4,7 @@ pub mod containerize;
 pub mod containerize_dockerfile;
 pub mod dockerfile;
 pub mod engine;
+pub mod guest_audit;
 pub mod guest_layout;
 pub mod guest_report;
 pub mod image_ref;

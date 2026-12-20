@@ -212,7 +212,7 @@ graph TD
         GUARD2 -->|"docker run -i"| RUNNER
     end
     POLICY[("policy.kdl<br/>(ホスト)")] -.->|"-v :ro マウント"| RUNNER
-    LOGS[("log-dir<br/>(ホスト)")] -.->|"-v マウント"| RUNNER
+    LOGS[("log-dir または監査証拠<br/>(ホスト)")] -.->|"-v マウント"| RUNNER
 
     style RUNNER fill:#e8f5e9
     style AUDIT2 fill:#fce4ec
@@ -223,7 +223,7 @@ graph TD
 - ホスト側の `mcp-writ` はコンテナのライフサイクルと I/O リレーのみを担当する
 - コンテナ内では `mcp-secure-runner`（PID 1）がすべてのセキュリティレイヤーを適用する
 - ポリシーファイルはホストから読み取り専用でマウントされ、コンテナ側から変更できない
-- ログディレクトリは監査証跡の永続化のためにオプションでマウントされる
+- `--log-dir` は監査証跡の永続化のためにオプションでマウントされる。無い場合でも `run-image --report` は起動専用の監査証拠をマウントする
 
 ### マルチサーバー環境
 
@@ -682,8 +682,8 @@ mcp-writ run-image [OPTIONS] <image>
 | `--server <name>` | | 宣言された単一サーバー | マウントするサーバーポリシーを選択 |
 | `--runner-binary <path>` | | *（自動検出）* | イメージのランナーパスへ読み取り専用でマウントするホスト側 `mcp-secure-runner` — ゲスト enforcement が実行するバイト。既定解決は `MCP_SECURE_RUNNER_PATH`、次に mcp-writ バイナリ隣の `runners/<dist-name>`。ホスト認証済みランナーが解決できなければ起動を拒否する — イメージ内のランナーバイトは enforcement の権威ではなく、イメージダイジェスト pin もそれを enforcement コンポーネントとして認証しない |
 | `--allow-mutable-tag` | | off | 必須の `@sha256:<digest>` に代えて変更可能なタグを許可 |
-| `--log-dir <path>` | | *（なし）* | コンテナログファイルのディレクトリ（`/var/log/mcp-secure` にマウント） |
-| `--report <path>` | | *（なし）* | 起動レポート（計画＋ホスト観測＋最終結果。`run --report` と同一スキーマ）を `<path>` に JSON で書き出す。出力先はエンジン呼び出しの前に検証され、書き込めない場合は失敗。ゲスト側の制御適用はホストが推測して記録せず、ホスト認証済みランナーが `guest-report-1` 能力を持つ場合のみ、検証済みのゲストレポートが `guest` フィールドに添付される。`--report` 指定時にこの能力を持たないランナーは起動前に拒否される |
+| `--log-dir <path>` | | *（なし）* | 永続化するコンテナログファイルのディレクトリ（`/var/log/mcp-secure` にマウント）。`--log-dir` なしで `--report` を要求した場合は、レポート整合性をホストで検証するためだけに、起動専用の監査証拠ディレクトリが同じゲストパスへマウントされ、起動 staging とともに削除される |
+| `--report <path>` | | *（なし）* | 起動レポート（計画＋ホスト観測＋最終結果。`run --report` と同一スキーマ）を `<path>` に JSON で書き出す。出力先はエンジン呼び出しの前に検証され、書き込めない場合は失敗。ゲスト側の制御適用はホストが推測して記録せず、ホスト認証済みランナーが `guest-report-1` と `guest-report-auth-1` の両方の能力を持つ場合のみ、認証済みゲストレポートをゲスト監査ストリームと照合したうえで `guest` フィールドに添付される。`--report` 指定時にいずれかの能力を欠くランナーは起動前に拒否される |
 | `--verbose` | `-v` | off | 詳細出力を有効にする |
 | `--max-frame-bytes <n>` | | `10485760`（10 MiB） | ゲスト Auditor の JSON-RPC フレーム上限。`run --max-frame-bytes` と同義。`MCP_WRIT_MAX_FRAME_BYTES` でランナーへ渡る — イメージに焼き込まれた値は起動時にクリアされ、ホストが選んだ上限だけが適用される |
 
@@ -702,7 +702,7 @@ mcp-writ run-image --engine podman --policy /etc/mcp/policy.kdl --log-dir /var/l
 mcp-writ run-image -v --policy custom-policy.kdl --log-dir ./logs my-server-secured@sha256:<digest>
 ```
 
-`<digest>` は実際の値に置き換えてください。レジストリダイジェストのないローカルイメージでは、`--allow-mutable-tag` でタグの利用を明示できます。イメージのエントリポイントはゲスト契約のランナーパス（Linux: `/usr/local/bin/mcp-secure-runner`、Windows: `C:/mcp-secure/mcp-secure-runner.exe`）である必要があります。イメージ OS は定義済みのゲスト契約（Linux または Windows）で、かつ選択した隔離バックエンドが起動可能である必要があります。Windows イメージには Hyper-V バックエンドとそのホスト前提が必要です。Windows Sandbox は前述のコマンド／配置物経路を使います。`--report` を使うには、ホスト認証済みランナーが `guest-report-1` 能力を備えている必要があります（能力マーカーはマウントするホスト側バイトからだけ読み取ります）。`wrap-image`／`containerize` は能力付きランナーを埋め込む際に `MCP_WRIT_RUNNER_CAPS` ENV を情報用のビルドメタデータとして書き込みますが、その ENV が要件を満たすことはありません。
+`<digest>` は実際の値に置き換えてください。レジストリダイジェストのないローカルイメージでは、`--allow-mutable-tag` でタグの利用を明示できます。イメージのエントリポイントはゲスト契約のランナーパス（Linux: `/usr/local/bin/mcp-secure-runner`、Windows: `C:/mcp-secure/mcp-secure-runner.exe`）である必要があります。イメージ OS は定義済みのゲスト契約（Linux または Windows）で、かつ選択した隔離バックエンドが起動可能である必要があります。Windows イメージには Hyper-V バックエンドとそのホスト前提が必要です。Windows Sandbox は前述のコマンド／配置物経路を使います。`--report` を使うには、ホスト認証済みランナーが `guest-report-1` と `guest-report-auth-1` の両方の能力を備えている必要があります（能力マーカーはマウントするホスト側バイトからだけ読み取ります）。`wrap-image`／`containerize` は能力付きランナーを埋め込む際に `MCP_WRIT_RUNNER_CAPS` ENV を情報用のビルドメタデータとして書き込みますが、その ENV が要件を満たすことはありません。
 
 エントリポイントパスは identity ではなく *パス契約* です。ダイジェスト pin はどのワークロードイメージを実行するかを認証しますが、そのパスにあるバイトが真正の `mcp-secure-runner` であることは認証しません。`run-image` はホスト側でランナー（`--runner-binary`、`MCP_SECURE_RUNNER_PATH`、またはバイナリ隣の `runners/` ドロップ）を必ず解決し、そのランナーをランナーパスへ読み取り専用でマウントして、能力マーカーをそのマウント対象バイトから読み取ります。したがってゲスト enforcement は常にホストが認証したコードを実行します。イメージの `MCP_WRIT_RUNNER_CAPS` env は情報用ビルドメタデータにすぎず、信頼の根拠にはなりません。ホスト認証済みランナーが解決できない場合、ポリシーの `docker-manifest-hash` pin にイメージダイジェストが一致しても、埋め込みランナーを代替として使わず起動を拒否します。
 
@@ -714,7 +714,8 @@ mcp-writ run-image -v --policy custom-policy.kdl --log-dir ./logs my-server-secu
 |-----------|---------------|------|
 | `--policy` の値 | `/etc/mcp-secure/policy.kdl` | 読み取り専用（`:ro`） |
 | `--runner-binary` の値（または自動検出されたランナー） | ランナーパス（Linux: `/usr/local/bin/mcp-secure-runner`、Windows: `C:/mcp-secure/` ディレクトリ） | 読み取り専用（`:ro`） |
-| `--log-dir` の値 | `/var/log/mcp-secure` | 読み書き可能 |
+| `--log-dir` の値（指定時） | `/var/log/mcp-secure` | 読み書き可能（永続監査ログ） |
+| 起動専用の私有一時ディレクトリ（`--report` 指定かつ `--log-dir` なしの場合のみ） | `/var/log/mcp-secure` | 読み書き可能（ゲスト監査証拠チャネル） |
 | 私有一時ディレクトリ（`--report` 指定かつランナー対応時のみ） | `/run/mcp-secure/report` | 読み書き可能（ゲストレポート専用） |
 
 ---
@@ -794,7 +795,7 @@ mcp-writ plan --report ./plan.json --policy policy.kdl -- node my-mcp-server.js
 
 `plan` と `--dry-run` は別物である: `plan` は何も起動せず「この起動は成立するか」を答える。`--dry-run` は*実行*モードであり、実サーバーをサンドボックスなしで spawn し、`tools/call` 違反を `observed` として転送する。クライアント設定前には `plan` を、OS サンドボックスなしで実サーバーの挙動が必要なときは `--dry-run` を使う。
 
-3 OS いずれのホストでも `plan` はサンドボックス層が*構築する*ものを報告する: Linux の Landlock＋seccomp ルールセット、macOS の SBPL プロファイル、Windows の AppContainer 許可 intent。加えて環境変数許可リスト、`MCP_WRIT_SKIP_SANDBOX`、`MCP_WRIT_FAIL_ON`（起動が監査記録に残す解決済みダイヤル — `none`/`critical` は warn、不正値は fail）、監査ログ要件、ハッシュピン状況を `warn`/`fail` チェックと修復手順付きで示す。実行不能なチェック（例: エンジン不在時のイメージ inspect）は `skipped` となり、暗黙に `pass` にはしない。イメージモードではさらに、エンジンのローカリティ（`DOCKER_HOST`／`CONTAINER_HOST` のリモート endpoint は bind mount が届かないため warn）、イメージ OS、ホストランナー解決（`runner.host` — ホスト認証済みランナーが無いまたは不正なら `fail` で、イメージ内バイトがこれを満たすことはない）、ホスト側バイトから走査したランナー能力（`runner.caps` — `guest-report-1` が無いと `--report` は使えず warn）を診断する。イメージの `MCP_WRIT_RUNNER_CAPS` env は診断用メタデータにすぎず、ランナー権威としては消費されない。監査ログのチェックは `fail` ではなく `warn` である: `logging.fail_closed`（ポリシーのデフォルト）は `run` に `--audit-log <path>` を、`run-image` に `--log-dir <dir>` を要求するが、これらは `plan` では検証できない実行時フラグなので、`ready` を阻害せず修復手順つきの警告として報告する。
+3 OS いずれのホストでも `plan` はサンドボックス層が*構築する*ものを報告する: Linux の Landlock＋seccomp ルールセット、macOS の SBPL プロファイル、Windows の AppContainer 許可 intent。加えて環境変数許可リスト、`MCP_WRIT_SKIP_SANDBOX`、`MCP_WRIT_FAIL_ON`（起動が監査記録に残す解決済みダイヤル — `none`/`critical` は warn、不正値は fail）、監査ログ要件、ハッシュピン状況を `warn`/`fail` チェックと修復手順付きで示す。実行不能なチェック（例: エンジン不在時のイメージ inspect）は `skipped` となり、暗黙に `pass` にはしない。イメージモードではさらに、エンジンのローカリティ（`DOCKER_HOST`／`CONTAINER_HOST` のリモート endpoint は bind mount が届かないため warn）、イメージ OS、ホストランナー解決（`runner.host` — ホスト認証済みランナーが無いまたは不正なら `fail` で、イメージ内バイトがこれを満たすことはない）、ホスト側バイトから走査したランナー能力（`runner.caps` — `guest-report-1` と `guest-report-auth-1` のどちらかが欠ければ `--report` は使えず warn）を診断する。イメージの `MCP_WRIT_RUNNER_CAPS` env は診断用メタデータにすぎず、ランナー権威としては消費されない。監査ログのチェックは `fail` ではなく `warn` である: `logging.fail_closed`（ポリシーのデフォルト）は `run` に `--audit-log <path>` を要求する。`run-image` では `--report` が起動専用の監査証拠 mount を自動的に用意し、`--report` のない起動だけがゲストのファイルシンク用に `--log-dir <dir>` を必要とする。これらは `plan` では検証できない実行時フラグなので、`ready` を阻害せず修復手順つきの警告として報告する。
 
 すべての `plan` 結果は診断したホストを記録する: `host.os` はどの OS でも os/arch を記録し、Windows では CurrentVersion キーへの1回の制限付き `reg query` から edition・表示版・`build.UBR` を追加する。Windows 以外のホストではコンパイル時の値だけを記録し、Windows ツールは一切起動しない。Windows／WSL の診断は 3 つの証拠段階を区別し、どれも他の段階へ昇格させない: 信頼できるパスに解決される CLI が存在することは*存在*であり、`wsl --version`／`wsl -l -v`／`wslc --version` の応答は*版の事実*であり（WSL 3.x の製品版と distro の WSL-1/2 方式は別の事実であり別チェックで報告される）、*runtime 契約* — WSLC session の起動が証明するもの — は `plan` が決して実行しないため、推測ではなく理由つきの `skipped` として報告される。これらの probe はすべて読み取り専用で、時間・出力量を制限される: `plan` は `wsl --update` を実行せず、Windows 機能を有効化せず、distro／VM／session を起動せず、イメージを pull せず、昇格もしない。`--engine wslc`（既定の `container` 隔離時 — 他の隔離方式は固有のエンジン契約を持つため、そこでは WSL 証拠は出力しない）は `wsl.cli`（存在）、`wsl.product`（製品版＋同梱ゲストカーネル、WSL Containers の下限 WSL ≥ 2.9.3 と照合）、`wsl.distro`（登録 distro と各方式）、`wslc.cli`（解決されたバイナリのパス — `C:\Program Files\WSL\wslc.exe` または `MCP_WRIT_WSLC_EXE`。PATH は参照しない — と *検証済み* の版行。認識できない書式の出力は版へ解釈せず未確認として記録する。`container.exe` エイリアスは Apple のドライバ名なので WSLC とは意図的に扱わない）、`wslc.runtime`（常に `skipped` — 未確認）を出力する。UTF-16 と日本語／英語の出力はともに受理し、未知の書式の応答は版へ解釈せず未確認として記録する。`--isolation windows-sandbox` は `wsb.store` を追加する — `isolation.backend` の前提が検証する `wsb.exe` クライアント文字列とは別の、Windows Sandbox の *Store パッケージ*版（`Get-AppxPackage`）。ネイティブ plan は WSL を要求しない: 選択した対象が要求しない限り `wsl.exe` の probe は実行されない。
 
@@ -821,7 +822,11 @@ mcp-writ plan --report ./plan.json --policy policy.kdl -- node my-mcp-server.js
 
 `code_identity` 内の各 pin の `checks` は、そのチェックが実行され通過した時点を起動順に列挙する: `initial`（束縛前に設定ターゲットをハッシュ）、`bind_path` + `bind_content`（ワークロード束縛時のパス一致と保持 pin の内容証明）、`pre_spawn_path` + `pre_spawn_content`（spawn 直前の同一チェック再実行）、`image_inspect`（inspect 時にイメージ manifest ダイジェストが一致）。リストにない時点は未実行または未通過であり、失敗は `result` と `launch.identity` 観測が示す。`role` はエントリ種別を正確に区別する: `exec_image`（`binary-hash`）と `payload_file`（`entrypoint-hash`）は起動プロセスを束縛する。`dependency_list`（`lockfile-hash`）はマニフェストファイル自身の内容を検証するだけでプロセスは束縛しない。`image_manifest`（`docker-manifest-hash`）はイメージダイジェストを pin する。`pinned` / `mutable` の注記は残存範囲を記録する: ワークロードが後から名前で開くファイルは依然としてライブに解決される（pin が担保するのは exec されたスナップショットであり、後続の open ではない）、実行時にロードされるコード（import・preload・プラグイン・ダウンロード）、ランチャーやモジュール解決が選ぶペイロード、`#!` 行が選ぶインタプリタ、コンテナ起動ではマウント・書き込み層・ゲストカーネル・エンジン。なお `pinned` は設定された pin が*意図する*範囲の記述であり、検証成功を意味しない — 束縛前または束縛時に拒否された起動でも意図範囲は記録される。実際に通過したかは各 pin の `checks` と `result`、`launch.identity` 観測を見ること。
 
-セッション開始前に失敗した起動（コマンド解決・ハッシュ検証・ワークロードバインド・サンドボックス/spawn）でも、`result.status: "failed"` と元になった計画を持つレポートが書き出される — 起動失敗が空の成功レポートになることはない。さらに早い段階の失敗（CLI 検証・ポリシーの load/bind・`fail_closed` 時の `--audit-log` 要件）でも、事前に truncate された空ファイルを残さず、最小限の `failed` レポート（空の計画と `result.detail` の失敗段階）を書き出す。`run-image` のレポートはホスト側（コンテナ起動計画とホスト観測）を対象とする。ホスト認証済みランナーが `guest-report-1` 能力を持つ場合、ゲスト内ランナーが `/run/mcp-secure/report/report.json`（`MCP_WRIT_REPORT_OUT` で指される専用領域）へ書き出す LaunchReport を検証して `guest` フィールドに添付する — 起動IDの一致・ランナー版（ホスト認証済みランナーバイトから走査した版との一致）・形式・サイズを検査し、欠落や不一致は `guest.state: "invalid"` / `"missing"` にして成功扱いにしない。ホスト側で走査したランナー版と能力は `guest.runner` に記録される。イメージの `MCP_WRIT_RUNNER_CAPS` env がこの identity を供給することはない。ゲスト自身の宣言は添付レポート内の `guest.report.guest_runner` にある — トップレベルの `guest_runner` はホストのレポートでは常に `null` であり、これはゲスト側ライター専用の宣言欄なので混同しないこと。ゲスト由来の情報はホスト独立の証明に格上げしない（`observations` の basis には混ざらない）。ゲスト側監査イベントは `MCP_WRIT_LAUNCH_ID` 経由でホストの `launch_id` を引き継ぐ。
+セッション開始前に失敗した起動（コマンド解決・ハッシュ検証・ワークロードバインド・サンドボックス/spawn）でも、`result.status: "failed"` と元になった計画を持つレポートが書き出される — 起動失敗が空の成功レポートになることはない。さらに早い段階の失敗（CLI 検証・ポリシーの load/bind・`fail_closed` 時の `--audit-log` 要件）でも、事前に truncate された空ファイルを残さず、最小限の `failed` レポート（空の計画と `result.detail` の失敗段階）を書き出す。`run-image` のレポートはホスト側（コンテナ起動計画とホスト観測）を対象とする。ホスト認証済みランナーが `guest-report-1` と `guest-report-auth-1` の両方の能力を持つ場合、ゲスト内ランナーが `/run/mcp-secure/report/report.json`（`MCP_WRIT_REPORT_OUT` で指される専用領域）へ書き出す LaunchReport を検証して `guest` フィールドに添付する。transport 検証では、形式とサイズ、起動 ID の一致、ランナー版と能力集合の完全一致、マウントしたホスト認証済みランナーバイトに対する SHA-256 の一致を検査する。さらにランナーは、最終メンバとして `integrity` オブジェクトを追加し、その直前までの compact なレポートバイト列に対する HMAC-SHA256 を入れなければならない。鍵は起動ごとにホストで採番され、専用レポート受け渡しディレクトリ内の one-shot `report.key` ファイルだけで渡される。ランナーはワークロードプロセスを作る前にそれを読み取って削除し、鍵はランナー環境変数にもレポートにも書かれない。従来の `MCP_WRIT_REPORT_KEY` 環境変数チャネルはクリア対象として残るだけで、鍵ソースとしては受理されない。MAC の欠落・不正形式・不一致は invalid である。レポートの欠落や不一致は `guest.state: "missing"` / `"invalid"` にして成功扱いにしない。ホスト側で走査したランナー版・能力・ダイジェストは `guest.runner` に記録される。イメージの `MCP_WRIT_RUNNER_CAPS` env がこの identity を供給することはない。ゲスト自身の宣言は添付レポート内の `guest.report.guest_runner` にある — トップレベルの `guest_runner` はホストのレポートでは常に `null` であり、これはゲスト側ライター専用の宣言欄なので混同しないこと。
+
+認証済みレポートは、次にゲスト監査 JSONL ストリームと照合される。`--log-dir` が無い場合、`run-image` は起動専用の監査証拠ディレクトリを `/var/log/mcp-secure` にマウントする。オペレーター指定の `--log-dir` がある場合は共有 append ログのままで、整形式であってもこの起動の correlation id を持たないレコードは bracket 構成から除外する。検証は、その起動についてちょうど 1 組の guard start/stop、整合し順序の正しい session/server bracket、ポリシー identity とランナー `guard_version` の一致、レポート result に対する終端 `status`/`exit_code` の一致、drop された監査レコードがなく writer 障害もないこと、およびレポートの plan/observations と一致する構造化 `enforcement` ダイジェストを要求する。切り詰め・順序入れ替え・混入・損失・不整合のあるストリームは handoff を `invalid` にし、起動を失敗させる。ランナーはまた、ワークロードの write grant がレポートチャネルまたは監査シンクと重なる場合、ワークロード spawn 前に拒否する — ポリシーが証拠の直接置換を誤って許可することを防ぐ。
+
+これらの検査は整合性と transport integrity の証拠であって、ホスト独立の attestation ではない。どちらの成果物もゲスト自身が報告したものであり、十分に侵害されたゲストランナーは原理上、整合する両者を偽造できる。したがってゲスト由来の情報はホスト独立の証明に格上げせず、ホストが検証した enforcement として `observations` に混入させない。ゲスト側監査イベントは `MCP_WRIT_LAUNCH_ID` 経由でホストの `launch_id` を引き継ぐ。
 
 **レポート出力の規則:**
 
@@ -1704,7 +1709,7 @@ logging level="info"
 
 `tools_list.verified`（`supply_chain`）は、サーバの広告リストに対するマニフェストスキャン＋ハッシュ検証の判定を記録する — 通過時は `action: "allowed"` / `outcome: "success"`、検証が一覧を拒否した場合は `details` に `blocked=true` を持つ `action: "observed"` / `outcome: "failure"`。検証済み digest の公開とレスポンス転送の**前に**（拒否の場合は拒否応答の送出の前に）永続ストレージへコミットされる — `logging.fail_closed` 下でコミットできないレコードは状態遷移を拒否し、監査なしのリストを送出しない。
 
-`run` / `run-image` は起動をライフサイクルレコードで囲む。これらはすべて同じ `correlation_id`（`--report` 成果物が `launch_id` として持つ起動 ID と同値）と `details.session_id`（emit したロガーのプロセスごとの ID — 全行のトップレベル `session_id` メンバでも同じ値が運ばれる）を共有する。`run` ではホストのガードが書く。`run-image` ではゲスト内の `mcp-secure-runner` が書き（`--log-dir` がマウントされていればその中へ、無ければゲストの stderr へ）、ホスト採番の `MCP_WRIT_LAUNCH_ID` で相関する — ゲスト開始前のホスト側処理（イメージ解決・隔離チェック・コンテナ spawn）はライフサイクルレコードを出さない:
+`run` / `run-image` は起動をライフサイクルレコードで囲む。これらはすべて同じ `correlation_id`（`--report` 成果物が `launch_id` として持つ起動 ID と同値）と `details.session_id`（emit したロガーのプロセスごとの ID — 全行のトップレベル `session_id` メンバでも同じ値が運ばれる）を共有する。`run` ではホストのガードが書く。`run-image` ではゲスト内の `mcp-secure-runner` が書く（`--log-dir` がマウントされていればその中へ、`--log-dir` なしの `run-image --report` では起動専用の監査証拠 mount へ、どちらも無ければゲストの stderr へ）。ホスト採番の `MCP_WRIT_LAUNCH_ID` で相関する — ゲスト開始前のホスト側処理（イメージ解決・隔離チェック・コンテナ spawn）はライフサイクルレコードを出さない:
 
 - `guard.started`（`system`）— ガードプロセスが監査シンクを開いた。`details` には `component`（ホストは `mcp-writ`、ゲストは `mcp-secure-runner`）、`pid`、`session_id`、および起動に設定されたセッション全体の弱化が入る: `sandbox=skipped via MCP_WRIT_SKIP_SANDBOX` や `dry_run=true`。これらの無い `guard.started` は完全な設定制御下での実行を意味する。
 - `policy.loaded`（`configuration`）— 実効ポリシーがロード・バインドされた。`details` は `version`、実効 KDL の `hash`、解決済み `fail_on` ダイヤル（finding が 1 件も無くても `none` は記録される）、`session_id`、`source`（パスまたは `default`。パスの綴りが `k=v` トークンを偽造しないようパーセントエンコードされる）を繰り返す。`policy_id` / `policy_version` / `policy_hash` も同じ識別情報を持つ。`sandbox allow_degraded=#true` を持つポリシーでは `allow_degraded=true` が追加される — その起動は部分適用のサンドボックスを有効と受け入れたことを意味する。`sandbox require_lifetime_boundary=#false` の waiver は `require_lifetime_boundary=false` を追加する — その起動は kernel による子孫ライフタイム境界を放棄している。`defaults.filesystem` の `secret-overlay #false` によるオプトアウトは `secret_overlay=false` を追加する — その起動は予約済み秘密パスの overlay なしで走る（トークンはフィールドの snake_case 綴りを使う）。各トークンは対応するダイヤルが fail-secure 既定から外れたときだけ記録され、不在なら厳格な姿勢を意味する。
@@ -1730,6 +1735,8 @@ logging level="info"
 拒否された起動でも abort ブラケットは書かれる — `guard.started`、ポリシーの load/bind 失敗なら `policy.error`（`stage=load|bind`、`severity: "high"`、`outcome: "failure"`）、そして `guard.stopped`（`status=aborted`）— `--audit-log` の宛先へのワンショットシンク経由で、失敗した `--report` が持つのと同じ早期採番の起動 ID で相関する。`policy.error` レコードは `policy_*` フィールドを持たない — 拒否されたポリシーは実効化しなかったためである。
 
 ライフサイクルレコードが表すのはガードが観測した事実または下した判定（`action: "observed"`）であり、OS 境界がワークロードをブロックした証明ではない — `server.connected` は spawn の発生を言うだけで、サンドボックスが実際に適用されたかはレポートの `plan`/`observations` が答え、監査行上の `enforcement` メンバが同じダイジェストを持つ。
+
+`run-image --report` では、この監査ライフサイクル自体も起動レポートの節で述べたゲスト handoff 検証の一部である。同じ起動についてちょうど 1 つの整合したライフサイクルが閉じ、`enforcement` ダイジェストがレポートと一致しなければ、最終レポートは受理されない。したがって、回転・切り詰め・書換えの契約自体は通常の監査 retention では有効でも、回収前にアクティブな監査ファイルへ行うと、その起動では fail-closed となる。
 
 `validation.path_traversal` と `validation.argument_invalid` は実際に emit される: ユーザ空間のバリデーション拒否（Confused Deputy のパス検査、`args_schema` の拒否）は、その拒否が生み出す `tool_call.denied` の伴走レコードとして型付きの `validation.*` レコードを書く。`correlation_id`、`target_tool`、`request_id` を共有する。
 
@@ -1803,7 +1810,7 @@ malformed または不一致のピンはパスプロビナンスへのフォー�
 
 すべての成果物は検証時にバイトへ束縛されます。runner・各 CRT DLL・Windows Sandbox リレーはリンクをたどらず一度だけ開かれ、その同じバイトに対して検査（形式・アーキテクチャ・マーカー）され、そのバッファからステージされます — 検証後に差し替えられたソースはビルドコンテキスト・バインドマウント・サンドボックス共有へ届きません。ステージ先の SHA-256 は起動前に再検証されます。`MCP_WRIT_RUNNER_SHA256`（全ランナーパス）と `MCP_WRIT_WSB_RUNNER_SHA256`・`MCP_WRIT_WSB_RELAY_SHA256`（Windows Sandbox 成果物）でリリースダイジェストをピンできます — オペレーター選択のランナーオーバーライドでは必須で、パッケージ自動検出への追加検証としては任意です。設定済みで一致しないピンはフェイルクローズします。埋め込みのバージョン／能力マーカーは互換性の証明であり、出自の証明ではありません。再帰的なツリーステージング（`containerize` のソースコピーとビルドコンテキストへのディレクトリコピー）でも、全ファイルに同じハンドル束縛の containment が適用されますが、さらに hardlink の別名（エイリアス）がすべて照合されます — 複数リンクを持つファイルは、そのオブジェクトが持つすべての名前がステージ対象ツリー内に解決される場合にのみコピーされます。ツリー外のファイルへ仕込まれた hardlink はステージング全体を拒否します — パス名による containment 証明だけでは、開かれたオブジェクトがツリー外の名前とバイトを共有していることを検出できないためです。スキップされた名前（ドットファイル、`.env`、`node_modules`、`target` など）もツリー内のエイリアスとしてはカウントされないため、hardlink でフィルタ済みコンテンツを可視名の下にコピーへ紛れ込ませることはできません。そのようなファイルは、内容が正当にツリーへ属する場合は新規の通常コピーで置き換えてください。単一ファイルの成果物コピーはエイリアス検査の対象外です — バイトは検証され下流でダイジェストピンされるため、どこから読まれたかは信頼境界を越えません。
 
-コンテナ／VM の share handoff でも同じ束縛を引き継ぎます。export されたポリシーと staged runner／CRT 入力はオブジェクト同一性＋SHA-256 で pin されます。Windows コンテナエンジンが単一ファイルを bind できないために使う入力ディレクトリ mount では、stage 時の直下ファイル manifest 全体も照合します — runner／CRT／policy ファイルの追加・削除・置換・書換えは起動を拒否します。guest report 受け渡し領域とオペレーター指定のログディレクトリは、内容の書込みを許したままディレクトリオブジェクト自体を pin します。バックエンドは share 表記を substrate へ渡す前と unit 作成前後で再検証します。Linux では inotify watch が mount 解決までの間、表記パスの各構成要素と pin 済み入力ファイルを監視し、その窓内では、repoint-and-restore と、監視対象の表記を通じた書換えを捕捉します。非 Linux ホストにはこの実装で同等の継続 watch がありません — 離散的な事前／事後チェックだけが残ります。Linux でも engine API は生きたホストオブジェクトを mount するため、最終 mount-resolution チェック後、または監視対象の表記の外にある hardlink／別経路を通じて入力を書き換える concurrent same-uid ホストプロセスまでは完全には排除せず、containment model の外と位置付けます — pin は起動窓を狭め検出しますが、すでに侵害されたホストユーザーコンテキストに対する制御ではありません。この扱いが native Unix の entrypoint 規則と異なるのは意図的です — native ワークロード自身がホスト上の same-uid プロセスであるのに対し、コンテナ／VM ワークロードは隔離境界が成立する限りホスト上の same-uid プロセスではないためです。read-only のゲスト mount 自体が、サンドボックス内ワークロードからこれらの入力 share への変更を防ぐ境界です。
+コンテナ／VM の share handoff でも同じ束縛を引き継ぎます。export されたポリシーと staged runner／CRT 入力はオブジェクト同一性＋SHA-256 で pin されます。Windows コンテナエンジンが単一ファイルを bind できないために使う入力ディレクトリ mount では、stage 時の直下ファイル manifest 全体も照合します — runner／CRT／policy ファイルの追加・削除・置換・書換えは起動を拒否します。guest report 受け渡し領域、起動専用の監査証拠ディレクトリ、オペレーター指定のログディレクトリは、内容の書込みを許したままディレクトリオブジェクト自体を pin します。バックエンドは share 表記を substrate へ渡す前と unit 作成前後で再検証します。Linux では inotify watch が mount 解決までの間、表記パスの各構成要素と pin 済み入力ファイルを監視し、その窓内では、repoint-and-restore と、監視対象の表記を通じた書換えを捕捉します。Windows のエンジン駆動起動（OCI/WSL Containers と Hyper-V）では、pin 済み入力ファイルとその祖先ディレクトリを、起動ハンドルの生存期間中は read-only sharing で開いたまま保持します。通常の write・rename・delete・replace — pin 済み入力ファイルへの別 hardlink 経由の書込みを含む — は、事後検知ではなくファイルシステムに拒否されます。書き込み可能な出力 leaf では、ゲストがレポートとログを作れるように write sharing を許しますが、pin 済みディレクトリオブジェクト自体の delete sharing は閉じたままです。それ以外の非 Linux ホストには、この実装で同等の継続 watch はなく、離散的な事前／事後チェックだけが残ります。これらの機構があっても engine API は生きたホストオブジェクトを mount するため、プラットフォームが防止できない最終 mount-resolution チェック後の書換えや、watch/lock 対象オブジェクト集合の外にある経路を通じる書換えまでは排除できません。このホスト侵害形態は containment model の外です — pin・watch・lock は起動窓を狭めますが、すでに侵害されたホストユーザーコンテキストに対する制御ではありません。この扱いが native Unix の entrypoint 規則と異なるのは意図的です — native ワークロード自身がホスト上の same-uid プロセスであるのに対し、コンテナ／VM ワークロードは隔離境界が成立する限りホスト上の same-uid プロセスではないためです。read-only のゲスト mount 自体が、サンドボックス内ワークロードからこれらの入力 share への変更を防ぐ境界です。
 
 
 ### `mcp-secure-runner` の動作（PID 1）

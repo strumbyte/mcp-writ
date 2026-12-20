@@ -593,16 +593,19 @@ pub async fn probe_image(probe: &Path) -> Result<String, String> {
     Ok(tag.to_string())
 }
 
-/// The secure image, mirroring the product's wrap contract: probe as
-/// payload, `mcp-secure-runner` as PID 1, policy baked in, and the
-/// runner's capability marker recorded as `MCP_WRIT_RUNNER_CAPS`.
+/// The secure image, mirroring the product's hardened wrap contract:
+/// probe as payload, `mcp-secure-runner` as PID 1, policy baked in,
+/// every launch-channel variable cleared, and the capability marker
+/// recorded only as informational image metadata.
 pub async fn secure_image(runner: &Path, probe: &Path, base_tag: &str) -> Result<String, String> {
     let work = tempfile::Builder::new()
         .prefix("mcp_writ_wslc_secure_")
         .tempdir()
         .map_err(|e| e.to_string())?;
     let dir = work.path();
-    let caps = guest_report::this_runner_identity();
+    let runner_bytes = std::fs::read(runner).map_err(|e| e.to_string())?;
+    let caps = guest_report::scan_runner_caps(&runner_bytes)
+        .ok_or_else(|| "runner has no MCP_WRIT_RUNNER_CAPS marker".to_string())?;
     let caps_json = format!(
         "{{\"v\":\"{}\",\"caps\":[{}]}}",
         caps.version,
@@ -624,8 +627,13 @@ pub async fn secure_image(runner: &Path, probe: &Path, base_tag: &str) -> Result
          RUN mkdir -p /var/log/mcp-secure /workspace /run/mcp-secure/report \
          && chmod +x /usr/local/bin/mcp-secure-runner /usr/local/bin/wslc-probe\n\
          ENV MCP_ORIG_ENTRYPOINT=\"[\\\"/usr/local/bin/wslc-probe\\\"]\" MCP_ORIG_CMD=\"\" \
-         MCP_WRIT_ENV=\"\" MCP_WRIT_SERVER=\"wslc-probe\" MCP_WRIT_SKIP_SANDBOX=\"\" MCP_WRIT_FAIL_ON=\"\"\n\
+         MCP_WRIT_ENV=\"\" MCP_WRIT_SERVER=\"\" MCP_WRIT_SKIP_SANDBOX=\"\" MCP_WRIT_FAIL_ON=\"\" \
+         MCP_WRIT_POLICY_PATH=\"\" MCP_WRIT_POLICY_APPROVAL_SHA256=\"\" MCP_WRIT_AUDIT_DIR=\"\" \
+         MCP_WRIT_TEMP_DIR=\"\" MCP_WRIT_LAUNCH_ID=\"\" MCP_WRIT_REPORT_OUT=\"\" MCP_WRIT_REPORT_KEY=\"\" \
+         MCP_WRIT_PROBE_LANDLOCK_ABI=\"\" MCP_WRIT_MAX_FRAME_BYTES=\"\" MCP_WRIT_ALLOW_REPLACEABLE_PATHS=\"\" \
+         MCP_WRIT_SHARE_ROOTS=\"\"\n\
          ENV MCP_WRIT_RUNNER_CAPS='{caps_json}'\n\
+         HEALTHCHECK NONE\n\
          ENTRYPOINT [\"/usr/local/bin/mcp-secure-runner\"]\n"
     );
     let df_path = dir.join("Dockerfile");
@@ -1135,6 +1143,12 @@ pub fn session_run_args(
     name: &str,
     secure_image: &str,
 ) -> Vec<String> {
+    // Direct harness launches use the same one-shot key-file handoff as
+    // the product launcher. The file lands in the directory this argv
+    // mounts as the report channel and the runner consumes it before the
+    // probe workload exists.
+    guest_report::stage_report_key(&dirs.report, &common::guest_report_test_key())
+        .expect("stage guest report key");
     let mut v: Vec<String> = vec![
         "run".into(),
         "-i".into(),

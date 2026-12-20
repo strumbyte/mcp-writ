@@ -35,6 +35,11 @@ pub struct ReportTarget {
     /// unreadable to the host consumer it exists for. When set, the
     /// finished file is relaxed to 0644.
     pub cross_uid_channel: bool,
+    /// Per-launch key for the in-guest report channel. Host-native
+    /// reports are unsigned operator artifacts and leave this `None`;
+    /// a guest report rewrite must re-sign the finalized object or the
+    /// host-side transport check would read it as a replacement.
+    pub guest_report_key: Option<crate::container::guest_report::GuestReportKey>,
     /// The Auditor's session call tally, when the launch had one —
     /// `finalize_report` computes the report's correction candidates
     /// from it together with `declared_tools`.
@@ -58,21 +63,29 @@ impl ReportTarget {
     pub fn finish(mut self, outcome: LaunchOutcome, code: i32) -> i32 {
         let status = outcome.status;
         self.report.result = Some(outcome);
-        let written = self.report.write_to(&self.path).and_then(|()| {
-            if self.cross_uid_channel {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o644))
-                }
-                #[cfg(not(unix))]
-                {
+        let unsigned = self.report.to_json();
+        let json = match self.guest_report_key {
+            Some(key) => crate::container::guest_report::sign_guest_report_json(&unsigned, &key)
+                .map_err(std::io::Error::other),
+            None => Ok(unsigned),
+        };
+        let written = json
+            .and_then(|json| crate::fspriv::write_file_atomic(&self.path, json.as_bytes()))
+            .and_then(|()| {
+                if self.cross_uid_channel {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o644))
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        Ok(())
+                    }
+                } else {
                     Ok(())
                 }
-            } else {
-                Ok(())
-            }
-        });
+            });
         match written {
             Ok(()) => {
                 eprintln!(
@@ -1254,6 +1267,79 @@ async fn forward_signal_with_grace(
 
 #[cfg(test)]
 mod tests {
+    /// A guest report is rewritten at session end. The rewrite must
+    /// authenticate the finalized object again; publishing the unsigned
+    /// `LaunchReport::write_to` serialization would read as a replaced
+    /// report to the host-side transport check.
+    #[test]
+    fn finish_resigns_the_final_guest_report() {
+        use crate::enforcement::{
+            EnforcementPlan, GuestRunnerIdentity, LAUNCH_REPORT_SCHEMA_VERSION, LaunchOutcome,
+            LaunchReport,
+        };
+        use crate::execution::ExecutionTarget;
+
+        let launch_id = uuid::Uuid::now_v7();
+        let key = [7u8; crate::container::guest_report::REPORT_KEY_LEN];
+        let identity = GuestRunnerIdentity {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            capabilities: vec![
+                crate::container::guest_report::GUEST_REPORT_CAP.to_string(),
+                crate::container::guest_report::GUEST_REPORT_AUTH_CAP.to_string(),
+            ],
+            sha256: "a".repeat(64),
+        };
+        let report = LaunchReport {
+            schema_version: LAUNCH_REPORT_SCHEMA_VERSION,
+            launch_id,
+            created_at: crate::audit_log::now_iso8601_millis(),
+            target: ExecutionTarget::native(),
+            policy: None,
+            dry_run: false,
+            allow_replaceable_paths: false,
+            plan: EnforcementPlan {
+                controls: Vec::new(),
+                grants: Vec::new(),
+                tools: Vec::new(),
+                limitations: Vec::new(),
+                egress_layers: None,
+                mechanism: None,
+            },
+            observations: Vec::new(),
+            result: None,
+            code_identity: None,
+            guest_runner: Some(identity.clone()),
+            guest: None,
+            isolation: None,
+            correction_candidates: None,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.json");
+        let target = super::ReportTarget {
+            report,
+            path: path.clone(),
+            cross_uid_channel: true,
+            guest_report_key: Some(key),
+            call_tally: None,
+            declared_tools: Vec::new(),
+        };
+        let code = target.finish(
+            LaunchOutcome {
+                status: "exited",
+                detail: None,
+                exit_code: Some(0),
+            },
+            0,
+        );
+        assert_eq!(code, 0);
+        let text = std::fs::read_to_string(&path).unwrap();
+        crate::container::guest_report::validate_signed_guest_report_text(
+            &text, launch_id, &identity, &key,
+        )
+        .expect("the finalized guest report must authenticate");
+        assert!(text.contains("\"status\":\"exited\""));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn expired_settle_recovers_the_exited_leaders_status() {

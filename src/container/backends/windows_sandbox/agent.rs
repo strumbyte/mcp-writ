@@ -141,6 +141,12 @@ fn read_config(path: &Path) -> Result<Cfg, String> {
         })
         .collect::<Result<_, _>>()
         .map_err(|e| format!("allowed_peers: {e}"))?;
+    if kv.contains_key("report_key") {
+        return Err(
+            "report_key is not accepted in relay-config.txt; stage the one-shot report.key file in the rw report directory"
+                .into(),
+        );
+    }
     Ok(Cfg {
         stage_dir: PathBuf::from(get("stage_dir").unwrap_or_else(|| r"C:\mcp-secure".into())),
         deny_dir: PathBuf::from(get("deny_dir").unwrap_or_else(|| r"C:\wsb-deny".into())),
@@ -430,7 +436,6 @@ fn spawn_runner(cfg: &Cfg) -> Result<Child, String> {
         .env("MCP_ORIG_CMD", "[]")
         .env("MCP_WRIT_POLICY_PATH", stage.join("etc").join("policy.kdl"))
         .env("MCP_WRIT_AUDIT_DIR", cfg.rw_dir.join("logs"))
-        .env("MCP_WRIT_REPORT_OUT", cfg.rw_dir.join("report"))
         .env("MCP_WRIT_TEMP_DIR", &cfg.temp_dir)
         .env("MCP_WRIT_LAUNCH_ID", &cfg.launch_id)
         .env("MCP_WRIT_SERVER", &cfg.server_name)
@@ -502,6 +507,14 @@ fn spawn_runner(cfg: &Cfg) -> Result<Child, String> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    let report_dir = cfg.rw_dir.join("report");
+    let has_file_key = crate::container::guest_report::report_key_path(&report_dir).is_file();
+    if cfg.product && !has_file_key {
+        return Err("product relay launch lacks the one-shot guest report key file".into());
+    }
+    if has_file_key {
+        cmd.env(crate::container::guest_report::REPORT_OUT_ENV, &report_dir);
+    }
     if let Some(max_frame_bytes) = &cfg.max_frame_bytes {
         cmd.env("MCP_WRIT_MAX_FRAME_BYTES", max_frame_bytes);
     }

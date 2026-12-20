@@ -1,0 +1,134 @@
+//! Regression coverage for the in-guest runner's report-channel guard:
+//! a workload write grant that reaches the dedicated report mount must
+//! stop the launch before the workload exists.
+
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+fn wait_with_timeout(mut child: std::process::Child, timeout: Duration) -> Output {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            return child.wait_with_output().unwrap();
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            return child.wait_with_output().unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn policy_path_spelling(path: &std::path::Path) -> String {
+    // KDL escapes Windows backslashes; forward slashes are accepted by the
+    // Windows path parser and keep the fixture readable on every host.
+    path.to_string_lossy().replace('\\', "/")
+}
+
+#[test]
+fn runner_refuses_write_grant_covering_guest_report_channel() {
+    let fixture = tempfile::tempdir().unwrap();
+    let report_dir = fixture.path().join("report");
+    let audit_dir = fixture.path().join("audit");
+    std::fs::create_dir(&report_dir).unwrap();
+    std::fs::create_dir(&audit_dir).unwrap();
+    let grant = policy_path_spelling(&report_dir);
+    let policy_path = fixture.path().join("policy.kdl");
+    std::fs::write(
+        &policy_path,
+        format!(
+            "policy version=1\n\ndefaults {{\n    filesystem {{\n        allow \"{grant}/**\" mode=\"write\"\n    }}\n}}\n"
+        ),
+    )
+    .unwrap();
+
+    let launch_id = uuid::Uuid::now_v7();
+    let runner_path = env!("CARGO_BIN_EXE_mcp-secure-runner");
+    std::fs::write(
+        mcp_writ::container::guest_report::report_key_path(&report_dir),
+        "0707070707070707070707070707070707070707070707070707070707070707",
+    )
+    .unwrap();
+    let child = Command::new(runner_path)
+        .env("MCP_WRIT_POLICY_PATH", &policy_path)
+        .env("MCP_WRIT_LAUNCH_ID", launch_id.to_string())
+        .env("MCP_WRIT_REPORT_OUT", &report_dir)
+        .env("MCP_WRIT_AUDIT_DIR", &audit_dir)
+        // The conflict gate runs before command validation; a deliberately
+        // nonexistent command proves the refusal does not depend on spawning
+        // any workload bytes.
+        .env("MCP_ORIG_ENTRYPOINT", "mcp-writ-nonexistent-workload")
+        .env("MCP_ORIG_CMD", "")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let output = wait_with_timeout(child, Duration::from_secs(10));
+
+    assert!(
+        !mcp_writ::container::guest_report::report_key_path(&report_dir).exists(),
+        "the runner must consume the one-shot report key before any workload exists"
+    );
+    assert!(
+        !output.status.success(),
+        "the conflicting launch must fail: {output:?}"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("guest report channel conflicts with workload write grants"),
+        "stderr must name the report-channel conflict: {stderr}"
+    );
+    let report = std::fs::read_to_string(report_dir.join("report.json"))
+        .expect("the early failure report must be published");
+    assert!(
+        report.contains("guest report channel conflicts with workload write grants"),
+        "the guest report must carry the refusal detail: {report}"
+    );
+    let key = mcp_writ::container::guest_report::parse_report_key_hex(
+        "0707070707070707070707070707070707070707070707070707070707070707",
+    )
+    .unwrap();
+    let runner_bytes = std::fs::read(runner_path).expect("runner bytes must be readable");
+    let runner_digest = mcp_writ::container::common::sha256_hex(&runner_bytes);
+    let expected = mcp_writ::container::guest_report::this_runner_identity(&runner_digest);
+    mcp_writ::container::guest_report::validate_signed_guest_report_text(
+        &report, launch_id, &expected, &key,
+    )
+    .expect("the early failure report must authenticate and match the executing runner");
+}
+
+#[test]
+fn runner_rejects_report_key_supplied_only_through_the_environment() {
+    let fixture = tempfile::tempdir().unwrap();
+    let report_dir = fixture.path().join("report");
+    std::fs::create_dir(&report_dir).unwrap();
+
+    let runner_path = env!("CARGO_BIN_EXE_mcp-secure-runner");
+    let child = Command::new(runner_path)
+        .env("MCP_WRIT_REPORT_OUT", &report_dir)
+        .env(
+            "MCP_WRIT_REPORT_KEY",
+            "0707070707070707070707070707070707070707070707070707070707070707",
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let output = wait_with_timeout(child, Duration::from_secs(10));
+
+    assert!(
+        !output.status.success(),
+        "an environment-only report key must fail closed: {output:?}"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("requires a consumable report.key file"),
+        "stderr must name the missing one-shot key file: {stderr}"
+    );
+    assert!(
+        !report_dir.join("report.json").exists(),
+        "an unauthenticated failure report must not be written"
+    );
+}
