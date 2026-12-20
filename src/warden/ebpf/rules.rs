@@ -179,16 +179,17 @@ fn parse_cidr_words(cidr: &str) -> Result<(Family, [u32; 4], [u32; 4]), String> 
     for (i, b) in octets.iter_mut().enumerate() {
         *b &= mask_bytes[i];
     }
-    let to_words = |bytes: &[u8]| -> [u32; 4] {
-        let mut w = [0u32; 4];
-        for (i, c) in bytes.chunks(4).enumerate() {
-            // ctx carries the address bytes verbatim; a native-endian
-            // u32 read of four address bytes is exactly this pattern.
-            w[i] = u32::from_ne_bytes([c[0], c[1], c[2], c[3]]);
-        }
-        w
-    };
-    Ok((fam, to_words(&octets), to_words(&mask_bytes)))
+    Ok((fam, bytes_to_words(&octets), bytes_to_words(&mask_bytes)))
+}
+
+fn bytes_to_words(bytes: &[u8]) -> [u32; 4] {
+    let mut w = [0u32; 4];
+    for (i, c) in bytes.chunks(4).enumerate() {
+        // ctx carries the address bytes verbatim; a native-endian
+        // u32 read of four address bytes is exactly this pattern.
+        w[i] = u32::from_ne_bytes([c[0], c[1], c[2], c[3]]);
+    }
+    w
 }
 
 /// All-ones mask of `fam` — exact-address matching (literals, grants).
@@ -204,6 +205,15 @@ fn family_of_ip(ip: IpAddr) -> Family {
         IpAddr::V4(_) => Family::V4,
         IpAddr::V6(_) => Family::V6,
     }
+}
+
+fn literal_words(ip: IpAddr) -> (Family, [u32; 4], [u32; 4]) {
+    let fam = family_of_ip(ip);
+    let addr = match ip {
+        IpAddr::V4(v4) => bytes_to_words(&v4.octets()),
+        IpAddr::V6(v6) => bytes_to_words(&v6.octets()),
+    };
+    (fam, addr, full_mask(fam))
 }
 
 /// The v6 twin of a v4 rule — `::ffff:a.b.c.d` with the v4 mask moved
@@ -344,7 +354,7 @@ pub fn compile(outbound: &OutboundPolicy) -> Result<RuleTable, String> {
             continue; // the leading wildcard deny above
         }
         if let Ok(addr) = h.parse::<IpAddr>() {
-            let (fam, a, m) = parse_cidr_words(&host::ip_literal_cidr(addr))?;
+            let (fam, a, m) = literal_words(addr);
             if !seen.contains(&(fam, a, m)) {
                 seen.push((fam, a, m));
                 // `rule=` is the literal's canonical spelling — the
@@ -372,7 +382,7 @@ pub fn compile(outbound: &OutboundPolicy) -> Result<RuleTable, String> {
         if let Ok(addr) = h.parse::<IpAddr>()
             && let Some(ep) = host::deny_literal_endpoint(addr, &nat64_prefixes)
         {
-            let (fam, a, m) = parse_cidr_words(&host::ip_literal_cidr(ep))?;
+            let (fam, a, m) = literal_words(ep);
             if !seen.contains(&(fam, a, m)) {
                 seen.push((fam, a, m));
                 // The audit attribution is the declared spelling — the
@@ -485,9 +495,7 @@ pub fn compile(outbound: &OutboundPolicy) -> Result<RuleTable, String> {
                 // Name-layer only when it fails to parse — grants
                 // handle it at runtime.
                 if let Ok(ip) = h.parse::<IpAddr>() {
-                    let fam = family_of_ip(ip);
-                    let (_, addr, _) = parse_cidr_words(&host::ip_literal_cidr(ip))?;
-                    let mask = full_mask(fam);
+                    let (fam, addr, mask) = literal_words(ip);
                     let entry = RuleEntry {
                         addr,
                         mask,
@@ -597,10 +605,7 @@ pub(crate) fn grant_entries(
         }
         IpAddr::V4(_) => addr,
     };
-    let fam = family_of_ip(endpoint);
-    let (_, a, _) = parse_cidr_words(&host::ip_literal_cidr(endpoint))
-        .unwrap_or_else(|_| unreachable!("literal CIDR always parses"));
-    let mask = full_mask(fam);
+    let (fam, a, mask) = literal_words(endpoint);
     let expires_ns = expires_at.saturating_mul(1_000_000_000);
     let mut out = Vec::with_capacity(quals.len() * 2);
     for q in quals {

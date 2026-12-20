@@ -775,6 +775,18 @@ fn test_psec_target_rejects_deny_overlapping_allow_cidr() {
 }
 
 #[test]
+fn test_psec_target_rejects_ipv4_allow_covered_by_translated_literal_deny() {
+    let mut policy = allowlist_plus_deny_all_policy();
+    policy.version = 3;
+    policy.network.outbound.allowed = vec!["192.0.2.7".to_string()];
+    policy.network.outbound.denied_hosts = vec!["64:ff9c::c000:207".to_string()];
+    policy.network.outbound.nat64_prefixes = vec!["64:ff9c::/96".to_string()];
+    let err = validate_policy_for_target(&policy, &psec_target())
+        .expect_err("the translated deny must reach its IPv4 endpoint under psec");
+    assert!(err.to_string().contains("overlap"), "{err}");
+}
+
+#[test]
 fn test_psec_target_rejects_inexpressible_fs_paths_at_load() {
     // The same per-entry contract `build_launch_spec` applies at
     // spawn — globs and relative spellings refuse while the policy

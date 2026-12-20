@@ -779,20 +779,51 @@ fn test_network_nat64_version_and_shape_validation() {
     let err = parse_kdl_policy(v2).unwrap_err().to_string();
     assert!(err.contains("requires 'policy version=3'"), "got: {err}");
 
-    for rule in [
-        r#"nat64 "64:ff9c::/95"#,          // not an RFC 6052 length
-        r#"nat64 "64:ff9c::/96" extra=1"#, // no properties
-        r#"nat64 "64:ff9b::/64"#,          // overlaps WKP embedding
-        r#"nat64 "2001:db8:0:0:100::/96"#, // nonzero u octet
+    for (rule, expected) in [
+        (
+            r#"nat64 "64:ff9c::/95""#, // not an RFC 6052 length
+            "RFC 6052 embedding requires",
+        ),
+        (
+            r#"nat64 "64:ff9c::/96" extra=1"#, // no properties
+            "unexpected property 'extra' on 'nat64' node",
+        ),
+        (
+            r#"nat64 "64:ff9b::/64""#, // overlaps WKP embedding
+            "overlaps the well-known 64:ff9b::/96 embedding",
+        ),
+        (
+            r#"nat64 "2001:db8:0:0:100::/96""#, // nonzero u octet
+            "nonzero bits 64-71",
+        ),
     ] {
         let kdl = format!(
             "policy version=3\n\ndefaults {{\n    network {{\n        {rule}\n    }}\n}}\n"
         );
+        let err = parse_kdl_policy(&kdl).unwrap_err().to_string();
         assert!(
-            parse_kdl_policy(&kdl).is_err(),
-            "rule '{rule}' should be rejected"
+            err.contains(expected),
+            "rule '{rule}' should be rejected with '{expected}', got: {err}"
         );
     }
+}
+
+#[test]
+fn test_network_nat64_literal_deny_projection_includes_embedded_endpoint() {
+    let kdl = r#"
+        policy version=3
+        defaults {
+            network {
+                nat64 "64:ff9c::/96"
+                deny host="64:ff9c::c000:207"
+            }
+        }
+    "#;
+    let policy = parse_kdl_policy(kdl).unwrap();
+    assert_eq!(
+        policy.network.outbound.ip_layer_denies(),
+        vec!["64:ff9c::c000:207/128", "192.0.2.7/32"]
+    );
 }
 
 #[test]

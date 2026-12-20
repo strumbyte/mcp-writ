@@ -275,15 +275,29 @@ impl OutboundPolicy {
     /// The effective IP-layer deny set in canonical `addr/prefix` form:
     /// declared `denied_cidrs` plus a host route for every IP literal
     /// in `denied_hosts` — `denied_hosts` evaluates at both layers.
-    /// A `*` in `denied_hosts` is the deny-all posture and is not an
-    /// IP-layer entry.
+    /// A translated literal keeps its written host route and also
+    /// contributes the embedded IPv4 endpoint it names, so mechanisms
+    /// that cannot evaluate translation spellings still see the endpoint
+    /// deny. A `*` in `denied_hosts` is the deny-all posture and is not
+    /// an IP-layer entry.
     pub fn ip_layer_denies(&self) -> Vec<String> {
         let mut out: Vec<String> = self.denied_cidrs.clone();
+        let nat64_prefixes = self.trusted_nat64_prefixes().unwrap_or_default();
         for h in &self.denied_hosts {
             if let Ok(addr) = h.parse::<std::net::IpAddr>() {
                 let cidr = host::ip_literal_cidr(addr);
                 if !out.contains(&cidr) {
                     out.push(cidr);
+                }
+            }
+        }
+        for h in &self.denied_hosts {
+            if let Ok(addr) = h.parse::<std::net::IpAddr>()
+                && let Some(endpoint) = host::deny_literal_endpoint(addr, &nat64_prefixes)
+            {
+                let endpoint_cidr = host::ip_literal_cidr(endpoint);
+                if !out.contains(&endpoint_cidr) {
+                    out.push(endpoint_cidr);
                 }
             }
         }
