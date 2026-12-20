@@ -1540,6 +1540,7 @@ async fn run_image_inner_with_engine(
                         );
                         rec.guest_state = GuestReportState::Invalid;
                         rec.guest_detail = Some(detail.clone());
+                        rec.guest_report_json = Some(text);
                         rec.observe(
                             "launch.guest_report",
                             ControlState::Failed,

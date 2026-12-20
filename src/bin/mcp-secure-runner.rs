@@ -793,7 +793,15 @@ async fn main() {
             launch_id,
             detail.clone(),
         );
-        lifecycle::prelaunch_abort(None, &session_audit, None, &detail).await;
+        prelaunch_abort_with_snapshot(
+            prelaunch_audit_log.as_deref(),
+            &session_audit,
+            None,
+            &detail,
+            report_dir.as_deref(),
+            &audit_log_dir,
+        )
+        .await;
         std::process::exit(1);
     }
     // A workload whose write grants cover the audit sink can rewrite or
@@ -812,7 +820,15 @@ async fn main() {
                 launch_id,
                 detail.clone(),
             );
-            lifecycle::prelaunch_abort(None, &session_audit, None, &detail).await;
+            prelaunch_abort_with_snapshot(
+                prelaunch_audit_log.as_deref(),
+                &session_audit,
+                None,
+                &detail,
+                report_dir.as_deref(),
+                &audit_log_dir,
+            )
+            .await;
             std::process::exit(1);
         }
     }
