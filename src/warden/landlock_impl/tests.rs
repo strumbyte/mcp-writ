@@ -679,6 +679,72 @@ fn discovery_read_dir_lists_empty_directories_and_preserves_exact_file_access() 
     .unwrap();
 }
 
+/// The first 9p/v9fs mount on this host the test process can use for a
+/// scratch file. WSL2 exposes Windows drives this way; ordinary Linux CI
+/// usually has no positive case, so the test below is a no-op there.
+fn writable_pseudo_fs_scratch() -> Option<tempfile::TempDir> {
+    std::fs::read_to_string("/proc/mounts")
+        .ok()
+        .and_then(|mounts| {
+            mounts.lines().find_map(|line| {
+                let mut fields = line.split_whitespace();
+                let _dev = fields.next()?;
+                let dir = fields.next()?;
+                let fstype = fields.next()?;
+                if fstype != "9p" && fstype != "v9fs" {
+                    return None;
+                }
+                tempfile::tempdir_in(dir.replace(r"\040", " ")).ok()
+            })
+        })
+}
+
+#[test]
+fn discovery_exact_file_on_unmediatable_fs_fails_before_spawn() {
+    if kernel_abi() == 0 {
+        crate::testutil::skip_unless_required("Landlock is unavailable");
+        return;
+    }
+    let Some(scratch) = writable_pseudo_fs_scratch() else {
+        return;
+    };
+    std::fs::write(scratch.path().join("module"), b"module").unwrap();
+    let file = scratch.path().join("module").canonicalize().unwrap();
+    let mut policy = Policy::default();
+    policy.fs.read_only = vec![file.to_str().unwrap().to_owned()];
+    let mut scopes = crate::warden::DiscoveryGrants::default();
+    scopes.files.insert(file);
+    let err = create_landlock_ruleset_for_launch(&policy, Some(&scopes))
+        .err()
+        .expect("an exact discovery grant on a Landlock-unmediatable filesystem must fail closed");
+    assert!(
+        err.to_string().contains("Landlock cannot mediate"),
+        "the failure must name the unmediatable filesystem: {err}"
+    );
+}
+
+#[test]
+fn declared_grant_on_unmediatable_fs_fails_before_spawn() {
+    if kernel_abi() == 0 {
+        crate::testutil::skip_unless_required("Landlock is unavailable");
+        return;
+    }
+    let Some(scratch) = writable_pseudo_fs_scratch() else {
+        return;
+    };
+    std::fs::write(scratch.path().join("module"), b"module").unwrap();
+    let file = scratch.path().join("module").canonicalize().unwrap();
+    let mut policy = Policy::default();
+    policy.fs.read_only = vec![file.to_str().unwrap().to_owned()];
+    let err = create_landlock_ruleset(&policy)
+        .err()
+        .expect("a declared grant on a Landlock-unmediatable filesystem must fail closed");
+    assert!(
+        err.to_string().contains("Landlock cannot mediate"),
+        "the failure must name the unmediatable filesystem: {err}"
+    );
+}
+
 #[test]
 fn discovery_collapsed_directory_grants_recursive_read_access() {
     if kernel_abi() < 4 {

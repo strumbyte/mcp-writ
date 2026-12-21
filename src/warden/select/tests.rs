@@ -693,6 +693,40 @@ fn fs_allow_under_masked_run_is_a_violation() {
 }
 
 #[test]
+fn fs_allow_under_replaced_proc_is_a_violation() {
+    // `/proc` is not tmpfs-masked but *replaced*: init mounts a fresh
+    // procfs whose objects can never be the approved ones, so the
+    // grant is dead exactly like a masked-tree spelling — and the
+    // screen must say so at selection instead of letting init's
+    // commitment check surface it as an opaque refusal.
+    let mut p = Policy::default();
+    p.fs.read_only = vec!["/proc".to_string()];
+    let pr = probe(true);
+    let sel = decide(
+        LinuxMechanismRequest::Namespaced,
+        &input(&p, &pr, upstream(), 8),
+    );
+    assert_eq!(sel.selected, None);
+    assert!(
+        sel.violations
+            .iter()
+            .any(|s| s.contains("/proc") && s.contains("procfs")),
+        "expected a replaced-procfs violation, got {:?}",
+        sel.violations
+    );
+    // `auto` treats the route as unsatisfiable and falls back to
+    // native, which can express the grant.
+    let sel = decide(LinuxMechanismRequest::Auto, &input(&p, &pr, upstream(), 8));
+    assert_eq!(sel.selected, Some(LinuxNativeMechanism::Native));
+    // The same policy is expressible on the explicit native route.
+    let sel = decide(
+        LinuxMechanismRequest::Native,
+        &input(&p, &pr, upstream(), 8),
+    );
+    assert_eq!(sel.selected, Some(LinuxNativeMechanism::Native));
+}
+
+#[test]
 fn tool_fs_allow_under_masked_run_is_a_violation() {
     // Per-tool fs paths are screened the same way as policy-level
     // ones. (`/var/run` spellings are host-dependent — they flag
@@ -777,8 +811,19 @@ fn masked_fs_root_matches_only_rooted_spellings() {
     assert!(masked_fs_root("/run/../etc/x", false).is_none());
     assert!(masked_fs_root("/etc/run/x", false).is_none());
     assert!(masked_fs_root("/runtime/x", false).is_none());
-    // A literal-stem glob can still expand to the masked root.
-    assert!(masked_fs_root("/r*/x", false).is_some());
+    // The base-path grammar treats an intra-component star as a
+    // literal filename character: `/r*` is a directory spelled `r*`,
+    // never the masked `/run`.
+    assert!(masked_fs_root("/r*/x", false).is_none());
+    // Whole-component terminal wildcards reduce to the base tree.
+    assert!(masked_fs_root("/run/*", false).is_some());
+    assert!(masked_fs_root("/run/*/*", false).is_some());
+    // A wildcard in the root-prefix position cannot be judged
+    // lexically — left to init's commitment backstop, like the wide
+    // ancestors — but one *below* the matched root still names only
+    // objects inside the masked tree.
+    assert!(masked_fs_root("/*/x", false).is_none());
+    assert!(masked_fs_root("/run/*/x", false).is_some());
     // Wide ancestors are the documented carve-out, not per-rule
     // dead policy.
     assert!(masked_fs_root("/*", false).is_none());
@@ -787,6 +832,21 @@ fn masked_fs_root_matches_only_rooted_spellings() {
     // /tmp only flags while the bind-mount path is planned.
     assert!(masked_fs_root("/tmp/x", false).is_none());
     assert!(masked_fs_root("/tmp/x", true).is_some());
+    // /proc is always replaced by a fresh procfs — regardless of
+    // the /tmp decision.
+    assert!(masked_fs_root("/proc", false).is_some());
+    assert!(masked_fs_root("/proc/sys/**", false).is_some());
+    assert!(masked_fs_root("/proc/../etc/x", false).is_none());
+    assert!(masked_fs_root("/procfs/x", false).is_none());
+    // `/proc*` names a literal `proc*` directory (a local directory
+    // the operator may legitimately grant), not the procfs tree.
+    assert!(masked_fs_root("/proc*/data", false).is_none());
+    assert!(masked_fs_root("/proc*", false).is_none());
+    // A relative spelling is judged where the launcher's cwd lands
+    // it — the test harness cwd is never inside `/proc`, so an
+    // app-local `proc/` directory is not condemned by name alone.
+    assert!(masked_fs_root("proc/x", false).is_none());
+    assert!(masked_fs_root("run/x", false).is_none());
 }
 
 // --- PR-05: masked-workload screen ----------------------------------

@@ -1221,6 +1221,150 @@ fn native_refuses_udp_allow_before_spawn() {
     );
 }
 
+/// Environment probe for the procfs boot-evidence prerequisites,
+/// implemented independently of the production generation path: statx
+/// the `/proc` root and the `boot_id` object beneath it through the
+/// fixed UAPI layout and compare the mount identities. The test gate
+/// must decide from the environment — never from the outcome it gates
+/// — so a production regression fails the test instead of skipping it.
+fn proc_boot_evidence_available() -> bool {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    const STATX_INO_PROBE: libc::c_uint = 0x0000_0100;
+    const STATX_MNT_ID_UNIQUE_PROBE: libc::c_uint = 0x0000_4000;
+    // Fixed `struct statx` UAPI field offsets.
+    const STX_MASK_OFF: usize = 0x00;
+    const STX_INO_OFF: usize = 0x20;
+    const STX_MNT_ID_OFF: usize = 0x90;
+
+    fn statx_fields(fd: i32, mask: libc::c_uint) -> Option<(u32, u64, u64)> {
+        let mut buf = [0u8; 0x100];
+        // SAFETY: `buf` is a writable 0x100-byte statx buffer, the empty
+        // path is statically valid, and AT_EMPTY_PATH queries the fd.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_statx,
+                fd,
+                c"".as_ptr(),
+                libc::AT_EMPTY_PATH,
+                mask,
+                buf.as_mut_ptr(),
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        let stx_mask = u32::from_ne_bytes(buf[STX_MASK_OFF..STX_MASK_OFF + 4].try_into().ok()?);
+        let ino = u64::from_ne_bytes(buf[STX_INO_OFF..STX_INO_OFF + 8].try_into().ok()?);
+        let mnt = u64::from_ne_bytes(buf[STX_MNT_ID_OFF..STX_MNT_ID_OFF + 8].try_into().ok()?);
+        Some((stx_mask, ino, mnt))
+    }
+
+    let Ok(proc) = std::fs::File::open("/proc") else {
+        return false;
+    };
+    let mask = STATX_INO_PROBE | STATX_MNT_ID_UNIQUE_PROBE;
+    let Some((root_mask, root_ino, root_mount)) = statx_fields(proc.as_raw_fd(), mask) else {
+        return false;
+    };
+    if root_mask & mask != mask || root_ino != 1 {
+        return false;
+    }
+    // SAFETY: the root fd stays alive for the call, the path is a static
+    // NUL-terminated string, and openat does not consume the dirfd.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let raw = unsafe {
+        libc::openat(
+            proc.as_raw_fd(),
+            c"sys/kernel/random/boot_id".as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        )
+    };
+    if raw < 0 {
+        return false;
+    }
+    // SAFETY: `raw` is the freshly returned descriptor, owned exactly once.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let boot = unsafe { OwnedFd::from_raw_fd(raw) };
+    statx_fields(boot.as_raw_fd(), STATX_MNT_ID_UNIQUE_PROBE)
+        .map(|(m, _, id)| {
+            m & STATX_MNT_ID_UNIQUE_PROBE == STATX_MNT_ID_UNIQUE_PROBE && id == root_mount
+        })
+        .unwrap_or(false)
+}
+
+/// A `/proc` fs grant can never carry into a namespaced launch —
+/// init mounts a fresh procfs whose objects are not the approved
+/// ones. Selection must screen the spelling up front (rather than
+/// let init's commitment check surface it as the opaque
+/// `filesystem grants changed before namespaced launch`): explicit
+/// `namespaced` refuses naming the grant, and the workload never
+/// spawns.
+///
+/// The leg needs the `/proc` grant's approval digest to pass policy
+/// authorization — authorization runs before selection, so without
+/// the digest the refusal would name provenance instead of the
+/// procfs screen. The digest exists exactly when the host procfs can
+/// supply boot evidence, which is what the gate probes.
+#[test]
+fn namespaced_refuses_proc_rooted_grant_before_spawn() {
+    if !namespaced_capable() {
+        return;
+    }
+    if !proc_boot_evidence_available() {
+        common::skip_e2e_test(
+            "host procfs cannot supply boot evidence (no unique mount IDs or masked boot_id)",
+        );
+        return;
+    }
+    let Some(ip) = host_ipv4() else { return };
+    let Some(srv) = start_echo_servers() else {
+        return;
+    };
+    if fixture().is_none() {
+        return;
+    }
+    let dir = launch_tempdir();
+    let policy = write_policy(
+        dir.path(),
+        "        allow \"/proc\" mode=\"read\"\n",
+        &allow_deny_rules(ip, "udp", srv.udp_port),
+    );
+    let run = launch(
+        dir.path(),
+        &policy,
+        Some("namespaced"),
+        None,
+        None,
+        &["udp-echo".to_string(), format!("{ip}:{}", srv.udp_port)],
+    );
+    assert_ne!(
+        run.code, 0,
+        "namespaced must refuse a /proc-rooted grant; stderr: {}",
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("launch refused") && run.stderr.contains("procfs"),
+        "refusal detail must name the replaced procfs: {}",
+        run.stderr
+    );
+    assert!(
+        !run.stderr.contains("filesystem grants changed"),
+        "the screening must fire before init's commitment backstop: {}",
+        run.stderr
+    );
+    let report = read_report(dir.path());
+    assert_eq!(report.requested.as_deref(), Some("namespaced"));
+    assert_eq!(report.selected.as_deref(), None);
+    assert!(
+        audit_lines(dir.path())
+            .iter()
+            .all(|l| !l.contains("server.connected")),
+        "a refused launch must never spawn the workload"
+    );
+}
+
 /// `--linux-mechanism namespaced` + a policy the route cannot satisfy
 /// (an fs grant rooted under `/run`, which init covers with a private
 /// tmpfs): the launch refuses — explicit mechanism requests never fall

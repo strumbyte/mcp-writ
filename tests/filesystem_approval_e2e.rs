@@ -131,6 +131,95 @@ fn relative_grant_requires_approval_but_new_files_do_not_invalidate_it() {
     assert_approved(&cwd, &digest);
 }
 
+/// Environment probe for the procfs boot-evidence prerequisites,
+/// implemented independently of the production generation path: statx
+/// the `/proc` root and the `boot_id` object beneath it through the
+/// fixed UAPI layout and compare the mount identities. The test gate
+/// must decide from the environment — never from the outcome it gates
+/// — so a production regression fails the test instead of skipping it.
+#[cfg(target_os = "linux")]
+fn proc_boot_evidence_available() -> bool {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    const STATX_INO_PROBE: libc::c_uint = 0x0000_0100;
+    const STATX_MNT_ID_UNIQUE_PROBE: libc::c_uint = 0x0000_4000;
+    // Fixed `struct statx` UAPI field offsets.
+    const STX_MASK_OFF: usize = 0x00;
+    const STX_INO_OFF: usize = 0x20;
+    const STX_MNT_ID_OFF: usize = 0x90;
+
+    fn statx_fields(fd: i32, mask: libc::c_uint) -> Option<(u32, u64, u64)> {
+        let mut buf = [0u8; 0x100];
+        // SAFETY: `buf` is a writable 0x100-byte statx buffer, the empty
+        // path is statically valid, and AT_EMPTY_PATH queries the fd.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_statx,
+                fd,
+                c"".as_ptr(),
+                libc::AT_EMPTY_PATH,
+                mask,
+                buf.as_mut_ptr(),
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        let stx_mask = u32::from_ne_bytes(buf[STX_MASK_OFF..STX_MASK_OFF + 4].try_into().ok()?);
+        let ino = u64::from_ne_bytes(buf[STX_INO_OFF..STX_INO_OFF + 8].try_into().ok()?);
+        let mnt = u64::from_ne_bytes(buf[STX_MNT_ID_OFF..STX_MNT_ID_OFF + 8].try_into().ok()?);
+        Some((stx_mask, ino, mnt))
+    }
+
+    let Ok(proc) = std::fs::File::open("/proc") else {
+        return false;
+    };
+    let mask = STATX_INO_PROBE | STATX_MNT_ID_UNIQUE_PROBE;
+    let Some((root_mask, root_ino, root_mount)) = statx_fields(proc.as_raw_fd(), mask) else {
+        return false;
+    };
+    if root_mask & mask != mask || root_ino != 1 {
+        return false;
+    }
+    // SAFETY: the root fd stays alive for the call, the path is a static
+    // NUL-terminated string, and openat does not consume the dirfd.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let raw = unsafe {
+        libc::openat(
+            proc.as_raw_fd(),
+            c"sys/kernel/random/boot_id".as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        )
+    };
+    if raw < 0 {
+        return false;
+    }
+    // SAFETY: `raw` is the freshly returned descriptor, owned exactly once.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let boot = unsafe { OwnedFd::from_raw_fd(raw) };
+    statx_fields(boot.as_raw_fd(), STATX_MNT_ID_UNIQUE_PROBE)
+        .map(|(m, _, id)| {
+            m & STATX_MNT_ID_UNIQUE_PROBE == STATX_MNT_ID_UNIQUE_PROBE && id == root_mount
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn procfs_root_grant_is_approvable_on_unique_mount_id_kernels() {
+    if !proc_boot_evidence_available() {
+        common::skip_e2e_test(
+            "host procfs cannot supply boot evidence (no unique mount IDs or masked boot_id)",
+        );
+        return;
+    }
+    let root = fixture(r#"defaults { filesystem { allow "/proc" mode="read" } }"#);
+    let cwd = root.path().join("project");
+    let digest = review(&cwd).expect("procfs root approval on a host with available boot evidence");
+    assert_approved(&cwd, &digest);
+}
+
 #[test]
 fn approval_cannot_move_to_a_different_project_or_a_replaced_cwd() {
     let root = fixture(WRITE);

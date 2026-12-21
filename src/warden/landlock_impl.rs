@@ -44,6 +44,70 @@ pub(crate) fn kernel_abi() -> u8 {
     if ret < 0 { 0 } else { ret as u8 }
 }
 
+/// Linux `V9FS_MAGIC`. `libc` does not expose filesystem magic numbers
+/// uniformly across the supported targets.
+const V9FS_MAGIC: libc::c_long = 0x0102_1997;
+
+fn unmediatable_fs_type(fs_type: libc::c_long) -> Option<&'static str> {
+    match fs_type {
+        V9FS_MAGIC => Some("9p/v9fs — e.g. a WSL drvfs mount"),
+        _ => None,
+    }
+}
+
+/// `Some(<fs name>)` when `spelling`'s grant base sits on a filesystem
+/// Landlock cannot mediate. Landlock's path-beneath walk compares the
+/// kernel inode objects along the file's dentry chain against the
+/// rule's object — on filesystems that mint a fresh inode object per
+/// lookup the comparison can never succeed: the ruleset reports
+/// `FullyEnforced` while every access under the granted tree is
+/// denied. The launch must refuse — shipping the grant would be dead
+/// policy, not a weaker sandbox.
+///
+/// The table is limited to filesystems observed to fail this way.
+/// WSL2 exposes Windows drives through a 9p protocol mount (`drvfs`,
+/// `statfs` f_type `V9FS_MAGIC`); stable-inode filesystems (tmpfs,
+/// ext*, overlayfs, NFS) mediate correctly and are not listed.
+pub(crate) fn unmediatable_grant_fs(spelling: &str) -> Option<&'static str> {
+    // The grant builder opens the glob base — the same reduction the
+    // fs-overlap resolver applies — so that is what gets probed.
+    let base = crate::fsoverlap::glob_base(spelling)?;
+    let c = std::ffi::CString::new(base).ok()?;
+    // SAFETY: libc::statfs is a C integer aggregate for which the
+    // all-zero bit pattern is valid.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    // A failed probe is indeterminate, not clean — but an unreadable
+    // or nonexistent base already fails the build-time PathFd open,
+    // so no verdict is needed here.
+    // SAFETY: `c` is a valid NUL-terminated string for the call and `st`
+    // is a valid, sized output buffer; statfs only writes through it.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    unmediatable_fs_type(st.f_type as libc::c_long)
+}
+
+/// The same filesystem classification for an object already opened for
+/// a rule. Unlike the path probe, failure here is not indeterminate —
+/// the descriptor exists and the launch must not guess.
+fn unmediatable_grant_fd(fd: &impl AsFd) -> std::io::Result<Option<&'static str>> {
+    use std::os::fd::AsRawFd;
+
+    // SAFETY: libc::statfs is a C integer aggregate for which the
+    // all-zero bit pattern is valid.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let mut st = unsafe { std::mem::zeroed::<libc::statfs>() };
+    // SAFETY: the fd borrow is alive for the call and `st` is a valid,
+    // sized output buffer; fstatfs only writes through that pointer.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    if unsafe { libc::fstatfs(fd.as_fd().as_raw_fd(), &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unmediatable_fs_type(st.f_type as libc::c_long))
+}
+
 fn fs_grant(
     path: &str,
     access: FsAccess,
@@ -411,7 +475,7 @@ fn create_landlock_ruleset_inner(
             }
             let fd = open_discovery_object(dir, true, None)?;
             ruleset = ruleset
-                .add_rule(PathBeneath::new(fd, AccessFs::ReadDir))
+                .add_rule(path_beneath(fd, AccessFs::ReadDir.into())?)
                 .map_err(|e| {
                     WardenError::sandbox_setup(
                         SandboxStage::Prepare,
@@ -458,10 +522,10 @@ fn create_landlock_ruleset_inner(
             }
             let fd = open_discovery_object(literal, false, None)?;
             ruleset = ruleset
-                .add_rule(PathBeneath::new(
+                .add_rule(path_beneath(
                     fd,
                     read_access & AccessFs::from_file(ABI::V3),
-                ))
+                )?)
                 .map_err(|e| {
                     WardenError::sandbox_setup(
                         SandboxStage::Prepare,
@@ -512,7 +576,7 @@ fn create_landlock_ruleset_inner(
             };
             let fd = open_discovery_object(literal, true, Some(expected))?;
             ruleset = ruleset
-                .add_rule(PathBeneath::new(fd, read_access))
+                .add_rule(path_beneath(fd, read_access)?)
                 .map_err(|e| {
                     WardenError::sandbox_setup(
                         SandboxStage::Prepare,
@@ -547,7 +611,7 @@ fn create_landlock_ruleset_inner(
                     continue;
                 }
                 ruleset = ruleset
-                    .add_rule(path_beneath(fd, read_access))
+                    .add_rule(path_beneath(fd, read_access)?)
                     .map_err(|e| {
                         WardenError::sandbox_setup(
                             SandboxStage::Prepare,
@@ -606,7 +670,7 @@ fn create_landlock_ruleset_inner(
                     continue;
                 }
                 ruleset = ruleset
-                    .add_rule(path_beneath(fd, read_write_access))
+                    .add_rule(path_beneath(fd, read_write_access)?)
                     .map_err(|e| {
                         WardenError::sandbox_setup(
                             SandboxStage::Prepare,
@@ -695,7 +759,7 @@ fn create_landlock_ruleset_inner(
                             continue;
                         }
                         ruleset = ruleset
-                            .add_rule(path_beneath(fd, read_access))
+                            .add_rule(path_beneath(fd, read_access)?)
                             .map_err(|e| {
                                 WardenError::sandbox_setup(
                                     SandboxStage::Prepare,
@@ -764,7 +828,7 @@ fn create_landlock_ruleset_inner(
                             continue;
                         }
                         ruleset = ruleset
-                            .add_rule(path_beneath(fd, read_write_access))
+                            .add_rule(path_beneath(fd, read_write_access)?)
                             .map_err(|e| {
                                 WardenError::sandbox_setup(
                                     SandboxStage::Prepare,
@@ -838,7 +902,7 @@ fn create_landlock_ruleset_inner(
                             continue;
                         }
                         ruleset = ruleset
-                            .add_rule(path_beneath(fd, read_access))
+                            .add_rule(path_beneath(fd, read_access)?)
                             .map_err(|e| {
                                 WardenError::sandbox_setup(
                                     SandboxStage::Prepare,
@@ -1052,7 +1116,7 @@ fn create_landlock_ruleset_inner(
         match open_unix_grant_object(u) {
             Ok((fd, resolved)) => {
                 ruleset = ruleset
-                    .add_rule(path_beneath(fd, BitFlags::from(AccessFs::ResolveUnix)))
+                    .add_rule(path_beneath(fd, BitFlags::from(AccessFs::ResolveUnix))?)
                     .map_err(|e| {
                         WardenError::sandbox_setup(
                             SandboxStage::Prepare,
@@ -1220,7 +1284,7 @@ fn create_landlock_ruleset_inner(
         match PathFd::new("/etc/resolv.conf") {
             Ok(fd) => {
                 ruleset = ruleset
-                    .add_rule(path_beneath(fd, read_access))
+                    .add_rule(path_beneath(fd, read_access)?)
                     .map_err(|e| {
                         WardenError::sandbox_setup(
                             SandboxStage::Prepare,
@@ -1707,9 +1771,40 @@ fn open_unix_grant_object(path: &str) -> Result<(PathFd, PathBuf), String> {
 /// caller did not request — and it is needed because `ResolveUnix` is
 /// file-compatible. On stat failure the full set is kept — matching the
 /// crate's own `path_beneath_rules` behaviour.
-fn path_beneath<F: AsFd>(fd: F, access: BitFlags<AccessFs>) -> PathBeneath<F> {
+///
+/// Every rule-building descriptor is also classified with `fstatfs`. A
+/// path-beneath rule for a filesystem Landlock cannot mediate is dead
+/// policy: it would still install and report enforcement while every
+/// later lookup missed the pinned inode identity. Refusing here keeps
+/// that failure pre-spawn for dynamic discovery grants as well as
+/// declared policy paths.
+fn path_beneath<F: AsFd>(fd: F, access: BitFlags<AccessFs>) -> Result<PathBeneath<F>, WardenError> {
+    match unmediatable_grant_fd(&fd) {
+        Ok(None) => {}
+        Ok(Some(fs_name)) => {
+            use std::os::fd::AsRawFd;
+
+            let object = std::fs::read_link(format!("/proc/self/fd/{}", fd.as_fd().as_raw_fd()))
+                .map(|path| format!(" '{}'", path.display()))
+                .unwrap_or_default();
+            return Err(WardenError::sandbox_setup(
+                SandboxStage::Prepare,
+                format!(
+                    "Landlock: grant object{object} is on a filesystem Landlock cannot \
+                     mediate ({fs_name}) — the kernel cannot match path-beneath rules \
+                     there; place the workload on a local filesystem"
+                ),
+            ));
+        }
+        Err(e) => {
+            return Err(WardenError::sandbox_setup(
+                SandboxStage::Prepare,
+                format!("Landlock: cannot inspect a grant object's filesystem: {e}"),
+            ));
+        }
+    }
     let access = path_beneath_access(&fd, access);
-    PathBeneath::new(fd, access)
+    Ok(PathBeneath::new(fd, access))
 }
 
 fn path_beneath_access(fd: &impl AsFd, access: BitFlags<AccessFs>) -> BitFlags<AccessFs> {
