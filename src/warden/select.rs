@@ -584,6 +584,25 @@ fn decide(request: LinuxMechanismRequest, input: &SelectionInput<'_>) -> LinuxSe
                         violations.push(violation);
                     }
                 }
+                // A cause both builds share — a grant on a filesystem
+                // Landlock cannot mediate is the common one — fails both
+                // builds to the identical error. Exact-string dedup cannot
+                // see it through the differing route prefixes, so the twin
+                // lines would repeat one long body verbatim. Collapse them
+                // into a single both-routes line; errors that differ are
+                // unrelated evidence and stay as they are.
+                if let (Some(ns_err), Some(native_err)) =
+                    (&input.namespaced_build_err, &input.native_build_err)
+                    && ns_err == native_err
+                    && let Some(pos) = violations
+                        .iter()
+                        .position(|s| *s == namespaced_build_err_line(ns_err))
+                {
+                    violations[pos] =
+                        format!("namespaced and native sandbox rule builds failed: {ns_err}");
+                    let native_line = native_build_err_line(native_err);
+                    violations.retain(|s| *s != native_line);
+                }
                 (None, reason, violations)
             }
         }
@@ -969,9 +988,22 @@ fn namespaced_policy_violations(input: &SelectionInput<'_>) -> Vec<String> {
         }
     }
     if let Some(e) = &input.namespaced_build_err {
-        v.push(format!("namespaced sandbox rule build failed: {e}"));
+        v.push(namespaced_build_err_line(e));
     }
     v
+}
+
+/// The violation line a route's sandbox build error reports as. The
+/// `auto` merge regenerates these exact strings to recognize when both
+/// routes failed to the identical error — keep the construction here so
+/// the two sites can never drift apart.
+fn namespaced_build_err_line(err: &str) -> String {
+    format!("namespaced sandbox rule build failed: {err}")
+}
+
+/// See `namespaced_build_err_line`.
+fn native_build_err_line(err: &str) -> String {
+    format!("native sandbox rule build failed: {err}")
 }
 
 /// `true` when init's resolv.conf redirect will cover `/tmp` with a
@@ -1396,7 +1428,7 @@ fn native_policy_violations(input: &SelectionInput<'_>) -> Vec<String> {
     v.extend(unmediatable_fs_violations(policy, input.landlock_abi));
 
     if let Some(e) = &input.native_build_err {
-        v.push(format!("native sandbox rule build failed: {e}"));
+        v.push(native_build_err_line(e));
     }
     v
 }

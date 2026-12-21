@@ -856,6 +856,122 @@ fn auto_refusal_reports_a_shared_dead_grant_once() {
     );
 }
 
+/// Both builds failing to the *identical* error is one piece of
+/// evidence — the route prefixes differ, so exact-string dedup alone
+/// would report the same long body twice. The merged report must carry
+/// it once, as a both-routes line.
+#[test]
+fn auto_refusal_collapses_identical_build_errors() {
+    let p = Policy::default();
+    let pr = probe(true);
+    let mut inp = input(&p, &pr, upstream(), 8);
+    inp.namespaced_build_err = Some("a shared build failure".to_string());
+    inp.native_build_err = Some("a shared build failure".to_string());
+    let sel = decide(LinuxMechanismRequest::Auto, &inp);
+    assert_eq!(sel.selected, None);
+    assert_eq!(
+        sel.violations,
+        vec!["namespaced and native sandbox rule builds failed: a shared build failure"],
+    );
+}
+
+/// Build errors that differ are unrelated evidence — each route's line
+/// must survive the merge verbatim.
+#[test]
+fn auto_refusal_preserves_differing_build_errors() {
+    let p = Policy::default();
+    let pr = probe(true);
+    let mut inp = input(&p, &pr, upstream(), 8);
+    inp.namespaced_build_err = Some("namespaced-specific failure".to_string());
+    inp.native_build_err = Some("native-specific failure".to_string());
+    let sel = decide(LinuxMechanismRequest::Auto, &inp);
+    assert_eq!(sel.selected, None);
+    assert!(
+        sel.violations
+            .iter()
+            .any(|s| s == "namespaced sandbox rule build failed: namespaced-specific failure"),
+        "the namespaced build error must survive: {:?}",
+        sel.violations
+    );
+    assert!(
+        sel.violations
+            .iter()
+            .any(|s| s == "native sandbox rule build failed: native-specific failure"),
+        "the native build error must survive: {:?}",
+        sel.violations
+    );
+}
+
+/// End-to-end on a real 9p grant: both route builds genuinely fail to
+/// the same unmediatable-fs error, so the merged auto refusal carries
+/// the scan finding once *and* the build failure once — not the scan
+/// finding once plus the build failure twice.
+#[test]
+fn auto_refusal_reports_shared_build_error_once_for_existing_9p_grant() {
+    let Some(scratch) = unmediatable_scratch_dir() else {
+        return;
+    };
+    let dir = scratch
+        .path()
+        .canonicalize()
+        .unwrap_or_else(|_| scratch.path().to_path_buf());
+    let mut p = Policy::default();
+    p.fs.read_only = vec![dir.to_str().unwrap().to_owned()];
+    // Capture the errors both route builds actually produce for this
+    // grant. If either build unexpectedly succeeds here (a host whose
+    // 9p mount mediates after all), there is no shared failure to
+    // dedupe and the test has nothing to say.
+    let Some(native_err) = super::super::linux_spawn::prepare_linux_child_sandbox(&p).err() else {
+        return;
+    };
+    let Some(ns_err) = super::super::linux_spawn::prepare_linux_child_sandbox_namespaced(&p).err()
+    else {
+        return;
+    };
+    let pr = probe(true);
+    let mut inp = input(&p, &pr, upstream(), 8);
+    inp.native_build_err = Some(native_err.to_string());
+    inp.namespaced_build_err = Some(ns_err.to_string());
+    let sel = decide(LinuxMechanismRequest::Auto, &inp);
+    assert_eq!(
+        sel.selected, None,
+        "a grant neither route can mediate must refuse auto: {}",
+        sel.reason
+    );
+    let build_lines = sel
+        .violations
+        .iter()
+        .filter(|s| s.contains("sandbox rule build"))
+        .count();
+    // Diagnosable with --nocapture: whether this host's two builds
+    // failed to the identical error decides which shape the merged
+    // report must take below.
+    eprintln!(
+        "9p grant build errors identical: {}",
+        native_err.to_string() == ns_err.to_string()
+    );
+    if native_err.to_string() == ns_err.to_string() {
+        assert_eq!(
+            build_lines, 1,
+            "the shared build failure must report once across both routes, got: {:?}",
+            sel.violations
+        );
+        assert!(
+            sel.violations
+                .iter()
+                .any(|s| s.starts_with("namespaced and native sandbox rule builds failed:")),
+            "identical build errors must collapse to the both-routes line: {:?}",
+            sel.violations
+        );
+    } else {
+        assert_eq!(
+            build_lines, 2,
+            "differing build errors are unrelated evidence and must both survive: {:?}",
+            sel.violations
+        );
+    }
+}
+
 #[test]
 fn masked_fs_root_matches_only_rooted_spellings() {
     assert!(masked_fs_root("/run/x", false).is_some());
