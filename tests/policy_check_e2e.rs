@@ -19,6 +19,26 @@ fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_mcp-writ")
 }
 
+/// A small executable outside the modeled interpreter grammars. The check
+/// binary itself satisfies that rule, but debug builds can be hundreds of
+/// MiB; hashing one twice per test through a WSL 9p mount makes this suite
+/// timeout-flaky. `env` is a native executable on Unix and is not an
+/// interpreter family the workload scanner models. Windows keeps the check
+/// binary: there is no universal env(1), and the target is ordinarily on a
+/// native filesystem there.
+fn unmodeled_launch_exe() -> PathBuf {
+    if cfg!(windows) {
+        return PathBuf::from(bin());
+    }
+    for candidate in ["/usr/bin/env", "/bin/env"] {
+        let path = Path::new(candidate);
+        if path.is_file() {
+            return path.to_path_buf();
+        }
+    }
+    PathBuf::from(bin())
+}
+
 fn sha256_of(path: &Path) -> String {
     mcp_writ::verifier::hash::hash_file(path).expect("hash fixture file")
 }
@@ -225,19 +245,30 @@ async fn check_tools_list_match_and_mismatch() {
     // The fixture serves one `read_file` tool over MCP 2025-11-25; the
     // in-test fetch computes the digest `check` must reproduce.
     const SCRIPT: &str = "tests/fixtures/mcp_servers/mcp_2025_11_25.py";
-    #[cfg(windows)]
+    // WSL2 exposes Windows drives as 9p mounts whose default mmap cache
+    // does not retain inode identity across lookups. A Landlock rule
+    // created for the scanned object then need not match the object's
+    // later open. Stage the fixture under the native temp filesystem on
+    // every OS: this test verifies tools/list pinning, not 9p/LSM
+    // compatibility.
     let fixture = common::real_tempdir();
+    let script = fixture.path().join("mcp_2025_11_25.py");
+    std::fs::copy(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(SCRIPT),
+        &script,
+    )
+    .expect("stage tools/list fixture");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o600))
+            .expect("restrict staged tools/list fixture");
+    }
     #[cfg(windows)]
     let argv = {
         let Some(python) = common::stage_windows_python(fixture.path()) else {
             return;
         };
-        let script = fixture.path().join("mcp_2025_11_25.py");
-        std::fs::copy(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(SCRIPT),
-            &script,
-        )
-        .expect("stage tools/list fixture");
         vec![python, script.to_string_lossy().into_owned()]
     };
     #[cfg(not(windows))]
@@ -246,7 +277,7 @@ async fn check_tools_list_match_and_mismatch() {
             common::skip_e2e_test("check_tools_list: interpreter not on PATH");
             return;
         }
-        common::python3_script_argv(SCRIPT)
+        vec!["python3".to_string(), script.to_string_lossy().into_owned()]
     };
     // Fixture fetches waive the descendant-lifetime boundary so hosts
     // without a writable cgroup v2 hierarchy (or macOS) still exercise
@@ -664,14 +695,14 @@ async fn check_docker_manifest_pin_reports_engine_state() {
 
 #[tokio::test]
 async fn check_command_binds_binary_pin_to_launch_argv() {
-    // The check binary itself resolves on every host — pin its image
-    // and pass it as the launch argv: the pin binds and verifies.
-    let exe = Path::new(bin());
+    // Pin the image of the small native launch executable and pass it as
+    // the launch argv: the pin binds and verifies.
+    let exe = unmodeled_launch_exe();
     let dir = common::real_tempdir();
     let server_kdl = format!(
         "server \"svc\" {{\n    tool \"probe\"\n    binary-hash \"{}\" target=\"{}\"\n}}\n",
-        sha256_of(exe),
-        common::policy_path_str(exe),
+        sha256_of(&exe),
+        common::policy_path_str(&exe),
     );
     let policy = write_policy(&dir, &server_kdl);
 
@@ -679,7 +710,7 @@ async fn check_command_binds_binary_pin_to_launch_argv() {
         "--policy".into(),
         policy_arg(&policy),
         "--".into(),
-        bin().to_string(),
+        exe.to_string_lossy().into_owned(),
     ])
     .await;
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr_text(&out));
@@ -795,17 +826,16 @@ async fn check_command_marks_payload_pin_on_unmodeled_executable() {
     // A payload-bound entrypoint additionally needs the resolved
     // executable's option grammar to be modeled — on an unmodeled exe
     // the payload boundary cannot be proven, so `run` refuses and the
-    // pin reports `mismatch`. The check binary itself has no modeled
-    // grammar: a binary pin on it verifies and binds, the payload
-    // entrypoint fails the grammar rule.
-    let exe = Path::new(bin());
+    // pin reports `mismatch`. A binary pin on the small native executable
+    // verifies and binds; the payload entrypoint fails the grammar rule.
+    let exe = unmodeled_launch_exe();
     let dir = common::real_tempdir();
     let payload = dir.path().join("payload.py");
     std::fs::write(&payload, b"print('payload')").unwrap();
     let server_kdl = format!(
         "server \"svc\" {{\n    tool \"probe\"\n    binary-hash \"{}\" target=\"{}\"\n    entrypoint-hash \"{}\" target=\"{}\"\n}}\n",
-        sha256_of(exe),
-        common::policy_path_str(exe),
+        sha256_of(&exe),
+        common::policy_path_str(&exe),
         sha256_of(&payload),
         common::policy_path_str(&payload),
     );
@@ -815,7 +845,7 @@ async fn check_command_marks_payload_pin_on_unmodeled_executable() {
         "--policy".into(),
         policy_arg(&policy),
         "--".into(),
-        bin().to_string(),
+        exe.to_string_lossy().into_owned(),
         payload.to_string_lossy().into_owned(),
     ])
     .await;

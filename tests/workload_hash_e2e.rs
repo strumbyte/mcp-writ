@@ -756,6 +756,12 @@ async fn unix_native_launch_refuses_replaceable_entrypoint() {
         draft.contains("entrypoint-hash \"sha256:"),
         "draft must pin the script: {draft}"
     );
+    // The launch must die before spawn, so the Python runtime's `/proc`
+    // baseline grant is outside this test's object. procfs does not
+    // reliably expose a birth time or export-handle generation, which
+    // would make the review-time approval digest unavailable before the
+    // gate under test is ever reached.
+    let draft = draft.replacen("        allow \"/proc\" mode=\"read\"\n", "", 1);
     let policy_path = write_policy(dir.path(), &draft);
 
     let mut cmd = Command::new(mcp_writ());
