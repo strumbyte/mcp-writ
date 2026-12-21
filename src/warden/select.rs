@@ -575,7 +575,15 @@ fn decide(request: LinuxMechanismRequest, input: &SelectionInput<'_>) -> LinuxSe
                         &input.workload_masked
                     )
                 );
-                violations.extend(native_violations);
+                // Both route scans extend the same shared dead-grant
+                // findings (the unmediatable-fs scan is route-independent),
+                // so a grant that kills both routes would report twice —
+                // keep the first spelling only.
+                for violation in native_violations {
+                    if !violations.contains(&violation) {
+                        violations.push(violation);
+                    }
+                }
                 (None, reason, violations)
             }
         }

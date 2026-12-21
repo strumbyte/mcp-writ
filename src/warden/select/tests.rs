@@ -802,6 +802,60 @@ fn global_fs_listed_in_both_ro_and_rw_reports_once() {
     );
 }
 
+/// A scratch directory on a writable 9p/v9fs mount, if one exists.
+/// WSL2 exposes Windows drives this way; ordinary Linux CI usually has
+/// no positive case, so the test below is a no-op there.
+fn unmediatable_scratch_dir() -> Option<tempfile::TempDir> {
+    std::fs::read_to_string("/proc/mounts")
+        .ok()
+        .and_then(|mounts| {
+            mounts.lines().find_map(|line| {
+                let mut fields = line.split_whitespace();
+                let _dev = fields.next()?;
+                let dir = fields.next()?;
+                let fstype = fields.next()?;
+                if fstype != "9p" && fstype != "v9fs" {
+                    return None;
+                }
+                tempfile::tempdir_in(dir.replace(r"\040", " ")).ok()
+            })
+        })
+}
+
+/// The unmediatable-fs scan is shared verbatim by both route scans —
+/// the same string lands in `namespaced_violations` and
+/// `native_violations`. When `auto` refuses because *both* routes are
+/// out, the merged report must carry the shared finding once, not twice.
+#[test]
+fn auto_refusal_reports_a_shared_dead_grant_once() {
+    let Some(scratch) = unmediatable_scratch_dir() else {
+        return;
+    };
+    let dir = scratch
+        .path()
+        .canonicalize()
+        .unwrap_or_else(|_| scratch.path().to_path_buf());
+    let mut p = Policy::default();
+    p.fs.read_only = vec![dir.to_str().unwrap().to_owned()];
+    let pr = probe(true);
+    let sel = decide(LinuxMechanismRequest::Auto, &input(&p, &pr, upstream(), 8));
+    assert_eq!(
+        sel.selected, None,
+        "a grant neither route can mediate must refuse auto: {}",
+        sel.reason
+    );
+    let hits = sel
+        .violations
+        .iter()
+        .filter(|s| s.contains("cannot mediate"))
+        .count();
+    assert_eq!(
+        hits, 1,
+        "the shared finding must report once, got: {:?}",
+        sel.violations
+    );
+}
+
 #[test]
 fn masked_fs_root_matches_only_rooted_spellings() {
     assert!(masked_fs_root("/run/x", false).is_some());

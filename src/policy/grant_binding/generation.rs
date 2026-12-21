@@ -111,10 +111,15 @@ struct LinuxStatxTimestamp {
 
 /// The Linux `struct statx` UAPI. `libc` exposes it only for some C
 /// libraries, while the direct syscall ABI is fixed across the Linux
-/// targets this crate builds.
+/// targets this crate builds. Every `u64` member sits on a naturally
+/// 8-aligned offset even where the C ABI aligns `u64` to 4 (32-bit
+/// x86/ARM), so the layout coincides across targets; `align(8)` pins
+/// the struct's own alignment to the kernel's, and the compile-time
+/// assertions below fail the build on any target where that reasoning
+/// ever stops holding.
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]
-#[repr(C)]
+#[repr(C, align(8))]
 struct LinuxStatx {
     stx_mask: u32,
     stx_blksize: u32,
