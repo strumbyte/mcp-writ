@@ -72,8 +72,13 @@ impl SpawnPin {
         // the snapshot an in-place rewrite between verify and exec
         // could map unverified bytes; hashing the sealed/staged copy
         // proves the exec maps exactly the verified bytes.
-        let (snap, staging) =
-            immutable_snapshot(&self.exe, &self.exe_digest, HashType::Binary, "executable")?;
+        let (snap, staging) = immutable_snapshot(
+            &self.exe,
+            &self.exe_digest,
+            HashType::Binary,
+            "executable",
+            resolved_exe,
+        )?;
         let mut snapshot_dirs: Vec<PathBuf> = Vec::new();
         // Linux execs the sealed memfd through an inherited descriptor
         // spelled `/proc/self/fd/N`. Other Unixes have `/dev/fd` but
@@ -168,6 +173,7 @@ fn immutable_snapshot(
     expected: &str,
     hash_type: HashType,
     label: &str,
+    executable: &Path,
 ) -> Result<(std::fs::File, Option<(PathBuf, PathBuf)>), VerifyError> {
     let file_error = |error: io::Error| VerifyError::FileError {
         hash_type,
@@ -177,45 +183,80 @@ fn immutable_snapshot(
     // The digest rides out of the copy — the bytes the child will exec
     // hashed `expected` at the moment they were written, so no second
     // read of the staged object is needed to say so.
-    let (snap, staging, actual) = snapshot_object(file, label).map_err(file_error)?;
-    if actual != expected {
-        return Err(VerifyError::Mismatch {
+    let (snap, staging, copied) = snapshot_object(file, label).map_err(file_error)?;
+    let starts_with_shebang = copied.starts_with_shebang;
+    let validation_error = if copied.digest != expected {
+        Some(VerifyError::Mismatch {
             hash_type,
             target: label.to_string(),
             expected: expected.to_string(),
-            actual,
-        });
+            actual: copied.digest,
+        })
+    } else if starts_with_shebang {
+        Some(VerifyError::UnboundWorkload {
+            executable: executable.display().to_string(),
+            reason: "the pinned bytes start with `#!`; a script is not a native \
+                     executable image and the kernel would select an interpreter \
+                     outside the hash boundary — pin the interpreter with binary-hash \
+                     and the script with entrypoint-hash"
+                .into(),
+        })
+    } else {
+        None
+    };
+    if let Some(error) = validation_error {
+        if let Some((dir, _)) = &staging {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        return Err(error);
     }
     Ok((snap, staging))
 }
 
+const SHEBANG_PREFIX: [u8; 2] = *b"#!";
+
+struct CopiedImage {
+    digest: String,
+    starts_with_shebang: bool,
+}
+
 /// Copy `source`'s bytes into `dest`, hashing the stream as it passes —
-/// one traversal produces both the staged object and the digest proving
-/// the bytes copied are the pinned ones. `source` is a `try_clone` of
-/// the held pin: the dup shares the held handle's file offset, so the
-/// rewind moves both — every later read re-seeks, so nothing depends on
-/// preserving it.
-fn copy_and_hash(source: &mut std::fs::File, dest: &mut std::fs::File) -> io::Result<String> {
+/// one traversal produces the staged object, the digest proving the
+/// bytes copied are the pinned ones, and the shebang classification of
+/// those exact bytes. `source` is a `try_clone` of the held pin: the
+/// dup shares the held handle's file offset, so the rewind moves both —
+/// every later read re-seeks, so nothing depends on preserving it.
+fn copy_and_hash(source: &mut std::fs::File, dest: &mut std::fs::File) -> io::Result<CopiedImage> {
     use std::io::{Read, Write};
 
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
+    let mut prefix = [0u8; SHEBANG_PREFIX.len()];
+    let mut prefix_len = 0;
     loop {
         let n = source.read(&mut buffer)?;
         if n == 0 {
             break;
         }
+        if prefix_len < SHEBANG_PREFIX.len() {
+            let take = (SHEBANG_PREFIX.len() - prefix_len).min(n);
+            prefix[prefix_len..prefix_len + take].copy_from_slice(&buffer[..take]);
+            prefix_len += take;
+        }
         hasher.update(&buffer[..n]);
         dest.write_all(&buffer[..n])?;
     }
-    Ok(format_sha256(hasher.finalize()))
+    Ok(CopiedImage {
+        digest: format_sha256(hasher.finalize()),
+        starts_with_shebang: prefix_len == SHEBANG_PREFIX.len() && prefix == SHEBANG_PREFIX,
+    })
 }
 
-/// The staged snapshot: `(open snapshot file, staging, digest)` —
+/// The staged snapshot: `(open snapshot file, staging, copied)` —
 /// `staging` is `Some((dir, object))` only on the private-file path,
-/// and `digest` is computed in [`copy_and_hash`] while the bytes are
+/// and `copied` is computed in [`copy_and_hash`] while the bytes are
 /// copied.
-type SnapshotObject = (std::fs::File, Option<(PathBuf, PathBuf)>, String);
+type SnapshotObject = (std::fs::File, Option<(PathBuf, PathBuf)>, CopiedImage);
 
 /// The Linux snapshot: a private `memfd` sealed against every write —
 /// the object `/proc/self/fd/N` execs cannot change afterwards.
@@ -245,14 +286,14 @@ fn snapshot_object(file: &std::fs::File, label: &str) -> io::Result<SnapshotObje
     let mut snap = unsafe { std::fs::File::from_raw_fd(fd) };
     let mut source = file.try_clone()?;
     source.seek(io::SeekFrom::Start(0))?;
-    let digest = copy_and_hash(&mut source, &mut snap)?;
+    let copied = copy_and_hash(&mut source, &mut snap)?;
     snap.flush()?;
     let seals = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     if unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, seals) } < 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok((snap, None, digest))
+    Ok((snap, None, copied))
 }
 
 /// Non-Linux Unix has no sealed exec object and cannot exec an fd
@@ -267,14 +308,14 @@ fn snapshot_object(file: &std::fs::File, _label: &str) -> io::Result<SnapshotObj
 
     let dir = crate::fspriv::create_private_tempdir("exec-snapshot")?;
     let path = dir.join("object");
-    let staging = (|| -> io::Result<String> {
+    let staging = (|| -> io::Result<CopiedImage> {
         let mut source = file.try_clone()?;
         source.seek(io::SeekFrom::Start(0))?;
         let mut out = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&path)?;
-        let digest = copy_and_hash(&mut source, &mut out)?;
+        let copied = copy_and_hash(&mut source, &mut out)?;
         out.flush()?;
         out.sync_all()?;
         use std::os::unix::fs::PermissionsExt;
@@ -283,10 +324,10 @@ fn snapshot_object(file: &std::fs::File, _label: &str) -> io::Result<SnapshotObj
         // entrypoint never comes through here: it launches by its real
         // path so the interpreter's module resolution keeps working.
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o500))?;
-        Ok(digest)
+        Ok(copied)
     })();
-    let digest = match staging {
-        Ok(digest) => digest,
+    let copied = match staging {
+        Ok(copied) => copied,
         Err(e) => {
             let _ = std::fs::remove_dir_all(&dir);
             return Err(e);
@@ -299,7 +340,7 @@ fn snapshot_object(file: &std::fs::File, _label: &str) -> io::Result<SnapshotObj
             return Err(e);
         }
     };
-    Ok((snap, Some((dir, path)), digest))
+    Ok((snap, Some((dir, path)), copied))
 }
 
 /// The exec spellings for a pinned launch (Unix): the descriptor path
