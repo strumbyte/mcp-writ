@@ -58,6 +58,23 @@ impl std::fmt::Display for CapabilityBudgetError {
 
 impl std::error::Error for CapabilityBudgetError {}
 
+/// Raw element ceiling for one `resourceSubscriptions` array. This
+/// intentionally matches the Auditor's active-subscription cap; applying it
+/// while iterating keeps an oversized array from first materializing as a
+/// large `Vec<String>`.
+pub const MAX_SUBSCRIPTION_URI_ENTRIES: usize = 256;
+
+/// Byte cap on one subscription URI. This intentionally matches the
+/// Auditor's retained peer-string budget and is checked before cloning the
+/// borrowed wire text.
+pub const MAX_SUBSCRIPTION_URI_BYTES: usize = 1024;
+
+/// Aggregate byte budget across the unique URIs in one
+/// `resourceSubscriptions` array. Together with the element ceiling this
+/// bounds both string contents and per-element allocation overhead before
+/// any retained copy is made.
+pub const MAX_SUBSCRIPTION_URI_AGGREGATE_BYTES: usize = 64 * 1024;
+
 /// `params._meta` / `result._meta` key that correlates a subscription
 /// notification with the owning `subscriptions/listen` request id
 /// (`2026-07-28`).
@@ -136,7 +153,8 @@ pub struct ListenFilters {
     pub tools_list_changed: Option<bool>,
     pub prompts_list_changed: Option<bool>,
     pub resources_list_changed: Option<bool>,
-    /// URI strings verbatim — never normalised as host paths.
+    /// URI strings verbatim — never normalised as host paths. Parser output
+    /// is bounded in count and bytes, and duplicate-free.
     pub resource_subscriptions: Option<Vec<String>>,
     /// Member names not in the schema, or known members with a malformed
     /// value (wrong type). Non-empty means fail closed.
@@ -375,8 +393,9 @@ pub fn initialize_shape(params: Option<nojson::RawJsonValue<'_, '_>>) -> Initial
 /// `notifications/subscriptions/acknowledged` notification.
 ///
 /// A missing `notifications` member yields the default (empty) set.
-/// Non-object `notifications`, non-boolean flag members, and a
-/// non-string-array `resourceSubscriptions` all land in `unknown`.
+/// Non-object `notifications`, non-boolean flag members, malformed
+/// `resourceSubscriptions` values, duplicate URIs, and URI budget overruns
+/// all land in `unknown` so the caller fails closed.
 pub fn listen_filters(params: Option<nojson::RawJsonValue<'_, '_>>) -> ListenFilters {
     let Some(params) = params else {
         return ListenFilters::default();
@@ -440,15 +459,33 @@ fn parse_uri_list(
         unknown.push(name.to_string());
         return Vec::new();
     };
-    let mut uris = Vec::new();
+    let mut uris: Vec<String> = Vec::new();
+    let mut elements = 0usize;
+    let mut total_bytes = 0usize;
     for item in items {
-        match item.as_string_str() {
-            Ok(uri) => uris.push(uri.to_string()),
-            Err(_) => {
-                unknown.push(name.to_string());
-                return Vec::new();
-            }
+        elements += 1;
+        if elements > MAX_SUBSCRIPTION_URI_ENTRIES {
+            unknown.push(name.to_string());
+            return Vec::new();
         }
+        let Ok(uri) = item.as_string_str() else {
+            unknown.push(name.to_string());
+            return Vec::new();
+        };
+        // Subscription URIs behave as a set. A repeated entry carries no
+        // extra authority, but retaining it would multiply allocator work,
+        // so duplicates are malformed rather than normalized away.
+        if uri.len() > MAX_SUBSCRIPTION_URI_BYTES || uris.iter().any(|seen| seen.as_str() == uri) {
+            unknown.push(name.to_string());
+            return Vec::new();
+        }
+        let next_total = total_bytes.saturating_add(uri.len());
+        if next_total > MAX_SUBSCRIPTION_URI_AGGREGATE_BYTES {
+            unknown.push(name.to_string());
+            return Vec::new();
+        }
+        total_bytes = next_total;
+        uris.push(uri.to_string());
     }
     uris
 }
@@ -875,6 +912,85 @@ mod tests {
         let json = parse(r#"{"notifications":{"exotic":1,"exotic":2}}"#);
         let filters = listen_filters(Some(json.value()));
         assert_eq!(filters.unknown, vec!["exotic", "exotic"]);
+    }
+
+    #[test]
+    fn listen_filters_reject_duplicate_uris() {
+        let json =
+            parse(r#"{"notifications":{"resourceSubscriptions":["file:///a","file:///a"]}}"#);
+        let filters = listen_filters(Some(json.value()));
+        assert_eq!(filters.unknown, vec!["resourceSubscriptions"]);
+        assert!(filters.resource_subscriptions.unwrap().is_empty());
+    }
+
+    #[test]
+    fn listen_filter_uri_budgets_apply_before_allocation() {
+        // Raw element count: the exact ceiling remains valid.
+        let entries = (0..MAX_SUBSCRIPTION_URI_ENTRIES)
+            .map(|n| format!(r#""u{n}""#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let src = format!(r#"{{"notifications":{{"resourceSubscriptions":[{entries}]}}}}"#);
+        let json = parse(&src);
+        let filters = listen_filters(Some(json.value()));
+        assert!(filters.unknown.is_empty());
+        assert_eq!(
+            filters.resource_subscriptions.as_deref().unwrap().len(),
+            MAX_SUBSCRIPTION_URI_ENTRIES
+        );
+
+        // The over-limit element is rejected before it can become another
+        // retained allocation.
+        let entries = (0..=MAX_SUBSCRIPTION_URI_ENTRIES)
+            .map(|n| format!(r#""u{n}""#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let src = format!(r#"{{"notifications":{{"resourceSubscriptions":[{entries}]}}}}"#);
+        let json = parse(&src);
+        let filters = listen_filters(Some(json.value()));
+        assert_eq!(filters.unknown, vec!["resourceSubscriptions"]);
+        assert!(filters.resource_subscriptions.unwrap().is_empty());
+
+        // Per-URI bytes: the cap boundary itself remains valid.
+        let ok = "u".repeat(MAX_SUBSCRIPTION_URI_BYTES);
+        let src = format!(r#"{{"notifications":{{"resourceSubscriptions":["{ok}"]}}}}"#);
+        let json = parse(&src);
+        let filters = listen_filters(Some(json.value()));
+        assert!(filters.unknown.is_empty());
+        assert_eq!(filters.resource_subscriptions.as_deref().unwrap().len(), 1);
+
+        let long = "u".repeat(MAX_SUBSCRIPTION_URI_BYTES + 1);
+        let src = format!(r#"{{"notifications":{{"resourceSubscriptions":["{long}"]}}}}"#);
+        let json = parse(&src);
+        let filters = listen_filters(Some(json.value()));
+        assert_eq!(filters.unknown, vec!["resourceSubscriptions"]);
+        assert!(filters.resource_subscriptions.unwrap().is_empty());
+
+        // Aggregate bytes: individually legal URIs still stop at the
+        // array-level expansion budget. Zero-padded numbers keep every test
+        // URI unique at exactly the per-URI cap.
+        let at_cap = MAX_SUBSCRIPTION_URI_AGGREGATE_BYTES / MAX_SUBSCRIPTION_URI_BYTES;
+        let array_with = |count: usize| {
+            let entries = (0..count)
+                .map(|n| format!(r#""{:0>width$}""#, n, width = MAX_SUBSCRIPTION_URI_BYTES))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(r#"{{"notifications":{{"resourceSubscriptions":[{entries}]}}}}"#)
+        };
+        let src = array_with(at_cap);
+        let json = parse(&src);
+        let filters = listen_filters(Some(json.value()));
+        assert!(filters.unknown.is_empty());
+        assert_eq!(
+            filters.resource_subscriptions.as_deref().unwrap().len(),
+            at_cap
+        );
+
+        let src = array_with(at_cap + 1);
+        let json = parse(&src);
+        let filters = listen_filters(Some(json.value()));
+        assert_eq!(filters.unknown, vec!["resourceSubscriptions"]);
+        assert!(filters.resource_subscriptions.unwrap().is_empty());
     }
 
     #[test]

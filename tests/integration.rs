@@ -44,6 +44,8 @@ fn spawn_guard_argv(dry_run: bool, argv: Vec<String>) -> tokio::process::Child {
 
     let audit_log = common::next_audit_log_path();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_mcp-writ"));
+    #[cfg(windows)]
+    common::approve_workspace_fixture(&mut cmd, std::path::Path::new(&policy), None);
     cmd.args([
         "run",
         "--transport",

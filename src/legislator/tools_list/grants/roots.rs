@@ -744,6 +744,7 @@ pub(in crate::legislator::tools_list) fn shared_exe_roots(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(windows))]
     use super::*;
 
     /// A scratch directory on a writable 9p/v9fs mount, if one exists.

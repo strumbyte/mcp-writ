@@ -62,11 +62,40 @@ pub(crate) const MAX_CAPABILITY_NAMES: usize = fields::MAX_CAPABILITY_NAMES;
 /// filter URIs). Canonical JSON-RPC ids carry their own tighter cap —
 /// [`crate::auditor::session::rpc_id::MAX_RPC_ID_BYTES`].
 pub(crate) const MAX_RETAINED_VALUE_BYTES: usize = 1024;
-/// Aggregate serialized-byte budget across every retained `WireState`
-/// collection and both protocol directions — charged before insertion
-/// and refunded on every removal, so peer-controlled strings cannot
-/// grow the ledger without bound.
+/// Aggregate conservative memory-charge budget across every retained
+/// `WireState` collection and both protocol directions — charged before
+/// insertion and refunded on every removal, so peer-controlled strings
+/// cannot grow the ledger without bound.
 const MAX_WIRE_STATE_BYTES: usize = 4 * 1024 * 1024;
+/// Conservative allocator metadata/alignment charge for one retained heap
+/// allocation. Rust does not expose allocator layout; a fixed 32-byte charge
+/// covers the common size-class overhead without depending on the platform.
+const RETAINED_ALLOCATION_OVERHEAD_BYTES: usize = 32;
+
+/// Heap memory a retained `Vec<String>` occupies: the vector backing store
+/// at its actual capacity plus each string's backing store. The helper needs
+/// `capacity()`, so it intentionally takes the vector rather than a slice;
+/// charging only UTF-8 lengths would let many tiny strings multiply
+/// allocator-side memory while appearing cheap to the wire ledger.
+fn retained_string_vec_bytes(values: &Vec<String>) -> usize {
+    let vector_store = if values.capacity() == 0 {
+        0
+    } else {
+        values
+            .capacity()
+            .saturating_mul(size_of::<String>())
+            .saturating_add(RETAINED_ALLOCATION_OVERHEAD_BYTES)
+    };
+    values.iter().fold(vector_store, |total, value| {
+        if value.capacity() == 0 {
+            total
+        } else {
+            total
+                .saturating_add(value.capacity())
+                .saturating_add(RETAINED_ALLOCATION_OVERHEAD_BYTES)
+        }
+    })
+}
 
 /// Drop peer strings over the per-value cap from a list before it is
 /// retained — an oversized name is simply never recorded, so lookups
@@ -430,7 +459,9 @@ pub(crate) fn extract_response(value: nojson::RawJsonValue<'_, '_>) -> Extracted
 #[derive(Debug)]
 pub(crate) struct SubTracker {
     pub state: SubscriptionState,
-    /// `params.notifications` of the listen request.
+    /// `params.notifications` of the listen request while it waits for its
+    /// ack. Activation moves the resource URI vector into `acked_uris`;
+    /// the decision path reads this field only in `PendingAck`.
     pub requested: ListenFilters,
     /// Filters the forwarded ack granted.
     pub acked: Vec<SubscriptionFilter>,

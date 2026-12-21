@@ -195,6 +195,47 @@ async fn v26_subscription_lifecycle_and_revalidation() {
     drop(stdin);
 }
 
+#[tokio::test]
+async fn v26_subscription_duplicate_uris_are_denied() {
+    let dir = make_test_dir("v26_sub_dup_uri");
+    let policy = write_policy(dir.path(), WIRE_POLICY);
+    let audit_log = common::next_audit_log_path();
+    let mut child = spawn_guard(
+        &policy,
+        false,
+        common::scripted_stdio_argv_v26("subscriptions_ok"),
+        &audit_log,
+    );
+    let mut stdin = child.stdin.take().expect("stdin");
+    let stdout = child.stdout.take().expect("stdout");
+    let _guard = ChildGuard(child);
+    let mut reader = BufReader::new(stdout).lines();
+
+    let duplicate = format!(
+        r#"{{"jsonrpc":"2.0","id":"sub-dup","method":"subscriptions/listen","params":{{"notifications":{{"resourceSubscriptions":["file:///a","file:///a"]}},{meta}}}}}"#,
+        meta = common::META_2026
+    );
+    let denied = send_and_recv(&mut stdin, &mut reader, &duplicate).await;
+    assert!(has_error(&denied), "duplicate listen must fail: {denied}");
+    assert_eq!(
+        error_message(&denied),
+        "request 'subscriptions/listen' denied by MCP policy (filter-unknown)",
+        "duplicate listen must fail closed as malformed: {denied}"
+    );
+
+    let valid = format!(
+        r#"{{"jsonrpc":"2.0","id":"sub-ok","method":"subscriptions/listen","params":{{"notifications":{{"toolsListChanged":true}},{meta}}}}}"#,
+        meta = common::META_2026
+    );
+    let allowed = send_and_recv(&mut stdin, &mut reader, &valid).await;
+    assert!(
+        has_result(&allowed),
+        "wire must stay usable after the malformed listen: {allowed}"
+    );
+
+    drop(stdin);
+}
+
 /// `notifications/cancelled` naming a live 2026 subscription ends it.
 #[tokio::test]
 async fn v26_subscription_cancel_ends_tracking() {
