@@ -913,7 +913,8 @@ fn namespaced_policy_violations(input: &SelectionInput<'_>) -> Vec<String> {
         .map(String::as_str)
         .collect();
     for path in policy_paths {
-        if let Some(why) = masked_fs_root(path, tmp_masked) {
+        let resolved_base = resolved_grant_base(policy, path);
+        if let Some(why) = masked_grant_root(path, tmp_masked, resolved_base.as_deref()) {
             v.push(format!(
                 "fs allow '{path}' is rooted under a masked tree — {why}, so \
                  the grant can never resolve"
@@ -938,7 +939,8 @@ fn namespaced_policy_violations(input: &SelectionInput<'_>) -> Vec<String> {
             .map(String::as_str)
             .collect();
         for path in paths {
-            if let Some(why) = masked_fs_root(path, tmp_masked) {
+            let resolved_base = resolved_grant_base(policy, path);
+            if let Some(why) = masked_grant_root(path, tmp_masked, resolved_base.as_deref()) {
                 v.push(format!(
                     "tool '{}' fs allow '{path}' is rooted under a masked \
                      tree — {why}, so the grant can never resolve",
@@ -1025,18 +1027,57 @@ fn tmp_mask_planned() -> bool {
         .unwrap_or(false)
 }
 
+/// The resolved literal base the launch is accountable to for
+/// `spelling`: the approved snapshot when the policy carries grant
+/// bindings, otherwise the fresh resolution an unbound rule build
+/// performs. `None` when no single base object can be resolved.
+fn resolved_grant_base(policy: &Policy, spelling: &str) -> Option<std::path::PathBuf> {
+    if let Some(bound) = policy
+        .grant_bindings
+        .as_deref()
+        .and_then(|bindings| bindings.get(spelling))
+    {
+        return Some(bound.resolved.clone());
+    }
+    crate::fsoverlap::resolve_grant_spelling(spelling)
+}
+
 /// `Some(why)` when the fs allow `spelling` is rooted under a tree
-/// init replaces inside the mount namespace — `/run` and `/tmp` are
-/// covered with a private tmpfs, `/proc` with a fresh procfs — so the
-/// grant would name a host object the workload can never reach, i.e.
-/// silently dead policy.
+/// init replaces inside the mount namespace, so the grant would name a
+/// host object the workload can never reach — silently dead policy.
+/// `/run` and `/tmp` are lookup-path covers and stay lexical in
+/// [`masked_fs_root`]. `/proc` is instead a replacement of the objects
+/// themselves, so it is judged on the approved resolved base: a spelling
+/// such as `/proc/self/root` can escape the fresh procfs, while an
+/// outside spelling whose approved object resolves into the host procfs
+/// remains dead.
+fn masked_grant_root(
+    spelling: &str,
+    tmp_masked: bool,
+    resolved_base: Option<&Path>,
+) -> Option<&'static str> {
+    if let Some(why) = masked_fs_root(spelling, tmp_masked) {
+        return Some(why);
+    }
+    if resolved_base.is_some_and(|base| base.starts_with("/proc")) {
+        return Some(
+            "init mounts a fresh private procfs over /proc — the approved \
+             object lives in the host mount it replaces",
+        );
+    }
+    None
+}
+
+/// `Some(why)` when the fs allow `spelling` is lexically rooted under a
+/// tree init covers with a private tmpfs — `/run` always, `/tmp` when
+/// the resolv.conf redirect needs its bind-mount source there.
 ///
 /// Rooted-under follows the Auditor's base-path grammar (the one
 /// `landlock_base_path` applies): only whole-component terminal
-/// wildcards reduce — `/proc/**` and `/proc/*` name the procfs tree
+/// wildcards reduce — `/run/**` and `/run/*` name the covered tree
 /// itself — while an intra-component star is a literal filename
-/// character, so `/proc*/data` names a directory spelled `proc*` and
-/// is nobody's procfs. A spelling with an interior whole-component
+/// character, so `/run*/data` names a directory spelled `run*` and
+/// is nobody's covered root. A spelling with an interior whole-component
 /// wildcard (`/*/data`) identifies no single base object and is left
 /// alone, as is a wide ancestor spelling such as `/**` or `/*` — the
 /// hidden subtree is an intentional IPC carve-out, not a per-rule
@@ -1048,8 +1089,8 @@ fn tmp_mask_planned() -> bool {
 fn masked_fs_root(spelling: &str, tmp_masked: bool) -> Option<&'static str> {
     // A relative spelling resolves against the launcher's cwd at
     // capture — judge the tree it actually lands in, so an app-local
-    // `proc/` or `run/` directory is not condemned by name alone and
-    // a cwd genuinely rooted under a masked tree is not missed.
+    // `run/` directory is not condemned by name alone and a cwd
+    // genuinely rooted under a masked tree is not missed.
     let joined = if spelling.starts_with('/') {
         spelling.to_string()
     } else {
@@ -1072,8 +1113,8 @@ fn masked_fs_root(spelling: &str, tmp_masked: bool) -> Option<&'static str> {
         }
     }
     // Reduce whole-component terminal wildcards exactly as
-    // `landlock_base_path` does — `/proc/**` and `/proc/*` both name
-    // the procfs tree itself. Interior wildcard components need no
+    // `landlock_base_path` does — `/run/**` and `/run/*` both name
+    // the covered tree itself. Interior wildcard components need no
     // special case: one never equals a literal root component, so a
     // spelling whose root-prefix position is a wildcard (`/*/x`) is
     // simply not judged rooted under anything, while a wildcard
@@ -1102,11 +1143,6 @@ fn masked_fs_root(spelling: &str, tmp_masked: bool) -> Option<&'static str> {
             &["tmp"],
             "init covers /tmp with a private tmpfs to host the \
              resolv.conf bind-mount source",
-        ),
-        (
-            &["proc"],
-            "init mounts a fresh private procfs over /proc — the approved \
-             object lives in the host mount it replaces",
         ),
     ];
     for &(root, why) in roots {

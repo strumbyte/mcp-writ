@@ -727,6 +727,91 @@ fn fs_allow_under_replaced_proc_is_a_violation() {
 }
 
 #[test]
+fn fs_allow_spelled_through_proc_but_resolved_outside_is_not_a_violation() {
+    // `/proc/self/root` is spelled inside procfs but its approved
+    // object is the filesystem root outside it. The fresh procfs does
+    // not replace that object, so the grant remains expressible on the
+    // namespaced route.
+    let mut p = Policy::default();
+    p.fs.read_only = vec!["/proc/self/root".to_string()];
+    p.grant_bindings = crate::policy::grant_binding::GrantBindings::capture(&p).unwrap();
+    let pr = probe(true);
+    let sel = decide(
+        LinuxMechanismRequest::Namespaced,
+        &input(&p, &pr, upstream(), 8),
+    );
+    assert_eq!(
+        sel.selected,
+        Some(LinuxNativeMechanism::Namespaced),
+        "a /proc spelling whose approved object resolves outside /proc must not be refused: {} — {:?}",
+        sel.reason,
+        sel.violations
+    );
+}
+
+#[test]
+fn proc_screen_uses_the_approved_resolved_base() {
+    // Move the link after approval in both directions. Selection must
+    // still judge the object the approval bound; the later verify /
+    // commitment gates own the drift refusal.
+    let scratch = tempfile::tempdir_in("/var/tmp").expect("create a non-masked fixture");
+    let outside = scratch.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    let link = scratch.path().join("grant-link");
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    let spelling = link.to_str().unwrap().to_owned();
+    let mut p = Policy::default();
+    p.fs.read_only = vec![spelling.clone()];
+
+    p.grant_bindings = crate::policy::grant_binding::GrantBindings::capture(&p).unwrap();
+    let approved = p.grant_bindings.as_ref().unwrap();
+    assert!(
+        !approved
+            .get(&spelling)
+            .unwrap()
+            .resolved
+            .starts_with("/proc")
+    );
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("/proc", &link).unwrap();
+    let pr = probe(true);
+    let sel = decide(
+        LinuxMechanismRequest::Namespaced,
+        &input(&p, &pr, upstream(), 8),
+    );
+    assert_eq!(
+        sel.selected,
+        Some(LinuxNativeMechanism::Namespaced),
+        "the approved outside-proc object must not be condemned by the link's later target: {} — {:?}",
+        sel.reason,
+        sel.violations
+    );
+
+    p.grant_bindings = crate::policy::grant_binding::GrantBindings::capture(&p).unwrap();
+    let approved = p.grant_bindings.as_ref().unwrap();
+    assert!(
+        approved
+            .get(&spelling)
+            .unwrap()
+            .resolved
+            .starts_with("/proc")
+    );
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    let sel = decide(
+        LinuxMechanismRequest::Namespaced,
+        &input(&p, &pr, upstream(), 8),
+    );
+    assert!(
+        sel.violations
+            .iter()
+            .any(|s| s.contains(&spelling) && s.contains("procfs")),
+        "the approved inside-proc object must stay dead even when the link later points out: {:?}",
+        sel.violations
+    );
+}
+
+#[test]
 fn tool_fs_allow_under_masked_run_is_a_violation() {
     // Per-tool fs paths are screened the same way as policy-level
     // ones. (`/var/run` spellings are host-dependent — they flag
@@ -1002,21 +1087,28 @@ fn masked_fs_root_matches_only_rooted_spellings() {
     // /tmp only flags while the bind-mount path is planned.
     assert!(masked_fs_root("/tmp/x", false).is_none());
     assert!(masked_fs_root("/tmp/x", true).is_some());
-    // /proc is always replaced by a fresh procfs — regardless of
-    // the /tmp decision.
-    assert!(masked_fs_root("/proc", false).is_some());
-    assert!(masked_fs_root("/proc/sys/**", false).is_some());
-    assert!(masked_fs_root("/proc/../etc/x", false).is_none());
-    assert!(masked_fs_root("/procfs/x", false).is_none());
-    // `/proc*` names a literal `proc*` directory (a local directory
-    // the operator may legitimately grant), not the procfs tree.
-    assert!(masked_fs_root("/proc*/data", false).is_none());
-    assert!(masked_fs_root("/proc*", false).is_none());
     // A relative spelling is judged where the launcher's cwd lands
-    // it — the test harness cwd is never inside `/proc`, so an
-    // app-local `proc/` directory is not condemned by name alone.
-    assert!(masked_fs_root("proc/x", false).is_none());
+    // it — the test harness cwd is never inside `/run`, so an
+    // app-local `run/` directory is not condemned by name alone.
     assert!(masked_fs_root("run/x", false).is_none());
+}
+
+#[test]
+fn masked_grant_root_judges_proc_by_resolved_base() {
+    let rooted = |spelling: &str, base: &str| {
+        masked_grant_root(spelling, false, Some(std::path::Path::new(base)))
+    };
+    // An approved object inside the host procfs is dead however the
+    // grant was spelled — including an outside alias that resolves in.
+    assert!(rooted("/proc", "/proc").is_some());
+    assert!(rooted("/proc/sys/**", "/proc/sys").is_some());
+    assert!(rooted("/hostproc", "/proc").is_some());
+    // A `/proc` spelling whose approved object escapes procfs is not
+    // condemned by its lexical prefix.
+    assert!(rooted("/proc/self/root", "/").is_none());
+    assert!(rooted("/proc/self/root/etc", "/etc").is_none());
+    assert!(rooted("/proc/../etc/x", "/etc/x").is_none());
+    assert!(rooted("/procfs/x", "/procfs/x").is_none());
 }
 
 // --- PR-05: masked-workload screen ----------------------------------
