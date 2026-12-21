@@ -380,6 +380,8 @@ pub(crate) mod ip_eval;
 #[cfg(target_os = "linux")]
 mod landlock_impl;
 #[cfg(target_os = "linux")]
+pub(crate) use landlock_impl::unmediatable_grant_dir_fs;
+#[cfg(target_os = "linux")]
 mod linux_spawn;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos_sandbox;

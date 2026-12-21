@@ -700,6 +700,26 @@ fn writable_pseudo_fs_scratch() -> Option<tempfile::TempDir> {
 }
 
 #[test]
+fn unmediatable_grant_dir_probe_reuses_fd_classification() {
+    assert_eq!(
+        unmediatable_grant_dir_fs(std::path::Path::new("/proc")).unwrap(),
+        None,
+        "procfs must not be misclassified as 9p/v9fs"
+    );
+    assert!(
+        unmediatable_grant_dir_fs(std::path::Path::new("/definitely-missing-mcp-writ-dir"))
+            .is_err(),
+        "an open failure is indeterminate and must remain visible to the caller"
+    );
+    if let Some(scratch) = writable_pseudo_fs_scratch() {
+        assert!(
+            unmediatable_grant_dir_fs(scratch.path()).unwrap().is_some(),
+            "a real 9p/v9fs directory must be positive evidence"
+        );
+    }
+}
+
+#[test]
 fn discovery_exact_file_on_unmediatable_fs_fails_before_spawn() {
     if kernel_abi() == 0 {
         crate::testutil::skip_unless_required("Landlock is unavailable");

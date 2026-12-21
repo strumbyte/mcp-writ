@@ -108,6 +108,22 @@ fn unmediatable_grant_fd(fd: &impl AsFd) -> std::io::Result<Option<&'static str>
     Ok(unmediatable_fs_type(st.f_type as libc::c_long))
 }
 
+/// Classify a candidate grant directory through the same descriptor-based
+/// filesystem check the final rule builder applies. The descriptor is
+/// object-only, directory-only, non-following, and close-on-exec; the
+/// temporary `File` closes it before this probe returns.
+pub(crate) fn unmediatable_grant_dir_fs(
+    path: &std::path::Path,
+) -> std::io::Result<Option<&'static str>> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let fd = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    unmediatable_grant_fd(&fd)
+}
+
 fn fs_grant(
     path: &str,
     access: FsAccess,

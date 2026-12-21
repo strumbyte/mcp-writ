@@ -451,34 +451,82 @@ pub(crate) fn arg_parent_dirs(command: &[String]) -> Vec<PathBuf> {
     dirs
 }
 
+#[cfg(not(windows))]
+fn push_pre_normalized(list: &mut Vec<PathBuf>, dir: PathBuf) {
+    if !list.contains(&dir) {
+        list.push(dir);
+    }
+}
+
+/// The Linux probe for a PATH-derived candidate. `Ok(Some(_))` is positive
+/// evidence that Landlock cannot mediate the filesystem; every other
+/// result leaves the existing scan and launch-time checks in charge.
+#[cfg(target_os = "linux")]
+fn path_dir_unmediatable(dir: &Path) -> std::io::Result<Option<&'static str>> {
+    crate::warden::unmediatable_grant_dir_fs(dir)
+}
+
+/// Non-Linux platforms have no Landlock mediation probe; their PATH
+/// candidate handling is unchanged.
+#[cfg(all(not(windows), not(target_os = "linux")))]
+fn path_dir_unmediatable(dir: &Path) -> std::io::Result<Option<&'static str>> {
+    let _ = dir;
+    Ok(None)
+}
+
+/// Select PATH directories with the mediation probe injectable for tests.
+/// Normalization and deduplication happen before probing so the FD check
+/// and the registered candidate describe the same resolved directory.
+#[cfg(not(windows))]
+fn path_dir_roots_from_entries_with_probe(
+    entries: impl IntoIterator<Item = PathBuf>,
+    mut unmediatable: impl FnMut(&Path) -> std::io::Result<Option<&'static str>>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    for dir in entries {
+        if !dir.is_dir() {
+            continue;
+        }
+        let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        if !preserves_probe_deny(&dir) || covered_by_probe_base(&dir) {
+            continue;
+        }
+        push_pre_normalized(&mut candidates, dir);
+    }
+
+    let mut dirs = Vec::new();
+    for dir in candidates {
+        // This pre-filter is deliberately limited to candidates whose only
+        // authority is PATH. Required image, argument, interpreter, and
+        // policy roots are added elsewhere and must still reach the final
+        // pre-spawn refusal when they are unmediatable. A probe error is
+        // indeterminate rather than proof, so it keeps the candidate for
+        // the existing scan and launch-time checks.
+        if matches!(unmediatable(&dir), Ok(Some(_))) {
+            continue;
+        }
+        push_pre_normalized(&mut dirs, dir);
+    }
+    dirs
+}
+
 /// Directories on PATH the child may exec helpers from — server
 /// subprocess machinery resolves `git`, `sh`, and friends by PATH, so
 /// the runtime surface needs them readable (and, under sandbox-exec,
 /// mappable). Entries already beneath the probe's base grants are
 /// skipped; a root covering the probe path keeps the deny evidence
-/// and is skipped too.
+/// and is skipped too. Do not widen a PATH entry to its whole toolchain
+/// prefix here: that recursive surface cannot be made safe merely because
+/// PATH named the `bin` directory. The selected interpreter's own prefix
+/// is still derived separately from argv[0], where it can be carved
+/// explicitly; helper runtime dependencies outside the probe's base
+/// grants are not assumed safe by association with PATH.
 #[cfg(not(windows))]
 pub(in crate::legislator::tools_list) fn path_dir_roots() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
     let Some(path) = std::env::var_os("PATH") else {
-        return dirs;
+        return Vec::new();
     };
-    for dir in std::env::split_paths(&path) {
-        if !dir.is_dir() || !preserves_probe_deny(&dir) {
-            continue;
-        }
-        if covered_by_probe_base(&dir) {
-            continue;
-        }
-        push(&mut dirs, &dir);
-        // Do not widen a PATH entry to its whole toolchain prefix here:
-        // that recursive surface cannot be made safe merely because PATH
-        // named the `bin` directory. The selected interpreter's own prefix
-        // is still derived separately from argv[0], where it can be carved
-        // explicitly; helper runtime dependencies outside the probe's base
-        // grants are not assumed safe by association with PATH.
-    }
-    dirs
+    path_dir_roots_from_entries_with_probe(std::env::split_paths(&path), path_dir_unmediatable)
 }
 
 /// The runtime surface a real interpreter needs beyond the command's
@@ -512,6 +560,30 @@ fn runtime_grant_dirs_for_image_with_node_modules(
     selection: Option<&Path>,
     node_modules: &[PathBuf],
 ) -> Vec<PathBuf> {
+    #[cfg(not(windows))]
+    let path_dirs = if command.is_empty() {
+        Vec::new()
+    } else {
+        path_dir_roots()
+    };
+    #[cfg(windows)]
+    let path_dirs = Vec::new();
+    runtime_grant_dirs_for_image_with_node_modules_and_path_dirs(
+        command,
+        resolved,
+        selection,
+        node_modules,
+        &path_dirs,
+    )
+}
+
+fn runtime_grant_dirs_for_image_with_node_modules_and_path_dirs(
+    command: &[String],
+    resolved: Option<&Path>,
+    selection: Option<&Path>,
+    node_modules: &[PathBuf],
+    _path_dirs: &[PathBuf],
+) -> Vec<PathBuf> {
     if command.is_empty() {
         return Vec::new();
     }
@@ -523,8 +595,8 @@ fn runtime_grant_dirs_for_image_with_node_modules(
     // DACLs to every installation or OS directory in the parent's PATH.
     // The selected executable, interpreter, and argument trees are granted above.
     #[cfg(not(windows))]
-    for dir in path_dir_roots() {
-        push(&mut dirs, &dir);
+    for dir in _path_dirs {
+        push(&mut dirs, dir);
     }
     dirs
 }
@@ -547,6 +619,28 @@ pub(super) fn command_discovery_root_sets(
     command: &[String],
     retained_image: Option<&Path>,
     retained_selection: Option<&Path>,
+) -> CommandDiscoveryRoots {
+    #[cfg(not(windows))]
+    let path_dirs = if command.is_empty() {
+        Vec::new()
+    } else {
+        path_dir_roots()
+    };
+    #[cfg(windows)]
+    let path_dirs = Vec::new();
+    command_discovery_root_sets_with_path_dirs(
+        command,
+        retained_image,
+        retained_selection,
+        &path_dirs,
+    )
+}
+
+fn command_discovery_root_sets_with_path_dirs(
+    command: &[String],
+    retained_image: Option<&Path>,
+    retained_selection: Option<&Path>,
+    _path_dirs: &[PathBuf],
 ) -> CommandDiscoveryRoots {
     let resolved = resolved_command_image(command, retained_image, retained_selection);
     let image = resolved.as_ref().map(|(image, _)| image.as_path());
@@ -573,9 +667,13 @@ pub(super) fn command_discovery_root_sets(
     // Interpreter prefixes and node_modules roots already belong to the
     // runtime surface. Taking them only from that single computation
     // prevents two independent filesystem observations of the same tree.
-    for dir in
-        runtime_grant_dirs_for_image_with_node_modules(command, image, selection, &node_modules)
-    {
+    for dir in runtime_grant_dirs_for_image_with_node_modules_and_path_dirs(
+        command,
+        image,
+        selection,
+        &node_modules,
+        _path_dirs,
+    ) {
         push(&mut parents, &dir);
     }
     CommandDiscoveryRoots { parents, payload }
@@ -642,4 +740,222 @@ pub(in crate::legislator::tools_list) fn shared_exe_roots(
         .filter(|r| **r == exe_parent)
         .cloned()
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A scratch directory on a writable 9p/v9fs mount, if one exists.
+    /// WSL2 exposes Windows drives this way; ordinary Linux CI usually has
+    /// no positive case, so the regression test below is a no-op there.
+    #[cfg(target_os = "linux")]
+    fn unmediatable_scratch_dir() -> Option<tempfile::TempDir> {
+        std::fs::read_to_string("/proc/mounts")
+            .ok()
+            .and_then(|mounts| {
+                mounts.lines().find_map(|line| {
+                    let mut fields = line.split_whitespace();
+                    let _dev = fields.next()?;
+                    let dir = fields.next()?;
+                    let fstype = fields.next()?;
+                    if fstype != "9p" && fstype != "v9fs" {
+                        return None;
+                    }
+                    let scratch = tempfile::tempdir_in(dir.replace(r"\040", " ")).ok()?;
+                    (!covered_by_probe_base(scratch.path()) && preserves_probe_deny(scratch.path()))
+                        .then_some(scratch)
+                })
+            })
+    }
+
+    /// A PATH entry that Landlock cannot mediate must never become a
+    /// discovery scan root: the grant it is meant to produce is dead policy
+    /// even when the tree is small enough to scan.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn path_only_unmediatable_dir_is_not_a_discovery_candidate() {
+        const NAME: &str = "legislator::tools_list::grants::roots::tests::path_only_unmediatable_dir_is_not_a_discovery_candidate";
+        if crate::testutil::run_in_isolated_test_process(NAME) {
+            return;
+        }
+        let _env = crate::warden::lock_process_env();
+        let Some(scratch) = unmediatable_scratch_dir() else {
+            return;
+        };
+        std::fs::write(scratch.path().join("helper"), b"helper").unwrap();
+        std::fs::write(scratch.path().join(".env"), b"K=1").unwrap();
+        let old_path = std::env::var_os("PATH").unwrap_or_default();
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            std::env::set_var("PATH", scratch.path().as_os_str());
+        }
+        let roots = path_dir_roots();
+        let canonical = scratch
+            .path()
+            .canonicalize()
+            .unwrap_or_else(|_| scratch.path().to_path_buf());
+        assert!(
+            !roots.contains(&canonical),
+            "PATH-only unmediatable root must be filtered before scanning: {roots:?}"
+        );
+
+        // The diagnostic probe shares this derivation: the same PATH-only
+        // root must not survive as a broad runtime grant there either.
+        let command = vec!["definitely-not-a-resolvable-tool".to_string()];
+        let runtime = runtime_grant_dirs(&command);
+        assert!(
+            !runtime.contains(&canonical),
+            "the diagnostic runtime surface must share the PATH filter: {runtime:?}"
+        );
+        let probe_tmp = tempfile::tempdir().unwrap();
+        let probe = crate::legislator::self_test_warden::prepare_warden_probe_policy(
+            &crate::policy::Policy::default(),
+            probe_tmp.path(),
+            &command,
+        );
+        assert!(
+            !probe
+                .fs
+                .read_only
+                .iter()
+                .any(|grant| grant_names_dir(grant, &canonical)),
+            "the diagnostic probe must not emit the filtered PATH root: {:?}",
+            probe.fs.read_only
+        );
+
+        // The discovery policy must not turn the filtered root into any
+        // grant shape either: no recursive spelling, exact file, directory
+        // listing, or collapsed subtree may be produced from it.
+        let discovery_tmp = tempfile::tempdir().unwrap();
+        let planned =
+            super::super::discovery_policy(&command, discovery_tmp.path(), false, None, None);
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            std::env::set_var("PATH", &old_path);
+        }
+        let (policy, scopes, _) = planned.unwrap();
+        assert!(
+            !policy
+                .fs
+                .read_only
+                .iter()
+                .any(|grant| Path::new(grant).starts_with(&canonical)),
+            "no policy grant may be generated from the filtered PATH root: {:?}",
+            policy.fs.read_only
+        );
+        assert!(
+            !scopes.files.iter().any(|path| path.starts_with(&canonical))
+                && !scopes
+                    .directories
+                    .iter()
+                    .any(|path| path.starts_with(&canonical))
+                && !scopes
+                    .collapsed
+                    .iter()
+                    .any(|path| path.starts_with(&canonical)),
+            "no scanned grant evidence may be generated from the filtered PATH root: {scopes:?}"
+        );
+    }
+
+    /// Positive mediation evidence is the only result that drops a PATH
+    /// candidate. A clean result keeps it, and an indeterminate probe keeps
+    /// the existing scan/launch checks rather than silently narrowing access.
+    #[cfg(not(windows))]
+    #[test]
+    fn only_positive_probe_result_filters_a_path_candidate() {
+        let fixture = tempfile::tempdir().unwrap();
+        let blocked = fixture.path().join("blocked");
+        let clean = fixture.path().join("clean");
+        let indeterminate = fixture.path().join("indeterminate");
+        for dir in [&blocked, &clean, &indeterminate] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let blocked = blocked.canonicalize().unwrap();
+        let clean = clean.canonicalize().unwrap();
+        let indeterminate = indeterminate.canonicalize().unwrap();
+        let entries = vec![blocked.clone(), clean.clone(), indeterminate.clone()];
+        let roots = path_dir_roots_from_entries_with_probe(entries, |path| {
+            if path == blocked.as_path() {
+                Ok(Some("test-unmediatable"))
+            } else if path == indeterminate.as_path() {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "probe failed",
+                ))
+            } else {
+                Ok(None)
+            }
+        });
+        assert!(
+            !roots.contains(&blocked),
+            "positive unmediatable evidence must filter the PATH root: {roots:?}"
+        );
+        assert!(
+            roots.contains(&clean),
+            "a mediatable PATH root must remain: {roots:?}"
+        );
+        assert!(
+            roots.contains(&indeterminate),
+            "an indeterminate probe must leave the candidate to existing checks: {roots:?}"
+        );
+        assert_eq!(roots.len(), 2);
+    }
+
+    /// Aliases are judged by their resolved target. Duplicate spellings of
+    /// that target are normalized before probing, so the FD probe and the
+    /// registered root both see the same object exactly once.
+    #[cfg(unix)]
+    #[test]
+    fn path_candidate_probe_uses_the_normalized_target_once() {
+        let fixture = tempfile::tempdir().unwrap();
+        let real = fixture.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let alias = fixture.path().join("alias");
+        if !crate::testutil::symlink_fixture_available(std::os::unix::fs::symlink(&real, &alias)) {
+            return;
+        }
+        let real = real.canonicalize().unwrap();
+        let mut probed = Vec::new();
+        let roots = path_dir_roots_from_entries_with_probe(vec![alias, real.clone()], |path| {
+            probed.push(path.to_path_buf());
+            Ok(None)
+        });
+        assert_eq!(probed, vec![real.clone()]);
+        assert_eq!(roots, vec![real]);
+    }
+
+    /// The filter removes only the PATH-derived copy. When the same object
+    /// is also the selected image's parent — a required launch input — that
+    /// mandatory root remains in the command-derived scan surface.
+    #[cfg(not(windows))]
+    #[test]
+    fn mandatory_image_parent_survives_when_the_same_path_candidate_is_filtered() {
+        let fixture = tempfile::tempdir().unwrap();
+        let bin = fixture.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let image = bin.join("probe-image");
+        std::fs::write(&image, b"image").unwrap();
+        let image = image.canonicalize().unwrap();
+        let bin = bin.canonicalize().unwrap();
+        let path_roots = path_dir_roots_from_entries_with_probe(vec![bin.clone()], |_| {
+            Ok(Some("test-unmediatable"))
+        });
+        assert!(
+            path_roots.is_empty(),
+            "the test fixture requires the PATH-derived copy to be filtered: {path_roots:?}"
+        );
+        let command = vec![image.to_string_lossy().into_owned()];
+        let roots = command_discovery_root_sets_with_path_dirs(
+            &command,
+            Some(&image),
+            Some(&image),
+            &path_roots,
+        );
+        assert!(
+            roots.parents.contains(&bin),
+            "the mandatory executable parent must survive PATH filtering: {:?}",
+            roots.parents
+        );
+    }
 }
