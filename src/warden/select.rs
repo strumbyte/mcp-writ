@@ -56,6 +56,7 @@ use crate::execution::{
 };
 use crate::policy::{EgressDest, EgressProto, EgressRule, OutboundPolicy, Policy};
 
+use super::landlock_impl::unmediatable_grant_fs;
 use super::namespaced::{self, ProbeReport};
 
 /// Host facts a selection decision reads — gathered once per
@@ -574,7 +575,34 @@ fn decide(request: LinuxMechanismRequest, input: &SelectionInput<'_>) -> LinuxSe
                         &input.workload_masked
                     )
                 );
-                violations.extend(native_violations);
+                // Both route scans extend the same shared dead-grant
+                // findings (the unmediatable-fs scan is route-independent),
+                // so a grant that kills both routes would report twice —
+                // keep the first spelling only.
+                for violation in native_violations {
+                    if !violations.contains(&violation) {
+                        violations.push(violation);
+                    }
+                }
+                // A cause both builds share — a grant on a filesystem
+                // Landlock cannot mediate is the common one — fails both
+                // builds to the identical error. Exact-string dedup cannot
+                // see it through the differing route prefixes, so the twin
+                // lines would repeat one long body verbatim. Collapse them
+                // into a single both-routes line; errors that differ are
+                // unrelated evidence and stay as they are.
+                if let (Some(ns_err), Some(native_err)) =
+                    (&input.namespaced_build_err, &input.native_build_err)
+                    && ns_err == native_err
+                    && let Some(pos) = violations
+                        .iter()
+                        .position(|s| *s == namespaced_build_err_line(ns_err))
+                {
+                    violations[pos] =
+                        format!("namespaced and native sandbox rule builds failed: {ns_err}");
+                    let native_line = native_build_err_line(native_err);
+                    violations.retain(|s| *s != native_line);
+                }
                 (None, reason, violations)
             }
         }
@@ -885,7 +913,8 @@ fn namespaced_policy_violations(input: &SelectionInput<'_>) -> Vec<String> {
         .map(String::as_str)
         .collect();
     for path in policy_paths {
-        if let Some(why) = masked_fs_root(path, tmp_masked) {
+        let resolved_base = resolved_grant_base(policy, path);
+        if let Some(why) = masked_grant_root(path, tmp_masked, resolved_base.as_deref()) {
             v.push(format!(
                 "fs allow '{path}' is rooted under a masked tree — {why}, so \
                  the grant can never resolve"
@@ -910,7 +939,8 @@ fn namespaced_policy_violations(input: &SelectionInput<'_>) -> Vec<String> {
             .map(String::as_str)
             .collect();
         for path in paths {
-            if let Some(why) = masked_fs_root(path, tmp_masked) {
+            let resolved_base = resolved_grant_base(policy, path);
+            if let Some(why) = masked_grant_root(path, tmp_masked, resolved_base.as_deref()) {
                 v.push(format!(
                     "tool '{}' fs allow '{path}' is rooted under a masked \
                      tree — {why}, so the grant can never resolve",
@@ -960,9 +990,22 @@ fn namespaced_policy_violations(input: &SelectionInput<'_>) -> Vec<String> {
         }
     }
     if let Some(e) = &input.namespaced_build_err {
-        v.push(format!("namespaced sandbox rule build failed: {e}"));
+        v.push(namespaced_build_err_line(e));
     }
     v
+}
+
+/// The violation line a route's sandbox build error reports as. The
+/// `auto` merge regenerates these exact strings to recognize when both
+/// routes failed to the identical error — keep the construction here so
+/// the two sites can never drift apart.
+fn namespaced_build_err_line(err: &str) -> String {
+    format!("namespaced sandbox rule build failed: {err}")
+}
+
+/// See `namespaced_build_err_line`.
+fn native_build_err_line(err: &str) -> String {
+    format!("native sandbox rule build failed: {err}")
 }
 
 /// `true` when init's resolv.conf redirect will cover `/tmp` with a
@@ -984,22 +1027,83 @@ fn tmp_mask_planned() -> bool {
         .unwrap_or(false)
 }
 
-/// `Some("/run" | "/var/run" | "/tmp")` when the fs allow `spelling`
-/// is rooted under a tree init masks with a private tmpfs — the grant
-/// would name a host path the workload can never reach, i.e. silently
-/// dead policy.
+/// The resolved literal base the launch is accountable to for
+/// `spelling`: the approved snapshot when the policy carries grant
+/// bindings, otherwise the fresh resolution an unbound rule build
+/// performs. `None` when no single base object can be resolved.
+fn resolved_grant_base(policy: &Policy, spelling: &str) -> Option<std::path::PathBuf> {
+    if let Some(bound) = policy
+        .grant_bindings
+        .as_deref()
+        .and_then(|bindings| bindings.get(spelling))
+    {
+        return Some(bound.resolved.clone());
+    }
+    crate::fsoverlap::resolve_grant_spelling(spelling)
+}
+
+/// `Some(why)` when the fs allow `spelling` is rooted under a tree
+/// init replaces inside the mount namespace, so the grant would name a
+/// host object the workload can never reach — silently dead policy.
+/// `/run` and `/tmp` are lookup-path covers and stay lexical in
+/// [`masked_fs_root`]. `/proc` is instead a replacement of the objects
+/// themselves, so it is judged on the approved resolved base: a spelling
+/// such as `/proc/self/root` can escape the fresh procfs, while an
+/// outside spelling whose approved object resolves into the host procfs
+/// remains dead.
+fn masked_grant_root(
+    spelling: &str,
+    tmp_masked: bool,
+    resolved_base: Option<&Path>,
+) -> Option<&'static str> {
+    if let Some(why) = masked_fs_root(spelling, tmp_masked) {
+        return Some(why);
+    }
+    if resolved_base.is_some_and(|base| base.starts_with("/proc")) {
+        return Some(
+            "init mounts a fresh private procfs over /proc — the approved \
+             object lives in the host mount it replaces",
+        );
+    }
+    None
+}
+
+/// `Some(why)` when the fs allow `spelling` is lexically rooted under a
+/// tree init covers with a private tmpfs — `/run` always, `/tmp` when
+/// the resolv.conf redirect needs its bind-mount source there.
 ///
-/// Rooted-under is glob-aware: `/run/**` and a literal-stem glob like
-/// `/r*` (which can still expand to `/run`) both match, while a wide
-/// ancestor spelling such as `/**` or `/*` is left alone — the hidden
-/// subtree is an intentional IPC carve-out, not a per-rule surprise
-/// (it is listed in the route's `limitations` instead).
+/// Rooted-under follows the Auditor's base-path grammar (the one
+/// `landlock_base_path` applies): only whole-component terminal
+/// wildcards reduce — `/run/**` and `/run/*` name the covered tree
+/// itself — while an intra-component star is a literal filename
+/// character, so `/run*/data` names a directory spelled `run*` and
+/// is nobody's covered root. A spelling with an interior whole-component
+/// wildcard (`/*/data`) identifies no single base object and is left
+/// alone, as is a wide ancestor spelling such as `/**` or `/*` — the
+/// hidden subtree is an intentional IPC carve-out, not a per-rule
+/// surprise (it is listed in the route's `limitations` instead). The
+/// walk is lexical over the spelling (joined to the launcher cwd when
+/// relative): a symlink or mount crossing that steps *into* a covered
+/// tree stays invisible to it — those grants still fail closed at
+/// init's commitment check, just without the early diagnosis.
 fn masked_fs_root(spelling: &str, tmp_masked: bool) -> Option<&'static str> {
+    // A relative spelling resolves against the launcher's cwd at
+    // capture — judge the tree it actually lands in, so an app-local
+    // `run/` directory is not condemned by name alone and a cwd
+    // genuinely rooted under a masked tree is not missed.
+    let joined = if spelling.starts_with('/') {
+        spelling.to_string()
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => format!("{}/{spelling}", cwd.display()),
+            Err(_) => return None,
+        }
+    };
     // Normalize `.`/`..`/`//` so a spelling cannot duck under or
     // escape a masked root by naming (`/run/../x` resolves outside
     // and is reachable — correctly not flagged).
     let mut segs: Vec<&str> = Vec::new();
-    for seg in spelling.split('/') {
+    for seg in joined.split('/') {
         match seg {
             "" | "." => {}
             ".." => {
@@ -1007,6 +1111,17 @@ fn masked_fs_root(spelling: &str, tmp_masked: bool) -> Option<&'static str> {
             }
             s => segs.push(s),
         }
+    }
+    // Reduce whole-component terminal wildcards exactly as
+    // `landlock_base_path` does — `/run/**` and `/run/*` both name
+    // the covered tree itself. Interior wildcard components need no
+    // special case: one never equals a literal root component, so a
+    // spelling whose root-prefix position is a wildcard (`/*/x`) is
+    // simply not judged rooted under anything, while a wildcard
+    // *below* the matched root (`/run/*/x`) still names only objects
+    // inside the masked tree.
+    while matches!(segs.last(), Some(&"*" | &"**")) {
+        segs.pop();
     }
     // `/var/run` is a `/run` symlink on modern distros — masked iff
     // the host link actually resolves there (checked per selection:
@@ -1040,21 +1155,9 @@ fn masked_fs_root(spelling: &str, tmp_masked: bool) -> Option<&'static str> {
         if segs.len() < root.len() {
             continue;
         }
-        let mut rooted = true;
-        for (seg, want) in segs.iter().zip(root.iter()) {
-            if seg == want {
-                continue;
-            }
-            // A glob component whose literal stem is a prefix of the
-            // root component can still expand to it (`/r*` → `/run`).
-            let stem: &str = seg.split(['*', '?', '[']).next().unwrap_or("");
-            if seg.contains(['*', '?', '[']) && !stem.is_empty() && want.starts_with(stem) {
-                continue;
-            }
-            rooted = false;
-            break;
-        }
-        if rooted {
+        // Literal components only at this point — the comparison is
+        // exact spelling equality, no stem interpretation.
+        if segs.iter().zip(root.iter()).all(|(seg, want)| seg == want) {
             return Some(why);
         }
     }
@@ -1153,42 +1256,6 @@ fn masked_namespace_root_under(path: &Path, tmp_masked: bool) -> Option<MaskedRo
         }
     }
     root_of(&dir)
-}
-
-/// `Some(<fs name>)` when `spelling`'s grant base sits on a filesystem
-/// Landlock cannot mediate. Landlock's path-beneath walk compares the
-/// kernel inode objects along the file's dentry chain against the
-/// rule's object — on filesystems that mint a fresh inode object per
-/// lookup the comparison can never succeed: the ruleset reports
-/// `FullyEnforced` while every access under the granted tree is
-/// denied. The launch must refuse — shipping the grant would be dead
-/// policy, not a weaker sandbox.
-///
-/// The table is limited to filesystems observed to fail this way.
-/// WSL2 exposes Windows drives through a 9p protocol mount (`drvfs`,
-/// `statfs` f_type `V9FS_MAGIC`); stable-inode filesystems (tmpfs,
-/// ext*, overlayfs, NFS) mediate correctly and are not listed.
-fn unmediatable_grant_fs(spelling: &str) -> Option<&'static str> {
-    // The grant builder opens the glob base — the same reduction the
-    // fs-overlap resolver applies — so that is what gets probed.
-    let base = crate::fsoverlap::glob_base(spelling)?;
-    let c = std::ffi::CString::new(base).ok()?;
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
-    // A failed probe is indeterminate, not clean — but an unreadable
-    // or nonexistent base already fails the build-time PathFd open,
-    // so no verdict is needed here.
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 {
-        return None;
-    }
-    // V9FS_MAGIC — the literal infers to `f_type`'s `__fsword_t`
-    // spelling (`c_long` on glibc, `c_ulong` on musl, i32 on 32-bit),
-    // so no arch-dependent conversion is needed.
-    match st.f_type {
-        0x0102_1997 => Some("9p/v9fs — e.g. a WSL drvfs mount"),
-        _ => None,
-    }
 }
 
 /// Violations for declared fs grants rooted on a filesystem Landlock
@@ -1397,7 +1464,7 @@ fn native_policy_violations(input: &SelectionInput<'_>) -> Vec<String> {
     v.extend(unmediatable_fs_violations(policy, input.landlock_abi));
 
     if let Some(e) = &input.native_build_err {
-        v.push(format!("native sandbox rule build failed: {e}"));
+        v.push(native_build_err_line(e));
     }
     v
 }

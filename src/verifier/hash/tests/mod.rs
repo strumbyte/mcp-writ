@@ -313,6 +313,158 @@ fn test_fd_exec_plan_snapshot_binds_verified_bytes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
+fn write_executable(path: &std::path::Path, body: &[u8]) {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::write(path, body).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+fn assert_shebang_exec_refused(err: VerifyError) {
+    match err {
+        VerifyError::UnboundWorkload { reason, .. } => {
+            assert!(reason.contains("#!"), "{reason}");
+            assert!(reason.contains("interpreter"), "{reason}");
+        }
+        other => panic!("expected UnboundWorkload for a shebang executable, got {other:?}"),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_fd_exec_plan_rejects_shebang_executable_bytes() {
+    for body in [
+        &b"#!/usr/bin/env helper\nprint(1)\n"[..],
+        &b"#!/tmp/attacker-interpreter\nprint(1)\n"[..],
+    ] {
+        let dir = make_test_dir("pin_shebang_exec");
+        let exe = dir.join("server");
+        write_executable(&exe, body);
+
+        let pin = SpawnPin::for_test(open_pinned(&exe).unwrap());
+        let argv = vec![exe.to_string_lossy().into_owned()];
+        let err = match pin.fd_exec_plan(&argv, &exe) {
+            Err(err) => err,
+            Ok(_) => panic!("a shebang executable snapshot must refuse"),
+        };
+        assert_shebang_exec_refused(err);
+
+        drop(pin);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_stale_native_route_rejects_shebang_replacement_at_snapshot() {
+    let dir = make_test_dir("pin_shebang_toctou");
+    let exe = dir.join("server");
+    write_executable(&exe, b"native decoy");
+    let resolution = crate::workload::resolve_launch(&exe.to_string_lossy(), true).unwrap();
+    assert!(crate::workload::same_file(&resolution.exe, &exe));
+
+    std::fs::rename(&exe, dir.join("decoy")).unwrap();
+    write_executable(&exe, b"#!/usr/bin/env helper\nprint(1)\n");
+    let entries = vec![HashEntry {
+        server_name: "s".to_string(),
+        hash_type: HashType::Binary,
+        hash_value: hash_file(&exe).unwrap(),
+        target: exe.to_string_lossy().into_owned(),
+        approved: None,
+    }];
+    let argv = resolution.into_argv(&[exe.to_string_lossy().into_owned()]);
+    let logger = AuditLogger::to_tracing();
+    let mut verified = VerifiedWorkload::new();
+    verified
+        .verify_server_hashes("s", &entries, &logger)
+        .unwrap();
+    bind_launched_workload(
+        &argv,
+        &resolution.exe,
+        &entries,
+        &logger,
+        Some(&mut verified),
+    )
+    .unwrap();
+    let pin = reverify_immediately_before_spawn(
+        &argv,
+        &resolution.exe,
+        &entries,
+        &logger,
+        Some(&mut verified),
+    )
+    .unwrap();
+
+    let err = match pin.fd_exec_plan(&argv, &resolution.exe) {
+        Err(err) => err,
+        Ok(_) => panic!("the stale native route must not snapshot-exec a shebang"),
+    };
+    assert_shebang_exec_refused(err);
+
+    drop(pin);
+    let _ = logger.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_shebang_interpreter_entrypoint_policy_still_plans_exec() {
+    const NAME: &str =
+        "verifier::hash::tests::test_shebang_interpreter_entrypoint_policy_still_plans_exec";
+    if crate::testutil::run_in_isolated_test_process_with_env(
+        NAME,
+        &[(
+            "MCP_WRIT_ALLOW_REPLACEABLE_PATHS",
+            std::ffi::OsStr::new("1"),
+        )],
+    ) {
+        return;
+    }
+    let dir = make_test_dir("pin_shebang_correct");
+    let interpreter = dir.join("python3");
+    let script = dir.join("server.py");
+    write_executable(&interpreter, b"interpreter bytes");
+    write_executable(
+        &script,
+        format!("#!{}\nprint(1)\n", interpreter.display()).as_bytes(),
+    );
+
+    let resolution = crate::workload::resolve_launch(&script.to_string_lossy(), true).unwrap();
+    assert!(crate::workload::same_file(&resolution.exe, &interpreter));
+    let entries = binary_and_entrypoint_entries(&interpreter, &script);
+    let argv = resolution.into_argv(&[script.to_string_lossy().into_owned()]);
+    let logger = AuditLogger::to_tracing();
+    let mut verified = VerifiedWorkload::new();
+    verified
+        .verify_server_hashes("s", &entries, &logger)
+        .unwrap();
+    bind_launched_workload(
+        &argv,
+        &resolution.exe,
+        &entries,
+        &logger,
+        Some(&mut verified),
+    )
+    .unwrap();
+    let pin = reverify_immediately_before_spawn(
+        &argv,
+        &resolution.exe,
+        &entries,
+        &logger,
+        Some(&mut verified),
+    )
+    .unwrap();
+    let plan = pin.fd_exec_plan(&argv, &resolution.exe).unwrap();
+    assert_eq!(plan.entrypoint_exec_mode(), Some("path"));
+
+    drop(plan);
+    drop(pin);
+    let _ = logger.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A payload-bound entrypoint launches by its *real path* — never an
 /// fd or staged spelling — because the interpreter opens, realpaths,
 /// and resolves imports relative to that name. The exe still gets the

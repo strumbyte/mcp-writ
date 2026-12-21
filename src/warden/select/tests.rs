@@ -693,6 +693,125 @@ fn fs_allow_under_masked_run_is_a_violation() {
 }
 
 #[test]
+fn fs_allow_under_replaced_proc_is_a_violation() {
+    // `/proc` is not tmpfs-masked but *replaced*: init mounts a fresh
+    // procfs whose objects can never be the approved ones, so the
+    // grant is dead exactly like a masked-tree spelling — and the
+    // screen must say so at selection instead of letting init's
+    // commitment check surface it as an opaque refusal.
+    let mut p = Policy::default();
+    p.fs.read_only = vec!["/proc".to_string()];
+    let pr = probe(true);
+    let sel = decide(
+        LinuxMechanismRequest::Namespaced,
+        &input(&p, &pr, upstream(), 8),
+    );
+    assert_eq!(sel.selected, None);
+    assert!(
+        sel.violations
+            .iter()
+            .any(|s| s.contains("/proc") && s.contains("procfs")),
+        "expected a replaced-procfs violation, got {:?}",
+        sel.violations
+    );
+    // `auto` treats the route as unsatisfiable and falls back to
+    // native, which can express the grant.
+    let sel = decide(LinuxMechanismRequest::Auto, &input(&p, &pr, upstream(), 8));
+    assert_eq!(sel.selected, Some(LinuxNativeMechanism::Native));
+    // The same policy is expressible on the explicit native route.
+    let sel = decide(
+        LinuxMechanismRequest::Native,
+        &input(&p, &pr, upstream(), 8),
+    );
+    assert_eq!(sel.selected, Some(LinuxNativeMechanism::Native));
+}
+
+#[test]
+fn fs_allow_spelled_through_proc_but_resolved_outside_is_not_a_violation() {
+    // `/proc/self/root` is spelled inside procfs but its approved
+    // object is the filesystem root outside it. The fresh procfs does
+    // not replace that object, so the grant remains expressible on the
+    // namespaced route.
+    let mut p = Policy::default();
+    p.fs.read_only = vec!["/proc/self/root".to_string()];
+    p.grant_bindings = crate::policy::grant_binding::GrantBindings::capture(&p).unwrap();
+    let pr = probe(true);
+    let sel = decide(
+        LinuxMechanismRequest::Namespaced,
+        &input(&p, &pr, upstream(), 8),
+    );
+    assert_eq!(
+        sel.selected,
+        Some(LinuxNativeMechanism::Namespaced),
+        "a /proc spelling whose approved object resolves outside /proc must not be refused: {} — {:?}",
+        sel.reason,
+        sel.violations
+    );
+}
+
+#[test]
+fn proc_screen_uses_the_approved_resolved_base() {
+    // Move the link after approval in both directions. Selection must
+    // still judge the object the approval bound; the later verify /
+    // commitment gates own the drift refusal.
+    let scratch = tempfile::tempdir_in("/var/tmp").expect("create a non-masked fixture");
+    let outside = scratch.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    let link = scratch.path().join("grant-link");
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    let spelling = link.to_str().unwrap().to_owned();
+    let mut p = Policy::default();
+    p.fs.read_only = vec![spelling.clone()];
+
+    p.grant_bindings = crate::policy::grant_binding::GrantBindings::capture(&p).unwrap();
+    let approved = p.grant_bindings.as_ref().unwrap();
+    assert!(
+        !approved
+            .get(&spelling)
+            .unwrap()
+            .resolved
+            .starts_with("/proc")
+    );
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("/proc", &link).unwrap();
+    let pr = probe(true);
+    let sel = decide(
+        LinuxMechanismRequest::Namespaced,
+        &input(&p, &pr, upstream(), 8),
+    );
+    assert_eq!(
+        sel.selected,
+        Some(LinuxNativeMechanism::Namespaced),
+        "the approved outside-proc object must not be condemned by the link's later target: {} — {:?}",
+        sel.reason,
+        sel.violations
+    );
+
+    p.grant_bindings = crate::policy::grant_binding::GrantBindings::capture(&p).unwrap();
+    let approved = p.grant_bindings.as_ref().unwrap();
+    assert!(
+        approved
+            .get(&spelling)
+            .unwrap()
+            .resolved
+            .starts_with("/proc")
+    );
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    let sel = decide(
+        LinuxMechanismRequest::Namespaced,
+        &input(&p, &pr, upstream(), 8),
+    );
+    assert!(
+        sel.violations
+            .iter()
+            .any(|s| s.contains(&spelling) && s.contains("procfs")),
+        "the approved inside-proc object must stay dead even when the link later points out: {:?}",
+        sel.violations
+    );
+}
+
+#[test]
 fn tool_fs_allow_under_masked_run_is_a_violation() {
     // Per-tool fs paths are screened the same way as policy-level
     // ones. (`/var/run` spellings are host-dependent — they flag
@@ -768,6 +887,176 @@ fn global_fs_listed_in_both_ro_and_rw_reports_once() {
     );
 }
 
+/// A scratch directory on a writable 9p/v9fs mount, if one exists.
+/// WSL2 exposes Windows drives this way; ordinary Linux CI usually has
+/// no positive case, so the test below is a no-op there.
+fn unmediatable_scratch_dir() -> Option<tempfile::TempDir> {
+    std::fs::read_to_string("/proc/mounts")
+        .ok()
+        .and_then(|mounts| {
+            mounts.lines().find_map(|line| {
+                let mut fields = line.split_whitespace();
+                let _dev = fields.next()?;
+                let dir = fields.next()?;
+                let fstype = fields.next()?;
+                if fstype != "9p" && fstype != "v9fs" {
+                    return None;
+                }
+                tempfile::tempdir_in(dir.replace(r"\040", " ")).ok()
+            })
+        })
+}
+
+/// The unmediatable-fs scan is shared verbatim by both route scans —
+/// the same string lands in `namespaced_violations` and
+/// `native_violations`. When `auto` refuses because *both* routes are
+/// out, the merged report must carry the shared finding once, not twice.
+#[test]
+fn auto_refusal_reports_a_shared_dead_grant_once() {
+    let Some(scratch) = unmediatable_scratch_dir() else {
+        return;
+    };
+    let dir = scratch
+        .path()
+        .canonicalize()
+        .unwrap_or_else(|_| scratch.path().to_path_buf());
+    let mut p = Policy::default();
+    p.fs.read_only = vec![dir.to_str().unwrap().to_owned()];
+    let pr = probe(true);
+    let sel = decide(LinuxMechanismRequest::Auto, &input(&p, &pr, upstream(), 8));
+    assert_eq!(
+        sel.selected, None,
+        "a grant neither route can mediate must refuse auto: {}",
+        sel.reason
+    );
+    let hits = sel
+        .violations
+        .iter()
+        .filter(|s| s.contains("cannot mediate"))
+        .count();
+    assert_eq!(
+        hits, 1,
+        "the shared finding must report once, got: {:?}",
+        sel.violations
+    );
+}
+
+/// Both builds failing to the *identical* error is one piece of
+/// evidence — the route prefixes differ, so exact-string dedup alone
+/// would report the same long body twice. The merged report must carry
+/// it once, as a both-routes line.
+#[test]
+fn auto_refusal_collapses_identical_build_errors() {
+    let p = Policy::default();
+    let pr = probe(true);
+    let mut inp = input(&p, &pr, upstream(), 8);
+    inp.namespaced_build_err = Some("a shared build failure".to_string());
+    inp.native_build_err = Some("a shared build failure".to_string());
+    let sel = decide(LinuxMechanismRequest::Auto, &inp);
+    assert_eq!(sel.selected, None);
+    assert_eq!(
+        sel.violations,
+        vec!["namespaced and native sandbox rule builds failed: a shared build failure"],
+    );
+}
+
+/// Build errors that differ are unrelated evidence — each route's line
+/// must survive the merge verbatim.
+#[test]
+fn auto_refusal_preserves_differing_build_errors() {
+    let p = Policy::default();
+    let pr = probe(true);
+    let mut inp = input(&p, &pr, upstream(), 8);
+    inp.namespaced_build_err = Some("namespaced-specific failure".to_string());
+    inp.native_build_err = Some("native-specific failure".to_string());
+    let sel = decide(LinuxMechanismRequest::Auto, &inp);
+    assert_eq!(sel.selected, None);
+    assert!(
+        sel.violations
+            .iter()
+            .any(|s| s == "namespaced sandbox rule build failed: namespaced-specific failure"),
+        "the namespaced build error must survive: {:?}",
+        sel.violations
+    );
+    assert!(
+        sel.violations
+            .iter()
+            .any(|s| s == "native sandbox rule build failed: native-specific failure"),
+        "the native build error must survive: {:?}",
+        sel.violations
+    );
+}
+
+/// End-to-end on a real 9p grant: both route builds genuinely fail to
+/// the same unmediatable-fs error, so the merged auto refusal carries
+/// the scan finding once *and* the build failure once — not the scan
+/// finding once plus the build failure twice.
+#[test]
+fn auto_refusal_reports_shared_build_error_once_for_existing_9p_grant() {
+    let Some(scratch) = unmediatable_scratch_dir() else {
+        return;
+    };
+    let dir = scratch
+        .path()
+        .canonicalize()
+        .unwrap_or_else(|_| scratch.path().to_path_buf());
+    let mut p = Policy::default();
+    p.fs.read_only = vec![dir.to_str().unwrap().to_owned()];
+    // Capture the errors both route builds actually produce for this
+    // grant. If either build unexpectedly succeeds here (a host whose
+    // 9p mount mediates after all), there is no shared failure to
+    // dedupe and the test has nothing to say.
+    let Some(native_err) = super::super::linux_spawn::prepare_linux_child_sandbox(&p).err() else {
+        return;
+    };
+    let Some(ns_err) = super::super::linux_spawn::prepare_linux_child_sandbox_namespaced(&p).err()
+    else {
+        return;
+    };
+    let pr = probe(true);
+    let mut inp = input(&p, &pr, upstream(), 8);
+    inp.native_build_err = Some(native_err.to_string());
+    inp.namespaced_build_err = Some(ns_err.to_string());
+    let sel = decide(LinuxMechanismRequest::Auto, &inp);
+    assert_eq!(
+        sel.selected, None,
+        "a grant neither route can mediate must refuse auto: {}",
+        sel.reason
+    );
+    let build_lines = sel
+        .violations
+        .iter()
+        .filter(|s| s.contains("sandbox rule build"))
+        .count();
+    // Diagnosable with --nocapture: whether this host's two builds
+    // failed to the identical error decides which shape the merged
+    // report must take below.
+    eprintln!(
+        "9p grant build errors identical: {}",
+        native_err.to_string() == ns_err.to_string()
+    );
+    if native_err.to_string() == ns_err.to_string() {
+        assert_eq!(
+            build_lines, 1,
+            "the shared build failure must report once across both routes, got: {:?}",
+            sel.violations
+        );
+        assert!(
+            sel.violations
+                .iter()
+                .any(|s| s.starts_with("namespaced and native sandbox rule builds failed:")),
+            "identical build errors must collapse to the both-routes line: {:?}",
+            sel.violations
+        );
+    } else {
+        assert_eq!(
+            build_lines, 2,
+            "differing build errors are unrelated evidence and must both survive: {:?}",
+            sel.violations
+        );
+    }
+}
+
 #[test]
 fn masked_fs_root_matches_only_rooted_spellings() {
     assert!(masked_fs_root("/run/x", false).is_some());
@@ -777,8 +1066,19 @@ fn masked_fs_root_matches_only_rooted_spellings() {
     assert!(masked_fs_root("/run/../etc/x", false).is_none());
     assert!(masked_fs_root("/etc/run/x", false).is_none());
     assert!(masked_fs_root("/runtime/x", false).is_none());
-    // A literal-stem glob can still expand to the masked root.
-    assert!(masked_fs_root("/r*/x", false).is_some());
+    // The base-path grammar treats an intra-component star as a
+    // literal filename character: `/r*` is a directory spelled `r*`,
+    // never the masked `/run`.
+    assert!(masked_fs_root("/r*/x", false).is_none());
+    // Whole-component terminal wildcards reduce to the base tree.
+    assert!(masked_fs_root("/run/*", false).is_some());
+    assert!(masked_fs_root("/run/*/*", false).is_some());
+    // A wildcard in the root-prefix position cannot be judged
+    // lexically — left to init's commitment backstop, like the wide
+    // ancestors — but one *below* the matched root still names only
+    // objects inside the masked tree.
+    assert!(masked_fs_root("/*/x", false).is_none());
+    assert!(masked_fs_root("/run/*/x", false).is_some());
     // Wide ancestors are the documented carve-out, not per-rule
     // dead policy.
     assert!(masked_fs_root("/*", false).is_none());
@@ -787,6 +1087,28 @@ fn masked_fs_root_matches_only_rooted_spellings() {
     // /tmp only flags while the bind-mount path is planned.
     assert!(masked_fs_root("/tmp/x", false).is_none());
     assert!(masked_fs_root("/tmp/x", true).is_some());
+    // A relative spelling is judged where the launcher's cwd lands
+    // it — the test harness cwd is never inside `/run`, so an
+    // app-local `run/` directory is not condemned by name alone.
+    assert!(masked_fs_root("run/x", false).is_none());
+}
+
+#[test]
+fn masked_grant_root_judges_proc_by_resolved_base() {
+    let rooted = |spelling: &str, base: &str| {
+        masked_grant_root(spelling, false, Some(std::path::Path::new(base)))
+    };
+    // An approved object inside the host procfs is dead however the
+    // grant was spelled — including an outside alias that resolves in.
+    assert!(rooted("/proc", "/proc").is_some());
+    assert!(rooted("/proc/sys/**", "/proc/sys").is_some());
+    assert!(rooted("/hostproc", "/proc").is_some());
+    // A `/proc` spelling whose approved object escapes procfs is not
+    // condemned by its lexical prefix.
+    assert!(rooted("/proc/self/root", "/").is_none());
+    assert!(rooted("/proc/self/root/etc", "/etc").is_none());
+    assert!(rooted("/proc/../etc/x", "/etc/x").is_none());
+    assert!(rooted("/procfs/x", "/procfs/x").is_none());
 }
 
 // --- PR-05: masked-workload screen ----------------------------------

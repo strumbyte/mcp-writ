@@ -756,6 +756,22 @@ async fn unix_native_launch_refuses_replaceable_entrypoint() {
         draft.contains("entrypoint-hash \"sha256:"),
         "draft must pin the script: {draft}"
     );
+    // The launch must die before spawn, so the Python runtime's `/proc`
+    // baseline grant is outside this test's object. Keep it when the host
+    // can authenticate its object lifetime — Linux 6.8+ supplies a unique
+    // mount ID for the procfs root — but strip only that grant on older
+    // kernels whose procfs exposes neither a birth time nor generation
+    // evidence. Removing a grant never widens the sandbox.
+    let proc_grant_can_be_approved = {
+        let mut probe = mcp_writ::policy::Policy::default();
+        probe.fs.read_only.push("/proc".into());
+        mcp_writ::policy::authority::effective_hash_for_approval(&probe).is_ok()
+    };
+    let draft = if proc_grant_can_be_approved {
+        draft
+    } else {
+        draft.replacen("        allow \"/proc\" mode=\"read\"\n", "", 1)
+    };
     let policy_path = write_policy(dir.path(), &draft);
 
     let mut cmd = Command::new(mcp_writ());

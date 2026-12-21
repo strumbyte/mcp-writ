@@ -513,6 +513,10 @@ async fn sandbox_policy_stage_failure_is_distinct_from_spawn() {
     let policy = dir.path().join("policy.kdl");
     std::fs::write(&policy, kdl).expect("write policy");
     let audit_log = common::next_audit_log_path();
+    // This leg exercises sandbox-stage diagnostics, not policy-source
+    // provenance. Pin the user-owned fixture through the production
+    // operator-approval mechanism so the run reaches the policy stage.
+    let approval = common::fixture_approval_digest(&policy, None);
 
     let output = Command::new(env!("CARGO_BIN_EXE_mcp-writ"))
         .args([
@@ -527,6 +531,10 @@ async fn sandbox_policy_stage_failure_is_distinct_from_spawn() {
             exe.to_str().expect("exe path utf-8"),
         ])
         .env_remove("MCP_WRIT_SKIP_SANDBOX")
+        .env(
+            mcp_writ::policy::authority::POLICY_APPROVAL_SHA256_ENV,
+            approval,
+        )
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

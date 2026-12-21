@@ -114,6 +114,271 @@ fn cwd_is_bound_exactly_when_a_relative_grant_exists() {
     );
 }
 
+/// Environment probe for the procfs boot-evidence prerequisites,
+/// implemented independently of the production generation path: statx
+/// the pinned `/proc` root and the `boot_id` object beneath it through
+/// the fixed UAPI layout and compare the mount identities. The gate
+/// below must decide from the environment — never from the outcome it
+/// gates — so a regression in the generation path is a test failure,
+/// not a silent skip.
+///
+/// Returns `Some(root_mount)` when the root exposes a unique mount ID
+/// at all, and the boolean is whether the boot object lives in that
+/// same mount.
+#[cfg(target_os = "linux")]
+fn probe_proc_boot_evidence() -> Option<(u64, bool)> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    const STATX_INO_PROBE: libc::c_uint = 0x0000_0100;
+    const STATX_MNT_ID_UNIQUE_PROBE: libc::c_uint = 0x0000_4000;
+    // Fixed `struct statx` UAPI field offsets — the same layout the
+    // production assertions pin.
+    const STX_MASK_OFF: usize = 0x00;
+    const STX_INO_OFF: usize = 0x20;
+    const STX_MNT_ID_OFF: usize = 0x90;
+
+    fn statx_fields(fd: i32, mask: libc::c_uint) -> Option<(u32, u64, u64)> {
+        let mut buf = [0u8; 0x100];
+        // SAFETY: `buf` is a writable 0x100-byte statx buffer, the empty
+        // path is statically valid, and AT_EMPTY_PATH queries the fd.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_statx,
+                fd,
+                c"".as_ptr(),
+                libc::AT_EMPTY_PATH,
+                mask,
+                buf.as_mut_ptr(),
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        let stx_mask = u32::from_ne_bytes(buf[STX_MASK_OFF..STX_MASK_OFF + 4].try_into().ok()?);
+        let ino = u64::from_ne_bytes(buf[STX_INO_OFF..STX_INO_OFF + 8].try_into().ok()?);
+        let mnt = u64::from_ne_bytes(buf[STX_MNT_ID_OFF..STX_MNT_ID_OFF + 8].try_into().ok()?);
+        Some((stx_mask, ino, mnt))
+    }
+
+    let proc = File::open("/proc").ok()?;
+    let mask = STATX_INO_PROBE | STATX_MNT_ID_UNIQUE_PROBE;
+    let (root_mask, root_ino, root_mount) = statx_fields(proc.as_raw_fd(), mask)?;
+    if root_mask & mask != mask || root_ino != 1 {
+        return None;
+    }
+    // SAFETY: the root fd stays alive for the call, the path is a static
+    // NUL-terminated string, and openat does not consume the dirfd.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let raw = unsafe {
+        libc::openat(
+            proc.as_raw_fd(),
+            c"sys/kernel/random/boot_id".as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        )
+    };
+    if raw < 0 {
+        return Some((root_mount, false));
+    }
+    // SAFETY: `raw` is the freshly returned descriptor, owned exactly once.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let boot = unsafe { OwnedFd::from_raw_fd(raw) };
+    let same_mount = statx_fields(boot.as_raw_fd(), STATX_MNT_ID_UNIQUE_PROBE)
+        .map(|(m, _, id)| {
+            m & STATX_MNT_ID_UNIQUE_PROBE == STATX_MNT_ID_UNIQUE_PROBE && id == root_mount
+        })
+        .unwrap_or(false);
+    Some((root_mount, same_mount))
+}
+
+/// `/proc` has no replaceable root object inside one mount, but many
+/// kernels expose neither a birth time nor an export handle for it. On
+/// kernels with unique mount IDs that mount identity is enough lifetime
+/// evidence for the approval digest. Success is required exactly when
+/// the host can supply the evidence — a unique mount ID on the root
+/// plus a boot object living in that same mount; hosts that genuinely
+/// cannot (older kernels, containers masking `boot_id` with a read-only
+/// bind) skip, but a regression anywhere else fails the test.
+#[cfg(target_os = "linux")]
+#[test]
+fn proc_root_generation_uses_unique_mount_id_when_btime_is_absent() {
+    let Some((_, same_mount)) = probe_proc_boot_evidence() else {
+        crate::testutil::skip_unless_required("procfs root exposes no unique mount ID");
+        return;
+    };
+    if !same_mount {
+        crate::testutil::skip_unless_required(
+            "boot_id does not live in the procfs root mount (container-masked host)",
+        );
+        return;
+    }
+    let proc = File::open("/proc").unwrap();
+    generation::read(&proc).expect("procfs root generation with available boot evidence");
+
+    let mut policy = Policy::default();
+    policy.fs.read_only.push("/proc".into());
+    let snapshot = GrantBindings::capture(&policy)
+        .expect("capture a procfs root grant")
+        .expect("a filesystem grant produces bindings");
+    snapshot.verify().expect("verify the procfs root pin");
+    snapshot
+        .approval_digest("document")
+        .expect("procfs root approval digest with available boot evidence");
+}
+
+/// Re-executed mount-scenario probe exit codes: 0 = the forged evidence
+/// was refused, 2 = this host cannot stage the scenario at all.
+#[cfg(target_os = "linux")]
+const BOOTID_BIND_INNER_ENV: &str = "MCP_WRIT_TEST_BOOTID_BIND_INNER";
+#[cfg(target_os = "linux")]
+const BOOTID_BIND_RC_UNSUPPORTED: i32 = 2;
+
+/// A UUID-shaped file bind-mounted over `sys/kernel/random/boot_id` is
+/// not kernel boot evidence: the walk crosses into the bind's own mount
+/// object, whose unique mount ID cannot equal the pinned root's. The
+/// scenario needs mount privileges, so it runs in a re-executed copy of
+/// this test binary inside a private user+pid+mount namespace — never
+/// in the host test process.
+#[cfg(target_os = "linux")]
+#[test]
+fn bind_mounted_boot_id_is_not_boot_evidence() {
+    if std::env::var_os(BOOTID_BIND_INNER_ENV).is_some() {
+        std::process::exit(bind_mounted_boot_id_inner());
+    }
+    let flags = ["--map-root-user", "--pid", "--fork", "--mount-proc"];
+    let probe = std::process::Command::new("unshare")
+        .env("LC_ALL", "C")
+        .args(flags)
+        .arg("true")
+        .output();
+    let probe = match probe {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            crate::testutil::skip_unless_required("unshare utility unavailable");
+            return;
+        }
+        other => other.expect("run user namespace prerequisite"),
+    };
+    if !probe.status.success() {
+        crate::testutil::skip_unless_required(&format!(
+            "private user namespace unavailable: {}",
+            String::from_utf8_lossy(&probe.stderr)
+        ));
+        return;
+    }
+    let output = std::process::Command::new("unshare")
+        .args(flags)
+        .arg(crate::testutil::current_test_exe())
+        .args([
+            "--exact",
+            "policy::grant_binding::tests::bind_mounted_boot_id_is_not_boot_evidence",
+            "--test-threads=1",
+        ])
+        .env(BOOTID_BIND_INNER_ENV, "1")
+        .output()
+        .expect("spawn inner mount-scenario probe");
+    match output.status.code() {
+        Some(0) => {}
+        Some(c) if c == BOOTID_BIND_RC_UNSUPPORTED => {
+            crate::testutil::skip_unless_required(
+                "host cannot stage the boot_id bind-mount scenario",
+            );
+        }
+        other => panic!(
+            "inner probe exited {other:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    }
+}
+
+/// Inner leg of [`bind_mounted_boot_id_is_not_boot_evidence`] — runs
+/// only inside the re-executed, namespaced binary.
+#[cfg(target_os = "linux")]
+fn bind_mounted_boot_id_inner() -> i32 {
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(proc) = File::open("/proc") else {
+        return BOOTID_BIND_RC_UNSUPPORTED;
+    };
+    // Control: the fresh namespace procfs must yield generation evidence
+    // at all — older kernels and restricted hosts cannot stage the test.
+    if generation::read(&proc).is_err() {
+        return BOOTID_BIND_RC_UNSUPPORTED;
+    }
+    let Ok(scratch) = tempfile::tempdir() else {
+        return BOOTID_BIND_RC_UNSUPPORTED;
+    };
+    let target = std::ffi::CString::new("/proc/sys/kernel/random/boot_id").unwrap();
+    let bind_over_boot_id = |source: &Path| -> bool {
+        let Ok(src) = std::ffi::CString::new(source.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: both paths are NUL-terminated CStrings that outlive the
+        // call; a bind mount takes null fstype and null data.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let rc = unsafe {
+            libc::mount(
+                src.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                libc::MS_BIND,
+                std::ptr::null(),
+            )
+        };
+        rc == 0
+    };
+    let unbind = || {
+        // SAFETY: the target is a NUL-terminated static string;
+        // MNT_DETACH detaches the bind even while the pinned fd is open.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        (unsafe { libc::umount2(target.as_ptr(), libc::MNT_DETACH) }) == 0
+    };
+
+    // Leg 1: a UUID-shaped regular file bind-mounted over boot_id is
+    // not kernel boot evidence — the walk crosses into the bind's own
+    // mount object, whose unique mount ID cannot equal the root's.
+    let fake = scratch.path().join("boot-id");
+    if fs::write(&fake, b"00000000-0000-0000-0000-000000000000\n").is_err() {
+        return BOOTID_BIND_RC_UNSUPPORTED;
+    }
+    if !bind_over_boot_id(&fake) {
+        return BOOTID_BIND_RC_UNSUPPORTED;
+    }
+    let regular_refused = generation::read(&proc).is_err();
+    if !unbind() {
+        return BOOTID_BIND_RC_UNSUPPORTED;
+    }
+    if !regular_refused {
+        return 1;
+    }
+    // The bind is gone — the genuine kernel object must be evidence
+    // again before the next leg can mean anything.
+    if generation::read(&proc).is_err() {
+        return 1;
+    }
+
+    // Leg 2: a FIFO bind-mounted over boot_id must be *rejected*, not
+    // block the probe inside openat — without O_NONBLOCK an
+    // empty-writer FIFO open for read never returns.
+    let fifo = scratch.path().join("boot-id-fifo");
+    let Ok(fifo_c) = std::ffi::CString::new(fifo.as_os_str().as_bytes()) else {
+        return BOOTID_BIND_RC_UNSUPPORTED;
+    };
+    // SAFETY: the path is a NUL-terminated CString that outlives the
+    // call.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    if (unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }) != 0 {
+        return BOOTID_BIND_RC_UNSUPPORTED;
+    }
+    if !bind_over_boot_id(&fifo) {
+        return BOOTID_BIND_RC_UNSUPPORTED;
+    }
+    let fifo_refused = generation::read(&proc).is_err();
+    if !unbind() {
+        return BOOTID_BIND_RC_UNSUPPORTED;
+    }
+    if fifo_refused { 0 } else { 1 }
+}
+
 #[test]
 fn missing_grant_rejects_a_new_intermediate_redirect() {
     let root = tempfile::tempdir().unwrap();
