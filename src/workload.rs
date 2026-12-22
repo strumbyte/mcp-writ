@@ -1544,14 +1544,8 @@ pub(crate) fn delegating_launcher(argv0: &str) -> Option<(DelegatingLauncher, St
 /// The content of `path`'s shebang line without the `#!` prefix
 /// (`#!/usr/bin/env python3` → `/usr/bin/env python3`), when present.
 pub(crate) fn shebang_line(path: &Path) -> Option<String> {
-    let mut buf = [0u8; 256];
-    let n = std::fs::File::open(path)
-        .and_then(|mut f| {
-            use std::io::Read;
-            f.read(&mut buf)
-        })
-        .ok()?;
-    shebang_line_from_bytes(&buf[..n])
+    let bytes = crate::fspriv::read_prefix_follow_links(path, 256).ok()??;
+    shebang_line_from_bytes(&bytes)
 }
 
 /// Probe `path`'s raw prefix and report its `#!` line the way
@@ -1562,14 +1556,10 @@ pub(crate) fn shebang_line(path: &Path) -> Option<String> {
 /// applies — `true` when the kernel itself will exec from the line.
 #[cfg(unix)]
 pub(crate) fn shebang_probe(path: &Path, strict_cr: bool) -> Result<Option<String>, String> {
-    let mut buf = [0u8; 256];
-    let n = std::fs::File::open(path)
-        .and_then(|mut f| {
-            use std::io::Read;
-            f.read(&mut buf)
-        })
-        .map_err(|e| format!("'{}' cannot be probed: {e}", path.display()))?;
-    shebang_from_head(&buf[..n], path, strict_cr)
+    let bytes = crate::fspriv::read_prefix_follow_links(path, 256)
+        .map_err(|e| format!("'{}' cannot be probed: {e}", path.display()))?
+        .ok_or_else(|| format!("'{}' cannot be probed: not a regular file", path.display()))?;
+    shebang_from_head(&bytes, path, strict_cr)
 }
 
 /// The `#!`-prefix-aware line check shared by [`shebang_probe`] and

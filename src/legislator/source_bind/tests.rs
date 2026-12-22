@@ -412,6 +412,85 @@ fn shebang_interpreter_parses_command_token() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
+fn return_promptly<T>(f: impl FnOnce() -> T + Send + 'static) -> T
+where
+    T: Send + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(5))
+        .expect("special-file probe did not return promptly")
+}
+
+#[cfg(unix)]
+fn make_fifo(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // Safety: `path` is a live NUL-terminated path buffer for the
+    // duration of the call; mkfifo only reads it.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let rc = unsafe { libc::mkfifo(path.as_ptr(), 0o600) };
+    assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+}
+
+#[cfg(unix)]
+#[test]
+fn extensionless_special_files_do_not_block_discovery_or_hashing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fifo = dir.path().join("entrypoint");
+    make_fifo(&fifo);
+    let linked = dir.path().join("linked-entrypoint");
+    std::os::unix::fs::symlink(&fifo, &linked).expect("symlink");
+
+    for target in [fifo, linked, PathBuf::from("/dev/null")] {
+        let display = target.to_string_lossy().into_owned();
+        let inspect_path = target.clone();
+        let kind = return_promptly(move || discover_from_path(&inspect_path).kind);
+        assert_eq!(kind, PayloadKind::Native, "{display}");
+
+        let argv = vec![display.clone()];
+        let argv_for_discovery = argv.clone();
+        let kind = return_promptly(move || discover_from_argv(&argv_for_discovery).kind);
+        assert_eq!(kind, PayloadKind::Native, "{display}");
+
+        let argv_for_hashes = argv.clone();
+        let hashes = return_promptly(move || {
+            let discovery = discover_from_argv(&argv_for_hashes);
+            workload_hashes(&argv_for_hashes, &discovery, None)
+        });
+        assert!(hashes.binary.is_none(), "{display}");
+        assert!(
+            hashes
+                .unbound_reasons
+                .iter()
+                .any(|reason| reason.contains("cannot resolve")),
+            "{display}: {:?}",
+            hashes.unbound_reasons
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn extensionless_shebang_script_through_symlink_is_source_payload() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let real = dir.path().join("real-entrypoint");
+    std::fs::write(&real, "#!/usr/bin/env python3\nprint(1)\n").unwrap();
+    let link = dir.path().join("linked-entrypoint");
+    std::os::unix::fs::symlink(&real, &link).expect("symlink");
+
+    match discover_from_path(&link).kind {
+        PayloadKind::Source { interpreter, path } => {
+            assert_eq!(interpreter, InterpreterKind::Python);
+            assert_eq!(path, link);
+        }
+        other => panic!("expected Source for linked shebang script, got {other:?}"),
+    }
+}
+
 #[test]
 fn shebang_line_uses_only_the_first_line() {
     let dir = std::env::temp_dir().join(format!(
