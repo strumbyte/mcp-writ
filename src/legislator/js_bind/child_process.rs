@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use super::lex::*;
 
@@ -593,6 +594,18 @@ pub(crate) struct CpScan {
     pub unresolved: bool,
 }
 
+const MAX_CP_SCAN_WORK_BYTES: u64 = 64 * 1024 * 1024;
+
+fn spend_cp_scan_work(work_left: &mut u64, bytes: usize) -> bool {
+    let bytes = bytes as u64;
+    if *work_left < bytes {
+        *work_left = 0;
+        return false;
+    }
+    *work_left -= bytes;
+    true
+}
+
 /// True when `body` calls `child_process` exec/spawn/fork (not RegExp.exec / pool.spawn).
 ///
 /// Computed member keys (`child_process[name](…)`) are not "no exec"
@@ -612,65 +625,108 @@ pub fn body_has_child_process_exec(body: &str, file_source: &str) -> bool {
 /// table — `child_process_bindings(file_source)` computed once, then
 /// reused for every function body scanned in that file.
 pub(crate) fn js_scan_cp_usage(body: &str, bindings: &ChildProcessBindings) -> CpScan {
-    let mut scan = JsScan::new();
+    struct ScanWork {
+        start: usize,
+        end: usize,
+        bindings: Rc<ChildProcessBindings>,
+    }
+
     let mut out = CpScan::default();
-    while scan.i < body.len() && !(out.exec && out.unresolved) {
-        if skip_js_atom(&mut scan, body) {
-            continue;
-        }
-        match reflect_or_proto_cp_usage(body, scan.i, bindings) {
-            CpMember::Exec => out.exec = true,
-            CpMember::Unresolved => out.unresolved = true,
-            CpMember::No => {}
-        }
-        if out.exec && out.unresolved {
+    let mut work_left = MAX_CP_SCAN_WORK_BYTES;
+    let mut truncated = false;
+    let mut pending = vec![ScanWork {
+        start: 0,
+        end: body.len(),
+        bindings: Rc::new(bindings.clone()),
+    }];
+    while let Some(work) = pending.pop() {
+        if (out.exec && out.unresolved) || truncated {
             break;
         }
-        match promisify_cp_invoked(body, scan.i, bindings) {
-            CpMember::Exec => out.exec = true,
-            CpMember::Unresolved => out.unresolved = true,
-            CpMember::No => {}
+        let scan_len = work.end.saturating_sub(work.start);
+        if !spend_cp_scan_work(&mut work_left, scan_len) {
+            out.unresolved = true;
+            break;
         }
-        if let Some(after_mod) = cp_module_expr_at(body, scan.i) {
-            let after = skip_closing_parens(body, skip_ws_and_comments(body, after_mod));
-            match member_cp_usage(body, after, true) {
+        let Some(text) = body.get(work.start..work.end) else {
+            continue;
+        };
+        let bindings = work.bindings;
+        let mut scan = JsScan::new();
+        while scan.i < text.len() && !(out.exec && out.unresolved) {
+            if skip_js_atom(&mut scan, text) {
+                continue;
+            }
+            match reflect_or_proto_cp_usage(text, scan.i, &bindings) {
                 CpMember::Exec => out.exec = true,
                 CpMember::Unresolved => out.unresolved = true,
                 CpMember::No => {}
             }
-            let cb = then_callback_cp_usage(body, after, bindings);
-            out.exec |= cb.exec;
-            out.unresolved |= cb.unresolved;
-            scan.i = after_mod;
-            continue;
-        }
-        if let Some((ident, after_ident)) = take_ident(body, scan.i) {
-            let after = skip_ws_and_comments(body, after_ident);
-            // A name can sit in several sets — `import execFile from
-            // "child_process"` is both a module alias and a bare
-            // callable — so member lookup first, bare-call lookup when
-            // the member access proves nothing.
-            let mut member = if bindings.module_aliases.contains(&ident) {
-                member_cp_usage(body, after, true)
-            } else {
-                CpMember::No
-            };
-            if member == CpMember::No && !preceded_by_dot(body, scan.i) {
-                if bindings.dynamic_fns.contains(&ident) && dynamic_fn_used(body, after) {
-                    member = CpMember::Unresolved;
-                } else if bindings.imported_fns.contains(&ident) && is_invoked(body, after) {
-                    member = CpMember::Exec;
+            if out.exec && out.unresolved {
+                break;
+            }
+            match promisify_cp_invoked(text, scan.i, &bindings) {
+                CpMember::Exec => out.exec = true,
+                CpMember::Unresolved => out.unresolved = true,
+                CpMember::No => {}
+            }
+            if let Some(after_mod) = cp_module_expr_at(text, scan.i) {
+                let after = skip_closing_parens(text, skip_ws_and_comments(text, after_mod));
+                match member_cp_usage(text, after, true) {
+                    CpMember::Exec => out.exec = true,
+                    CpMember::Unresolved => out.unresolved = true,
+                    CpMember::No => {}
                 }
+                if let Some(cb) = then_callback_body(text, after) {
+                    let cb_len = cb.body_end.saturating_sub(cb.body_start);
+                    if !spend_cp_scan_work(&mut work_left, cb_len.saturating_mul(2)) {
+                        out.unresolved = true;
+                        truncated = true;
+                        break;
+                    }
+                    let Some(extra) = then_callback_bindings(text, &cb, &bindings) else {
+                        scan.i = after_mod;
+                        continue;
+                    };
+                    pending.push(ScanWork {
+                        start: work.start + cb.body_start,
+                        end: work.start + cb.body_end,
+                        bindings: Rc::new(extra),
+                    });
+                    scan.i = cb.after;
+                } else {
+                    scan.i = after_mod;
+                }
+                continue;
             }
-            match member {
-                CpMember::Exec => out.exec = true,
-                CpMember::Unresolved => out.unresolved = true,
-                CpMember::No => {}
+            if let Some((ident, after_ident)) = take_ident(text, scan.i) {
+                let after = skip_ws_and_comments(text, after_ident);
+                // A name can sit in several sets — `import execFile from
+                // "child_process"` is both a module alias and a bare
+                // callable — so member lookup first, bare-call lookup when
+                // the member access proves nothing.
+                let mut member = if bindings.module_aliases.contains(&ident) {
+                    member_cp_usage(text, after, true)
+                } else {
+                    CpMember::No
+                };
+                if member == CpMember::No && !preceded_by_dot(text, scan.i) {
+                    if bindings.dynamic_fns.contains(&ident) && dynamic_fn_used(text, after) {
+                        member = CpMember::Unresolved;
+                    } else if bindings.imported_fns.contains(&ident) && is_invoked(text, after) {
+                        member = CpMember::Exec;
+                    }
+                }
+                match member {
+                    CpMember::Exec => out.exec = true,
+                    CpMember::Unresolved => out.unresolved = true,
+                    CpMember::No => {}
+                }
+                scan.i = after_ident;
+                continue;
             }
-            scan.i = after_ident;
-            continue;
+            scan.bump(text);
         }
-        scan.bump(body);
     }
     out
 }
@@ -706,76 +762,57 @@ fn next_is_computed_member(source: &str, at: usize) -> bool {
 /// or `[name]`/`?.[k]`, which cannot be proven either way.
 fn member_cp_usage(source: &str, at: usize, require_call: bool) -> CpMember {
     let bytes = source.as_bytes();
-    let mut i = skip_ws_and_comments(source, at);
-    if bytes.get(i) == Some(&b'?') && bytes.get(i + 1) == Some(&b'.') {
-        i = skip_ws_and_comments(source, i + 2);
-    } else if bytes.get(i) == Some(&b'.') {
-        i = skip_ws_and_comments(source, i + 1);
-    } else if bytes.get(i) != Some(&b'[') {
-        return CpMember::No;
-    }
-    if bytes.get(i) == Some(&b'[') {
-        return bracket_cp_usage(source, i, require_call);
-    }
-    let Some((method, after_method)) = take_ident(source, i) else {
-        return CpMember::No;
-    };
-    let after_method = skip_ws_and_comments(source, after_method);
-    if is_cp_namespace_hop(&method) {
-        return member_cp_usage(source, after_method, require_call);
-    }
-    if !is_cp_method(&method) {
-        return CpMember::No;
-    }
-    // `is_invoked`'s adapter walk resolves `["call"]`-style literal
-    // spellings — what remains under `[`/`?.[` is a computed property
-    // of the method object (`call`/`apply`/`bind` cannot be ruled
-    // out), which is unprovable rather than clean.
-    if is_invoked(source, after_method) {
-        return CpMember::Exec;
-    }
-    if next_is_computed_member(source, after_method) {
-        return CpMember::Unresolved;
-    }
-    if require_call {
-        CpMember::No
-    } else {
-        CpMember::Exec
-    }
-}
-
-fn bracket_cp_usage(source: &str, at_bracket: usize, require_call: bool) -> CpMember {
-    let bytes = source.as_bytes();
-    if bytes.get(at_bracket) != Some(&b'[') {
-        return CpMember::No;
-    }
-    let i = skip_ws_and_comments(source, at_bracket + 1);
-    let Some((name, after_name)) = take_string(source, i) else {
-        // `cp[name]` — a computed key on a cp receiver; the member it
-        // picks is unprovable.
-        return CpMember::Unresolved;
-    };
-    let i = skip_ws_and_comments(source, after_name);
-    if bytes.get(i) != Some(&b']') {
-        return CpMember::Unresolved;
-    }
-    let after = skip_ws_and_comments(source, i + 1);
-    if is_cp_namespace_hop(&name) {
-        return member_cp_usage(source, after, require_call);
-    }
-    if !is_cp_method(&name) {
-        return CpMember::No;
-    }
-    if is_invoked(source, after) {
-        return CpMember::Exec;
-    }
-    if next_is_computed_member(source, after) {
-        return CpMember::Unresolved;
-    }
-    if require_call {
-        CpMember::No
-    } else {
-        CpMember::Exec
+    let mut at = at;
+    loop {
+        let mut i = skip_ws_and_comments(source, at);
+        if bytes.get(i) == Some(&b'?') && bytes.get(i + 1) == Some(&b'.') {
+            i = skip_ws_and_comments(source, i + 2);
+        } else if bytes.get(i) == Some(&b'.') {
+            i = skip_ws_and_comments(source, i + 1);
+        } else if bytes.get(i) != Some(&b'[') {
+            return CpMember::No;
+        }
+        let (method, after_method) = if bytes.get(i) == Some(&b'[') {
+            let inner = skip_ws_and_comments(source, i + 1);
+            let Some((name, after_name)) = take_string(source, inner) else {
+                // `cp[name]` — a computed key on a cp receiver; the member it
+                // picks is unprovable.
+                return CpMember::Unresolved;
+            };
+            let end = skip_ws_and_comments(source, after_name);
+            if bytes.get(end) != Some(&b']') {
+                return CpMember::Unresolved;
+            }
+            (name, end + 1)
+        } else {
+            let Some(member) = take_ident(source, i) else {
+                return CpMember::No;
+            };
+            member
+        };
+        let after_method = skip_ws_and_comments(source, after_method);
+        if is_cp_namespace_hop(&method) {
+            at = after_method;
+            continue;
+        }
+        if !is_cp_method(&method) {
+            return CpMember::No;
+        }
+        // `is_invoked`'s adapter walk resolves `["call"]`-style literal
+        // spellings — what remains under `[`/`?.[` is a computed property
+        // of the method object (`call`/`apply`/`bind` cannot be ruled
+        // out), which is unprovable rather than clean.
+        if is_invoked(source, after_method) {
+            return CpMember::Exec;
+        }
+        if next_is_computed_member(source, after_method) {
+            return CpMember::Unresolved;
+        }
+        return if require_call {
+            CpMember::No
+        } else {
+            CpMember::Exec
+        };
     }
 }
 
@@ -876,38 +913,37 @@ fn args_ref_cp_usage(args: &str, bindings: &ChildProcessBindings) -> CpMember {
     out
 }
 
-fn then_callback_cp_usage(
-    body: &str,
-    after_import: usize,
-    bindings: &ChildProcessBindings,
-) -> CpScan {
-    let Some(after_then) = skip_member_named(body, after_import, "then") else {
-        return CpScan::default();
-    };
+fn then_callback_body(body: &str, after_import: usize) -> Option<ThenCallbackBody> {
+    let after_then = skip_member_named(body, after_import, "then")?;
     let i = skip_ws_and_comments(body, after_then);
     if body.as_bytes().get(i) != Some(&b'(') {
-        return CpScan::default();
+        return None;
     }
     let i = skip_ws_and_comments(body, i + 1);
-    let Some((param, cb)) = take_callback_param_and_body(body, i) else {
-        return CpScan::default();
-    };
+    take_callback_param_and_body(body, i)
+}
+
+fn then_callback_bindings(
+    body: &str,
+    cb: &ThenCallbackBody,
+    bindings: &ChildProcessBindings,
+) -> Option<ChildProcessBindings> {
     let mut extra = bindings.clone();
-    match param {
+    match &cb.param {
         ThenFirstParam::ModuleAlias(alias) => {
-            extra.module_aliases.insert(alias);
+            extra.module_aliases.insert(alias.clone());
         }
         ThenFirstParam::Destructure(names) => {
-            absorb_cp_imports(&names, &mut extra.module_aliases, &mut extra.imported_fns);
+            absorb_cp_imports(names, &mut extra.module_aliases, &mut extra.imported_fns);
         }
     }
     collect_assign_bindings(
-        &cb,
+        body.get(cb.body_start..cb.body_end)?,
         &mut extra.module_aliases,
         &mut extra.imported_fns,
         &mut extra.dynamic_fns,
     );
-    js_scan_cp_usage(&cb, &extra)
+    Some(extra)
 }
 
 /// `const run = m.default.promises.execFile` inside a `.then` callback.
@@ -940,7 +976,14 @@ enum ThenFirstParam {
     Destructure(Vec<ImportedName>),
 }
 
-fn take_callback_param_and_body(source: &str, mut i: usize) -> Option<(ThenFirstParam, String)> {
+struct ThenCallbackBody {
+    param: ThenFirstParam,
+    body_start: usize,
+    body_end: usize,
+    after: usize,
+}
+
+fn take_callback_param_and_body(source: &str, mut i: usize) -> Option<ThenCallbackBody> {
     i = skip_ws_and_comments(source, i);
     if let Some((kw, next)) = take_ident(source, i)
         && kw == "async"
@@ -973,24 +1016,32 @@ fn take_callback_param_and_body(source: &str, mut i: usize) -> Option<(ThenFirst
     } else {
         return None;
     }
-    let body = if is_fn {
+    let (body_start, body_end, after) = if is_fn {
         if bytes.get(i) != Some(&b'{') {
             return None;
         }
-        extract_brace_block(source, i).0
+        let span = brace_block_span(source, i)?;
+        (span.body_start, span.body_end, span.end)
     } else {
         if !slice_at(source, i).starts_with("=>") {
             return None;
         }
         i = skip_ws_and_comments(source, i + 2);
         if bytes.get(i) == Some(&b'{') {
-            extract_brace_block(source, i).0
+            let span = brace_block_span(source, i)?;
+            (span.body_start, span.body_end, span.end)
         } else {
             let end = scan_js_expression_until(source, i);
-            source.get(i..end)?.to_string()
+            source.get(i..end)?;
+            (i, end, end)
         }
     };
-    Some((param, body))
+    Some(ThenCallbackBody {
+        param,
+        body_start,
+        body_end,
+        after,
+    })
 }
 
 fn first_then_param(inner: &str) -> Option<ThenFirstParam> {

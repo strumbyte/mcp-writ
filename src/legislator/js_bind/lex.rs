@@ -199,25 +199,28 @@ pub(super) fn is_call_open(source: &str, i: usize) -> bool {
 /// Also treats comma-unwrap grouping as transparent so
 /// `(0, child_process.exec)(` / `(0, importedFn)(` count as invokes.
 pub(super) fn is_invoked(source: &str, at: usize) -> bool {
-    let i = skip_closing_parens(source, skip_ws_and_comments(source, at));
-    if is_call_open(source, i) {
-        return true;
-    }
-    let Some((adapter, after_adapter)) = take_fn_adapter(source, i) else {
-        return false;
-    };
-    let after = skip_ws_and_comments(source, after_adapter);
-    if source.as_bytes().get(after) != Some(&b'(') {
-        return false;
-    }
-    let Some(close) = find_matching(source, after, '(', ')') else {
-        return false;
-    };
-    let next = skip_ws_and_comments(source, close + 1);
-    match adapter.as_str() {
-        "call" | "apply" => true,
-        "bind" => is_invoked(source, next),
-        _ => false,
+    let mut at = at;
+    loop {
+        let i = skip_closing_parens(source, skip_ws_and_comments(source, at));
+        if is_call_open(source, i) {
+            return true;
+        }
+        let Some((adapter, after_adapter)) = take_fn_adapter(source, i) else {
+            return false;
+        };
+        let after = skip_ws_and_comments(source, after_adapter);
+        if source.as_bytes().get(after) != Some(&b'(') {
+            return false;
+        }
+        let Some(close) = find_matching(source, after, '(', ')') else {
+            return false;
+        };
+        let next = skip_ws_and_comments(source, close + 1);
+        match adapter.as_str() {
+            "call" | "apply" => return true,
+            "bind" => at = next,
+            _ => return false,
+        }
     }
 }
 
@@ -533,11 +536,28 @@ fn skip_interpolation_expr(src: &str, start: usize, nest: usize) -> usize {
     i
 }
 
-pub(super) fn extract_brace_block(src: &str, start: usize) -> (String, usize) {
+#[derive(Debug, Clone, Copy)]
+pub(super) struct BraceBlockSpan {
+    pub(super) body_start: usize,
+    pub(super) body_end: usize,
+    pub(super) end: usize,
+}
+
+pub(super) fn brace_block_span(src: &str, start: usize) -> Option<BraceBlockSpan> {
     let bytes = src.as_bytes();
     if start >= bytes.len() || bytes[start] != b'{' {
-        return (String::new(), start);
+        return None;
     }
+    let (end, closed) = scan_brace_block(src, start);
+    Some(BraceBlockSpan {
+        body_start: start + 1,
+        body_end: if closed { end - 1 } else { end },
+        end,
+    })
+}
+
+fn scan_brace_block(src: &str, start: usize) -> (usize, bool) {
+    let bytes = src.as_bytes();
     let mut depth = 0i32;
     let mut i = start;
     while i < bytes.len() {
@@ -555,12 +575,19 @@ pub(super) fn extract_brace_block(src: &str, start: usize) -> (String, usize) {
         } else if c == b'}' {
             depth -= 1;
             if depth == 0 {
-                return (src[start + 1..i].to_string(), i + 1);
+                return (i + 1, true);
             }
         }
         i += 1;
     }
-    (src[start + 1..].to_string(), src.len())
+    (src.len(), false)
+}
+
+pub(super) fn extract_brace_block(src: &str, start: usize) -> (String, usize) {
+    let Some(span) = brace_block_span(src, start) else {
+        return (String::new(), start);
+    };
+    (src[span.body_start..span.body_end].to_string(), span.end)
 }
 
 pub(super) fn is_ident_start(c: char) -> bool {
