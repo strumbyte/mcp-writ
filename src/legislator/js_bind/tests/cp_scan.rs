@@ -164,6 +164,74 @@ fn dynamic_binding_then_call_is_unresolved() {
 }
 
 #[test]
+fn import_then_parameter_initializers_prove_exec() {
+    for src in [
+        r#"import("child_process").then((m, run = m.exec("id")) => 1);"#,
+        r#"import("child_process").then(function (m, run = m.execFile("id", [])) { return 1; });"#,
+        r#"import("child_process").then(({ exec }, run = exec("id")) => 1);"#,
+        r#"import("child_process").then((m, { run = m.exec("id") } = {}) => 1);"#,
+        r#"import("child_process").then((m, [run = m.exec("id")] = []) => 1);"#,
+    ] {
+        let u = cp_usage(src);
+        assert!(u.exec, "{src} must prove exec");
+        assert!(!u.unresolved, "{src} must not be unresolved");
+    }
+}
+
+#[test]
+fn import_then_parameter_type_annotation_is_not_scanned_as_executable() {
+    let src =
+        r#"import("child_process").then(({ exec }, run: { exec(command: string): void }) => 1);"#;
+    let u = cp_usage(src);
+    assert!(!u.exec, "{src} must not prove exec");
+    assert!(!u.unresolved, "{src} must not be unresolved");
+}
+
+#[test]
+fn import_then_parameter_initializer_scan_is_budgeted() {
+    use super::super::child_process::js_scan_cp_usage_with_function;
+    use crate::legislator::source_bind::FunctionFlavor;
+    use std::rc::Rc;
+
+    let initializer = r#"= m.exec("id")"#;
+    let blank = " ".repeat(initializer.len());
+    let init = format!(r#"import("child_process").then((m, x {initializer}) => 1);"#);
+    let base = format!(r#"import("child_process").then((m, x {blank}) => 1);"#);
+    assert_eq!(init.len(), base.len());
+
+    fn consumption(src: &str) -> (CpScan, u64) {
+        let bindings = Rc::new(child_process_bindings(src));
+        let budget = 64 * 1024 * 1024u64;
+        let mut work_left = budget;
+        let scan =
+            js_scan_cp_usage_with_function(src, &bindings, FunctionFlavor::NORMAL, &mut work_left);
+        (scan, budget - work_left)
+    }
+
+    let (base_scan, base_consumed) = consumption(&base);
+    let (init_scan, init_consumed) = consumption(&init);
+    assert!(!base_scan.unresolved, "baseline scan must complete");
+    assert!(init_scan.exec, "ample initializer scan must prove exec");
+    assert!(
+        !init_scan.unresolved,
+        "ample initializer scan must complete"
+    );
+    assert!(
+        init_consumed > base_consumed + 1,
+        "initializer scanning must consume shared scan work: init {init_consumed}, base {base_consumed}"
+    );
+
+    let bindings = Rc::new(child_process_bindings(&init));
+    let mut work_left = base_consumed + 1;
+    let limited =
+        js_scan_cp_usage_with_function(&init, &bindings, FunctionFlavor::NORMAL, &mut work_left);
+    assert!(
+        limited.unresolved,
+        "a budget too small for the initializer scan must fail closed"
+    );
+}
+
+#[test]
 fn literal_member_forms_still_prove_exec_not_unresolved() {
     for src in [
         r#"child_process.exec("id");"#,

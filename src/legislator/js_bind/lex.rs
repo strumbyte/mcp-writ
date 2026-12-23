@@ -799,6 +799,23 @@ pub(super) fn scan_js_expression_until_with_function(
     start: usize,
     initial_function: Option<FunctionFlavor>,
 ) -> usize {
+    scan_js_expression_until_impl(src, start, initial_function, false)
+}
+
+pub(super) fn scan_js_initializer_until_with_function(
+    src: &str,
+    start: usize,
+    initial_function: Option<FunctionFlavor>,
+) -> usize {
+    scan_js_expression_until_impl(src, start, initial_function, true)
+}
+
+fn scan_js_expression_until_impl(
+    src: &str,
+    start: usize,
+    initial_function: Option<FunctionFlavor>,
+    close_ends_expression: bool,
+) -> usize {
     let bytes = src.as_bytes();
     let mut i = start;
     let mut paren = 0i32;
@@ -814,7 +831,11 @@ pub(super) fn scan_js_expression_until_with_function(
             continue;
         }
         let c = bytes[i];
-        if paren == 0 && bracket == 0 && brace == 0 && (c == b',' || c == b')' || c == b';') {
+        let at_end = c == b','
+            || c == b')'
+            || c == b';'
+            || (close_ends_expression && matches!(c, b']' | b'}'));
+        if paren == 0 && bracket == 0 && brace == 0 && at_end {
             return i;
         }
         match c {

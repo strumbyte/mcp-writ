@@ -6,8 +6,8 @@ use crate::legislator::source_bind::FunctionFlavor;
 use super::super::lex::{
     JsScan, SlashScanContext, brace_block_span_with_function, find_matching, is_invoked,
     next_index, preceded_by_dot, scan_js_expression_until, scan_js_expression_until_with_function,
-    skip_closing_parens, skip_member_named, skip_ws_and_comments, slice_at, spend_scan_work,
-    take_fn_adapter, take_ident, take_string,
+    scan_js_initializer_until_with_function, skip_closing_parens, skip_member_named,
+    skip_ws_and_comments, slice_at, spend_scan_work, take_fn_adapter, take_ident, take_string,
 };
 use super::{
     ChildProcessBindings, CpMember, ImportedName, absorb_cp_imports, child_process_bindings,
@@ -157,9 +157,17 @@ pub(crate) fn js_scan_cp_usage_with_function(
                     pending.push(ScanWork {
                         start: work.start + cb.body_start,
                         end: work.start + cb.body_end,
-                        bindings: extra,
+                        bindings: Rc::clone(&extra),
                         function_flavor: cb.function_flavor,
                     });
+                    for (start, end) in cb.param_initializers.iter().rev() {
+                        pending.push(ScanWork {
+                            start: work.start + start,
+                            end: work.start + end,
+                            bindings: Rc::clone(&extra),
+                            function_flavor: cb.function_flavor,
+                        });
+                    }
                     slash_ctx.note_inert();
                     scan.i = cb.after;
                 } else {
@@ -522,6 +530,7 @@ enum ThenFirstParam {
 
 struct ThenCallbackBody {
     param: ThenFirstParam,
+    param_initializers: Vec<(usize, usize)>,
     body_start: usize,
     body_end: usize,
     after: usize,
@@ -575,17 +584,23 @@ fn take_callback_param_and_body(
         base_flavor
     };
     let param;
+    let param_initializers;
     if bytes.get(i) == Some(&b'(') {
         let Some(close) = find_matching(source, i, '(', ')') else {
             spend_scan_work(work_left, source.len() - i);
             return None;
         };
         spend_scan_work(work_left, close + 1 - i);
-        param = first_then_param(&source[i + 1..close])?;
+        let inner_start = i + 1;
+        let inner = &source[inner_start..close];
+        param = first_then_param(inner)?;
+        param_initializers =
+            collect_param_initializers(inner, inner_start, function_flavor, work_left)?;
         i = skip_ws_and_comments(source, close + 1);
     } else if !is_fn {
         let (a, next) = take_ident(source, i)?;
         param = ThenFirstParam::ModuleAlias(a);
+        param_initializers = Vec::new();
         i = skip_ws_and_comments(source, next);
     } else {
         return None;
@@ -622,6 +637,7 @@ fn take_callback_param_and_body(
     };
     Some(ThenCallbackBody {
         param,
+        param_initializers,
         body_start,
         body_end,
         after,
@@ -640,6 +656,49 @@ fn first_then_param(inner: &str) -> Option<ThenFirstParam> {
         return Some(ThenFirstParam::Destructure(names));
     }
     take_ident(inner, i).map(|(n, _)| ThenFirstParam::ModuleAlias(n))
+}
+
+fn collect_param_initializers(
+    inner: &str,
+    inner_start: usize,
+    function_flavor: FunctionFlavor,
+    work_left: &mut u64,
+) -> Option<Vec<(usize, usize)>> {
+    if !spend_scan_work(work_left, inner.len()) {
+        return None;
+    }
+    let mut spans = Vec::new();
+    let mut scan = JsScan::new();
+    let mut slash_ctx = SlashScanContext::default();
+    while scan.i < inner.len() {
+        if scan.skip_inert_with_context(inner, &mut slash_ctx) {
+            continue;
+        }
+        if inner.as_bytes().get(scan.i) == Some(&b'=') && is_param_initializer_equals(inner, scan.i)
+        {
+            let start = skip_ws_and_comments(inner, scan.i + 1);
+            let end = scan_js_initializer_until_with_function(inner, start, Some(function_flavor));
+            if !spend_scan_work(work_left, end.saturating_sub(start)) {
+                return None;
+            }
+            if end > start {
+                spans.push((inner_start + start, inner_start + end));
+            }
+            scan.advance_to_with_context(inner, end, &mut slash_ctx);
+            continue;
+        }
+        scan.bump_with_context(inner, &mut slash_ctx);
+    }
+    Some(spans)
+}
+
+fn is_param_initializer_equals(source: &str, i: usize) -> bool {
+    let bytes = source.as_bytes();
+    bytes.get(i + 1) != Some(&b'=')
+        && bytes.get(i + 1) != Some(&b'>')
+        && i.checked_sub(1)
+            .and_then(|prev| bytes.get(prev))
+            .is_none_or(|prev| !matches!(prev, b'=' | b'!' | b'<' | b'>'))
 }
 
 fn reflect_or_proto_cp_usage(
