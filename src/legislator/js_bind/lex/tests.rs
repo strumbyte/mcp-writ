@@ -555,3 +555,45 @@ fn ts_return_annotation_keeps_function_declarations_statement_close() {
         assert_eq!(span.body_end + 1, span.end, "{src}");
     }
 }
+
+/// TS postfix non-null assertion: `n!` after an expression atom ends
+/// the expression, so a following slash is division — the same rule as
+/// the `count++` postfix update operators.
+#[test]
+fn delimiter_scan_treats_ts_postfix_nonnull_slash_as_division() {
+    for src in [
+        "(n! / 2)",
+        "(obj.count! / 2)",
+        "(arr[0]! / 2)",
+        "((count)! / 2)",
+        "(n!! / 2)",
+    ] {
+        assert_eq!(
+            find_matching(src, 0, '(', ')'),
+            Some(src.len() - 1),
+            "{src}"
+        );
+    }
+}
+
+/// Prefix logical-not still admits a regex: `!/re/` applies `!` to
+/// the literal, in expression-expected position or after another `!`.
+#[test]
+fn delimiter_scan_treats_prefix_not_slash_as_regex() {
+    for src in [
+        r"(!/\)/.test(y))",
+        r"(x = !/\)/)",
+        r"(!!/\)/.test(y))",
+        r"(return !/\)/.test(y))",
+        r"(if (x) !/\)/.test(y))",
+        r"(while (x) !/\)/.test(y))",
+        r"(a != /\)/)",
+        r"(a !== /\)/)",
+    ] {
+        assert_eq!(
+            find_matching(src, 0, '(', ')'),
+            Some(src.len() - 1),
+            "{src}"
+        );
+    }
+}

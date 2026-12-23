@@ -193,3 +193,124 @@ fn unknown_literal_member_neither_exec_nor_unresolved() {
         assert!(!u.unresolved, "{src} must not be unresolved");
     }
 }
+
+fn nested_promisify_chain(depth: usize) -> String {
+    let mut out = String::from("const cp = require(\"child_process\");");
+    for _ in 0..depth {
+        out.push_str("util.promisify(");
+    }
+    out.push_str("cp.exec");
+    for _ in 0..depth {
+        out.push(')');
+    }
+    out.push_str("(\"id\");");
+    out
+}
+
+fn cp_bind_chain(depth: usize) -> String {
+    let mut out = String::from("const cp = require(\"child_process\");cp.exec");
+    for _ in 0..depth {
+        out.push_str(".bind(null,cp.exec)");
+    }
+    out.push_str("(\"id\");");
+    out
+}
+
+/// Nested promisify positions each start a forward scan over the whole
+/// remaining nest — quadratic work the scan-work budget must actually
+/// see. At moderate depth the scan completes and proves exec; past the
+/// budget the scan stops early and reports unresolved rather than
+/// burning quadratic time. (Uncharged, depth 3200 cost seconds of CPU
+/// in a release build from a ~50 KiB input.)
+#[test]
+fn nested_promisify_scan_is_budgeted() {
+    let u = cp_usage(&nested_promisify_chain(24));
+    assert!(u.exec, "moderate promisify nesting must prove exec");
+    assert!(
+        !u.unresolved,
+        "moderate promisify nesting must stay resolved"
+    );
+
+    let u = cp_usage_small_stack(nested_promisify_chain(3000));
+    assert!(
+        u.unresolved,
+        "hostile promisify nesting must exhaust the scan-work budget"
+    );
+}
+
+/// cp receivers nested inside bind-adapter args re-walk the chain
+/// tail once per position — the same quadratic shape through the
+/// invoke check's adapter walk.
+#[test]
+fn cp_bind_chain_scan_is_budgeted() {
+    let u = cp_usage(&cp_bind_chain(24));
+    assert!(u.exec, "moderate bind chain must prove exec");
+    assert!(!u.unresolved, "moderate bind chain must stay resolved");
+
+    let u = cp_usage_small_stack(cp_bind_chain(3000));
+    assert!(
+        u.unresolved,
+        "hostile bind chain must exhaust the scan-work budget"
+    );
+}
+
+fn unclosed_bind_chain(depth: usize) -> String {
+    let mut out = String::from("const cp = require(\"child_process\");");
+    for _ in 0..depth {
+        out.push_str("cp.exec.bind(null;");
+    }
+    out
+}
+
+/// A `.bind(` whose paren never closes makes `find_matching` walk to
+/// the end of input and fail — that walk is attacker-sized work and
+/// must charge the budget, or one failing walk per receiver position
+/// multiplies into quadratic uncharged scanning.
+#[test]
+fn unclosed_bind_adapter_walk_is_budgeted() {
+    use super::super::child_process::js_scan_cp_usage_with_function;
+    use crate::legislator::source_bind::FunctionFlavor;
+    use std::rc::Rc;
+
+    let src = unclosed_bind_chain(16);
+    let bindings = Rc::new(child_process_bindings(&src));
+    let mut work_left = 2 * src.len() as u64;
+    let u = js_scan_cp_usage_with_function(&src, &bindings, FunctionFlavor::NORMAL, &mut work_left);
+    assert!(
+        u.unresolved,
+        "unmatched adapter parens re-scan to end of input per receiver position; \
+         failing walks must charge the scan-work budget"
+    );
+}
+
+/// `cp[name]` — a computed key that is not a string literal — scans
+/// nothing forward: `take_string` fails on the first byte. Charging
+/// the remaining body as if an unterminated string had been scanned
+/// lets a handful of benign computed accesses burn the whole budget
+/// and falsely deny the tool.
+#[test]
+fn non_string_computed_key_scan_is_not_overcharged() {
+    use super::super::child_process::js_scan_cp_usage_with_function;
+    use crate::legislator::source_bind::FunctionFlavor;
+    use std::rc::Rc;
+
+    let mut src = String::from("const cp = require(\"child_process\");");
+    for _ in 0..100 {
+        src.push_str("cp[name];");
+    }
+    let bindings = Rc::new(child_process_bindings(&src));
+    let budget = 64 * 1024 * 1024u64;
+    let mut work_left = budget;
+    let u = js_scan_cp_usage_with_function(&src, &bindings, FunctionFlavor::NORMAL, &mut work_left);
+    assert!(
+        u.unresolved,
+        "computed keys are still unprovable members: {u:?}"
+    );
+    let consumed = budget - work_left;
+    assert!(
+        consumed < 4 * src.len() as u64,
+        "a non-string computed key scans nothing forward: consumed {consumed} \
+         for a {} byte body",
+        src.len()
+    );
+}

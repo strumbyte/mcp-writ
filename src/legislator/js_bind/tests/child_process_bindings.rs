@@ -596,3 +596,57 @@ fn require_inside_string_is_not_a_binding() {
     let binds = child_process_bindings(src);
     assert!(!binds.module_aliases.contains("cp"), "{binds:?}");
 }
+
+/// Nested declarators (an arrow-body const inside an arrow-body
+/// const) re-scan
+/// their enclosing RHS once per nesting level — quadratic work the
+/// whole-file scan-work budget must see. Past the budget the scan
+/// stops early and marks the table scan_incomplete: a subset of the
+/// true bindings must never read as a proven-clean file.
+fn nested_const_arrows(depth: usize) -> String {
+    let mut out = String::new();
+    for i in 0..depth {
+        out.push_str(&format!("const x{i} = () => {{\n"));
+    }
+    out.push_str("const cp = require(\"child_process\");\n");
+    for _ in 0..depth {
+        out.push_str("};\n");
+    }
+    out
+}
+
+#[test]
+fn nested_declarator_scan_is_budgeted() {
+    let binds = child_process_bindings(&nested_const_arrows(24));
+    assert!(
+        !binds.scan_incomplete,
+        "moderate nesting must scan to completion"
+    );
+    assert!(
+        binds.module_aliases.contains("cp"),
+        "the innermost require is still a binding: {binds:?}"
+    );
+
+    let binds = child_process_bindings(&nested_const_arrows(3000));
+    assert!(
+        binds.scan_incomplete,
+        "hostile nesting must exhaust the scan-work budget: {binds:?}"
+    );
+}
+
+/// `body_has_child_process_exec` answers "no cp usage" only when the
+/// scan could prove it. When the file-level binding scan exhausts its
+/// budget the alias table is a subset of the true bindings, so a
+/// clean answer is unproven — the wrapper must fail closed.
+#[test]
+fn incomplete_binding_scan_fails_closed() {
+    let src = nested_const_arrows(3000);
+    assert!(
+        child_process_bindings(&src).scan_incomplete,
+        "test precondition: hostile nesting exhausts the binding scan budget"
+    );
+    assert!(
+        body_has_child_process_exec("pool.spawn(x)", &src),
+        "an incomplete binding scan must not read as clean even for a cp-free body"
+    );
+}

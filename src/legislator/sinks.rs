@@ -97,19 +97,29 @@ pub fn capabilities_from_bindings(
     language: InterpreterKind,
     source: &str,
 ) -> Vec<ToolCapability> {
+    let mut cache = ScanCache::new();
     // The child_process binding table is file-scoped — parse it once;
     // re-deriving it inside every per-binding body scan was quadratic
-    // in the number of registrations on hostile-sized sources.
+    // in the number of registrations on hostile-sized sources. The scan
+    // runs under the shared work budget: nested declarators re-scan
+    // their enclosing expressions once per nesting level, and every
+    // per-body cp scan below draws from the same budget, so attacker
+    // input cannot multiply scan work past one file-level cap.
     let cp_bindings = match language {
-        InterpreterKind::Node | InterpreterKind::Npx => {
-            Some(crate::legislator::js_bind::child_process_bindings(source))
-        }
+        InterpreterKind::Node | InterpreterKind::Npx => Some(std::rc::Rc::new(
+            crate::legislator::js_bind::child_process_bindings_with_work(
+                source,
+                &mut cache.work_left,
+            ),
+        )),
         InterpreterKind::Python => None,
     };
     let ambiguous_top_level_await_slash = cp_bindings
         .as_ref()
         .is_some_and(|bindings| bindings.ambiguous_top_level_await_slash);
-    let mut cache = ScanCache::new();
+    let bindings_scan_incomplete = cp_bindings
+        .as_ref()
+        .is_some_and(|bindings| bindings.scan_incomplete);
     bindings
         .iter()
         .map(|b| {
@@ -138,6 +148,11 @@ pub fn capabilities_from_bindings(
             if ambiguous_top_level_await_slash {
                 notes.push(
                     "top-level await followed by `/` is ambiguous; child_process analysis is incomplete",
+                );
+            }
+            if bindings_scan_incomplete {
+                notes.push(
+                    "child_process binding scan exhausted its work budget; analysis is incomplete",
                 );
             }
             if dynamic_cp {
@@ -173,7 +188,7 @@ fn scan_with_one_hop<'a>(
     function_flavor: FunctionFlavor,
     functions: &'a [SourceFunction],
     language: InterpreterKind,
-    cp_bindings: Option<&ChildProcessBindings>,
+    cp_bindings: Option<&std::rc::Rc<ChildProcessBindings>>,
     cache: &mut ScanCache,
 ) -> (Vec<Permission>, Vec<String>, bool, bool) {
     // Handler identity, not content: every `body` here is a deref of a
@@ -199,7 +214,7 @@ fn scan_with_one_hop<'a>(
                 (p, r, false)
             }
             InterpreterKind::Node | InterpreterKind::Npx => {
-                scan_js_sinks(body, cp_bindings, function_flavor)
+                scan_js_sinks(body, cp_bindings, function_flavor, &mut cache.work_left)
             }
         };
         // The callee-name index is one extra pass over the same
@@ -243,9 +258,12 @@ fn scan_with_one_hop<'a>(
                     let (p, r) = scan_python_sinks(&helper.body);
                     (p, r, false)
                 }
-                InterpreterKind::Node | InterpreterKind::Npx => {
-                    scan_js_sinks(&helper.body, cp_bindings, helper.function_flavor)
-                }
+                InterpreterKind::Node | InterpreterKind::Npx => scan_js_sinks(
+                    &helper.body,
+                    cp_bindings,
+                    helper.function_flavor,
+                    &mut cache.work_left,
+                ),
             };
             cache.helpers.insert(idx, r.clone());
             r
@@ -325,10 +343,11 @@ fn is_ident_byte(b: u8) -> bool {
 /// could not resolve, so the body's capability is unproven.
 fn scan_js_sinks(
     body: &str,
-    cp_bindings: Option<&ChildProcessBindings>,
+    cp_bindings: Option<&std::rc::Rc<ChildProcessBindings>>,
     function_flavor: FunctionFlavor,
+    work_left: &mut u64,
 ) -> (Vec<Permission>, Vec<String>, bool) {
-    let scan = strip_js_strings_and_comments(body);
+    let scan = crate::legislator::js_bind::blank_inert_js(body, function_flavor);
     let mut perms = Vec::new();
     let mut risks = Vec::new();
     let mut unresolved_cp = false;
@@ -338,6 +357,7 @@ fn scan_js_sinks(
             body,
             bindings,
             function_flavor,
+            work_left,
         );
         if usage.exec {
             push_perm(&mut perms, Permission::ProcessExec);
@@ -382,62 +402,6 @@ fn push_risk(risks: &mut Vec<String>, r: &str) {
 
 fn contains_substr(s: &str, pat: &str) -> bool {
     s.contains(pat)
-}
-
-fn strip_js_strings_and_comments(source: &str) -> String {
-    let mut out = String::with_capacity(source.len());
-    let bytes = source.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            out.push(' ');
-            out.push(' ');
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                out.push(' ');
-                i += 1;
-            }
-            continue;
-        }
-        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            out.push(' ');
-            out.push(' ');
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                out.push(if bytes[i] == b'\n' { '\n' } else { ' ' });
-                i += 1;
-            }
-            i = i.saturating_add(2);
-            continue;
-        }
-        if bytes[i] == b'"' || bytes[i] == b'\'' || bytes[i] == b'`' {
-            let q = bytes[i];
-            out.push(' ');
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' {
-                    out.push(' ');
-                    i += 1;
-                    if i < bytes.len() {
-                        out.push(if bytes[i] == b'\n' { '\n' } else { ' ' });
-                        i += 1;
-                    }
-                    continue;
-                }
-                if bytes[i] == q {
-                    out.push(' ');
-                    i += 1;
-                    break;
-                }
-                out.push(if bytes[i] == b'\n' { '\n' } else { ' ' });
-                i += 1;
-            }
-            continue;
-        }
-        out.push(bytes[i] as char);
-        i += 1;
-    }
-    out
 }
 
 #[cfg(test)]

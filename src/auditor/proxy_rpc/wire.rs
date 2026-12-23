@@ -670,6 +670,13 @@ impl WireState {
                                     .unwrap_or_default();
                                 let uris = filters.resource_subscriptions.as_deref().unwrap_or(&[]);
                                 granted.retain(|uri| uris.iter().any(|acked| acked == uri));
+                                // Only the empty case shrinks: an empty
+                                // vector can never use its spare capacity
+                                // again, so it is released before the
+                                // refund is measured. A partial retain
+                                // keeps its spare capacity — still exactly
+                                // accounted, since the ledger charges
+                                // capacity rather than len.
                                 if granted.is_empty() {
                                     granted.shrink_to_fit();
                                 }

@@ -103,6 +103,11 @@ idna = "1.1.0"
 # directory object being enumerated instead of re-resolving every descendant
 # by path while a hostile tree is renamed underneath the scan.
 cap-std = "4.0.2"
+# ECMAScript ID_Start/ID_Continue tables for JS/TS identifier scanning in
+# the legislator. Chosen over the already-transitive unicode-ident because
+# that crate exposes Unicode XID properties, whose membership differs from
+# the spec properties — identifier boundaries decide what the sink scan
+# treats as a token, so the tables must match the language being analyzed.
 unicode-id-start = "1.5.0"
 
 [target.'cfg(unix)'.dependencies]

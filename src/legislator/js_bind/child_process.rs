@@ -2,8 +2,8 @@ use std::collections::HashSet;
 
 use super::lex::{
     JsScan, SlashScanContext, find_matching, is_line_or_block_comment, scan_js_expression_until,
-    skip_closing_parens, skip_opening_parens, skip_ws_and_comments, slice_at, take_ident,
-    take_string,
+    skip_closing_parens, skip_opening_parens, skip_ws_and_comments, slice_at, spend_scan_work,
+    take_ident, take_string,
 };
 
 mod usage;
@@ -29,6 +29,41 @@ pub struct ChildProcessBindings {
     /// `/`. Without module/script knowledge that slash is ambiguous, so
     /// later import or require declarations may have been missed.
     pub ambiguous_top_level_await_slash: bool,
+    /// The whole-file scan ran out of scan-work budget before reaching
+    /// the end of the source — later import or require declarations
+    /// were never seen, so these sets are a subset of the true
+    /// bindings. Callers must treat every scan using this table as
+    /// unproven, never clean.
+    pub scan_incomplete: bool,
+}
+
+/// Conservative heap-footprint estimate of a bindings table. `.then`
+/// callback handling forks the table per callback and `classify_cp_rhs`
+/// copies it per promisify declarator, so the copy is attacker-controlled
+/// CPU *and* memory that must count against the scan-work budget.
+pub(super) fn cp_bindings_heap_bytes(bindings: &ChildProcessBindings) -> usize {
+    cp_sets_heap_bytes(
+        &bindings.module_aliases,
+        &bindings.imported_fns,
+        &bindings.dynamic_fns,
+    )
+}
+
+/// The same heap-footprint estimate for three loose sets — used to
+/// charge a copy *before* cloning it, so an exhausted budget skips the
+/// clone instead of accounting it after the fact.
+fn cp_sets_heap_bytes(
+    aliases: &HashSet<String>,
+    imported: &HashSet<String>,
+    dynamic: &HashSet<String>,
+) -> usize {
+    fn set_bytes(set: &HashSet<String>) -> usize {
+        // String header + heap bytes + a share of the hash table slot.
+        set.iter()
+            .map(|s| s.len() + std::mem::size_of::<String>() + 48)
+            .sum()
+    }
+    set_bytes(aliases) + set_bytes(imported) + set_bytes(dynamic)
 }
 
 const CP_METHODS: &[&str] = &[
@@ -71,15 +106,42 @@ fn skip_js_atom(scan: &mut JsScan, source: &str, slash_ctx: &mut SlashScanContex
     false
 }
 
+/// Standalone budget for the whole-file binding scan when no shared
+/// budget is passed (tests, the convenience wrapper). The production
+/// pipeline scans under the shared per-file budget in `sinks`.
+const BINDINGS_SCAN_WORK_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Collect `require` / `import` aliases for `child_process` from a whole file.
 pub fn child_process_bindings(source: &str) -> ChildProcessBindings {
+    let mut work_left = BINDINGS_SCAN_WORK_BYTES;
+    child_process_bindings_with_work(source, &mut work_left)
+}
+
+/// [`child_process_bindings`] against a caller-owned scan-work budget.
+/// The byte-wise pass charges its length and every forward scan it
+/// triggers charges the span walked: nested declarators (`const a =
+/// () => { const b = …`) re-scan their enclosing RHS once per nesting
+/// level, so input length alone never accounted for the real work.
+/// Exhaustion stops the scan early and marks the table
+/// `scan_incomplete` — a subset of the true bindings must never read
+/// as a proven-clean file.
+pub(crate) fn child_process_bindings_with_work(
+    source: &str,
+    work_left: &mut u64,
+) -> ChildProcessBindings {
     let mut module_aliases = HashSet::new();
     module_aliases.insert("child_process".to_string());
     let mut imported_fns = HashSet::new();
     let mut dynamic_fns = HashSet::new();
     let mut scan = JsScan::new();
     let mut slash_ctx = SlashScanContext::statement();
+    spend_scan_work(work_left, source.len());
+    let mut scan_incomplete = false;
     while scan.i < source.len() {
+        if *work_left == 0 {
+            scan_incomplete = true;
+            break;
+        }
         if skip_js_atom(&mut scan, source, &mut slash_ctx) {
             continue;
         }
@@ -92,6 +154,7 @@ pub fn child_process_bindings(source: &str) -> ChildProcessBindings {
                         &mut module_aliases,
                         &mut imported_fns,
                         &mut dynamic_fns,
+                        work_left,
                     );
                     scan.advance_to_with_context(source, next, &mut slash_ctx);
                 }
@@ -102,6 +165,7 @@ pub fn child_process_bindings(source: &str) -> ChildProcessBindings {
                         &mut module_aliases,
                         &mut imported_fns,
                         &mut dynamic_fns,
+                        work_left,
                     );
                     scan.advance_to_with_context(source, next, &mut slash_ctx);
                 }
@@ -116,6 +180,7 @@ pub fn child_process_bindings(source: &str) -> ChildProcessBindings {
         imported_fns,
         dynamic_fns,
         ambiguous_top_level_await_slash: slash_ctx.saw_ambiguous_top_level_await_slash(),
+        scan_incomplete,
     }
 }
 
@@ -125,13 +190,22 @@ fn collect_require_binding(
     aliases: &mut HashSet<String>,
     imported: &mut HashSet<String>,
     dynamic: &mut HashSet<String>,
+    work_left: &mut u64,
 ) {
     let mut i = skip_ws_and_comments(source, after_kw);
     loop {
+        if *work_left == 0 {
+            // Stop spending unbudgeted work on further declarators —
+            // the outer scan marks the table scan_incomplete when it
+            // resumes and finds the budget gone.
+            return;
+        }
         if source.as_bytes().get(i) == Some(&b'{') {
             let Some(close) = find_matching(source, i, '{', '}') else {
+                spend_scan_work(work_left, source.len() - i);
                 return;
             };
+            spend_scan_work(work_left, close + 1 - i);
             let inner = &source[i + 1..close];
             let names = parse_import_list(inner);
             let after = skip_ws_and_comments(source, close + 1);
@@ -140,7 +214,7 @@ fn collect_require_binding(
             }
             let rhs_start = skip_ws_and_comments(source, after + 1);
             let after_eq = skip_opening_parens(source, rhs_start);
-            match classify_cp_rhs(source, after_eq, aliases, imported, dynamic) {
+            match classify_cp_rhs(source, after_eq, aliases, imported, dynamic, work_left) {
                 Some(CpRhs::Module | CpRhs::PromisesNs) => {
                     absorb_cp_imports(&names, aliases, imported);
                 }
@@ -159,7 +233,9 @@ fn collect_require_binding(
             if inner.contains('[') {
                 computed_destructure_locals(inner, dynamic);
             }
-            i = skip_ws_and_comments(source, scan_js_expression_until(source, rhs_start));
+            let rhs_end = scan_js_expression_until(source, rhs_start);
+            spend_scan_work(work_left, rhs_end - rhs_start);
+            i = skip_ws_and_comments(source, rhs_end);
         } else {
             let Some((name, after_name)) = take_ident(source, i) else {
                 return;
@@ -168,7 +244,7 @@ fn collect_require_binding(
             if source[after..].starts_with('=') {
                 let rhs_start = skip_ws_and_comments(source, after + 1);
                 let after_eq = skip_opening_parens(source, rhs_start);
-                match classify_cp_rhs(source, after_eq, aliases, imported, dynamic) {
+                match classify_cp_rhs(source, after_eq, aliases, imported, dynamic, work_left) {
                     Some(CpRhs::Module | CpRhs::PromisesNs) => {
                         aliases.insert(name);
                     }
@@ -180,7 +256,9 @@ fn collect_require_binding(
                     }
                     None => {}
                 }
-                i = skip_ws_and_comments(source, scan_js_expression_until(source, rhs_start));
+                let rhs_end = scan_js_expression_until(source, rhs_start);
+                spend_scan_work(work_left, rhs_end - rhs_start);
+                i = skip_ws_and_comments(source, rhs_end);
             } else {
                 i = after;
             }
@@ -228,18 +306,28 @@ fn classify_cp_rhs(
     aliases: &HashSet<String>,
     imported: &HashSet<String>,
     dynamic: &HashSet<String>,
+    work_left: &mut u64,
 ) -> Option<CpRhs> {
     if let Some(after_mod) = cp_module_expr_at(source, i) {
         return classify_after_cp_module(source, after_mod);
     }
     if promisify_callee_end(source, i).is_some() {
+        // The per-declarator copy is attacker-sized work — charge it
+        // *before* cloning, or `aliases × declarators` multiplies clone
+        // cost outside the budget: a failed charge skips the copies
+        // entirely. The outer scan marks the table scan_incomplete
+        // once the exhausted budget surfaces there.
+        if !spend_scan_work(work_left, cp_sets_heap_bytes(aliases, imported, dynamic)) {
+            return None;
+        }
         let tmp = ChildProcessBindings {
             module_aliases: aliases.clone(),
             imported_fns: imported.clone(),
             dynamic_fns: dynamic.clone(),
             ambiguous_top_level_await_slash: false,
+            scan_incomplete: false,
         };
-        match promisify_cp_call_close(source, i, &tmp) {
+        match promisify_cp_call_close(source, i, &tmp, work_left) {
             Some((_, CpMember::Exec)) => return Some(CpRhs::Method),
             Some((_, CpMember::Unresolved)) => return Some(CpRhs::Unresolved),
             _ => {}
@@ -326,6 +414,7 @@ fn collect_import_binding(
     aliases: &mut HashSet<String>,
     imported: &mut HashSet<String>,
     dynamic: &mut HashSet<String>,
+    work_left: &mut u64,
 ) {
     let i = skip_ws_and_comments(source, after_import);
     if let Some((alias, after_alias)) = take_star_as_alias(source, i) {
@@ -353,8 +442,10 @@ fn collect_import_binding(
     }
     if source.as_bytes().get(i) == Some(&b'{') {
         let Some(close) = find_matching(source, i, '{', '}') else {
+            spend_scan_work(work_left, source.len() - i);
             return;
         };
+        spend_scan_work(work_left, close + 1 - i);
         let inner = &source[i + 1..close];
         let names = parse_import_list(inner);
         if import_from_cp_module(source, close + 1) {

@@ -5,6 +5,23 @@ use crate::legislator::source_bind::FunctionFlavor;
 mod context;
 pub(super) use context::SlashScanContext;
 
+/// Spend `bytes` of scan work from a byte budget; returns false once
+/// the budget is gone. Every forward scan in the analyzers charges the
+/// span it walks — not just its input length — because overlapping
+/// scans otherwise multiply work quadratically without any per-input
+/// charge ever seeing it (a `.bind(cp.exec)` chain of depth N is
+/// re-walked at each of its N positions). Once the budget is exhausted
+/// the caller must treat the analysis as unproven and fail closed.
+pub(super) fn spend_scan_work(work_left: &mut u64, bytes: usize) -> bool {
+    let bytes = bytes as u64;
+    if *work_left < bytes {
+        *work_left = 0;
+        return false;
+    }
+    *work_left -= bytes;
+    true
+}
+
 /// Advance past whitespace, comments, and quoted strings.
 ///
 /// Template literals skip static text only. A `${` interpolation is left at the
@@ -295,7 +312,14 @@ pub(super) fn is_call_open(source: &str, i: usize) -> bool {
 ///
 /// Also treats comma-unwrap grouping as transparent so
 /// `(0, child_process.exec)(` / `(0, importedFn)(` count as invokes.
-pub(super) fn is_invoked(source: &str, at: usize) -> bool {
+///
+/// The adapter walk is charged to `work_left` hop by hop: callers
+/// invoke this once per scan position, so a `.bind(cp.exec)` chain is
+/// re-walked at every position inside it — quadratic work the budget
+/// must see. On exhaustion the walk stops early; the caller's budget
+/// check then fails the scan closed, so the partial answer is never
+/// treated as proven.
+pub(super) fn is_invoked(source: &str, at: usize, work_left: &mut u64) -> bool {
     let mut at = at;
     loop {
         let i = skip_closing_parens(source, skip_ws_and_comments(source, at));
@@ -310,8 +334,18 @@ pub(super) fn is_invoked(source: &str, at: usize) -> bool {
             return false;
         }
         let Some(close) = find_matching(source, after, '(', ')') else {
+            // A failed match walked to the end of input — that walk is
+            // attacker-sized work too, or one unmatched adapter per
+            // scan position multiplies into quadratic uncharged
+            // scanning. The walk already happened, so the spend result
+            // is moot here; the caller's budget check fails the scan
+            // closed once it fires.
+            spend_scan_work(work_left, source.len().saturating_sub(after));
             return false;
         };
+        if !spend_scan_work(work_left, close + 1 - at) {
+            return false;
+        }
         let next = skip_ws_and_comments(source, close + 1);
         match adapter.as_str() {
             "call" | "apply" => return true,
@@ -832,6 +866,60 @@ pub(super) fn scan_js_expression_until_with_function(
         }
     }
     i
+}
+
+/// Blank comments, string literals, regex literals, and template-static
+/// text to spaces (newlines kept), returning a position-preserving copy
+/// of `source` in which only real code survives — including the
+/// expressions inside `` `${` `}`` interpolations, which execute.
+///
+/// The byte-wise stripper this replaces did not know regex literals: a
+/// regex containing `//` or a quote (`/'/`/`/"/`) blanked real
+/// subsequent code as a phantom comment or string, hiding sinks like
+/// `writeFileSync` from the scan. It also blanked template literals
+/// wholesale, hiding `` `${writeFileSync(f, d)}` `` even though the
+/// interpolation runs. Regex/division disambiguation uses the same
+/// [`SlashScanContext`] token context as the binder, so the two never
+/// disagree about what is a regex.
+pub(crate) fn blank_inert_js(source: &str, initial_function: FunctionFlavor) -> String {
+    fn blank(buf: &mut [u8], start: usize, end: usize) {
+        let end = end.min(buf.len());
+        for b in buf.iter_mut().take(end).skip(start) {
+            if *b != b'\n' {
+                *b = b' ';
+            }
+        }
+    }
+
+    let mut buf = source.as_bytes().to_vec();
+    let mut scan = JsScan::new();
+    let mut slash_ctx = SlashScanContext::statement_with_initial_function(initial_function);
+    while scan.i < source.len() {
+        let start = scan.i;
+        if scan.skip_inert_with_context(source, &mut slash_ctx) {
+            blank(&mut buf, start, scan.i);
+            continue;
+        }
+        let Some(&b) = source.as_bytes().get(scan.i) else {
+            break;
+        };
+        if b == b'/' && !is_line_or_block_comment(source, scan.i) {
+            scan.bump_with_context(source, &mut slash_ctx);
+            // A regex advances past the whole literal; a division slash
+            // is one byte. Blanked either way when it spans more than
+            // the slash itself — division operands stay visible.
+            if scan.i > start + 1 {
+                blank(&mut buf, start, scan.i);
+            }
+            continue;
+        }
+        scan.bump_with_context(source, &mut slash_ctx);
+    }
+    // Code regions are copied verbatim and blanking never splits a
+    // multi-byte scalar (delimiters are ASCII), so the buffer is valid
+    // UTF-8; lossy conversion only matters for a pathological split,
+    // where the ASCII token search is unaffected anyway.
+    String::from_utf8_lossy(&buf).into_owned()
 }
 
 #[cfg(test)]

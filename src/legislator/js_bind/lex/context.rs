@@ -1090,7 +1090,23 @@ impl SlashScanContext {
                             postfix_capable,
                         });
                     }
-                    self.regex_allowed = true;
+                    // TS postfix non-null assertion: `n!` after an
+                    // expression atom continues the expression, so a
+                    // following `/` is division — the same postfix rule
+                    // as `count++`. `postfix_capable` is exactly "an
+                    // atom precedes" (regex was not allowed before this
+                    // byte); in prefix position `!` is logical-not and
+                    // a regex may follow it. A control-flow head is the
+                    // exception: `if (x) !/re/` starts an expression
+                    // statement, so after a control close paren `!`
+                    // stays a prefix operator.
+                    let postfix_nonnull = b == b'!'
+                        && postfix_capable
+                        && !matches!(
+                            paren_close_before,
+                            Some(ParenKind::Control | ParenKind::For(_))
+                        );
+                    self.regex_allowed = !postfix_nonnull;
                 }
             }
             _ => {
