@@ -215,14 +215,25 @@ pub(super) fn skip_closing_parens(source: &str, mut i: usize) -> usize {
 }
 
 pub(super) fn find_matching(source: &str, start: usize, open: char, close: char) -> Option<usize> {
+    find_matching_bounded(source, start, source.len(), open, close)
+}
+
+fn find_matching_bounded(
+    source: &str,
+    start: usize,
+    end: usize,
+    open: char,
+    close: char,
+) -> Option<usize> {
     let bytes = source.as_bytes();
-    if start >= bytes.len() || bytes[start] as char != open {
+    let end = end.min(bytes.len());
+    if start >= end || bytes[start] as char != open {
         return None;
     }
     let mut depth = 0i32;
     let mut i = start;
     let mut slash_ctx = SlashScanContext::default();
-    while i < bytes.len() {
+    while i < end {
         if !bytes[i].is_ascii() {
             i = scan_unicode_char(source, i, &mut slash_ctx);
             continue;
@@ -806,6 +817,7 @@ pub(super) struct JsInitializerScan {
     pub(super) end: usize,
     pub(super) scanned_end: usize,
     pub(super) unresolved: bool,
+    pub(super) type_ranges: Vec<(usize, usize)>,
 }
 
 pub(super) fn scan_js_initializer_until_with_function(
@@ -824,6 +836,359 @@ struct TypeArgsCloseScan {
 }
 
 const MAX_TYPE_ARGS_DEPTH: usize = 64;
+
+struct TypeArgsTypeParser<'a> {
+    src: &'a str,
+    end: usize,
+    i: usize,
+}
+
+const MAX_TYPE_PARSE_DEPTH: usize = 32;
+
+impl TypeArgsTypeParser<'_> {
+    fn skip_ws(&mut self) {
+        self.i = skip_ws_and_comments(self.src, self.i);
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_ws();
+        self.src.as_bytes().get(self.i).copied()
+    }
+
+    fn consume(&mut self, byte: u8) -> bool {
+        if self.peek() == Some(byte) {
+            self.i += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_list(&mut self) -> bool {
+        if !self.parse_type(0) {
+            return false;
+        }
+        while self.consume(b',') {
+            if !self.parse_type(0) {
+                return false;
+            }
+        }
+        self.skip_ws();
+        self.i == self.end
+    }
+
+    fn parse_type(&mut self, depth: usize) -> bool {
+        if depth > MAX_TYPE_PARSE_DEPTH || !self.parse_primary_type(depth) {
+            return false;
+        }
+        loop {
+            self.skip_ws();
+            if !matches!(self.peek(), Some(b'|' | b'&')) {
+                return true;
+            }
+            self.i += 1;
+            if !self.parse_primary_type(depth) {
+                return false;
+            }
+        }
+    }
+
+    fn parse_primary_type(&mut self, depth: usize) -> bool {
+        self.skip_ws();
+        let parsed = if matches!(self.peek(), Some(b'{')) {
+            self.parse_object_type(depth)
+        } else if matches!(self.peek(), Some(b'(')) {
+            if self.paren_is_function_type() {
+                self.parse_function_type(depth)
+            } else {
+                self.parse_parenthesized_type(depth)
+            }
+        } else if matches!(self.peek(), Some(b'<')) {
+            self.parse_generic_function_type(depth)
+        } else if matches!(self.peek(), Some(b'[')) {
+            self.parse_tuple_type(depth)
+        } else if matches!(self.peek(), Some(b'"') | Some(b'\'')) {
+            self.parse_string_literal()
+        } else if matches!(self.peek(), Some(b'0'..=b'9' | b'-')) {
+            self.parse_numeric_literal()
+        } else {
+            self.parse_type_reference(depth)
+        };
+        if !parsed {
+            return false;
+        }
+        while self.consume_array_suffix() {}
+        true
+    }
+
+    fn consume_array_suffix(&mut self) -> bool {
+        let save = self.i;
+        self.skip_ws();
+        if self.src.as_bytes().get(self.i) != Some(&b'[') {
+            self.i = save;
+            return false;
+        }
+        let after = skip_ws_and_comments(self.src, self.i + 1);
+        if self.src.as_bytes().get(after) != Some(&b']') {
+            self.i = save;
+            return false;
+        }
+        self.i = after + 1;
+        true
+    }
+
+    fn parse_string_literal(&mut self) -> bool {
+        self.skip_ws();
+        let end = skip_quoted(self.src, self.i);
+        if end > self.end {
+            return false;
+        }
+        self.i = end;
+        true
+    }
+
+    fn parse_numeric_literal(&mut self) -> bool {
+        self.skip_ws();
+        let bytes = self.src.as_bytes();
+        if bytes.get(self.i) == Some(&b'-') {
+            self.i += 1;
+            self.skip_ws();
+        }
+        if !bytes.get(self.i).is_some_and(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        self.i += 1;
+        while self.i < self.end {
+            let b = bytes[self.i];
+            let exponent_sign =
+                matches!(b, b'+' | b'-') && matches!(bytes.get(self.i - 1), Some(b'e' | b'E'));
+            if !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_') || exponent_sign) {
+                break;
+            }
+            self.i += 1;
+        }
+        true
+    }
+
+    fn parse_type_name(&mut self) -> bool {
+        self.skip_ws();
+        let Some((ident, end)) = take_ident(self.src, self.i) else {
+            return false;
+        };
+        if matches!(ident.as_str(), "new" | "class" | "function" | "import") {
+            return false;
+        }
+        self.i = end;
+        true
+    }
+
+    fn parse_type_reference(&mut self, depth: usize) -> bool {
+        if !self.parse_type_name() {
+            return false;
+        }
+        loop {
+            self.skip_ws();
+            if self.consume(b'.') {
+                if !self.parse_type_name() {
+                    return false;
+                }
+                continue;
+            }
+            if self.consume(b'<') {
+                if depth >= MAX_TYPE_PARSE_DEPTH || !self.parse_type(depth + 1) {
+                    return false;
+                }
+                while self.consume(b',') {
+                    if !self.parse_type(depth + 1) {
+                        return false;
+                    }
+                }
+                if !self.consume(b'>') {
+                    return false;
+                }
+                continue;
+            }
+            return true;
+        }
+    }
+
+    fn parse_type_params(&mut self, depth: usize) -> bool {
+        if depth >= MAX_TYPE_PARSE_DEPTH || !self.consume(b'<') {
+            return false;
+        }
+        loop {
+            self.skip_ws();
+            let Some((_, end)) = take_ident(self.src, self.i) else {
+                return false;
+            };
+            self.i = end;
+            if self.consume(b'=') && !self.parse_type(depth + 1) {
+                return false;
+            }
+            if self.consume(b'>') {
+                return true;
+            }
+            if !self.consume(b',') {
+                return false;
+            }
+        }
+    }
+
+    fn parse_generic_function_type(&mut self, depth: usize) -> bool {
+        if !self.parse_type_params(depth) || !self.consume(b'(') {
+            return false;
+        }
+        self.parse_method_params(depth)
+            && self.consume(b')')
+            && self.consume_arrow()
+            && self.parse_type(depth + 1)
+    }
+
+    fn consume_arrow(&mut self) -> bool {
+        self.skip_ws();
+        if self.src.as_bytes().get(self.i) == Some(&b'=')
+            && self.src.as_bytes().get(self.i + 1) == Some(&b'>')
+        {
+            self.i += 2;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn paren_is_function_type(&self) -> bool {
+        let Some(close) = find_matching_bounded(self.src, self.i, self.end, '(', ')') else {
+            return false;
+        };
+        let after = skip_ws_and_comments(self.src, close + 1);
+        self.src.as_bytes().get(after) == Some(&b'=')
+            && self.src.as_bytes().get(after + 1) == Some(&b'>')
+    }
+
+    fn parse_function_type(&mut self, depth: usize) -> bool {
+        if depth >= MAX_TYPE_PARSE_DEPTH || !self.consume(b'(') {
+            return false;
+        }
+        self.parse_method_params(depth)
+            && self.consume(b')')
+            && self.consume_arrow()
+            && self.parse_type(depth + 1)
+    }
+
+    fn parse_parenthesized_type(&mut self, depth: usize) -> bool {
+        if depth >= MAX_TYPE_PARSE_DEPTH || !self.consume(b'(') {
+            return false;
+        }
+        self.parse_type(depth + 1) && self.consume(b')')
+    }
+
+    fn parse_tuple_type(&mut self, depth: usize) -> bool {
+        if depth >= MAX_TYPE_PARSE_DEPTH || !self.consume(b'[') {
+            return false;
+        }
+        if self.consume(b']') {
+            return true;
+        }
+        loop {
+            if !self.parse_type(depth + 1) {
+                return false;
+            }
+            if self.consume(b']') {
+                return true;
+            }
+            if !self.consume(b',') {
+                return false;
+            }
+            if self.consume(b']') {
+                return true;
+            }
+        }
+    }
+
+    fn parse_object_key(&mut self) -> bool {
+        self.skip_ws();
+        if let Some((_, end)) = take_ident(self.src, self.i) {
+            self.i = end;
+            return true;
+        }
+        if matches!(self.peek(), Some(b'"') | Some(b'\'')) {
+            return self.parse_string_literal();
+        }
+        matches!(self.peek(), Some(b'0'..=b'9')) && self.parse_numeric_literal()
+    }
+
+    fn parse_object_member(&mut self, depth: usize) -> bool {
+        if !self.parse_object_key() {
+            return false;
+        }
+        self.consume(b'?');
+        if self.consume(b'(') {
+            if !self.parse_method_params(depth) || !self.consume(b')') {
+                return false;
+            }
+            if !self.consume(b':') {
+                return false;
+            }
+            return self.parse_type(depth + 1);
+        }
+        self.consume(b':') && self.parse_type(depth + 1)
+    }
+
+    fn parse_method_params(&mut self, depth: usize) -> bool {
+        self.skip_ws();
+        if self.peek() == Some(b')') {
+            return true;
+        }
+        loop {
+            self.skip_ws();
+            let Some((_, end)) = take_ident(self.src, self.i) else {
+                return false;
+            };
+            self.i = end;
+            self.consume(b'?');
+            if !self.consume(b':') || !self.parse_type(depth + 1) {
+                return false;
+            }
+            if !self.consume(b',') {
+                self.skip_ws();
+                return self.peek() == Some(b')');
+            }
+        }
+    }
+
+    fn parse_object_type(&mut self, depth: usize) -> bool {
+        if depth >= MAX_TYPE_PARSE_DEPTH || !self.consume(b'{') {
+            return false;
+        }
+        loop {
+            self.skip_ws();
+            if self.consume(b'}') {
+                return true;
+            }
+            if self.consume(b',') || self.consume(b';') {
+                continue;
+            }
+            if !self.parse_object_member(depth + 1) {
+                return false;
+            }
+            if self.consume(b',') || self.consume(b';') {
+                continue;
+            }
+            if self.consume(b'}') {
+                return true;
+            }
+        }
+    }
+}
+
+fn type_args_are_supported_types(src: &str, open: usize, close: usize) -> bool {
+    let mut parser = TypeArgsTypeParser {
+        src,
+        end: close,
+        i: open + 1,
+    };
+    parser.parse_list()
+}
 
 fn scan_type_args_close(
     src: &str,
@@ -994,7 +1359,11 @@ fn initializer_starts_type_params(src: &str, start: usize) -> bool {
     {
         i = skip_ws_and_comments(src, end);
     }
-    src.as_bytes().get(i) == Some(&b'<')
+    if src.as_bytes().get(i) != Some(&b'<') {
+        return false;
+    }
+    let after_open = skip_ws_and_comments(src, i + 1);
+    take_ident(src, after_open).is_some()
 }
 
 fn scan_js_expression_until_impl(
@@ -1009,8 +1378,12 @@ fn scan_js_expression_until_impl(
     let mut bracket = 0i32;
     let mut brace = 0i32;
     let mut angle = 0usize;
+    let mut type_args_open = None;
+    let mut type_ranges = Vec::new();
     let mut scanned_end = start;
-    let starts_type_params = close_ends_expression && initializer_starts_type_params(src, start);
+    let mut starts_type_params =
+        close_ends_expression && initializer_starts_type_params(src, start);
+    let mut type_params_unfinished_evidence = false;
     let mut slash_ctx = match initial_function {
         Some(function) => SlashScanContext::expression_with_initial_function(function),
         None => SlashScanContext::default(),
@@ -1021,6 +1394,29 @@ fn scan_js_expression_until_impl(
             continue;
         }
         let c = bytes[i];
+        if starts_type_params
+            && angle == 1
+            && paren == 0
+            && bracket == 0
+            && brace == 0
+            && !type_params_unfinished_evidence
+        {
+            let preceded_by_equals_or_bang = matches!(
+                i.checked_sub(1).and_then(|prev| bytes.get(prev)),
+                Some(b'=' | b'!')
+            );
+            if c == b'='
+                && !preceded_by_equals_or_bang
+                && !matches!(bytes.get(i + 1), Some(b'=' | b'>'))
+            {
+                type_params_unfinished_evidence = true;
+            } else if !ident_continue_before(src, i)
+                && let Some((ident, _)) = take_ident(src, i)
+                && matches!(ident.as_str(), "extends" | "const")
+            {
+                type_params_unfinished_evidence = true;
+            }
+        }
         let at_end = c == b','
             || c == b')'
             || c == b';'
@@ -1033,24 +1429,34 @@ fn scan_js_expression_until_impl(
                     && type_args.followed_by_call
                     && !type_args.invalid_equals
                 {
+                    if !starts_type_params
+                        && let Some(open) = type_args_open
+                        && type_args_are_supported_types(src, open, close)
+                    {
+                        type_ranges.push((open, close + 1));
+                    }
                     slash_ctx.note_inert();
                     i = close + 1;
                     angle = 0;
+                    type_args_open = None;
+                    starts_type_params = false;
                     continue;
                 }
                 let unresolved = type_args.close.is_some()
-                    || starts_type_params
+                    || (starts_type_params && type_params_unfinished_evidence)
                     || !comma_proves_param_boundary(src, i + 1);
                 return JsInitializerScan {
                     end: i,
                     scanned_end: scanned_end.max(i),
                     unresolved,
+                    type_ranges,
                 };
             }
             return JsInitializerScan {
                 end: i,
                 scanned_end: scanned_end.max(i),
-                unresolved: false,
+                unresolved: starts_type_params && type_params_unfinished_evidence,
+                type_ranges,
             };
         }
         match c {
@@ -1098,6 +1504,9 @@ fn scan_js_expression_until_impl(
             b'<' => {
                 slash_ctx.note_byte(c);
                 if close_ends_expression {
+                    if angle == 0 {
+                        type_args_open = Some(i);
+                    }
                     angle += 1;
                 }
                 i += 1;
@@ -1108,6 +1517,23 @@ fn scan_js_expression_until_impl(
                     && i.checked_sub(1).and_then(|prev| bytes.get(prev)) != Some(&b'=')
                 {
                     angle = angle.saturating_sub(1);
+                    if angle == 0 {
+                        let after = skip_ws_and_comments(src, i + 1);
+                        if !starts_type_params
+                            && bytes.get(after) == Some(&b'(')
+                            && let Some(open) = type_args_open
+                            && type_args_are_supported_types(src, open, i)
+                        {
+                            type_ranges.push((open, i + 1));
+                        }
+                        type_args_open = None;
+                        if starts_type_params {
+                            scanned_end = scanned_end.max(after);
+                            if bytes.get(after) == Some(&b'(') {
+                                starts_type_params = false;
+                            }
+                        }
+                    }
                 }
                 i += 1;
             }
@@ -1120,7 +1546,8 @@ fn scan_js_expression_until_impl(
     JsInitializerScan {
         end: i,
         scanned_end: scanned_end.max(i),
-        unresolved: false,
+        unresolved: starts_type_params && type_params_unfinished_evidence,
+        type_ranges,
     }
 }
 

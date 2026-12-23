@@ -4,8 +4,8 @@ use std::rc::Rc;
 use crate::legislator::source_bind::FunctionFlavor;
 
 use super::super::lex::{
-    JsScan, SlashScanContext, brace_block_span_with_function, find_matching, is_invoked,
-    is_line_or_block_comment, next_index, preceded_by_dot, scan_js_expression_until,
+    JsScan, SlashScanContext, brace_block_span_with_function, find_matching, ident_continue_before,
+    is_invoked, is_line_or_block_comment, next_index, preceded_by_dot, scan_js_expression_until,
     scan_js_expression_until_with_function, scan_js_initializer_until_with_function,
     skip_closing_parens, skip_member_named, skip_quoted, skip_template_literal,
     skip_ws_and_comments, slice_at, spend_scan_work, take_fn_adapter, take_ident, take_string,
@@ -590,7 +590,7 @@ fn take_callback_param_and_body(
     };
     let param;
     let param_initializers;
-    let param_scan_unresolved;
+    let mut param_scan_unresolved;
     if bytes.get(i) == Some(&b'(') {
         let Some(close) = find_matching(source, i, '(', ')') else {
             spend_scan_work(work_left, source.len() - i);
@@ -613,6 +613,14 @@ fn take_callback_param_and_body(
         i = skip_ws_and_comments(source, next);
     } else {
         return None;
+    }
+    if !is_fn && bytes.get(i) == Some(&b':') {
+        let type_scan = scan_arrow_return_type_annotation(source, i + 1);
+        if !spend_scan_work(work_left, type_scan.end.saturating_sub(i)) {
+            return None;
+        }
+        param_scan_unresolved |= type_scan.unresolved;
+        i = skip_ws_and_comments(source, type_scan.end);
     }
     let (body_start, body_end, after) = if is_fn {
         if bytes.get(i) != Some(&b'{') {
@@ -672,6 +680,8 @@ struct ParamInitializerScan {
     spans: Vec<(usize, usize)>,
     unresolved: bool,
 }
+
+const MAX_PATTERN_DEPTH: usize = 64;
 
 struct ParamInitializerCollector<'a> {
     inner: &'a str,
@@ -740,8 +750,8 @@ impl ParamInitializerCollector<'_> {
 
     fn scan_binding_target(&mut self, i: usize, work_left: &mut u64) -> Option<usize> {
         match self.byte(i) {
-            Some(b'{') => self.scan_pattern_target(i, '{', '}', work_left),
-            Some(b'[') => self.scan_pattern_target(i, '[', ']', work_left),
+            Some(b'{') => self.scan_pattern_target(i, '{', '}', 0, work_left),
+            Some(b'[') => self.scan_pattern_target(i, '[', ']', 0, work_left),
             _ => {
                 if let Some((_, end)) = take_ident(self.inner, i) {
                     Some(end)
@@ -757,6 +767,7 @@ impl ParamInitializerCollector<'_> {
         open: usize,
         open_ch: char,
         close_ch: char,
+        depth: usize,
         work_left: &mut u64,
     ) -> Option<usize> {
         let close = find_matching(self.inner, open, open_ch, close_ch);
@@ -768,12 +779,197 @@ impl ParamInitializerCollector<'_> {
             self.unresolved = true;
             return Some(self.inner.len());
         };
-        let content_start = open + 1;
-        if close > content_start {
-            self.spans
-                .push((self.inner_start + content_start, self.inner_start + close));
+        if close > open + 1 {
+            self.collect_pattern_spans(open, close, open_ch, depth, work_left)?;
         }
         Some(close + 1)
+    }
+
+    fn collect_pattern_spans(
+        &mut self,
+        open: usize,
+        close: usize,
+        open_ch: char,
+        depth: usize,
+        work_left: &mut u64,
+    ) -> Option<()> {
+        if depth >= MAX_PATTERN_DEPTH {
+            self.unresolved = true;
+            return Some(());
+        }
+        let mut i = open + 1;
+        while i < close {
+            i = self.skip_ws(i);
+            if i >= close {
+                break;
+            }
+            if self.byte(i) == Some(b',') {
+                i += 1;
+                continue;
+            }
+            if slice_at(self.inner, i).starts_with("...") {
+                i = self.scan_rest_binding_target(self.skip_ws(i + 3), depth, work_left)?;
+            } else if open_ch == '{' {
+                i = self.scan_object_property(i, depth, work_left)?;
+            } else {
+                i = self.scan_binding_element(i, depth, work_left)?;
+            }
+            i = self.skip_ws(i);
+            if self.byte(i) == Some(b',') {
+                i += 1;
+                continue;
+            }
+            if i < close {
+                self.unresolved = true;
+                i = next_index(self.inner, i);
+            }
+        }
+        Some(())
+    }
+
+    fn scan_object_property(
+        &mut self,
+        i: usize,
+        depth: usize,
+        work_left: &mut u64,
+    ) -> Option<usize> {
+        let mut i = self.skip_ws(i);
+        if self.byte(i) == Some(b'[') {
+            let start = self.skip_ws(i + 1);
+            let scan = scan_js_initializer_until_with_function(
+                self.inner,
+                start,
+                Some(self.function_flavor),
+            );
+            if !spend_scan_work(work_left, scan.scanned_end.saturating_sub(start)) {
+                return None;
+            }
+            self.unresolved |= scan.unresolved;
+            if scan.end > start {
+                self.push_executable_span(start, scan.end, &scan.type_ranges);
+            } else {
+                self.unresolved = true;
+            }
+            if self.byte(scan.end) != Some(b']') {
+                self.unresolved = true;
+                return Some(scan.end.max(i + 1));
+            }
+            i = self.skip_ws(scan.end + 1);
+            if self.byte(i) != Some(b':') {
+                self.unresolved = true;
+                return Some(i);
+            }
+            return self.scan_binding_element(i + 1, depth, work_left);
+        }
+        let (after_name, is_shorthand_ident) = if let Some((_, end)) = take_ident(self.inner, i) {
+            (end, true)
+        } else if matches!(self.byte(i), Some(b'"') | Some(b'\'')) {
+            (skip_quoted(self.inner, i), false)
+        } else if let Some(end) = self.take_numeric_property_name(i) {
+            (end, false)
+        } else {
+            self.unresolved = true;
+            return Some(next_index(self.inner, i));
+        };
+        i = self.skip_ws(after_name);
+        if self.byte(i) == Some(b':') {
+            return self.scan_binding_element(i + 1, depth, work_left);
+        }
+        if !is_shorthand_ident {
+            self.unresolved = true;
+        }
+        if self.byte(i) == Some(b'=') {
+            i = self.scan_initializer(i, work_left)?;
+        }
+        Some(i)
+    }
+
+    fn take_numeric_property_name(&self, i: usize) -> Option<usize> {
+        let bytes = self.inner.as_bytes();
+        if !bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let mut end = i + 1;
+        while let Some(&b) = bytes.get(end) {
+            let exponent_sign =
+                matches!(b, b'+' | b'-') && matches!(bytes.get(end - 1), Some(b'e' | b'E'));
+            if !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_') || exponent_sign) {
+                break;
+            }
+            end += 1;
+        }
+        Some(end)
+    }
+
+    fn scan_binding_element(
+        &mut self,
+        i: usize,
+        depth: usize,
+        work_left: &mut u64,
+    ) -> Option<usize> {
+        let mut i = self.skip_ws(i);
+        match self.byte(i) {
+            Some(b'{') => {
+                i = self.scan_pattern_target(i, '{', '}', depth + 1, work_left)?;
+            }
+            Some(b'[') => {
+                i = self.scan_pattern_target(i, '[', ']', depth + 1, work_left)?;
+            }
+            _ => {
+                if let Some((_, end)) = take_ident(self.inner, i) {
+                    i = end;
+                } else {
+                    self.unresolved = true;
+                    i = next_index(self.inner, i);
+                }
+            }
+        }
+        i = self.skip_ws(i);
+        if self.byte(i) == Some(b'=') {
+            i = self.scan_initializer(i, work_left)?;
+        }
+        Some(i)
+    }
+
+    fn scan_rest_binding_target(
+        &mut self,
+        i: usize,
+        depth: usize,
+        work_left: &mut u64,
+    ) -> Option<usize> {
+        let i = self.skip_ws(i);
+        match self.byte(i) {
+            Some(b'{') => self.scan_pattern_target(i, '{', '}', depth + 1, work_left),
+            Some(b'[') => self.scan_pattern_target(i, '[', ']', depth + 1, work_left),
+            _ => {
+                if let Some((_, end)) = take_ident(self.inner, i) {
+                    Some(end)
+                } else {
+                    self.unresolved = true;
+                    Some(next_index(self.inner, i))
+                }
+            }
+        }
+    }
+
+    fn push_executable_span(&mut self, start: usize, end: usize, type_ranges: &[(usize, usize)]) {
+        let mut cursor = start;
+        for &(type_start, type_end) in type_ranges {
+            let type_start = type_start.max(start);
+            let type_end = type_end.min(end);
+            if type_start >= type_end {
+                continue;
+            }
+            if type_start > cursor {
+                self.spans
+                    .push((self.inner_start + cursor, self.inner_start + type_start));
+            }
+            cursor = cursor.max(type_end);
+        }
+        if cursor < end {
+            self.spans
+                .push((self.inner_start + cursor, self.inner_start + end));
+        }
     }
 
     fn scan_initializer(&mut self, equals: usize, work_left: &mut u64) -> Option<usize> {
@@ -785,8 +981,7 @@ impl ParamInitializerCollector<'_> {
         }
         self.unresolved |= scan.unresolved;
         if scan.end > start {
-            self.spans
-                .push((self.inner_start + start, self.inner_start + scan.end));
+            self.push_executable_span(start, scan.end, &scan.type_ranges);
         }
         Some(scan.end.max(equals + 1))
     }
@@ -798,6 +993,14 @@ struct ParamTypeScan {
 }
 
 fn scan_param_type_annotation(source: &str, start: usize) -> ParamTypeScan {
+    scan_type_annotation(source, start, false)
+}
+
+fn scan_arrow_return_type_annotation(source: &str, start: usize) -> ParamTypeScan {
+    scan_type_annotation(source, start, true)
+}
+
+fn scan_type_annotation(source: &str, start: usize, arrow_is_end: bool) -> ParamTypeScan {
     let bytes = source.as_bytes();
     let mut i = start;
     let mut paren = 0i32;
@@ -805,6 +1008,15 @@ fn scan_param_type_annotation(source: &str, start: usize) -> ParamTypeScan {
     let mut angle = 0i32;
     let mut brace = 0i32;
     let mut invalid_equals = false;
+    let mut type_fn_prefix = arrow_is_end;
+    let mut type_fn_abstract = false;
+    let mut type_fn_new = false;
+    let mut type_fn_paren = false;
+    let mut type_fn_param_invalid = false;
+    let mut type_fn_param_before_colon = false;
+    let mut type_fn_param_seen_binding = false;
+    let mut type_fn_param_default = false;
+    let mut expect_type_arrow = false;
     while i < bytes.len() {
         if bytes[i].is_ascii_whitespace() || is_line_or_block_comment(source, i) {
             i = skip_ws_and_comments(source, i);
@@ -815,11 +1027,92 @@ fn scan_param_type_annotation(source: &str, start: usize) -> ParamTypeScan {
             continue;
         }
         let c = bytes[i];
+        let depth0 = paren == 0 && bracket == 0 && angle == 0 && brace == 0;
+        if arrow_is_end && depth0 && matches!(c, b'?' | b':') {
+            type_fn_prefix = true;
+            type_fn_abstract = false;
+            type_fn_new = false;
+        }
+        if expect_type_arrow && depth0 && c != b'=' {
+            expect_type_arrow = false;
+        }
+        if type_fn_prefix && depth0 {
+            match c {
+                b'(' => {
+                    type_fn_paren = true;
+                    type_fn_param_invalid = false;
+                    type_fn_param_before_colon = true;
+                    type_fn_param_seen_binding = false;
+                    type_fn_param_default = false;
+                    type_fn_prefix = false;
+                }
+                b'<' => {}
+                _ => {
+                    if let Some((ident, end)) = take_ident(source, i) {
+                        match ident.as_str() {
+                            "abstract" if !type_fn_abstract && !type_fn_new => {
+                                type_fn_abstract = true;
+                            }
+                            "new" if !type_fn_new => {
+                                type_fn_new = true;
+                            }
+                            _ => type_fn_prefix = false,
+                        }
+                        i = end;
+                        continue;
+                    }
+                    type_fn_prefix = false;
+                }
+            }
+        }
+        let type_param_item =
+            type_fn_paren && paren == 1 && bracket == 0 && angle == 0 && brace == 0;
+        if type_param_item && c != b')' && !type_fn_param_invalid {
+            if c == b',' {
+                type_fn_param_before_colon = true;
+                type_fn_param_seen_binding = false;
+                type_fn_param_default = false;
+            } else if !type_fn_param_default && type_fn_param_before_colon {
+                let ident_token_start = matches!(c, b'_' | b'$') || c.is_ascii_alphabetic();
+                match c {
+                    b':' => type_fn_param_before_colon = false,
+                    b'?' | b'.' => {}
+                    b'=' => type_fn_param_default = true,
+                    b'{' | b'[' => {
+                        if type_fn_param_seen_binding {
+                            type_fn_param_invalid = true;
+                        }
+                        type_fn_param_seen_binding = true;
+                    }
+                    _ if ident_token_start => {
+                        if !ident_continue_before(source, i) {
+                            if type_fn_param_seen_binding {
+                                type_fn_param_invalid = true;
+                            }
+                            type_fn_param_seen_binding = true;
+                        }
+                    }
+                    _ => type_fn_param_invalid = true,
+                }
+            }
+        }
         if c == b'=' && bytes.get(i + 1) == Some(&b'>') {
+            if arrow_is_end && depth0 {
+                if expect_type_arrow {
+                    expect_type_arrow = false;
+                    type_fn_prefix = true;
+                    type_fn_abstract = false;
+                    type_fn_new = false;
+                } else {
+                    return ParamTypeScan {
+                        end: i,
+                        unresolved: invalid_equals,
+                    };
+                }
+            }
             i += 2;
             continue;
         }
-        let depth0 = paren == 0 && bracket == 0 && angle == 0 && brace == 0;
         if depth0 && c == b',' {
             return ParamTypeScan {
                 end: i,
@@ -847,6 +1140,10 @@ fn scan_param_type_annotation(source: &str, start: usize) -> ParamTypeScan {
                     };
                 }
                 paren -= 1;
+                if type_fn_paren && paren == 0 {
+                    type_fn_paren = false;
+                    expect_type_arrow = !type_fn_param_invalid;
+                }
                 i += 1;
             }
             b'[' => {

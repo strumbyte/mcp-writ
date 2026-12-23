@@ -275,6 +275,208 @@ fn import_then_parameter_initializer_type_arguments_preserve_commas() {
 }
 
 #[test]
+fn import_then_nested_pattern_initializers_prove_exec() {
+    for src in [
+        r#"import("child_process").then(({ exec, nested: { run = exec("id") } = {} } = {}) => 1);"#,
+        r#"import("child_process").then(({ exec, nested: [run = exec("id")] = [] } = {}) => 1);"#,
+        r#"import("child_process").then(({ exec, "run": value = exec("id") } = {}) => 1);"#,
+        r#"import("child_process").then(({ exec, 0: value = exec("id") } = {}) => 1);"#,
+    ] {
+        let u = cp_usage(src);
+        assert!(u.exec, "{src} must prove exec");
+        assert!(!u.unresolved, "{src} must not be unresolved");
+    }
+}
+
+#[test]
+fn import_then_typed_arrow_callback_return_type_proves_exec() {
+    for src in [
+        r#"import("child_process").then((m): void => { m.exec("id"); });"#,
+        r#"import("child_process").then((m): void => { const run = m.exec; run("id"); });"#,
+        r#"import("child_process").then(({ exec }): void => { exec("id"); });"#,
+        r#"import("child_process").then(async (m): Promise<void> => { m.exec("id"); });"#,
+        r#"import("child_process").then((m): { value: string } => m.exec("id"));"#,
+        r#"import("child_process").then((m): () => void => { m.exec("id"); });"#,
+        r#"import("child_process").then((m): <T>(value: T) => void => { m.exec("id"); });"#,
+        r#"import("child_process").then((m): new () => Widget => { m.exec("id"); });"#,
+        r#"import("child_process").then((m): abstract new () => Widget => { m.exec("id"); });"#,
+        r#"import("child_process").then((m): asserts m is Foo => { m.exec("id"); });"#,
+        r#"import("child_process").then((m): m is Foo => { m.exec("id"); });"#,
+        r#"import("child_process").then((m): (Foo | Bar) => { m.exec("id"); });"#,
+        r#"import("child_process").then((m): (keyof Foo) => { m.exec("id"); });"#,
+        r#"import("child_process").then((m): (Foo[]) => { m.exec("id"); });"#,
+        r#"import("child_process").then((m): (Foo<T>) => { m.exec("id"); });"#,
+        r#"import("child_process").then((m): (readonly Foo[]) => { m.exec("id"); });"#,
+        r#"import("child_process").then((m): ((Foo)) => { m.exec("id"); });"#,
+        r#"import("child_process").then((m): (Foo extends Bar ? X : Y) => { m.exec("id"); });"#,
+        r#"import("child_process").then((m): Foo extends Bar ? () => void : void => { m.exec("id"); });"#,
+        r#"import("child_process").then((m): Foo extends Bar ? X : () => void => { m.exec("id"); });"#,
+    ] {
+        let u = cp_usage(src);
+        assert!(u.exec, "{src} must prove exec");
+        assert!(!u.unresolved, "{src} must not be unresolved");
+    }
+}
+
+#[test]
+fn import_then_arrow_return_type_is_not_scanned_as_executable() {
+    for src in [
+        r#"import("child_process").then((m): { exec(): void } => 1);"#,
+        r#"import("child_process").then((m): Promise<{ exec(): void }> => 1);"#,
+        r#"import("child_process").then((m): ({ exec(): void } | null) => 1);"#,
+        r#"import("child_process").then((m): () => { exec(): void } => 1);"#,
+    ] {
+        let u = cp_usage(src);
+        assert!(!u.exec, "{src} must not prove exec");
+        assert!(!u.unresolved, "{src} must not be unresolved");
+    }
+}
+
+#[test]
+fn import_then_pattern_type_arguments_are_not_scanned_as_executable() {
+    for src in [
+        r#"import("child_process").then(({ exec }, run = identity<{ exec(): void }, string>(null)) => 1);"#,
+        r#"import("child_process").then(({ exec }, run = identity<{ exec(): void }>(null)) => 1);"#,
+        r#"import("child_process").then(({ exec }, run = identity<Promise<{ exec(): void }>>(null)) => 1);"#,
+        r#"import("child_process").then(({ exec, run = identity<{ exec(): void }, string>(null) } = {}) => 1);"#,
+        r#"import("child_process").then(({ exec, [identity<{ exec(): void }, string>(null)]: value } = {}) => 1);"#,
+        r#"import("child_process").then(({ exec, run = identity<{ exec(cmd: string): void; other: string }, string>(null) } = {}) => 1);"#,
+        r#"import("child_process").then(({ exec, run = identity<Promise<{ exec(): void }>, string>(null) } = {}) => 1);"#,
+        r#"import("child_process").then(({ exec, run = identity<() => { exec(): void }, string>(null) } = {}) => 1);"#,
+        r#"import("child_process").then(({ exec, run = identity<<T>(value: T) => { exec(): void }, string>(null) } = {}) => 1);"#,
+        r#"import("child_process").then(({ exec, run = identity<{
+            exec(): void
+            other: string
+        }, string>(null) } = {}) => 1);"#,
+        r#"import("child_process").then(({ exec, run = identity<{ exec(): void }, string>(null) + identity<{ exec(): void }, number>(null) } = {}) => 1);"#,
+    ] {
+        let u = cp_usage(src);
+        assert!(!u.exec, "{src} must not prove exec");
+        assert!(!u.unresolved, "{src} must not be unresolved");
+    }
+}
+
+#[test]
+fn import_then_pattern_type_argument_call_arguments_still_prove_exec() {
+    for src in [
+        r#"import("child_process").then(({ exec, run = identity<{ exec(): void }, string>(exec("id")) } = {}) => 1);"#,
+        r#"import("child_process").then(({ exec, run = identity<{ exec(): void }>(exec("id")) } = {}) => 1);"#,
+        r#"import("child_process").then(({ exec, [identity<{ exec(): void }, string>(exec("id"))]: value } = {}) => 1);"#,
+    ] {
+        let u = cp_usage(src);
+        assert!(u.exec, "{src} must prove exec");
+        assert!(!u.unresolved, "{src} must not be unresolved");
+    }
+}
+
+#[test]
+fn import_then_comparison_with_object_call_is_not_masked_as_type_arguments() {
+    let src = r#"const cp = require("child_process"); import("child_process").then((m, run = a < { m: cp.exec("id") } > (x), next = 1) => 1);"#;
+    let u = cp_usage(src);
+    assert!(u.exec, "{src} must prove exec");
+    assert!(!u.unresolved, "{src} must not be unresolved");
+}
+
+#[test]
+fn import_then_generic_prefix_comparison_is_not_masked_as_type_params() {
+    let src = r#"const cp = require("child_process"); import("child_process").then((m, run = async < cp.exec("id"), T = 1 > (x), next = 1) => 1);"#;
+    let u = cp_usage(src);
+    assert!(u.exec, "{src} must prove exec");
+    assert!(!u.unresolved, "{src} must not be unresolved");
+}
+
+#[test]
+fn import_then_comparison_with_following_parameter_default_is_not_masked() {
+    let src = r#"const cp = require("child_process"); import("child_process").then((m, run = identity < cp.exec("id"), x = 1 > (y), next = 1) => 1);"#;
+    let u = cp_usage(src);
+    assert!(u.exec, "{src} must prove exec");
+    assert!(!u.unresolved, "{src} must not be unresolved");
+}
+
+#[test]
+fn import_then_comparison_before_type_argument_close_still_proves_exec() {
+    let src = r#"const cp = require("child_process"); import("child_process").then((m, run = a < cp.exec("id"), string > (x), next = 1) => 1);"#;
+    let u = cp_usage(src);
+    assert!(u.exec, "{src} must prove exec");
+    assert!(!u.unresolved, "{src} must not be unresolved");
+}
+
+#[test]
+fn import_then_single_operand_comparison_still_proves_exec() {
+    let src = r#"const cp = require("child_process"); import("child_process").then((m, run = a < cp.exec("id") > (x), next = 1) => 1);"#;
+    let u = cp_usage(src);
+    assert!(u.exec, "{src} must prove exec");
+    assert!(!u.unresolved, "{src} must not be unresolved");
+}
+
+#[test]
+fn import_then_comparison_with_class_method_body_still_proves_exec() {
+    let src = r#"const cp = require("child_process"); import("child_process").then((m, run = a < cp.exec("id"), class C { exec(): void {} }, string > (x), next = 1) => 1);"#;
+    let u = cp_usage(src);
+    assert!(u.exec, "{src} must prove exec");
+}
+
+#[test]
+fn import_then_completed_async_comparison_stays_resolved() {
+    for src in [
+        r#"import("child_process").then((m, run = async < limit, next = 1) => 1);"#,
+        r#"import("child_process").then((m, run = async < limit) => 1);"#,
+        r#"import("child_process").then((m, run = async <T, U = 1) => 1);"#,
+        r#"import("child_process").then((m, run = async <T, U) => 1);"#,
+        r#"import("child_process").then((m, run = async < limit == value, next = 1) => 1);"#,
+        r#"import("child_process").then((m, run = async < limit != value, next = 1) => 1);"#,
+    ] {
+        let u = cp_usage(src);
+        assert!(!u.exec, "{src} must not prove exec");
+        assert!(!u.unresolved, "{src} must not be unresolved");
+    }
+}
+
+#[test]
+fn import_then_completed_async_comparison_following_parameter_proves_exec() {
+    let src = r#"const cp = require("child_process"); import("child_process").then((m, run = async < limit, next = cp.exec("id")) => 1);"#;
+    let u = cp_usage(src);
+    assert!(u.exec, "{src} must prove exec");
+    assert!(!u.unresolved, "{src} must not be unresolved");
+}
+
+#[test]
+fn import_then_completed_generic_prefix_does_not_stay_pending() {
+    for src in [
+        r#"import("child_process").then((m, run = async <T>(x: T) => a < b, next = 1) => 1);"#,
+        r#"import("child_process").then((m, run = async <T = string, U = number>(x: T) => a < b, next = 1) => 1);"#,
+    ] {
+        let u = cp_usage(src);
+        assert!(!u.exec, "{src} must not prove exec");
+        assert!(!u.unresolved, "{src} must not be unresolved");
+    }
+}
+
+#[test]
+fn import_then_unfinished_generic_prefix_stays_unresolved() {
+    for src in [
+        r#"import("child_process").then((m, run = async <T, U(x: T) => a, next = 1) => 1);"#,
+        r#"import("child_process").then((m, run = async <T, U(x: T) => a) => 1);"#,
+    ] {
+        let u = cp_usage(src);
+        assert!(u.unresolved, "{src} must be unresolved");
+    }
+}
+
+#[test]
+fn import_then_unfinished_generic_prefix_evidence_stays_unresolved() {
+    for src in [
+        r#"import("child_process").then((m, run = async <T extends Foo, next = 1) => 1);"#,
+        r#"import("child_process").then((m, run = async <T = Foo, next = 1) => 1);"#,
+        r#"import("child_process").then((m, run = async <T extends Foo) => 1);"#,
+        r#"import("child_process").then((m, run = async <T = Foo) => 1);"#,
+    ] {
+        let u = cp_usage(src);
+        assert!(u.unresolved, "{src} must be unresolved");
+    }
+}
+
+#[test]
 fn import_then_parameter_comparison_before_comma_stays_resolved() {
     let src = r#"import("child_process").then((m, run = a < b, c = 1) => 1);"#;
     let u = cp_usage(src);

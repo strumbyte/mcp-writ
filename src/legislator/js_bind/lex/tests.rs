@@ -597,3 +597,19 @@ fn delimiter_scan_treats_prefix_not_slash_as_regex() {
         );
     }
 }
+
+#[test]
+fn initializer_type_argument_ranges_keep_extended_boundary() {
+    let src = "factory<A,B>(value), next";
+    let scan = scan_js_initializer_until_with_function(src, 0, None);
+    assert_eq!(scan.end, src.find(", next").expect("boundary"), "{src}");
+    assert!(!scan.unresolved, "{src}");
+    assert_eq!(
+        scan.type_ranges,
+        vec![(
+            src.find('<').expect("type args open"),
+            src.find('>').expect("type args close") + 1,
+        )],
+        "{src}"
+    );
+}
