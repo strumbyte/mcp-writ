@@ -5,8 +5,9 @@ use crate::legislator::source_bind::FunctionFlavor;
 
 use super::super::lex::{
     JsScan, SlashScanContext, brace_block_span_with_function, find_matching, is_invoked,
-    next_index, preceded_by_dot, scan_js_expression_until, scan_js_expression_until_with_function,
-    scan_js_initializer_until_with_function, skip_closing_parens, skip_member_named,
+    is_line_or_block_comment, next_index, preceded_by_dot, scan_js_expression_until,
+    scan_js_expression_until_with_function, scan_js_initializer_until_with_function,
+    skip_closing_parens, skip_member_named, skip_quoted, skip_template_literal,
     skip_ws_and_comments, slice_at, spend_scan_work, take_fn_adapter, take_ident, take_string,
 };
 use super::{
@@ -148,6 +149,9 @@ pub(crate) fn js_scan_cp_usage_with_function(
                     CpMember::No => {}
                 }
                 if let Some(cb) = then_callback_body(text, after, work_left) {
+                    if cb.param_scan_unresolved {
+                        out.unresolved = true;
+                    }
                     let Some(extra) = then_callback_bindings(text, &cb, &bindings, work_left)
                     else {
                         slash_ctx.note_inert();
@@ -531,6 +535,7 @@ enum ThenFirstParam {
 struct ThenCallbackBody {
     param: ThenFirstParam,
     param_initializers: Vec<(usize, usize)>,
+    param_scan_unresolved: bool,
     body_start: usize,
     body_end: usize,
     after: usize,
@@ -585,6 +590,7 @@ fn take_callback_param_and_body(
     };
     let param;
     let param_initializers;
+    let param_scan_unresolved;
     if bytes.get(i) == Some(&b'(') {
         let Some(close) = find_matching(source, i, '(', ')') else {
             spend_scan_work(work_left, source.len() - i);
@@ -594,13 +600,16 @@ fn take_callback_param_and_body(
         let inner_start = i + 1;
         let inner = &source[inner_start..close];
         param = first_then_param(inner)?;
-        param_initializers =
+        let param_scan =
             collect_param_initializers(inner, inner_start, function_flavor, work_left)?;
+        param_initializers = param_scan.spans;
+        param_scan_unresolved = param_scan.unresolved;
         i = skip_ws_and_comments(source, close + 1);
     } else if !is_fn {
         let (a, next) = take_ident(source, i)?;
         param = ThenFirstParam::ModuleAlias(a);
         param_initializers = Vec::new();
+        param_scan_unresolved = false;
         i = skip_ws_and_comments(source, next);
     } else {
         return None;
@@ -638,6 +647,7 @@ fn take_callback_param_and_body(
     Some(ThenCallbackBody {
         param,
         param_initializers,
+        param_scan_unresolved,
         body_start,
         body_end,
         after,
@@ -658,47 +668,262 @@ fn first_then_param(inner: &str) -> Option<ThenFirstParam> {
     take_ident(inner, i).map(|(n, _)| ThenFirstParam::ModuleAlias(n))
 }
 
+struct ParamInitializerScan {
+    spans: Vec<(usize, usize)>,
+    unresolved: bool,
+}
+
+struct ParamInitializerCollector<'a> {
+    inner: &'a str,
+    inner_start: usize,
+    function_flavor: FunctionFlavor,
+    spans: Vec<(usize, usize)>,
+    unresolved: bool,
+}
+
+impl ParamInitializerCollector<'_> {
+    fn byte(&self, i: usize) -> Option<u8> {
+        self.inner.as_bytes().get(i).copied()
+    }
+
+    fn skip_ws(&self, i: usize) -> usize {
+        skip_ws_and_comments(self.inner, i)
+    }
+
+    fn finish(self) -> ParamInitializerScan {
+        ParamInitializerScan {
+            spans: self.spans,
+            unresolved: self.unresolved,
+        }
+    }
+
+    fn scan_param_list(&mut self, work_left: &mut u64) -> Option<()> {
+        let mut i = 0;
+        while i < self.inner.len() {
+            i = self.skip_ws(i);
+            if i >= self.inner.len() {
+                break;
+            }
+            if self.byte(i) == Some(b',') {
+                i += 1;
+                continue;
+            }
+            let is_rest = slice_at(self.inner, i).starts_with("...");
+            if is_rest {
+                i = self.skip_ws(i + 3);
+            }
+            i = self.scan_binding_target(i, work_left)?;
+            i = self.skip_ws(i);
+            if !is_rest && self.byte(i) == Some(b'?') {
+                i = self.skip_ws(i + 1);
+            }
+            if self.byte(i) == Some(b':') {
+                let type_scan = scan_param_type_annotation(self.inner, i + 1);
+                self.unresolved |= type_scan.unresolved;
+                i = self.skip_ws(type_scan.end);
+            }
+            if !is_rest && self.byte(i) == Some(b'=') {
+                i = self.scan_initializer(i, work_left)?;
+            }
+            i = self.skip_ws(i);
+            if self.byte(i) == Some(b',') {
+                i += 1;
+                continue;
+            }
+            if i < self.inner.len() {
+                self.unresolved = true;
+                i = next_index(self.inner, i);
+            }
+        }
+        Some(())
+    }
+
+    fn scan_binding_target(&mut self, i: usize, work_left: &mut u64) -> Option<usize> {
+        match self.byte(i) {
+            Some(b'{') => self.scan_pattern_target(i, '{', '}', work_left),
+            Some(b'[') => self.scan_pattern_target(i, '[', ']', work_left),
+            _ => {
+                if let Some((_, end)) = take_ident(self.inner, i) {
+                    Some(end)
+                } else {
+                    Some(next_index(self.inner, i))
+                }
+            }
+        }
+    }
+
+    fn scan_pattern_target(
+        &mut self,
+        open: usize,
+        open_ch: char,
+        close_ch: char,
+        work_left: &mut u64,
+    ) -> Option<usize> {
+        let close = find_matching(self.inner, open, open_ch, close_ch);
+        let scanned_end = close.map_or(self.inner.len(), |close| close + 1);
+        if !spend_scan_work(work_left, scanned_end.saturating_sub(open)) {
+            return None;
+        }
+        let Some(close) = close else {
+            self.unresolved = true;
+            return Some(self.inner.len());
+        };
+        let content_start = open + 1;
+        if close > content_start {
+            self.spans
+                .push((self.inner_start + content_start, self.inner_start + close));
+        }
+        Some(close + 1)
+    }
+
+    fn scan_initializer(&mut self, equals: usize, work_left: &mut u64) -> Option<usize> {
+        let start = self.skip_ws(equals + 1);
+        let scan =
+            scan_js_initializer_until_with_function(self.inner, start, Some(self.function_flavor));
+        if !spend_scan_work(work_left, scan.scanned_end.saturating_sub(start)) {
+            return None;
+        }
+        self.unresolved |= scan.unresolved;
+        if scan.end > start {
+            self.spans
+                .push((self.inner_start + start, self.inner_start + scan.end));
+        }
+        Some(scan.end.max(equals + 1))
+    }
+}
+
+struct ParamTypeScan {
+    end: usize,
+    unresolved: bool,
+}
+
+fn scan_param_type_annotation(source: &str, start: usize) -> ParamTypeScan {
+    let bytes = source.as_bytes();
+    let mut i = start;
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut angle = 0i32;
+    let mut brace = 0i32;
+    let mut invalid_equals = false;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() || is_line_or_block_comment(source, i) {
+            i = skip_ws_and_comments(source, i);
+            continue;
+        }
+        if !bytes[i].is_ascii() {
+            i = next_index(source, i);
+            continue;
+        }
+        let c = bytes[i];
+        if c == b'=' && bytes.get(i + 1) == Some(&b'>') {
+            i += 2;
+            continue;
+        }
+        let depth0 = paren == 0 && bracket == 0 && angle == 0 && brace == 0;
+        if depth0 && c == b',' {
+            return ParamTypeScan {
+                end: i,
+                unresolved: invalid_equals,
+            };
+        }
+        if depth0 && c == b'=' {
+            return ParamTypeScan {
+                end: i,
+                unresolved: invalid_equals,
+            };
+        }
+        match c {
+            b'"' | b'\'' => i = skip_quoted(source, i),
+            b'`' => i = skip_template_literal(source, i),
+            b'(' => {
+                paren += 1;
+                i += 1;
+            }
+            b')' => {
+                if paren == 0 {
+                    return ParamTypeScan {
+                        end: i,
+                        unresolved: true,
+                    };
+                }
+                paren -= 1;
+                i += 1;
+            }
+            b'[' => {
+                bracket += 1;
+                i += 1;
+            }
+            b']' => {
+                if bracket == 0 {
+                    return ParamTypeScan {
+                        end: i,
+                        unresolved: true,
+                    };
+                }
+                bracket -= 1;
+                i += 1;
+            }
+            b'{' => {
+                brace += 1;
+                i += 1;
+            }
+            b'}' => {
+                if brace == 0 {
+                    return ParamTypeScan {
+                        end: i,
+                        unresolved: true,
+                    };
+                }
+                brace -= 1;
+                i += 1;
+            }
+            b'<' => {
+                angle += 1;
+                i += 1;
+            }
+            b'>' => {
+                if angle == 0 {
+                    return ParamTypeScan {
+                        end: i,
+                        unresolved: true,
+                    };
+                }
+                angle -= 1;
+                i += 1;
+            }
+            b'=' => {
+                if angle == 0 {
+                    invalid_equals = true;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    ParamTypeScan {
+        end: i,
+        unresolved: invalid_equals || paren != 0 || bracket != 0 || angle != 0 || brace != 0,
+    }
+}
+
 fn collect_param_initializers(
     inner: &str,
     inner_start: usize,
     function_flavor: FunctionFlavor,
     work_left: &mut u64,
-) -> Option<Vec<(usize, usize)>> {
+) -> Option<ParamInitializerScan> {
     if !spend_scan_work(work_left, inner.len()) {
         return None;
     }
-    let mut spans = Vec::new();
-    let mut scan = JsScan::new();
-    let mut slash_ctx = SlashScanContext::default();
-    while scan.i < inner.len() {
-        if scan.skip_inert_with_context(inner, &mut slash_ctx) {
-            continue;
-        }
-        if inner.as_bytes().get(scan.i) == Some(&b'=') && is_param_initializer_equals(inner, scan.i)
-        {
-            let start = skip_ws_and_comments(inner, scan.i + 1);
-            let end = scan_js_initializer_until_with_function(inner, start, Some(function_flavor));
-            if !spend_scan_work(work_left, end.saturating_sub(start)) {
-                return None;
-            }
-            if end > start {
-                spans.push((inner_start + start, inner_start + end));
-            }
-            scan.advance_to_with_context(inner, end, &mut slash_ctx);
-            continue;
-        }
-        scan.bump_with_context(inner, &mut slash_ctx);
-    }
-    Some(spans)
-}
-
-fn is_param_initializer_equals(source: &str, i: usize) -> bool {
-    let bytes = source.as_bytes();
-    bytes.get(i + 1) != Some(&b'=')
-        && bytes.get(i + 1) != Some(&b'>')
-        && i.checked_sub(1)
-            .and_then(|prev| bytes.get(prev))
-            .is_none_or(|prev| !matches!(prev, b'=' | b'!' | b'<' | b'>'))
+    let mut collector = ParamInitializerCollector {
+        inner,
+        inner_start,
+        function_flavor,
+        spans: Vec::new(),
+        unresolved: false,
+    };
+    collector.scan_param_list(work_left)?;
+    Some(collector.finish())
 }
 
 fn reflect_or_proto_cp_usage(

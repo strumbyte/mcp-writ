@@ -799,15 +799,202 @@ pub(super) fn scan_js_expression_until_with_function(
     start: usize,
     initial_function: Option<FunctionFlavor>,
 ) -> usize {
-    scan_js_expression_until_impl(src, start, initial_function, false)
+    scan_js_expression_until_impl(src, start, initial_function, false).end
+}
+
+pub(super) struct JsInitializerScan {
+    pub(super) end: usize,
+    pub(super) scanned_end: usize,
+    pub(super) unresolved: bool,
 }
 
 pub(super) fn scan_js_initializer_until_with_function(
     src: &str,
     start: usize,
     initial_function: Option<FunctionFlavor>,
-) -> usize {
+) -> JsInitializerScan {
     scan_js_expression_until_impl(src, start, initial_function, true)
+}
+
+struct TypeArgsCloseScan {
+    close: Option<usize>,
+    followed_by_call: bool,
+    invalid_equals: bool,
+    scanned_end: usize,
+}
+
+const MAX_TYPE_ARGS_DEPTH: usize = 64;
+
+fn scan_type_args_close(
+    src: &str,
+    start: usize,
+    angle_at_comma: usize,
+    allow_type_defaults: bool,
+) -> TypeArgsCloseScan {
+    let bytes = src.as_bytes();
+    if angle_at_comma == 0 || angle_at_comma > MAX_TYPE_ARGS_DEPTH {
+        return TypeArgsCloseScan {
+            close: None,
+            followed_by_call: false,
+            invalid_equals: false,
+            scanned_end: start,
+        };
+    }
+    let mut i = start;
+    let mut angle_depths = [0usize; MAX_TYPE_ARGS_DEPTH];
+    let mut angle_len = angle_at_comma;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut invalid_equals = false;
+    let mut scanned_end = start;
+    while i < bytes.len() {
+        scanned_end = scanned_end.max(i);
+        if bytes[i].is_ascii_whitespace() || is_line_or_block_comment(src, i) {
+            i = skip_ws_and_comments(src, i);
+            continue;
+        }
+        if !bytes[i].is_ascii() {
+            i = next_index(src, i);
+            continue;
+        }
+        match bytes[i] {
+            b'\'' | b'"' => {
+                i = skip_quoted(src, i);
+            }
+            b'`' => {
+                i = skip_template_literal(src, i);
+            }
+            b'=' if bytes.get(i + 1) == Some(&b'>') => {
+                i += 2;
+            }
+            b'=' => {
+                if angle_len == angle_at_comma && !allow_type_defaults {
+                    invalid_equals = true;
+                    scanned_end = scanned_end.max(i + 1);
+                    break;
+                }
+                i += 1;
+            }
+            b'<' => {
+                if angle_len == MAX_TYPE_ARGS_DEPTH {
+                    scanned_end = scanned_end.max(i + 1);
+                    break;
+                }
+                angle_depths[angle_len] = paren + bracket + brace;
+                angle_len += 1;
+                i += 1;
+            }
+            b'>' => {
+                let depth = paren + bracket + brace;
+                if angle_len == 0 || angle_depths[angle_len - 1] != depth {
+                    scanned_end = scanned_end.max(i + 1);
+                    break;
+                }
+                angle_len -= 1;
+                i += 1;
+                if angle_len == 0 {
+                    let after = skip_ws_and_comments(src, i);
+                    return TypeArgsCloseScan {
+                        close: Some(i - 1),
+                        followed_by_call: bytes.get(after) == Some(&b'('),
+                        invalid_equals,
+                        scanned_end: scanned_end.max(after),
+                    };
+                }
+            }
+            b'(' => {
+                paren += 1;
+                i += 1;
+            }
+            b')' => {
+                scanned_end = scanned_end.max(i + 1);
+                if paren == 0 {
+                    break;
+                }
+                paren -= 1;
+                let depth = paren + bracket + brace;
+                if angle_depths[..angle_len].iter().any(|open| *open > depth) {
+                    break;
+                }
+                i += 1;
+            }
+            b'[' => {
+                bracket += 1;
+                i += 1;
+            }
+            b']' => {
+                scanned_end = scanned_end.max(i + 1);
+                if bracket == 0 {
+                    break;
+                }
+                bracket -= 1;
+                let depth = paren + bracket + brace;
+                if angle_depths[..angle_len].iter().any(|open| *open > depth) {
+                    break;
+                }
+                i += 1;
+            }
+            b'{' => {
+                brace += 1;
+                i += 1;
+            }
+            b'}' => {
+                scanned_end = scanned_end.max(i + 1);
+                if brace == 0 {
+                    break;
+                }
+                brace -= 1;
+                let depth = paren + bracket + brace;
+                if angle_depths[..angle_len].iter().any(|open| *open > depth) {
+                    break;
+                }
+                i += 1;
+            }
+            b';' if paren == 0 && bracket == 0 && brace == 0 => {
+                scanned_end = scanned_end.max(i + 1);
+                break;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    TypeArgsCloseScan {
+        close: None,
+        followed_by_call: false,
+        invalid_equals,
+        scanned_end: scanned_end.max(i),
+    }
+}
+
+fn comma_proves_param_boundary(src: &str, start: usize) -> bool {
+    let bytes = src.as_bytes();
+    let mut i = skip_ws_and_comments(src, start);
+    if slice_at(src, i).starts_with("...") {
+        i = skip_ws_and_comments(src, i + 3);
+    }
+    if matches!(bytes.get(i), Some(b'{') | Some(b'[')) {
+        return true;
+    }
+    let Some((_, end)) = take_ident(src, i) else {
+        return false;
+    };
+    let after = skip_ws_and_comments(src, end);
+    matches!(
+        bytes.get(after),
+        None | Some(b',') | Some(b'=') | Some(b':') | Some(b'?') | Some(b')')
+    )
+}
+
+fn initializer_starts_type_params(src: &str, start: usize) -> bool {
+    let mut i = skip_ws_and_comments(src, start);
+    if let Some((ident, end)) = take_ident(src, i)
+        && ident == "async"
+    {
+        i = skip_ws_and_comments(src, end);
+    }
+    src.as_bytes().get(i) == Some(&b'<')
 }
 
 fn scan_js_expression_until_impl(
@@ -815,12 +1002,15 @@ fn scan_js_expression_until_impl(
     start: usize,
     initial_function: Option<FunctionFlavor>,
     close_ends_expression: bool,
-) -> usize {
+) -> JsInitializerScan {
     let bytes = src.as_bytes();
     let mut i = start;
     let mut paren = 0i32;
     let mut bracket = 0i32;
     let mut brace = 0i32;
+    let mut angle = 0usize;
+    let mut scanned_end = start;
+    let starts_type_params = close_ends_expression && initializer_starts_type_params(src, start);
     let mut slash_ctx = match initial_function {
         Some(function) => SlashScanContext::expression_with_initial_function(function),
         None => SlashScanContext::default(),
@@ -836,7 +1026,32 @@ fn scan_js_expression_until_impl(
             || c == b';'
             || (close_ends_expression && matches!(c, b']' | b'}'));
         if paren == 0 && bracket == 0 && brace == 0 && at_end {
-            return i;
+            if close_ends_expression && c == b',' && angle != 0 {
+                let type_args = scan_type_args_close(src, i + 1, angle, starts_type_params);
+                scanned_end = scanned_end.max(type_args.scanned_end);
+                if let Some(close) = type_args.close
+                    && type_args.followed_by_call
+                    && !type_args.invalid_equals
+                {
+                    slash_ctx.note_inert();
+                    i = close + 1;
+                    angle = 0;
+                    continue;
+                }
+                let unresolved = type_args.close.is_some()
+                    || starts_type_params
+                    || !comma_proves_param_boundary(src, i + 1);
+                return JsInitializerScan {
+                    end: i,
+                    scanned_end: scanned_end.max(i),
+                    unresolved,
+                };
+            }
+            return JsInitializerScan {
+                end: i,
+                scanned_end: scanned_end.max(i),
+                unresolved: false,
+            };
         }
         match c {
             b'/' => {
@@ -880,13 +1095,33 @@ fn scan_js_expression_until_impl(
                 brace -= 1;
                 i += 1;
             }
+            b'<' => {
+                slash_ctx.note_byte(c);
+                if close_ends_expression {
+                    angle += 1;
+                }
+                i += 1;
+            }
+            b'>' => {
+                slash_ctx.note_byte(c);
+                if close_ends_expression
+                    && i.checked_sub(1).and_then(|prev| bytes.get(prev)) != Some(&b'=')
+                {
+                    angle = angle.saturating_sub(1);
+                }
+                i += 1;
+            }
             _ => {
                 slash_ctx.note_byte(c);
                 i += 1;
             }
         }
     }
-    i
+    JsInitializerScan {
+        end: i,
+        scanned_end: scanned_end.max(i),
+        unresolved: false,
+    }
 }
 
 /// Blank comments, string literals, regex literals, and template-static
