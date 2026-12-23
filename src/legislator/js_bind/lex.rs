@@ -1,5 +1,10 @@
 //! Shared JS/TS scanners used by child_process detection and the binder.
 
+use crate::legislator::source_bind::FunctionFlavor;
+
+mod context;
+pub(super) use context::SlashScanContext;
+
 /// Advance past whitespace, comments, and quoted strings.
 ///
 /// Template literals skip static text only. A `${` interpolation is left at the
@@ -68,6 +73,72 @@ impl JsScan {
         false
     }
 
+    pub(super) fn skip_inert_with_context(
+        &mut self,
+        source: &str,
+        slash_ctx: &mut SlashScanContext,
+    ) -> bool {
+        let start = self.i;
+        let in_template_static = self.in_template_static();
+        if !self.skip_inert(source) {
+            return false;
+        }
+        if in_template_static {
+            if interpolation_started(source, self.i) {
+                slash_ctx.note_template_interpolation_open();
+            } else {
+                slash_ctx.note_inert();
+            }
+            return true;
+        }
+        let Some(&b) = source.as_bytes().get(start) else {
+            return true;
+        };
+        if b.is_ascii_whitespace() || is_line_or_block_comment(source, start) {
+            slash_ctx.note_trivia();
+        } else if b == b'`' && interpolation_started(source, self.i) {
+            slash_ctx.note_template_interpolation_open();
+        } else {
+            slash_ctx.note_inert();
+        }
+        true
+    }
+
+    pub(super) fn bump_with_context(&mut self, source: &str, slash_ctx: &mut SlashScanContext) {
+        let Some(&b) = source.as_bytes().get(self.i) else {
+            return;
+        };
+        if b == b'/' {
+            self.i = slash_ctx.skip_regex_or_slash(source, self.i);
+            return;
+        }
+        if b.is_ascii() {
+            match b {
+                b'{' => slash_ctx.note_brace_open(),
+                b'}' => slash_ctx.note_brace_close(),
+                _ => slash_ctx.note_byte(b),
+            }
+        } else if let Some(c) = source.get(self.i..).and_then(|rest| rest.chars().next()) {
+            slash_ctx.note_char(c);
+        }
+        self.bump(source);
+    }
+
+    pub(super) fn advance_to_with_context(
+        &mut self,
+        source: &str,
+        target: usize,
+        slash_ctx: &mut SlashScanContext,
+    ) {
+        let target = target.min(source.len());
+        while self.i < target {
+            if self.skip_inert_with_context(source, slash_ctx) {
+                continue;
+            }
+            self.bump_with_context(source, slash_ctx);
+        }
+    }
+
     pub(super) fn bump(&mut self, source: &str) {
         let Some(&b) = source.as_bytes().get(self.i) else {
             return;
@@ -133,16 +204,37 @@ pub(super) fn find_matching(source: &str, start: usize, open: char, close: char)
     }
     let mut depth = 0i32;
     let mut i = start;
+    let mut slash_ctx = SlashScanContext::default();
     while i < bytes.len() {
-        i = skip_ws_and_comments(source, i);
-        if i >= bytes.len() {
-            break;
+        if !bytes[i].is_ascii() {
+            i = scan_unicode_char(source, i, &mut slash_ctx);
+            continue;
+        }
+        if bytes[i].is_ascii_whitespace() {
+            slash_ctx.note_byte(bytes[i]);
+            i = skip_ws_and_comments(source, i);
+            continue;
+        }
+        if is_line_or_block_comment(source, i) {
+            i = slash_ctx.skip_regex_or_slash(source, i);
+            continue;
         }
         if let Some((_, next)) = take_string(source, i) {
+            slash_ctx.note_inert();
             i = next;
             continue;
         }
-        let c = bytes[i] as char;
+        if bytes[i] == b'`' {
+            slash_ctx.note_inert();
+            i = skip_template_literal_with_context(source, i, &slash_ctx);
+            continue;
+        }
+        if bytes[i] == b'/' {
+            i = slash_ctx.skip_regex_or_slash(source, i);
+            continue;
+        }
+        let b = bytes[i];
+        let c = b as char;
         if c == open {
             depth += 1;
         } else if c == close {
@@ -150,6 +242,11 @@ pub(super) fn find_matching(source: &str, start: usize, open: char, close: char)
             if depth == 0 {
                 return Some(i);
             }
+        }
+        match b {
+            b'{' => slash_ctx.note_brace_open(),
+            b'}' => slash_ctx.note_brace_close(),
+            _ => slash_ctx.note_byte(b),
         }
         i += 1;
     }
@@ -268,55 +365,6 @@ pub(super) fn is_line_or_block_comment(source: &str, i: usize) -> bool {
     slice_at(source, i).starts_with("//") || slice_at(source, i).starts_with("/*")
 }
 
-pub(super) fn skip_regex_or_slash(source: &str, i: usize) -> usize {
-    let bytes = source.as_bytes();
-    if i + 1 < bytes.len() && (bytes[i + 1] == b'/' || bytes[i + 1] == b'*') {
-        return skip_ws_and_comments(source, i);
-    }
-    if looks_like_regex_start(source, i) {
-        return skip_regex_literal(source, i);
-    }
-    i + 1
-}
-
-pub(super) fn looks_like_regex_start(source: &str, i: usize) -> bool {
-    let Some(prefix) = source.get(..i) else {
-        return true;
-    };
-    let trimmed = prefix.trim_end();
-    if trimmed.is_empty() {
-        return true;
-    }
-    if trimmed.ends_with("=>") || trimmed.ends_with("return") || trimmed.ends_with("case") {
-        return true;
-    }
-    let Some(c) = trimmed.chars().next_back() else {
-        return true;
-    };
-    matches!(
-        c,
-        '=' | '('
-            | '['
-            | ','
-            | ':'
-            | '!'
-            | '&'
-            | '|'
-            | '?'
-            | '{'
-            | '}'
-            | ';'
-            | '+'
-            | '-'
-            | '*'
-            | '%'
-            | '~'
-            | '^'
-            | '<'
-            | '>'
-    )
-}
-
 pub(super) fn skip_regex_literal(source: &str, start: usize) -> usize {
     let bytes = source.as_bytes();
     let mut i = start + 1;
@@ -371,7 +419,11 @@ pub(super) fn skip_ws_and_comments(source: &str, mut i: usize) -> usize {
             while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
                 i += 1;
             }
-            i = i.saturating_add(2);
+            if i + 1 < bytes.len() {
+                i += 2;
+            } else {
+                i = bytes.len();
+            }
             continue;
         }
         return i;
@@ -423,8 +475,39 @@ pub(super) fn take_string(source: &str, start: usize) -> Option<(String, usize)>
     None
 }
 
-pub(super) fn is_ident_byte(b: u8) -> bool {
+fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+fn is_ident_continue_char(c: char) -> bool {
+    c == '$'
+        || c == '_'
+        || c == '\u{200c}'
+        || c == '\u{200d}'
+        || unicode_id_start::is_id_start(c)
+        || unicode_id_start::is_id_continue(c)
+}
+
+pub(super) fn ident_continue_at(source: &str, pos: usize) -> bool {
+    source
+        .get(pos..)
+        .and_then(|rest| rest.chars().next())
+        .is_some_and(is_ident_continue_char)
+}
+
+pub(super) fn ident_continue_before(source: &str, pos: usize) -> bool {
+    source
+        .get(..pos)
+        .and_then(|prefix| prefix.chars().next_back())
+        .is_some_and(is_ident_continue_char)
+}
+
+pub(super) fn scan_unicode_char(src: &str, i: usize, slash_ctx: &mut SlashScanContext) -> usize {
+    let Some(c) = src.get(i..).and_then(|rest| rest.chars().next()) else {
+        return i + 1;
+    };
+    slash_ctx.note_char(c);
+    i + c.len_utf8()
 }
 
 pub(super) fn skip_quoted(src: &str, start: usize) -> usize {
@@ -483,10 +566,23 @@ const MAX_TEMPLATE_NEST: usize = 64;
 
 /// Skip a whole template literal, including interpolations, as one atom.
 pub(super) fn skip_template_literal(src: &str, start: usize) -> usize {
-    skip_template_literal_depth(src, start, 0)
+    skip_template_literal_depth(src, start, 0, None)
 }
 
-fn skip_template_literal_depth(src: &str, start: usize, nest: usize) -> usize {
+fn skip_template_literal_with_context(
+    src: &str,
+    start: usize,
+    slash_ctx: &SlashScanContext,
+) -> usize {
+    skip_template_literal_depth(src, start, 0, slash_ctx.current_function_flavor())
+}
+
+fn skip_template_literal_depth(
+    src: &str,
+    start: usize,
+    nest: usize,
+    initial_function: Option<FunctionFlavor>,
+) -> usize {
     let mut i = start;
     let mut from_opener = true;
     loop {
@@ -499,7 +595,7 @@ fn skip_template_literal_depth(src: &str, start: usize, nest: usize) -> usize {
         }
         i = next;
         if interpolation_started(src, i) {
-            i = skip_interpolation_expr(src, i, nest);
+            i = skip_interpolation_expr(src, i, nest, initial_function);
             from_opener = false;
             continue;
         }
@@ -507,30 +603,57 @@ fn skip_template_literal_depth(src: &str, start: usize, nest: usize) -> usize {
     }
 }
 
-fn skip_interpolation_expr(src: &str, start: usize, nest: usize) -> usize {
+fn skip_interpolation_expr(
+    src: &str,
+    start: usize,
+    nest: usize,
+    initial_function: Option<FunctionFlavor>,
+) -> usize {
     let bytes = src.as_bytes();
     let mut i = start;
     let mut depth = 1i32;
+    let mut slash_ctx = match initial_function {
+        Some(function) => SlashScanContext::expression_with_initial_function(function),
+        None => SlashScanContext::default(),
+    };
     while i < bytes.len() && depth > 0 {
+        if !bytes[i].is_ascii() {
+            i = scan_unicode_char(src, i, &mut slash_ctx);
+            continue;
+        }
         match bytes[i] {
-            b'/' => i = skip_regex_or_slash(src, i),
-            b'\'' | b'"' => i = skip_quoted(src, i),
+            b'/' => i = slash_ctx.skip_regex_or_slash(src, i),
+            b'\'' | b'"' => {
+                slash_ctx.note_inert();
+                i = skip_quoted(src, i);
+            }
             b'`' => {
+                slash_ctx.note_inert();
                 i = if nest < MAX_TEMPLATE_NEST {
-                    skip_template_literal_depth(src, i, nest + 1)
+                    skip_template_literal_depth(
+                        src,
+                        i,
+                        nest + 1,
+                        slash_ctx.current_function_flavor(),
+                    )
                 } else {
                     i + 1
                 };
             }
             b'{' => {
+                slash_ctx.note_brace_open();
                 depth += 1;
                 i += 1;
             }
             b'}' => {
+                slash_ctx.note_brace_close();
                 depth -= 1;
                 i += 1;
             }
-            _ => i += 1,
+            b => {
+                slash_ctx.note_byte(b);
+                i += 1;
+            }
         }
     }
     i
@@ -543,12 +666,16 @@ pub(super) struct BraceBlockSpan {
     pub(super) end: usize,
 }
 
-pub(super) fn brace_block_span(src: &str, start: usize) -> Option<BraceBlockSpan> {
+pub(super) fn brace_block_span_with_function(
+    src: &str,
+    start: usize,
+    initial_function: Option<FunctionFlavor>,
+) -> Option<BraceBlockSpan> {
     let bytes = src.as_bytes();
     if start >= bytes.len() || bytes[start] != b'{' {
         return None;
     }
-    let (end, closed) = scan_brace_block(src, start);
+    let (end, closed) = scan_brace_block(src, start, initial_function);
     Some(BraceBlockSpan {
         body_start: start + 1,
         body_end: if closed { end - 1 } else { end },
@@ -556,45 +683,60 @@ pub(super) fn brace_block_span(src: &str, start: usize) -> Option<BraceBlockSpan
     })
 }
 
-fn scan_brace_block(src: &str, start: usize) -> (usize, bool) {
+fn scan_brace_block(
+    src: &str,
+    start: usize,
+    initial_function: Option<FunctionFlavor>,
+) -> (usize, bool) {
     let bytes = src.as_bytes();
     let mut depth = 0i32;
     let mut i = start;
+    let mut slash_ctx = match initial_function {
+        Some(function) => SlashScanContext::statement_with_initial_function(function),
+        None => SlashScanContext::statement(),
+    };
     while i < bytes.len() {
+        if !bytes[i].is_ascii() {
+            i = scan_unicode_char(src, i, &mut slash_ctx);
+            continue;
+        }
         let c = bytes[i];
         if c == b'"' || c == b'\'' {
+            slash_ctx.note_inert();
             i = skip_quoted(src, i);
             continue;
         }
         if c == b'`' {
-            i = skip_template_literal(src, i);
+            slash_ctx.note_inert();
+            i = skip_template_literal_with_context(src, i, &slash_ctx);
+            continue;
+        }
+        if c == b'/' {
+            i = slash_ctx.skip_regex_or_slash(src, i);
             continue;
         }
         if c == b'{' {
+            slash_ctx.note_brace_open();
             depth += 1;
         } else if c == b'}' {
+            slash_ctx.note_brace_close();
             depth -= 1;
             if depth == 0 {
                 return (i + 1, true);
             }
+        } else {
+            slash_ctx.note_byte(c);
         }
         i += 1;
     }
     (src.len(), false)
 }
 
-pub(super) fn extract_brace_block(src: &str, start: usize) -> (String, usize) {
-    let Some(span) = brace_block_span(src, start) else {
-        return (String::new(), start);
-    };
-    (src[span.body_start..span.body_end].to_string(), span.end)
-}
-
 pub(super) fn is_ident_start(c: char) -> bool {
-    c.is_ascii_alphabetic() || c == '_' || c == '$'
+    c == '_' || c == '$' || unicode_id_start::is_id_start(c)
 }
 
-pub(super) fn read_ident(src: &str, start: usize) -> (String, usize) {
+pub(crate) fn read_ident(src: &str, start: usize) -> (String, usize) {
     let mut end = start;
     for (idx, c) in src[start..].char_indices() {
         if idx == 0 {
@@ -604,7 +746,7 @@ pub(super) fn read_ident(src: &str, start: usize) -> (String, usize) {
             end = start + c.len_utf8();
             continue;
         }
-        if c.is_ascii_alphanumeric() || c == '_' || c == '$' {
+        if is_ident_continue_char(c) {
             end = start + idx + c.len_utf8();
         } else {
             break;
@@ -615,52 +757,82 @@ pub(super) fn read_ident(src: &str, start: usize) -> (String, usize) {
 
 /// Walk an expression until `,`, `)`, or `;` at paren/bracket/brace depth 0.
 pub(super) fn scan_js_expression_until(src: &str, start: usize) -> usize {
+    scan_js_expression_until_with_function(src, start, None)
+}
+
+pub(super) fn scan_js_expression_until_with_function(
+    src: &str,
+    start: usize,
+    initial_function: Option<FunctionFlavor>,
+) -> usize {
     let bytes = src.as_bytes();
     let mut i = start;
     let mut paren = 0i32;
     let mut bracket = 0i32;
     let mut brace = 0i32;
+    let mut slash_ctx = match initial_function {
+        Some(function) => SlashScanContext::expression_with_initial_function(function),
+        None => SlashScanContext::default(),
+    };
     while i < bytes.len() {
+        if !bytes[i].is_ascii() {
+            i = scan_unicode_char(src, i, &mut slash_ctx);
+            continue;
+        }
         let c = bytes[i];
         if paren == 0 && bracket == 0 && brace == 0 && (c == b',' || c == b')' || c == b';') {
             return i;
         }
         match c {
             b'/' => {
-                i = skip_regex_or_slash(src, i);
+                i = slash_ctx.skip_regex_or_slash(src, i);
             }
             b'\'' | b'"' => {
+                slash_ctx.note_inert();
                 i = skip_quoted(src, i);
             }
             b'`' => {
-                i = skip_template_literal(src, i);
+                slash_ctx.note_inert();
+                i = skip_template_literal_with_context(src, i, &slash_ctx);
             }
             b'(' => {
+                slash_ctx.note_byte(c);
                 paren += 1;
                 i += 1;
             }
             b')' => {
+                slash_ctx.note_byte(c);
                 paren -= 1;
                 i += 1;
             }
             b'[' => {
+                slash_ctx.note_byte(c);
                 bracket += 1;
                 i += 1;
             }
             b']' => {
+                slash_ctx.note_byte(c);
                 bracket -= 1;
                 i += 1;
             }
             b'{' => {
+                slash_ctx.note_brace_open();
                 brace += 1;
                 i += 1;
             }
             b'}' => {
+                slash_ctx.note_brace_close();
                 brace -= 1;
                 i += 1;
             }
-            _ => i += 1,
+            _ => {
+                slash_ctx.note_byte(c);
+                i += 1;
+            }
         }
     }
     i
 }
+
+#[cfg(test)]
+mod tests;
