@@ -352,7 +352,20 @@ fn import_then_rejected_cp_default_alias_is_unresolved() {
         r#"import("child_process").then((m, run = false ? Math.abs : m.exec) => run("id"));"#,
         r#"import("child_process").then((m, run = Math.abs || (false ? m.exec : Math.abs)) => run("id"));"#,
         r#"import("child_process").then((m, run = x ??= m.exec) => run("id"));"#,
+        r#"import("child_process").then((m, run = m.exec ||= Math.abs) => run("id"));"#,
+        r#"import("child_process").then((m, run = m.exec &&= Math.abs) => run("id"));"#,
+        r#"import("child_process").then((m, run = m.exec ??= Math.abs) => run("id"));"#,
+        r#"import("child_process").then((m, run = x ||= false ? m.exec : Math.abs) => run("id"));"#,
+        r#"import("child_process").then((m, run = m.exec ||= false ? Math.abs : Math.abs) => run("id"));"#,
+        r#"import("child_process").then((m, run = (x ||= m.exec) ? x : Math.abs) => run("id"));"#,
+        r#"import("child_process").then((m, run = false ? x => x || Math.abs : m.exec) => run("id"));"#,
+        r#"import("child_process").then((m, run = false ? m.exec : x => x || Math.abs) => run("id"));"#,
+        r#"import("child_process").then((m, run = outer ? x => inner ? Math.abs : Math.abs : m.exec) => run("id"));"#,
+        r#"import("child_process").then((m, run = outer ? x => y => y || Math.abs : m.exec) => run("id"));"#,
+        r#"import("child_process").then((m, run = outer ? x => (y): void => y || Math.abs : m.exec) => run("id"));"#,
         r#"import("child_process").then((m, run = (x = m.exec) ? x : Math.abs) => run("id"));"#,
+        r#"import("child_process").then((m, run = (x ??= m.exec) ? x : Math.abs) => run("id"));"#,
+        r#"import("child_process").then((m, run = (x => x, y = m.exec) ? Math.abs : Math.abs) => run("id"));"#,
     ] {
         let u = cp_usage(src);
         assert!(!u.exec, "{src} must not prove exec");
@@ -377,9 +390,55 @@ fn import_then_non_cp_logical_operands_stay_clean() {
 }
 
 #[test]
+fn import_then_concise_arrow_default_operators_do_not_supply_exec() {
+    for src in [
+        r#"import("child_process").then((m, run = x => x || m.exec) => run("id"));"#,
+        r#"import("child_process").then((m, run = (x) => x || m.exec) => run("id"));"#,
+        r#"import("child_process").then((m, run = (x): void => x || m.exec) => run("id"));"#,
+        r#"import("child_process").then((m, run = (x): Foo extends Bar ? X : Y => x || m.exec) => run("id"));"#,
+        r#"import("child_process").then((m, run = async x => x && m.exec) => run("id"));"#,
+        r#"import("child_process").then((m, run = x => y => y || m.exec) => run("id"));"#,
+        r#"import("child_process").then((m, run = x => x ?? m.exec) => run("id"));"#,
+        r#"import("child_process").then((m, run = x => false ? m.exec : Math.abs) => run("id"));"#,
+        r#"import("child_process").then((m, run = x => false ? Math.abs : m.exec) => run("id"));"#,
+        r#"import("child_process").then((m, run = x => x = m.exec) => run("id"));"#,
+        r#"import("child_process").then((m, run = x => x ??= m.exec) => run("id"));"#,
+        r#"import("child_process").then((m, run = x ||= false ? (y => y || m.exec) : Math.abs) => run("id"));"#,
+        r#"import("child_process").then((m, run = x => (x, y = m.exec)) => run("id"));"#,
+        r#"import("child_process").then((m, run = (x => x ??= m.exec) ? Math.abs : Math.abs) => run("id"));"#,
+        r#"import("child_process").then((m, run = false ? x => x || m.exec : Math.abs) => run("id"));"#,
+        r#"import("child_process").then((m, run = false ? (x => x || m.exec) : Math.abs) => run("id"));"#,
+        r#"import("child_process").then((m, run = false ? Math.abs : x => x || m.exec) => run("id"));"#,
+        r#"import("child_process").then((m, run = x => outer ? inner ? m.exec : Math.abs : Math.abs) => run("id"));"#,
+    ] {
+        let u = cp_usage(src);
+        assert!(!u.exec, "{src} must not prove exec");
+        assert!(
+            !u.unresolved,
+            "{src} must not treat operators inside a concise arrow body as default suppliers"
+        );
+    }
+}
+
+#[test]
+fn import_then_concise_arrow_default_invocations_still_prove_exec() {
+    for src in [
+        r#"import("child_process").then((m, run = x => m.exec("id")) => 1);"#,
+        r#"import("child_process").then((m, run = (x): void => m.exec("id")) => 1);"#,
+        r#"import("child_process").then((m, run = x => x || m.exec("id")) => 1);"#,
+        r#"import("child_process").then((m, run = x => false ? m.exec("id") : Math.abs) => 1);"#,
+    ] {
+        let u = cp_usage(src);
+        assert!(u.exec, "{src} must prove exec inside the arrow body");
+        assert!(!u.unresolved, "{src} must not be unresolved");
+    }
+}
+
+#[test]
 fn import_then_conditional_default_does_not_bind_exec() {
     for src in [
         r#"import("child_process").then((m, run = m.exec ? Math.abs : Math.abs) => run(-1));"#,
+        r#"import("child_process").then((m, run = x ||= m.exec || flag ? Math.abs : Math.abs) => run(-1));"#,
         r#"import("child_process").then((m, run = (m.exec ? Math.abs : Math.abs)) => run(-1));"#,
         r#"import("child_process").then((m, run = (m.exec ? Math.abs : Math.abs) as any) => run(-1));"#,
         r#"import("child_process").then((m, run = (m.exec ? Math.abs : Math.abs)!) => run(-1));"#,

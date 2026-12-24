@@ -1003,10 +1003,21 @@ struct LowOperator {
     len: usize,
 }
 
+impl LowOperator {
+    fn is_logical_assignment(&self) -> bool {
+        self.kind == LowOperatorKind::Logical && self.len == 3
+    }
+}
+
 struct LowOperatorScan {
     operators: Vec<LowOperator>,
     first_assignment: Option<usize>,
     ambiguous: bool,
+}
+
+struct ArrowBodyScanDepth {
+    conditional: usize,
+    delimiter: i32,
 }
 
 impl LowOperatorScan {
@@ -1019,11 +1030,21 @@ impl LowOperatorScan {
     }
 }
 
+fn logical_assignment_operator_len_at(source: &str, i: usize) -> Option<usize> {
+    let rest = slice_at(source, i);
+    const LOGICAL_OPERATORS: &[&str] = &["||=", "&&=", "??="];
+    for operator in LOGICAL_OPERATORS {
+        if rest.starts_with(operator) {
+            return Some(operator.len());
+        }
+    }
+    None
+}
+
 fn assignment_operator_len_at(source: &str, i: usize) -> Option<usize> {
     let rest = slice_at(source, i);
     const COMPOUND_OPERATORS: &[&str] = &[
-        ">>>=", "**=", "<<=", ">>=", "??=", "&&=", "||=", "+=", "-=", "*=", "/=", "%=", "&=", "|=",
-        "^=",
+        ">>>=", "**=", "<<=", ">>=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
     ];
     for operator in COMPOUND_OPERATORS {
         if rest.starts_with(operator) {
@@ -1071,6 +1092,9 @@ fn scan_low_operators(
     let mut slash_ctx = SlashScanContext::expression_with_initial_function(function_flavor);
     let mut operators = Vec::new();
     let mut first_assignment = None;
+    let mut arrow_body_depths: Vec<ArrowBodyScanDepth> = Vec::new();
+    let mut conditional_depth = 0usize;
+    let mut previous_was_close_paren = false;
     let mut opaque = false;
     let mut angle_ambiguous = false;
     let mut i = start;
@@ -1081,6 +1105,7 @@ fn scan_low_operators(
         if !bytes[i].is_ascii() {
             let c = expression.get(i..)?.chars().next()?;
             slash_ctx.note_char(c);
+            previous_was_close_paren = false;
             i += c.len_utf8();
             continue;
         }
@@ -1100,6 +1125,7 @@ fn scan_low_operators(
                 spend_scan_work(work_left, next - end);
                 return None;
             }
+            previous_was_close_paren = false;
             i = next;
             continue;
         }
@@ -1110,6 +1136,7 @@ fn scan_low_operators(
                 spend_scan_work(work_left, next - end);
                 return None;
             }
+            previous_was_close_paren = false;
             i = next;
             continue;
         }
@@ -1120,6 +1147,7 @@ fn scan_low_operators(
                 spend_scan_work(work_left, next - end);
                 return None;
             }
+            previous_was_close_paren = false;
             i = next;
             continue;
         }
@@ -1130,6 +1158,7 @@ fn scan_low_operators(
                     return None;
                 }
                 slash_ctx.note_inert();
+                previous_was_close_paren = false;
                 i = after_type;
                 continue;
             }
@@ -1157,23 +1186,73 @@ fn scan_low_operators(
                 return Some(LowOperatorScan::ambiguous());
             }
             slash_ctx.note_inert();
+            previous_was_close_paren = false;
             i = type_end;
             continue;
         }
-        if let Some(len) = assignment_operator_len_at(expression, i) {
-            if first_assignment.is_none() {
-                first_assignment = Some(i);
-            }
-            if depth0 {
-                operators.push(LowOperator {
-                    kind: LowOperatorKind::Assignment,
-                    at: i,
-                    len,
+        if c == b'=' && bytes.get(i + 1) == Some(&b'>') {
+            let body_start = skip_ws_and_comments(expression, i + 2);
+            if body_start >= end || bytes.get(body_start) != Some(&b'{') {
+                arrow_body_depths.push(ArrowBodyScanDepth {
+                    conditional: conditional_depth,
+                    delimiter: paren + bracket + brace,
                 });
             }
+            note_ascii_operator(&mut slash_ctx, expression, i, 2);
+            previous_was_close_paren = false;
+            i += 2;
+            continue;
+        }
+        if let Some(len) = logical_assignment_operator_len_at(expression, i) {
+            if arrow_body_depths.is_empty() {
+                if !depth0 && first_assignment.is_none() {
+                    first_assignment = Some(i);
+                }
+                if depth0 {
+                    operators.push(LowOperator {
+                        kind: LowOperatorKind::Logical,
+                        at: i,
+                        len,
+                    });
+                }
+            }
             note_ascii_operator(&mut slash_ctx, expression, i, len);
+            previous_was_close_paren = false;
             i += len;
             continue;
+        }
+        if let Some(len) = assignment_operator_len_at(expression, i) {
+            if arrow_body_depths.is_empty() {
+                if first_assignment.is_none() {
+                    first_assignment = Some(i);
+                }
+                if depth0 {
+                    operators.push(LowOperator {
+                        kind: LowOperatorKind::Assignment,
+                        at: i,
+                        len,
+                    });
+                }
+            }
+            note_ascii_operator(&mut slash_ctx, expression, i, len);
+            previous_was_close_paren = false;
+            i += len;
+            continue;
+        }
+        if depth0 && c == b':' && previous_was_close_paren {
+            let type_scan = scan_arrow_return_type_annotation(expression, i + 1);
+            if !spend_scan_work(work_left, type_scan.end.saturating_sub(i)) {
+                return None;
+            }
+            if !type_scan.unresolved
+                && type_scan.end.saturating_add(2) <= end
+                && slice_at(expression, type_scan.end).starts_with("=>")
+            {
+                slash_ctx.note_inert();
+                previous_was_close_paren = false;
+                i = type_scan.end;
+                continue;
+            }
         }
         if depth0 {
             if c == b',' {
@@ -1190,8 +1269,29 @@ fn scan_low_operators(
                 _ => None,
             };
             if let Some((kind, len)) = token {
-                operators.push(LowOperator { kind, at: i, len });
+                let inside_arrow_body = match kind {
+                    LowOperatorKind::ConditionalQuestion => {
+                        let inside_arrow_body = !arrow_body_depths.is_empty();
+                        conditional_depth += 1;
+                        inside_arrow_body
+                    }
+                    LowOperatorKind::ConditionalColon => {
+                        while arrow_body_depths
+                            .last()
+                            .is_some_and(|depth| depth.conditional == conditional_depth)
+                        {
+                            arrow_body_depths.pop();
+                        }
+                        conditional_depth = conditional_depth.saturating_sub(1);
+                        !arrow_body_depths.is_empty()
+                    }
+                    _ => !arrow_body_depths.is_empty(),
+                };
+                if !inside_arrow_body {
+                    operators.push(LowOperator { kind, at: i, len });
+                }
                 note_ascii_operator(&mut slash_ctx, expression, i, len);
+                previous_was_close_paren = false;
                 i += len;
                 continue;
             }
@@ -1219,6 +1319,13 @@ fn scan_low_operators(
                 brace -= 1;
             }
             _ => {}
+        }
+        previous_was_close_paren = c == b')';
+        let delimiter_depth = paren + bracket + brace;
+        while arrow_body_depths.last().is_some_and(|depth| {
+            delimiter_depth < depth.delimiter || (c == b',' && delimiter_depth == depth.delimiter)
+        }) {
+            arrow_body_depths.pop();
         }
         slash_ctx.note_byte(c);
         i += 1;
@@ -1444,7 +1551,14 @@ fn param_default_can_supply_cp_reference(
             pending.push((assignment.at + assignment.len, end));
             continue;
         }
-        if let Some((question_index, question)) = question_operator {
+        let logical_assignment_before_question = question_operator.is_some_and(|(_, question)| {
+            operators
+                .iter()
+                .any(|operator| operator.is_logical_assignment() && operator.at < question.at)
+        });
+        if !logical_assignment_before_question
+            && let Some((question_index, question)) = question_operator
+        {
             if scan
                 .first_assignment
                 .is_some_and(|assignment| assignment < question.at)
@@ -1463,6 +1577,14 @@ fn param_default_can_supply_cp_reference(
             let colon = operators[colon_index];
             pending.push((colon.at + colon.len, end));
             pending.push((question.at + question.len, colon.at));
+            continue;
+        }
+        if let Some(logical_assignment) = operators
+            .iter()
+            .find(|operator| operator.is_logical_assignment())
+        {
+            pending.push((start, logical_assignment.at));
+            pending.push((logical_assignment.at + logical_assignment.len, end));
             continue;
         }
         let mut has_logical = false;
