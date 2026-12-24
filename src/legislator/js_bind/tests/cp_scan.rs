@@ -91,6 +91,24 @@ fn deep_namespace_computed_member_stays_unresolved_small_stack() {
 }
 
 #[test]
+fn deep_invoked_arrow_default_chain_does_not_overflow_small_stack() {
+    let mut run = String::from("Math.abs");
+    for _ in 0..128 {
+        run = format!("(x => ({run}))()");
+    }
+    let src = format!("import(\"child_process\").then((m, run = {run}) => run(\"id\"));");
+    let u = cp_usage_small_stack(src);
+    assert!(
+        !u.exec,
+        "a clean nested invoked arrow chain must not prove exec"
+    );
+    assert!(
+        !u.unresolved,
+        "a clean nested invoked arrow chain must stay resolved"
+    );
+}
+
+#[test]
 fn deep_bind_chain_does_not_overflow_small_stack() {
     let mut src = String::from("child_process.exec");
     for i in 0..8192 {
@@ -363,6 +381,10 @@ fn import_then_rejected_cp_default_alias_is_unresolved() {
         r#"import("child_process").then((m, run = outer ? x => inner ? Math.abs : Math.abs : m.exec) => run("id"));"#,
         r#"import("child_process").then((m, run = outer ? x => y => y || Math.abs : m.exec) => run("id"));"#,
         r#"import("child_process").then((m, run = outer ? x => (y): void => y || Math.abs : m.exec) => run("id"));"#,
+        r#"import("child_process").then((m, run = outer ? (y): void => y : m.exec) => run("id"));"#,
+        r#"import("child_process").then((m, run = outer ? (y): Foo extends Bar ? X : Y => y : m.exec) => run("id"));"#,
+        r#"import("child_process").then((m, run = outer ? (y): void => y ?? Math.abs : m.exec) => run("id"));"#,
+        r#"import("child_process").then((m, run = outer ? (y): void => inner ? Math.abs : Math.abs : m.exec) => run("id"));"#,
         r#"import("child_process").then((m, run = (x = m.exec) ? x : Math.abs) => run("id"));"#,
         r#"import("child_process").then((m, run = (x ??= m.exec) ? x : Math.abs) => run("id"));"#,
         r#"import("child_process").then((m, run = (x => x, y = m.exec) ? Math.abs : Math.abs) => run("id"));"#,
@@ -431,6 +453,110 @@ fn import_then_concise_arrow_default_invocations_still_prove_exec() {
         let u = cp_usage(src);
         assert!(u.exec, "{src} must prove exec inside the arrow body");
         assert!(!u.unresolved, "{src} must not be unresolved");
+    }
+}
+
+#[test]
+fn import_then_invoked_arrow_default_assignments_can_supply_exec() {
+    for src in [
+        r#"import("child_process").then((m, run = (x => x = m.exec)()) => run("id"));"#,
+        r#"import("child_process").then((m, run = ((x) => x = m.exec)()) => run("id"));"#,
+        r#"import("child_process").then((m, run = ((x): void => x = m.exec)()) => run("id"));"#,
+        r#"import("child_process").then((m, run = ((x = m.exec) => x)()) => run("id"));"#,
+    ] {
+        let u = cp_usage(src);
+        assert!(
+            u.unresolved,
+            "{src} must be unresolved when an invoked arrow assignment can supply exec"
+        );
+    }
+
+    for src in [
+        r#"import("child_process").then((m, run = (() => x = m.exec || Math.abs)()) => run("id"));"#,
+        r#"import("child_process").then((m, run = (x => x = m.exec || Math.abs)()) => run("id"));"#,
+        r#"import("child_process").then((m, run = (x => x ||= m.exec || Math.abs)()) => run("id"));"#,
+        r#"import("child_process").then((m, run = (x => x &&= m.exec || Math.abs)()) => run("id"));"#,
+        r#"import("child_process").then((m, run = (x => x ??= m.exec || Math.abs)()) => run("id"));"#,
+        r#"import("child_process").then((m, run = (x => (x = m.exec || Math.abs))()) => run("id"));"#,
+        r#"import("child_process").then((m, run = (x => x = flag ? m.exec : Math.abs)()) => run("id"));"#,
+        r#"import("child_process").then((m, run = flag ? (x => x = m.exec || Math.abs)() : Math.abs) => run("id"));"#,
+        r#"import("child_process").then((m, run = flag ? Math.abs : (x => x = m.exec || Math.abs)()) => run("id"));"#,
+        r#"import("child_process").then((m, run = (x => x = m.exec || Math.abs).call(null)) => run("id"));"#,
+        r#"import("child_process").then((m, run = (x => x = m.exec || Math.abs).apply(null, [])) => run("id"));"#,
+        r#"import("child_process").then((m, run = (x => x = m.exec || Math.abs).bind(null)()) => run("id"));"#,
+        r#"import("child_process").then((m, run = (x => x = m.exec || Math.abs)?.()) => run("id"));"#,
+        r#"import("child_process").then((m, run = ((x = m.exec) => x || Math.abs)()) => run("id"));"#,
+        r#"import("child_process").then((m, run = (x => x = m.exec || Math.abs)() as any) => run("id"));"#,
+        r#"import("child_process").then((m, run = (x => x = m.exec || Math.abs)()!) => run("id"));"#,
+        r#"import("child_process").then((m, run = (x => x = m.exec || Math.abs)().bind(null)) => run("id"));"#,
+        r#"import("child_process").then((m, run = (x => (y => y = m.exec || Math.abs)())()) => run("id"));"#,
+        r#"import("child_process").then((m, run = ((x = (y => y = m.exec || Math.abs)()) => x)()) => run("id"));"#,
+    ] {
+        let u = cp_usage(src);
+        assert!(!u.exec, "{src} must not prove exec");
+        assert!(
+            u.unresolved,
+            "{src} must be unresolved when an invoked arrow assignment can supply exec"
+        );
+    }
+
+    for src in [
+        r#"import("child_process").then((m, run = (x => x = m.exec || Math.abs)) => run("id"));"#,
+        r#"import("child_process").then((m, run = (x => x = m.exec || Math.abs)() ? Math.abs : Math.abs) => run("id"));"#,
+        r#"import("child_process").then((m, run = (x => y => y = m.exec || Math.abs)()) => run("id"));"#,
+        r#"import("child_process").then((m, run = (x => x = m.exec || Math.abs)() + other) => run("id"));"#,
+        r#"import("child_process").then((m, run = ((m) => x = m.exec || Math.abs)()) => run("id"));"#,
+        r#"import("child_process").then((m, run = ((x = (y => y = m.exec || Math.abs)) => x)()) => run("id"));"#,
+        r#"import("child_process").then((m, run = ((x = <m.exec>Math.abs) => x)()) => run("id"));"#,
+        r#"import("child_process").then((m, run = ((x = Math.abs) => x)()) => run("id"));"#,
+    ] {
+        let u = cp_usage(src);
+        assert!(!u.exec, "{src} must not prove exec");
+        assert!(
+            !u.unresolved,
+            "{src} must stay clean when the arrow assignment is not an invoked result supplier"
+        );
+    }
+}
+
+#[test]
+fn import_then_conditional_colon_after_non_params_is_not_arrow_return_type() {
+    for src in [
+        r#"import("child_process").then((m, run = m.exec ? (x + y) : z => z) => run("id"));"#,
+        r#"import("child_process").then((m, run = m.exec ? (0) : z => z) => run("id"));"#,
+        r#"import("child_process").then((m, run = m.exec ? (x.y) : z => z) => run("id"));"#,
+        r#"import("child_process").then((m, run = m.exec ? (x) : z => z) => run("id"));"#,
+        r#"import("child_process").then((m, run = m.exec ? (x) : z => /:/.test(z)) => run("id"));"#,
+        r#"import("child_process").then((m, run = m.exec ? (x) : z => ":") => run("id"));"#,
+        r#"import("child_process").then((m, run = m.exec ? (x) : z => (y): void => y) => run("id"));"#,
+        r#"import("child_process").then((m, run = m.exec ? f(x) : z => z) => run("id"));"#,
+        r#"import("child_process").then((m, run = m.exec ? obj?.(x) : z => z) => run("id"));"#,
+        r#"import("child_process").then((m, run = m.exec ? a > (x) : z => z) => run("id"));"#,
+        r#"import("child_process").then((m, run = m.exec ? a == (x) : z => z) => run("id"));"#,
+        r#"import("child_process").then((m, run = m.exec ? a ?? (x) : z => z) => run("id"));"#,
+    ] {
+        let u = cp_usage(src);
+        assert!(!u.exec, "{src} must not prove exec");
+        assert!(
+            !u.unresolved,
+            "{src} must preserve the conditional colon and ignore the m.exec condition"
+        );
+    }
+
+    for src in [
+        r#"import("child_process").then((m, run = flag ? (m.exec) : x => x) => run("id"));"#,
+        r#"import("child_process").then((m, run = flag ? (x, m.exec) : y => y) => run("id"));"#,
+        r#"import("child_process").then((m, run = flag ? (x + y) : (m.exec)) => run("id"));"#,
+        r#"import("child_process").then((m, run = flag ? f(x) : (m.exec)) => run("id"));"#,
+        r#"import("child_process").then((m, run = flag ? a > (x) : (m.exec)) => run("id"));"#,
+        r#"import("child_process").then((m, run = flag ? (x = m.exec) : z => z) => run("id"));"#,
+    ] {
+        let u = cp_usage(src);
+        assert!(!u.exec, "{src} must not prove exec");
+        assert!(
+            u.unresolved,
+            "{src} must inspect the conditional branch instead of reading its colon as a return type"
+        );
     }
 }
 
@@ -714,6 +840,8 @@ fn import_then_arrow_return_type_is_not_scanned_as_executable() {
         r#"import("child_process").then((m): Promise<{ exec(): void }> => 1);"#,
         r#"import("child_process").then((m): ({ exec(): void } | null) => 1);"#,
         r#"import("child_process").then((m): () => { exec(): void } => 1);"#,
+        r#"import("child_process").then((m, run = flag ? (x): Foo extends Bar ? m.exec : Baz => x : Math.abs) => run("id"));"#,
+        r#"import("child_process").then((m, run = flag ? async (x): Foo extends Bar ? m.exec : Baz => x : Math.abs) => run("id"));"#,
     ] {
         let u = cp_usage(src);
         assert!(!u.exec, "{src} must not prove exec");
