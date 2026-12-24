@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::rc::Rc;
 
@@ -7,13 +8,14 @@ use super::super::lex::{
     JsScan, SlashScanContext, brace_block_span_with_function, find_matching, ident_continue_before,
     is_invoked, is_line_or_block_comment, next_index, preceded_by_dot, scan_js_expression_until,
     scan_js_expression_until_with_function, scan_js_initializer_until_with_function,
-    skip_closing_parens, skip_member_named, skip_quoted, skip_template_literal,
-    skip_ws_and_comments, slice_at, spend_scan_work, take_fn_adapter, take_ident, take_string,
+    skip_angle_type_assertion, skip_closing_parens, skip_member_named, skip_opening_parens,
+    skip_quoted, skip_template_literal, skip_ws_and_comments, slice_at, spend_scan_work,
+    take_fn_adapter, take_ident, take_string,
 };
 use super::{
-    ChildProcessBindings, CpMember, ImportedName, absorb_cp_imports, child_process_bindings,
-    collect_require_binding, cp_bindings_heap_bytes, cp_module_expr_at, is_cp_method,
-    is_cp_namespace_hop, parse_import_list, require_spec_at, skip_js_atom,
+    ChildProcessBindings, CpMember, CpRhs, ImportedName, absorb_cp_imports, child_process_bindings,
+    classify_cp_rhs, collect_require_binding, cp_bindings_heap_bytes, cp_module_expr_at,
+    is_cp_method, is_cp_namespace_hop, parse_import_list, require_spec_at, skip_js_atom,
 };
 
 /// What one body proved about its `child_process` use.
@@ -72,6 +74,57 @@ pub(crate) fn js_scan_cp_usage(body: &str, bindings: &ChildProcessBindings) -> C
     js_scan_cp_usage_with_function(body, &bindings, FunctionFlavor::NORMAL, &mut work_left)
 }
 
+#[derive(Clone)]
+enum ScanSource<'a> {
+    Borrowed(&'a str),
+    Owned(Rc<str>),
+}
+
+impl ScanSource<'_> {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Borrowed(source) => source,
+            Self::Owned(source) => source.as_ref(),
+        }
+    }
+}
+
+fn mask_type_ranges(expression: &str, type_ranges: &[(usize, usize)]) -> String {
+    let mut bytes = expression.as_bytes().to_vec();
+    for &(start, end) in type_ranges {
+        let start = start.min(bytes.len());
+        let end = end.min(bytes.len());
+        if start >= end || !expression.is_char_boundary(start) || !expression.is_char_boundary(end)
+        {
+            continue;
+        }
+        for byte in &mut bytes[start..end] {
+            if !matches!(*byte, b'\n' | b'\r') {
+                *byte = b' ';
+            }
+        }
+    }
+    String::from_utf8(bytes).expect("blanking type ranges with ASCII spaces preserves UTF-8")
+}
+
+fn initializer_expression<'a>(
+    source: &'a str,
+    initializer: &ParamInitializer,
+    work_left: &mut u64,
+) -> Option<Cow<'a, str>> {
+    let expression = source.get(initializer.start..initializer.end)?;
+    if initializer.relative_type_ranges.is_empty() {
+        return Some(Cow::Borrowed(expression));
+    }
+    if !spend_scan_work(work_left, expression.len().saturating_mul(2)) {
+        return None;
+    }
+    Some(Cow::Owned(mask_type_ranges(
+        expression,
+        &initializer.relative_type_ranges,
+    )))
+}
+
 /// Scan one body for `child_process` use, charging every byte walked —
 /// the byte-wise passes *and* the forward scans they trigger — to
 /// `work_left`. The forward scans are the amplification the budget
@@ -87,7 +140,8 @@ pub(crate) fn js_scan_cp_usage_with_function(
     function_flavor: FunctionFlavor,
     work_left: &mut u64,
 ) -> CpScan {
-    struct ScanWork {
+    struct ScanWork<'a> {
+        source: ScanSource<'a>,
         start: usize,
         end: usize,
         bindings: Rc<ChildProcessBindings>,
@@ -96,6 +150,7 @@ pub(crate) fn js_scan_cp_usage_with_function(
 
     let mut out = CpScan::default();
     let mut pending = vec![ScanWork {
+        source: ScanSource::Borrowed(body),
         start: 0,
         end: body.len(),
         bindings: Rc::clone(bindings),
@@ -112,7 +167,7 @@ pub(crate) fn js_scan_cp_usage_with_function(
             out.unresolved = true;
             break;
         }
-        let Some(text) = body.get(work.start..work.end) else {
+        let Some(text) = work.source.as_str().get(work.start..work.end) else {
             continue;
         };
         let bindings = work.bindings;
@@ -152,25 +207,52 @@ pub(crate) fn js_scan_cp_usage_with_function(
                     if cb.param_scan_unresolved {
                         out.unresolved = true;
                     }
-                    let Some(extra) = then_callback_bindings(text, &cb, &bindings, work_left)
+                    let Some(scan_bindings) =
+                        then_callback_bindings(text, &cb, &bindings, work_left)
                     else {
                         slash_ctx.note_inert();
                         scan.i = after_mod;
                         continue;
                     };
+                    if scan_bindings.unresolved {
+                        out.unresolved = true;
+                    }
                     pending.push(ScanWork {
+                        source: work.source.clone(),
                         start: work.start + cb.body_start,
                         end: work.start + cb.body_end,
-                        bindings: Rc::clone(&extra),
+                        bindings: Rc::clone(&scan_bindings.body),
                         function_flavor: cb.function_flavor,
                     });
-                    for (start, end) in cb.param_initializers.iter().rev() {
-                        pending.push(ScanWork {
-                            start: work.start + start,
-                            end: work.start + end,
-                            bindings: Rc::clone(&extra),
-                            function_flavor: cb.function_flavor,
-                        });
+                    for index in (0..cb.param_initializers.len()).rev() {
+                        let initializer = &cb.param_initializers[index];
+                        let initializer_bindings = &scan_bindings.initializers[index];
+                        let Some(expression) = initializer_expression(text, initializer, work_left)
+                        else {
+                            if *work_left > 0 {
+                                out.unresolved = true;
+                            }
+                            continue;
+                        };
+                        match expression {
+                            Cow::Borrowed(_) => pending.push(ScanWork {
+                                source: work.source.clone(),
+                                start: work.start + initializer.start,
+                                end: work.start + initializer.end,
+                                bindings: Rc::clone(initializer_bindings),
+                                function_flavor: cb.function_flavor,
+                            }),
+                            Cow::Owned(masked) => {
+                                let end = masked.len();
+                                pending.push(ScanWork {
+                                    source: ScanSource::Owned(Rc::from(masked)),
+                                    start: 0,
+                                    end,
+                                    bindings: Rc::clone(initializer_bindings),
+                                    function_flavor: cb.function_flavor,
+                                });
+                            }
+                        }
                     }
                     slash_ctx.note_inert();
                     scan.i = cb.after;
@@ -454,6 +536,135 @@ fn then_callback_body(
     take_callback_param_and_body(body, i, work_left)
 }
 
+struct ThenCallbackScanBindings {
+    body: Rc<ChildProcessBindings>,
+    initializers: Vec<Rc<ChildProcessBindings>>,
+    unresolved: bool,
+}
+
+fn insert_default_binding(
+    current: &mut Rc<ChildProcessBindings>,
+    rhs: CpRhs,
+    name: &str,
+    work_left: &mut u64,
+) -> Option<()> {
+    let already_bound = match rhs {
+        CpRhs::Module | CpRhs::PromisesNs => current.module_aliases.contains(name),
+        CpRhs::Method => current.imported_fns.contains(name),
+        CpRhs::Unresolved => current.dynamic_fns.contains(name),
+    };
+    if already_bound {
+        return Some(());
+    }
+    if !spend_scan_work(work_left, cp_bindings_heap_bytes(current)) {
+        return None;
+    }
+    let mut next = (**current).clone();
+    match rhs {
+        CpRhs::Module | CpRhs::PromisesNs => {
+            next.module_aliases.insert(name.to_string());
+        }
+        CpRhs::Method => {
+            next.imported_fns.insert(name.to_string());
+        }
+        CpRhs::Unresolved => {
+            next.dynamic_fns.insert(name.to_string());
+        }
+    }
+    *current = Rc::new(next);
+    Some(())
+}
+
+fn param_default_rhs_invokes_cp(
+    expression: &str,
+    bindings: &ChildProcessBindings,
+    work_left: &mut u64,
+) -> bool {
+    let start = skip_opening_parens(expression, skip_ws_and_comments(expression, 0));
+    if let Some(after_mod) = cp_module_expr_at(expression, start) {
+        let after = skip_closing_parens(expression, skip_ws_and_comments(expression, after_mod));
+        return member_cp_usage(expression, after, true, work_left) == CpMember::Exec;
+    }
+    let Some((ident, after_ident)) = take_ident(expression, start) else {
+        return false;
+    };
+    let after = skip_ws_and_comments(expression, after_ident);
+    if bindings.module_aliases.contains(&ident) {
+        return member_cp_usage(expression, after, true, work_left) == CpMember::Exec;
+    }
+    bindings.imported_fns.contains(&ident) && is_invoked(expression, after, work_left)
+}
+
+fn is_object_key_position(source: &str, start: usize, after_ident: usize) -> bool {
+    if source
+        .as_bytes()
+        .get(skip_ws_and_comments(source, after_ident))
+        != Some(&b':')
+    {
+        return false;
+    }
+    let bytes = source.as_bytes();
+    let mut i = start;
+    while i > 0 {
+        i -= 1;
+        let byte = bytes[i];
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        return matches!(byte, b'{' | b',');
+    }
+    false
+}
+
+fn param_default_has_uninvoked_cp_reference(
+    expression: &str,
+    bindings: &ChildProcessBindings,
+    function_flavor: FunctionFlavor,
+    work_left: &mut u64,
+) -> bool {
+    if !spend_scan_work(work_left, expression.len()) {
+        return true;
+    }
+    let mut scan = JsScan::new();
+    let mut slash_ctx = SlashScanContext::statement_with_initial_function(function_flavor);
+    while scan.i < expression.len() {
+        if *work_left == 0 {
+            return true;
+        }
+        if skip_js_atom(&mut scan, expression, &mut slash_ctx) {
+            continue;
+        }
+        let start = scan.i;
+        if let Some(after_mod) = cp_module_expr_at(expression, start) {
+            if !param_default_rhs_invokes_cp(slice_at(expression, start), bindings, work_left) {
+                return true;
+            }
+            scan.advance_to_with_context(expression, after_mod, &mut slash_ctx);
+            continue;
+        }
+        if let Some((ident, after_ident)) = take_ident(expression, start) {
+            if !preceded_by_dot(expression, start)
+                && (bindings.module_aliases.contains(&ident)
+                    || bindings.imported_fns.contains(&ident)
+                    || bindings.dynamic_fns.contains(&ident))
+                && !is_object_key_position(expression, start, after_ident)
+                && (bindings.dynamic_fns.contains(&ident)
+                    || !param_default_rhs_invokes_cp(
+                        slice_at(expression, start),
+                        bindings,
+                        work_left,
+                    ))
+            {
+                return true;
+            }
+            scan.advance_to_with_context(expression, after_ident, &mut slash_ctx);
+            continue;
+        }
+        scan.bump_with_context(expression, &mut slash_ctx);
+    }
+    false
+}
+
 /// Bindings for one `.then` callback: the incoming table plus the
 /// callback parameter and any cp-looking assignments in the callback
 /// prologue. The fork copies all three sets, so both the copy's heap
@@ -465,7 +676,7 @@ fn then_callback_bindings(
     cb: &ThenCallbackBody,
     bindings: &Rc<ChildProcessBindings>,
     work_left: &mut u64,
-) -> Option<Rc<ChildProcessBindings>> {
+) -> Option<ThenCallbackScanBindings> {
     if !spend_scan_work(work_left, cp_bindings_heap_bytes(bindings)) {
         return None;
     }
@@ -482,23 +693,84 @@ fn then_callback_bindings(
             absorb_cp_imports(names, &mut extra.module_aliases, &mut extra.imported_fns);
         }
     }
-    let prologue = body.get(cb.body_start..cb.body_end)?;
-    spend_scan_work(work_left, prologue.len());
-    collect_assign_bindings(
-        prologue,
-        &mut extra.module_aliases,
-        &mut extra.imported_fns,
-        &mut extra.dynamic_fns,
-        work_left,
-    );
     // Most callbacks add nothing — reuse the parent's allocation rather
     // than piling identical deep copies into the scan queue. (Inserts
     // only ever grow these sets, so unchanged len means unchanged
     // contents.)
-    if total_entries(&extra) == entries_before {
-        return Some(Rc::clone(bindings));
+    let mut current = if total_entries(&extra) == entries_before {
+        Rc::clone(bindings)
+    } else {
+        Rc::new(extra)
+    };
+    let mut initializer_bindings = Vec::with_capacity(cb.param_initializers.len());
+    let mut defaults_unresolved = false;
+    for initializer in &cb.param_initializers {
+        initializer_bindings.push(Rc::clone(&current));
+        let ParamInitializerKind::Default(target) = &initializer.kind else {
+            continue;
+        };
+        let expression = initializer_expression(body, initializer, work_left)?;
+        let expression_text = expression.as_ref();
+        if !spend_scan_work(work_left, expression_text.len()) {
+            return None;
+        }
+        let mut classify_start =
+            skip_opening_parens(expression_text, skip_ws_and_comments(expression_text, 0));
+        while let Some(after_type) = skip_angle_type_assertion(expression_text, classify_start) {
+            classify_start = skip_opening_parens(expression_text, after_type);
+        }
+        let rhs = classify_cp_rhs(
+            expression_text,
+            classify_start,
+            &current.module_aliases,
+            &current.imported_fns,
+            &current.dynamic_fns,
+            work_left,
+        );
+        match target {
+            DefaultBinding::Simple(name) => {
+                if let Some(rhs) = rhs {
+                    insert_default_binding(&mut current, rhs, name, work_left)?;
+                }
+            }
+            DefaultBinding::Unbindable => {
+                if param_default_has_uninvoked_cp_reference(
+                    expression_text,
+                    &current,
+                    cb.function_flavor,
+                    work_left,
+                ) {
+                    defaults_unresolved = true;
+                }
+            }
+        }
     }
-    Some(Rc::new(extra))
+    let prologue = body.get(cb.body_start..cb.body_end)?;
+    if !spend_scan_work(work_left, prologue.len()) {
+        return None;
+    }
+    let entries_before_body = total_entries(&current);
+    if !spend_scan_work(work_left, cp_bindings_heap_bytes(&current)) {
+        return None;
+    }
+    let mut body_extra = (*current).clone();
+    collect_assign_bindings(
+        prologue,
+        &mut body_extra.module_aliases,
+        &mut body_extra.imported_fns,
+        &mut body_extra.dynamic_fns,
+        work_left,
+    );
+    let body = if total_entries(&body_extra) == entries_before_body {
+        current
+    } else {
+        Rc::new(body_extra)
+    };
+    Some(ThenCallbackScanBindings {
+        body,
+        initializers: initializer_bindings,
+        unresolved: defaults_unresolved,
+    })
 }
 
 /// `const run = m.default.promises.execFile` inside a `.then` callback.
@@ -532,9 +804,26 @@ enum ThenFirstParam {
     Destructure(Vec<ImportedName>),
 }
 
+enum DefaultBinding {
+    Simple(String),
+    Unbindable,
+}
+
+enum ParamInitializerKind {
+    ComputedKey,
+    Default(DefaultBinding),
+}
+
+struct ParamInitializer {
+    start: usize,
+    end: usize,
+    relative_type_ranges: Vec<(usize, usize)>,
+    kind: ParamInitializerKind,
+}
+
 struct ThenCallbackBody {
     param: ThenFirstParam,
-    param_initializers: Vec<(usize, usize)>,
+    param_initializers: Vec<ParamInitializer>,
     param_scan_unresolved: bool,
     body_start: usize,
     body_end: usize,
@@ -602,7 +891,7 @@ fn take_callback_param_and_body(
         param = first_then_param(inner)?;
         let param_scan =
             collect_param_initializers(inner, inner_start, function_flavor, work_left)?;
-        param_initializers = param_scan.spans;
+        param_initializers = param_scan.initializers;
         param_scan_unresolved = param_scan.unresolved;
         i = skip_ws_and_comments(source, close + 1);
     } else if !is_fn {
@@ -677,7 +966,7 @@ fn first_then_param(inner: &str) -> Option<ThenFirstParam> {
 }
 
 struct ParamInitializerScan {
-    spans: Vec<(usize, usize)>,
+    initializers: Vec<ParamInitializer>,
     unresolved: bool,
 }
 
@@ -687,7 +976,7 @@ struct ParamInitializerCollector<'a> {
     inner: &'a str,
     inner_start: usize,
     function_flavor: FunctionFlavor,
-    spans: Vec<(usize, usize)>,
+    initializers: Vec<ParamInitializer>,
     unresolved: bool,
 }
 
@@ -702,7 +991,7 @@ impl ParamInitializerCollector<'_> {
 
     fn finish(self) -> ParamInitializerScan {
         ParamInitializerScan {
-            spans: self.spans,
+            initializers: self.initializers,
             unresolved: self.unresolved,
         }
     }
@@ -722,8 +1011,8 @@ impl ParamInitializerCollector<'_> {
             if is_rest {
                 i = self.skip_ws(i + 3);
             }
-            i = self.scan_binding_target(i, work_left)?;
-            i = self.skip_ws(i);
+            let (target_end, target_name) = self.scan_binding_target(i, work_left)?;
+            i = self.skip_ws(target_end);
             if !is_rest && self.byte(i) == Some(b'?') {
                 i = self.skip_ws(i + 1);
             }
@@ -733,7 +1022,11 @@ impl ParamInitializerCollector<'_> {
                 i = self.skip_ws(type_scan.end);
             }
             if !is_rest && self.byte(i) == Some(b'=') {
-                i = self.scan_initializer(i, work_left)?;
+                let binding = match target_name {
+                    Some(name) => DefaultBinding::Simple(name),
+                    None => DefaultBinding::Unbindable,
+                };
+                i = self.scan_initializer(i, binding, work_left)?;
             }
             i = self.skip_ws(i);
             if self.byte(i) == Some(b',') {
@@ -748,15 +1041,23 @@ impl ParamInitializerCollector<'_> {
         Some(())
     }
 
-    fn scan_binding_target(&mut self, i: usize, work_left: &mut u64) -> Option<usize> {
+    fn scan_binding_target(
+        &mut self,
+        i: usize,
+        work_left: &mut u64,
+    ) -> Option<(usize, Option<String>)> {
         match self.byte(i) {
-            Some(b'{') => self.scan_pattern_target(i, '{', '}', 0, work_left),
-            Some(b'[') => self.scan_pattern_target(i, '[', ']', 0, work_left),
+            Some(b'{') => self
+                .scan_pattern_target(i, '{', '}', 0, work_left)
+                .map(|end| (end, None)),
+            Some(b'[') => self
+                .scan_pattern_target(i, '[', ']', 0, work_left)
+                .map(|end| (end, None)),
             _ => {
-                if let Some((_, end)) = take_ident(self.inner, i) {
-                    Some(end)
+                if let Some((name, end)) = take_ident(self.inner, i) {
+                    Some((end, Some(name)))
                 } else {
-                    Some(next_index(self.inner, i))
+                    Some((next_index(self.inner, i), None))
                 }
             }
         }
@@ -846,7 +1147,12 @@ impl ParamInitializerCollector<'_> {
             }
             self.unresolved |= scan.unresolved;
             if scan.end > start {
-                self.push_executable_span(start, scan.end, &scan.type_ranges);
+                self.push_executable_expression(
+                    start,
+                    scan.end,
+                    &scan.type_ranges,
+                    ParamInitializerKind::ComputedKey,
+                );
             } else {
                 self.unresolved = true;
             }
@@ -861,16 +1167,17 @@ impl ParamInitializerCollector<'_> {
             }
             return self.scan_binding_element(i + 1, depth, work_left);
         }
-        let (after_name, is_shorthand_ident) = if let Some((_, end)) = take_ident(self.inner, i) {
-            (end, true)
-        } else if matches!(self.byte(i), Some(b'"') | Some(b'\'')) {
-            (skip_quoted(self.inner, i), false)
-        } else if let Some(end) = self.take_numeric_property_name(i) {
-            (end, false)
-        } else {
-            self.unresolved = true;
-            return Some(next_index(self.inner, i));
-        };
+        let (after_name, is_shorthand_ident, shorthand_name) =
+            if let Some((name, end)) = take_ident(self.inner, i) {
+                (end, true, Some(name))
+            } else if matches!(self.byte(i), Some(b'"') | Some(b'\'')) {
+                (skip_quoted(self.inner, i), false, None)
+            } else if let Some(end) = self.take_numeric_property_name(i) {
+                (end, false, None)
+            } else {
+                self.unresolved = true;
+                return Some(next_index(self.inner, i));
+            };
         i = self.skip_ws(after_name);
         if self.byte(i) == Some(b':') {
             return self.scan_binding_element(i + 1, depth, work_left);
@@ -879,7 +1186,11 @@ impl ParamInitializerCollector<'_> {
             self.unresolved = true;
         }
         if self.byte(i) == Some(b'=') {
-            i = self.scan_initializer(i, work_left)?;
+            let binding = match shorthand_name {
+                Some(name) => DefaultBinding::Simple(name),
+                None => DefaultBinding::Unbindable,
+            };
+            i = self.scan_initializer(i, binding, work_left)?;
         }
         Some(i)
     }
@@ -908,6 +1219,7 @@ impl ParamInitializerCollector<'_> {
         work_left: &mut u64,
     ) -> Option<usize> {
         let mut i = self.skip_ws(i);
+        let mut target_name = None;
         match self.byte(i) {
             Some(b'{') => {
                 i = self.scan_pattern_target(i, '{', '}', depth + 1, work_left)?;
@@ -916,7 +1228,8 @@ impl ParamInitializerCollector<'_> {
                 i = self.scan_pattern_target(i, '[', ']', depth + 1, work_left)?;
             }
             _ => {
-                if let Some((_, end)) = take_ident(self.inner, i) {
+                if let Some((name, end)) = take_ident(self.inner, i) {
+                    target_name = Some(name);
                     i = end;
                 } else {
                     self.unresolved = true;
@@ -926,7 +1239,11 @@ impl ParamInitializerCollector<'_> {
         }
         i = self.skip_ws(i);
         if self.byte(i) == Some(b'=') {
-            i = self.scan_initializer(i, work_left)?;
+            let binding = match target_name {
+                Some(name) => DefaultBinding::Simple(name),
+                None => DefaultBinding::Unbindable,
+            };
+            i = self.scan_initializer(i, binding, work_left)?;
         }
         Some(i)
     }
@@ -952,27 +1269,35 @@ impl ParamInitializerCollector<'_> {
         }
     }
 
-    fn push_executable_span(&mut self, start: usize, end: usize, type_ranges: &[(usize, usize)]) {
-        let mut cursor = start;
+    fn push_executable_expression(
+        &mut self,
+        start: usize,
+        end: usize,
+        type_ranges: &[(usize, usize)],
+        kind: ParamInitializerKind,
+    ) {
+        let mut relative_type_ranges = Vec::new();
         for &(type_start, type_end) in type_ranges {
             let type_start = type_start.max(start);
             let type_end = type_end.min(end);
-            if type_start >= type_end {
-                continue;
+            if type_start < type_end {
+                relative_type_ranges.push((type_start - start, type_end - start));
             }
-            if type_start > cursor {
-                self.spans
-                    .push((self.inner_start + cursor, self.inner_start + type_start));
-            }
-            cursor = cursor.max(type_end);
         }
-        if cursor < end {
-            self.spans
-                .push((self.inner_start + cursor, self.inner_start + end));
-        }
+        self.initializers.push(ParamInitializer {
+            start: self.inner_start + start,
+            end: self.inner_start + end,
+            relative_type_ranges,
+            kind,
+        });
     }
 
-    fn scan_initializer(&mut self, equals: usize, work_left: &mut u64) -> Option<usize> {
+    fn scan_initializer(
+        &mut self,
+        equals: usize,
+        binding: DefaultBinding,
+        work_left: &mut u64,
+    ) -> Option<usize> {
         let start = self.skip_ws(equals + 1);
         let scan =
             scan_js_initializer_until_with_function(self.inner, start, Some(self.function_flavor));
@@ -981,7 +1306,12 @@ impl ParamInitializerCollector<'_> {
         }
         self.unresolved |= scan.unresolved;
         if scan.end > start {
-            self.push_executable_span(start, scan.end, &scan.type_ranges);
+            self.push_executable_expression(
+                start,
+                scan.end,
+                &scan.type_ranges,
+                ParamInitializerKind::Default(binding),
+            );
         }
         Some(scan.end.max(equals + 1))
     }
@@ -1216,7 +1546,7 @@ fn collect_param_initializers(
         inner,
         inner_start,
         function_flavor,
-        spans: Vec::new(),
+        initializers: Vec::new(),
         unresolved: false,
     };
     collector.scan_param_list(work_left)?;

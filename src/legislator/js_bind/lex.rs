@@ -1333,6 +1333,22 @@ fn scan_type_args_close(
     }
 }
 
+pub(super) fn skip_angle_type_assertion(source: &str, start: usize) -> Option<usize> {
+    if source.as_bytes().get(start) != Some(&b'<') {
+        return None;
+    }
+    let scan = scan_type_args_close(source, start + 1, 1, true);
+    let close = scan.close?;
+    if !type_args_are_supported_types(source, start, close) {
+        return None;
+    }
+    let after = skip_ws_and_comments(source, close + 1);
+    if source.as_bytes().get(after) == Some(&b'(') {
+        return None;
+    }
+    Some(after)
+}
+
 fn comma_proves_param_boundary(src: &str, start: usize) -> bool {
     let bytes = src.as_bytes();
     let mut i = skip_ws_and_comments(src, start);
