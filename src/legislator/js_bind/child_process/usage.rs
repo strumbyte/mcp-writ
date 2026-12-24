@@ -1119,22 +1119,35 @@ fn note_ascii_operator(slash_ctx: &mut SlashScanContext, source: &str, start: us
     }
 }
 
-fn open_paren_can_be_arrow_params(source: &str, open: usize, work_left: &mut u64) -> bool {
+/// Returns where the whitespace and comments that end at `at` begin, or `at` when there are none.
+///
+/// `trivia` holds the ranges the forward scan skipped, in source order. Reading backwards from the
+/// text alone could not tell a comment from a string or regex literal that ends the same way.
+fn preceding_trivia_start(trivia: &[(usize, usize)], at: usize) -> usize {
+    trivia
+        .binary_search_by_key(&at, |&(_, end)| end)
+        .map_or(at, |index| trivia[index].0)
+}
+
+fn open_paren_can_be_arrow_params(
+    source: &str,
+    scan_start: usize,
+    open: usize,
+    trivia: &[(usize, usize)],
+    work_left: &mut u64,
+) -> bool {
     let bytes = source.as_bytes();
-    let mut at = open;
-    while at > 0 && bytes[at - 1].is_ascii_whitespace() {
-        at -= 1;
-    }
+    let at = preceding_trivia_start(trivia, open);
     if !spend_scan_work(work_left, open - at) {
         return false;
     }
-    if at == 0 {
+    if at <= scan_start {
         return true;
     }
     let previous = bytes[at - 1];
     if previous.is_ascii_alphanumeric() || matches!(previous, b'_' | b'$') {
         let mut start = at - 1;
-        while start > 0 {
+        while start > scan_start {
             let c = bytes[start - 1];
             if !c.is_ascii_alphanumeric() && !matches!(c, b'_' | b'$') {
                 break;
@@ -1144,15 +1157,12 @@ fn open_paren_can_be_arrow_params(source: &str, open: usize, work_left: &mut u64
         if !spend_scan_work(work_left, at - start) {
             return false;
         }
-        let mut before = start;
-        while before > 0 && bytes[before - 1].is_ascii_whitespace() {
-            before -= 1;
-        }
+        let before = preceding_trivia_start(trivia, start);
         if !spend_scan_work(work_left, start - before) {
             return false;
         }
-        let preceded_by_dot = before > 0 && bytes[before - 1] == b'.';
-        let preceded_by_unicode_ident = start > 0 && !bytes[start - 1].is_ascii();
+        let preceded_by_dot = before > scan_start && bytes[before - 1] == b'.';
+        let preceded_by_unicode_ident = start > scan_start && !bytes[start - 1].is_ascii();
         return source.get(start..at) == Some("async")
             && !preceded_by_dot
             && !preceded_by_unicode_ident;
@@ -1174,12 +1184,13 @@ fn open_paren_can_be_arrow_params(source: &str, open: usize, work_left: &mut u64
 
 fn closed_paren_is_arrow_params(
     source: &str,
-    open: usize,
-    close: usize,
+    scan_start: usize,
+    (open, close): (usize, usize),
+    trivia: &[(usize, usize)],
     function_flavor: FunctionFlavor,
     work_left: &mut u64,
 ) -> bool {
-    if !open_paren_can_be_arrow_params(source, open, work_left) {
+    if !open_paren_can_be_arrow_params(source, scan_start, open, trivia, work_left) {
         return false;
     }
     let Some(inner) = source.get(open + 1..close) else {
@@ -1207,6 +1218,7 @@ fn conditional_separator_ahead(
     let mut brace = 0i32;
     let mut paren_opens: Vec<usize> = Vec::new();
     let mut previous_close_paren: Option<(usize, usize)> = None;
+    let mut trivia: Vec<(usize, usize)> = Vec::new();
     let mut i = start;
     while i < end {
         if !bytes[i].is_ascii() {
@@ -1221,7 +1233,9 @@ fn conditional_separator_ahead(
         let c = bytes[i];
         if c.is_ascii_whitespace() || is_line_or_block_comment(expression, i) {
             slash_ctx.note_trivia();
-            i = skip_ws_and_comments(expression, i).min(end);
+            let next = skip_ws_and_comments(expression, i).min(end);
+            trivia.push((i, next));
+            i = next;
             continue;
         }
         if c == b'/' {
@@ -1269,8 +1283,15 @@ fn conditional_separator_ahead(
         }
         if depth0
             && c == b':'
-            && let Some((open, close)) = previous_close_paren
-            && closed_paren_is_arrow_params(expression, open, close, function_flavor, work_left)
+            && let Some(parens) = previous_close_paren
+            && closed_paren_is_arrow_params(
+                expression,
+                start,
+                parens,
+                &trivia,
+                function_flavor,
+                work_left,
+            )
         {
             let type_scan = scan_arrow_return_type_annotation(expression, i + 1);
             if !spend_scan_work(work_left, type_scan.end.saturating_sub(i)) {
@@ -1347,6 +1368,7 @@ fn scan_low_operators(
     let mut conditional_depth = 0usize;
     let mut paren_opens: Vec<usize> = Vec::new();
     let mut previous_close_paren: Option<(usize, usize)> = None;
+    let mut trivia: Vec<(usize, usize)> = Vec::new();
     let mut opaque = false;
     let mut angle_ambiguous = false;
     let mut i = start;
@@ -1368,7 +1390,9 @@ fn scan_low_operators(
             if next > end {
                 spend_scan_work(work_left, next - end);
             }
-            i = next.min(end);
+            let next = next.min(end);
+            trivia.push((i, next));
+            i = next;
             continue;
         }
         if c == b'/' {
@@ -1493,8 +1517,15 @@ fn scan_low_operators(
         }
         if depth0
             && c == b':'
-            && let Some((open, close)) = previous_close_paren
-            && closed_paren_is_arrow_params(expression, open, close, function_flavor, work_left)
+            && let Some(parens) = previous_close_paren
+            && closed_paren_is_arrow_params(
+                expression,
+                start,
+                parens,
+                &trivia,
+                function_flavor,
+                work_left,
+            )
         {
             let type_scan = scan_arrow_return_type_annotation(expression, i + 1);
             if !spend_scan_work(work_left, type_scan.end.saturating_sub(i)) {

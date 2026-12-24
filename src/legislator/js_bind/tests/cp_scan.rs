@@ -561,6 +561,47 @@ fn import_then_conditional_colon_after_non_params_is_not_arrow_return_type() {
 }
 
 #[test]
+fn import_then_comment_before_conditional_arrow_params_keeps_return_type() {
+    for default in [
+        "flag ? /* c */ (y): void => y : m.exec",
+        "flag ? // c\n (y): void => y : m.exec",
+        "flag ? /* a */ /* b */ (y): void => y : m.exec",
+        "flag ? async /* c */ (y): void => y : m.exec",
+        "flag ? /* c */ async (y): void => y : m.exec",
+        "flag ? x => /* c */ (y): void => y : m.exec",
+        "flag ? /* c */ (y): void => inner ? Math.abs : Math.abs : m.exec",
+        "flag ? Math.abs : other ? /* c */ (y): void => y : m.exec",
+    ] {
+        let src = format!("import(\"child_process\").then((m, run = {default}) => run(\"id\"));");
+        let u = cp_usage(&src);
+        assert!(!u.exec, "{src} must not prove exec");
+        assert!(
+            u.unresolved,
+            "{src} must inspect the branch after the typed arrow"
+        );
+    }
+
+    for default in [
+        "m.exec ? /* c */ (x) : z => z",
+        "m.exec ? f /* ? */ (x) : z => z",
+        "m.exec ? f // ?\n (x) : z => z",
+        "m.exec ? obj. /* c */ async /* c */ (x) : z => z",
+        "m.exec ? a > /* c */ (x) : z => z",
+        "m.exec ? a ?? /* c */ (x) : z => z",
+        "m.exec ? \"? /* c */\" (x) : z => z",
+        "m.exec ? /? \\/*/ (x) : z => z",
+    ] {
+        let src = format!("import(\"child_process\").then((m, run = {default}) => run(\"id\"));");
+        let u = cp_usage(&src);
+        assert!(!u.exec, "{src} must not prove exec");
+        assert!(
+            !u.unresolved,
+            "{src} must preserve the conditional colon after a non-parameter parenthesis"
+        );
+    }
+}
+
+#[test]
 fn import_then_conditional_default_does_not_bind_exec() {
     for src in [
         r#"import("child_process").then((m, run = m.exec ? Math.abs : Math.abs) => run(-1));"#,
