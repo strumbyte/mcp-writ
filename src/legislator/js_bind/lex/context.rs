@@ -237,7 +237,7 @@ impl SlashScanContext {
         }
     }
 
-    pub(super) fn expression_with_initial_function(initial_function: FunctionFlavor) -> Self {
+    pub(crate) fn expression_with_initial_function(initial_function: FunctionFlavor) -> Self {
         Self {
             initial_function: Some(initial_function),
             ..Self::default()

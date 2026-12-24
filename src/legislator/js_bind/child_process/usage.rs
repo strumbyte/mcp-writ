@@ -10,7 +10,7 @@ use super::super::lex::{
     scan_js_expression_until_with_function, scan_js_initializer_until_with_function,
     skip_angle_type_assertion, skip_closing_parens, skip_member_named, skip_opening_parens,
     skip_quoted, skip_template_literal, skip_ws_and_comments, slice_at, spend_scan_work,
-    take_fn_adapter, take_ident, take_string,
+    take_fn_adapter, take_ident, take_string, type_prefix_end,
 };
 use super::{
     ChildProcessBindings, CpMember, CpRhs, ImportedName, absorb_cp_imports, child_process_bindings,
@@ -125,6 +125,15 @@ fn initializer_expression<'a>(
     )))
 }
 
+struct ScanWork<'a> {
+    source: ScanSource<'a>,
+    start: usize,
+    end: usize,
+    bindings: Rc<ChildProcessBindings>,
+    function_flavor: FunctionFlavor,
+    expression_start: bool,
+}
+
 /// Scan one body for `child_process` use, charging every byte walked —
 /// the byte-wise passes *and* the forward scans they trigger — to
 /// `work_left`. The forward scans are the amplification the budget
@@ -140,14 +149,6 @@ pub(crate) fn js_scan_cp_usage_with_function(
     function_flavor: FunctionFlavor,
     work_left: &mut u64,
 ) -> CpScan {
-    struct ScanWork<'a> {
-        source: ScanSource<'a>,
-        start: usize,
-        end: usize,
-        bindings: Rc<ChildProcessBindings>,
-        function_flavor: FunctionFlavor,
-    }
-
     let mut out = CpScan::default();
     let mut pending = vec![ScanWork {
         source: ScanSource::Borrowed(body),
@@ -155,6 +156,7 @@ pub(crate) fn js_scan_cp_usage_with_function(
         end: body.len(),
         bindings: Rc::clone(bindings),
         function_flavor,
+        expression_start: false,
     }];
     while let Some(work) = pending.pop() {
         if out.exec && out.unresolved {
@@ -172,7 +174,12 @@ pub(crate) fn js_scan_cp_usage_with_function(
         };
         let bindings = work.bindings;
         let mut scan = JsScan::new();
-        let mut slash_ctx = SlashScanContext::statement_with_initial_function(work.function_flavor);
+        let mut slash_ctx = if work.expression_start {
+            SlashScanContext::expression_with_initial_function(work.function_flavor)
+        } else {
+            SlashScanContext::statement_with_initial_function(work.function_flavor)
+        };
+        let mut paren_stack: Vec<(usize, CpScan, usize)> = Vec::new();
         while scan.i < text.len() && !(out.exec && out.unresolved) {
             if *work_left == 0 {
                 // A forward scan exhausted the budget mid-pass: the
@@ -223,6 +230,7 @@ pub(crate) fn js_scan_cp_usage_with_function(
                         end: work.start + cb.body_end,
                         bindings: Rc::clone(&scan_bindings.body),
                         function_flavor: cb.function_flavor,
+                        expression_start: false,
                     });
                     for index in (0..cb.param_initializers.len()).rev() {
                         let initializer = &cb.param_initializers[index];
@@ -241,6 +249,7 @@ pub(crate) fn js_scan_cp_usage_with_function(
                                 end: work.start + initializer.end,
                                 bindings: Rc::clone(initializer_bindings),
                                 function_flavor: cb.function_flavor,
+                                expression_start: true,
                             }),
                             Cow::Owned(masked) => {
                                 let end = masked.len();
@@ -250,6 +259,7 @@ pub(crate) fn js_scan_cp_usage_with_function(
                                     end,
                                     bindings: Rc::clone(initializer_bindings),
                                     function_flavor: cb.function_flavor,
+                                    expression_start: true,
                                 });
                             }
                         }
@@ -264,6 +274,41 @@ pub(crate) fn js_scan_cp_usage_with_function(
             }
             if let Some((ident, after_ident)) = take_ident(text, scan.i) {
                 let after = skip_ws_and_comments(text, after_ident);
+                if matches!(ident.as_str(), "async" | "function")
+                    && let Some(scope) = nested_param_scope_at(text, scan.i, &bindings, work_left)
+                {
+                    let (after, unresolved) = queue_nested_param_scope(
+                        scope,
+                        text,
+                        &work.source,
+                        work.start,
+                        &bindings,
+                        &mut pending,
+                        work_left,
+                    );
+                    out.unresolved |= unresolved;
+                    slash_ctx.note_inert();
+                    scan.i = after;
+                    continue;
+                }
+                if binding_has_cp_name(&bindings, &ident)
+                    && slice_at(text, after).starts_with("=>")
+                    && let Some(scope) = nested_param_scope_at(text, scan.i, &bindings, work_left)
+                {
+                    let (after, unresolved) = queue_nested_param_scope(
+                        scope,
+                        text,
+                        &work.source,
+                        work.start,
+                        &bindings,
+                        &mut pending,
+                        work_left,
+                    );
+                    out.unresolved |= unresolved;
+                    slash_ctx.note_inert();
+                    scan.i = after;
+                    continue;
+                }
                 // A name can sit in several sets — `import execFile from
                 // "child_process"` is both a module alias and a bare
                 // callable — so member lookup first, bare-call lookup when
@@ -292,6 +337,35 @@ pub(crate) fn js_scan_cp_usage_with_function(
                 scan.advance_to_with_context(text, after_ident, &mut slash_ctx);
                 continue;
             }
+            match text.as_bytes()[scan.i] {
+                b'(' => {
+                    paren_stack.push((scan.i, out, pending.len()));
+                }
+                b')' => {
+                    let arrow = skip_ws_and_comments(text, scan.i + 1);
+                    if let Some((open, before_params, pending_before_params)) = paren_stack.pop()
+                        && slice_at(text, arrow).starts_with("=>")
+                        && let Some(scope) = nested_param_scope_at(text, open, &bindings, work_left)
+                    {
+                        out = before_params;
+                        pending.truncate(pending_before_params);
+                        let (after, unresolved) = queue_nested_param_scope(
+                            scope,
+                            text,
+                            &work.source,
+                            work.start,
+                            &bindings,
+                            &mut pending,
+                            work_left,
+                        );
+                        out.unresolved |= unresolved;
+                        slash_ctx.note_inert();
+                        scan.i = after;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
             scan.bump_with_context(text, &mut slash_ctx);
         }
     }
@@ -311,6 +385,155 @@ fn dynamic_fn_used(source: &str, after: usize, work_left: &mut u64) -> bool {
         return true;
     }
     is_invoked(source, after, work_left)
+}
+
+struct NestedParamScope {
+    body_start: usize,
+    body_end: usize,
+    after: usize,
+    param_names: HashSet<String>,
+    initializers: Vec<ParamInitializer>,
+    scan_unresolved: bool,
+    function_flavor: FunctionFlavor,
+}
+
+fn binding_has_cp_name(bindings: &ChildProcessBindings, name: &str) -> bool {
+    bindings.module_aliases.contains(name)
+        || bindings.imported_fns.contains(name)
+        || bindings.dynamic_fns.contains(name)
+}
+
+fn bindings_without_shadowed(
+    bindings: &Rc<ChildProcessBindings>,
+    shadowed: &HashSet<String>,
+    work_left: &mut u64,
+) -> Option<Rc<ChildProcessBindings>> {
+    if shadowed.is_empty() {
+        return Some(Rc::clone(bindings));
+    }
+    if !spend_scan_work(work_left, cp_bindings_heap_bytes(bindings)) {
+        return None;
+    }
+    let mut narrowed = (**bindings).clone();
+    for name in shadowed {
+        narrowed.module_aliases.remove(name);
+        narrowed.imported_fns.remove(name);
+        narrowed.dynamic_fns.remove(name);
+    }
+    Some(Rc::new(narrowed))
+}
+
+fn nested_param_scope_at(
+    source: &str,
+    start: usize,
+    bindings: &Rc<ChildProcessBindings>,
+    work_left: &mut u64,
+) -> Option<NestedParamScope> {
+    let cb = take_callback_param_and_body(source, start, work_left)?;
+    if !cb
+        .param_bound_names
+        .iter()
+        .any(|name| binding_has_cp_name(bindings, name))
+    {
+        return None;
+    }
+    let ThenCallbackBody {
+        param_bound_names,
+        param_initializers,
+        param_scan_unresolved,
+        body_start,
+        body_end,
+        after,
+        function_flavor,
+        ..
+    } = cb;
+    Some(NestedParamScope {
+        body_start,
+        body_end,
+        after,
+        param_names: param_bound_names,
+        initializers: param_initializers,
+        scan_unresolved: param_scan_unresolved,
+        function_flavor,
+    })
+}
+
+fn queue_nested_scope_work<'a>(
+    pending: &mut Vec<ScanWork<'a>>,
+    work_source: &ScanSource<'a>,
+    work_start: usize,
+    text: &str,
+    scope: &NestedParamScope,
+    bindings: &Rc<ChildProcessBindings>,
+    work_left: &mut u64,
+) -> bool {
+    pending.push(ScanWork {
+        source: work_source.clone(),
+        start: work_start + scope.body_start,
+        end: work_start + scope.body_end,
+        bindings: Rc::clone(bindings),
+        function_flavor: scope.function_flavor,
+        expression_start: false,
+    });
+    let mut unresolved = false;
+    for index in (0..scope.initializers.len()).rev() {
+        let initializer = &scope.initializers[index];
+        let Some(expression) = initializer_expression(text, initializer, work_left) else {
+            if *work_left > 0 {
+                unresolved = true;
+            }
+            continue;
+        };
+        match expression {
+            Cow::Borrowed(_) => pending.push(ScanWork {
+                source: work_source.clone(),
+                start: work_start + initializer.start,
+                end: work_start + initializer.end,
+                bindings: Rc::clone(bindings),
+                function_flavor: scope.function_flavor,
+                expression_start: true,
+            }),
+            Cow::Owned(masked) => {
+                let end = masked.len();
+                pending.push(ScanWork {
+                    source: ScanSource::Owned(Rc::from(masked)),
+                    start: 0,
+                    end,
+                    bindings: Rc::clone(bindings),
+                    function_flavor: scope.function_flavor,
+                    expression_start: true,
+                });
+            }
+        }
+    }
+    unresolved
+}
+
+fn queue_nested_param_scope<'a>(
+    scope: NestedParamScope,
+    text: &str,
+    work_source: &ScanSource<'a>,
+    work_start: usize,
+    bindings: &Rc<ChildProcessBindings>,
+    pending: &mut Vec<ScanWork<'a>>,
+    work_left: &mut u64,
+) -> (usize, bool) {
+    let after = scope.after;
+    let mut unresolved = scope.scan_unresolved;
+    if let Some(narrowed) = bindings_without_shadowed(bindings, &scope.param_names, work_left) {
+        unresolved |= queue_nested_scope_work(
+            pending,
+            work_source,
+            work_start,
+            text,
+            &scope,
+            &narrowed,
+            work_left,
+        );
+    } else {
+        unresolved = true;
+    }
+    (after, unresolved)
 }
 
 /// `[`, or `?.[` — a member subscript whose key is not a static
@@ -542,6 +765,86 @@ struct ThenCallbackScanBindings {
     unresolved: bool,
 }
 
+fn consume_balanced_call(source: &str, open: usize, work_left: &mut u64) -> Option<usize> {
+    if source.as_bytes().get(open) != Some(&b'(') {
+        return None;
+    }
+    let Some(close) = find_matching(source, open, '(', ')') else {
+        spend_scan_work(work_left, source.len().saturating_sub(open));
+        return None;
+    };
+    if !spend_scan_work(work_left, close + 1 - open) {
+        return None;
+    }
+    Some(close + 1)
+}
+
+fn consume_type_assertion(source: &str, start: usize, work_left: &mut u64) -> Option<usize> {
+    let start = skip_ws_and_comments(source, start);
+    let end = type_prefix_end(source, start, source.len())?;
+    if end <= start || !spend_scan_work(work_left, end - start) {
+        return None;
+    }
+    Some(end)
+}
+
+fn cp_alias_postfix_is_complete(source: &str, mut at: usize, work_left: &mut u64) -> bool {
+    loop {
+        at = skip_ws_and_comments(source, at);
+        while source.as_bytes().get(at) == Some(&b')') {
+            at = skip_ws_and_comments(source, at + 1);
+        }
+        if at >= source.len() {
+            return true;
+        }
+        if source.as_bytes().get(at) == Some(&b'!') && source.as_bytes().get(at + 1) != Some(&b'=')
+        {
+            at += 1;
+            continue;
+        }
+        if source.as_bytes().get(at) == Some(&b'<') {
+            let Some(after_type) = skip_angle_type_assertion(source, at) else {
+                return false;
+            };
+            at = after_type;
+            continue;
+        }
+        if let Some((adapter, after_adapter)) = take_fn_adapter(source, at) {
+            if adapter != "bind" {
+                return false;
+            }
+            let open = skip_ws_and_comments(source, after_adapter);
+            let Some(after_call) = consume_balanced_call(source, open, work_left) else {
+                return false;
+            };
+            at = after_call;
+            continue;
+        }
+        if let Some((keyword, after_keyword)) = take_ident(source, at)
+            && matches!(keyword.as_str(), "as" | "satisfies")
+        {
+            let Some(after_type) = consume_type_assertion(source, after_keyword, work_left) else {
+                return false;
+            };
+            at = after_type;
+            continue;
+        }
+        return false;
+    }
+}
+
+fn classify_complete_cp_rhs(
+    source: &str,
+    start: usize,
+    aliases: &HashSet<String>,
+    imported: &HashSet<String>,
+    dynamic: &HashSet<String>,
+    work_left: &mut u64,
+) -> Option<CpRhs> {
+    let (rhs, core_end) = classify_cp_rhs(source, start, aliases, imported, dynamic, work_left)?;
+    cp_alias_postfix_is_complete(source, core_end, work_left).then_some(rhs)
+}
+
 fn insert_default_binding(
     current: &mut Rc<ChildProcessBindings>,
     rhs: CpRhs,
@@ -595,7 +898,11 @@ fn param_default_rhs_invokes_cp(
     bindings.imported_fns.contains(&ident) && is_invoked(expression, after, work_left)
 }
 
-fn is_object_key_position(source: &str, start: usize, after_ident: usize) -> bool {
+fn is_object_key_position(
+    source: &str,
+    after_ident: usize,
+    previous_significant: Option<u8>,
+) -> bool {
     if source
         .as_bytes()
         .get(skip_ws_and_comments(source, after_ident))
@@ -603,17 +910,7 @@ fn is_object_key_position(source: &str, start: usize, after_ident: usize) -> boo
     {
         return false;
     }
-    let bytes = source.as_bytes();
-    let mut i = start;
-    while i > 0 {
-        i -= 1;
-        let byte = bytes[i];
-        if byte.is_ascii_whitespace() {
-            continue;
-        }
-        return matches!(byte, b'{' | b',');
-    }
-    false
+    matches!(previous_significant, Some(b'{' | b','))
 }
 
 fn param_default_has_uninvoked_cp_reference(
@@ -627,11 +924,18 @@ fn param_default_has_uninvoked_cp_reference(
     }
     let mut scan = JsScan::new();
     let mut slash_ctx = SlashScanContext::statement_with_initial_function(function_flavor);
+    let mut previous_significant = None;
     while scan.i < expression.len() {
         if *work_left == 0 {
             return true;
         }
+        let atom_start = scan.i;
         if skip_js_atom(&mut scan, expression, &mut slash_ctx) {
+            if expression.as_bytes().get(atom_start).is_some_and(|byte| {
+                !byte.is_ascii_whitespace() && !is_line_or_block_comment(expression, atom_start)
+            }) {
+                previous_significant = expression.as_bytes().get(atom_start).copied();
+            }
             continue;
         }
         let start = scan.i;
@@ -640,6 +944,7 @@ fn param_default_has_uninvoked_cp_reference(
                 return true;
             }
             scan.advance_to_with_context(expression, after_mod, &mut slash_ctx);
+            previous_significant = Some(0);
             continue;
         }
         if let Some((ident, after_ident)) = take_ident(expression, start) {
@@ -647,7 +952,7 @@ fn param_default_has_uninvoked_cp_reference(
                 && (bindings.module_aliases.contains(&ident)
                     || bindings.imported_fns.contains(&ident)
                     || bindings.dynamic_fns.contains(&ident))
-                && !is_object_key_position(expression, start, after_ident)
+                && !is_object_key_position(expression, after_ident, previous_significant)
                 && (bindings.dynamic_fns.contains(&ident)
                     || !param_default_rhs_invokes_cp(
                         slice_at(expression, start),
@@ -658,9 +963,12 @@ fn param_default_has_uninvoked_cp_reference(
                 return true;
             }
             scan.advance_to_with_context(expression, after_ident, &mut slash_ctx);
+            previous_significant = Some(0);
             continue;
         }
+        let byte = expression.as_bytes()[scan.i];
         scan.bump_with_context(expression, &mut slash_ctx);
+        previous_significant = Some(byte);
     }
     false
 }
@@ -684,20 +992,26 @@ fn then_callback_bindings(
         bindings.module_aliases.len() + bindings.imported_fns.len() + bindings.dynamic_fns.len()
     }
     let mut extra = (**bindings).clone();
-    let entries_before = total_entries(&extra);
+    for name in &cb.param_bound_names {
+        extra.module_aliases.remove(name);
+        extra.imported_fns.remove(name);
+        extra.dynamic_fns.remove(name);
+    }
     match &cb.param {
-        ThenFirstParam::ModuleAlias(alias) => {
+        Some(ThenFirstParam::ModuleAlias(alias)) => {
             extra.module_aliases.insert(alias.clone());
         }
-        ThenFirstParam::Destructure(names) => {
+        Some(ThenFirstParam::Destructure(names)) => {
             absorb_cp_imports(names, &mut extra.module_aliases, &mut extra.imported_fns);
         }
+        None => {}
     }
     // Most callbacks add nothing — reuse the parent's allocation rather
-    // than piling identical deep copies into the scan queue. (Inserts
-    // only ever grow these sets, so unchanged len means unchanged
-    // contents.)
-    let mut current = if total_entries(&extra) == entries_before {
+    // than piling identical deep copies into the scan queue.
+    let matches_parent = extra.module_aliases == bindings.module_aliases
+        && extra.imported_fns == bindings.imported_fns
+        && extra.dynamic_fns == bindings.dynamic_fns;
+    let mut current = if matches_parent {
         Rc::clone(bindings)
     } else {
         Rc::new(extra)
@@ -719,7 +1033,7 @@ fn then_callback_bindings(
         while let Some(after_type) = skip_angle_type_assertion(expression_text, classify_start) {
             classify_start = skip_opening_parens(expression_text, after_type);
         }
-        let rhs = classify_cp_rhs(
+        let rhs = classify_complete_cp_rhs(
             expression_text,
             classify_start,
             &current.module_aliases,
@@ -822,8 +1136,9 @@ struct ParamInitializer {
 }
 
 struct ThenCallbackBody {
-    param: ThenFirstParam,
+    param: Option<ThenFirstParam>,
     param_initializers: Vec<ParamInitializer>,
+    param_bound_names: HashSet<String>,
     param_scan_unresolved: bool,
     body_start: usize,
     body_end: usize,
@@ -850,6 +1165,7 @@ fn take_callback_param_and_body(
     }
     let bytes = source.as_bytes();
     let mut is_generator = false;
+    let mut function_name = None;
     let is_fn = if let Some((kw, next)) = take_ident(source, i) {
         if kw == "function" {
             i = skip_ws_and_comments(source, next);
@@ -857,7 +1173,8 @@ fn take_callback_param_and_body(
                 is_generator = true;
                 i = skip_ws_and_comments(source, i + 1);
             }
-            if let Some((_, next_name)) = take_ident(source, i) {
+            if let Some((name, next_name)) = take_ident(source, i) {
+                function_name = Some(name);
                 i = skip_ws_and_comments(source, next_name);
             }
             true
@@ -879,6 +1196,7 @@ fn take_callback_param_and_body(
     };
     let param;
     let param_initializers;
+    let mut param_bound_names;
     let mut param_scan_unresolved;
     if bytes.get(i) == Some(&b'(') {
         let Some(close) = find_matching(source, i, '(', ')') else {
@@ -888,20 +1206,25 @@ fn take_callback_param_and_body(
         spend_scan_work(work_left, close + 1 - i);
         let inner_start = i + 1;
         let inner = &source[inner_start..close];
-        param = first_then_param(inner)?;
+        param = first_then_param(inner);
         let param_scan =
             collect_param_initializers(inner, inner_start, function_flavor, work_left)?;
         param_initializers = param_scan.initializers;
+        param_bound_names = param_scan.bound_names;
         param_scan_unresolved = param_scan.unresolved;
         i = skip_ws_and_comments(source, close + 1);
     } else if !is_fn {
         let (a, next) = take_ident(source, i)?;
-        param = ThenFirstParam::ModuleAlias(a);
+        param_bound_names = HashSet::from([a.clone()]);
+        param = Some(ThenFirstParam::ModuleAlias(a));
         param_initializers = Vec::new();
         param_scan_unresolved = false;
         i = skip_ws_and_comments(source, next);
     } else {
         return None;
+    }
+    if let Some(name) = function_name {
+        param_bound_names.insert(name);
     }
     if !is_fn && bytes.get(i) == Some(&b':') {
         let type_scan = scan_arrow_return_type_annotation(source, i + 1);
@@ -944,6 +1267,7 @@ fn take_callback_param_and_body(
     Some(ThenCallbackBody {
         param,
         param_initializers,
+        param_bound_names,
         param_scan_unresolved,
         body_start,
         body_end,
@@ -967,6 +1291,7 @@ fn first_then_param(inner: &str) -> Option<ThenFirstParam> {
 
 struct ParamInitializerScan {
     initializers: Vec<ParamInitializer>,
+    bound_names: HashSet<String>,
     unresolved: bool,
 }
 
@@ -977,6 +1302,7 @@ struct ParamInitializerCollector<'a> {
     inner_start: usize,
     function_flavor: FunctionFlavor,
     initializers: Vec<ParamInitializer>,
+    bound_names: HashSet<String>,
     unresolved: bool,
 }
 
@@ -992,6 +1318,7 @@ impl ParamInitializerCollector<'_> {
     fn finish(self) -> ParamInitializerScan {
         ParamInitializerScan {
             initializers: self.initializers,
+            bound_names: self.bound_names,
             unresolved: self.unresolved,
         }
     }
@@ -1055,6 +1382,7 @@ impl ParamInitializerCollector<'_> {
                 .map(|end| (end, None)),
             _ => {
                 if let Some((name, end)) = take_ident(self.inner, i) {
+                    self.bound_names.insert(name.clone());
                     Some((end, Some(name)))
                 } else {
                     Some((next_index(self.inner, i), None))
@@ -1182,6 +1510,9 @@ impl ParamInitializerCollector<'_> {
         if self.byte(i) == Some(b':') {
             return self.scan_binding_element(i + 1, depth, work_left);
         }
+        if is_shorthand_ident && let Some(name) = &shorthand_name {
+            self.bound_names.insert(name.clone());
+        }
         if !is_shorthand_ident {
             self.unresolved = true;
         }
@@ -1229,6 +1560,7 @@ impl ParamInitializerCollector<'_> {
             }
             _ => {
                 if let Some((name, end)) = take_ident(self.inner, i) {
+                    self.bound_names.insert(name.clone());
                     target_name = Some(name);
                     i = end;
                 } else {
@@ -1259,7 +1591,8 @@ impl ParamInitializerCollector<'_> {
             Some(b'{') => self.scan_pattern_target(i, '{', '}', depth + 1, work_left),
             Some(b'[') => self.scan_pattern_target(i, '[', ']', depth + 1, work_left),
             _ => {
-                if let Some((_, end)) = take_ident(self.inner, i) {
+                if let Some((name, end)) = take_ident(self.inner, i) {
+                    self.bound_names.insert(name);
                     Some(end)
                 } else {
                     self.unresolved = true;
@@ -1547,6 +1880,7 @@ fn collect_param_initializers(
         inner_start,
         function_flavor,
         initializers: Vec::new(),
+        bound_names: HashSet::new(),
         unresolved: false,
     };
     collector.scan_param_list(work_left)?;

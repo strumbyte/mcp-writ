@@ -245,6 +245,88 @@ fn import_then_parameter_default_type_assertions_still_bind_exec() {
 }
 
 #[test]
+fn nested_parameter_shadowing_does_not_use_outer_default_alias() {
+    for shadowed in [
+        r#"import("child_process").then((m, run = m.exec) => [Math.abs].map(run => run(-1)));"#,
+        r#"import("child_process").then((m, run = m.exec) => [Math.abs].map((run) => run(-1)));"#,
+        r#"import("child_process").then((m, run = m.exec) => [Math.abs].map((run) => { return run(-1); }));"#,
+        r#"import("child_process").then((m, run = m.exec) => [Math.abs].map(async run => run(-1)));"#,
+        r#"import("child_process").then((m, run = m.exec) => [Math.abs].map((run, value = run(-1)) => value));"#,
+        r#"import("child_process").then((m, run = m.exec) => [Math.abs].map(({ run }) => run(-1)));"#,
+        r#"import("child_process").then((m, run = m.exec) => [Math.abs].map(([run]) => run(-1)));"#,
+        r#"import("child_process").then((m, run = m.exec) => [Math.abs].map((...run) => run(-1)));"#,
+        r#"import("child_process").then((m, run = m.exec) => [Math.abs].map(function (run) { return run(-1); }));"#,
+        r#"import("child_process").then(({ run }) => run(-1));"#,
+        r#"import("child_process").then((m, run = m.exec) => import("child_process").then(({ run }) => run(-1)));"#,
+        r#"import("child_process").then((m, run = m.exec) => import("child_process").then((again, run) => run(-1)));"#,
+    ] {
+        let u = cp_usage(shadowed);
+        assert!(
+            !u.exec,
+            "{shadowed} must not use the outer alias inside the shadowing parameter scope"
+        );
+        assert!(!u.unresolved, "{shadowed} must not be unresolved");
+    }
+
+    let outer = r#"import("child_process").then((m, run = m.exec) => { [Math.abs].map(run => run(-1)); run("id"); });"#;
+    let u = cp_usage(outer);
+    assert!(u.exec, "{outer} must still prove the unshadowed outer call");
+    assert!(!u.unresolved, "{outer} must not be unresolved");
+
+    let unshadowed =
+        r#"import("child_process").then((m, run = m.exec) => [Math.abs].map(value => run("id")));"#;
+    let u = cp_usage(unshadowed);
+    assert!(
+        u.exec,
+        "{unshadowed} must still prove the outer alias in a non-shadowing arrow"
+    );
+    assert!(!u.unresolved, "{unshadowed} must not be unresolved");
+
+    for direct in [
+        r#"import("child_process").then((m, run = m.exec) => [Math.abs].map(run => m.exec("id")));"#,
+        r#"import("child_process").then((m, run = m.exec) => [Math.abs].map((run, value = m.exec("id")) => value));"#,
+    ] {
+        let u = cp_usage(direct);
+        assert!(
+            u.exec,
+            "{direct} must still prove unshadowed child_process use inside the nested scope"
+        );
+        assert!(!u.unresolved, "{direct} must not be unresolved");
+    }
+}
+
+#[test]
+fn import_then_conditional_default_does_not_bind_exec() {
+    let src =
+        r#"import("child_process").then((m, run = m.exec ? Math.abs : Math.abs) => run(-1));"#;
+    let u = cp_usage(src);
+    assert!(
+        !u.exec,
+        "{src} must not bind a conditional value from its m.exec prefix"
+    );
+    assert!(!u.unresolved, "{src} must not be unresolved");
+}
+
+#[test]
+fn import_then_object_key_after_comment_is_not_cp_reference() {
+    let src = r#"import("child_process").then(({exec}, {a} = { /*k*/ exec: 1 }) => 1);"#;
+    let u = cp_usage(src);
+    assert!(!u.exec, "{src} must not prove exec");
+    assert!(
+        !u.unresolved,
+        "{src} must recognize the object key after the block comment"
+    );
+}
+
+#[test]
+fn import_then_initializer_starts_in_expression_context() {
+    let src = r#"const cp = require("child_process"); import("child_process").then((m, x = function(){} / cp.exec("id") / 2) => 1);"#;
+    let u = cp_usage(src);
+    assert!(u.exec, "{src} must prove exec");
+    assert!(!u.unresolved, "{src} must not be unresolved");
+}
+
+#[test]
 fn import_then_parameter_default_aliases_feed_body_assignments() {
     let src =
         r#"import("child_process").then((m, run = m.exec) => { const call = run; call("id"); });"#;

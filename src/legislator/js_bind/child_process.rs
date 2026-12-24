@@ -214,7 +214,9 @@ fn collect_require_binding(
             }
             let rhs_start = skip_ws_and_comments(source, after + 1);
             let after_eq = skip_opening_parens(source, rhs_start);
-            match classify_cp_rhs(source, after_eq, aliases, imported, dynamic, work_left) {
+            match classify_cp_rhs(source, after_eq, aliases, imported, dynamic, work_left)
+                .map(|(rhs, _)| rhs)
+            {
                 Some(CpRhs::Module | CpRhs::PromisesNs) => {
                     absorb_cp_imports(&names, aliases, imported);
                 }
@@ -244,7 +246,9 @@ fn collect_require_binding(
             if source[after..].starts_with('=') {
                 let rhs_start = skip_ws_and_comments(source, after + 1);
                 let after_eq = skip_opening_parens(source, rhs_start);
-                match classify_cp_rhs(source, after_eq, aliases, imported, dynamic, work_left) {
+                match classify_cp_rhs(source, after_eq, aliases, imported, dynamic, work_left)
+                    .map(|(rhs, _)| rhs)
+                {
                     Some(CpRhs::Module | CpRhs::PromisesNs) => {
                         aliases.insert(name);
                     }
@@ -300,6 +304,27 @@ enum CpRhs {
     Unresolved,
 }
 
+fn computed_member_start(source: &str, at: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let mut i = skip_ws_and_comments(source, at);
+    if bytes.get(i) == Some(&b'?') && bytes.get(i + 1) == Some(&b'.') {
+        i = skip_ws_and_comments(source, i + 2);
+    }
+    (bytes.get(i) == Some(&b'[')).then_some(i)
+}
+
+fn computed_member_end(source: &str, at: usize, work_left: &mut u64) -> Option<usize> {
+    let i = computed_member_start(source, at)?;
+    let Some(close) = find_matching(source, i, '[', ']') else {
+        spend_scan_work(work_left, source.len().saturating_sub(i));
+        return None;
+    };
+    if !spend_scan_work(work_left, close + 1 - i) {
+        return None;
+    }
+    Some(close + 1)
+}
+
 fn classify_cp_rhs(
     source: &str,
     i: usize,
@@ -307,9 +332,9 @@ fn classify_cp_rhs(
     imported: &HashSet<String>,
     dynamic: &HashSet<String>,
     work_left: &mut u64,
-) -> Option<CpRhs> {
+) -> Option<(CpRhs, usize)> {
     if let Some(after_mod) = cp_module_expr_at(source, i) {
-        return classify_after_cp_module(source, after_mod);
+        return classify_after_cp_module(source, after_mod, work_left);
     }
     if promisify_callee_end(source, i).is_some() {
         // The per-declarator copy is attacker-sized work — charge it
@@ -328,37 +353,44 @@ fn classify_cp_rhs(
             scan_incomplete: false,
         };
         match promisify_cp_call_close(source, i, &tmp, work_left) {
-            Some((_, CpMember::Exec)) => return Some(CpRhs::Method),
-            Some((_, CpMember::Unresolved)) => return Some(CpRhs::Unresolved),
+            Some((close, CpMember::Exec)) => return Some((CpRhs::Method, close + 1)),
+            Some((close, CpMember::Unresolved)) => {
+                return Some((CpRhs::Unresolved, close + 1));
+            }
             _ => {}
         }
     }
     let (ident, after_ident) = take_ident(source, i)?;
     if aliases.contains(&ident) {
-        return classify_after_cp_module(source, after_ident);
+        return classify_after_cp_module(source, after_ident, work_left);
     }
     // A re-alias carries the source's provenance: a dynamically-bound
     // name stays unresolvable (`const g = f` where `f = cp[name]` —
     // including as a destructure's source), an imported method name
     // stays a bare callable (`const g = execFile`).
     if dynamic.contains(&ident) {
-        return Some(CpRhs::Unresolved);
+        return Some((CpRhs::Unresolved, after_ident));
     }
     if imported.contains(&ident) {
-        return Some(CpRhs::Method);
+        return Some((CpRhs::Method, after_ident));
     }
     None
 }
 
-fn classify_after_cp_module(source: &str, after_mod: usize) -> Option<CpRhs> {
+fn classify_after_cp_module(
+    source: &str,
+    after_mod: usize,
+    work_left: &mut u64,
+) -> Option<(CpRhs, usize)> {
     let after = skip_closing_parens(source, skip_ws_and_comments(source, after_mod));
     let Some((mut member, mut after_member)) = take_member_name(source, after) else {
         // `cp[name]` — a computed member the parse cannot name: the
         // bound local is dynamically opaque, not the module.
-        if source.as_bytes().get(after) == Some(&b'[') {
-            return Some(CpRhs::Unresolved);
+        if computed_member_start(source, after).is_some() {
+            let end = computed_member_end(source, after, work_left)?;
+            return Some((CpRhs::Unresolved, end));
         }
-        return Some(CpRhs::Module);
+        return Some((CpRhs::Module, after));
     };
     // Same hops as `member_cp_usage`: `.default` / `.promises` in any order/count.
     while is_cp_namespace_hop(&member) {
@@ -368,19 +400,16 @@ fn classify_after_cp_module(source: &str, after_mod: usize) -> Option<CpRhs> {
                 after_member = next_after;
             }
             None => {
-                if source
-                    .as_bytes()
-                    .get(skip_ws_and_comments(source, after_member))
-                    == Some(&b'[')
-                {
-                    return Some(CpRhs::Unresolved);
+                if computed_member_start(source, after_member).is_some() {
+                    let end = computed_member_end(source, after_member, work_left)?;
+                    return Some((CpRhs::Unresolved, end));
                 }
-                return Some(CpRhs::PromisesNs);
+                return Some((CpRhs::PromisesNs, after_member));
             }
         }
     }
     if is_cp_method(&member) {
-        Some(CpRhs::Method)
+        Some((CpRhs::Method, after_member))
     } else {
         None
     }
@@ -671,7 +700,7 @@ fn absorb_cp_imports(
             aliases.insert(n.local.clone());
         } else if n.original == "default" {
             bind_default_import(Some(n.local.clone()), aliases, imported);
-        } else {
+        } else if is_cp_method(&n.original) {
             imported.insert(n.local.clone());
         }
     }

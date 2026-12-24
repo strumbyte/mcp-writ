@@ -1190,6 +1190,18 @@ fn type_args_are_supported_types(src: &str, open: usize, close: usize) -> bool {
     parser.parse_list()
 }
 
+pub(super) fn type_prefix_end(src: &str, start: usize, end: usize) -> Option<usize> {
+    if start >= end || end > src.len() {
+        return None;
+    }
+    let mut parser = TypeArgsTypeParser { src, end, i: start };
+    if !parser.parse_type(0) {
+        return None;
+    }
+    parser.skip_ws();
+    Some(parser.i)
+}
+
 fn scan_type_args_close(
     src: &str,
     start: usize,
