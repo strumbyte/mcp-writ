@@ -463,7 +463,8 @@ pub enum SubscriptionState {
 #[derive(Debug)]
 pub struct SubscriptionFacts<'a> {
     pub state: SubscriptionState,
-    /// Parsed `params.notifications` of the tracked listen request.
+    /// Parsed `params.notifications` of the tracked listen request while it
+    /// is `PendingAck`; activation consumes the resource URI vector.
     pub requested: &'a ListenFilters,
     /// Filters the ack granted (Active subscriptions).
     pub acked: &'a [SubscriptionFilter],

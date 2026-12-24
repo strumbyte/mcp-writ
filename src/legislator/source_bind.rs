@@ -49,6 +49,50 @@ impl PayloadDiscovery {
     }
 }
 
+/// Whether a function body permits `await` or `yield` as operators.
+///
+/// JavaScript scanning needs this lexical context because a function body is
+/// retained without the enclosing `async`/`function*` head. Non-JavaScript
+/// binders use [`FunctionFlavor::NORMAL`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FunctionFlavor {
+    is_async: bool,
+    is_generator: bool,
+}
+
+impl FunctionFlavor {
+    pub const NORMAL: Self = Self::new(false, false);
+    pub const ASYNC: Self = Self::new(true, false);
+    pub const GENERATOR: Self = Self::new(false, true);
+    pub const ASYNC_GENERATOR: Self = Self::new(true, true);
+
+    const fn new(is_async: bool, is_generator: bool) -> Self {
+        Self {
+            is_async,
+            is_generator,
+        }
+    }
+
+    pub(crate) fn permits_await(self) -> bool {
+        self.is_async
+    }
+
+    pub(crate) fn permits_yield(self) -> bool {
+        self.is_generator
+    }
+
+    pub(crate) fn with_generator(mut self) -> Self {
+        self.is_generator = true;
+        self
+    }
+}
+
+impl Default for FunctionFlavor {
+    fn default() -> Self {
+        Self::NORMAL
+    }
+}
+
 /// A literal (or explicitly unbound) tool ↔ handler pair.
 ///
 /// `body` is reference-counted: K decorators/registrations on one
@@ -61,6 +105,7 @@ pub struct ToolBinding {
     pub body: std::rc::Rc<str>,
     pub bound: bool,
     pub warning: Option<String>,
+    pub function_flavor: FunctionFlavor,
 }
 
 /// A same-file function used for 1-hop sink inlining.
@@ -72,6 +117,7 @@ pub struct SourceFunction {
     /// another function or block is a different variable and never
     /// competes for a registration-site identifier binding.
     pub top_level: bool,
+    pub function_flavor: FunctionFlavor,
 }
 
 /// Derived-state caps for the source analyzer: the 16 MiB input bound
@@ -79,10 +125,20 @@ pub struct SourceFunction {
 /// many registrations reference them.
 pub(crate) const MAX_SOURCE_FUNCTIONS: usize = 4096;
 pub(crate) const MAX_TOOL_BINDINGS: usize = 4096;
-/// Aggregate retained function-body bytes — nested `def`s can extract
-/// overlapping substrings, so total body storage is capped rather than
-/// assumed proportional to file size.
+/// Aggregate budget for retained handler/function-body bytes — nested
+/// definitions and nested inline registrations can extract overlapping
+/// substrings, so total body storage is budgeted rather than assumed
+/// proportional to file size. The JavaScript binder charges before copying
+/// and additionally scales this ceiling down with the actual input size so
+/// small inputs cannot amplify retention up to the full ceiling.
 pub(crate) const MAX_FUNCTION_BODY_BYTES: usize = 32 * 1024 * 1024;
+/// Ceiling on charged cumulative JavaScript binding-parser work. Nested
+/// registrations overlap, so the 16 MiB input bound alone does not bound
+/// their repeated argument scans. The binder charges both the argument split
+/// and classification pass, and additionally scales this ceiling down with
+/// the actual input size; exhaustion is surfaced as incomplete, fail-closed
+/// analysis.
+pub(crate) const MAX_JS_BIND_PARSE_WORK_BYTES: usize = 128 * 1024 * 1024;
 
 /// Result of parsing a source payload (no ELF).
 #[derive(Debug, Clone)]
@@ -380,9 +436,10 @@ pub fn analyze_source(path: &Path, interpreter: InterpreterKind, source: &str) -
             py_bind::bind_python(source),
             py_bind::extract_functions(source),
         ),
-        InterpreterKind::Node | InterpreterKind::Npx => {
-            (js_bind::bind_js(source), js_bind::extract_functions(source))
-        }
+        // JavaScript bindings and helper extraction must share one pass:
+        // a second extraction would copy helper bodies outside the aggregate
+        // retained-body budget used while resolving identifier handlers.
+        InterpreterKind::Node | InterpreterKind::Npx => js_bind::bind_js_with_functions(source),
     };
     let mut warnings = Vec::new();
     for b in &bindings {

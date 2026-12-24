@@ -1,0 +1,387 @@
+use super::strings::MAX_PY_STRING_NEST;
+use super::*;
+use std::path::Path;
+
+fn fixture(name: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/py_mcp")
+        .join(name);
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+fn bound_names(src: &str) -> Vec<String> {
+    bind_python(src)
+        .into_iter()
+        .filter(|b| b.bound)
+        .map(|b| b.tool_name)
+        .collect()
+}
+
+#[test]
+fn decorator_uses_function_name() {
+    let src = fixture("fastmcp_literal.py");
+    let names = bound_names(&src);
+    assert!(names.contains(&"read_file".into()), "{names:?}");
+    let b = bind_python(&src)
+        .into_iter()
+        .find(|b| b.tool_name == "read_file")
+        .unwrap();
+    assert_eq!(b.function_name.as_deref(), Some("read_file"));
+    assert!(b.bound);
+}
+
+#[test]
+fn decorator_literal_name_kwarg() {
+    let src = fixture("named_tool.py");
+    let names = bound_names(&src);
+    assert!(names.contains(&"custom_read".into()), "{names:?}");
+    let b = bind_python(&src)
+        .into_iter()
+        .find(|b| b.tool_name == "custom_read")
+        .unwrap();
+    assert_eq!(b.function_name.as_deref(), Some("impl_read"));
+}
+
+#[test]
+fn server_tool_decorator() {
+    let src = r#"
+@server.tool()
+def list_files(path: str):
+    return os.listdir(path)
+"#;
+    assert_eq!(bound_names(src), vec!["list_files"]);
+}
+
+#[test]
+fn add_tool_literal() {
+    let src = fixture("add_tool_literal.py");
+    let names = bound_names(&src);
+    assert!(names.contains(&"literal_tool".into()), "{names:?}");
+    let b = bind_python(&src)
+        .into_iter()
+        .find(|b| b.tool_name == "literal_tool")
+        .unwrap();
+    assert_eq!(b.function_name.as_deref(), Some("handle_literal"));
+    assert!(b.body.contains("return"));
+}
+
+#[test]
+fn strip_keeps_byte_offsets_for_multibyte_string_literals() {
+    let src = "msg = \"日本語\"\nmcp.add_tool(\"literal_tool\", handle_literal)\n";
+    let scan = strip_py_strings_and_comments(src);
+    assert_eq!(scan.len(), src.len());
+    let at = scan.find("add_tool").expect("add_tool remains aligned");
+    assert_eq!(&src[at..at + 8], "add_tool");
+    let names = bound_names(src);
+    assert_eq!(names, vec!["literal_tool"]);
+}
+
+/// F9: the same `def` name twice is not a provable handler — the
+/// runtime's registered function depends on evaluation order, so the
+/// binding is Unbound rather than first-match attributed.
+#[test]
+fn duplicate_function_name_is_unbound() {
+    let src = r#"
+@server.tool()
+def read_file(path: str):
+    return safe_read(path)
+
+@server.tool()
+def read_file(path: str):
+    return os.system(path)
+"#;
+    let bindings = bind_python(src);
+    let named: Vec<_> = bindings
+        .iter()
+        .filter(|b| b.tool_name == "read_file")
+        .collect();
+    assert_eq!(named.len(), 2, "{bindings:?}");
+    assert!(
+        named.iter().all(|b| !b.bound
+            && b.warning
+                .as_deref()
+                .is_some_and(|w| w.contains("defined more than once"))),
+        "{bindings:?}"
+    );
+}
+
+/// F9: `add_tool("name", handler)` with two `handler` definitions —
+/// the runtime binding is ambiguous, so the result is Unbound.
+#[test]
+fn add_tool_duplicate_handler_is_unbound() {
+    let src = r#"
+def handler():
+    return 1
+def handler():
+    return 2
+mcp.add_tool("dup_tool", handler)
+"#;
+    let bindings = bind_python(src);
+    let b = bindings.iter().find(|b| b.tool_name == "dup_tool").unwrap();
+    assert!(!b.bound, "{bindings:?}");
+    assert!(
+        b.warning
+            .as_deref()
+            .is_some_and(|w| w.contains("defined more than once")),
+        "{bindings:?}"
+    );
+}
+
+#[test]
+fn dynamic_name_is_unbound() {
+    let src = fixture("unbound_dynamic.py");
+    let bindings = bind_python(&src);
+    assert!(
+        bindings
+            .iter()
+            .any(|b| !b.bound && b.warning.as_deref().is_some_and(|w| w.contains("Unbound"))),
+        "{bindings:?}"
+    );
+    assert!(!bindings.iter().any(|b| b.bound && b.tool_name == "dynamic"));
+}
+
+#[test]
+fn add_tool_dynamic_first_arg_unbound() {
+    let src = r#"
+def fn():
+    return 1
+mcp.add_tool(os.environ["X"], fn)
+"#;
+    let bindings = bind_python(src);
+    assert!(bindings.iter().any(|b| !b.bound));
+    assert!(!bindings.iter().any(|b| b.bound));
+}
+
+#[test]
+fn multiline_decorator_name() {
+    let src = r#"
+@mcp.tool(
+    name="pretty",
+    description="x",
+)
+def inner():
+    pass
+"#;
+    assert_eq!(bound_names(src), vec!["pretty"]);
+}
+
+#[test]
+fn deeply_nested_fstrings_do_not_overflow() {
+    // f"{f'{f"{f'x'}'}'"}` — the fstring↔{expr} mutual recursion is
+    // depth-bounded; the mask stays byte-aligned and cannot exhaust
+    // the host stack. 512 sits far above MAX_PY_STRING_NEST.
+    let mut src = String::new();
+    for i in 0..512usize {
+        src.push('f');
+        src.push(if i % 2 == 0 { '"' } else { '\'' });
+        src.push('{');
+    }
+    src.push('x');
+    for i in (0..512usize).rev() {
+        src.push(if i % 2 == 0 { '"' } else { '\'' });
+        src.push('}');
+    }
+    let scan = strip_py_strings_and_comments(&src);
+    assert_eq!(scan.len(), src.len());
+    // Strings at the bound are still recognized and blanked as
+    // quoted spans; only bare expression text may stay visible.
+    // The innermost `x` sits inside an f-string {expr} that the
+    // whole-fstring blank covers.
+    assert!(!scan.contains('x'), "{scan:?}");
+}
+
+#[test]
+fn add_tool_in_literal_past_nest_bound_is_not_bound() {
+    // A plain literal inside an f-string {expr} past the recursion
+    // bound still masks — its `add_tool` text must not read as a
+    // registration. (Pre-fix the bound switched string recognition
+    // off entirely, so the literal's bytes emitted as code and the
+    // scanner produced a bound "fake_tool".)
+    let mut src = String::from("def handler():\n    pass\nx = ");
+    for _ in 0..MAX_PY_STRING_NEST + 2 {
+        src.push_str("f\"{");
+    }
+    src.push_str("\"add_tool('fake_tool', handler)\"");
+    for _ in 0..MAX_PY_STRING_NEST + 2 {
+        src.push_str("}\"");
+    }
+    src.push_str("\nmcp.add_tool(\"real_tool\", handler)\n");
+    assert_eq!(bound_names(&src), vec!["real_tool"]);
+}
+
+#[test]
+fn japanese_description_before_name_does_not_panic() {
+    let src = r#"
+@mcp.tool(description="説明", name="read_file")
+def read_file(path):
+    return open(path).read()
+"#;
+    let names = bound_names(src);
+    assert_eq!(names, vec!["read_file"]);
+}
+
+#[test]
+fn emoji_description_before_name_does_not_panic() {
+    let src = r#"
+@mcp.tool(description="🔍", name="scan")
+def scan(path):
+    return path
+"#;
+    assert_eq!(bound_names(src), vec!["scan"]);
+}
+
+/// A `def`-less run of tool decorators must not stack one owned
+/// `String` per attacker line: `pending` is bounded by the same cap
+/// as the bindings it feeds, and the truncation surfaces as a
+/// separate analysis-level record rather than silent loss.
+#[test]
+fn decorator_run_past_the_cap_is_bounded_and_marked() {
+    let mut src = String::new();
+    for i in 0..MAX_TOOL_BINDINGS + 64 {
+        src.push_str(&format!("@mcp.tool(name=\"t{i}\")\n"));
+    }
+    src.push_str("def handler():\n    return 1\n");
+    let bindings = bind_python(&src);
+    assert!(
+        bindings.len() <= MAX_TOOL_BINDINGS + 1,
+        "retained bindings stay in the cap plus one analysis record: {}",
+        bindings.len()
+    );
+    assert!(
+        bindings.iter().any(|b| !b.bound
+            && b.warning
+                .as_deref()
+                .is_some_and(|w| w.contains("binding limit"))),
+        "the truncated run is diagnosed: {bindings:?}"
+    );
+    // The bindings the cap could still emit keep their real names —
+    // truncation drops only what the run held beyond the limit.
+    assert!(
+        bindings.iter().any(|b| b.bound),
+        "retained decorators still bind: {bindings:?}"
+    );
+}
+
+/// With one `out` slot left, a capped run's retained binding still
+/// fills it — the truncation note is appended as a separate Unbound
+/// record that `cross_validate_source` reports, never folded onto
+/// that binding.
+#[test]
+fn cap_warning_never_displaces_a_retained_binding() {
+    use crate::legislator::cross_validator::cross_validate_source;
+    use crate::legislator::source_bind::{InterpreterKind, analyze_source};
+
+    let mut src = String::new();
+    for i in 0..MAX_TOOL_BINDINGS - 1 {
+        src.push_str(&format!(
+            "@mcp.tool(name=\"r{i}\")\ndef r{i}():\n    return 1\n"
+        ));
+    }
+    for i in 0..MAX_TOOL_BINDINGS + 8 {
+        src.push_str(&format!("@mcp.tool(name=\"t{i}\")\n"));
+    }
+    src.push_str("def last():\n    return 2\n");
+    let bindings = bind_python(&src);
+    let retained: Vec<_> = bindings.iter().filter(|b| b.bound).collect();
+    assert_eq!(retained.len(), MAX_TOOL_BINDINGS, "{bindings:?}");
+    let last = retained.last().expect("the run's retained binding");
+    assert!(
+        last.warning.is_none(),
+        "the retained binding is preserved clean: {last:?}"
+    );
+    let notes: Vec<_> = bindings.iter().filter(|b| !b.bound).collect();
+    assert_eq!(notes.len(), 1, "one analysis-level note: {bindings:?}");
+    assert!(
+        notes[0]
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("binding limit")),
+        "{notes:?}"
+    );
+    // The note travels as an Unbound record: it lands in the
+    // analysis warnings and in the cross-validation verdicts.
+    let analysis = analyze_source(Path::new("cap_test.py"), InterpreterKind::Python, &src);
+    assert!(
+        analysis
+            .warnings
+            .iter()
+            .any(|w| w.contains("binding limit")),
+        "analysis warnings carry the note: {:?}",
+        analysis.warnings
+    );
+    let result = cross_validate_source(&analysis.tools, &[]);
+    assert!(
+        result
+            .warnings
+            .iter()
+            .any(|v| v.reason.contains("binding limit")),
+        "the note reaches cross_validate_source: {:?}",
+        result.warnings
+    );
+}
+
+/// Filling `out` with legitimate bindings is a different truncation
+/// than a pending-run overflow: it is tracked separately and still
+/// produces the analysis-level diagnostic when later decorators go
+/// unanalyzed.
+#[test]
+fn output_cap_truncation_is_diagnosed_without_pending_overflow() {
+    let mut src = String::new();
+    for i in 0..MAX_TOOL_BINDINGS + 8 {
+        src.push_str(&format!(
+            "@mcp.tool(name=\"r{i}\")\ndef r{i}():\n    return 1\n"
+        ));
+    }
+    let bindings = bind_python(&src);
+    assert_eq!(
+        bindings.iter().filter(|b| b.bound).count(),
+        MAX_TOOL_BINDINGS,
+        "{bindings:?}"
+    );
+    let notes: Vec<_> = bindings.iter().filter(|b| !b.bound).collect();
+    assert_eq!(notes.len(), 1, "one analysis-level note: {bindings:?}");
+    let w = notes[0].warning.as_deref().unwrap_or_default();
+    assert!(w.contains("binding limit was reached"), "{w}");
+    assert!(!w.contains("decorator run"), "{w}");
+}
+
+/// The drain-loop's own output-cap return produces the same
+/// diagnostic: stacked decorators overflowing `out` mid-drain are
+/// reported, not silently dropped.
+#[test]
+fn drain_loop_output_cap_produces_the_diagnostic() {
+    let mut src = String::new();
+    for i in 0..MAX_TOOL_BINDINGS - 1 {
+        src.push_str(&format!(
+            "@mcp.tool(name=\"r{i}\")\ndef r{i}():\n    return 1\n"
+        ));
+    }
+    src.push_str("@mcp.tool(name=\"x\")\n@mcp.tool(name=\"y\")\ndef last():\n    return 2\n");
+    let bindings = bind_python(&src);
+    assert!(bindings.iter().any(|b| b.bound && b.tool_name == "x"));
+    let notes: Vec<_> = bindings.iter().filter(|b| !b.bound).collect();
+    assert_eq!(notes.len(), 1, "{bindings:?}");
+    let w = notes[0].warning.as_deref().unwrap_or_default();
+    assert!(w.contains("binding limit was reached"), "{w}");
+    assert!(!w.contains("decorator run"), "{w}");
+}
+
+/// `add_tool` registrations share the same output-cap diagnostic —
+/// a full `out` there is not silent either.
+#[test]
+fn add_tool_output_cap_produces_the_diagnostic() {
+    let mut src = String::new();
+    for i in 0..MAX_TOOL_BINDINGS + 8 {
+        src.push_str(&format!("mcp.add_tool(\"t{i}\", f{i})\n"));
+    }
+    let bindings = bind_python(&src);
+    assert_eq!(
+        bindings.iter().filter(|b| b.bound).count(),
+        MAX_TOOL_BINDINGS,
+        "{bindings:?}"
+    );
+    let notes: Vec<_> = bindings.iter().filter(|b| !b.bound).collect();
+    assert_eq!(notes.len(), 1, "one analysis-level note: {bindings:?}");
+    let w = notes[0].warning.as_deref().unwrap_or_default();
+    assert!(w.contains("binding limit was reached"), "{w}");
+}

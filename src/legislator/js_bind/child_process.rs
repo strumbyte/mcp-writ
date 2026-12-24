@@ -1,6 +1,18 @@
 use std::collections::HashSet;
 
-use super::lex::*;
+use super::lex::{
+    JsScan, SlashScanContext, find_matching, is_line_or_block_comment, scan_js_expression_until,
+    skip_closing_parens, skip_opening_parens, skip_ws_and_comments, slice_at, spend_scan_work,
+    take_ident, take_string,
+};
+
+mod usage;
+
+pub use usage::body_has_child_process_exec;
+pub(crate) use usage::js_scan_cp_usage_with_function;
+#[cfg(test)]
+pub(crate) use usage::{CpScan, js_scan_cp_usage};
+use usage::{promisify_callee_end, promisify_cp_call_close};
 
 /// Names that refer to the Node `child_process` module or its named exports.
 #[derive(Debug, Clone, Default)]
@@ -13,6 +25,45 @@ pub struct ChildProcessBindings {
     /// call or member use of one is an unresolved dynamic invocation:
     /// the tool it appears in is unproven, never "clean".
     pub dynamic_fns: HashSet<String>,
+    /// The whole-file scan saw a top-level `await` directly followed by
+    /// `/`. Without module/script knowledge that slash is ambiguous, so
+    /// later import or require declarations may have been missed.
+    pub ambiguous_top_level_await_slash: bool,
+    /// The whole-file scan ran out of scan-work budget before reaching
+    /// the end of the source — later import or require declarations
+    /// were never seen, so these sets are a subset of the true
+    /// bindings. Callers must treat every scan using this table as
+    /// unproven, never clean.
+    pub scan_incomplete: bool,
+}
+
+/// Conservative heap-footprint estimate of a bindings table. `.then`
+/// callback handling forks the table per callback and `classify_cp_rhs`
+/// copies it per promisify declarator, so the copy is attacker-controlled
+/// CPU *and* memory that must count against the scan-work budget.
+pub(super) fn cp_bindings_heap_bytes(bindings: &ChildProcessBindings) -> usize {
+    cp_sets_heap_bytes(
+        &bindings.module_aliases,
+        &bindings.imported_fns,
+        &bindings.dynamic_fns,
+    )
+}
+
+/// The same heap-footprint estimate for three loose sets — used to
+/// charge a copy *before* cloning it, so an exhausted budget skips the
+/// clone instead of accounting it after the fact.
+fn cp_sets_heap_bytes(
+    aliases: &HashSet<String>,
+    imported: &HashSet<String>,
+    dynamic: &HashSet<String>,
+) -> usize {
+    fn set_bytes(set: &HashSet<String>) -> usize {
+        // String header + heap bytes + a share of the hash table slot.
+        set.iter()
+            .map(|s| s.len() + std::mem::size_of::<String>() + 48)
+            .sum()
+    }
+    set_bytes(aliases) + set_bytes(imported) + set_bytes(dynamic)
 }
 
 const CP_METHODS: &[&str] = &[
@@ -44,26 +95,54 @@ fn is_cp_namespace_hop(name: &str) -> bool {
     name == "promises" || name == "default"
 }
 
-fn skip_js_atom(scan: &mut JsScan, source: &str) -> bool {
-    if scan.skip_inert(source) {
+fn skip_js_atom(scan: &mut JsScan, source: &str, slash_ctx: &mut SlashScanContext) -> bool {
+    if scan.skip_inert_with_context(source, slash_ctx) {
         return true;
     }
     if source.as_bytes().get(scan.i) == Some(&b'/') && !is_line_or_block_comment(source, scan.i) {
-        scan.i = skip_regex_or_slash(source, scan.i);
+        scan.bump_with_context(source, slash_ctx);
         return true;
     }
     false
 }
 
+/// Standalone budget for the whole-file binding scan when no shared
+/// budget is passed (tests, the convenience wrapper). The production
+/// pipeline scans under the shared per-file budget in `sinks`.
+const BINDINGS_SCAN_WORK_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Collect `require` / `import` aliases for `child_process` from a whole file.
 pub fn child_process_bindings(source: &str) -> ChildProcessBindings {
+    let mut work_left = BINDINGS_SCAN_WORK_BYTES;
+    child_process_bindings_with_work(source, &mut work_left)
+}
+
+/// [`child_process_bindings`] against a caller-owned scan-work budget.
+/// The byte-wise pass charges its length and every forward scan it
+/// triggers charges the span walked: nested declarators (`const a =
+/// () => { const b = …`) re-scan their enclosing RHS once per nesting
+/// level, so input length alone never accounted for the real work.
+/// Exhaustion stops the scan early and marks the table
+/// `scan_incomplete` — a subset of the true bindings must never read
+/// as a proven-clean file.
+pub(crate) fn child_process_bindings_with_work(
+    source: &str,
+    work_left: &mut u64,
+) -> ChildProcessBindings {
     let mut module_aliases = HashSet::new();
     module_aliases.insert("child_process".to_string());
     let mut imported_fns = HashSet::new();
     let mut dynamic_fns = HashSet::new();
     let mut scan = JsScan::new();
+    let mut slash_ctx = SlashScanContext::statement();
+    spend_scan_work(work_left, source.len());
+    let mut scan_incomplete = false;
     while scan.i < source.len() {
-        if skip_js_atom(&mut scan, source) {
+        if *work_left == 0 {
+            scan_incomplete = true;
+            break;
+        }
+        if skip_js_atom(&mut scan, source, &mut slash_ctx) {
             continue;
         }
         if let Some((ident, next)) = take_ident(source, scan.i) {
@@ -75,8 +154,9 @@ pub fn child_process_bindings(source: &str) -> ChildProcessBindings {
                         &mut module_aliases,
                         &mut imported_fns,
                         &mut dynamic_fns,
+                        work_left,
                     );
-                    scan.i = next;
+                    scan.advance_to_with_context(source, next, &mut slash_ctx);
                 }
                 "import" => {
                     collect_import_binding(
@@ -85,19 +165,22 @@ pub fn child_process_bindings(source: &str) -> ChildProcessBindings {
                         &mut module_aliases,
                         &mut imported_fns,
                         &mut dynamic_fns,
+                        work_left,
                     );
-                    scan.i = next;
+                    scan.advance_to_with_context(source, next, &mut slash_ctx);
                 }
-                _ => scan.i = next,
+                _ => scan.advance_to_with_context(source, next, &mut slash_ctx),
             }
             continue;
         }
-        scan.bump(source);
+        scan.bump_with_context(source, &mut slash_ctx);
     }
     ChildProcessBindings {
         module_aliases,
         imported_fns,
         dynamic_fns,
+        ambiguous_top_level_await_slash: slash_ctx.saw_ambiguous_top_level_await_slash(),
+        scan_incomplete,
     }
 }
 
@@ -107,13 +190,22 @@ fn collect_require_binding(
     aliases: &mut HashSet<String>,
     imported: &mut HashSet<String>,
     dynamic: &mut HashSet<String>,
+    work_left: &mut u64,
 ) {
     let mut i = skip_ws_and_comments(source, after_kw);
     loop {
+        if *work_left == 0 {
+            // Stop spending unbudgeted work on further declarators —
+            // the outer scan marks the table scan_incomplete when it
+            // resumes and finds the budget gone.
+            return;
+        }
         if source.as_bytes().get(i) == Some(&b'{') {
             let Some(close) = find_matching(source, i, '{', '}') else {
+                spend_scan_work(work_left, source.len() - i);
                 return;
             };
+            spend_scan_work(work_left, close + 1 - i);
             let inner = &source[i + 1..close];
             let names = parse_import_list(inner);
             let after = skip_ws_and_comments(source, close + 1);
@@ -122,7 +214,9 @@ fn collect_require_binding(
             }
             let rhs_start = skip_ws_and_comments(source, after + 1);
             let after_eq = skip_opening_parens(source, rhs_start);
-            match classify_cp_rhs(source, after_eq, aliases, imported, dynamic) {
+            match classify_cp_rhs(source, after_eq, aliases, imported, dynamic, work_left)
+                .map(|(rhs, _)| rhs)
+            {
                 Some(CpRhs::Module | CpRhs::PromisesNs) => {
                     absorb_cp_imports(&names, aliases, imported);
                 }
@@ -141,7 +235,9 @@ fn collect_require_binding(
             if inner.contains('[') {
                 computed_destructure_locals(inner, dynamic);
             }
-            i = skip_ws_and_comments(source, scan_js_expression_until(source, rhs_start));
+            let rhs_end = scan_js_expression_until(source, rhs_start);
+            spend_scan_work(work_left, rhs_end - rhs_start);
+            i = skip_ws_and_comments(source, rhs_end);
         } else {
             let Some((name, after_name)) = take_ident(source, i) else {
                 return;
@@ -150,7 +246,9 @@ fn collect_require_binding(
             if source[after..].starts_with('=') {
                 let rhs_start = skip_ws_and_comments(source, after + 1);
                 let after_eq = skip_opening_parens(source, rhs_start);
-                match classify_cp_rhs(source, after_eq, aliases, imported, dynamic) {
+                match classify_cp_rhs(source, after_eq, aliases, imported, dynamic, work_left)
+                    .map(|(rhs, _)| rhs)
+                {
                     Some(CpRhs::Module | CpRhs::PromisesNs) => {
                         aliases.insert(name);
                     }
@@ -162,7 +260,9 @@ fn collect_require_binding(
                     }
                     None => {}
                 }
-                i = skip_ws_and_comments(source, scan_js_expression_until(source, rhs_start));
+                let rhs_end = scan_js_expression_until(source, rhs_start);
+                spend_scan_work(work_left, rhs_end - rhs_start);
+                i = skip_ws_and_comments(source, rhs_end);
             } else {
                 i = after;
             }
@@ -204,54 +304,93 @@ enum CpRhs {
     Unresolved,
 }
 
+fn computed_member_start(source: &str, at: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let mut i = skip_ws_and_comments(source, at);
+    if bytes.get(i) == Some(&b'?') && bytes.get(i + 1) == Some(&b'.') {
+        i = skip_ws_and_comments(source, i + 2);
+    }
+    (bytes.get(i) == Some(&b'[')).then_some(i)
+}
+
+fn computed_member_end(source: &str, at: usize, work_left: &mut u64) -> Option<usize> {
+    let i = computed_member_start(source, at)?;
+    let Some(close) = find_matching(source, i, '[', ']') else {
+        spend_scan_work(work_left, source.len().saturating_sub(i));
+        return None;
+    };
+    if !spend_scan_work(work_left, close + 1 - i) {
+        return None;
+    }
+    Some(close + 1)
+}
+
 fn classify_cp_rhs(
     source: &str,
     i: usize,
     aliases: &HashSet<String>,
     imported: &HashSet<String>,
     dynamic: &HashSet<String>,
-) -> Option<CpRhs> {
+    work_left: &mut u64,
+) -> Option<(CpRhs, usize)> {
     if let Some(after_mod) = cp_module_expr_at(source, i) {
-        return classify_after_cp_module(source, after_mod);
+        return classify_after_cp_module(source, after_mod, work_left);
     }
     if promisify_callee_end(source, i).is_some() {
+        // The per-declarator copy is attacker-sized work — charge it
+        // *before* cloning, or `aliases × declarators` multiplies clone
+        // cost outside the budget: a failed charge skips the copies
+        // entirely. The outer scan marks the table scan_incomplete
+        // once the exhausted budget surfaces there.
+        if !spend_scan_work(work_left, cp_sets_heap_bytes(aliases, imported, dynamic)) {
+            return None;
+        }
         let tmp = ChildProcessBindings {
             module_aliases: aliases.clone(),
             imported_fns: imported.clone(),
             dynamic_fns: dynamic.clone(),
+            ambiguous_top_level_await_slash: false,
+            scan_incomplete: false,
         };
-        match promisify_cp_call_close(source, i, &tmp) {
-            Some((_, CpMember::Exec)) => return Some(CpRhs::Method),
-            Some((_, CpMember::Unresolved)) => return Some(CpRhs::Unresolved),
+        match promisify_cp_call_close(source, i, &tmp, work_left) {
+            Some((close, CpMember::Exec)) => return Some((CpRhs::Method, close + 1)),
+            Some((close, CpMember::Unresolved)) => {
+                return Some((CpRhs::Unresolved, close + 1));
+            }
             _ => {}
         }
     }
     let (ident, after_ident) = take_ident(source, i)?;
     if aliases.contains(&ident) {
-        return classify_after_cp_module(source, after_ident);
+        return classify_after_cp_module(source, after_ident, work_left);
     }
     // A re-alias carries the source's provenance: a dynamically-bound
     // name stays unresolvable (`const g = f` where `f = cp[name]` —
     // including as a destructure's source), an imported method name
     // stays a bare callable (`const g = execFile`).
     if dynamic.contains(&ident) {
-        return Some(CpRhs::Unresolved);
+        return Some((CpRhs::Unresolved, after_ident));
     }
     if imported.contains(&ident) {
-        return Some(CpRhs::Method);
+        return Some((CpRhs::Method, after_ident));
     }
     None
 }
 
-fn classify_after_cp_module(source: &str, after_mod: usize) -> Option<CpRhs> {
+fn classify_after_cp_module(
+    source: &str,
+    after_mod: usize,
+    work_left: &mut u64,
+) -> Option<(CpRhs, usize)> {
     let after = skip_closing_parens(source, skip_ws_and_comments(source, after_mod));
     let Some((mut member, mut after_member)) = take_member_name(source, after) else {
         // `cp[name]` — a computed member the parse cannot name: the
         // bound local is dynamically opaque, not the module.
-        if source.as_bytes().get(after) == Some(&b'[') {
-            return Some(CpRhs::Unresolved);
+        if computed_member_start(source, after).is_some() {
+            let end = computed_member_end(source, after, work_left)?;
+            return Some((CpRhs::Unresolved, end));
         }
-        return Some(CpRhs::Module);
+        return Some((CpRhs::Module, after));
     };
     // Same hops as `member_cp_usage`: `.default` / `.promises` in any order/count.
     while is_cp_namespace_hop(&member) {
@@ -261,19 +400,16 @@ fn classify_after_cp_module(source: &str, after_mod: usize) -> Option<CpRhs> {
                 after_member = next_after;
             }
             None => {
-                if source
-                    .as_bytes()
-                    .get(skip_ws_and_comments(source, after_member))
-                    == Some(&b'[')
-                {
-                    return Some(CpRhs::Unresolved);
+                if computed_member_start(source, after_member).is_some() {
+                    let end = computed_member_end(source, after_member, work_left)?;
+                    return Some((CpRhs::Unresolved, end));
                 }
-                return Some(CpRhs::PromisesNs);
+                return Some((CpRhs::PromisesNs, after_member));
             }
         }
     }
     if is_cp_method(&member) {
-        Some(CpRhs::Method)
+        Some((CpRhs::Method, after_member))
     } else {
         None
     }
@@ -307,6 +443,7 @@ fn collect_import_binding(
     aliases: &mut HashSet<String>,
     imported: &mut HashSet<String>,
     dynamic: &mut HashSet<String>,
+    work_left: &mut u64,
 ) {
     let i = skip_ws_and_comments(source, after_import);
     if let Some((alias, after_alias)) = take_star_as_alias(source, i) {
@@ -334,8 +471,10 @@ fn collect_import_binding(
     }
     if source.as_bytes().get(i) == Some(&b'{') {
         let Some(close) = find_matching(source, i, '{', '}') else {
+            spend_scan_work(work_left, source.len() - i);
             return;
         };
+        spend_scan_work(work_left, close + 1 - i);
         let inner = &source[i + 1..close];
         let names = parse_import_list(inner);
         if import_from_cp_module(source, close + 1) {
@@ -561,7 +700,7 @@ fn absorb_cp_imports(
             aliases.insert(n.local.clone());
         } else if n.original == "default" {
             bind_default_import(Some(n.local.clone()), aliases, imported);
-        } else {
+        } else if is_cp_method(&n.original) {
             imported.insert(n.local.clone());
         }
     }
@@ -577,493 +716,4 @@ enum CpMember {
     Exec,
     Unresolved,
     No,
-}
-
-/// What one body proved about its `child_process` use.
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct CpScan {
-    /// A provable `child_process` exec/spawn/fork invocation (or
-    /// uninvoked reference inside a promisify/Reflect wrapper).
-    pub exec: bool,
-    /// A `child_process` receiver carried a member access or the body
-    /// called a dynamically-bound cp name the analyzer cannot resolve
-    /// (`cp[name](…)`, `cp?.[k](…)`, `const f = cp[name]; f(…)`). The
-    /// body's capability is unproven — its tool stays denied pending
-    /// review, never silently clean.
-    pub unresolved: bool,
-}
-
-/// True when `body` calls `child_process` exec/spawn/fork (not RegExp.exec / pool.spawn).
-///
-/// Computed member keys (`child_process[name](…)`) are not "no exec"
-/// — this convenience wrapper answers only the `exec` half; the
-/// `unresolved` half lives on `js_scan_cp_usage`, which the
-/// capability pipeline consults to keep the tool denied.
-///
-/// Prefer `js_scan_cp_usage` with a bindings table computed once per
-/// file — this convenience wrapper reparses `file_source` on every
-/// call, which is quadratic across a per-binding scan loop.
-pub fn body_has_child_process_exec(body: &str, file_source: &str) -> bool {
-    let bindings = child_process_bindings(file_source);
-    js_scan_cp_usage(body, &bindings).exec
-}
-
-/// [`body_has_child_process_exec`] against an already-parsed binding
-/// table — `child_process_bindings(file_source)` computed once, then
-/// reused for every function body scanned in that file.
-pub(crate) fn js_scan_cp_usage(body: &str, bindings: &ChildProcessBindings) -> CpScan {
-    let mut scan = JsScan::new();
-    let mut out = CpScan::default();
-    while scan.i < body.len() && !(out.exec && out.unresolved) {
-        if skip_js_atom(&mut scan, body) {
-            continue;
-        }
-        match reflect_or_proto_cp_usage(body, scan.i, bindings) {
-            CpMember::Exec => out.exec = true,
-            CpMember::Unresolved => out.unresolved = true,
-            CpMember::No => {}
-        }
-        if out.exec && out.unresolved {
-            break;
-        }
-        match promisify_cp_invoked(body, scan.i, bindings) {
-            CpMember::Exec => out.exec = true,
-            CpMember::Unresolved => out.unresolved = true,
-            CpMember::No => {}
-        }
-        if let Some(after_mod) = cp_module_expr_at(body, scan.i) {
-            let after = skip_closing_parens(body, skip_ws_and_comments(body, after_mod));
-            match member_cp_usage(body, after, true) {
-                CpMember::Exec => out.exec = true,
-                CpMember::Unresolved => out.unresolved = true,
-                CpMember::No => {}
-            }
-            let cb = then_callback_cp_usage(body, after, bindings);
-            out.exec |= cb.exec;
-            out.unresolved |= cb.unresolved;
-            scan.i = after_mod;
-            continue;
-        }
-        if let Some((ident, after_ident)) = take_ident(body, scan.i) {
-            let after = skip_ws_and_comments(body, after_ident);
-            // A name can sit in several sets — `import execFile from
-            // "child_process"` is both a module alias and a bare
-            // callable — so member lookup first, bare-call lookup when
-            // the member access proves nothing.
-            let mut member = if bindings.module_aliases.contains(&ident) {
-                member_cp_usage(body, after, true)
-            } else {
-                CpMember::No
-            };
-            if member == CpMember::No && !preceded_by_dot(body, scan.i) {
-                if bindings.dynamic_fns.contains(&ident) && dynamic_fn_used(body, after) {
-                    member = CpMember::Unresolved;
-                } else if bindings.imported_fns.contains(&ident) && is_invoked(body, after) {
-                    member = CpMember::Exec;
-                }
-            }
-            match member {
-                CpMember::Exec => out.exec = true,
-                CpMember::Unresolved => out.unresolved = true,
-                CpMember::No => {}
-            }
-            scan.i = after_ident;
-            continue;
-        }
-        scan.bump(body);
-    }
-    out
-}
-
-/// `f` — a name bound to an unresolvable cp member — is called or has
-/// a member extracted. Either way the cp side of the body is
-/// unproven (the local could be `exec`, the `promises` namespace, or
-/// anything else).
-fn dynamic_fn_used(source: &str, after: usize) -> bool {
-    let bytes = source.as_bytes();
-    if matches!(bytes.get(after), Some(b'.') | Some(b'[')) {
-        return true;
-    }
-    if bytes.get(after) == Some(&b'?') && bytes.get(after + 1) == Some(&b'.') {
-        return true;
-    }
-    is_invoked(source, after)
-}
-
-/// `[`, or `?.[` — a member subscript whose key is not a static
-/// string.
-fn next_is_computed_member(source: &str, at: usize) -> bool {
-    let bytes = source.as_bytes();
-    if bytes.get(at) == Some(&b'[') {
-        return true;
-    }
-    bytes.get(at) == Some(&b'?')
-        && bytes.get(at + 1) == Some(&b'.')
-        && bytes.get(skip_ws_and_comments(source, at + 2)) == Some(&b'[')
-}
-
-/// After a `child_process` receiver: `.exec(`, `?.exec(`, `.default.execFile(`, `.promises.execFile(`, `["execFile"](` —
-/// or `[name]`/`?.[k]`, which cannot be proven either way.
-fn member_cp_usage(source: &str, at: usize, require_call: bool) -> CpMember {
-    let bytes = source.as_bytes();
-    let mut i = skip_ws_and_comments(source, at);
-    if bytes.get(i) == Some(&b'?') && bytes.get(i + 1) == Some(&b'.') {
-        i = skip_ws_and_comments(source, i + 2);
-    } else if bytes.get(i) == Some(&b'.') {
-        i = skip_ws_and_comments(source, i + 1);
-    } else if bytes.get(i) != Some(&b'[') {
-        return CpMember::No;
-    }
-    if bytes.get(i) == Some(&b'[') {
-        return bracket_cp_usage(source, i, require_call);
-    }
-    let Some((method, after_method)) = take_ident(source, i) else {
-        return CpMember::No;
-    };
-    let after_method = skip_ws_and_comments(source, after_method);
-    if is_cp_namespace_hop(&method) {
-        return member_cp_usage(source, after_method, require_call);
-    }
-    if !is_cp_method(&method) {
-        return CpMember::No;
-    }
-    // `is_invoked`'s adapter walk resolves `["call"]`-style literal
-    // spellings — what remains under `[`/`?.[` is a computed property
-    // of the method object (`call`/`apply`/`bind` cannot be ruled
-    // out), which is unprovable rather than clean.
-    if is_invoked(source, after_method) {
-        return CpMember::Exec;
-    }
-    if next_is_computed_member(source, after_method) {
-        return CpMember::Unresolved;
-    }
-    if require_call {
-        CpMember::No
-    } else {
-        CpMember::Exec
-    }
-}
-
-fn bracket_cp_usage(source: &str, at_bracket: usize, require_call: bool) -> CpMember {
-    let bytes = source.as_bytes();
-    if bytes.get(at_bracket) != Some(&b'[') {
-        return CpMember::No;
-    }
-    let i = skip_ws_and_comments(source, at_bracket + 1);
-    let Some((name, after_name)) = take_string(source, i) else {
-        // `cp[name]` — a computed key on a cp receiver; the member it
-        // picks is unprovable.
-        return CpMember::Unresolved;
-    };
-    let i = skip_ws_and_comments(source, after_name);
-    if bytes.get(i) != Some(&b']') {
-        return CpMember::Unresolved;
-    }
-    let after = skip_ws_and_comments(source, i + 1);
-    if is_cp_namespace_hop(&name) {
-        return member_cp_usage(source, after, require_call);
-    }
-    if !is_cp_method(&name) {
-        return CpMember::No;
-    }
-    if is_invoked(source, after) {
-        return CpMember::Exec;
-    }
-    if next_is_computed_member(source, after) {
-        return CpMember::Unresolved;
-    }
-    if require_call {
-        CpMember::No
-    } else {
-        CpMember::Exec
-    }
-}
-
-fn promisify_cp_invoked(source: &str, i: usize, bindings: &ChildProcessBindings) -> CpMember {
-    let Some((close, member)) = promisify_cp_call_close(source, i, bindings) else {
-        return CpMember::No;
-    };
-    if member == CpMember::Unresolved {
-        return CpMember::Unresolved;
-    }
-    if is_invoked(source, skip_ws_and_comments(source, close + 1)) {
-        CpMember::Exec
-    } else {
-        CpMember::No
-    }
-}
-
-fn promisify_cp_call_close(
-    source: &str,
-    i: usize,
-    bindings: &ChildProcessBindings,
-) -> Option<(usize, CpMember)> {
-    let after_name = promisify_callee_end(source, i)?;
-    let i = skip_ws_and_comments(source, after_name);
-    if source.as_bytes().get(i) != Some(&b'(') {
-        return None;
-    }
-    let close = find_matching(source, i, '(', ')')?;
-    match args_ref_cp_usage(&source[i + 1..close], bindings) {
-        CpMember::No => None,
-        member => Some((close, member)),
-    }
-}
-
-fn promisify_callee_end(source: &str, i: usize) -> Option<usize> {
-    let i = skip_ws_and_comments(source, i);
-    if let Some(after_req) = require_spec_at(source, i, &["util", "node:util"]) {
-        return skip_member_named(source, skip_ws_and_comments(source, after_req), "promisify");
-    }
-    let (ident, after_ident) = take_ident(source, i)?;
-    if ident == "promisify" {
-        return Some(after_ident);
-    }
-    if ident == "util" {
-        return skip_member_named(
-            source,
-            skip_ws_and_comments(source, after_ident),
-            "promisify",
-        );
-    }
-    None
-}
-
-fn args_ref_cp_usage(args: &str, bindings: &ChildProcessBindings) -> CpMember {
-    let mut scan = JsScan::new();
-    let mut out = CpMember::No;
-    while scan.i < args.len() {
-        if skip_js_atom(&mut scan, args) {
-            continue;
-        }
-        if let Some(after_mod) = cp_module_expr_at(args, scan.i) {
-            let after = skip_closing_parens(args, skip_ws_and_comments(args, after_mod));
-            match member_cp_usage(args, after, false) {
-                CpMember::Exec => return CpMember::Exec,
-                CpMember::Unresolved => out = CpMember::Unresolved,
-                CpMember::No => {}
-            }
-            scan.i = after_mod;
-            continue;
-        }
-        if let Some((ident, after_ident)) = take_ident(args, scan.i) {
-            let after = skip_ws_and_comments(args, after_ident);
-            let mut member = if bindings.module_aliases.contains(&ident) {
-                member_cp_usage(args, after, false)
-            } else {
-                CpMember::No
-            };
-            if member == CpMember::No && !preceded_by_dot(args, scan.i) {
-                if bindings.dynamic_fns.contains(&ident) {
-                    // `promisify(f)` / `Reflect.apply(f, …)` where `f` is a
-                    // dynamically-bound cp member — the wrapped callable
-                    // could be exec.
-                    member = CpMember::Unresolved;
-                } else if bindings.imported_fns.contains(&ident) {
-                    member = CpMember::Exec;
-                }
-            }
-            match member {
-                CpMember::Exec => return CpMember::Exec,
-                CpMember::Unresolved => out = CpMember::Unresolved,
-                CpMember::No => {}
-            }
-            scan.i = after_ident;
-            continue;
-        }
-        scan.bump(args);
-    }
-    out
-}
-
-fn then_callback_cp_usage(
-    body: &str,
-    after_import: usize,
-    bindings: &ChildProcessBindings,
-) -> CpScan {
-    let Some(after_then) = skip_member_named(body, after_import, "then") else {
-        return CpScan::default();
-    };
-    let i = skip_ws_and_comments(body, after_then);
-    if body.as_bytes().get(i) != Some(&b'(') {
-        return CpScan::default();
-    }
-    let i = skip_ws_and_comments(body, i + 1);
-    let Some((param, cb)) = take_callback_param_and_body(body, i) else {
-        return CpScan::default();
-    };
-    let mut extra = bindings.clone();
-    match param {
-        ThenFirstParam::ModuleAlias(alias) => {
-            extra.module_aliases.insert(alias);
-        }
-        ThenFirstParam::Destructure(names) => {
-            absorb_cp_imports(&names, &mut extra.module_aliases, &mut extra.imported_fns);
-        }
-    }
-    collect_assign_bindings(
-        &cb,
-        &mut extra.module_aliases,
-        &mut extra.imported_fns,
-        &mut extra.dynamic_fns,
-    );
-    js_scan_cp_usage(&cb, &extra)
-}
-
-/// `const run = m.default.promises.execFile` inside a `.then` callback.
-fn collect_assign_bindings(
-    source: &str,
-    aliases: &mut HashSet<String>,
-    imported: &mut HashSet<String>,
-    dynamic: &mut HashSet<String>,
-) {
-    let mut i = 0;
-    while i < source.len() {
-        i = skip_ws_and_comments(source, i);
-        if i >= source.len() {
-            break;
-        }
-        if let Some((ident, next)) = take_ident(source, i) {
-            if matches!(ident.as_str(), "const" | "let" | "var") {
-                collect_require_binding(source, next, aliases, imported, dynamic);
-            }
-            i = next;
-            continue;
-        }
-        i = next_index(source, i);
-    }
-}
-
-#[derive(Debug, Clone)]
-enum ThenFirstParam {
-    ModuleAlias(String),
-    Destructure(Vec<ImportedName>),
-}
-
-fn take_callback_param_and_body(source: &str, mut i: usize) -> Option<(ThenFirstParam, String)> {
-    i = skip_ws_and_comments(source, i);
-    if let Some((kw, next)) = take_ident(source, i)
-        && kw == "async"
-    {
-        i = skip_ws_and_comments(source, next);
-    }
-    let bytes = source.as_bytes();
-    let is_fn = if let Some((kw, next)) = take_ident(source, i) {
-        if kw == "function" {
-            i = skip_ws_and_comments(source, next);
-            if let Some((_, next_name)) = take_ident(source, i) {
-                i = skip_ws_and_comments(source, next_name);
-            }
-            true
-        } else {
-            false
-        }
-    } else {
-        false
-    };
-    let param;
-    if bytes.get(i) == Some(&b'(') {
-        let close = find_matching(source, i, '(', ')')?;
-        param = first_then_param(&source[i + 1..close])?;
-        i = skip_ws_and_comments(source, close + 1);
-    } else if !is_fn {
-        let (a, next) = take_ident(source, i)?;
-        param = ThenFirstParam::ModuleAlias(a);
-        i = skip_ws_and_comments(source, next);
-    } else {
-        return None;
-    }
-    let body = if is_fn {
-        if bytes.get(i) != Some(&b'{') {
-            return None;
-        }
-        extract_brace_block(source, i).0
-    } else {
-        if !slice_at(source, i).starts_with("=>") {
-            return None;
-        }
-        i = skip_ws_and_comments(source, i + 2);
-        if bytes.get(i) == Some(&b'{') {
-            extract_brace_block(source, i).0
-        } else {
-            let end = scan_js_expression_until(source, i);
-            source.get(i..end)?.to_string()
-        }
-    };
-    Some((param, body))
-}
-
-fn first_then_param(inner: &str) -> Option<ThenFirstParam> {
-    let i = skip_ws_and_comments(inner, 0);
-    if inner.as_bytes().get(i) == Some(&b'{') {
-        let close = find_matching(inner, i, '{', '}')?;
-        let names = parse_import_list(&inner[i + 1..close]);
-        if names.is_empty() {
-            return None;
-        }
-        return Some(ThenFirstParam::Destructure(names));
-    }
-    take_ident(inner, i).map(|(n, _)| ThenFirstParam::ModuleAlias(n))
-}
-
-fn reflect_or_proto_cp_usage(source: &str, i: usize, bindings: &ChildProcessBindings) -> CpMember {
-    if let Some(at_paren) = reflect_apply_call_paren(source, i) {
-        return first_arg_cp_usage(source, at_paren, bindings);
-    }
-    if let Some(at_paren) = function_proto_double_adapter_paren(source, i) {
-        return first_arg_cp_usage(source, at_paren, bindings);
-    }
-    CpMember::No
-}
-
-fn reflect_apply_call_paren(source: &str, i: usize) -> Option<usize> {
-    let i = skip_ws_and_comments(source, i);
-    let (ident, after) = take_ident(source, i)?;
-    if ident != "Reflect" {
-        return None;
-    }
-    let after = skip_ws_and_comments(source, after);
-    let after_name = skip_member_named(source, after, "apply")
-        .or_else(|| skip_member_named(source, after, "call"))?;
-    let after = skip_ws_and_comments(source, after_name);
-    if source.as_bytes().get(after) == Some(&b'(') {
-        Some(after)
-    } else {
-        None
-    }
-}
-
-fn function_proto_double_adapter_paren(source: &str, i: usize) -> Option<usize> {
-    let i = skip_ws_and_comments(source, i);
-    let (ident, after) = take_ident(source, i)?;
-    if ident != "Function" {
-        return None;
-    }
-    let after_proto = skip_member_named(source, skip_ws_and_comments(source, after), "prototype")?;
-    let (_, after_a1) = take_fn_adapter(source, skip_ws_and_comments(source, after_proto))?;
-    let (_, after_a2) = take_fn_adapter(source, skip_ws_and_comments(source, after_a1))?;
-    let after = skip_ws_and_comments(source, after_a2);
-    if source.as_bytes().get(after) == Some(&b'(') {
-        Some(after)
-    } else {
-        None
-    }
-}
-
-fn first_arg_cp_usage(source: &str, at_paren: usize, bindings: &ChildProcessBindings) -> CpMember {
-    if source.as_bytes().get(at_paren) != Some(&b'(') {
-        return CpMember::No;
-    }
-    let Some(close) = find_matching(source, at_paren, '(', ')') else {
-        return CpMember::No;
-    };
-    let inner = &source[at_paren + 1..close];
-    let start = skip_ws_and_comments(inner, 0);
-    let end = scan_js_expression_until(inner, start);
-    let first = inner.get(start..end).unwrap_or("").trim();
-    if first.is_empty() {
-        CpMember::No
-    } else {
-        args_ref_cp_usage(first, bindings)
-    }
 }

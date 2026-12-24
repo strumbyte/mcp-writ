@@ -48,7 +48,7 @@ pub(crate) struct WireState {
     /// full set simply makes further reclaim-dependent registrations
     /// fail closed.
     retired_ids: HashSet<(MessageDirection, RpcId)>,
-    /// Aggregate serialized bytes retained across all collections.
+    /// Aggregate conservative memory charge retained across all collections.
     wire_bytes: usize,
     /// Wakes response handlers that arrived while their own request was
     /// still queued on the outbound pipe. `mark_dispatched` and every
@@ -71,9 +71,23 @@ impl WireState {
         size_of::<MessageDirection>() + rpc_id_bytes(id)
     }
 
-    /// Serialized bytes a `requests` entry retains: key + every
+    /// Conservative memory charge of a subscription's retained URI vectors.
+    fn subscription_uri_bytes(sub: &SubTracker) -> usize {
+        let requested = sub
+            .requested
+            .resource_subscriptions
+            .as_ref()
+            .map(retained_string_vec_bytes)
+            .unwrap_or(0);
+        retained_string_vec_bytes(&sub.acked_uris).saturating_add(requested)
+    }
+
+    /// Conservative memory charge a `requests` entry retains: key + every
     /// peer-controlled string in `TrackedRequest` (method, progress
-    /// token, log level, capability names, subscription URIs).
+    /// token, log level, capability names, subscription URIs). String
+    /// contents are charged by length; subscription URI vectors also carry
+    /// their backing-store and allocator overhead so many tiny entries
+    /// cannot bypass the budget.
     fn request_bytes(id: &RpcId, entry: &TrackedRequest) -> usize {
         let mut n = Self::key_bytes(id) + entry.method.len();
         if let Some(token) = &entry.progress_token {
@@ -95,10 +109,7 @@ impl WireState {
             n += level.len();
         }
         if let Some(sub) = &entry.subscription {
-            n += sub.acked_uris.iter().map(|uri| uri.len()).sum::<usize>();
-            if let Some(uris) = &sub.requested.resource_subscriptions {
-                n += uris.iter().map(|uri| uri.len()).sum::<usize>();
-            }
+            n += Self::subscription_uri_bytes(sub);
         }
         n
     }
@@ -638,39 +649,46 @@ impl WireState {
             (S2C, "notifications/subscriptions/acknowledged") => {
                 if let Some(id) = &ext.subscription_id {
                     let key = (C2S, id.clone());
-                    // Bound the replacement set before mutating: oversized
-                    // URIs drop, and a full ledger keeps the prior ack set.
-                    let bounded: Vec<String> = ext
-                        .ack_filters
-                        .as_ref()
-                        .and_then(|f| f.resource_subscriptions.clone())
-                        .map(bounded_names)
-                        .unwrap_or_default();
-                    let new_sum: usize = bounded.iter().map(|u| u.len()).sum();
-                    let old_sum: usize = self
-                        .requests
-                        .get(&key)
-                        .and_then(|e| e.subscription.as_ref())
-                        .map(|s| s.acked_uris.iter().map(|u| u.len()).sum())
-                        .unwrap_or(0);
-                    // Charge only the growth delta; a full ledger keeps
-                    // the prior ack set (fail closed). Shrinks refund.
-                    let chargeable = new_sum <= old_sum || self.charge_bytes(new_sum - old_sum);
-                    if let Some(sub) = self
-                        .requests
-                        .get_mut(&key)
-                        .and_then(|e| e.subscription.as_mut())
-                    {
-                        sub.state = SubscriptionState::Active;
-                        if let Some(filters) = &ext.ack_filters {
-                            sub.acked = filters.enabled();
-                            if chargeable {
-                                sub.acked_uris = bounded;
+                    if let Some(filters) = &ext.ack_filters {
+                        // Every URI a valid ack can grant is already
+                        // retained in the pending listen request. Activation
+                        // moves that allocation instead of cloning it, so
+                        // forwarding an ack never depends on fresh ledger
+                        // capacity becoming available first.
+                        let refund = {
+                            if let Some(sub) = self
+                                .requests
+                                .get_mut(&key)
+                                .and_then(|e| e.subscription.as_mut())
+                                && sub.state == SubscriptionState::PendingAck
+                            {
+                                let before = Self::subscription_uri_bytes(sub);
+                                let mut granted = sub
+                                    .requested
+                                    .resource_subscriptions
+                                    .take()
+                                    .unwrap_or_default();
+                                let uris = filters.resource_subscriptions.as_deref().unwrap_or(&[]);
+                                granted.retain(|uri| uris.iter().any(|acked| acked == uri));
+                                // Only the empty case shrinks: an empty
+                                // vector can never use its spare capacity
+                                // again, so it is released before the
+                                // refund is measured. A partial retain
+                                // keeps its spare capacity — still exactly
+                                // accounted, since the ledger charges
+                                // capacity rather than len.
+                                if granted.is_empty() {
+                                    granted.shrink_to_fit();
+                                }
+                                sub.acked_uris = granted;
+                                sub.acked = filters.enabled();
+                                sub.state = SubscriptionState::Active;
+                                before.saturating_sub(Self::subscription_uri_bytes(sub))
+                            } else {
+                                0
                             }
-                        }
-                    }
-                    if chargeable && new_sum < old_sum {
-                        self.refund_bytes(old_sum - new_sum);
+                        };
+                        self.refund_bytes(refund);
                     }
                 }
             }

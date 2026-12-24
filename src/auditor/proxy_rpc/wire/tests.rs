@@ -1,4 +1,5 @@
 use super::*;
+use crate::protocol::fields::ListenFilters;
 
 fn req(method: &str) -> TrackedRequest {
     // Most wire tests exercise the post-write view — hand them an
@@ -12,6 +13,29 @@ fn req(method: &str) -> TrackedRequest {
 
 fn num(n: u64) -> RpcId {
     RpcId::from_u64(n)
+}
+
+fn register_listen(wire: &mut WireState, id: RpcId, uris: Vec<String>) {
+    let mut ext = ExtractedRequest {
+        notifications: Some(ListenFilters {
+            resource_subscriptions: Some(uris),
+            ..ListenFilters::default()
+        }),
+        ..ExtractedRequest::default()
+    };
+    let entry = TrackedRequest::take_extracted("subscriptions/listen", V26, true, false, &mut ext);
+    wire.register(C2S, id, entry).unwrap();
+}
+
+fn subscription_ack(id: &RpcId, uris: Vec<String>) -> ExtractedNotification {
+    ExtractedNotification {
+        subscription_id: Some(id.clone()),
+        ack_filters: Some(ListenFilters {
+            resource_subscriptions: Some(uris),
+            ..ListenFilters::default()
+        }),
+        ..ExtractedNotification::default()
+    }
 }
 
 fn cancel(wire: &mut WireState, direction: MessageDirection, id: RpcId) {
@@ -199,6 +223,93 @@ fn wire_byte_budget_denies_and_refunds() {
     let mut entry = req("ping");
     entry.client_capabilities = vec![fat.clone(); MAX_CAPABILITY_NAMES];
     wire.register(C2S, num(999), entry).unwrap();
+}
+
+/// Subscription URI vectors are charged for their element storage and
+/// allocation overhead, not merely for the UTF-8 bytes visible on the wire.
+/// This deliberately bypasses the parser's duplicate rejection: even if a
+/// future construction path breaks that invariant, repeated one-byte entries
+/// still carry their full retained-memory cost.
+#[test]
+fn duplicate_subscription_uris_charge_full_element_memory() {
+    let uris = vec!["u".to_string(); 64];
+    let content_bytes: usize = uris.iter().map(String::len).sum();
+    let elements = uris.len();
+
+    let mut full = WireState::new();
+    register_listen(&mut full, num(1), uris);
+    let mut empty = WireState::new();
+    register_listen(&mut empty, num(1), Vec::new());
+
+    let delta = full.wire_bytes - empty.wire_bytes;
+    let element_storage = elements * std::mem::size_of::<String>();
+    assert!(
+        delta > content_bytes + element_storage,
+        "ledger delta {delta} must exceed content bytes {content_bytes} plus element storage {element_storage}"
+    );
+}
+
+/// Every URI a valid ack can grant is already retained by the pending
+/// listen. Even when every other byte of the ledger is subsequently consumed,
+/// activation moves that allocation instead of depending on fresh capacity —
+/// the ack that just crossed can never leave the subscription stuck in
+/// `PendingAck`.
+#[test]
+fn ack_activation_reuses_request_memory_when_ledger_full() {
+    let mut wire = WireState::new();
+    register_listen(&mut wire, num(1), vec!["file:///a".to_string()]);
+    let remaining = MAX_WIRE_STATE_BYTES - wire.wire_bytes;
+    assert!(wire.charge_bytes(remaining));
+
+    wire.on_notification_forwarded(
+        S2C,
+        V26,
+        "notifications/subscriptions/acknowledged",
+        &subscription_ack(&num(1), vec!["file:///a".to_string()]),
+    );
+
+    let sub = wire
+        .requests
+        .get(&(C2S, num(1)))
+        .and_then(|e| e.subscription.as_ref())
+        .unwrap();
+    assert_eq!(sub.state, SubscriptionState::Active);
+    assert_eq!(sub.acked_uris, vec!["file:///a".to_string()]);
+    assert!(sub.requested.resource_subscriptions.is_none());
+    assert_eq!(wire.wire_bytes, MAX_WIRE_STATE_BYTES);
+}
+
+/// URIs the ack does not grant leave the moved request vector at
+/// activation, refunding their allocations. The vector backing store itself
+/// remains charged while the vector retains it.
+#[test]
+fn ack_activation_refunds_unselected_uri_memory() {
+    let mut wire = WireState::new();
+    register_listen(
+        &mut wire,
+        num(1),
+        vec!["file:///a".to_string(), "file:///b".to_string()],
+    );
+    let baseline = wire.wire_bytes;
+
+    wire.on_notification_forwarded(
+        S2C,
+        V26,
+        "notifications/subscriptions/acknowledged",
+        &subscription_ack(&num(1), vec!["file:///a".to_string()]),
+    );
+
+    let sub = wire
+        .requests
+        .get(&(C2S, num(1)))
+        .and_then(|e| e.subscription.as_ref())
+        .unwrap();
+    assert_eq!(sub.acked_uris, vec!["file:///a".to_string()]);
+    assert!(sub.requested.resource_subscriptions.is_none());
+    assert!(wire.wire_bytes < baseline);
+
+    wire.remove_request(&(C2S, num(1)), false);
+    assert_eq!(wire.wire_bytes, 0);
 }
 
 /// An elicitation id over the per-value cap is never tracked — its
