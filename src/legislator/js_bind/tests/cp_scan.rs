@@ -919,6 +919,46 @@ fn import_then_parameter_initializer_scan_is_budgeted() {
 }
 
 #[test]
+fn initializer_preparation_failure_is_unresolved_without_later_work() {
+    use super::super::child_process::js_scan_cp_usage_with_function;
+    use crate::legislator::source_bind::FunctionFlavor;
+    use std::rc::Rc;
+
+    const INITIALIZER: &str = "identity<string>(0)";
+    let nested = format!(
+        "const cp = require(\"child_process\"); const f = (cp, {{[{INITIALIZER}]: value}}) => {{}}"
+    );
+    let then_callback =
+        format!("import(\"child_process\").then((m, {{[{INITIALIZER}]: value}}) => {{}}");
+
+    fn assert_preparation_failure_is_unresolved(src: &str) {
+        let bindings = Rc::new(child_process_bindings(src));
+        let budget = 64 * 1024 * 1024u64;
+        let mut work_left = budget;
+        let ample =
+            js_scan_cp_usage_with_function(src, &bindings, FunctionFlavor::NORMAL, &mut work_left);
+        assert!(!ample.unresolved, "ample scan must complete: {src}");
+        let ample_consumed = budget - work_left;
+
+        // Masking the type arguments costs twice the initializer length and
+        // scanning the masked copy costs the length once more. Leaving one
+        // byte short of the masking cost therefore fails preparation after
+        // every earlier scan step, while the empty body and the end of input
+        // give the scanner no later work in which to notice exhaustion.
+        let mut work_left = ample_consumed - INITIALIZER.len() as u64 - 1;
+        let limited =
+            js_scan_cp_usage_with_function(src, &bindings, FunctionFlavor::NORMAL, &mut work_left);
+        assert!(
+            limited.unresolved,
+            "failed initializer preparation must fail closed even when the budget is exactly exhausted: {src}"
+        );
+    }
+
+    assert_preparation_failure_is_unresolved(&nested);
+    assert_preparation_failure_is_unresolved(&then_callback);
+}
+
+#[test]
 fn literal_member_forms_still_prove_exec_not_unresolved() {
     for src in [
         r#"child_process.exec("id");"#,

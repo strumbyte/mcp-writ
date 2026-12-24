@@ -237,9 +237,7 @@ pub(crate) fn js_scan_cp_usage_with_function(
                         let initializer_bindings = &scan_bindings.initializers[index];
                         let Some(expression) = initializer_expression(text, initializer, work_left)
                         else {
-                            if *work_left > 0 {
-                                out.unresolved = true;
-                            }
+                            out.unresolved = true;
                             continue;
                         };
                         match expression {
@@ -488,9 +486,7 @@ fn queue_nested_scope_work<'a>(
         let initializer = &scope.initializers[index];
         let initializer_bindings = &bindings.initializers[index];
         let Some(expression) = initializer_expression(text, initializer, work_left) else {
-            if *work_left > 0 {
-                unresolved = true;
-            }
+            unresolved = true;
             continue;
         };
         match expression {
