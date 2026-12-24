@@ -8,9 +8,10 @@ use super::super::lex::{
     JsScan, SlashScanContext, brace_block_span_with_function, find_matching, ident_continue_before,
     is_invoked, is_line_or_block_comment, next_index, preceded_by_dot, scan_js_expression_until,
     scan_js_expression_until_with_function, scan_js_initializer_until_with_function,
-    skip_angle_type_assertion, skip_closing_parens, skip_member_named, skip_opening_parens,
-    skip_quoted, skip_template_literal, skip_ws_and_comments, slice_at, spend_scan_work,
-    take_fn_adapter, take_ident, take_string, type_prefix_end,
+    skip_angle_type_assertion, skip_angle_type_assertion_at_expression_start, skip_closing_parens,
+    skip_member_named, skip_opening_parens, skip_quoted, skip_template_literal,
+    skip_ws_and_comments, slice_at, spend_scan_work, take_fn_adapter, take_ident, take_string,
+    type_prefix_end,
 };
 use super::{
     ChildProcessBindings, CpMember, CpRhs, ImportedName, absorb_cp_imports, child_process_bindings,
@@ -987,6 +988,504 @@ fn param_default_has_uninvoked_cp_reference(
     false
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LowOperatorKind {
+    Assignment,
+    ConditionalQuestion,
+    ConditionalColon,
+    Logical,
+}
+
+#[derive(Clone, Copy)]
+struct LowOperator {
+    kind: LowOperatorKind,
+    at: usize,
+    len: usize,
+}
+
+struct LowOperatorScan {
+    operators: Vec<LowOperator>,
+    first_assignment: Option<usize>,
+    ambiguous: bool,
+}
+
+impl LowOperatorScan {
+    fn ambiguous() -> Self {
+        Self {
+            operators: Vec::new(),
+            first_assignment: None,
+            ambiguous: true,
+        }
+    }
+}
+
+fn assignment_operator_len_at(source: &str, i: usize) -> Option<usize> {
+    let rest = slice_at(source, i);
+    const COMPOUND_OPERATORS: &[&str] = &[
+        ">>>=", "**=", "<<=", ">>=", "??=", "&&=", "||=", "+=", "-=", "*=", "/=", "%=", "&=", "|=",
+        "^=",
+    ];
+    for operator in COMPOUND_OPERATORS {
+        if rest.starts_with(operator) {
+            return Some(operator.len());
+        }
+    }
+    if !rest.starts_with('=') || rest.starts_with("==") || rest.starts_with("=>") {
+        return None;
+    }
+    if i.checked_sub(1)
+        .and_then(|index| source.as_bytes().get(index))
+        .is_some_and(|previous| b"=!<>+-*/%&|^?".contains(previous))
+    {
+        return None;
+    }
+    Some(1)
+}
+
+fn conditional_question_at(source: &str, i: usize) -> bool {
+    let bytes = source.as_bytes();
+    if bytes.get(i) != Some(&b'?') {
+        return false;
+    }
+    match bytes.get(i + 1) {
+        Some(b'?') => false,
+        Some(b'.') => bytes.get(i + 2).is_some_and(|byte| byte.is_ascii_digit()),
+        _ => true,
+    }
+}
+
+fn note_ascii_operator(slash_ctx: &mut SlashScanContext, source: &str, start: usize, len: usize) {
+    for index in start..start + len {
+        slash_ctx.note_byte(source.as_bytes()[index]);
+    }
+}
+
+fn scan_low_operators(
+    expression: &str,
+    start: usize,
+    end: usize,
+    function_flavor: FunctionFlavor,
+    work_left: &mut u64,
+) -> Option<LowOperatorScan> {
+    let bytes = expression.as_bytes();
+    let mut slash_ctx = SlashScanContext::expression_with_initial_function(function_flavor);
+    let mut operators = Vec::new();
+    let mut first_assignment = None;
+    let mut opaque = false;
+    let mut angle_ambiguous = false;
+    let mut i = start;
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut brace = 0i32;
+    while i < end {
+        if !bytes[i].is_ascii() {
+            let c = expression.get(i..)?.chars().next()?;
+            slash_ctx.note_char(c);
+            i += c.len_utf8();
+            continue;
+        }
+        let c = bytes[i];
+        if c.is_ascii_whitespace() || is_line_or_block_comment(expression, i) {
+            slash_ctx.note_trivia();
+            let next = skip_ws_and_comments(expression, i);
+            if next > end {
+                spend_scan_work(work_left, next - end);
+            }
+            i = next.min(end);
+            continue;
+        }
+        if c == b'/' {
+            let next = slash_ctx.skip_regex_or_slash(expression, i);
+            if next > end {
+                spend_scan_work(work_left, next - end);
+                return None;
+            }
+            i = next;
+            continue;
+        }
+        if matches!(c, b'"' | b'\'') {
+            slash_ctx.note_inert();
+            let next = skip_quoted(expression, i);
+            if next > end {
+                spend_scan_work(work_left, next - end);
+                return None;
+            }
+            i = next;
+            continue;
+        }
+        if c == b'`' {
+            slash_ctx.note_inert();
+            let next = skip_template_literal(expression, i);
+            if next > end {
+                spend_scan_work(work_left, next - end);
+                return None;
+            }
+            i = next;
+            continue;
+        }
+        let depth0 = paren == 0 && bracket == 0 && brace == 0;
+        if depth0 && c == b'<' {
+            if let Some(after_type) = skip_angle_type_assertion(expression, i) {
+                if !spend_scan_work(work_left, after_type - i) || after_type > end {
+                    return None;
+                }
+                slash_ctx.note_inert();
+                i = after_type;
+                continue;
+            }
+            angle_ambiguous = true;
+        }
+        if depth0
+            && matches!(c, b'a' | b's')
+            && !ident_continue_before(expression, i)
+            && !preceded_by_dot(expression, i)
+            && let Some((keyword, after_keyword)) = take_ident(expression, i)
+            && matches!(keyword.as_str(), "as" | "satisfies")
+        {
+            let type_start = skip_ws_and_comments(expression, after_keyword);
+            let Some(type_end) = type_prefix_end(expression, type_start, end) else {
+                spend_scan_work(work_left, end.saturating_sub(type_start));
+                return Some(LowOperatorScan::ambiguous());
+            };
+            if !spend_scan_work(work_left, type_end.saturating_sub(type_start)) {
+                return None;
+            }
+            let after_type = skip_ws_and_comments(expression, type_end);
+            if let Some((next, _)) = take_ident(expression, after_type)
+                && next == "extends"
+            {
+                return Some(LowOperatorScan::ambiguous());
+            }
+            slash_ctx.note_inert();
+            i = type_end;
+            continue;
+        }
+        if let Some(len) = assignment_operator_len_at(expression, i) {
+            if first_assignment.is_none() {
+                first_assignment = Some(i);
+            }
+            if depth0 {
+                operators.push(LowOperator {
+                    kind: LowOperatorKind::Assignment,
+                    at: i,
+                    len,
+                });
+            }
+            note_ascii_operator(&mut slash_ctx, expression, i, len);
+            i += len;
+            continue;
+        }
+        if depth0 {
+            if c == b',' {
+                opaque = true;
+            }
+            let token = match c {
+                b'?' if bytes.get(i + 1) == Some(&b'?') => Some((LowOperatorKind::Logical, 2)),
+                b'&' if bytes.get(i + 1) == Some(&b'&') => Some((LowOperatorKind::Logical, 2)),
+                b'|' if bytes.get(i + 1) == Some(&b'|') => Some((LowOperatorKind::Logical, 2)),
+                b'?' if conditional_question_at(expression, i) => {
+                    Some((LowOperatorKind::ConditionalQuestion, 1))
+                }
+                b':' => Some((LowOperatorKind::ConditionalColon, 1)),
+                _ => None,
+            };
+            if let Some((kind, len)) = token {
+                operators.push(LowOperator { kind, at: i, len });
+                note_ascii_operator(&mut slash_ctx, expression, i, len);
+                i += len;
+                continue;
+            }
+        }
+        match c {
+            b'(' => paren += 1,
+            b')' => {
+                if paren == 0 {
+                    return None;
+                }
+                paren -= 1;
+            }
+            b'[' => bracket += 1,
+            b']' => {
+                if bracket == 0 {
+                    return None;
+                }
+                bracket -= 1;
+            }
+            b'{' => brace += 1,
+            b'}' => {
+                if brace == 0 {
+                    return None;
+                }
+                brace -= 1;
+            }
+            _ => {}
+        }
+        slash_ctx.note_byte(c);
+        i += 1;
+    }
+    if paren != 0 || bracket != 0 || brace != 0 {
+        return None;
+    }
+    Some(LowOperatorScan {
+        ambiguous: opaque || (angle_ambiguous && !operators.is_empty()),
+        operators,
+        first_assignment,
+    })
+}
+
+fn trim_expression_range(source: &str, start: usize, mut end: usize) -> (usize, usize) {
+    let start = skip_ws_and_comments(source, start).min(end);
+    while end > start && source.as_bytes()[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    (start, end)
+}
+
+fn cp_preserving_postfix(source: &str, mut at: usize, end: usize, work_left: &mut u64) -> bool {
+    loop {
+        at = skip_ws_and_comments(source, at);
+        if at >= end {
+            return true;
+        }
+        if source.as_bytes().get(at) == Some(&b'!') && source.as_bytes().get(at + 1) != Some(&b'=')
+        {
+            at += 1;
+            continue;
+        }
+        if let Some((adapter, after_adapter)) = take_fn_adapter(source, at) {
+            if adapter != "bind" {
+                return false;
+            }
+            let open = skip_ws_and_comments(source, after_adapter);
+            let Some(after_call) = consume_balanced_call(source, open, work_left) else {
+                return false;
+            };
+            if after_call > end {
+                return false;
+            }
+            at = after_call;
+            continue;
+        }
+        if let Some((keyword, after_keyword)) = take_ident(source, at)
+            && matches!(keyword.as_str(), "as" | "satisfies")
+        {
+            let type_start = skip_ws_and_comments(source, after_keyword);
+            let Some(type_end) = type_prefix_end(source, type_start, end) else {
+                spend_scan_work(work_left, end.saturating_sub(type_start));
+                return false;
+            };
+            if !spend_scan_work(work_left, type_end.saturating_sub(at)) {
+                return false;
+            }
+            at = type_end;
+            continue;
+        }
+        return false;
+    }
+}
+
+fn transparent_paren_range(
+    source: &str,
+    start: usize,
+    end: usize,
+    work_left: &mut u64,
+) -> Option<(usize, usize)> {
+    if source.as_bytes().get(start) != Some(&b'(') {
+        return None;
+    }
+    let Some(close) = find_matching(source, start, '(', ')') else {
+        spend_scan_work(work_left, source.len().saturating_sub(start));
+        return None;
+    };
+    if !spend_scan_work(work_left, close + 1 - start) {
+        return None;
+    }
+    if close + 1 > end {
+        return None;
+    }
+    if close + 1 == end || cp_preserving_postfix(source, close + 1, end, work_left) {
+        return Some((start + 1, close));
+    }
+    None
+}
+
+fn opaque_default_can_supply_cp_reference(
+    expression: &str,
+    start: usize,
+    end: usize,
+    bindings: &ChildProcessBindings,
+    function_flavor: FunctionFlavor,
+    work_left: &mut u64,
+) -> bool {
+    let Some(fragment) = expression.get(start..end) else {
+        return true;
+    };
+    param_default_has_uninvoked_cp_reference(fragment, bindings, function_flavor, work_left)
+}
+
+fn cp_leaf_can_supply_cp_reference(
+    expression: &str,
+    start: usize,
+    end: usize,
+    bindings: &ChildProcessBindings,
+    work_left: &mut u64,
+) -> bool {
+    if !spend_scan_work(work_left, end.saturating_sub(start)) {
+        return true;
+    }
+    let Some(fragment) = expression.get(start..end) else {
+        return true;
+    };
+    let mut classify_start = skip_opening_parens(fragment, skip_ws_and_comments(fragment, 0));
+    while let Some(after_type) = skip_angle_type_assertion(fragment, classify_start) {
+        if !spend_scan_work(work_left, after_type.saturating_sub(classify_start)) {
+            return true;
+        }
+        classify_start = skip_opening_parens(fragment, after_type);
+    }
+    classify_complete_cp_rhs(
+        fragment,
+        classify_start,
+        &bindings.module_aliases,
+        &bindings.imported_fns,
+        &bindings.dynamic_fns,
+        work_left,
+    )
+    .is_some()
+}
+
+fn conditional_colon_index(operators: &[LowOperator], question_index: usize) -> Option<usize> {
+    let mut nested_questions = 0usize;
+    for (index, operator) in operators.iter().enumerate().skip(question_index + 1) {
+        match operator.kind {
+            LowOperatorKind::ConditionalQuestion => nested_questions += 1,
+            LowOperatorKind::ConditionalColon if nested_questions == 0 => return Some(index),
+            LowOperatorKind::ConditionalColon => nested_questions -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn param_default_can_supply_cp_reference(
+    expression: &str,
+    bindings: &ChildProcessBindings,
+    function_flavor: FunctionFlavor,
+    work_left: &mut u64,
+) -> bool {
+    let opaque = |start: usize, end: usize, work_left: &mut u64| {
+        opaque_default_can_supply_cp_reference(
+            expression,
+            start,
+            end,
+            bindings,
+            function_flavor,
+            work_left,
+        )
+    };
+    let mut pending = vec![(0, expression.len())];
+    while let Some((mut start, mut end)) = pending.pop() {
+        if !spend_scan_work(work_left, end.saturating_sub(start)) {
+            return true;
+        }
+        loop {
+            (start, end) = trim_expression_range(expression, start, end);
+            if start >= end {
+                break;
+            }
+            let mut stripped = false;
+            if let Some(after_type) =
+                skip_angle_type_assertion_at_expression_start(expression, start)
+            {
+                if !spend_scan_work(work_left, after_type - start) || after_type > end {
+                    return true;
+                }
+                start = skip_ws_and_comments(expression, after_type).min(end);
+                stripped = true;
+            }
+            if start < end
+                && let Some((inner_start, inner_end)) =
+                    transparent_paren_range(expression, start, end, work_left)
+            {
+                start = inner_start;
+                end = inner_end;
+                stripped = true;
+            }
+            if !stripped {
+                break;
+            }
+        }
+        if start >= end {
+            continue;
+        }
+        let Some(scan) = scan_low_operators(expression, start, end, function_flavor, work_left)
+        else {
+            if opaque(start, end, work_left) {
+                return true;
+            }
+            continue;
+        };
+        if scan.ambiguous {
+            if opaque(start, end, work_left) {
+                return true;
+            }
+            continue;
+        }
+        let operators = scan.operators.as_slice();
+        let question_operator = operators
+            .iter()
+            .enumerate()
+            .find(|(_, operator)| operator.kind == LowOperatorKind::ConditionalQuestion);
+        if let Some(assignment) = operators
+            .iter()
+            .find(|operator| operator.kind == LowOperatorKind::Assignment)
+            && question_operator.is_none_or(|(_, question)| assignment.at < question.at)
+        {
+            pending.push((assignment.at + assignment.len, end));
+            continue;
+        }
+        if let Some((question_index, question)) = question_operator {
+            if scan
+                .first_assignment
+                .is_some_and(|assignment| assignment < question.at)
+            {
+                if opaque(start, end, work_left) {
+                    return true;
+                }
+                continue;
+            }
+            let Some(colon_index) = conditional_colon_index(operators, question_index) else {
+                if opaque(start, end, work_left) {
+                    return true;
+                }
+                continue;
+            };
+            let colon = operators[colon_index];
+            pending.push((colon.at + colon.len, end));
+            pending.push((question.at + question.len, colon.at));
+            continue;
+        }
+        let mut has_logical = false;
+        let mut operand_start = start;
+        for logical in operators
+            .iter()
+            .filter(|operator| operator.kind == LowOperatorKind::Logical)
+        {
+            has_logical = true;
+            pending.push((operand_start, logical.at));
+            operand_start = logical.at + logical.len;
+        }
+        if has_logical {
+            pending.push((operand_start, end));
+            continue;
+        }
+        if cp_leaf_can_supply_cp_reference(expression, start, end, bindings, work_left) {
+            return true;
+        }
+    }
+    false
+}
+
 struct ParamDefaultScanBindings {
     after_defaults: Rc<ChildProcessBindings>,
     initializers: Vec<Rc<ChildProcessBindings>>,
@@ -1030,6 +1529,13 @@ fn scan_param_default_bindings(
             DefaultBinding::Simple(name) => {
                 if let Some(rhs) = rhs {
                     insert_default_binding(&mut current, rhs, name, work_left)?;
+                } else if param_default_can_supply_cp_reference(
+                    expression_text,
+                    &current,
+                    function_flavor,
+                    work_left,
+                ) {
+                    defaults_unresolved = true;
                 }
             }
             DefaultBinding::Unbindable => {

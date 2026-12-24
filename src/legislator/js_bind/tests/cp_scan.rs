@@ -336,15 +336,65 @@ fn nested_parameter_default_bindings_follow_source_order() {
 }
 
 #[test]
+fn import_then_rejected_cp_default_alias_is_unresolved() {
+    for src in [
+        r#"import("child_process").then((m, run = m.exec || Math.abs) => run("id"));"#,
+        r#"import("child_process").then((m, run = Math.abs || m.exec) => run("id"));"#,
+        r#"import("child_process").then((m, run = m.exec ?? Math.abs) => run("id"));"#,
+        r#"import("child_process").then((m, run = m.exec && Math.abs) => run("id"));"#,
+        r#"import("child_process").then((m, run = m.promises.exec || Math.abs) => run("id"));"#,
+        r#"import("child_process").then(({ exec }, run = exec || Math.abs) => run("id"));"#,
+        r#"import("child_process").then((m, run = (m.exec || Math.abs) as any) => run("id"));"#,
+        r#"import("child_process").then((m, run = (m.exec || Math.abs)!) => run("id"));"#,
+        r#"import("child_process").then((m, run = (m.exec || Math.abs).bind(null)) => run("id"));"#,
+        r#"import("child_process").then((m, run = <any>(m.exec || Math.abs)) => run("id"));"#,
+        r#"import("child_process").then((m, run = false ? m.exec : Math.abs) => run("id"));"#,
+        r#"import("child_process").then((m, run = false ? Math.abs : m.exec) => run("id"));"#,
+        r#"import("child_process").then((m, run = Math.abs || (false ? m.exec : Math.abs)) => run("id"));"#,
+        r#"import("child_process").then((m, run = x ??= m.exec) => run("id"));"#,
+        r#"import("child_process").then((m, run = (x = m.exec) ? x : Math.abs) => run("id"));"#,
+    ] {
+        let u = cp_usage(src);
+        assert!(!u.exec, "{src} must not prove exec");
+        assert!(
+            u.unresolved,
+            "{src} must be unresolved when the rejected default can supply a cp function"
+        );
+    }
+}
+
+#[test]
+fn import_then_non_cp_logical_operands_stay_clean() {
+    for src in [
+        r#"import("child_process").then((m, run = m.void || Math.abs) => run(-1));"#,
+        r#"import("child_process").then((m, run = Math.abs || m.void) => run(-1));"#,
+        r#"import("child_process").then((m, run = false ? m.void : Math.abs) => run(-1));"#,
+    ] {
+        let u = cp_usage(src);
+        assert!(!u.exec, "{src} must not prove exec");
+        assert!(!u.unresolved, "{src} must not be unresolved");
+    }
+}
+
+#[test]
 fn import_then_conditional_default_does_not_bind_exec() {
-    let src =
-        r#"import("child_process").then((m, run = m.exec ? Math.abs : Math.abs) => run(-1));"#;
-    let u = cp_usage(src);
-    assert!(
-        !u.exec,
-        "{src} must not bind a conditional value from its m.exec prefix"
-    );
-    assert!(!u.unresolved, "{src} must not be unresolved");
+    for src in [
+        r#"import("child_process").then((m, run = m.exec ? Math.abs : Math.abs) => run(-1));"#,
+        r#"import("child_process").then((m, run = (m.exec ? Math.abs : Math.abs)) => run(-1));"#,
+        r#"import("child_process").then((m, run = (m.exec ? Math.abs : Math.abs) as any) => run(-1));"#,
+        r#"import("child_process").then((m, run = (m.exec ? Math.abs : Math.abs)!) => run(-1));"#,
+        r#"import("child_process").then((m, run = (m.exec ? Math.abs : Math.abs).bind(null)) => run(-1));"#,
+        r#"import("child_process").then((m, run = Math.abs || (m.exec ? Math.abs : Math.abs)) => run(-1));"#,
+        r#"import("child_process").then((m, run = <any>(m.exec ? Math.abs : Math.abs)) => run(-1));"#,
+        r#"import("child_process").then((m, run = m.exec ? (x = Math.abs) : Math.abs) => run(-1));"#,
+    ] {
+        let u = cp_usage(src);
+        assert!(
+            !u.exec,
+            "{src} must not bind a conditional value from its m.exec prefix"
+        );
+        assert!(!u.unresolved, "{src} must not be unresolved");
+    }
 }
 
 #[test]

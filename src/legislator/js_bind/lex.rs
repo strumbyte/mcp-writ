@@ -1345,7 +1345,11 @@ fn scan_type_args_close(
     }
 }
 
-pub(super) fn skip_angle_type_assertion(source: &str, start: usize) -> Option<usize> {
+fn skip_angle_type_assertion_impl(
+    source: &str,
+    start: usize,
+    allow_parenthesized_operand: bool,
+) -> Option<usize> {
     if source.as_bytes().get(start) != Some(&b'<') {
         return None;
     }
@@ -1355,10 +1359,21 @@ pub(super) fn skip_angle_type_assertion(source: &str, start: usize) -> Option<us
         return None;
     }
     let after = skip_ws_and_comments(source, close + 1);
-    if source.as_bytes().get(after) == Some(&b'(') {
+    if !allow_parenthesized_operand && source.as_bytes().get(after) == Some(&b'(') {
         return None;
     }
     Some(after)
+}
+
+pub(super) fn skip_angle_type_assertion(source: &str, start: usize) -> Option<usize> {
+    skip_angle_type_assertion_impl(source, start, false)
+}
+
+pub(super) fn skip_angle_type_assertion_at_expression_start(
+    source: &str,
+    start: usize,
+) -> Option<usize> {
+    skip_angle_type_assertion_impl(source, start, true)
 }
 
 fn comma_proves_param_boundary(src: &str, start: usize) -> bool {
