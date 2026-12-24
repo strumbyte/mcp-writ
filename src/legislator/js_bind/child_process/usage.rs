@@ -180,7 +180,7 @@ pub(crate) fn js_scan_cp_usage_with_function(
             SlashScanContext::statement_with_initial_function(work.function_flavor)
         };
         let mut paren_stack: Vec<(usize, CpScan, usize)> = Vec::new();
-        while scan.i < text.len() && !(out.exec && out.unresolved) {
+        while scan.i < text.len() && (!(out.exec && out.unresolved) || !paren_stack.is_empty()) {
             if *work_left == 0 {
                 // A forward scan exhausted the budget mid-pass: the
                 // partial answers collected so far are unproven.
@@ -195,7 +195,7 @@ pub(crate) fn js_scan_cp_usage_with_function(
                 CpMember::Unresolved => out.unresolved = true,
                 CpMember::No => {}
             }
-            if out.exec && out.unresolved {
+            if out.exec && out.unresolved && paren_stack.is_empty() {
                 break;
             }
             match promisify_cp_invoked(text, scan.i, &bindings, work_left) {
@@ -408,7 +408,11 @@ fn bindings_without_shadowed(
     shadowed: &HashSet<String>,
     work_left: &mut u64,
 ) -> Option<Rc<ChildProcessBindings>> {
-    if shadowed.is_empty() {
+    if shadowed.is_empty()
+        || !shadowed
+            .iter()
+            .any(|name| binding_has_cp_name(bindings, name))
+    {
         return Some(Rc::clone(bindings));
     }
     if !spend_scan_work(work_left, cp_bindings_heap_bytes(bindings)) {
@@ -430,11 +434,15 @@ fn nested_param_scope_at(
     work_left: &mut u64,
 ) -> Option<NestedParamScope> {
     let cb = take_callback_param_and_body(source, start, work_left)?;
-    if !cb
+    let shadows_cp = cb
         .param_bound_names
         .iter()
-        .any(|name| binding_has_cp_name(bindings, name))
-    {
+        .any(|name| binding_has_cp_name(bindings, name));
+    let has_defaults = cb
+        .param_initializers
+        .iter()
+        .any(|initializer| matches!(&initializer.kind, ParamInitializerKind::Default(_)));
+    if !shadows_cp && !has_defaults {
         return None;
     }
     let ThenCallbackBody {
@@ -464,20 +472,21 @@ fn queue_nested_scope_work<'a>(
     work_start: usize,
     text: &str,
     scope: &NestedParamScope,
-    bindings: &Rc<ChildProcessBindings>,
+    bindings: &ParamDefaultScanBindings,
     work_left: &mut u64,
 ) -> bool {
     pending.push(ScanWork {
         source: work_source.clone(),
         start: work_start + scope.body_start,
         end: work_start + scope.body_end,
-        bindings: Rc::clone(bindings),
+        bindings: Rc::clone(&bindings.after_defaults),
         function_flavor: scope.function_flavor,
         expression_start: false,
     });
     let mut unresolved = false;
     for index in (0..scope.initializers.len()).rev() {
         let initializer = &scope.initializers[index];
+        let initializer_bindings = &bindings.initializers[index];
         let Some(expression) = initializer_expression(text, initializer, work_left) else {
             if *work_left > 0 {
                 unresolved = true;
@@ -489,7 +498,7 @@ fn queue_nested_scope_work<'a>(
                 source: work_source.clone(),
                 start: work_start + initializer.start,
                 end: work_start + initializer.end,
-                bindings: Rc::clone(bindings),
+                bindings: Rc::clone(initializer_bindings),
                 function_flavor: scope.function_flavor,
                 expression_start: true,
             }),
@@ -499,7 +508,7 @@ fn queue_nested_scope_work<'a>(
                     source: ScanSource::Owned(Rc::from(masked)),
                     start: 0,
                     end,
-                    bindings: Rc::clone(bindings),
+                    bindings: Rc::clone(initializer_bindings),
                     function_flavor: scope.function_flavor,
                     expression_start: true,
                 });
@@ -520,19 +529,28 @@ fn queue_nested_param_scope<'a>(
 ) -> (usize, bool) {
     let after = scope.after;
     let mut unresolved = scope.scan_unresolved;
-    if let Some(narrowed) = bindings_without_shadowed(bindings, &scope.param_names, work_left) {
-        unresolved |= queue_nested_scope_work(
-            pending,
-            work_source,
-            work_start,
-            text,
-            &scope,
-            &narrowed,
-            work_left,
-        );
-    } else {
-        unresolved = true;
-    }
+    let Some(narrowed) = bindings_without_shadowed(bindings, &scope.param_names, work_left) else {
+        return (after, true);
+    };
+    let Some(default_bindings) = scan_param_default_bindings(
+        text,
+        &scope.initializers,
+        narrowed,
+        scope.function_flavor,
+        work_left,
+    ) else {
+        return (after, true);
+    };
+    unresolved |= default_bindings.unresolved;
+    unresolved |= queue_nested_scope_work(
+        pending,
+        work_source,
+        work_start,
+        text,
+        &scope,
+        &default_bindings,
+        work_left,
+    );
     (after, unresolved)
 }
 
@@ -973,6 +991,70 @@ fn param_default_has_uninvoked_cp_reference(
     false
 }
 
+struct ParamDefaultScanBindings {
+    after_defaults: Rc<ChildProcessBindings>,
+    initializers: Vec<Rc<ChildProcessBindings>>,
+    unresolved: bool,
+}
+
+fn scan_param_default_bindings(
+    source: &str,
+    initializers: &[ParamInitializer],
+    base: Rc<ChildProcessBindings>,
+    function_flavor: FunctionFlavor,
+    work_left: &mut u64,
+) -> Option<ParamDefaultScanBindings> {
+    let mut current = base;
+    let mut initializer_bindings = Vec::with_capacity(initializers.len());
+    let mut defaults_unresolved = false;
+    for initializer in initializers {
+        initializer_bindings.push(Rc::clone(&current));
+        let ParamInitializerKind::Default(target) = &initializer.kind else {
+            continue;
+        };
+        let expression = initializer_expression(source, initializer, work_left)?;
+        let expression_text = expression.as_ref();
+        if !spend_scan_work(work_left, expression_text.len()) {
+            return None;
+        }
+        let mut classify_start =
+            skip_opening_parens(expression_text, skip_ws_and_comments(expression_text, 0));
+        while let Some(after_type) = skip_angle_type_assertion(expression_text, classify_start) {
+            classify_start = skip_opening_parens(expression_text, after_type);
+        }
+        let rhs = classify_complete_cp_rhs(
+            expression_text,
+            classify_start,
+            &current.module_aliases,
+            &current.imported_fns,
+            &current.dynamic_fns,
+            work_left,
+        );
+        match target {
+            DefaultBinding::Simple(name) => {
+                if let Some(rhs) = rhs {
+                    insert_default_binding(&mut current, rhs, name, work_left)?;
+                }
+            }
+            DefaultBinding::Unbindable => {
+                if param_default_has_uninvoked_cp_reference(
+                    expression_text,
+                    &current,
+                    function_flavor,
+                    work_left,
+                ) {
+                    defaults_unresolved = true;
+                }
+            }
+        }
+    }
+    Some(ParamDefaultScanBindings {
+        after_defaults: current,
+        initializers: initializer_bindings,
+        unresolved: defaults_unresolved,
+    })
+}
+
 /// Bindings for one `.then` callback: the incoming table plus the
 /// callback parameter and any cp-looking assignments in the callback
 /// prologue. The fork copies all three sets, so both the copy's heap
@@ -1011,54 +1093,23 @@ fn then_callback_bindings(
     let matches_parent = extra.module_aliases == bindings.module_aliases
         && extra.imported_fns == bindings.imported_fns
         && extra.dynamic_fns == bindings.dynamic_fns;
-    let mut current = if matches_parent {
+    let current = if matches_parent {
         Rc::clone(bindings)
     } else {
         Rc::new(extra)
     };
-    let mut initializer_bindings = Vec::with_capacity(cb.param_initializers.len());
-    let mut defaults_unresolved = false;
-    for initializer in &cb.param_initializers {
-        initializer_bindings.push(Rc::clone(&current));
-        let ParamInitializerKind::Default(target) = &initializer.kind else {
-            continue;
-        };
-        let expression = initializer_expression(body, initializer, work_left)?;
-        let expression_text = expression.as_ref();
-        if !spend_scan_work(work_left, expression_text.len()) {
-            return None;
-        }
-        let mut classify_start =
-            skip_opening_parens(expression_text, skip_ws_and_comments(expression_text, 0));
-        while let Some(after_type) = skip_angle_type_assertion(expression_text, classify_start) {
-            classify_start = skip_opening_parens(expression_text, after_type);
-        }
-        let rhs = classify_complete_cp_rhs(
-            expression_text,
-            classify_start,
-            &current.module_aliases,
-            &current.imported_fns,
-            &current.dynamic_fns,
-            work_left,
-        );
-        match target {
-            DefaultBinding::Simple(name) => {
-                if let Some(rhs) = rhs {
-                    insert_default_binding(&mut current, rhs, name, work_left)?;
-                }
-            }
-            DefaultBinding::Unbindable => {
-                if param_default_has_uninvoked_cp_reference(
-                    expression_text,
-                    &current,
-                    cb.function_flavor,
-                    work_left,
-                ) {
-                    defaults_unresolved = true;
-                }
-            }
-        }
-    }
+    let ParamDefaultScanBindings {
+        after_defaults,
+        initializers: initializer_bindings,
+        unresolved: defaults_unresolved,
+    } = scan_param_default_bindings(
+        body,
+        &cb.param_initializers,
+        current,
+        cb.function_flavor,
+        work_left,
+    )?;
+    let current = after_defaults;
     let prologue = body.get(cb.body_start..cb.body_end)?;
     if !spend_scan_work(work_left, prologue.len()) {
         return None;

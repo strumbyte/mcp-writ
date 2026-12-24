@@ -296,6 +296,46 @@ fn nested_parameter_shadowing_does_not_use_outer_default_alias() {
 }
 
 #[test]
+fn nested_parameter_default_bindings_follow_source_order() {
+    for src in [
+        r#"import("child_process").then((m, run = m.exec) => [Math.abs].map((run = m.exec, next = run("id")) => next));"#,
+        r#"import("child_process").then((m, run = m.exec) => [Math.abs].map((run = m.exec) => run("id")));"#,
+        r#"import("child_process").then((m, run = m.exec) => [Math.abs].map(({ run = m.exec, next = run("id") } = {}) => next));"#,
+        r#"import("child_process").then((m) => [Math.abs].map((run = m.exec, next = run("id")) => next));"#,
+        r#"import("child_process").then((m, run = m.exec) => [Math.abs].map(async (run = m.exec, next = run("id")) => next));"#,
+        r#"import("child_process").then((m, run = m.exec) => [Math.abs].map(function (run = m.exec, next = run("id")) { return next; }));"#,
+        r#"const f = (cp = require("child_process"), run = cp.exec) => run("id");"#,
+        r#"const f = function (cp = require("child_process"), run = cp.exec) { return run("id"); };"#,
+        r#"const f = (cp = require("child_process"), again = cp, next = again.exec("id")) => next;"#,
+        r#"const f = (cp = require("child_process"), run = cp.exec as any, next = run("id")) => next;"#,
+        r#"const f = (cp = require("child_process"), run = cp.exec.bind(null), next = run("id")) => next;"#,
+    ] {
+        let u = cp_usage(src);
+        assert!(u.exec, "{src} must prove exec");
+        assert!(!u.unresolved, "{src} must not be unresolved");
+    }
+
+    for src in [
+        r#"import("child_process").then((m, run = m.exec) => [Math.abs].map((next = run("id"), run = m.exec) => next));"#,
+        r#"import("child_process").then((m, run = m.exec) => [Math.abs].map((run = Math.abs, next = run(-1)) => next));"#,
+        r#"const cp = require("child_process"); const f = (cp = Math.abs) => cp.exec("id");"#,
+    ] {
+        let u = cp_usage(src);
+        assert!(!u.exec, "{src} must not prove exec");
+        assert!(!u.unresolved, "{src} must not be unresolved");
+    }
+
+    for src in [
+        r#"import("child_process").then((m, run = m.exec) => [Math.abs].map((run = m[name], next = run("id")) => next));"#,
+        r#"import("child_process").then((m) => [Math.abs].map(({ value } = m.exec) => 1));"#,
+    ] {
+        let u = cp_usage(src);
+        assert!(!u.exec, "{src} must not prove exec");
+        assert!(u.unresolved, "{src} must be unresolved");
+    }
+}
+
+#[test]
 fn import_then_conditional_default_does_not_bind_exec() {
     let src =
         r#"import("child_process").then((m, run = m.exec ? Math.abs : Math.abs) => run(-1));"#;
