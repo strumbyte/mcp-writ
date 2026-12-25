@@ -140,21 +140,60 @@ fn write_file_atomic_windows_impl(
         }
         write(&mut output.file)?;
         output.file.sync_data()?;
+        // Captured before the rename: the volume-local index number a
+        // rename never changes. Some filesystems (the 9p bridges the Unix
+        // implementation documents) cannot resolve a renamed object's
+        // *name* at all, so the proofs below bind object identity and a
+        // fresh leaf-relative open instead of the renamed handle's path.
+        let ours = file_index(&output.file).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "cannot prove the output object identity for '{}': {e}",
+                    path.display()
+                ),
+            )
+        })?;
         rename_file_replacing_at(&output.file, &parent_handle, &leaf)?;
         after_rename()?;
-        // Object proof first: the renamed file must be the leaf beneath the
-        // same pinned directory object that was validated. The literal-path
-        // proof after it remains defense in depth for the operator spelling.
-        if !opened_beneath_parent(&output.file, &parent_handle, &leaf)? {
+        // Object proof first: whatever the leaf now names inside the
+        // pinned directory object must *be* the object just written. The
+        // fresh open binds the pinned directory itself, so identity
+        // equality is the whole proof — a leaf swapped in after the
+        // rename, or a rename that missed the pinned parent, surfaces as
+        // a mismatch or a failed open without any path re-resolution.
+        let proof = open_leaf_at(&parent_handle, &leaf).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "renamed output '{}' is absent beneath its pinned parent: {e}",
+                    path.display()
+                ),
+            )
+        })?;
+        let theirs = file_index(&proof).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "cannot prove the destination leaf identity of '{}': {e}",
+                    path.display()
+                ),
+            )
+        })?;
+        if theirs != ours {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(
-                    "renamed output '{}' escaped its pinned parent directory",
+                    "renamed output '{}' was swapped at its destination leaf",
                     path.display()
                 ),
             ));
         }
-        if !super::winsec::opened_at_literal_path(&output.file, &absolute)? {
+        // The literal-path proof remains defense in depth for the operator
+        // spelling — run on the fresh handle, which was never the renamed
+        // object and whose name resolution therefore works even on
+        // filesystems that cannot name a renamed handle.
+        if !super::winsec::opened_at_literal_path(&proof, &absolute)? {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(
@@ -567,15 +606,124 @@ fn rename_file_replacing_at(file: &fs::File, dir: &fs::File, name: &OsStr) -> io
     Ok(())
 }
 
-/// True when the open file's current real path is exactly `leaf` beneath
-/// the pinned parent object's current real path.
-fn opened_beneath_parent(file: &fs::File, dir: &fs::File, leaf: &OsStr) -> io::Result<bool> {
-    let actual = super::handle::real_path_of(file)?;
-    let expected = super::handle::real_path_of(dir)?.join(leaf);
-    Ok(crate::pathutil::paths_equal(
-        &actual.to_string_lossy(),
-        &expected.to_string_lossy(),
-    ))
+/// The object's volume-local index number — the identity a rename never
+/// changes. Unlike a handle's *path*, this query still answers on
+/// filesystems whose name resolution breaks for renamed objects (the 9p
+/// bridges the Unix implementation documents), and it answers about the
+/// object itself rather than any namespace spelling of it.
+fn file_index(file: &fs::File) -> io::Result<i64> {
+    use std::os::windows::io::AsRawHandle;
+
+    use windows::Wdk::Storage::FileSystem::{
+        FILE_INTERNAL_INFORMATION, FileInternalInformation, NtQueryInformationFile,
+    };
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::IO::IO_STATUS_BLOCK;
+
+    let mut info = FILE_INTERNAL_INFORMATION::default();
+    let mut status_block = IO_STATUS_BLOCK::default();
+    // SAFETY: `file` is a live handle and both output structures outlive
+    // the synchronous call.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let status = unsafe {
+        NtQueryInformationFile(
+            HANDLE(file.as_raw_handle()),
+            &mut status_block,
+            (&mut info as *mut FILE_INTERNAL_INFORMATION).cast(),
+            size_of::<FILE_INTERNAL_INFORMATION>() as u32,
+            FileInternalInformation,
+        )
+    };
+    if !status.is_ok() {
+        return Err(nt_error(status));
+    }
+    // MS-FSCC 2.1.9 reserves two "MUST be ignored" values: 0 for file
+    // systems that do not support 64-bit file IDs (WebDAV redirectors,
+    // some SMB servers answer it for *every* file), and all-ones for
+    // files whose unique ID cannot be established (ReFS files whose real
+    // ID is 128-bit). Compared naively, either sentinel would make every
+    // pair of files look identical and vacuously satisfy the post-rename
+    // identity proof exactly where no proof exists. Treat both as "no
+    // identity available" so publication fails closed instead.
+    let index = info.IndexNumber;
+    if index == 0 || index == -1 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the filesystem did not provide a usable object identity",
+        ));
+    }
+    Ok(index)
+}
+
+/// Open `name` — which must already exist — relative to the live parent
+/// handle, for attributes only. The object bound by this open is whatever
+/// the leaf entry names *inside the pinned directory object*: comparing
+/// its identity against the written object proves what the leaf is
+/// without either side's path spelling ever being resolved again.
+fn open_leaf_at(dir: &fs::File, name: &OsStr) -> io::Result<fs::File> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+
+    use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use windows::Wdk::Storage::FileSystem::{
+        FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT,
+        NTCREATEFILE_CREATE_OPTIONS, NtCreateFile,
+    };
+    use windows::Win32::Foundation::{OBJ_CASE_INSENSITIVE, UNICODE_STRING};
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_NORMAL, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+        FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, SYNCHRONIZE,
+    };
+    use windows::Win32::System::IO::IO_STATUS_BLOCK;
+
+    let mut units: Vec<u16> = name.encode_wide().collect();
+    let byte_len = u16::try_from(units.len() * 2).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "relative file name is too long",
+        )
+    })?;
+    let object_name = UNICODE_STRING {
+        Length: byte_len,
+        MaximumLength: byte_len,
+        Buffer: windows::core::PWSTR(units.as_mut_ptr()),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: windows::Win32::Foundation::HANDLE(dir.as_raw_handle()),
+        ObjectName: &object_name,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        ..Default::default()
+    };
+    let mut opened = windows::Win32::Foundation::HANDLE::default();
+    let mut status_block = IO_STATUS_BLOCK::default();
+    // SAFETY: `attributes` names one leaf relative to the live directory
+    // handle; `units`, `object_name`, and `status_block` outlive the
+    // synchronous call. FILE_OPEN never creates. On success the returned
+    // handle is owned and transferred to `File` below.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let status = unsafe {
+        NtCreateFile(
+            &mut opened,
+            FILE_ACCESS_RIGHTS(FILE_READ_ATTRIBUTES.0 | SYNCHRONIZE.0),
+            &attributes,
+            &mut status_block,
+            None,
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_MODE(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0),
+            FILE_OPEN,
+            NTCREATEFILE_CREATE_OPTIONS(FILE_NON_DIRECTORY_FILE.0 | FILE_SYNCHRONOUS_IO_NONALERT.0),
+            None,
+            0,
+        )
+    };
+    if !status.is_ok() {
+        return Err(nt_error(status));
+    }
+    // SAFETY: NtCreateFile returned a live handle whose ownership transfers
+    // to this File; it is closed when the File drops.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    Ok(unsafe { fs::File::from_raw_handle(opened.0) })
 }
 
 /// Mark the object itself for deletion through its open handle. Cleanup

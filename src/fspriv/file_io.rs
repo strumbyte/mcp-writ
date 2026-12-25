@@ -23,11 +23,18 @@ use super::handle::{open_no_follow, real_path_of};
 /// directories (no junction/mount substitution) whose DACLs deny replace
 /// rights to broad principals. Temporary creation is relative to that
 /// retained parent handle, the rename and failure cleanup act on the open
-/// file object rather than re-resolving pathnames, and the renamed handle's
-/// real path must still equal the literal spelling. A junction swapped into
-/// the chain after validation therefore cannot redirect creation,
-/// replacement, or deletion; the literal-path proof remains defense in
-/// depth and fails closed if the operator-visible path moved.
+/// file object rather than re-resolving pathnames, and the published
+/// object must prove — through a fresh leaf-relative open inside the
+/// pinned directory — that it is the same object that was written, with
+/// the proof handle's real path still equal to the literal spelling. A
+/// junction swapped into the chain after validation therefore cannot
+/// redirect creation, replacement, or deletion; the literal-path proof
+/// remains defense in depth and fails closed if the operator-visible
+/// path moved. The identity-based proof never queries the renamed
+/// object's *name*, so publication also completes on filesystems whose
+/// renamed-handle name resolution is broken (the 9p bridges the Unix
+/// implementation documents) — provided they still answer file-index
+/// queries.
 ///
 /// Unix pins the destination *directory* to an open handle and
 /// performs the temp create, rename, and cleanup through `openat` /
