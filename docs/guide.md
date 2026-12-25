@@ -1489,13 +1489,19 @@ the legacy downgrade is only `MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1`.
 **Limits and failure contract:** the gate never caches (each query
 re-resolves upstream — there is no cache to bound or poison), upstream
 exchanges are bounded by a fixed 5-second budget (timeout/unreachable →
-`SERVFAIL`), in-flight queries are capped at 256 (saturation → `REFUSED`),
-TCP connections at 64 with a 60-second idle timeout, and the dynamic allow
-list at 16384 live grants (capacity refusal is recorded, never silently
-dropped). With `logging.fail_closed`, a dead audit sink turns *allowed*
-queries into `SERVFAIL` — resolution never proceeds unaudited — while
-denied names still refuse (a refusal needs no upstream). A clean stop is
-SIGINT/SIGTERM (exit 130 on SIGINT, 143 on SIGTERM).
+`SERVFAIL`), and upstream answers decode under cumulative budgets of 256
+records, 16 KiB of expanded plus canonicalized name bytes, 256
+destination observations, and 8 exact duplicate destination facts
+(overflow → `SERVFAIL`). In-flight queries are capped at 256, or lower
+when the worst-case decoded-state memory budget is tighter (saturation →
+`REFUSED`); TCP connections are capped at 64 with a 60-second idle
+timeout, and the dynamic allow list is capped at 16384 live grants plus
+16 MiB of retained grant qualifier storage (capacity refusal is
+recorded, never silently dropped). With `logging.fail_closed`, a dead
+audit sink turns *allowed* queries into `SERVFAIL` — resolution never
+proceeds unaudited — while denied names still refuse (a refusal needs no
+upstream). A clean stop is SIGINT/SIGTERM (exit 130 on SIGINT, 143 on
+SIGTERM).
 
 **Scope — read this before relying on it:** the gate only sees traffic
 that resolves through it. A workload that talks DoH (port 853/443 to a

@@ -50,6 +50,11 @@ struct GrantEntry {
 }
 
 struct Inner {
+    /// Logical bytes retained in grant qualifier vectors across the
+    /// live and staged tables. Every stored copy is charged, including
+    /// duplicate keys held by different staging tokens: count capacity
+    /// merges those reservations, but their heap storage does not merge.
+    qual_bytes: usize,
     /// Live grants indexed by address then name — the IP-layer lookup
     /// walks only the judged endpoint's own names instead of the
     /// whole table. The (address, name) pair stays the grant key and
@@ -104,6 +109,63 @@ const DEADLINE_REBUILD_FLOOR: usize = 256;
 /// of its population — the bucket stays, but not an allocation still
 /// sized for names already gone.
 const BUCKET_SHRINK_FACTOR: usize = 4;
+
+/// Fixed bytes charged for each retained qualifier vector in addition
+/// to its elements: allocation bookkeeping and fragmentation, charged
+/// per copy because staged duplicate keys do not share their vector.
+const GRANT_QUAL_SET_OVERHEAD_BYTES: usize = 32;
+/// Total qualifier-vector storage the live and staged tables may
+/// retain. This is deliberately separate from the query-handling
+/// memory partition: grants outlive the query that minted them, while
+/// duplicate staged reservations can multiply copies without consuming
+/// another unique-key slot.
+const MAX_RETAINED_GRANT_QUAL_BYTES: usize = 16 * 1024 * 1024;
+
+/// Bytes charged for one retained qualifier vector, or `None` when the
+/// length itself cannot be accounted without overflow.
+fn retained_qual_bytes(len: usize) -> Option<usize> {
+    if len == 0 {
+        return Some(0);
+    }
+    len.checked_mul(std::mem::size_of::<crate::policy::GrantQual>())?
+        .checked_add(GRANT_QUAL_SET_OVERHEAD_BYTES)
+}
+
+/// Move `total` from `old_len` bytes of qualifier storage to `new_len`,
+/// refusing the mutation when the shared pool would overflow. Counting
+/// is logical rather than allocator-exact, but deliberately includes a
+/// fixed per-vector charge so many small copies cannot hide inside
+/// allocator overhead.
+fn charge_qual_bytes(total: &mut usize, old_len: usize, new_len: usize) -> bool {
+    if new_len == 0 {
+        return false;
+    }
+    let (Some(old_bytes), Some(new_bytes)) =
+        (retained_qual_bytes(old_len), retained_qual_bytes(new_len))
+    else {
+        return false;
+    };
+    let Some(next) = total
+        .checked_sub(old_bytes)
+        .and_then(|n| n.checked_add(new_bytes))
+    else {
+        return false;
+    };
+    if next > MAX_RETAINED_GRANT_QUAL_BYTES {
+        return false;
+    }
+    *total = next;
+    true
+}
+
+/// Release the qualifier charge for one dropped grant. Saturating
+/// subtraction keeps the unwind-safe staged-drop path total even if it
+/// is recovering a poisoned table whose accounting invariant was broken
+/// by the panic it is cleaning up after.
+fn uncharge_qual_bytes(total: &mut usize, len: usize) {
+    let bytes = retained_qual_bytes(len).unwrap_or(usize::MAX);
+    *total = total.saturating_sub(bytes);
+}
 
 /// The deadline queue's element: a grant's expiry, the generation it
 /// was pushed under, and the key it reaps. `Reverse` orders the heap
@@ -192,11 +254,13 @@ fn reap_expired(inner: &mut Inner, now: Instant) {
         if stale {
             continue;
         }
-        remove_from_bucket(inner, addr, &name);
-        inner.note_live_removed(&GrantKey {
-            addr,
-            name: name.into_string(),
-        });
+        if let Some(entry) = remove_from_bucket(inner, addr, &name) {
+            uncharge_qual_bytes(&mut inner.qual_bytes, entry.quals.len());
+            inner.note_live_removed(&GrantKey {
+                addr,
+                name: name.into_string(),
+            });
+        }
     }
     compact_deadlines(inner);
 }
@@ -233,32 +297,29 @@ fn compact_deadlines(inner: &mut Inner) {
     );
 }
 
-/// Remove `name` from `addr`'s bucket — `true` when a grant left.
+/// Remove `name` from `addr`'s bucket, returning the grant that left.
 /// The empty bucket drops out of `by_addr` entirely; a kept one
 /// shrinks once its capacity outgrows `BUCKET_SHRINK_FACTOR`, the
 /// same policy on both removal paths so a concentrated address's
 /// map cannot retain an allocation sized for names already gone.
-fn remove_from_bucket(inner: &mut Inner, addr: IpAddr, name: &str) -> bool {
-    let Some(m) = inner.by_addr.get_mut(&addr) else {
-        return false;
-    };
-    if m.remove(name).is_none() {
-        return false;
-    }
+fn remove_from_bucket(inner: &mut Inner, addr: IpAddr, name: &str) -> Option<GrantEntry> {
+    let m = inner.by_addr.get_mut(&addr)?;
+    let removed = m.remove(name)?;
     if m.is_empty() {
         inner.by_addr.remove(&addr);
     } else if m.capacity() > m.len().saturating_mul(BUCKET_SHRINK_FACTOR) {
         m.shrink_to_fit();
     }
-    true
+    Some(removed)
 }
 
 /// Release the token's whole staged bucket — the drop half shared by
 /// `drop_staged` and its unwind-safe variant.
 fn drop_staged_bucket(inner: &mut Inner, staging: &GrantStaging) {
     if let Some(entries) = inner.staged.remove(&staging.0) {
-        for key in entries.into_keys() {
+        for (key, entry) in entries {
             inner.release_staged_hold(&key);
+            uncharge_qual_bytes(&mut inner.qual_bytes, entry.quals.len());
         }
     }
 }
@@ -353,6 +414,9 @@ fn register_at_of(
         // it, a shorter one is the resolver's newer truth and
         // wins too. The bumped generation strands the old
         // deadline in the heap as a skip-on-pop stale entry.
+        if !charge_qual_bytes(&mut inner.qual_bytes, e.quals.len(), quals.len()) {
+            return false;
+        }
         e.expires = expires;
         e.quals = quals.to_vec();
         e.generation = push_deadline(
@@ -367,6 +431,9 @@ fn register_at_of(
         return true;
     }
     if inner.live_total >= max_grants {
+        return false;
+    }
+    if !charge_qual_bytes(&mut inner.qual_bytes, 0, quals.len()) {
         return false;
     }
     let generation = push_deadline(
@@ -419,6 +486,9 @@ fn register_staged_at_of(
         .get_mut(&staging.0)
         .and_then(|entries| entries.get_mut(&key))
     {
+        if !charge_qual_bytes(&mut inner.qual_bytes, e.quals.len(), quals.len()) {
+            return false;
+        }
         e.expires = expires;
         e.quals = quals.to_vec();
         return true;
@@ -431,16 +501,21 @@ fn register_staged_at_of(
     // further headroom and must not be refused by a full table.
     // `staged_new` tracks that unique-set count incrementally —
     // the per-call staged-set rebuild it replaced.
+    let already_staged = inner.staged_counts.contains_key(&key);
+    let live = inner.live_has(&key);
+    if !already_staged && !live && inner.live_total + inner.staged_new >= max_grants {
+        return false;
+    }
+    if !charge_qual_bytes(&mut inner.qual_bytes, 0, quals.len()) {
+        return false;
+    }
     if let Some(c) = inner.staged_counts.get_mut(&key) {
         *c += 1;
-    } else if !inner.live_has(&key) {
-        if inner.live_total + inner.staged_new >= max_grants {
-            return false;
-        }
-        inner.staged_new += 1;
-        inner.staged_counts.insert(key.clone(), 1);
     } else {
-        // First staged hold of a live key — tracked so reaping or
+        if !live {
+            inner.staged_new += 1;
+        }
+        // First staged hold of this key — tracked so reaping or
         // revoking the live grant restores the reservation.
         inner.staged_counts.insert(key.clone(), 1);
     }
@@ -482,6 +557,7 @@ impl DynamicAllowList {
     pub fn new(max_grants: usize) -> Self {
         Self {
             inner: Mutex::new(Inner {
+                qual_bytes: 0,
                 by_addr: HashMap::new(),
                 live_total: 0,
                 staged: HashMap::new(),
@@ -499,10 +575,11 @@ impl DynamicAllowList {
 
     /// Register or refresh a `name → addr` grant for `ttl`, minted
     /// under `quals` — the covering allow rules' proto/port scope.
-    /// Returns `false` when the table is full of live grants, `ttl`
-    /// is zero, or `quals` is empty — a zero-TTL grant expires before
-    /// it can be used and a qualifier-less grant authorizes nothing,
-    /// so neither is recorded (and the response is still relayed).
+    /// Returns `false` when the table is full of live grants, the
+    /// retained qualifier byte pool is full, `ttl` is zero, or `quals`
+    /// is empty — a zero-TTL grant expires before it can be used and a
+    /// qualifier-less grant authorizes nothing, so neither is recorded
+    /// (and the response is still relayed).
     ///
     /// Capacity counts live grants only; a direct registration never
     /// consults the staged set. Callers must not mix the two modes on
@@ -578,14 +655,16 @@ impl DynamicAllowList {
     /// drop; nothing reaps staged entries, so a cancelled query still
     /// settles its token (the gate's `StagingGuard`). Capacity counts
     /// *unique* keys only, so reservations another token already holds
-    /// never widen the staged footprint.
+    /// never consume another key slot; their independent qualifier
+    /// copies are instead bounded by the retained qualifier byte pool.
     pub fn begin_staging(&self) -> GrantStaging {
         GrantStaging(self.next_staging.fetch_add(1, Ordering::Relaxed))
     }
 
     /// [`Self::register`] semantics for a not-yet-live grant under
-    /// `staging` — same refusals (zero TTL, empty quals, capacity), but
-    /// the grant lands in the staged set instead of the live table.
+    /// `staging` — same refusals (zero TTL, empty quals, key or
+    /// qualifier-byte capacity), but the grant lands in the staged set
+    /// instead of the live table.
     pub fn register_staged(
         &self,
         staging: GrantStaging,
@@ -683,13 +762,16 @@ impl DynamicAllowList {
                     key.addr,
                     &key.name,
                 );
-                if inner
+                if let Some(replaced) = inner
                     .by_addr
                     .entry(key.addr)
                     .or_default()
                     .insert(key.name.clone(), entry)
-                    .is_none()
                 {
+                    // The staged copy's charge becomes the live copy's
+                    // charge; only the overwritten grant leaves the pool.
+                    uncharge_qual_bytes(&mut inner.qual_bytes, replaced.quals.len());
+                } else {
                     // A staged key staying held by other tokens stops
                     // counting as a new-key reservation once it lands
                     // live — `note_live_inserted` folds that in.
@@ -745,8 +827,8 @@ impl DynamicAllowList {
         let mut inner = self.inner.lock().unwrap();
         #[cfg(feature = "measure")]
         let _lock_hold = crate::measure::Timer::new(&crate::measure::DNS_LOCK_NS);
-        let removed = remove_from_bucket(&mut inner, addr, name);
-        if removed {
+        if let Some(removed) = remove_from_bucket(&mut inner, addr, name) {
+            uncharge_qual_bytes(&mut inner.qual_bytes, removed.quals.len());
             inner.note_live_removed(&GrantKey {
                 addr,
                 name: name.to_string(),

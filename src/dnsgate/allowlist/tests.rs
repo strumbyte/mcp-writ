@@ -367,6 +367,124 @@ fn staged_distinct_key_at_capacity_refused() {
     al.drop_staged(s1);
 }
 
+/// Shared-key reservations merge for count capacity, but not for
+/// qualifier storage: each token's independent retained copy stays
+/// charged until that copy commits or drops.
+#[test]
+fn staged_duplicate_keys_charge_each_retained_qualifier_copy() {
+    use crate::policy::{EgressProto, GrantQual};
+    let quals = [
+        TCP_ANY,
+        GrantQual {
+            proto: EgressProto::Udp,
+            port: Some(53),
+        },
+    ];
+    let per_copy = retained_qual_bytes(quals.len()).unwrap();
+    let al = DynamicAllowList::new(1);
+    let a = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 80));
+    let s1 = al.begin_staging();
+    let s2 = al.begin_staging();
+    assert!(al.register_staged(s1, "dupq.example", a, &quals, Duration::from_secs(60)));
+    assert!(al.register_staged(s2, "dupq.example", a, &quals, Duration::from_secs(90)));
+    assert_eq!(al.inner.lock().unwrap().qual_bytes, per_copy * 2);
+
+    // Committing one copy moves its existing charge from staged to
+    // live; the other token's independent copy remains charged.
+    al.commit_staged(s1);
+    assert_eq!(al.inner.lock().unwrap().qual_bytes, per_copy * 2);
+    al.drop_staged(s2);
+    assert_eq!(al.inner.lock().unwrap().qual_bytes, per_copy);
+    al.revoke("dupq.example", a);
+    assert_eq!(al.inner.lock().unwrap().qual_bytes, 0);
+}
+
+/// Refresh paths replace one qualifier allocation with another rather
+/// than accumulating the old copy's charge.
+#[test]
+fn qualifier_byte_charge_follows_refreshes() {
+    use crate::policy::{EgressProto, GrantQual};
+    let one = [TCP_ANY];
+    let two = [
+        TCP_ANY,
+        GrantQual {
+            proto: EgressProto::Udp,
+            port: Some(53),
+        },
+    ];
+    let one_bytes = retained_qual_bytes(one.len()).unwrap();
+    let two_bytes = retained_qual_bytes(two.len()).unwrap();
+    let al = DynamicAllowList::new(4);
+    let a = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 81));
+
+    assert!(al.register("refreshq.example", a, &one, Duration::from_secs(60)));
+    assert_eq!(al.inner.lock().unwrap().qual_bytes, one_bytes);
+    assert!(al.register("refreshq.example", a, &two, Duration::from_secs(60)));
+    assert_eq!(al.inner.lock().unwrap().qual_bytes, two_bytes);
+
+    let s = al.begin_staging();
+    assert!(al.register_staged(s, "refreshq.example", a, &two, Duration::from_secs(90)));
+    assert_eq!(al.inner.lock().unwrap().qual_bytes, two_bytes * 2);
+    assert!(al.register_staged(s, "refreshq.example", a, &one, Duration::from_secs(90)));
+    assert_eq!(al.inner.lock().unwrap().qual_bytes, two_bytes + one_bytes);
+    al.commit_staged(s);
+    assert_eq!(al.inner.lock().unwrap().qual_bytes, one_bytes);
+    al.revoke("refreshq.example", a);
+    assert_eq!(al.inner.lock().unwrap().qual_bytes, 0);
+}
+
+/// Lazy expiry releases qualifier storage before the replacement
+/// registration charges its own copy.
+#[test]
+fn qualifier_byte_charge_is_released_by_lazy_reap() {
+    let one = [TCP_ANY];
+    let one_bytes = retained_qual_bytes(one.len()).unwrap();
+    let al = DynamicAllowList::new(2);
+    let a = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 82));
+    let b = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 83));
+    let now = Instant::now();
+    assert!(al.register_at_clock("oldq.example", a, &one, now + Duration::from_secs(5), now));
+    assert_eq!(al.inner.lock().unwrap().qual_bytes, one_bytes);
+    assert!(al.register_at_clock(
+        "newq.example",
+        b,
+        &one,
+        now + Duration::from_secs(60),
+        now + Duration::from_secs(10)
+    ));
+    assert_eq!(al.inner.lock().unwrap().qual_bytes, one_bytes);
+}
+
+/// The byte pool is a hard capacity boundary even when every staged
+/// copy shares one key reservation: overflowing it refuses the grant
+/// rather than retaining an unaccounted policy copy.
+#[test]
+fn qualifier_byte_pool_refuses_overflow() {
+    use crate::policy::{EgressProto, GrantQual};
+    let quals: Vec<GrantQual> = (1..=16_384)
+        .map(|port| GrantQual {
+            proto: EgressProto::Tcp,
+            port: Some(port),
+        })
+        .collect();
+    let per_copy = retained_qual_bytes(quals.len()).unwrap();
+    let expected_copies = MAX_RETAINED_GRANT_QUAL_BYTES / per_copy;
+    let al = DynamicAllowList::new(1);
+    let a = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 84));
+
+    for _ in 0..expected_copies {
+        let s = al.begin_staging();
+        assert!(al.register_staged(s, "fullq.example", a, &quals, Duration::from_secs(60)));
+    }
+    assert_eq!(
+        al.inner.lock().unwrap().qual_bytes,
+        expected_copies * per_copy
+    );
+    let s = al.begin_staging();
+    assert!(!al.register_staged(s, "fullq.example", a, &quals, Duration::from_secs(60)));
+    assert_eq!(al.live_len(), 0);
+}
+
 /// Uncommitted reservations stay invisible to the exported
 /// snapshot too — `export_to` serializes the same live-only view
 /// `snapshot_json` produces.
@@ -915,6 +1033,16 @@ fn assert_bookkeeping(al: &DynamicAllowList, rf: &RefList) {
     // the reference computes outright.
     let new_keys = holds.keys().filter(|k| !inner.live_has(k)).count();
     assert_eq!(inner.staged_new, new_keys);
+    // Qualifier storage accounting counts every retained copy exactly
+    // once: live entries plus every per-token staged entry.
+    let charged: usize = inner
+        .by_addr
+        .values()
+        .flat_map(|names| names.values())
+        .chain(inner.staged.values().flat_map(|entries| entries.values()))
+        .map(|e| retained_qual_bytes(e.quals.len()).unwrap())
+        .sum();
+    assert_eq!(inner.qual_bytes, charged);
     // Every live entry's current generation sits in the heap —
     // reaping relies on that pairing.
     for (addr, names) in &inner.by_addr {

@@ -289,6 +289,11 @@ fn relative_path_selected_image_deny_refuses_before_process_creation() {
 
 #[test]
 fn supplied_program_launch_denies_the_command_alias() {
+    if crate::testutil::run_in_isolated_test_process(
+        "warden::windows_sandbox::tests::intents::supplied_program_launch_denies_the_command_alias",
+    ) {
+        return;
+    }
     if !require_appcontainer() {
         return;
     }

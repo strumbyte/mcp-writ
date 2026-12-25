@@ -53,10 +53,49 @@ use super::wire;
 /// socket and fails `parse_query` (FORMERR), which is the honest answer
 /// to a packet we could not fully read.
 const MAX_UDP_DATAGRAM: usize = 4096;
+/// Memory partition reserved for simultaneous query handling. This is
+/// a fixed worst-case contract, not a measurement of ordinary use: the
+/// semaphore below must keep peak attacker-shaped wire, decode, and
+/// retained policy state inside it even when every query is hostile.
+/// Retained grant qualifier vectors live outside this partition under
+/// the allow list's own byte budget, because they can outlive the query
+/// and duplicate staged keys can hold independent copies.
+const INFLIGHT_MEMORY_BUDGET_BYTES: usize = 128 * 1024 * 1024;
+/// Fixed per-query runtime overhead not represented in wire bytes or
+/// parser state: task frames, socket/audit/policy temporaries, and
+/// allocator fragmentation. This is a conservative partition, not a
+/// measurement of ordinary use.
+const INFLIGHT_TASK_OVERHEAD_BYTES: usize = 16 * 1024;
+/// Conservative per-query worst case. The five response-sized wire
+/// terms cover the client message, canonical forwarded query, UDP
+/// receive scratch, retained upstream response, and transient decoded
+/// RDATA copies. Name expansion is multiplied for label/String/`Arc`
+/// and allocator overhead; record and observation terms cover the
+/// vectors and hash sets that retain deduplicated parse state.
+const MAX_INFLIGHT_QUERY_BYTES: usize = upstream::MAX_RESPONSE * 5
+    + wire::MAX_EXPANDED_NAME_BYTES * 4
+    + wire::MAX_RESPONSE_RECORDS * 256
+    + wire::MAX_RESPONSE_OBSERVATIONS * 128
+    + INFLIGHT_TASK_OVERHEAD_BYTES;
+/// Concurrency the memory budget itself permits for worst-case queries.
+const MEMORY_INFLIGHT_LIMIT: usize = INFLIGHT_MEMORY_BUDGET_BYTES / MAX_INFLIGHT_QUERY_BYTES;
+/// Service-level concurrency ceiling. The operative limit is the lower
+/// of this throughput cap and the memory-derived worst-case capacity,
+/// so future parser budget changes automatically tighten admission.
+const SERVICE_INFLIGHT_LIMIT: usize = 256;
 /// Upper bound on in-flight queries (UDP datagrams and per-connection
 /// TCP messages share it). Saturation refuses new work with REFUSED —
 /// a capacity refusal, not a policy verdict.
-const MAX_INFLIGHT_QUERIES: usize = 256;
+const MAX_INFLIGHT_QUERIES: usize = if MEMORY_INFLIGHT_LIMIT < SERVICE_INFLIGHT_LIMIT {
+    MEMORY_INFLIGHT_LIMIT
+} else {
+    SERVICE_INFLIGHT_LIMIT
+};
+const _: () = {
+    assert!(MAX_INFLIGHT_QUERIES > 0);
+    assert!(MAX_INFLIGHT_QUERIES <= MEMORY_INFLIGHT_LIMIT);
+    assert!(MAX_INFLIGHT_QUERIES * MAX_INFLIGHT_QUERY_BYTES <= INFLIGHT_MEMORY_BUDGET_BYTES);
+};
 /// Upper bound on simultaneous TCP client connections.
 const MAX_TCP_CONNECTIONS: usize = 64;
 /// Idle timeout on a client TCP connection — keeps a parked connection
@@ -952,20 +991,25 @@ async fn process_query(
             let socket_ep = crate::policy::host::socket_endpoint(*addr);
             let dial_ep =
                 crate::policy::host::dialed_endpoint_with_prefixes(*addr, &core.nat64_prefixes);
-            let quals;
+            let quals: std::borrow::Cow<'_, [crate::policy::GrantQual]>;
             if crate::policy::host::endpoint_is_protected_with_prefixes(
                 &dial_ep,
                 &core.nat64_prefixes,
             ) {
                 match addr_opt_in_quals(&core.outbound, &dial_ep) {
-                    Some(q) => quals = q,
+                    Some(q) => quals = std::borrow::Cow::Owned(q),
                     None => {
                         protected_refused += 1;
                         continue;
                     }
                 }
             } else {
-                quals = eval.quals.clone();
+                // Every address minted from the same name shares one
+                // policy evaluation. Only the allow list's retained
+                // grant copies are charged; repeating the vector here
+                // would add query-local amplification with no authority
+                // benefit.
+                quals = std::borrow::Cow::Borrowed(&eval.quals);
             }
             // A configured site-specific translation spelling has one
             // judged endpoint across every consumer: the embedded v4.
@@ -984,16 +1028,17 @@ async fn process_query(
             } else {
                 &[socket_ep, dial_ep]
             };
-            let mut seen = std::collections::HashSet::new();
-            for ep in candidates {
-                if !seen.insert(*ep) {
+            for (index, ep) in candidates.iter().enumerate() {
+                // Two candidates at most — avoid allocating a dedup set
+                // inside this attacker-shaped per-address loop.
+                if candidates[..index].contains(ep) {
                     continue;
                 }
                 if core.allowlist.register_staged(
                     staging,
                     &eval.canonical,
                     *ep,
-                    &quals,
+                    quals.as_ref(),
                     Duration::from_secs(u64::from(grant_ttl)),
                 ) {
                     registered += 1;
@@ -1226,6 +1271,50 @@ mod tests {
         out
     }
 
+    /// Compressed repeated-CNAME attack response for `req`: after the
+    /// first long target, every additional record is only fourteen wire
+    /// bytes but expands both its owner and target again when decoded.
+    fn compressed_duplicate_response(req: &[u8], duplicates: usize) -> Vec<u8> {
+        let qend = question_end(req);
+        let target = format!(
+            "cdn.{}.{}.{}.example",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63)
+        );
+        let mut out = Vec::new();
+        out.extend_from_slice(&req[0..2]);
+        out.extend_from_slice(&[0x81, 0x80]);
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&(duplicates as u16).to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&req[12..qend]);
+
+        let write_ptr = |out: &mut Vec<u8>, off: usize| {
+            assert!(off < 0x3fff, "test compression offset must fit");
+            out.push(0xC0 | ((off >> 8) as u8));
+            out.push((off & 0xff) as u8);
+        };
+        let target_wire = name_wire(&target);
+        let mut target_off = 0usize;
+        for i in 0..duplicates {
+            write_ptr(&mut out, 12);
+            out.extend_from_slice(&5u16.to_be_bytes()); // CNAME
+            out.extend_from_slice(&1u16.to_be_bytes());
+            out.extend_from_slice(&60u32.to_be_bytes());
+            if i == 0 {
+                out.extend_from_slice(&(target_wire.len() as u16).to_be_bytes());
+                target_off = out.len();
+                out.extend_from_slice(&target_wire);
+            } else {
+                out.extend_from_slice(&2u16.to_be_bytes());
+                write_ptr(&mut out, target_off);
+            }
+        }
+        out
+    }
+
     async fn spawn_a_upstream() -> (SocketAddr, tokio::task::JoinHandle<()>) {
         let socket = UdpSocket::bind("127.0.0.1:0")
             .await
@@ -1287,6 +1376,106 @@ mod tests {
             )
             .await
         })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn maximum_inflight_compressed_duplicate_responses_stay_bounded() {
+        let socket = UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("test upstream socket must bind");
+        let upstream = socket
+            .local_addr()
+            .expect("test upstream socket must have a local address");
+        let duplicates = wire::MAX_DUPLICATE_OBSERVATIONS * 5;
+        let expected = MAX_INFLIGHT_QUERIES;
+        let (all_received_tx, all_received_rx) = mpsc::channel();
+        let (release_tx, mut release_rx) = tokio::sync::mpsc::channel(1);
+        let upstream_task = tokio::spawn(async move {
+            let mut pending = Vec::new();
+            let mut buf = vec![0u8; 2048];
+            while let Ok((n, peer)) = socket.recv_from(&mut buf).await {
+                let response = compressed_duplicate_response(&buf[..n], duplicates);
+                pending.push((response, peer));
+                if pending.len() == expected {
+                    all_received_tx
+                        .send(())
+                        .expect("test must observe all upstream queries");
+                    release_rx
+                        .recv()
+                        .await
+                        .expect("test release channel must stay open");
+                    for (response, peer) in pending {
+                        let _ = socket.send_to(&response, peer).await;
+                    }
+                    return;
+                }
+            }
+        });
+        let exporter = ExportPublisher::with_sink_for_test(|generation| (generation, Ok(())));
+        let (core, _allowlist, logger) = test_core(upstream, exporter);
+
+        let mut tasks = tokio::task::JoinSet::new();
+        for index in 0..MAX_INFLIGHT_QUERIES {
+            let permit = core
+                .inflight
+                .clone()
+                .try_acquire_owned()
+                .expect("test must admit exactly the configured query capacity");
+            let core = core.clone();
+            tasks.spawn(async move {
+                let _permit = permit;
+                let query = query_packet(
+                    u16::try_from(index).expect("test query id must fit u16"),
+                    TEST_NAME,
+                );
+                process_query(
+                    &query,
+                    "127.0.0.1:53000".parse().expect("test peer must parse"),
+                    Transport::Udp,
+                    &core,
+                )
+                .await
+            });
+        }
+        all_received_rx
+            .recv_timeout(TEST_QUERY_TIMEOUT)
+            .expect("maximum concurrent queries must all reach the upstream");
+        assert_eq!(core.inflight.available_permits(), 0);
+        assert!(
+            core.inflight.clone().try_acquire_owned().is_err(),
+            "one query beyond the memory-derived capacity must be refused admission"
+        );
+        release_tx
+            .send(())
+            .await
+            .expect("test must release the upstream responses");
+
+        let collect = async {
+            let mut answered = 0usize;
+            while let Some(joined) = tasks.join_next().await {
+                let response = joined
+                    .expect("query task must not panic")
+                    .expect("attack response must still produce a SERVFAIL answer");
+                assert_eq!(
+                    response_rcode(&response),
+                    wire::RCODE_SERVFAIL,
+                    "compressed duplicate floods must fail closed"
+                );
+                answered += 1;
+            }
+            answered
+        };
+        let answered = timeout(Duration::from_secs(20), collect)
+            .await
+            .expect("maximum-concurrency attack responses must complete promptly");
+        assert_eq!(answered, MAX_INFLIGHT_QUERIES);
+        assert_eq!(core.inflight.available_permits(), MAX_INFLIGHT_QUERIES);
+
+        if let Some(exporter) = &core.allowlist_exporter {
+            exporter.shutdown();
+        }
+        let _ = logger.shutdown().await;
+        upstream_task.abort();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
