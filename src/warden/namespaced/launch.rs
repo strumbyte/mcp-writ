@@ -481,8 +481,8 @@ pub(crate) async fn spawn_namespaced_attempt(
     let allowlist = Arc::new(crate::dnsgate::DynamicAllowList::new(
         crate::dnsgate::server::DEFAULT_MAX_GRANTS,
     ));
-    let gate_core = ctx.upstream.map(|upstream| {
-        Arc::new(crate::dnsgate::server::QueryCore::new(
+    let gate_core = match ctx.upstream {
+        Some(upstream) => match crate::dnsgate::server::QueryCore::new(
             crate::dnsgate::GateConfig {
                 upstream,
                 refusal: crate::dnsgate::Refusal::Refused,
@@ -495,8 +495,23 @@ pub(crate) async fn spawn_namespaced_attempt(
             ctx.audit.clone(),
             ctx.launch_id,
             ctx.policy_ctx.clone(),
-        ))
-    });
+        ) {
+            Ok(core) => Some(Arc::new(core)),
+            Err(e) => {
+                let cleanup = startup_guard.start_cleanup();
+                let confirmed = startup_cleanup_confirmed(cleanup).await;
+                refuse!(
+                    controls,
+                    grants,
+                    spawn_err_msg(&teardown_detail(
+                        &format!("embedded DNS gate startup failed: {e}"),
+                        confirmed
+                    ))
+                );
+            }
+        },
+        None => None,
+    };
 
     // 6 — start the proxy before GO. A TUN clone failure is a launch
     // failure, not a panic: kill the group exactly like every other

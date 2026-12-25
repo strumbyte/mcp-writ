@@ -44,6 +44,7 @@ use crate::audit_log::{
 use crate::error::AuditorError;
 
 use super::allowlist::{DynamicAllowList, GrantStaging};
+use super::export::ExportPublisher;
 use super::name_policy::{self, Verdict};
 use super::upstream::{self, ForwardError};
 use super::wire;
@@ -118,9 +119,9 @@ pub struct GateConfig {
     pub upstream: SocketAddr,
     /// RCODE for policy refusals.
     pub refusal: Refusal,
-    /// Optional path the live allow list is exported to after every
-    /// registration batch — the file contract for an IP-layer consumer
-    /// in another process/namespace.
+    /// Optional path the live allow list is exported to after registration
+    /// batches. Publication is coalesced on a bounded blocking worker —
+    /// the file contract for an IP-layer consumer in another process/namespace.
     pub allowlist_export: Option<PathBuf>,
     /// Live-grant ceiling for the allow list.
     pub max_grants: usize,
@@ -144,6 +145,7 @@ struct Core {
     outbound: Arc<crate::policy::OutboundPolicy>,
     nat64_prefixes: Arc<Vec<crate::policy::host::Nat64Prefix>>,
     allowlist: Arc<DynamicAllowList>,
+    allowlist_exporter: Option<ExportPublisher>,
     logger: AuditLogger,
     /// Launch correlation id stamped on every emitted record.
     launch_id: Uuid,
@@ -314,19 +316,33 @@ impl QueryCore {
         logger: AuditLogger,
         launch_id: Uuid,
         policy_ctx: Option<PolicyAuditContext>,
-    ) -> Self {
-        Self {
+    ) -> std::io::Result<Self> {
+        let config = Arc::new(config);
+        let allowlist_exporter = config
+            .allowlist_export
+            .as_ref()
+            .map(|path| ExportPublisher::start(allowlist.clone(), path.clone()))
+            .transpose()?;
+        // Same startup-publication contract as `serve`: the embedded
+        // consumer reads the table in-process, but a configured export
+        // is a cross-process snapshot that must not keep a predecessor
+        // gate's grants alive.
+        if let Some(exporter) = &allowlist_exporter {
+            exporter.request(allowlist.publication_generation());
+        }
+        Ok(Self {
             core: Core {
-                config: Arc::new(config),
+                config,
                 outbound,
                 nat64_prefixes: Arc::new(nat64_prefixes),
                 allowlist,
+                allowlist_exporter,
                 logger,
                 launch_id,
                 policy_ctx,
                 inflight: Arc::new(Semaphore::new(MAX_INFLIGHT_QUERIES)),
             },
-        }
+        })
     }
 
     /// One query packet → the answer bytes, or `None` when the packet
@@ -375,19 +391,38 @@ pub async fn serve(
             format!("invalid trusted NAT64 prefix configuration: {e}"),
         )
     })?);
+    // Bind before starting the export worker: a bind failure fails
+    // startup, and a worker created beforehand would linger as a
+    // retiring publisher — holding the export-path claim against the
+    // caller's immediate retry for no benefit.
+    let udp = Arc::new(UdpSocket::bind(config.listen).await?);
+    let tcp = TcpListener::bind(config.listen).await?;
+    let allowlist_exporter = config
+        .allowlist_export
+        .as_ref()
+        .map(|path| ExportPublisher::start(allowlist.clone(), path.clone()))
+        .transpose()?;
+    // Publish the startup generation even when nothing has mutated yet:
+    // the file may still carry a predecessor gate's grants, and only a
+    // fresh snapshot — empty or not — retires that retired-policy
+    // authority. Mutation-triggered publication alone cannot cover this
+    // (a quiet gate, or one whose first resolutions mint nothing, would
+    // never publish).
+    if let Some(exporter) = &allowlist_exporter {
+        exporter.request(allowlist.publication_generation());
+    }
     let core = Arc::new(Core {
         config: config.clone(),
         outbound,
         nat64_prefixes,
         allowlist,
+        allowlist_exporter,
         logger,
         launch_id,
         policy_ctx,
         inflight: Arc::new(Semaphore::new(MAX_INFLIGHT_QUERIES)),
     });
 
-    let udp = Arc::new(UdpSocket::bind(config.listen).await?);
-    let tcp = TcpListener::bind(config.listen).await?;
     tracing::info!(
         listen = %config.listen,
         upstream = %config.upstream,
@@ -502,6 +537,9 @@ pub async fn serve(
         while udp_tasks.join_next().await.is_some() {}
     })
     .await;
+    if let Some(exporter) = &core.allowlist_exporter {
+        exporter.shutdown();
+    }
     result
 }
 
@@ -995,11 +1033,10 @@ async fn process_query(
         core.allowlist.drop_staged(staging);
         return wire::refusal_answer(pkt, Some(&q), wire::RCODE_SERVFAIL);
     }
-    core.allowlist.commit_staged(staging);
-    if let Some(path) = &core.config.allowlist_export
-        && let Err(e) = core.allowlist.export_to(path)
+    if let Some(generation) = core.allowlist.commit_staged_with_generation(staging)
+        && let Some(exporter) = &core.allowlist_exporter
     {
-        tracing::error!("dns-gate allow list export failed: {e}");
+        exporter.request(generation);
     }
 
     // UDP answers are capped at the client's advertised size — anything
@@ -1110,12 +1147,210 @@ fn addr_opt_in_quals(
 mod tests {
     use super::*;
 
+    use std::net::Ipv4Addr;
+    use std::sync::mpsc;
+
+    use tokio::time::timeout;
+
+    const TEST_NAME: &str = "allowed.example";
+    const TEST_ADDR: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 80);
+    const TEST_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+
+    struct ReleaseOnDrop(mpsc::Sender<()>);
+
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+
     fn outbound_with(denied: &[&str], nat64: &[&str]) -> crate::policy::OutboundPolicy {
         crate::policy::OutboundPolicy {
             denied_hosts: denied.iter().map(|s| s.to_string()).collect(),
             nat64_prefixes: nat64.iter().map(|s| s.to_string()).collect(),
             ..crate::policy::OutboundPolicy::default()
         }
+    }
+
+    fn name_wire(name: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        for label in name.split('.') {
+            out.push(u8::try_from(label.len()).expect("test label length must fit u8"));
+            out.extend_from_slice(label.as_bytes());
+        }
+        out.push(0);
+        out
+    }
+
+    fn query_packet(id: u16, name: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&id.to_be_bytes());
+        out.extend_from_slice(&[0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+        out.extend_from_slice(&name_wire(name));
+        out.extend_from_slice(&[0, 1, 0, 1]);
+        out
+    }
+
+    fn question_end(buf: &[u8]) -> usize {
+        let mut pos = 12usize;
+        loop {
+            let len = buf[pos] as usize;
+            pos += 1;
+            if len == 0 {
+                return pos + 4;
+            }
+            pos += len;
+        }
+    }
+
+    fn push_rr(out: &mut Vec<u8>, owner: &str, rtype: u16, ttl: u32, rdata: &[u8]) {
+        out.extend_from_slice(&name_wire(owner));
+        out.extend_from_slice(&rtype.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&ttl.to_be_bytes());
+        out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        out.extend_from_slice(rdata);
+    }
+
+    fn a_response(req: &[u8], owner: &str, ip: Ipv4Addr, ttl: u32) -> Vec<u8> {
+        let qend = question_end(req);
+        let mut out = Vec::new();
+        out.extend_from_slice(&req[0..2]);
+        out.extend_from_slice(&[0x81, 0x80]);
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&req[12..qend]);
+        push_rr(&mut out, owner, 1, ttl, &ip.octets());
+        out
+    }
+
+    async fn spawn_a_upstream() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let socket = UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("test upstream socket must bind");
+        let addr = socket
+            .local_addr()
+            .expect("test upstream socket must have a local address");
+        let task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            while let Ok((n, peer)) = socket.recv_from(&mut buf).await {
+                let response = a_response(&buf[..n], TEST_NAME, TEST_ADDR, 300);
+                let _ = socket.send_to(&response, peer).await;
+            }
+        });
+        (addr, task)
+    }
+
+    fn response_rcode(resp: &[u8]) -> u8 {
+        resp[3] & 0x0f
+    }
+
+    fn test_core(
+        upstream: SocketAddr,
+        exporter: ExportPublisher,
+    ) -> (Arc<Core>, Arc<DynamicAllowList>, AuditLogger) {
+        let outbound = crate::policy::OutboundPolicy {
+            allowed: vec![TEST_NAME.to_string()],
+            ..crate::policy::OutboundPolicy::default()
+        };
+        let allowlist = Arc::new(DynamicAllowList::new(16));
+        let logger = AuditLogger::to_tracing();
+        let logger_control = logger.clone();
+        let core = Arc::new(Core {
+            config: Arc::new(GateConfig {
+                upstream,
+                allowlist_export: Some(PathBuf::from("blocked-export.json")),
+                ..GateConfig::default()
+            }),
+            outbound: Arc::new(outbound),
+            nat64_prefixes: Arc::new(Vec::new()),
+            allowlist: allowlist.clone(),
+            allowlist_exporter: Some(exporter),
+            logger,
+            launch_id: Uuid::new_v4(),
+            policy_ctx: None,
+            inflight: Arc::new(Semaphore::new(MAX_INFLIGHT_QUERIES)),
+        });
+        (core, allowlist, logger_control)
+    }
+
+    fn spawn_query(core: Arc<Core>, id: u16) -> tokio::task::JoinHandle<Option<Vec<u8>>> {
+        tokio::spawn(async move {
+            let query = query_packet(id, TEST_NAME);
+            process_query(
+                &query,
+                "127.0.0.1:53000".parse().expect("test peer must parse"),
+                Transport::Udp,
+                &core,
+            )
+            .await
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn successful_queries_do_not_wait_for_a_blocked_allowlist_export() {
+        let (upstream, upstream_task) = spawn_a_upstream().await;
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_on_drop = ReleaseOnDrop(release_tx);
+        let mut first_call = true;
+        let exporter = ExportPublisher::with_sink_for_test(move |target| {
+            if first_call {
+                first_call = false;
+                started_tx
+                    .send(())
+                    .expect("test must observe the blocked export starting");
+                release_rx
+                    .recv()
+                    .expect("test must keep the export release channel open");
+            }
+            (target, Ok(()))
+        });
+        let (core, allowlist, logger) = test_core(upstream, exporter);
+
+        let first = spawn_query(core.clone(), 1);
+        let first_resp = timeout(TEST_QUERY_TIMEOUT, first)
+            .await
+            .expect("first successful query must complete")
+            .expect("first query task must not panic")
+            .expect("first query must receive an answer");
+        assert_eq!(
+            response_rcode(&first_resp),
+            0,
+            "first query must resolve successfully"
+        );
+        started_rx
+            .recv_timeout(TEST_QUERY_TIMEOUT)
+            .expect("first commit must start the export worker");
+
+        let second = spawn_query(core.clone(), 2);
+        let second_resp = timeout(TEST_QUERY_TIMEOUT, second)
+            .await
+            .expect("successful query must not wait for a blocked export")
+            .expect("second query task must not panic")
+            .expect("second query must receive an answer");
+        assert_eq!(
+            response_rcode(&second_resp),
+            0,
+            "second query must resolve while the first export remains blocked"
+        );
+        assert!(
+            allowlist.is_allowed(
+                &std::net::IpAddr::V4(TEST_ADDR),
+                crate::policy::EgressProto::Tcp,
+                443,
+            ),
+            "the successful query must still mint its grant"
+        );
+
+        drop(release_on_drop);
+        if let Some(exporter) = &core.allowlist_exporter {
+            exporter.shutdown();
+        }
+        let _ = logger.shutdown().await;
+        upstream_task.abort();
     }
 
     #[test]

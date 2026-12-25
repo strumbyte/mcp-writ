@@ -234,15 +234,18 @@ mod tests {
         let log_dir = std::env::temp_dir().join(format!("dnstcp-{}", std::process::id())); // nosemgrep: rust.lang.security.temp-dir.temp-dir
         std::fs::create_dir_all(&log_dir).unwrap();
         let logger = crate::audit_log::AuditLogger::to_file(&log_dir.join("audit.jsonl")).unwrap();
-        let gate = Arc::new(QueryCore::new(
-            crate::dnsgate::server::GateConfig::default(),
-            Arc::new(crate::policy::OutboundPolicy::default()),
-            Vec::new(),
-            Arc::new(DynamicAllowList::new(16)),
-            logger,
-            uuid::Uuid::new_v4(),
-            None,
-        ));
+        let gate = Arc::new(
+            QueryCore::new(
+                crate::dnsgate::server::GateConfig::default(),
+                Arc::new(crate::policy::OutboundPolicy::default()),
+                Vec::new(),
+                Arc::new(DynamicAllowList::new(16)),
+                logger,
+                uuid::Uuid::new_v4(),
+                None,
+            )
+            .expect("test gate config exports nothing — startup cannot fail"),
+        );
         let key = ConnKey {
             ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
             port: 53,

@@ -41,6 +41,59 @@ fn staged_grants_are_invisible_until_commit() {
     assert_eq!(al.live_len(), 1);
 }
 
+#[test]
+fn publication_generation_tracks_live_grant_changes() {
+    let al = DynamicAllowList::new(16);
+    let a = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 70));
+    assert_eq!(al.snapshot_json_with_generation().0, 0);
+
+    let s = al.begin_staging();
+    assert!(al.register_staged(s, "gen.example", a, &[TCP_ANY], Duration::from_secs(60)));
+    assert_eq!(
+        al.snapshot_json_with_generation().0,
+        0,
+        "staged entries must not publish a generation"
+    );
+
+    let first = al
+        .commit_staged_with_generation(s)
+        .expect("non-empty commit advances the generation");
+    assert_eq!(al.snapshot_json_with_generation().0, first);
+
+    let empty = al.begin_staging();
+    assert!(
+        al.commit_staged_with_generation(empty).is_none(),
+        "an empty commit leaves the generation unchanged"
+    );
+    assert_eq!(al.snapshot_json_with_generation().0, first);
+
+    let refresh = al.begin_staging();
+    assert!(al.register_staged(
+        refresh,
+        "gen.example",
+        a,
+        &[TCP_ANY],
+        Duration::from_secs(120)
+    ));
+    let second = al
+        .commit_staged_with_generation(refresh)
+        .expect("refresh commit advances the generation");
+    assert!(second > first, "refresh generation {second} <= {first}");
+
+    al.revoke("gen.example", a);
+    let after_revoke = al.snapshot_json_with_generation().0;
+    assert!(
+        after_revoke > second,
+        "revoke generation {after_revoke} <= {second}"
+    );
+
+    assert!(al.register("direct.example", a, &[TCP_ANY], Duration::from_secs(60)));
+    assert!(
+        al.snapshot_json_with_generation().0 > after_revoke,
+        "direct live registration must advance the generation"
+    );
+}
+
 /// Commit failure path: `drop_staged` removes only the staged set —
 /// a live grant an earlier committed resolution vended stays.
 #[test]

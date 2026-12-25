@@ -795,7 +795,7 @@ mod imp {
         let allowlist = Arc::new(crate::dnsgate::DynamicAllowList::new(
             crate::dnsgate::server::DEFAULT_MAX_GRANTS,
         ));
-        let gate_core = Arc::new(crate::dnsgate::server::QueryCore::new(
+        let gate_core = match crate::dnsgate::server::QueryCore::new(
             crate::dnsgate::GateConfig {
                 upstream: args.upstream.expect("upstream validated by parse"),
                 refusal: crate::dnsgate::Refusal::Refused,
@@ -808,7 +808,28 @@ mod imp {
             audit_logger.clone(),
             launch_id,
             policy_context.clone(),
-        ));
+        ) {
+            Ok(core) => Arc::new(core),
+            Err(e) => {
+                let detail = format!("embedded DNS gate startup failed: {e}");
+                eprintln!("Error: {detail}");
+                write_report(
+                    "failed",
+                    Some(&detail),
+                    Some(&policy),
+                    policy_context.as_ref(),
+                );
+                lifecycle::guard_stopped(
+                    &audit_logger,
+                    &session_audit,
+                    "failed",
+                    Some(1),
+                    Some(&detail),
+                );
+                let _ = audit_logger.shutdown().await;
+                std::process::exit(1);
+            }
+        };
 
         // Start the proxy before GO — a workload that starts dialing
         // before its packets have anywhere to go would just see black

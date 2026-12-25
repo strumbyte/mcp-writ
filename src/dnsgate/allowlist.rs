@@ -87,6 +87,11 @@ struct Inner {
     deadlines: DeadlineHeap,
     /// Generation source for `deadlines` staleness checks.
     next_deadline_gen: u64,
+    /// Logical live-grant publication generation. Mutating live
+    /// authority advances it. Staging does not, and lazy reaping only
+    /// reclaims entries whose authority had already lapsed; snapshot
+    /// consumers enforce expiry themselves.
+    publication_generation: u64,
 }
 
 /// Stale-deadline slack the heap tolerates before `reap_expired`
@@ -358,6 +363,7 @@ fn register_at_of(
             name,
         );
         compact_deadlines(inner);
+        inner.publication_generation += 1;
         return true;
     }
     if inner.live_total >= max_grants {
@@ -380,6 +386,7 @@ fn register_at_of(
     );
     inner.note_live_inserted(&key);
     compact_deadlines(inner);
+    inner.publication_generation += 1;
     true
 }
 
@@ -448,6 +455,12 @@ fn register_staged_at_of(
     true
 }
 
+/// One filesystem publication attempt and the live-table generation it serialized.
+pub(crate) struct ExportAttempt {
+    pub(crate) generation: u64,
+    pub(crate) result: std::io::Result<()>,
+}
+
 /// Dynamic allow list for DNS-gate answers. Thread-safe; reaping of
 /// expired grants runs lazily inside the mutating calls, so the table
 /// stays bounded without a sweeper task.
@@ -476,6 +489,7 @@ impl DynamicAllowList {
                 staged_new: 0,
                 deadlines: BinaryHeap::new(),
                 next_deadline_gen: 1,
+                publication_generation: 0,
             }),
             export_lock: Mutex::new(()),
             max_grants,
@@ -646,11 +660,20 @@ impl DynamicAllowList {
     /// the refresh becomes visible atomically with the record that
     /// vended it.
     pub fn commit_staged(&self, staging: GrantStaging) {
+        let _ = self.commit_staged_with_generation(staging);
+    }
+
+    /// [`Self::commit_staged`] plus the publication generation the batch
+    /// reached. `None` means the token held no entries and the live table
+    /// was unchanged, so no export needs publishing.
+    pub(crate) fn commit_staged_with_generation(&self, staging: GrantStaging) -> Option<u64> {
         let mut inner = self.inner.lock().unwrap();
         #[cfg(feature = "measure")]
         let _lock_hold = crate::measure::Timer::new(&crate::measure::DNS_LOCK_NS);
         let inner = &mut *inner;
+        let mut changed = false;
         if let Some(entries) = inner.staged.remove(&staging.0) {
+            changed = !entries.is_empty();
             for (key, mut entry) in entries {
                 inner.release_staged_hold(&key);
                 entry.generation = push_deadline(
@@ -677,6 +700,12 @@ impl DynamicAllowList {
             // superseded ones — check the heap bound once here
             // rather than leaving it for the next register.
             compact_deadlines(inner);
+        }
+        if changed {
+            inner.publication_generation += 1;
+            Some(inner.publication_generation)
+        } else {
+            None
         }
     }
 
@@ -722,6 +751,7 @@ impl DynamicAllowList {
                 addr,
                 name: name.to_string(),
             });
+            inner.publication_generation += 1;
             // The live count the heap bound derives from just
             // shrank — a stranded deadline leaves with its grant.
             compact_deadlines(&mut inner);
@@ -869,15 +899,34 @@ impl DynamicAllowList {
     /// snapshot without `quals` decodes as the pre-schema semantics
     /// (`tcp`, any port) — exactly what those gates minted.
     pub fn snapshot_json(&self) -> String {
+        self.snapshot_json_with_generation().1
+    }
+
+    /// The current live-table publication generation — what a publisher
+    /// must request to bring the snapshot up to date even when no mutation
+    /// has happened yet (a freshly started gate is generation 0, and its
+    /// empty table is exactly what must overwrite a predecessor's file).
+    pub(crate) fn publication_generation(&self) -> u64 {
         let inner = self.inner.lock().unwrap();
         #[cfg(feature = "measure")]
         let _lock_hold = crate::measure::Timer::new(&crate::measure::DNS_LOCK_NS);
+        inner.publication_generation
+    }
+
+    /// [`Self::snapshot_json`] paired with the logical live-table generation
+    /// under the same lock, so publishers can tell whether a write already
+    /// covered the state a request referred to.
+    pub(crate) fn snapshot_json_with_generation(&self) -> (u64, String) {
+        let inner = self.inner.lock().unwrap();
+        #[cfg(feature = "measure")]
+        let _lock_hold = crate::measure::Timer::new(&crate::measure::DNS_LOCK_NS);
+        let generation = inner.publication_generation;
         // The reference instant is sampled under the lock like the
         // lookups — grants that lapse before acquisition are left
         // out of the snapshot entirely.
         let now = Instant::now();
         let now_wall = SystemTime::now();
-        nojson::object(|o| -> std::fmt::Result {
+        let json = nojson::object(|o| -> std::fmt::Result {
             o.member("schema_version", "1.1")?;
             o.member("generated_at_unix_secs", unix_secs(now_wall))?;
             o.member(
@@ -913,7 +962,8 @@ impl DynamicAllowList {
                 }),
             )
         })
-        .to_string()
+        .to_string();
+        (generation, json)
     }
 
     /// Atomically write the snapshot to `path` (temp file + rename), so
@@ -925,18 +975,35 @@ impl DynamicAllowList {
     /// writer squat a symlink at `<path>.tmp` and have the write land
     /// (and then be renamed from) an attacker-chosen target.
     pub fn export_to(&self, path: &Path) -> std::io::Result<()> {
+        self.export_to_reporting_generation(path).result
+    }
+
+    /// [`Self::export_to`] plus the generation serialized into the attempt,
+    /// even when the filesystem half fails. The generation is captured only
+    /// after `export_lock` is held, preserving the no-stale-rename ordering
+    /// between publishers.
+    pub(crate) fn export_to_reporting_generation(&self, path: &Path) -> ExportAttempt {
         let _guard = self.export_lock.lock().unwrap();
+        let (generation, snapshot) = self.snapshot_json_with_generation();
         let tmp = export_temp_path(path);
         // `create_new` failing means the temp name is already taken
         // (e.g. planted) — that file is not ours to delete, so cleanup
         // only runs once the create succeeded.
-        let mut file = create_temp_file(&tmp)?;
-        let result = write_temp_file(&mut file, self.snapshot_json().as_bytes())
+        let mut file = match create_temp_file(&tmp) {
+            Ok(file) => file,
+            Err(error) => {
+                return ExportAttempt {
+                    generation,
+                    result: Err(error),
+                };
+            }
+        };
+        let result = write_temp_file(&mut file, snapshot.as_bytes())
             .and_then(|()| std::fs::rename(&tmp, path));
         if result.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
-        result
+        ExportAttempt { generation, result }
     }
 }
 
