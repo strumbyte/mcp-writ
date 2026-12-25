@@ -495,6 +495,8 @@ fn staged_grants_absent_from_export() {
         .join(format!("export_staged_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let dest = dir.join("allowlist.json");
+    #[cfg(windows)]
+    crate::fspriv::permit_replaceable_path(&dest);
     let al = DynamicAllowList::new(16);
     let a = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 50));
     al.register("live.example", a, &[TCP_ANY], Duration::from_secs(60));
@@ -718,6 +720,8 @@ fn export_to_tmp_suffixed_destination_stays_atomic() {
         .join(format!("export_tmp_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let dest = dir.join("allowlist.tmp");
+    #[cfg(windows)]
+    crate::fspriv::permit_replaceable_path(&dest);
     let al = DynamicAllowList::new(16);
     al.register(
         "a.example",

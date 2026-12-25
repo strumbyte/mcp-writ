@@ -149,6 +149,14 @@ async fn wslc_product_run_image() {
         .stderr(Stdio::inherit())
         .kill_on_drop(true);
     approve_fixture_policy(&mut cmd, &dirs.policy);
+    // The harness drives the product from the shared checkout temp root,
+    // whose DACL fails the writer's replaceable-ancestry gate. These tests
+    // exercise session mechanics rather than replaceable-path policy —
+    // covered by the dedicated fspriv and policy tests — so the launched
+    // product accepts the fixture ancestry the same way the wrap and
+    // containerize harnesses do.
+    #[cfg(windows)]
+    cmd.env("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1");
     // An operator-selected runner override is admitted only under a
     // digest pin — wire the exact fixture bytes rather than weakening
     // the production authentication gate for the test.
@@ -361,6 +369,14 @@ async fn wslc_product_external_sigint_ends_session() {
         .stderr(Stdio::inherit())
         .kill_on_drop(true);
     approve_fixture_policy(&mut cmd, &dirs.policy);
+    // The harness drives the product from the shared checkout temp root,
+    // whose DACL fails the writer's replaceable-ancestry gate. These tests
+    // exercise session mechanics rather than replaceable-path policy —
+    // covered by the dedicated fspriv and policy tests — so the launched
+    // product accepts the fixture ancestry the same way the wrap and
+    // containerize harnesses do.
+    #[cfg(windows)]
+    cmd.env("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1");
     // An operator-selected runner override is admitted only under a
     // digest pin — wire the exact fixture bytes rather than weakening
     // the production authentication gate for the test.
@@ -508,6 +524,11 @@ async fn bounded_product_cli(
         mcp_writ::policy::authority::POLICY_APPROVAL_SHA256_ENV,
         fixture_policy_approval_digest(policy),
     );
+    // Same shared-checkout fixture ancestry accommodation as the session
+    // spawns above: these invocations exercise CLI/session mechanics, not
+    // replaceable-path policy.
+    #[cfg(windows)]
+    cmd.env("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1");
     // The same production runner-override authentication applies to the
     // bounded one-shot invocations. The argv builder owns the selected
     // path; pin exactly those bytes whenever it supplies an override.

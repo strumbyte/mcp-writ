@@ -195,9 +195,21 @@ fn write_guest_report(
             return;
         }
     };
-    let pending = dir.join("report.pending.json");
-    let written = mcp_writ::fspriv::write_file_atomic(&pending, signed.as_bytes())
-        .and_then(|()| std::fs::rename(&pending, &path));
+    let written = {
+        #[cfg(windows)]
+        {
+            // The atomic writer publishes the final object directly. Staging
+            // under a second pathname and renaming it again would reintroduce
+            // the namespace race the handle-relative writer exists to close.
+            mcp_writ::fspriv::write_file_atomic(&path, signed.as_bytes())
+        }
+        #[cfg(not(windows))]
+        {
+            let pending = dir.join("report.pending.json");
+            mcp_writ::fspriv::write_file_atomic(&pending, signed.as_bytes())
+                .and_then(|()| std::fs::rename(&pending, &path))
+        }
+    };
     let written = written.and_then(|()| {
         // `write_to` pins mode 0600 for host-side reports, where writer
         // and reader share a uid. This channel is different: on VM

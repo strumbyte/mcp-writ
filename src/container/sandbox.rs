@@ -1049,6 +1049,8 @@ mod tests {
 
         let out = tempfile::tempdir().unwrap();
         let dest = out.path().join("mcp-writ-wsb-relay.exe");
+        #[cfg(windows)]
+        crate::fspriv::permit_replaceable_path(&dest);
         stage_bound(&bound, &dest, &root).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), synthetic_pe());
     }
@@ -1133,6 +1135,8 @@ mod tests {
         std::fs::write(dir.path().join("server.exe"), b"swapped").unwrap();
         let out = tempfile::tempdir().unwrap();
         let dest = out.path().join("server.exe");
+        #[cfg(windows)]
+        crate::fspriv::permit_replaceable_path(&dest);
         stage_bound(&bound, &dest, &root).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), synthetic_pe());
     }

@@ -1147,6 +1147,15 @@ pub fn session_run_args(
     // the product launcher. The file lands in the directory this argv
     // mounts as the report channel and the runner consumes it before the
     // probe workload exists.
+    #[cfg(windows)]
+    {
+        // The session fixture root is the shared checkout tree, whose
+        // inherited DACL fails the writer's replaceable-ancestry gate.
+        // These tests exercise session mechanics rather than path policy,
+        // so exempt exactly this harness-staged key file — the production
+        // launcher stages its own key beneath a private launch state dir.
+        mcp_writ::fspriv::permit_replaceable_path(&guest_report::report_key_path(&dirs.report));
+    }
     guest_report::stage_report_key(&dirs.report, &common::guest_report_test_key())
         .expect("stage guest report key");
     let mut v: Vec<String> = vec![

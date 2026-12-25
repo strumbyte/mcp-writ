@@ -243,14 +243,25 @@ pub struct MockUpstream {
 
 pub async fn spawn_mock_upstream(table: HashMap<String, MockAnswer>) -> MockUpstream {
     let table = Arc::new(table);
-    // The UDP socket picks a port the TCP listener then shares — a
-    // concurrent test may claim it in between, so retry on TCP bind
-    // failure rather than assume the port stayed free.
+    // Both sockets share one port, so a candidate is good only when it
+    // is free in the TCP and UDP namespaces at once. Probing with `:0`
+    // loses badly under parallel tests: the OS hands out ephemeral ports
+    // sequentially, the gate listeners a sibling test just claimed sit
+    // exactly in that sequence, and a freed probe port is dealt back to
+    // the next attempt — every retry collides with the same long-lived
+    // holder. Sweep a sparsely used range below the ephemeral band from
+    // a per-process offset instead: attempts are independent of the
+    // sequential allocator and of each other.
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as usize ^ ((std::process::id() as usize) << 12))
+        .unwrap_or(0);
     let (udp, tcp, port) = 'bind: {
-        for _ in 0..32 {
-            let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let port = udp.local_addr().unwrap().port();
-            if let Ok(tcp) = TcpListener::bind(("127.0.0.1", port)).await {
+        for attempt in 0..64usize {
+            let port = (20000 + (seed + attempt) % 25000) as u16;
+            if let Ok(tcp) = TcpListener::bind(("127.0.0.1", port)).await
+                && let Ok(udp) = UdpSocket::bind(("127.0.0.1", port)).await
+            {
                 break 'bind (udp, tcp, port);
             }
         }

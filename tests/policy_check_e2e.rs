@@ -894,7 +894,10 @@ async fn check_command_unresolvable_leaves_identity_pin_unverified() {
 
 #[tokio::test]
 async fn check_report_goes_to_file_not_stdout() {
-    let dir = common::real_tempdir();
+    let Some(dir) = common::restricted_tempdir() else {
+        common::skip_e2e_test("check report: no write-restricted temp root");
+        return;
+    };
     let policy = write_policy(&dir, "server \"svc\" {\n    tool \"probe\"\n}\n");
     let report_path = dir.path().join("check-report.json");
 
@@ -1326,7 +1329,10 @@ async fn generate_policy_version_3_draft_reports_null_migration() {
         return;
     }
     let argv = common::python3_script_argv("tests/fixtures/echo_stdio.py");
-    let dir = common::real_tempdir();
+    let Some(dir) = common::restricted_tempdir() else {
+        common::skip_e2e_test("generate-policy v3: no write-restricted temp root");
+        return;
+    };
     let draft = dir.path().join("draft.kdl");
 
     let mut cmd = Command::new(bin());
@@ -1377,7 +1383,10 @@ async fn generate_policy_version_2_draft_migration_never_fails() {
         return;
     }
     let argv = common::python3_script_argv("tests/fixtures/echo_stdio.py");
-    let dir = common::real_tempdir();
+    let Some(dir) = common::restricted_tempdir() else {
+        common::skip_e2e_test("generate-policy v2: no write-restricted temp root");
+        return;
+    };
     let draft = dir.path().join("draft.kdl");
 
     let mut cmd = Command::new(bin());

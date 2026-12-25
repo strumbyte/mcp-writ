@@ -1338,6 +1338,13 @@ mod tests {
         let audit_source = audit_dir.join("audit.jsonl");
         std::fs::write(&audit_source, b"audit-record\n").unwrap();
         let path = dir.path().join("report.json");
+        #[cfg(windows)]
+        {
+            crate::fspriv::permit_replaceable_path(&path);
+            crate::fspriv::permit_replaceable_path(
+                &crate::guest_report::guest_audit_snapshot_path(dir.path()),
+            );
+        }
         let target = super::ReportTarget {
             report,
             path: path.clone(),

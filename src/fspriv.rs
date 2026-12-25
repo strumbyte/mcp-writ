@@ -17,6 +17,8 @@ mod macacl;
 mod pinned;
 mod tempdir;
 #[cfg(windows)]
+mod winout;
+#[cfg(windows)]
 mod winsec;
 
 pub use copy::{

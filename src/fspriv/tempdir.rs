@@ -146,6 +146,112 @@ fn windows_io_error(context: &str, e: windows::core::Error) -> io::Error {
     io::Error::new(kind, format!("{context}: {e}"))
 }
 
+/// A self-relative owner+SYSTEM security descriptor whose backing DACL and
+/// SID storage stay alive for the creation call that uses it. The DACL is
+/// freed when this guard drops; the copied self-relative descriptor remains
+/// valid for the guard's lifetime either way.
+#[cfg(windows)]
+pub(crate) struct OwnerOnlySecurityDescriptor {
+    relative: Vec<u32>,
+    dacl: *mut windows::Win32::Security::ACL,
+    _user: Vec<usize>,
+    _system: Vec<u8>,
+}
+
+#[cfg(windows)]
+impl OwnerOnlySecurityDescriptor {
+    pub(crate) fn new() -> io::Result<Self> {
+        let (dacl, user, system) = protected_owner_dacl()?;
+        let mut owner = Self {
+            relative: Vec::new(),
+            dacl,
+            _user: user,
+            _system: system,
+        };
+        owner.relative = self_relative_owner_descriptor(dacl)?;
+        Ok(owner)
+    }
+
+    pub(crate) fn as_ptr(&self) -> *const windows::Win32::Security::SECURITY_DESCRIPTOR {
+        self.relative.as_ptr().cast()
+    }
+}
+
+#[cfg(windows)]
+impl Drop for OwnerOnlySecurityDescriptor {
+    fn drop(&mut self) {
+        if !self.dacl.is_null() {
+            // SAFETY: `dacl` was allocated by SetEntriesInAclW and is freed
+            // exactly once here; the self-relative descriptor owns a copy.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            unsafe {
+                let _ = windows::Win32::Foundation::LocalFree(Some(
+                    windows::Win32::Foundation::HLOCAL(self.dacl.cast()),
+                ));
+            }
+        }
+    }
+}
+
+/// Copy the owner+SYSTEM absolute descriptor into the self-relative,
+/// DWORD-aligned form object creation APIs consume.
+#[cfg(windows)]
+fn self_relative_owner_descriptor(
+    dacl: *mut windows::Win32::Security::ACL,
+) -> io::Result<Vec<u32>> {
+    use std::ffi::c_void;
+
+    use windows::Win32::Security::{
+        InitializeSecurityDescriptor, MakeSelfRelativeSD, PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
+        SECURITY_DESCRIPTOR, SetSecurityDescriptorControl, SetSecurityDescriptorDacl,
+    };
+    use windows::Win32::System::SystemServices::SECURITY_DESCRIPTOR_REVISION;
+
+    let mut descriptor = SECURITY_DESCRIPTOR::default();
+    let security_descriptor = PSECURITY_DESCRIPTOR(&raw mut descriptor as *mut c_void);
+    // SAFETY: `descriptor` is valid writable memory for the synchronous
+    // initialization call, and the revision is the current structure revision.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe { InitializeSecurityDescriptor(security_descriptor, SECURITY_DESCRIPTOR_REVISION) }
+        .map_err(|e| windows_io_error("InitializeSecurityDescriptor", e))?;
+    // SAFETY: `dacl` is the live ACL allocated by SetEntriesInAclW; it and
+    // its referenced SID storage outlive every use of `descriptor` here.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe { SetSecurityDescriptorDacl(security_descriptor, true, Some(dacl as *const _), false) }
+        .map_err(|e| windows_io_error("SetSecurityDescriptorDacl", e))?;
+    // SAFETY: `security_descriptor` is initialized and remains writable for
+    // this synchronous control-bit update.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        SetSecurityDescriptorControl(security_descriptor, SE_DACL_PROTECTED, SE_DACL_PROTECTED)
+    }
+    .map_err(|e| windows_io_error("SetSecurityDescriptorControl", e))?;
+    let mut relative_size = 0u32;
+    // SAFETY: the null destination queries the required size without writing;
+    // `relative_size` is valid writable memory.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let _ = unsafe { MakeSelfRelativeSD(security_descriptor, None, &mut relative_size) };
+    if relative_size == 0 {
+        return Err(io::Error::other(
+            "MakeSelfRelativeSD did not report a security-descriptor size",
+        ));
+    }
+    // A self-relative security descriptor must be DWORD-aligned.
+    let mut relative = vec![0u32; (relative_size as usize).div_ceil(size_of::<u32>())];
+    // SAFETY: the u32 allocation is DWORD-aligned and holds at least the
+    // byte length the query just required; `security_descriptor` remains valid.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        MakeSelfRelativeSD(
+            security_descriptor,
+            Some(PSECURITY_DESCRIPTOR(relative.as_mut_ptr() as *mut c_void)),
+            &mut relative_size,
+        )
+    }
+    .map_err(|e| windows_io_error("MakeSelfRelativeSD", e))?;
+    Ok(relative)
+}
+
 /// Create `dir` with the owner+SYSTEM protected DACL in the creation call
 /// itself. Supplying the security descriptor atomically — with
 /// `SE_DACL_PROTECTED` set — keeps untrusted inheritable ACEs on the parent
@@ -154,16 +260,10 @@ fn windows_io_error(context: &str, e: windows::core::Error) -> io::Error {
 /// handles whose access survives the later DACL replacement.
 #[cfg(windows)]
 fn create_owner_private_dir_windows(dir: &Path) -> io::Result<()> {
-    use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
 
-    use windows::Win32::Security::{
-        InitializeSecurityDescriptor, MakeSelfRelativeSD, PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
-        SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SetSecurityDescriptorControl,
-        SetSecurityDescriptorDacl,
-    };
+    use windows::Win32::Security::SECURITY_ATTRIBUTES;
     use windows::Win32::Storage::FileSystem::CreateDirectoryW;
-    use windows::Win32::System::SystemServices::SECURITY_DESCRIPTOR_REVISION;
     use windows::core::PCWSTR;
 
     let creation_path = super::winsec::win32_long_path_spelling(dir).map_err(|e| {
@@ -172,68 +272,28 @@ fn create_owner_private_dir_windows(dir: &Path) -> io::Result<()> {
             format!("prepare '{}' for directory creation: {e}", dir.display()),
         )
     })?;
-    let (dacl, _user, _system) = protected_owner_dacl()?;
-    let result = (|| {
-        let mut descriptor = SECURITY_DESCRIPTOR::default();
-        let security_descriptor = PSECURITY_DESCRIPTOR(&raw mut descriptor as *mut c_void);
-        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        unsafe { InitializeSecurityDescriptor(security_descriptor, SECURITY_DESCRIPTOR_REVISION) }
-            .map_err(|e| windows_io_error("InitializeSecurityDescriptor", e))?;
-        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        unsafe {
-            SetSecurityDescriptorDacl(security_descriptor, true, Some(dacl as *const _), false)
-        }
-        .map_err(|e| windows_io_error("SetSecurityDescriptorDacl", e))?;
-        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        unsafe {
-            SetSecurityDescriptorControl(security_descriptor, SE_DACL_PROTECTED, SE_DACL_PROTECTED)
-        }
-        .map_err(|e| windows_io_error("SetSecurityDescriptorControl", e))?;
-        let mut relative_size = 0u32;
-        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        let _ = unsafe { MakeSelfRelativeSD(security_descriptor, None, &mut relative_size) };
-        if relative_size == 0 {
-            return Err(io::Error::other(
-                "MakeSelfRelativeSD did not report a security-descriptor size",
-            ));
-        }
-        // A self-relative security descriptor must be DWORD-aligned.
-        let mut relative = vec![0u32; (relative_size as usize).div_ceil(size_of::<u32>())];
-        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        unsafe {
-            MakeSelfRelativeSD(
-                security_descriptor,
-                Some(PSECURITY_DESCRIPTOR(relative.as_mut_ptr() as *mut c_void)),
-                &mut relative_size,
-            )
-        }
-        .map_err(|e| windows_io_error("MakeSelfRelativeSD", e))?;
-        let attributes = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: relative.as_mut_ptr() as *mut c_void,
-            bInheritHandle: windows::core::BOOL(0),
-        };
-        let mut wide: Vec<u16> = creation_path.as_os_str().encode_wide().collect();
-        if wide.contains(&0) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("directory path '{}' contains NUL", dir.display()),
-            ));
-        }
-        wide.push(0);
-        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        unsafe { CreateDirectoryW(PCWSTR(wide.as_ptr()), Some(&raw const attributes)) }
-            .map_err(|e| windows_io_error(&format!("CreateDirectoryW for '{}'", dir.display()), e))
-    })();
-    if !dacl.is_null() {
-        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        unsafe {
-            let _ = windows::Win32::Foundation::LocalFree(Some(
-                windows::Win32::Foundation::HLOCAL(dacl as *mut c_void),
-            ));
-        }
+    let security_descriptor = OwnerOnlySecurityDescriptor::new()?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: security_descriptor
+            .as_ptr()
+            .cast::<std::ffi::c_void>()
+            .cast_mut(),
+        bInheritHandle: windows::core::BOOL(0),
+    };
+    let mut wide: Vec<u16> = creation_path.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("directory path '{}' contains NUL", dir.display()),
+        ));
     }
-    result
+    wide.push(0);
+    // SAFETY: `wide` is NUL-terminated and `attributes` plus its referenced
+    // self-relative security descriptor outlive the synchronous creation call.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe { CreateDirectoryW(PCWSTR(wide.as_ptr()), Some(&raw const attributes)) }
+        .map_err(|e| windows_io_error(&format!("CreateDirectoryW for '{}'", dir.display()), e))
 }
 
 /// Test-only access to the atomic creation half, before the idempotent

@@ -19,7 +19,7 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::net::IpAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1067,49 +1067,9 @@ impl DynamicAllowList {
     pub(crate) fn export_to_reporting_generation(&self, path: &Path) -> ExportAttempt {
         let _guard = self.export_lock.lock().unwrap();
         let (generation, snapshot) = self.snapshot_json_with_generation();
-        let tmp = export_temp_path(path);
-        // `create_new` failing means the temp name is already taken
-        // (e.g. planted) — that file is not ours to delete, so cleanup
-        // only runs once the create succeeded.
-        let mut file = match create_temp_file(&tmp) {
-            Ok(file) => file,
-            Err(error) => {
-                return ExportAttempt {
-                    generation,
-                    result: Err(error),
-                };
-            }
-        };
-        let result = write_temp_file(&mut file, snapshot.as_bytes())
-            .and_then(|()| std::fs::rename(&tmp, path));
-        if result.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
+        let result = crate::fspriv::write_file_atomic(path, snapshot.as_bytes());
         ExportAttempt { generation, result }
     }
-}
-
-fn export_temp_path(path: &Path) -> PathBuf {
-    let mut tmp_os = path.as_os_str().to_os_string();
-    tmp_os.push(format!(".tmp-{}", crate::fspriv::unique_suffix()));
-    PathBuf::from(tmp_os)
-}
-
-fn create_temp_file(tmp: &Path) -> std::io::Result<std::fs::File> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    opts.open(tmp)
-}
-
-fn write_temp_file(file: &mut std::fs::File, contents: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    file.write_all(contents)?;
-    file.sync_data()
 }
 
 fn unix_secs(t: SystemTime) -> u64 {

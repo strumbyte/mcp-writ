@@ -96,7 +96,13 @@ async fn allowlist_export_writes_snapshot() {
             corrupt_id: false,
         },
     );
-    let tmp = tempfile::tempdir().unwrap();
+    // The export goes through the same replaceable-ancestry gate as the
+    // audit sink: a shared %TEMP% root would be refused by design, so the
+    // fixture must live under a write-restricted root.
+    let Some(tmp) = common::restricted_tempdir() else {
+        common::skip_e2e_test("no write-restricted export root");
+        return;
+    };
     let export_path = tmp.path().join("allowlist.json");
     let Some(gate) = start_gate(
         policy_with(outbound(&["allowed.example"], &[], &[], &[], true)),
@@ -181,7 +187,13 @@ async fn allowlist_export_writes_snapshot() {
 /// from startup publication alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn startup_export_replaces_predecessor_snapshot() {
-    let tmp = tempfile::tempdir().unwrap();
+    // The export goes through the same replaceable-ancestry gate as the
+    // audit sink: a shared %TEMP% root would be refused by design, so the
+    // fixture must live under a write-restricted root.
+    let Some(tmp) = common::restricted_tempdir() else {
+        common::skip_e2e_test("no write-restricted export root");
+        return;
+    };
     let export_path = tmp.path().join("allowlist.json");
     // The predecessor's snapshot: one unexpired grant a consumer
     // would accept as-is.
