@@ -561,6 +561,7 @@ MITライセンスで公開しています。詳細は [LICENSE](LICENSE) を参
 - [ドキュメント一覧](docs/README.md)
 - [ユーザーガイド](docs/guide.ja.md) / [English guide](docs/guide.md)
 - [ポリシー作成ガイド](docs/policy-authoring.ja.md) / [Writing a policy](docs/policy-authoring.md)
+- [エージェントガイド](docs/agent-guide.ja.md) / [Agent guide](docs/agent-guide.md)
 - [ポリシーの記述例](policy.example.kdl)
 - [モジュールガイド](docs/modules.md)
 - [開発手順](docs/development.md) / [リリース手順](docs/releasing.md)
