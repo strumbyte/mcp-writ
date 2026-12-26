@@ -599,6 +599,7 @@ Licensed under the MIT License. See [LICENSE](LICENSE).
 - [Documentation index](docs/README.md)
 - [User guide](docs/guide.md) / [日本語ガイド](docs/guide.ja.md)
 - [Writing a policy](docs/policy-authoring.md) / [ポリシー作成ガイド](docs/policy-authoring.ja.md)
+- [Agent guide](docs/agent-guide.md) / [エージェントガイド](docs/agent-guide.ja.md)
 - [Policy example](policy.example.kdl)
 - [Module guide](docs/modules.md)
 - [Development](docs/development.md) / [Releasing](docs/releasing.md)

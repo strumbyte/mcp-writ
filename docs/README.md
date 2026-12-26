@@ -7,6 +7,7 @@ Start with the [project overview and quick start](../README.md), or the
 |---|---|
 | End-to-end quick start / クイックスタートの詳細手順 | [Quick Start Walkthrough](quickstart.md) / [クイックスタート詳解](quickstart.ja.md) |
 | Create, edit, and verify a policy / ポリシーの作成・調整・検証 | [Writing a policy](policy-authoring.md) / [ポリシー作成ガイド](policy-authoring.ja.md) |
+| Let an AI agent draft, diagnose, and operate policies safely / AI エージェントによるポリシーの作成・診断・運用 | [Agent guide](agent-guide.md) / [エージェントガイド](agent-guide.ja.md) |
 | Commands, policies, platform limits, troubleshooting / 利用方法・設定・制約 | [User guide](guide.md) / [日本語ガイド](guide.ja.md) |
 | Policy syntax / ポリシーの記述例 | [policy.example.kdl](../policy.example.kdl) |
 | Architecture and invariants / モジュール構成・維持すべき条件 | [Module guide](modules.md) |
