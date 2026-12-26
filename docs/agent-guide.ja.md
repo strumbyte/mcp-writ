@@ -28,7 +28,7 @@
 * **`// REVIEW` マーカーを無断で解消しないこと。** 独自の判断で `// REVIEW:` コメントを削除したり、Case C / `unbound` ツールの `deny=#true` を解除したりしてはいけません。すべて収集し、ユーザーに提示してください。
 * **近道として権限を広げないこと。** 拒否されたパスを `/` や `/**` に置き換えること、ネットワークエラーを回避するために `allow host="*"` を追加すること、ワークロードが必要な理由を説明せずに広範な syscall を追加することは禁止です。
 * **`run --dry-run` を前提条件チェックの代わりに使わないこと。** `--dry-run` は OS サンドボックス**なし**で実際のサーバーを起動するため、副作用や親環境のファイルアクセスが発生し得ます。起動を伴わない診断には必ず `mcp-writ plan` を使用してください。
-* **未レビューのサーバーを確認なしに実行しないこと。** `generate-policy --live-discovery` / `--self-test` と、`tools-list-hash` を持つポリシーへの `check ... -- <command>` は、実際のサーバーを（サンドボックス内で）起動します。事前にユーザーの了承を得てください。
+* **未レビューのサーバーを確認なしに実行しないこと。** `generate-policy --live-discovery` / `--self-test` と、`tools-list-hash` を持つポリシーへの `check ... -- <command>` は、実際のサーバーを（サンドボックス内で）起動します。事前にユーザーの了承を得てください。`MCP_WRIT_SKIP_SANDBOX=1` が環境から引き継がれていると、ライブ検出と `check` のサンドボックスが外れます。実行前に環境を確認してこの変数を解除するか、サンドボックスなしの実行について明示的な承認を得てください。
 * **本番用のプロヴェナンスを自己承認しないこと。** ユーザーが書き込み可能なワークスペース上のファイルベースポリシーは、設計上ネイティブ起動では信頼されません。解決済みポリシーのユーザーによるレビューを経ずに、`MCP_WRIT_POLICY_APPROVAL_SHA256` を自動起動設定へ勝手に組み込んではいけません。
 
 ---
@@ -213,7 +213,7 @@ JSONL の監査ログ（`event_type`、`action`、`target_tool`、`details`）�
 | Linux `namespaced` で `workload_masked:/run` または `workload_masked:/tmp` が出る | namespaced の init が `/run`（および `resolv.conf` リダイレクト時は `/tmp`）をプライベート tmpfs で覆うため。 | ワークロードのバイナリ／スクリプトを `/run`・`/tmp` 外へ移すか、`--linux-mechanism native` で許容できるかユーザーに確認する。 |
 | macOS ネイティブでリモート `defaults.network` ホストや `require_lifetime_boundary` によりブロックされる | `sandbox-exec`（SBPL）はリモート宛先やカーネル側の子孫生存境界を表現できない。 | コンテナ / VM 実行（`wrap-image` + `run-image --isolation apple-container` または `--engine docker`。下記のホスト名に関する注意を参照）を推奨する。`macos-proxy-run`（TCP 専用・オプトイン）を含むネイティブ macOS の起動は既定で拒否される。使うには `require_lifetime_boundary=#false` が必要で、このダウングレードを承認できるのはユーザーだけである。 |
 | Windows `appcontainer` が `allow host=` + `deny host="*"` を拒否する | AppContainer のネットワーク能力は全許可／全拒否のみで宛先別フィルタがない。 | 宛先が IPv4 アドレスだけなら `--windows-mechanism psec`（x86-64・ポート指定不可・環境変数 allowlist/glob 不可）を提案する。ホスト名なら Linux ゲスト経路（`--engine docker` または `--engine wslc`。下記の注意を参照）を提案する。`--isolation hyperv` と `windows-sandbox` では解決**しない**。Windows ゲストが同じポリシーを拒否するためである。 |
-| コンテナドライバが拒否される（例：Homebrew の `/opt/homebrew/bin/docker`） | 隔離ドライバはデフォルトで管理者プロヴェナンスを要求する。 | 管理者管理下のルートへエンジンをインストールするか、`MCP_WRIT_DOCKER_EXE`（または `PODMAN` / `BUILDAH` / `CONTAINER`）で正確なバイナリをピン留めすることを推奨する（`MCP_WRIT_ALLOW_REPLACEABLE_DRIVERS=1` は設定しない）。 |
+| コンテナドライバが拒否される（例：Homebrew の `/opt/homebrew/bin/docker`） | 隔離ドライバはデフォルトで管理者プロヴェナンスを要求する。 | 管理者管理下のルートへエンジンをインストールすることを推奨する。`MCP_WRIT_DOCKER_EXE`（または `PODMAN` / `BUILDAH` / `CONTAINER`）でのバイナリのピン留めは同等では**ない**。そのドライバの信頼クラスが Admin から Caller に下がり、呼び出し元が所有するバイナリも受け入れられる。推奨する前に、このダウングレードを説明してユーザーの承認を得る。`MCP_WRIT_ALLOW_REPLACEABLE_DRIVERS=1` は設定しない。 |
 | ネイティブ `run` でポリシーのプロヴェナンスが拒否される | ユーザー所有ファイルは同一 UID のワークロードによってセッション跨ぎで書き換えられ得るため。 | `MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1` は設定しない。レビュー済みポリシーを root/管理者管理下のストアへ配置するか、`.policy.hash` を `MCP_WRIT_POLICY_APPROVAL_SHA256` にピン留めするようユーザーに案内する。 |
 | `npx` / `python -m` のペイロードが未ピン留め | ランチャーの argv から実体ファイルパスを束縛できない。 | `<interpreter> <resolved-script>` を直接起動して `binary-hash` + `entrypoint-hash` を対にする（Unix ではスクリプトとすべての親ディレクトリが root 管理下にあり、ワークロードが root 以外で動く必要がある）か、ダイジェスト固定のコンテナイメージへラップする（`wrap-image` / `containerize`）構成を提案する。 |
 
@@ -250,6 +250,8 @@ JSONL の監査ログ（`event_type`、`action`、`target_tool`、`details`）�
 #### 4. ユーザーによる承認手順
 1. 上記の `// REVIEW` 項目を確認・解消し、以下を再実行する：
    `mcp-writ check --policy policy.kdl`
+   ネイティブ起動では、サーバーの実行を承認したうえで（Step 6）、起動コマンドとの対応と `tools-list-hash` のピンも検証する：
+   `mcp-writ check --policy policy.kdl -- <command> [args...]`
 2. 起動するホスト上で、起動時と同じ `--server`、`MCP_WRIT_ENV`、（相対パスのルールがある場合は）作業ディレクトリを使い、承認用ダイジェストを取得する：
    `mcp-writ policy resolve --policy policy.kdl --format json`
    - ネイティブの `run`：`.policy.hash`

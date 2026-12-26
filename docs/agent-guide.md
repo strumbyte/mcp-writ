@@ -28,7 +28,7 @@ An agent optimizing for "make the command succeed" will naturally reach for down
 * **Never resolve `// REVIEW` markers silently.** Do not delete `// REVIEW:` comments or remove `deny=#true` on Case C / `unbound` tools on your own authority. Collect them and present them to the user.
 * **Never widen grants as a shortcut.** Do not replace a denied path with `/` or `/**`, do not add `allow host="*"` to bypass a network error, and do not add broad syscalls without explaining why the workload needs them.
 * **Never use `run --dry-run` as a prerequisite check.** `--dry-run` spawns the real server **without** the OS sandbox (side effects and ambient file access are possible). Always use `mcp-writ plan` for launch-free diagnostics.
-* **Never execute an unreviewed server without asking.** `generate-policy --live-discovery` / `--self-test` and `check ... -- <command>` on a policy with a `tools-list-hash` start the real server (inside the sandbox). Get the user's go-ahead first.
+* **Never execute an unreviewed server without asking.** `generate-policy --live-discovery` / `--self-test` and `check ... -- <command>` on a policy with a `tools-list-hash` start the real server (inside the sandbox). Get the user's go-ahead first. An inherited `MCP_WRIT_SKIP_SANDBOX=1` removes that sandbox from live discovery and `check`: inspect the environment and unset the variable before running them, or get explicit approval for an unsandboxed run.
 * **Never self-approve production provenance.** File-backed policies in a user-writable workspace are untrusted for native launches by design. Do not silently wire `MCP_WRIT_POLICY_APPROVAL_SHA256` into automated launch configs without user review of the resolved policy.
 
 ---
@@ -213,7 +213,7 @@ When `plan` or `policy resolve` rejects a policy, prefer structural fixes or str
 | `workload_masked:/run` or `workload_masked:/tmp` on Linux `namespaced` | Namespaced init mounts private tmpfs over `/run` (and `/tmp` when redirecting `resolv.conf`). | Relocate the workload binary/script outside `/run` and `/tmp`, or ask the user whether `--linux-mechanism native` is acceptable. |
 | macOS native blocked by remote `defaults.network` host or `require_lifetime_boundary` | `sandbox-exec` (SBPL) cannot express remote destinations or a kernel descendant-lifetime boundary. | Recommend container/VM execution (`wrap-image` + `run-image --isolation apple-container` or `--engine docker`; see the hostname note below). Native macOS launches, including `macos-proxy-run` (TCP-only, opt-in), are refused by default: they need `require_lifetime_boundary=#false`, a downgrade only the user can approve. |
 | Windows `appcontainer` rejects `allow host=` + `deny host="*"` | AppContainer capabilities are all-or-none (no per-destination OS filter). | For bare IPv4 destinations, propose `--windows-mechanism psec` (x86-64, no ports, no env allowlist/globs). For hostnames, propose a Linux guest route (`--engine docker` or `--engine wslc`; see the note below). `--isolation hyperv` and `windows-sandbox` do **not** help: their Windows guests reject the same policy. |
-| Container driver rejected (e.g., Homebrew `/opt/homebrew/bin/docker`) | Isolation drivers require administrator provenance by default. | Recommend installing the engine in an admin-controlled root or pinning the exact binary via `MCP_WRIT_DOCKER_EXE` (or `PODMAN`/`BUILDAH`/`CONTAINER`) — do not set `MCP_WRIT_ALLOW_REPLACEABLE_DRIVERS=1`. |
+| Container driver rejected (e.g., Homebrew `/opt/homebrew/bin/docker`) | Isolation drivers require administrator provenance by default. | Recommend installing the engine in an admin-controlled root. Pinning a binary via `MCP_WRIT_DOCKER_EXE` (or `PODMAN`/`BUILDAH`/`CONTAINER`) is **not** equivalent: it lowers that driver's trust class from Admin to Caller, so a caller-owned binary is accepted. Explain this downgrade and get the user's approval before recommending it. Do not set `MCP_WRIT_ALLOW_REPLACEABLE_DRIVERS=1`. |
 | Policy provenance rejected on native `run` | User-owned files can be rewritten by same-UID workloads across sessions. | Do not set `MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1`. Instruct the user to install the reviewed policy in a root/admin-controlled store or pin `.policy.hash` in `MCP_WRIT_POLICY_APPROVAL_SHA256`. |
 | Unpinned `npx` / `python -m` payload | Launcher argv does not bind a file path. | Propose launching `<interpreter> <resolved-script>` directly with paired `binary-hash` + `entrypoint-hash` (on Unix the script and all its parent directories must be root-controlled, and the workload must not run as root), or wrapping the server in a digest-pinned container image (`wrap-image` / `containerize`). |
 
@@ -250,6 +250,9 @@ Before finishing any policy authoring or update task, present this structured su
 #### 4. User Approval Steps
 1. Review and resolve the `// REVIEW` items above, then re-run:
    `mcp-writ check --policy policy.kdl`
+   For a native launch, once you approve executing the server (Step 6), also
+   verify the launch binding and any `tools-list-hash` pin:
+   `mcp-writ check --policy policy.kdl -- <command> [args...]`
 2. Obtain the approval digest on the launch host, with the same `--server`,
    `MCP_WRIT_ENV`, and (for relative filesystem rules) working directory:
    `mcp-writ policy resolve --policy policy.kdl --format json`
