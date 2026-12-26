@@ -371,7 +371,7 @@ mcp-writ run [OPTIONS] -- <command> [args...]
 | `--windows-mechanism <kind>` | | `appcontainer` | Windows ネイティブ起動専用: `appcontainer` が既定。`psec` は条件付きの ProcessSecurityEnvironment 機構を選択する — 起動前に capability probe を実行し、非対応ホストや PSEC が表現できないポリシーはフォールバックせず拒否する。`--isolation windows-sandbox` との併用は拒否。Windows 以外では意味を持たない。[プラットフォーム注記（Windows）](#プラットフォーム注記windows) 参照 |
 | `--linux-mechanism <kind>` | | `auto` | Linux ネイティブ起動専用: `auto` は起動時 capability probe が通りポリシーを完全に満たせるとき namespaced の TUN プロキシ経路を優先し、次に native Landlock+seccomp が要求を満たせる場合のみそれを選び、どちらも満たせなければ起動を拒否する。`namespaced`・`native` は経路を固定し、利用不可・要求未充足は暗黙の代替なしに拒否する。選択・probe 証跡（`/proc` 再マウント段階 `probe.proc_mount` を含む）・拒否理由は `plan`/`--report`/JSONL の `plan.mechanism` と `target.native_linux_mechanism`/`sandbox_mechanism` に記録される。経路のアーキテクチャは [`namespaced-run`](#411-namespaced-run--名前空間--tun-tcpudp-プロキシ-poc) 参照 |
 | `--dns-upstream <ip>` | | *(`/etc/resolv.conf` で到達可能な先頭のネームサーバー)* | Linux ネイティブ起動専用: namespaced 経路の内蔵 DNS ゲートが許可クエリを転送するリゾルバ（IP リテラル — v4/v6、port 53）。名前層の要求があるのに利用可能な upstream が無い場合は弱化せず拒否する |
-| `--max-frame-bytes <n>` | | `10485760`（10 MiB） | 中継両方向の 1 JSON-RPC フレームの上限 — MCP TypeScript SDK と同じ境界。上限超過のフレームはその要求だけ失敗し、セッションは落ちない。拒否は `mcp_message.denied` の `reason=frame-too-large` として監査される。0・非数値・値なしは拒否 |
+| `--max-frame-bytes <n>` | | `10485760`（10 MiB） | 中継両方向の 1 JSON-RPC フレームの上限 — MCP TypeScript SDK と同じ境界。上限超過のフレームはその要求だけ失敗し、セッションは落ちない（[例外](#frame-cap)を除く）。拒否は `mcp_message.denied` の `reason=frame-too-large` として監査される。0・非数値・値なしは拒否 |
 
 **ポリシープロビナンス:** `--policy` のバイト列は起動権限である。Unix／Windows のネイティブ起動では、起動ユーザーの所有だけを根拠にするファイル由来ポリシーは拒否される。Unix では root 制御下、Windows では管理者制御下のポリシーストアを使うか、[セキュリティモデル](#2-セキュリティモデル)に記載するとおりレビュー時の `.policy.hash` を `MCP_WRIT_POLICY_APPROVAL_SHA256` に固定すること。相対パスのファイルシステムルールや差し替え可能なリンクがある場合は、`MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1` でもダイジェストが必須である。
 
@@ -1207,7 +1207,7 @@ Auditor は引き続き **stdio JSON-RPC プロキシ**。同一ビルドで両�
 - **`requestState`:** 不透明なパススルー。構造化ポリシー入力として解釈しない（HMAC も見ない）。存在は監査ログ。**64 KiB** 超は fail-secure で拒否する — 要求側は全メソッドの `params.requestState`、応答側は `input_required` 中間応答の `result.requestState` に適用する。Confused Deputy も `trajectory` もこれに結びつけない。
 - **`inputResponses`:** `arguments` の兄弟なので `args_schema` を迂回する。KDL の `input_responses`（`auto` / `deny` / `allow` / `inspect`）。**安全なデフォルト（`auto`）:** スキーマ、`side_effect`、実効的な filesystem/network/syscall 制約を持つツールでは、`allow` または `inspect` を明示しなければ `inputResponses` を拒否。
 - **`-32001`:** mcp-writ のアプリケーションエラー（grandfathered）。MCP 予約ではない。`HeaderMismatch` は `-32020`。
-- **フレーム上限:** 各 JSON-RPC 行は `--max-frame-bytes`（既定 **10 MiB**、MCP TypeScript SDK と同じ境界）に収まる必要がある。上限超過のフレームはその要求だけ失敗する — 終端の改行まで読み捨てるため次フレームは正しくパースされ、有界な先頭/末尾ウィンドウが相関 `id` を回収する（要求の `id` は先頭寄り、TS SDK の応答は `id` を末尾に置く）。上限超過のクライアント→サーバー要求は転送されず、回収した id 宛てに `-32001` エラーが返る。上限超過の通知は応答なしに落とされる。上限超過のサーバー→クライアント応答は追跡済み要求のブックキーピングを解放し、その id 宛てにエラーを返す — 相関できない場合は `id: null`。回収したサーバー→クライアント*要求*には 2025 ではサーバーへエラーを返す（2026 は同方向を禁じるためドロップ）。超過フレームは `--dry-run` でも一切転送されない — ドレイン後に残るのは有界ウィンドウだけだからである。唯一セッションを終了させるのは Auditor 自身の*内部* `tools/list`（ページネーション・`list_changed` 再検証）への超過応答 — 検証済みリストを組み立てられないため、他の内部応答拒否と同じく abort する。この上限はフレーム単位 — tools/list の帳簿上限（保持するクライアント元要求 8 MiB、組み立てページ合計 16 MiB）、監査フィールドの 1 KiB 切り詰め、Windows Sandbox リレーの転送チャンク分割はいずれも独立で変更されない。上限を上げると処理中の 1 フレームが占有できるメモリも増える — 上限内のフレームは全体をバッファする。
+- <a id="frame-cap"></a>**フレーム上限:** 各 JSON-RPC 行は `--max-frame-bytes`（既定 **10 MiB**、MCP TypeScript SDK と同じ境界）に収まる必要がある。上限超過のフレームはその要求だけ失敗する — 終端の改行まで読み捨てるため次フレームは正しくパースされ、読み捨て中もフレーム最上位の `id` を位置によらず追跡する（TS SDK の応答は `id` を末尾に置く）。上限超過のクライアント→サーバー要求は転送されず、回収した id 宛てに `-32001` エラーが返る。上限超過の通知は応答なしに落とされる。上限超過のサーバー→クライアント応答は追跡済み要求のブックキーピングを解放し、その id 宛てにエラーを返す — 相関できない場合は `id: null`。回収したサーバー→クライアント*要求*には 2025 ではサーバーへエラーを返す（2026 は同方向を禁じるためドロップ）。超過フレームは `--dry-run` でも一切転送されない — ドレイン後に残るのは有界ウィンドウと `id` だけだからである。セッションが終了するのは次の 3 つの場合である: 上限を 64 MiB 超えるまで、または上限を超えてから 5 秒以内に改行が届かないフレーム。未応答の要求がある間に届いた、最上位の `id` がない、または読み取れない超過応答。Auditor 自身の*内部* `tools/list`（ページネーション・`list_changed` 再検証）への超過応答 — 検証済みリストを組み立てられないため、他の内部応答拒否と同じく abort する。この上限はフレーム単位 — tools/list の帳簿上限（保持するクライアント元要求 8 MiB、組み立てページ合計 16 MiB）、監査フィールドの 1 KiB 切り詰め、Windows Sandbox リレーの転送チャンク分割はいずれも独立で変更されない。上限を上げると処理中の 1 フレームが占有できるメモリも増える — 上限内のフレームは全体をバッファする。
 - **Confused Deputy:** オプトイン（`confused_deputy_protection`、デフォルトはオフ）。役割はツールごとの `deputy` ブロックで明示（スキーマ v2）。ブロックの無いツールには固定名 `list_files` / `list_directory`（発見）と `read_file`（利用）の明示的な互換マッピングが残る。`input_required` 中間応答、JSON-RPC エラー、`isError` 応答は `known_paths` を一切育てない。子プロセス 1 つあたりの `known_paths` で、役割の結び付かないツールにはこの機能の検査はかからない。仕様上 stdio プロセス ≠ セッション。インターリーブしたクライアントは集合を共有する — 推奨はクライアント 1 つにつき子プロセス 1 つ。
 
 仕様: [MRTR](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr)、[tools](https://modelcontextprotocol.io/specification/2026-07-28/server/tools)、[versioning](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning)、[base / エラーコード](https://modelcontextprotocol.io/specification/2026-07-28/basic/)。
@@ -1218,13 +1218,13 @@ Windows の Warden は Landlock/seccomp ではなく AppContainer を使う。�
 
 | 制御 | 振る舞い |
 |---------|----------|
-| アウトバウンド（OS） | 粗いケイパビリティ SID のみ（`internetClient`、`internetClientServer`、`privateNetworkClientServer`）。AppContainer 層にホスト／ポート単位のフィルタはない。 |
+| アウトバウンド（OS） | 粗いケイパビリティ SID のみ（`internetClient`、`internetClientServer`、`privateNetworkClientServer`）。AppContainer 層にホスト／ポート単位のフィルタはない。`inbound allow=#true` のない無制限 egress（`allow host="*"`）は**起動時に拒否**される: `privateNetworkClientServer` は着信接続も許すため、ポリシーで明示的に許可する必要がある。 |
 | `defaults.network` の allowlist + `deny host="*"` | `appcontainer` では **ポリシー読み込み時に拒否**。OS deny-all（`allow` 空）か OS 無制限（`allow host="*"` / `deny_all_others=false`）を選ぶ。`psec` では素の IPv4 宛先のみこの組み合わせが表現可能。他の形式は拒否（後述）。 |
 | ツール単位の `network` | すべてのプラットフォームで Auditor のみ。`tools/call` 引数を検査する。生ソケットは仲介しない。 |
 | ファイルシステムパス | 照合は **大文字小文字を無視**。通常の Win32 表記では、overlap／信頼パス判定のために最終コンポーネントの末尾ドット・空白列（`f...` と `f ` はいずれも `f` を指す）、中間コンポーネント末尾の単一ドット（`work.` は `work` を指し、中間コンポーネントの末尾空白や 2 個以上連続した末尾ドットは literal なオブジェクト名のまま）、および既存の 8.3 短縮名エイリアスをディスク上の長名コンポーネントへ畳み込む。`\\?\` verbatim コンポーネントは Windows が別オブジェクトとして扱うため literal のままとし、解決できないエイリアスは fail-closed で拒否する。`/workspace` のような POSIX ルートは POSIX のまま残り、カレントドライブ（`D:/workspace`）へは **書き換えない**。ツール単位の `filesystem` は Auditor 検査。AppContainer ACL は **グローバル** のファイルシステムリストを使う。 |
 | プロセス寿命 | 子プロセスは `KILL_ON_JOB_CLOSE` の Job Object に入り、Job ハンドルが閉じられると子孫を含む全プロセスが終了する。ただしこのフラグは子孫の *生成* 自体は妨げない。起動パスは `PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY`/`PROCESS_CREATION_CHILD_PROCESS_RESTRICTED` を設定せず、AppContainer プロセスの子は通常コンテナトークンを継承する。観測された起動条件（コンテナの付与範囲外にある作業ディレクトリの継承、コンソールなし、stdio パイプのみのハンドル継承）では、ワークロードからの子プロセス起動は拒否された — これは保証された制限ではなく、この起動構成で観測された性質として扱うこと。 |
 | ハンドル継承 | 継承されるのは stdio パイプのみ（`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`）。 |
-| DACL 付与 | AppContainer SID に付与したアクセスは、サンドボックス破棄時に復元する。付与に失敗したパス（変更できないシステムパスなど）は警告を記録して続行する — アクセスを広げることはないが、拒否とも保証されない。有効なアクセス可否は対象の既存 ACL に従い、既存の ALL_APPLICATION_PACKAGES ACE があればコンテナは引き続きアクセスできる。失敗した付与は起動レポートに `Failed` として記録される。 |
+| DACL 付与 | AppContainer SID に付与したアクセスは、サンドボックス破棄時に復元する。各付与は適用前に、現在のユーザー向けに保護した記録にも残す。`mcp-writ` が復元前に強制終了された場合は、次の起動が残った付与とプロファイルを取り除く。実行中の別の起動には触れない。新しい起動はこの回収を最大 120 秒待ち、起動以外の `mcp-writ` コマンドは約 2 秒だけ試みる（大きなツリーへの付与では時間がかかることがある）。記録は `mcp-writ` を実行した場所の `.mcp-writ-appcontainer-recovery` に置く。正常終了すれば消えるが、強制終了された場合は回収されるまで残るため、必要ならバージョン管理の対象から外す。記録を見つけられるのは同じ場所から起動したときだけなので、強制終了の後は同じ場所からもう一度起動するか、毎回 `MCP_WRIT_ACL_RECOVERY_DIR` に決まったディレクトリ（親は作成済みであること）を指定する。実行中の起動は自分の記録を開いたままにするため、そのサーバーは記録を変更・削除・改名できない。ただし、その場所への書き込みを許可したサーバーは、以前の起動が残した記録を削除できる。それが問題になる場合は別の場所を指定する。記録を作成できなければ、警告を記録し、記録なしで起動を続ける。記録は電源断に備えたフラッシュをしない。また、0.5.3 より前のバージョンが残した付与には記録がない。付与に失敗したパス（変更できないシステムパスなど）は警告を記録して続行する — アクセスを広げることはないが、拒否とも保証されない。有効なアクセス可否は対象の既存 ACL に従い、既存の ALL_APPLICATION_PACKAGES ACE があればコンテナは引き続きアクセスできる。失敗した付与は起動レポートに `Failed` として記録される。 |
 | 宛先別ネットワーク | ロードを通過する `defaults.network allow` エントリ（無制限アウトバウンドのポリシー）は、起動レポートで `skipped` の `net_destination` 付与として表示される — AppContainer のケイパビリティは all-or-none なので、当該エントリは RPC 層でのみ強制される。 |
 
 ループバック免除は HTTP トランスポート設定に従うが、実装済みランタイムは引き続き stdio のみである。
@@ -1902,6 +1902,15 @@ mcp-writ plan --policy policy.kdl -- node my-mcp-server.js
 mcp-writ run --dry-run --policy policy.kdl --audit-log ./audit.jsonl -- node my-mcp-server.js
 ```
 
+Linux では、ポリシーに `binary-hash`・`entrypoint-hash`・`lockfile-hash` の
+いずれかがあると（生成された草案には付きます）、ホスト上の dry-run はサーバーを
+専用の PID 名前空間で動かし、セッション終了後にプロセスが残らないようにします。
+`mcp-writ` 自体が強制終了された場合も同じです。
+ファイル・ネットワーク・ユーザー ID はホストのままですが、その中では `sudo` などの
+権限昇格は使えません。非特権のユーザー名前空間を許可していないホストでは、起動を
+`pinned workload: …` で拒否します。その場合は `plan` と、サンドボックスありの
+`run` で確認してください。
+
 ドライランモードでは:
 - `tools/call` のポリシー違反は `[DRY-RUN]` プレフィックス付きでログされ、サーバーへ転送される。ただし `tools/list` の収集や `list_changed` 再検証の進行中は、`tools/call` が一時的に拒否される（fail-secure）
 - 既定の `--fail-on high` では、初見 `tools/list` の Critical / High は **fail-closed**: クライアントは JSON-RPC エラーを受け取り、`result` は無い（enforce と同じ）。`list_changed` 再検証の失敗（検証失敗や内部 re-list へのエラー応答）も同様にセッションを abort する。クライアント起点の `tools/list` の検証失敗（baseline・ハッシュ不一致など）も同じく fail-closed: クライアントは JSON-RPC エラーを受け取り、応答は転送されず、セッションを abort する
@@ -1961,7 +1970,7 @@ mcp-writ inspect --format json /path/to/my-mcp-server
 | 兆候 | 出る場所 | 意味 |
 |---|---|---|
 | `tools/call` への JSON-RPC `error` 応答。監査イベントは `tool_call.denied` | stdout フレーム + 監査ログ（`request_id` は生 JSON トークンをそのまま保持する。文字列 id は引用符付き。型付き id に戻すには値を JSON としてパースする） | **Auditor のポリシー拒否** — リクエストがサーバーへ届く前にポリシー違反だった |
-| メッセージが `frame-too-large` で終わる JSON-RPC `error`（`code: -32001`）。id は要求のものか `null`。監査イベントは `reason=frame-too-large` の `mcp_message.denied` | stdout フレーム + 監査ログ（`details` に `frame_bytes`/`frame_limit` を持つ） | **Auditor のフレーム上限拒否** — 片側の JSON-RPC フレームが `--max-frame-bytes`（既定 10 MiB）を超えた。その要求だけが失敗し、セッションは次フレームで継続する。正当に大きなフレームを出すピアなら上限を上げる |
+| メッセージが `frame-too-large` で終わる JSON-RPC `error`（`code: -32001`）。id は要求のものか `null`。監査イベントは `reason=frame-too-large` の `mcp_message.denied` | stdout フレーム + 監査ログ（`details` に `frame_bytes`/`frame_limit` を持つ） | **Auditor のフレーム上限拒否** — 片側の JSON-RPC フレームが `--max-frame-bytes`（既定 10 MiB）を超えた。その要求だけが失敗し、セッションは次フレームで継続する。ただし、フレームが終わらない場合、未応答の要求がある間に最上位の `id` を読み取れない応答が届いた場合、Auditor 自身の内部 `tools/list` への応答だった場合（`id` を読み取れても）は終了する（[フレーム上限](#frame-cap)）。`id` を読み取れて、それが未応答の要求のどれとも一致しないだけなら終了しない。正当に大きなフレームを出すピアなら上限を上げる |
 | `request denied (init-order): "<method>" arrived before the session was initialized — send initialize, wait for its result, send notifications/initialized, then other requests` と読める JSON-RPC `error`（順序違反した*サーバー*には方向に応じた文言 `— a server request other than ping must wait for the client's notifications/initialized` が返る）。同じ診断が stderr に1度だけ出る（初回の拒否のみ）。監査イベントは `reason=init-order` の `mcp_message.denied` | stdout フレーム + stderr 1行 + 監査ログ | **MCP 初期化順序の違反** — ハンドシェイク完了前にリクエストが届いた。クライアント→サーバーでは `initialize` の結果が戻るまで `initialize` と `ping` のみが送れる（結果到達後は他の要求も通る）。サーバー→クライアントでは `ping` 以外の要求は `notifications/initialized` を待つ。ピアの送信順序バグであり、ポリシー拒否ではない |
 | `initialize` の id に `response rejected (unsupported-version): server negotiated unsupported protocol version "<v>" (supported: <list>)` と読める JSON-RPC `error`。同じ1行が stderr にも1回出る。監査イベントは `reason=unsupported-version` の `mcp_message.denied` | stdout フレーム + stderr 1行 + 監査ログ（`details` に `server_protocol_version=<v>`/`supported=<list>` を持つ） | **未対応の交渉プロトコル版** — サーバーが `initialize` に mcp-writ が受理できない `protocolVersion` で応答した（`initialize` で交渉できるのは `2025-11-25` のみ。`2026-07-28` は `server/discover`/`_meta` で交渉するもので `initialize` では受理されない）。セッションは開いたまま: `ping` は生存確認として応答しうるが、初期化を要する他のメソッドは交渉が成立するまで init 順序で失敗し続ける。再送した `initialize` は再交渉できる |
 | stderr に `Server verification failed: ...` でセッション中断 | stderr + セッション終了 | **サーバー側検証の失敗** — 検証不能な `tools/list`、不正なサーバーフレーム、検証途中で stdout を閉じたサーバー。リクエスト単位のポリシー違反ではない |
@@ -2075,7 +2084,7 @@ capability matrix にはまだ `adopted` でない opt-in の egress 経路が 3
 - **`plan`／`report`／JSONL の一致。** `plan`、起動 `--report`、監査ストリームが同じ起動について同じ制御を記述すること — 制御 id は capability-matrix 行と一致し、`not_applied` は主張せず開示する。
 - **限界の文書化開示。** `capability-matrix.json` の `deficiencies`/`select`/`refuse` 行が残存する開口部をすべて挙げていること — レビューで再発見されるものを残さない。
 
-現時点（v0.5.2）の充足状況:
+現時点（v0.5.3）の充足状況:
 
 | 経路 | matrix | 記録済み範囲 | 境界ファジング | `adopted` に欠けるもの |
 |---|---|---|---|---|

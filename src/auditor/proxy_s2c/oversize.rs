@@ -10,8 +10,8 @@ use crate::auditor::proxy_list_state::S2cListState;
 use crate::auditor::proxy_rpc;
 use crate::auditor::proxy_state::ProxyShared;
 use crate::auditor::proxy_wire::{
-    FrameRoot, build_jsonrpc_error, frame_too_large_message, oversize_extra,
-    recover_id_candidates_proven, recover_last_root_id_candidates, recover_method,
+    FrameRoot, build_jsonrpc_error, envelope_ids_exhaustive, frame_too_large_message,
+    oversize_extra, recover_id_candidates_proven, recover_last_root_id_candidates, recover_method,
     recover_response_evidence, recover_response_shape, rpc_id_from_raw_id, write_child_frame,
     write_client_frame,
 };
@@ -218,11 +218,11 @@ where
             let no_usable_id = !candidates
                 .iter()
                 .any(|raw| rpc_id_from_raw_id(raw).is_some_and(|id| !matches!(id, RpcId::Null)));
-            // A frame the retained windows do not cover is
-            // unclassifiable — the response's real `id` may sit in the
-            // dropped middle, so an all-miss candidate list cannot
-            // prove the frame an orphan either.
-            let whole_covered = frame.head.len().saturating_add(frame.tail.len()) >= frame.bytes;
+            // When neither the retained windows nor the reader's own
+            // envelope scan cover the first root, the response's real
+            // `id` may sit in the dropped middle, so an all-miss
+            // candidate list cannot prove the frame an orphan either.
+            let ids_exhaustive = envelope_ids_exhaustive(frame);
             let mut consumed_any = false;
             for raw in candidates {
                 let Some(sid) = rpc_id_from_raw_id(&raw) else {
@@ -310,7 +310,7 @@ where
             // claimed — but with a dropped middle the miss proves
             // nothing, so only attribution itself discharges the abort.
             if !consumed_any
-                && (no_usable_id || !whole_covered)
+                && (no_usable_id || !ids_exhaustive)
                 && shared.wire.lock().await.has_unanswered(C2S)
             {
                 return Err(AuditorError::VerificationFailed(

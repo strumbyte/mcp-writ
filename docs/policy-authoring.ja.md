@@ -237,6 +237,15 @@ mcp-writ generate-policy --live-discovery --output policy.discovered.kdl -- pyth
 mcp-writ run --dry-run --policy /opt/mcp-config/policy.kdl --audit-log /opt/mcp-logs/dry-run.jsonl -- /opt/mcp-server/my-mcp-server
 ```
 
+Linux では、ポリシーに `binary-hash`・`entrypoint-hash`・`lockfile-hash` の
+いずれかがあると（生成された草案には付きます）、ホスト上の dry-run はサーバーを
+専用の PID 名前空間で動かし、セッション終了後にプロセスが残らないようにします。
+`mcp-writ` 自体が強制終了された場合も同じです。
+ファイル・ネットワーク・ユーザー ID はホストのままですが、その中では `sudo` などの
+権限昇格は使えません。非特権のユーザー名前空間を許可していないホストでは、起動を
+`pinned workload: …` で拒否します。その場合は `plan` と、サンドボックスありの
+`run` で確認してください。
+
 Windows の例なら、PowerShell で次のように指定します。
 
 ```powershell

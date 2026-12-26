@@ -407,7 +407,8 @@ pub(crate) async fn spawn_namespaced_attempt(
     let cfg = SpawnConfig {
         argv: argv.to_vec(),
         resolved_exe: program.to_path_buf(),
-        policy_kdl_fd,
+        confinement: super::Confinement::Sandboxed { policy_kdl_fd },
+        cwd: None,
         env,
         exec_uncloak_fds: opts.exec_uncloak_fds.clone(),
         exec_uncloak_fd_owners: opts.exec_uncloak_fd_owners.clone(),
@@ -516,8 +517,14 @@ pub(crate) async fn spawn_namespaced_attempt(
     // 6 — start the proxy before GO. A TUN clone failure is a launch
     // failure, not a panic: kill the group exactly like every other
     // refused stage.
-    let proxy_tun = match startup_guard.child().tun.try_clone() {
-        Ok(f) => f,
+    let tun = startup_guard
+        .child_mut()
+        .tun
+        .take()
+        .ok_or_else(|| std::io::Error::other("init handed over no TUN"))
+        .and_then(|tun| Ok((tun.try_clone()?, tun)));
+    let (proxy_tun, tun) = match tun {
+        Ok(tuns) => tuns,
         Err(e) => {
             let cleanup = startup_guard.start_cleanup();
             let confirmed = startup_cleanup_confirmed(cleanup).await;
@@ -712,7 +719,7 @@ pub(crate) async fn spawn_namespaced_attempt(
             lifetime_cgroup,
             namespaced: Some(Box::new(NamespacedRuntime {
                 proxy: proxy_task,
-                tun: launched.tun,
+                tun,
                 proxy_lost: proxy_lost.clone(),
                 proxy_finished: false,
             })),
@@ -728,6 +735,83 @@ pub(crate) async fn spawn_namespaced_attempt(
             inner: RunningChildInner::Tokio(Box::new(launched.child)),
         },
     )
+}
+
+/// Why [`launch_with_lifetime_boundary`] started no workload.
+pub(in crate::warden) enum LifetimeLaunchError {
+    /// The host could not provide the PID namespace.
+    Boundary(String),
+    /// The boundary stood, but the workload did not start in it.
+    Spawn(String),
+}
+
+/// Start an unsandboxed workload as PID 1 of a private PID namespace, with
+/// the host's files, network and ids. The workload cannot leave the
+/// namespace, and the kernel ends every process in it with PID 1, so
+/// teardown is provable where an unconfined cgroup is not. Blocks for the
+/// bounded handshake; there is no fallback to an unbounded launch.
+pub(in crate::warden) fn launch_with_lifetime_boundary(
+    program: &Path,
+    argv: &[String],
+    opts: &SpawnOptions,
+) -> Result<(RunningChild, crate::enforcement::ProcessGrant), LifetimeLaunchError> {
+    let cfg = SpawnConfig {
+        argv: argv.to_vec(),
+        resolved_exe: program.to_path_buf(),
+        confinement: super::Confinement::LifetimeOnly,
+        cwd: opts.cwd.clone(),
+        env: spawn_env_pairs(opts),
+        exec_uncloak_fds: opts.exec_uncloak_fds.clone(),
+        exec_uncloak_fd_owners: opts.exec_uncloak_fd_owners.clone(),
+        // The verified copy is mounted from the masked `/run`, which this
+        // route keeps as the host's. The parent's path gate is the proof.
+        entry_pin: None,
+        entry_pin_owner: None,
+    };
+    let mut launched = spawn_namespaced_child_tokio(&cfg).map_err(LifetimeLaunchError::Boundary)?;
+    if let Err(detail) = launched.go() {
+        // The registered owner confirms teardown; process exit drains it.
+        cleanup_namespaced_child(launched, None, None);
+        return Err(LifetimeLaunchError::Spawn(detail));
+    }
+    let (Some(stdin), Some(stdout)) = (launched.child.stdin.take(), launched.child.stdout.take())
+    else {
+        cleanup_namespaced_child(launched, None, None);
+        return Err(LifetimeLaunchError::Spawn(
+            "failed to capture child stdin/stdout".into(),
+        ));
+    };
+    let grant = crate::enforcement::ProcessGrant {
+        subject: crate::enforcement::GrantSubject::Rule {
+            kind: "process_lifetime",
+            name: "workload PID namespace".into(),
+        },
+        origin: crate::enforcement::GrantOrigin::Runtime,
+        state: crate::enforcement::ControlState::Verified,
+        reason: Some(
+            "the unsandboxed workload is PID 1 of a private PID namespace; the kernel \
+             terminates every process in it when that process exits"
+                .into(),
+        ),
+    };
+    let child = RunningChild {
+        stdin: Some(Box::new(stdin)),
+        stdout: Some(Box::new(stdout)),
+        stdout_cutoff: None,
+        pgid: launched.pid() as u32,
+        reaped: false,
+        sweep_coordinator: crate::warden::child::DescendantSweepCoordinator::new(),
+        post_exit_sweep_first: None,
+        post_exit_sweep_second: None,
+        unotify_listener: None,
+        lifetime_cgroup: None,
+        namespaced: None,
+        namespaced_report: None,
+        namespaced_lifetime_boundary: Some(launched.lifetime),
+        guest_pid_namespace: None,
+        inner: RunningChildInner::Tokio(Box::new(launched.child)),
+    };
+    Ok((child, grant))
 }
 
 /// A caller-visible teardown may wait only briefly for confirmation. The

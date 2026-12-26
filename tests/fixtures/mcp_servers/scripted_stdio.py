@@ -79,8 +79,10 @@ negotiated-version pin:
                         result without resultType (wire-denied on 2026)
   big_reply           — tools/call answers a ~2 MiB result with `id`
                         serialized LAST (TS-SDK layout); exercises the
-                        auditor's oversized-frame refusal + tail-window
+                        auditor's oversized-frame refusal + trailing
                         id recovery
+  big_reply_no_id     — like big_reply, but the response carries no `id`
+  big_reply_stall     — like big_reply, but the line is never finished
   final_reply         — write a 256 KiB result and exit immediately
   big_reply_ghost     — before answering tools/call, emits an oversized
                         response under a never-registered id (an
@@ -519,6 +521,14 @@ def handle_tools_call(mode: str, msg: dict, v26_mode: bool, pending_s2c: dict) -
             reply(response)
             sys.exit(0)
         reply({"jsonrpc": "2.0", "result": payload, "id": mid})
+        return
+    if mode == "big_reply_no_id" and name == "read_file":
+        reply({"jsonrpc": "2.0", "result": {"text": "x" * BIG_REPLY_PAD}})
+        return
+    if mode == "big_reply_stall" and name == "read_file":
+        # The main loop goes back to reading stdin; no newline follows.
+        sys.stdout.write('{"jsonrpc":"2.0","result":"' + "x" * BIG_REPLY_PAD)
+        sys.stdout.flush()
         return
     if mode == "big_reply_ghost" and name == "read_file":
         # An oversized response under a never-registered id — no tracked

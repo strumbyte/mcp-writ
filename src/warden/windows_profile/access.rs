@@ -38,6 +38,14 @@ pub(super) fn verify_process_image(
     }
 }
 
+fn warn_unrecorded(error: &std::io::Error) {
+    tracing::warn!(
+        "temporary file permissions of this launch are not recorded for recovery, \
+         and stay behind if the process is killed: {error} \
+         (start mcp-writ in a writable directory, or set MCP_WRIT_ACL_RECOVERY_DIR)"
+    );
+}
+
 enum ExistingAccessBacking {
     Owned(std::fs::File),
     Grant(usize),
@@ -307,6 +315,29 @@ fn deny_overlaps_resolved_target(
     }
 }
 
+/// Name a grant in the journal: its root together with the descendants passed
+/// to each call. Call before the first DACL write of any of them.
+fn recorder<'a>(
+    journal: &'a mut Option<journal::GrantJournal>,
+    grant: &GrantedObject,
+) -> impl FnMut(&[PropagatedObject]) -> Result<(), String> + use<'a> {
+    let mut target = journal.as_mut().and_then(|journal| {
+        // Without a local volume identity recovery could never find the
+        // object again; teardown by handle is unaffected.
+        recovery::GrantId::from_pin(grant)
+            .map_err(|e| warn_unrecorded(&e))
+            .ok()
+            .map(|id| (journal, id))
+    });
+    move |descendants| {
+        target.as_mut().map_or(Ok(()), |(journal, id)| {
+            journal
+                .record(id, descendants)
+                .map_err(|e| format!("record the grant for crash recovery: {e}"))
+        })
+    }
+}
+
 impl AppContainerSandbox {
     /// Create a new AppContainer sandbox profile.
     ///
@@ -335,6 +366,14 @@ impl AppContainerSandbox {
         // timestamp prefix — so launches inside the same millisecond
         // cannot derive the same name.
         const MAX_CREATE_ATTEMPTS: usize = 4;
+        recovery::wait_before_launch();
+        let mut journal = if recovery::host_cli() {
+            journal::GrantJournal::open()
+                .map_err(|e| warn_unrecorded(&e))
+                .ok()
+        } else {
+            None
+        };
         let description = "Sandboxed MCP server process";
         let mut attempts = 0;
         let (profile_name, container_sid) = loop {
@@ -376,6 +415,9 @@ impl AppContainerSandbox {
                             windows::Win32::Foundation::ERROR_ALREADY_EXISTS.0,
                         );
                     if !collision || attempts >= MAX_CREATE_ATTEMPTS {
+                        if let Some(journal) = journal {
+                            journal.discard();
+                        }
                         return Err(WardenError::sandbox_setup(
                             SandboxStage::Prepare,
                             format!("CreateAppContainerProfile failed: {e}"),
@@ -384,6 +426,13 @@ impl AppContainerSandbox {
                 }
             }
         };
+
+        if let Some(Err(e)) = journal.as_mut().map(|j| j.begin(&profile_name)) {
+            warn_unrecorded(&e);
+            if let Some(journal) = journal.take() {
+                journal.discard();
+            }
+        }
 
         Ok(AppContainerSandbox {
             launch_pins: Default::default(),
@@ -402,6 +451,7 @@ impl AppContainerSandbox {
             // for experimentation with LPAC-only workloads.
             is_lpac: lpac_enabled(),
             granted_objects: Vec::new(),
+            journal,
             grant_indices: Default::default(),
             existing_access: Vec::new(),
             collapsed_access: Vec::new(),
@@ -1125,12 +1175,19 @@ impl AppContainerSandbox {
                     path: path.to_path_buf(),
                     propagates: inherit_children,
                     propagated: Vec::new(),
+                    parked: Vec::new(),
                     propagation_evidence: std::collections::HashSet::new(),
                     recovery_shared_evidence: None,
                 });
                 grant_index
             }
         };
+        recorder(&mut self.journal, &self.granted_objects[grant_index])(&[]).map_err(|e| {
+            WardenError::sandbox_setup(
+                SandboxStage::Apply,
+                format!("ACL grant for '{path_str}': {e}"),
+            )
+        })?;
         if matches!(target, GrantTarget::CollapsedDirectory) {
             self.last_collapsed_grant_mutated = true;
         }
@@ -1165,6 +1222,7 @@ impl AppContainerSandbox {
                 + usize::from(matches!(target, GrantTarget::CollapsedDirectory));
             let grant = &mut self.granted_objects[grant_index];
             let before_pins = grant.propagated.len();
+            let mut record_ahead = recorder(&mut self.journal, grant);
             let result = propagate_grant_object_local(
                 &grant.file,
                 self.container_sid,
@@ -1172,10 +1230,10 @@ impl AppContainerSandbox {
                 matches!(target, GrantTarget::CollapsedDirectory),
                 base,
                 &mut grant.propagated,
+                &mut record_ahead,
                 None,
             );
-            let pin_count = grant.propagated.len() - before_pins;
-            self.propagated_pin_count += pin_count;
+            self.propagated_pin_count += grant.propagated.len() - before_pins;
             result.map_err(|e| {
                 WardenError::sandbox_setup(
                     SandboxStage::Apply,
@@ -1253,9 +1311,22 @@ impl AppContainerSandbox {
         self.propagated_pin_count = self
             .granted_objects
             .iter()
-            .map(|grant| grant.propagated.len())
+            .map(|grant| grant.propagated.len() + grant.parked.len())
             .sum();
         result
+    }
+
+    /// Release the descendant pins once every pre-resume check has used
+    /// them, so the workload can replace the files it was granted.
+    pub(in crate::warden) fn park_propagated_pins(&mut self) {
+        for grant in &mut self.granted_objects {
+            if let Err(e) = recovery::park_propagated(grant) {
+                tracing::warn!(
+                    "files below '{}' cannot be replaced by rename during this session: {e}",
+                    grant.path.display()
+                );
+            }
+        }
     }
 
     pub(in crate::warden) fn bind_runtime_image(&mut self, path: &Path) -> Result<(), WardenError> {
@@ -1430,7 +1501,7 @@ impl AppContainerSandbox {
                         let base = self.retained_grant_resource_count()
                             + collapsed.len()
                             + usize::from(image.is_some());
-                        let mut added_pins = 0usize;
+                        let mut added_pins = 0;
                         let outcome = (|| -> Result<(), String> {
                             let grant = self
                                 .granted_objects
@@ -1447,6 +1518,7 @@ impl AppContainerSandbox {
                                 grant.identity,
                                 &target.path,
                             )?;
+                            let mut record_ahead = recorder(&mut self.journal, grant);
                             let result = propagate_grant_object_local(
                                 &grant.file,
                                 self.container_sid,
@@ -1454,6 +1526,7 @@ impl AppContainerSandbox {
                                 true,
                                 base,
                                 &mut grant.propagated,
+                                &mut record_ahead,
                                 Some(deadline),
                             );
                             added_pins = grant.propagated.len() - before_pins;
@@ -1553,6 +1626,9 @@ impl AppContainerSandbox {
             delete_owned_profile(&self.profile_name)?;
             self.profile_deleted = true;
         }
+        if let Some(journal) = self.journal.take() {
+            journal.discard();
+        }
         Ok(())
     }
 
@@ -1561,6 +1637,7 @@ impl AppContainerSandbox {
             name: std::mem::take(&mut self.profile_name),
             sid: std::mem::take(&mut self.container_sid),
             grants: std::mem::take(&mut self.granted_objects),
+            journal: self.journal.take(),
         }
     }
 

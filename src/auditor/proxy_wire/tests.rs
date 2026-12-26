@@ -325,6 +325,7 @@ fn oversize(head: &[u8], tail: &[u8]) -> OversizeFrame {
         head_next: None,
         bytes: head.len() + tail.len(),
         terminated: true,
+        envelope_ids: Default::default(),
     }
 }
 
@@ -475,6 +476,7 @@ fn window_edge_numeric_id_is_rejected_only_when_unproven() {
         head_next,
         bytes: 100,
         terminated: true,
+        envelope_ids: Default::default(),
     };
     // No lookahead — the byte past the head's edge is unknown.
     assert!(recover_id_candidates(&disjoint(None), false).is_empty());
@@ -547,6 +549,7 @@ fn proven_id_candidates_cover_tail_only_when_the_frame_is_whole() {
         head_next: None,
         bytes: 100,
         terminated: true,
+        envelope_ids: Default::default(),
     };
     assert_eq!(
         recover_id_candidates_proven(&disjoint),
@@ -663,12 +666,44 @@ async fn head_edge_numeric_id_uses_retained_lookahead() {
     );
     assert_eq!(recover_id_candidates(&f, false), vec!["42".to_string()]);
 
-    // Digit lookahead: `42` is a prefix of `421` — never recovered.
+    // Digit lookahead: `42` is a prefix of `421` — the head window alone
+    // never yields it, and the reader's envelope scan supplies the whole id.
     let data = oversized(&format!("1,\"rest\":\"{}\"", "m".repeat(9000)));
     assert_eq!(data[8192], b'1');
     let f = read_oversize(&data).await;
     assert_eq!(f.head_next, Some(b'1'));
-    assert!(recover_id_candidates(&f, false).is_empty());
+    assert_eq!(recover_id_candidates(&f, false), vec!["421".to_string()]);
+}
+
+/// The TS SDK writes a response's `id` after its `result`: with the
+/// middle dropped the id is still proven, and a nested one never is.
+#[tokio::test]
+async fn trailing_id_is_proven_across_a_dropped_middle() {
+    async fn read_oversize(frame: String) -> OversizeFrame {
+        let data = frame + "\n";
+        let mut r = tokio::io::BufReader::new(data.as_bytes());
+        let BoundedFrame::Oversize(f) = framing::read_frame_bounded(&mut r, 4096)
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected Oversize");
+        };
+        assert!(f.head.len() + f.tail.len() < f.bytes);
+        f
+    }
+    let pad = "x".repeat(40_000);
+    let f = read_oversize(format!(
+        r#"{{"result":{{"text":"{pad}","id":5}},"jsonrpc":"2.0","id":42}}"#
+    ))
+    .await;
+    assert_eq!(recover_id_candidates_proven(&f), vec!["42".to_string()]);
+    assert!(envelope_ids_exhaustive(&f));
+
+    // The final brace closes `result`; the root never closes.
+    let f = read_oversize(format!(r#"{{"result":{{"text":"{pad}","id":5}}"#)).await;
+    assert!(recover_id_candidates_proven(&f).is_empty());
+    assert!(!envelope_ids_exhaustive(&f));
 }
 
 #[test]

@@ -1452,7 +1452,7 @@ mod tests {
             .expect("test upstream socket must have a local address");
         let duplicates = wire::MAX_DUPLICATE_OBSERVATIONS * 5;
         let expected = MAX_INFLIGHT_QUERIES;
-        let (all_received_tx, all_received_rx) = mpsc::channel();
+        let (received_tx, mut received_rx) = tokio::sync::watch::channel(0);
         let (release_tx, mut release_rx) = tokio::sync::mpsc::channel(1);
         let upstream_task = tokio::spawn(async move {
             let mut pending = Vec::new();
@@ -1460,10 +1460,8 @@ mod tests {
             while let Ok((n, peer)) = socket.recv_from(&mut buf).await {
                 let response = compressed_duplicate_response(&buf[..n], duplicates);
                 pending.push((response, peer));
+                received_tx.send_replace(pending.len());
                 if pending.len() == expected {
-                    all_received_tx
-                        .send(())
-                        .expect("test must observe all upstream queries");
                     release_rx
                         .recv()
                         .await
@@ -1478,6 +1476,10 @@ mod tests {
         let exporter = ExportPublisher::with_sink_for_test(|generation| (generation, Ok(())));
         let (core, _allowlist, logger) = test_core(upstream, exporter);
 
+        // Every query stays unanswered until the release below, but one socket
+        // stands in for the upstream here: sent all at once, the queries can
+        // overflow its receive buffer, and the kernel then drops some.
+        const BURST: usize = 32;
         let mut tasks = tokio::task::JoinSet::new();
         for index in 0..MAX_INFLIGHT_QUERIES {
             let permit = core
@@ -1500,10 +1502,17 @@ mod tests {
                 )
                 .await
             });
+            let sent = index + 1;
+            if sent % BURST == 0 || sent == MAX_INFLIGHT_QUERIES {
+                timeout(
+                    TEST_QUERY_TIMEOUT,
+                    received_rx.wait_for(|received| *received == sent),
+                )
+                .await
+                .expect("maximum concurrent queries must all reach the upstream")
+                .expect("test upstream must keep running");
+            }
         }
-        all_received_rx
-            .recv_timeout(TEST_QUERY_TIMEOUT)
-            .expect("maximum concurrent queries must all reach the upstream");
         assert_eq!(core.inflight.available_permits(), 0);
         assert!(
             core.inflight.clone().try_acquire_owned().is_err(),

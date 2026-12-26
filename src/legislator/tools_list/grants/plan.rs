@@ -452,6 +452,9 @@ pub(super) fn carve_roots_with_limit_and_exec_map(
         blocked.extend(unscanned.iter().cloned());
         #[cfg(windows)]
         blocked.extend(ungrantable.iter().cloned());
+        // This launch creates its store after the scan if it is missing.
+        #[cfg(windows)]
+        blocked.extend(crate::warden::active_recovery_store().map(Path::to_path_buf));
         let mut total = cost(&plan);
         // Deny resolution touches the filesystem; keep the historical
         // count-only platforms free of that work when no count pressure

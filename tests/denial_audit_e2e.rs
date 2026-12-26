@@ -971,6 +971,11 @@ fn run_kernel_probe(probe: &Path, args: &[&str], dir: &Path) -> Run {
         .arg(probe)
         .args(args)
         .current_dir(dir)
+        // These legs exercise kernel denials, not policy provenance.
+        .env(
+            mcp_writ::policy::authority::POLICY_APPROVAL_SHA256_ENV,
+            common::fixture_approval_digest(&policy, None),
+        )
         // A parent-level skip var must not leak into the evidence run.
         .env_remove("MCP_WRIT_SKIP_SANDBOX")
         .stdin(Stdio::null())
@@ -1187,6 +1192,11 @@ fn run_pr18_probe(
         .arg(probe)
         .args(args)
         .current_dir(dir)
+        // These legs exercise kernel denials, not policy provenance.
+        .env(
+            mcp_writ::policy::authority::POLICY_APPROVAL_SHA256_ENV,
+            common::fixture_approval_digest(&policy, None),
+        )
         .env_remove("MCP_WRIT_SKIP_SANDBOX")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

@@ -43,6 +43,7 @@ use crate::policy::Policy;
 
 mod recovery;
 pub use recovery::recover_host_appcontainers;
+pub(crate) use recovery::{active_store as active_recovery_store, is_recovery_store};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants
@@ -51,6 +52,7 @@ pub use recovery::recover_host_appcontainers;
 mod access;
 mod acl;
 mod capabilities;
+mod journal;
 mod lifecycle;
 mod tree;
 
@@ -111,6 +113,10 @@ pub struct AppContainerSandbox {
     /// Windows' intermediate rewrite of the same root before the ACL mutex
     /// is released.
     granted_objects: Vec<GrantedObject>,
+    /// Names every object above to the next host invocation, should this
+    /// process end without its teardown. `None` outside the host CLI, or when
+    /// the recovery store is unusable.
+    journal: Option<journal::GrantJournal>,
     /// Preserve reverse grant order for teardown while deduplicating another
     /// spelling or hard link to an already pinned object in constant time.
     grant_indices: std::collections::HashMap<(u64, u64), usize>,

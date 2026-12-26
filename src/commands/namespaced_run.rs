@@ -738,7 +738,8 @@ mod imp {
             let cfg = SpawnConfig {
                 argv: cfg_argv,
                 resolved_exe: cfg_exe,
-                policy_kdl_fd,
+                confinement: namespaced::Confinement::Sandboxed { policy_kdl_fd },
+                cwd: None,
                 env: env_pairs,
                 exec_uncloak_fds: _held_fd_exec_plan
                     .as_ref()

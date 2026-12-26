@@ -81,7 +81,7 @@ static RUNNER_SHA256: OnceLock<String> = OnceLock::new();
 ///
 /// - The invoker is the launch contract's trusted party (the container
 ///   entrypoint or the VM startup/logon command), so the
-///   invoker-controlled argv[0]/`$PATH` resolution std warns about
+///   invoker-controlled `argv[0]`/`$PATH` resolution std warns about
 ///   carries no attacker input — and on Windows `current_exe` is the
 ///   kernel-reported image path, not an invoker-influenced lookup at
 ///   all.

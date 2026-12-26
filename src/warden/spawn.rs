@@ -45,13 +45,19 @@ fn pinned_lifetime_cannot_waive_its_cleanup_handle() {
 
 #[cfg(all(test, target_os = "linux"))]
 #[tokio::test]
-async fn pinned_unsandboxed_host_refuses_before_spawn() {
+async fn pinned_unsandboxed_host_never_runs_without_its_boundary() {
+    // The test binary answers the helper re-exec without a handshake, like
+    // a host that cannot build the namespace.
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("ran");
     let mut warden = Warden::new(crate::policy::Policy::default());
     warden.pinned_launch = true;
-    let Err(error) = warden.spawn_unsandboxed_async(&["/bin/true".into()]) else {
-        panic!("unconfined cgroup accepted for a pinned host launch");
+    let argv = ["/usr/bin/touch".into(), marker.to_str().unwrap().into()];
+    let Err(error) = warden.spawn_unsandboxed_async(&argv) else {
+        panic!("pinned host launch accepted without a lifetime boundary");
     };
-    assert!(error.to_string().contains("an unconfined cgroup"));
+    assert!(error.to_string().contains("pinned workload: "), "{error}");
+    assert!(!marker.exists());
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -1706,6 +1712,52 @@ impl Warden {
                     }
                 }
                 Err(source) => SpawnAttempt::err(report, source),
+            };
+        }
+
+        // A pinned workload still needs teardown the kernel can prove. This
+        // child holds the launcher's credentials and could write any cgroup
+        // file the launcher can, so on a host only a PID namespace of its own
+        // qualifies. A guest runner is already PID 1 of one (below).
+        #[cfg(target_os = "linux")]
+        if self.pinned_launch && !self.guest_entrypoint {
+            use namespaced::launch::{LifetimeLaunchError, launch_with_lifetime_boundary};
+            let program = program.unwrap_or(Path::new(&argv[0]));
+            let launched = launch_with_lifetime_boundary(program, argv, opts);
+            let mut report = plan_report();
+            let launched = match launched {
+                Err(LifetimeLaunchError::Boundary(detail)) => {
+                    return SpawnAttempt::err(
+                        report,
+                        WardenError::sandbox_setup(
+                            crate::error::SandboxStage::Policy,
+                            format!(
+                                "pinned workload: {detail} — no kernel-enforced \
+                                 descendant-lifetime boundary is available for this \
+                                 launch, so it is refused"
+                            ),
+                        ),
+                    );
+                }
+                Err(LifetimeLaunchError::Spawn(detail)) => Err(detail),
+                Ok(launched) => Ok(launched),
+            };
+            if let Some(o) = plan::env_observation(
+                self.env_contract_for(opts).as_ref(),
+                env_block_applies(opts),
+                launched.as_ref().err().cloned(),
+            ) {
+                report.observations.push(o);
+            }
+            return match launched {
+                Ok((child, grant)) => {
+                    report.plan.grants.push(grant);
+                    SpawnAttempt::ok(report, child)
+                }
+                Err(detail) => SpawnAttempt::err(
+                    report,
+                    WardenError::ProcessSpawn(std::io::Error::other(detail)),
+                ),
             };
         }
 

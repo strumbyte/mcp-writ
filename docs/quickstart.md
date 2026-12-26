@@ -210,6 +210,14 @@ data:
 mcp-writ run --dry-run --policy policy.kdl --audit-log ./audit.jsonl -- mcp-server-filesystem /srv/mcp-data
 ```
 
+On Linux, when the policy carries `binary-hash`, `entrypoint-hash`, or
+`lockfile-hash` — which generated drafts do — a dry-run on the host runs the
+server in a private PID namespace, so that none of its processes outlives the
+session, even when `mcp-writ` itself is killed. Files, network, and user ID
+stay the host's, but privilege elevation such as `sudo` does not work inside
+it. A host that does not allow unprivileged user namespaces refuses the launch
+with `pinned workload: …`; use `plan` and a sandboxed `run` there.
+
 Point a client (or a JSON-RPC script) at this command: `read_file` under the
 allowed root succeeds and is logged `tool_call.allowed`; a path outside it —
 e.g. a test file like `/tmp/hello-denied.txt` — is forwarded but logged

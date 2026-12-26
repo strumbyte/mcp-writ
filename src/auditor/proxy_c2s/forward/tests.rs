@@ -1186,6 +1186,7 @@ async fn unattributable_oversize_response_fails_closed_2025() {
         tail: Vec::new(),
         head_next: None,
         terminated: true,
+        envelope_ids: Default::default(),
     };
     let result = c2s_oversize(&shared, &frame).await;
     assert!(
@@ -1230,6 +1231,7 @@ async fn untracked_id_oversize_response_is_a_proven_orphan() {
         tail: Vec::new(),
         head_next: None,
         terminated: true,
+        envelope_ids: Default::default(),
     };
     let result = c2s_oversize(&shared, &frame).await;
     assert!(
@@ -1273,6 +1275,7 @@ async fn matched_oversize_response_still_answers_the_server() {
         tail: Vec::new(),
         head_next: None,
         terminated: true,
+        envelope_ids: Default::default(),
     };
     let result = c2s_oversize(&shared, &frame).await;
     assert!(
@@ -1330,6 +1333,7 @@ async fn matched_oversize_response_writes_no_server_reply_2026() {
         tail: Vec::new(),
         head_next: None,
         terminated: true,
+        envelope_ids: Default::default(),
     };
     let result = c2s_oversize(&shared, &frame).await;
     assert!(
@@ -1388,6 +1392,7 @@ async fn repeated_canonical_id_cannot_consume_a_replacement() {
         tail: Vec::new(),
         head_next: None,
         terminated: true,
+        envelope_ids: Default::default(),
     };
     let task_shared = shared.clone();
     let handle = tokio::spawn(async move { c2s_oversize(&task_shared, &frame).await });

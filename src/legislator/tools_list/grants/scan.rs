@@ -735,6 +735,13 @@ pub(super) fn scan_open_dir_windows(
             .ok_or_else(|| "secret-path scan budget exhausted".to_string())?;
         let path = logical_dir.join(&name_os);
         let name = name_os.to_string_lossy().to_ascii_lowercase();
+        if crate::warden::is_recovery_store(&path) {
+            // Launches add and remove records here while others run, and no
+            // server needs them. An exact grant on one could vanish before
+            // it is applied, and a recursive grant above would reach them.
+            tree.ungrantable.push(path);
+            continue;
+        }
         if is_reserved_entry_name(&name, inside_aws) {
             tree.secrets.push(path);
             continue;

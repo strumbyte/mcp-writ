@@ -13,11 +13,11 @@ use super::checker;
 use super::proxy_rpc::{self, WireFrame, WireState};
 use super::proxy_state::ProxyShared;
 use super::proxy_wire::{
-    FrameRoot, build_jsonrpc_error, build_tools_list_error_response, extract_raw_id_json,
-    extract_tool_name_from_json, frame_too_large_message, oversize_extra, read_proxy_frame,
-    read_proxy_frame_tracked, recover_id_candidates, recover_id_candidates_proven,
-    recover_last_root_id_candidates, recover_method, recover_response_shape, rpc_id_from_raw_id,
-    write_child_frame, write_client_frame,
+    FrameRoot, build_jsonrpc_error, build_tools_list_error_response, envelope_ids_exhaustive,
+    extract_raw_id_json, extract_tool_name_from_json, frame_too_large_message, oversize_extra,
+    read_proxy_frame, read_proxy_frame_tracked, recover_id_candidates,
+    recover_id_candidates_proven, recover_last_root_id_candidates, recover_method,
+    recover_response_shape, rpc_id_from_raw_id, write_child_frame, write_client_frame,
 };
 use super::session::RpcId;
 use crate::error::AuditorError;
@@ -542,8 +542,7 @@ where
         && response_shape
         && shared.wire.lock().await.has_unanswered(S2C)
     {
-        let whole_covered = frame.head.len().saturating_add(frame.tail.len()) >= frame.bytes;
-        let orphan = whole_covered
+        let orphan = envelope_ids_exhaustive(frame)
             && recover_id_candidates_proven(frame)
                 .iter()
                 .any(|raw| rpc_id_from_raw_id(raw).is_some_and(|id| !matches!(id, RpcId::Null)));

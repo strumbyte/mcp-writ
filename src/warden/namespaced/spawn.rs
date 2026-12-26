@@ -12,6 +12,20 @@ use crate::policy::grant_binding::GrantBindings;
 use std::io;
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
+/// How much of the namespaced route a launch uses.
+pub enum Confinement {
+    /// The full route: private netns + TUN, masked trees, Landlock and
+    /// seccomp. The read-only memfd carries the *effective* (bound)
+    /// policy as KDL — init re-loads it through `/proc/self/fd/N` so the
+    /// bytes it builds its rules from are identical to the parent's
+    /// view. Kept open by the parent until `go()` reports SANDBOXED.
+    Sandboxed { policy_kdl_fd: std::fs::File },
+    /// Only the PID namespace (with the user and mount namespaces it
+    /// needs), so an unsandboxed workload still cannot outlive its
+    /// launch. Files and network stay the host's.
+    LifetimeOnly,
+}
+
 /// Inputs the parent prepares before spawning the init helper.
 pub struct SpawnConfig {
     /// Workload argv — `[0]` keeps the caller's spelling inside the
@@ -19,11 +33,11 @@ pub struct SpawnConfig {
     pub argv: Vec<String>,
     /// Resolved argv[0] — the verified executable image init execs.
     pub resolved_exe: std::path::PathBuf,
-    /// Read-only memfd carrying the *effective* (bound) policy as KDL
-    /// — init re-loads it through `/proc/self/fd/N` so the bytes it
-    /// builds Landlock/seccomp bits from are identical to the parent's
-    /// view. Kept open by the parent until `go()` reports SANDBOXED.
-    pub policy_kdl_fd: std::fs::File,
+    /// What init builds around the workload.
+    pub confinement: Confinement,
+    /// Working directory for the workload; `None` inherits the
+    /// launcher's.
+    pub cwd: Option<std::path::PathBuf>,
     /// Restricted child environment assembled by the caller
     /// (`spawn_env_pairs`); `None` inherits the parent env.
     pub env: Option<Vec<(std::ffi::OsString, std::ffi::OsString)>>,
@@ -78,8 +92,9 @@ pub struct NamespacedChildTokio {
     pub(super) lifetime: NamespaceLifetime,
     pub(super) cgroup: Option<super::super::cgroup::LifetimeCgroup>,
     /// The TUN device inside the child's netns — the proxy's only
-    /// window into workload egress.
-    pub tun: std::fs::File,
+    /// window into workload egress. `None` on a lifetime-only launch.
+    pub tun: Option<std::fs::File>,
+    annotate: Annotate,
     sock: std::fs::File,
     /// Set when init reported a successful sandbox apply (`SANDBOXED`)
     /// — read after [`Self::go`].
@@ -106,6 +121,7 @@ pub struct NamespacedChildTokio {
 ///    go unenforced; the launch records it through the exit status.
 fn go_handshake(
     sock: &std::fs::File,
+    annotate: Annotate,
     sandbox_applied: &std::cell::Cell<Option<bool>>,
 ) -> Result<(), String> {
     use std::io::{Read, Write};
@@ -133,10 +149,7 @@ fn go_handshake(
     } else if let Some(t) = line.strip_prefix("SANDBOX-SKIPPED") {
         (false, t)
     } else if line.starts_with("ERR ") {
-        return Err(format!(
-            "init post-GO failure: {}",
-            annotate_init_err(&line)
-        ));
+        return Err(format!("init post-GO failure: {}", annotate(&line)));
     } else {
         return Err(format!("unrecognized init status: {}", line.trim()));
     };
@@ -153,10 +166,7 @@ fn go_handshake(
         tail.to_string()
     };
     if !tail.is_empty() {
-        return Err(format!(
-            "init exec stage failed: {}",
-            annotate_init_err(&tail)
-        ));
+        return Err(format!("init exec stage failed: {}", annotate(&tail)));
     }
     Ok(())
 }
@@ -172,6 +182,31 @@ fn annotate_init_err(line: &str) -> String {
     match err_stage_hint(trimmed) {
         Some(hint) => format!("{trimmed} — {hint}"),
         None => trimmed.to_string(),
+    }
+}
+
+/// Renders init's `ERR` line for the route that spawned it.
+type Annotate = fn(&str) -> String;
+
+/// [`annotate_init_err`] for a lifetime-only launch, which masks no trees
+/// and has no `--linux-mechanism` alternative.
+fn annotate_lifetime_err(line: &str) -> String {
+    let trimmed = line.trim();
+    let refused = ["unshare", "idmap", "mount", "proc-mount"]
+        .iter()
+        .any(|stage| trimmed == format!("ERR {stage} errno={}", libc::EPERM))
+        // `user.max_user_namespaces` reached, 0 included.
+        || trimmed == format!("ERR unshare errno={}", libc::ENOSPC);
+    if refused {
+        format!(
+            "{trimmed} — the host refused an unprivileged user and PID \
+             namespace; check kernel.unprivileged_userns_clone, \
+             user.max_user_namespaces, \
+             kernel.apparmor_restrict_unprivileged_userns, and any container \
+             profile that masks /proc"
+        )
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -220,7 +255,7 @@ impl NamespacedChild {
     /// timeout; a wedged init is killed after it and reported as a
     /// spawn failure.
     pub fn go(&mut self) -> Result<(), String> {
-        go_handshake(&self.sock, &self.sandbox_applied)
+        go_handshake(&self.sock, annotate_init_err, &self.sandbox_applied)
     }
 
     /// The receipt is bounded. Its independent owner holds the original
@@ -323,7 +358,7 @@ impl NamespacedChildTokio {
     /// inside `spawn_blocking` or accept the short stall (init answers
     /// within the timeout).
     pub fn go(&mut self) -> Result<(), String> {
-        go_handshake(&self.sock, &self.sandbox_applied)
+        go_handshake(&self.sock, self.annotate, &self.sandbox_applied)
     }
 
     /// The child's pid, for process-group teardown.
@@ -336,6 +371,17 @@ impl NamespacedChildTokio {
 /// `ERR <stage>` (init refused), EOF, or timeout — all non-READY
 /// outcomes are launch failures.
 fn await_ready(sock: &mut std::fs::File) -> Result<(std::fs::File, NamespaceLifetime), String> {
+    let [tun, forwarder, init] = await_ready_fds(sock, annotate_init_err)?;
+    let tun = std::fs::File::from(tun);
+    set_nonblocking(tun.as_raw_fd()).map_err(|e| format!("tun nonblocking failed: {e}"))?;
+    Ok((tun, NamespaceLifetime { forwarder, init }))
+}
+
+/// The `READY` message's descriptors, whose count the route fixes.
+fn await_ready_fds<const N: usize>(
+    sock: &mut std::fs::File,
+    annotate: Annotate,
+) -> Result<[OwnedFd; N], String> {
     set_sock_timeout(sock.as_raw_fd(), 15).map_err(|e| format!("handshake timeout setup: {e}"))?;
     let mut data = [0u8; 512];
     let mut iov = libc::iovec {
@@ -393,7 +439,7 @@ fn await_ready(sock: &mut std::fs::File) -> Result<(std::fs::File, NamespaceLife
     }
     let line = String::from_utf8_lossy(&data[..n as usize]);
     if line.starts_with("ERR ") {
-        return Err(format!("init refused: {}", annotate_init_err(&line)));
+        return Err(format!("init refused: {}", annotate(&line)));
     }
     if line != "READY" || msg.msg_flags & (libc::MSG_CTRUNC | libc::MSG_TRUNC) != 0 {
         return Err(format!(
@@ -401,12 +447,12 @@ fn await_ready(sock: &mut std::fs::File) -> Result<(std::fs::File, NamespaceLife
             line.trim()
         ));
     }
-    let [tun, forwarder, init]: [OwnedFd; 3] = fds.try_into().map_err(|_| {
-        "READY requires the TUN and both namespace lifetime descriptors".to_string()
-    })?;
-    let tun = std::fs::File::from(tun);
-    set_nonblocking(tun.as_raw_fd()).map_err(|e| format!("tun nonblocking failed: {e}"))?;
-    Ok((tun, NamespaceLifetime { forwarder, init }))
+    fds.try_into().map_err(|fds: Vec<OwnedFd>| {
+        format!(
+            "READY carried {} descriptors where this launch requires {N}",
+            fds.len()
+        )
+    })
 }
 
 fn ready_failure(
@@ -463,10 +509,9 @@ pub enum SpawnStdio {
 /// it without CLOEXEC.
 fn build_init_command(
     cfg: &SpawnConfig,
-    policy_path: &str,
     child_sock: RawFd,
     stdio: SpawnStdio,
-) -> std::process::Command {
+) -> Result<std::process::Command, String> {
     // These handles are ownership, not data for the command: reading them
     // here documents that the worker-held `SpawnConfig` keeps the raw fd
     // numbers valid through `pre_exec` even if the caller future is gone.
@@ -518,9 +563,25 @@ fn build_init_command(
     // Init control vars are always written last so neither the ambient
     // environment nor the policy-filtered block can shadow them.
     cmd.env(super::init_env::SOCK_FD, child_sock.to_string())
-        .env(super::init_env::EXE, cfg.resolved_exe.as_os_str())
-        .env(super::init_env::POLICY, policy_path);
-    if skip_sandbox_requested() {
+        .env(super::init_env::EXE, cfg.resolved_exe.as_os_str());
+    if let Some(dir) = &cfg.cwd {
+        cmd.current_dir(dir);
+    }
+    // Descriptors init itself needs besides stdio.
+    let mut handed_over = vec![child_sock];
+    let sandboxed = match &cfg.confinement {
+        Confinement::Sandboxed { policy_kdl_fd } => {
+            let fd = policy_kdl_fd.as_raw_fd();
+            handed_over.push(fd);
+            cmd.env(super::init_env::POLICY, format!("/proc/self/fd/{fd}"));
+            true
+        }
+        Confinement::LifetimeOnly => {
+            cmd.env(super::init_env::LIFETIME_ONLY, "1");
+            false
+        }
+    };
+    if sandboxed && skip_sandbox_requested() {
         // Debug hatch — an explicit supervisor-side opt-in. Init
         // answers `SANDBOX-SKIPPED` so the run records the weakened
         // state honestly instead of claiming `sandbox_applied`.
@@ -545,19 +606,15 @@ fn build_init_command(
     // for the workload exec); the entrypoint pin fd rides the same
     // uncloak list but is *not* keep-listed — the staged copy has
     // already been minted from the verified bytes, so init's scrub
-    // closes the descriptor before the workload exec.
-    let mut uncloak = cfg.exec_uncloak_fds.clone();
+    // closes the descriptor before the workload exec. Every other
+    // descriptor is sealed here: the helpers that wait for the workload
+    // never exec again, so its own scrub would not close their copies.
+    handed_over.extend(&cfg.exec_uncloak_fds);
     if let Some((fd, _, _)) = &cfg.entry_pin {
-        uncloak.push(*fd);
+        handed_over.push(*fd);
     }
-    if !uncloak.is_empty() {
-        use std::os::unix::process::CommandExt;
-        // Safety: the closure performs `fcntl` only — no heap, no lock.
-        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        unsafe {
-            cmd.pre_exec(move || super::super::uncloak_exec_fds(&uncloak));
-        }
-    }
+    super::super::attach_fd_hygiene(&mut cmd, &handed_over)
+        .map_err(|e| format!("list descriptors to seal: {e}"))?;
     if !cfg.exec_uncloak_fds.is_empty() {
         let keep = cfg
             .exec_uncloak_fds
@@ -572,7 +629,39 @@ fn build_init_command(
             .env(super::init_env::ENTRYPIN_TARGET, target.as_os_str())
             .env(super::init_env::ENTRYPIN_SHA, sha);
     }
-    cmd
+    Ok(cmd)
+}
+
+/// Run `spawn` on a thread that lives as long as this process. The init
+/// helper asks the kernel to kill it when its parent dies, and the kernel
+/// takes that to be the *thread* that spawned it. A runtime's blocking
+/// thread ends after some idle seconds, and would end a live session.
+fn spawn_on_lasting_thread<T: Send + 'static>(
+    spawn: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    use std::sync::{Mutex, mpsc};
+    type Job = Box<dyn FnOnce() + Send>;
+    static SPAWNER: Mutex<Option<mpsc::Sender<Job>>> = Mutex::new(None);
+
+    let (done, result) = mpsc::channel();
+    {
+        let mut spawner = SPAWNER.lock().unwrap_or_else(|e| e.into_inner());
+        if spawner.is_none() {
+            let (jobs, queue) = mpsc::channel::<Job>();
+            std::thread::Builder::new()
+                .name("writ-ns-spawn".into())
+                .spawn(move || queue.into_iter().for_each(|job| job()))?;
+            *spawner = Some(jobs);
+        }
+        let job: Job = Box::new(move || {
+            let _ = done.send(spawn());
+        });
+        // A refused job is dropped with its `done`, which `recv` reports.
+        let _ = spawner.as_ref().map(|jobs| jobs.send(job));
+    }
+    result
+        .recv()
+        .map_err(|_| io::Error::other("the namespace spawn thread ended"))?
 }
 
 /// Spawn `namespaced-init` and complete the READY handshake. On any
@@ -584,56 +673,66 @@ pub fn spawn_namespaced_child(cfg: &SpawnConfig) -> Result<NamespacedChild, Stri
     let cleanup_worker = super::launch::StartupCleanupWorker::reserve()?;
     let (parent_sock, child_sock) = socketpair()?;
 
-    // The policy memfd must survive the exec into init — the caller
-    // created it without CLOEXEC.
-    let policy_fd_num = cfg.policy_kdl_fd.as_raw_fd();
-    let policy_path = format!("/proc/self/fd/{policy_fd_num}");
-
-    let mut cmd = build_init_command(cfg, &policy_path, child_sock, SpawnStdio::Inherit);
+    let mut cmd = match build_init_command(cfg, child_sock, SpawnStdio::Inherit) {
+        Ok(cmd) => cmd,
+        Err(e) => {
+            // SAFETY: nothing was spawned, so both socketpair ends are still
+            // owned here and each is closed once.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            unsafe {
+                libc::close(child_sock);
+                libc::close(parent_sock);
+            }
+            return Err(e);
+        }
+    };
     // The lineage tag is bound beside the spawn so registration can
     // attribute this session's orphaned escapees by marker value.
     let launch_tag = super::super::child::apply_unix_process_group(&mut cmd);
     let cgroup = arm_cgroup(&mut cmd, "ns");
     // The child end must survive the exec into the init binary.
-    let child =
-        match super::super::child::spawn_and_register(|| cmd.spawn(), |c| c.id(), launch_tag) {
-            Ok(mut c) => {
-                if let Some(err) = c.stderr.take()
-                    && let Err(error) = crate::termutil::relay_child_stderr_blocking(err)
-                {
-                    // SAFETY: the spawn succeeded, so the child owns its
-                    // inherited socket copy; both parent-owned ends are still
-                    // live and each is closed exactly once before cleanup.
-                    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-                    unsafe {
-                        libc::close(child_sock);
-                        libc::close(parent_sock);
-                    }
-                    let pid = c.id();
-                    let mut child = c;
-                    return Err(ready_failure(
-                        format!("start child stderr relay: {error}"),
-                        cleanup_worker,
-                        pid,
-                        cgroup,
-                        move || child.try_wait().map(|s| s.is_some()),
-                    ));
+    let child = match super::super::child::spawn_and_register(
+        || spawn_on_lasting_thread(move || cmd.spawn()),
+        |c| c.id(),
+        launch_tag,
+    ) {
+        Ok(mut c) => {
+            if let Some(err) = c.stderr.take()
+                && let Err(error) = crate::termutil::relay_child_stderr_blocking(err)
+            {
+                // SAFETY: the spawn succeeded, so the child owns its
+                // inherited socket copy; both parent-owned ends are still
+                // live and each is closed exactly once before cleanup.
+                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+                unsafe {
+                    libc::close(child_sock);
+                    libc::close(parent_sock);
                 }
-                c
+                let pid = c.id();
+                let mut child = c;
+                return Err(ready_failure(
+                    format!("start child stderr relay: {error}"),
+                    cleanup_worker,
+                    pid,
+                    cgroup,
+                    move || child.try_wait().map(|s| s.is_some()),
+                ));
             }
-            Err(e) => {
-                // SAFETY: the spawn failed, so no child inherited
-                // `child_sock` — both socketpair ends are still owned by
-                // this process and each is closed once.
-                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-                unsafe { libc::close(child_sock) };
-                // SAFETY: `parent_sock` is this process's live socketpair
-                // end, closed once on this error path.
-                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-                unsafe { libc::close(parent_sock) };
-                return Err(format!("init spawn failed: {e}"));
-            }
-        };
+            c
+        }
+        Err(e) => {
+            // SAFETY: the spawn failed, so no child inherited
+            // `child_sock` — both socketpair ends are still owned by
+            // this process and each is closed once.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            unsafe { libc::close(child_sock) };
+            // SAFETY: `parent_sock` is this process's live socketpair
+            // end, closed once on this error path.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            unsafe { libc::close(parent_sock) };
+            return Err(format!("init spawn failed: {e}"));
+        }
+    };
     // SAFETY: the spawned child holds `child_sock` through its inherited
     // (non-CLOEXEC) copy; the parent's copy is closed exactly once.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
@@ -683,25 +782,47 @@ pub(super) fn spawn_namespaced_child_tokio(
     let cleanup_worker = super::launch::StartupCleanupWorker::reserve()?;
     let (parent_sock, child_sock) = socketpair()?;
 
-    let policy_fd_num = cfg.policy_kdl_fd.as_raw_fd();
-    let policy_path = format!("/proc/self/fd/{policy_fd_num}");
-
     // `tokio::process::Command` wraps the std builder, so the pre_exec
     // uncloak closure and the env contract carry over unchanged.
-    let mut cmd = build_init_command(cfg, &policy_path, child_sock, SpawnStdio::Piped);
+    let mut cmd = match build_init_command(cfg, child_sock, SpawnStdio::Piped) {
+        Ok(cmd) => cmd,
+        Err(e) => {
+            // SAFETY: nothing was spawned, so both socketpair ends are still
+            // owned here and each is closed once.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            unsafe {
+                libc::close(child_sock);
+                libc::close(parent_sock);
+            }
+            return Err(e);
+        }
+    };
     // Stamped on the std builder before the tokio conversion — the env
     // contract carries over unchanged.
     let launch_tag = super::super::child::apply_unix_process_group(&mut cmd);
     // The init helper forks before READY. Its descendants inherit the
     // cgroup only if it joins before its first instruction.
-    let cgroup = arm_cgroup(&mut cmd, "run");
+    // An unsandboxed workload could move itself or others across that
+    // cgroup, so a lifetime-only launch relies on its PID namespace alone.
+    let lifetime_only = matches!(cfg.confinement, Confinement::LifetimeOnly);
+    let cgroup = if lifetime_only {
+        None
+    } else {
+        arm_cgroup(&mut cmd, "run")
+    };
     let mut cmd = tokio::process::Command::from(cmd);
     // The registration pid, captured under the registration lock — the
     // failure arm below names this (a completed tokio child's `id()`
     // can already be `None`).
     let mut registered_pid = 0u32;
+    let runtime = tokio::runtime::Handle::current();
     let mut child = match super::super::child::spawn_and_register(
-        || cmd.spawn(),
+        || {
+            spawn_on_lasting_thread(move || {
+                let _entered = runtime.enter();
+                cmd.spawn()
+            })
+        },
         |c| {
             registered_pid = c.id().unwrap_or(0);
             registered_pid
@@ -736,8 +857,17 @@ pub(super) fn spawn_namespaced_child_tokio(
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let mut sock = unsafe { std::fs::File::from_raw_fd(parent_sock) };
 
-    match await_ready(&mut sock) {
+    let (ready, annotate): (_, Annotate) = if lifetime_only {
+        let ready = await_ready_fds(&mut sock, annotate_lifetime_err)
+            .map(|[forwarder, init]| (None, NamespaceLifetime { forwarder, init }));
+        (ready, annotate_lifetime_err)
+    } else {
+        let ready = await_ready(&mut sock).map(|(tun, lifetime)| (Some(tun), lifetime));
+        (ready, annotate_init_err)
+    };
+    match ready {
         Ok((tun, lifetime)) => Ok(NamespacedChildTokio {
+            annotate,
             cleanup_worker,
             lifetime,
             cgroup: cgroup.filter(|cg| cg.member(registered_pid)),
@@ -959,6 +1089,39 @@ fn set_sock_timeout(fd: RawFd, secs: u64) -> io::Result<()> {
 mod tests {
     use super::annotate_init_err;
 
+    #[test]
+    fn a_child_outlives_the_thread_that_asked_for_it() {
+        use std::os::unix::process::CommandExt;
+        let mut child = std::thread::spawn(|| {
+            let mut cmd = std::process::Command::new("sleep");
+            cmd.arg("30");
+            // SAFETY: the closure makes one scalar-only system call.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                    Ok(())
+                });
+            }
+            super::spawn_on_lasting_thread(move || cmd.spawn()).unwrap()
+        })
+        .join()
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let status = child.try_wait().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(status, None, "the child died with its requesting thread");
+    }
+
+    #[test]
+    fn lifetime_refusals_name_the_host_setting() {
+        let hint = |e: &str| super::annotate_lifetime_err(e).contains("max_user_namespaces");
+        assert!(hint(&format!("ERR unshare errno={}", libc::ENOSPC)));
+        assert!(hint(&format!("ERR proc-mount errno={}", libc::EPERM)));
+        assert!(!hint(&format!("ERR exec errno={}", libc::ENOENT)));
+    }
+
     #[tokio::test]
     async fn startup_owner_retains_cgroup_after_terminal_inspection_error() {
         use std::os::fd::AsRawFd;
@@ -997,7 +1160,8 @@ mod tests {
             },
             child,
             cgroup: None,
-            tun: std::fs::File::open("/dev/null").unwrap(),
+            tun: Some(std::fs::File::open("/dev/null").unwrap()),
+            annotate: super::annotate_init_err,
             sock: std::fs::File::open("/dev/null").unwrap(),
             sandbox_applied: Default::default(),
         };

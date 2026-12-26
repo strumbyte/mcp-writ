@@ -365,7 +365,7 @@ counts as verification.
 The release owner works through this list before publishing the
 main-plan scope; it does not wait for the VM-extension PRs.
 
-- [x] Required verification is green on the target commit before the
+- [ ] Required verification is green on the target commit before the
   tag is pushed: CI, Platform tests, Container tests, Go runtime, Linux
   tests, and MCP server verification, each dispatched manually on the
   same commit — `bash scripts/release-preflight.sh <commit>` checks all
@@ -381,7 +381,7 @@ main-plan scope; it does not wait for the VM-extension PRs.
   [Cargo.toml](../Cargo.toml) (`version`, `repository`), and
   [releasing.md](releasing.md) describe. Record the compared values in
   the table below.
-- [x] Distribution verification (post-publication): after the Release
+- [ ] Distribution verification (post-publication): after the Release
   workflow publishes, confirm the actual release — the URL resolves,
   the tag matches the crate version, and all five archives plus
   `checksums-sha256.txt` exist with the documented contents (CLI,
@@ -421,6 +421,10 @@ post-publication verification.
 | 2026-11-11 | v0.5.2 release prep | Asset names | five archives + `checksums-sha256.txt` + `runners-checksums-sha256.txt` ([releasing.md](releasing.md)); `darwin-amd64` dropped — GitHub retired the last Intel macOS runner image (`macos-14`, 2026-11-02) | [release.yml](../.github/workflows/release.yml) release step emits `mcp-writ-darwin-arm64.tar.gz` + `mcp-writ-{linux,windows}-{amd64,arm64}.{tar.gz,zip}` plus both checksum files | match |
 | 2026-11-10 | v0.5.2 release prep | Archive contents | CLI + matching-arch Linux runner + LICENSE + SECURITY.md + `policy.example.kdl` + docs; `windows-amd64` additionally `runners/mcp-secure-runner-windows-amd64.exe`, `mcp-secure-runner.exe`, `mcp-writ-wsb-relay.exe` ([releasing.md](releasing.md)) | `package()` in [release.yml](../.github/workflows/release.yml) copies exactly this set (plus README.md/README.ja.md) | match |
 | 2026-11-11 | v0.5.2 post-publication | Published release | five archives + `checksums-sha256.txt` + `runners-checksums-sha256.txt` with documented contents; tag `v0.5.2` matches crate `0.5.2` ([releasing.md](releasing.md)) | [release v0.5.2](https://github.com/strumbyte/mcp-writ/releases/tag/v0.5.2) resolves, `draft: false`, `target_commitish: main`, 7 assets; `checksums-sha256.txt` lists all five archives and hashes verify against downloaded `linux-amd64`/`windows-amd64` archives; `windows-amd64.zip` carries `runners/mcp-secure-runner-windows-amd64.exe` + `mcp-secure-runner.exe` + `mcp-writ-wsb-relay.exe`; extracted `mcp-writ.exe --version` → `mcp-writ 0.5.2`. First release run [43034152235](https://github.com/strumbyte/mcp-writ/actions/runs/43034152235) on `dd2f5b4` was cancelled (`darwin-amd64` queue-cancel on retired `macos-14`); fixed in PR #111, retagged to `09b0d7c`, published by run [43042297316](https://github.com/strumbyte/mcp-writ/actions/runs/43042297316) | match |
+| 2026-12-26 | v0.5.3 release prep | Repository URL | `https://github.com/strumbyte/mcp-writ` ([releasing.md](releasing.md), [README.md](../README.md), [Cargo.toml](../Cargo.toml) `repository`) | `git remote -v` origin = `https://github.com/strumbyte/mcp-writ.git`; consistent across documents | match |
+| 2026-12-26 | v0.5.3 release prep | Planned tag / version | `v<version>` tag triggers Release ([releasing.md](releasing.md) step 3); crate version `0.5.3` | working tree Cargo.toml `version = "0.5.3"` + Cargo.lock `0.5.3` → planned tag `v0.5.3` (uncommitted); [release.yml](../.github/workflows/release.yml) `version-check` job fails the pipeline when tag and manifest disagree | match |
+| 2026-12-26 | v0.5.3 release prep | Asset names | five archives + `checksums-sha256.txt` + `runners-checksums-sha256.txt` ([releasing.md](releasing.md)) | [release.yml](../.github/workflows/release.yml) release step emits `mcp-writ-darwin-arm64.tar.gz` + `mcp-writ-{linux,windows}-{amd64,arm64}.{tar.gz,zip}` plus both checksum files | match |
+| 2026-12-26 | v0.5.3 release prep | Archive contents | CLI + matching-arch Linux runner + LICENSE + SECURITY.md + `policy.example.kdl` + docs; `windows-amd64` additionally `runners/mcp-secure-runner-windows-amd64.exe`, `mcp-secure-runner.exe`, `mcp-writ-wsb-relay.exe` ([releasing.md](releasing.md)) | `package()` in [release.yml](../.github/workflows/release.yml) copies exactly this set (plus README.md/README.ja.md) | match |
 
 ### Publication-condition status (2026-10-05)
 

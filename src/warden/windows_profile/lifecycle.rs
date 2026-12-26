@@ -51,11 +51,16 @@ fn revoke_objects_impl(
     resource_overhead: usize,
     reuse_completed_work: bool,
 ) -> Result<(), String> {
+    let mut errors = Vec::new();
+    for grant in grants.iter_mut() {
+        if let Err(e) = recovery::unpark_propagated(grant) {
+            errors.push(format!("{}: {e}", grant.path.display()));
+        }
+    }
     let pin_count = grants.iter().map(|grant| grant.propagated.len()).sum();
     let mut resources =
         RetainedGrantResourceAccount::new(resource_overhead + grants.len(), pin_count);
     let mut revoked = vec![false; grants.len()];
-    let mut errors = Vec::new();
     let mut removed_coverage = std::collections::HashSet::new();
     let mut verified_coverage = std::collections::HashSet::new();
     for (grant, removed) in grants.iter_mut().zip(&mut revoked).rev() {
@@ -185,8 +190,8 @@ fn revoke_objects_impl(
         }
     }
     let mut index = 0;
-    grants.retain(|_| {
-        let keep = !remove[index];
+    grants.retain(|grant| {
+        let keep = !remove[index] || !grant.parked.is_empty();
         index += 1;
         keep
     });
@@ -203,6 +208,7 @@ pub(super) struct DeferredProfile {
     pub(super) name: String,
     pub(super) sid: PSID,
     pub(super) grants: Vec<GrantedObject>,
+    pub(super) journal: Option<journal::GrantJournal>,
 }
 
 // SAFETY: the SID is uniquely owned, immutable, and has no thread affinity.
@@ -216,6 +222,22 @@ pub(super) fn delete_owned_profile(name: &str) -> Result<(), String> {
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     unsafe { DeleteAppContainerProfile(&HSTRING::from(name)) }
         .map_err(|e| format!("DeleteAppContainerProfile('{name}'): {e}"))
+}
+
+const FIRST_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// How long one deferred cleanup pass may queue for the ACL mutex. The first
+/// pass answers a waiting caller and stays short. Later ones keep their place
+/// in the queue for what is left of the budget: giving up early and sleeping
+/// can miss every turn while other launches use the mutex. A pass ends at its
+/// first timed-out wait, so this does not add up over the grants.
+fn deferred_lock_wait(first: bool, left: std::time::Duration) -> u32 {
+    let wait = if first {
+        FIRST_LOCK_WAIT
+    } else {
+        left.max(FIRST_LOCK_WAIT)
+    };
+    u32::try_from(wait.as_millis()).unwrap_or(ACL_LOCK_WAIT_TIMEOUT_MS)
 }
 
 impl DeferredProfile {
@@ -235,15 +257,33 @@ impl DeferredProfile {
         }
     }
 
+    fn discard_journal(&mut self) {
+        if let Some(journal) = self.journal.take() {
+            journal.discard();
+        }
+    }
+
+    /// Hand the remaining cleanup to the next host invocation. The record
+    /// names everything the journal does, and the evidence cleanup has found
+    /// since, so it replaces the journal.
+    pub(super) fn record_for_next_launch(&mut self) -> std::io::Result<PathBuf> {
+        let path = recovery::record(self)?;
+        self.discard_journal();
+        Ok(path)
+    }
+
     pub(super) fn finish(mut self, mut receipt: Option<std::sync::mpsc::Sender<()>>) -> bool {
         let mut previous = None;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut storage_error = None;
         let mut completed = false;
         loop {
-            let result = revoke_objects(&mut self.grants, self.sid, 250)
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let lock_wait = deferred_lock_wait(previous.is_none(), left);
+            let result = revoke_objects(&mut self.grants, self.sid, lock_wait)
                 .and_then(|()| delete_owned_profile(&self.name));
             let Err(error) = result else {
+                self.discard_journal();
                 completed = true;
                 break;
             };
@@ -255,7 +295,7 @@ impl DeferredProfile {
             // and its exit registration retain the SID and remaining grants.
             drop(receipt.take());
             if std::time::Instant::now() >= deadline && recovery::host_cli() {
-                match recovery::record(&self) {
+                match self.record_for_next_launch() {
                     Ok(path) => {
                         eprintln!(
                             "AppContainer '{}' cleanup is unresolved and recorded for the next host invocation in {}",
@@ -306,5 +346,18 @@ impl Drop for AppContainerSandbox {
                 let _ = FreeSid(self.container_sid);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::deferred_lock_wait;
+    use std::time::Duration;
+
+    #[test]
+    fn retries_queue_for_the_rest_of_the_cleanup_budget() {
+        assert_eq!(deferred_lock_wait(true, Duration::from_secs(5)), 250);
+        assert_eq!(deferred_lock_wait(false, Duration::from_millis(3700)), 3700);
+        assert_eq!(deferred_lock_wait(false, Duration::ZERO), 250);
     }
 }

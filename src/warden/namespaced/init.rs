@@ -102,8 +102,12 @@ fn send_err(sock: RawFd, stage: &str, e: i32) {
     send(sock, format!("ERR {stage} errno={e}").as_bytes());
 }
 
-/// Send the TUN, forwarder pidfd, and namespace PID 1 pidfd in one packet.
-fn send_ready(sock: RawFd, fds: [RawFd; 3]) -> std::io::Result<()> {
+/// Send the forwarder and namespace PID 1 pidfds in one packet, preceded
+/// by the TUN when this launch has one.
+fn send_ready(sock: RawFd, fds: &[RawFd]) -> std::io::Result<()> {
+    if fds.len() > 3 {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
     let mut iov = libc::iovec {
         iov_base: b"READY".as_ptr() as *mut _,
         iov_len: 5,
@@ -138,17 +142,18 @@ fn send_ready(sock: RawFd, fds: [RawFd; 3]) -> std::io::Result<()> {
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
     // SAFETY: `cmsg` points into the live `cmsg_buf` per above; the
-    // three-descriptor payload fits the control storage, and fds lives
+    // payload is at most the three descriptors checked above, which fit
+    // the control storage, and fds lives
     // through the copy.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     unsafe {
         (*cmsg).cmsg_level = libc::SOL_SOCKET;
         (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of_val(&fds) as u32) as _;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of_val(fds) as u32) as _;
         std::ptr::copy_nonoverlapping(
             fds.as_ptr().cast::<u8>(),
             libc::CMSG_DATA(cmsg),
-            std::mem::size_of_val(&fds),
+            std::mem::size_of_val(fds),
         );
     }
     // SAFETY: `cmsg` still points at the header in `cmsg_buf` initialized
@@ -169,15 +174,18 @@ fn write_file(path: &str, contents: &str) -> std::io::Result<()> {
     std::fs::write(path, contents)
 }
 
-/// uid/gid map: `0 <euid> 1` — namespace-root maps to the launcher.
+/// uid/gid map: `<inside> <euid> 1` — one id maps to the launcher:
+/// namespace-root for the sandboxed route, the launcher's own id for a
+/// lifetime-only launch (its workload sees itself unchanged).
 /// Write `pid`'s maps from the *parent* side — the only mapping path
 /// an unprivileged launcher has on this kernel (self-map after
 /// `unshare(CLONE_NEWUSER)` is EPERM on WSL2; the writer must sit in
 /// the new userns's parent and map a single euid/egid).
-fn write_id_maps_for(pid: i32, euid: u32, egid: u32) -> std::io::Result<()> {
+fn write_id_maps_for(pid: i32, euid: u32, egid: u32, keep_ids: bool) -> std::io::Result<()> {
+    let (uid, gid) = if keep_ids { (euid, egid) } else { (0, 0) };
     write_file(&format!("/proc/{pid}/setgroups"), "deny")?;
-    write_file(&format!("/proc/{pid}/uid_map"), &format!("0 {euid} 1"))?;
-    write_file(&format!("/proc/{pid}/gid_map"), &format!("0 {egid} 1"))?;
+    write_file(&format!("/proc/{pid}/uid_map"), &format!("{uid} {euid} 1"))?;
+    write_file(&format!("/proc/{pid}/gid_map"), &format!("{gid} {egid} 1"))?;
     Ok(())
 }
 
@@ -635,7 +643,9 @@ fn finish_with_sandbox(sock: RawFd, exe: &CString, argv: &[CString]) -> ! {
     // Only the exact `=1` spelling is the hatch — and it can only be
     // here because the parent forwarded it deliberately (the spawn
     // path strips `MCP_WRIT_NS_*` from ambient/policy-filtered env).
-    let skip = std::env::var(super::init_env::SKIP_SANDBOX).as_deref() == Ok("1");
+    // A lifetime-only launch has no policy to apply in the first place.
+    let skip = std::env::var(super::init_env::SKIP_SANDBOX).as_deref() == Ok("1")
+        || lifetime_only_requested();
     if !skip {
         let path = std::env::var(super::init_env::POLICY).unwrap_or_default();
         // `load_policy` canonicalizes its path — and `realpath` on
@@ -724,6 +734,38 @@ fn finish_with_sandbox(sock: RawFd, exe: &CString, argv: &[CString]) -> ! {
     std::process::exit(98);
 }
 
+/// The sandboxed route's private file view: host daemon sockets hidden,
+/// resolution pointed at the gateway, the pinned entrypoint mounted.
+fn mask_host_view() -> std::io::Result<()> {
+    // Resolve the resolv.conf link target BEFORE covering `/run` —
+    // whether the file install can go through a fresh tmpfs path or
+    // needs the bind-mount depends on where the link points.
+    let resolv = resolv_conf_target(
+        &super::GATEWAY_V4,
+        ipv6_stack_present().then_some(&super::GATEWAY_V6),
+    );
+    hide_host_ipc_sockets()?;
+    if let Err(e) = resolv.and_then(|(target, contents)| redirect_resolv_conf(&target, &contents)) {
+        tracing::warn!("namespaced-init: resolv.conf redirect failed: {e}");
+    }
+    // The pinned entrypoint's defense-in-depth copy: init re-hashes
+    // the object the inherited fd names, stages the verified bytes on
+    // this namespace's private `/run`, and mounts the copy over the
+    // payload path. While that mount remains attached it blunts simple
+    // in-place mutation, but host-side renames can move the dentry it
+    // follows and a recreated spelling can bypass it — the parent's
+    // root-controlled-path proof remains the trust contract. After the
+    // tmpfs masks: a payload rooted
+    // under `/run` or a masked `/tmp` fails the mount cleanly (the
+    // parent's `masked_namespace_root` screen refuses it earlier).
+    pin_entrypoint_mount()
+}
+
+/// Whether the parent asked for the lifetime boundary alone.
+fn lifetime_only_requested() -> bool {
+    std::env::var(super::init_env::LIFETIME_ONLY).as_deref() == Ok("1")
+}
+
 pub(crate) fn init_main() -> i32 {
     let args: Vec<String> = std::env::args().collect(); // nosemgrep: rust.lang.security.args.args
     // argv: namespaced-init -- <argv0-spelling> <args...>
@@ -742,6 +784,7 @@ pub(crate) fn init_main() -> i32 {
         }
         return 96;
     }
+    let lifetime_only = lifetime_only_requested();
     let exe_spelling = CString::new(workload[0].as_str()).unwrap();
     let resolved = std::env::var(super::init_env::EXE).unwrap_or_else(|_| workload[0].clone());
     let resolved = CString::new(resolved).unwrap_or_else(|_| exe_spelling.clone());
@@ -797,6 +840,9 @@ pub(crate) fn init_main() -> i32 {
         Ok(p) => p,
         Err(e) => bail!("fork-pipe", e.raw_os_error().unwrap_or(-1)),
     };
+    // SAFETY: argument-free query — no pointers, no writable state.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let init_parent = unsafe { libc::getpid() };
     // SAFETY: the init helper runs before the tokio runtime starts, so
     // the process is single-threaded and the child inherits no
     // foreign-held lock — post-fork Rust allocation stays sound.
@@ -807,6 +853,12 @@ pub(crate) fn init_main() -> i32 {
     }
     if pid > 0 {
         // ---- init parent: map writer + exit-status forwarder ------
+        release_workload_stdio();
+        for signo in FORWARDED_SIGNALS {
+            // SAFETY: scalar arguments and the constant SIG_IGN disposition.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            unsafe { libc::signal(signo, libc::SIG_IGN) };
+        }
         // SAFETY: both pipe ends are open descriptors owned by this
         // process; each is closed exactly once here (the grandchild
         // closes its own copies).
@@ -817,7 +869,7 @@ pub(crate) fn init_main() -> i32 {
         }
         let mut mapped = false;
         if pipe_read(c2p_r).is_ok() {
-            if let Err(e) = write_id_maps_for(pid, euid, egid) {
+            if let Err(e) = write_id_maps_for(pid, euid, egid, lifetime_only) {
                 send_err(sock, STAGE_IDMAP, e.raw_os_error().unwrap_or(-1));
             } else {
                 mapped = true;
@@ -861,16 +913,7 @@ pub(crate) fn init_main() -> i32 {
         }
         if libc::WIFSIGNALED(status) {
             let sig = libc::WTERMSIG(status);
-            // SAFETY: scalar arguments; SIG_DFL is a valid handler
-            // constant and `sig` is the signal that killed the child —
-            // re-raised on this single-threaded process to forward the
-            // death semantics.
-            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-            unsafe {
-                libc::signal(sig, libc::SIG_DFL);
-                libc::raise(sig);
-            }
-            return 128 + sig;
+            return die_by_signal(sig);
         }
         let code = libc::WEXITSTATUS(status);
         return if mapped { code } else { 97 };
@@ -896,15 +939,15 @@ pub(crate) fn init_main() -> i32 {
     // new pid namespace, hiding the supervisor from the workload —
     // without it a workload could `kill` the parent (same mapped uid)
     // and silence the audit path while still holding its stdio.
+    // A lifetime-only launch keeps the host network.
+    let mut namespaces = libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_NEWPID;
+    if !lifetime_only {
+        namespaces |= libc::CLONE_NEWNET;
+    }
     // SAFETY: scalar flag bitmask, no pointers; a refused combination
     // returns EINVAL rather than producing UB.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    if unsafe {
-        libc::unshare(
-            libc::CLONE_NEWUSER | libc::CLONE_NEWNET | libc::CLONE_NEWNS | libc::CLONE_NEWPID,
-        )
-    } < 0
-    {
+    if unsafe { libc::unshare(namespaces) } < 0 {
         send_err(sock, STAGE_UNSHARE, errno());
         return 97;
     }
@@ -919,11 +962,18 @@ pub(crate) fn init_main() -> i32 {
         libc::close(c2p_w);
         libc::close(p2c_r);
     }
-    let tun = match create_tun() {
-        Ok(fd) => fd,
-        Err(e) => bail!(STAGE_TUN, e.raw_os_error().unwrap_or(-1)),
+    let tun = if lifetime_only {
+        None
+    } else {
+        match create_tun() {
+            Ok(fd) => Some(fd),
+            Err(e) => bail!(STAGE_TUN, e.raw_os_error().unwrap_or(-1)),
+        }
     };
     let net = (|| -> std::io::Result<()> {
+        if lifetime_only {
+            return Ok(());
+        }
         super::netlink::bring_loopback_up()?;
         let ifname = std::str::from_utf8(IFNAME).unwrap();
         super::netlink::addr_add(ifname, super::WORKLOAD_V4, 24)?;
@@ -963,33 +1013,18 @@ pub(crate) fn init_main() -> i32 {
         )
     } < 0
     {
-        send_err(sock, STAGE_NET, errno());
+        send_err(
+            sock,
+            if lifetime_only {
+                STAGE_MOUNT
+            } else {
+                STAGE_NET
+            },
+            errno(),
+        );
         return 97;
     }
-    // Resolve the resolv.conf link target BEFORE covering `/run` —
-    // whether the file install can go through a fresh tmpfs path or
-    // needs the bind-mount depends on where the link points.
-    let resolv = resolv_conf_target(
-        &super::GATEWAY_V4,
-        ipv6_stack_present().then_some(&super::GATEWAY_V6),
-    );
-    if let Err(e) = hide_host_ipc_sockets() {
-        bail!(STAGE_MOUNT, e.raw_os_error().unwrap_or(-1));
-    }
-    if let Err(e) = resolv.and_then(|(target, contents)| redirect_resolv_conf(&target, &contents)) {
-        tracing::warn!("namespaced-init: resolv.conf redirect failed: {e}");
-    }
-    // The pinned entrypoint's defense-in-depth copy: init re-hashes
-    // the object the inherited fd names, stages the verified bytes on
-    // this namespace's private `/run`, and mounts the copy over the
-    // payload path. While that mount remains attached it blunts simple
-    // in-place mutation, but host-side renames can move the dentry it
-    // follows and a recreated spelling can bypass it — the parent's
-    // root-controlled-path proof remains the trust contract. After the
-    // tmpfs masks: a payload rooted
-    // under `/run` or a masked `/tmp` fails the mount cleanly (the
-    // parent's `masked_namespace_root` screen refuses it earlier).
-    if let Err(e) = pin_entrypoint_mount() {
+    if !lifetime_only && let Err(e) = mask_host_view() {
         bail!(STAGE_MOUNT, e.raw_os_error().unwrap_or(-1));
     }
 
@@ -1046,17 +1081,18 @@ pub(crate) fn init_main() -> i32 {
             Ok(fd) => fd,
             Err(e) => bail!("init-pidfd", e.raw_os_error().unwrap_or(-1)),
         };
-        if let Err(e) = send_ready(
-            sock,
-            [tun, forwarder_pidfd.as_raw_fd(), init_pidfd.as_raw_fd()],
-        ) {
+        let lifetime = [forwarder_pidfd.as_raw_fd(), init_pidfd.as_raw_fd()];
+        let fds: Vec<RawFd> = tun.into_iter().chain(lifetime).collect();
+        if let Err(e) = send_ready(sock, &fds) {
             bail!(STAGE_TUN, e.raw_os_error().unwrap_or(-1));
         }
         drop(forwarder_pidfd);
         drop(init_pidfd);
-        // SAFETY: SCM_RIGHTS duplicated the TUN for the supervisor.
-        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        unsafe { libc::close(tun) };
+        if let Some(tun) = tun {
+            // SAFETY: SCM_RIGHTS duplicated the TUN for the supervisor.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            unsafe { libc::close(tun) };
+        }
         // The workload cannot exec until its proxy and lifetime handles
         // are installed in the supervisor.
         let mut go = [0u8; 1];
@@ -1069,37 +1105,102 @@ pub(crate) fn init_main() -> i32 {
         finish_with_sandbox(sock, &resolved, &c_argv);
     }
     drop(forwarder_pidfd);
-    // SAFETY: this process owns its fork-inherited copy of the TUN.
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    unsafe { libc::close(tun) };
+    if let Some(tun) = tun {
+        // SAFETY: this process owns its fork-inherited copy of the TUN.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe { libc::close(tun) };
+    }
     // SAFETY: `sock` is owned by this (grandchild) process — the pidns
     // child's copy diverged at fork — so it is closed exactly once.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     unsafe {
         libc::close(sock);
     }
+    supervise_workload(wpid, init_parent)
+}
+
+/// Signals the supervisor forwards to the whole process group. They are
+/// meant for the workload: a helper that died of one would take the
+/// workload with it before its own handler finished.
+const FORWARDED_SIGNALS: [libc::c_int; 4] =
+    [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT];
+
+/// Drop a waiting helper's copies of the workload's stdin and stdout, so a
+/// pipe the workload closes is closed for the supervisor too.
+fn release_workload_stdio() {
+    // SAFETY: the helper reads and writes neither descriptor; the workload
+    // holds its own copies.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        libc::close(0);
+        libc::close(1);
+    }
+}
+
+/// End this helper the way its child ended.
+fn die_by_signal(sig: libc::c_int) -> i32 {
+    // SAFETY: scalar arguments, the constant SIG_DFL disposition, and a
+    // signal set initialized before use on this single-threaded process.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        libc::signal(sig, libc::SIG_DFL);
+        let mut none: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut none);
+        libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
+        libc::raise(sig);
+    }
+    128 + sig
+}
+
+/// Wait for the workload, PID 1 of its namespace, and forward its exit.
+///
+/// The workload can clear its own parent-death signal, so this process ends
+/// it when `init_parent` dies instead of relying on that signal alone.
+fn supervise_workload(workload: libc::pid_t, init_parent: libc::pid_t) -> i32 {
+    release_workload_stdio();
+    // Any catchable signal the supervisor does not forward would do.
+    const PARENT_DIED: libc::c_int = libc::SIGUSR2;
+    // SAFETY: the set is initialized before use; all other arguments are
+    // scalars. The workload was forked earlier and keeps its own mask.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let waited = unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for signo in FORWARDED_SIGNALS {
+            libc::sigaddset(&mut set, signo);
+        }
+        libc::sigaddset(&mut set, libc::SIGCHLD);
+        libc::sigaddset(&mut set, PARENT_DIED);
+        libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        libc::prctl(libc::PR_SET_PDEATHSIG, PARENT_DIED);
+        set
+    };
     let mut status = 0i32;
     loop {
-        // SAFETY: `&mut status` is a valid, writable c_int and `wpid`
-        // is this process's unreaped child.
-        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        let r = unsafe { libc::waitpid(wpid, &mut status, 0) };
-        if r == wpid || (r < 0 && errno() != libc::EINTR) {
-            break;
-        }
-    }
-    if libc::WIFSIGNALED(status) {
-        let sig = libc::WTERMSIG(status);
-        // SAFETY: scalar arguments; SIG_DFL is a valid handler constant
-        // and `sig` is the signal that killed the pidns init — re-raised
-        // on this single-threaded process to forward the death
-        // semantics.
+        // Checked on every pass: the parent may have died before the
+        // parent-death signal above was set.
+        // SAFETY: an argument-free query and a scalar-only kill of this
+        // process's child, which stays unreaped until the loop ends.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe {
-            libc::signal(sig, libc::SIG_DFL);
-            libc::raise(sig);
+            if libc::getppid() != init_parent {
+                libc::kill(workload, libc::SIGKILL);
+            }
         }
-        return 128 + sig;
+        // SAFETY: `&mut status` is a valid, writable c_int and `workload`
+        // is this process's unreaped child.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let r = unsafe { libc::waitpid(workload, &mut status, libc::WNOHANG) };
+        if r == workload || (r < 0 && errno() != libc::EINTR) {
+            break;
+        }
+        // A forwarded signal needs nothing here: the workload got it too.
+        // SAFETY: `waited` is an initialized set; a null info is allowed.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe { libc::sigwaitinfo(&waited, std::ptr::null_mut()) };
+    }
+    if libc::WIFSIGNALED(status) {
+        return die_by_signal(libc::WTERMSIG(status));
     }
     libc::WEXITSTATUS(status)
 }

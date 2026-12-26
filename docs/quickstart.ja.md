@@ -207,6 +207,15 @@ dry-run は OS サンドボックスを無効にし、ポリシー違反を `obs
 mcp-writ run --dry-run --policy policy.kdl --audit-log ./audit.jsonl -- mcp-server-filesystem /srv/mcp-data
 ```
 
+Linux では、ポリシーに `binary-hash`・`entrypoint-hash`・`lockfile-hash` の
+いずれかがあると（生成された草案には付きます）、ホスト上の dry-run はサーバーを
+専用の PID 名前空間で動かし、セッション終了後にプロセスが残らないようにします。
+`mcp-writ` 自体が強制終了された場合も同じです。
+ファイル・ネットワーク・ユーザー ID はホストのままですが、その中では `sudo` などの
+権限昇格は使えません。非特権のユーザー名前空間を許可していないホストでは、起動を
+`pinned workload: …` で拒否します。その場合は `plan` と、サンドボックスありの
+`run` で確認してください。
+
 クライアント（または JSON-RPC スクリプト）をこのコマンドに向けると、許可
 ルート配下の `read_file` は成功して `tool_call.allowed` と記録され、
 `/tmp/hello-denied.txt` のような範囲外のテストファイルは転送されますが

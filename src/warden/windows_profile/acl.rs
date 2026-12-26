@@ -253,6 +253,19 @@ pub(super) struct PropagatedObject {
     pub(super) complete: bool,
 }
 
+/// A propagated descendant while the workload runs. An open handle — even
+/// one that shares everything — makes Windows refuse a rename that replaces
+/// the file, or that moves a directory above it, so only the identity is
+/// kept. The NTFS file reference carries a sequence number: it still names
+/// the object after a rename and never names a successor.
+pub(super) struct ParkedObject {
+    pub(super) identity: (u64, u64),
+    /// Spelling when the copy was written — diagnostics only.
+    pub(super) path: PathBuf,
+    /// See [`PropagatedObject::recursive`].
+    pub(super) recursive: bool,
+}
+
 pub(super) struct GrantedObject {
     pub(super) file: std::fs::File,
     pub(super) identity: (u64, u64),
@@ -265,6 +278,10 @@ pub(super) struct GrantedObject {
     /// turn cleanup into an irreversible rewrite.
     pub(super) propagates: bool,
     pub(super) propagated: Vec<PropagatedObject>,
+    /// Descendants whose handles were released for the workload's lifetime.
+    /// Cleanup reopens them into `propagated` before it starts; one that
+    /// cannot be reopened stays here and keeps the grant unretired.
+    pub(super) parked: Vec<ParkedObject>,
     /// Entry-local evidence whose coverage is required before this entry may
     /// reuse completed work. Recovery keeps it distinct from the shared
     /// boundary set so one moved directory cannot make every sibling repeat

@@ -572,6 +572,7 @@ async fn unterminated_oversize_nested_tail_id_cannot_retire_a_live_request() {
         head_next: Some(b'x'),
         bytes: 2 * 1024 * 1024,
         terminated: false,
+        envelope_ids: Default::default(),
     };
     let result = oversize::s2c_oversize(&shared, &mut st, &frame).await;
     assert!(
@@ -617,6 +618,7 @@ async fn terminated_oversize_nested_close_cannot_retire_a_live_request() {
         head_next: Some(b'x'),
         bytes: 2 * 1024 * 1024,
         terminated: true,
+        envelope_ids: Default::default(),
     };
     let result = oversize::s2c_oversize(&shared, &mut st, &frame).await;
     assert!(
@@ -662,6 +664,7 @@ async fn reassembled_second_root_id_cannot_retire_a_live_request() {
         head_next: None,
         bytes: 55,
         terminated: true,
+        envelope_ids: Default::default(),
     };
     let result = oversize::s2c_oversize(&shared, &mut st, &frame).await;
     assert!(
@@ -702,6 +705,7 @@ async fn null_id_oversize_cannot_discharge_the_orphan_check() {
         tail: Vec::new(),
         head_next: None,
         terminated: true,
+        envelope_ids: Default::default(),
     };
     let result = oversize::s2c_oversize(&shared, &mut st, &frame).await;
     assert!(
@@ -743,6 +747,7 @@ async fn later_notification_root_cannot_suppress_a_proven_response() {
         tail,
         head_next: None,
         terminated: true,
+        envelope_ids: Default::default(),
     };
     let result = oversize::s2c_oversize(&shared, &mut st, &frame).await;
     assert!(
@@ -794,6 +799,7 @@ async fn conflicting_roots_fail_closed_when_unattributable() {
         tail,
         head_next: None,
         terminated: true,
+        envelope_ids: Default::default(),
     };
     let result = oversize::s2c_oversize(&shared, &mut st, &frame).await;
     assert!(
@@ -823,6 +829,7 @@ async fn single_notification_root_owes_no_reply() {
         tail: Vec::new(),
         head_next: None,
         terminated: true,
+        envelope_ids: Default::default(),
     };
     let result = oversize::s2c_oversize(&shared, &mut st, &frame).await;
     assert!(result.is_ok(), "a notification owes no reply: {result:?}");

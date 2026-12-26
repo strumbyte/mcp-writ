@@ -1346,6 +1346,78 @@ fn carve_dir_refuses_reparse_root() {
     assert!(carve_dir(&link, false, &mut budget, &mut tree, None).is_err());
 }
 
+/// Other launches remove their records from the store at any time, so no
+/// exact grant may be planned on them.
+#[cfg(windows)]
+#[test]
+fn carve_leaves_out_the_recovery_store() {
+    let dir = tempfile::tempdir().unwrap();
+    // Another start directory's store, by its default name.
+    let store = dir.path().join(".mcp-writ-appcontainer-recovery");
+    std::fs::create_dir(&store).unwrap();
+    std::fs::write(store.join("fixture.journal"), b"fixture").unwrap();
+    let kept = dir.path().join("server.py");
+    std::fs::write(&kept, b"fixture").unwrap();
+    let mut budget = SECRET_SCAN_MAX_ENTRIES;
+    let mut tree = CarvedTree::default();
+    carve_dir(dir.path(), false, &mut budget, &mut tree, None).unwrap();
+    assert_eq!(tree.files, [kept]);
+    assert_eq!(tree.directories, [dir.path()]);
+    assert_eq!(tree.ungrantable, [store]);
+}
+
+/// A store under any configured name is left out too, and seals its ancestors
+/// against a recursive grant even before the launch creates it.
+#[cfg(windows)]
+#[test]
+fn configured_recovery_store_seals_recursive_grants_above_it() {
+    const NAME: &str =
+        "legislator::tools_list::tests::configured_recovery_store_seals_recursive_grants_above_it";
+    let fixture = tempfile::tempdir().unwrap();
+    if crate::testutil::run_in_isolated_test_process_with_env(
+        NAME,
+        &[(
+            "MCP_WRIT_ACL_RECOVERY_DIR",
+            fixture.path().join("Launch Records").as_os_str(),
+        )],
+    ) {
+        return;
+    }
+    let store = PathBuf::from(std::env::var_os("MCP_WRIT_ACL_RECOVERY_DIR").unwrap());
+    let root = store.parent().unwrap().canonicalize().unwrap();
+    let store = root.join("launch records");
+    let lib = root.join("lib");
+    std::fs::create_dir(&lib).unwrap();
+    for n in 0..6 {
+        std::fs::write(lib.join(format!("mod_{n}.py")), b"").unwrap();
+    }
+    crate::warden::recover_host_appcontainers();
+    for exists in [false, true] {
+        if exists {
+            std::fs::create_dir(&store).unwrap();
+            std::fs::write(store.join("fixture.journal"), b"fixture").unwrap();
+        }
+        let mut policy = crate::policy::Policy::default();
+        policy.fs.read_only = vec![format!("{}/**", root.to_str().unwrap())];
+        let grants =
+            carve_roots_with_limit(&mut policy, std::slice::from_ref(&root), &[], None, 5).unwrap();
+        assert_eq!(
+            Vec::from_iter(&grants.collapsed),
+            [&lib],
+            "store exists: {exists}"
+        );
+        assert!(
+            !policy
+                .fs
+                .read_only
+                .iter()
+                .any(|g| grant_covers_secret(g, &store)),
+            "{:?}",
+            policy.fs.read_only
+        );
+    }
+}
+
 /// P1: the scan budget refuses a tree it cannot prove secret-free
 /// — discovery fails closed rather than grant the unexplored rest.
 #[test]

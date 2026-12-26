@@ -1818,6 +1818,15 @@ fn dacl_sddl(path: &Path) -> String {
     }
 }
 
+/// AppContainer SIDs named by the ACEs of an SDDL string.
+#[cfg(all(windows, debug_assertions))]
+fn container_sids(sddl: &str) -> std::collections::BTreeSet<String> {
+    sddl.split([';', ')'])
+        .filter(|field| field.starts_with("S-1-15-2-"))
+        .map(str::to_owned)
+        .collect()
+}
+
 #[cfg(all(windows, debug_assertions))]
 #[test]
 fn winiso_product_failed_launch_waits_for_pending_acl_cleanup() {
@@ -1853,7 +1862,7 @@ fn winiso_product_failed_launch_waits_for_pending_acl_cleanup() {
     // product-side failure path has started.
     const PRODUCT_GRANT_BARRIER_TIMEOUT: Duration = Duration::from_secs(30);
     const BARRIER_SAFETY_MARGIN: Duration = Duration::from_secs(10);
-    const POWERSHELL_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+    let inherited_sids = container_sids(&dacl_sddl(&granted));
     let process = Command::new(env!("CARGO_BIN_EXE_mcp-writ"))
         .args(["run", "--windows-mechanism", "appcontainer", "--policy"])
         .arg(policy)
@@ -1863,6 +1872,12 @@ fn winiso_product_failed_launch_waits_for_pending_acl_cleanup() {
         .arg(&audit)
         .arg("--")
         .arg(image)
+        // Without its own store the launch first finishes whatever a killed
+        // launch of another test left in the shared start directory.
+        .env(
+            "MCP_WRIT_ACL_RECOVERY_DIR",
+            work.path().join("acl-recovery"),
+        )
         .env_remove("MCP_WRIT_SKIP_SANDBOX")
         .env("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1")
         .env("MCP_WRIT_TEST_WINDOWS_GRANT_BARRIER", &grant_release)
@@ -1906,59 +1921,6 @@ fn winiso_product_failed_launch_waits_for_pending_acl_cleanup() {
         }
         let _ = output_tx.send(output);
     });
-    // Read the SID for this run while its profile mapping still exists.
-    // The executable's unique basename isolates this lookup from other runs.
-    let query = |script: &str, timeout: Duration| {
-        let shell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
-            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-        let mut command = Command::new(shell);
-        command
-            .args(["-NoProfile", "-NonInteractive", "-Command", script])
-            .env("PROBE_MONIKER", format!("mcp-writ-{name}_exe-*"))
-            .env("PROBE_ROOT", &granted)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let deadline = Instant::now() + timeout;
-        let mut child = command.spawn().expect("spawn PowerShell query");
-        let stdout_rx = drain_pipe(child.stdout.take().unwrap());
-        let stderr_rx = drain_pipe(child.stderr.take().unwrap());
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if Instant::now() >= deadline => {
-                    kill_tree(&mut child);
-                    let stdout = stdout_rx
-                        .recv_timeout(Duration::from_secs(2))
-                        .unwrap_or_default();
-                    let stderr = stderr_rx
-                        .recv_timeout(Duration::from_secs(2))
-                        .unwrap_or_default();
-                    panic!(
-                        "PowerShell query exceeded its {}ms budget\nstdout:\n{}\nstderr:\n{}",
-                        timeout.as_millis(),
-                        String::from_utf8_lossy(&stdout),
-                        String::from_utf8_lossy(&stderr)
-                    );
-                }
-                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-                Err(error) => panic!("PowerShell query wait failed: {error}"),
-            }
-        };
-        let stdout = stdout_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("PowerShell stdout pipe must close");
-        let stderr = stderr_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("PowerShell stderr pipe must close");
-        assert!(
-            status.success(),
-            "PowerShell query failed: {status}\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&stdout),
-            String::from_utf8_lossy(&stderr)
-        );
-        String::from_utf8(stdout).unwrap().trim().to_owned()
-    };
     // The product-side barrier is after grant application — including the
     // descendant propagation and pinning sequence — and before process
     // creation. Only after that handshake is the ACL read evidence rather
@@ -1970,21 +1932,15 @@ fn winiso_product_failed_launch_waits_for_pending_acl_cleanup() {
     let barrier_ready = Instant::now();
     let preparation_deadline =
         barrier_ready + (PRODUCT_GRANT_BARRIER_TIMEOUT - BARRIER_SAFETY_MARGIN);
-    let query_budget = preparation_deadline
-        .saturating_duration_since(Instant::now())
-        .min(POWERSHELL_QUERY_TIMEOUT);
-    assert!(
-        !query_budget.is_zero(),
-        "the post-grant preparation budget expired before the SID query"
-    );
-    let sid = query(
-        r"Get-ChildItem 'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings' -ErrorAction Stop | Where-Object { $_.GetValue('Moniker') -like $env:PROBE_MONIKER } | ForEach-Object { $_.PSChildName }",
-        query_budget,
-    );
-    assert!(
-        sid.starts_with("S-1-15-2-") && sid.lines().count() == 1,
-        "{sid:?}"
-    );
+    // Read this run's SID from the directory it was granted. The list of all
+    // profiles in the registry changes under a reader while other tests run.
+    let granted_sids = container_sids(&dacl_sddl(&granted));
+    let mut new_sids = granted_sids.difference(&inherited_sids);
+    let sid = new_sids
+        .next()
+        .expect("the policy grant names this run")
+        .clone();
+    assert_eq!(new_sids.next(), None, "{granted_sids:?}");
     assert!(
         dacl_sddl(&existing).contains(&sid),
         "the completed policy grant never reached the directory"
@@ -2045,12 +2001,13 @@ fn winiso_product_failed_launch_waits_for_pending_acl_cleanup() {
         );
         std::thread::sleep(Duration::from_millis(20));
     };
-    finish_rx
-        .recv_timeout(Duration::from_secs(2))
-        .expect("CLI confirmed ACL cleanup after releasing the obstruction");
     proc.disarm();
     let stderr = stderr.recv_timeout(Duration::from_secs(2)).unwrap();
     let stderr = String::from_utf8_lossy(&stderr);
+    assert!(
+        finish_rx.try_recv().is_ok(),
+        "CLI did not confirm ACL cleanup after releasing the obstruction: {stderr}"
+    );
     assert!(reported.contains("create-process"), "{reported}\n{stderr}");
     assert!(audited.contains("guard.stopped"), "{audited}\n{stderr}");
     assert!(
@@ -2067,10 +2024,7 @@ fn winiso_product_failed_launch_waits_for_pending_acl_cleanup() {
         !blocked_acl.is_empty() && !blocked_acl.contains(&sid),
         "{sid}: {blocked_acl}"
     );
-    let root_acl = query(
-        "[IO.Directory]::GetAccessControl($env:PROBE_ROOT).GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access)",
-        POWERSHELL_QUERY_TIMEOUT,
-    );
+    let root_acl = dacl_sddl(&granted);
     assert!(
         !root_acl.is_empty() && !root_acl.contains(&sid),
         "{sid}: {root_acl}"
@@ -2123,6 +2077,12 @@ fn winiso_product_grant_barrier_timeout_aborts_before_launch() {
         .arg(&audit)
         .arg("--")
         .arg(image)
+        // Without its own store the launch first finishes whatever a killed
+        // launch of another test left in the shared start directory.
+        .env(
+            "MCP_WRIT_ACL_RECOVERY_DIR",
+            work.path().join("acl-recovery"),
+        )
         .env_remove("MCP_WRIT_SKIP_SANDBOX")
         .env("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1")
         .env("MCP_WRIT_TEST_WINDOWS_GRANT_BARRIER", &grant_release)
@@ -2260,6 +2220,9 @@ fn winiso_product_orphan_descendant_cleanup() {
         .arg(&survived_file)
         .arg(sleep_ms)
         .arg(&done_file)
+        // Without its own store the launch first finishes whatever a killed
+        // launch of another test left in the shared start directory.
+        .env("MCP_WRIT_ACL_RECOVERY_DIR", policy_dir.join("acl-recovery"))
         .env_remove("MCP_WRIT_SKIP_SANDBOX")
         .env_remove("MCP_WRIT_WINDOWS_LPAC")
         .env("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1")

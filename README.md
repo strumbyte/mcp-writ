@@ -281,6 +281,14 @@ legacy-compatibility downgrade.
 mcp-writ run --dry-run --policy policy.kdl --audit-log ./audit.jsonl -- mcp-server-filesystem /srv/mcp-data
 ```
 
+On Linux, when the policy carries `binary-hash`, `entrypoint-hash`, or
+`lockfile-hash` — which generated drafts do — a dry-run on the host runs the
+server in a private PID namespace, so that none of its processes outlives the
+session, even when `mcp-writ` itself is killed. Files, network, and user ID
+stay the host's, but privilege elevation such as `sudo` does not work inside
+it. A host that does not allow unprivileged user namespaces refuses the launch
+with `pinned workload: …`; use `plan` and a sandboxed `run` there.
+
 Point an MCP client (or a JSON-RPC script) at that `run` command: `read_file`
 under `/srv/mcp-data` goes through. This example passes `--dry-run`, which
 keeps the OS sandbox off — including the network deny — and forwards calls
