@@ -101,9 +101,9 @@ const MAX_TCP_CONNECTIONS: usize = 64;
 /// Idle timeout on a client TCP connection — keeps a parked connection
 /// from holding its slot forever.
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-/// Bound on draining in-flight per-datagram tasks at shutdown — each
-/// is already bounded by `UPSTREAM_TIMEOUT`, so this only covers a
-/// stalled task that must not hold shutdown open forever.
+/// Bound on draining in-flight per-datagram tasks at shutdown. Upstream
+/// exchanges are already bounded by `UPSTREAM_TIMEOUT`, so this covers
+/// a task stalled elsewhere (an audit commit); it is aborted after this.
 const TASK_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bound on exporting already-requested allow-list generations at
 /// shutdown. Slightly above the export worker's 5 s retry cap, so a sink
@@ -610,15 +610,13 @@ pub async fn serve(
         }
     }
     // Teardown: abort the TCP sessions (unbounded loops — cancellation
-    // is the only bound) and drain the per-datagram UDP tasks, each
-    // bounded by `UPSTREAM_TIMEOUT`. The drain itself is capped so a
-    // stalled task cannot hold shutdown forever.
+    // is the only bound) and drain the per-datagram UDP tasks, aborting
+    // any still running at the cap. Both sets must be empty before the
+    // export drain below: it waits only for generations requested so far,
+    // so a surviving query could commit a grant the snapshot never gets.
     tcp_tasks.abort_all();
     while tcp_tasks.join_next().await.is_some() {}
-    let _ = tokio::time::timeout(TASK_DRAIN_TIMEOUT, async {
-        while udp_tasks.join_next().await.is_some() {}
-    })
-    .await;
+    drain_or_abort(&mut udp_tasks, TASK_DRAIN_TIMEOUT).await;
     // Completed queries only *requested* their export. The process may exit
     // right after `serve` returns, which would kill the detached worker, so
     // wait for the requested generations here.
@@ -632,6 +630,20 @@ pub async fn serve(
         exporter.shutdown();
     }
     result
+}
+
+/// Let `tasks` finish for at most `bound`, then abort the rest. Every
+/// task has stopped when this returns.
+async fn drain_or_abort(tasks: &mut tokio::task::JoinSet<()>, bound: Duration) {
+    let drained =
+        tokio::time::timeout(bound, async { while tasks.join_next().await.is_some() {} }).await;
+    if drained.is_err() {
+        tracing::warn!(
+            remaining = tasks.len(),
+            "dns-gate aborting queries still in flight at shutdown"
+        );
+        tasks.shutdown().await;
+    }
 }
 
 enum Transport {
@@ -1659,6 +1671,32 @@ mod tests {
         );
         let _ = logger.shutdown().await;
         upstream_task.abort();
+    }
+
+    /// A query outliving the drain bound must be gone before the export
+    /// drain picks its target, or its later commit would go unexported.
+    #[tokio::test]
+    async fn queries_outliving_the_drain_bound_are_stopped() {
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel::<()>();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            let _ = finished_tx.send(());
+        });
+        tasks.spawn(async move {
+            let _ = resume_rx.await;
+        });
+
+        drain_or_abort(&mut tasks, Duration::from_millis(100)).await;
+
+        finished_rx
+            .await
+            .expect("a query finishing within the bound must complete");
+        assert!(tasks.is_empty(), "every task must have been joined");
+        assert!(
+            resume_tx.send(()).is_err(),
+            "the stalled query must no longer be able to resume"
+        );
     }
 
     #[test]
