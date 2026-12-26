@@ -94,6 +94,8 @@ fn pinned_image_options() -> RunImageOptions {
 async fn command_backend_refuses_image_before_engine_work() {
     let temp_dir = tempfile::tempdir().unwrap();
     let report_path = temp_dir.path().join("report.json");
+    #[cfg(windows)]
+    crate::fspriv::permit_replaceable_path(&report_path);
     let options = RunImageOptions {
         isolation: Some(IsolationKind::WindowsSandbox),
         report: Some(report_path.clone()),
@@ -153,6 +155,8 @@ async fn command_backend_image_refusal_identifies_backend() {
 async fn hyperv_isolation_passes_the_implemented_gate() {
     let temp_dir = tempfile::tempdir().unwrap();
     let report_path = temp_dir.path().join("report.json");
+    #[cfg(windows)]
+    crate::fspriv::permit_replaceable_path(&report_path);
     let options = RunImageOptions {
         isolation: Some(IsolationKind::HyperV),
         engine: Some(EngineKind::Docker),
@@ -204,6 +208,8 @@ async fn hyperv_isolation_passes_the_implemented_gate() {
 async fn apple_isolation_passes_the_implemented_gate() {
     let temp_dir = tempfile::tempdir().unwrap();
     let report_path = temp_dir.path().join("report.json");
+    #[cfg(windows)]
+    crate::fspriv::permit_replaceable_path(&report_path);
     let options = RunImageOptions {
         isolation: Some(IsolationKind::AppleContainer),
         engine: None, // the substrate's own `container` CLI drives it
@@ -281,6 +287,8 @@ async fn apple_isolation_refuses_an_engine_flag() {
 async fn kata_isolation_passes_the_implemented_gate() {
     let temp_dir = tempfile::tempdir().unwrap();
     let report_path = temp_dir.path().join("report.json");
+    #[cfg(windows)]
+    crate::fspriv::permit_replaceable_path(&report_path);
     let options = RunImageOptions {
         isolation: Some(IsolationKind::Kata),
         engine: Some(EngineKind::Docker),

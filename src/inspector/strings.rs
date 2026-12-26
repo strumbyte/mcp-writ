@@ -35,8 +35,31 @@ pub(crate) fn extract_strings_from_elf(
     elf_bytes: &[u8],
     elf: &goblin::elf::Elf<'_>,
 ) -> StringFindings {
+    extract_strings_from_elf_with_limits(
+        elf_bytes,
+        elf,
+        MAX_SECTION_CANDIDATES,
+        MAX_STRING_SCAN_BYTES,
+    )
+}
+
+fn extract_strings_from_elf_with_limits(
+    elf_bytes: &[u8],
+    elf: &goblin::elf::Elf<'_>,
+    max_section_candidates: usize,
+    max_scanned_bytes: u64,
+) -> StringFindings {
     let mut classifier = StringClassifier::new(false);
     let mut raw_count = 0usize;
+    // Bounds on the *scan*, not just the findings: every matching section
+    // would otherwise be rescanned in full, so overlapping `.rodata`/`.data`
+    // declarations pointing at one large string-free region could multiply
+    // work past the input bound without ever reaching `MAX_RAW_STRINGS`.
+    // Exact duplicates share one `(offset, size)` range and are scanned once;
+    // distinct-range count and cumulative scanned bytes are both capped, and
+    // either bound marks the findings truncated rather than silently narrowing.
+    let mut seen_ranges = HashSet::new();
+    let mut scanned_bytes = 0u64;
 
     for section in &elf.section_headers {
         let name = match elf.shdr_strtab.get_at(section.sh_name) {
@@ -53,6 +76,19 @@ pub(crate) fn extract_strings_from_elf(
         let Ok(section_data) = text_section::section_bytes(elf_bytes, offset, size) else {
             continue;
         };
+        if section_data.is_empty() {
+            continue;
+        }
+        if !seen_ranges.insert((offset, size)) {
+            continue;
+        }
+        let next_scanned_bytes = scanned_bytes.saturating_add(section_data.len() as u64);
+        if seen_ranges.len() > max_section_candidates || next_scanned_bytes > max_scanned_bytes {
+            classifier.mark_truncated();
+            break;
+        }
+        scanned_bytes = next_scanned_bytes;
+
         let buf_truncated = scan_strings_from_bytes(section_data, |s| {
             if raw_count < MAX_RAW_STRINGS {
                 raw_count += 1;
@@ -80,6 +116,18 @@ pub(crate) fn extract_strings_from_elf(
 
 /// Section names that contain interesting string data.
 const STRING_SECTIONS: &[&str] = &[".rodata", ".data"];
+
+/// Distinct string-section ranges tracked for deduplication. The bound
+/// mirrors the Mach-O parser's candidate budget: high enough for real
+/// binaries, small enough that a hostile section table cannot turn declarations
+/// into unbounded analyzer-owned state.
+const MAX_SECTION_CANDIDATES: usize = 16 * 1024;
+
+/// Cumulative bytes ELF string analysis rescans. Under the command-line input
+/// cap, disjoint valid ranges cannot reach this budget, so it normally bites
+/// when overlapping declarations multiply logical scan work; it also covers
+/// direct callers passing buffers larger than the command-line input cap.
+const MAX_STRING_SCAN_BYTES: u64 = crate::inspector::MAX_ANALYZED_FILE_BYTES;
 
 /// Aggregate bound on raw strings handed to classification — an
 /// attacker-sized section set cannot grow the retained collection
@@ -373,6 +421,68 @@ fn is_noise(s: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// Minimal ELF64 (LE, x86-64) carrying `.rodata` PROGBITS section
+    /// declarations over caller-selected file ranges. The section data is
+    /// appended immediately after the ELF header, so offset 64 is the first
+    /// data byte.
+    fn elf64_with_rodata_sections(ranges: &[(u64, u64)], data: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        // e_ident: magic, ELFCLASS64, ELFDATA2LSB, EV_CURRENT, OSABI none
+        buf.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+        buf.extend_from_slice(&[0u8; 8]);
+        buf.extend_from_slice(&2u16.to_le_bytes()); // e_type: ET_EXEC
+        buf.extend_from_slice(&62u16.to_le_bytes()); // e_machine: EM_X86_64
+        buf.extend_from_slice(&1u32.to_le_bytes()); // e_version
+        buf.extend_from_slice(&0u64.to_le_bytes()); // e_entry
+        buf.extend_from_slice(&0u64.to_le_bytes()); // e_phoff
+        buf.extend_from_slice(&0u64.to_le_bytes()); // e_shoff (patched below)
+        buf.extend_from_slice(&0u32.to_le_bytes()); // e_flags
+        buf.extend_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        buf.extend_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        buf.extend_from_slice(&0u16.to_le_bytes()); // e_phnum
+        buf.extend_from_slice(&64u16.to_le_bytes()); // e_shentsize
+        let section_count = ranges.len() + 2; // null + .rodata sections + .shstrtab
+        buf.extend_from_slice(&(section_count as u16).to_le_bytes()); // e_shnum
+        buf.extend_from_slice(&((section_count - 1) as u16).to_le_bytes()); // e_shstrndx
+
+        assert_eq!(buf.len(), 64, "ELF64 header length");
+        buf.extend_from_slice(data);
+
+        let strtab_off = buf.len() as u64;
+        let mut strtab = vec![0u8];
+        let rodata_name = strtab.len() as u32;
+        strtab.extend_from_slice(b".rodata\0");
+        let shstrtab_name = strtab.len() as u32;
+        strtab.extend_from_slice(b".shstrtab\0");
+        let strtab_len = strtab.len() as u64;
+        buf.extend_from_slice(&strtab);
+
+        let shoff = buf.len() as u64;
+        buf[40..48].copy_from_slice(&shoff.to_le_bytes());
+
+        let mut push_sh = |name: u32, sh_type: u32, flags: u64, off: u64, size: u64| {
+            buf.extend_from_slice(&name.to_le_bytes()); // sh_name
+            buf.extend_from_slice(&sh_type.to_le_bytes()); // sh_type
+            buf.extend_from_slice(&flags.to_le_bytes()); // sh_flags
+            buf.extend_from_slice(&0u64.to_le_bytes()); // sh_addr
+            buf.extend_from_slice(&off.to_le_bytes()); // sh_offset
+            buf.extend_from_slice(&size.to_le_bytes()); // sh_size
+            buf.extend_from_slice(&0u32.to_le_bytes()); // sh_link
+            buf.extend_from_slice(&0u32.to_le_bytes()); // sh_info
+            buf.extend_from_slice(&1u64.to_le_bytes()); // sh_addralign
+            buf.extend_from_slice(&0u64.to_le_bytes()); // sh_entsize
+        };
+        const SHT_PROGBITS: u32 = 1;
+        const SHT_STRTAB: u32 = 3;
+        const SHF_ALLOC: u64 = 0x2;
+        push_sh(0, 0, 0, 0, 0); // null section
+        for &(off, size) in ranges {
+            push_sh(rodata_name, SHT_PROGBITS, SHF_ALLOC, off, size);
+        }
+        push_sh(shstrtab_name, SHT_STRTAB, 0, strtab_off, strtab_len);
+        buf
+    }
+
     // ---------------------------------------------------------------
     // extract_strings_from_bytes tests (pure function, no ELF needed)
     // ---------------------------------------------------------------
@@ -504,6 +614,78 @@ mod tests {
     // ---------------------------------------------------------------
     // Aggregate resource bounds (attacker-sized inputs)
     // ---------------------------------------------------------------
+
+    #[test]
+    fn test_section_candidate_cap_marks_analysis_partial() {
+        // Distinct string-section ranges past the candidate bound stop the
+        // scan, and the cut surfaces as Partial rather than an unbounded walk.
+        let section_count = MAX_SECTION_CANDIDATES + 1;
+        let mut data = Vec::new();
+        let mut ranges = Vec::new();
+        for i in 0..section_count {
+            let start = 64 + data.len() as u64;
+            let bytes = format!("ENVVAR_{i:05}\0").into_bytes();
+            ranges.push((start, bytes.len() as u64));
+            data.extend_from_slice(&bytes);
+        }
+        let elf = elf64_with_rodata_sections(&ranges, &data);
+        let profile = crate::inspector::profile::analyze(&elf).expect("test ELF analyzes");
+        assert_eq!(
+            profile.analysis.strings.status,
+            crate::inspector::target::AnalysisStatus::Partial,
+            "excess string-section declarations must not report complete analysis"
+        );
+        assert_eq!(profile.strings.env_vars.len(), MAX_SECTION_CANDIDATES);
+        let last_retained = format!("ENVVAR_{:05}", MAX_SECTION_CANDIDATES - 1);
+        let first_dropped = format!("ENVVAR_{:05}", MAX_SECTION_CANDIDATES);
+        assert!(
+            profile
+                .strings
+                .env_vars
+                .iter()
+                .any(|name| name == &last_retained)
+        );
+        assert!(
+            !profile
+                .strings
+                .env_vars
+                .iter()
+                .any(|name| name == &first_dropped)
+        );
+    }
+
+    #[test]
+    fn test_duplicate_string_sections_scan_once() {
+        // The duplicate consumes neither another candidate slot nor another
+        // scan-byte allotment: both limits are exactly satisfied by one scan.
+        // The shared range still yields its findings, so coverage is complete.
+        let data = b"https://dup-range.example\0".to_vec();
+        let size = data.len() as u64;
+        let ranges = [(64, size), (64, size)];
+        let elf_bytes = elf64_with_rodata_sections(&ranges, &data);
+        let parsed = goblin::elf::Elf::parse(&elf_bytes).expect("test ELF parses");
+        let findings = extract_strings_from_elf_with_limits(&elf_bytes, &parsed, 1, size);
+        assert!(
+            !findings.truncated,
+            "an exact duplicate section range must be scanned only once"
+        );
+        assert_eq!(findings.urls, vec!["https://dup-range.example".to_string()]);
+    }
+
+    #[test]
+    fn test_overlapping_string_sections_cumulative_byte_budget() {
+        // Distinct overlapping declarations are separate coverage, but their
+        // logical sizes share one cumulative scan budget. The over-budget
+        // declaration is not scanned and the retained evidence is Partial.
+        let mut data = vec![0u8; 16];
+        data[..5].copy_from_slice(b"HOME\0");
+        let ranges = [(64, 8), (68, 8)];
+        let elf_bytes = elf64_with_rodata_sections(&ranges, &data);
+        let parsed = goblin::elf::Elf::parse(&elf_bytes).expect("test ELF parses");
+        let findings = extract_strings_from_elf_with_limits(&elf_bytes, &parsed, 8, 8);
+        assert!(findings.truncated);
+        assert_eq!(findings.env_vars, vec!["HOME".to_string()]);
+    }
 
     #[test]
     fn test_string_run_capped_at_max_bytes() {

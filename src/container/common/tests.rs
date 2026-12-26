@@ -122,6 +122,8 @@ fn test_build_context_copy_runner() {
     let runner = bound_runner_for_test(&runner);
 
     let ctx = BuildContext::new("test_cp_runner").unwrap();
+    #[cfg(windows)]
+    crate::fspriv::permit_replaceable_path(&ctx.dir().join("mcp-secure-runner"));
     ctx.copy_runner(&runner, "mcp-secure-runner").unwrap();
     assert!(ctx.dir().join("mcp-secure-runner").exists());
 
@@ -145,6 +147,8 @@ fn test_bound_artifact_stages_validated_bytes_after_swap() {
     // validation and staging.
     fs::write(&source, b"substituted bytes").unwrap();
     let dst = tmp.join("staged").join("runner");
+    #[cfg(windows)]
+    crate::fspriv::permit_replaceable_path(&dst);
     bound.stage_to(&dst, true).unwrap();
     assert_eq!(fs::read(&dst).unwrap(), b"validated bytes");
 
@@ -178,6 +182,8 @@ fn test_bound_artifact_stage_into_missing_parent_ok() {
     let tmp = make_temp_dir("bound_stage");
     let bound = BoundArtifact::from_bytes(tmp.join("runner"), b"payload".to_vec());
     let dst = tmp.join("deep").join("nested").join("runner");
+    #[cfg(windows)]
+    crate::fspriv::permit_replaceable_path(&dst);
     bound.stage_to(&dst, false).unwrap();
     assert_eq!(fs::read(&dst).unwrap(), b"payload");
 
@@ -223,6 +229,8 @@ fn test_stage_crt_dlls_binds_explicit_bytes() {
     // The F65 race — a swapped source still stages the validated bytes.
     fs::write(&dll, b"substituted").unwrap();
     let dst = tmp.join("out.dll");
+    #[cfg(windows)]
+    crate::fspriv::permit_replaceable_path(&dst);
     staged[0].stage_to(&dst, false).unwrap();
     assert_eq!(fs::read(&dst).unwrap(), synthetic_pe_bytes());
     let _ = fs::remove_dir_all(&tmp);
@@ -825,6 +833,8 @@ fn test_validate_policy_path_not_found() {
 fn test_write_dockerfile_to_path() {
     let tmp = make_temp_dir("write_df_path");
     let out = tmp.join("Dockerfile");
+    #[cfg(windows)]
+    crate::fspriv::permit_replaceable_path(&out);
     let result = write_dockerfile_to_path(&out, "FROM alpine\n");
     assert!(result.is_ok());
     assert_eq!(fs::read_to_string(&out).unwrap(), "FROM alpine\n");

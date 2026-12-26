@@ -961,6 +961,8 @@ mod tests {
             std::fs::set_permissions(&audit, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
 
+        #[cfg(windows)]
+        crate::fspriv::permit_replaceable_path(&report_dir.join(GUEST_AUDIT_SNAPSHOT_FILENAME));
         let snapshot = publish_guest_audit_snapshot(&audit, &report_dir).unwrap();
         assert_eq!(snapshot, report_dir.join(GUEST_AUDIT_SNAPSHOT_FILENAME));
         assert_eq!(std::fs::read(&snapshot).unwrap(), b"audit-record\n");

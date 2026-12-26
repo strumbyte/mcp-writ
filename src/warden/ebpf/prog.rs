@@ -455,11 +455,10 @@ pub fn build(
     if kind.is_sendmsg() {
         b.jump(BPF_JEQ_K, 8, 0, Mark::Allow, 0);
     }
-    // r9 = ctx->protocol — the socket's real IPPROTO_*. unotify
-    // derives the flow protocol from SO_TYPE (SOCK_STREAM→tcp)
-    // instead, so a non-TCP stream socket (e.g. SCTP) is `tcp` there
-    // but its real protocol here: a proto=tcp allow is stricter on
-    // this route — the safe side.
+    // r9 = ctx->protocol — the socket's real IPPROTO_*, the same
+    // transport oracle unotify's SO_PROTOCOL read uses: a non-TCP
+    // stream socket (e.g. SCTP) is its real protocol on both routes,
+    // never `tcp`.
     b.emit(ins(BPF_LDX_MEM_W, 9, 6, sys::ctx::PROTOCOL, 0));
     // wall_now = clock[0] + ktime_get_boot_ns() → [fp+SLOT_NOW]. The
     // epoch lives in a one-slot map the drain refreshes each resync

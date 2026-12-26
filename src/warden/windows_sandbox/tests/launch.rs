@@ -465,6 +465,25 @@ fn restricted_env_does_not_inherit_sentinel_and_uses_private_tmp() {
     drop(fixture);
 }
 
+/// Wait for every cleanup owner in this test's isolated process. The
+/// machine-wide ACL mutex can make a correct revocation take far longer
+/// than the few milliseconds it needs on an idle host, so this barrier is
+/// deliberately tied to cleanup completion rather than wall-clock polling.
+pub(super) fn wait_for_isolated_cleanup_owners(context: &str) {
+    let cleanup = crate::warden::cleanup_executor::handle().block_on(async {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            crate::warden::cleanup_executor::wait_for_exit_owners(),
+        )
+        .await
+    });
+    match cleanup {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => panic!("cleanup owner failed while {context}: {error}"),
+        Err(_) => panic!("timed out waiting for cleanup owners while {context}"),
+    }
+}
+
 /// A granted path is writable inside the container, and dropping the
 /// sandbox removes its ACEs. A fresh container without the grant must
 /// be denied, and the original DACL must be restored.
@@ -475,6 +494,11 @@ fn restricted_env_does_not_inherit_sentinel_and_uses_private_tmp() {
 /// whitespace in TEMP is ordinary data rather than cmd-redirection syntax.
 #[test]
 fn acl_grant_allows_write_and_drop_restores_denial() {
+    if crate::testutil::run_in_isolated_test_process(
+        "warden::windows_sandbox::tests::launch::acl_grant_allows_write_and_drop_restores_denial",
+    ) {
+        return;
+    }
     if !require_appcontainer() {
         return;
     }
@@ -574,14 +598,19 @@ fn acl_grant_allows_write_and_drop_restores_denial() {
                 .iter()
                 .any(|trustee| current.contains(trustee))
         };
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-        while dacl_text(&tmp) != original_dacl || !descendants_clean() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "dropped child's root or descendant ACEs did not disappear before the deadline"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
+        // Process isolation makes the process-wide owner registry specific
+        // to this fixture. The bounded barrier allows transient machine-wide
+        // mutex contention without treating slow cleanup as failed cleanup.
+        wait_for_isolated_cleanup_owners("revoking the dropped write probe's grants");
+        assert_eq!(
+            dacl_text(&tmp),
+            original_dacl,
+            "dropped child's root ACEs did not disappear with its cleanup owner"
+        );
+        assert!(
+            descendants_clean(),
+            "dropped child's descendant ACEs did not disappear with its cleanup owner"
+        );
     }
     assert!(
         probe_granted.exists(),
@@ -701,6 +730,7 @@ fn acl_grant_allows_write_and_drop_restores_denial() {
         sddl_allow_aces(&original_preexisting_sddl),
         "drop must restore the descendant's complete allow-ACE multiset, including access masks: original={original_preexisting_sddl} restored={restored_preexisting_sddl}"
     );
+    wait_for_isolated_cleanup_owners("finishing the denial probes' sandbox profiles");
 }
 
 /// `try_wait` reports a natural exit (with its real exit code) and

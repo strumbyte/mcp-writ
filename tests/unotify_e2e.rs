@@ -31,33 +31,44 @@ const EMULATION_TIMEOUT: Duration = Duration::from_secs(45);
 
 // ─── fixture / policy helpers ────────────────────────────────────────
 
-/// Compile `tests/fixtures/unotify/connect_probe.rs` once per test
+/// Compile a `tests/fixtures/unotify/<name>.rs` probe once per test
 /// binary — parallel tests must not compile to the same output path
-/// concurrently, so the build runs under a `OnceLock` and every
-/// caller gets the cached path.
+/// concurrently, so each build runs under a `OnceLock` keyed on the
+/// probe name and every caller gets the cached path.
+fn fixture_named(name: &str) -> PathBuf {
+    static BINS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, PathBuf>>> =
+        std::sync::OnceLock::new();
+    let cache = BINS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    // The lock is held across the compile: two parallel tests must not
+    // compile to the same output path concurrently. Compilation is a
+    // one-time cost per probe, so the serialization is harmless.
+    let mut cache = cache.lock().unwrap();
+    if let Some(bin) = cache.get(name) {
+        return bin.clone();
+    }
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/unotify-e2e");
+    std::fs::create_dir_all(&dir).unwrap();
+    let bin = dir.join(name);
+    let src =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/unotify/{name}.rs"));
+    let need = !bin.exists()
+        || std::fs::metadata(&src).unwrap().modified().unwrap()
+            > std::fs::metadata(&bin).unwrap().modified().unwrap();
+    if need {
+        let status = Command::new("rustc")
+            .args(["-O", "-o"])
+            .arg(&bin)
+            .arg(&src)
+            .status()
+            .expect("rustc must exist — cargo test ran under a toolchain");
+        assert!(status.success(), "fixture compile failed");
+    }
+    cache.insert(name.to_string(), bin.clone());
+    bin
+}
+
 fn fixture() -> PathBuf {
-    static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    BIN.get_or_init(|| {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/unotify-e2e");
-        std::fs::create_dir_all(&dir).unwrap();
-        let bin = dir.join("connect_probe");
-        let src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/unotify/connect_probe.rs");
-        let need = !bin.exists()
-            || std::fs::metadata(&src).unwrap().modified().unwrap()
-                > std::fs::metadata(&bin).unwrap().modified().unwrap();
-        if need {
-            let status = Command::new("rustc")
-                .args(["-O", "-o"])
-                .arg(&bin)
-                .arg(&src)
-                .status()
-                .expect("rustc must exist — cargo test ran under a toolchain");
-            assert!(status.success(), "fixture compile failed");
-        }
-        bin
-    })
-    .clone()
+    fixture_named("connect_probe")
 }
 
 /// A workspace-private temp dir that survives a failed run for
@@ -118,10 +129,7 @@ defaults {{
         deny cidr="192.0.2.0/24"
         deny host="*"
     }}
-{extra_defaults}    logging {{
-        fail_closed #false
-    }}
-}}
+{extra_defaults}}}
 
 server "probe" {{
     // Declares the 'probe' server identity so `--server probe` binds —
@@ -129,6 +137,13 @@ server "probe" {{
     // an MCP server so no tool is ever invoked.
     tool "probe"
 {server_body}}}
+
+// Top-level flat node — the shape the emitter writes and the parser
+// reads. (Nested under `defaults` it is an unknown node and silently
+// ignored.) Tests audit-log everything explicitly, so fail_closed can
+// stay off; the publication-pause test flips on level="debug" for the
+// supervisor's deferral acknowledgment.
+logging fail_closed=#false
 "#
     );
     std::fs::write(&policy, body).unwrap();
@@ -214,6 +229,10 @@ fn unotify_run_within(
 }
 
 fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Run {
+    wait_with_timeout(cmd.spawn().expect("spawn mcp-writ"), timeout)
+}
+
+fn wait_with_timeout(mut child: std::process::Child, timeout: Duration) -> Run {
     fn drain(mut pipe: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<String> {
         std::thread::spawn(move || {
             let mut s = String::new();
@@ -221,7 +240,6 @@ fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Run {
             s
         })
     }
-    let mut child = cmd.spawn().expect("spawn mcp-writ");
     // Drain stdout/stderr on threads — a full pipe would block the
     // child's next write, wedge it alive, and trip a false timeout.
     let stdout_thr = drain(child.stdout.take().unwrap());
@@ -425,6 +443,481 @@ fn dynamic_grant_allows_connect() {
     );
 }
 
+/// Publication-pause coverage for the file-based consumer: the
+/// snapshot is *absent* when the workload's connect arrives (the
+/// producer's asynchronous export has not landed yet — the cold-
+/// resolution race). The readiness signal for resuming publication is
+/// the *supervisor's own* deferral acknowledgment (a debug-level
+/// tracing line), not anything the fixture can observe: the workload
+/// cannot tell a parked connect from a slow one, and writing the
+/// snapshot before the supervisor's first-pass evaluation would let
+/// the connect authorize without ever exercising the deferred path.
+/// Writing the snapshot after the acknowledgment must authorize that
+/// very connect (`basis=allowlist-grant`), not a retried one.
+///
+/// Regression signal: before the publication wait existed, the
+/// verdict was an immediate `EACCES` and the acknowledgment never
+/// appeared.
+#[test]
+fn snapshot_publication_pause_does_not_deny_granted_connect() {
+    if !supported() {
+        return;
+    }
+    let dir = workdir("paused-publication");
+    let policy = write_policy(&dir);
+    // The acknowledgment is a debug-level tracing line — turn on debug
+    // output through the policy's logging level.
+    let body = std::fs::read_to_string(&policy).unwrap().replace(
+        "logging fail_closed=#false",
+        "logging level=\"debug\" fail_closed=#false",
+    );
+    std::fs::write(&policy, body).unwrap();
+    let audit = dir.join("audit.jsonl");
+    let audit_arg = audit.display().to_string();
+    // Deliberately absent at spawn — publication is paused.
+    let allowlist = dir.join("allowlist.json");
+    let allow_arg = allowlist.display().to_string();
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_mcp-writ"));
+    cmd.args(["unotify-run", "--policy"])
+        .arg(&policy)
+        .args(["--server", "probe"])
+        .args(["--audit-log", audit_arg.as_str()])
+        .args(["--allowlist", allow_arg.as_str()])
+        .arg("--")
+        .arg(fixture())
+        .arg("203.0.113.9:9")
+        .current_dir(&dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    approve_fixture_policy(&mut cmd, &policy, Some("probe"));
+    let mut child = cmd.spawn().expect("spawn mcp-writ");
+    // stderr lines forward over a channel so the test can react to the
+    // supervisor's deferral acknowledgment while the child still runs.
+    let (lines_tx, lines_rx) = std::sync::mpsc::channel::<String>();
+    let stderr_thr = {
+        let mut pipe = std::io::BufReader::new(child.stderr.take().unwrap());
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match std::io::BufRead::read_line(&mut pipe, &mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if lines_tx.send(line.clone()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+    };
+    // stdout is diagnostic-only — drained for failure messages.
+    let stdout_thr = {
+        let mut pipe = child.stdout.take().unwrap();
+        std::thread::spawn(move || {
+            let mut s = String::new();
+            std::io::Read::read_to_string(&mut pipe, &mut s).ok();
+            s
+        })
+    };
+
+    // The acknowledgment is the synchronization point: the supervisor
+    // emits it when the notification enters the deferred table, so a
+    // snapshot written afterwards can only resolve through the
+    // publication wait. Exit/EOF without it means the connect was
+    // answered outright — the deferral path never engaged.
+    const ACK: &str = "connect deferred awaiting snapshot publication";
+    let wait_started = std::time::Instant::now();
+    let mut saw_ack = false;
+    let mut stderr_lines = Vec::new();
+    while wait_started.elapsed() < Duration::from_secs(10) {
+        match lines_rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(line) => {
+                if line.contains(ACK) {
+                    saw_ack = true;
+                }
+                stderr_lines.push(line);
+                if saw_ack {
+                    break;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if child.try_wait().expect("try_wait").is_some() {
+                    break;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    if !saw_ack {
+        let _ = child.kill();
+        let _ = child.wait();
+        let stdout = stdout_thr.join().unwrap_or_default();
+        let _ = stderr_thr.join();
+        while let Ok(line) = lines_rx.try_recv() {
+            stderr_lines.push(line);
+        }
+        panic!(
+            "supervisor never acknowledged a deferred connect — the first connect was \
+             answered before the snapshot could land, or the deferral path never engaged; \
+             stderr: {} stdout: {stdout}",
+            stderr_lines.concat()
+        );
+    }
+
+    // Publication resumes: the grant the DNS answer already carried
+    // reaches the snapshot — the parked connect must now authorize.
+    write_allowlist(&dir, &[("paused.example", "203.0.113.9")]);
+
+    let run_started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            break status;
+        }
+        if run_started.elapsed() >= EMULATION_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("unotify-run exceeded {EMULATION_TIMEOUT:?} after publication resumed");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let stdout = stdout_thr.join().unwrap_or_default();
+    let _ = stderr_thr.join();
+    while let Ok(line) = lines_rx.try_recv() {
+        stderr_lines.push(line);
+    }
+    let stderr = stderr_lines.concat();
+    let code = status.code().unwrap_or(-1);
+    assert_ne!(
+        code, 11,
+        "ENOSYS means the notification channel broke; stderr: {stderr} stdout: {stdout}"
+    );
+    // The grant path produces no denial record for the granted dest.
+    let denied = denied_records(&audit);
+    assert!(
+        denied.iter().all(|l| !l.contains("dest=203.0.113.9")),
+        "publication-paused destination must not be denied; got {denied:?}"
+    );
+    let allowed = allowed_records(&audit);
+    assert!(
+        allowed.iter().any(|l| l.contains("layer=ip")
+            && l.contains("dest=203.0.113.9")
+            && l.contains("basis=allowlist-grant")),
+        "audit must carry a layer=ip allow record for the deferred grant; got {allowed:?}"
+    );
+}
+
+/// The fd-substitution attack the socket pin closes: a sibling thread
+/// `dup2`s a second socket over the connecting fd *number* after the
+/// supervisor pinned the object but before the emulation runs. Verdict
+/// and emulation must stay glued to the pinned object. The fixture
+/// witnesses both objects from inside the child: the pinned object must
+/// enter the connect (a nonzero autobound local port), and the
+/// substituted object must stay virgin. A supervisor that re-resolved
+/// the number at emulation time would invert both.
+#[test]
+fn fd_substitution_after_pin_cannot_redirect_emulated_connect() {
+    if !supported() {
+        return;
+    }
+    // The pinned-object witness needs the emulated connect to reach
+    // SYN-SENT — i.e. a route towards TEST-NET space. A networkless
+    // host fails the connect at routing before the autobind the
+    // witness reads, so probe the environment the way `supported`
+    // probes the kernel.
+    let probe = std::net::TcpStream::connect_timeout(
+        &"203.0.113.9:9".parse().unwrap(),
+        Duration::from_millis(700),
+    );
+    if let Err(e) = &probe
+        && e.kind() != std::io::ErrorKind::TimedOut
+    {
+        common::skip_e2e_test(&format!("no route towards TEST-NET space: {e}"));
+        return;
+    }
+    let dir = workdir("fd-substitution");
+    let policy = write_policy(&dir);
+    let body = std::fs::read_to_string(&policy).unwrap().replace(
+        "logging fail_closed=#false",
+        "logging level=\"debug\" fail_closed=#false",
+    );
+    std::fs::write(&policy, body).unwrap();
+    let audit = dir.join("audit.jsonl");
+    let audit_arg = audit.display().to_string();
+    // Deliberately absent at spawn — publication is paused.
+    let allowlist = dir.join("allowlist.json");
+    let allow_arg = allowlist.display().to_string();
+    let trigger = dir.join("swap-trigger");
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_mcp-writ"));
+    cmd.args(["unotify-run", "--policy"])
+        .arg(&policy)
+        .args(["--server", "probe"])
+        .args(["--audit-log", audit_arg.as_str()])
+        .args(["--allowlist", allow_arg.as_str()])
+        .arg("--")
+        .arg(fixture_named("fd_swap_probe"))
+        .arg("203.0.113.9:9")
+        .arg(&trigger)
+        .current_dir(&dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    approve_fixture_policy(&mut cmd, &policy, Some("probe"));
+    let mut child = cmd.spawn().expect("spawn mcp-writ");
+    // Both streams forward the lines the test reacts to: the
+    // supervisor's deferral acknowledgment (stderr), the fixture's
+    // substitution report and object witnesses (stdout).
+    let (lines_tx, lines_rx) = std::sync::mpsc::channel::<String>();
+    fn forward_interesting_lines(
+        pipe: impl std::io::Read + Send + 'static,
+        tx: std::sync::mpsc::Sender<String>,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let mut pipe = std::io::BufReader::new(pipe);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match std::io::BufRead::read_line(&mut pipe, &mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let interesting = line
+                            .contains("connect deferred awaiting snapshot publication")
+                            || line.contains("swapped")
+                            || line.contains("dup2 substitution failed")
+                            || line.contains("tcp-copy=");
+                        if interesting {
+                            let line = line.trim_end().to_string();
+                            if line.contains("deferred awaiting") {
+                                let _ = tx.send("deferred".to_string());
+                            } else {
+                                let _ = tx.send(line);
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    }
+    let stdout_thr = forward_interesting_lines(child.stdout.take().unwrap(), lines_tx.clone());
+    let stderr_thr = forward_interesting_lines(child.stderr.take().unwrap(), lines_tx.clone());
+    drop(lines_tx);
+
+    // The deferral acknowledgment implies the pin already landed —
+    // releasing the substitution now places it provably between pin
+    // and emulation. The grant publishes only after the substitution
+    // report, so the emulation provably runs after both.
+    let wait_started = std::time::Instant::now();
+    let mut saw_ack = false;
+    let mut saw_swap = false;
+    let mut published = false;
+    let mut swap_error = String::new();
+    let mut witness = String::new();
+    while wait_started.elapsed() < Duration::from_secs(20) {
+        match lines_rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(line) if line == "deferred" => {
+                saw_ack = true;
+                std::fs::write(&trigger, b"go").unwrap();
+            }
+            Ok(line) if line == "swapped" => {
+                saw_swap = true;
+                if saw_ack && !published {
+                    published = true;
+                    write_allowlist(&dir, &[("swap.example", "203.0.113.9")]);
+                }
+            }
+            Ok(line) if line.contains("dup2 substitution failed") => swap_error = line,
+            Ok(line) if line.contains("tcp-copy=") => {
+                witness = line;
+                break;
+            }
+            Ok(_) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if child.try_wait().expect("try_wait").is_some() {
+                    break;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let run_started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            break status;
+        }
+        if run_started.elapsed() >= EMULATION_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "unotify-run exceeded {EMULATION_TIMEOUT:?}; ack={saw_ack} swap={saw_swap} published={published} witness={witness}"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let _ = stdout_thr.join();
+    let _ = stderr_thr.join();
+    assert!(saw_ack, "the connect must ride the publication deferral");
+    assert!(
+        saw_swap,
+        "the fixture must report the fd substitution; fixture error: {swap_error:?}"
+    );
+    assert!(
+        published,
+        "the grant must publish only after the substitution"
+    );
+    assert!(
+        !witness.is_empty(),
+        "the fixture must report the object witnesses"
+    );
+    // The positive witness: the pinned TCP object entered the connect
+    // (its autobound local port is nonzero) even though the fd number
+    // named a UDP socket by the time the emulation ran.
+    assert!(
+        witness.contains("tcp-copy=connecting"),
+        "the pinned object must enter the connect — got: {witness}"
+    );
+    // The negative witness: the substituted object was never
+    // connected — a fd-number-following emulation would have initiated
+    // its connect (and the autobind the witness reads).
+    assert!(
+        witness.contains("sub-object=virgin"),
+        "the substituted object must stay untouched — got: {witness}"
+    );
+    assert_eq!(
+        status.code().unwrap_or(-1),
+        0,
+        "the fixture exits once its witnesses are in"
+    );
+
+    let allowed = allowed_records(&audit);
+    assert!(
+        allowed.iter().any(|l| l.contains("layer=ip")
+            && l.contains("proto=tcp")
+            && l.contains("dest=203.0.113.9")
+            && l.contains("basis=allowlist-grant")),
+        "audit must record a proto=tcp allow for the pinned object; got {allowed:?}"
+    );
+}
+
+/// Run the abstract-socket probe against a live listener outside the
+/// sandbox, with `network` replacing the fixture policy's `deny host="*"`.
+/// Returns the run, the supervisor's pid and the listener; a connect that
+/// got through waits in its backlog.
+fn run_abstract_probe(label: &str, network: &str) -> (Run, u32, std::os::unix::net::UnixListener) {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixListener};
+
+    let dir = workdir(label);
+    let policy = write_policy(&dir);
+    let body = std::fs::read_to_string(&policy)
+        .unwrap()
+        .replace("policy version=1", "policy version=2")
+        .replace("deny host=\"*\"", network);
+    std::fs::write(&policy, body).unwrap();
+
+    let name = format!("mcp-writ-unotify-{label}-{}", std::process::id());
+    let addr = SocketAddr::from_abstract_name(&name).unwrap();
+    let listener = UnixListener::bind_addr(&addr).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_mcp-writ"));
+    cmd.args(["unotify-run", "--policy"])
+        .arg(&policy)
+        .args(["--server", "probe", "--"])
+        .arg(fixture_named("unix_abstract_probe"))
+        .arg(&name)
+        .current_dir(&dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    approve_fixture_policy(&mut cmd, &policy, Some("probe"));
+    let child = cmd.spawn().expect("spawn mcp-writ");
+    let supervisor_pid = child.id();
+    let run = wait_with_timeout(child, TEST_TIMEOUT);
+    (run, supervisor_pid, listener)
+}
+
+/// Landlock scopes the workload's abstract AF_UNIX connects to its own
+/// sandbox, but the supervisor that emulates them is not scoped: it must
+/// refuse them itself wherever the sandbox keeps the scope.
+#[test]
+fn abstract_unix_connect_cannot_leave_the_sandbox_scope() {
+    if !supported() {
+        return;
+    }
+    for (label, network) in [
+        ("abstract-open", "allow host=\"*\""),
+        // Without a deny-all posture `unix="*"` does not waive the scope.
+        (
+            "abstract-open-unix",
+            "allow host=\"*\"\n        allow unix=\"*\"",
+        ),
+    ] {
+        let (run, _, listener) = run_abstract_probe(label, network);
+        assert!(
+            run.stdout.contains("connect-error errno=13"),
+            "{label}: stdout: {} stderr: {}",
+            run.stdout,
+            run.stderr
+        );
+        assert!(
+            run.stderr.contains("unix-abstract-connect"),
+            "{label}: the refusal must be audited; stderr: {}",
+            run.stderr
+        );
+        let err = listener.accept().expect_err("no connect may arrive");
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock, "{label}");
+    }
+}
+
+/// An abstract AF_UNIX connect is emulated, and the kernel records the
+/// credentials of the task that runs `connect(2)`: the peer sees the
+/// supervisor, not the workload. `LIMITATIONS` documents exactly this.
+#[test]
+fn abstract_unix_peer_credentials_name_the_supervisor() {
+    use std::os::fd::AsRawFd;
+
+    if !supported() {
+        return;
+    }
+    // The one policy shape under which the sandbox waives the scope.
+    let (run, supervisor_pid, listener) = run_abstract_probe(
+        "abstract-peercred",
+        "deny host=\"*\"\n        allow unix=\"*\"",
+    );
+    assert_eq!(run.code, 0, "stdout: {} stderr: {}", run.stdout, run.stderr);
+    let workload_pid: u32 = run
+        .stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("pid="))
+        .and_then(|p| p.parse().ok())
+        .expect("the fixture prints its pid");
+
+    let (peer, _) = listener.accept().expect("the connect reached the listener");
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // Safety: `cred`/`len` are live out-parameters sized for SO_PEERCRED.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let rc = unsafe {
+        libc::getsockopt(
+            peer.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast(),
+            &mut len,
+        )
+    };
+    assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+    assert_ne!(supervisor_pid, workload_pid);
+    assert_eq!(
+        cred.pid as u32, supervisor_pid,
+        "SO_PEERCRED names the supervisor (workload pid {workload_pid})"
+    );
+}
+
 /// An expired snapshot entry is stale the moment it is written — the
 /// supervisor's own clock decides, so a just-expired grant denies.
 #[test]
@@ -615,10 +1108,10 @@ fn fail_closed_policy_requires_audit_log() {
     }
     let dir = workdir("failclosed");
     let policy = write_policy(&dir);
-    // Flip the fixture policy's `fail_closed #false` to `#true`.
+    // Flip the fixture policy's `fail_closed=#false` to `#true`.
     let body = std::fs::read_to_string(&policy)
         .unwrap()
-        .replace("fail_closed #false", "fail_closed #true");
+        .replace("fail_closed=#false", "fail_closed=#true");
     std::fs::write(&policy, body).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_mcp-writ"));
     cmd.args(["unotify-run", "--policy"])

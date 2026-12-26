@@ -1066,6 +1066,17 @@ pub(crate) fn handle_dacl_grants_file_write(file: &fs::File, caller_ok: bool) ->
     handle_dacl_grants_untrusted(file, file_write_rights(), caller_ok)
 }
 
+/// [`dacl_grants_replace_rights`] on an open directory handle — the
+/// pinned object's own DACL, bound to the object rather than the path
+/// spelling a later namespace swap could retarget.
+#[cfg(windows)]
+pub(crate) fn handle_dacl_grants_replace_rights(
+    file: &fs::File,
+    caller_ok: bool,
+) -> io::Result<bool> {
+    handle_dacl_grants_untrusted(file, dir_replace_rights(), caller_ok)
+}
+
 /// The owner SID the process token reports for the current user —
 /// the buffer keeps the TOKEN_USER allocation alive; read the SID
 /// pointer from it at the call site.

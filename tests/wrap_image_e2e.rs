@@ -72,6 +72,13 @@ fn run_wrap_image(args: &[&str]) -> (String, String, i32) {
 
     let mut cmd = Command::new(&bin);
     cmd.args(&cmd_args);
+    // Windows fixture output can live in a group-shared CI temp root; these
+    // tests exercise wrap mechanics, not replaceable-path policy. Unix
+    // fixtures retain the production gate because its sticky shared-temp
+    // exception already models the deployment rule.
+    if cfg!(windows) {
+        cmd.env("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1");
+    }
     for (flag, set) in [
         ("--runner-binary", "MCP_WRIT_RUNNER_SHA256"),
         (

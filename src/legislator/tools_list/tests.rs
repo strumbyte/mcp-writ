@@ -111,6 +111,12 @@ fn carve_leaves_no_reserved_path_covered() {
 #[cfg(windows)]
 #[tokio::test]
 async fn discovery_starts_protected_windows_powershell() {
+    if crate::testutil::run_in_isolated_test_process_with_env(
+        "legislator::tools_list::tests::discovery_starts_protected_windows_powershell",
+        &[("MCP_WRIT_WINDOWS_LPAC", std::ffi::OsStr::new("0"))],
+    ) {
+        return;
+    }
     use tokio::io::AsyncReadExt;
     let command = vec![
         "powershell.exe".into(),
@@ -126,6 +132,18 @@ async fn discovery_starts_protected_windows_powershell() {
     stdout.read_to_string(&mut response).await.unwrap();
     let status = child.wait().await.unwrap();
     drop(child);
+    // The isolated test process exits as soon as this test returns. Drain the
+    // drop-time owner while the private TMPDIR still exists; grant revocation
+    // cannot be verified after that directory is gone.
+    let cleanup_drain = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        crate::warden::cleanup_executor::wait_for_exit_owners(),
+    )
+    .await;
+    assert!(
+        matches!(&cleanup_drain, Ok(Ok(()))),
+        "Windows sandbox cleanup did not finish: {cleanup_drain:?}"
+    );
     remove_discovery_tmpdir(Some(tmp));
     assert!(status.success(), "{status}: {response}");
     assert_eq!(response.trim(), "discovery-powershell-ok");

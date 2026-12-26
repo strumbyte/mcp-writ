@@ -1,8 +1,9 @@
-//! `sockaddr` decode and `SO_TYPE` detection — what one `connect`
-//! notification's destination is.
+//! `sockaddr` decode and socket-attribute detection on the pinned
+//! socket object — what one `connect` notification's destination is.
 
 use std::mem::size_of;
 use std::net::IpAddr;
+use std::os::unix::io::RawFd;
 
 use super::notif::read_remote;
 
@@ -136,25 +137,24 @@ pub(super) enum SockDomain {
     Unknown,
 }
 
-pub(super) fn socket_domain(pid: u32, fd: u64) -> SockDomain {
-    let Some(dup) = dup_child_fd(pid, fd) else {
-        return SockDomain::Unknown;
-    };
+/// `SO_DOMAIN` read on the pinned socket object — `sock` is the
+/// descriptor `pin_child_fd` produced at notification time, so the
+/// answer describes the same object the verdict and any emulation act
+/// on, never a re-resolved fd table entry.
+pub(super) fn socket_domain(sock: RawFd) -> SockDomain {
     let mut dom = 0 as libc::c_int;
     let mut len = size_of::<libc::c_int>() as libc::socklen_t;
     // Safety: `dom`/`len` are live out-buffers for getsockopt.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let rc = unsafe {
         libc::getsockopt(
-            dup,
+            sock,
             libc::SOL_SOCKET,
             libc::SO_DOMAIN,
             (&mut dom as *mut libc::c_int).cast(),
             &mut len,
         )
     };
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    unsafe { libc::close(dup) };
     if rc != 0 {
         return SockDomain::Unknown;
     }
@@ -170,34 +170,24 @@ pub(super) fn socket_domain(pid: u32, fd: u64) -> SockDomain {
 /// the connect on a dup'd fd would bind the supervisor's view of that
 /// path, not the child's. Abstract (`sun_path[0] == 0`) and unnamed
 /// unix addresses resolve in the socket's own network namespace —
-/// carried by the dup'd object — and stay emulation-safe.
+/// carried by the dup'd object — so emulation names the same address;
+/// see [`unix_sockaddr_is_abstract`] for who may connect to it.
 pub(super) fn unix_sockaddr_is_pathname(family: u16, raw: &[u8]) -> bool {
     family as i32 == libc::AF_UNIX && raw.get(2).is_some_and(|b| *b != 0)
 }
 
-/// `pidfd_open` + `pidfd_getfd` duplicate of the child's fd — the dup
-/// refers to the same file description, so its getsockopt answers the
-/// child's socket's real attributes.
-fn dup_child_fd(pid: u32, fd: u64) -> Option<libc::c_int> {
-    // Safety: syscall args are scalars.
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
-    if pidfd < 0 {
-        return None;
-    }
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    let dup = unsafe { libc::syscall(libc::SYS_pidfd_getfd, pidfd, fd as libc::c_int, 0) };
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    unsafe { libc::close(pidfd as libc::c_int) };
-    (dup >= 0).then_some(dup as libc::c_int)
+/// True when `raw` pins an abstract `AF_UNIX` sockaddr. The child's
+/// Landlock domain scopes connects to these, but an emulated connect runs
+/// in the unscoped supervisor, so the supervisor must refuse it itself.
+pub(super) fn unix_sockaddr_is_abstract(family: u16, raw: &[u8]) -> bool {
+    family as i32 == libc::AF_UNIX && raw.get(2) == Some(&0)
 }
 
-/// `SO_TYPE` of the fd the connect ran on — `pidfd_getfd` duplicates
-/// the child's fd so `getsockopt` reports the real socket type.
+/// The socket's transport protocol, read on the pinned object.
 /// `Unknown` degrades only the `proto` audit field, never the verdict.
 pub(super) enum SockProto {
-    Stream,
-    Datagram,
+    Tcp,
+    Udp,
     Other,
     Unknown,
 }
@@ -205,39 +195,44 @@ pub(super) enum SockProto {
 impl SockProto {
     pub(super) fn label(&self) -> &'static str {
         match self {
-            Self::Stream => "tcp",
-            Self::Datagram => "udp",
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
             Self::Other => "other",
             Self::Unknown => "unknown",
         }
     }
 }
 
-pub(super) fn socket_proto(pid: u32, fd: u64) -> SockProto {
-    let Some(dup) = dup_child_fd(pid, fd) else {
-        return SockProto::Unknown;
-    };
-    let mut ty = 0 as libc::c_int;
+/// `SO_PROTOCOL` of the pinned socket object. `SO_TYPE` would be the
+/// wrong oracle here: it reports the socket *shape* (`SOCK_STREAM`/
+/// `SOCK_DGRAM`), not the transport — an SCTP stream socket reads as
+/// `SOCK_STREAM` exactly like TCP, so a type-based classifier would
+/// let `proto=tcp` rules authorize SCTP flows. `SO_PROTOCOL` (Linux
+/// ≥ 2.6.32) returns the real `IPPROTO_*` the socket was created with,
+/// including the kernel's default-protocol resolution for a `protocol=0`
+/// creation. Anything that is not literally TCP or UDP classifies as
+/// `Other` and can only match `proto=any` rules — never a transport it
+/// is not.
+pub(super) fn socket_proto(sock: RawFd) -> SockProto {
+    let mut proto = 0 as libc::c_int;
     let mut len = size_of::<libc::c_int>() as libc::socklen_t;
-    // Safety: `ty`/`len` are live out-buffers for getsockopt.
+    // Safety: `proto`/`len` are live out-buffers for getsockopt.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let rc = unsafe {
         libc::getsockopt(
-            dup,
+            sock,
             libc::SOL_SOCKET,
-            libc::SO_TYPE,
-            (&mut ty as *mut libc::c_int).cast(),
+            libc::SO_PROTOCOL,
+            (&mut proto as *mut libc::c_int).cast(),
             &mut len,
         )
     };
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    unsafe { libc::close(dup) };
     if rc != 0 {
         return SockProto::Unknown;
     }
-    match ty {
-        libc::SOCK_STREAM => SockProto::Stream,
-        libc::SOCK_DGRAM => SockProto::Datagram,
+    match proto {
+        libc::IPPROTO_TCP => SockProto::Tcp,
+        libc::IPPROTO_UDP => SockProto::Udp,
         _ => SockProto::Other,
     }
 }

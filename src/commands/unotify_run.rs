@@ -644,6 +644,7 @@ mod imp {
                 logger: audit_logger.clone(),
                 launch_id,
                 policy_context: policy_context.clone(),
+                abstract_unix_allowed: unotify::abstract_unix_unscoped(&policy.network.outbound),
             },
         ) {
             Ok(s) => s,

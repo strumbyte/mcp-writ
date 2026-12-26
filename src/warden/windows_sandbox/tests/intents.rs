@@ -285,10 +285,18 @@ fn relative_path_selected_image_deny_refuses_before_process_creation() {
         "{image:?}"
     );
     assert!(apply.is_none(), "{image:?}");
+    super::launch::wait_for_isolated_cleanup_owners(
+        "revoking the denied relative image launch's grants",
+    );
 }
 
 #[test]
 fn supplied_program_launch_denies_the_command_alias() {
+    if crate::testutil::run_in_isolated_test_process(
+        "warden::windows_sandbox::tests::intents::supplied_program_launch_denies_the_command_alias",
+    ) {
+        return;
+    }
     if !require_appcontainer() {
         return;
     }
@@ -320,6 +328,9 @@ fn supplied_program_launch_denies_the_command_alias() {
         diagnostic.contains("denied launch image"),
         "the refusal must come from the command-alias deny check: {diagnostic}"
     );
+    // The refused launch may have handed its profile and ACL cleanup to a
+    // worker; let it finish before the fixture and this process go away.
+    super::launch::wait_for_isolated_cleanup_owners("revoking the denied alias launch's grants");
 }
 
 #[test]
@@ -431,6 +442,7 @@ fn denied_launch_image_is_selected_by_the_production_planner_and_refused() {
         diagnostic.contains(exe),
         "the refusal must identify the selected image: {diagnostic}"
     );
+    super::launch::wait_for_isolated_cleanup_owners("revoking the denied image launch's grants");
 }
 
 #[test]
@@ -506,6 +518,9 @@ fn unrelated_skipped_rows_do_not_redirect_the_launch_image_refusal() {
         err.source.to_string().contains(exe),
         "the refusal diagnostic must identify the selected image: {}",
         err.source
+    );
+    super::launch::wait_for_isolated_cleanup_owners(
+        "revoking the denied control-row launch's grants",
     );
 }
 

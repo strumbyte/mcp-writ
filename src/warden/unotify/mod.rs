@@ -34,28 +34,36 @@
 //!    a dead id means the triggering task was killed and needs no
 //!    answer),
 //! 3. decodes IPv4/IPv6 destination + port (a non-`AF_INET`/`AF_INET6`
-//!    family is *not* an IP destination — it is continued unsupervised
-//!    and counted, see
+//!    family is *not* an IP destination, so no IP rule is evaluated: once
+//!    the pinned socket's `SO_DOMAIN` confirms it is not INET, the connect
+//!    is emulated on that socket and counted — except a pathname `AF_UNIX`
+//!    connect, which is refused because the path would resolve in the
+//!    supervisor's mount namespace; `allow unix=` therefore does
+//!    not enable them here. An abstract `AF_UNIX` connect is refused too
+//!    unless the policy waives Landlock's abstract-socket scope. See
 //!    [`LIMITATIONS`](crate::warden::unotify::LIMITATIONS)),
-//! 4. detects the socket's `SOCK_STREAM`/`SOCK_DGRAM` type through
-//!    `pidfd_open` + `pidfd_getfd` + `getsockopt(SO_TYPE)` for the
-//!    audit `proto` field (`"unknown"` when the fd cannot be resolved),
+//! 4. detects the socket's transport through `getsockopt(SO_PROTOCOL)`
+//!    on the pinned object for the verdict's proto input and the audit
+//!    `proto` field (`"unknown"` when the fd cannot be pinned or read),
 //! 5. evaluates the destination against the policy's IP-layer rules
 //!    ([`IpLayerEvaluator`](crate::warden::unotify::IpLayerEvaluator))
 //!    and the TTL-scoped dynamic grants
 //!    ([`GrantSource`](crate::warden::unotify::GrantSource)),
 //! 6. *emulates* an allowed connect rather than continuing it: the
-//!    supervisor dups the child's socket fd via `pidfd_getfd`, runs
-//!    `connect(2)` on that dup with the pinned sockaddr bytes it
-//!    evaluated, and answers with the emulated result (`val`/`error`,
-//!    no `CONTINUE` flag) after emitting a buffered
-//!    `sandbox.network_allowed` — so the kernel never re-reads the
-//!    child's `sockaddr` pointer and a post-inspection rewrite cannot
-//!    reach it. A denied connect gets an `EACCES` error after
-//!    committing `sandbox.network_denied` through the launch's
-//!    fail-closed audit path. `CONTINUE` (kernel ≥ 5.5) is still used
-//!    only where no destination could exist — non-INET families and
-//!    foreign-syscall notifications.
+//!    socket object itself is pinned via `pidfd_open` + `pidfd_getfd`
+//!    at notification time (before the verdict — step 0, ahead of the
+//!    memory read), the worker runs `connect(2)` on that same object
+//!    with the pinned sockaddr bytes it evaluated, and answers with
+//!    the emulated result (`val`/`error`, no `CONTINUE` flag) after
+//!    emitting a buffered `sandbox.network_allowed` — so the kernel
+//!    never re-reads the child's `sockaddr` pointer, and a sibling
+//!    rewriting the fd table entry (`close`/`dup2`) after the pin
+//!    cannot substitute another socket under an already-made verdict,
+//!    even across a publication deferral. A denied connect gets an
+//!    `EACCES` error after committing `sandbox.network_denied` through
+//!    the launch's fail-closed audit path. `CONTINUE` (kernel ≥ 5.5)
+//!    is never the answer to a `connect`; it remains only for the startup
+//!    probe and, defensively, a notification for any other syscall.
 //!
 //! Fail-closed contract:
 //!
@@ -108,6 +116,7 @@ pub use report::{LIMITATIONS, ip_layer_status, report_json};
 pub use spawn::{SupervisedSpawn, finish_launch_registration, spawn_supervised};
 pub use supervisor::{
     Supervisor, SupervisorConfig, SupervisorEnd, SupervisorExit, SupervisorStats,
+    abstract_unix_unscoped,
 };
 
 // The child-side half `linux_spawn` stores on `LinuxSandboxBits`.

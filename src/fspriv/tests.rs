@@ -7,8 +7,8 @@ use super::winsec::{
     OnDiskEntryLookupCache, SdGuard, dacl_grants_replace_rights, dacl_has_untrusted_grant,
     dir_content_write_rights, dir_replace_rights, file_write_rights,
     handle_all_application_packages_rights, handle_all_application_packages_rights_by_deny_scope,
-    on_disk_entry_name_in_parent, opened_at_literal_path, process_user_sid,
-    win32_long_path_spelling,
+    handle_dacl_grants_file_write, on_disk_entry_name_in_parent, opened_at_literal_path,
+    process_user_sid, win32_long_path_spelling,
 };
 #[cfg(unix)]
 use std::io;
@@ -20,6 +20,47 @@ fn plain_drive_spelling(path: &Path) -> PathBuf {
     let text = path.to_string_lossy();
     text.strip_prefix(r"\\?\")
         .map_or_else(|| path.to_path_buf(), PathBuf::from)
+}
+
+/// Create a directory junction for race fixtures. `mklink /J` does not
+/// require the symlink privilege on normal Windows hosts, unlike
+/// `symlink_dir`.
+#[cfg(windows)]
+fn create_junction_fixture(link: &Path, target: &Path) -> std::io::Result<()> {
+    run_junction_command(&[
+        "mklink",
+        "/J",
+        link.to_str().expect("junction path must be Unicode"),
+        target.to_str().expect("junction target must be Unicode"),
+    ])
+}
+
+/// Remove only the junction namespace entry. `cmd /c rmdir` preserves the
+/// target even when that target is non-empty.
+#[cfg(windows)]
+fn remove_junction_fixture(link: &Path) -> std::io::Result<()> {
+    run_junction_command(&[
+        "rmdir",
+        link.to_str().expect("junction path must be Unicode"),
+    ])
+}
+
+#[cfg(windows)]
+fn run_junction_command(args: &[&str]) -> std::io::Result<()> {
+    let output = std::process::Command::new("cmd")
+        .arg("/d")
+        .arg("/c")
+        .args(args)
+        .output()
+        .expect("run cmd for junction fixture");
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "junction fixture command failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )))
+    }
 }
 
 #[test]
@@ -981,7 +1022,11 @@ fn read_file_bounded_refuses_oversize() {
 
 #[test]
 fn write_file_atomic_writes_and_overwrites() {
-    let dir = create_private_tempdir("atomic").unwrap();
+    let Some(root) = crate::testutil::restricted_tempdir() else {
+        crate::testutil::skip_unless_required("no write-restricted root for atomic output fixture");
+        return;
+    };
+    let dir = root.path();
     let path = dir.join("report.json");
     write_file_atomic(&path, b"one").unwrap();
     assert_eq!(fs::read(&path).unwrap(), b"one");
@@ -989,16 +1034,451 @@ fn write_file_atomic_writes_and_overwrites() {
     write_file_atomic(&path, b"two").unwrap();
     assert_eq!(fs::read(&path).unwrap(), b"two");
     assert_eq!(
-        fs::read_dir(&dir).unwrap().count(),
+        fs::read_dir(dir).unwrap().count(),
         1,
         "temp file leaked alongside destination"
     );
-    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A report destination beneath a directory whose DACL lets an
+/// untrusted principal replace entries must be refused before any
+/// create/rename effect: that principal could swap an ancestor for a
+/// junction and redirect the publication across the filesystem boundary.
+#[cfg(windows)]
+#[test]
+fn write_file_atomic_rejects_broad_dacl_parent() {
+    let Some(root) = crate::testutil::restricted_tempdir() else {
+        crate::testutil::skip_unless_required("no write-restricted root for DACL fixture");
+        return;
+    };
+    let shared = root.path().join("shared");
+    fs::create_dir(&shared).unwrap();
+    crate::testutil::set_dacl_from_sddl(&shared, "D:P(A;;FA;;;WD)");
+    let path = shared.join("report.json");
+
+    let err = write_file_atomic(&path, b"report")
+        .expect_err("a broadly replaceable output parent must refuse publication");
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(
+        !path.exists(),
+        "the refused publication must not create the destination"
+    );
+    assert!(
+        fs::read_dir(&shared).unwrap().next().is_none(),
+        "the refused publication must not leave a temporary file"
+    );
+
+    crate::testutil::set_dacl_from_sddl(&shared, "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)");
+    write_file_atomic(&path, b"report")
+        .expect("an owner/SYSTEM-only output parent must accept publication");
+    assert_eq!(fs::read(&path).unwrap(), b"report");
+}
+
+/// An exemption registered under a relative spelling must reach the writer
+/// even though it works on the absolute path, and must cover that one
+/// output only. A leaf-only name that does not exist yet is stored exactly
+/// as spelled, so only the caller's own spelling can match it.
+#[cfg(windows)]
+#[test]
+fn write_file_atomic_honors_a_relative_exemption_for_its_output_only() {
+    // Changes the process cwd and the exemption registry.
+    if crate::testutil::run_in_isolated_test_process(
+        "fspriv::tests::write_file_atomic_honors_a_relative_exemption_for_its_output_only",
+    ) {
+        return;
+    }
+    let Some(root) = crate::testutil::restricted_tempdir() else {
+        crate::testutil::skip_unless_required("no write-restricted root for exemption fixture");
+        return;
+    };
+    let shared = root.path().join("shared");
+    fs::create_dir(&shared).unwrap();
+    crate::testutil::set_dacl_from_sddl(&shared, "D:P(A;;FA;;;WD)");
+    let absolute = shared.join("absolute.json");
+    permit_replaceable_path(&absolute);
+
+    let original_cwd = std::env::current_dir().unwrap();
+    std::env::set_current_dir(&shared).unwrap();
+    permit_replaceable_path(Path::new("report.json"));
+    let exempted = write_file_atomic(Path::new("report.json"), b"first");
+    // The leaf now exists, so it canonicalizes; the one registration must
+    // still match.
+    let rewritten = write_file_atomic(Path::new("report.json"), b"report");
+    let sibling = write_file_atomic(Path::new("sibling.json"), b"report");
+    let by_absolute = write_file_atomic(Path::new("absolute.json"), b"report");
+    std::env::set_current_dir(original_cwd).unwrap();
+
+    exempted.expect("the registered relative output is exempt");
+    rewritten.expect("the exemption outlives the write that created the output");
+    assert_eq!(fs::read(shared.join("report.json")).unwrap(), b"report");
+    by_absolute.expect("an absolute registration still covers a relative spelling");
+    let err = sibling.expect_err("an unregistered sibling must still be refused");
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(!shared.join("sibling.json").exists());
+}
+
+/// Output creation must carry the owner+SYSTEM DACL atomically. The probe
+/// runs before the post-create tightening pass, so an inherited Everyone
+/// grant appearing there would prove a transient lower-trust open window.
+#[cfg(windows)]
+#[test]
+fn write_file_atomic_blocks_inherited_access_at_creation() {
+    fn write_report(file: &mut fs::File) -> std::io::Result<()> {
+        std::io::Write::write_all(file, b"report")
+    }
+
+    let Some(root) = crate::testutil::restricted_tempdir() else {
+        crate::testutil::skip_unless_required("no write-restricted root for output DACL fixture");
+        return;
+    };
+    let shared = root.path().join("shared");
+    fs::create_dir(&shared).unwrap();
+    crate::testutil::set_dacl_from_sddl(&shared, "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;OICIIO;FA;;;WD)");
+    let control = shared.join("control");
+    fs::write(&control, b"control").unwrap();
+    assert!(
+        file_dacl_grants_write(&control, true).expect("query unprotected control DACL"),
+        "the unprotected control must prove that the parent ACE is inheritable"
+    );
+    let path = shared.join("report.json");
+
+    super::winout::write_file_atomic_windows_with_probes(
+        &path,
+        write_report,
+        || Ok(()),
+        || Ok(()),
+        |file| {
+            assert!(
+                !handle_dacl_grants_file_write(file, true)
+                    .expect("query creation-time output DACL"),
+                "the inherited Everyone grant must never become part of the temporary output DACL"
+            );
+            Ok(())
+        },
+        || Ok(()),
+    )
+    .expect("publish beneath an inherit-only broad parent ACE");
+    assert_eq!(fs::read(&path).unwrap(), b"report");
+}
+
+/// Swap an ancestor for a junction after validation but before the parent
+/// open. Once that parent handle exists, Windows refuses to rename an
+/// ancestor with open descendants, so this validation→open window is the
+/// deterministic local race point. The write must fail closed before any
+/// create, replace, or delete occurs in the junction target.
+#[cfg(windows)]
+fn exercise_junction_swap_before_open() {
+    fn write_report(file: &mut fs::File) -> std::io::Result<()> {
+        std::io::Write::write_all(file, b"report")
+    }
+
+    let Some(root) = crate::testutil::restricted_tempdir() else {
+        crate::testutil::skip_unless_required("no write-restricted root for junction race fixture");
+        return;
+    };
+    let outer = root.path().join("outer");
+    let parent = outer.join("parent");
+    let target = root.path().join("target");
+    let target_parent = target.join("parent");
+    fs::create_dir_all(&parent).unwrap();
+    fs::create_dir_all(&target_parent).unwrap();
+    let sentinel_path = target_parent.join("report.json");
+    fs::write(&sentinel_path, b"sentinel").unwrap();
+
+    let probe_link = root.path().join("junction-probe");
+    if let Err(e) = create_junction_fixture(&probe_link, &target) {
+        crate::testutil::skip_unless_required(&format!("junction fixture unavailable: {e}"));
+        return;
+    }
+    remove_junction_fixture(&probe_link).expect("remove junction capability probe");
+
+    let path = parent.join("report.json");
+    let outer_away = root.path().join("outer-away");
+    let junction_link = outer.clone();
+    let junction_target = target.clone();
+    let moved_outer = outer_away.clone();
+    let swap = move || {
+        fs::rename(&junction_link, &moved_outer)?;
+        create_junction_fixture(&junction_link, &junction_target)
+    };
+    let result = super::winout::write_file_atomic_windows_with_probes(
+        &path,
+        write_report,
+        swap,
+        || Ok(()),
+        |_| Ok(()),
+        || Ok(()),
+    );
+
+    assert!(
+        outer_away.is_dir(),
+        "the race fixture must really move the original ancestor aside"
+    );
+    use std::os::windows::fs::MetadataExt;
+    assert!(
+        fs::symlink_metadata(&outer)
+            .expect("junction must exist after the fixture swap")
+            .file_attributes()
+            & 0x400
+            != 0,
+        "the race fixture must really install a junction at the original ancestor"
+    );
+    let err = result.expect_err("a moved operator-visible path must fail closed");
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(
+        fs::read(&sentinel_path).unwrap(),
+        b"sentinel",
+        "the junction target's same-named file must remain untouched"
+    );
+    assert_eq!(
+        fs::read_dir(&target_parent).unwrap().count(),
+        1,
+        "the junction target must not gain or lose entries"
+    );
+    assert!(
+        !outer_away.join("parent").join("report.json").exists(),
+        "failed publication must clean up the object created in the pinned parent"
+    );
+    remove_junction_fixture(&outer).expect("remove junction fixture");
+    assert_eq!(
+        fs::read(&sentinel_path).unwrap(),
+        b"sentinel",
+        "junction cleanup must not recurse into the target"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn write_file_atomic_junction_swap_before_open_cannot_reach_target() {
+    exercise_junction_swap_before_open();
+}
+
+/// If a post-rename proof fails, cleanup must delete the moved output object
+/// rather than the foreign file now occupying the original leaf. Moving the
+/// object and planting that occupant inside the probe makes a pathname-based
+/// cleanup deterministic: it would delete `foreign`; object-bound cleanup
+/// must not.
+#[cfg(windows)]
+#[test]
+fn write_file_atomic_post_rename_cleanup_cannot_delete_foreign_leaf() {
+    fn write_report(file: &mut fs::File) -> std::io::Result<()> {
+        std::io::Write::write_all(file, b"report")
+    }
+
+    let Some(root) = crate::testutil::restricted_tempdir() else {
+        crate::testutil::skip_unless_required("no write-restricted root for cleanup race fixture");
+        return;
+    };
+    let dir = root.path();
+    let path = dir.join("report.json");
+    let moved = dir.join("moved.json");
+    let probe_path = path.clone();
+    let probe_moved = moved.clone();
+
+    let result = super::winout::write_file_atomic_windows_with_probes(
+        &path,
+        write_report,
+        || Ok(()),
+        || Ok(()),
+        |_| Ok(()),
+        move || {
+            fs::rename(&probe_path, &probe_moved)?;
+            fs::write(&probe_path, b"foreign")
+        },
+    );
+
+    let err = result.expect_err("moving the renamed leaf must fail the object proof");
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(
+        !moved.exists(),
+        "cleanup must delete the output object even though its leaf moved"
+    );
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        b"foreign",
+        "cleanup must not delete the foreign file occupying the original leaf"
+    );
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+}
+
+/// If the temporary object is moved into another directory before the
+/// rename, a same-directory rename would place the destination leaf there —
+/// replacing the same-named file waiting in it. The rename must stay
+/// anchored to the pinned parent instead: the output lands at the
+/// destination and the other directory's file remains untouched.
+#[cfg(windows)]
+#[test]
+fn write_file_atomic_rename_stays_anchored_when_temporary_moves() {
+    fn write_report(file: &mut fs::File) -> std::io::Result<()> {
+        std::io::Write::write_all(file, b"report")
+    }
+
+    let Some(root) = crate::testutil::restricted_tempdir() else {
+        crate::testutil::skip_unless_required("no write-restricted root for move race fixture");
+        return;
+    };
+    let parent = root.path().join("out");
+    let other = root.path().join("other");
+    fs::create_dir(&parent).unwrap();
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("report.json"), b"sentinel").unwrap();
+    let path = parent.join("report.json");
+    let probe_other = other.clone();
+
+    let result = super::winout::write_file_atomic_windows_with_probes(
+        &path,
+        write_report,
+        || Ok(()),
+        || Ok(()),
+        move |file| {
+            let tmp = super::real_path_of(file)?;
+            let name = tmp
+                .file_name()
+                .ok_or_else(|| std::io::Error::other("temporary object real path has no leaf"))?;
+            fs::rename(&tmp, probe_other.join(name))
+        },
+        || Ok(()),
+    );
+
+    result.expect("the rename must re-anchor the moved object into the pinned parent");
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        b"report",
+        "the output must land at the pinned destination"
+    );
+    assert_eq!(
+        fs::read(other.join("report.json")).unwrap(),
+        b"sentinel",
+        "the other directory's same-named file must remain untouched"
+    );
+    assert_eq!(
+        fs::read_dir(&other).unwrap().count(),
+        1,
+        "the other directory must not keep the moved temporary object"
+    );
+}
+
+/// Native relative creation must preserve the Win32 leaf spelling callers
+/// had: trailing dots/spaces are normalized away in a plain path, while a
+/// verbatim path treats them as literal filename characters.
+#[cfg(windows)]
+#[test]
+fn write_file_atomic_preserves_win32_leaf_semantics() {
+    let Some(root) = crate::testutil::restricted_tempdir() else {
+        crate::testutil::skip_unless_required("no write-restricted root for Win32 leaf fixture");
+        return;
+    };
+    let dir = root.path();
+
+    let dotted = dir.join("report.json...");
+    write_file_atomic(&dotted, b"plain").unwrap();
+    assert_eq!(fs::read(dir.join("report.json")).unwrap(), b"plain");
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+    fs::remove_file(dir.join("report.json")).unwrap();
+
+    let verbatim_dir = PathBuf::from(format!(r"\\?\{}", dir.display()));
+    let literal_dotted = verbatim_dir.join("report.json...");
+    write_file_atomic(&literal_dotted, b"verbatim").unwrap();
+    assert_eq!(fs::read(&literal_dotted).unwrap(), b"verbatim");
+    let names = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        names,
+        [std::ffi::OsString::from("report.json...")],
+        "the verbatim trailing-dot leaf must be the only on-disk entry"
+    );
+}
+
+/// A non-verbatim leaf Win32 would interpret as a device or reject as an
+/// invalid wildcard-bearing name must not silently become a literal on-disk
+/// file merely because native relative creation bypasses that namespace
+/// rewriting.
+#[cfg(windows)]
+#[test]
+fn write_file_atomic_rejects_win32_reserved_leaf() {
+    let Some(root) = crate::testutil::restricted_tempdir() else {
+        crate::testutil::skip_unless_required("no write-restricted root for reserved-leaf fixture");
+        return;
+    };
+    let dir = root.path();
+    for leaf in ["NUL", "nul.txt", "COM1", "report*.json"] {
+        let path = dir.join(leaf);
+        let err = write_file_atomic(&path, b"report")
+            .expect_err("reserved Win32 leaves must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "leaf {leaf}");
+    }
+    assert!(
+        fs::read_dir(dir).unwrap().next().is_none(),
+        "reserved-leaf rejection must not create files"
+    );
+}
+
+/// A colon in the leaf is the NTFS/Win32 stream separator, not a file
+/// name character: native relative creation would otherwise interpret
+/// `report.json:stream` as a stream write, implicitly create the base
+/// file, and then fail the rename mid-publication — leaving a stray
+/// zero-length `report.json` behind. The writer must reject the leaf up
+/// front, plainly *and* verbatim, without touching the directory.
+#[cfg(windows)]
+#[test]
+fn write_file_atomic_rejects_colon_stream_leaf() {
+    let Some(root) = crate::testutil::restricted_tempdir() else {
+        crate::testutil::skip_unless_required("no write-restricted root for stream-leaf fixture");
+        return;
+    };
+    let dir = root.path();
+
+    let plain = dir.join("report.json:stream");
+    let err = write_file_atomic(&plain, b"report")
+        .expect_err("a stream leaf must be rejected before creation");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+    let verbatim_dir = PathBuf::from(format!(r"\\?\{}", dir.display()));
+    let verbatim = verbatim_dir.join("report.json:stream");
+    let err = write_file_atomic(&verbatim, b"report")
+        .expect_err("a verbatim stream leaf must be rejected before creation");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+    assert!(
+        fs::read_dir(dir).unwrap().next().is_none(),
+        "stream-leaf rejection must not implicitly create the base file"
+    );
+}
+
+/// Error cleanup is object-bound: a failing writer must delete the temporary
+/// object it created without performing another pathname lookup.
+#[cfg(windows)]
+#[test]
+fn write_file_atomic_failed_writer_cleans_created_object() {
+    let Some(root) = crate::testutil::restricted_tempdir() else {
+        crate::testutil::skip_unless_required("no write-restricted root for cleanup fixture");
+        return;
+    };
+    let dir = root.path();
+    let path = dir.join("report.json");
+
+    let result = super::winout::write_file_atomic_windows_with_probe(
+        &path,
+        |_| Err(std::io::Error::other("writer failure")),
+        || Ok(()),
+    );
+
+    assert!(result.is_err(), "writer failure must propagate");
+    assert!(
+        fs::read_dir(dir).unwrap().next().is_none(),
+        "failed publication must not leave a temporary file or destination"
+    );
 }
 
 #[test]
 fn copy_file_atomic_copies_regular_file() {
-    let dir = create_private_tempdir("atomic-copy").unwrap();
+    let Some(root) = crate::testutil::restricted_tempdir() else {
+        crate::testutil::skip_unless_required("no write-restricted root for atomic copy fixture");
+        return;
+    };
+    let dir = root.path();
     let source = dir.join("audit.jsonl");
     let dest = dir.join("snapshot.jsonl");
     let bytes = (0..100_000).map(|n| (n % 251) as u8).collect::<Vec<_>>();
@@ -1008,11 +1488,10 @@ fn copy_file_atomic_copies_regular_file() {
     assert_eq!(copied, bytes.len() as u64);
     assert_eq!(fs::read(&dest).unwrap(), bytes);
     assert_eq!(
-        fs::read_dir(&dir).unwrap().count(),
+        fs::read_dir(dir).unwrap().count(),
         2,
         "temp file leaked alongside destination"
     );
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// The copy must not propagate a loosely readable source mode: atomic

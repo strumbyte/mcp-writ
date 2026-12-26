@@ -7,6 +7,9 @@
 //!
 //! Query decode and answer construction live in the parent module.
 
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
 use super::super::canonical_name;
 use super::{
     HEADER_LEN, RRTYPE_A, RRTYPE_AAAA, RRTYPE_AFSDB, RRTYPE_AMTRELAY, RRTYPE_CNAME, RRTYPE_DNAME,
@@ -25,7 +28,7 @@ pub(crate) struct ParsedResponse {
     /// order, each entry canonicalized: CNAME targets plus DNAME-
     /// synthesized names. Empty when the answer named no alias — the
     /// query name itself is not repeated here.
-    pub chain: Vec<String>,
+    pub chain: Vec<Arc<str>>,
     /// The chain walk stopped at the depth cap — the recorded chain is
     /// a prefix, not the whole alias sequence.
     pub chain_truncated: bool,
@@ -36,16 +39,21 @@ pub(crate) struct ParsedResponse {
     /// address records — the lifetime of any grant this answer mints.
     /// `None` when nothing TTL-scoped was observed.
     pub min_ttl: Option<u32>,
-    /// Names the answer's destination-bearing records and the
-    /// authority/additional sections reveal: owner names of
-    /// destination-carrying records plus CNAME/DNAME/SVCB targets and
-    /// the NS/PTR/MX/KX/SRV/NAPTR/PX/TALINK/IPSECKEY/HIP/URI/AMTRELAY
-    /// RDATA names. The relay ships their bytes to the workload, so
-    /// the full name policy judges them — but they never mint grants.
-    pub extra_names: Vec<String>,
+    /// Names outside the query/chain that the answer's destination-
+    /// bearing records and the authority/additional sections reveal:
+    /// owner names of destination-carrying records plus CNAME/DNAME/SVCB
+    /// targets and the NS/PTR/MX/KX/SRV/NAPTR/PX/TALINK/IPSECKEY/HIP/
+    /// URI/AMTRELAY RDATA names. The relay ships their bytes to the
+    /// workload, so the full name policy judges them — but they never
+    /// mint grants. Names already represented by the query or `chain`
+    /// are omitted so policy work is not duplicated. Deduplicated in
+    /// first-wire order: policy truth does not depend on how many times
+    /// a compressed record repeated the same name.
+    pub extra_names: Vec<Arc<str>>,
     /// Addresses the authority/additional sections reveal — A/AAAA
     /// records and SVCB/HTTPS hints outside the answer chain. Checked
     /// against the explicit address denies; they never mint grants.
+    /// Deduplicated for the same reason as `extra_names`.
     pub extra_addrs: Vec<std::net::IpAddr>,
     /// `false` when the answer's wire form could not be fully walked —
     /// any section, including a malformed authority/additional record,
@@ -58,6 +66,414 @@ pub(crate) struct ParsedResponse {
 /// malformed or malicious chains, not a policy limit.
 pub(super) const MAX_CHAIN_DEPTH: usize = 16;
 
+/// Resource-record walk budget across answer, authority, and additional
+/// sections. A maximum-size message can otherwise carry thousands of
+/// minimum-length records even though every one costs decode and
+/// canonicalization work.
+pub(crate) const MAX_RESPONSE_RECORDS: usize = 256;
+/// Cumulative budget for names expanded out of the compressed wire form
+/// plus their canonical retained spellings. One compression pointer can
+/// repeat a 253-byte name at two-bytes-per-copy wire cost; this budget
+/// makes that amplification deterministic instead of proportional to
+/// the attacker's message filling.
+pub(crate) const MAX_EXPANDED_NAME_BYTES: usize = 16 * 1024;
+/// Cumulative budget for policy-relevant observations and small decode
+/// containers — aliases, target names, addresses, section destinations,
+/// and retained address-hint parameters. Duplicates spend the budget
+/// too: deduplication bounds retained memory, but the repeated
+/// observation is still attacker-supplied work.
+pub(crate) const MAX_RESPONSE_OBSERVATIONS: usize = 256;
+/// Identical duplicate observations tolerated before fail-close. A small
+/// allowance covers upstreams that emit a repeated RRset member without
+/// letting compressed duplicates dominate the decode state.
+pub(crate) const MAX_DUPLICATE_OBSERVATIONS: usize = 8;
+
+/// A cumulative decode ledger ran out during work that must be
+/// distinguished from "no such record" — notably DNAME chain matching.
+struct DecodeBudgetExhausted;
+
+/// Per-response decode-work ledger. Every spender is monotone — a
+/// budget is never refunded — so malformed ordering tricks cannot
+/// reclaim work by being deduplicated or later proving irrelevant.
+struct DecodeBudget {
+    records: usize,
+    expanded_name_bytes: usize,
+    observations: usize,
+    duplicates: usize,
+}
+
+impl DecodeBudget {
+    fn new() -> Self {
+        Self {
+            records: MAX_RESPONSE_RECORDS,
+            expanded_name_bytes: MAX_EXPANDED_NAME_BYTES,
+            observations: MAX_RESPONSE_OBSERVATIONS,
+            duplicates: MAX_DUPLICATE_OBSERVATIONS,
+        }
+    }
+
+    fn spend_record(&mut self) -> bool {
+        if self.records == 0 {
+            return false;
+        }
+        self.records -= 1;
+        true
+    }
+
+    fn charge_expanded_name(&mut self, bytes: usize) -> bool {
+        if bytes > self.expanded_name_bytes {
+            return false;
+        }
+        self.expanded_name_bytes -= bytes;
+        true
+    }
+
+    fn spend_observation(&mut self) -> bool {
+        if self.observations == 0 {
+            return false;
+        }
+        self.observations -= 1;
+        true
+    }
+
+    fn spend_duplicate(&mut self) -> bool {
+        if self.duplicates == 0 {
+            return false;
+        }
+        self.duplicates -= 1;
+        true
+    }
+}
+
+/// Canonical response names interned for the lifetime of one parse.
+/// Compression makes repetition cheap on the wire; interning makes the
+/// first expanded spelling the only retained allocation and every later
+/// use an `Arc` clone. Duplicates are still counted by `DecodeBudget`.
+struct NameInterner {
+    names: HashSet<Arc<str>>,
+}
+
+impl NameInterner {
+    fn intern(&mut self, name: String) -> Arc<str> {
+        if let Some(existing) = self.names.get(name.as_str()) {
+            return existing.clone();
+        }
+        let name: Arc<str> = Arc::from(name);
+        self.names.insert(name.clone());
+        name
+    }
+}
+
+type AliasTuple = (Arc<str>, Arc<str>, u32);
+
+/// Mutable decoded state for one upstream response. Vectors hold the
+/// deduplicated first occurrence in wire order; the `seen` maps share
+/// the same `Arc` allocations rather than retaining parallel strings.
+struct DecodeState {
+    budget: DecodeBudget,
+    interner: NameInterner,
+    cnames: Vec<AliasTuple>,
+    dnames: Vec<AliasTuple>,
+    svc_targets: Vec<AliasTuple>,
+    addrs: Vec<(Arc<str>, std::net::IpAddr, u32)>,
+    extra_names: Vec<Arc<str>>,
+    extra_addrs: Vec<std::net::IpAddr>,
+    alias_seen: HashSet<(u16, Arc<str>, Arc<str>)>,
+    answer_addr_indexes: HashMap<(Arc<str>, std::net::IpAddr), usize>,
+    extra_name_seen: HashSet<Arc<str>>,
+    extra_target_seen: HashSet<(u16, Arc<str>, Arc<str>)>,
+    extra_addr_seen: HashSet<std::net::IpAddr>,
+    extra_addr_fact_seen: HashSet<(u16, Arc<str>, std::net::IpAddr)>,
+}
+
+impl DecodeState {
+    fn new() -> Self {
+        Self {
+            budget: DecodeBudget::new(),
+            interner: NameInterner {
+                names: HashSet::new(),
+            },
+            cnames: Vec::new(),
+            dnames: Vec::new(),
+            svc_targets: Vec::new(),
+            addrs: Vec::new(),
+            extra_names: Vec::new(),
+            extra_addrs: Vec::new(),
+            alias_seen: HashSet::new(),
+            answer_addr_indexes: HashMap::new(),
+            extra_name_seen: HashSet::new(),
+            extra_target_seen: HashSet::new(),
+            extra_addr_seen: HashSet::new(),
+            extra_addr_fact_seen: HashSet::new(),
+        }
+    }
+
+    /// Charge one decoded wire name. The `+ 1` is the root terminator:
+    /// even the empty root name is not free work.
+    fn charge_wire_name(&mut self, name: &str) -> bool {
+        self.budget.charge_expanded_name(name.len() + 1)
+    }
+
+    /// Charge the canonical spelling retained or judged after decoding.
+    /// Wire and canonical bytes are charged separately: both expansions
+    /// exist transiently, and canonicalization is attacker-influenced
+    /// work just like decompression.
+    fn charge_canonical_name(&mut self, name: &str) -> bool {
+        self.budget.charge_expanded_name(name.len() + 1)
+    }
+
+    /// Account for one RR header read. The record budget is cumulative
+    /// across all three sections, and the owner expansion is charged
+    /// even for a class/type the rest of the walk ignores.
+    fn begin_record(&mut self, rr: &Rr<'_>) -> bool {
+        self.budget.spend_record() && self.charge_wire_name(&rr.name)
+    }
+
+    /// Canonicalize and intern a record owner. `begin_record` has
+    /// already charged the compressed wire expansion; this charges the
+    /// canonical spelling and returns the single retained copy.
+    fn canonical_owner(&mut self, raw: &str) -> Option<Arc<str>> {
+        let canonical = canonical_name(raw);
+        if !self.charge_canonical_name(&canonical) {
+            return None;
+        }
+        Some(self.interner.intern(canonical))
+    }
+
+    /// Intern a destination name decoded and charged by an RDATA
+    /// helper. Interning itself has no semantic budget outcome — the
+    /// expanded-byte and observation budgets are the accounting.
+    fn intern_name(&mut self, name: String) -> Arc<str> {
+        self.interner.intern(name)
+    }
+
+    /// Retain a section name at most once in first-wire order. The
+    /// policy result does not depend on multiplicity, and ordinary
+    /// responses legitimately repeat owners across an RRset — repetition
+    /// is not duplicate evidence unless the whole destination fact
+    /// repeats (see `observe_extra_target`/`observe_extra_addr_for`).
+    fn retain_extra_name(&mut self, name: Arc<str>) {
+        if self.extra_name_seen.insert(name.clone()) {
+            self.extra_names.push(name);
+        }
+    }
+
+    /// Account for one owner-only section-name observation.
+    fn observe_extra_name(&mut self, name: Arc<str>) -> bool {
+        if !self.budget.spend_observation() {
+            return false;
+        }
+        self.retain_extra_name(name);
+        true
+    }
+
+    /// Account for one target-carrying destination fact. Reusing the
+    /// same target under a different owner is ordinary DNS data; only
+    /// the exact `(type, owner, target)` fact repeating is compressed-
+    /// duplicate evidence and spends the small duplicate allowance.
+    fn observe_extra_target(&mut self, rtype: u16, owner: Arc<str>, target: Arc<str>) -> bool {
+        if !self.budget.spend_observation() {
+            return false;
+        }
+        if !self
+            .extra_target_seen
+            .insert((rtype, owner, target.clone()))
+        {
+            return self.budget.spend_duplicate();
+        }
+        self.retain_extra_name(target);
+        true
+    }
+
+    /// Account for one address-carrying destination fact. The output
+    /// address set is deduplicated for policy evaluation, while the
+    /// duplicate budget keys the complete `(type, owner, address)` fact
+    /// so co-located legitimate destinations are not mistaken for a
+    /// repeated record.
+    fn observe_extra_addr_for(
+        &mut self,
+        rtype: u16,
+        owner: Arc<str>,
+        addr: std::net::IpAddr,
+    ) -> bool {
+        if !self.budget.spend_observation() {
+            return false;
+        }
+        if !self.extra_addr_fact_seen.insert((rtype, owner, addr)) {
+            return self.budget.spend_duplicate();
+        }
+        if self.extra_addr_seen.insert(addr) {
+            self.extra_addrs.push(addr);
+        }
+        true
+    }
+
+    /// Retain one alias/service target, dropping exact duplicates before
+    /// they clone into the chain-walk vectors. CNAME and DNAME tuples are
+    /// distinct semantics; SVCB and HTTPS stay distinct as wire types.
+    fn observe_alias(&mut self, rtype: u16, owner: Arc<str>, target: Arc<str>, ttl: u32) -> bool {
+        if !self.budget.spend_observation() {
+            return false;
+        }
+        if self
+            .alias_seen
+            .insert((rtype, owner.clone(), target.clone()))
+        {
+            match rtype {
+                RRTYPE_CNAME => self.cnames.push((owner, target, ttl)),
+                RRTYPE_DNAME => self.dnames.push((owner, target, ttl)),
+                RRTYPE_SVCB | RRTYPE_HTTPS => self.svc_targets.push((owner, target, ttl)),
+                _ => {}
+            }
+            true
+        } else {
+            // The duplicate may carry a lower TTL. Merge downward even
+            // though the fact itself is dropped: deduplication must
+            // never extend the lifetime a response can mint.
+            let aliases = match rtype {
+                RRTYPE_CNAME => Some(&mut self.cnames),
+                RRTYPE_DNAME => Some(&mut self.dnames),
+                RRTYPE_SVCB | RRTYPE_HTTPS => Some(&mut self.svc_targets),
+                _ => None,
+            };
+            if let Some(aliases) = aliases
+                && let Some((_, _, retained_ttl)) =
+                    aliases.iter_mut().find(|(seen_owner, seen_target, _)| {
+                        seen_owner.as_ref() == owner.as_ref()
+                            && seen_target.as_ref() == target.as_ref()
+                    })
+            {
+                *retained_ttl = (*retained_ttl).min(ttl);
+            }
+            self.budget.spend_duplicate()
+        }
+    }
+
+    /// Retain an answer-section address keyed by its owner. Repeats are
+    /// deduplicated at the minimum TTL seen: merging must never extend
+    /// the lifetime of the grant the answer can mint.
+    fn observe_answer_addr(&mut self, owner: Arc<str>, addr: std::net::IpAddr, ttl: u32) -> bool {
+        if !self.budget.spend_observation() {
+            return false;
+        }
+        let key = (owner.clone(), addr);
+        if let Some(&index) = self.answer_addr_indexes.get(&key) {
+            self.addrs[index].2 = self.addrs[index].2.min(ttl);
+            self.budget.spend_duplicate()
+        } else {
+            self.answer_addr_indexes.insert(key, self.addrs.len());
+            self.addrs.push((owner, addr, ttl));
+            true
+        }
+    }
+
+    /// Collect one answer-section SVCB/HTTPS payload: its target joins
+    /// the alias/service walk and its address hints join the owner's
+    /// candidate address set. Every retained fact is budgeted; malformed
+    /// hint lengths fail the whole response rather than partially parse.
+    fn observe_answer_svcb(
+        &mut self,
+        rtype: u16,
+        owner: Arc<str>,
+        target: String,
+        params: Vec<(u16, Vec<u8>)>,
+        ttl: u32,
+    ) -> bool {
+        if !target.is_empty() {
+            let target = self.intern_name(target);
+            if !self.observe_alias(rtype, owner.clone(), target, ttl) {
+                return false;
+            }
+        }
+        for (key, value) in params {
+            match key {
+                SVC_PARAM_IPV4HINT => {
+                    if value.len() % 4 != 0 {
+                        return false;
+                    }
+                    for b in value.as_chunks::<4>().0 {
+                        let addr =
+                            std::net::IpAddr::V4(std::net::Ipv4Addr::new(b[0], b[1], b[2], b[3]));
+                        if !self.observe_answer_addr(owner.clone(), addr, ttl) {
+                            return false;
+                        }
+                    }
+                }
+                SVC_PARAM_IPV6HINT => {
+                    if value.len() % 16 != 0 {
+                        return false;
+                    }
+                    for b in value.as_chunks::<16>().0 {
+                        let addr = std::net::IpAddr::V6(std::net::Ipv6Addr::from(*b));
+                        if !self.observe_answer_addr(owner.clone(), addr, ttl) {
+                            return false;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
+    /// Collect the destinations of one name-bearing RDATA into the
+    /// deny-judged extra sets, interning each decoded name before it is
+    /// retained and stopping at the first exhausted budget.
+    fn collect_extra_dest(&mut self, rtype: u16, owner: Arc<str>, dest: RdataDest) -> bool {
+        if !self.observe_extra_name(owner.clone()) {
+            return false;
+        }
+        for name in dest.names.into_iter().filter(|n| !n.is_empty()) {
+            let name = self.intern_name(name);
+            if !self.observe_extra_target(rtype, owner.clone(), name) {
+                return false;
+            }
+        }
+        for addr in dest.addrs {
+            if !self.observe_extra_addr_for(rtype, owner.clone(), addr) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Decode one uncompressed-or-compressed wire name under the response's
+/// cumulative expansion budget. Charging after the bounded single-name
+/// decode is sufficient: `decode_name` itself caps one expansion at 255
+/// bytes, while this ledger is what stops thousands of repetitions.
+fn decode_response_name(
+    buf: &[u8],
+    off: usize,
+    budget: &mut DecodeBudget,
+) -> Option<(String, usize)> {
+    let (name, end) = decode_name(buf, off, true)?;
+    if !budget.charge_expanded_name(name.len() + 1) {
+        return None;
+    }
+    Some((name, end))
+}
+
+/// Canonicalize a decoded/embedded host under the same expansion budget.
+fn canonical_response_name(raw: &str, budget: &mut DecodeBudget) -> Option<String> {
+    let canonical = canonical_name(raw);
+    if !budget.charge_expanded_name(canonical.len() + 1) {
+        return None;
+    }
+    Some(canonical)
+}
+
+/// Decode and canonicalize a domain name in RDATA.
+fn decode_canonical_response_name(
+    buf: &[u8],
+    off: usize,
+    budget: &mut DecodeBudget,
+) -> Option<(String, usize)> {
+    let (raw, end) = decode_response_name(buf, off, budget)?;
+    let canonical = canonical_response_name(&raw, budget)?;
+    Some((canonical, end))
+}
+
 /// SVCB/HTTPS `SvcParam` keys carrying destination material the name
 /// layer must judge: `ipv4hint`/`ipv6hint` hold addresses a client may
 /// dial without further lookups. Other params (alpn, port, ech,
@@ -67,19 +483,26 @@ pub(super) const SVC_PARAM_IPV4HINT: u16 = 4;
 pub(super) const SVC_PARAM_IPV6HINT: u16 = 6;
 
 /// Decoded SVCB/HTTPS RDATA: `SvcPriority`, `TargetName`, and the
-/// `key/value` SvcParam list in wire order.
+/// destination-carrying `key/value` SvcParams in wire order. Opaque
+/// params are structurally validated but never copied into decoded
+/// state — they do not name or number a destination.
 type SvcbRdata = (u16, String, Vec<(u16, Vec<u8>)>);
 
 /// Decode an SVCB/HTTPS RDATA: `SvcPriority` + `TargetName` + the
 /// `key/len/value` SvcParam list. `None` on a truncated name, a
 /// param that overruns RDATA, or trailing bytes — an unparseable
 /// record is undecoded evidence, not a partially-trusted one.
-fn decode_svcb_rdata(buf: &[u8], off: usize, len: usize) -> Option<SvcbRdata> {
+fn decode_svcb_rdata(
+    buf: &[u8],
+    off: usize,
+    len: usize,
+    budget: &mut DecodeBudget,
+) -> Option<SvcbRdata> {
     let end = off.checked_add(len)?;
     let &hi = buf.get(off)?;
     let &lo = buf.get(off + 1)?;
     let priority = u16::from_be_bytes([hi, lo]);
-    let (target, mut pos) = decode_name(buf, off + 2, true)?;
+    let (target, mut pos) = decode_canonical_response_name(buf, off + 2, budget)?;
     if pos > end {
         return None;
     }
@@ -92,7 +515,15 @@ fn decode_svcb_rdata(buf: &[u8], off: usize, len: usize) -> Option<SvcbRdata> {
         if pos + plen > end {
             return None;
         }
-        params.push((key, buf[pos..pos + plen].to_vec()));
+        if matches!(key, SVC_PARAM_IPV4HINT | SVC_PARAM_IPV6HINT) {
+            // One retained container per hint param as well as one
+            // observation per address inside it: thousands of tiny
+            // Vec allocations cannot ride under the address count.
+            if !budget.spend_observation() {
+                return None;
+            }
+            params.push((key, buf[pos..pos + plen].to_vec()));
+        }
         pos += plen;
     }
     Some((priority, target, params))
@@ -101,41 +532,59 @@ fn decode_svcb_rdata(buf: &[u8], off: usize, len: usize) -> Option<SvcbRdata> {
 /// The hop a DNAME synthesizes for `head`: a DNAME rewrites only
 /// proper descendants of its owner (RFC 6672 — the owner itself is
 /// not rewritten), replacing the owner suffix with the target. The
-/// longest covering owner wins; `None` when no DNAME applies.
-fn dname_target(dnames: &[(String, String, u32)], head: &str) -> Option<(String, u32)> {
-    let (owner, target, ttl) = dnames
+/// longest covering owner wins. `Ok(None)` means no DNAME applies;
+/// budget exhaustion is an error because it must not masquerade as a
+/// negative match and truncate the chain silently.
+fn dname_target(
+    dnames: &[AliasTuple],
+    head: &str,
+    budget: &mut DecodeBudget,
+) -> Result<Option<(String, u32)>, DecodeBudgetExhausted> {
+    let Some((owner, target, ttl)) = dnames
         .iter()
         .filter(|(owner, _, _)| {
             head.len() > owner.len()
-                && head.ends_with(owner.as_str())
+                && head.ends_with(&**owner)
                 && head.as_bytes()[head.len() - owner.len() - 1] == b'.'
         })
-        .max_by_key(|(owner, _, _)| owner.len())?;
+        .max_by_key(|(owner, _, _)| owner.len())
+    else {
+        return Ok(None);
+    };
     let prefix = &head[..head.len() - owner.len() - 1];
-    Some((canonical_name(&format!("{prefix}.{target}")), *ttl))
+    let synthesized = format!("{prefix}.{}", &**target);
+    let Some(canonical) = canonical_response_name(&synthesized, budget) else {
+        return Err(DecodeBudgetExhausted);
+    };
+    Ok(Some((canonical, *ttl)))
 }
 
 /// Decode the domain name inside `rr`'s RDATA after `prefix` bytes of
 /// fixed fields (NS/PTR = 0, MX/KX = preference, SRV = priority+weight+
 /// port), canonicalized. `None` when the name does not decode or would
 /// read past the record — undecoded evidence, not a partial read.
-fn decode_named_rdata(buf: &[u8], rr: &Rr<'_>, prefix: usize) -> Option<String> {
+fn decode_named_rdata(
+    buf: &[u8],
+    rr: &Rr<'_>,
+    prefix: usize,
+    budget: &mut DecodeBudget,
+) -> Option<String> {
     let end = rr.rdata_off.checked_add(rr.rdata_len)?;
     let start = rr.rdata_off.checked_add(prefix)?;
     if start > end {
         return None;
     }
-    let (name, stop) = decode_name(buf, start, true)?;
+    let (name, stop) = decode_canonical_response_name(buf, start, budget)?;
     if stop > end {
         return None;
     }
-    Some(canonical_name(&name))
+    Some(name)
 }
 
 /// Decode a NAPTR replacement name: ORDER + PREFERENCE + three
 /// length-prefixed character-strings + a domain name. `None` on any
 /// truncation or overrun — the whole record is judged or nothing is.
-fn decode_naptr_rdata(buf: &[u8], rr: &Rr<'_>) -> Option<String> {
+fn decode_naptr_rdata(buf: &[u8], rr: &Rr<'_>, budget: &mut DecodeBudget) -> Option<String> {
     let end = rr.rdata_off.checked_add(rr.rdata_len)?;
     let mut pos = rr.rdata_off.checked_add(4)?;
     for _ in 0..3 {
@@ -145,11 +594,11 @@ fn decode_naptr_rdata(buf: &[u8], rr: &Rr<'_>) -> Option<String> {
             return None;
         }
     }
-    let (name, stop) = decode_name(buf, pos, true)?;
+    let (name, stop) = decode_canonical_response_name(buf, pos, budget)?;
     if stop > end {
         return None;
     }
-    Some(canonical_name(&name))
+    Some(name)
 }
 
 /// Whether `rtype`'s RDATA can carry a destination — the complete set
@@ -204,16 +653,22 @@ impl RdataDest {
 /// `prefix` bytes of fixed fields, filling the record exactly (PX has
 /// preference + two names; TALINK has two). `None` on any undecodable
 /// or overrunning name — undecoded evidence, not a partial read.
-fn decode_name_seq(buf: &[u8], rr: &Rr<'_>, prefix: usize, n: usize) -> Option<Vec<String>> {
+fn decode_name_seq(
+    buf: &[u8],
+    rr: &Rr<'_>,
+    prefix: usize,
+    n: usize,
+    budget: &mut DecodeBudget,
+) -> Option<Vec<String>> {
     let end = rr.rdata_off.checked_add(rr.rdata_len)?;
     let mut pos = rr.rdata_off.checked_add(prefix)?;
     let mut names = Vec::with_capacity(n);
     for _ in 0..n {
-        let (name, stop) = decode_name(buf, pos, true)?;
+        let (name, stop) = decode_canonical_response_name(buf, pos, budget)?;
         if stop > end {
             return None;
         }
-        names.push(canonical_name(&name));
+        names.push(name);
         pos = stop;
     }
     (pos == end).then_some(names)
@@ -339,6 +794,12 @@ fn opaque_scheme_hosts<'a>(scheme: &str, rest: &'a str) -> Result<Vec<&'a str>, 
                     .filter(|(k, _)| k.eq_ignore_ascii_case("maddr"))
                     .map(|(_, v)| v)
                 {
+                    // The borrowed-host list is decoded state too: cap
+                    // it before thousands of `maddr` parameters turn one
+                    // URI string into a large transient vector.
+                    if hosts.len() >= MAX_RESPONSE_OBSERVATIONS {
+                        return Err(());
+                    }
                     hosts.push(authority_host(v)?);
                 }
             }
@@ -375,20 +836,20 @@ fn opaque_scheme_hosts<'a>(scheme: &str, rest: &'a str) -> Result<Vec<&'a str>, 
 /// when the RDATA does not decode; callers treat that as malformed,
 /// never as "no destination". Caller only consults this for
 /// `rdata_names_target` types.
-fn decode_rdata_dest(buf: &[u8], rr: &Rr<'_>) -> Option<RdataDest> {
+fn decode_rdata_dest(buf: &[u8], rr: &Rr<'_>, budget: &mut DecodeBudget) -> Option<RdataDest> {
     let end = rr.rdata_off.checked_add(rr.rdata_len)?;
     let dest = match rr.rtype {
         RRTYPE_MX | RRTYPE_KX | RRTYPE_AFSDB | RRTYPE_RT | RRTYPE_LP => {
-            RdataDest::one_name(decode_named_rdata(buf, rr, 2)?)
+            RdataDest::one_name(decode_named_rdata(buf, rr, 2, budget)?)
         }
-        RRTYPE_SRV => RdataDest::one_name(decode_named_rdata(buf, rr, 6)?),
-        RRTYPE_NAPTR => RdataDest::one_name(decode_naptr_rdata(buf, rr)?),
+        RRTYPE_SRV => RdataDest::one_name(decode_named_rdata(buf, rr, 6, budget)?),
+        RRTYPE_NAPTR => RdataDest::one_name(decode_naptr_rdata(buf, rr, budget)?),
         RRTYPE_PX => RdataDest {
-            names: decode_name_seq(buf, rr, 2, 2)?,
+            names: decode_name_seq(buf, rr, 2, 2, budget)?,
             addrs: Vec::new(),
         },
         RRTYPE_TALINK => RdataDest {
-            names: decode_name_seq(buf, rr, 0, 2)?,
+            names: decode_name_seq(buf, rr, 0, 2, budget)?,
             addrs: Vec::new(),
         },
         RRTYPE_IPSECKEY => {
@@ -403,7 +864,7 @@ fn decode_rdata_dest(buf: &[u8], rr: &Rr<'_>) -> Option<RdataDest> {
                 0 => {}
                 1 => dest.addrs.push(decode_addr_field(buf, gw_off, end, false)?),
                 2 => dest.addrs.push(decode_addr_field(buf, gw_off, end, true)?),
-                3 => dest.names.push(decode_named_rdata(buf, rr, 3)?),
+                3 => dest.names.push(decode_named_rdata(buf, rr, 3, budget)?),
                 _ => return None,
             }
             dest
@@ -425,11 +886,11 @@ fn decode_rdata_dest(buf: &[u8], rr: &Rr<'_>) -> Option<RdataDest> {
                     .addrs
                     .push(decode_addr_field(buf, relay_off, end, true)?),
                 3 => {
-                    let (name, stop) = decode_name(buf, relay_off, true)?;
+                    let (name, stop) = decode_canonical_response_name(buf, relay_off, budget)?;
                     if stop != end {
                         return None;
                     }
-                    dest.names.push(canonical_name(&name));
+                    dest.names.push(name);
                 }
                 _ => return None,
             }
@@ -454,11 +915,18 @@ fn decode_rdata_dest(buf: &[u8], rr: &Rr<'_>) -> Option<RdataDest> {
             }
             let mut dest = RdataDest::default();
             while pos < end {
-                let (name, stop) = decode_name(buf, pos, true)?;
+                // Rendezvous names are collected before the caller can
+                // deduplicate them, so cap this transient vector too —
+                // compression makes each additional name cheap on the
+                // wire even when its expansion is small.
+                if dest.names.len() >= MAX_RESPONSE_OBSERVATIONS {
+                    return None;
+                }
+                let (name, stop) = decode_canonical_response_name(buf, pos, budget)?;
                 if stop > end {
                     return None;
                 }
-                dest.names.push(canonical_name(&name));
+                dest.names.push(name);
                 pos = stop;
             }
             dest
@@ -474,7 +942,7 @@ fn decode_rdata_dest(buf: &[u8], rr: &Rr<'_>) -> Option<RdataDest> {
             let target = std::str::from_utf8(&buf[rr.rdata_off + 4..end]).ok()?;
             let mut dest = RdataDest::default();
             for host in uri_host(target).ok()? {
-                let canonical = canonical_name(host);
+                let canonical = canonical_response_name(host, budget)?;
                 match canonical.parse::<std::net::IpAddr>() {
                     // The WHATWG fold already flattened every numeric
                     // IPv4 spelling — hex, octal, decimal, short —
@@ -486,7 +954,7 @@ fn decode_rdata_dest(buf: &[u8], rr: &Rr<'_>) -> Option<RdataDest> {
             }
             dest
         }
-        _ => RdataDest::one_name(decode_named_rdata(buf, rr, 0)?),
+        _ => RdataDest::one_name(decode_named_rdata(buf, rr, 0, budget)?),
     };
     Some(dest)
 }
@@ -497,20 +965,20 @@ fn decode_rdata_dest(buf: &[u8], rr: &Rr<'_>) -> Option<RdataDest> {
 /// the NSEC proof boundary), never destinations the workload dials, so
 /// nothing is collected or returned: `Some(())` is well-formed,
 /// `None` marks the record — and response — undecodable.
-fn validate_metadata_rdata(buf: &[u8], rr: &Rr<'_>) -> Option<()> {
+fn validate_metadata_rdata(buf: &[u8], rr: &Rr<'_>, budget: &mut DecodeBudget) -> Option<()> {
     let end = rr.rdata_off.checked_add(rr.rdata_len)?;
     match rr.rtype {
         RRTYPE_SOA => {
-            let (_, mid) = decode_name(buf, rr.rdata_off, true)?;
+            let (_, mid) = decode_response_name(buf, rr.rdata_off, budget)?;
             if mid > end {
                 return None;
             }
-            let (_, tail) = decode_name(buf, mid, true)?;
+            let (_, tail) = decode_response_name(buf, mid, budget)?;
             // SERIAL/REFRESH/RETRY/EXPIRE/MINIMUM — five u32s exactly.
             (tail.checked_add(20)? == end).then_some(())
         }
         RRTYPE_NSEC => {
-            let (_, mut pos) = decode_name(buf, rr.rdata_off, true)?;
+            let (_, mut pos) = decode_response_name(buf, rr.rdata_off, budget)?;
             // Type bitmaps (RFC 4034 §4.1.2): at least one
             // (window, length 1..=32, bitmap) block, window
             // numbers strictly increasing, blocks tiled to `end`.
@@ -548,9 +1016,11 @@ fn read_extra_rr(
     rr: &Rr<'_>,
     in_additional: bool,
     opt_seen: &mut bool,
-    extra_names: &mut Vec<String>,
-    extra_addrs: &mut Vec<std::net::IpAddr>,
+    state: &mut DecodeState,
 ) -> bool {
+    if !state.begin_record(rr) {
+        return false;
+    }
     if rr.rtype == RRTYPE_OPT {
         return in_additional && rr.name.is_empty() && !std::mem::replace(opt_seen, true);
     }
@@ -559,37 +1029,52 @@ fn read_extra_rr(
         // records are not destinations for the allow list.
         return true;
     }
-    let owner = canonical_name(&rr.name);
     match rr.rtype {
-        RRTYPE_CNAME | RRTYPE_DNAME => match decode_name(buf, rr.rdata_off, true) {
-            Some((target, end)) if end <= rr.rdata_off + rr.rdata_len => {
-                extra_names.push(owner);
-                extra_names.push(canonical_name(&target));
-                true
+        RRTYPE_CNAME | RRTYPE_DNAME => {
+            let Some(owner) = state.canonical_owner(&rr.name) else {
+                return false;
+            };
+            match decode_canonical_response_name(buf, rr.rdata_off, &mut state.budget) {
+                Some((target, end)) if end <= rr.rdata_off + rr.rdata_len => {
+                    let target = state.intern_name(target);
+                    state.observe_extra_name(owner.clone())
+                        && state.observe_extra_target(rr.rtype, owner, target)
+                }
+                _ => false,
             }
-            _ => false,
-        },
+        }
         RRTYPE_A if rr.rdata_len == 4 => {
-            extra_names.push(owner);
+            let Some(owner) = state.canonical_owner(&rr.name) else {
+                return false;
+            };
             let b = &buf[rr.rdata_off..rr.rdata_off + 4];
-            extra_addrs.push(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
-                b[0], b[1], b[2], b[3],
-            )));
-            true
+            let addr = std::net::IpAddr::V4(std::net::Ipv4Addr::new(b[0], b[1], b[2], b[3]));
+            state.observe_extra_name(owner.clone())
+                && state.observe_extra_addr_for(rr.rtype, owner, addr)
         }
         RRTYPE_AAAA if rr.rdata_len == 16 => {
-            extra_names.push(owner);
+            let Some(owner) = state.canonical_owner(&rr.name) else {
+                return false;
+            };
             let b: [u8; 16] = buf[rr.rdata_off..rr.rdata_off + 16].try_into().unwrap();
-            extra_addrs.push(std::net::IpAddr::V6(std::net::Ipv6Addr::from(b)));
-            true
+            let addr = std::net::IpAddr::V6(std::net::Ipv6Addr::from(b));
+            state.observe_extra_name(owner.clone())
+                && state.observe_extra_addr_for(rr.rtype, owner, addr)
         }
         RRTYPE_SVCB | RRTYPE_HTTPS if rr.rdata_len >= 3 => {
-            match decode_svcb_rdata(buf, rr.rdata_off, rr.rdata_len) {
+            let Some(owner) = state.canonical_owner(&rr.name) else {
+                return false;
+            };
+            match decode_svcb_rdata(buf, rr.rdata_off, rr.rdata_len, &mut state.budget) {
                 Some((_priority, target, params)) => {
-                    extra_names.push(owner);
-                    let target = canonical_name(&target);
+                    if !state.observe_extra_name(owner.clone()) {
+                        return false;
+                    }
                     if !target.is_empty() {
-                        extra_names.push(target);
+                        let target = state.intern_name(target);
+                        if !state.observe_extra_target(rr.rtype, owner.clone(), target) {
+                            return false;
+                        }
                     }
                     for (key, value) in params {
                         match key {
@@ -598,9 +1083,15 @@ fn read_extra_rr(
                                     return false;
                                 }
                                 for b in value.as_chunks::<4>().0 {
-                                    extra_addrs.push(std::net::IpAddr::V4(
-                                        std::net::Ipv4Addr::new(b[0], b[1], b[2], b[3]),
-                                    ));
+                                    if !state.observe_extra_addr_for(
+                                        rr.rtype,
+                                        owner.clone(),
+                                        std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                                            b[0], b[1], b[2], b[3],
+                                        )),
+                                    ) {
+                                        return false;
+                                    }
                                 }
                             }
                             SVC_PARAM_IPV6HINT => {
@@ -608,8 +1099,13 @@ fn read_extra_rr(
                                     return false;
                                 }
                                 for b in value.as_chunks::<16>().0 {
-                                    extra_addrs
-                                        .push(std::net::IpAddr::V6(std::net::Ipv6Addr::from(*b)));
+                                    if !state.observe_extra_addr_for(
+                                        rr.rtype,
+                                        owner.clone(),
+                                        std::net::IpAddr::V6(std::net::Ipv6Addr::from(*b)),
+                                    ) {
+                                        return false;
+                                    }
                                 }
                             }
                             _ => {}
@@ -623,32 +1119,163 @@ fn read_extra_rr(
         RRTYPE_WKS if rr.rdata_len >= 5 => {
             // Ancient but address-bearing: the first four RDATA bytes
             // name an IPv4 destination.
-            extra_names.push(owner);
+            let Some(owner) = state.canonical_owner(&rr.name) else {
+                return false;
+            };
             let b = &buf[rr.rdata_off..rr.rdata_off + 4];
-            extra_addrs.push(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
-                b[0], b[1], b[2], b[3],
-            )));
-            true
+            let addr = std::net::IpAddr::V4(std::net::Ipv4Addr::new(b[0], b[1], b[2], b[3]));
+            state.observe_extra_name(owner.clone())
+                && state.observe_extra_addr_for(rr.rtype, owner, addr)
         }
         rtype if rdata_names_target(rtype) => {
             // These RDATA carry destinations the relay ships — they
             // decode completely or the answer is undecodable.
-            match decode_rdata_dest(buf, rr) {
-                Some(dest) => {
-                    extra_names.push(owner);
-                    extra_names.extend(dest.names.into_iter().filter(|n| !n.is_empty()));
-                    extra_addrs.extend(dest.addrs);
-                    true
-                }
+            let Some(owner) = state.canonical_owner(&rr.name) else {
+                return false;
+            };
+            match decode_rdata_dest(buf, rr, &mut state.budget) {
+                Some(dest) => state.collect_extra_dest(rr.rtype, owner, dest),
                 None => false,
             }
         }
         RRTYPE_SOA | RRTYPE_NSEC => {
             // Zone metadata, not a destination: validated so malformed
             // bytes still fail closed, but none of its names — owner
-            // included — is a policy name.
-            validate_metadata_rdata(buf, rr).is_some()
+            // included — is a policy name. The names still spend the
+            // expansion budget because compression decoding is real work.
+            validate_metadata_rdata(buf, rr, &mut state.budget).is_some()
         }
+        _ => true,
+    }
+}
+
+/// Judge one answer-section record and collect its bounded decoded
+/// state. `false` marks the whole response undecoded: malformed wire,
+/// an exhausted decode budget, or destination material that cannot be
+/// retained within the response's deterministic limits.
+fn read_answer_rr(buf: &[u8], rr: &Rr<'_>, state: &mut DecodeState) -> bool {
+    if !state.begin_record(rr) {
+        return false;
+    }
+    if rr.rtype == RRTYPE_OPT {
+        // OPT belongs only to the additional section (RFC 6891) —
+        // a pseudo-RR in the answer section is malformed, and its
+        // CLASS field is a payload size, not IN, so it must be
+        // refused before the class check would silently skip it.
+        return false;
+    }
+    if rr.class != 1 {
+        // IN is the only class this resolver serves; foreign-class
+        // records are not destinations for the allow list.
+        return true;
+    }
+    match rr.rtype {
+        // Deliberate hardening (not a verbatim move of the pre-split
+        // parser): the alias target must decode *and* end within its
+        // own RDATA. A target that silently read into the next
+        // record's bytes used to be relayed as a chain hop; a name
+        // that failed to decode at all was dropped while the rest of
+        // the answer shipped. Both now mark the answer undecoded —
+        // the caller SERVFAILs rather than relay a partial read.
+        RRTYPE_CNAME => {
+            let Some(owner) = state.canonical_owner(&rr.name) else {
+                return false;
+            };
+            match decode_canonical_response_name(buf, rr.rdata_off, &mut state.budget) {
+                Some((target, end)) if end <= rr.rdata_off + rr.rdata_len => {
+                    let target = state.intern_name(target);
+                    // The relay ships this record whether or not the
+                    // chain walk reaches its owner — an unrelated
+                    // owner's alias still names a destination the name
+                    // policy never sees. Feed both ends through the
+                    // deny sets so it cannot smuggle a denied target.
+                    state.observe_extra_name(owner.clone())
+                        && state.observe_extra_name(target.clone())
+                        && state.observe_alias(RRTYPE_CNAME, owner, target, rr.ttl)
+                }
+                _ => false,
+            }
+        }
+        RRTYPE_DNAME => {
+            let Some(owner) = state.canonical_owner(&rr.name) else {
+                return false;
+            };
+            match decode_canonical_response_name(buf, rr.rdata_off, &mut state.budget) {
+                Some((target, end)) if end <= rr.rdata_off + rr.rdata_len => {
+                    let target = state.intern_name(target);
+                    state.observe_extra_name(owner.clone())
+                        && state.observe_extra_name(target.clone())
+                        && state.observe_alias(RRTYPE_DNAME, owner, target, rr.ttl)
+                }
+                _ => false,
+            }
+        }
+        RRTYPE_A if rr.rdata_len == 4 => {
+            let Some(owner) = state.canonical_owner(&rr.name) else {
+                return false;
+            };
+            let b = &buf[rr.rdata_off..rr.rdata_off + 4];
+            state.observe_answer_addr(
+                owner,
+                std::net::IpAddr::V4(std::net::Ipv4Addr::new(b[0], b[1], b[2], b[3])),
+                rr.ttl,
+            )
+        }
+        RRTYPE_AAAA if rr.rdata_len == 16 => {
+            let Some(owner) = state.canonical_owner(&rr.name) else {
+                return false;
+            };
+            let b: [u8; 16] = buf[rr.rdata_off..rr.rdata_off + 16].try_into().unwrap();
+            state.observe_answer_addr(
+                owner,
+                std::net::IpAddr::V6(std::net::Ipv6Addr::from(b)),
+                rr.ttl,
+            )
+        }
+        RRTYPE_SVCB | RRTYPE_HTTPS if rr.rdata_len >= 3 => {
+            // The record carries a destination name (TargetName —
+            // an alias in AliasMode, the service endpoint name in
+            // ServiceMode) and may embed dialable addresses in
+            // ipv4hint/ipv6hint. Relaying it unjudged would let an
+            // allowed query name smuggle a denied destination past
+            // the name layer, so an undecodable payload fails the
+            // whole answer rather than passing a partial read.
+            let Some(owner) = state.canonical_owner(&rr.name) else {
+                return false;
+            };
+            match decode_svcb_rdata(buf, rr.rdata_off, rr.rdata_len, &mut state.budget) {
+                Some((_priority, target, params)) => {
+                    state.observe_answer_svcb(rr.rtype, owner, target, params, rr.ttl)
+                }
+                None => false,
+            }
+        }
+        RRTYPE_WKS if rr.rdata_len >= 5 => {
+            // Address-bearing ancient type — judged, never minted.
+            let Some(owner) = state.canonical_owner(&rr.name) else {
+                return false;
+            };
+            let b = &buf[rr.rdata_off..rr.rdata_off + 4];
+            let addr = std::net::IpAddr::V4(std::net::Ipv4Addr::new(b[0], b[1], b[2], b[3]));
+            state.observe_extra_name(owner.clone())
+                && state.observe_extra_addr_for(rr.rtype, owner, addr)
+        }
+        rtype if rdata_names_target(rtype) => {
+            // Destination-bearing RDATA in the answer itself are
+            // relayed verbatim — the revealed targets join the
+            // extra sets for the same policy judgment (never the
+            // chain: these records are data, not aliases).
+            let Some(owner) = state.canonical_owner(&rr.name) else {
+                return false;
+            };
+            match decode_rdata_dest(buf, rr, &mut state.budget) {
+                Some(dest) => state.collect_extra_dest(rr.rtype, owner, dest),
+                None => false,
+            }
+        }
+        // Metadata, not destinations — structure validated, nothing
+        // collected; an invalid record is undecodable.
+        RRTYPE_SOA | RRTYPE_NSEC => validate_metadata_rdata(buf, rr, &mut state.budget).is_some(),
         _ => true,
     }
 }
@@ -677,9 +1304,10 @@ pub(crate) fn parse_response(buf: &[u8], forwarded_name: &str) -> ParsedResponse
     let ns = u16::from_be_bytes([buf[8], buf[9]]) as usize;
     let ar = u16::from_be_bytes([buf[10], buf[11]]) as usize;
 
+    let mut state = DecodeState::new();
     let mut pos = HEADER_LEN;
     for _ in 0..qd {
-        let Some((_name, next)) = decode_name(buf, pos, true) else {
+        let Some((_name, next)) = decode_response_name(buf, pos, &mut state.budget) else {
             return out;
         };
         let Some(next) = next.checked_add(4) else {
@@ -692,15 +1320,9 @@ pub(crate) fn parse_response(buf: &[u8], forwarded_name: &str) -> ParsedResponse
     }
 
     // Collect first, then walk: answer records are not guaranteed to be
-    // ordered along the alias chain.
-    let mut cnames: Vec<(String, String, u32)> = Vec::new();
-    let mut dnames: Vec<(String, String, u32)> = Vec::new();
-    // SVCB/HTTPS targets the answer reveals — `(owner, target, ttl)`
-    // for both AliasMode (priority 0) and ServiceMode (priority >0)
-    // records. Both modes name a destination the workload may next
-    // resolve or dial, so both join the policy chain.
-    let mut svc_targets: Vec<(String, String, u32)> = Vec::new();
-    let mut addrs: Vec<(String, std::net::IpAddr, u32)> = Vec::new();
+    // ordered along the alias chain. Collection is where the cumulative
+    // budgets apply — by the time the bounded chain walk starts, every
+    // compressed expansion and duplicate has already been accounted.
     let mut decoded = true;
     for _ in 0..an {
         let Some((rr, next)) = read_rr(buf, pos) else {
@@ -708,158 +1330,9 @@ pub(crate) fn parse_response(buf: &[u8], forwarded_name: &str) -> ParsedResponse
             break;
         };
         pos = next;
-        if rr.rtype == RRTYPE_OPT {
-            // OPT belongs only to the additional section (RFC 6891) —
-            // a pseudo-RR in the answer section is malformed, and its
-            // CLASS field is a payload size, not IN, so it must be
-            // refused before the class check would silently skip it.
+        if !read_answer_rr(buf, &rr, &mut state) {
             decoded = false;
             break;
-        }
-        if rr.class != 1 {
-            // IN is the only class this resolver serves; foreign-class
-            // records are not destinations for the allow list.
-            continue;
-        }
-        let owner = canonical_name(&rr.name);
-        match rr.rtype {
-            // Deliberate hardening (not a verbatim move of the pre-split
-            // parser): the alias target must decode *and* end within its
-            // own RDATA. A target that silently read into the next
-            // record's bytes used to be relayed as a chain hop; a name
-            // that failed to decode at all was dropped while the rest of
-            // the answer shipped. Both now mark the answer undecoded —
-            // the caller SERVFAILs rather than relay a partial read.
-            RRTYPE_CNAME => match decode_name(buf, rr.rdata_off, true) {
-                Some((target, end)) if end <= rr.rdata_off + rr.rdata_len => {
-                    let target = canonical_name(&target);
-                    // The relay ships this record whether or not the
-                    // chain walk reaches its owner — an unrelated
-                    // owner's alias still names a destination the name
-                    // policy never sees. Feed both ends through the
-                    // deny sets so it cannot smuggle a denied target.
-                    out.extra_names.push(owner.clone());
-                    out.extra_names.push(target.clone());
-                    cnames.push((owner, target, rr.ttl));
-                }
-                _ => {
-                    decoded = false;
-                    break;
-                }
-            },
-            RRTYPE_DNAME => match decode_name(buf, rr.rdata_off, true) {
-                Some((target, end)) if end <= rr.rdata_off + rr.rdata_len => {
-                    let target = canonical_name(&target);
-                    out.extra_names.push(owner.clone());
-                    out.extra_names.push(target.clone());
-                    dnames.push((owner, target, rr.ttl));
-                }
-                _ => {
-                    decoded = false;
-                    break;
-                }
-            },
-            RRTYPE_A if rr.rdata_len == 4 => {
-                let b = &buf[rr.rdata_off..rr.rdata_off + 4];
-                addrs.push((
-                    owner,
-                    std::net::IpAddr::V4(std::net::Ipv4Addr::new(b[0], b[1], b[2], b[3])),
-                    rr.ttl,
-                ));
-            }
-            RRTYPE_AAAA if rr.rdata_len == 16 => {
-                let b: [u8; 16] = buf[rr.rdata_off..rr.rdata_off + 16].try_into().unwrap();
-                addrs.push((
-                    owner,
-                    std::net::IpAddr::V6(std::net::Ipv6Addr::from(b)),
-                    rr.ttl,
-                ));
-            }
-            RRTYPE_SVCB | RRTYPE_HTTPS if rr.rdata_len >= 3 => {
-                // The record carries a destination name (TargetName —
-                // an alias in AliasMode, the service endpoint name in
-                // ServiceMode) and may embed dialable addresses in
-                // ipv4hint/ipv6hint. Relaying it unjudged would let an
-                // allowed query name smuggle a denied destination past
-                // the name layer, so an undecodable payload fails the
-                // whole answer rather than passing a partial read.
-                match decode_svcb_rdata(buf, rr.rdata_off, rr.rdata_len) {
-                    Some((_priority, target, params)) => {
-                        let target = canonical_name(&target);
-                        if !target.is_empty() {
-                            svc_targets.push((owner.clone(), target, rr.ttl));
-                        }
-                        for (key, value) in params {
-                            match key {
-                                SVC_PARAM_IPV4HINT => {
-                                    if value.len() % 4 != 0 {
-                                        decoded = false;
-                                        break;
-                                    }
-                                    for b in value.as_chunks::<4>().0 {
-                                        addrs.push((
-                                            owner.clone(),
-                                            std::net::IpAddr::V4(std::net::Ipv4Addr::new(
-                                                b[0], b[1], b[2], b[3],
-                                            )),
-                                            rr.ttl,
-                                        ));
-                                    }
-                                }
-                                SVC_PARAM_IPV6HINT => {
-                                    if value.len() % 16 != 0 {
-                                        decoded = false;
-                                        break;
-                                    }
-                                    for b in value.as_chunks::<16>().0 {
-                                        addrs.push((
-                                            owner.clone(),
-                                            std::net::IpAddr::V6(std::net::Ipv6Addr::from(*b)),
-                                            rr.ttl,
-                                        ));
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    None => decoded = false,
-                }
-            }
-            RRTYPE_WKS if rr.rdata_len >= 5 => {
-                // Address-bearing ancient type — judged, never minted.
-                out.extra_names.push(owner);
-                let b = &buf[rr.rdata_off..rr.rdata_off + 4];
-                out.extra_addrs
-                    .push(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
-                        b[0], b[1], b[2], b[3],
-                    )));
-            }
-            rtype if rdata_names_target(rtype) => {
-                // Destination-bearing RDATA in the answer itself are
-                // relayed verbatim — the revealed targets join the
-                // extra sets for the same policy judgment (never the
-                // chain: these records are data, not aliases).
-                match decode_rdata_dest(buf, &rr) {
-                    Some(dest) => {
-                        out.extra_names.push(owner);
-                        out.extra_names
-                            .extend(dest.names.into_iter().filter(|n| !n.is_empty()));
-                        out.extra_addrs.extend(dest.addrs);
-                    }
-                    None => {
-                        decoded = false;
-                        break;
-                    }
-                }
-            }
-            // Metadata, not destinations — structure validated, nothing
-            // collected; an invalid record is undecodable.
-            RRTYPE_SOA | RRTYPE_NSEC if validate_metadata_rdata(buf, &rr).is_none() => {
-                decoded = false;
-                break;
-            }
-            _ => {}
         }
     }
 
@@ -867,19 +1340,16 @@ pub(crate) fn parse_response(buf: &[u8], forwarded_name: &str) -> ParsedResponse
     // wire data — an owner may hold exactly one CNAME and one
     // applicable DNAME — and following only the first would relay the
     // rest unjudged while a downstream resolver might pick either.
-    // Fail closed like every other undecodable shape. Identical
-    // duplicate targets are tolerated (some upstreams emit them);
-    // two same-owner DNAMEs with different targets are refused too,
-    // while DNAMEs at different owners stay the RFC-longest-match
-    // selection `dname_target` performs.
+    // Fail closed like every other undecodable shape. Exact duplicates
+    // were deduplicated under the duplicate budget during collection;
+    // what remains here are distinct observations.
     if decoded {
-        for aliases in [&cnames, &dnames] {
-            let mut selected: std::collections::HashMap<&str, &str> =
-                std::collections::HashMap::new();
+        for aliases in [&state.cnames, &state.dnames] {
+            let mut selected: HashMap<&str, &str> = HashMap::new();
             for (owner, target, _) in aliases {
                 if selected
-                    .insert(owner.as_str(), target.as_str())
-                    .is_some_and(|prev| prev != target.as_str())
+                    .insert(&**owner, &**target)
+                    .is_some_and(|prev| prev != &**target)
                 {
                     decoded = false;
                 }
@@ -902,14 +1372,7 @@ pub(crate) fn parse_response(buf: &[u8], forwarded_name: &str) -> ParsedResponse
                     break;
                 };
                 pos = next;
-                if !read_extra_rr(
-                    buf,
-                    &rr,
-                    in_additional,
-                    &mut opt_seen,
-                    &mut out.extra_names,
-                    &mut out.extra_addrs,
-                ) {
+                if !read_extra_rr(buf, &rr, in_additional, &mut opt_seen, &mut state) {
                     decoded = false;
                     break;
                 }
@@ -924,7 +1387,15 @@ pub(crate) fn parse_response(buf: &[u8], forwarded_name: &str) -> ParsedResponse
             decoded = false;
         }
     }
+    out.extra_names = std::mem::take(&mut state.extra_names);
+    out.extra_addrs = std::mem::take(&mut state.extra_addrs);
     out.decoded = decoded;
+    if !decoded {
+        // The caller refuses this response without judging addresses or
+        // minting grants. Do not spend chain-walk CPU on observations
+        // that cannot become trusted output.
+        return out;
+    }
 
     // Follow every destination the answer reveals from the query name
     // — CNAME/DNAME alias hops and SVCB/HTTPS targets alike (an
@@ -937,28 +1408,35 @@ pub(crate) fn parse_response(buf: &[u8], forwarded_name: &str) -> ParsedResponse
     // synthesizes the next hop by substituting its target for the
     // owner suffix (RFC 6672); the longest matching owner wins,
     // mirroring resolver behavior.
-    let mut visited: std::collections::HashSet<String> =
-        [forwarded_name.to_string()].into_iter().collect();
-    let mut heads: std::collections::VecDeque<String> =
-        [forwarded_name.to_string()].into_iter().collect();
+    let forwarded: Arc<str> = Arc::from(forwarded_name);
+    let mut visited: HashSet<Arc<str>> = [forwarded.clone()].into_iter().collect();
+    let mut heads: std::collections::VecDeque<Arc<str>> = [forwarded].into_iter().collect();
     let mut min_ttl: Option<u32> = None;
+    let mut chain_decoded = true;
     while let Some(head) = heads.pop_front() {
-        let mut candidates: Vec<(String, u32)> = Vec::new();
-        if let Some((target, ttl)) = cnames
+        let mut candidates: Vec<(Arc<str>, u32)> = Vec::new();
+        if let Some((target, ttl)) = state
+            .cnames
             .iter()
-            .find(|(owner, _, _)| *owner == head)
-            .map(|(_, t, ttl)| (t.clone(), *ttl))
+            .find(|(owner, _, _)| **owner == *head)
+            .map(|(_, target, ttl)| (target.clone(), *ttl))
         {
             candidates.push((target, ttl));
         }
-        if let Some((target, ttl)) = dname_target(&dnames, &head) {
-            candidates.push((target, ttl));
+        match dname_target(&state.dnames, &head, &mut state.budget) {
+            Ok(Some((target, ttl))) => candidates.push((state.intern_name(target), ttl)),
+            Ok(None) => {}
+            Err(_) => {
+                chain_decoded = false;
+                break;
+            }
         }
         candidates.extend(
-            svc_targets
+            state
+                .svc_targets
                 .iter()
-                .filter(|(owner, _, _)| *owner == head)
-                .map(|(_, t, ttl)| (t.clone(), *ttl)),
+                .filter(|(owner, _, _)| **owner == *head)
+                .map(|(_, target, ttl)| (target.clone(), *ttl)),
         );
         for (target, ttl) in candidates {
             if out.chain.len() >= MAX_CHAIN_DEPTH {
@@ -977,17 +1455,31 @@ pub(crate) fn parse_response(buf: &[u8], forwarded_name: &str) -> ParsedResponse
             break;
         }
     }
+    if !chain_decoded {
+        // A DNAME hop could not be canonicalized inside the expansion
+        // budget. Unlike "no DNAME matches", that means the chain was
+        // not fully judged; fail closed rather than relay a prefix.
+        out.decoded = false;
+        out.chain.clear();
+        out.chain_truncated = false;
+        return out;
+    }
     if !heads.is_empty() {
         // The walk stopped with unexpanded heads — the recorded chain
         // is a prefix, never the whole alias/target sequence.
         out.chain_truncated = true;
     }
-    for (owner, addr, ttl) in addrs {
+    for (owner, addr, ttl) in state.addrs {
         if visited.contains(&owner) {
             min_ttl = Some(min_ttl.map_or(ttl, |m: u32| m.min(ttl)));
             out.addrs.push((addr, ttl));
         }
     }
+    // `visited` is the query name plus every recorded chain hop. The
+    // server judges those names through the query/chain path, so keep
+    // only the additional destinations here rather than evaluating the
+    // same canonical spelling twice.
+    out.extra_names.retain(|name| !visited.contains(&**name));
     out.min_ttl = min_ttl;
     out
 }

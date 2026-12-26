@@ -97,8 +97,16 @@ fn run_containerize_with(args: &[&str], allow_mutable_tag: bool) -> (String, Str
         cmd_args.push("--allow-mutable-tag");
     }
 
-    let output = Command::new(&bin)
-        .args(&cmd_args)
+    let mut cmd = Command::new(&bin);
+    cmd.args(&cmd_args);
+    // The Windows fixture tree can live in a group-shared CI temp root;
+    // these tests exercise containerize mechanics, not replaceable-path
+    // policy. Unix fixtures retain the production gate because its sticky
+    // shared-temp exception already models the deployment rule.
+    if cfg!(windows) {
+        cmd.env("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1");
+    }
+    let output = cmd
         .output()
         .unwrap_or_else(|e| panic!("failed to run mcp-writ containerize: {e}"));
 

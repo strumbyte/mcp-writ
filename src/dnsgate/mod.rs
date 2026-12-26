@@ -24,6 +24,7 @@
 //! plan/report presents them as name-controlled.
 
 pub(crate) mod allowlist;
+pub(crate) mod export;
 pub(crate) mod name_policy;
 pub(crate) mod server;
 pub(crate) mod upstream;

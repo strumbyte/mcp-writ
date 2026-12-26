@@ -18,13 +18,23 @@ use super::handle::{open_no_follow, real_path_of};
 /// the difference between this and reopening `path` for `write` after
 /// a caller-side validation.
 ///
-/// Windows additionally pins the destination's *ancestry*: existing
-/// ancestors must be real directories (no junction/mount substitution)
-/// whose DACLs deny replace rights to broad principals, the temp file
-/// gets an owner+SYSTEM DACL on its handle before the rename, and the
-/// renamed handle's real path must equal the literal spelling — a
-/// junction swapped into the chain after the checks fails the proof
-/// instead of landing the report at a redirected location.
+/// Windows pins the destination *directory* to an open no-follow handle
+/// after validating its ancestry: existing ancestors must be real
+/// directories (no junction/mount substitution) whose DACLs deny replace
+/// rights to broad principals. Temporary creation is relative to that
+/// retained parent handle, the rename and failure cleanup act on the open
+/// file object rather than re-resolving pathnames, and the published
+/// object must prove — through a fresh leaf-relative open inside the
+/// pinned directory — that it is the same object that was written, with
+/// the proof handle's real path still equal to the literal spelling. A
+/// junction swapped into the chain after validation therefore cannot
+/// redirect creation, replacement, or deletion; the literal-path proof
+/// remains defense in depth and fails closed if the operator-visible
+/// path moved. The identity-based proof never queries the renamed
+/// object's *name*, so publication also completes on filesystems whose
+/// renamed-handle name resolution is broken (the 9p bridges the Unix
+/// implementation documents) — provided they still answer file-index
+/// queries.
 ///
 /// Unix pins the destination *directory* to an open handle and
 /// performs the temp create, rename, and cleanup through `openat` /
@@ -78,7 +88,11 @@ fn write_file_atomic_with(
     {
         write_file_atomic_pinned(path, write)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        super::winout::write_file_atomic_windows(path, write)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         write_file_atomic_rename(path, write)
     }
@@ -235,93 +249,30 @@ fn write_file_atomic_pinned(
 }
 
 /// The path-resolved rename implementation [`write_file_atomic`] uses
-/// on Windows and any platform without `openat`-style pinning.
-#[cfg(not(unix))]
+/// on platforms without `openat`-style pinning or the Windows native
+/// handle-relative primitive.
+#[cfg(not(any(unix, windows)))]
 fn write_file_atomic_rename(
     path: &Path,
     write: impl FnOnce(&mut fs::File) -> io::Result<()>,
 ) -> io::Result<()> {
-    #[cfg(windows)]
-    {
-        super::winsec::require_no_reparse_ancestors(path)?;
-    }
     let mut tmp_os = path.as_os_str().to_os_string();
     tmp_os.push(format!(".tmp-{}", super::tempdir::unique_suffix()));
     let tmp = PathBuf::from(tmp_os);
     // `create_new` failing means the temp name is already taken (e.g.
     // planted) — that file is not ours to delete, so the cleanup below
     // only runs once this open succeeded.
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // A report carries policy and path detail — pin a restrictive
-        // mode instead of letting the process umask decide read access.
-        opts.mode(0o600);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows::Win32::Storage::FileSystem::{FILE_GENERIC_WRITE, WRITE_DAC};
-        // `restrict_handle_owner_only` calls `SetSecurityInfo` on this
-        // handle — a plain write handle carries no DACL rights, so the
-        // open must request WRITE_DAC alongside the data-write rights or
-        // the rewrite fails ACCESS_DENIED.
-        opts.access_mode((FILE_GENERIC_WRITE | WRITE_DAC).0);
-    }
-    let mut file = opts.open(&tmp)?;
-    #[cfg(windows)]
-    let mut renamed = false;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
     let result = (|| -> io::Result<()> {
-        #[cfg(windows)]
-        {
-            // Owner+SYSTEM protected DACL applied to the open handle —
-            // an inherited broad DACL on the temp name is replaced
-            // before the contents land at the destination. Under the
-            // replaceable-paths opt-out a share that cannot store a
-            // DACL runs untightened — the same documented downgrade.
-            if let Err(e) = super::tempdir::restrict_handle_owner_only(&file)
-                && !super::pinned::replaceable_permitted_for(path)
-            {
-                return Err(e);
-            }
-        }
         write(&mut file)?;
         file.sync_data()?;
-        fs::rename(&tmp, path)?;
-        #[cfg(windows)]
-        {
-            renamed = true;
-            // The rename resolved the destination *parent* by name —
-            // prove the handle's final path is the literal spelling so
-            // a junction swapped into the chain between the checks and
-            // the rename cannot redirect the report.
-            if !super::winsec::opened_at_literal_path(&file, path)? {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!(
-                        "rename destination '{}' resolved outside its literal path",
-                        path.display()
-                    ),
-                ));
-            }
-        }
-        Ok(())
+        fs::rename(&tmp, path)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
-        #[cfg(windows)]
-        {
-            // Only once the rename has landed is `path` ours to remove —
-            // a failure before it left any pre-existing destination
-            // intact, and deleting it would destroy a file this write
-            // never touched. After it, remove the placed file rather
-            // than leave a report where a redirect check refused it.
-            if renamed {
-                let _ = fs::remove_file(path);
-            }
-        }
     }
     result
 }

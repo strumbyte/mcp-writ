@@ -1408,7 +1408,7 @@ mcp-writ dns-gate --policy <path> --upstream <ip>[:port] [OPTIONS]
 | `--listen <ip>[:port]` | | `127.0.0.1:1053` | Listen address for **both** UDP and TCP (RFC 7766 framing) |
 | `--server <name>` | | *(single declared server)* | Bind a server identity out of a multi-server policy |
 | `--refuse-rcode <rcode>` | | `refused` | RCODE answered for policy-refused names: `nxdomain` or `refused` |
-| `--allowlist-export <path>` | | *(none)* | Write the dynamic IP allow list snapshot after every registration batch — the file contract a separate-process IP-layer consumer (netns proxy, supervisor) reads |
+| `--allowlist-export <path>` | | *(none)* | Write the dynamic IP allow list snapshot after every registration batch — the file contract a separate-process IP-layer consumer (netns proxy, supervisor) reads. Startup publication is synchronous and fail-closed (a gate that cannot overwrite a predecessor's snapshot refuses to start); batch-triggered writes then run on a coalescing worker, with bounded-backoff retry instead of dropping a failed generation |
 | `--audit-log <path>` | | *(tracing sink)* | Write audit JSONL to this file; **required** when `logging.fail_closed` is true (the policy default), same contract as `run` |
 | `--audit-sync` | | off | Flush + fsync every audit record (requires `--audit-log`) |
 | `--verbose` | `-v` | off | Increase log verbosity |
@@ -1489,13 +1489,19 @@ the legacy downgrade is only `MCP_WRIT_ALLOW_REPLACEABLE_PATHS=1`.
 **Limits and failure contract:** the gate never caches (each query
 re-resolves upstream — there is no cache to bound or poison), upstream
 exchanges are bounded by a fixed 5-second budget (timeout/unreachable →
-`SERVFAIL`), in-flight queries are capped at 256 (saturation → `REFUSED`),
-TCP connections at 64 with a 60-second idle timeout, and the dynamic allow
-list at 16384 live grants (capacity refusal is recorded, never silently
-dropped). With `logging.fail_closed`, a dead audit sink turns *allowed*
-queries into `SERVFAIL` — resolution never proceeds unaudited — while
-denied names still refuse (a refusal needs no upstream). A clean stop is
-SIGINT/SIGTERM (exit 130 on SIGINT, 143 on SIGTERM).
+`SERVFAIL`), and upstream answers decode under cumulative budgets of 256
+records, 16 KiB of expanded plus canonicalized name bytes, 256
+destination observations, and 8 exact duplicate destination facts
+(overflow → `SERVFAIL`). In-flight queries are capped at 256, or lower
+when the worst-case decoded-state memory budget is tighter (saturation →
+`REFUSED`); TCP connections are capped at 64 with a 60-second idle
+timeout, and the dynamic allow list is capped at 16384 live grants plus
+16 MiB of retained grant qualifier storage (capacity refusal is
+recorded, never silently dropped). With `logging.fail_closed`, a dead
+audit sink turns *allowed* queries into `SERVFAIL` — resolution never
+proceeds unaudited — while denied names still refuse (a refusal needs no
+upstream). A clean stop is SIGINT/SIGTERM (exit 130 on SIGINT, 143 on
+SIGTERM).
 
 **Scope — read this before relying on it:** the gate only sees traffic
 that resolves through it. A workload that talks DoH (port 853/443 to a
@@ -1520,9 +1526,12 @@ supervisor reads each connection's destination `sockaddr` out of the
 child, evaluates the policy's IP-layer rules — `allow`/`deny cidr=`,
 IP literals in `host=`, and live grants from a `dns-gate`
 `--allowlist-export` snapshot — then *emulates* allowed connects:
-it runs `connect(2)` on a `pidfd`-duplicated socket fd against the
-pinned sockaddr and returns the result without resuming the child's
-syscall, after emitting
+the socket object itself is pinned (`pidfd_getfd`) at notification
+time and the supervisor runs `connect(2)` on that same object against
+the pinned sockaddr, returning the result without resuming the child's
+syscall — so neither a post-inspection rewrite of the child's buffer
+nor a sibling `close`/`dup2` of the fd number can swap what the
+verdict enforced — after emitting
 `sandbox.network_allowed` (`layer=ip`), or fails denied ones with
 `EACCES` after emitting `sandbox.network_denied` (`layer=ip`).
 
@@ -1610,14 +1619,31 @@ mcp-writ unotify-run [--policy <path>] [--server <name>] \
 `connect(2)` only — `sendto`/`sendmsg` datagram egress (including TCP
 setup via `MSG_FASTOPEN`, which never calls `connect`), io_uring
 `IORING_OP_CONNECT`, and non-socket channels are out of scope; allowed
-INET connects are *emulated* — the supervisor runs `connect(2)` on a
-`pidfd`-duplicated socket fd against the pinned sockaddr and returns
-the result without resuming the child's syscall, so a post-inspection
-rewrite of the child's buffer cannot reach the kernel;
-non-`AF_INET`/`AF_INET6` families pass through unsupervised;
+INET connects are *emulated* — the socket object is pinned at
+notification time and the supervisor runs `connect(2)` on that same
+object against the pinned sockaddr, returning the result without
+resuming the child's syscall, so a post-inspection rewrite of the
+child's buffer cannot reach the kernel and a sibling `close`/`dup2`
+of the fd number cannot substitute another socket under the verdict
+(a sibling racing the fd table *before* the notification lands can
+influence which object the pin captures, but verdict and enforcement
+stay glued to that one object either way — the race cannot split them);
+non-`AF_INET`/`AF_INET6` families are not evaluated against IP rules —
+once the pinned socket's `SO_DOMAIN` confirms it is not INET, the connect
+is emulated on that socket (an INET or unverifiable socket carrying a
+non-INET sockaddr is denied); pathname `AF_UNIX` connects are refused, so
+`allow unix=` does not enable them here; abstract `AF_UNIX` connects are
+refused, even to a listener inside the sandbox, unless the policy combines
+`deny host="*"` with `allow unix="*"`; on an emulated (abstract)
+`AF_UNIX` connect the peer's `SO_PEERCRED` reports the supervisor's pid,
+not the workload's, so a service must not identify the workload by it;
 foreign-arch (compat) tasks are killed rather than supervised; the
-socket protocol is probed via `pidfd_getfd`+`SO_TYPE` and reports
-`unknown` when that fails; supervisor death fails closed as above.
+socket transport is probed via `getsockopt(SO_PROTOCOL)` on the pinned
+object — only `IPPROTO_TCP`/`IPPROTO_UDP` classify as tcp/udp, so an
+SCTP stream socket never matches `proto=tcp`, and anything else
+matches only `proto=any` rules; a connect from a non-leader thread
+needs `pidfd_open`'s `PIDFD_THREAD` (Linux ≥ 6.9) and is answered
+`EACCES` on older kernels; supervisor death fails closed as above.
 
 `unotify-run` does not change the ordinary `run` path — `plan` keeps
 reporting the Linux IP layer as Auditor-only there; the supervisor

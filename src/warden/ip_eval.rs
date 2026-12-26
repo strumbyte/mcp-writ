@@ -3,7 +3,7 @@
 //!
 //! Every IP-layer enforcement point evaluates the same verdict function:
 //! `unotify`'s supervisor sees the full flow tuple from a `connect(2)`
-//! notification (`sockaddr` destination + `SO_TYPE` transport), the PR-09
+//! notification (`sockaddr` destination + `SO_PROTOCOL` transport), the PR-09
 //! namespaced proxy sees it from intercepted packets, and the PR-11 macOS
 //! CONNECT proxy sees it from the `CONNECT` authority. The evaluator
 //! therefore enforces the structured egress rules *with* their

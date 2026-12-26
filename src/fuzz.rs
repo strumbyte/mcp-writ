@@ -436,11 +436,11 @@ pub fn dns_parse_response(resp: &[u8], forwarded_name: &str) -> DnsResponseSumma
     DnsResponseSummary {
         rcode: p.rcode,
         decoded: p.decoded,
-        chain: p.chain,
+        chain: p.chain.iter().map(|name| name.to_string()).collect(),
         chain_truncated: p.chain_truncated,
         addrs: p.addrs,
         min_ttl: p.min_ttl,
-        extra_names: p.extra_names,
+        extra_names: p.extra_names.iter().map(|name| name.to_string()).collect(),
         extra_addrs: p.extra_addrs,
     }
 }

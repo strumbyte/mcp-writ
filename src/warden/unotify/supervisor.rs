@@ -19,11 +19,11 @@ use super::filter::CONNECT_NR;
 use super::grants::{GrantSource, Grants};
 use super::inspect::{
     SockDomain, SockProto, SockTarget, inspect_sockaddr, socket_domain, socket_proto,
-    unix_sockaddr_is_pathname,
+    unix_sockaddr_is_abstract, unix_sockaddr_is_pathname,
 };
 use super::notif::{
     emulate_connect, notif_resp_continue, notif_resp_error, notif_resp_result, notify_id_valid,
-    notify_recv, notify_send,
+    notify_recv, notify_send, pin_child_fd,
 };
 use crate::warden::ip_eval::{IpLayerEvaluator, IpVerdict};
 
@@ -51,6 +51,17 @@ pub struct SupervisorConfig {
     pub logger: AuditLogger,
     pub launch_id: uuid::Uuid,
     pub policy_context: Option<PolicyAuditContext>,
+    /// Whether the child's sandbox leaves abstract `AF_UNIX` connects
+    /// unscoped (see `abstract_unix_unscoped`).
+    pub abstract_unix_allowed: bool,
+}
+
+/// True when the native Landlock ruleset waives abstract-socket scoping
+/// for this policy: `allow unix="*"` under a deny-all posture. The
+/// supervisor is outside the child's Landlock domain, so it applies the
+/// same condition before connecting on the child's behalf.
+pub fn abstract_unix_unscoped(outbound: &crate::policy::OutboundPolicy) -> bool {
+    outbound.deny_all_others && outbound.unix_allows().iter().any(|u| u == "*")
 }
 
 /// Counters the report's capability block carries — what the
@@ -59,8 +70,8 @@ pub struct SupervisorConfig {
 pub struct SupervisorStats {
     /// Notifications received.
     pub notifications: u64,
-    /// `connect` allowed by policy → emulated on a dup'd socket fd
-    /// (never `CONTINUE` — see [`LIMITATIONS`](super::LIMITATIONS)).
+    /// `connect` allowed by policy → emulated on the pinned socket
+    /// object (never `CONTINUE` — see [`LIMITATIONS`](super::LIMITATIONS)).
     /// Includes emulations whose kernel-side `connect` returned an
     /// errno — the verdict was allow either way.
     pub emulated: u64,
@@ -68,20 +79,22 @@ pub struct SupervisorStats {
     /// could not obtain the child's socket fd (`pidfd_getfd`
     /// `EPERM`, etc.) — fail closed.
     pub emulation_denied: u64,
-    /// Non-INET-family connects continued unsupervised (plus any
-    /// foreign-syscall notification, defensively).
+    /// Notifications for a syscall other than `connect`, continued
+    /// defensively. No `connect` is ever continued.
     pub continued: u64,
     /// `connect` denied → `EACCES` sent after the audit record.
     pub denied: u64,
     /// Non-INET-family connects passed through after the socket's
     /// immutable `SO_DOMAIN` proved it is not INET — emulated on the
-    /// dup'd object like an allowed INET connect, never `CONTINUE`d:
+    /// pinned object like an allowed INET connect, never `CONTINUE`d:
     /// a resume would re-resolve the child's fd number, which a
     /// sibling could have swapped for an INET socket.
     pub noninet_skipped: u64,
     /// Non-INET-sockaddr connects refused because the fd's real domain
     /// was INET/INET6 or unverifiable — a `CONTINUE` would re-read a
-    /// child-mutable buffer that may already name a denied destination.
+    /// child-mutable buffer that may already name a denied destination —
+    /// or because emulating the `AF_UNIX` address would escape the
+    /// child's own sandbox (a pathname, or a scoped abstract name).
     pub noninet_denied: u64,
     /// Notifications answered with a deny because the destination
     /// could not be read or decoded (fail closed).
@@ -124,12 +137,19 @@ pub struct Supervisor {
 
 /// Worker → loop completion for one emulated connect.
 enum EmuOutcome {
-    /// `connect(2)` ran on the dup'd socket fd — the kernel's result
-    /// (0 or a connect errno).
+    /// `connect(2)` ran on the pinned socket object — the kernel's
+    /// result (0 or a connect errno).
     Connected { id: u64, errno: i32 },
-    /// The child's socket fd could not be dup'd at all — the raw
-    /// errno `dup_child_fd` returned (`None` = a non-os error).
-    DupFailed { id: u64, errno: Option<i32> },
+    /// The emulation could not run at all (the pinned fd's flags could
+    /// not be read) — the raw errno the worker hit (`None` = a non-os
+    /// error). The pin itself cannot be the failure: it is secured at
+    /// notification time, before the verdict.
+    Failed { id: u64, errno: Option<i32> },
+    /// The notification expired before the worker could start the
+    /// connect — the kernel already released the parked syscall, so
+    /// connecting now would generate network traffic for a task that
+    /// is gone. The pin is dropped unconnected.
+    Expired { id: u64 },
 }
 
 /// Hard bound on concurrent emulation workers — one OS thread and one
@@ -138,6 +158,60 @@ enum EmuOutcome {
 /// *before* pending state is inserted or a thread spawns, and refusal
 /// is the standard fail-closed `emulation_denied` + `EACCES` path.
 const MAX_EMU_WORKERS: usize = 32;
+
+/// How long a snapshot-backed `not-allowed` connect may stay parked
+/// waiting for a just-minted grant to reach the file. The DNS gate
+/// publishes asynchronously (a bounded worker coalesces generations),
+/// so the answer can legitimately reach the workload before the
+/// snapshot does; denying that first connect on the stale read would
+/// break every cold-resolution flow. The window only delays the
+/// workload's own denial — the loop keeps serving other notifications
+/// — and expiry falls back to the same `not-allowed` denial an
+/// unsupported snapshot would have produced.
+const GRANT_PUBLICATION_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+/// Re-evaluation cadence while any connect waits on publication. The
+/// snapshot reload itself is signature-checked, so a quiet file costs
+/// one stat-family open per poll per waiting connect — bounded by
+/// [`MAX_DEFERRED_CONNECTS`] and the wait above.
+const GRANT_PUBLICATION_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+/// Hard bound on parked not-allowed connects — one small struct each.
+/// Saturation degrades to the pre-wait behavior (immediate denial)
+/// rather than growing memory with the workload's connect rate.
+const MAX_DEFERRED_CONNECTS: usize = 32;
+
+/// The notification identity an allow verdict acts on — `id` answers
+/// the parked syscall, `pid` feeds the audit record, and `sock` is
+/// the socket object pinned at notification time. The object, not the
+/// child's fd number, is what emulation connects: a sibling rewriting
+/// the fd table entry (`close`/`dup2`) after the pin cannot substitute
+/// another socket under an already-made verdict — including across a
+/// publication deferral, which is exactly why the pin rides inside
+/// this struct instead of being re-acquired at emulation time. `None`
+/// means the pin failed; any allow verdict then degrades to the
+/// fail-closed `emulation-unavailable` denial. Bundled so the
+/// first-pass and deferred paths queue emulations through one
+/// signature.
+struct NotifTarget {
+    id: u64,
+    pid: u32,
+    sock: Option<std::os::unix::io::OwnedFd>,
+}
+
+/// A `not-allowed` connect parked for snapshot publication — the
+/// pinned inspection results plus everything the eventual verdict
+/// needs. Re-evaluating reuses the same grant view and evaluator as
+/// the first pass; only the grant input can change (static rules are
+/// launch-fixed), so a deferred connect can never flip into an
+/// explicit-rule denial the first pass would already have made.
+struct DeferredConnect {
+    target: NotifTarget,
+    raw: Box<[u8]>,
+    fields: String,
+    dest: std::net::IpAddr,
+    proto: crate::policy::EgressProto,
+    port: u16,
+    deadline: std::time::Instant,
+}
 
 /// The loop-side context for a queued emulation — what the audit
 /// record and a fall-back denial need after the worker finishes, plus
@@ -186,11 +260,14 @@ impl Supervisor {
                 tx,
                 rx,
                 pending: HashMap::new(),
+                deferred: HashMap::new(),
+                deferred_next_scan: None,
                 evaluator: cfg.evaluator,
                 grants: Grants::new(cfg.grants),
                 logger: cfg.logger,
                 launch_id: cfg.launch_id,
                 policy_ctx: cfg.policy_context,
+                abstract_unix_allowed: cfg.abstract_unix_allowed,
                 stats: SupervisorStats::default(),
             };
             sup.run()
@@ -241,12 +318,27 @@ struct Loop {
     /// Emulations in flight, keyed by notification id — one entry per
     /// spawned worker, consumed when its outcome drains.
     pending: HashMap<u64, PendingEmu>,
+    /// Snapshot-backed `not-allowed` connects parked for publication,
+    /// keyed by notification id — re-evaluated at the publication poll
+    /// cadence until the grant lands or the deadline expires.
+    deferred: HashMap<u64, DeferredConnect>,
+    /// Earliest instant the next deferred re-evaluation is due. Every
+    /// loop pass calls `service_deferred`, but a pass is also driven by
+    /// *incoming notifications* — without this gate a workload spraying
+    /// connects would turn each one into a full scan (and a snapshot
+    /// re-stat per parked entry). The scan itself resets the clock to
+    /// the publication cadence: re-reading the file more often than the
+    /// producer could possibly publish is wasted work either way.
+    /// `None` when the table is empty — the first insertion re-arms it.
+    deferred_next_scan: Option<std::time::Instant>,
     evaluator: IpLayerEvaluator,
     grants: Grants,
     logger: AuditLogger,
     launch_id: uuid::Uuid,
     policy_ctx: Option<PolicyAuditContext>,
     stats: SupervisorStats,
+    /// See [`SupervisorConfig::abstract_unix_allowed`].
+    abstract_unix_allowed: bool,
 }
 
 impl Loop {
@@ -272,9 +364,16 @@ impl Loop {
                     revents: 0,
                 },
             ];
+            // Deferred connects wake the loop at the publication poll
+            // cadence; the quiet loop keeps the original 500 ms tick.
+            let timeout_ms = if self.deferred.is_empty() {
+                500
+            } else {
+                GRANT_PUBLICATION_POLL.as_millis() as i32
+            };
             // Safety: `pfds` is live for the call.
             // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 3, 500) };
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 3, timeout_ms) };
             if rc < 0 {
                 let e = io::Error::last_os_error();
                 if e.raw_os_error() == Some(libc::EINTR) {
@@ -312,6 +411,10 @@ impl Loop {
                     pfds[0].revents
                 )));
             }
+            // Parked connects re-evaluate every pass — this is also
+            // what the shortened poll timeout exists for, so a quiet
+            // listener still drives publication waits forward.
+            self.service_deferred();
         }
     }
 
@@ -355,12 +458,24 @@ impl Loop {
             self.emulated_result(out);
         }
         // Emulations still in flight: answer every parked notification
-        // EACCES first (a parked syscall must not wait on the joins),
-        // then join each worker — bounded by EMU_CONNECT_TIMEOUT, so
-        // teardown cannot hang on a connect the kernel never answered.
+        // EACCES first (a parked syscall must not wait on the joins).
         for id in self.pending.keys().copied().collect::<Vec<_>>() {
             self.send_err(notif_resp_error(id, libc::EACCES));
         }
+        // Publication waits never resolve once the loop is gone —
+        // flush them through the same audited denial their deadline
+        // expiry would have produced rather than dropping the verdict's
+        // record at teardown. This runs before the worker joins for the
+        // same reason the emulation answers do: a join can block for the
+        // whole EMU_CONNECT_TIMEOUT, and a deferred syscall must not
+        // stay parked behind it.
+        for id in self.deferred.keys().copied().collect::<Vec<_>>() {
+            if let Some(d) = self.deferred.remove(&id) {
+                self.deny(id, d.target.pid, "not-allowed", &d.fields, None);
+            }
+        }
+        // Then join each worker — bounded by EMU_CONNECT_TIMEOUT, so
+        // teardown cannot hang on a connect the kernel never answered.
         for id in self.pending.keys().copied().collect::<Vec<_>>() {
             let _ = self.take_pending(id);
         }
@@ -381,7 +496,14 @@ impl Loop {
         }
         let pid = notif.pid;
         let fd = notif.data.args[0];
-        let target = inspect_sockaddr(pid, notif.data.args[1], notif.data.args[2]);
+        // Pin the socket object before anything else touches the
+        // notification: the longer the pin is deferred, the longer a
+        // sibling has to swap the fd table entry. Every probe below
+        // and the eventual emulation act on this one object, so the
+        // verdict's inputs and the enforced connect can never be split
+        // across different sockets.
+        let pin = pin_child_fd(pid, fd);
+        let inspected = inspect_sockaddr(pid, notif.data.args[1], notif.data.args[2]);
         // Revalidate after the memory read, before acting on it: a
         // dead id means the task no longer waits — answering or
         // auditing a verdict for it would be wasted work.
@@ -389,7 +511,19 @@ impl Loop {
             self.stats.expired += 1;
             return;
         }
-        match target {
+        // The notification is live, so a pin failure is not a dead
+        // task: it is a non-leader thread on a pre-6.9 kernel (no
+        // PIDFD_THREAD), an EPERM credential boundary, or a sibling
+        // that raced the fd closed before the pin landed. Probes
+        // degrade to Unknown and an allow verdict fails closed at
+        // queue time — the syscall is always answered, never parked
+        // behind a fd the supervisor cannot reach.
+        let target = NotifTarget {
+            id: notif.id,
+            pid,
+            sock: pin.ok(),
+        };
+        match inspected {
             SockTarget::OtherFamily { family, raw } => {
                 // The sockaddr bytes are child-mutable: a sibling could
                 // show a non-INET family here and rewrite the buffer to
@@ -397,7 +531,11 @@ impl Loop {
                 // CONTINUE. The socket's own domain is immutable, so the
                 // continuation decision is made on SO_DOMAIN, not the
                 // buffer's family field.
-                match socket_domain(pid, fd) {
+                let domain = match target.sock.as_ref() {
+                    Some(sock) => socket_domain(sock.as_raw_fd()),
+                    None => SockDomain::Unknown,
+                };
+                match domain {
                     SockDomain::Other => {
                         // A genuinely non-INET socket cannot form an
                         // INET connection no matter what the buffer is
@@ -406,7 +544,7 @@ impl Loop {
                         // time, and a sibling could `dup2` an INET
                         // socket into the slot between this SO_DOMAIN
                         // check and the resumed connect. Emulate on the
-                        // dup'd object instead: the verdict (pass) was
+                        // pinned object instead: the verdict (pass) was
                         // made on the socket itself, and the response
                         // never resumes the child's mutable arguments.
                         //
@@ -417,14 +555,27 @@ impl Loop {
                         // connect a filesystem location under the wrong
                         // namespace. No child-context helper exists and
                         // CONTINUE would reopen the fd-swap hole above,
-                        // so pathname unix connects are denied; abstract
-                        // and unnamed unix sockets stay emulated below.
-                        if unix_sockaddr_is_pathname(family, &raw) {
+                        // so pathname unix connects are denied.
+                        //
+                        // An abstract name resolves identically here, but
+                        // Landlock's abstract-socket scope binds only the
+                        // child: emulating would connect it outside its
+                        // domain. Refuse unless the policy waived the scope.
+                        let refusal = if unix_sockaddr_is_pathname(family, &raw) {
+                            Some("unix-pathname-connect")
+                        } else if !self.abstract_unix_allowed
+                            && unix_sockaddr_is_abstract(family, &raw)
+                        {
+                            Some("unix-abstract-connect")
+                        } else {
+                            None
+                        };
+                        if let Some(basis) = refusal {
                             self.stats.noninet_denied += 1;
                             self.deny(
                                 notif.id,
                                 pid,
-                                "unix-pathname-connect",
+                                basis,
                                 &format!("proto=? dest=? port=? family={family}"),
                                 None,
                             );
@@ -437,7 +588,7 @@ impl Loop {
                             "connect: non-INET family — emulated unsupervised"
                         );
                         self.queue_emulation(
-                            notif,
+                            target,
                             raw,
                             "non-inet-family",
                             &format!("proto=? dest=? port=? family={family}"),
@@ -471,14 +622,17 @@ impl Loop {
                 );
             }
             SockTarget::Inet { dest, port, raw } => {
-                let proto = socket_proto(pid, fd);
+                let proto = match target.sock.as_ref() {
+                    Some(sock) => socket_proto(sock.as_raw_fd()),
+                    None => SockProto::Unknown,
+                };
                 let fields = format!("proto={} dest={} port={}", proto.label(), dest, port);
                 // The socket's transport as a flow proto — an
-                // undetermined SO_TYPE matches only `proto=any` rules
-                // rather than guessing a transport.
+                // undetermined or non-TCP/UDP protocol matches only
+                // `proto=any` rules rather than guessing a transport.
                 let flow_proto = match proto {
-                    SockProto::Stream => crate::policy::EgressProto::Tcp,
-                    SockProto::Datagram => crate::policy::EgressProto::Udp,
+                    SockProto::Tcp => crate::policy::EgressProto::Tcp,
+                    SockProto::Udp => crate::policy::EgressProto::Udp,
                     SockProto::Other | SockProto::Unknown => crate::policy::EgressProto::Any,
                 };
                 // Names and coverage come from one grant snapshot —
@@ -490,46 +644,152 @@ impl Loop {
                         .evaluate(&dest, flow_proto, port, &grant_names, grant_covered);
                 match verdict {
                     IpVerdict::Deny { decision, rule } => {
-                        self.deny(notif.id, pid, decision, &fields, rule.as_deref())
-                    }
-                    IpVerdict::Allow { basis, rule } => {
-                        // Fail-closed audit ordering: the authorization
-                        // record must be durable before the connect is
-                        // emulated — `is_failed` alone races (a buffered
-                        // record can drop *after* the check). Commit the
-                        // `stage=authorize` record now; a refused commit
-                        // flips the allow to an audited denial.
-                        let mut event = self.event(
-                            EventType::SandboxNetworkAllowed,
-                            Severity::Info,
-                            Outcome::Success,
-                            Action::Allowed,
-                        );
-                        let mut details = format!(
-                            "layer=ip {fields} pid={pid} stage=authorize basis={basis} session_id={}",
-                            self.logger.session_id()
-                        );
-                        if let Some(rule) = &rule {
-                            details.push_str(&format!(" rule={rule}"));
-                        }
-                        event.details = Some(details);
-                        let res = tokio::runtime::Handle::current()
-                            .block_on(self.logger.log_committed(event));
-                        if res.is_err() {
-                            self.stats.audit_unavailable_denied += 1;
-                            self.deny(
+                        // A snapshot-backed `not-allowed` can be a
+                        // publication race rather than a real refusal:
+                        // the gate mints the grant before answering,
+                        // but the snapshot crosses the filesystem
+                        // asynchronously, so the first connect to a
+                        // just-resolved address would otherwise deny
+                        // on the stale read. Park the notification and
+                        // re-evaluate on the poll cadence — every other
+                        // decision is launch-fixed and final now, and a
+                        // full wait table degrades to the pre-wait
+                        // behavior rather than queueing unboundedly.
+                        if decision == "not-allowed"
+                            && self.grants.snapshot_backed()
+                            && self.deferred.len() < MAX_DEFERRED_CONNECTS
+                        {
+                            self.deferred.insert(
                                 notif.id,
+                                DeferredConnect {
+                                    target,
+                                    raw,
+                                    fields,
+                                    dest,
+                                    proto: flow_proto,
+                                    port,
+                                    deadline: std::time::Instant::now() + GRANT_PUBLICATION_WAIT,
+                                },
+                            );
+                            // Arm the re-evaluation clock at insertion:
+                            // the verdict was computed this instant, so
+                            // even the first scan has no reason to run
+                            // before one publication cadence has passed
+                            // — and no incoming notification ever
+                            // triggers a scan of its own.
+                            self.deferred_next_scan.get_or_insert_with(|| {
+                                std::time::Instant::now() + GRANT_PUBLICATION_POLL
+                            });
+                            // Operators (and the publication-pause e2e)
+                            // read this as the deferral acknowledgment —
+                            // emitted only once the notification is
+                            // actually parked in the table.
+                            tracing::debug!(
                                 pid,
-                                "audit-unavailable",
-                                &format!("{fields} verdict_basis={basis}"),
-                                None,
+                                dest = %dest,
+                                port,
+                                "connect deferred awaiting snapshot publication"
                             );
                         } else {
-                            self.queue_emulation(notif, raw, basis, &fields, rule.as_deref());
+                            self.deny(notif.id, pid, decision, &fields, rule.as_deref());
                         }
+                    }
+                    IpVerdict::Allow { basis, rule } => {
+                        self.authorize_and_queue(target, raw, basis, &fields, rule.as_deref())
                     }
                 }
             }
+        }
+    }
+
+    /// One pass over the publication waits: re-evaluate each parked
+    /// connect against the current snapshot — an allow resolves
+    /// through the same audited path as a first-pass verdict, an
+    /// expired or finally-refused wait is denied, and a dead
+    /// notification is simply dropped. Passes arriving before the
+    /// re-evaluation is due (every incoming notification drives one)
+    /// return without touching the snapshot — the publication cadence,
+    /// not the workload's notification rate, bounds the scan cost.
+    fn service_deferred(&mut self) {
+        if self.deferred.is_empty() {
+            self.deferred_next_scan = None;
+            return;
+        }
+        let now = std::time::Instant::now();
+        if self.deferred_next_scan.is_some_and(|next| now < next) {
+            return;
+        }
+        self.deferred_next_scan = Some(now + GRANT_PUBLICATION_POLL);
+        for id in self.deferred.keys().copied().collect::<Vec<_>>() {
+            if !notify_id_valid(self.listener.as_raw_fd(), id) {
+                self.deferred.remove(&id);
+                self.stats.expired += 1;
+                continue;
+            }
+            let Some(d) = self.deferred.remove(&id) else {
+                continue;
+            };
+            let (grant_names, grant_covered) =
+                flow_grant_view(&self.evaluator, &mut self.grants, d.dest, d.proto, d.port);
+            let verdict =
+                self.evaluator
+                    .evaluate(&d.dest, d.proto, d.port, &grant_names, grant_covered);
+            match verdict {
+                IpVerdict::Allow { basis, rule } => {
+                    self.authorize_and_queue(d.target, d.raw, basis, &d.fields, rule.as_deref())
+                }
+                IpVerdict::Deny { decision, rule } => {
+                    if decision == "not-allowed" && now < d.deadline {
+                        self.deferred.insert(id, d);
+                    } else {
+                        self.deny(id, d.target.pid, decision, &d.fields, rule.as_deref());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Authorize an allowed connect the same way on every path —
+    /// first-pass or publication-deferred. Fail-closed audit ordering:
+    /// the authorization record must be durable before the connect is
+    /// emulated — `is_failed` alone races (a buffered record can drop
+    /// *after* the check). Commit the `stage=authorize` record now; a
+    /// refused commit flips the allow to an audited denial.
+    fn authorize_and_queue(
+        &mut self,
+        target: NotifTarget,
+        raw: Box<[u8]>,
+        basis: &str,
+        fields: &str,
+        rule: Option<&str>,
+    ) {
+        let mut event = self.event(
+            EventType::SandboxNetworkAllowed,
+            Severity::Info,
+            Outcome::Success,
+            Action::Allowed,
+        );
+        let mut details = format!(
+            "layer=ip {fields} pid={} stage=authorize basis={basis} session_id={}",
+            target.pid,
+            self.logger.session_id()
+        );
+        if let Some(rule) = rule {
+            details.push_str(&format!(" rule={rule}"));
+        }
+        event.details = Some(details);
+        let res = tokio::runtime::Handle::current().block_on(self.logger.log_committed(event));
+        if res.is_err() {
+            self.stats.audit_unavailable_denied += 1;
+            self.deny(
+                target.id,
+                target.pid,
+                "audit-unavailable",
+                &format!("{fields} verdict_basis={basis}"),
+                None,
+            );
+        } else {
+            self.queue_emulation(target, raw, basis, fields, rule);
         }
     }
 
@@ -583,28 +843,42 @@ impl Loop {
 
     /// Allowed connect — queue its emulation on a worker thread so the
     /// blocking `connect(2)` cannot stall the notification loop. The
-    /// worker dups the child's socket fd via `pidfd_getfd`, runs
-    /// `connect` on the dup with the pinned sockaddr bytes the verdict
-    /// evaluated, closes the dup, and reports through `done`+channel;
+    /// worker takes ownership of the socket object pinned at
+    /// notification time, runs `connect` on it with the pinned sockaddr
+    /// bytes the verdict evaluated, and reports through `done`+channel;
     /// [`emulated_result`] audits, revalidates, and answers. The
     /// child's original syscall is never resumed, so the kernel never
-    /// re-reads the child's `sockaddr` pointer — the inspect-vs-use
-    /// TOCTOU a `CONTINUE` answer would leave does not exist on this
-    /// route.
+    /// re-reads the child's `sockaddr` pointer — and because the worker
+    /// acts on the pinned object rather than re-resolving the child's
+    /// fd number, a sibling `close`/`dup2` after the verdict cannot
+    /// substitute another socket either. The inspect-vs-use TOCTOU a
+    /// `CONTINUE` answer would leave does not exist on this route.
     ///
-    /// A worker that cannot even start fails closed the same way an
-    /// unobtainable fd does: `emulation_denied` + `EACCES`.
+    /// A missing pin or a worker that cannot even start fails closed
+    /// the same way: `emulation_denied` + `EACCES`.
     fn queue_emulation(
         &mut self,
-        notif: &libc::seccomp_notif,
+        target: NotifTarget,
         sockaddr: Box<[u8]>,
         basis: &str,
         fields: &str,
         rule: Option<&str>,
     ) {
-        let id = notif.id;
-        let pid = notif.pid;
-        let sock_fd = notif.data.args[0];
+        let id = target.id;
+        let pid = target.pid;
+        // The pinned socket object *is* the emulation's mandate —
+        // without it an allow verdict can only fail closed.
+        let Some(sock) = target.sock else {
+            self.stats.emulation_denied += 1;
+            self.deny(
+                id,
+                pid,
+                "emulation-unavailable",
+                &format!("{fields} basis={basis} emu_error=unpinnable-socket"),
+                None,
+            );
+            return;
+        };
         // Worker-pool admission before any state is retained or a
         // thread spawns — saturation fails closed like any other
         // emulation-unavailable refusal.
@@ -634,15 +908,28 @@ impl Loop {
             }
         };
         let tx = self.tx.clone();
+        let listener_fd = self.listener.as_raw_fd();
         let spawned = std::thread::Builder::new()
             .name("unotify-emulate".to_string())
             .spawn(move || {
-                let out = match emulate_connect(pid, sock_fd, &sockaddr) {
-                    Ok(errno) => EmuOutcome::Connected { id, errno },
-                    Err(e) => EmuOutcome::DupFailed {
-                        id,
-                        errno: e.raw_os_error(),
-                    },
+                // Revalidate immediately before connecting: the
+                // notification may have expired while the worker was
+                // queued or scheduled — the kernel releases the parked
+                // syscall when the task dies, and a connect performed
+                // afterwards would be network traffic for a task that
+                // no longer exists. The check cannot close the race
+                // against a death mid-connect; `emulated_result` keeps
+                // its own revalidation for that window.
+                let out = if !notify_id_valid(listener_fd, id) {
+                    EmuOutcome::Expired { id }
+                } else {
+                    match emulate_connect(sock, &sockaddr) {
+                        Ok(errno) => EmuOutcome::Connected { id, errno },
+                        Err(e) => EmuOutcome::Failed {
+                            id,
+                            errno: e.raw_os_error(),
+                        },
+                    }
                 };
                 // A dead channel means the loop is gone — the result
                 // is dropped, the worker owns no shared state.
@@ -693,18 +980,15 @@ impl Loop {
         Some(p)
     }
 
-    /// One worker's emulation outcome — failure classification mirrors
-    /// the old synchronous path:
-    ///   * `connect` errno (including `EBADF` from a raced-shut fd —
-    ///     what a native connect on that fd would report) → returned
-    ///     to the child verbatim; the verdict was allow either way.
-    ///   * task died before the dup (`ESRCH`/`ENOENT`) → `expired`,
-    ///     no response sent — the kernel already released the
-    ///     notification, so nothing can reach the syscall.
-    ///   * the fd could not be obtained for any other reason
-    ///     (`EPERM`, …) → `emulation_denied`, a fail-closed `EACCES` —
+    /// One worker's emulation outcome:
+    ///   * `connect` errno → returned to the child verbatim; the
+    ///     verdict was allow either way.
+    ///   * the emulation could not run (the pinned fd's flags were
+    ///     unreadable) → `emulation_denied`, a fail-closed `EACCES` —
     ///     an allowed verdict never silently degrades into an
-    ///     unchecked continue.
+    ///     unchecked continue. There is no dead-task dup case on this
+    ///     path: the object was pinned before the verdict, so the
+    ///     worker never re-resolves the child's fd table.
     ///
     /// `notify_id_valid` re-runs immediately before the emulated
     /// response — the notification may have expired while the worker
@@ -723,45 +1007,30 @@ impl Loop {
     fn emulated_result(&mut self, out: EmuOutcome) {
         let (id, errno) = match out {
             EmuOutcome::Connected { id, errno } => (id, errno),
-            EmuOutcome::DupFailed { id, errno } => match errno {
-                Some(libc::ESRCH) | Some(libc::ENOENT) => {
-                    // Task died before the dup — the kernel already
-                    // released the notification; answering would just
-                    // bounce ENOENT back into `send_errors`.
-                    self.take_pending(id);
-                    self.stats.expired += 1;
+            EmuOutcome::Expired { id } => {
+                // The connect never ran — nothing to audit beyond the
+                // authorize record already committed at queue time,
+                // and nothing to answer: the kernel already released
+                // the parked syscall.
+                self.take_pending(id);
+                self.stats.expired += 1;
+                return;
+            }
+            EmuOutcome::Failed { id, errno } => {
+                let Some(p) = self.take_pending(id) else {
                     return;
-                }
-                Some(libc::EBADF) => (id, libc::EBADF),
-                Some(e) => {
-                    let Some(p) = self.take_pending(id) else {
-                        return;
-                    };
-                    self.stats.emulation_denied += 1;
-                    self.deny(
-                        id,
-                        p.pid,
-                        "emulation-unavailable",
-                        &format!("{} basis={} dup_error={e}", p.fields, p.basis),
-                        None,
-                    );
-                    return;
-                }
-                None => {
-                    let Some(p) = self.take_pending(id) else {
-                        return;
-                    };
-                    self.stats.emulation_denied += 1;
-                    self.deny(
-                        id,
-                        p.pid,
-                        "emulation-unavailable",
-                        &format!("{} basis={} dup_error=io", p.fields, p.basis),
-                        None,
-                    );
-                    return;
-                }
-            },
+                };
+                self.stats.emulation_denied += 1;
+                let detail = errno.map_or_else(|| "io".to_string(), |e| e.to_string());
+                self.deny(
+                    id,
+                    p.pid,
+                    "emulation-unavailable",
+                    &format!("{} basis={} emu_error={detail}", p.fields, p.basis),
+                    None,
+                );
+                return;
+            }
         };
         let Some(p) = self.take_pending(id) else {
             return;

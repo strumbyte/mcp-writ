@@ -18,7 +18,12 @@ mod response;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use response::{ParsedResponse, parse_response, response_matches, response_truncated};
+#[cfg(test)]
+pub(crate) use response::MAX_DUPLICATE_OBSERVATIONS;
+pub(crate) use response::{
+    MAX_EXPANDED_NAME_BYTES, MAX_RESPONSE_OBSERVATIONS, MAX_RESPONSE_RECORDS, ParsedResponse,
+    parse_response, response_matches, response_truncated,
+};
 
 /// DNS header length (fixed 12 octets).
 pub(crate) const HEADER_LEN: usize = 12;

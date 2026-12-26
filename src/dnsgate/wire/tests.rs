@@ -1,4 +1,7 @@
-use super::response::{MAX_CHAIN_DEPTH, SVC_PARAM_IPV4HINT, SVC_PARAM_IPV6HINT};
+use super::response::{
+    MAX_CHAIN_DEPTH, MAX_DUPLICATE_OBSERVATIONS, MAX_EXPANDED_NAME_BYTES,
+    MAX_RESPONSE_OBSERVATIONS, MAX_RESPONSE_RECORDS, SVC_PARAM_IPV4HINT, SVC_PARAM_IPV6HINT,
+};
 use super::*;
 
 fn name_wire(name: &str) -> Vec<u8> {
@@ -9,6 +12,14 @@ fn name_wire(name: &str) -> Vec<u8> {
     }
     out.push(0);
     out
+}
+
+fn name_texts(names: &[std::sync::Arc<str>]) -> Vec<&str> {
+    names.iter().map(|name| &**name).collect()
+}
+
+fn contains_name(names: &[std::sync::Arc<str>], wanted: &str) -> bool {
+    names.iter().any(|name| &**name == wanted)
 }
 
 fn query(id: u16, name: &str, qtype: u16) -> Vec<u8> {
@@ -167,7 +178,10 @@ fn response_parse_chain_and_addrs() {
 
     let parsed = parse_response(&pkt, "www.example.com");
     assert_eq!(parsed.rcode, 0);
-    assert_eq!(parsed.chain, vec!["cdn.example.net", "edge.example.net"]);
+    assert_eq!(
+        name_texts(&parsed.chain),
+        vec!["cdn.example.net", "edge.example.net"]
+    );
     assert!(!parsed.chain_truncated);
     assert_eq!(parsed.addrs, vec![("93.184.216.34".parse().unwrap(), 120)]);
     assert_eq!(parsed.min_ttl, Some(60));
@@ -214,7 +228,7 @@ fn response_parse_dname_synthesizes_chain() {
     );
     let parsed = parse_response(&pkt, "www.a.example");
     assert!(parsed.decoded);
-    assert_eq!(parsed.chain, vec!["www.b.example"]);
+    assert_eq!(name_texts(&parsed.chain), vec!["www.b.example"]);
     assert!(!parsed.chain_truncated);
     assert_eq!(parsed.addrs, vec![("203.0.113.9".parse().unwrap(), 50)]);
     assert_eq!(parsed.min_ttl, Some(50));
@@ -240,7 +254,10 @@ fn response_parse_dname_then_cname() {
         ],
     );
     let parsed = parse_response(&pkt, "www.a.example");
-    assert_eq!(parsed.chain, vec!["www.b.example", "edge.b.example"]);
+    assert_eq!(
+        name_texts(&parsed.chain),
+        vec!["www.b.example", "edge.b.example"]
+    );
     assert_eq!(parsed.min_ttl, Some(70));
     assert_eq!(parsed.addrs, vec![("203.0.113.7".parse().unwrap(), 70)]);
     assert!(!parsed.chain_truncated);
@@ -279,7 +296,7 @@ fn response_parse_dname_longest_suffix_wins() {
         ],
     );
     let parsed = parse_response(&pkt, "www.deep.a.example");
-    assert_eq!(parsed.chain, vec!["www.inner.example"]);
+    assert_eq!(name_texts(&parsed.chain), vec!["www.inner.example"]);
     assert_eq!(parsed.min_ttl, Some(60));
     assert_eq!(parsed.addrs, vec![("203.0.113.11".parse().unwrap(), 60)]);
 }
@@ -296,7 +313,7 @@ fn response_parse_alias_loop_stops() {
         ],
     );
     let parsed = parse_response(&pkt, "a.example");
-    assert_eq!(parsed.chain, vec!["b.example", "a.example"]);
+    assert_eq!(name_texts(&parsed.chain), vec!["b.example", "a.example"]);
     assert!(!parsed.chain_truncated);
 }
 
@@ -370,7 +387,7 @@ fn response_parse_https_service_target_and_hints() {
     );
     let parsed = parse_response(&pkt, "web.example");
     assert!(parsed.decoded);
-    assert_eq!(parsed.chain, vec!["svc.example.net"]);
+    assert_eq!(name_texts(&parsed.chain), vec!["svc.example.net"]);
     assert!(!parsed.chain_truncated);
     let got: Vec<std::net::IpAddr> = parsed.addrs.iter().map(|(a, _)| *a).collect();
     assert!(got.contains(&"93.184.216.34".parse().unwrap()));
@@ -395,7 +412,10 @@ fn response_parse_svcb_alias_mode_redirects_chain() {
     );
     let parsed = parse_response(&pkt, "www.example");
     assert!(parsed.decoded);
-    assert_eq!(parsed.chain, vec!["alias.example.net", "svc.example.net"]);
+    assert_eq!(
+        name_texts(&parsed.chain),
+        vec!["alias.example.net", "svc.example.net"]
+    );
     assert_eq!(parsed.min_ttl, Some(70));
 }
 
@@ -440,7 +460,7 @@ fn response_parse_alias_root_target_records_hop() {
     );
     let parsed = parse_response(&pkt, "web.example");
     assert!(parsed.decoded);
-    assert_eq!(parsed.chain, ["".to_string()]);
+    assert_eq!(name_texts(&parsed.chain), vec![""]);
 
     // Same for a DNAME whose target is the root: `x.evil.example`
     // substitutes its owner suffix with the root — the hop `x` is a
@@ -452,7 +472,7 @@ fn response_parse_alias_root_target_records_hop() {
     );
     let parsed = parse_response(&pkt, "x.evil.example");
     assert!(parsed.decoded);
-    assert_eq!(parsed.chain, ["x".to_string()]);
+    assert_eq!(name_texts(&parsed.chain), vec!["x"]);
 }
 
 #[test]
@@ -585,14 +605,158 @@ fn response_parse_duplicate_identical_cname_decodes() {
         0,
         &[
             ("www.example", RRTYPE_CNAME, 60, &name_wire("cdn.example")),
-            ("www.example", RRTYPE_CNAME, 60, &name_wire("cdn.example")),
+            ("www.example", RRTYPE_CNAME, 40, &name_wire("cdn.example")),
             ("cdn.example", RRTYPE_A, 50, &a_rdata),
         ],
     );
     let parsed = parse_response(&pkt, "www.example");
     assert!(parsed.decoded);
-    assert_eq!(parsed.chain, vec!["cdn.example"]);
+    assert_eq!(name_texts(&parsed.chain), vec!["cdn.example"]);
     assert_eq!(parsed.addrs, vec![("203.0.113.9".parse().unwrap(), 50)]);
+    assert_eq!(
+        parsed.min_ttl,
+        Some(40),
+        "deduplicating aliases must keep the lower duplicate TTL"
+    );
+    assert!(
+        parsed.extra_names.is_empty(),
+        "names already represented by the query/chain must not be evaluated twice"
+    );
+}
+
+/// A response whose repeated CNAMEs use compression for both the owner
+/// and the long target: after the first record every duplicate costs
+/// only fourteen wire bytes while expanding both names again.
+fn compressed_duplicate_cnames(records: usize) -> Vec<u8> {
+    let q = "www.example";
+    let target = format!(
+        "cdn.{}.{}.{}.example",
+        "a".repeat(63),
+        "b".repeat(63),
+        "c".repeat(63)
+    );
+    let mut pkt = Vec::new();
+    pkt.extend_from_slice(&0x1u16.to_be_bytes());
+    pkt.extend_from_slice(&0x8180u16.to_be_bytes());
+    pkt.extend_from_slice(&1u16.to_be_bytes());
+    pkt.extend_from_slice(&(records as u16).to_be_bytes());
+    pkt.extend_from_slice(&0u16.to_be_bytes());
+    pkt.extend_from_slice(&0u16.to_be_bytes());
+    pkt.extend_from_slice(&name_wire(q));
+    pkt.extend_from_slice(&1u16.to_be_bytes());
+    pkt.extend_from_slice(&1u16.to_be_bytes());
+
+    let write_ptr = |pkt: &mut Vec<u8>, off: usize| {
+        assert!(off < 0x3fff, "test compression offset must fit");
+        pkt.push(0xC0 | ((off >> 8) as u8));
+        pkt.push((off & 0xff) as u8);
+    };
+    let target_wire = name_wire(&target);
+    let mut target_off = 0usize;
+    for i in 0..records {
+        write_ptr(&mut pkt, 12); // owner: the question name
+        pkt.extend_from_slice(&RRTYPE_CNAME.to_be_bytes());
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        pkt.extend_from_slice(&60u32.to_be_bytes());
+        if i == 0 {
+            pkt.extend_from_slice(&(target_wire.len() as u16).to_be_bytes());
+            target_off = pkt.len();
+            pkt.extend_from_slice(&target_wire);
+        } else {
+            pkt.extend_from_slice(&2u16.to_be_bytes());
+            write_ptr(&mut pkt, target_off);
+        }
+    }
+    pkt
+}
+
+#[test]
+fn response_compressed_duplicate_cnames_fail_closed() {
+    // Compression makes each repeated alias cheap on the wire but
+    // expensive once expanded; beyond the duplicate budget the answer
+    // is malformed for this resolver, not a retained-state flood.
+    let pkt = compressed_duplicate_cnames(MAX_DUPLICATE_OBSERVATIONS * 5);
+    assert!(!parse_response(&pkt, "www.example").decoded);
+
+    // The boundary is deterministic: the first record is evidence, the
+    // next `MAX_DUPLICATE_OBSERVATIONS` exact repeats are tolerated,
+    // and one more repeat fails closed.
+    let tolerated = compressed_duplicate_cnames(MAX_DUPLICATE_OBSERVATIONS + 1);
+    assert!(parse_response(&tolerated, "www.example").decoded);
+    let over = compressed_duplicate_cnames(MAX_DUPLICATE_OBSERVATIONS + 2);
+    assert!(!parse_response(&over, "www.example").decoded);
+}
+
+#[test]
+fn response_record_budget_fail_closed() {
+    // Even destination-free opaque records cost a header decode and
+    // owner expansion, so their count is cumulative across the message.
+    let build = |count: usize| {
+        let owners: Vec<String> = (0..count).map(|i| format!("r{i:03}.e")).collect();
+        let rrs: Vec<(&str, u16, u32, &[u8])> = owners
+            .iter()
+            .map(|owner| (owner.as_str(), 65280u16, 60u32, &[][..]))
+            .collect();
+        response("www.example", 0, &rrs)
+    };
+    assert!(parse_response(&build(MAX_RESPONSE_RECORDS), "www.example").decoded);
+    assert!(!parse_response(&build(MAX_RESPONSE_RECORDS + 1), "www.example").decoded);
+}
+
+#[test]
+fn response_observation_budget_fail_closed() {
+    // Distinct aliases are not duplicates, but every owner, target, and
+    // alias observation is still decode state. Three observations per
+    // record makes the cap exact without tripping the duplicate budget.
+    let build = |count: usize| {
+        let owners: Vec<String> = (0..count).map(|i| format!("o{i:02}.e")).collect();
+        let targets: Vec<String> = (0..count).map(|i| format!("t{i:02}.e")).collect();
+        let rdata: Vec<Vec<u8>> = targets.iter().map(|target| name_wire(target)).collect();
+        let rrs: Vec<(&str, u16, u32, &[u8])> = owners
+            .iter()
+            .zip(&rdata)
+            .map(|(owner, target)| (owner.as_str(), RRTYPE_CNAME, 60u32, &target[..]))
+            .collect();
+        response("www.example", 0, &rrs)
+    };
+    let full = MAX_RESPONSE_OBSERVATIONS / 3;
+    assert!(parse_response(&build(full), "www.example").decoded);
+    assert!(!parse_response(&build(full + 1), "www.example").decoded);
+}
+
+#[test]
+fn response_expanded_name_budget_fail_closed() {
+    // Long destination names cost both their wire expansion and their
+    // canonical retained spelling. The test derives its counts from the
+    // budget instead of baking in a magic boundary.
+    let build = |count: usize| {
+        let owners: Vec<String> = (0..count).map(|i| format!("o{i:02}.e")).collect();
+        let targets: Vec<String> = (0..count)
+            .map(|i| {
+                format!(
+                    "t{i:02}.{}.{}.{}.example",
+                    "a".repeat(63),
+                    "b".repeat(63),
+                    "c".repeat(63)
+                )
+            })
+            .collect();
+        let rdata: Vec<Vec<u8>> = targets.iter().map(|target| name_wire(target)).collect();
+        let rrs: Vec<(&str, u16, u32, &[u8])> = owners
+            .iter()
+            .zip(&rdata)
+            .map(|(owner, target)| (owner.as_str(), RRTYPE_NS, 60u32, &target[..]))
+            .collect();
+        response("www.example", 0, &rrs)
+    };
+    let target_len = 3 + 1 + 63 + 1 + 63 + 1 + 63 + 1 + 7;
+    let owner_len = "o00.e".len();
+    let per_record = 2 * (owner_len + 1) + 2 * (target_len + 1);
+    let safe = (MAX_EXPANDED_NAME_BYTES / per_record) / 2;
+    let over = MAX_EXPANDED_NAME_BYTES / per_record + 1;
+    assert!(safe > 0);
+    assert!(parse_response(&build(safe), "www.example").decoded);
+    assert!(!parse_response(&build(over), "www.example").decoded);
 }
 
 #[test]
@@ -611,18 +775,22 @@ fn response_parse_stray_answer_alias_joins_deny_set() {
                 60,
                 &name_wire("hidden.example"),
             ),
+            (
+                "unrelated.example",
+                RRTYPE_CNAME,
+                60,
+                &name_wire("hidden.example"),
+            ),
         ],
     );
     let parsed = parse_response(&pkt, "www.example");
     assert!(parsed.decoded);
     assert!(parsed.chain.is_empty());
-    for name in ["unrelated.example", "hidden.example"] {
-        assert!(
-            parsed.extra_names.contains(&name.to_string()),
-            "missing {name}: {:?}",
-            parsed.extra_names
-        );
-    }
+    assert_eq!(
+        name_texts(&parsed.extra_names),
+        vec!["unrelated.example", "hidden.example"],
+        "repeating a stray alias must not repeat its policy work"
+    );
 }
 
 /// A response carrying records in all three sections — `an`/`ns`/`ar`
@@ -686,8 +854,8 @@ fn response_extra_sections_are_collected() {
     assert!(parsed.decoded);
     assert!(parsed.chain.is_empty());
     assert_eq!(parsed.addrs, vec![("203.0.113.9".parse().unwrap(), 60)]);
-    assert!(parsed.extra_names.contains(&"zone.example".to_string()));
-    assert!(parsed.extra_names.contains(&"ns.other.net".to_string()));
+    assert!(contains_name(&parsed.extra_names, "zone.example"));
+    assert!(contains_name(&parsed.extra_names, "ns.other.net"));
     assert_eq!(
         parsed.extra_addrs,
         vec!["198.51.100.7".parse::<std::net::IpAddr>().unwrap()]
@@ -772,8 +940,8 @@ fn response_extra_svcb_hints_collected() {
     let parsed = parse_response(&pkt, "www.example");
     assert!(parsed.decoded);
     assert!(parsed.chain.is_empty());
-    assert!(parsed.extra_names.contains(&"cdn.example".to_string()));
-    assert!(parsed.extra_names.contains(&"svc.other.net".to_string()));
+    assert!(contains_name(&parsed.extra_names, "cdn.example"));
+    assert!(contains_name(&parsed.extra_names, "svc.other.net"));
     assert_eq!(
         parsed.extra_addrs,
         vec!["192.0.2.44".parse::<std::net::IpAddr>().unwrap()]
@@ -853,7 +1021,7 @@ fn response_extra_named_rdata_collected() {
         "srv.target.net",
     ] {
         assert!(
-            parsed.extra_names.contains(&name.to_string()),
+            contains_name(&parsed.extra_names, name),
             "missing {name}: {:?}",
             parsed.extra_names
         );
@@ -875,7 +1043,7 @@ fn response_extra_naptr_target_collected() {
     );
     let parsed = parse_response(&pkt, "www.example");
     assert!(parsed.decoded);
-    assert!(parsed.extra_names.contains(&"sip.provider.net".to_string()));
+    assert!(contains_name(&parsed.extra_names, "sip.provider.net"));
 }
 
 #[test]
@@ -928,13 +1096,14 @@ fn response_answer_named_rdata_collected() {
     assert!(parsed.chain.is_empty());
     assert!(parsed.addrs.is_empty());
     for name in [
-        "mail.example",
+        // `mail.example` itself is omitted: it is the query name and
+        // the server already judges it through the query path.
         "mx1.mail.example",
         "ptr.example",
         "host.ptr.example",
     ] {
         assert!(
-            parsed.extra_names.contains(&name.to_string()),
+            contains_name(&parsed.extra_names, name),
             "missing {name}: {:?}",
             parsed.extra_names
         );
@@ -987,7 +1156,7 @@ fn response_soa_nsec_are_metadata_not_destinations() {
         "next.example",
     ] {
         assert!(
-            !parsed.extra_names.contains(&name.to_string()),
+            !contains_name(&parsed.extra_names, name),
             "metadata leaked into extra_names: {name}"
         );
     }
@@ -1091,7 +1260,7 @@ fn response_extra_ipseckey_gateway_collected() {
     assert!(parsed.decoded);
     for name in ["key.example", "gw.ipsec.net", "key2.example"] {
         assert!(
-            parsed.extra_names.contains(&name.to_string()),
+            contains_name(&parsed.extra_names, name),
             "missing {name}: {:?}",
             parsed.extra_names
         );
@@ -1145,7 +1314,7 @@ fn response_extra_hip_rendezvous_collected() {
     assert!(parsed.decoded);
     for name in ["hip.example", "rvs1.example", "rvs2.example"] {
         assert!(
-            parsed.extra_names.contains(&name.to_string()),
+            contains_name(&parsed.extra_names, name),
             "missing {name}: {:?}",
             parsed.extra_names
         );
@@ -1209,7 +1378,7 @@ fn response_extra_uri_host_collected() {
         "mail.example",
     ] {
         assert!(
-            parsed.extra_names.contains(&name.to_string()),
+            contains_name(&parsed.extra_names, name),
             "missing {name}: {:?}",
             parsed.extra_names
         );
@@ -1220,7 +1389,7 @@ fn response_extra_uri_host_collected() {
             .contains(&"2001:db8::9".parse::<std::net::IpAddr>().unwrap())
     );
     // No-name URIs carry no judged host.
-    assert!(!parsed.extra_names.contains(&"b.example".to_string()));
+    assert!(!contains_name(&parsed.extra_names, "b.example"));
     // `//`-less schemes that carry the dial target directly — SIP
     // userinfo then host, STUN/TURN host[:port] — are judged too: an
     // IP literal there is dialed without DNS.
@@ -1273,7 +1442,7 @@ fn response_extra_uri_host_collected() {
         "allowed.example",
     ] {
         assert!(
-            parsed.extra_names.contains(&name.to_string()),
+            contains_name(&parsed.extra_names, name),
             "missing {name}: {:?}",
             parsed.extra_names
         );
@@ -1424,7 +1593,7 @@ fn response_extra_px_talink_pairs_collected() {
         "next.example",
     ] {
         assert!(
-            parsed.extra_names.contains(&name.to_string()),
+            contains_name(&parsed.extra_names, name),
             "missing {name}: {:?}",
             parsed.extra_names
         );
@@ -1474,7 +1643,7 @@ fn response_extra_amtrelay_collected() {
     );
     let parsed = parse_response(&pkt, "www.example");
     assert!(parsed.decoded);
-    assert!(parsed.extra_names.contains(&"relay.net".to_string()));
+    assert!(contains_name(&parsed.extra_names, "relay.net"));
     assert!(
         parsed
             .extra_addrs

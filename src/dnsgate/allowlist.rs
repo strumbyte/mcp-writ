@@ -19,7 +19,7 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::net::IpAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -50,6 +50,11 @@ struct GrantEntry {
 }
 
 struct Inner {
+    /// Logical bytes retained in grant qualifier vectors across the
+    /// live and staged tables. Every stored copy is charged, including
+    /// duplicate keys held by different staging tokens: count capacity
+    /// merges those reservations, but their heap storage does not merge.
+    qual_bytes: usize,
     /// Live grants indexed by address then name — the IP-layer lookup
     /// walks only the judged endpoint's own names instead of the
     /// whole table. The (address, name) pair stays the grant key and
@@ -87,6 +92,11 @@ struct Inner {
     deadlines: DeadlineHeap,
     /// Generation source for `deadlines` staleness checks.
     next_deadline_gen: u64,
+    /// Logical live-grant publication generation. Mutating live
+    /// authority advances it. Staging does not, and lazy reaping only
+    /// reclaims entries whose authority had already lapsed; snapshot
+    /// consumers enforce expiry themselves.
+    publication_generation: u64,
 }
 
 /// Stale-deadline slack the heap tolerates before `reap_expired`
@@ -99,6 +109,63 @@ const DEADLINE_REBUILD_FLOOR: usize = 256;
 /// of its population — the bucket stays, but not an allocation still
 /// sized for names already gone.
 const BUCKET_SHRINK_FACTOR: usize = 4;
+
+/// Fixed bytes charged for each retained qualifier vector in addition
+/// to its elements: allocation bookkeeping and fragmentation, charged
+/// per copy because staged duplicate keys do not share their vector.
+const GRANT_QUAL_SET_OVERHEAD_BYTES: usize = 32;
+/// Total qualifier-vector storage the live and staged tables may
+/// retain. This is deliberately separate from the query-handling
+/// memory partition: grants outlive the query that minted them, while
+/// duplicate staged reservations can multiply copies without consuming
+/// another unique-key slot.
+const MAX_RETAINED_GRANT_QUAL_BYTES: usize = 16 * 1024 * 1024;
+
+/// Bytes charged for one retained qualifier vector, or `None` when the
+/// length itself cannot be accounted without overflow.
+fn retained_qual_bytes(len: usize) -> Option<usize> {
+    if len == 0 {
+        return Some(0);
+    }
+    len.checked_mul(std::mem::size_of::<crate::policy::GrantQual>())?
+        .checked_add(GRANT_QUAL_SET_OVERHEAD_BYTES)
+}
+
+/// Move `total` from `old_len` bytes of qualifier storage to `new_len`,
+/// refusing the mutation when the shared pool would overflow. Counting
+/// is logical rather than allocator-exact, but deliberately includes a
+/// fixed per-vector charge so many small copies cannot hide inside
+/// allocator overhead.
+fn charge_qual_bytes(total: &mut usize, old_len: usize, new_len: usize) -> bool {
+    if new_len == 0 {
+        return false;
+    }
+    let (Some(old_bytes), Some(new_bytes)) =
+        (retained_qual_bytes(old_len), retained_qual_bytes(new_len))
+    else {
+        return false;
+    };
+    let Some(next) = total
+        .checked_sub(old_bytes)
+        .and_then(|n| n.checked_add(new_bytes))
+    else {
+        return false;
+    };
+    if next > MAX_RETAINED_GRANT_QUAL_BYTES {
+        return false;
+    }
+    *total = next;
+    true
+}
+
+/// Release the qualifier charge for one dropped grant. Saturating
+/// subtraction keeps the unwind-safe staged-drop path total even if it
+/// is recovering a poisoned table whose accounting invariant was broken
+/// by the panic it is cleaning up after.
+fn uncharge_qual_bytes(total: &mut usize, len: usize) {
+    let bytes = retained_qual_bytes(len).unwrap_or(usize::MAX);
+    *total = total.saturating_sub(bytes);
+}
 
 /// The deadline queue's element: a grant's expiry, the generation it
 /// was pushed under, and the key it reaps. `Reverse` orders the heap
@@ -187,11 +254,13 @@ fn reap_expired(inner: &mut Inner, now: Instant) {
         if stale {
             continue;
         }
-        remove_from_bucket(inner, addr, &name);
-        inner.note_live_removed(&GrantKey {
-            addr,
-            name: name.into_string(),
-        });
+        if let Some(entry) = remove_from_bucket(inner, addr, &name) {
+            uncharge_qual_bytes(&mut inner.qual_bytes, entry.quals.len());
+            inner.note_live_removed(&GrantKey {
+                addr,
+                name: name.into_string(),
+            });
+        }
     }
     compact_deadlines(inner);
 }
@@ -228,32 +297,29 @@ fn compact_deadlines(inner: &mut Inner) {
     );
 }
 
-/// Remove `name` from `addr`'s bucket — `true` when a grant left.
+/// Remove `name` from `addr`'s bucket, returning the grant that left.
 /// The empty bucket drops out of `by_addr` entirely; a kept one
 /// shrinks once its capacity outgrows `BUCKET_SHRINK_FACTOR`, the
 /// same policy on both removal paths so a concentrated address's
 /// map cannot retain an allocation sized for names already gone.
-fn remove_from_bucket(inner: &mut Inner, addr: IpAddr, name: &str) -> bool {
-    let Some(m) = inner.by_addr.get_mut(&addr) else {
-        return false;
-    };
-    if m.remove(name).is_none() {
-        return false;
-    }
+fn remove_from_bucket(inner: &mut Inner, addr: IpAddr, name: &str) -> Option<GrantEntry> {
+    let m = inner.by_addr.get_mut(&addr)?;
+    let removed = m.remove(name)?;
     if m.is_empty() {
         inner.by_addr.remove(&addr);
     } else if m.capacity() > m.len().saturating_mul(BUCKET_SHRINK_FACTOR) {
         m.shrink_to_fit();
     }
-    true
+    Some(removed)
 }
 
 /// Release the token's whole staged bucket — the drop half shared by
 /// `drop_staged` and its unwind-safe variant.
 fn drop_staged_bucket(inner: &mut Inner, staging: &GrantStaging) {
     if let Some(entries) = inner.staged.remove(&staging.0) {
-        for key in entries.into_keys() {
+        for (key, entry) in entries {
             inner.release_staged_hold(&key);
+            uncharge_qual_bytes(&mut inner.qual_bytes, entry.quals.len());
         }
     }
 }
@@ -348,6 +414,9 @@ fn register_at_of(
         // it, a shorter one is the resolver's newer truth and
         // wins too. The bumped generation strands the old
         // deadline in the heap as a skip-on-pop stale entry.
+        if !charge_qual_bytes(&mut inner.qual_bytes, e.quals.len(), quals.len()) {
+            return false;
+        }
         e.expires = expires;
         e.quals = quals.to_vec();
         e.generation = push_deadline(
@@ -358,9 +427,13 @@ fn register_at_of(
             name,
         );
         compact_deadlines(inner);
+        inner.publication_generation += 1;
         return true;
     }
     if inner.live_total >= max_grants {
+        return false;
+    }
+    if !charge_qual_bytes(&mut inner.qual_bytes, 0, quals.len()) {
         return false;
     }
     let generation = push_deadline(
@@ -380,6 +453,7 @@ fn register_at_of(
     );
     inner.note_live_inserted(&key);
     compact_deadlines(inner);
+    inner.publication_generation += 1;
     true
 }
 
@@ -412,6 +486,9 @@ fn register_staged_at_of(
         .get_mut(&staging.0)
         .and_then(|entries| entries.get_mut(&key))
     {
+        if !charge_qual_bytes(&mut inner.qual_bytes, e.quals.len(), quals.len()) {
+            return false;
+        }
         e.expires = expires;
         e.quals = quals.to_vec();
         return true;
@@ -424,16 +501,21 @@ fn register_staged_at_of(
     // further headroom and must not be refused by a full table.
     // `staged_new` tracks that unique-set count incrementally —
     // the per-call staged-set rebuild it replaced.
+    let already_staged = inner.staged_counts.contains_key(&key);
+    let live = inner.live_has(&key);
+    if !already_staged && !live && inner.live_total + inner.staged_new >= max_grants {
+        return false;
+    }
+    if !charge_qual_bytes(&mut inner.qual_bytes, 0, quals.len()) {
+        return false;
+    }
     if let Some(c) = inner.staged_counts.get_mut(&key) {
         *c += 1;
-    } else if !inner.live_has(&key) {
-        if inner.live_total + inner.staged_new >= max_grants {
-            return false;
-        }
-        inner.staged_new += 1;
-        inner.staged_counts.insert(key.clone(), 1);
     } else {
-        // First staged hold of a live key — tracked so reaping or
+        if !live {
+            inner.staged_new += 1;
+        }
+        // First staged hold of this key — tracked so reaping or
         // revoking the live grant restores the reservation.
         inner.staged_counts.insert(key.clone(), 1);
     }
@@ -446,6 +528,12 @@ fn register_staged_at_of(
         },
     );
     true
+}
+
+/// One filesystem publication attempt and the live-table generation it serialized.
+pub(crate) struct ExportAttempt {
+    pub(crate) generation: u64,
+    pub(crate) result: std::io::Result<()>,
 }
 
 /// Dynamic allow list for DNS-gate answers. Thread-safe; reaping of
@@ -469,6 +557,7 @@ impl DynamicAllowList {
     pub fn new(max_grants: usize) -> Self {
         Self {
             inner: Mutex::new(Inner {
+                qual_bytes: 0,
                 by_addr: HashMap::new(),
                 live_total: 0,
                 staged: HashMap::new(),
@@ -476,6 +565,7 @@ impl DynamicAllowList {
                 staged_new: 0,
                 deadlines: BinaryHeap::new(),
                 next_deadline_gen: 1,
+                publication_generation: 0,
             }),
             export_lock: Mutex::new(()),
             max_grants,
@@ -485,10 +575,11 @@ impl DynamicAllowList {
 
     /// Register or refresh a `name → addr` grant for `ttl`, minted
     /// under `quals` — the covering allow rules' proto/port scope.
-    /// Returns `false` when the table is full of live grants, `ttl`
-    /// is zero, or `quals` is empty — a zero-TTL grant expires before
-    /// it can be used and a qualifier-less grant authorizes nothing,
-    /// so neither is recorded (and the response is still relayed).
+    /// Returns `false` when the table is full of live grants, the
+    /// retained qualifier byte pool is full, `ttl` is zero, or `quals`
+    /// is empty — a zero-TTL grant expires before it can be used and a
+    /// qualifier-less grant authorizes nothing, so neither is recorded
+    /// (and the response is still relayed).
     ///
     /// Capacity counts live grants only; a direct registration never
     /// consults the staged set. Callers must not mix the two modes on
@@ -564,14 +655,16 @@ impl DynamicAllowList {
     /// drop; nothing reaps staged entries, so a cancelled query still
     /// settles its token (the gate's `StagingGuard`). Capacity counts
     /// *unique* keys only, so reservations another token already holds
-    /// never widen the staged footprint.
+    /// never consume another key slot; their independent qualifier
+    /// copies are instead bounded by the retained qualifier byte pool.
     pub fn begin_staging(&self) -> GrantStaging {
         GrantStaging(self.next_staging.fetch_add(1, Ordering::Relaxed))
     }
 
     /// [`Self::register`] semantics for a not-yet-live grant under
-    /// `staging` — same refusals (zero TTL, empty quals, capacity), but
-    /// the grant lands in the staged set instead of the live table.
+    /// `staging` — same refusals (zero TTL, empty quals, key or
+    /// qualifier-byte capacity), but the grant lands in the staged set
+    /// instead of the live table.
     pub fn register_staged(
         &self,
         staging: GrantStaging,
@@ -646,11 +739,20 @@ impl DynamicAllowList {
     /// the refresh becomes visible atomically with the record that
     /// vended it.
     pub fn commit_staged(&self, staging: GrantStaging) {
+        let _ = self.commit_staged_with_generation(staging);
+    }
+
+    /// [`Self::commit_staged`] plus the publication generation the batch
+    /// reached. `None` means the token held no entries and the live table
+    /// was unchanged, so no export needs publishing.
+    pub(crate) fn commit_staged_with_generation(&self, staging: GrantStaging) -> Option<u64> {
         let mut inner = self.inner.lock().unwrap();
         #[cfg(feature = "measure")]
         let _lock_hold = crate::measure::Timer::new(&crate::measure::DNS_LOCK_NS);
         let inner = &mut *inner;
+        let mut changed = false;
         if let Some(entries) = inner.staged.remove(&staging.0) {
+            changed = !entries.is_empty();
             for (key, mut entry) in entries {
                 inner.release_staged_hold(&key);
                 entry.generation = push_deadline(
@@ -660,13 +762,16 @@ impl DynamicAllowList {
                     key.addr,
                     &key.name,
                 );
-                if inner
+                if let Some(replaced) = inner
                     .by_addr
                     .entry(key.addr)
                     .or_default()
                     .insert(key.name.clone(), entry)
-                    .is_none()
                 {
+                    // The staged copy's charge becomes the live copy's
+                    // charge; only the overwritten grant leaves the pool.
+                    uncharge_qual_bytes(&mut inner.qual_bytes, replaced.quals.len());
+                } else {
                     // A staged key staying held by other tokens stops
                     // counting as a new-key reservation once it lands
                     // live — `note_live_inserted` folds that in.
@@ -677,6 +782,12 @@ impl DynamicAllowList {
             // superseded ones — check the heap bound once here
             // rather than leaving it for the next register.
             compact_deadlines(inner);
+        }
+        if changed {
+            inner.publication_generation += 1;
+            Some(inner.publication_generation)
+        } else {
+            None
         }
     }
 
@@ -716,12 +827,13 @@ impl DynamicAllowList {
         let mut inner = self.inner.lock().unwrap();
         #[cfg(feature = "measure")]
         let _lock_hold = crate::measure::Timer::new(&crate::measure::DNS_LOCK_NS);
-        let removed = remove_from_bucket(&mut inner, addr, name);
-        if removed {
+        if let Some(removed) = remove_from_bucket(&mut inner, addr, name) {
+            uncharge_qual_bytes(&mut inner.qual_bytes, removed.quals.len());
             inner.note_live_removed(&GrantKey {
                 addr,
                 name: name.to_string(),
             });
+            inner.publication_generation += 1;
             // The live count the heap bound derives from just
             // shrank — a stranded deadline leaves with its grant.
             compact_deadlines(&mut inner);
@@ -869,15 +981,34 @@ impl DynamicAllowList {
     /// snapshot without `quals` decodes as the pre-schema semantics
     /// (`tcp`, any port) — exactly what those gates minted.
     pub fn snapshot_json(&self) -> String {
+        self.snapshot_json_with_generation().1
+    }
+
+    /// The current live-table publication generation — what a publisher
+    /// must request to bring the snapshot up to date even when no mutation
+    /// has happened yet (a freshly started gate is generation 0, and its
+    /// empty table is exactly what must overwrite a predecessor's file).
+    pub(crate) fn publication_generation(&self) -> u64 {
         let inner = self.inner.lock().unwrap();
         #[cfg(feature = "measure")]
         let _lock_hold = crate::measure::Timer::new(&crate::measure::DNS_LOCK_NS);
+        inner.publication_generation
+    }
+
+    /// [`Self::snapshot_json`] paired with the logical live-table generation
+    /// under the same lock, so publishers can tell whether a write already
+    /// covered the state a request referred to.
+    pub(crate) fn snapshot_json_with_generation(&self) -> (u64, String) {
+        let inner = self.inner.lock().unwrap();
+        #[cfg(feature = "measure")]
+        let _lock_hold = crate::measure::Timer::new(&crate::measure::DNS_LOCK_NS);
+        let generation = inner.publication_generation;
         // The reference instant is sampled under the lock like the
         // lookups — grants that lapse before acquisition are left
         // out of the snapshot entirely.
         let now = Instant::now();
         let now_wall = SystemTime::now();
-        nojson::object(|o| -> std::fmt::Result {
+        let json = nojson::object(|o| -> std::fmt::Result {
             o.member("schema_version", "1.1")?;
             o.member("generated_at_unix_secs", unix_secs(now_wall))?;
             o.member(
@@ -913,7 +1044,8 @@ impl DynamicAllowList {
                 }),
             )
         })
-        .to_string()
+        .to_string();
+        (generation, json)
     }
 
     /// Atomically write the snapshot to `path` (temp file + rename), so
@@ -925,42 +1057,19 @@ impl DynamicAllowList {
     /// writer squat a symlink at `<path>.tmp` and have the write land
     /// (and then be renamed from) an attacker-chosen target.
     pub fn export_to(&self, path: &Path) -> std::io::Result<()> {
+        self.export_to_reporting_generation(path).result
+    }
+
+    /// [`Self::export_to`] plus the generation serialized into the attempt,
+    /// even when the filesystem half fails. The generation is captured only
+    /// after `export_lock` is held, preserving the no-stale-rename ordering
+    /// between publishers.
+    pub(crate) fn export_to_reporting_generation(&self, path: &Path) -> ExportAttempt {
         let _guard = self.export_lock.lock().unwrap();
-        let tmp = export_temp_path(path);
-        // `create_new` failing means the temp name is already taken
-        // (e.g. planted) — that file is not ours to delete, so cleanup
-        // only runs once the create succeeded.
-        let mut file = create_temp_file(&tmp)?;
-        let result = write_temp_file(&mut file, self.snapshot_json().as_bytes())
-            .and_then(|()| std::fs::rename(&tmp, path));
-        if result.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        result
+        let (generation, snapshot) = self.snapshot_json_with_generation();
+        let result = crate::fspriv::write_file_atomic(path, snapshot.as_bytes());
+        ExportAttempt { generation, result }
     }
-}
-
-fn export_temp_path(path: &Path) -> PathBuf {
-    let mut tmp_os = path.as_os_str().to_os_string();
-    tmp_os.push(format!(".tmp-{}", crate::fspriv::unique_suffix()));
-    PathBuf::from(tmp_os)
-}
-
-fn create_temp_file(tmp: &Path) -> std::io::Result<std::fs::File> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    opts.open(tmp)
-}
-
-fn write_temp_file(file: &mut std::fs::File, contents: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    file.write_all(contents)?;
-    file.sync_data()
 }
 
 fn unix_secs(t: SystemTime) -> u64 {

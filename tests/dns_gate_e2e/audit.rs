@@ -96,7 +96,13 @@ async fn allowlist_export_writes_snapshot() {
             corrupt_id: false,
         },
     );
-    let tmp = tempfile::tempdir().unwrap();
+    // The export goes through the same replaceable-ancestry gate as the
+    // audit sink: a shared %TEMP% root would be refused by design, so the
+    // fixture must live under a write-restricted root.
+    let Some(tmp) = common::restricted_tempdir() else {
+        common::skip_e2e_test("no write-restricted export root");
+        return;
+    };
     let export_path = tmp.path().join("allowlist.json");
     let Some(gate) = start_gate(
         policy_with(outbound(&["allowed.example"], &[], &[], &[], true)),
@@ -168,6 +174,79 @@ async fn allowlist_export_writes_snapshot() {
             .to_unquoted_string_str()
             .unwrap(),
         "93.184.216.34"
+    );
+    stop_gate(gate).await;
+}
+
+/// Replacement-gate startup invalidation: a gate that starts with an
+/// empty live table must still publish promptly — otherwise the
+/// predecessor's file keeps authorizing flows minted under a retired
+/// policy until the first live-table mutation (forever, when no query
+/// ever mints, e.g. a quiet gate or one whose first resolutions carry
+/// zero TTL). This test never sends a query: the overwrite must come
+/// from startup publication alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_export_replaces_predecessor_snapshot() {
+    // The export goes through the same replaceable-ancestry gate as the
+    // audit sink: a shared %TEMP% root would be refused by design, so the
+    // fixture must live under a write-restricted root.
+    let Some(tmp) = common::restricted_tempdir() else {
+        common::skip_e2e_test("no write-restricted export root");
+        return;
+    };
+    let export_path = tmp.path().join("allowlist.json");
+    // The predecessor's snapshot: one unexpired grant a consumer
+    // would accept as-is.
+    let expires = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 300;
+    std::fs::write(
+        &export_path,
+        format!(
+            r#"{{"schema_version":"1.1","generated_at_unix_secs":0,"entries":[{{"name":"stale.example","addr":"192.0.2.1","expires_at_unix_secs":{expires},"quals":[{{"proto":"tcp","port":443}}]}}]}}"#
+        ),
+    )
+    .unwrap();
+
+    let Some(gate) = start_gate(
+        policy_with(outbound(&["allowed.example"], &[], &[], &[], true)),
+        HashMap::new(),
+        Refusal::Refused,
+        Some(export_path.clone()),
+        false,
+    )
+    .await
+    else {
+        common::skip_e2e_test("no write-restricted audit root");
+        return;
+    };
+
+    // No query is ever sent — poll until the file parses with an empty
+    // entries array. The atomic rename means every read is either the
+    // predecessor's content or the replacement's, never a mixture.
+    let mut replaced = false;
+    for _ in 0..250 {
+        if let Ok(text) = std::fs::read_to_string(&export_path)
+            && let Ok(json) = nojson::RawJson::parse(&text)
+            && let Some(mut arr) = json
+                .value()
+                .to_member("entries")
+                .ok()
+                .and_then(|m| m.optional())
+                .and_then(|v| v.to_array().ok())
+            && arr.next().is_none()
+        {
+            replaced = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        replaced,
+        "startup publication never overwrote the predecessor's snapshot — \
+         its grants stay usable under the replacement gate"
     );
     stop_gate(gate).await;
 }

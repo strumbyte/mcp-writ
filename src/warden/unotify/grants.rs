@@ -105,6 +105,15 @@ impl Grants {
         }
     }
 
+    /// Whether live grants arrive through the snapshot file — the only
+    /// source whose publication lags the producer asynchronously, so a
+    /// connect can race a just-minted grant still in flight to disk.
+    /// In-process grants are synchronous with the DNS answer and never
+    /// need the supervisor's publication wait.
+    pub(super) fn snapshot_backed(&self) -> bool {
+        matches!(self.source, GrantSource::SnapshotFile(_))
+    }
+
     /// Refresh the snapshot cache when the source is a file — the
     /// path is cloned out first so the immutable borrow of `source`
     /// ends before `refresh_entries` takes `&mut self`.
@@ -461,6 +470,25 @@ mod tests {
             0o600,
         );
         assert!(load_snapshot(&p).is_empty());
+    }
+
+    #[test]
+    fn snapshot_landing_after_an_empty_view_is_picked_up() {
+        // The reload mechanism the supervisor's publication wait
+        // depends on: the first view sees the paused producer's absent
+        // file as an empty grant set, and a later view must observe
+        // the snapshot once publication lands.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("g.json");
+        let mut grants = Grants::new(GrantSource::SnapshotFile(p.clone()));
+        let addr: IpAddr = "192.0.2.1".parse().unwrap();
+        let (names, covered) = grants.view(&addr, crate::policy::EgressProto::Tcp, 443);
+        assert!(names.is_empty());
+        assert!(!covered);
+        write_mode(&p, SNAPSHOT, 0o600);
+        let (names, covered) = grants.view(&addr, crate::policy::EgressProto::Tcp, 443);
+        assert_eq!(names, vec!["a.example".to_string()]);
+        assert!(covered);
     }
 
     #[test]
