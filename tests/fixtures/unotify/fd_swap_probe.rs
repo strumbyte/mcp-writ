@@ -131,7 +131,10 @@ fn main() {
             }
             std::process::exit(0);
         }
-        unsafe { dup2(sub, tcp) };
+        if unsafe { dup2(sub, tcp) } != tcp {
+            eprintln!("dup2 substitution failed: errno={}", errno());
+            std::process::exit(1);
+        }
         println!("swapped");
         let _ = std::io::stdout().flush();
         // Poll both objects for the autobind the emulated connect

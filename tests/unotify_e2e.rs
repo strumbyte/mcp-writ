@@ -229,6 +229,10 @@ fn unotify_run_within(
 }
 
 fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Run {
+    wait_with_timeout(cmd.spawn().expect("spawn mcp-writ"), timeout)
+}
+
+fn wait_with_timeout(mut child: std::process::Child, timeout: Duration) -> Run {
     fn drain(mut pipe: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<String> {
         std::thread::spawn(move || {
             let mut s = String::new();
@@ -236,7 +240,6 @@ fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Run {
             s
         })
     }
-    let mut child = cmd.spawn().expect("spawn mcp-writ");
     // Drain stdout/stderr on threads — a full pipe would block the
     // child's next write, wedge it alive, and trip a false timeout.
     let stdout_thr = drain(child.stdout.take().unwrap());
@@ -630,7 +633,7 @@ fn fd_substitution_after_pin_cannot_redirect_emulated_connect() {
     if let Err(e) = &probe
         && e.kind() != std::io::ErrorKind::TimedOut
     {
-        eprintln!("skipping: no route towards TEST-NET space ({e})");
+        common::skip_e2e_test(&format!("no route towards TEST-NET space: {e}"));
         return;
     }
     let dir = workdir("fd-substitution");
@@ -681,6 +684,7 @@ fn fd_substitution_after_pin_cannot_redirect_emulated_connect() {
                         let interesting = line
                             .contains("connect deferred awaiting snapshot publication")
                             || line.contains("swapped")
+                            || line.contains("dup2 substitution failed")
                             || line.contains("tcp-copy=");
                         if interesting {
                             let line = line.trim_end().to_string();
@@ -707,6 +711,7 @@ fn fd_substitution_after_pin_cannot_redirect_emulated_connect() {
     let mut saw_ack = false;
     let mut saw_swap = false;
     let mut published = false;
+    let mut swap_error = String::new();
     let mut witness = String::new();
     while wait_started.elapsed() < Duration::from_secs(20) {
         match lines_rx.recv_timeout(Duration::from_millis(500)) {
@@ -721,6 +726,7 @@ fn fd_substitution_after_pin_cannot_redirect_emulated_connect() {
                     write_allowlist(&dir, &[("swap.example", "203.0.113.9")]);
                 }
             }
+            Ok(line) if line.contains("dup2 substitution failed") => swap_error = line,
             Ok(line) if line.contains("tcp-copy=") => {
                 witness = line;
                 break;
@@ -751,7 +757,10 @@ fn fd_substitution_after_pin_cannot_redirect_emulated_connect() {
     let _ = stdout_thr.join();
     let _ = stderr_thr.join();
     assert!(saw_ack, "the connect must ride the publication deferral");
-    assert!(saw_swap, "the fixture must report the fd substitution");
+    assert!(
+        saw_swap,
+        "the fixture must report the fd substitution; fixture error: {swap_error:?}"
+    );
     assert!(
         published,
         "the grant must publish only after the substitution"
@@ -787,6 +796,125 @@ fn fd_substitution_after_pin_cannot_redirect_emulated_connect() {
             && l.contains("dest=203.0.113.9")
             && l.contains("basis=allowlist-grant")),
         "audit must record a proto=tcp allow for the pinned object; got {allowed:?}"
+    );
+}
+
+/// Run the abstract-socket probe against a live listener outside the
+/// sandbox, with `network` replacing the fixture policy's `deny host="*"`.
+/// Returns the run, the supervisor's pid and the listener; a connect that
+/// got through waits in its backlog.
+fn run_abstract_probe(label: &str, network: &str) -> (Run, u32, std::os::unix::net::UnixListener) {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixListener};
+
+    let dir = workdir(label);
+    let policy = write_policy(&dir);
+    let body = std::fs::read_to_string(&policy)
+        .unwrap()
+        .replace("policy version=1", "policy version=2")
+        .replace("deny host=\"*\"", network);
+    std::fs::write(&policy, body).unwrap();
+
+    let name = format!("mcp-writ-unotify-{label}-{}", std::process::id());
+    let addr = SocketAddr::from_abstract_name(&name).unwrap();
+    let listener = UnixListener::bind_addr(&addr).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_mcp-writ"));
+    cmd.args(["unotify-run", "--policy"])
+        .arg(&policy)
+        .args(["--server", "probe", "--"])
+        .arg(fixture_named("unix_abstract_probe"))
+        .arg(&name)
+        .current_dir(&dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    approve_fixture_policy(&mut cmd, &policy, Some("probe"));
+    let child = cmd.spawn().expect("spawn mcp-writ");
+    let supervisor_pid = child.id();
+    let run = wait_with_timeout(child, TEST_TIMEOUT);
+    (run, supervisor_pid, listener)
+}
+
+/// Landlock scopes the workload's abstract AF_UNIX connects to its own
+/// sandbox, but the supervisor that emulates them is not scoped: it must
+/// refuse them itself wherever the sandbox keeps the scope.
+#[test]
+fn abstract_unix_connect_cannot_leave_the_sandbox_scope() {
+    if !supported() {
+        return;
+    }
+    for (label, network) in [
+        ("abstract-open", "allow host=\"*\""),
+        // Without a deny-all posture `unix="*"` does not waive the scope.
+        (
+            "abstract-open-unix",
+            "allow host=\"*\"\n        allow unix=\"*\"",
+        ),
+    ] {
+        let (run, _, listener) = run_abstract_probe(label, network);
+        assert!(
+            run.stdout.contains("connect-error errno=13"),
+            "{label}: stdout: {} stderr: {}",
+            run.stdout,
+            run.stderr
+        );
+        assert!(
+            run.stderr.contains("unix-abstract-connect"),
+            "{label}: the refusal must be audited; stderr: {}",
+            run.stderr
+        );
+        let err = listener.accept().expect_err("no connect may arrive");
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock, "{label}");
+    }
+}
+
+/// An abstract AF_UNIX connect is emulated, and the kernel records the
+/// credentials of the task that runs `connect(2)`: the peer sees the
+/// supervisor, not the workload. `LIMITATIONS` documents exactly this.
+#[test]
+fn abstract_unix_peer_credentials_name_the_supervisor() {
+    use std::os::fd::AsRawFd;
+
+    if !supported() {
+        return;
+    }
+    // The one policy shape under which the sandbox waives the scope.
+    let (run, supervisor_pid, listener) = run_abstract_probe(
+        "abstract-peercred",
+        "deny host=\"*\"\n        allow unix=\"*\"",
+    );
+    assert_eq!(run.code, 0, "stdout: {} stderr: {}", run.stdout, run.stderr);
+    let workload_pid: u32 = run
+        .stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("pid="))
+        .and_then(|p| p.parse().ok())
+        .expect("the fixture prints its pid");
+
+    let (peer, _) = listener.accept().expect("the connect reached the listener");
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // Safety: `cred`/`len` are live out-parameters sized for SO_PEERCRED.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let rc = unsafe {
+        libc::getsockopt(
+            peer.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast(),
+            &mut len,
+        )
+    };
+    assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+    assert_ne!(supervisor_pid, workload_pid);
+    assert_eq!(
+        cred.pid as u32, supervisor_pid,
+        "SO_PEERCRED names the supervisor (workload pid {workload_pid})"
     );
 }
 

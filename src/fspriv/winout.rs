@@ -69,6 +69,11 @@ fn write_file_atomic_windows_impl(
     after_rename: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     let absolute = absolute_output_path(path)?;
+    // Decided once, for this output only. An exemption is keyed by the
+    // spelling it was registered under, so a relative registration matches
+    // the caller's `path` and an absolute one may match only `absolute`.
+    let replaceable = super::pinned::replaceable_permitted_for(path)
+        || super::pinned::replaceable_permitted_for(&absolute);
     let leaf = output_leaf(&absolute)?;
     let parent = absolute.parent().map(Path::to_path_buf).ok_or_else(|| {
         io::Error::new(
@@ -82,7 +87,7 @@ fn write_file_atomic_windows_impl(
     // replace rights from lower-trust principals before an output is worth
     // publishing there. The operations below nevertheless bind the parent
     // handle so even a successful post-check swap cannot redirect effects.
-    if !super::pinned::replaceable_permitted_for(&absolute) {
+    if !replaceable {
         super::winsec::require_no_reparse_ancestors(&absolute)?;
         super::pinned::require_parent_write_restricted(&absolute)?;
     }
@@ -98,7 +103,9 @@ fn write_file_atomic_windows_impl(
             ),
         ));
     }
-    validate_pinned_parent(&absolute, &parent, &parent_handle)?;
+    if !replaceable {
+        validate_pinned_parent(&absolute, &parent, &parent_handle)?;
+    }
 
     after_parent_open()?;
 
@@ -110,14 +117,14 @@ fn write_file_atomic_windows_impl(
     // for a share that rejects supplied security descriptors.
     let creation_security = match super::tempdir::OwnerOnlySecurityDescriptor::new() {
         Ok(security) => Some(security),
-        Err(_) if super::pinned::replaceable_permitted_for(&absolute) => None,
+        Err(_) if replaceable => None,
         Err(e) => return Err(e),
     };
     let mut output =
         match CreatedOutput::create(&parent_handle, &tmp_leaf, creation_security.as_ref()) {
             Ok(output) => output,
             Err(e)
-                if super::pinned::replaceable_permitted_for(&absolute)
+                if replaceable
                     && creation_security.is_some()
                     && e.kind() != io::ErrorKind::AlreadyExists =>
             {
@@ -134,7 +141,7 @@ fn write_file_atomic_windows_impl(
         // runs untightened — the documented downgrade shared with the
         // path-based implementation.
         if let Err(e) = super::tempdir::restrict_handle_owner_only(&output.file)
-            && !super::pinned::replaceable_permitted_for(&absolute)
+            && !replaceable
         {
             return Err(e);
         }
@@ -398,10 +405,8 @@ fn open_output_parent(parent: &Path) -> io::Result<fs::File> {
 /// Validate the pinned parent object and the true ancestry it reports. The
 /// owner/DACL facts come off the open handle; the higher-ancestor DACL walk
 /// uses the handle's real path rather than trusting the spelling alone.
+/// Callers skip this for an output carrying the replaceable-path exemption.
 fn validate_pinned_parent(display_path: &Path, parent: &Path, dir: &fs::File) -> io::Result<()> {
-    if super::pinned::replaceable_permitted_for(display_path) {
-        return Ok(());
-    }
     if !super::winsec::handle_owner_is_trusted(dir, true)? {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,

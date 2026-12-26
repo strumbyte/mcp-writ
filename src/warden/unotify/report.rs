@@ -25,11 +25,21 @@ pub const LIMITATIONS: &[&str] = &[
      enforcement then stay glued to that captured object either way — \
      the race chooses one consistent verdict-and-enforcement pair, it \
      cannot split them",
-    "non-AF_INET/AF_INET6 families (AF_UNIX, AF_PACKET, ...) are \
-     continued only after the socket's immutable SO_DOMAIN confirms it \
-     is not INET — an INET/INET6 or unverifiable socket carrying a \
-     non-INET sockaddr is denied rather than continued (the child-owned \
-     buffer could be rewritten before the kernel re-reads it)",
+    "non-AF_INET/AF_INET6 families (AF_UNIX, AF_PACKET, ...) are not \
+     evaluated against IP rules and never continued: once the pinned \
+     socket's immutable SO_DOMAIN confirms it is not INET, the connect \
+     is emulated on that socket — an INET/INET6 or unverifiable socket \
+     carrying a non-INET sockaddr is denied",
+    "pathname AF_UNIX connects are refused — the path would resolve in \
+     the supervisor's mount namespace, not the child's — so \
+     `allow unix=` does not enable them under this supervisor",
+    "abstract AF_UNIX connects are refused unless a deny-all policy \
+     declares `allow unix=\"*\"` — the supervisor is outside the child's \
+     Landlock domain, so it applies the abstract-socket scope itself; \
+     this also refuses listeners inside the child's own sandbox",
+    "an emulated AF_UNIX connect carries the supervisor's identity: the \
+     peer's SO_PEERCRED reports the supervisor's pid, not the \
+     workload's, so a service must not identify the workload by it",
     "the socket's transport is read via getsockopt(SO_PROTOCOL) on the \
      pinned object — only IPPROTO_TCP/IPPROTO_UDP classify as tcp/udp \
      (an SCTP stream socket never matches proto=tcp); anything else, \

@@ -1628,7 +1628,15 @@ of the fd number cannot substitute another socket under the verdict
 (a sibling racing the fd table *before* the notification lands can
 influence which object the pin captures, but verdict and enforcement
 stay glued to that one object either way — the race cannot split them);
-non-`AF_INET`/`AF_INET6` families pass through unsupervised;
+non-`AF_INET`/`AF_INET6` families are not evaluated against IP rules —
+once the pinned socket's `SO_DOMAIN` confirms it is not INET, the connect
+is emulated on that socket (an INET or unverifiable socket carrying a
+non-INET sockaddr is denied); pathname `AF_UNIX` connects are refused, so
+`allow unix=` does not enable them here; abstract `AF_UNIX` connects are
+refused, even to a listener inside the sandbox, unless the policy combines
+`deny host="*"` with `allow unix="*"`; on an emulated (abstract)
+`AF_UNIX` connect the peer's `SO_PEERCRED` reports the supervisor's pid,
+not the workload's, so a service must not identify the workload by it;
 foreign-arch (compat) tasks are killed rather than supervised; the
 socket transport is probed via `getsockopt(SO_PROTOCOL)` on the pinned
 object — only `IPPROTO_TCP`/`IPPROTO_UDP` classify as tcp/udp, so an

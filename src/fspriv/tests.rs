@@ -1074,6 +1074,49 @@ fn write_file_atomic_rejects_broad_dacl_parent() {
     assert_eq!(fs::read(&path).unwrap(), b"report");
 }
 
+/// An exemption registered under a relative spelling must reach the writer
+/// even though it works on the absolute path, and must cover that one
+/// output only. A leaf-only name that does not exist yet is stored exactly
+/// as spelled, so only the caller's own spelling can match it.
+#[cfg(windows)]
+#[test]
+fn write_file_atomic_honors_a_relative_exemption_for_its_output_only() {
+    // Changes the process cwd and the exemption registry.
+    if crate::testutil::run_in_isolated_test_process(
+        "fspriv::tests::write_file_atomic_honors_a_relative_exemption_for_its_output_only",
+    ) {
+        return;
+    }
+    let Some(root) = crate::testutil::restricted_tempdir() else {
+        crate::testutil::skip_unless_required("no write-restricted root for exemption fixture");
+        return;
+    };
+    let shared = root.path().join("shared");
+    fs::create_dir(&shared).unwrap();
+    crate::testutil::set_dacl_from_sddl(&shared, "D:P(A;;FA;;;WD)");
+    let absolute = shared.join("absolute.json");
+    permit_replaceable_path(&absolute);
+
+    let original_cwd = std::env::current_dir().unwrap();
+    std::env::set_current_dir(&shared).unwrap();
+    permit_replaceable_path(Path::new("report.json"));
+    let exempted = write_file_atomic(Path::new("report.json"), b"first");
+    // The leaf now exists, so it canonicalizes; the one registration must
+    // still match.
+    let rewritten = write_file_atomic(Path::new("report.json"), b"report");
+    let sibling = write_file_atomic(Path::new("sibling.json"), b"report");
+    let by_absolute = write_file_atomic(Path::new("absolute.json"), b"report");
+    std::env::set_current_dir(original_cwd).unwrap();
+
+    exempted.expect("the registered relative output is exempt");
+    rewritten.expect("the exemption outlives the write that created the output");
+    assert_eq!(fs::read(shared.join("report.json")).unwrap(), b"report");
+    by_absolute.expect("an absolute registration still covers a relative spelling");
+    let err = sibling.expect_err("an unregistered sibling must still be refused");
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(!shared.join("sibling.json").exists());
+}
+
 /// Output creation must carry the owner+SYSTEM DACL atomically. The probe
 /// runs before the post-create tightening pass, so an inherited Everyone
 /// grant appearing there would prove a transient lower-trust open window.

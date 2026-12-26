@@ -469,7 +469,7 @@ fn restricted_env_does_not_inherit_sentinel_and_uses_private_tmp() {
 /// machine-wide ACL mutex can make a correct revocation take far longer
 /// than the few milliseconds it needs on an idle host, so this barrier is
 /// deliberately tied to cleanup completion rather than wall-clock polling.
-fn wait_for_isolated_cleanup_owners(context: &str) {
+pub(super) fn wait_for_isolated_cleanup_owners(context: &str) {
     let cleanup = crate::warden::cleanup_executor::handle().block_on(async {
         tokio::time::timeout(
             std::time::Duration::from_secs(120),

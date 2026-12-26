@@ -19,7 +19,7 @@ use super::filter::CONNECT_NR;
 use super::grants::{GrantSource, Grants};
 use super::inspect::{
     SockDomain, SockProto, SockTarget, inspect_sockaddr, socket_domain, socket_proto,
-    unix_sockaddr_is_pathname,
+    unix_sockaddr_is_abstract, unix_sockaddr_is_pathname,
 };
 use super::notif::{
     emulate_connect, notif_resp_continue, notif_resp_error, notif_resp_result, notify_id_valid,
@@ -51,6 +51,17 @@ pub struct SupervisorConfig {
     pub logger: AuditLogger,
     pub launch_id: uuid::Uuid,
     pub policy_context: Option<PolicyAuditContext>,
+    /// Whether the child's sandbox leaves abstract `AF_UNIX` connects
+    /// unscoped (see `abstract_unix_unscoped`).
+    pub abstract_unix_allowed: bool,
+}
+
+/// True when the native Landlock ruleset waives abstract-socket scoping
+/// for this policy: `allow unix="*"` under a deny-all posture. The
+/// supervisor is outside the child's Landlock domain, so it applies the
+/// same condition before connecting on the child's behalf.
+pub fn abstract_unix_unscoped(outbound: &crate::policy::OutboundPolicy) -> bool {
+    outbound.deny_all_others && outbound.unix_allows().iter().any(|u| u == "*")
 }
 
 /// Counters the report's capability block carries — what the
@@ -68,8 +79,8 @@ pub struct SupervisorStats {
     /// could not obtain the child's socket fd (`pidfd_getfd`
     /// `EPERM`, etc.) — fail closed.
     pub emulation_denied: u64,
-    /// Non-INET-family connects continued unsupervised (plus any
-    /// foreign-syscall notification, defensively).
+    /// Notifications for a syscall other than `connect`, continued
+    /// defensively. No `connect` is ever continued.
     pub continued: u64,
     /// `connect` denied → `EACCES` sent after the audit record.
     pub denied: u64,
@@ -81,7 +92,9 @@ pub struct SupervisorStats {
     pub noninet_skipped: u64,
     /// Non-INET-sockaddr connects refused because the fd's real domain
     /// was INET/INET6 or unverifiable — a `CONTINUE` would re-read a
-    /// child-mutable buffer that may already name a denied destination.
+    /// child-mutable buffer that may already name a denied destination —
+    /// or because emulating the `AF_UNIX` address would escape the
+    /// child's own sandbox (a pathname, or a scoped abstract name).
     pub noninet_denied: u64,
     /// Notifications answered with a deny because the destination
     /// could not be read or decoded (fail closed).
@@ -254,6 +267,7 @@ impl Supervisor {
                 logger: cfg.logger,
                 launch_id: cfg.launch_id,
                 policy_ctx: cfg.policy_context,
+                abstract_unix_allowed: cfg.abstract_unix_allowed,
                 stats: SupervisorStats::default(),
             };
             sup.run()
@@ -323,6 +337,8 @@ struct Loop {
     launch_id: uuid::Uuid,
     policy_ctx: Option<PolicyAuditContext>,
     stats: SupervisorStats,
+    /// See [`SupervisorConfig::abstract_unix_allowed`].
+    abstract_unix_allowed: bool,
 }
 
 impl Loop {
@@ -539,14 +555,27 @@ impl Loop {
                         // connect a filesystem location under the wrong
                         // namespace. No child-context helper exists and
                         // CONTINUE would reopen the fd-swap hole above,
-                        // so pathname unix connects are denied; abstract
-                        // and unnamed unix sockets stay emulated below.
-                        if unix_sockaddr_is_pathname(family, &raw) {
+                        // so pathname unix connects are denied.
+                        //
+                        // An abstract name resolves identically here, but
+                        // Landlock's abstract-socket scope binds only the
+                        // child: emulating would connect it outside its
+                        // domain. Refuse unless the policy waived the scope.
+                        let refusal = if unix_sockaddr_is_pathname(family, &raw) {
+                            Some("unix-pathname-connect")
+                        } else if !self.abstract_unix_allowed
+                            && unix_sockaddr_is_abstract(family, &raw)
+                        {
+                            Some("unix-abstract-connect")
+                        } else {
+                            None
+                        };
+                        if let Some(basis) = refusal {
                             self.stats.noninet_denied += 1;
                             self.deny(
                                 notif.id,
                                 pid,
-                                "unix-pathname-connect",
+                                basis,
                                 &format!("proto=? dest=? port=? family={family}"),
                                 None,
                             );

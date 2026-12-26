@@ -10,7 +10,8 @@
 //! the path while a retired worker is still in flight would let that worker's
 //! late rename overwrite the replacement's snapshot. `shutdown` deliberately
 //! does not wait for the in-flight write (a stuck fsync must not hang gate
-//! teardown), so the process-wide path registry below refuses the overlap
+//! teardown; `drain` is the separate, deadline-bounded wait for requested
+//! work), so the process-wide path registry below refuses the overlap
 //! instead: reusing a path is a programming error until the previous worker
 //! has actually exited — reported as a recoverable [`std::io::ErrorKind::ResourceBusy`]
 //! startup error, since the path frees the moment the retired worker exits.
@@ -22,6 +23,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
+
+use tokio::sync::watch;
 
 use super::allowlist::DynamicAllowList;
 
@@ -83,6 +86,8 @@ impl Drop for PathClaim {
 /// newest generation is queued for the single worker.
 pub(crate) struct ExportPublisher {
     shared: Arc<Shared>,
+    /// Newest generation durably exported; closes when the worker exits.
+    retired: watch::Receiver<Option<u64>>,
     _worker: JoinHandle<()>,
 }
 
@@ -144,9 +149,11 @@ impl ExportPublisher {
             }),
             condvar: Condvar::new(),
         });
-        let worker = spawn_worker(shared.clone(), sink, claim);
+        let (retired_tx, retired) = watch::channel(None);
+        let worker = spawn_worker(shared.clone(), sink, retired_tx, claim);
         Self {
             shared,
+            retired,
             _worker: worker,
         }
     }
@@ -171,6 +178,23 @@ impl ExportPublisher {
         }
     }
 
+    /// Wait until every generation requested so far is exported, for at
+    /// most `deadline`. Returns `false` when it is not: the sink is stuck
+    /// or keeps failing, or the worker is gone. Call before
+    /// [`Self::shutdown`], which abandons work that has not started.
+    pub(crate) async fn drain(&self, deadline: Duration) -> bool {
+        let requested = self
+            .shared
+            .state
+            .lock()
+            .expect("allowlist export state lock poisoned")
+            .requested_generation;
+        let mut retired = self.retired.clone();
+        tokio::time::timeout(deadline, retired.wait_for(|retired| *retired >= requested))
+            .await
+            .is_ok_and(|exported| exported.is_ok())
+    }
+
     /// Stop accepting work without waiting for an in-flight sink operation.
     pub(crate) fn shutdown(&self) {
         let mut state = self
@@ -192,17 +216,19 @@ impl Drop for ExportPublisher {
 fn spawn_worker(
     shared: Arc<Shared>,
     sink: impl FnMut(u64) -> (u64, std::io::Result<()>) + Send + 'static,
+    retired: watch::Sender<Option<u64>>,
     claim: Option<PathClaim>,
 ) -> JoinHandle<()> {
     std::thread::Builder::new()
         .name("dnsgate-export".to_string())
-        .spawn(move || run_worker(shared, sink, claim))
+        .spawn(move || run_worker(shared, sink, retired, claim))
         .expect("dnsgate allowlist export worker must spawn")
 }
 
 fn run_worker(
     shared: Arc<Shared>,
     mut sink: impl FnMut(u64) -> (u64, std::io::Result<()>),
+    retired: watch::Sender<Option<u64>>,
     // Held, never read: dropping it at worker exit is what releases the
     // export path — the exact moment no write can be in flight anymore.
     _claim: Option<PathClaim>,
@@ -226,6 +252,7 @@ fn run_worker(
         match result {
             Ok(()) => {
                 retired_generation = retired_generation.max(Some(generation));
+                retired.send_replace(retired_generation);
                 failed_target = None;
                 retry_backoff = EXPORT_RETRY_INITIAL;
             }
@@ -586,6 +613,59 @@ mod tests {
         );
         publisher.shutdown();
         assert_worker_stops(&publisher).await;
+    }
+
+    /// Work requested before a drain survives the shutdown that follows
+    /// it, including a generation still waiting out a failed attempt.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drain_exports_requested_work_before_shutdown() {
+        let exported = Arc::new(Mutex::new(Vec::new()));
+        let sink_exported = exported.clone();
+        let mut first_call = true;
+        let publisher = ExportPublisher::with_sink_for_test(move |target| {
+            if std::mem::take(&mut first_call) {
+                return (target, Err(std::io::Error::other("transient sink failure")));
+            }
+            sink_exported.lock().expect("export log").push(target);
+            (target, Ok(()))
+        });
+
+        assert!(
+            publisher.drain(TEST_TIMEOUT).await,
+            "nothing requested means nothing to wait for"
+        );
+        publisher.request(7);
+        assert!(publisher.drain(TEST_TIMEOUT).await);
+        publisher.shutdown();
+        assert_eq!(*exported.lock().expect("export log"), [7]);
+        assert_worker_stops(&publisher).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drain_gives_up_on_a_stuck_or_failing_sink() {
+        const DEADLINE: Duration = Duration::from_millis(200);
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let stuck = ExportPublisher::with_sink_for_test(move |target| {
+            let _ = release_rx.recv();
+            (target, Ok(()))
+        });
+        let failing = ExportPublisher::with_sink_for_test(|target| {
+            (
+                target,
+                Err(std::io::Error::other("persistent sink failure")),
+            )
+        });
+        for publisher in [&stuck, &failing] {
+            publisher.request(1);
+            let drained = tokio::time::timeout(TEST_TIMEOUT, publisher.drain(DEADLINE))
+                .await
+                .expect("the drain must respect its deadline");
+            assert!(!drained, "an unexported generation must be reported");
+            publisher.shutdown();
+        }
+        drop(release_tx);
+        assert_worker_stops(&stuck).await;
+        assert_worker_stops(&failing).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

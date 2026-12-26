@@ -105,6 +105,11 @@ const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// is already bounded by `UPSTREAM_TIMEOUT`, so this only covers a
 /// stalled task that must not hold shutdown open forever.
 const TASK_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bound on exporting already-requested allow-list generations at
+/// shutdown. Slightly above the export worker's 5 s retry cap, so a sink
+/// that has recovered gets one more attempt, while a stuck or persistently
+/// failing one cannot hold shutdown open.
+const EXPORT_DRAIN_TIMEOUT: Duration = Duration::from_secs(6);
 /// Default ceiling on live name→address grants.
 pub(crate) const DEFAULT_MAX_GRANTS: usize = 16_384;
 /// Largest TCP message frame accepted from a client (RFC 7766 framing
@@ -614,7 +619,16 @@ pub async fn serve(
         while udp_tasks.join_next().await.is_some() {}
     })
     .await;
+    // Completed queries only *requested* their export. The process may exit
+    // right after `serve` returns, which would kill the detached worker, so
+    // wait for the requested generations here.
     if let Some(exporter) = &core.allowlist_exporter {
+        if !exporter.drain(EXPORT_DRAIN_TIMEOUT).await {
+            tracing::error!(
+                "dns-gate stopped before its latest allow list export landed; \
+                 the snapshot may be stale"
+            );
+        }
         exporter.shutdown();
     }
     result
@@ -1576,6 +1590,73 @@ mod tests {
         if let Some(exporter) = &core.allowlist_exporter {
             exporter.shutdown();
         }
+        let _ = logger.shutdown().await;
+        upstream_task.abort();
+    }
+
+    /// `serve` returning means the process may exit, so the snapshot must
+    /// already hold the grant of a query answered just before the stop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn serve_exports_answered_grants_before_returning() {
+        let (upstream, upstream_task) = spawn_a_upstream().await;
+        let dir = tempfile::tempdir().expect("export fixture");
+        let export = dir.path().join("allowlist.json");
+        #[cfg(windows)]
+        crate::fspriv::permit_replaceable_path(&export);
+        // `serve` needs one port free on both transports. Spread the
+        // candidates: Windows hosts can reserve whole blocks of ports for
+        // one transport, and consecutive ephemeral picks all land in one.
+        let listen = (20_000u16..60_000)
+            .step_by(997)
+            .map(|port| SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+            .find(|addr| {
+                std::net::UdpSocket::bind(addr).is_ok() && std::net::TcpListener::bind(addr).is_ok()
+            })
+            .expect("a loopback port free on UDP and TCP");
+        let mut policy = crate::policy::default_policy();
+        policy.network.outbound.allowed = vec![TEST_NAME.to_string()];
+        let logger = AuditLogger::to_tracing();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let gate = tokio::spawn(serve(
+            GateConfig {
+                listen,
+                upstream,
+                allowlist_export: Some(export.clone()),
+                ..GateConfig::default()
+            },
+            policy,
+            Arc::new(DynamicAllowList::new(16)),
+            logger.clone(),
+            Uuid::new_v4(),
+            None,
+            async move {
+                let _ = stop_rx.await;
+            },
+        ));
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.expect("test client");
+        let query = query_packet(1, TEST_NAME);
+        let mut buf = vec![0u8; 2048];
+        let mut answered = false;
+        // The gate may not have bound yet: resend until it answers.
+        for _ in 0..50 {
+            let _ = client.send_to(&query, listen).await;
+            if let Ok(Ok(_)) = timeout(Duration::from_millis(200), client.recv_from(&mut buf)).await
+            {
+                answered = true;
+                break;
+            }
+        }
+        assert!(answered, "the gate must answer the query");
+        assert_eq!(response_rcode(&buf), 0);
+        stop_tx.send(()).expect("gate still running");
+        gate.await.expect("gate task").expect("graceful stop");
+
+        let snapshot = std::fs::read_to_string(&export).expect("exported snapshot");
+        assert!(
+            snapshot.contains(&TEST_ADDR.to_string()),
+            "the answered query's grant must be exported: {snapshot}"
+        );
         let _ = logger.shutdown().await;
         upstream_task.abort();
     }

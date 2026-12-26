@@ -12,7 +12,7 @@ use super::grants::{Grants, parse_snapshot, unix_secs_now};
 use super::handoff::{UnotifyParent, install_listener, send_listener};
 use super::inspect::{
     SockProto, SockTarget, inspect_sockaddr, parse_sockaddr, socket_proto,
-    unix_sockaddr_is_pathname,
+    unix_sockaddr_is_abstract, unix_sockaddr_is_pathname,
 };
 use super::notif::{
     emulate_connect, notif_resp_continue, notif_resp_error, notif_resp_result, notify_recv,
@@ -352,8 +352,11 @@ fn unix_pathname_sockaddr_is_flagged() {
     assert!(unix_sockaddr_is_pathname(libc::AF_UNIX as u16, &su));
 
     // Abstract (`\0`-prefixed) and unnamed (`addrlen == 2`) unix
-    // addresses resolve in the socket's netns — emulation-safe.
+    // addresses resolve in the socket's netns, not a mount namespace.
+    assert!(!unix_sockaddr_is_abstract(libc::AF_UNIX as u16, &su));
     su[2] = 0;
+    assert!(unix_sockaddr_is_abstract(libc::AF_UNIX as u16, &su));
+    assert!(!unix_sockaddr_is_abstract(libc::AF_UNIX as u16, &su[..2]));
     assert!(!unix_sockaddr_is_pathname(libc::AF_UNIX as u16, &su));
     assert!(!unix_sockaddr_is_pathname(libc::AF_UNIX as u16, &su[..2]));
 
@@ -493,6 +496,24 @@ fn socket_proto_classifies_transport_not_socket_type() {
     unsafe { libc::close(sctp) };
 }
 
+/// Whether this host lets a process pin its own descriptor, i.e. run
+/// `pidfd_open` and `pidfd_getfd`. `ENOSYS` (kernel too old) and `EPERM`
+/// (a container seccomp profile) are missing prerequisites; any other
+/// error is a defect in the pin itself and fails the test.
+fn can_pin_own_fd() -> bool {
+    let probe = File::open("/dev/null").expect("open pin probe");
+    match pin_child_fd(std::process::id(), probe.as_raw_fd() as u64) {
+        Ok(_) => true,
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => {
+            crate::testutil::skip_unless_required(&format!(
+                "pidfd_open/pidfd_getfd unavailable: {e}"
+            ));
+            false
+        }
+        Err(e) => panic!("pinning an own descriptor failed: {e}"),
+    }
+}
+
 /// The pin, not the fd number, is what emulation connects: after
 /// `pin_child_fd` secures the object, reusing the child's fd table
 /// entry for an incompatible socket (the sibling `dup2` substitution
@@ -503,6 +524,9 @@ fn socket_proto_classifies_transport_not_socket_type() {
 /// TCP listener.
 #[test]
 fn pinned_socket_survives_fd_number_reuse() {
+    if !can_pin_own_fd() {
+        return;
+    }
     let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage

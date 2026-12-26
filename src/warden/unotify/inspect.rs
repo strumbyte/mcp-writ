@@ -170,9 +170,17 @@ pub(super) fn socket_domain(sock: RawFd) -> SockDomain {
 /// the connect on a dup'd fd would bind the supervisor's view of that
 /// path, not the child's. Abstract (`sun_path[0] == 0`) and unnamed
 /// unix addresses resolve in the socket's own network namespace —
-/// carried by the dup'd object — and stay emulation-safe.
+/// carried by the dup'd object — so emulation names the same address;
+/// see [`unix_sockaddr_is_abstract`] for who may connect to it.
 pub(super) fn unix_sockaddr_is_pathname(family: u16, raw: &[u8]) -> bool {
     family as i32 == libc::AF_UNIX && raw.get(2).is_some_and(|b| *b != 0)
+}
+
+/// True when `raw` pins an abstract `AF_UNIX` sockaddr. The child's
+/// Landlock domain scopes connects to these, but an emulated connect runs
+/// in the unscoped supervisor, so the supervisor must refuse it itself.
+pub(super) fn unix_sockaddr_is_abstract(family: u16, raw: &[u8]) -> bool {
+    family as i32 == libc::AF_UNIX && raw.get(2) == Some(&0)
 }
 
 /// The socket's transport protocol, read on the pinned object.
