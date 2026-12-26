@@ -859,7 +859,7 @@ mcp-writ dns-gate --policy <path> --upstream <ip>[:port] [OPTIONS]
 | `--listen <ip>[:port]` | | `127.0.0.1:1053` | UDP と TCP（RFC 7766 フレーミング）の両方の listen アドレス |
 | `--server <name>` | | *（単一の宣言サーバー）* | 複数サーバーのポリシーからバインドするサーバー識別 |
 | `--refuse-rcode <rcode>` | | `refused` | ポリシーで拒否された名前へ返す RCODE: `nxdomain` または `refused` |
-| `--allowlist-export <path>` | | *（なし）* | 動的 IP 許可リストのスナップショットを登録バッチごとに書き出す — 別プロセスの IP 層 consumer（netns プロキシ、supervisor）が読むファイル契約 |
+| `--allowlist-export <path>` | | *（なし）* | 動的 IP 許可リストのスナップショットを登録バッチごとに書き出す — 別プロセスの IP 層 consumer（netns プロキシ、supervisor）が読むファイル契約。起動時の publication は同期かつ fail-closed（前任のスナップショットを上書きできない gate は起動を拒否）。バッチ駆動の書き出しは coalesce するワーカーが担当し、失敗した generation は捨てずに bounded backoff で再送する |
 | `--audit-log <path>` | | *（tracing シンク）* | 監査 JSONL の出力先。`logging.fail_closed` が true（ポリシー既定）の場合は**必須** — `run` と同じ契約 |
 | `--audit-sync` | | off | 全監査レコードを flush + fsync（`--audit-log` が必要） |
 | `--verbose` | `-v` | off | ログ詳細度を上げる |
@@ -882,7 +882,7 @@ mcp-writ dns-gate --policy <path> --upstream <ip>[:port] [OPTIONS]
 
 ### 4.10 `unotify-run` — seccomp user notification IP 層 PoC
 
-`unotify-run` は **Linux 専用・opt-in の概念実証**（改善計画 PR-07）である。`-- <command>` を通常のサンドボックスパイプライン（`no_new_privs` → Landlock → seccomp）に加え、`connect(2)` をインターセプトする seccomp user notification フィルタの下で起動する。プロセス内 supervisor が子プロセスから接続先 `sockaddr` を読み出し、ポリシーの IP 層規則 — `allow`/`deny cidr=`、`host=` の IP リテラル、`dns-gate` の `--allowlist-export` スナップショットが供給する live grant — を評価し、許可は `sandbox.network_allowed`（`layer=ip`）を emit してから**エミュレート** — `pidfd` で複製した子のソケット fd に対し pin 済み sockaddr で `connect(2)` を実行し、子の syscall を再開せずその結果を返す（検査後に子がバッファを書き換えてもカーネルへ届かない）— 拒否は `sandbox.network_denied`（`layer=ip`）を emit してから `EACCES` を返す。
+`unotify-run` は **Linux 専用・opt-in の概念実証**（改善計画 PR-07）である。`-- <command>` を通常のサンドボックスパイプライン（`no_new_privs` → Landlock → seccomp）に加え、`connect(2)` をインターセプトする seccomp user notification フィルタの下で起動する。プロセス内 supervisor が子プロセスから接続先 `sockaddr` を読み出し、ポリシーの IP 層規則 — `allow`/`deny cidr=`、`host=` の IP リテラル、`dns-gate` の `--allowlist-export` スナップショットが供給する live grant — を評価し、許可は `sandbox.network_allowed`（`layer=ip`）を emit してから**エミュレート** — 通知時点でソケットオブジェクト自体を pin（`pidfd_getfd`）し、その同一オブジェクトに対し pin 済み sockaddr で `connect(2)` を実行し、子の syscall を再開せずその結果を返す（検査後に子がバッファを書き換えても、兄弟スレッドが fd 番号を close/dup2 で差し替えてもカーネルへ届かず、verdict の下でソケットをすり替えられない）— 拒否は `sandbox.network_denied`（`layer=ip`）を emit してから `EACCES` を返す。
 
 **使用法:**
 
@@ -917,7 +917,7 @@ mcp-writ unotify-run [--policy <path>] [--server <name>] \
 - port 修飾付きの `allow` 規則は起動時に拒否する — IP 層は port を表現できず、黙って全ポートへ広げることはしない。
 - 終了コードは子のものを引き継ぐ。シグナルは監視対象のプロセスグループへ転送（SIGHUP → 129、SIGINT → 130、SIGQUIT → 131、SIGTERM → 143）。ケーパビリティ・ポリシー表現不能の拒否は 2。
 
-**固定の限界（`--report.limitations` にも出力）:** `connect(2)` のみ — `sendto`/`sendmsg` のデータグラム egress（`connect` を経由しない `MSG_FASTOPEN` による TCP 確立を含む）、io_uring の `IORING_OP_CONNECT`、非ソケット経路は範囲外。許可された INET connect はエミュレートされる — supervisor が `pidfd` で複製したソケット fd に対し、検査済みの pin 済み sockaddr で `connect(2)` を代行し、子の syscall を再開せず結果を返すため、検査後に子がバッファを書き換えてもカーネルには届かない。`AF_INET`/`AF_INET6` 以外のファミリは無監視で素通し。foreign-arch（compat）タスクは監視せず kill する。ソケットプロトコルは `pidfd_getfd`+`SO_TYPE` で取得し、失敗時は `unknown` と報告する。supervisor の死亡は上記の通り fail-closed。
+**固定の限界（`--report.limitations` にも出力）:** `connect(2)` のみ — `sendto`/`sendmsg` のデータグラム egress（`connect` を経由しない `MSG_FASTOPEN` による TCP 確立を含む）、io_uring の `IORING_OP_CONNECT`、非ソケット経路は範囲外。許可された INET connect はエミュレートされる — 通知時点で pin されたソケットオブジェクトに対し、検査済みの pin 済み sockaddr で `connect(2)` を代行し、子の syscall を再開せず結果を返すため、検査後に子がバッファを書き換えてもカーネルには届かず、兄弟スレッドによる fd 番号の close/dup2 でも verdict の下でソケットをすり替えられない（通知が届く*前*に fd テーブルを書き換える競走は pin が掴むオブジェクトの選択に影響し得るが、verdict と enforcement はいずれにせよその同一オブジェクトに固定される — 競走が両者を分断することはない）。`AF_INET`/`AF_INET6` 以外のファミリは無監視で素通し。foreign-arch（compat）タスクは監視せず kill する。ソケットの transport は pin 済みオブジェクトへの `getsockopt(SO_PROTOCOL)` で取得し、`IPPROTO_TCP`/`IPPROTO_UDP` のみが tcp/udp に分類される（SCTP の stream ソケットは `proto=tcp` に一致しない）。その他または読み取り失敗は `proto=any` 規則にのみ一致し `other`/`unknown` と報告する。非リーダースレッドからの connect は `pidfd_open` の `PIDFD_THREAD`（Linux ≥ 6.9）を必要とし、古いカーネルではエミュレートせず `EACCES` で応答する。supervisor の死亡は上記の通り fail-closed。
 
 `unotify-run` は通常の `run` 経路を変更しない — `plan` は引き続き Linux の IP 層を Auditor 限定として報告し、supervisor 機構はこのコマンドの `--report` 出力にのみ現れる。
 

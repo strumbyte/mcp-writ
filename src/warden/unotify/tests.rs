@@ -10,10 +10,13 @@ use super::filter::{
 };
 use super::grants::{Grants, parse_snapshot, unix_secs_now};
 use super::handoff::{UnotifyParent, install_listener, send_listener};
-use super::inspect::{SockTarget, inspect_sockaddr, parse_sockaddr, unix_sockaddr_is_pathname};
+use super::inspect::{
+    SockProto, SockTarget, inspect_sockaddr, parse_sockaddr, socket_proto,
+    unix_sockaddr_is_pathname,
+};
 use super::notif::{
     emulate_connect, notif_resp_continue, notif_resp_error, notif_resp_result, notify_recv,
-    notify_send,
+    notify_send, pin_child_fd,
 };
 use super::*;
 
@@ -463,6 +466,76 @@ fn bpf_program_shape_multi_watched() {
     assert_eq!(prog[6].k, 43);
     assert_eq!(prog[6].jt, 0);
     assert_eq!(prog[6].jf, 1);
+}
+
+/// Transport classification is protocol-based, not type-based: a UDP
+/// socket must read udp, a TCP socket tcp, and — the misclassification
+/// regression — an SCTP socket, despite being stream-shaped exactly
+/// like TCP, must never classify as tcp. Skips the SCTP leg where the
+/// kernel lacks the protocol module.
+#[test]
+fn socket_proto_classifies_transport_not_socket_type() {
+    let tcp = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    assert!(matches!(socket_proto(tcp.as_raw_fd()), SockProto::Tcp));
+    let udp = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    assert!(matches!(socket_proto(udp.as_raw_fd()), SockProto::Udp));
+
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let sctp = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, libc::IPPROTO_SCTP) };
+    if sctp < 0 {
+        return;
+    }
+    assert!(
+        matches!(socket_proto(sctp), SockProto::Other),
+        "an SCTP stream socket must not classify as tcp"
+    );
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe { libc::close(sctp) };
+}
+
+/// The pin, not the fd number, is what emulation connects: after
+/// `pin_child_fd` secures the object, reusing the child's fd table
+/// entry for an incompatible socket (the sibling `dup2` substitution
+/// the verdict must survive) must not redirect the emulated connect.
+/// Here the pinned object is TCP and the fd number is recycled onto a
+/// UDP socket — a connect that followed the number would fail or
+/// connect the wrong transport; following the pin reaches the loopback
+/// TCP listener.
+#[test]
+fn pinned_socket_survives_fd_number_reuse() {
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let tcp = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+    assert!(tcp >= 0, "tcp socket");
+    let pin = pin_child_fd(std::process::id(), tcp as u64).expect("pin own socket");
+    // Recycle the fd number onto a UDP socket — after this `dup2` the
+    // table entry names a datagram object while the pin keeps the
+    // original stream socket.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let udp = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+    assert!(udp >= 0, "udp socket");
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    assert_eq!(unsafe { libc::dup2(udp, tcp) }, tcp, "dup2 substitution");
+
+    let mut sa = [0u8; 16];
+    sa[0..2].copy_from_slice(&(libc::AF_INET as u16).to_ne_bytes());
+    sa[2..4].copy_from_slice(&port.to_be_bytes());
+    sa[4..8].copy_from_slice(&[127, 0, 0, 1]);
+    let errno = emulate_connect(pin, &sa).expect("emulate on pinned object");
+    assert_eq!(
+        errno, 0,
+        "the pinned TCP object must connect even though the fd number now names a UDP socket"
+    );
+    listener
+        .accept()
+        .expect("the loopback listener sees the pinned object's connect");
+
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        libc::close(tcp);
+        libc::close(udp);
+    }
 }
 
 /// Real kernel round-trip: install the connect filter in a forked
@@ -960,9 +1033,16 @@ fn emulated_connect_attempt() -> bool {
     // supervisor's own mapping — the rewrite a CONTINUE answer would
     // consume (127.0.0.1:1, guaranteed refused).
     write_sa(1);
-    // Emulate: dup the child's socket, connect on the pinned bytes. A
-    // dead child fails the pidfd dup — the same death race.
-    let errno = match emulate_connect(notif.pid, notif.data.args[0], &raw) {
+    // Emulate: pin the child's socket object, connect on the pinned
+    // bytes. A dead child fails the pidfd pin — the same death race.
+    let pin = match pin_child_fd(notif.pid, notif.data.args[0]) {
+        Ok(p) => p,
+        Err(_) => {
+            reap(pid);
+            return false;
+        }
+    };
+    let errno = match emulate_connect(pin, &raw) {
         Ok(e) => e,
         Err(_) => {
             reap(pid);
@@ -1108,7 +1188,8 @@ fn emulated_connect_propagates_errno() {
         SockTarget::Inet { raw, .. } => raw,
         other => panic!("sockaddr decode failed: {other:?}"),
     };
-    let errno = emulate_connect(notif.pid, notif.data.args[0], &raw).expect("emulate dup");
+    let pin = pin_child_fd(notif.pid, notif.data.args[0]).expect("pin child socket");
+    let errno = emulate_connect(pin, &raw).expect("emulate on pinned socket");
     assert_eq!(errno, libc::ECONNREFUSED);
     notify_send(listener.as_raw_fd(), &notif_resp_error(notif.id, errno)).expect("errno send");
     let mut byte = [0u8; 1];

@@ -37,25 +37,28 @@
 //!    family is *not* an IP destination — it is continued unsupervised
 //!    and counted, see
 //!    [`LIMITATIONS`](crate::warden::unotify::LIMITATIONS)),
-//! 4. detects the socket's `SOCK_STREAM`/`SOCK_DGRAM` type through
-//!    `pidfd_open` + `pidfd_getfd` + `getsockopt(SO_TYPE)` for the
-//!    audit `proto` field (`"unknown"` when the fd cannot be resolved),
+//! 4. detects the socket's transport through `getsockopt(SO_PROTOCOL)`
+//!    on the pinned object for the verdict's proto input and the audit
+//!    `proto` field (`"unknown"` when the fd cannot be pinned or read),
 //! 5. evaluates the destination against the policy's IP-layer rules
 //!    ([`IpLayerEvaluator`](crate::warden::unotify::IpLayerEvaluator))
 //!    and the TTL-scoped dynamic grants
 //!    ([`GrantSource`](crate::warden::unotify::GrantSource)),
 //! 6. *emulates* an allowed connect rather than continuing it: the
-//!    supervisor dups the child's socket fd via `pidfd_getfd`, runs
-//!    `connect(2)` on that dup with the pinned sockaddr bytes it
-//!    evaluated, and answers with the emulated result (`val`/`error`,
-//!    no `CONTINUE` flag) after emitting a buffered
-//!    `sandbox.network_allowed` — so the kernel never re-reads the
-//!    child's `sockaddr` pointer and a post-inspection rewrite cannot
-//!    reach it. A denied connect gets an `EACCES` error after
-//!    committing `sandbox.network_denied` through the launch's
-//!    fail-closed audit path. `CONTINUE` (kernel ≥ 5.5) is still used
-//!    only where no destination could exist — non-INET families and
-//!    foreign-syscall notifications.
+//!    socket object itself is pinned via `pidfd_open` + `pidfd_getfd`
+//!    at notification time (before the verdict — step 0, ahead of the
+//!    memory read), the worker runs `connect(2)` on that same object
+//!    with the pinned sockaddr bytes it evaluated, and answers with
+//!    the emulated result (`val`/`error`, no `CONTINUE` flag) after
+//!    emitting a buffered `sandbox.network_allowed` — so the kernel
+//!    never re-reads the child's `sockaddr` pointer, and a sibling
+//!    rewriting the fd table entry (`close`/`dup2`) after the pin
+//!    cannot substitute another socket under an already-made verdict,
+//!    even across a publication deferral. A denied connect gets an
+//!    `EACCES` error after committing `sandbox.network_denied` through
+//!    the launch's fail-closed audit path. `CONTINUE` (kernel ≥ 5.5)
+//!    is still used only where no destination could exist — non-INET
+//!    families and foreign-syscall notifications.
 //!
 //! Fail-closed contract:
 //!

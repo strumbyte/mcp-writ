@@ -3,7 +3,7 @@
 //! constructors.
 
 use std::io;
-use std::os::unix::io::RawFd;
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 /// Block until a task under the filter performs a watched syscall.
 pub(super) fn notify_recv(listener: RawFd) -> io::Result<libc::seccomp_notif> {
@@ -103,25 +103,60 @@ pub(super) fn notif_resp_result(id: u64, val: i64) -> libc::seccomp_notif_resp {
     }
 }
 
-/// Duplicate fd `fd` of task `pid` into this process —
-/// `pidfd_open` + `pidfd_getfd`. The dup names the same open file
-/// description, so `connect(2)` on it performs the connect the
-/// supervised task asked for, on the same socket, with the
-/// supervisor's own (pinned) sockaddr — the seccomp-user-notif
-/// "emulation" pattern that makes a sockaddr TOCTOU impossible.
-///
-/// Errors propagate to the caller's classification: `ESRCH` means the
-/// task died, `EBADF` a sibling raced the fd closed (the native
-/// connect would have failed the same way), `EPERM` a ptrace-scope or
-/// credential boundary — refused by fail-closed policy.
-pub(super) fn dup_child_fd(pid: u32, fd: u64) -> io::Result<RawFd> {
-    // Safety: syscall args are scalars; both fds are closed/owned on
-    // every path.
+/// `pidfd_open` flag naming one specific thread rather than requiring
+/// the thread-group leader. The uapi header defines it as `O_EXCL`
+/// (Linux ≥ 6.9); the libc crate does not carry the alias yet.
+/// `seccomp_notif.pid` is the *triggering thread's* id, so without this
+/// flag a non-leader thread's connect cannot be opened at all — older
+/// kernels fall back to flag 0, which still resolves group leaders.
+const PIDFD_THREAD: libc::c_long = libc::O_EXCL as libc::c_long;
+
+/// `pidfd_open` for the thread `pid`, preferring `PIDFD_THREAD`. A
+/// kernel predating 6.9 rejects the unknown flag with `EINVAL`; the
+/// fallback keeps leader-thread supervision working there, while a
+/// non-leader thread on such a kernel surfaces as `ESRCH` and fails
+/// closed (answered `EACCES` — never left hanging).
+fn pidfd_open_thread(pid: u32) -> io::Result<RawFd> {
+    // Safety: syscall args are scalars.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, PIDFD_THREAD) };
+    if pidfd >= 0 {
+        return Ok(pidfd as RawFd);
+    }
+    let e = io::Error::last_os_error();
+    if e.raw_os_error() != Some(libc::EINVAL) {
+        return Err(e);
+    }
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
     if pidfd < 0 {
         return Err(io::Error::last_os_error());
     }
+    Ok(pidfd as RawFd)
+}
+
+/// Duplicate fd `fd` of task `pid` into this process —
+/// `pidfd_open` + `pidfd_getfd` — as an owned descriptor that pins the
+/// open file description itself. The supervisor pins the socket at
+/// notification time and every later inspection and emulation step
+/// uses this object: a sibling `close`/`dup2` afterwards only rewrites
+/// the child's fd *table entry*, never the pinned object, so the
+/// verdict and the emulated connect cannot be split onto different
+/// sockets. The dup names the same open file description, so
+/// `connect(2)` on it performs the connect the supervised task asked
+/// for, on the same socket, with the supervisor's own (pinned)
+/// sockaddr — the seccomp-user-notif "emulation" pattern that makes a
+/// sockaddr TOCTOU impossible.
+///
+/// Errors propagate to the caller's classification: `ESRCH` means the
+/// task died or is a non-leader thread on a pre-6.9 kernel, `EBADF` a
+/// sibling raced the fd closed (the native connect would have failed
+/// the same way), `EPERM` a ptrace-scope or credential boundary —
+/// refused by fail-closed policy.
+pub(super) fn pin_child_fd(pid: u32, fd: u64) -> io::Result<OwnedFd> {
+    let pidfd = pidfd_open_thread(pid)?;
+    // Safety: syscall args are scalars; `pidfd` is closed on every
+    // path and `dup` is wrapped into an owned fd on success.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let dup = unsafe { libc::syscall(libc::SYS_pidfd_getfd, pidfd, fd as libc::c_int, 0) };
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
@@ -129,7 +164,8 @@ pub(super) fn dup_child_fd(pid: u32, fd: u64) -> io::Result<RawFd> {
     if dup < 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(dup as RawFd)
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    Ok(unsafe { OwnedFd::from_raw_fd(dup as RawFd) })
 }
 
 /// Hard deadline for one emulated `connect(2)`. A blocking connect
@@ -141,31 +177,29 @@ pub(super) fn dup_child_fd(pid: u32, fd: u64) -> io::Result<RawFd> {
 /// connect surfaces for an unresponsive peer.
 const EMU_CONNECT_TIMEOUT_MS: i32 = 30_000;
 
-/// `connect(2)` on a supervisor-side dup of the child's socket with
-/// the pinned sockaddr bytes — returns `0` or the errno the child's
-/// own connect would have reported (`ETIMEDOUT` at the emulation
-/// deadline). The dup shares the child's open file description, so
-/// `O_NONBLOCK` mutates *shared* status flags — snapshot before,
-/// restored after. Only the notifying thread is stopped: sibling
-/// threads in the same task keep running and can observe the transient
-/// flag through the shared socket — a `read`/`write` inside the window
-/// returns `EAGAIN` where the unsupervised connect would not have
-/// produced one. The window is bounded by the emulation deadline and
-/// the flag is always restored, so the residual is a co-sandboxed
-/// thread briefly seeing its own supervised socket misbehave —
-/// acceptable inside one trust domain.
-pub(super) fn emulate_connect(pid: u32, fd: u64, sockaddr: &[u8]) -> io::Result<i32> {
-    let dup = dup_child_fd(pid, fd)?;
+/// `connect(2)` on the pinned child socket object with the pinned
+/// sockaddr bytes — returns `0` or the errno the child's own connect
+/// would have reported (`ETIMEDOUT` at the emulation deadline). `sock`
+/// is the descriptor [`pin_child_fd`] produced at notification time:
+/// it shares the child's open file description, so `O_NONBLOCK`
+/// mutates *shared* status flags — snapshot before, restored after.
+/// Only the notifying thread is stopped: sibling threads in the same
+/// task keep running and can observe the transient flag through the
+/// shared socket — a `read`/`write` inside the window returns `EAGAIN`
+/// where the unsupervised connect would not have produced one. The
+/// window is bounded by the emulation deadline and the flag is always
+/// restored, so the residual is a co-sandboxed thread briefly seeing
+/// its own supervised socket misbehave — acceptable inside one trust
+/// domain.
+pub(super) fn emulate_connect(sock: OwnedFd, sockaddr: &[u8]) -> io::Result<i32> {
+    let dup = sock.as_raw_fd();
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let saved = unsafe { libc::fcntl(dup, libc::F_GETFL) };
     if saved < 0 {
-        let e = io::Error::last_os_error();
-        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        unsafe { libc::close(dup) };
-        return Err(e);
+        return Err(io::Error::last_os_error());
     }
-    // Safety: `sockaddr` is a live buffer of `len` bytes; `dup` is an
-    // owned fd closed unconditionally below.
+    // Safety: `sockaddr` is a live buffer of `len` bytes; `sock` is an
+    // owned fd whose drop closes it when this function returns.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     unsafe { libc::fcntl(dup, libc::F_SETFL, saved | libc::O_NONBLOCK) };
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
@@ -196,8 +230,6 @@ pub(super) fn emulate_connect(pid: u32, fd: u64, sockaddr: &[u8]) -> io::Result<
     };
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     unsafe { libc::fcntl(dup, libc::F_SETFL, saved) };
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    unsafe { libc::close(dup) };
     Ok(out)
 }
 

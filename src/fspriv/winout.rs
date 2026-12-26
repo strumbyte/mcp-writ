@@ -260,6 +260,23 @@ fn output_leaf(path: &Path) -> io::Result<OsString> {
             format!("output leaf in '{}' contains NUL", path.display()),
         ));
     }
+    // `:` is the NTFS/Win32 stream separator, not a file leaf character:
+    // native relative creation would interpret `report.json:stream` as a
+    // stream on an implicitly created base file, and the temp-leaf rename
+    // then fails mid-publication — after the base file already exists,
+    // violating the writer's failure atomicity. This writer publishes
+    // file leaves only, so the rejection is unconditional — including for
+    // verbatim spellings, which opt out of Win32's compatibility
+    // transforms but never asked for stream semantics either.
+    if wide.contains(&(':' as u16)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "output leaf in '{}' contains ':' — a stream separator, not a file leaf",
+                path.display()
+            ),
+        ));
+    }
     if !verbatim && windows_forbidden_leaf_character(&wide) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

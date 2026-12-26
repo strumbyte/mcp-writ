@@ -248,12 +248,10 @@ fn v4_mapped_entry(entry: &RuleEntry) -> RuleEntry {
 /// - deny rules are protocol/port-blind and precede all allow entries
 /// - allow rules keep their `proto=`/`port=` qualifiers — the checks
 ///   are in the program, enforcing the same narrowing `unotify`'s
-///   evaluator applies. The protocol read differs by route: this one
-///   compares the socket's real `ctx->protocol` (`IPPROTO_*`), while
-///   unotify derives the flow protocol from `SO_TYPE`
-///   (`SOCK_STREAM`→tcp). A non-TCP stream socket (e.g. SCTP) is `tcp`
-///   under unotify but its real protocol here, so a `proto=tcp` allow
-///   matches it there and not here — the strict side is the safe side.
+///   evaluator applies. Both routes read the socket's real transport —
+///   this one compares `ctx->protocol` (`IPPROTO_*`), unotify reads
+///   `SO_PROTOCOL` on the pinned object — so a non-TCP stream socket
+///   (e.g. SCTP) never matches `proto=tcp` on either.
 /// - `deny_all_others` becomes the program's default verdict
 ///
 /// Fails closed: an over-limit rule set or an unparseable CIDR refuses

@@ -14,18 +14,30 @@ pub const LIMITATIONS: &[&str] = &[
      setup via MSG_FASTOPEN, which never calls connect), io_uring \
      IORING_OP_CONNECT, proxy-style fd passing, and non-socket \
      channels are outside this layer",
-    "allowed INET connects are emulated: the supervisor connects a \
-     pidfd-duplicated socket fd on the pinned sockaddr and returns the \
-     result without resuming the child's syscall — a sockaddr rewrite \
-     between notification and response cannot reach the kernel",
+    "allowed INET connects are emulated: the supervisor pins the \
+     child's socket object itself (pidfd_getfd) at notification time \
+     and connects that same object on the pinned sockaddr, without \
+     resuming the child's syscall — neither a sockaddr rewrite nor a \
+     sibling close/dup2 of the fd number after the pin can reach the \
+     kernel or substitute another socket under the verdict",
+    "a sibling racing the fd table *before* the notification lands can \
+     influence which object the pin captures, but the verdict and the \
+     enforcement then stay glued to that captured object either way — \
+     the race chooses one consistent verdict-and-enforcement pair, it \
+     cannot split them",
     "non-AF_INET/AF_INET6 families (AF_UNIX, AF_PACKET, ...) are \
      continued only after the socket's immutable SO_DOMAIN confirms it \
      is not INET — an INET/INET6 or unverifiable socket carrying a \
      non-INET sockaddr is denied rather than continued (the child-owned \
      buffer could be rewritten before the kernel re-reads it)",
-    "the socket's protocol is read via pidfd_getfd+getsockopt(SO_TYPE); \
-     when that fails proto reports 'unknown' (the IP/port verdict is \
-     unaffected)",
+    "the socket's transport is read via getsockopt(SO_PROTOCOL) on the \
+     pinned object — only IPPROTO_TCP/IPPROTO_UDP classify as tcp/udp \
+     (an SCTP stream socket never matches proto=tcp); anything else, \
+     or a failed read, matches only proto=any rules and audits as \
+     'other'/'unknown'",
+    "a connect from a non-leader thread relies on pidfd_open's \
+     PIDFD_THREAD (Linux ≥ 6.9); on older kernels such a connect \
+     cannot be supervised and is answered EACCES rather than emulated",
     "supervisor death fails closed: the kernel returns ENOSYS to pending \
      and future connects; the command also kills the supervised child",
     "requires SECCOMP_USER_NOTIF_FLAG_CONTINUE (Linux ≥ 5.5); checked at \

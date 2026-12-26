@@ -1408,7 +1408,7 @@ mcp-writ dns-gate --policy <path> --upstream <ip>[:port] [OPTIONS]
 | `--listen <ip>[:port]` | | `127.0.0.1:1053` | Listen address for **both** UDP and TCP (RFC 7766 framing) |
 | `--server <name>` | | *(single declared server)* | Bind a server identity out of a multi-server policy |
 | `--refuse-rcode <rcode>` | | `refused` | RCODE answered for policy-refused names: `nxdomain` or `refused` |
-| `--allowlist-export <path>` | | *(none)* | Write the dynamic IP allow list snapshot after every registration batch — the file contract a separate-process IP-layer consumer (netns proxy, supervisor) reads |
+| `--allowlist-export <path>` | | *(none)* | Write the dynamic IP allow list snapshot after every registration batch — the file contract a separate-process IP-layer consumer (netns proxy, supervisor) reads. Startup publication is synchronous and fail-closed (a gate that cannot overwrite a predecessor's snapshot refuses to start); batch-triggered writes then run on a coalescing worker, with bounded-backoff retry instead of dropping a failed generation |
 | `--audit-log <path>` | | *(tracing sink)* | Write audit JSONL to this file; **required** when `logging.fail_closed` is true (the policy default), same contract as `run` |
 | `--audit-sync` | | off | Flush + fsync every audit record (requires `--audit-log`) |
 | `--verbose` | `-v` | off | Increase log verbosity |
@@ -1526,9 +1526,12 @@ supervisor reads each connection's destination `sockaddr` out of the
 child, evaluates the policy's IP-layer rules — `allow`/`deny cidr=`,
 IP literals in `host=`, and live grants from a `dns-gate`
 `--allowlist-export` snapshot — then *emulates* allowed connects:
-it runs `connect(2)` on a `pidfd`-duplicated socket fd against the
-pinned sockaddr and returns the result without resuming the child's
-syscall, after emitting
+the socket object itself is pinned (`pidfd_getfd`) at notification
+time and the supervisor runs `connect(2)` on that same object against
+the pinned sockaddr, returning the result without resuming the child's
+syscall — so neither a post-inspection rewrite of the child's buffer
+nor a sibling `close`/`dup2` of the fd number can swap what the
+verdict enforced — after emitting
 `sandbox.network_allowed` (`layer=ip`), or fails denied ones with
 `EACCES` after emitting `sandbox.network_denied` (`layer=ip`).
 
@@ -1616,14 +1619,23 @@ mcp-writ unotify-run [--policy <path>] [--server <name>] \
 `connect(2)` only — `sendto`/`sendmsg` datagram egress (including TCP
 setup via `MSG_FASTOPEN`, which never calls `connect`), io_uring
 `IORING_OP_CONNECT`, and non-socket channels are out of scope; allowed
-INET connects are *emulated* — the supervisor runs `connect(2)` on a
-`pidfd`-duplicated socket fd against the pinned sockaddr and returns
-the result without resuming the child's syscall, so a post-inspection
-rewrite of the child's buffer cannot reach the kernel;
+INET connects are *emulated* — the socket object is pinned at
+notification time and the supervisor runs `connect(2)` on that same
+object against the pinned sockaddr, returning the result without
+resuming the child's syscall, so a post-inspection rewrite of the
+child's buffer cannot reach the kernel and a sibling `close`/`dup2`
+of the fd number cannot substitute another socket under the verdict
+(a sibling racing the fd table *before* the notification lands can
+influence which object the pin captures, but verdict and enforcement
+stay glued to that one object either way — the race cannot split them);
 non-`AF_INET`/`AF_INET6` families pass through unsupervised;
 foreign-arch (compat) tasks are killed rather than supervised; the
-socket protocol is probed via `pidfd_getfd`+`SO_TYPE` and reports
-`unknown` when that fails; supervisor death fails closed as above.
+socket transport is probed via `getsockopt(SO_PROTOCOL)` on the pinned
+object — only `IPPROTO_TCP`/`IPPROTO_UDP` classify as tcp/udp, so an
+SCTP stream socket never matches `proto=tcp`, and anything else
+matches only `proto=any` rules; a connect from a non-leader thread
+needs `pidfd_open`'s `PIDFD_THREAD` (Linux ≥ 6.9) and is answered
+`EACCES` on older kernels; supervisor death fails closed as above.
 
 `unotify-run` does not change the ordinary `run` path — `plan` keeps
 reporting the Linux IP layer as Auditor-only there; the supervisor

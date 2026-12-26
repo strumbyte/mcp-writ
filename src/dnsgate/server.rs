@@ -365,7 +365,21 @@ impl QueryCore {
         // Same startup-publication contract as `serve`: the embedded
         // consumer reads the table in-process, but a configured export
         // is a cross-process snapshot that must not keep a predecessor
-        // gate's grants alive.
+        // gate's grants alive. The write is synchronous and fail-closed
+        // for the same reason — construction failing here stops the
+        // namespaced launch before any flow can consult the snapshot.
+        if let Some(path) = config.allowlist_export.as_ref()
+            && let Err(e) = allowlist.export_to(path)
+        {
+            return Err(std::io::Error::new(
+                e.kind(),
+                format!(
+                    "startup allowlist export to '{}' failed — refusing to serve while a \
+                     predecessor's snapshot may still stand: {e}",
+                    path.display()
+                ),
+            ));
+        }
         if let Some(exporter) = &allowlist_exporter {
             exporter.request(allowlist.publication_generation());
         }
@@ -447,6 +461,30 @@ pub async fn serve(
     // authority. Mutation-triggered publication alone cannot cover this
     // (a quiet gate, or one whose first resolutions mint nothing, would
     // never publish).
+    //
+    // This one write is synchronous and fail-closed: an asynchronous
+    // fire-and-forget request would let the gate start answering while
+    // the predecessor's grants still stand — and a lost write would
+    // leave them standing indefinitely. The snapshot is security
+    // authority, so a gate that cannot publish must not start at all.
+    // Only once the write has durably landed does startup continue;
+    // mutation-triggered publication then stays asynchronous.
+    if let Some(path) = config.allowlist_export.as_ref()
+        && let Err(e) = allowlist.export_to(path)
+    {
+        return Err(std::io::Error::new(
+            e.kind(),
+            format!(
+                "startup allowlist export to '{}' failed — refusing to serve while a \
+                 predecessor's snapshot may still stand: {e}",
+                path.display()
+            ),
+        ));
+    }
+    // The synchronous write already covered the current generation;
+    // this request keeps the worker's retired state converged and
+    // picks up any mutation a future refactor might allow before the
+    // serve loop.
     if let Some(exporter) = &allowlist_exporter {
         exporter.request(allowlist.publication_generation());
     }

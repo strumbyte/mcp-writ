@@ -21,8 +21,23 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use super::allowlist::DynamicAllowList;
+
+/// First delay before re-attempting a failed export. A transient sink
+/// error (a briefly busy filesystem, a short-lived permission race)
+/// must not cost the generation it failed: the snapshot contents are
+/// security authority, so a failed write is retried rather than
+/// retired — but never in a tight loop, which is what the backoff is
+/// for. The initial delay stays well below the unotify consumer's
+/// 500 ms publication wait so one transient failure can still recover
+/// inside a parked connect's window.
+const EXPORT_RETRY_INITIAL: Duration = Duration::from_millis(100);
+/// Cap on the retry backoff — a persistently failing sink is retried
+/// indefinitely (a missing snapshot must never silently stand), but
+/// never more often than this.
+const EXPORT_RETRY_MAX: Duration = Duration::from_secs(5);
 
 struct Shared {
     state: Mutex<State>,
@@ -195,25 +210,58 @@ fn run_worker(
     // `None` until the first export retires — before that, even a
     // generation-0 (empty table) request is unpublished work.
     let mut retired_generation: Option<u64> = None;
-    while let Some(target) = wait_for_target(&shared, retired_generation) {
+    // The requested generation whose last attempt failed, plus the
+    // current retry backoff. A failed generation is *not* retired:
+    // retiring it would leave whatever the snapshot previously held —
+    // potentially a predecessor gate's unexpired grants — standing
+    // until the next live-table mutation, and a quiet gate may never
+    // mutate. Instead the same generation is retried under a bounded
+    // backoff, and a newer request still pre-empts the wait.
+    let mut failed_target: Option<u64> = None;
+    let mut retry_backoff = EXPORT_RETRY_INITIAL;
+    while let Some(target) =
+        wait_for_target(&shared, retired_generation, failed_target, retry_backoff)
+    {
         let (generation, result) = sink(target);
-        // A failed attempt still retires the generation it observed. A
-        // persistent sink failure must not turn into a tight retry loop;
-        // the next live-table mutation queues publication again.
-        retired_generation = retired_generation.max(Some(generation));
-        if let Err(e) = result {
-            retired_generation = retired_generation.max(Some(target));
-            tracing::error!(
-                generation,
-                target,
-                error = %e,
-                "dns-gate allow list export failed"
-            );
+        match result {
+            Ok(()) => {
+                retired_generation = retired_generation.max(Some(generation));
+                failed_target = None;
+                retry_backoff = EXPORT_RETRY_INITIAL;
+            }
+            Err(e) => {
+                // The first failure of a generation is operator-visible;
+                // its retries are debug noise until a newer generation
+                // fails — a persistently broken sink must not spam the
+                // error log every few seconds.
+                if failed_target == Some(target) {
+                    tracing::debug!(
+                        generation,
+                        target,
+                        error = %e,
+                        "dns-gate allow list export retry failed"
+                    );
+                } else {
+                    tracing::error!(
+                        generation,
+                        target,
+                        error = %e,
+                        "dns-gate allow list export failed"
+                    );
+                }
+                failed_target = Some(target);
+                retry_backoff = (retry_backoff * 2).min(EXPORT_RETRY_MAX);
+            }
         }
     }
 }
 
-fn wait_for_target(shared: &Shared, retired_generation: Option<u64>) -> Option<u64> {
+fn wait_for_target(
+    shared: &Shared,
+    retired_generation: Option<u64>,
+    failed_target: Option<u64>,
+    retry_backoff: Duration,
+) -> Option<u64> {
     let mut state = shared
         .state
         .lock()
@@ -225,7 +273,26 @@ fn wait_for_target(shared: &Shared, retired_generation: Option<u64>) -> Option<u
         if let Some(requested) = state.requested_generation
             && retired_generation.is_none_or(|retired| requested > retired)
         {
-            return Some(requested);
+            if failed_target != Some(requested) {
+                return Some(requested);
+            }
+            // This generation already failed once — wait out the retry
+            // backoff, but wake early when a newer generation (or
+            // shutdown) lands: fresh work never waits behind a retry.
+            let (guard, timeout) = shared
+                .condvar
+                .wait_timeout(state, retry_backoff)
+                .expect("allowlist export state lock poisoned");
+            state = guard;
+            if state.shutdown {
+                return None;
+            }
+            if timeout.timed_out() {
+                return state.requested_generation.filter(|requested| {
+                    retired_generation.is_none_or(|retired| *requested > retired)
+                });
+            }
+            continue;
         }
         state = shared
             .condvar
@@ -434,6 +501,88 @@ mod tests {
                 .recv_timeout(TEST_TIMEOUT)
                 .expect("generation-0 export completes"),
             0
+        );
+        publisher.shutdown();
+        assert_worker_stops(&publisher).await;
+    }
+
+    /// A failed export must not retire its generation: the worker
+    /// retries the same generation under backoff until the write
+    /// lands — otherwise whatever the snapshot previously held
+    /// (potentially a predecessor gate's unexpired grants) would keep
+    /// standing until the next live-table mutation.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failed_export_is_retried_until_success() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let (completed_tx, completed_rx) = mpsc::channel();
+        let sink_attempts = attempts.clone();
+        let publisher = ExportPublisher::with_sink_for_test(move |target| {
+            let attempt = sink_attempts.fetch_add(1, Ordering::SeqCst);
+            if attempt == 0 {
+                return (target, Err(std::io::Error::other("transient sink failure")));
+            }
+            completed_tx.send(target).expect("completed export signal");
+            (target, Ok(()))
+        });
+
+        publisher.request(1);
+        assert_eq!(
+            completed_rx
+                .recv_timeout(TEST_TIMEOUT)
+                .expect("the failed generation is retried until it lands"),
+            1
+        );
+        publisher.shutdown();
+        assert_worker_stops(&publisher).await;
+    }
+
+    /// Fresh work never waits behind a failure backoff: a newer
+    /// generation requested while the worker backs off pre-empts the
+    /// remaining delay. The backoff is deliberately driven long first —
+    /// after the fourth failure the worker waits 1.6 s, so generation
+    /// 2 completing in a fraction of that time can only be
+    /// notification-driven preemption, never ordinary timeout
+    /// completion (which the first-failure backoff of 200 ms could not
+    /// discriminate).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn newer_generation_preempts_retry_backoff() {
+        let (failed_tx, failed_rx) = mpsc::channel();
+        let (completed_tx, completed_rx) = mpsc::channel();
+        let failures = Arc::new(AtomicUsize::new(0));
+        let sink_failures = failures.clone();
+        let publisher = ExportPublisher::with_sink_for_test(move |target| {
+            if target == 1 && sink_failures.load(Ordering::SeqCst) < 4 {
+                sink_failures.fetch_add(1, Ordering::SeqCst);
+                failed_tx.send(()).expect("failure signal");
+                return (target, Err(std::io::Error::other("transient sink failure")));
+            }
+            completed_tx.send(target).expect("completed export signal");
+            (target, Ok(()))
+        });
+
+        publisher.request(1);
+        // Failure 4 doubles the backoff to 1.6 s and puts the worker
+        // into the timed wait; the signal fires inside the sink, so a
+        // short settling delay afterwards places the request squarely
+        // inside that wait rather than racing its entry.
+        for _ in 0..4 {
+            failed_rx
+                .recv_timeout(TEST_TIMEOUT)
+                .expect("generation 1 keeps failing");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        publisher.request(2);
+        let requested_at = std::time::Instant::now();
+        assert_eq!(
+            completed_rx
+                .recv_timeout(TEST_TIMEOUT)
+                .expect("the newer generation exports without waiting out the backoff"),
+            2
+        );
+        assert!(
+            requested_at.elapsed() < Duration::from_millis(800),
+            "generation 2 must pre-empt the 1.6 s backoff — completing only after it \
+             expired means the wait never woke for fresh work"
         );
         publisher.shutdown();
         assert_worker_stops(&publisher).await;

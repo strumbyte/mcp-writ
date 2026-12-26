@@ -31,33 +31,44 @@ const EMULATION_TIMEOUT: Duration = Duration::from_secs(45);
 
 // ─── fixture / policy helpers ────────────────────────────────────────
 
-/// Compile `tests/fixtures/unotify/connect_probe.rs` once per test
+/// Compile a `tests/fixtures/unotify/<name>.rs` probe once per test
 /// binary — parallel tests must not compile to the same output path
-/// concurrently, so the build runs under a `OnceLock` and every
-/// caller gets the cached path.
+/// concurrently, so each build runs under a `OnceLock` keyed on the
+/// probe name and every caller gets the cached path.
+fn fixture_named(name: &str) -> PathBuf {
+    static BINS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, PathBuf>>> =
+        std::sync::OnceLock::new();
+    let cache = BINS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    // The lock is held across the compile: two parallel tests must not
+    // compile to the same output path concurrently. Compilation is a
+    // one-time cost per probe, so the serialization is harmless.
+    let mut cache = cache.lock().unwrap();
+    if let Some(bin) = cache.get(name) {
+        return bin.clone();
+    }
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/unotify-e2e");
+    std::fs::create_dir_all(&dir).unwrap();
+    let bin = dir.join(name);
+    let src =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/unotify/{name}.rs"));
+    let need = !bin.exists()
+        || std::fs::metadata(&src).unwrap().modified().unwrap()
+            > std::fs::metadata(&bin).unwrap().modified().unwrap();
+    if need {
+        let status = Command::new("rustc")
+            .args(["-O", "-o"])
+            .arg(&bin)
+            .arg(&src)
+            .status()
+            .expect("rustc must exist — cargo test ran under a toolchain");
+        assert!(status.success(), "fixture compile failed");
+    }
+    cache.insert(name.to_string(), bin.clone());
+    bin
+}
+
 fn fixture() -> PathBuf {
-    static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    BIN.get_or_init(|| {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/unotify-e2e");
-        std::fs::create_dir_all(&dir).unwrap();
-        let bin = dir.join("connect_probe");
-        let src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/unotify/connect_probe.rs");
-        let need = !bin.exists()
-            || std::fs::metadata(&src).unwrap().modified().unwrap()
-                > std::fs::metadata(&bin).unwrap().modified().unwrap();
-        if need {
-            let status = Command::new("rustc")
-                .args(["-O", "-o"])
-                .arg(&bin)
-                .arg(&src)
-                .status()
-                .expect("rustc must exist — cargo test ran under a toolchain");
-            assert!(status.success(), "fixture compile failed");
-        }
-        bin
-    })
-    .clone()
+    fixture_named("connect_probe")
 }
 
 /// A workspace-private temp dir that survives a failed run for
@@ -591,6 +602,191 @@ fn snapshot_publication_pause_does_not_deny_granted_connect() {
             && l.contains("dest=203.0.113.9")
             && l.contains("basis=allowlist-grant")),
         "audit must carry a layer=ip allow record for the deferred grant; got {allowed:?}"
+    );
+}
+
+/// The fd-substitution attack the socket pin closes: a sibling thread
+/// `dup2`s a second socket over the connecting fd *number* after the
+/// supervisor pinned the object but before the emulation runs. Verdict
+/// and emulation must stay glued to the pinned object. The fixture
+/// witnesses both objects from inside the child: the pinned object must
+/// enter the connect (a nonzero autobound local port), and the
+/// substituted object must stay virgin. A supervisor that re-resolved
+/// the number at emulation time would invert both.
+#[test]
+fn fd_substitution_after_pin_cannot_redirect_emulated_connect() {
+    if !supported() {
+        return;
+    }
+    // The pinned-object witness needs the emulated connect to reach
+    // SYN-SENT — i.e. a route towards TEST-NET space. A networkless
+    // host fails the connect at routing before the autobind the
+    // witness reads, so probe the environment the way `supported`
+    // probes the kernel.
+    let probe = std::net::TcpStream::connect_timeout(
+        &"203.0.113.9:9".parse().unwrap(),
+        Duration::from_millis(700),
+    );
+    if let Err(e) = &probe
+        && e.kind() != std::io::ErrorKind::TimedOut
+    {
+        eprintln!("skipping: no route towards TEST-NET space ({e})");
+        return;
+    }
+    let dir = workdir("fd-substitution");
+    let policy = write_policy(&dir);
+    let body = std::fs::read_to_string(&policy).unwrap().replace(
+        "logging fail_closed=#false",
+        "logging level=\"debug\" fail_closed=#false",
+    );
+    std::fs::write(&policy, body).unwrap();
+    let audit = dir.join("audit.jsonl");
+    let audit_arg = audit.display().to_string();
+    // Deliberately absent at spawn — publication is paused.
+    let allowlist = dir.join("allowlist.json");
+    let allow_arg = allowlist.display().to_string();
+    let trigger = dir.join("swap-trigger");
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_mcp-writ"));
+    cmd.args(["unotify-run", "--policy"])
+        .arg(&policy)
+        .args(["--server", "probe"])
+        .args(["--audit-log", audit_arg.as_str()])
+        .args(["--allowlist", allow_arg.as_str()])
+        .arg("--")
+        .arg(fixture_named("fd_swap_probe"))
+        .arg("203.0.113.9:9")
+        .arg(&trigger)
+        .current_dir(&dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    approve_fixture_policy(&mut cmd, &policy, Some("probe"));
+    let mut child = cmd.spawn().expect("spawn mcp-writ");
+    // Both streams forward the lines the test reacts to: the
+    // supervisor's deferral acknowledgment (stderr), the fixture's
+    // substitution report and object witnesses (stdout).
+    let (lines_tx, lines_rx) = std::sync::mpsc::channel::<String>();
+    fn forward_interesting_lines(
+        pipe: impl std::io::Read + Send + 'static,
+        tx: std::sync::mpsc::Sender<String>,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let mut pipe = std::io::BufReader::new(pipe);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match std::io::BufRead::read_line(&mut pipe, &mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let interesting = line
+                            .contains("connect deferred awaiting snapshot publication")
+                            || line.contains("swapped")
+                            || line.contains("tcp-copy=");
+                        if interesting {
+                            let line = line.trim_end().to_string();
+                            if line.contains("deferred awaiting") {
+                                let _ = tx.send("deferred".to_string());
+                            } else {
+                                let _ = tx.send(line);
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    }
+    let stdout_thr = forward_interesting_lines(child.stdout.take().unwrap(), lines_tx.clone());
+    let stderr_thr = forward_interesting_lines(child.stderr.take().unwrap(), lines_tx.clone());
+    drop(lines_tx);
+
+    // The deferral acknowledgment implies the pin already landed —
+    // releasing the substitution now places it provably between pin
+    // and emulation. The grant publishes only after the substitution
+    // report, so the emulation provably runs after both.
+    let wait_started = std::time::Instant::now();
+    let mut saw_ack = false;
+    let mut saw_swap = false;
+    let mut published = false;
+    let mut witness = String::new();
+    while wait_started.elapsed() < Duration::from_secs(20) {
+        match lines_rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(line) if line == "deferred" => {
+                saw_ack = true;
+                std::fs::write(&trigger, b"go").unwrap();
+            }
+            Ok(line) if line == "swapped" => {
+                saw_swap = true;
+                if saw_ack && !published {
+                    published = true;
+                    write_allowlist(&dir, &[("swap.example", "203.0.113.9")]);
+                }
+            }
+            Ok(line) if line.contains("tcp-copy=") => {
+                witness = line;
+                break;
+            }
+            Ok(_) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if child.try_wait().expect("try_wait").is_some() {
+                    break;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let run_started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            break status;
+        }
+        if run_started.elapsed() >= EMULATION_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "unotify-run exceeded {EMULATION_TIMEOUT:?}; ack={saw_ack} swap={saw_swap} published={published} witness={witness}"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let _ = stdout_thr.join();
+    let _ = stderr_thr.join();
+    assert!(saw_ack, "the connect must ride the publication deferral");
+    assert!(saw_swap, "the fixture must report the fd substitution");
+    assert!(
+        published,
+        "the grant must publish only after the substitution"
+    );
+    assert!(
+        !witness.is_empty(),
+        "the fixture must report the object witnesses"
+    );
+    // The positive witness: the pinned TCP object entered the connect
+    // (its autobound local port is nonzero) even though the fd number
+    // named a UDP socket by the time the emulation ran.
+    assert!(
+        witness.contains("tcp-copy=connecting"),
+        "the pinned object must enter the connect — got: {witness}"
+    );
+    // The negative witness: the substituted object was never
+    // connected — a fd-number-following emulation would have initiated
+    // its connect (and the autobind the witness reads).
+    assert!(
+        witness.contains("sub-object=virgin"),
+        "the substituted object must stay untouched — got: {witness}"
+    );
+    assert_eq!(
+        status.code().unwrap_or(-1),
+        0,
+        "the fixture exits once its witnesses are in"
+    );
+
+    let allowed = allowed_records(&audit);
+    assert!(
+        allowed.iter().any(|l| l.contains("layer=ip")
+            && l.contains("proto=tcp")
+            && l.contains("dest=203.0.113.9")
+            && l.contains("basis=allowlist-grant")),
+        "audit must record a proto=tcp allow for the pinned object; got {allowed:?}"
     );
 }
 

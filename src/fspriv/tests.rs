@@ -1372,6 +1372,38 @@ fn write_file_atomic_rejects_win32_reserved_leaf() {
     );
 }
 
+/// A colon in the leaf is the NTFS/Win32 stream separator, not a file
+/// name character: native relative creation would otherwise interpret
+/// `report.json:stream` as a stream write, implicitly create the base
+/// file, and then fail the rename mid-publication — leaving a stray
+/// zero-length `report.json` behind. The writer must reject the leaf up
+/// front, plainly *and* verbatim, without touching the directory.
+#[cfg(windows)]
+#[test]
+fn write_file_atomic_rejects_colon_stream_leaf() {
+    let Some(root) = crate::testutil::restricted_tempdir() else {
+        crate::testutil::skip_unless_required("no write-restricted root for stream-leaf fixture");
+        return;
+    };
+    let dir = root.path();
+
+    let plain = dir.join("report.json:stream");
+    let err = write_file_atomic(&plain, b"report")
+        .expect_err("a stream leaf must be rejected before creation");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+    let verbatim_dir = PathBuf::from(format!(r"\\?\{}", dir.display()));
+    let verbatim = verbatim_dir.join("report.json:stream");
+    let err = write_file_atomic(&verbatim, b"report")
+        .expect_err("a verbatim stream leaf must be rejected before creation");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+    assert!(
+        fs::read_dir(dir).unwrap().next().is_none(),
+        "stream-leaf rejection must not implicitly create the base file"
+    );
+}
+
 /// Error cleanup is object-bound: a failing writer must delete the temporary
 /// object it created without performing another pathname lookup.
 #[cfg(windows)]
