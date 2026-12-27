@@ -48,9 +48,10 @@ pub(in crate::warden) fn scan_paths_contain<'a>(
     scanned: impl Iterator<Item = &'a PathBuf>,
     path: &Path,
 ) -> bool {
+    let mut matcher = crate::fsoverlap::SpellingMatcher::new(path);
     scanned
         .into_iter()
-        .any(|scan_path| crate::fsoverlap::path_spellings_equal(scan_path, path))
+        .any(|scan_path| matcher.matches(scan_path))
 }
 
 fn scan_object_identity(path: &Path) -> Option<crate::fspriv::FileIdentity> {
@@ -201,10 +202,9 @@ fn scanned_image_match<'a>(
         *exe = (**path).clone();
         return true;
     }
+    let mut matcher = crate::fsoverlap::SpellingMatcher::new(exe);
     if exe.is_absolute()
-        && let Some(path) = scanned
-            .iter()
-            .find(|path| crate::fsoverlap::path_spellings_equal(path, exe))
+        && let Some(path) = scanned.iter().find(|path| matcher.matches(path))
         && scan_object_identity(path) == exe_identity
         && exe_identity.is_some()
     {

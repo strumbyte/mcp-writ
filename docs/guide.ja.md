@@ -1253,6 +1253,14 @@ macOS の Warden は Landlock/seccomp ではなく、動的に生成した Seatb
 
 **SBPL のサポート状況。** `sandbox-exec` と SBPL プロファイル言語はレガシー機構であり、Apple は SBPL をサードパーティー向けの安定したサポート対象契約として文書化していない（[Apple DTS の説明](https://developer.apple.com/forums/thread/661939)を参照）。macOS での保護を Linux の Landlock/seccomp と同等の保証として扱わないこと。SBPL の挙動は macOS リリース間で変わり得る。生成プロファイルは CI の `macos-latest` ランナー上の `warden::` テストで検証されており、実際の `sandbox-exec` spawn（書き込み拒否、専用 `TMPDIR`、loopback 拒否）と起動レポートの検証を含む。mcp-writ を実行するホストで macOS をアップグレードしたあとは、そのホストで `cargo test --locked --lib warden::` を再実行し、サンドボックスを最後に検証した OS 版を記録すること。
 
+**python.org 版 Python でのライブ検出。** ライブの `tools/list` 検出（`generate-policy --live-discovery` と、`tools-list-hash` のピンがある場合の `check`）は、読み取りをファイル単位で許可する。Python のファイル数は、1 つの Seatbelt プロファイルに書ける量を超えることがある。その場合はフォルダー単位で許可するが、root と本人以外が書き込めないフォルダーに限る。python.org のインストーラーは、フォルダーを `admin` グループが書き込める状態で作る。そのため検出では、次のすべてを満たす場合に限り、管理者が書き込めるフォルダーもフォルダー単位で許可する。
+
+- 起動するプログラムが、仮想環境の `bin/python` などのリンクを解決した後で、`/Library/Frameworks/Python.framework/Versions/X.Y` の中にある。対象はそのバージョンだけで、そこに直接入れたパッケージを含む。
+- そのプログラム、フレームワークの `Python` ライブラリ、`Python.app` に、Python Software Foundation の有効な Developer ID 署名があることを `/usr/bin/codesign` で確認できる。
+- フォルダーの所有者が root か本人で、`admin` 以外のグループ、ほかのユーザー、ACL のいずれからも書き込めない。
+
+許可するのは読み取りだけで、`.env` などの予約された秘密ファイル名を含むサブツリーはフォルダー単位では許可しない。検出の終了後、許可したフォルダーと署名を確認した 3 点を起動前の状態と比べる。変わっていれば結果を捨てて 1 回だけやり直し、再び変わっていれば、変わったファイル名を示すエラーにする。これは変更に気づくためのもので、変更を防ぐものではない。同じ Mac の別の管理者が追加したファイルを、気づく前にサーバーが読む可能性は残る。その場合も、サンドボックスは通信と、専用 `TMPDIR` 以外への書き込みを拒否する。署名で確認できるのは Python 本体だけで、標準ライブラリの `.py` ファイルや追加したパッケージは確認できない。`run` と、ほかの方法で入れた Python（Homebrew、Xcode、pyenv）は、この例外の対象外である。
+
 **起動レポート。** 起動ごとの enforcement レポートは macOS で観測可能な事実のみを記録する: SBPL プロファイル生成と専用 `TMPDIR` の作成（build フェーズ、`verified`）、`sandbox-exec` の spawn 結果、spawn したプロセスへの有界な初期終了チェック（約 150 ms）。`sandbox-exec` が拒否するプロファイルや exec できない workload は数ミリ秒で終了するが、単にすぐ終わる workload も同じ形で終了するため、窓内の終了は子の終了状態として `os.sandbox` に記録しつつ、コントロールは `unknown` のままとする（終了だけではサンドボックス適用の失敗の証拠にならない）。ドメイン別コントロール（`os.fs`、`os.net.outbound`、`os.net.inbound`、`os.process`）は正常 spawn 後も `unknown` を維持する: `sandbox-exec` は個別規則のカーネル受理を照会する手段を持たず、窓を越えて生存したプロセスもその証明にはならない。`sandbox-exec` バイナリが存在しない場合は spawn 自体が失敗する（`os.sandbox` → `failed`）。
 
 **opt-in の宛先制御。** opt-in の [`macos-proxy-run`](#413-macos-proxy-run--loopback-connect-プロキシ宛先制御) 経路（PR-11 PoC）は上表が示す宛先単位のギャップを埋める: 外向き TCP が loopback CONNECT プロキシへ限定され、プロキシが CONNECT ごとにポリシーの名前/IP 規則を評価する — ホスト名の `allow`/`deny` 規則と `cidr=`/`host=` の IP 規則がそこでは OS 強制される（TCP のみ。UDP とサンドボックス内 DNS 解決は引き続き拒否）。ネイティブ `run` 経路と上記の限界は無変更 — プロキシ経路は明示選択でのみ有効で、黙って代替されることはない。

@@ -30,6 +30,19 @@ type AliasLookupCache = crate::fspriv::OnDiskEntryLookupCache;
 /// the spelling as proven identity.
 #[cfg(target_os = "windows")]
 fn windows_comparable_path(path: &Path, alias_cache: &mut AliasLookupCache) -> (PathBuf, bool) {
+    windows_comparable_path_while(path, alias_cache, |_, _| true)
+        .expect("an unconditional walk completes")
+}
+
+/// [`windows_comparable_path`] that stops with `None` as soon as `keep`
+/// refuses a component, given its index and its comparable name. Nothing
+/// below that component is looked up on disk.
+#[cfg(target_os = "windows")]
+fn windows_comparable_path_while(
+    path: &Path,
+    alias_cache: &mut AliasLookupCache,
+    mut keep: impl FnMut(usize, &std::ffi::OsStr) -> bool,
+) -> Option<(PathBuf, bool)> {
     let mut query_existing = !path
         .components()
         .any(|component| matches!(component, Component::ParentDir));
@@ -38,6 +51,7 @@ fn windows_comparable_path(path: &Path, alias_cache: &mut AliasLookupCache) -> (
     let last_index = components.len().saturating_sub(1);
     let mut proven = true;
     let mut out = PathBuf::new();
+    let mut kept = 0;
     for (index, component) in components.into_iter().enumerate() {
         match component {
             Component::Normal(name) => {
@@ -72,11 +86,39 @@ fn windows_comparable_path(path: &Path, alias_cache: &mut AliasLookupCache) -> (
                     }
                 }
             }
-            Component::CurDir => {}
+            Component::CurDir => continue,
             other => out.push(other.as_os_str()),
         }
+        if !keep(kept, out.components().next_back()?.as_os_str()) {
+            return None;
+        }
+        kept += 1;
     }
-    (out, proven)
+    Some((out, proven))
+}
+
+/// Case- and prefix-folded form of the component at `index` of a
+/// comparable path.
+#[cfg(target_os = "windows")]
+fn windows_folded_component(index: usize, component: &std::ffi::OsStr) -> String {
+    let s = component.to_string_lossy().to_lowercase();
+    if index == 0 {
+        // `\\?\UNC\srv\shr` ≡ `\\srv\shr`, `\\?\C:` ≡ `C:`.
+        if let Some(rest) = s.strip_prefix(r"\\?\unc\") {
+            return format!(r"\\{rest}");
+        }
+        s.strip_prefix(r"\\?\").map(String::from).unwrap_or(s)
+    } else {
+        s
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_folded_components(path: &Path) -> Vec<String> {
+    path.components()
+        .enumerate()
+        .map(|(index, component)| windows_folded_component(index, component.as_os_str()))
+        .collect()
 }
 
 /// Component-wise Windows containment after the caller has already
@@ -85,25 +127,8 @@ fn windows_comparable_path(path: &Path, alias_cache: &mut AliasLookupCache) -> (
 /// root at every component.
 #[cfg(target_os = "windows")]
 fn windows_path_covers_normalized(grant: &Path, target: &Path) -> bool {
-    let fold = |p: &Path| {
-        p.components()
-            .enumerate()
-            .map(|(i, c)| {
-                let s = c.as_os_str().to_string_lossy().to_lowercase();
-                if i == 0 {
-                    // `\\?\UNC\srv\shr` ≡ `\\srv\shr`, `\\?\C:` ≡ `C:`.
-                    if let Some(rest) = s.strip_prefix(r"\\?\unc\") {
-                        return format!(r"\\{rest}");
-                    }
-                    s.strip_prefix(r"\\?\").map(String::from).unwrap_or(s)
-                } else {
-                    s
-                }
-            })
-            .collect::<Vec<_>>()
-    };
-    let g = fold(grant);
-    let t = fold(target);
+    let g = windows_folded_components(grant);
+    let t = windows_folded_components(target);
     t.len() >= g.len() && t[..g.len()] == g[..]
 }
 
@@ -119,26 +144,65 @@ fn windows_path_covers_normalized(grant: &Path, target: &Path) -> bool {
 /// spelling rules. On Windows this folds case and the ordinary/verbatim
 /// prefix forms; it performs no symlink resolution.
 pub fn path_spellings_equal(left: &Path, right: &Path) -> bool {
-    if left == right {
-        return true;
-    }
+    left == right || SpellingMatcher::new(left).matches(right)
+}
+
+/// [`path_spellings_equal`] for one path against many candidates.
+///
+/// A discovery scan holds tens of thousands of paths, and proving a Windows
+/// spelling enumerates every directory above it. Each candidate is dropped at
+/// its first component that differs from the target, so only directories the
+/// two share are enumerated, once each for the life of the matcher. Build one
+/// per lookup: it must not carry a directory snapshot into a later one.
+pub struct SpellingMatcher<'a> {
+    target: &'a Path,
     #[cfg(target_os = "windows")]
-    {
-        // Exact-equality consumers use this to select already-proven
-        // evidence. An unproven alias lookup must not manufacture equality;
-        // fail-closed overlap consumers get the opposite treatment in
-        // `path_covers`.
-        let mut alias_cache = AliasLookupCache::default();
-        let (left, left_proven) = windows_comparable_path(left, &mut alias_cache);
-        let (right, right_proven) = windows_comparable_path(right, &mut alias_cache);
-        left_proven
-            && right_proven
-            && windows_path_covers_normalized(&left, &right)
-            && windows_path_covers_normalized(&right, &left)
+    alias_cache: AliasLookupCache,
+    /// The target's comparable components, `Some(None)` when unproven.
+    #[cfg(target_os = "windows")]
+    folded: Option<Option<Vec<String>>>,
+}
+
+impl<'a> SpellingMatcher<'a> {
+    pub fn new(target: &'a Path) -> Self {
+        Self {
+            target,
+            #[cfg(target_os = "windows")]
+            alias_cache: AliasLookupCache::default(),
+            #[cfg(target_os = "windows")]
+            folded: None,
+        }
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        left == right
+
+    pub fn matches(&mut self, candidate: &Path) -> bool {
+        if self.target == candidate {
+            return true;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            // Exact-equality consumers use this to select already-proven
+            // evidence. An unproven alias lookup must not manufacture equality;
+            // fail-closed overlap consumers get the opposite treatment in
+            // `path_covers`.
+            let alias_cache = &mut self.alias_cache;
+            let target = self.target;
+            let Some(folded) = self.folded.get_or_insert_with(|| {
+                let (path, proven) = windows_comparable_path(target, alias_cache);
+                proven.then(|| windows_folded_components(&path))
+            }) else {
+                return false;
+            };
+            windows_comparable_path_while(candidate, alias_cache, |index, component| {
+                folded
+                    .get(index)
+                    .is_some_and(|wanted| *wanted == windows_folded_component(index, component))
+            })
+            .is_some_and(|(path, proven)| proven && windows_folded_components(&path) == *folded)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
     }
 }
 
@@ -1000,6 +1064,14 @@ mod tests {
             root.display(),
             short_root.display()
         );
+        // One matcher answers for every candidate, whatever came before.
+        let long_target = root.join("policy.kdl");
+        let mut matcher = SpellingMatcher::new(&long_target);
+        assert!(!matcher.matches(&root));
+        assert!(!matcher.matches(&short_root.join("other.kdl")));
+        assert!(matcher.matches(&short_root.join("policy.kdl")));
+        assert!(!matcher.matches(&long_target.join("below")));
+        assert!(matcher.matches(&root.join("POLICY.KDL")));
         let target = short_root.join("policy.kdl");
         assert!(
             path_covers(&root, &target),

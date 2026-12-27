@@ -123,7 +123,10 @@ async fn discovery_starts_protected_windows_powershell() {
         "-NoProfile".into(),
         "-NonInteractive".into(),
         "-Command".into(),
-        "Write-Output discovery-powershell-ok".into(),
+        // Windows PowerShell stops looking for its own cmdlets when the module
+        // path holds a module the AppContainer cannot read, and hosts such as
+        // hosted CI images install some. Search only the ones it ships with.
+        r#"$env:PSModulePath = "$PSHOME\Modules"; Write-Output discovery-powershell-ok"#.into(),
     ];
     let (mut child, tmp) = spawn_server_sandboxed(&command, false).await.unwrap();
     let (stdin, mut stdout) = child.take_io().unwrap();
@@ -3473,4 +3476,41 @@ fn secret_elsewhere_does_not_prevent_safe_collapse_or_fallback_evidence() {
         "the reserved secret must not be granted: {:?}",
         policy.fs.read_only
     );
+}
+
+#[tokio::test]
+async fn a_runtime_change_discards_the_answer_and_gets_one_more_attempt() {
+    let changed = || Err(ToolsListError::RuntimeChanged(PathBuf::from("lib/os.pyc")));
+    for (outcomes, attempts, answer) in [
+        (vec![Ok(1)], 1, Some(1)),
+        (vec![changed(), Ok(2)], 2, Some(2)),
+        (vec![changed(), changed(), Ok(3)], 2, None),
+    ] {
+        let mut outcomes = outcomes.into_iter();
+        let mut made = 0;
+        let result = repeat_once_if_runtime_changed(|| {
+            made += 1;
+            std::future::ready(outcomes.next().unwrap())
+        })
+        .await;
+        assert_eq!(made, attempts);
+        match (result, answer) {
+            (Ok(got), Some(expected)) => assert_eq!(got, expected),
+            (Err(error), None) => {
+                let message = error.to_string();
+                assert!(message.contains("lib/os.pyc"), "{message}");
+                assert!(message.contains("run the command again"), "{message}");
+            }
+            (result, _) => panic!("{result:?} after {made} attempts"),
+        }
+    }
+
+    let mut made = 0;
+    let other = repeat_once_if_runtime_changed(|| {
+        made += 1;
+        std::future::ready(Err::<(), _>(ToolsListError::ParseError("bad".into())))
+    })
+    .await;
+    assert!(matches!(other, Err(ToolsListError::ParseError(_))));
+    assert_eq!(made, 1);
 }

@@ -843,7 +843,20 @@ impl Warden {
                                         ),
                                     )
                                 })?;
-                            crate::fspriv::require_unreplaceable_ancestry(collapsed).map_err(
+                            // The planner identified these as the launched
+                            // python.org CPython before accepting its
+                            // administrators as writers.
+                            let ancestry = if scopes.watched.is_of(collapsed) {
+                                collapsed.ancestors().try_for_each(|dir| {
+                                    crate::fspriv::require_writable_by_admins_at_most(
+                                        dir,
+                                        crate::fspriv::MACOS_ADMIN_GID,
+                                    )
+                                })
+                            } else {
+                                crate::fspriv::require_unreplaceable_ancestry(collapsed)
+                            };
+                            ancestry.map_err(
                                 |e| {
                                     WardenError::sandbox_setup(
                                         crate::error::SandboxStage::Prepare,

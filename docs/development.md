@@ -378,8 +378,8 @@ $env:MCP_WRIT_REQUIRE_GIT_CWD_FALLBACK = '1'
 }
 ```
 
-The MCP server verification workflow uses this helper on its disposable
-Windows runner. It adds a non-inherited read/write ACE for
+The MCP server verification and platform test workflows use this helper on
+their disposable Windows runners. It adds a non-inherited read/write ACE for
 `ALL APPLICATION PACKAGES` on the NUL device. With `-IncludeTempAncestors`,
 it also grants list/traverse/read-attribute/synchronize access on the temporary
 directory and each ancestor, without propagating the grant to children.

@@ -9,6 +9,8 @@
 // - `chmod`/`fchmodat`/`fchmodat2` are NOT in the syscall allowlist —
 //   the `chmod_666` tool must surface EPERM when seccomp is applied
 //   inside the guest.
+// - `/bin`, `/lib` and `/lib64` are links into `/usr` in the base image. The
+//   runner refuses a grant that goes through a link; `/usr/**` covers them.
 // - No `sandbox allow_degraded` here: the point of the exercise is
 //   whether the Kata guest kernel satisfies the controls at full
 //   strength; the run must fail rather than degrade silently.
@@ -16,10 +18,7 @@ policy version=1
 
 defaults {
     filesystem {
-        allow "/bin/**" mode="read"
         allow "/usr/**" mode="read"
-        allow "/lib/**" mode="read"
-        allow "/lib64/**" mode="read"
         allow "/dev/**" mode="read"
         allow "/proc/**" mode="read"
         allow "/sys/**" mode="read"

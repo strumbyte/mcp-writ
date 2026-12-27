@@ -7,6 +7,10 @@
 //!
 //! The journal survives the end of the process, not a power failure: appends
 //! are not flushed to the device.
+//!
+//! The first frame holds a random key and the profile name under DPAPI. Each
+//! later frame carries a MAC made with that key, because a DPAPI call per
+//! object costs a launch that grants thousands of files several seconds.
 
 use super::acl::PropagatedObject;
 use super::recovery::{self, GrantId};
@@ -15,19 +19,54 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::path::PathBuf;
+use windows::Win32::Security::Cryptography::{
+    BCRYPT_HMAC_SHA256_ALG_HANDLE, BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom, BCryptHash,
+};
 use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
 pub(super) const EXTENSION: &str = "journal";
 pub(super) const MAX_LEN: u64 = 64 * 1024 * 1024;
-const MAGIC: &[u8] = b"mcp-writ ACL journal 1\n";
+const MAGIC: &[u8] = b"mcp-writ ACL journal 2\n";
 const OPEN_ATTEMPTS: usize = 4;
+const SECRET_LEN: usize = 32;
+const MAC_LEN: usize = 32;
+
+type Secret = [u8; SECRET_LEN];
+
+fn new_secret() -> io::Result<Secret> {
+    let mut secret = [0; SECRET_LEN];
+    // SAFETY: the generator only writes within the given buffer.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe { BCryptGenRandom(None, &mut secret, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }.ok()?;
+    Ok(secret)
+}
+
+/// Binds `entries` to the frame starting at `offset`, so frames cannot be
+/// changed, moved or repeated.
+fn mac(secret: &Secret, offset: u64, entries: &[u8]) -> io::Result<[u8; MAC_LEN]> {
+    let input = [&offset.to_le_bytes()[..], entries].concat();
+    let mut mac = [0; MAC_LEN];
+    // SAFETY: the algorithm is a constant pseudo-handle, and the buffers live
+    // across the call.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        BCryptHash(
+            BCRYPT_HMAC_SHA256_ALG_HANDLE,
+            Some(secret),
+            &input,
+            &mut mac,
+        )
+    }
+    .ok()?;
+    Ok(mac)
+}
 
 pub(super) struct GrantJournal {
     file: File,
     path: PathBuf,
     /// End of the last complete frame.
     len: u64,
-    profile: String,
+    secret: Secret,
 }
 
 impl GrantJournal {
@@ -46,6 +85,7 @@ impl GrantJournal {
     }
 
     fn try_open() -> io::Result<Self> {
+        let secret = new_secret()?;
         let path = recovery::store_directory()?
             .join(uuid::Uuid::new_v4().to_string())
             .with_extension(EXTENSION);
@@ -67,7 +107,7 @@ impl GrantJournal {
             file,
             path,
             len: 0,
-            profile: String::new(),
+            secret,
         };
         if let Err(e) = journal.write(MAGIC) {
             journal.discard();
@@ -78,8 +118,9 @@ impl GrantJournal {
 
     /// Name the profile this launch created.
     pub(super) fn begin(&mut self, profile: &str) -> io::Result<()> {
-        self.profile = profile.to_owned();
-        self.append(&recovery::payload_header(profile)?)
+        let header = recovery::payload_header(profile)?;
+        let blob = recovery::protect(&[&self.secret[..], &header].concat(), true)?;
+        self.append(&blob)
     }
 
     /// Record a grant's root, preceded by the given descendants. Entries for
@@ -89,23 +130,24 @@ impl GrantJournal {
         root: &GrantId,
         descendants: &[PropagatedObject],
     ) -> io::Result<()> {
-        let mut data = recovery::payload_header(&self.profile)?;
+        let mut data = Vec::new();
         for obj in descendants {
             let directory =
                 super::tree::file_is_non_reparse_directory(&obj.file).map_err(io::Error::other)?;
             root.push_related(&mut data, obj.identity, u8::from(directory) * 2);
         }
         root.push_root(&mut data);
+        let mac = mac(&self.secret, self.len, &data)?;
+        data.extend_from_slice(&mac);
         self.append(&data)
     }
 
-    fn append(&mut self, payload: &[u8]) -> io::Result<()> {
-        let blob = recovery::protect(payload, true)?;
-        let mut frame = u32::try_from(blob.len())
+    fn append(&mut self, body: &[u8]) -> io::Result<()> {
+        let mut frame = u32::try_from(body.len())
             .map_err(io::Error::other)?
             .to_le_bytes()
             .to_vec();
-        frame.extend_from_slice(&blob);
+        frame.extend_from_slice(body);
         self.write(&frame)
     }
 
@@ -158,7 +200,7 @@ pub(super) fn payload(bytes: &[u8]) -> io::Result<Option<Vec<u8>>> {
     let mut rest = bytes
         .strip_prefix(MAGIC)
         .ok_or_else(|| io::Error::other("invalid grant journal version"))?;
-    let mut merged: Option<Vec<u8>> = None;
+    let mut opened: Option<(Secret, Vec<u8>)> = None;
     let mut groups: Vec<Group> = Vec::new();
     let mut index = HashMap::new();
     // An incomplete tail is an append the owner did not live to finish. The
@@ -168,16 +210,26 @@ pub(super) fn payload(bytes: &[u8]) -> io::Result<Option<Vec<u8>>> {
         if len == 0 || tail.len() < len {
             break;
         }
-        let (blob, next) = tail.split_at(len);
+        let offset = (bytes.len() - rest.len()) as u64;
+        let (body, next) = tail.split_at(len);
         rest = next;
-        let frame = recovery::protect(blob, false)?;
-        let header = merged.get_or_insert_with(|| {
-            let entries = recovery::payload_entries(&frame).map_or(0, <[u8]>::len);
-            frame[..frame.len() - entries].to_vec()
-        });
-        let entries = frame
-            .strip_prefix(header.as_slice())
-            .ok_or_else(|| io::Error::other("grant journal names two profiles"))?;
+        let Some((secret, _)) = &opened else {
+            let frame = recovery::protect(body, false)?;
+            let (secret, header) = frame
+                .split_first_chunk()
+                .ok_or_else(|| io::Error::other("invalid grant journal key"))?;
+            if !recovery::payload_entries(header)?.is_empty() {
+                return Err(io::Error::other("invalid grant journal header"));
+            }
+            opened = Some((*secret, header.to_vec()));
+            continue;
+        };
+        let (entries, tag) = body
+            .split_last_chunk::<MAC_LEN>()
+            .ok_or_else(|| io::Error::other("invalid grant journal entry"))?;
+        if mac(secret, offset, entries)? != *tag {
+            return Err(io::Error::other("a grant journal entry was changed"));
+        }
         let (entries, trailing) = entries.as_chunks::<{ recovery::ENTRY_LEN }>();
         if !trailing.is_empty() {
             return Err(io::Error::other("invalid grant journal entry"));
@@ -204,6 +256,7 @@ pub(super) fn payload(bytes: &[u8]) -> io::Result<Option<Vec<u8>>> {
             }
         }
     }
+    let mut merged = opened.map(|(_, header)| header);
     if let Some(data) = &mut merged {
         for group in &groups {
             data.extend(group.descendants.iter().flatten());
@@ -233,9 +286,19 @@ fn split_kind(entry: &[u8; recovery::ENTRY_LEN]) -> ([u8; KEY_LEN], u8) {
 mod tests {
     use super::*;
 
-    fn frame(payload: &[u8]) -> Vec<u8> {
-        let blob = recovery::protect(payload, true).unwrap();
-        [&(blob.len() as u32).to_le_bytes()[..], &blob].concat()
+    const SECRET: Secret = [7; SECRET_LEN];
+
+    fn start(header: &[u8]) -> Vec<u8> {
+        let blob = recovery::protect(&[&SECRET[..], header].concat(), true).unwrap();
+        [MAGIC, &(blob.len() as u32).to_le_bytes(), &blob].concat()
+    }
+
+    fn push(journal: &mut Vec<u8>, entries: &[Vec<u8>]) {
+        let entries = entries.concat();
+        let tag = mac(&SECRET, journal.len() as u64, &entries).unwrap();
+        journal.extend(((entries.len() + MAC_LEN) as u32).to_le_bytes());
+        journal.extend(entries);
+        journal.extend(tag);
     }
 
     fn entry(id: u8, kind: u8) -> Vec<u8> {
@@ -247,16 +310,15 @@ mod tests {
     #[test]
     fn merges_each_root_with_every_descendant_before_it() {
         let header = recovery::payload_header("mcp-writ-fixture").unwrap();
-        let group = |entries: &[Vec<u8>]| frame(&[header.clone(), entries.concat()].concat());
-        let journal = [
-            MAGIC.to_vec(),
-            frame(&header),
-            group(&[entry(1, 0)]),
-            group(&[entry(2, 1)]),
-            group(&[entry(3, 2), entry(4, 0), entry(1, 1)]),
-            group(&[entry(3, 2), entry(5, 0), entry(1, 0)]),
-        ]
-        .concat();
+        let mut journal = start(&header);
+        for group in [
+            &[entry(1, 0)][..],
+            &[entry(2, 1)],
+            &[entry(3, 2), entry(4, 0), entry(1, 1)],
+            &[entry(3, 2), entry(5, 0), entry(1, 0)],
+        ] {
+            push(&mut journal, group);
+        }
         let expected = [
             header.clone(),
             entry(3, 2),
@@ -275,14 +337,19 @@ mod tests {
         for cut in 0..=MAGIC.len() {
             assert_eq!(payload(&MAGIC[..cut]).unwrap(), None);
         }
-        let whole = [MAGIC.to_vec(), frame(&header)].concat();
-        let next = frame(&[header.clone(), entry(1, 1)].concat());
-        for cut in 0..next.len() {
-            let torn = [&whole[..], &next[..cut]].concat();
-            assert_eq!(payload(&torn).unwrap().unwrap(), header);
+        let whole = start(&header);
+        let mut full = whole.clone();
+        push(&mut full, &[entry(1, 1)]);
+        for cut in whole.len()..full.len() {
+            assert_eq!(payload(&full[..cut]).unwrap().unwrap(), header);
         }
-        let mut changed = [&whole[..], &next[..]].concat();
-        *changed.last_mut().unwrap() ^= 1;
-        assert!(payload(&changed).is_err());
+        for changed in whole.len() + 4..full.len() {
+            let mut journal = full.clone();
+            journal[changed] ^= 1;
+            assert!(payload(&journal).is_err());
+        }
+        // Repeating an intact frame moves it to another offset.
+        let repeated = [&full[..], &full[whole.len()..]].concat();
+        assert!(payload(&repeated).is_err());
     }
 }

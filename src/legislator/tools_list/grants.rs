@@ -6,6 +6,8 @@ use super::ToolsListError;
 use crate::warden::DiscoveryGrants;
 
 mod collapse;
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+mod cpython_framework;
 mod plan;
 mod roots;
 #[cfg(target_os = "macos")]
@@ -232,7 +234,9 @@ pub(super) const DISCOVERY_MAX_GRANTS: usize = crate::warden::MAX_RETAINED_GRANT
 /// the discovery threat model the weakening is marginal: the sandboxed
 /// server cannot write outside its private tmpdir, so a later addition
 /// beneath a collapsed tree can only come from a trusted external
-/// process. The scan-time secret exclusion is never collapsed — a
+/// process. Where a principal other than root and the caller could make that
+/// addition the tree keeps exact grants, except the launched python.org
+/// CPython (see `cpython_framework`). The scan-time secret exclusion is never collapsed — a
 /// subtree with a reserved name
 /// anywhere beneath it keeps exact-file grants.
 #[cfg_attr(

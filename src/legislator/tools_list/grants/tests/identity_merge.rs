@@ -88,7 +88,18 @@ fn collapse_selection_charges_a_free_child_consistently_when_choosing_its_parent
     };
     let costed = |path: &Path| path != child;
 
-    let collapses = select_collapses(&plan, &[], 100, 0, &costed, &|_| true, true, None).unwrap();
+    let collapses = select_collapses(
+        &plan,
+        &[],
+        100,
+        0,
+        &costed,
+        &|_| true,
+        true,
+        &|_| false,
+        None,
+    )
+    .unwrap();
     assert_eq!(collapses, vec![root]);
 }
 
@@ -108,8 +119,55 @@ fn collapse_selection_accepts_a_parent_before_its_contents() {
     };
     let costed = |path: &Path| path != child;
 
-    let collapses = select_collapses(&plan, &[], 100, 0, &costed, &|_| true, true, None).unwrap();
+    let collapses = select_collapses(
+        &plan,
+        &[],
+        100,
+        0,
+        &costed,
+        &|_| true,
+        true,
+        &|_| false,
+        None,
+    )
+    .unwrap();
     assert_eq!(collapses, vec![root]);
+}
+
+#[test]
+fn collapse_selection_skips_a_directory_others_can_replace() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let first = root.join("first");
+    let second = root.join("second");
+    let plan = CarvePlan {
+        files: [&first, &second]
+            .iter()
+            .flat_map(|dir| ["a", "b", "c"].map(|name| dir.join(name)))
+            .collect(),
+        directories: [first.clone(), second.clone()].into_iter().collect(),
+        collapsed: Vec::new(),
+        #[cfg(windows)]
+        collapsed_exact: std::collections::HashMap::new(),
+    };
+    std::fs::create_dir(&first).unwrap();
+    std::fs::create_dir(&second).unwrap();
+    let select = |replaceable: &dyn Fn(&Path) -> bool| {
+        select_collapses(
+            &plan,
+            &[],
+            100,
+            0,
+            &|_| true,
+            &|_| true,
+            false,
+            replaceable,
+            None,
+        )
+        .unwrap()
+    };
+    assert_eq!(select(&|dir| dir == first), vec![second.clone()]);
+    assert!(select(&|_| true).is_empty());
 }
 
 #[test]
@@ -129,7 +187,18 @@ fn collapse_selection_keeps_disjoint_candidates_eligible() {
     };
     let costed = |_: &Path| true;
 
-    let collapses = select_collapses(&plan, &[], 100, 0, &costed, &|_| true, true, None).unwrap();
+    let collapses = select_collapses(
+        &plan,
+        &[],
+        100,
+        0,
+        &costed,
+        &|_| true,
+        true,
+        &|_| false,
+        None,
+    )
+    .unwrap();
     assert_eq!(collapses.len(), 2);
     assert!(collapses.contains(&first));
     assert!(collapses.contains(&second));
@@ -157,7 +226,8 @@ fn collapse_selection_charges_preexisting_replacement_cost() {
     // total 4 and limit 1, selection must continue to the second
     // disjoint collapse instead of stopping after an uncharged first
     // replacement appears to fit.
-    let collapses = select_collapses(&plan, &[], 4, 1, &costed, &|_| true, true, None).unwrap();
+    let collapses =
+        select_collapses(&plan, &[], 4, 1, &costed, &|_| true, true, &|_| false, None).unwrap();
     assert_eq!(collapses.len(), 2);
     assert!(collapses.contains(&first));
     assert!(collapses.contains(&second));

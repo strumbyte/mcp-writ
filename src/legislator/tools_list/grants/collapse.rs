@@ -270,11 +270,6 @@ pub(super) fn collapse_has_replaceable_ancestry(dir: &Path) -> bool {
     }
 }
 
-#[cfg(any(windows, target_os = "linux"))]
-pub(super) fn collapse_has_replaceable_ancestry(_dir: &Path) -> bool {
-    false
-}
-
 /// Backend-aligned cost of one collapsed entry. Windows retains one
 /// pre-resume verification handle for every collapsed tree. Its pinned ACL
 /// object costs another resource only when neither a pre-existing policy
@@ -303,6 +298,7 @@ pub(super) fn select_collapses(
     costed: &dyn Fn(&Path) -> bool,
     dir_costed: &dyn Fn(&Path) -> bool,
     windows_accounting: bool,
+    replaceable: &dyn Fn(&Path) -> bool,
     deadline: Option<Instant>,
 ) -> Result<Vec<PathBuf>, String> {
     use std::collections::{BTreeSet, HashMap, HashSet};
@@ -361,7 +357,7 @@ pub(super) fn select_collapses(
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Err("carve deadline expired".to_string());
         }
-        if collapse_has_replaceable_ancestry(dir) {
+        if replaceable(dir) {
             continue;
         }
         candidates.push((savings, dir.clone()));

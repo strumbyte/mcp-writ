@@ -851,10 +851,8 @@ fn collapsed_tree_access_check_is_open_only_and_preserves_explicit_deny() {
     assert!(acl_has_explicit_deny_mask(&child, DENY_READ_EXECUTE_MASK));
     let before = stored_dacl_sddl(&child);
     let pinned_root = open_acl_object(&tree, true, true).unwrap();
-    let enum_root =
-        open_verification_directory_with_access(&tree, GENERIC_READ | GENERIC_EXECUTE).unwrap();
 
-    let error = verify_tree_access(&pinned_root, &enum_root, GENERIC_READ | GENERIC_EXECUTE)
+    let error = verify_tree_access(&tree, &pinned_root, GENERIC_READ | GENERIC_EXECUTE)
         .expect_err("the explicit deny must fail the effective-access open");
     assert!(error.contains("child.txt"), "{error}");
     assert_eq!(
@@ -878,10 +876,8 @@ fn collapsed_tree_access_check_does_not_require_execute_on_read_only_files() {
     // receive the traversal half of the collapsed grant's access mask.
     install_unprotected_dacl(&child, "D:(D;;0x20;;;WD)(A;;FA;;;WD)");
     let pinned_root = open_acl_object(&tree, true, true).unwrap();
-    let enum_root =
-        open_verification_directory_with_access(&tree, GENERIC_READ | GENERIC_EXECUTE).unwrap();
 
-    verify_tree_access(&pinned_root, &enum_root, GENERIC_READ | GENERIC_EXECUTE)
+    verify_tree_access(&tree, &pinned_root, GENERIC_READ | GENERIC_EXECUTE)
         .expect("execute-only denial must not reject a read-only discovery file");
 }
 
@@ -902,10 +898,8 @@ fn collapsed_tree_access_check_requires_execute_on_native_images() {
     std::fs::write(&child, b"image").unwrap();
     install_unprotected_dacl(&child, "D:(D;;0x20;;;WD)(A;;FA;;;WD)");
     let pinned_root = open_acl_object(&tree, true, true).unwrap();
-    let enum_root =
-        open_verification_directory_with_access(&tree, GENERIC_READ | GENERIC_EXECUTE).unwrap();
 
-    let error = verify_tree_access(&pinned_root, &enum_root, GENERIC_READ | GENERIC_EXECUTE)
+    let error = verify_tree_access(&tree, &pinned_root, GENERIC_READ | GENERIC_EXECUTE)
         .expect_err("an execute-only denial must reject a native image dependency");
     assert!(error.contains("helper.exe"), "{error}");
 }

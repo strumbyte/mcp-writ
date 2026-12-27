@@ -37,17 +37,12 @@ fn write_policy(dir: &Path, content: &str) -> PathBuf {
     path
 }
 
-/// Create a fake runner binary (a shell script) that is executable.
+/// Create a fake runner binary.
 /// This is used when the real mcp-secure-runner is not needed for the test
 /// (e.g., --output-dockerfile or build-only tests).
 fn create_fake_runner(dir: &Path) -> PathBuf {
     let runner = dir.join("fake-runner");
-    fs::write(&runner, "#!/bin/sh\nexec \"$@\"\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&runner, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    common::write_fake_linux_runner(&runner, b"");
     runner
 }
 
@@ -209,19 +204,13 @@ fn test_output_dockerfile_records_runner_caps() {
     ensure_alpine_image();
 
     // A fake runner carrying the NUL-terminated capability marker — the
-    // scan is byte-level, so a comment containing the marker suffices.
+    // scan is byte-level, so the marker can follow the ELF header.
     let dir = make_test_dir("output_df_caps");
     let runner = dir.join("fake-runner");
-    fs::write(
+    common::write_fake_linux_runner(
         &runner,
-        b"#!/bin/sh\n# MCP_WRIT_RUNNER_CAPS:{\"v\":\"9.9.9-test\",\"caps\":[\"guest-report-1\"]}\0\nexec \"$@\"\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&runner, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+        b"MCP_WRIT_RUNNER_CAPS:{\"v\":\"9.9.9-test\",\"caps\":[\"guest-report-1\"]}\0",
+    );
     let output_path = dir.join("Dockerfile.out");
 
     let (_stdout, stderr, code) = run_wrap_image(&[
@@ -537,8 +526,9 @@ fn test_wrap_image_build_full_flow() {
         .args([
             "run",
             "--rm",
-            &tag,
+            "--entrypoint",
             "ls",
+            &tag,
             "/usr/local/bin/mcp-secure-runner",
         ])
         .output()
@@ -551,7 +541,14 @@ fn test_wrap_image_build_full_flow() {
 
     // Verify policy file is in the image
     let policy_check = Command::new("docker")
-        .args(["run", "--rm", &tag, "cat", "/etc/mcp-secure/policy.kdl"])
+        .args([
+            "run",
+            "--rm",
+            "--entrypoint",
+            "cat",
+            &tag,
+            "/etc/mcp-secure/policy.kdl",
+        ])
         .output()
         .unwrap();
     assert!(

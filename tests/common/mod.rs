@@ -3,7 +3,7 @@
 //! and evidence copying), `binaries` (compiled binary and fixture
 //! argv), `spawn` (sandboxed spawns and policy snippets),
 //! `fixture_layout` (real-server fixture layout), `kdl` (block-edit
-//! helpers), and `mcp` (wire framing). Every helper is re-exported
+//! helpers), `runner` (stand-in guest runner), and `mcp` (wire framing). Every helper is re-exported
 //! flat so callers keep writing `common::helper(...)`.
 #![allow(dead_code)]
 
@@ -14,6 +14,7 @@ mod kdl;
 mod mcp;
 mod open_path_fixture;
 mod paths;
+mod runner;
 mod spawn;
 
 // Not every integration binary touches every topic — the re-exports
@@ -32,5 +33,7 @@ pub use mcp::*;
 pub use open_path_fixture::*;
 #[allow(unused_imports)]
 pub use paths::*;
+#[allow(unused_imports)]
+pub use runner::*;
 #[allow(unused_imports)]
 pub use spawn::*;

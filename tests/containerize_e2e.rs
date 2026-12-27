@@ -106,6 +106,17 @@ fn run_containerize_with(args: &[&str], allow_mutable_tag: bool) -> (String, Str
     if cfg!(windows) {
         cmd.env("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1");
     }
+    // A fixture policy belongs to the invoking user, so a build needs its
+    // approval digest, the same as an operator's own policy would.
+    if let Some(pos) = args.iter().position(|a| *a == "--policy")
+        && let Some(policy) = args.get(pos + 1).map(Path::new)
+        && policy.is_file()
+    {
+        cmd.env(
+            mcp_writ::policy::authority::POLICY_APPROVAL_SHA256_ENV,
+            common::fixture_document_digest(policy, None),
+        );
+    }
     let output = cmd
         .output()
         .unwrap_or_else(|e| panic!("failed to run mcp-writ containerize: {e}"));
@@ -129,7 +140,9 @@ fn docker_rmi(tag: &str) {
 ///
 /// The `containerize` subcommand doesn't accept `--runner-binary`; it auto-resolves
 /// the runner from `<exe_dir>/runners/mcp-secure-runner-linux-<arch>`.
-/// For E2E tests we place a small shell script there so Docker build succeeds.
+/// For E2E tests we place a stand-in there so Docker build succeeds. A build
+/// directory kept between runs may still hold an older stand-in, a shell
+/// script; that one is replaced, any other file is left alone.
 /// Returns `true` if the runner is in place.
 fn ensure_fake_runner() -> bool {
     let mut exe_dir = std::env::current_exe().unwrap(); // nosemgrep: rust.lang.security.current-exe.current-exe
@@ -147,22 +160,16 @@ fn ensure_fake_runner() -> bool {
     let runners_dir = exe_dir.join("runners");
     let runner_path = runners_dir.join(format!("mcp-secure-runner-linux-{arch}"));
 
-    if runner_path.exists() {
+    if runner_path.exists()
+        && !fs::read(&runner_path).is_ok_and(|bytes| bytes.starts_with(b"#!/bin/sh\n"))
+    {
         return true;
     }
 
     if fs::create_dir_all(&runners_dir).is_err() {
         return false;
     }
-    // Write a minimal shell script that just execs its arguments
-    if fs::write(&runner_path, "#!/bin/sh\nexec \"$@\"\n").is_err() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&runner_path, fs::Permissions::from_mode(0o755));
-    }
+    common::write_fake_linux_runner(&runner_path, b"");
     runner_path.exists()
 }
 
@@ -570,8 +577,9 @@ fn test_containerize_nodejs_basic() {
         .args([
             "run",
             "--rm",
-            &tag,
+            "--entrypoint",
             "ls",
+            &tag,
             "/usr/local/bin/mcp-secure-runner",
         ])
         .output()
@@ -584,7 +592,14 @@ fn test_containerize_nodejs_basic() {
 
     // Verify policy is in the image
     let policy_check = Command::new("docker")
-        .args(["run", "--rm", &tag, "cat", "/etc/mcp-secure/policy.kdl"])
+        .args([
+            "run",
+            "--rm",
+            "--entrypoint",
+            "cat",
+            &tag,
+            "/etc/mcp-secure/policy.kdl",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -600,7 +615,7 @@ fn test_containerize_nodejs_basic() {
 
     // Verify source files are in the image
     let source_check = Command::new("docker")
-        .args(["run", "--rm", &tag, "ls", "/app/"])
+        .args(["run", "--rm", "--entrypoint", "ls", &tag, "/app/"])
         .output()
         .unwrap();
     assert!(
@@ -728,7 +743,14 @@ fn test_containerize_base_image_override() {
     // Verify the image is based on alpine (not node)
     // Check that /etc/alpine-release exists in the image
     let alpine_check = Command::new("docker")
-        .args(["run", "--rm", &tag, "cat", "/etc/alpine-release"])
+        .args([
+            "run",
+            "--rm",
+            "--entrypoint",
+            "cat",
+            &tag,
+            "/etc/alpine-release",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -780,7 +802,14 @@ fn test_containerize_policy_injection() {
 
     // Read the policy back from the container
     let policy_read = Command::new("docker")
-        .args(["run", "--rm", &tag, "cat", "/etc/mcp-secure/policy.kdl"])
+        .args([
+            "run",
+            "--rm",
+            "--entrypoint",
+            "cat",
+            &tag,
+            "/etc/mcp-secure/policy.kdl",
+        ])
         .output()
         .unwrap();
     assert!(

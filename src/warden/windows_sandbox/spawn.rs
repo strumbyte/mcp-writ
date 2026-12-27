@@ -80,9 +80,10 @@ fn collapsed_exact_for_path<'a>(
     if let Some(exact) = collapsed_exact.get(path) {
         return Some(exact);
     }
+    let mut matcher = crate::fsoverlap::SpellingMatcher::new(path);
     let mut folded = collapsed_exact
         .iter()
-        .filter(|(scan_path, _)| crate::fsoverlap::path_spellings_equal(scan_path, path));
+        .filter(|(scan_path, _)| matcher.matches(scan_path));
     let (_, exact) = folded.next()?;
     if folded.next().is_some() {
         return None;

@@ -5,17 +5,21 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use super::super::ToolsListError;
+#[cfg(target_os = "macos")]
+use super::collapse::collapse_has_replaceable_ancestry;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use super::collapse::{
     CarvePlan, apply_collapses, collapsed_replacement_cost, filter_unscanned_plan, select_collapses,
 };
+#[cfg(target_os = "macos")]
+use super::cpython_framework::SharedRuntime;
 #[cfg(any(target_os = "linux", test))]
 use super::roots::arg_parent_dirs;
 use super::roots::grant_names_dir;
 #[cfg(target_os = "macos")]
 use super::sbpl::{
     ByteReestimate, SbplEstimateCache, estimate_discovery_sbpl_bytes, sbpl_denied_canonical_paths,
-    sbpl_exec_map_index, select_byte_collapse,
+    sbpl_exec_map_index, select_byte_collapses,
 };
 use super::scan::{CarvedTree, carved_grant_paths_for_discovery};
 use super::secrets::deny_covered_secrets;
@@ -397,6 +401,8 @@ pub(super) fn carve_roots_with_limit_and_exec_map(
                 detail,
             )
         })?;
+    #[cfg(target_os = "macos")]
+    let watched;
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     {
         let parent = parents
@@ -404,6 +410,13 @@ pub(super) fn carve_roots_with_limit_and_exec_map(
             .map_or_else(|| Path::new(""), |p| p.as_path());
         filter_unscanned_plan(&mut plan, &unscanned, &preserved_payload_entries, deadline)
             .map_err(|detail| error(parent, detail))?;
+        #[cfg(target_os = "macos")]
+        let shared_runtime = SharedRuntime::for_launch(scan_launch_image, &plan);
+        #[cfg(target_os = "macos")]
+        let replaceable =
+            |dir: &Path| collapse_has_replaceable_ancestry(dir) && !shared_runtime.permits(dir);
+        #[cfg(not(target_os = "macos"))]
+        let replaceable = |_: &Path| false;
 
         // The backend resource count the plan costs: one per distinct
         // directory listing, one per exact file the policy does not already
@@ -479,6 +492,7 @@ pub(super) fn carve_roots_with_limit_and_exec_map(
                 &costed,
                 &dir_costed,
                 cfg!(windows),
+                &replaceable,
                 deadline,
             )
             .map_err(|detail| error(parent, detail))?;
@@ -495,7 +509,7 @@ pub(super) fn carve_roots_with_limit_and_exec_map(
         // fit while their SBPL text cannot compile. The count pass above
         // remains unchanged; this pass only adds further collapses when
         // the renderer-shaped byte estimate crosses the seatbelt ceiling.
-        // Each iteration re-estimates the whole plan, so shared ancestor
+        // Each round re-estimates the whole plan, so shared ancestor
         // savings and subsumed nested collapses are accounted exactly in
         // the accepted state rather than accumulated speculatively.
         #[cfg(target_os = "macos")]
@@ -525,7 +539,7 @@ pub(super) fn carve_roots_with_limit_and_exec_map(
                 if deadline.is_some_and(|d| Instant::now() >= d) {
                     return Err(error(parent, "carve deadline expired".to_owned()));
                 }
-                let collapse = {
+                let collapses = {
                     let mut reestimate = ByteReestimate {
                         policy: &next,
                         map_dirs: &map_dirs,
@@ -536,12 +550,14 @@ pub(super) fn carve_roots_with_limit_and_exec_map(
                         current_bytes: profile_bytes,
                         deadline,
                     };
-                    select_byte_collapse(
+                    select_byte_collapses(
                         &plan,
                         &blocked,
                         &uncosted,
                         total,
                         grant_limit,
+                        ceiling,
+                        &replaceable,
                         &mut reestimate,
                     )
                     .map_err(|detail| error(parent, detail))?
@@ -549,10 +565,10 @@ pub(super) fn carve_roots_with_limit_and_exec_map(
                 if deadline.is_some_and(|d| Instant::now() >= d) {
                     return Err(error(parent, "carve deadline expired".to_owned()));
                 }
-                let Some(collapse) = collapse else {
+                if collapses.is_empty() {
                     break;
-                };
-                apply_collapses(&mut plan, std::slice::from_ref(&collapse));
+                }
+                apply_collapses(&mut plan, &collapses);
                 total = cost(&plan);
                 profile_bytes = estimate_discovery_sbpl_bytes(
                     &next,
@@ -571,6 +587,9 @@ pub(super) fn carve_roots_with_limit_and_exec_map(
             // evidence for the backend's existing oversize-profile
             // error, and `sbpl_profile_for_spawn` stays the authoritative
             // fail-closed gate at the real compile ceiling.
+            watched = shared_runtime
+                .watch(&plan.collapsed)
+                .map_err(ToolsListError::RuntimeChanged)?;
         }
     }
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -580,6 +599,10 @@ pub(super) fn carve_roots_with_limit_and_exec_map(
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     {
         scopes.unscanned = unscanned.iter().cloned().collect();
+        #[cfg(target_os = "macos")]
+        {
+            scopes.watched = watched;
+        }
         #[cfg(windows)]
         {
             scopes.ungrantable = ungrantable.iter().cloned().collect();

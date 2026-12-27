@@ -60,6 +60,12 @@ pub struct DiscoveryGrants {
     /// files above.
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub(crate) collapsed: std::collections::HashSet<PathBuf>,
+    /// Recursively granted trees that administrators can write to, as they
+    /// were before the launch, with the program files whose signature was
+    /// checked. Discovery discards the server's answer when they differ
+    /// afterwards.
+    #[cfg(target_os = "macos")]
+    pub(crate) watched: crate::fspriv::TreeSnapshot,
     /// Exact scan entries a collapsed root replaces. Windows keeps them
     /// as the fail-closed fallback when the recursive ACL grant cannot
     /// be proven on the tree actually present at launch time.

@@ -3,9 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use super::collapse::{
-    CarvePlan, apply_collapses, collapse_has_replaceable_ancestry, sealed_collapse_dirs,
-};
+use super::collapse::{CarvePlan, apply_collapses, sealed_collapse_dirs};
 use super::spellings::{canonicalize_deepest, exact_policy_path};
 
 /// Fixed SBPL prologue/epilog cost the discovery plan does not control:
@@ -593,29 +591,43 @@ impl ByteReestimate<'_> {
 /// collapses are still byte-positive here: an exact-file rule is 40
 /// fixed bytes plus the filename longer than the recursive spelling.
 ///
-/// The additive net only ranks candidates: it excludes shared
-/// ancestor-metadata effects, so even a positive score is not accepted on
-/// its own. The most plausible candidates (largest additive net first,
-/// bounded to the first few — deeper chains dominate the missing term) are
-/// re-estimated exactly against the current whole-plan bytes, and the first
+/// The additive net excludes shared ancestor-metadata effects, which only
+/// ever add to the saving: a positive net is a proven saving, taken largest
+/// first. When no net is positive, the most plausible candidates (bounded to
+/// the first few — deeper chains dominate the missing term) are re-estimated
+/// exactly against the current whole-plan bytes, and the first
 /// exact-positive one is selected. Candidates beyond the bound stay
 /// unexamined — a miss only ever keeps the exact plan for the backend's own
 /// oversize refusal, never widens a tree for nothing.
+///
+/// A whole-plan estimate per accepted collapse made a launch take tens of
+/// seconds on trees that need many small collapses, so one call returns
+/// every collapse the current scores already decide, in the order single
+/// selection would take them. Collapses of disjoint trees do not change
+/// each other's score. The batch stops once an upper bound of its saving
+/// reaches the ceiling, so it never holds a collapse that selecting one at
+/// a time would not have reached. Empty means nothing more can be saved.
 #[cfg(target_os = "macos")]
-pub(super) fn select_byte_collapse(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn select_byte_collapses(
     plan: &CarvePlan,
     blocked: &[PathBuf],
     preexisting: &dyn Fn(&Path) -> bool,
     count_total: usize,
     grant_limit: usize,
+    ceiling: usize,
+    replaceable: &dyn Fn(&Path) -> bool,
     reestimate: &mut ByteReestimate,
-) -> Result<Option<PathBuf>, String> {
-    use std::collections::HashMap;
+) -> Result<Vec<PathBuf>, String> {
+    use std::collections::{BTreeSet, HashMap};
     let map_dirs = reestimate.map_dirs;
     let denied_canon = reestimate.denied_canon;
     let sealed = sealed_collapse_dirs(plan, blocked, reestimate.deadline)?;
     let mut savings_beneath: HashMap<PathBuf, usize> = HashMap::new();
     let mut count_savings_beneath: HashMap<PathBuf, usize> = HashMap::new();
+    // Every ancestor-metadata line a collapse could remove names a scanned
+    // directory at or beneath it.
+    let mut metadata_beneath: HashMap<PathBuf, usize> = HashMap::new();
     for file in &plan.files {
         if reestimate.deadline.is_some_and(|d| Instant::now() >= d) {
             return Err("carve deadline expired".to_string());
@@ -659,6 +671,15 @@ pub(super) fn select_byte_collapse(
         } else {
             directory_sbpl_bytes(directory)
         };
+        let metadata =
+            crate::warden::macos_sandbox::sbpl_metadata_literal_rule(&sbpl_path_escaped(directory))
+                .len();
+        for ancestor in directory.ancestors() {
+            if plan.directories.contains(ancestor) {
+                let entry = metadata_beneath.entry(ancestor.to_path_buf()).or_default();
+                *entry = entry.saturating_add(metadata);
+            }
+        }
         for ancestor in directory.ancestors().skip(1) {
             if plan.directories.contains(ancestor) {
                 let entry = savings_beneath.entry(ancestor.to_path_buf()).or_default();
@@ -704,7 +725,7 @@ pub(super) fn select_byte_collapse(
     // collapse would add. Non-positive nets are not rejected yet: the
     // bound excludes vanishing ancestor-metadata lines, so the exact
     // trial below gets the final word for the most plausible few.
-    let mut candidates: Vec<(i128, PathBuf)> = Vec::new();
+    let mut candidates: Vec<(i128, PathBuf, i128)> = Vec::new();
     for dir in &plan.directories {
         if reestimate.deadline.is_some_and(|d| Instant::now() >= d) {
             return Err("carve deadline expired".to_string());
@@ -749,27 +770,59 @@ pub(super) fn select_byte_collapse(
         if reestimate.deadline.is_some_and(|d| Instant::now() >= d) {
             return Err("carve deadline expired".to_string());
         }
-        if collapse_has_replaceable_ancestry(dir) {
+        if replaceable(dir) {
             continue;
         }
         // Non-positive nets stay in the candidate list: the additive
         // bound excludes vanishing ancestor metadata, so the exact trial
         // below gets the final word for the most plausible few.
-        candidates.push((net, dir.clone()));
+        candidates.push((
+            net,
+            dir.clone(),
+            added_count as i128 - removed_count as i128,
+        ));
     }
     candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    // A positive additive net is a proven saving: the terms it leaves out
+    // only ever add to it.
+    let mut batch: Vec<PathBuf> = Vec::new();
+    let mut batched: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut bytes = reestimate.current_bytes as i128;
+    let mut count = count_total as i128;
+    for (net, dir, count_delta) in candidates.iter().take_while(|(net, ..)| *net > 0) {
+        if reestimate.deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err("carve deadline expired".to_string());
+        }
+        // An overlapping tree is scored against entries the batch already
+        // removed, so its turn comes with the next call's fresh scores.
+        let overlaps = dir.ancestors().any(|a| batched.contains(a))
+            || batched
+                .range(dir.clone()..)
+                .next()
+                .is_some_and(|inner| inner.starts_with(dir));
+        if bytes <= ceiling as i128 || overlaps || count + count_delta > grant_limit as i128 {
+            break;
+        }
+        bytes -= net + metadata_beneath.get(dir).copied().unwrap_or(0) as i128;
+        count += count_delta;
+        batched.insert(dir.clone());
+        batch.push(dir.clone());
+    }
+    if !batch.is_empty() {
+        return Ok(batch);
+    }
     // Re-estimate the whole plan with each collapse applied in additive-score
     // order and take the first exact-positive one. The trial is the acceptance
     // loop's own cost model measured against the bytes it already computed, so
     // the saving it reports can never exceed what accepting would observe.
     const EXACT_TRIAL_LIMIT: usize = 8;
-    for (_, dir) in candidates.iter().take(EXACT_TRIAL_LIMIT) {
+    for (_, dir, _) in candidates.iter().take(EXACT_TRIAL_LIMIT) {
         if reestimate.deadline.is_some_and(|d| Instant::now() >= d) {
             return Err("carve deadline expired".to_string());
         }
         if reestimate.trial_saving(plan, dir)?.is_some() {
-            return Ok(Some(dir.clone()));
+            return Ok(vec![dir.clone()]);
         }
     }
-    Ok(None)
+    Ok(Vec::new())
 }

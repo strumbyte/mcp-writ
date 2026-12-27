@@ -48,6 +48,11 @@ fn warn_unrecorded(gap: &RecordGap, error: &std::io::Error) {
     );
 }
 
+/// Threads that share the pre-resume access check of one launch.
+const MAX_ACCESS_CHECK_THREADS: usize = 8;
+/// Below this many targets another thread costs more than it saves.
+const MIN_ACCESS_CHECKS_PER_THREAD: usize = 64;
+
 enum ExistingAccessBacking {
     Owned(std::fs::File),
     Grant(usize),
@@ -153,7 +158,7 @@ impl CollapsedAccess {
                 self.path.display()
             ));
         }
-        verify_tree_access(&self.file, &checked, self.required)?;
+        verify_tree_access(&self.path, &self.file, self.required)?;
         let rechecked = open_verification_directory_with_access(&self.path, self.required)
             .map_err(|e| format!("reopen directory {}: {e}", self.path.display()))?;
         if acl_object_identity(&rechecked) != Some(pinned) {
@@ -194,9 +199,10 @@ pub(in crate::warden) fn scan_identity_for_path<'a>(
     if let Some(identity) = identities.get(path) {
         return Some(identity);
     }
+    let mut matcher = crate::fsoverlap::SpellingMatcher::new(path);
     identities
         .iter()
-        .find(|(scan_path, _)| crate::fsoverlap::path_spellings_equal(scan_path, path))
+        .find(|(scan_path, _)| matcher.matches(scan_path))
         .map(|(_, identity)| identity)
 }
 
@@ -1576,15 +1582,32 @@ impl AppContainerSandbox {
             OwnedHandle::from_raw_handle(token.0)
         };
         let result_slots = &mut collapsed_results;
+        // Opening a file that the host's antivirus has not seen yet waits for
+        // its scan, milliseconds each. A runtime has thousands of files, so
+        // several threads share the exact targets.
+        let workers = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(MAX_ACCESS_CHECK_THREADS);
+        let per_worker = targets
+            .len()
+            .div_ceil(workers)
+            .max(MIN_ACCESS_CHECKS_PER_THREAD);
+        let token = &token;
+        // Only fresh threads impersonate. Their termination discards the
+        // token, including on error or unwinding.
+        let impersonate = move || {
+            // SAFETY: the token outlives the scope that joins every worker.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            unsafe { ImpersonateLoggedOnUser(HANDLE(token.as_raw_handle())) }
+                .map_err(|e| error(format!("use suspended AppContainer token: {e}")))
+        };
         let outcome = std::thread::scope(|scope| {
-            let worker = std::thread::Builder::new()
-                .spawn_scoped(scope, move || {
-                    // SAFETY: only this fresh thread impersonates. Its termination
-                    // discards its token, including on error or unwinding.
-                    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-                    unsafe { ImpersonateLoggedOnUser(HANDLE(token.as_raw_handle())) }
-                        .map_err(|e| error(format!("use suspended AppContainer token: {e}")))?;
-                    for target in targets {
+            let mut started = Vec::new();
+            let mut result = Ok(());
+            for chunk in targets.chunks_mut(per_worker) {
+                let worker = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    impersonate()?;
+                    for target in chunk {
                         let pinned = match &target.backing {
                             ExistingAccessBacking::Owned(file) => file,
                             ExistingAccessBacking::Grant(index) => {
@@ -1604,6 +1627,33 @@ impl AppContainerSandbox {
                             Some(result.as_ref().map(|_| ()).map_err(ToString::to_string));
                         result?;
                     }
+                    Ok(())
+                });
+                match worker {
+                    Ok(worker) => started.push(worker),
+                    Err(e) => {
+                        result = Err(error(format!("start AppContainer access check: {e}")));
+                        break;
+                    }
+                }
+            }
+            // Joined in target order, so the reported failure is the first
+            // one whatever the scheduling. Every worker must have passed.
+            let mut checked = Ok(());
+            for worker in started {
+                let outcome = worker
+                    .join()
+                    .unwrap_or_else(|_| Err(error("AppContainer access check stopped".to_owned())));
+                checked = checked.and(outcome);
+            }
+            checked.and(result)?;
+            if collapsed.is_empty() {
+                return Ok(());
+            }
+            let collapsed = &collapsed;
+            std::thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    impersonate()?;
                     for (target, checked) in collapsed.iter().zip(result_slots.iter_mut()) {
                         let result = target.verify().map_err(|e| {
                             format!(
@@ -1616,11 +1666,21 @@ impl AppContainerSandbox {
                     }
                     Ok(())
                 })
-                .map_err(|e| error(format!("start AppContainer access check: {e}")))?;
-            worker
+                .map_err(|e| error(format!("start AppContainer access check: {e}")))?
                 .join()
                 .map_err(|_| error("AppContainer access check stopped".to_owned()))?
         });
+        // The launch stops at the first failure, and its report shows what
+        // follows as unchecked, also where another thread got further.
+        if let Some(failed) = self
+            .existing_access
+            .iter()
+            .position(|target| matches!(target.checked, Some(Err(_))))
+        {
+            for target in &mut self.existing_access[failed + 1..] {
+                target.checked = None;
+            }
+        }
         self.collapsed_access_results = collapsed_results;
         outcome
     }
