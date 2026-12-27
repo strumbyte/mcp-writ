@@ -924,7 +924,12 @@ fn empty_accounting_before_sealed_termination_does_not_confirm_cleanup() {
     )
     .unwrap();
     assert!(job.wait().unwrap().success());
-    assert_eq!(job.job_accounting_count().unwrap(), 0);
+    // The process handle is signaled shortly before the Job's count drops.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while job.job_accounting_count().unwrap() != 0 {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     assert_eq!(
         job.active_job_processes().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock

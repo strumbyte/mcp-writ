@@ -912,3 +912,56 @@ async fn a_frame_too_deep_to_classify_fails_closed() {
         "{result:?}"
     );
 }
+
+/// An answer to no known request must not consume one that the client sends
+/// under the same id while the refusal is being written.
+#[tokio::test]
+async fn an_orphan_response_leaves_a_later_request_with_its_id_alone() {
+    let (shared, _abort_rx, _client_read) = shared_for_test();
+    // One byte of buffer: the refusal cannot finish before the test reads it.
+    let (mut slow_read, slow_write) = tokio::io::duplex(1);
+    *shared.client_out.lock().await = Box::new(slow_write);
+    let mut st = S2cListState::new();
+    let id = RpcId::from_u64(42);
+    for frame in [
+        // Shape and evidence, then shape alone (no `jsonrpc` member).
+        crate::framing::oversize_frame_for_test(&format!(
+            r#"{{"id":42,{}"result":"{}"}}"#,
+            " ".repeat(20_000),
+            "x".repeat(20_000)
+        ))
+        .await,
+        crate::framing::OversizeFrame {
+            head: br#"{"id":42,"id":42.0,"result":1}"#.to_vec(),
+            tail: Vec::new(),
+            head_next: None,
+            bytes: 30,
+            terminated: true,
+            envelope_ids: Default::default(),
+        },
+    ] {
+        let client = async {
+            use tokio::io::AsyncReadExt;
+            slow_read.read_u8().await.unwrap();
+            {
+                let mut wire = shared.wire.lock().await;
+                let ext = ExtractedRequest::default();
+                wire.register(
+                    C2S,
+                    id.clone(),
+                    TrackedRequest::from_extracted("tools/call", V26, true, false, &ext),
+                )
+                .expect("register the later tools/call");
+                wire.mark_dispatched(C2S, &id);
+            }
+            while slow_read.read_u8().await.unwrap() != b'\n' {}
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::join!(oversize::s2c_oversize(&shared, &mut st, &frame), client)
+        })
+        .await
+        .expect("only the refusal is written");
+        result.expect("an orphan does not end the session");
+        assert!(shared.wire.lock().await.take(C2S, &id).is_some());
+    }
+}

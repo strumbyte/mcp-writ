@@ -1040,6 +1040,13 @@ pub(crate) fn init_main() -> i32 {
     // Before the fork: the workload can be running before this process gets
     // to wait for it, and a forwarded signal must not end this one first.
     let (waited, workload_mask) = block_supervision_signals();
+    let (passed_on_r, passed_on_w) = match pipe_pair() {
+        Ok(pair) => pair,
+        Err(e) => {
+            send_err(sock, "pidns-pipe", e.raw_os_error().unwrap_or(-1));
+            return 97;
+        }
+    };
 
     // Fork once more: the child lands in the new pid namespace as its
     // init (pid 1) — every descendant stays inside the isolation and
@@ -1061,9 +1068,20 @@ pub(crate) fn init_main() -> i32 {
         unsafe {
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
         }
-        // SAFETY: the mask was filled in by sigprocmask before the fork.
+        // Handle no signal before the parent has passed the early ones on:
+        // while they are blocked, a signal sent to both processes and then
+        // passed on is still pending only once.
+        // SAFETY: this process owns its copy of the write end.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe { libc::close(passed_on_w) };
+        if pipe_read(passed_on_r).is_err() {
+            return 97;
+        }
+        // SAFETY: the read end is closed once; the mask was filled in by
+        // sigprocmask before the fork.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe {
+            libc::close(passed_on_r);
             libc::sigprocmask(libc::SIG_SETMASK, &workload_mask, std::ptr::null_mut());
         }
         // Remount proc in the new pid namespace — the mount records
@@ -1114,6 +1132,15 @@ pub(crate) fn init_main() -> i32 {
         }
         finish_with_sandbox(sock, &resolved, &c_argv);
     }
+    pass_on_early_signals(wpid);
+    // A failure means the workload is gone, which the wait below reports.
+    let _ = pipe_write(passed_on_w);
+    // SAFETY: this process owns its copies of both ends.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        libc::close(passed_on_r);
+        libc::close(passed_on_w);
+    }
     drop(forwarder_pidfd);
     if let Some(tun) = tun {
         // SAFETY: this process owns its fork-inherited copy of the TUN.
@@ -1126,7 +1153,6 @@ pub(crate) fn init_main() -> i32 {
     unsafe {
         libc::close(sock);
     }
-    pass_on_early_signals(wpid);
     supervise_workload(wpid, init_parent, &waited)
 }
 
@@ -1189,7 +1215,8 @@ fn block_supervision_signals() -> (libc::sigset_t, libc::sigset_t) {
 }
 
 /// Hand the workload the signals that arrived while it was being forked. It
-/// does not inherit them, and [`supervise_workload`] drops them.
+/// does not inherit them, and [`supervise_workload`] drops them. It must keep
+/// them blocked until this returns, or it could handle one twice.
 fn pass_on_early_signals(workload: libc::pid_t) {
     // SAFETY: the set is initialized before use and the workload is an
     // unreaped child, so its pid cannot name another process.

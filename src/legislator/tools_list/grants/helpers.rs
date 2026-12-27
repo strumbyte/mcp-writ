@@ -12,6 +12,8 @@
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
+use super::scan::reserved_dir_ancestor;
+
 /// Configuration a helper cannot start without, below the Homebrew prefix.
 /// git exits when it may not look at its system configuration.
 const HOMEBREW_CONFIG: &[(&str, &str)] = &[("git", "etc/gitconfig")];
@@ -31,16 +33,22 @@ impl HelperGrants {
             .map_err(|e| format!("cannot resolve '{}': {e}", spelled.display()))
     }
 
+    /// Links and secrets are looked at together: the scan that keeps secrets
+    /// out of the other grants never sees this path.
     fn add_config(&mut self, config: PathBuf) {
-        match self.resolve(&config) {
+        let mut found = BTreeSet::new();
+        match follow(&config, &mut found) {
             Ok(real) if real.is_file() => {
-                self.links.insert(real);
+                found.insert(real);
             }
-            Ok(_) => {}
+            Ok(_) => return,
             // Granted even when missing: git must be able to see that it is.
             Err(_) => {
-                self.links.insert(config);
+                found.insert(config);
             }
+        }
+        if !found.iter().any(|p| reserved_dir_ancestor(p).is_some()) {
+            self.links.extend(found);
         }
     }
 
@@ -330,6 +338,15 @@ mod tests {
             links(),
             [config.clone(), brew.at("shared/gitconfig")].into()
         );
+
+        // Neither a secret nor a link to one, even through another link.
+        fs::write(brew.at("Cellar/git/2.0/bin/.env"), "").unwrap();
+        symlink("../Cellar/git/2.0/bin/.env", brew.at("shared/alias")).unwrap();
+        for target in ["../Cellar/git/2.0/bin/.env", "../shared/alias"] {
+            fs::remove_file(&config).unwrap();
+            symlink(target, &config).unwrap();
+            assert_eq!(links(), BTreeSet::new(), "{target}");
+        }
 
         fs::remove_file(&config).unwrap();
         fs::create_dir(&config).unwrap();

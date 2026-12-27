@@ -149,12 +149,15 @@ where
     // that retires it in between — or a same-id replacement that
     // follows — can never be answered by this frame.
     let mut resolved: Option<(String, RpcId, proxy_rpc::TrackedRequest)> = None;
+    // Every id is looked up once, before anything is written to the client.
+    // A request registered later under the same id is not the one answered.
+    let mut probed = std::collections::HashSet::new();
     if recover_response_evidence(frame) {
         for raw in recover_id_candidates_proven(frame) {
             let Some(id) = rpc_id_from_raw_id(&raw) else {
                 continue;
             };
-            if matches!(id, RpcId::Null) {
+            if matches!(id, RpcId::Null) || !probed.insert(id.clone()) {
                 continue;
             }
             if let Some(entry) = proxy_rpc::take_after_dispatch(&shared.wire, C2S, &id, None).await
@@ -165,6 +168,31 @@ where
         }
     }
     let Some((raw_id, id, entry)) = resolved else {
+        let mut stranded = Vec::new();
+        if recover_response_shape(frame) {
+            for raw in recover_id_candidates_proven(frame) {
+                let Some(sid) = rpc_id_from_raw_id(&raw) else {
+                    continue;
+                };
+                if matches!(sid, RpcId::Null) || !probed.insert(sid.clone()) {
+                    continue;
+                }
+                // Only a request that crossed can have been answered —
+                // but the dispatch mark can lag the wire write by an
+                // await, so wait on the observed registration's
+                // outcome bound to its `seq`: a frame naming an
+                // undispatched id whose write then lands *is* that
+                // request's dropped answer, while a rollback or a
+                // same-id replacement resolves the wait without
+                // matching — the frame can never be handed a
+                // replacement's slot.
+                if let Some(answered) =
+                    proxy_rpc::answered_after_dispatch(&shared.wire, C2S, &sid, None).await
+                {
+                    stranded.push((raw, sid, answered));
+                }
+            }
+        }
         // Unresolvable — audit and surface a generic refusal so the
         // client sees the drop rather than silence.
         proxy_rpc::audit_decision(
@@ -224,27 +252,7 @@ where
             // candidate list cannot prove the frame an orphan either.
             let ids_exhaustive = envelope_ids_exhaustive(frame);
             let mut consumed_any = false;
-            for raw in candidates {
-                let Some(sid) = rpc_id_from_raw_id(&raw) else {
-                    continue;
-                };
-                if matches!(sid, RpcId::Null) {
-                    continue;
-                }
-                // Only a request that crossed can have been answered —
-                // but the dispatch mark can lag the wire write by an
-                // await, so wait on the observed registration's
-                // outcome bound to its `seq`: a frame naming an
-                // undispatched id whose write then lands *is* that
-                // request's dropped answer, while a rollback or a
-                // same-id replacement resolves the wait without
-                // matching — the frame can never be handed a
-                // replacement's slot.
-                let Some(answered) =
-                    proxy_rpc::answered_after_dispatch(&shared.wire, C2S, &sid, None).await
-                else {
-                    continue;
-                };
+            for (raw, sid, answered) in stranded {
                 if answered.internal || st.is_internal_response(Some(&sid)) {
                     return Err(abort_internal_listing(shared, st).await);
                 }
