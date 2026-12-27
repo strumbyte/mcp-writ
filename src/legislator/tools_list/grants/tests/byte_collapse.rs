@@ -1,10 +1,10 @@
 use std::path::PathBuf;
 
-use super::super::collapse::{CarvePlan, apply_collapses};
+use super::super::collapse::{CarvePlan, apply_collapses, collapse_has_replaceable_ancestry};
 use super::super::plan::carve_roots_with_limit;
 use super::super::sbpl::{
     ByteReestimate, SbplEstimateCache, estimate_discovery_sbpl_bytes, sbpl_denied_canonical_paths,
-    sbpl_exec_map_index, select_byte_collapse,
+    sbpl_exec_map_index, select_byte_collapses,
 };
 
 fn chain_dir(depth: usize) -> PathBuf {
@@ -49,7 +49,7 @@ fn synthetic_map_dirs(count: usize) -> Vec<PathBuf> {
 fn select_with_maps(
     plan: &CarvePlan,
     map_count: usize,
-) -> (Option<PathBuf>, usize, SbplEstimateCache) {
+) -> (Vec<PathBuf>, usize, SbplEstimateCache) {
     let policy = crate::policy::Policy::default();
     let mut cache = SbplEstimateCache::default();
     let map_dirs = sbpl_exec_map_index(&synthetic_map_dirs(map_count), &mut cache);
@@ -75,8 +75,16 @@ fn select_with_maps(
         current_bytes,
         deadline: None,
     };
-    let selected =
-        select_byte_collapse(plan, &blocked(), &|_| false, 0, usize::MAX, &mut reestimate);
+    let selected = select_byte_collapses(
+        plan,
+        &blocked(),
+        &|_| false,
+        0,
+        usize::MAX,
+        0,
+        &collapse_has_replaceable_ancestry,
+        &mut reestimate,
+    );
     (
         selected.expect("synthetic selection computes"),
         current_bytes,
@@ -94,7 +102,7 @@ fn exact_reestimate_selects_collapse_the_additive_bound_hides() {
     // walk-input ancestors with no surviving input beneath them —
     // vanish with the collapsed entries.
     let (selected, current_bytes, mut cache) = select_with_maps(&plan, 8);
-    assert_eq!(selected, Some(chain_dir(1)));
+    assert_eq!(selected, [chain_dir(1)]);
     // The acceptance loop's own measurement confirms what the trial
     // promised: applying the selection lowers the whole-plan
     // estimate rather than merely rearranging it.
@@ -127,7 +135,7 @@ fn exact_reestimate_rejects_when_no_collapse_is_exactly_positive() {
     // of this chain is a byte win, and selection must say so rather
     // than widen trees for nothing.
     let (selected, _, _) = select_with_maps(&plan, 20);
-    assert_eq!(selected, None);
+    assert!(selected.is_empty(), "{selected:?}");
 }
 
 #[test]
@@ -138,7 +146,91 @@ fn additive_positive_collapse_still_wins_after_exact_confirmation() {
     // whole-plan trial confirms it.
     let plan = chain_plan();
     let (selected, _, _) = select_with_maps(&plan, 0);
-    assert_eq!(selected, Some(chain_dir(1)));
+    assert_eq!(selected, [chain_dir(1)]);
+}
+
+/// Collapse until the estimate fits `ceiling`, taking at most `per_round`
+/// selections before measuring the plan again. Returns the rounds used.
+fn collapse_to_fit(plan: &mut CarvePlan, ceiling: usize, per_round: usize) -> usize {
+    let policy = crate::policy::Policy::default();
+    let links = std::collections::BTreeSet::new();
+    let mut cache = SbplEstimateCache::default();
+    let map_dirs = sbpl_exec_map_index(&[], &mut cache);
+    for round in 0.. {
+        let current_bytes = estimate_discovery_sbpl_bytes(
+            &policy,
+            plan,
+            &map_dirs,
+            &[],
+            &[],
+            &links,
+            &mut cache,
+            None,
+        )
+        .unwrap();
+        if current_bytes <= ceiling {
+            return round;
+        }
+        let mut reestimate = ByteReestimate {
+            policy: &policy,
+            map_dirs: &map_dirs,
+            denied_canon: &[],
+            unscanned: &[],
+            launch_links: &links,
+            cache: &mut cache,
+            current_bytes,
+            deadline: None,
+        };
+        let count = plan.files.len() + plan.directories.len() + plan.collapsed.len();
+        let mut selected = select_byte_collapses(
+            plan,
+            &blocked(),
+            &|_| false,
+            count,
+            usize::MAX,
+            ceiling,
+            &collapse_has_replaceable_ancestry,
+            &mut reestimate,
+        )
+        .unwrap();
+        assert!(!selected.is_empty(), "the plan must be able to fit");
+        selected.truncate(per_round);
+        apply_collapses(plan, &selected);
+    }
+    unreachable!()
+}
+
+/// Batching is only an optimization: it must grant exactly the trees that
+/// measuring after every single collapse grants, never a wider set.
+#[test]
+fn batched_collapses_match_selecting_one_at_a_time() {
+    let mut plan = CarvePlan {
+        files: Default::default(),
+        directories: Default::default(),
+        collapsed: Vec::new(),
+    };
+    let root = PathBuf::from("/synth/root");
+    plan.directories.insert(root.clone());
+    for package in 0..40 {
+        let dir = root.join(format!("package{package:02}"));
+        let nested = dir.join("nested");
+        for file in 0..=package % 7 {
+            plan.files.insert(dir.join(format!("m{file}.py")));
+            plan.files.insert(nested.join(format!("n{file}.py")));
+        }
+        plan.directories.extend([dir, nested]);
+    }
+    for ceiling in [40_000, 30_000, 20_000] {
+        let (mut single, mut batched) = (plan.clone(), plan.clone());
+        let single_rounds = collapse_to_fit(&mut single, ceiling, 1);
+        let batched_rounds = collapse_to_fit(&mut batched, ceiling, usize::MAX);
+        assert_eq!(batched.collapsed, single.collapsed, "ceiling {ceiling}");
+        assert!(!single.collapsed.is_empty(), "ceiling {ceiling}");
+        assert!(
+            batched_rounds * 2 <= single_rounds,
+            "ceiling {ceiling}: {batched_rounds} rounds against {single_rounds}"
+        );
+    }
 }
 
 /// The conformance invariant the shared constructors exist for:

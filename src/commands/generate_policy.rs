@@ -42,6 +42,7 @@ pub async fn run_generate_policy(args: GenPolicyArgs) {
         let opts = crate::legislator::tools_list::DiscoveryOptions {
             restrict_environment: !args.unsafe_unsandboxed_discovery,
             allow_best_effort_lifetime: args.unsafe_discovery_best_effort_lifetime,
+            helpers: args.discovery_helpers.clone(),
         };
         Some(
             crate::legislator::tools_list::fetch_tools_list_detailed_with(
@@ -55,6 +56,15 @@ pub async fn run_generate_policy(args: GenPolicyArgs) {
                     "Error fetching tools list: {}",
                     crate::termutil::sanitize_for_terminal(&e.to_string())
                 );
+                if cfg!(target_os = "macos")
+                    && !args.unsafe_unsandboxed_discovery
+                    && args.discovery_helpers.is_empty()
+                {
+                    eprintln!(
+                        "If the server starts another command, such as git, name it with \
+                         --discovery-helper git."
+                    );
+                }
                 std::process::exit(1);
             }),
         )

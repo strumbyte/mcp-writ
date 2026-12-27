@@ -208,11 +208,14 @@ pub(crate) fn sbpl_read_literal_rule(escaped: &str) -> String {
     format!("(allow file-read* (literal \"{escaped}\"))\n")
 }
 
-/// `(allow file-read* file-map-executable (literal "<escaped>"))` — the
-/// launch symlink leaf itself: exec'ing a venv interpreter through its
-/// selected spelling reads and maps the link before resolution.
+/// The launch symlink leaf itself: exec'ing a venv interpreter through its
+/// selected spelling reads and maps the link before resolution. A helper's
+/// configuration file is granted the same way. It may be missing, so the rule
+/// excludes a directory in its place rather than naming the allowed types.
 pub(crate) fn sbpl_launch_link_rule(escaped: &str) -> String {
-    format!("(allow file-read* file-map-executable (literal \"{escaped}\"))\n")
+    format!(
+        "(allow file-read* file-map-executable (require-all (literal \"{escaped}\") (require-not (vnode-type DIRECTORY))))\n"
+    )
 }
 
 /// `(allow file-read-metadata (literal "<escaped>"))` — traversal metadata on
@@ -709,6 +712,63 @@ pub(crate) fn code_map_dirs(exe: &Path, argv: &[String]) -> Vec<PathBuf> {
         }
     }
     roots.into_iter().collect()
+}
+
+/// The libraries outside the base profile that `exe` links, directly or
+/// through another library, spelled the way dyld opens them.
+pub(crate) fn linked_libraries(exe: &Path) -> Vec<PathBuf> {
+    let exe_dir = exe.parent().unwrap_or(Path::new("/"));
+    let mut found: Vec<PathBuf> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    // Each file with the `@rpath` directories of the files that led to it:
+    // dyld does not search those of an unrelated library.
+    let mut queue = std::collections::VecDeque::from([(exe.to_path_buf(), Vec::new())]);
+    while let Some((file, chain)) = queue.pop_front() {
+        let Ok(real) = file.canonicalize() else {
+            continue;
+        };
+        if seen.len() >= MAX_DEP_FILES || !seen.insert(real.clone()) {
+            continue;
+        }
+        let small = std::fs::metadata(&real).is_ok_and(|m| m.len() <= MAX_MACHO_BYTES);
+        let Some(bytes) = small.then(|| std::fs::read(&real).ok()).flatten() else {
+            continue;
+        };
+        let loader_dir = real.parent().unwrap_or(Path::new("/"));
+        for (libs, file_rpaths) in macho_linkage(&bytes) {
+            let mut rpaths = chain.clone();
+            rpaths.extend(
+                file_rpaths
+                    .iter()
+                    .map(|rpath| expand_dyld_var(rpath, loader_dir, exe_dir)),
+            );
+            for candidate in libs
+                .iter()
+                .flat_map(|lib| dep_candidates(lib, loader_dir, exe_dir, &rpaths))
+            {
+                let library = normalize_lexically(&candidate);
+                if library.is_file()
+                    && !under_base_read_roots(&library)
+                    && !found.contains(&library)
+                {
+                    queue.push_back((library.clone(), rpaths.clone()));
+                    found.push(library);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// `/usr/bin/git` and its siblings are stubs that find the real program
+/// through `xcode-select`.
+pub(crate) fn is_apple_developer_shim(exe: &Path) -> bool {
+    exe.starts_with("/usr/bin")
+        && std::fs::read(exe).is_ok_and(|bytes| {
+            macho_linkage(&bytes)
+                .iter()
+                .any(|(libs, _)| libs.iter().any(|lib| lib.contains(XCSELECT_DYLIB)))
+        })
 }
 
 /// Generate a deny-default SBPL profile from the given policy.
@@ -1302,6 +1362,15 @@ pub(super) fn sbpl_profile_for_spawn(
             let path = link.to_str().ok_or_else(|| {
                 WardenError::sandbox_setup(SandboxStage::Policy, "non-UTF-8 launch link")
             })?;
+            // Only a helper's configuration is a regular file here. The
+            // helper works without it.
+            if link.symlink_metadata().is_ok_and(|meta| meta.is_file())
+                && denied_canon
+                    .iter()
+                    .any(|denied| covers_or_same_for(denied, path, TargetOs::MacOs))
+            {
+                continue;
+            }
             reject_exec_in_writable(path, path, &writable_canon, &mut writable_carves)?;
             let escaped = escape_sbpl_path(path)?;
             p.push_str(&sbpl_launch_link_rule(&escaped));
@@ -1310,7 +1379,7 @@ pub(super) fn sbpl_profile_for_spawn(
                 path,
                 FsAccess::Execute,
                 GrantOrigin::Runtime,
-                Some("selected executable symlink leaf"),
+                Some("symlink to a launched program or its library, or its configuration file"),
             );
             // Queue the leaf so its parent is part of the ancestor walk, but
             // suppress the leaf's plainer generic read rule below: SBPL's

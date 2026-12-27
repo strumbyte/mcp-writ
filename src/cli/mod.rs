@@ -184,6 +184,9 @@ pub struct CheckArgs {
     /// cannot provide one the fetch runs with best-effort child
     /// cleanup instead of refusing.
     pub unsafe_discovery_best_effort_lifetime: bool,
+    /// `--discovery-helper <command>` — commands the server starts itself,
+    /// which discovery on macOS lets it read and run.
+    pub discovery_helpers: Vec<String>,
     /// `--allow-external-schema` — permit `args_schema="@file"` to
     /// leave the root policy document's directory. Without this opt-in
     /// `check` confines schema reads to that directory so inspection of
@@ -302,6 +305,9 @@ pub struct GenPolicyArgs {
     /// boundary; on macOS or cgroup-less Linux the probe runs with
     /// best-effort child cleanup. Implies `--live-discovery`.
     pub unsafe_discovery_best_effort_lifetime: bool,
+    /// `--discovery-helper <command>` — commands the server starts itself,
+    /// which discovery on macOS lets it read and run.
+    pub discovery_helpers: Vec<String>,
     pub self_test: bool,
     pub project_dir: Option<PathBuf>,
     pub command: Vec<String>,
@@ -803,5 +809,34 @@ fn parse_output_format(s: &str) -> Result<OutputFormat, CliError> {
         other => Err(CliError::Parse(format!(
             "invalid output format '{other}', expected: human, json, or kdl"
         ))),
+    }
+}
+
+/// `--discovery-helper <command>`, repeatable. `Err` is a usage message.
+fn take_discovery_helpers(raw: &mut noargs::RawArgs) -> Result<Vec<String>, String> {
+    let mut helpers = Vec::new();
+    loop {
+        let taken = noargs::opt("discovery-helper")
+            .ty("COMMAND")
+            .doc(
+                "Command on PATH that the server starts itself, such as git; on macOS, \
+                 discovery then lets the server read and run its package and libraries \
+                 (repeatable)",
+            )
+            .take(raw);
+        if !taken.is_present() || raw.metadata().help_mode {
+            return Ok(helpers);
+        }
+        let name = if taken.is_value_present() {
+            taken.value()
+        } else {
+            ""
+        };
+        // The server looks the command up on PATH, so a path would grant a
+        // program it may never start.
+        if name.is_empty() || name.contains(['/', '\\']) {
+            return Err("--discovery-helper requires a command name without a path".to_string());
+        }
+        helpers.push(name.to_owned());
     }
 }

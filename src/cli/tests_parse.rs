@@ -465,6 +465,39 @@ fn test_parse_generate_policy_best_effort_lifetime_conflicts() {
 }
 
 #[test]
+fn discovery_helpers_are_command_names_and_imply_live_discovery() {
+    let a = unwrap_gen_policy(parse_from(args(
+        "mcp-writ generate-policy --discovery-helper git --discovery-helper=rg -- echo hello",
+    )));
+    assert_eq!(a.discovery_helpers, ["git", "rg"]);
+    assert!(!a.static_only);
+
+    for refused in [
+        "--discovery-helper /usr/bin/git",
+        "--discovery-helper=",
+        "--static-only --discovery-helper git",
+        "--unsafe-unsandboxed-discovery --discovery-helper git",
+    ] {
+        let line = format!("mcp-writ generate-policy {refused} -- echo hello");
+        let result = parse_from(args(&line));
+        assert!(matches!(result, Err(CliError::Parse(_))), "{refused}");
+    }
+}
+
+#[test]
+fn check_takes_discovery_helpers_and_reports_a_path_as_invalid() {
+    let check = |line: &str| match parse_from(args(line)) {
+        Ok(CliOutput::Check(a)) => a,
+        _ => panic!("check never fails to parse"),
+    };
+    let a = check("mcp-writ check --policy p.kdl --discovery-helper git -- echo hello");
+    assert_eq!(a.discovery_helpers, ["git"]);
+    assert!(a.invalid_input.is_none());
+    let a = check("mcp-writ check --policy p.kdl --discovery-helper ./git -- echo hello");
+    assert!(a.invalid_input.is_some());
+}
+
+#[test]
 fn test_parse_generate_policy_policy_version_default_is_2() {
     let a = unwrap_gen_policy(parse_from(args("mcp-writ generate-policy -- echo hello")));
     assert_eq!(a.policy_version, 2);

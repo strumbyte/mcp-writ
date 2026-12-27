@@ -78,6 +78,21 @@ jobs:
         if: runner.os != 'Windows'
         run: python3 tests/scripts/check-server-order.tests.py
 
+      # Discovery grants python.org's CPython whole only while its location,
+      # owners and signature match src/legislator/tools_list/grants/
+      # cpython_framework.rs. Print them, so a mismatch in the real-server
+      # tests below can be told from this log.
+      - name: Python location and signature (macos)
+        if: runner.os == 'macOS'
+        run: |
+          image=$(python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')
+          root=$(python3 -c 'import os, sys; print(os.path.realpath(sys.base_prefix))')
+          echo "image: $image"
+          ls -lde /Library/Frameworks "$(dirname "$(dirname "$root")")" "$(dirname "$root")" "$root" "$root/lib" || true
+          for code in "$image" "$root/bin/python3.12" "$root/Python" "$root/Resources/Python.app"; do
+            codesign --display --verbose=2 "$code" || true
+          done
+
       # Same host setup linux-tests.yml applies before the namespaced
       # mechanism e2e: real_servers_e2e's stage3 drives the real
       # userns+netns+TUN route on Linux and MCP_WRIT_REQUIRE_SERVER_TESTS

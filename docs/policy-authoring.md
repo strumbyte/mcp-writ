@@ -339,6 +339,14 @@ The following starts the Linux read example. Create the audit log's parent direc
 mcp-writ run --dry-run --policy /opt/mcp-config/policy.kdl --audit-log /opt/mcp-logs/dry-run.jsonl -- /opt/mcp-server/my-mcp-server
 ```
 
+On Linux, when the policy carries `binary-hash`, `entrypoint-hash`, or
+`lockfile-hash` — which generated drafts do — a dry-run on the host runs the
+server in a private PID namespace, so that none of its processes outlives the
+session, even when `mcp-writ` itself is killed. Files, network, and user ID
+stay the host's, but privilege elevation such as `sudo` does not work inside
+it. A host that does not allow unprivileged user namespaces refuses the launch
+with `pinned workload: …`; use `plan` and a sandboxed `run` there.
+
 For the Windows example, use PowerShell:
 
 ```powershell

@@ -7,7 +7,7 @@ use tokio::io::AsyncWriteExt;
 
 use super::session::RpcId;
 use crate::error::AuditorError;
-use crate::framing::{self, BoundedFrame, FramingError, OversizeFrame};
+use crate::framing::{self, BoundedFrame, FramingError, OversizeFrame, json_name_eq};
 
 /// A raw JSON literal that outputs directly without additional quoting.
 /// Used to embed a pre-existing JSON value (like a request id) into a built JSON object.
@@ -600,56 +600,6 @@ fn string_literal(buf: &[u8], open: usize) -> (&[u8], usize, bool) {
     (&buf[open + 1..], buf.len(), false)
 }
 
-/// A member name's inner bytes equal `name`: byte-for-byte when no
-/// escapes appear, else compared decoded — `\uXXXX` and the
-/// single-character escapes resolve first, so `"i\u0064"` is `id`.
-/// A name that fails decode can never equal the ASCII vocabulary the
-/// callers probe (`id`, `method`, `result`, `error`, `jsonrpc`).
-fn json_name_eq(inner: &[u8], name: &str) -> bool {
-    if !inner.contains(&b'\\') {
-        return inner == name.as_bytes();
-    }
-    decode_member_name(inner).is_some_and(|d| d == name.as_bytes())
-}
-
-/// Decode a JSON string's inner bytes — `\"` `\\` `\/` `\b` `\f` `\n`
-/// `\r` `\t` and `\uXXXX`. `None` on malformed escapes, truncated
-/// `\uXXXX`, or a surrogate half (a lone surrogate cannot spell an
-/// ASCII member name).
-fn decode_member_name(inner: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(inner.len());
-    let mut i = 0usize;
-    while i < inner.len() {
-        if inner[i] == b'\\' {
-            let esc = *inner.get(i + 1)?;
-            match esc {
-                b'"' => out.push(b'"'),
-                b'\\' => out.push(b'\\'),
-                b'/' => out.push(b'/'),
-                b'b' => out.push(0x08),
-                b'f' => out.push(0x0C),
-                b'n' => out.push(b'\n'),
-                b'r' => out.push(b'\r'),
-                b't' => out.push(b'\t'),
-                b'u' => {
-                    let hex = inner.get(i + 2..i + 6)?;
-                    let cp = u16::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?;
-                    let ch = char::from_u32(cp as u32)?;
-                    let mut enc = [0u8; 4];
-                    out.extend_from_slice(ch.encode_utf8(&mut enc).as_bytes());
-                    i += 4;
-                }
-                _ => return None,
-            }
-            i += 2;
-        } else {
-            out.push(inner[i]);
-            i += 1;
-        }
-    }
-    Some(out)
-}
-
 /// `ws* ':'` proven at `after` — inside the window, or by the retained
 /// lookahead byte when the literal ends at the window's edge.
 fn colon_after(buf: &[u8], after: usize, following: Option<&[u8]>) -> bool {
@@ -889,7 +839,7 @@ fn member_value_literal(buf: &[u8], name_end: usize, following: Option<&[u8]>) -
 /// in-flight request only releases tracking — it cannot fabricate or
 /// forward verified content.
 pub(crate) fn recover_id_candidates(frame: &OversizeFrame, prefer_tail: bool) -> Vec<String> {
-    let head = member_literal_candidates(&frame.head, head_continuation(frame), "id");
+    let head = recover_id_candidates_proven(frame);
     // The tail scan needs the reassembled frame: it locates the open
     // the last byte may close and must validate complete roots all the
     // way back to the frame's first byte before any member under that
@@ -941,7 +891,8 @@ fn reassembled_frame(frame: &OversizeFrame) -> Option<Vec<u8>> {
 /// `id` candidates that provably name an envelope member. The forward
 /// scan counts depth from the frame's first byte, so when the retained
 /// windows cover the whole frame every hit is exact; when the middle
-/// is omitted only head-window hits count — a disjoint tail's backward
+/// is omitted the head-window hits count together with the ids the
+/// reader's own forward scan recorded while dropping it — a disjoint tail's backward
 /// scan anchors on the retained region's own closing `}`/`]`, which a
 /// nested `result.id` can impersonate when the frame's real root close
 /// is not visible (truncation) or never existed (malformed input).
@@ -952,8 +903,21 @@ pub(crate) fn recover_id_candidates_proven(frame: &OversizeFrame) -> Vec<String>
     if let Some(whole) = reassembled_frame(frame) {
         member_literal_candidates(&whole, Some(&[]), "id")
     } else {
-        member_literal_candidates(&frame.head, head_continuation(frame), "id")
+        let mut out = member_literal_candidates(&frame.head, head_continuation(frame), "id");
+        for literal in &frame.envelope_ids.literals {
+            if !out.contains(literal) {
+                out.push(literal.clone());
+            }
+        }
+        out
     }
+}
+
+/// Whether every envelope `id` of the frame's first root was seen, so a
+/// candidate list that matches no live request proves the frame an orphan.
+/// `false` when an `id` may have fallen into the dropped middle.
+pub(crate) fn envelope_ids_exhaustive(frame: &OversizeFrame) -> bool {
+    frame.envelope_ids.complete || frame.head.len().saturating_add(frame.tail.len()) >= frame.bytes
 }
 
 /// `true` when the retained windows *prove* the frame carries
@@ -962,8 +926,8 @@ pub(crate) fn recover_id_candidates_proven(frame: &OversizeFrame) -> Vec<String>
 /// lookahead byte. When head and tail together cover the whole frame
 /// the reassembled scan anchors depth at the frame's real first byte,
 /// so a member beginning past the head window counts too; with a
-/// dropped middle only head hits count, since a tail hit could be a
-/// nested member promoted by a dropped opener. A server *request*
+/// dropped middle head hits and the reader's own forward scan count, since
+/// a tail hit could be a nested member promoted by a dropped opener. A server *request*
 /// carries neither member at the top level, so proven evidence is
 /// what separates an oversized response — whose `id` may legitimately
 /// complete a client RPC — from a request whose `method` fell into
@@ -974,7 +938,7 @@ pub(crate) fn recover_response_evidence(frame: &OversizeFrame) -> bool {
         // member only proves response shape inside a *valid* envelope,
         // which must also carry `jsonrpc: "2.0"`. A member-named frame
         // without it is not a response completion anything may retire
-        // on; incomplete frames (below) keep the head-only check since
+        // on; incomplete frames (below) skip that check since
         // the `jsonrpc` member can legitimately sit in the dropped
         // middle. The value compares *decoded* — escape spellings such
         // as `"2\u002e0"` resolve to the same `2.0`.
@@ -987,7 +951,7 @@ pub(crate) fn recover_response_evidence(frame: &OversizeFrame) -> bool {
                         .is_some_and(|inner| json_name_eq(inner.as_bytes(), "2.0"))
                 });
     }
-    envelope_response_member(&frame.head, head_continuation(frame))
+    dropped_middle_response(frame)
 }
 
 /// `true` when the retained windows prove the frame is
@@ -1003,7 +967,23 @@ pub(crate) fn recover_response_shape(frame: &OversizeFrame) -> bool {
     if let Some(whole) = reassembled_frame(frame) {
         return envelope_response_member(&whole, Some(&[]));
     }
-    envelope_response_member(&frame.head, head_continuation(frame))
+    dropped_middle_response(frame)
+}
+
+/// `true` when the frame may be a response although nothing proves it: a
+/// bound stopped the reader's scan before the envelope ended, so a `result`
+/// or `error` may lie in the dropped middle.
+pub(crate) fn response_shape_unknown(frame: &OversizeFrame) -> bool {
+    frame.envelope_ids.gave_up
+        && reassembled_frame(frame).is_none()
+        && !recover_response_shape(frame)
+}
+
+/// Response shape of a frame whose middle was dropped: seen in the head
+/// window, or by the reader's forward scan, which counts depth from the
+/// frame's first byte.
+fn dropped_middle_response(frame: &OversizeFrame) -> bool {
+    frame.envelope_ids.response || envelope_response_member(&frame.head, head_continuation(frame))
 }
 
 /// A `result`/`error` member at envelope depth — the shape a frame

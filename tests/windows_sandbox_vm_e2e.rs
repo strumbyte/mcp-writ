@@ -371,6 +371,9 @@ fn session_dirs() -> WsbDirs {
     }
     let report = rw.join("report");
     std::fs::create_dir_all(&report).expect("session report dir");
+    // Test directories inherit the drive's default ACL, which may let other
+    // users replace files. Accept that for this one path only.
+    mcp_writ::fspriv::permit_replaceable_path(&guest_report::report_key_path(&report));
     guest_report::stage_report_key(&report, &common::guest_report_test_key())
         .expect("stage guest report key");
     WsbDirs {

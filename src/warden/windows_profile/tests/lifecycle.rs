@@ -987,17 +987,7 @@ fn overlapping_roots_revoke_before_verifying_inherited_aces() {
 
 #[tokio::test]
 async fn failed_startup_keeps_profile_until_grants_can_be_verified() {
-    // The recovery store deliberately validates every ancestor. The shared
-    // project temp tree is intentionally writable by broad local groups, so
-    // it is a valid scratch area for ordinary fixtures but can never be a
-    // trusted recovery root. Use the per-user LocalAppData chain — the same
-    // trust shape the production default relies on — and keep the unique
-    // test store inside it.
-    let local_appdata = PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA"));
-    let store = tempfile::Builder::new()
-        .prefix("mcp-writ-acl-recovery-test-")
-        .tempdir_in(local_appdata)
-        .expect("create trusted recovery-store fixture");
+    let store = tempfile::tempdir().unwrap();
     if crate::testutil::run_in_isolated_test_process_with_env(
         "warden::windows_profile::tests::lifecycle::failed_startup_keeps_profile_until_grants_can_be_verified",
         &[("MCP_WRIT_ACL_RECOVERY_DIR", store.path().as_os_str())],
@@ -1065,11 +1055,7 @@ async fn failed_startup_keeps_profile_until_grants_can_be_verified() {
 
 #[test]
 fn recovery_recursively_cleans_moved_evidence_directory() {
-    let local_appdata = PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA"));
-    let store = tempfile::Builder::new()
-        .prefix("mcp-writ-acl-recovery-test-")
-        .tempdir_in(local_appdata)
-        .expect("create trusted recovery-store fixture");
+    let store = tempfile::tempdir().unwrap();
     if crate::testutil::run_in_isolated_test_process_with_env(
         "warden::windows_profile::tests::lifecycle::recovery_recursively_cleans_moved_evidence_directory",
         &[("MCP_WRIT_ACL_RECOVERY_DIR", store.path().as_os_str())],
@@ -1081,11 +1067,7 @@ fn recovery_recursively_cleans_moved_evidence_directory() {
 
 #[test]
 fn recovery_reuses_completed_work_for_nested_evidence_directory() {
-    let local_appdata = PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA"));
-    let store = tempfile::Builder::new()
-        .prefix("mcp-writ-acl-recovery-test-")
-        .tempdir_in(local_appdata)
-        .expect("create trusted recovery-store fixture");
+    let store = tempfile::tempdir().unwrap();
     if crate::testutil::run_in_isolated_test_process_with_env(
         "warden::windows_profile::tests::lifecycle::recovery_reuses_completed_work_for_nested_evidence_directory",
         &[("MCP_WRIT_ACL_RECOVERY_DIR", store.path().as_os_str())],
@@ -1150,8 +1132,8 @@ fn recovery_recursively_cleans_evidence_directory(move_out: bool) {
         protected
     };
     let evidence_child = evidence.join("child.txt");
-    let owner = sandbox.take_profile_owner();
-    super::super::recovery::record(&owner).unwrap();
+    let mut owner = sandbox.take_profile_owner();
+    owner.record_for_next_launch().unwrap();
     drop(owner);
     drop(sandbox);
 
@@ -1182,11 +1164,7 @@ fn recovery_recursively_cleans_evidence_directory(move_out: bool) {
 
 #[test]
 fn recovery_does_not_skip_a_nested_grant_with_uncovered_evidence() {
-    let local_appdata = PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA"));
-    let store = tempfile::Builder::new()
-        .prefix("mcp-writ-acl-recovery-test-")
-        .tempdir_in(local_appdata)
-        .expect("create trusted recovery-store fixture");
+    let store = tempfile::tempdir().unwrap();
     if crate::testutil::run_in_isolated_test_process_with_env(
         "warden::windows_profile::tests::lifecycle::recovery_does_not_skip_a_nested_grant_with_uncovered_evidence",
         &[("MCP_WRIT_ACL_RECOVERY_DIR", store.path().as_os_str())],
@@ -1237,8 +1215,8 @@ fn recovery_does_not_skip_a_nested_grant_with_uncovered_evidence() {
         .propagation_evidence
         .insert(identity);
 
-    let owner = sandbox.take_profile_owner();
-    super::super::recovery::record(&owner).unwrap();
+    let mut owner = sandbox.take_profile_owner();
+    owner.record_for_next_launch().unwrap();
     drop(owner);
     drop(sandbox);
     recover_host_appcontainers();
@@ -1246,6 +1224,329 @@ fn recovery_does_not_skip_a_nested_grant_with_uncovered_evidence() {
         !acl_has_sid_bytes(&child, &sid),
         "the nested grant must not be skipped while its protected evidence is uncovered"
     );
+}
+
+const GRANT_HOLDER_DIR: &str = "MCP_WRIT_TEST_GRANT_HOLDER_DIR";
+
+/// Another process that holds a grant on `root` until it is killed, or until
+/// its `stop` file appears.
+struct GrantHolder {
+    child: std::process::Child,
+    stop: PathBuf,
+    package: PathBuf,
+    sid: Vec<u8>,
+}
+
+impl GrantHolder {
+    fn start(test: &str, root: &Path) -> Self {
+        let exchange = tempfile::tempdir().unwrap().keep();
+        std::fs::write(exchange.join("root"), root.to_str().unwrap()).unwrap();
+        // This only starts the test binary again; it decides nothing about trust.
+        // nosemgrep: rust.lang.security.current-exe.current-exe
+        let image = std::env::current_exe().unwrap();
+        let child = std::process::Command::new(image)
+            .args(["--exact", test, "--nocapture"])
+            .env(GRANT_HOLDER_DIR, &exchange)
+            .spawn()
+            .unwrap();
+        let mut holder = Self {
+            child,
+            stop: exchange.join("stop"),
+            package: PathBuf::new(),
+            sid: Vec::new(),
+        };
+        let ready = exchange.join("ready");
+        wait_until("the grant holder is ready", || {
+            assert!(holder.child.try_wait().unwrap().is_none(), "holder ended");
+            ready.exists()
+        });
+        holder.sid = std::fs::read(exchange.join("sid")).unwrap();
+        holder.package = std::fs::read_to_string(exchange.join("package"))
+            .unwrap()
+            .into();
+        holder
+    }
+
+    /// The other process's side. Returns false in the test process proper.
+    fn run_if_requested() -> bool {
+        let Some(exchange) = std::env::var_os(GRANT_HOLDER_DIR).map(PathBuf::from) else {
+            return false;
+        };
+        recover_host_appcontainers();
+        let root = std::fs::read_to_string(exchange.join("root")).unwrap();
+        let mut sandbox = AppContainerSandbox::new("grant-holder").unwrap();
+        sandbox.grant_path(Path::new(&root), true).unwrap();
+        sandbox.park_propagated_pins();
+        let package = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
+            .join("Packages")
+            .join(&sandbox.profile_name);
+        std::fs::write(exchange.join("sid"), owned_sid_bytes(sandbox.container_sid)).unwrap();
+        std::fs::write(exchange.join("package"), package.to_str().unwrap()).unwrap();
+        std::fs::write(exchange.join("ready"), b"").unwrap();
+        wait_until("the grant holder is released", || {
+            exchange.join("stop").exists()
+        });
+        sandbox.revoke_filesystem_grants().unwrap();
+        sandbox.delete_profile().unwrap();
+        true
+    }
+
+    fn stop(&mut self) {
+        std::fs::write(&self.stop, b"").unwrap();
+        assert!(self.child.wait().unwrap().success());
+    }
+}
+
+impl Drop for GrantHolder {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(self.stop.parent().unwrap());
+    }
+}
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn next_launch_recovers_a_killed_launch_and_leaves_a_live_one() {
+    const NAME: &str = "warden::windows_profile::tests::lifecycle::next_launch_recovers_a_killed_launch_and_leaves_a_live_one";
+    if GrantHolder::run_if_requested() {
+        return;
+    }
+    let store = tempfile::tempdir().unwrap();
+    if crate::testutil::run_in_isolated_test_process_with_env(
+        NAME,
+        &[(
+            "MCP_WRIT_ACL_RECOVERY_DIR",
+            store.path().join("store").as_os_str(),
+        )],
+    ) {
+        return;
+    }
+    let store = PathBuf::from(std::env::var_os("MCP_WRIT_ACL_RECOVERY_DIR").unwrap());
+    let base = store.parent().unwrap().canonicalize().unwrap();
+    let root = base.join("granted");
+    let nested = root.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    let inside = nested.join("inside.txt");
+    let leaving = nested.join("leaving.txt");
+    std::fs::write(&inside, b"fixture").unwrap();
+    std::fs::write(&leaving, b"fixture").unwrap();
+
+    let mut live = GrantHolder::start(NAME, &root);
+    let mut killed = GrantHolder::start(NAME, &root);
+    let late = nested.join("late.txt");
+    std::fs::write(&late, b"fixture").unwrap();
+    let moved = base.join("moved.txt");
+    std::fs::rename(&leaving, &moved).unwrap();
+    let objects = [&root, &nested, &inside, &late, &moved];
+    for object in objects {
+        assert!(acl_has_sid_bytes(object, &killed.sid));
+        assert!(acl_has_sid_bytes(object, &live.sid));
+    }
+
+    // While both run, another host invocation touches neither.
+    recover_host_appcontainers();
+    assert!(killed.package.is_dir());
+    for object in objects {
+        assert!(acl_has_sid_bytes(object, &killed.sid));
+    }
+
+    killed.child.kill().unwrap();
+    killed.child.wait().unwrap();
+    assert!(acl_has_sid_bytes(&root, &killed.sid));
+    recover_host_appcontainers();
+    wait_until("the killed launch's profile is deleted", || {
+        !killed.package.exists()
+    });
+    for object in objects {
+        assert!(!acl_has_sid_bytes(object, &killed.sid), "{object:?}");
+        assert!(acl_has_sid_bytes(object, &live.sid), "{object:?}");
+    }
+    assert!(live.package.is_dir());
+    wait_until("only the live launch's journal is left", || {
+        std::fs::read_dir(&store).unwrap().count() == 1
+    });
+
+    live.stop();
+    for object in objects {
+        assert!(!acl_has_sid_bytes(object, &live.sid), "{object:?}");
+    }
+    assert!(!live.package.exists());
+    assert!(!store.exists(), "an orderly exit leaves no record behind");
+}
+
+/// A launch that ends inside a propagation pass owes the copies written so
+/// far, including one on an object that has left the granted tree since.
+#[test]
+fn an_interrupted_propagation_is_recovered_outside_its_root() {
+    const NAME: &str = "warden::windows_profile::tests::lifecycle::an_interrupted_propagation_is_recovered_outside_its_root";
+    let fixture = tempfile::tempdir().unwrap();
+    if crate::testutil::run_in_isolated_test_process_with_env(
+        NAME,
+        &[(
+            "MCP_WRIT_ACL_RECOVERY_DIR",
+            fixture.path().join("store").as_os_str(),
+        )],
+    ) {
+        return;
+    }
+    let store = PathBuf::from(std::env::var_os("MCP_WRIT_ACL_RECOVERY_DIR").unwrap());
+    let base = store.parent().unwrap().canonicalize().unwrap();
+    let root = base.join("granted");
+    std::fs::create_dir(&root).unwrap();
+    for name in ["a.txt", "b.txt"] {
+        std::fs::write(root.join(name), b"fixture").unwrap();
+    }
+    recover_host_appcontainers();
+
+    let mut sandbox = AppContainerSandbox::new("interrupted-pass").unwrap();
+    let sid = owned_sid_bytes(sandbox.container_sid);
+    force_propagation_deadline_after_write_for_test(true);
+    let result = sandbox.grant_path(&root, true);
+    force_propagation_deadline_after_write_for_test(false);
+    assert!(result.is_err());
+    // Dropping the owner's handles is what the end of its process does.
+    drop(sandbox.take_profile_owner());
+
+    let written: Vec<_> = ["a.txt", "b.txt"]
+        .into_iter()
+        .filter(|name| acl_has_sid_bytes(&root.join(name), &sid))
+        .collect();
+    let [written] = written[..] else {
+        panic!("exactly one copy must have been written: {written:?}");
+    };
+    let moved = base.join("moved.txt");
+    std::fs::rename(root.join(written), &moved).unwrap();
+    recover_host_appcontainers();
+    wait_until("the interrupted launch is recovered", || !store.exists());
+    for object in [&root, &moved] {
+        assert!(!acl_has_sid_bytes(object, &sid), "{object:?}");
+    }
+}
+
+/// A policy may let the workload write to the directory that holds the store.
+/// While the launch runs, its journal must still survive the workload.
+#[test]
+fn a_writable_store_does_not_expose_the_live_journal() {
+    const NAME: &str = "warden::windows_profile::tests::lifecycle::a_writable_store_does_not_expose_the_live_journal";
+    let fixture = tempfile::tempdir().unwrap();
+    if crate::testutil::run_in_isolated_test_process_with_env(
+        NAME,
+        &[(
+            "MCP_WRIT_ACL_RECOVERY_DIR",
+            fixture.path().join("work").join("store").as_os_str(),
+        )],
+    ) {
+        return;
+    }
+    let store = PathBuf::from(std::env::var_os("MCP_WRIT_ACL_RECOVERY_DIR").unwrap());
+    let root = store.parent().unwrap();
+    std::fs::create_dir(root).unwrap();
+    recover_host_appcontainers();
+
+    let mut sandbox = AppContainerSandbox::new("writable-store").unwrap();
+    sandbox.is_lpac = false;
+    let control = store.join("control.txt");
+    std::fs::write(&control, b"fixture").unwrap();
+    let journal = std::fs::read_dir(&store)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|x| x == "journal"))
+        .unwrap();
+    let _ = sandbox.grant_traverse(root.parent().unwrap());
+    sandbox.grant_path(root, false).unwrap();
+    sandbox.park_propagated_pins();
+    // The owner's lock covers the contents, so compare what is visible of it.
+    let state = |path: &Path| {
+        let file = open_acl_object(path, true, false).unwrap();
+        (acl_object_identity(&file), file.metadata().unwrap().len())
+    };
+    let before = state(&journal);
+
+    let command = crate::trusted_path::system32_path("cmd.exe").unwrap();
+    // Deleting and renaming both open the file for DELETE. cmd's own `del`
+    // fails on any file here, because it looks above the granted directory.
+    std::env::set_current_dir(root).unwrap();
+    let journal_name = journal.strip_prefix(root).unwrap().display();
+    let script = format!(
+        "ren {journal_name} gone.journal & echo x>{journal_name} & echo x>>{journal_name} \
+         & ren store gone & ren store\\control.txt renamed.txt"
+    );
+    let child = sandbox
+        .spawn(
+            Some(&command),
+            command.to_str().unwrap(),
+            &["/d".into(), "/c".into(), script],
+            &Default::default(),
+        )
+        .map_err(|e| e.to_string())
+        .unwrap();
+    child.wait().unwrap();
+    assert!(
+        !control.exists(),
+        "the workload must have had write access to the store"
+    );
+    assert_eq!(state(&journal), before);
+
+    std::fs::remove_file(store.join("renamed.txt")).unwrap();
+    sandbox.revoke_filesystem_grants().unwrap();
+    sandbox.delete_profile().unwrap();
+    assert!(!store.exists(), "the owner itself can still remove it");
+    std::env::set_current_dir(root.parent().unwrap()).unwrap();
+}
+
+/// The store sits in the directory the server is started in, which policies
+/// commonly grant as a whole.
+#[test]
+fn a_grant_may_cover_the_recovery_store() {
+    const NAME: &str =
+        "warden::windows_profile::tests::lifecycle::a_grant_may_cover_the_recovery_store";
+    let fixture = tempfile::tempdir().unwrap();
+    if crate::testutil::run_in_isolated_test_process_with_env(
+        NAME,
+        &[(
+            "MCP_WRIT_ACL_RECOVERY_DIR",
+            fixture.path().join("store").as_os_str(),
+        )],
+    ) {
+        return;
+    }
+    let store = PathBuf::from(std::env::var_os("MCP_WRIT_ACL_RECOVERY_DIR").unwrap());
+    let root = store.parent().unwrap();
+    std::fs::write(root.join("data.txt"), b"fixture").unwrap();
+    recover_host_appcontainers();
+
+    let mut orderly = AppContainerSandbox::new("store-orderly").unwrap();
+    orderly.grant_path(root, true).unwrap();
+    let mut other = AppContainerSandbox::new("store-other").unwrap();
+    assert_eq!(std::fs::read_dir(&store).unwrap().count(), 2);
+    other.grant_collapsed_directory(root).unwrap();
+    other.revoke_filesystem_grants().unwrap();
+    other.delete_profile().unwrap();
+    orderly.revoke_filesystem_grants().unwrap();
+    orderly.delete_profile().unwrap();
+    assert!(!store.exists());
+
+    // Recovery of a journal whose own file and directory carry the ACEs.
+    let mut ended = AppContainerSandbox::new("store-ended").unwrap();
+    let sid = owned_sid_bytes(ended.container_sid);
+    ended.grant_path(root, true).unwrap();
+    ended.park_propagated_pins();
+    let mut owner = ended.take_profile_owner();
+    drop(owner.journal.take());
+    drop(owner);
+    assert!(acl_has_sid_bytes(&store, &sid));
+    recover_host_appcontainers();
+    wait_until("the ended launch is recovered", || !store.exists());
+    assert!(!acl_has_sid_bytes(root, &sid));
+    assert!(!acl_has_sid_bytes(&root.join("data.txt"), &sid));
 }
 
 #[test]
@@ -1338,6 +1639,7 @@ fn revoke_verifies_directory_while_share_compatible_writer_is_open() {
         identity: grant.identity,
         propagates: true,
         propagated: Vec::new(),
+        parked: Vec::new(),
         propagation_evidence: std::collections::HashSet::new(),
         recovery_shared_evidence: None,
     };
@@ -1383,6 +1685,244 @@ fn verifier_directory_handle_allows_other_profiles_to_propagate() {
         );
     }
     b.revoke_filesystem_grants().unwrap();
+}
+
+/// Replace `to` the way Node, Python and Go do. `std::fs::rename` may use
+/// POSIX rename semantics, which succeed despite an open handle.
+fn replace_file(from: &std::path::Path, to: &std::path::Path) -> windows::core::Result<()> {
+    use windows::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
+    use windows::core::HSTRING;
+    // SAFETY: both paths are owned, NUL-terminated strings live for the call.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        MoveFileExW(
+            &HSTRING::from(from),
+            &HSTRING::from(to),
+            MOVEFILE_REPLACE_EXISTING,
+        )
+    }
+}
+
+/// Parked descendants can be replaced, deleted, and moved out of the root,
+/// and teardown still removes every copy the grant wrote.
+#[test]
+fn parked_descendants_are_replaceable_and_still_revoked() {
+    let fixture = crate::testutil::real_tempdir().unwrap();
+    let base = fixture.path().canonicalize().unwrap();
+    let root = base.join("root");
+    let subdir = root.join("sub");
+    std::fs::create_dir_all(&subdir).unwrap();
+    let [replaced, deleted, moved, kept] =
+        ["replaced", "deleted", "moved", "sub/kept"].map(|name| root.join(name));
+    for path in [&replaced, &deleted, &moved, &kept] {
+        std::fs::write(path, b"old").unwrap();
+    }
+
+    let mut sandbox = AppContainerSandbox::new("parked-pins").unwrap();
+    let sid = owned_sid_bytes(sandbox.container_sid);
+    sandbox.grant_path(&root, true).unwrap();
+    let resources = sandbox.retained_grant_resource_count();
+    let next = root.join("next");
+    std::fs::write(&next, b"new").unwrap();
+    assert!(
+        replace_file(&next, &replaced).is_err(),
+        "fixture must prove a retained handle blocks the replacement"
+    );
+
+    sandbox.park_propagated_pins();
+    assert!(sandbox.granted_objects[0].propagated.is_empty());
+    assert_eq!(sandbox.granted_objects[0].parked.len(), 5);
+    assert_eq!(sandbox.retained_grant_resource_count(), resources);
+
+    replace_file(&next, &replaced).expect("replace a file that existed at launch");
+    std::fs::remove_file(&deleted).unwrap();
+    let outside = base.join("outside");
+    std::fs::rename(&moved, &outside).unwrap();
+    let outside_dir = base.join("outside-dir");
+    std::fs::rename(&subdir, &outside_dir).unwrap();
+    let outside_kept = outside_dir.join("kept");
+    assert!(acl_has_sid_bytes(&outside, &sid));
+    assert!(acl_has_sid_bytes(&outside_kept, &sid));
+
+    sandbox.revoke_filesystem_grants().unwrap();
+    assert!(sandbox.granted_objects.is_empty());
+    for path in [&root, &replaced, &outside, &outside_dir, &outside_kept] {
+        assert!(
+            !acl_has_sid_bytes(path, &sid),
+            "{} retains the ACE",
+            path.display()
+        );
+    }
+}
+
+/// A parked descendant that cannot be reopened keeps its grant unretired
+/// until a later attempt succeeds.
+#[test]
+fn unopenable_parked_descendant_keeps_the_grant() {
+    let fixture = crate::testutil::real_tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let child = root.join("child.txt");
+    std::fs::write(&child, b"fixture").unwrap();
+    let mut sandbox = AppContainerSandbox::new("parked-locked").unwrap();
+    let sid = owned_sid_bytes(sandbox.container_sid);
+    sandbox.grant_path(&root, true).unwrap();
+    let restore = open_acl_object(&child, false, true).unwrap();
+    let restore_handle = HANDLE(restore.as_raw_handle() as _);
+    let original = read_stored_dacl(restore_handle).unwrap();
+    let mut original_acl = ordered_acl_copy(original.dacl, None, None).unwrap();
+    sandbox.park_propagated_pins();
+
+    let stored = stored_dacl_sddl(&child);
+    let first_ace = stored.find('(').unwrap();
+    crate::testutil::set_dacl_from_sddl(
+        &child,
+        &format!(
+            "{}(D;;WD;;;OW){}",
+            &stored[..first_ace],
+            &stored[first_ace..]
+        ),
+    );
+    sandbox
+        .revoke_filesystem_grants()
+        .expect_err("cleanup must not claim an unopened descendant");
+    assert_eq!(sandbox.granted_objects.len(), 1);
+    assert!(acl_has_sid_bytes(&child, &sid));
+
+    write_object_dacl(
+        restore_handle,
+        original_acl.as_mut_ptr() as *mut ACL,
+        original.state,
+    )
+    .unwrap();
+    sandbox.revoke_filesystem_grants().unwrap();
+    assert!(!acl_has_sid_bytes(&child, &sid));
+    assert!(sandbox.granted_objects.is_empty());
+}
+
+/// Somebody else already removed the grant's entry from a parked file and
+/// denied changes to its DACL. Nothing is owed there.
+#[test]
+fn a_clean_parked_file_needs_no_write_access() {
+    let fixture = crate::testutil::real_tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let child = root.join("child.txt");
+    std::fs::write(&child, b"fixture").unwrap();
+    let before = stored_dacl_sddl(&child);
+    let mut sandbox = AppContainerSandbox::new("parked-clean").unwrap();
+    let sid = owned_sid_bytes(sandbox.container_sid);
+    sandbox.grant_path(&root, true).unwrap();
+    assert!(acl_has_sid_bytes(&child, &sid));
+    sandbox.park_propagated_pins();
+
+    let first_ace = before.find('(').unwrap();
+    crate::testutil::set_dacl_from_sddl(
+        &child,
+        &format!("D:P(D;;WD;;;OW){}", &before[first_ace..]),
+    );
+    assert!(!acl_has_sid_bytes(&child, &sid));
+    sandbox.revoke_filesystem_grants().unwrap();
+    assert!(sandbox.granted_objects.is_empty());
+}
+
+/// The record that replaces the journal names a parked descendant even when
+/// it left the root and cannot be opened, and waits until it can be.
+#[test]
+fn recovery_waits_for_an_unopenable_parked_descendant_outside_the_root() {
+    let store = tempfile::tempdir().unwrap();
+    if crate::testutil::run_in_isolated_test_process_with_env(
+        "warden::windows_profile::tests::lifecycle::recovery_waits_for_an_unopenable_parked_descendant_outside_the_root",
+        &[("MCP_WRIT_ACL_RECOVERY_DIR", store.path().as_os_str())],
+    ) {
+        return;
+    }
+    let store = PathBuf::from(std::env::var_os("MCP_WRIT_ACL_RECOVERY_DIR").unwrap());
+    let records = || {
+        // Recovery removes the store with its last record.
+        std::fs::read_dir(&store).map_or(0, |entries| {
+            entries
+                .filter(|e| e.as_ref().unwrap().path().extension() == Some("acl".as_ref()))
+                .count()
+        })
+    };
+    let fixture = crate::testutil::real_tempdir().unwrap();
+    let base = fixture.path().canonicalize().unwrap();
+    let root = base.join("root");
+    std::fs::create_dir(&root).unwrap();
+    let child = root.join("child.txt");
+    std::fs::write(&child, b"fixture").unwrap();
+    let mut sandbox = AppContainerSandbox::new("parked-record").unwrap();
+    let sid = owned_sid_bytes(sandbox.container_sid);
+    sandbox.grant_path(&root, true).unwrap();
+    let restore = open_acl_object(&child, false, true).unwrap();
+    let restore_handle = HANDLE(restore.as_raw_handle() as _);
+    let original = read_stored_dacl(restore_handle).unwrap();
+    let mut original_acl = ordered_acl_copy(original.dacl, None, None).unwrap();
+    sandbox.park_propagated_pins();
+
+    let outside = base.join("outside.txt");
+    std::fs::rename(&child, &outside).unwrap();
+    let stored = stored_dacl_sddl(&outside);
+    let (head, aces) = stored.split_at(stored.find('(').unwrap());
+    crate::testutil::set_dacl_from_sddl(&outside, &format!("{head}(D;;WD;;;OW){aces}"));
+    sandbox
+        .revoke_filesystem_grants()
+        .expect_err("the moved descendant cannot be opened");
+    let mut owner = sandbox.take_profile_owner();
+    assert_eq!(owner.grants[0].parked.len(), 1);
+    owner.record_for_next_launch().unwrap();
+    drop(owner);
+
+    recover_host_appcontainers();
+    assert_eq!(records(), 1, "the record must outlive a failed reopen");
+    assert!(acl_has_sid_bytes(&outside, &sid));
+    assert!(!acl_has_sid_bytes(&root, &sid));
+
+    write_object_dacl(
+        restore_handle,
+        original_acl.as_mut_ptr() as *mut ACL,
+        original.state,
+    )
+    .unwrap();
+    assert!(acl_has_sid_bytes(&outside, &sid));
+    recover_host_appcontainers();
+    assert!(!acl_has_sid_bytes(&outside, &sid));
+    assert_eq!(records(), 0);
+}
+
+/// The spawn path itself releases the descendant handles.
+#[test]
+fn running_sandbox_does_not_block_replacing_a_granted_file() {
+    use crate::warden::SpawnOptions;
+    use crate::warden::windows_sandbox::{WinSpawnError, spawn_sandboxed};
+
+    let fixture = crate::testutil::real_tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let target = root.join("memory.json");
+    std::fs::write(&target, b"old").unwrap();
+    let mut policy = default_policy();
+    policy
+        .fs
+        .read_write
+        .push(root.to_string_lossy().into_owned());
+    let mut child = spawn_sandboxed(
+        &policy,
+        None,
+        "cmd.exe",
+        // Blocks on stdin, so the session is live during the replacement.
+        &["/c".into(), "set /p line=".into()],
+        &SpawnOptions::default(),
+        &mut Vec::new(),
+    )
+    .map_err(WinSpawnError::into_warden_error)
+    .expect("spawn sandboxed fixture");
+    let next = root.join("next");
+    std::fs::write(&next, b"new").unwrap();
+    let replaced = replace_file(&next, &target);
+    drop(child.stdin.take());
+    child.wait().expect("wait for the fixture");
+    child.finish_sandbox().expect("revoke the grants");
+    replaced.expect("replace a file that existed at launch");
+    assert_eq!(std::fs::read(&target).unwrap(), b"new");
 }
 
 #[tokio::test]

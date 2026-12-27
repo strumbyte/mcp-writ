@@ -471,6 +471,69 @@ fn access_check_abort_records_each_carved_grant() {
     }
 }
 
+/// Enough grants for several checking threads: the report still ends at the
+/// first failure in grant order.
+#[test]
+fn access_check_shared_by_threads_reports_up_to_the_first_failure() {
+    if !require_appcontainer() {
+        return;
+    }
+    const FILES: usize = 400;
+    const DENIED: [usize; 2] = [150, 390];
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let files: Vec<_> = (0..FILES).map(|i| root.join(format!("f{i:03}"))).collect();
+    let mut policy = Policy::default();
+    let mut scopes = crate::warden::DiscoveryGrants::default();
+    for (i, file) in files.iter().enumerate() {
+        std::fs::write(file, b"fixture").unwrap();
+        let packages = if DENIED.contains(&i) {
+            ""
+        } else {
+            "(A;;GR;;;AC)(A;;GR;;;S-1-15-2-2)"
+        };
+        crate::testutil::set_dacl_from_sddl(
+            file,
+            &format!("D:P(D;;WD;;;OW)(A;;FA;;;WD){packages}"),
+        );
+        policy.fs.read_only.push(file.to_str().unwrap().into());
+        scopes.files.insert(file.clone());
+        record_file_identity(&mut scopes, file);
+    }
+    let opts = SpawnOptions {
+        discovery_grants: Some(scopes),
+        ..Default::default()
+    };
+    let cmd = crate::trusted_path::system32_path("cmd.exe").unwrap();
+    let mut grants = Vec::new();
+    let error = spawn_sandboxed(
+        &policy,
+        Some(&cmd),
+        cmd.to_str().unwrap(),
+        &[],
+        &opts,
+        &mut grants,
+    )
+    .err()
+    .expect("a denied file must stop the launch");
+    assert!(error.to_string().contains("f150"), "{error}");
+    for (i, path) in files.iter().enumerate() {
+        let grant = grants
+            .iter()
+            .find(|grant| {
+                matches!(&grant.subject, GrantSubject::FsPath { path: p, access: FsAccess::Read }
+                    if p == path.to_str().unwrap())
+            })
+            .unwrap();
+        let expected = match i.cmp(&DENIED[0]) {
+            std::cmp::Ordering::Less => ControlState::Verified,
+            std::cmp::Ordering::Equal => ControlState::Failed,
+            std::cmp::Ordering::Greater => ControlState::Skipped,
+        };
+        assert_eq!(grant.state, expected, "{grant:?}");
+    }
+}
+
 #[test]
 fn collapsed_preflight_failure_falls_back_to_scan_time_exact_grants() {
     if !require_appcontainer() {

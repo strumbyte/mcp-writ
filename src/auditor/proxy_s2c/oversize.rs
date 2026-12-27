@@ -10,10 +10,10 @@ use crate::auditor::proxy_list_state::S2cListState;
 use crate::auditor::proxy_rpc;
 use crate::auditor::proxy_state::ProxyShared;
 use crate::auditor::proxy_wire::{
-    FrameRoot, build_jsonrpc_error, frame_too_large_message, oversize_extra,
-    recover_id_candidates_proven, recover_last_root_id_candidates, recover_method,
-    recover_response_evidence, recover_response_shape, rpc_id_from_raw_id, write_child_frame,
-    write_client_frame,
+    FrameRoot, build_jsonrpc_error, envelope_ids_exhaustive, frame_too_large_message,
+    oversize_extra, recover_id_candidates_proven, recover_last_root_id_candidates, recover_method,
+    recover_response_evidence, recover_response_shape, response_shape_unknown, rpc_id_from_raw_id,
+    write_child_frame, write_client_frame,
 };
 use crate::auditor::session::RpcId;
 use crate::error::AuditorError;
@@ -149,12 +149,15 @@ where
     // that retires it in between — or a same-id replacement that
     // follows — can never be answered by this frame.
     let mut resolved: Option<(String, RpcId, proxy_rpc::TrackedRequest)> = None;
+    // Every id is looked up once, before anything is written to the client.
+    // A request registered later under the same id is not the one answered.
+    let mut probed = std::collections::HashSet::new();
     if recover_response_evidence(frame) {
         for raw in recover_id_candidates_proven(frame) {
             let Some(id) = rpc_id_from_raw_id(&raw) else {
                 continue;
             };
-            if matches!(id, RpcId::Null) {
+            if matches!(id, RpcId::Null) || !probed.insert(id.clone()) {
                 continue;
             }
             if let Some(entry) = proxy_rpc::take_after_dispatch(&shared.wire, C2S, &id, None).await
@@ -165,6 +168,31 @@ where
         }
     }
     let Some((raw_id, id, entry)) = resolved else {
+        let mut stranded = Vec::new();
+        if recover_response_shape(frame) {
+            for raw in recover_id_candidates_proven(frame) {
+                let Some(sid) = rpc_id_from_raw_id(&raw) else {
+                    continue;
+                };
+                if matches!(sid, RpcId::Null) || !probed.insert(sid.clone()) {
+                    continue;
+                }
+                // Only a request that crossed can have been answered —
+                // but the dispatch mark can lag the wire write by an
+                // await, so wait on the observed registration's
+                // outcome bound to its `seq`: a frame naming an
+                // undispatched id whose write then lands *is* that
+                // request's dropped answer, while a rollback or a
+                // same-id replacement resolves the wait without
+                // matching — the frame can never be handed a
+                // replacement's slot.
+                if let Some(answered) =
+                    proxy_rpc::answered_after_dispatch(&shared.wire, C2S, &sid, None).await
+                {
+                    stranded.push((raw, sid, answered));
+                }
+            }
+        }
         // Unresolvable — audit and surface a generic refusal so the
         // client sees the drop rather than silence.
         proxy_rpc::audit_decision(
@@ -218,33 +246,13 @@ where
             let no_usable_id = !candidates
                 .iter()
                 .any(|raw| rpc_id_from_raw_id(raw).is_some_and(|id| !matches!(id, RpcId::Null)));
-            // A frame the retained windows do not cover is
-            // unclassifiable — the response's real `id` may sit in the
-            // dropped middle, so an all-miss candidate list cannot
-            // prove the frame an orphan either.
-            let whole_covered = frame.head.len().saturating_add(frame.tail.len()) >= frame.bytes;
+            // When neither the retained windows nor the reader's own
+            // envelope scan cover the first root, the response's real
+            // `id` may sit in the dropped middle, so an all-miss
+            // candidate list cannot prove the frame an orphan either.
+            let ids_exhaustive = envelope_ids_exhaustive(frame);
             let mut consumed_any = false;
-            for raw in candidates {
-                let Some(sid) = rpc_id_from_raw_id(&raw) else {
-                    continue;
-                };
-                if matches!(sid, RpcId::Null) {
-                    continue;
-                }
-                // Only a request that crossed can have been answered —
-                // but the dispatch mark can lag the wire write by an
-                // await, so wait on the observed registration's
-                // outcome bound to its `seq`: a frame naming an
-                // undispatched id whose write then lands *is* that
-                // request's dropped answer, while a rollback or a
-                // same-id replacement resolves the wait without
-                // matching — the frame can never be handed a
-                // replacement's slot.
-                let Some(answered) =
-                    proxy_rpc::answered_after_dispatch(&shared.wire, C2S, &sid, None).await
-                else {
-                    continue;
-                };
+            for (raw, sid, answered) in stranded {
                 if answered.internal || st.is_internal_response(Some(&sid)) {
                     return Err(abort_internal_listing(shared, st).await);
                 }
@@ -310,7 +318,7 @@ where
             // claimed — but with a dropped middle the miss proves
             // nothing, so only attribution itself discharges the abort.
             if !consumed_any
-                && (no_usable_id || !whole_covered)
+                && (no_usable_id || !ids_exhaustive)
                 && shared.wire.lock().await.has_unanswered(C2S)
             {
                 return Err(AuditorError::VerificationFailed(
@@ -318,6 +326,12 @@ where
                         .to_string(),
                 ));
             }
+        } else if response_shape_unknown(frame) && shared.wire.lock().await.has_unanswered(C2S) {
+            // It may have answered one of them, which would then wait forever.
+            return Err(AuditorError::VerificationFailed(
+                "oversized message could not be ruled out as the answer to an in-flight request"
+                    .to_string(),
+            ));
         }
         return Ok(());
     };

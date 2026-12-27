@@ -662,11 +662,13 @@ fn process_lookup_reuses_and_cleans_valid_private_fallback() {
         return;
     }
 
-    let root = RootGuard::new("private-reuse-cache");
+    // Nested below `invalid_home_...`'s root this directory holds a linker
+    // output, and link.exe opens no path of 260 characters or more.
+    let root = RootGuard::new("reuse");
     let rejected_cache_root = root.path().join("cache-root-is-a-file");
     std::fs::write(&rejected_cache_root, b"not a directory").expect("write rejected cache root");
     let result = root.path().join("private-fixture-path");
-    let private_parent = root.path().join("private-parent");
+    let private_parent = root.path().join("private");
     std::fs::create_dir(&private_parent).expect("create private parent");
     let exe = std::env::current_exe().expect("current test binary"); // nosemgrep: rust.lang.security.current-exe.current-exe
     let mut child_command = std::process::Command::new(&exe);
@@ -792,7 +794,7 @@ fn invalid_home_rustup_inference_supports_preserved_child_proxy_resolution() {
         return;
     }
 
-    let root = RootGuard::new("invalid-home-rustup");
+    let root = RootGuard::new("nohome");
     let invalid_home = root.path().join("home-is-a-file");
     std::fs::write(&invalid_home, b"not a directory").expect("write invalid home file");
     let exe = std::env::current_exe().expect("current test binary"); // nosemgrep: rust.lang.security.current-exe.current-exe

@@ -646,8 +646,10 @@ fn stage1_live_discovery(spec: &ServerSpec, argv: &[String], work: &Path) {
                 "generate-policy",
                 "--live-discovery",
                 "--unsafe-discovery-best-effort-lifetime",
-                "--output",
             ])
+            // This server runs `git` before it answers anything.
+            .args((spec.name == "git").then_some("--discovery-helper=git"))
+            .arg("--output")
             .arg(&out)
             .arg("--")
             .args(argv)
@@ -2517,6 +2519,16 @@ fn fetch_url_host() -> Option<String> {
     }
 }
 
+/// `policy` without its filesystem grant on `/proc`.
+#[cfg(target_os = "linux")]
+fn without_proc_grant(policy: &str) -> String {
+    let (dropped, kept): (Vec<&str>, Vec<&str>) = policy
+        .lines()
+        .partition(|line| line.trim_start().starts_with("allow \"/proc\""));
+    assert!(!dropped.is_empty(), "the policy must carry a /proc grant");
+    kept.join("\n") + "\n"
+}
+
 #[tokio::test]
 async fn fetch_stages() {
     let _stage_lock = STAGE_LOCK.lock().await;
@@ -2582,7 +2594,9 @@ async fn fetch_stages() {
     //           port-pinned `remote tcp` endpoint.
     //   Windows AppContainer capabilities are all-or-none — a deny posture
     //           withholds them entirely, so the only network-capable
-    //           policy is the open posture.
+    //           policy is the open posture. The private-network
+    //           capability is bidirectional, so the launch is refused
+    //           unless the policy also permits inbound listen.
     #[cfg(target_os = "linux")]
     let net_inner = format!(
         "        deny host=\"*\"\n        allow host=\"*\" port={0}\n        allow host=\"{1}:{0}\"\n",
@@ -2594,7 +2608,7 @@ async fn fetch_stages() {
         http.port
     );
     #[cfg(target_os = "windows")]
-    let net_inner = "        allow host=\"*\"\n".to_string();
+    let net_inner = "        allow host=\"*\"\n        inbound allow=#true\n".to_string();
     // The tool-level block is the RPC-layer destination list. On Linux and
     // Windows it names the allowed host on any port, so stage 5's
     // ungranted port passes the Auditor and the OS layer owns the
@@ -2611,7 +2625,23 @@ async fn fetch_stages() {
     let server_extra = format!(
         "server \"fetch\" {{\n    tool \"fetch\" {{\n        filesystem {{\n            allow none=#true\n            require-path #false\n        }}\n        network {{\n            allow host=\"{tool_allow}\"\n        }}\n    }}\n}}\n"
     );
+    // The namespaced route mounts a fresh procfs, so it refuses the `/proc`
+    // read grant that both the draft's runtime baseline and the host
+    // defaults carry.
+    #[cfg(target_os = "linux")]
+    let reviewed = {
+        let draft = std::fs::read_to_string(&reviewed).expect("read reviewed draft");
+        write_policy(
+            &root,
+            "genpol-fetch-no-proc.kdl",
+            &without_proc_grant(&draft),
+        )
+    };
     let mut host_kdl = draft_host_policy(&reviewed, &argv[0], &server_extra);
+    #[cfg(target_os = "linux")]
+    {
+        host_kdl = without_proc_grant(&host_kdl);
+    }
     let fetch_grants: &[(&Path, &str)] = &[(&scratch, "read")];
     inject_fs_grants(&mut host_kdl, fetch_grants);
     inject_network(&mut host_kdl, &net_inner);

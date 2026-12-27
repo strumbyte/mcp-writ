@@ -123,7 +123,10 @@ async fn discovery_starts_protected_windows_powershell() {
         "-NoProfile".into(),
         "-NonInteractive".into(),
         "-Command".into(),
-        "Write-Output discovery-powershell-ok".into(),
+        // Windows PowerShell stops looking for its own cmdlets when the module
+        // path holds a module the AppContainer cannot read, and hosts such as
+        // hosted CI images install some. Search only the ones it ships with.
+        r#"$env:PSModulePath = "$PSHOME\Modules"; Write-Output discovery-powershell-ok"#.into(),
     ];
     let (mut child, tmp) = spawn_server_sandboxed(&command, false).await.unwrap();
     let (stdin, mut stdout) = child.take_io().unwrap();
@@ -1346,6 +1349,78 @@ fn carve_dir_refuses_reparse_root() {
     assert!(carve_dir(&link, false, &mut budget, &mut tree, None).is_err());
 }
 
+/// Other launches remove their records from the store at any time, so no
+/// exact grant may be planned on them.
+#[cfg(windows)]
+#[test]
+fn carve_leaves_out_the_recovery_store() {
+    let dir = tempfile::tempdir().unwrap();
+    // Another start directory's store, by its default name.
+    let store = dir.path().join(".mcp-writ-appcontainer-recovery");
+    std::fs::create_dir(&store).unwrap();
+    std::fs::write(store.join("fixture.journal"), b"fixture").unwrap();
+    let kept = dir.path().join("server.py");
+    std::fs::write(&kept, b"fixture").unwrap();
+    let mut budget = SECRET_SCAN_MAX_ENTRIES;
+    let mut tree = CarvedTree::default();
+    carve_dir(dir.path(), false, &mut budget, &mut tree, None).unwrap();
+    assert_eq!(tree.files, [kept]);
+    assert_eq!(tree.directories, [dir.path()]);
+    assert_eq!(tree.ungrantable, [store]);
+}
+
+/// A store under any configured name is left out too, and seals its ancestors
+/// against a recursive grant even before the launch creates it.
+#[cfg(windows)]
+#[test]
+fn configured_recovery_store_seals_recursive_grants_above_it() {
+    const NAME: &str =
+        "legislator::tools_list::tests::configured_recovery_store_seals_recursive_grants_above_it";
+    let fixture = tempfile::tempdir().unwrap();
+    if crate::testutil::run_in_isolated_test_process_with_env(
+        NAME,
+        &[(
+            "MCP_WRIT_ACL_RECOVERY_DIR",
+            fixture.path().join("Launch Records").as_os_str(),
+        )],
+    ) {
+        return;
+    }
+    let store = PathBuf::from(std::env::var_os("MCP_WRIT_ACL_RECOVERY_DIR").unwrap());
+    let root = store.parent().unwrap().canonicalize().unwrap();
+    let store = root.join("launch records");
+    let lib = root.join("lib");
+    std::fs::create_dir(&lib).unwrap();
+    for n in 0..6 {
+        std::fs::write(lib.join(format!("mod_{n}.py")), b"").unwrap();
+    }
+    crate::warden::recover_host_appcontainers();
+    for exists in [false, true] {
+        if exists {
+            std::fs::create_dir(&store).unwrap();
+            std::fs::write(store.join("fixture.journal"), b"fixture").unwrap();
+        }
+        let mut policy = crate::policy::Policy::default();
+        policy.fs.read_only = vec![format!("{}/**", root.to_str().unwrap())];
+        let grants =
+            carve_roots_with_limit(&mut policy, std::slice::from_ref(&root), &[], None, 5).unwrap();
+        assert_eq!(
+            Vec::from_iter(&grants.collapsed),
+            [&lib],
+            "store exists: {exists}"
+        );
+        assert!(
+            !policy
+                .fs
+                .read_only
+                .iter()
+                .any(|g| grant_covers_secret(g, &store)),
+            "{:?}",
+            policy.fs.read_only
+        );
+    }
+}
+
 /// P1: the scan budget refuses a tree it cannot prove secret-free
 /// — discovery fails closed rather than grant the unexplored rest.
 #[test]
@@ -1440,7 +1515,7 @@ fn discovery_policy_carves_dir_arg_parent() {
         "definitely-not-a-resolvable-tool".to_string(),
         work.to_string_lossy().into_owned(),
     ];
-    let (policy, _, _) = discovery_policy(&command, dir.path(), false, None, None).unwrap();
+    let (policy, _, _) = discovery_policy(&command, dir.path(), false, None, None, &[]).unwrap();
     let work_file = work.join("app.py").canonicalize().unwrap();
     assert!(
         policy
@@ -1538,6 +1613,7 @@ fn discovery_read_roots_use_retained_image_resolution() {
         false,
         Some(&retained_image),
         Some(&retained_image),
+        &[],
     );
     let (policy, _, _) = planned.unwrap();
 
@@ -1610,7 +1686,7 @@ fn empty_probe_skeleton_leaves_path_surface_to_discovery_carve() {
         &[],
     );
     let command = vec!["definitely-not-a-resolvable-tool".to_string()];
-    let planned = discovery_policy(&command, probe_tmp.path(), false, None, None);
+    let planned = discovery_policy(&command, probe_tmp.path(), false, None, None, &[]);
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     unsafe {
         std::env::set_var("PATH", &old_path);
@@ -1692,12 +1768,12 @@ fn ambient_windows_path_does_not_add_filesystem_grants() {
 fn discovery_policy_lifetime_boundary_flag() {
     let dir = tempfile::tempdir().unwrap();
     let command = vec!["definitely-not-a-resolvable-tool".to_string()];
-    let (strict, _, _) = discovery_policy(&command, dir.path(), false, None, None).unwrap();
+    let (strict, _, _) = discovery_policy(&command, dir.path(), false, None, None, &[]).unwrap();
     assert!(
         strict.sandbox.require_lifetime_boundary,
         "restricted discovery must require a kernel lifetime boundary by default"
     );
-    let (waived, _, _) = discovery_policy(&command, dir.path(), true, None, None).unwrap();
+    let (waived, _, _) = discovery_policy(&command, dir.path(), true, None, None, &[]).unwrap();
     assert!(
         !waived.sandbox.require_lifetime_boundary,
         "the armed best-effort downgrade waives the boundary explicitly"
@@ -1990,6 +2066,7 @@ async fn test_fetch_tools_list_timeout() {
         &DiscoveryOptions {
             restrict_environment: true,
             allow_best_effort_lifetime: true,
+            helpers: Vec::new(),
         },
     )
     .await;
@@ -2758,7 +2835,7 @@ fn selected_image_with_foreign_package_family_deny_keeps_exact_evidence() {
     let tmp = tempfile::tempdir().unwrap();
     let command = vec![image.to_string_lossy().into_owned()];
     let (policy, scopes, _) =
-        discovery_policy(&command, tmp.path(), false, Some(&image), Some(&image)).unwrap();
+        discovery_policy(&command, tmp.path(), false, Some(&image), Some(&image), &[]).unwrap();
     assert!(
         scopes.files.contains(&image),
         "a foreign package-family deny alone must leave the selected image on the launch-token path: {scopes:?}"
@@ -2789,6 +2866,7 @@ fn selected_image_with_foreign_package_family_deny_keeps_exact_evidence() {
         false,
         Some(&exact_denied),
         Some(&exact_denied),
+        &[],
     )
     .unwrap();
     assert!(
@@ -3038,8 +3116,15 @@ async fn overlapping_unscanned_ancestor_still_launches_exact_payload_image() {
         image.to_string_lossy().into_owned(),
         script.to_string_lossy().into_owned(),
     ];
-    let (_policy, scopes, _) =
-        discovery_policy(&command, fixture.path(), false, Some(&image), Some(&image)).unwrap();
+    let (_policy, scopes, _) = discovery_policy(
+        &command,
+        fixture.path(),
+        false,
+        Some(&image),
+        Some(&image),
+        &[],
+    )
+    .unwrap();
     assert!(
         scopes.unscanned.contains(&blocked),
         "the optional install-prefix scan must still record its unknown boundary: {scopes:?}"
@@ -3135,7 +3220,7 @@ fn discovery_policy_keeps_required_payload_evidence_in_protected_root() {
     ];
 
     let (_policy, scopes, _) =
-        discovery_policy(&command, fixture.path(), false, Some(&exe), Some(&exe)).unwrap();
+        discovery_policy(&command, fixture.path(), false, Some(&exe), Some(&exe), &[]).unwrap();
     assert!(
         scopes.files.contains(&payload),
         "the command argument's payload must remain mandatory exact evidence: {scopes:?}"
@@ -3171,7 +3256,7 @@ fn discovery_policy_keeps_node_modules_evidence_in_protected_root() {
     ];
 
     let (_policy, scopes, _) =
-        discovery_policy(&command, fixture.path(), false, Some(&exe), Some(&exe)).unwrap();
+        discovery_policy(&command, fixture.path(), false, Some(&exe), Some(&exe), &[]).unwrap();
     assert!(
         scopes.files.contains(&payload),
         "node_modules evidence outside the direct argument parent must stay mandatory: {scopes:?}"
@@ -3401,4 +3486,41 @@ fn secret_elsewhere_does_not_prevent_safe_collapse_or_fallback_evidence() {
         "the reserved secret must not be granted: {:?}",
         policy.fs.read_only
     );
+}
+
+#[tokio::test]
+async fn a_runtime_change_discards_the_answer_and_gets_one_more_attempt() {
+    let changed = || Err(ToolsListError::RuntimeChanged(PathBuf::from("lib/os.pyc")));
+    for (outcomes, attempts, answer) in [
+        (vec![Ok(1)], 1, Some(1)),
+        (vec![changed(), Ok(2)], 2, Some(2)),
+        (vec![changed(), changed(), Ok(3)], 2, None),
+    ] {
+        let mut outcomes = outcomes.into_iter();
+        let mut made = 0;
+        let result = repeat_once_if_runtime_changed(|| {
+            made += 1;
+            std::future::ready(outcomes.next().unwrap())
+        })
+        .await;
+        assert_eq!(made, attempts);
+        match (result, answer) {
+            (Ok(got), Some(expected)) => assert_eq!(got, expected),
+            (Err(error), None) => {
+                let message = error.to_string();
+                assert!(message.contains("lib/os.pyc"), "{message}");
+                assert!(message.contains("run the command again"), "{message}");
+            }
+            (result, _) => panic!("{result:?} after {made} attempts"),
+        }
+    }
+
+    let mut made = 0;
+    let other = repeat_once_if_runtime_changed(|| {
+        made += 1;
+        std::future::ready(Err::<(), _>(ToolsListError::ParseError("bad".into())))
+    })
+    .await;
+    assert!(matches!(other, Err(ToolsListError::ParseError(_))));
+    assert_eq!(made, 1);
 }

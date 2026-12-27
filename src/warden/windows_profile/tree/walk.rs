@@ -530,14 +530,23 @@ pub(super) fn walk_tree_objects(
 /// point-in-time pre-resume proof, not subtree stability: Windows has no
 /// transaction that can exclude later external ACL edits, the same residual
 /// boundary every inheritable policy-directory grant already carries.
+///
+/// `root` must name `root_file`; the walk checks that. It is not derived from
+/// a handle here: normalizing a path needs listing rights on the directories
+/// above it, which the impersonated caller does not have on every host.
 pub(in crate::warden::windows_profile) fn verify_tree_access(
+    root: &Path,
     root_file: &std::fs::File,
-    root_dir: &std::fs::File,
     required_access: u32,
 ) -> Result<(), String> {
-    let root = crate::fspriv::real_path_of(root_dir).map_err(|e| e.to_string())?;
-    let opened = open_verification_directory_with_access(&root, required_access);
-    walk_tree_objects_impl_with_root_open(root_file, opened, required_access, |_, _| Ok(true))
+    walk_tree_objects_from_path(
+        root,
+        root_file,
+        required_access,
+        None,
+        |_, _| Ok(true),
+        |_, _| Ok(()),
+    )
 }
 
 /// Windows image dependencies inside a discovery carve. NT ACLs do not
@@ -585,27 +594,11 @@ pub(super) fn walk_tree_objects_impl_with_deadline(
     visit: impl FnMut(&Path, &std::fs::File) -> Result<bool, String>,
 ) -> Result<(), String> {
     let root = crate::fspriv::real_path_of(root_file).map_err(|e| e.to_string())?;
-    walk_tree_objects_impl_with_root_open_completion(
+    walk_tree_objects_from_path(
+        &root,
         root_file,
-        open_verification_directory_with_access(&root, required_access),
         required_access,
         deadline,
-        visit,
-        |_, _| Ok(()),
-    )
-}
-
-fn walk_tree_objects_impl_with_root_open(
-    root_file: &std::fs::File,
-    root_open: std::io::Result<std::fs::File>,
-    required_access: u32,
-    visit: impl FnMut(&Path, &std::fs::File) -> Result<bool, String>,
-) -> Result<(), String> {
-    walk_tree_objects_impl_with_root_open_completion(
-        root_file,
-        root_open,
-        required_access,
-        None,
         visit,
         |_, _| Ok(()),
     )
@@ -618,9 +611,9 @@ pub(super) fn walk_tree_objects_impl_with_completion(
     directory_finished: impl FnMut(&Path, &std::fs::File) -> Result<(), String>,
 ) -> Result<(), String> {
     let root = crate::fspriv::real_path_of(root_file).map_err(|e| e.to_string())?;
-    walk_tree_objects_impl_with_root_open_completion(
+    walk_tree_objects_from_path(
+        &root,
         root_file,
-        open_verification_directory_with_access(&root, required_access),
         required_access,
         None,
         visit,
@@ -628,9 +621,9 @@ pub(super) fn walk_tree_objects_impl_with_completion(
     )
 }
 
-fn walk_tree_objects_impl_with_root_open_completion(
+fn walk_tree_objects_from_path(
+    root: &Path,
     root_file: &std::fs::File,
-    root_open: std::io::Result<std::fs::File>,
     required_access: u32,
     deadline: Option<std::time::Instant>,
     mut visit: impl FnMut(&Path, &std::fs::File) -> Result<bool, String>,
@@ -639,8 +632,12 @@ fn walk_tree_objects_impl_with_root_open_completion(
     use std::os::windows::fs::MetadataExt;
     use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
-    let root = crate::fspriv::real_path_of(root_file).map_err(|e| e.to_string())?;
-    let mut directories = vec![open_tree_directory(root.clone(), root_file, root_open)?];
+    let root_open = open_verification_directory_with_access(root, required_access);
+    let mut directories = vec![open_tree_directory(
+        root.to_path_buf(),
+        root_file,
+        root_open,
+    )?];
     let mut buffer = deadline.is_none().then(|| vec![0_u64; 8192]);
     let mut bounded_query = None;
     let deadline_exceeded =

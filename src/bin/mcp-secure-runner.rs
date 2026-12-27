@@ -81,7 +81,7 @@ static RUNNER_SHA256: OnceLock<String> = OnceLock::new();
 ///
 /// - The invoker is the launch contract's trusted party (the container
 ///   entrypoint or the VM startup/logon command), so the
-///   invoker-controlled argv[0]/`$PATH` resolution std warns about
+///   invoker-controlled `argv[0]`/`$PATH` resolution std warns about
 ///   carries no attacker input — and on Windows `current_exe` is the
 ///   kernel-reported image path, not an invoker-influenced lookup at
 ///   all.
@@ -315,6 +315,8 @@ fn write_early_failure_report(
 
 #[tokio::main]
 async fn main() {
+    #[cfg(unix)]
+    mcp_writ::warden::restore_child_exit_reporting();
     // A guest entrypoint's exit permits the host to destroy the entire guest,
     // including its LocalAppData and mounted-share namespace. AppContainer
     // recovery here must retain the live owner until ACL verification finishes.

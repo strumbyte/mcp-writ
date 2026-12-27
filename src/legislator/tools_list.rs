@@ -151,6 +151,9 @@ pub enum ToolsListError {
     },
     /// Pagination could not be completed safely (exceeded limit or loop detected).
     PaginationIncomplete(String),
+    /// The Python installation the server ran from changed meanwhile, so what
+    /// the server could read is not what was checked. Names one entry.
+    RuntimeChanged(PathBuf),
 }
 
 impl fmt::Display for ToolsListError {
@@ -198,6 +201,12 @@ impl fmt::Display for ToolsListError {
             Self::PaginationIncomplete(detail) => {
                 write!(f, "Pagination incomplete: {detail}")
             }
+            Self::RuntimeChanged(path) => write!(
+                f,
+                "the Python installation changed during discovery ('{}'); \
+                 run the command again once its update has finished",
+                path.display()
+            ),
         }
     }
 }
@@ -211,7 +220,8 @@ impl std::error::Error for ToolsListError {
             | Self::ParseError(_)
             | Self::Protocol { .. }
             | Self::UnsupportedProtocolVersion { .. }
-            | Self::PaginationIncomplete(_) => None,
+            | Self::PaginationIncomplete(_)
+            | Self::RuntimeChanged(_) => None,
         }
     }
 }
@@ -275,6 +285,11 @@ pub struct DiscoveryOptions {
     /// and meaningless with `restrict_environment: false`, where no
     /// boundary exists at all.
     pub allow_best_effort_lifetime: bool,
+    /// Commands from `PATH` the server starts itself (`--discovery-helper`).
+    /// On macOS the sandbox additionally lets it read and run each one's own
+    /// package and libraries. Elsewhere, and without the sandbox, they change
+    /// nothing.
+    pub helpers: Vec<String>,
 }
 
 impl Default for DiscoveryOptions {
@@ -282,6 +297,7 @@ impl Default for DiscoveryOptions {
         Self {
             restrict_environment: true,
             allow_best_effort_lifetime: false,
+            helpers: Vec::new(),
         }
     }
 }
@@ -307,6 +323,34 @@ pub async fn fetch_tools_list_detailed_with(
         )));
     }
 
+    repeat_once_if_runtime_changed(|| fetch_tools_list_once(command, timeout, opts)).await
+}
+
+/// The change is often only another Python writing its bytecode cache, so it
+/// gets one more attempt, from a new scan.
+async fn repeat_once_if_runtime_changed<T, F>(
+    mut attempt: impl FnMut() -> F,
+) -> Result<T, ToolsListError>
+where
+    F: Future<Output = Result<T, ToolsListError>>,
+{
+    match attempt().await {
+        Err(ToolsListError::RuntimeChanged(path)) => {
+            tracing::warn!(
+                "'{}' changed during discovery; discarding the result and trying once more",
+                path.display()
+            );
+            attempt().await
+        }
+        outcome => outcome,
+    }
+}
+
+async fn fetch_tools_list_once(
+    command: &[String],
+    timeout: Option<Duration>,
+    opts: &DiscoveryOptions,
+) -> Result<ToolsListFetch, ToolsListError> {
     let timeout = timeout.unwrap_or(DEFAULT_TIMEOUT);
     let probe_timeout = timeout.min(DEFAULT_PROBE_TIMEOUT);
 
@@ -475,7 +519,11 @@ impl StdioSession {
 /// descendant process tree. `Plain` is the explicit
 /// `--unsafe-unsandboxed-discovery` downgrade.
 enum DiscoveryChild {
-    Sandboxed(Box<crate::warden::RunningChild>),
+    /// With the trees to compare once the server has ended.
+    Sandboxed(
+        Box<crate::warden::RunningChild>,
+        crate::fspriv::TreeSnapshot,
+    ),
     // tokio's Child is the wide variant on Windows — box both so the
     // enum stays small on every platform (large_enum_variant).
     Plain(Box<tokio::process::Child>),
@@ -493,7 +541,7 @@ impl DiscoveryChild {
             source: io::Error::other(detail),
         };
         let (stdin, stdout) = match self {
-            Self::Sandboxed(c) => c
+            Self::Sandboxed(c, _) => c
                 .take_io()
                 .ok_or_else(|| io_err("failed to capture sandboxed child stdio"))?,
             Self::Plain(c) => (
@@ -529,9 +577,15 @@ async fn spawn_server(
             return spawn_server_plain_restricted(command, inherit_stderr)
                 .map(|(c, t)| (DiscoveryChild::Plain(Box::new(c)), t));
         }
-        return spawn_server_sandboxed(command, opts.allow_best_effort_lifetime)
-            .await
-            .map(|(c, t)| (DiscoveryChild::Sandboxed(Box::new(c)), Some(t)));
+        return spawn_server_sandboxed_reporting(
+            command,
+            opts.allow_best_effort_lifetime,
+            &opts.helpers,
+        )
+        .await
+        .map(|(c, t, _report, watched)| {
+            (DiscoveryChild::Sandboxed(Box::new(c), watched), Some(t))
+        });
     }
     spawn_server_plain_ambient(command, inherit_stderr)
         .map(|(c, t)| (DiscoveryChild::Plain(Box::new(c)), t))
@@ -592,12 +646,13 @@ fn create_discovery_tmpdir() -> Result<PathBuf, ToolsListError> {
 /// still Warden-backed but need not carry a kernel
 /// descendant-lifetime boundary, and the opt-in is announced once per
 /// process so the waived guarantee is never silent.
+#[cfg(test)]
 async fn spawn_server_sandboxed(
     command: &[String],
     allow_best_effort_lifetime: bool,
 ) -> Result<(crate::warden::RunningChild, PathBuf), ToolsListError> {
-    let (child, tmp, _report) =
-        spawn_server_sandboxed_reporting(command, allow_best_effort_lifetime).await?;
+    let (child, tmp, _report, _watched) =
+        spawn_server_sandboxed_reporting(command, allow_best_effort_lifetime, &[]).await?;
     Ok((child, tmp))
 }
 
@@ -613,17 +668,21 @@ async fn spawn_server_sandboxed_with_report(
     ),
     ToolsListError,
 > {
-    spawn_server_sandboxed_reporting(command, allow_best_effort_lifetime).await
+    let (child, tmp, report, _watched) =
+        spawn_server_sandboxed_reporting(command, allow_best_effort_lifetime, &[]).await?;
+    Ok((child, tmp, report))
 }
 
 async fn spawn_server_sandboxed_reporting(
     command: &[String],
     allow_best_effort_lifetime: bool,
+    helpers: &[String],
 ) -> Result<
     (
         crate::warden::RunningChild,
         PathBuf,
         crate::warden::WardenReport,
+        crate::fspriv::TreeSnapshot,
     ),
     ToolsListError,
 > {
@@ -663,6 +722,7 @@ async fn spawn_server_sandboxed_reporting(
         let tmp = tmp.clone();
         let resolved = resolved.clone();
         let selected = selected.clone();
+        let helpers = helpers.to_vec();
         move || {
             discovery_policy(
                 &command,
@@ -670,6 +730,7 @@ async fn spawn_server_sandboxed_reporting(
                 allow_best_effort_lifetime,
                 Some(&resolved),
                 Some(&selected),
+                &helpers,
             )
         }
     })
@@ -685,6 +746,10 @@ async fn spawn_server_sandboxed_reporting(
             ))));
         }
     };
+    #[cfg(target_os = "macos")]
+    let watched = _discovery_grants.watched.clone();
+    #[cfg(not(target_os = "macos"))]
+    let watched = crate::fspriv::TreeSnapshot::default();
     let opts = crate::warden::SpawnOptions {
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         discovery_grants: Some(_discovery_grants),
@@ -778,7 +843,7 @@ async fn spawn_server_sandboxed_reporting(
         .await;
     let crate::warden::SpawnAttempt { report, outcome } = attempt;
     match outcome {
-        Ok(child) => Ok((child, tmp, report)),
+        Ok(child) => Ok((child, tmp, report, watched)),
         Err(e) => {
             let _ = std::fs::remove_dir_all(&tmp);
             Err(ToolsListError::ProcessSpawn(io::Error::other(format!(
@@ -916,7 +981,7 @@ fn relay_discovery_stderr(stderr: Option<tokio::process::ChildStderr>) {
 
 async fn shutdown_child(child: &mut DiscoveryChild) {
     match child {
-        DiscoveryChild::Sandboxed(c) => {
+        DiscoveryChild::Sandboxed(c, _) => {
             // stdin was moved into the session and closed with it —
             // give the server a brief window to exit on EOF, then take
             // the process group / descendant tree down with it.
@@ -953,6 +1018,26 @@ fn remove_discovery_tmpdir(dir: Option<PathBuf>) {
     }
 }
 
+/// End the server, then refuse its answer if a tree it could read whole is no
+/// longer what the secret scan saw.
+async fn finish_server(
+    mut child: DiscoveryChild,
+    tmpdir: Option<PathBuf>,
+) -> Result<(), ToolsListError> {
+    shutdown_child(&mut child).await;
+    remove_discovery_tmpdir(tmpdir);
+    let DiscoveryChild::Sandboxed(_, watched) = child else {
+        return Ok(());
+    };
+    match tokio::task::spawn_blocking(move || watched.changed_path()).await {
+        Ok(None) => Ok(()),
+        Ok(Some(path)) => Err(ToolsListError::RuntimeChanged(path)),
+        Err(e) => Err(ToolsListError::ProcessSpawn(io::Error::other(format!(
+            "comparison after discovery failed: {e}"
+        )))),
+    }
+}
+
 /// Probe `server/discover` on a disposable sibling. Never leaves the real
 /// session child holding pre-`initialize` traffic.
 async fn probe_protocol_version(
@@ -962,8 +1047,7 @@ async fn probe_protocol_version(
 ) -> Result<VersionProbeOutcome, ToolsListError> {
     let (mut child, tmpdir) = spawn_server(command, false, opts).await?;
     let outcome = probe_protocol_version_on_sibling(&mut child, timeout).await;
-    shutdown_child(&mut child).await;
-    remove_discovery_tmpdir(tmpdir);
+    finish_server(child, tmpdir).await?;
     Ok(outcome)
 }
 
@@ -1002,8 +1086,7 @@ async fn fetch_mcp_2026_07_28(
 ) -> Result<ToolsListFetch, ToolsListError> {
     let (mut child, tmpdir) = spawn_server(command, true, opts).await?;
     let result = fetch_mcp_2026_07_28_on_child(&mut child, timeout).await;
-    shutdown_child(&mut child).await;
-    remove_discovery_tmpdir(tmpdir);
+    finish_server(child, tmpdir).await?;
     result
 }
 
@@ -1082,8 +1165,7 @@ async fn fetch_mcp_2025_11_25(
 ) -> Result<ToolsListFetch, ToolsListError> {
     let (mut child, tmpdir) = spawn_server(command, true, opts).await?;
     let result = fetch_mcp_2025_11_25_on_child(&mut child, timeout).await;
-    shutdown_child(&mut child).await;
-    remove_discovery_tmpdir(tmpdir);
+    finish_server(child, tmpdir).await?;
     result
 }
 

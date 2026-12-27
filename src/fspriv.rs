@@ -15,6 +15,7 @@ pub(crate) use handle::real_path_of;
 #[cfg(target_os = "macos")]
 mod macacl;
 mod pinned;
+mod snapshot;
 mod tempdir;
 #[cfg(windows)]
 mod winout;
@@ -32,10 +33,14 @@ pub use file_io::{
     read_text_bounded_follow_links_expecting, read_text_bounded_follow_links_resolved,
     read_trusted_source_no_follow_bounded, write_file_atomic,
 };
+#[cfg(target_os = "macos")]
+pub(crate) use pinned::MACOS_ADMIN_GID;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use pinned::fd_on_fuse_fs;
 #[cfg(all(target_os = "linux", test))]
 pub(crate) use pinned::path_on_fuse_fs;
+#[cfg(any(target_os = "macos", all(test, unix)))]
+pub(crate) use pinned::require_writable_by_admins_at_most;
 pub use pinned::{
     FileIdentity, PinnedDir, dir_shared_writable, file_identity, launcher_uid, open_dir_pinned,
     open_file_pinned, permit_replaceable_path, register_share_root, replaceable_paths_permitted,
@@ -53,6 +58,7 @@ pub use pinned::{
 pub(crate) use pinned::{path_under_share_root, replaceable_permitted_for};
 #[cfg(unix)]
 pub(crate) use pinned::{require_root_controlled_chain, require_root_controlled_file};
+pub(crate) use snapshot::TreeSnapshot;
 #[cfg(windows)]
 pub use tempdir::restrict_handle_owner_only;
 pub(crate) use tempdir::unique_suffix;

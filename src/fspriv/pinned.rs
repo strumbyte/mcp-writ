@@ -506,6 +506,50 @@ fn check_restricted_ancestor(
     Ok(())
 }
 
+/// macOS's fixed `admin` group.
+#[cfg(target_os = "macos")]
+pub(crate) const MACOS_ADMIN_GID: u32 = 80;
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+pub(super) fn group_is_administrative(gid: u32, admin_gid: u32) -> bool {
+    gid == 0 || gid == admin_gid
+}
+
+/// Refuse `dir` itself unless only root, the caller, and members of
+/// `admin_gid` can add to it. Group 0 is root's own group (macOS `wheel`).
+/// Weaker than [`require_parent_write_restricted`]: for a runtime that ships
+/// that way and was identified by other means.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+pub(crate) fn require_writable_by_admins_at_most(dir: &Path, admin_gid: u32) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let refuse = |why: &str| {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing '{}': {why}", dir.display()),
+        ))
+    };
+    let meta = fs::symlink_metadata(dir)?;
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let euid = unsafe { libc::geteuid() };
+    if !meta.is_dir() {
+        return refuse("not a directory");
+    }
+    if meta.uid() != 0 && meta.uid() != euid {
+        return refuse("owned by a foreign principal");
+    }
+    if meta.mode() & 0o002 != 0 {
+        return refuse("world-writable");
+    }
+    if meta.mode() & 0o020 != 0 && !group_is_administrative(meta.gid(), admin_gid) {
+        return refuse("writable by a group other than the administrators");
+    }
+    #[cfg(target_os = "macos")]
+    if super::macacl::path_acl_grants_untrusted_write(dir)? {
+        return refuse("an ACL entry grants write or control access to an untrusted principal");
+    }
+    Ok(())
+}
+
 /// Windows: refuse `dir` when any existing ancestor's DACL grants
 /// write/delete access to an untrusted principal — any trustee outside
 /// the current user and the administrator set (SYSTEM, Administrators,

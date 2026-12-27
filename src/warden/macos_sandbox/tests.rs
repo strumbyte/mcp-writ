@@ -1842,3 +1842,54 @@ fn discovery_lists_only_scanned_directories_and_transports_large_profiles_by_fil
     drop(temp);
     assert!(!Path::new(&file).exists());
 }
+
+#[test]
+fn only_the_developer_tool_stubs_count_as_shims() {
+    assert!(is_apple_developer_shim(Path::new("/usr/bin/git")));
+    assert!(!is_apple_developer_shim(Path::new("/usr/bin/env")));
+    assert!(!is_apple_developer_shim(Path::new("/bin/sh")));
+}
+
+#[test]
+fn a_program_that_links_only_system_libraries_needs_none_granted() {
+    assert_eq!(
+        linked_libraries(Path::new("/bin/ls")),
+        Vec::<PathBuf>::new()
+    );
+}
+
+/// Asks the real sandbox: a configuration file may be read and may be seen to
+/// be missing, but a directory in its place may not be listed.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_launch_link_rule_never_covers_a_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().canonicalize().unwrap().join("gitconfig");
+    let escaped = escape_sbpl_path(config.to_str().unwrap()).unwrap();
+    let profile = format!(
+        "(version 1)\n(allow default)\n(deny file-read* (literal \"{escaped}\"))\n{}",
+        sbpl_launch_link_rule(&escaped)
+    );
+    let run = |program: &str| {
+        let output = std::process::Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", &profile, program])
+            .arg(&config)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        (output.status.success(), stderr)
+    };
+
+    let (read, stderr) = run("/bin/cat");
+    assert!(!read && stderr.contains("No such file"), "{stderr}");
+    std::fs::write(&config, b"[core]\n").unwrap();
+    let (read, stderr) = run("/bin/cat");
+    assert!(read, "{stderr}");
+    std::fs::remove_file(&config).unwrap();
+    std::fs::create_dir(&config).unwrap();
+    let (listed, stderr) = run("/bin/ls");
+    assert!(
+        !listed && stderr.contains("Operation not permitted"),
+        "{stderr}"
+    );
+}

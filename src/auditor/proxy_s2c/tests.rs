@@ -572,6 +572,7 @@ async fn unterminated_oversize_nested_tail_id_cannot_retire_a_live_request() {
         head_next: Some(b'x'),
         bytes: 2 * 1024 * 1024,
         terminated: false,
+        envelope_ids: Default::default(),
     };
     let result = oversize::s2c_oversize(&shared, &mut st, &frame).await;
     assert!(
@@ -617,6 +618,7 @@ async fn terminated_oversize_nested_close_cannot_retire_a_live_request() {
         head_next: Some(b'x'),
         bytes: 2 * 1024 * 1024,
         terminated: true,
+        envelope_ids: Default::default(),
     };
     let result = oversize::s2c_oversize(&shared, &mut st, &frame).await;
     assert!(
@@ -662,6 +664,7 @@ async fn reassembled_second_root_id_cannot_retire_a_live_request() {
         head_next: None,
         bytes: 55,
         terminated: true,
+        envelope_ids: Default::default(),
     };
     let result = oversize::s2c_oversize(&shared, &mut st, &frame).await;
     assert!(
@@ -702,6 +705,7 @@ async fn null_id_oversize_cannot_discharge_the_orphan_check() {
         tail: Vec::new(),
         head_next: None,
         terminated: true,
+        envelope_ids: Default::default(),
     };
     let result = oversize::s2c_oversize(&shared, &mut st, &frame).await;
     assert!(
@@ -743,6 +747,7 @@ async fn later_notification_root_cannot_suppress_a_proven_response() {
         tail,
         head_next: None,
         terminated: true,
+        envelope_ids: Default::default(),
     };
     let result = oversize::s2c_oversize(&shared, &mut st, &frame).await;
     assert!(
@@ -794,6 +799,7 @@ async fn conflicting_roots_fail_closed_when_unattributable() {
         tail,
         head_next: None,
         terminated: true,
+        envelope_ids: Default::default(),
     };
     let result = oversize::s2c_oversize(&shared, &mut st, &frame).await;
     assert!(
@@ -823,6 +829,7 @@ async fn single_notification_root_owes_no_reply() {
         tail: Vec::new(),
         head_next: None,
         terminated: true,
+        envelope_ids: Default::default(),
     };
     let result = oversize::s2c_oversize(&shared, &mut st, &frame).await;
     assert!(result.is_ok(), "a notification owes no reply: {result:?}");
@@ -835,4 +842,126 @@ async fn single_notification_root_owes_no_reply() {
         emitted.is_empty(),
         "a notification emits nothing on either writer: {emitted:?}"
     );
+}
+
+/// `result` begins in the dropped middle, so neither retained window shows
+/// it. The client must still get the refusal on its own id.
+#[tokio::test]
+async fn a_response_member_in_the_dropped_middle_still_settles_its_request() {
+    let (shared, _abort_rx, mut client_read) = shared_for_test();
+    let mut st = S2cListState::new();
+    let id = RpcId::from_u64(42);
+    {
+        let mut wire = shared.wire.lock().await;
+        let ext = ExtractedRequest::default();
+        wire.register(
+            C2S,
+            id.clone(),
+            TrackedRequest::from_extracted("tools/call", V26, true, false, &ext),
+        )
+        .expect("register the tracked tools/call");
+        wire.mark_dispatched(C2S, &id);
+    }
+    let frame = crate::framing::oversize_frame_for_test(&format!(
+        r#"{{"id":42,{}"result":"{}"}}"#,
+        " ".repeat(20_000),
+        "x".repeat(20_000)
+    ))
+    .await;
+    oversize::s2c_oversize(&shared, &mut st, &frame)
+        .await
+        .expect("a correlated response settles without aborting");
+    assert!(shared.wire.lock().await.get(C2S, &id).is_none());
+    drop(shared);
+    let mut emitted = String::new();
+    tokio::io::AsyncReadExt::read_to_string(&mut client_read, &mut emitted)
+        .await
+        .expect("read the emitted client error");
+    assert!(emitted.contains("\"id\":42"), "{emitted}");
+}
+
+/// The scan stops at its nesting bound before the `result` in the dropped
+/// middle. The frame may be the awaited answer, so the session must end.
+#[tokio::test]
+async fn a_frame_too_deep_to_classify_fails_closed() {
+    let (shared, _abort_rx, _client_read) = shared_for_test();
+    let mut st = S2cListState::new();
+    let id = RpcId::from_u64(42);
+    {
+        let mut wire = shared.wire.lock().await;
+        let ext = ExtractedRequest::default();
+        wire.register(
+            C2S,
+            id.clone(),
+            TrackedRequest::from_extracted("tools/call", V26, true, false, &ext),
+        )
+        .expect("register the tracked tools/call");
+        wire.mark_dispatched(C2S, &id);
+    }
+    let deep = 5_000;
+    let frame = crate::framing::oversize_frame_for_test(&format!(
+        r#"{{"id":42,"x":{}{},"result":"{}"}}"#,
+        "[".repeat(deep),
+        "]".repeat(deep),
+        "x".repeat(20_000)
+    ))
+    .await;
+    let result = oversize::s2c_oversize(&shared, &mut st, &frame).await;
+    assert!(
+        matches!(result, Err(AuditorError::VerificationFailed(_))),
+        "{result:?}"
+    );
+}
+
+/// An answer to no known request must not consume one that the client sends
+/// under the same id while the refusal is being written.
+#[tokio::test]
+async fn an_orphan_response_leaves_a_later_request_with_its_id_alone() {
+    let (shared, _abort_rx, _client_read) = shared_for_test();
+    // One byte of buffer: the refusal cannot finish before the test reads it.
+    let (mut slow_read, slow_write) = tokio::io::duplex(1);
+    *shared.client_out.lock().await = Box::new(slow_write);
+    let mut st = S2cListState::new();
+    let id = RpcId::from_u64(42);
+    for frame in [
+        // Shape and evidence, then shape alone (no `jsonrpc` member).
+        crate::framing::oversize_frame_for_test(&format!(
+            r#"{{"id":42,{}"result":"{}"}}"#,
+            " ".repeat(20_000),
+            "x".repeat(20_000)
+        ))
+        .await,
+        crate::framing::OversizeFrame {
+            head: br#"{"id":42,"id":42.0,"result":1}"#.to_vec(),
+            tail: Vec::new(),
+            head_next: None,
+            bytes: 30,
+            terminated: true,
+            envelope_ids: Default::default(),
+        },
+    ] {
+        let client = async {
+            use tokio::io::AsyncReadExt;
+            slow_read.read_u8().await.unwrap();
+            {
+                let mut wire = shared.wire.lock().await;
+                let ext = ExtractedRequest::default();
+                wire.register(
+                    C2S,
+                    id.clone(),
+                    TrackedRequest::from_extracted("tools/call", V26, true, false, &ext),
+                )
+                .expect("register the later tools/call");
+                wire.mark_dispatched(C2S, &id);
+            }
+            while slow_read.read_u8().await.unwrap() != b'\n' {}
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::join!(oversize::s2c_oversize(&shared, &mut st, &frame), client)
+        })
+        .await
+        .expect("only the refusal is written");
+        result.expect("an orphan does not end the session");
+        assert!(shared.wire.lock().await.take(C2S, &id).is_some());
+    }
 }

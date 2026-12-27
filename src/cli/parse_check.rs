@@ -106,6 +106,13 @@ pub(super) fn parse_check_args(
             .take(&mut raw)
             .is_present();
 
+    match super::take_discovery_helpers(&mut raw) {
+        Ok(helpers) => args.discovery_helpers = helpers,
+        Err(message) => {
+            missing_value.get_or_insert(message);
+        }
+    }
+
     // --allow-external-schema: explicit opt-in for args_schema @file
     // reads outside the root policy document's directory. The default
     // confined mode keeps inspection of an untrusted tree from becoming

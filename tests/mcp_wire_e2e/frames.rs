@@ -11,12 +11,9 @@ use crate::common;
 use crate::support::*;
 
 /// `run --max-frame-bytes 2080768` (2 MiB − 16 KiB) — the fixture's
-/// `big_*` modes pad to ~2 MiB, so their frames cross this cap with an
-/// overshoot of roughly 16 KiB. The overshoot matters because oversized
-/// recovery is bounded: the terminating newline must arrive within 64
-/// KiB past the cap (and promptly) or the read is a fatal framing error
-/// that ends the session — the continuation tests below exercise the
-/// recoverable shape, while `oversized_frame_beyond_recovery_budget_…`
+/// `big_*` modes pad to ~2 MiB, so their frames cross this cap. Oversized
+/// recovery is bounded in bytes and time: the continuation tests below
+/// exercise the recoverable shape, while `oversized_frame_without_newline_…`
 /// exercises the fatal one. Under the 10 MiB default the same frames
 /// forward untouched.
 const SMALL_CAP: &[&str] = &["--max-frame-bytes", "2080768"];
@@ -146,35 +143,28 @@ async fn final_response(modern: bool) {
     );
 }
 
-/// A ~2 MiB response (`id` serialized last, the TS-SDK layout) crosses a
-/// 1 MiB cap: the recovered `id` lands in the disjoint tail window,
-/// which cannot *prove* it is a top-level member — a nested
-/// `result.id` could impersonate the same scan shape — so the client
-/// gets the uncorrelatable `id: null` error rather than a wrong
-/// request being retired. The audit record carries `frame-too-large`
-/// and the session ends while a request is still outstanding — stdout
-/// EOFs and the child exits non-zero rather than stranding it.
+/// An oversized response fails only its own request even when its `id`
+/// follows the large `result` (the TS SDK layout) and the frame runs far
+/// past the cap: the client gets the refusal on that id, and both a request
+/// already in flight and a later one are still answered.
 #[tokio::test]
-async fn oversized_response_with_unprovable_tail_id_aborts_the_session() {
+async fn oversized_response_with_trailing_id_fails_only_its_request() {
     let dir = make_test_dir("oversize_s2c");
     let policy = write_policy(dir.path(), WIRE_POLICY);
     let audit_log = common::next_audit_log_path();
     let mut child = spawn_guard_with_args(
         &policy,
         false,
-        SMALL_CAP,
+        &["--max-frame-bytes", "1048576"],
         common::scripted_stdio_argv("big_reply"),
         &audit_log,
     );
     let mut stdin = child.stdin.take().expect("stdin");
     let stdout = child.stdout.take().expect("stdout");
-    let mut guard = ChildGuard(child);
+    let _guard = ChildGuard(child);
     let mut reader = BufReader::new(stdout).lines();
     handshake_2025(&mut stdin, &mut reader).await;
 
-    // A second request dispatched *before* the oversized response is
-    // consumed — the frame's `id` sits at its very end, inside the
-    // retained tail window of a frame too large to reassemble.
     stdin
         .write_all(format!("{}\n", call("read_file", 41)).as_bytes())
         .await
@@ -187,22 +177,79 @@ async fn oversized_response_with_unprovable_tail_id_aborts_the_session() {
 
     let err = recv_jsonrpc(&mut reader).await;
     assert!(has_error(&err), "oversized response must error: {err}");
-    // A tail-window hit on a disjoint frame is only a hint — the
-    // trailing `}` cannot be proven to close the root (the same bytes
-    // spell a nested `result.id` on a malformed root), so the error
-    // cannot name its request.
+    assert_eq!(json_id(&err).as_deref(), Some("41"), "got: {err}");
+    assert!(
+        error_message(&err).contains("frame-too-large"),
+        "got: {err}"
+    );
+    let pong = recv_jsonrpc(&mut reader).await;
+    assert!(
+        has_result(&pong) && json_id(&pong).as_deref() == Some("42"),
+        "the in-flight ping must still answer: {pong}"
+    );
+    stdin
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":43,\"method\":\"ping\"}\n")
+        .await
+        .expect("write request 43");
+    stdin.flush().await.expect("flush request 43");
+    let pong = recv_jsonrpc(&mut reader).await;
+    assert!(
+        has_result(&pong) && json_id(&pong).as_deref() == Some("43"),
+        "a later request must still answer: {pong}"
+    );
+
+    let audit = wait_audit_contains(&audit_log, "frame-too-large");
+    assert!(
+        audit_lines(&audit, "mcp_message.denied")
+            .iter()
+            .any(|l| l.contains("dir=s2c") && l.contains("frame-too-large")),
+        "s2c frame-too-large denial must be audited:\n{audit}"
+    );
+}
+
+/// An oversized response with no `id` at all names no request: the client
+/// gets the uncorrelatable `id: null` error, and since a request is still
+/// outstanding the session ends rather than stranding whichever one the
+/// frame answered — stdout EOFs and the child exits non-zero.
+#[tokio::test]
+async fn oversized_response_without_an_id_aborts_the_session() {
+    let dir = make_test_dir("oversize_no_id");
+    let policy = write_policy(dir.path(), WIRE_POLICY);
+    let audit_log = common::next_audit_log_path();
+    let mut child = spawn_guard_with_args(
+        &policy,
+        false,
+        SMALL_CAP,
+        common::scripted_stdio_argv("big_reply_no_id"),
+        &audit_log,
+    );
+    let mut stdin = child.stdin.take().expect("stdin");
+    let stdout = child.stdout.take().expect("stdout");
+    let mut guard = ChildGuard(child);
+    let mut reader = BufReader::new(stdout).lines();
+    handshake_2025(&mut stdin, &mut reader).await;
+
+    // A second request dispatched *before* the oversized response is
+    // consumed, so more than one could be the one it answered.
+    stdin
+        .write_all(format!("{}\n", call("read_file", 41)).as_bytes())
+        .await
+        .expect("write request 41");
+    stdin
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"ping\"}\n")
+        .await
+        .expect("write request 42");
+    stdin.flush().await.expect("flush both requests");
+
+    let err = recv_jsonrpc(&mut reader).await;
+    assert!(has_error(&err), "oversized response must error: {err}");
     assert_eq!(json_id(&err).as_deref(), Some("null"), "got: {err}");
     assert!(
         error_message(&err).contains("frame-too-large"),
         "got: {err}"
     );
 
-    // No candidate carries root-boundary evidence, so the frame cannot
-    // be attributed to a live request — and with requests still
-    // unanswered, whichever one it answered would hang forever.
-    // Fail-closed settles them by ending the session: stdout EOFs and
-    // the child exits non-zero rather than letting a nested trailing
-    // id retire the wrong request.
+    // Fail-closed settles the unanswered requests by ending the session.
     let reached_eof = timeout(Duration::from_secs(TIMEOUT_SECS), async {
         loop {
             match reader.next_line().await {
@@ -234,21 +281,19 @@ async fn oversized_response_with_unprovable_tail_id_aborts_the_session() {
     );
 }
 
-/// The same ~2 MiB response against a 1 MiB cap can never
-/// resynchronize: its newline lands a full MiB past the cap, far
-/// outside the 64 KiB bounded recovery allowance, so the read is a
-/// fatal framing error rather than attacker-controlled work continuing
-/// indefinitely — the session fails closed instead of answering.
+/// A server that crosses the cap and then never finishes the line cannot
+/// hold the proxy: the bounded recovery wait expires and the read is a
+/// fatal framing error — the session fails closed instead of answering.
 #[tokio::test]
-async fn oversized_frame_beyond_recovery_budget_aborts_the_session() {
+async fn oversized_frame_without_newline_aborts_the_session() {
     let dir = make_test_dir("oversize_fatal");
     let policy = write_policy(dir.path(), WIRE_POLICY);
     let audit_log = common::next_audit_log_path();
     let mut child = spawn_guard_with_args(
         &policy,
         false,
-        &["--max-frame-bytes", "1048576"],
-        common::scripted_stdio_argv("big_reply"),
+        SMALL_CAP,
+        common::scripted_stdio_argv("big_reply_stall"),
         &audit_log,
     );
     let mut stdin = child.stdin.take().expect("stdin");
@@ -262,9 +307,8 @@ async fn oversized_frame_beyond_recovery_budget_aborts_the_session() {
         .await
         .expect("write request");
     stdin.flush().await.expect("flush");
-    // No answer may arrive for the call: the recovery scan burns its
-    // byte allowance long before the newline and the session ends —
-    // stdout EOFs and the launch fails.
+    // No answer may arrive for the call: the recovery wait expires and
+    // the session ends — stdout EOFs and the launch fails.
     let reached_eof = timeout(Duration::from_secs(TIMEOUT_SECS), async {
         loop {
             match reader.next_line().await {
@@ -456,7 +500,7 @@ async fn oversized_notification_dropped_without_client_error() {
 /// refused with `id: null` — the JSON-RPC convention for an
 /// uncorrelatable error — and the call's real answer still completes it.
 #[tokio::test]
-async fn oversized_uncorrelated_response_errors_null_then_aborts() {
+async fn oversized_uncorrelated_response_errors_null_and_continues() {
     let dir = make_test_dir("oversize_ghost");
     let policy = write_policy(dir.path(), WIRE_POLICY);
     let audit_log = common::next_audit_log_path();
@@ -469,7 +513,7 @@ async fn oversized_uncorrelated_response_errors_null_then_aborts() {
     );
     let mut stdin = child.stdin.take().expect("stdin");
     let stdout = child.stdout.take().expect("stdout");
-    let mut guard = ChildGuard(child);
+    let _guard = ChildGuard(child);
     let mut reader = BufReader::new(stdout).lines();
     handshake_2025(&mut stdin, &mut reader).await;
 
@@ -485,29 +529,13 @@ async fn oversized_uncorrelated_response_errors_null_then_aborts() {
         has_error(&first) && json_id(&first).as_deref() == Some("null"),
         "the uncorrelatable refusal must carry id null: {first}"
     );
-    // The ghost's `id` sits in a disjoint tail window — it can never
-    // carry root-boundary evidence, so the frame is unattributable
-    // while request 51 waits on an answer that may have been consumed:
-    // fail-closed ends the session instead of stranding it. Nothing
-    // may follow the refusal — including request 51's real result —
-    // the next stdout read must already be EOF.
-    let reached_eof = timeout(Duration::from_secs(TIMEOUT_SECS), async {
-        match reader.next_line().await {
-            Ok(None) => true,
-            Ok(Some(line)) => {
-                panic!("no response may follow the uncorrelatable refusal: {line}")
-            }
-            Err(e) => panic!("the stdout read must not error: {e}"),
-        }
-    })
-    .await
-    .unwrap_or(false);
-    assert!(reached_eof, "the unattributable frame must end the session");
-    let status = timeout(Duration::from_secs(TIMEOUT_SECS), guard.0.wait())
-        .await
-        .expect("guard must exit")
-        .expect("wait");
-    assert!(!status.success(), "the aborted launch must fail: {status}");
+    // The ghost's own id is proven and names nothing in flight, so the
+    // frame stranded no request.
+    let second = recv_jsonrpc(&mut reader).await;
+    assert!(
+        has_result(&second) && json_id(&second).as_deref() == Some("51"),
+        "the call's real answer must still arrive: {second}"
+    );
 }
 
 /// An oversized client→server *response* to a server request resolves
@@ -700,7 +728,7 @@ async fn oversized_s2c_request_is_dropped_2026() {
 /// client's waiter. Only a `notifications/*` method still drops
 /// unanswered.
 #[tokio::test]
-async fn oversized_request_with_unrecovered_id_errors_null() {
+async fn oversized_request_with_mid_frame_id_errors_on_that_id() {
     let dir = make_test_dir("oversize_mid_id");
     let policy = write_policy(dir.path(), WIRE_POLICY);
     let audit_log = common::next_audit_log_path();
@@ -718,9 +746,8 @@ async fn oversized_request_with_unrecovered_id_errors_null() {
     handshake_2025(&mut stdin, &mut reader).await;
 
     // `id` ~1.5 MiB from the head and ~600 KiB from the tail — outside
-    // both 8 KiB recovery windows; `method` sits in the head. The total
-    // lands in SMALL_CAP's geometry: over the cap with the terminating
-    // newline inside the bounded recovery allowance.
+    // both 8 KiB recovery windows; `method` sits in the head. Only the
+    // reader's envelope scan can still name the request.
     let big_req = format!(
         r#"{{"jsonrpc":"2.0","method":"tools/call","params":{{"name":"read_file","pad":"{}"}},"id":71,"z":"{}"}}"#,
         "x".repeat(1_500_000),
@@ -728,8 +755,8 @@ async fn oversized_request_with_unrecovered_id_errors_null() {
     );
     let err = send_and_recv(&mut stdin, &mut reader, &big_req).await;
     assert!(
-        has_error(&err) && json_id(&err).as_deref() == Some("null"),
-        "an unrecoverable id must answer on id null, not hang: {err}"
+        has_error(&err) && json_id(&err).as_deref() == Some("71"),
+        "the refusal must answer the request it refused: {err}"
     );
     assert!(
         error_message(&err).contains("frame-too-large"),

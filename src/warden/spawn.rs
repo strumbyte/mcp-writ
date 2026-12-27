@@ -45,13 +45,19 @@ fn pinned_lifetime_cannot_waive_its_cleanup_handle() {
 
 #[cfg(all(test, target_os = "linux"))]
 #[tokio::test]
-async fn pinned_unsandboxed_host_refuses_before_spawn() {
+async fn pinned_unsandboxed_host_never_runs_without_its_boundary() {
+    // The test binary answers the helper re-exec without a handshake, like
+    // a host that cannot build the namespace.
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("ran");
     let mut warden = Warden::new(crate::policy::Policy::default());
     warden.pinned_launch = true;
-    let Err(error) = warden.spawn_unsandboxed_async(&["/bin/true".into()]) else {
-        panic!("unconfined cgroup accepted for a pinned host launch");
+    let argv = ["/usr/bin/touch".into(), marker.to_str().unwrap().into()];
+    let Err(error) = warden.spawn_unsandboxed_async(&argv) else {
+        panic!("pinned host launch accepted without a lifetime boundary");
     };
-    assert!(error.to_string().contains("an unconfined cgroup"));
+    assert!(error.to_string().contains("pinned workload: "), "{error}");
+    assert!(!marker.exists());
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -661,6 +667,7 @@ impl Warden {
             let mut limitations = plan::base_limitations(&self.policy);
             plan::os_limitations(&self.policy, &mut limitations, self.windows_mechanism);
             let mut grants = Vec::new();
+            let mut record_gap = Default::default();
             // Observations are taken from the spawn path alone: it owns
             // the whole OS-control pipeline (capability probe, policy
             // translation, environment/profile, CreateProcessW), so its
@@ -668,14 +675,17 @@ impl Warden {
             // capture below is not part of OS enforcement and must not
             // mark controls Failed.
             let spawned = match self.windows_mechanism {
-                WindowsNativeMechanism::AppContainer => windows_sandbox::spawn_sandboxed(
-                    &self.policy,
-                    program,
-                    command,
-                    args,
-                    opts,
-                    &mut grants,
-                ),
+                WindowsNativeMechanism::AppContainer => {
+                    windows_sandbox::spawn_sandboxed_noting_gap(
+                        &self.policy,
+                        program,
+                        command,
+                        args,
+                        opts,
+                        &mut grants,
+                        &mut record_gap,
+                    )
+                }
                 WindowsNativeMechanism::Psec => windows_psec::spawn_sandboxed(
                     &self.policy,
                     program,
@@ -685,6 +695,9 @@ impl Warden {
                     &mut grants,
                 ),
             };
+            if let Some(reason) = record_gap.get() {
+                limitations.push(plan::unrecorded_grants_limitation(reason));
+            }
             let spawn_err = spawned.as_ref().err().map(|e| e.to_string());
             // `windows_spawn_outcome` generates the observations while
             // the controls are still `Planned` — failing the plan first
@@ -830,7 +843,20 @@ impl Warden {
                                         ),
                                     )
                                 })?;
-                            crate::fspriv::require_unreplaceable_ancestry(collapsed).map_err(
+                            // The planner identified these as the launched
+                            // python.org CPython before accepting its
+                            // administrators as writers.
+                            let ancestry = if scopes.watched.is_of(collapsed) {
+                                collapsed.ancestors().try_for_each(|dir| {
+                                    crate::fspriv::require_writable_by_admins_at_most(
+                                        dir,
+                                        crate::fspriv::MACOS_ADMIN_GID,
+                                    )
+                                })
+                            } else {
+                                crate::fspriv::require_unreplaceable_ancestry(collapsed)
+                            };
+                            ancestry.map_err(
                                 |e| {
                                     WardenError::sandbox_setup(
                                         crate::error::SandboxStage::Prepare,
@@ -1706,6 +1732,52 @@ impl Warden {
                     }
                 }
                 Err(source) => SpawnAttempt::err(report, source),
+            };
+        }
+
+        // A pinned workload still needs teardown the kernel can prove. This
+        // child holds the launcher's credentials and could write any cgroup
+        // file the launcher can, so on a host only a PID namespace of its own
+        // qualifies. A guest runner is already PID 1 of one (below).
+        #[cfg(target_os = "linux")]
+        if self.pinned_launch && !self.guest_entrypoint {
+            use namespaced::launch::{LifetimeLaunchError, launch_with_lifetime_boundary};
+            let program = program.unwrap_or(Path::new(&argv[0]));
+            let launched = launch_with_lifetime_boundary(program, argv, opts);
+            let mut report = plan_report();
+            let launched = match launched {
+                Err(LifetimeLaunchError::Boundary(detail)) => {
+                    return SpawnAttempt::err(
+                        report,
+                        WardenError::sandbox_setup(
+                            crate::error::SandboxStage::Policy,
+                            format!(
+                                "pinned workload: {detail} — no kernel-enforced \
+                                 descendant-lifetime boundary is available for this \
+                                 launch, so it is refused"
+                            ),
+                        ),
+                    );
+                }
+                Err(LifetimeLaunchError::Spawn(detail)) => Err(detail),
+                Ok(launched) => Ok(launched),
+            };
+            if let Some(o) = plan::env_observation(
+                self.env_contract_for(opts).as_ref(),
+                env_block_applies(opts),
+                launched.as_ref().err().cloned(),
+            ) {
+                report.observations.push(o);
+            }
+            return match launched {
+                Ok((child, grant)) => {
+                    report.plan.grants.push(grant);
+                    SpawnAttempt::ok(report, child)
+                }
+                Err(detail) => SpawnAttempt::err(
+                    report,
+                    WardenError::ProcessSpawn(std::io::Error::other(detail)),
+                ),
             };
         }
 

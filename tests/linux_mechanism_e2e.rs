@@ -670,6 +670,76 @@ fn observation_error_reaps_the_supervisor_before_failing() {
     assert!(!Path::new(&format!("/proc/{}", pid.unwrap())).exists());
 }
 
+/// Run `script` under `namespaced-run`, send the supervisor SIGTERM once the
+/// script has created `ready`, and return the exit code. The sandbox is left
+/// out: only the signal path matters here.
+fn terminate_namespaced_shell(dir: &Path, script: &str) -> Option<i32> {
+    let policy = write_policy(dir, "", "");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_mcp-writ"));
+    cmd.args(["namespaced-run", "--upstream", "127.0.0.1:53", "--policy"])
+        .arg(&policy)
+        .args(["--server", "probe", "--", "/bin/sh", "-c", script])
+        .env("MCP_WRIT_NS_SKIP_SANDBOX", "1")
+        .env_remove("MCP_WRIT_ALLOW_REPLACEABLE_PATHS")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .current_dir(dir);
+    if let Some(digest) = fixture_policy_approval(&policy) {
+        cmd.env(
+            mcp_writ::policy::authority::POLICY_APPROVAL_SHA256_ENV,
+            digest,
+        );
+    }
+    let mut child = cmd.spawn().unwrap();
+    let deadline = std::time::Instant::now() + TEST_TIMEOUT;
+    // The supervisor registers its SIGINT handler last.
+    while !dir.join("ready").exists() || !catches_sigint(child.id()) {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("the supervisor ended early: {status}");
+        }
+        assert!(std::time::Instant::now() < deadline, "workload not ready");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // SAFETY: the pid is this test's own unreaped child.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    assert_eq!(
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) },
+        0
+    );
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status.code();
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the supervisor did not end after SIGTERM");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// SIGTERM reaches the workload's whole process group, which the namespace
+/// helpers belong to. They must outlive the workload's own handler.
+#[test]
+fn forwarded_sigterm_lets_the_workload_finish() {
+    if !namespaced_capable() {
+        common::skip_e2e_test("namespaced mechanism unavailable");
+        return;
+    }
+    let dir = launch_tempdir();
+    let code = terminate_namespaced_shell(
+        dir.path(),
+        "trap 'sleep 1; echo done > finished; exit 0' TERM; echo > ready; \
+         while :; do sleep 0.1; done",
+    );
+    assert_eq!(code, Some(143));
+    assert!(
+        dir.path().join("finished").exists(),
+        "the workload was killed before its SIGTERM handler finished"
+    );
+}
+
 // ─── report / audit assertions ───────────────────────────────────────
 
 fn member<'a>(

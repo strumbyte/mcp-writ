@@ -203,7 +203,7 @@ struct DeferredCopy {
 
 /// Recursively copy `src_dir`'s regular files into `dst_dir`, never
 /// following links. Every leaf is verified and byte-limited through
-/// [`copy_stream_bounded`]: a directory swapped for a link mid-walk
+/// `copy_stream_bounded`: a directory swapped for a link mid-walk
 /// cannot smuggle an out-of-tree file in — its children fail the
 /// per-file containment proof even when the enumeration itself was
 /// redirected — and a file grown after enumeration cannot exceed the

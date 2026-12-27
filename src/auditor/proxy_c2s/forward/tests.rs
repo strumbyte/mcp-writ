@@ -1186,6 +1186,7 @@ async fn unattributable_oversize_response_fails_closed_2025() {
         tail: Vec::new(),
         head_next: None,
         terminated: true,
+        envelope_ids: Default::default(),
     };
     let result = c2s_oversize(&shared, &frame).await;
     assert!(
@@ -1230,6 +1231,7 @@ async fn untracked_id_oversize_response_is_a_proven_orphan() {
         tail: Vec::new(),
         head_next: None,
         terminated: true,
+        envelope_ids: Default::default(),
     };
     let result = c2s_oversize(&shared, &frame).await;
     assert!(
@@ -1273,6 +1275,7 @@ async fn matched_oversize_response_still_answers_the_server() {
         tail: Vec::new(),
         head_next: None,
         terminated: true,
+        envelope_ids: Default::default(),
     };
     let result = c2s_oversize(&shared, &frame).await;
     assert!(
@@ -1330,6 +1333,7 @@ async fn matched_oversize_response_writes_no_server_reply_2026() {
         tail: Vec::new(),
         head_next: None,
         terminated: true,
+        envelope_ids: Default::default(),
     };
     let result = c2s_oversize(&shared, &frame).await;
     assert!(
@@ -1388,6 +1392,7 @@ async fn repeated_canonical_id_cannot_consume_a_replacement() {
         tail: Vec::new(),
         head_next: None,
         terminated: true,
+        envelope_ids: Default::default(),
     };
     let task_shared = shared.clone();
     let handle = tokio::spawn(async move { c2s_oversize(&task_shared, &frame).await });
@@ -1432,5 +1437,84 @@ async fn repeated_canonical_id_cannot_consume_a_replacement() {
     assert!(
         read.is_err(),
         "no release reply may reach the server for an unconsumed registration"
+    );
+}
+
+/// `result` begins in the dropped middle, so neither retained window shows
+/// it. The server must still learn that its request got no usable answer.
+#[tokio::test]
+async fn a_response_member_in_the_dropped_middle_still_answers_the_server() {
+    let (shared, _rx, mut child_read) = shared_for_test();
+    let id = RpcId::from_u64(9);
+    {
+        let mut wire = shared.wire.lock().await;
+        let ext = ExtractedRequest::default();
+        wire.register(
+            S2C,
+            id.clone(),
+            proxy_rpc::TrackedRequest::from_extracted(
+                "sampling/createMessage",
+                SupportedProtocolVersion::Mcp2025November25,
+                true,
+                false,
+                &ext,
+            ),
+        )
+        .expect("register the tracked server request");
+        wire.mark_dispatched(S2C, &id);
+    }
+    let frame = crate::framing::oversize_frame_for_test(&format!(
+        r#"{{"id":9,{}"result":"{}"}}"#,
+        " ".repeat(20_000),
+        "x".repeat(20_000)
+    ))
+    .await;
+    c2s_oversize(&shared, &frame)
+        .await
+        .expect("a matched response settles without aborting");
+    assert!(shared.wire.lock().await.get(S2C, &id).is_none());
+    drop(shared);
+    let mut sent = String::new();
+    tokio::io::AsyncReadExt::read_to_string(&mut child_read, &mut sent)
+        .await
+        .expect("read what the server got");
+    assert!(sent.contains("\"id\":9"), "{sent}");
+}
+
+/// The scan stops at its nesting bound before the `result` in the dropped
+/// middle. The frame may be the awaited answer, so the session must end.
+#[tokio::test]
+async fn a_frame_too_deep_to_classify_fails_closed_2025() {
+    let (shared, _rx, _child_read) = shared_for_test();
+    let id = RpcId::from_u64(9);
+    {
+        let mut wire = shared.wire.lock().await;
+        let ext = ExtractedRequest::default();
+        wire.register(
+            S2C,
+            id.clone(),
+            proxy_rpc::TrackedRequest::from_extracted(
+                "sampling/createMessage",
+                SupportedProtocolVersion::Mcp2025November25,
+                true,
+                false,
+                &ext,
+            ),
+        )
+        .expect("register the tracked server request");
+        wire.mark_dispatched(S2C, &id);
+    }
+    let deep = 5_000;
+    let frame = crate::framing::oversize_frame_for_test(&format!(
+        r#"{{"id":9,"x":{}{},"result":"{}"}}"#,
+        "[".repeat(deep),
+        "]".repeat(deep),
+        "x".repeat(20_000)
+    ))
+    .await;
+    let result = c2s_oversize(&shared, &frame).await;
+    assert!(
+        matches!(result, Err(AuditorError::VerificationFailed(_))),
+        "{result:?}"
     );
 }

@@ -150,6 +150,7 @@ jobs:
           --test unotify_e2e --test denial_audit_e2e --test policy_check_e2e
           --test denial_classification --test policy_provenance_e2e
           --test windows_policy_provenance_e2e
+          --test filesystem_approval_e2e --test guest_runner_report_channel
 
       # linux_mechanism_e2e drives the real userns+netns+TUN path. User
       # namespaces are enabled before the unit-test leg above; /dev/net/tun

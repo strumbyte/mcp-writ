@@ -14,6 +14,12 @@ use std::collections::VecDeque;
 
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
+mod envelope_ids;
+
+use envelope_ids::EnvelopeIdScanner;
+pub use envelope_ids::EnvelopeIds;
+pub(crate) use envelope_ids::json_name_eq;
+
 /// Default maximum UTF-8 byte length of a single JSON-RPC line,
 /// excluding the newline.  Matches the bound the MCP TypeScript SDK's
 /// stdio transport applies (`STDIO_DEFAULT_MAX_BUFFER_SIZE`, 10 MiB —
@@ -32,14 +38,16 @@ const OVERSIZE_WINDOW_BYTES: usize = 8 * 1024;
 /// that lets it resynchronize after an oversized frame. The allowance is
 /// measured after the configured frame cap, not as another frame-size
 /// cap: once it is exhausted the read is a fatal framing error rather
-/// than attacker-controlled work continuing indefinitely.
-pub const OVERSIZE_RECOVERY_BYTES: usize = 64 * 1024;
+/// than attacker-controlled work continuing indefinitely. It is sized so
+/// that a server answering one call with a large file fails that call
+/// alone; the scan retains only fixed-size windows and `id` literals.
+pub const OVERSIZE_RECOVERY_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum time the proxy waits for an oversized frame's terminating
 /// newline after the frame first crosses its configured cap. Continuous
 /// output reaches [`OVERSIZE_RECOVERY_BYTES`] deterministically; a peer
 /// that trickles bytes or stalls mid-drain hits this deadline instead.
-pub const OVERSIZE_RECOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+pub const OVERSIZE_RECOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Bytes kept from both ends of a frame that exceeded the configured
 /// cap — the payload itself is dropped byte at a time, not buffered.
@@ -60,6 +68,8 @@ pub struct OversizeFrame {
     /// `false` when EOF ended the frame without a newline — the peer is
     /// gone and no next frame exists to resynchronize to.
     pub terminated: bool,
+    /// Envelope `id` members, including those in the dropped middle.
+    pub envelope_ids: EnvelopeIds,
 }
 
 /// One bounded read's outcome.
@@ -175,6 +185,7 @@ pub struct FrameReadState {
     total: usize,
     oversize: bool,
     drain_deadline: Option<tokio::time::Instant>,
+    id_scanner: Option<EnvelopeIdScanner>,
 }
 
 impl FrameReadState {
@@ -198,6 +209,7 @@ impl FrameReadState {
         self.total = 0;
         self.oversize = false;
         self.drain_deadline = None;
+        self.id_scanner = None;
     }
 }
 
@@ -236,6 +248,7 @@ async fn read_frame_bounded_with_recovery<R: AsyncBufRead + Unpin>(
         total,
         oversize,
         drain_deadline,
+        id_scanner,
     } = state;
     let recovery_limit = max_bytes.saturating_add(recovery_bytes);
     loop {
@@ -265,6 +278,10 @@ async fn read_frame_bounded_with_recovery<R: AsyncBufRead + Unpin>(
                     head_next: head_next.take(),
                     bytes: *total,
                     terminated: false,
+                    envelope_ids: id_scanner
+                        .take()
+                        .map(EnvelopeIdScanner::finish)
+                        .unwrap_or_default(),
                 });
                 state.reset();
                 return Ok(Some(frame));
@@ -297,6 +314,7 @@ async fn read_frame_bounded_with_recovery<R: AsyncBufRead + Unpin>(
         if !*oversize && projected_total > max_bytes {
             *oversize = true;
             *drain_deadline = Some(tokio::time::Instant::now() + recovery_time);
+            id_scanner.insert(EnvelopeIdScanner::new()).feed(acc);
             // `acc` holds every byte of the frame so far: the head is
             // its first window, and the tail seeds from its last one —
             // bytes seen before the flip still belong to the frame's
@@ -325,9 +343,12 @@ async fn read_frame_bounded_with_recovery<R: AsyncBufRead + Unpin>(
             if head_next.is_none() && seg.len() > head_room {
                 *head_next = Some(seg[head_room]);
             }
-            tail.extend(seg.iter().copied());
-            while tail.len() > OVERSIZE_WINDOW_BYTES {
-                tail.pop_front();
+            let kept = &seg[seg.len().saturating_sub(OVERSIZE_WINDOW_BYTES)..];
+            let excess = (tail.len() + kept.len()).saturating_sub(OVERSIZE_WINDOW_BYTES);
+            tail.drain(..excess);
+            tail.extend(kept.iter().copied());
+            if let Some(scanner) = id_scanner {
+                scanner.feed(seg);
             }
         } else {
             acc.extend_from_slice(seg);
@@ -344,6 +365,10 @@ async fn read_frame_bounded_with_recovery<R: AsyncBufRead + Unpin>(
                     head_next: head_next.take(),
                     bytes: *total,
                     terminated: true,
+                    envelope_ids: id_scanner
+                        .take()
+                        .map(EnvelopeIdScanner::finish)
+                        .unwrap_or_default(),
                 });
                 state.reset();
                 return Ok(Some(frame));
@@ -415,6 +440,20 @@ pub async fn read_line_bounded<R: AsyncBufRead + Unpin>(
         let n = available.len();
         acc.extend_from_slice(available);
         reader.consume(n);
+    }
+}
+
+/// `frame` as the bounded reader hands it over when only its middle is lost.
+#[cfg(test)]
+pub(crate) async fn oversize_frame_for_test(frame: &str) -> OversizeFrame {
+    let data = format!("{frame}\n");
+    let mut reader = tokio::io::BufReader::new(data.as_bytes());
+    match read_frame_bounded(&mut reader, 1024).await {
+        Ok(Some(BoundedFrame::Oversize(frame))) => {
+            assert!(frame.head.len() + frame.tail.len() < frame.bytes);
+            frame
+        }
+        _ => panic!("expected an oversize frame"),
     }
 }
 

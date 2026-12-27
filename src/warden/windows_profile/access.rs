@@ -38,6 +38,21 @@ pub(super) fn verify_process_image(
     }
 }
 
+fn warn_unrecorded(gap: &RecordGap, error: &std::io::Error) {
+    // The first reason stands for the launch; the log has every one.
+    let _ = gap.set(error.to_string());
+    tracing::warn!(
+        "temporary file permissions of this launch are not recorded for recovery, \
+         and stay behind if the process is killed: {error} \
+         (start mcp-writ in a writable directory, or set MCP_WRIT_ACL_RECOVERY_DIR)"
+    );
+}
+
+/// Threads that share the pre-resume access check of one launch.
+const MAX_ACCESS_CHECK_THREADS: usize = 8;
+/// Below this many targets another thread costs more than it saves.
+const MIN_ACCESS_CHECKS_PER_THREAD: usize = 64;
+
 enum ExistingAccessBacking {
     Owned(std::fs::File),
     Grant(usize),
@@ -143,7 +158,7 @@ impl CollapsedAccess {
                 self.path.display()
             ));
         }
-        verify_tree_access(&self.file, &checked, self.required)?;
+        verify_tree_access(&self.path, &self.file, self.required)?;
         let rechecked = open_verification_directory_with_access(&self.path, self.required)
             .map_err(|e| format!("reopen directory {}: {e}", self.path.display()))?;
         if acl_object_identity(&rechecked) != Some(pinned) {
@@ -184,9 +199,10 @@ pub(in crate::warden) fn scan_identity_for_path<'a>(
     if let Some(identity) = identities.get(path) {
         return Some(identity);
     }
+    let mut matcher = crate::fsoverlap::SpellingMatcher::new(path);
     identities
         .iter()
-        .find(|(scan_path, _)| crate::fsoverlap::path_spellings_equal(scan_path, path))
+        .find(|(scan_path, _)| matcher.matches(scan_path))
         .map(|(_, identity)| identity)
 }
 
@@ -307,6 +323,30 @@ fn deny_overlaps_resolved_target(
     }
 }
 
+/// Name a grant in the journal: its root together with the descendants passed
+/// to each call. Call before the first DACL write of any of them.
+fn recorder<'a>(
+    journal: &'a mut Option<journal::GrantJournal>,
+    gap: &RecordGap,
+    grant: &GrantedObject,
+) -> impl FnMut(&[PropagatedObject]) -> Result<(), String> + use<'a> {
+    let mut target = journal.as_mut().and_then(|journal| {
+        // Without a local volume identity recovery could never find the
+        // object again; teardown by handle is unaffected.
+        recovery::GrantId::from_pin(grant)
+            .map_err(|e| warn_unrecorded(gap, &e))
+            .ok()
+            .map(|id| (journal, id))
+    });
+    move |descendants| {
+        target.as_mut().map_or(Ok(()), |(journal, id)| {
+            journal
+                .record(id, descendants)
+                .map_err(|e| format!("record the grant for crash recovery: {e}"))
+        })
+    }
+}
+
 impl AppContainerSandbox {
     /// Create a new AppContainer sandbox profile.
     ///
@@ -335,6 +375,15 @@ impl AppContainerSandbox {
         // timestamp prefix — so launches inside the same millisecond
         // cannot derive the same name.
         const MAX_CREATE_ATTEMPTS: usize = 4;
+        recovery::wait_before_launch();
+        let record_gap = RecordGap::default();
+        let mut journal = if recovery::host_cli() {
+            journal::GrantJournal::open()
+                .map_err(|e| warn_unrecorded(&record_gap, &e))
+                .ok()
+        } else {
+            None
+        };
         let description = "Sandboxed MCP server process";
         let mut attempts = 0;
         let (profile_name, container_sid) = loop {
@@ -376,6 +425,9 @@ impl AppContainerSandbox {
                             windows::Win32::Foundation::ERROR_ALREADY_EXISTS.0,
                         );
                     if !collision || attempts >= MAX_CREATE_ATTEMPTS {
+                        if let Some(journal) = journal {
+                            journal.discard();
+                        }
                         return Err(WardenError::sandbox_setup(
                             SandboxStage::Prepare,
                             format!("CreateAppContainerProfile failed: {e}"),
@@ -384,6 +436,13 @@ impl AppContainerSandbox {
                 }
             }
         };
+
+        if let Some(Err(e)) = journal.as_mut().map(|j| j.begin(&profile_name)) {
+            warn_unrecorded(&record_gap, &e);
+            if let Some(journal) = journal.take() {
+                journal.discard();
+            }
+        }
 
         Ok(AppContainerSandbox {
             launch_pins: Default::default(),
@@ -402,6 +461,8 @@ impl AppContainerSandbox {
             // for experimentation with LPAC-only workloads.
             is_lpac: lpac_enabled(),
             granted_objects: Vec::new(),
+            journal,
+            record_gap,
             grant_indices: Default::default(),
             existing_access: Vec::new(),
             collapsed_access: Vec::new(),
@@ -1125,12 +1186,24 @@ impl AppContainerSandbox {
                     path: path.to_path_buf(),
                     propagates: inherit_children,
                     propagated: Vec::new(),
+                    parked: Vec::new(),
                     propagation_evidence: std::collections::HashSet::new(),
                     recovery_shared_evidence: None,
                 });
                 grant_index
             }
         };
+        recorder(
+            &mut self.journal,
+            &self.record_gap,
+            &self.granted_objects[grant_index],
+        )(&[])
+        .map_err(|e| {
+            WardenError::sandbox_setup(
+                SandboxStage::Apply,
+                format!("ACL grant for '{path_str}': {e}"),
+            )
+        })?;
         if matches!(target, GrantTarget::CollapsedDirectory) {
             self.last_collapsed_grant_mutated = true;
         }
@@ -1165,6 +1238,7 @@ impl AppContainerSandbox {
                 + usize::from(matches!(target, GrantTarget::CollapsedDirectory));
             let grant = &mut self.granted_objects[grant_index];
             let before_pins = grant.propagated.len();
+            let mut record_ahead = recorder(&mut self.journal, &self.record_gap, grant);
             let result = propagate_grant_object_local(
                 &grant.file,
                 self.container_sid,
@@ -1172,10 +1246,10 @@ impl AppContainerSandbox {
                 matches!(target, GrantTarget::CollapsedDirectory),
                 base,
                 &mut grant.propagated,
+                &mut record_ahead,
                 None,
             );
-            let pin_count = grant.propagated.len() - before_pins;
-            self.propagated_pin_count += pin_count;
+            self.propagated_pin_count += grant.propagated.len() - before_pins;
             result.map_err(|e| {
                 WardenError::sandbox_setup(
                     SandboxStage::Apply,
@@ -1253,9 +1327,22 @@ impl AppContainerSandbox {
         self.propagated_pin_count = self
             .granted_objects
             .iter()
-            .map(|grant| grant.propagated.len())
+            .map(|grant| grant.propagated.len() + grant.parked.len())
             .sum();
         result
+    }
+
+    /// Release the descendant pins once every pre-resume check has used
+    /// them, so the workload can replace the files it was granted.
+    pub(in crate::warden) fn park_propagated_pins(&mut self) {
+        for grant in &mut self.granted_objects {
+            if let Err(e) = recovery::park_propagated(grant) {
+                tracing::warn!(
+                    "files below '{}' cannot be replaced by rename during this session: {e}",
+                    grant.path.display()
+                );
+            }
+        }
     }
 
     pub(in crate::warden) fn bind_runtime_image(&mut self, path: &Path) -> Result<(), WardenError> {
@@ -1430,7 +1517,7 @@ impl AppContainerSandbox {
                         let base = self.retained_grant_resource_count()
                             + collapsed.len()
                             + usize::from(image.is_some());
-                        let mut added_pins = 0usize;
+                        let mut added_pins = 0;
                         let outcome = (|| -> Result<(), String> {
                             let grant = self
                                 .granted_objects
@@ -1447,6 +1534,8 @@ impl AppContainerSandbox {
                                 grant.identity,
                                 &target.path,
                             )?;
+                            let mut record_ahead =
+                                recorder(&mut self.journal, &self.record_gap, grant);
                             let result = propagate_grant_object_local(
                                 &grant.file,
                                 self.container_sid,
@@ -1454,6 +1543,7 @@ impl AppContainerSandbox {
                                 true,
                                 base,
                                 &mut grant.propagated,
+                                &mut record_ahead,
                                 Some(deadline),
                             );
                             added_pins = grant.propagated.len() - before_pins;
@@ -1492,15 +1582,32 @@ impl AppContainerSandbox {
             OwnedHandle::from_raw_handle(token.0)
         };
         let result_slots = &mut collapsed_results;
+        // Opening a file that the host's antivirus has not seen yet waits for
+        // its scan, milliseconds each. A runtime has thousands of files, so
+        // several threads share the exact targets.
+        let workers = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(MAX_ACCESS_CHECK_THREADS);
+        let per_worker = targets
+            .len()
+            .div_ceil(workers)
+            .max(MIN_ACCESS_CHECKS_PER_THREAD);
+        let token = &token;
+        // Only fresh threads impersonate. Their termination discards the
+        // token, including on error or unwinding.
+        let impersonate = move || {
+            // SAFETY: the token outlives the scope that joins every worker.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            unsafe { ImpersonateLoggedOnUser(HANDLE(token.as_raw_handle())) }
+                .map_err(|e| error(format!("use suspended AppContainer token: {e}")))
+        };
         let outcome = std::thread::scope(|scope| {
-            let worker = std::thread::Builder::new()
-                .spawn_scoped(scope, move || {
-                    // SAFETY: only this fresh thread impersonates. Its termination
-                    // discards its token, including on error or unwinding.
-                    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-                    unsafe { ImpersonateLoggedOnUser(HANDLE(token.as_raw_handle())) }
-                        .map_err(|e| error(format!("use suspended AppContainer token: {e}")))?;
-                    for target in targets {
+            let mut started = Vec::new();
+            let mut result = Ok(());
+            for chunk in targets.chunks_mut(per_worker) {
+                let worker = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    impersonate()?;
+                    for target in chunk {
                         let pinned = match &target.backing {
                             ExistingAccessBacking::Owned(file) => file,
                             ExistingAccessBacking::Grant(index) => {
@@ -1520,6 +1627,33 @@ impl AppContainerSandbox {
                             Some(result.as_ref().map(|_| ()).map_err(ToString::to_string));
                         result?;
                     }
+                    Ok(())
+                });
+                match worker {
+                    Ok(worker) => started.push(worker),
+                    Err(e) => {
+                        result = Err(error(format!("start AppContainer access check: {e}")));
+                        break;
+                    }
+                }
+            }
+            // Joined in target order, so the reported failure is the first
+            // one whatever the scheduling. Every worker must have passed.
+            let mut checked = Ok(());
+            for worker in started {
+                let outcome = worker
+                    .join()
+                    .unwrap_or_else(|_| Err(error("AppContainer access check stopped".to_owned())));
+                checked = checked.and(outcome);
+            }
+            checked.and(result)?;
+            if collapsed.is_empty() {
+                return Ok(());
+            }
+            let collapsed = &collapsed;
+            std::thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    impersonate()?;
                     for (target, checked) in collapsed.iter().zip(result_slots.iter_mut()) {
                         let result = target.verify().map_err(|e| {
                             format!(
@@ -1532,11 +1666,21 @@ impl AppContainerSandbox {
                     }
                     Ok(())
                 })
-                .map_err(|e| error(format!("start AppContainer access check: {e}")))?;
-            worker
+                .map_err(|e| error(format!("start AppContainer access check: {e}")))?
                 .join()
                 .map_err(|_| error("AppContainer access check stopped".to_owned()))?
         });
+        // The launch stops at the first failure, and its report shows what
+        // follows as unchecked, also where another thread got further.
+        if let Some(failed) = self
+            .existing_access
+            .iter()
+            .position(|target| matches!(target.checked, Some(Err(_))))
+        {
+            for target in &mut self.existing_access[failed + 1..] {
+                target.checked = None;
+            }
+        }
         self.collapsed_access_results = collapsed_results;
         outcome
     }
@@ -1553,6 +1697,9 @@ impl AppContainerSandbox {
             delete_owned_profile(&self.profile_name)?;
             self.profile_deleted = true;
         }
+        if let Some(journal) = self.journal.take() {
+            journal.discard();
+        }
         Ok(())
     }
 
@@ -1561,6 +1708,7 @@ impl AppContainerSandbox {
             name: std::mem::take(&mut self.profile_name),
             sid: std::mem::take(&mut self.container_sid),
             grants: std::mem::take(&mut self.granted_objects),
+            journal: self.journal.take(),
         }
     }
 

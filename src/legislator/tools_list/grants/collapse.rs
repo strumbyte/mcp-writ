@@ -193,6 +193,41 @@ pub(super) fn sealed_collapse_dirs(
     Ok(sealed)
 }
 
+/// The scanned directories as a forest. Charging an entry to the directory
+/// that contains it and rolling the totals up once gives every directory the
+/// sum over its whole subtree without walking each entry's ancestors.
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub(super) struct DirectoryTree<'a> {
+    /// In path order, so a directory follows everything that contains it.
+    pub(super) dirs: Vec<&'a Path>,
+    index: std::collections::HashMap<&'a Path, usize>,
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+impl<'a> DirectoryTree<'a> {
+    pub(super) fn new(directories: &'a std::collections::BTreeSet<PathBuf>) -> Self {
+        let dirs: Vec<&Path> = directories.iter().map(PathBuf::as_path).collect();
+        let index = dirs.iter().enumerate().map(|(i, dir)| (*dir, i)).collect();
+        Self { dirs, index }
+    }
+
+    /// The nearest scanned directory strictly above `path`.
+    pub(super) fn containing(&self, path: &Path) -> Option<usize> {
+        path.ancestors()
+            .skip(1)
+            .find_map(|a| self.index.get(a).copied())
+    }
+
+    /// Add each directory's total to every scanned directory above it.
+    pub(super) fn roll_up(&self, totals: &mut [usize]) {
+        for i in (0..self.dirs.len()).rev() {
+            if let Some(parent) = self.containing(self.dirs[i]) {
+                totals[parent] = totals[parent].saturating_add(totals[i]);
+            }
+        }
+    }
+}
+
 /// Fold one newly selected collapse into the emission plan. A later
 /// containing collapse subsumes earlier nested selections; dropping those
 /// redundant recursive entries is both the correct semantics and the byte
@@ -239,11 +274,23 @@ pub(super) fn apply_collapses(plan: &mut CarvePlan, collapses: &[PathBuf]) {
         }
         plan.collapsed_exact = exact;
     }
-    plan.files
-        .retain(|f| !f.ancestors().any(|a| collapsed_set.contains(a)));
-    plan.directories.retain(|d| {
-        collapsed_set.contains(d) || !d.ancestors().skip(1).any(|a| collapsed_set.contains(a))
-    });
+    // Paths sort by component, so a tree directly follows its root: the last
+    // outermost collapse at or before a path is the only one that can hold it.
+    let mut sorted: Vec<&PathBuf> = plan.collapsed.iter().collect();
+    sorted.sort();
+    let mut outermost: Vec<&PathBuf> = Vec::new();
+    for collapse in sorted {
+        if !outermost.last().is_some_and(|o| collapse.starts_with(o)) {
+            outermost.push(collapse);
+        }
+    }
+    let covered = |path: &PathBuf| {
+        let after = outermost.partition_point(|collapse| *collapse <= path);
+        after > 0 && path.starts_with(outermost[after - 1])
+    };
+    plan.files.retain(|f| !covered(f));
+    plan.directories
+        .retain(|d| collapsed_set.contains(d) || !covered(d));
 }
 
 /// Select secret-free subtrees for hierarchical collapse, largest exact-
@@ -268,11 +315,6 @@ pub(super) fn collapse_has_replaceable_ancestry(dir: &Path) -> bool {
         Err(e) if e.kind() == io::ErrorKind::NotFound => false,
         Err(_) => true,
     }
-}
-
-#[cfg(any(windows, target_os = "linux"))]
-pub(super) fn collapse_has_replaceable_ancestry(_dir: &Path) -> bool {
-    false
 }
 
 /// Backend-aligned cost of one collapsed entry. Windows retains one
@@ -303,9 +345,10 @@ pub(super) fn select_collapses(
     costed: &dyn Fn(&Path) -> bool,
     dir_costed: &dyn Fn(&Path) -> bool,
     windows_accounting: bool,
+    replaceable: &dyn Fn(&Path) -> bool,
     deadline: Option<Instant>,
 ) -> Result<Vec<PathBuf>, String> {
-    use std::collections::{BTreeSet, HashMap, HashSet};
+    use std::collections::{BTreeSet, HashSet};
     // Upward attribution: every entry charges each of its ancestors in
     // the scanned set, so `savings` reads directly off the maps. Scan
     // paths share canonical prefix trees, so ancestor membership is
@@ -313,37 +356,32 @@ pub(super) fn select_collapses(
     // entries that actually cost a grant count toward savings — a file
     // the policy already spells is free, and collapsing it away saves
     // nothing (the same accounting `cost` applies to the plan).
-    let mut files_beneath: HashMap<PathBuf, usize> = HashMap::new();
+    let tree = DirectoryTree::new(&plan.directories);
+    let mut beneath = vec![0usize; tree.dirs.len()];
     for file in plan.files.iter().filter(|f| costed(f)) {
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Err("carve deadline expired".to_string());
         }
-        for ancestor in file.ancestors().skip(1) {
-            if plan.directories.contains(ancestor) {
-                *files_beneath.entry(ancestor.to_path_buf()).or_default() += 1;
-            }
+        if let Some(i) = tree.containing(file) {
+            beneath[i] += 1;
         }
     }
-    let mut dirs_beneath: HashMap<PathBuf, usize> = HashMap::new();
     for dir in plan.directories.iter().filter(|d| dir_costed(d)) {
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Err("carve deadline expired".to_string());
         }
-        for ancestor in dir.ancestors().skip(1) {
-            if plan.directories.contains(ancestor) {
-                *dirs_beneath.entry(ancestor.to_path_buf()).or_default() += 1;
-            }
+        if let Some(i) = tree.containing(dir) {
+            beneath[i] += 1;
         }
     }
+    tree.roll_up(&mut beneath);
 
     let sealed = sealed_collapse_dirs(plan, blocked, deadline)?;
     let mut candidates: Vec<(usize, PathBuf)> = Vec::new();
-    for dir in &plan.directories {
+    for (dir, savings) in plan.directories.iter().zip(beneath) {
         if sealed.contains(dir) {
             continue;
         }
-        let savings = files_beneath.get(dir).copied().unwrap_or(0)
-            + dirs_beneath.get(dir).copied().unwrap_or(0);
         // The recursive entry replacing those listings + files costs
         // this platform's recursive replacement resources — nothing
         // when the policy already spells it — so net savings is their
@@ -360,9 +398,6 @@ pub(super) fn select_collapses(
         };
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Err("carve deadline expired".to_string());
-        }
-        if collapse_has_replaceable_ancestry(dir) {
-            continue;
         }
         candidates.push((savings, dir.clone()));
     }
@@ -392,6 +427,10 @@ pub(super) fn select_collapses(
             .next()
             .is_some_and(|accepted| accepted.starts_with(&dir));
         if contains_accepted || dir.ancestors().skip(1).any(|a| accepted_set.contains(a)) {
+            continue;
+        }
+        // Asked last: the answer inspects every ancestor on disk.
+        if replaceable(&dir) {
             continue;
         }
         accepted_set.insert(dir.clone());

@@ -105,6 +105,8 @@ pub(super) fn parse_gen_policy_args(
             .take(&mut raw)
             .is_present();
 
+    let discovery_helpers = super::take_discovery_helpers(&mut raw).map_err(CliError::Parse)?;
+
     let self_test = noargs::flag("self-test")
         .doc(
             "After drafting, spawn the server via Warden (restricted TMPDIR, 8s) and collect \
@@ -130,8 +132,18 @@ pub(super) fn parse_gen_policy_args(
         ));
     }
 
-    let static_only =
-        !live_discovery && !unsafe_unsandboxed_discovery && !unsafe_discovery_best_effort_lifetime;
+    if !discovery_helpers.is_empty() && (static_only_flag || unsafe_unsandboxed_discovery) {
+        return Err(CliError::Parse(
+            "--discovery-helper cannot be combined with --static-only or \
+             --unsafe-unsandboxed-discovery"
+                .to_string(),
+        ));
+    }
+
+    let static_only = discovery_helpers.is_empty()
+        && !live_discovery
+        && !unsafe_unsandboxed_discovery
+        && !unsafe_discovery_best_effort_lifetime;
 
     // Help-only positional for `-- <command> [args...]`: `parse_from`
     // splits the trailing argv off before noargs sees it, so this entry
@@ -164,6 +176,7 @@ pub(super) fn parse_gen_policy_args(
         static_only,
         unsafe_unsandboxed_discovery,
         unsafe_discovery_best_effort_lifetime,
+        discovery_helpers,
         self_test,
         project_dir,
         command,

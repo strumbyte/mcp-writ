@@ -2,7 +2,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use super::super::collapse::{
-    CarvePlan, collapsed_replacement_cost, filter_unscanned_plan, select_collapses,
+    CarvePlan, DirectoryTree, apply_collapses, collapsed_replacement_cost, filter_unscanned_plan,
+    select_collapses,
 };
 use super::super::plan::merge_scanned_directory_identities;
 use super::super::scan::CarvedTree;
@@ -88,7 +89,18 @@ fn collapse_selection_charges_a_free_child_consistently_when_choosing_its_parent
     };
     let costed = |path: &Path| path != child;
 
-    let collapses = select_collapses(&plan, &[], 100, 0, &costed, &|_| true, true, None).unwrap();
+    let collapses = select_collapses(
+        &plan,
+        &[],
+        100,
+        0,
+        &costed,
+        &|_| true,
+        true,
+        &|_| false,
+        None,
+    )
+    .unwrap();
     assert_eq!(collapses, vec![root]);
 }
 
@@ -108,8 +120,118 @@ fn collapse_selection_accepts_a_parent_before_its_contents() {
     };
     let costed = |path: &Path| path != child;
 
-    let collapses = select_collapses(&plan, &[], 100, 0, &costed, &|_| true, true, None).unwrap();
+    let collapses = select_collapses(
+        &plan,
+        &[],
+        100,
+        0,
+        &costed,
+        &|_| true,
+        true,
+        &|_| false,
+        None,
+    )
+    .unwrap();
     assert_eq!(collapses, vec![root]);
+}
+
+#[test]
+fn collapse_selection_skips_a_directory_others_can_replace() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let first = root.join("first");
+    let second = root.join("second");
+    let plan = CarvePlan {
+        files: [&first, &second]
+            .iter()
+            .flat_map(|dir| ["a", "b", "c"].map(|name| dir.join(name)))
+            .collect(),
+        directories: [first.clone(), second.clone()].into_iter().collect(),
+        collapsed: Vec::new(),
+        #[cfg(windows)]
+        collapsed_exact: std::collections::HashMap::new(),
+    };
+    std::fs::create_dir(&first).unwrap();
+    std::fs::create_dir(&second).unwrap();
+    let select = |replaceable: &dyn Fn(&Path) -> bool| {
+        select_collapses(
+            &plan,
+            &[],
+            100,
+            0,
+            &|_| true,
+            &|_| true,
+            false,
+            replaceable,
+            None,
+        )
+        .unwrap()
+    };
+    assert_eq!(select(&|dir| dir == first), vec![second.clone()]);
+    assert!(select(&|_| true).is_empty());
+}
+
+/// Each question inspects every ancestor on disk, so a large tree must not ask
+/// about candidates that the selection never takes.
+#[test]
+fn collapse_selection_asks_only_about_directories_it_would_take() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let dirs: Vec<_> = (0..50).map(|i| root.join(format!("d{i:02}"))).collect();
+    for dir in &dirs {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let plan = CarvePlan {
+        files: dirs
+            .iter()
+            .flat_map(|dir| ["a", "b", "c"].map(|name| dir.join(name)))
+            .collect(),
+        directories: dirs.iter().cloned().collect(),
+        collapsed: Vec::new(),
+        #[cfg(windows)]
+        collapsed_exact: std::collections::HashMap::new(),
+    };
+    let asked = std::cell::RefCell::new(Vec::new());
+    let selected = select_collapses(
+        &plan,
+        &[],
+        200,
+        196,
+        &|_| true,
+        &|_| true,
+        false,
+        &|dir| {
+            asked.borrow_mut().push(dir.to_path_buf());
+            dir == dirs[0]
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(selected, dirs[1..3]);
+    assert_eq!(asked.into_inner(), dirs[..3]);
+}
+
+#[test]
+fn directory_totals_reach_across_a_missing_level() {
+    let directories = ["/t", "/t/a", "/t/a/gap/b", "/t-sibling"]
+        .map(PathBuf::from)
+        .into();
+    let tree = DirectoryTree::new(&directories);
+    let mut totals = vec![0; tree.dirs.len()];
+    for file in ["/t/a/gap/b/1", "/t/a/gap/2", "/t-sibling/3", "/elsewhere/4"] {
+        if let Some(i) = tree.containing(Path::new(file)) {
+            totals[i] += 1;
+        }
+    }
+    tree.roll_up(&mut totals);
+    let total = |dir: &str| {
+        let at = tree.dirs.iter().position(|d| *d == Path::new(dir));
+        totals[at.unwrap()]
+    };
+    assert_eq!(total("/t"), 2);
+    assert_eq!(total("/t/a"), 2);
+    assert_eq!(total("/t/a/gap/b"), 1);
+    assert_eq!(total("/t-sibling"), 1);
 }
 
 #[test]
@@ -129,7 +251,18 @@ fn collapse_selection_keeps_disjoint_candidates_eligible() {
     };
     let costed = |_: &Path| true;
 
-    let collapses = select_collapses(&plan, &[], 100, 0, &costed, &|_| true, true, None).unwrap();
+    let collapses = select_collapses(
+        &plan,
+        &[],
+        100,
+        0,
+        &costed,
+        &|_| true,
+        true,
+        &|_| false,
+        None,
+    )
+    .unwrap();
     assert_eq!(collapses.len(), 2);
     assert!(collapses.contains(&first));
     assert!(collapses.contains(&second));
@@ -157,7 +290,8 @@ fn collapse_selection_charges_preexisting_replacement_cost() {
     // total 4 and limit 1, selection must continue to the second
     // disjoint collapse instead of stopping after an uncharged first
     // replacement appears to fit.
-    let collapses = select_collapses(&plan, &[], 4, 1, &costed, &|_| true, true, None).unwrap();
+    let collapses =
+        select_collapses(&plan, &[], 4, 1, &costed, &|_| true, true, &|_| false, None).unwrap();
     assert_eq!(collapses.len(), 2);
     assert!(collapses.contains(&first));
     assert!(collapses.contains(&second));
@@ -243,4 +377,32 @@ fn linux_budget_mirrors_final_suppressed_listings() {
     .unwrap();
     assert!(!scopes.directories.contains(&root));
     assert!(scopes.directories.contains(&clean));
+}
+
+#[test]
+fn applied_collapses_cover_their_own_trees_only() {
+    let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+    let mut plan = CarvePlan {
+        files: paths(&["r/a/b/f", "r/a/z", "r/a-b/f", "r/a.f", "r/c/f", "r/e"])
+            .into_iter()
+            .collect(),
+        directories: paths(&["r", "r/a", "r/a/b", "r/a/c", "r/a-b", "r/c"])
+            .into_iter()
+            .collect(),
+        collapsed: Vec::new(),
+        #[cfg(windows)]
+        collapsed_exact: std::collections::HashMap::new(),
+    };
+    // `r/a/z` sorts after the nested `r/a/b`, yet belongs to `r/a`.
+    apply_collapses(&mut plan, &paths(&["r/a", "r/a/b", "r/c"]));
+    assert!(
+        plan.files
+            .into_iter()
+            .eq(paths(&["r/a-b/f", "r/a.f", "r/e"]))
+    );
+    assert!(
+        plan.directories
+            .into_iter()
+            .eq(paths(&["r", "r/a", "r/a/b", "r/a-b", "r/c"]))
+    );
 }

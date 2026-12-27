@@ -691,6 +691,13 @@ fn spawn_inner(
         });
     }
 
+    // The checks above were the last users of the descendant handles. Release
+    // them before user code runs, or it could not replace a file it was
+    // granted.
+    if let Some(profile) = sandbox.as_deref_mut() {
+        profile.park_propagated_pins();
+    }
+
     let (job, events) = match create_kill_on_close_job() {
         Ok(parts) => parts,
         Err(source) => {

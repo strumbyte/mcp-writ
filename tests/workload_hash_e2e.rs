@@ -11,7 +11,8 @@
 //!                draft carries the reason as a REVIEW comment, and running
 //!                an inline-eval argv against a pinned binary fails closed.
 //!
-//! Linux pinned sessions use the native sandbox and its cgroup boundary.
+//! Linux pinned sessions use the native sandbox and its cgroup boundary;
+//! the `pinned_dry_run_*` cases cover the unsandboxed route's PID namespace.
 //! On other hosts Warden is skipped via `--dry-run` / `MCP_WRIT_SKIP_SANDBOX` (same contract
 //! as `tests/tool_enforcement_e2e.rs`); hash verification runs before spawn
 //! regardless of dry-run.
@@ -380,27 +381,323 @@ async fn pinned_native_shutdown_removes_its_staged_executable() {
     );
 }
 
+/// Whether the host grants the namespaces a pinned dry-run needs.
+#[cfg(target_os = "linux")]
+fn lifetime_namespace_or_skip() -> bool {
+    let probe = std::process::Command::new("unshare")
+        .args(["-U", "-r", "-m", "-p", "-f", "--mount-proc", "true"])
+        .output();
+    let supported = probe.is_ok_and(|out| out.status.success());
+    if !supported {
+        common::skip_e2e_test("host refuses unprivileged user and PID namespaces");
+    }
+    supported
+}
+
+/// A pinned stdio server that leaves a daemon in its own session, which
+/// appends to `beat` for as long as it lives, then records what it sees of
+/// the host in `seen`: that file exists only once the daemon has appended.
+/// Next to a `hold` file the server clears its own parent-death signal and
+/// neither reads stdin nor ends by itself.
+/// Returns `None` when the host cannot run the case.
+#[cfg(target_os = "linux")]
+async fn pinned_daemonizing_server(dir: &Path) -> Option<(PathBuf, Vec<String>)> {
+    if !lifetime_namespace_or_skip() {
+        return None;
+    }
+    let interp = interpreter_or_skip("pinned dry-run")?;
+    let prelude = r#"
+import os, time
+here = os.path.dirname(os.path.abspath(__file__))
+hold = os.path.exists(os.path.join(here, "hold"))
+beating, first_beat = os.pipe()
+if os.fork() == 0:
+    os.close(beating)
+    os.setsid()
+    if os.fork() != 0:
+        os._exit(0)
+    for fd in (0, 1, 2):
+        os.close(fd)
+    while True:
+        with open(os.path.join(here, "beat"), "a") as f:
+            f.write(".")
+        if first_beat is not None:
+            os.write(first_beat, b".")
+            os.close(first_beat)
+            first_beat = None
+        time.sleep(0.05)
+os.close(first_beat)
+if os.read(beating, 1) != b".":
+    raise SystemExit("the daemon ended before its first append")
+os.close(beating)
+if hold:
+    import ctypes
+    if ctypes.CDLL(None).prctl(1, 0, 0, 0, 0) != 0:
+        raise SystemExit("cannot clear the parent-death signal")
+with open(os.path.join(here, "seen.part"), "w") as f:
+    f.write(f"{os.getpid()} {os.getuid()} {os.getgid()} {os.readlink('/proc/self/ns/net')}")
+os.rename(os.path.join(here, "seen.part"), os.path.join(here, "seen"))
+while hold:
+    time.sleep(1)
+"#;
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcp_servers/scripted_stdio.py");
+    let script = dir.join("server.py");
+    let body = std::fs::read_to_string(fixture).unwrap();
+    let first = "from __future__ import annotations\n";
+    let body = body.replacen(first, &format!("{first}{prelude}"), 1);
+    std::fs::write(&script, body).unwrap();
+    restrict_script(&script);
+    let argv = vec![interp.to_string(), script.to_str().unwrap().to_string()];
+    let (draft, _) = generate_policy(&argv, &["--static-only"]).await;
+    assert!(draft.contains("binary-hash \""), "{draft}");
+    Some((write_policy(dir, &draft), argv))
+}
+
+/// Wait until the server has seen its daemon's first append.
+#[cfg(target_os = "linux")]
+async fn wait_for_daemon(dir: &Path) {
+    timeout(Duration::from_secs(TIMEOUT_SECS), async {
+        while !dir.join("seen").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the workload and its daemon started");
+}
+
+/// The daemon had started, and nothing appends to its file any more.
+#[cfg(target_os = "linux")]
+async fn assert_daemon_ended(dir: &Path) {
+    let size = || std::fs::metadata(dir.join("beat")).map_or(0, |m| m.len());
+    let before = size();
+    assert!(before > 0, "the daemon never ran");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(size(), before, "a pinned workload's daemon outlived it");
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn pinned_unsandboxed_host_refuses_without_executing() {
-    let dir = make_test_dir("unconfined");
-    let marker = dir.path().join("ran");
-    let argv = vec!["/usr/bin/touch".into(), marker.to_str().unwrap().into()];
+async fn pinned_dry_run_serves_and_leaves_no_descendant() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = make_test_dir("dry_run");
+    let Some((policy, argv)) = pinned_daemonizing_server(dir.path()).await else {
+        return;
+    };
+    let report_path = dir.path().join("launch-report.json");
+    let extra = ["--dry-run", "--report", report_path.to_str().unwrap()];
+    let mut child = spawn_guard_args(&policy, &argv, &extra);
+    drive_handshake(&mut child).await;
+    wait_for_session_exit(child).await;
+    assert_daemon_ended(dir.path()).await;
+
+    // Only the process tree is private: ids and network are the host's.
+    let me = std::fs::metadata(dir.path()).unwrap();
+    let net = std::fs::read_link("/proc/self/ns/net").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("seen")).unwrap(),
+        format!("1 {} {} {}", me.uid(), me.gid(), net.display())
+    );
+    let report = std::fs::read_to_string(&report_path).unwrap();
+    assert!(report.contains("workload PID namespace"), "{report}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn pinned_dry_run_dies_with_a_killed_supervisor() {
+    let dir = make_test_dir("dry_run_killed");
+    let Some((policy, argv)) = pinned_daemonizing_server(dir.path()).await else {
+        return;
+    };
+    // The end must come from the namespace helpers: a server that read stdin
+    // would also end by itself once its supervisor is gone.
+    std::fs::write(dir.path().join("hold"), "").unwrap();
+    let mut child = spawn_guard_args(&policy, &argv, &["--dry-run"]);
+    wait_for_daemon(dir.path()).await;
+    child.kill().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_daemon_ended(dir.path()).await;
+}
+
+/// The two helpers that wait for the workload outlive its launch, so what
+/// they hold open stays open for the whole session.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn pinned_dry_run_helpers_hold_no_foreign_descriptor() {
+    use std::os::fd::AsRawFd;
+    let dir = make_test_dir("dry_run_fds");
+    let Some((policy, argv)) = pinned_daemonizing_server(dir.path()).await else {
+        return;
+    };
+    std::fs::write(dir.path().join("hold"), "").unwrap();
+    let ambient = dir.path().join("ambient");
+    let file = std::fs::File::create(&ambient).unwrap();
+    let mut cmd = guard_command(&policy, &argv, &["--dry-run"]);
+    // SAFETY: the closure only calls `fcntl`, on a descriptor `file` owns
+    // until after the spawn.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        let fd = file.as_raw_fd();
+        cmd.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    wait_for_daemon(dir.path()).await;
+
+    let open_files = |pid: u32| -> Vec<(String, PathBuf)> {
+        std::fs::read_dir(format!("/proc/{pid}/fd"))
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .map(|entry| {
+                (
+                    entry.file_name().into_string().unwrap(),
+                    std::fs::read_link(entry.path()).unwrap_or_default(),
+                )
+            })
+            .collect()
+    };
+    let only_child = |pid: u32| -> u32 {
+        let children = std::fs::read_dir(format!("/proc/{pid}/task"))
+            .unwrap()
+            .filter_map(|task| std::fs::read_to_string(task.unwrap().path().join("children")).ok())
+            .collect::<String>();
+        children
+            .trim()
+            .parse()
+            .unwrap_or_else(|_| panic!("children of {pid}: {children:?}"))
+    };
+    let supervisor = child.id().unwrap();
+    assert!(
+        open_files(supervisor)
+            .iter()
+            .any(|(_, file)| *file == ambient),
+        "the supervisor must have inherited the descriptor"
+    );
+    let init_parent = only_child(supervisor);
+    // The helper dies with the thread that spawned it, so that thread must
+    // be the one kept for the life of the process.
+    let spawner = std::fs::read_dir(format!("/proc/{supervisor}/task"))
+        .unwrap()
+        .map(|task| task.unwrap().path())
+        .find(|task| {
+            std::fs::read_to_string(task.join("children"))
+                .is_ok_and(|children| children.trim() == init_parent.to_string())
+        })
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(spawner.join("comm"))
+            .unwrap()
+            .trim(),
+        "writ-ns-spawn"
+    );
+    for helper in [init_parent, only_child(init_parent)] {
+        let open = open_files(helper);
+        assert!(
+            open.iter()
+                .all(|(fd, file)| fd != "0" && fd != "1" && *file != ambient),
+            "helper {helper} holds {open:?}"
+        );
+    }
+    child.kill().await.unwrap();
+}
+
+/// Rewrite the program interpreter of the 64-bit little-endian ELF image
+/// `elf` to a path that does not exist. `None` when it names none.
+#[cfg(target_os = "linux")]
+fn break_elf_interpreter(elf: &mut [u8]) -> Option<()> {
+    let word = |elf: &[u8], at: usize| {
+        Some(u64::from_le_bytes(elf.get(at..at + 8)?.try_into().ok()?) as usize)
+    };
+    let half = |elf: &[u8], at: usize| {
+        Some(u16::from_le_bytes([*elf.get(at)?, *elf.get(at + 1)?]) as usize)
+    };
+    if elf.get(..6)? != b"\x7fELF\x02\x01" {
+        return None;
+    }
+    let (table, size, count) = (word(elf, 32)?, half(elf, 54)?, half(elf, 56)?);
+    let header = (0..count)
+        .map(|index| table + index * size)
+        .find(|at| elf.get(*at..*at + 4) == Some(&[3, 0, 0, 0]))?;
+    let (start, len) = (word(elf, header + 8)?, word(elf, header + 32)?);
+    // "/xxx…" with the original length and its terminating NUL.
+    elf.get_mut(start + 1..start + len - 1)?.fill(b'x');
+    Some(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn pinned_dry_run_reports_a_workload_that_cannot_exec() {
+    if !lifetime_namespace_or_skip() {
+        return;
+    }
+    let dir = make_test_dir("dry_run_noexec");
+    // A binary whose ELF interpreter does not exist can be hashed and
+    // pinned like any other; only the exec itself fails.
+    let mut image = std::fs::read("/bin/true").unwrap();
+    if break_elf_interpreter(&mut image).is_none() {
+        common::skip_e2e_test("/bin/true is not a dynamically linked 64-bit ELF image");
+        return;
+    }
+    let program = dir.path().join("server");
+    std::fs::write(&program, image).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let argv = vec![program.to_str().unwrap().to_string()];
     let (draft, _) = generate_policy(&argv, &["--static-only"]).await;
-    assert!(draft.contains("binary-hash"));
+    let pinned = |line: &str| line.trim_start().starts_with("binary-hash \"sha256:");
+    assert!(draft.lines().any(pinned), "{draft}");
     let policy = write_policy(dir.path(), &draft);
     let mut cmd = guard_command(&policy, &argv, &["--dry-run"]);
-    let out = timeout(
-        Duration::from_secs(TIMEOUT_SECS),
-        cmd.env("MCP_WRIT_SKIP_SANDBOX", "1").output(),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let out = timeout(Duration::from_secs(TIMEOUT_SECS), cmd.output())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("an unconfined cgroup"), "{stderr}");
-    assert!(!marker.try_exists().unwrap());
+    assert!(stderr.contains("server spawn failed"), "{stderr}");
+    let refused = format!("ERR exec errno={}", libc::ENOENT);
+    assert!(stderr.contains(&refused), "{stderr}");
+}
+
+/// A launcher may ignore SIGCHLD, and the setting survives exec. The guard
+/// must still see the workload end instead of waiting for it forever.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn pinned_dry_run_ends_when_the_launcher_ignores_sigchld() {
+    if !lifetime_namespace_or_skip() {
+        return;
+    }
+    let dir = make_test_dir("dry_run_sigchld");
+    let argv = vec!["/bin/true".to_string()];
+    let (draft, _) = generate_policy(&argv, &["--static-only"]).await;
+    assert!(draft.contains("binary-hash \"sha256:"), "{draft}");
+    let policy = write_policy(dir.path(), &draft);
+    let mut cmd = guard_command(&policy, &argv, &["--dry-run"]);
+    cmd.kill_on_drop(true);
+    // SAFETY: signal(2) is async-signal-safe and touches no memory.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::signal(libc::SIGCHLD, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let out = timeout(Duration::from_secs(TIMEOUT_SECS), cmd.output())
+        .await
+        .expect("the guard noticed that the workload ended")
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
 }
 
 #[tokio::test]

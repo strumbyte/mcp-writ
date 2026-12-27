@@ -60,6 +60,12 @@ pub struct DiscoveryGrants {
     /// files above.
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub(crate) collapsed: std::collections::HashSet<PathBuf>,
+    /// Recursively granted trees that administrators can write to, as they
+    /// were before the launch, with the program files whose signature was
+    /// checked. Discovery discards the server's answer when they differ
+    /// afterwards.
+    #[cfg(target_os = "macos")]
+    pub(crate) watched: crate::fspriv::TreeSnapshot,
     /// Exact scan entries a collapsed root replaces. Windows keeps them
     /// as the fail-closed fallback when the recursive ACL grant cannot
     /// be proven on the tree actually present at launch time.
@@ -455,10 +461,24 @@ mod windows_profile;
 #[cfg(windows)]
 #[doc(hidden)]
 pub use windows_profile::recover_host_appcontainers;
+
+/// Undo an inherited `SIG_IGN` for `SIGCHLD`, which survives `execve`: the
+/// kernel then discards every child's exit status, and neither this process
+/// nor its namespace helpers can tell that the workload ended. Call first in
+/// `main`, before any child exists.
+#[cfg(unix)]
+#[doc(hidden)]
+pub fn restore_child_exit_reporting() {
+    // SAFETY: scalar arguments and the constant SIG_DFL disposition.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+    }
+}
 #[cfg(windows)]
 pub(crate) use windows_profile::{
-    MAX_RETAINED_GRANT_RESOURCES, WINDOWS_DISCOVERY_SETUP_GRANT_RESERVE,
-    requires_execute_for_native_image,
+    MAX_RETAINED_GRANT_RESOURCES, WINDOWS_DISCOVERY_SETUP_GRANT_RESERVE, active_recovery_store,
+    is_recovery_store, requires_execute_for_native_image,
 };
 #[cfg(target_os = "windows")]
 mod windows_psec;

@@ -280,6 +280,7 @@ fn collapsed_verifier_accepts_a_synthetic_split_inherited_representation() {
             true,
             base,
             &mut grant.propagated,
+            &mut |_| Ok(()),
             None,
         )
         .expect("late reconciliation propagation");
@@ -311,6 +312,7 @@ fn collapsed_preflight_rejects_budget_exhaustion_before_any_write() {
         true,
         MAX_RETAINED_GRANT_RESOURCES - 1,
         &mut pins,
+        &mut |_| Ok(()),
         None,
     )
     .expect_err("two distinct descendants do not fit in one remaining slot");
@@ -342,6 +344,7 @@ fn propagation_lock_time_budget_stops_before_the_first_write() {
         true,
         0,
         &mut pins,
+        &mut |_| Ok(()),
         Some(std::time::Instant::now()),
     )
     .expect_err("an expired propagation deadline must fail closed");
@@ -381,6 +384,7 @@ fn stalled_directory_enumeration_does_not_consume_the_lock_budget() {
             true,
             0,
             &mut pins,
+            &mut |_| Ok(()),
             Some(started + std::time::Duration::from_millis(500)),
         );
         (started.elapsed(), result, pins.len())
@@ -426,6 +430,7 @@ fn propagation_deadline_after_a_write_retains_the_completed_pin() {
     let sid = owned_sid_bytes(sandbox.container_sid);
     let root_file = open_acl_object(&root, true, false).unwrap();
     let mut pins = Vec::new();
+    let mut recorded = Vec::new();
     force_propagation_deadline_after_write_for_test(true);
     let result = propagate_grant_object_local(
         &root_file,
@@ -434,18 +439,26 @@ fn propagation_deadline_after_a_write_retains_the_completed_pin() {
         true,
         0,
         &mut pins,
+        &mut |new| {
+            recorded.extend(new.iter().map(|pin| pin.identity));
+            Ok(())
+        },
         Some(std::time::Instant::now() + std::time::Duration::from_secs(60)),
     );
     force_propagation_deadline_after_write_for_test(false);
     let error =
         result.expect_err("the forced deadline must stop propagation after the first write");
     assert!(error.contains("lock-time budget"), "{error}");
+    let written: Vec<_> = pins
+        .iter()
+        .filter(|pin| acl_handle_has_sid_bytes(&pin.file, &sid))
+        .collect();
     assert_eq!(
-        pins.len(),
+        written.len(),
         1,
         "the completed write must stay teardown-accountable"
     );
-    assert!(acl_handle_has_sid_bytes(&pins[0].file, &sid));
+    assert!(recorded.contains(&written[0].identity));
     assert_eq!(
         [&first, &second]
             .into_iter()
@@ -461,6 +474,64 @@ fn propagation_deadline_after_a_write_retains_the_completed_pin() {
         let mut acl = ordered_acl_copy(stored.dacl, Some(sandbox.container_sid), None).unwrap();
         write_object_dacl(handle, acl.as_mut_ptr() as *mut ACL, stored.state).unwrap();
     }
+}
+
+#[test]
+fn propagation_records_every_object_before_writing_it() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    // More files than one batch holds, on both sides of a directory.
+    let nested = root.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    for n in 0..300 {
+        std::fs::write(root.join(format!("{n}.txt")), b"").unwrap();
+    }
+    std::fs::write(nested.join("inside.txt"), b"").unwrap();
+    let sandbox = AppContainerSandbox::new("propagation-write-ahead").unwrap();
+    let sid = owned_sid_bytes(sandbox.container_sid);
+    let root_file = open_acl_object(&root, true, false).unwrap();
+    let propagate =
+        |pins: &mut Vec<PropagatedObject>,
+         record: &mut dyn FnMut(&[PropagatedObject]) -> Result<(), String>| {
+            propagate_grant_object_local(
+                &root_file,
+                sandbox.container_sid,
+                GENERIC_READ,
+                false,
+                0,
+                pins,
+                record,
+                None,
+            )
+        };
+
+    // A record that cannot be made stops its batch before the first write.
+    let mut pins = Vec::new();
+    let error = propagate(&mut pins, &mut |_| Err("record refused".into())).unwrap_err();
+    assert_eq!(error, "record refused");
+    assert!(pins.is_empty(), "an unrecorded pin must not be reused");
+    assert!(!acl_has_sid_bytes(&nested, &sid));
+    for n in 0..300 {
+        assert!(!acl_has_sid_bytes(&root.join(format!("{n}.txt")), &sid));
+    }
+
+    let mut recorded = Vec::new();
+    propagate(&mut pins, &mut |new| {
+        assert!(
+            new.iter()
+                .all(|pin| !acl_handle_has_sid_bytes(&pin.file, &sid)),
+            "an object was written before it was recorded"
+        );
+        recorded.extend(new.iter().map(|pin| pin.identity));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(pins.len(), 302);
+    assert!(recorded.iter().eq(pins.iter().map(|pin| &pin.identity)));
+    assert!(
+        pins.iter()
+            .all(|pin| acl_handle_has_sid_bytes(&pin.file, &sid))
+    );
 }
 
 #[test]
@@ -780,10 +851,8 @@ fn collapsed_tree_access_check_is_open_only_and_preserves_explicit_deny() {
     assert!(acl_has_explicit_deny_mask(&child, DENY_READ_EXECUTE_MASK));
     let before = stored_dacl_sddl(&child);
     let pinned_root = open_acl_object(&tree, true, true).unwrap();
-    let enum_root =
-        open_verification_directory_with_access(&tree, GENERIC_READ | GENERIC_EXECUTE).unwrap();
 
-    let error = verify_tree_access(&pinned_root, &enum_root, GENERIC_READ | GENERIC_EXECUTE)
+    let error = verify_tree_access(&tree, &pinned_root, GENERIC_READ | GENERIC_EXECUTE)
         .expect_err("the explicit deny must fail the effective-access open");
     assert!(error.contains("child.txt"), "{error}");
     assert_eq!(
@@ -807,10 +876,8 @@ fn collapsed_tree_access_check_does_not_require_execute_on_read_only_files() {
     // receive the traversal half of the collapsed grant's access mask.
     install_unprotected_dacl(&child, "D:(D;;0x20;;;WD)(A;;FA;;;WD)");
     let pinned_root = open_acl_object(&tree, true, true).unwrap();
-    let enum_root =
-        open_verification_directory_with_access(&tree, GENERIC_READ | GENERIC_EXECUTE).unwrap();
 
-    verify_tree_access(&pinned_root, &enum_root, GENERIC_READ | GENERIC_EXECUTE)
+    verify_tree_access(&tree, &pinned_root, GENERIC_READ | GENERIC_EXECUTE)
         .expect("execute-only denial must not reject a read-only discovery file");
 }
 
@@ -831,10 +898,8 @@ fn collapsed_tree_access_check_requires_execute_on_native_images() {
     std::fs::write(&child, b"image").unwrap();
     install_unprotected_dacl(&child, "D:(D;;0x20;;;WD)(A;;FA;;;WD)");
     let pinned_root = open_acl_object(&tree, true, true).unwrap();
-    let enum_root =
-        open_verification_directory_with_access(&tree, GENERIC_READ | GENERIC_EXECUTE).unwrap();
 
-    let error = verify_tree_access(&pinned_root, &enum_root, GENERIC_READ | GENERIC_EXECUTE)
+    let error = verify_tree_access(&tree, &pinned_root, GENERIC_READ | GENERIC_EXECUTE)
         .expect_err("an execute-only denial must reject a native image dependency");
     assert!(error.contains("helper.exe"), "{error}");
 }

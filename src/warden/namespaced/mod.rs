@@ -72,7 +72,7 @@ mod spawn;
 pub(crate) mod stack;
 
 pub(crate) use probe::{ProbeReport, run_probe};
-pub(crate) use spawn::{SpawnConfig, policy_memfd, spawn_namespaced_child};
+pub(crate) use spawn::{Confinement, SpawnConfig, policy_memfd, spawn_namespaced_child};
 // `NamespacedChild`/`NamespacedChildTokio` are the spawn result types —
 // callers hold them by inference, so the names stay in `spawn`
 // (private module).
@@ -131,6 +131,12 @@ pub(crate) mod init_env {
     /// from the inherited/policy-filtered env and forwards this flag
     /// only when the supervisor's own env opted in.
     pub const SKIP_SANDBOX: &str = "MCP_WRIT_NS_SKIP_SANDBOX";
+    /// `1` → build only the user + mount + PID namespaces that bound
+    /// the workload's lifetime: no netns/TUN, no masked trees, no
+    /// Landlock/seccomp. An unsandboxed launch of a pinned workload uses
+    /// it so teardown is still proven by the kernel. Set only by the
+    /// spawn path, never forwarded from ambient env.
+    pub const LIFETIME_ONLY: &str = "MCP_WRIT_NS_LIFETIME_ONLY";
     /// Comma-separated fd numbers the fd-scrub must keep open for the
     /// workload exec — the pin's fd-exec descriptors, uncloaked in the
     /// spawn's `pre_exec` so they survive init's own re-exec. Set only
@@ -182,6 +188,7 @@ pub(crate) mod init_env {
         EXE,
         POLICY,
         SKIP_SANDBOX,
+        LIFETIME_ONLY,
         KEEPFDS,
         ENTRYPIN_FD,
         ENTRYPIN_TARGET,
