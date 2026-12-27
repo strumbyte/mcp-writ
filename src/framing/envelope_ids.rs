@@ -1,4 +1,5 @@
-//! Incremental recovery of an oversized frame's envelope `id` members.
+//! Incremental recovery of an oversized frame's envelope `id` members, and
+//! of whether the envelope is a response.
 //!
 //! The bounded reader drops the middle of a frame it refuses, but an
 //! `id` serialized after a large `result` (the MCP TypeScript SDK's
@@ -16,14 +17,16 @@ const MAX_ID_LITERALS: usize = 16;
 /// Containers open at once. A frame nested deeper leaves the scan incomplete.
 const MAX_DEPTH: usize = 4 * 1024;
 
-/// Longest spelling of `id`: both characters written as `\uXXXX`.
-const MAX_NAME_BYTES: usize = 12;
+/// Longest spelling of `result`: every character written as `\uXXXX`.
+const MAX_NAME_BYTES: usize = 36;
 
 /// The scalar `id` members of an oversized frame's first root object.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EnvelopeIds {
     /// Raw JSON literals in document order.
     pub literals: Vec<String>,
+    /// Whether the first root has a `result` or `error` member.
+    pub response: bool,
     /// Whether every envelope member of the first root was inspected.
     /// `false` when the root never closed, a bound was hit, or the bytes
     /// were not JSON, so an `id` may be missing from `literals`.
@@ -38,8 +41,8 @@ enum State {
     Structure,
     /// Inside a string; `escaped` when the previous byte was a backslash.
     Text { escaped: bool },
-    /// After an envelope `id` name, before its `:`.
-    Colon,
+    /// After an envelope `id`, `result` or `error` name, before its `:`.
+    Colon { id: bool },
     /// After that `:`, before the value.
     Value,
     /// Inside an unquoted `id` value.
@@ -68,6 +71,7 @@ pub(super) struct EnvelopeIdScanner {
     capture: Capture,
     buffer: Vec<u8>,
     ids: Vec<String>,
+    response: bool,
 }
 
 impl EnvelopeIdScanner {
@@ -79,6 +83,7 @@ impl EnvelopeIdScanner {
             capture: Capture::None,
             buffer: Vec::new(),
             ids: Vec::new(),
+            response: false,
         }
     }
 
@@ -95,6 +100,7 @@ impl EnvelopeIdScanner {
         EnvelopeIds {
             complete: self.state == State::Closed,
             literals: self.ids,
+            response: self.response,
         }
     }
 
@@ -111,10 +117,11 @@ impl EnvelopeIdScanner {
             },
             State::Structure => self.structure(byte),
             State::Text { escaped } => self.text(byte, escaped),
-            State::Colon => match byte {
+            State::Colon { id } => match byte {
+                b':' if id => self.state = State::Value,
                 b':' => {
-                    self.expect_name = false;
-                    self.state = State::Value;
+                    self.response = true;
+                    self.state = State::Structure;
                 }
                 _ if byte.is_ascii_whitespace() => {}
                 _ => self.state = State::Failed,
@@ -177,6 +184,7 @@ impl EnvelopeIdScanner {
                 }
             }
             b',' if self.open.len() == 1 => self.expect_name = true,
+            b':' if self.open.len() == 1 && self.expect_name => self.state = State::Failed,
             // A backslash outside a string is not JSON: from here on the
             // string boundaries, and so the depth, cannot be trusted.
             b'\\' => self.state = State::Failed,
@@ -187,7 +195,16 @@ impl EnvelopeIdScanner {
     fn text(&mut self, byte: u8, escaped: bool) {
         if byte == b'"' && !escaped {
             match self.capture {
-                Capture::Name if json_name_eq(&self.buffer, "id") => self.state = State::Colon,
+                Capture::Name if json_name_eq(&self.buffer, "id") => {
+                    self.state = State::Colon { id: true };
+                }
+                Capture::Name
+                    if ["result", "error"]
+                        .iter()
+                        .any(|name| json_name_eq(&self.buffer, name)) =>
+                {
+                    self.state = State::Colon { id: false };
+                }
                 Capture::Id => {
                     self.buffer.push(byte);
                     self.store_id();
@@ -352,6 +369,25 @@ mod tests {
         assert_scan(r#"{"result":{],"id":5}"#, &[], false);
         assert_scan(r#"{"id":5,"result":1]"#, &["5"], false);
         assert_scan(r#"{"id":5]"#, &["5"], false);
+        // A member needs a name.
+        assert_scan(r#"{"result":1,:"id":5}"#, &[], false);
+        assert_scan(r#"{:"id":5}"#, &[], false);
+    }
+
+    #[test]
+    fn only_an_envelope_result_or_error_marks_a_response() {
+        for (frame, response) in [
+            (r#"{"id":1,"result":{}}"#, true),
+            (r#"{"id":1,"error" : {}}"#, true),
+            (r#"{"\u0072\u0065\u0073\u0075\u006c\u0074":1}"#, true),
+            (r#"{"method":"x","params":{"result":1,"error":2}}"#, false),
+            (r#"{"note":"result","id":1}"#, false),
+            (r#"{"results":1}"#, false),
+            (r#"{"result"}"#, false),
+            (r#"{"id":1}{"result":1}"#, false),
+        ] {
+            assert_eq!(scan(frame).response, response, "{frame}");
+        }
     }
 
     #[test]

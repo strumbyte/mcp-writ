@@ -67,6 +67,8 @@ pub(super) struct GrantJournal {
     /// End of the last complete frame.
     len: u64,
     secret: Secret,
+    /// A failed append left bytes after `len` that could not be removed.
+    broken: bool,
 }
 
 impl GrantJournal {
@@ -108,6 +110,7 @@ impl GrantJournal {
             path,
             len: 0,
             secret,
+            broken: false,
         };
         if let Err(e) = journal.write(MAGIC) {
             journal.discard();
@@ -152,24 +155,36 @@ impl GrantJournal {
     }
 
     fn write(&mut self, frame: &[u8]) -> io::Result<()> {
+        if self.broken {
+            return Err(io::Error::other(
+                "an earlier write to the grant journal failed",
+            ));
+        }
         let end = self.len + frame.len() as u64;
         if end > MAX_LEN {
             return Err(io::Error::other("grant journal exceeds supported size"));
         }
         let mut written = 0;
         while written < frame.len() {
-            // `len` advances only past complete frames, so a retry
-            // overwrites whatever a failed append left behind.
-            written += match self
-                .file
-                .seek_write(&frame[written..], self.len + written as u64)?
-            {
-                0 => return Err(io::ErrorKind::WriteZero.into()),
-                n => n,
-            };
+            let at = self.len + written as u64;
+            match self.file.seek_write(&frame[written..], at) {
+                Ok(0) => return Err(self.roll_back(io::ErrorKind::WriteZero.into())),
+                Ok(n) => written += n,
+                Err(e) => return Err(self.roll_back(e)),
+            }
         }
         self.len = end;
         Ok(())
+    }
+
+    /// Remove what a failed append wrote. A shorter frame would cover only
+    /// part of it, and recovery would refuse the journal over the rest.
+    fn roll_back(&mut self, error: io::Error) -> io::Error {
+        if let Err(e) = self.file.set_len(self.len) {
+            tracing::warn!("cannot undo a failed grant journal write: {e}");
+            self.broken = true;
+        }
+        error
     }
 
     /// Remove the journal once nothing it names is owed any more, or once a
@@ -329,6 +344,38 @@ mod tests {
         ]
         .concat();
         assert_eq!(payload(&journal).unwrap().unwrap(), expected);
+    }
+
+    #[test]
+    fn a_failed_append_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        std::fs::write(&path, b"committed, then a torn frame").unwrap();
+        let open = |write| {
+            OpenOptions::new()
+                .read(true)
+                .write(write)
+                .open(&path)
+                .unwrap()
+        };
+        let mut journal = GrantJournal {
+            file: open(true),
+            path: path.clone(),
+            len: 9,
+            secret: SECRET,
+            broken: false,
+        };
+        journal.roll_back(io::ErrorKind::WriteZero.into());
+        assert_eq!(std::fs::read(&path).unwrap(), b"committed");
+        journal.append(b"next").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"committed\x04\0\0\0next");
+
+        // Neither the write nor the removal succeeds, so nothing may follow.
+        journal.file = open(false);
+        journal.append(b"lost").unwrap_err();
+        journal.file = open(true);
+        journal.append(b"refused").unwrap_err();
+        assert_eq!(std::fs::read(&path).unwrap(), b"committed\x04\0\0\0next");
     }
 
     #[test]

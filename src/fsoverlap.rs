@@ -89,7 +89,13 @@ fn windows_comparable_path_while(
             Component::CurDir => continue,
             other => out.push(other.as_os_str()),
         }
-        if !keep(kept, out.components().next_back()?.as_os_str()) {
+        // The standard library adds a root to a UNC or verbatim prefix, so the
+        // last component of `out` is not the prefix that was just pushed.
+        let last = match component {
+            Component::Prefix(prefix) => prefix.as_os_str(),
+            _ => out.components().next_back()?.as_os_str(),
+        };
+        if !keep(kept, last) {
             return None;
         }
         kept += 1;
@@ -952,6 +958,26 @@ mod tests {
                 "ordered resolution must see the same literal trailing-space root"
             );
         }
+    }
+
+    /// A share's root and a path with `..` need no lookup on disk, so no server
+    /// is contacted.
+    #[cfg(windows)]
+    #[test]
+    fn windows_prefix_spellings_name_the_same_path() {
+        for (left, right) in [
+            (r"\\server\share\a\..\b", r"\\SERVER\Share\A\..\B"),
+            (r"\\server\share\", r"\\?\UNC\server\Share\"),
+            (r"C:\", r"\\?\c:\"),
+        ] {
+            let (left, right) = (Path::new(left), Path::new(right));
+            assert!(path_spellings_equal(left, right), "{left:?} {right:?}");
+            assert!(path_spellings_equal(right, left), "{right:?} {left:?}");
+        }
+        assert!(!path_spellings_equal(
+            Path::new(r"\\server\share\"),
+            Path::new(r"\\server\other\")
+        ));
     }
 
     /// The verbatim namespace is the deliberate exception: a trailing

@@ -843,3 +843,39 @@ async fn single_notification_root_owes_no_reply() {
         "a notification emits nothing on either writer: {emitted:?}"
     );
 }
+
+/// `result` begins in the dropped middle, so neither retained window shows
+/// it. The client must still get the refusal on its own id.
+#[tokio::test]
+async fn a_response_member_in_the_dropped_middle_still_settles_its_request() {
+    let (shared, _abort_rx, mut client_read) = shared_for_test();
+    let mut st = S2cListState::new();
+    let id = RpcId::from_u64(42);
+    {
+        let mut wire = shared.wire.lock().await;
+        let ext = ExtractedRequest::default();
+        wire.register(
+            C2S,
+            id.clone(),
+            TrackedRequest::from_extracted("tools/call", V26, true, false, &ext),
+        )
+        .expect("register the tracked tools/call");
+        wire.mark_dispatched(C2S, &id);
+    }
+    let frame = crate::framing::oversize_frame_for_test(&format!(
+        r#"{{"id":42,{}"result":"{}"}}"#,
+        " ".repeat(20_000),
+        "x".repeat(20_000)
+    ))
+    .await;
+    oversize::s2c_oversize(&shared, &mut st, &frame)
+        .await
+        .expect("a correlated response settles without aborting");
+    assert!(shared.wire.lock().await.get(C2S, &id).is_none());
+    drop(shared);
+    let mut emitted = String::new();
+    tokio::io::AsyncReadExt::read_to_string(&mut client_read, &mut emitted)
+        .await
+        .expect("read the emitted client error");
+    assert!(emitted.contains("\"id\":42"), "{emitted}");
+}

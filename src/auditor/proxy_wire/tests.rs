@@ -680,17 +680,7 @@ async fn head_edge_numeric_id_uses_retained_lookahead() {
 #[tokio::test]
 async fn trailing_id_is_proven_across_a_dropped_middle() {
     async fn read_oversize(frame: String) -> OversizeFrame {
-        let data = frame + "\n";
-        let mut r = tokio::io::BufReader::new(data.as_bytes());
-        let BoundedFrame::Oversize(f) = framing::read_frame_bounded(&mut r, 4096)
-            .await
-            .unwrap()
-            .unwrap()
-        else {
-            panic!("expected Oversize");
-        };
-        assert!(f.head.len() + f.tail.len() < f.bytes);
-        f
+        framing::oversize_frame_for_test(&frame).await
     }
     let pad = "x".repeat(40_000);
     let f = read_oversize(format!(
@@ -699,6 +689,16 @@ async fn trailing_id_is_proven_across_a_dropped_middle() {
     .await;
     assert_eq!(recover_id_candidates_proven(&f), vec!["42".to_string()]);
     assert!(envelope_ids_exhaustive(&f));
+
+    // Response shape is proven the same way, wherever the member starts.
+    let gap = " ".repeat(20_000);
+    let f = read_oversize(format!(r#"{{"id":42,{gap}"result":"{pad}"}}"#)).await;
+    assert!(recover_response_shape(&f) && recover_response_evidence(&f));
+    let f = read_oversize(format!(
+        r#"{{"id":42,{gap}"params":{{"result":"{pad}"}},"method":"x"}}"#
+    ))
+    .await;
+    assert!(!recover_response_shape(&f) && !recover_response_evidence(&f));
 
     // The final brace closes `result`; the root never closes.
     let f = read_oversize(format!(r#"{{"result":{{"text":"{pad}","id":5}}"#)).await;

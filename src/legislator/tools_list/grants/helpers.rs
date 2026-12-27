@@ -20,15 +20,28 @@ const HOMEBREW_CONFIG: &[(&str, &str)] = &[("git", "etc/gitconfig")];
 pub(super) struct HelperGrants {
     /// Directories the server may read and run code from.
     pub(super) roots: Vec<PathBuf>,
-    /// Links followed on the way there; each grants only itself.
+    /// Links followed on the way there, and configuration files. Each grants
+    /// only itself, never what a directory in its place contains.
     pub(super) links: BTreeSet<PathBuf>,
-    pub(super) files: Vec<PathBuf>,
 }
 
 impl HelperGrants {
     fn resolve(&mut self, spelled: &Path) -> Result<PathBuf, String> {
         follow(spelled, &mut self.links)
             .map_err(|e| format!("cannot resolve '{}': {e}", spelled.display()))
+    }
+
+    fn add_config(&mut self, config: PathBuf) {
+        match self.resolve(&config) {
+            Ok(real) if real.is_file() => {
+                self.links.insert(real);
+            }
+            Ok(_) => {}
+            // Granted even when missing: git must be able to see that it is.
+            Err(_) => {
+                self.links.insert(config);
+            }
+        }
     }
 
     /// Grant the directory `file` is in.
@@ -116,12 +129,9 @@ pub(super) fn helper_grants(
                 .map_err(|e| format!("library of discovery helper '{name}': {e}"))?;
         }
         if let Some(prefix) = homebrew_prefix(&image) {
-            grants.files.extend(
-                HOMEBREW_CONFIG
-                    .iter()
-                    .filter(|(helper, _)| helper == name)
-                    .map(|(_, config)| prefix.join(config)),
-            );
+            for (_, config) in HOMEBREW_CONFIG.iter().filter(|(helper, _)| helper == name) {
+                grants.add_config(prefix.join(config));
+            }
         }
     }
     Ok(grants)
@@ -252,8 +262,12 @@ mod tests {
                     brew.at("Cellar/git/2.0/share/git-core"),
                     brew.at("Cellar/pcre2/10.1/lib"),
                 ],
-                links: [brew.at("bin/git"), brew.at("opt/pcre2")].into(),
-                files: vec![brew.at("etc/gitconfig")],
+                links: [
+                    brew.at("bin/git"),
+                    brew.at("etc/gitconfig"),
+                    brew.at("opt/pcre2"),
+                ]
+                .into(),
             }
         );
     }
@@ -266,7 +280,7 @@ mod tests {
         let grants =
             helper_grants(&[("git".into(), brew.at("tools/bin/git"))], |_| Vec::new()).unwrap();
         assert_eq!(grants.roots, [brew.at("tools/bin")]);
-        assert_eq!(grants.files, Vec::<PathBuf>::new());
+        assert_eq!(grants.links, BTreeSet::new());
     }
 
     #[test]
@@ -296,6 +310,30 @@ mod tests {
         ] {
             assert_eq!(package_of(Path::new(file)), package.map(PathBuf::from));
         }
+    }
+
+    #[test]
+    fn a_configuration_file_is_granted_but_a_directory_in_its_place_is_not() {
+        let brew = Homebrew::new();
+        let config = brew.at("etc/gitconfig");
+        let links = || {
+            let mut grants = HelperGrants::default();
+            grants.add_config(config.clone());
+            assert_eq!(grants.roots, Vec::<PathBuf>::new());
+            grants.links
+        };
+        fs::create_dir_all(brew.at("shared")).unwrap();
+        fs::create_dir(brew.at("etc")).unwrap();
+        fs::write(brew.at("shared/gitconfig"), "").unwrap();
+        symlink("../shared/gitconfig", &config).unwrap();
+        assert_eq!(
+            links(),
+            [config.clone(), brew.at("shared/gitconfig")].into()
+        );
+
+        fs::remove_file(&config).unwrap();
+        fs::create_dir(&config).unwrap();
+        assert_eq!(links(), BTreeSet::new());
     }
 
     #[test]

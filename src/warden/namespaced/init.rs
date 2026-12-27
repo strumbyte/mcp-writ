@@ -1037,6 +1037,10 @@ pub(crate) fn init_main() -> i32 {
 
     c_argv.shrink_to_fit();
 
+    // Before the fork: the workload can be running before this process gets
+    // to wait for it, and a forwarded signal must not end this one first.
+    let (waited, workload_mask) = block_supervision_signals();
+
     // Fork once more: the child lands in the new pid namespace as its
     // init (pid 1) — every descendant stays inside the isolation and
     // dies with it — while this process stays in the ancestor pidns to
@@ -1056,6 +1060,11 @@ pub(crate) fn init_main() -> i32 {
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe {
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+        }
+        // SAFETY: the mask was filled in by sigprocmask before the fork.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            libc::sigprocmask(libc::SIG_SETMASK, &workload_mask, std::ptr::null_mut());
         }
         // Remount proc in the new pid namespace — the mount records
         // *this* pidns, so the workload sees only its own tree. Left
@@ -1117,7 +1126,8 @@ pub(crate) fn init_main() -> i32 {
     unsafe {
         libc::close(sock);
     }
-    supervise_workload(wpid, init_parent)
+    pass_on_early_signals(wpid);
+    supervise_workload(wpid, init_parent, &waited)
 }
 
 /// Signals the supervisor forwards to the whole process group. They are
@@ -1153,29 +1163,64 @@ fn die_by_signal(sig: libc::c_int) -> i32 {
     128 + sig
 }
 
-/// Wait for the workload, PID 1 of its namespace, and forward its exit.
-///
-/// The workload can clear its own parent-death signal, so this process ends
-/// it when `init_parent` dies instead of relying on that signal alone.
-fn supervise_workload(workload: libc::pid_t, init_parent: libc::pid_t) -> i32 {
-    release_workload_stdio();
-    // Any catchable signal the supervisor does not forward would do.
-    const PARENT_DIED: libc::c_int = libc::SIGUSR2;
-    // SAFETY: the set is initialized before use; all other arguments are
-    // scalars. The workload was forked earlier and keeps its own mask.
+/// Tells the helper that waits for the workload that its own parent died. Any
+/// catchable signal the supervisor does not forward would do.
+const PARENT_DIED: libc::c_int = libc::SIGUSR2;
+
+/// Block the signals [`supervise_workload`] waits for. Returns their set and
+/// the mask from before, which the workload must get back.
+fn block_supervision_signals() -> (libc::sigset_t, libc::sigset_t) {
+    // SAFETY: both sets are owned here and initialized before use; all other
+    // arguments are scalars.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    let waited = unsafe {
+    unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
+        let mut before: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut set);
+        libc::sigemptyset(&mut before);
         for signo in FORWARDED_SIGNALS {
             libc::sigaddset(&mut set, signo);
         }
         libc::sigaddset(&mut set, libc::SIGCHLD);
         libc::sigaddset(&mut set, PARENT_DIED);
-        libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        libc::sigprocmask(libc::SIG_BLOCK, &set, &mut before);
+        (set, before)
+    }
+}
+
+/// Hand the workload the signals that arrived while it was being forked. It
+/// does not inherit them, and [`supervise_workload`] drops them.
+fn pass_on_early_signals(workload: libc::pid_t) {
+    // SAFETY: the set is initialized before use and the workload is an
+    // unreaped child, so its pid cannot name another process.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        let mut pending: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut pending);
+        libc::sigpending(&mut pending);
+        for signo in FORWARDED_SIGNALS {
+            if libc::sigismember(&pending, signo) == 1 {
+                libc::kill(workload, signo);
+            }
+        }
+    }
+}
+
+/// Wait for the workload, PID 1 of its namespace, and forward its exit.
+///
+/// The workload can clear its own parent-death signal, so this process ends
+/// it when `init_parent` dies instead of relying on that signal alone.
+fn supervise_workload(
+    workload: libc::pid_t,
+    init_parent: libc::pid_t,
+    waited: &libc::sigset_t,
+) -> i32 {
+    release_workload_stdio();
+    // SAFETY: scalar-only prctl. The signal is already blocked.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
         libc::prctl(libc::PR_SET_PDEATHSIG, PARENT_DIED);
-        set
-    };
+    }
     let mut status = 0i32;
     loop {
         // Checked on every pass: the parent may have died before the
@@ -1202,7 +1247,7 @@ fn supervise_workload(workload: libc::pid_t, init_parent: libc::pid_t) -> i32 {
         // A forwarded signal needs nothing here: the workload got it too.
         // SAFETY: `waited` is an initialized set; a null info is allowed.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        unsafe { libc::sigwaitinfo(&waited, std::ptr::null_mut()) };
+        unsafe { libc::sigwaitinfo(waited, std::ptr::null_mut()) };
     }
     if libc::WIFSIGNALED(status) {
         return die_by_signal(libc::WTERMSIG(status));

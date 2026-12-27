@@ -225,6 +225,17 @@ fn a_change_after_the_scan_is_noticed() {
     assert_eq!(runtime.watch(granted).unwrap_err(), secret);
 }
 
+#[test]
+fn a_directory_opened_to_others_after_the_proof_is_noticed() {
+    let fixture = Fixture::new();
+    let lib = fixture.root.join("lib");
+    let packages = lib.join("python3.12/site-packages");
+    let runtime = fixture.runtime();
+    assert!(runtime.permits(&lib));
+    set_mode(&packages, 0o777);
+    assert_eq!(runtime.watch(&[lib]).unwrap_err(), packages);
+}
+
 /// The program files count from before the signature check, granted whole or
 /// not.
 #[test]

@@ -443,6 +443,20 @@ pub async fn read_line_bounded<R: AsyncBufRead + Unpin>(
     }
 }
 
+/// `frame` as the bounded reader hands it over when only its middle is lost.
+#[cfg(test)]
+pub(crate) async fn oversize_frame_for_test(frame: &str) -> OversizeFrame {
+    let data = format!("{frame}\n");
+    let mut reader = tokio::io::BufReader::new(data.as_bytes());
+    match read_frame_bounded(&mut reader, 1024).await {
+        Ok(Some(BoundedFrame::Oversize(frame))) => {
+            assert!(frame.head.len() + frame.tail.len() < frame.bytes);
+            frame
+        }
+        _ => panic!("expected an oversize frame"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

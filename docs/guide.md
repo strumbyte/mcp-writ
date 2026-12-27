@@ -2591,8 +2591,11 @@ Access stays read-only, and a subtree that contains a reserved secret name such 
 **Live discovery of servers that start other commands.** Homebrew's `/opt/homebrew/bin` contains links to programs stored in `/opt/homebrew/Cellar`. Discovery grants the directories on `PATH`, not that store, so a server that runs a Homebrew `git` while starting fails. Name such a command:
 
 ```sh
-mcp-writ generate-policy --live-discovery --discovery-helper git -- python -m mcp_server_git
+mcp-writ generate-policy --live-discovery --unsafe-discovery-best-effort-lifetime \
+  --discovery-helper git -- python -m mcp_server_git
 ```
+
+macOS cannot guarantee that processes started by the server end with it, so live discovery needs `--unsafe-discovery-best-effort-lifetime` there. Cleanup of those processes is then best-effort.
 
 The server may then read and run files in the command's own package (`Cellar/git/<version>`), except its documentation and translations, and in the directories that hold the libraries it links. A command outside Homebrew and Nix adds the directory it is in. `git` also gets read access to Homebrew's `etc/gitconfig`, because it does not start without it. The option opens nothing else in Homebrew, and the rules for reserved secret names, write access, and the network do not change.
 

@@ -706,7 +706,17 @@ fn terminate_namespaced_shell(dir: &Path, script: &str) -> Option<i32> {
         unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) },
         0
     );
-    child.wait().unwrap().code()
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status.code();
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the supervisor did not end after SIGTERM");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// SIGTERM reaches the workload's whole process group, which the namespace

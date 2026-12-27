@@ -18,8 +18,8 @@ use windows::Win32::Security::Cryptography::{
     CRYPT_INTEGER_BLOB, CRYPTPROTECT_LOCAL_MACHINE, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData,
     CryptUnprotectData,
 };
-use windows::Win32::Security::FreeSid;
 use windows::Win32::Security::Isolation::DeriveAppContainerSidFromAppContainerName;
+use windows::Win32::Security::{FreeSid, PSID};
 use windows::Win32::Storage::FileSystem::*;
 use windows::core::HSTRING;
 
@@ -283,6 +283,16 @@ impl GrantId {
     }
 
     /// [`Self::open_by_id`] on a volume handle from [`Self::open_volume`].
+    /// Whether the object's own DACL provably no longer names `sid`.
+    fn is_clean_on(&self, volume: &File, sid: PSID) -> bool {
+        self.open_by_id_on(volume, READ_CONTROL.0 | FILE_READ_ATTRIBUTES.0)
+            .ok()
+            .flatten()
+            .and_then(|file| super::acl::read_stored_dacl(HANDLE(file.as_raw_handle())).ok())
+            .and_then(|stored| super::tree::stored_dacl_names_sid(&stored, sid).ok())
+            == Some(false)
+    }
+
     fn open_by_id_on(&self, volume: &File, access: u32) -> io::Result<Option<File>> {
         let id = FILE_ID_DESCRIPTOR {
             dwSize: size_of::<FILE_ID_DESCRIPTOR>() as u32,
@@ -428,8 +438,8 @@ pub(super) fn park_propagated(grant: &mut GrantedObject) -> io::Result<()> {
 
 /// Reopen parked descendants for cleanup. An object that no longer exists
 /// took its ACE with it; one that cannot be opened stays parked and is
-/// reported.
-pub(super) fn unpark_propagated(grant: &mut GrantedObject) -> Result<(), String> {
+/// reported, unless it is a file that no longer names `sid`.
+pub(super) fn unpark_propagated(grant: &mut GrantedObject, sid: PSID) -> Result<(), String> {
     if grant.parked.is_empty() {
         return Ok(());
     }
@@ -451,6 +461,9 @@ pub(super) fn unpark_propagated(grant: &mut GrantedObject) -> Result<(), String>
                 complete: false,
             }),
             Ok(None) => {}
+            // As in `restore`: only a file's own DACL proves that nothing is
+            // owed. A directory may still hold copies further down.
+            Err(_) if !parked.recursive && id.is_clean_on(&volume, sid) => {}
             Err(e) => {
                 errors.push(format!("reopen {}: {e}", parked.path.display()));
                 grant.parked.push(parked);

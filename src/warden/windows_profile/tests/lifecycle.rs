@@ -1241,7 +1241,10 @@ impl GrantHolder {
     fn start(test: &str, root: &Path) -> Self {
         let exchange = tempfile::tempdir().unwrap().keep();
         std::fs::write(exchange.join("root"), root.to_str().unwrap()).unwrap();
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
+        // This only starts the test binary again; it decides nothing about trust.
+        // nosemgrep: rust.lang.security.current-exe.current-exe
+        let image = std::env::current_exe().unwrap();
+        let child = std::process::Command::new(image)
             .args(["--exact", test, "--nocapture"])
             .env(GRANT_HOLDER_DIR, &exchange)
             .spawn()
@@ -1793,6 +1796,31 @@ fn unopenable_parked_descendant_keeps_the_grant() {
     .unwrap();
     sandbox.revoke_filesystem_grants().unwrap();
     assert!(!acl_has_sid_bytes(&child, &sid));
+    assert!(sandbox.granted_objects.is_empty());
+}
+
+/// Somebody else already removed the grant's entry from a parked file and
+/// denied changes to its DACL. Nothing is owed there.
+#[test]
+fn a_clean_parked_file_needs_no_write_access() {
+    let fixture = crate::testutil::real_tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let child = root.join("child.txt");
+    std::fs::write(&child, b"fixture").unwrap();
+    let before = stored_dacl_sddl(&child);
+    let mut sandbox = AppContainerSandbox::new("parked-clean").unwrap();
+    let sid = owned_sid_bytes(sandbox.container_sid);
+    sandbox.grant_path(&root, true).unwrap();
+    assert!(acl_has_sid_bytes(&child, &sid));
+    sandbox.park_propagated_pins();
+
+    let first_ace = before.find('(').unwrap();
+    crate::testutil::set_dacl_from_sddl(
+        &child,
+        &format!("D:P(D;;WD;;;OW){}", &before[first_ace..]),
+    );
+    assert!(!acl_has_sid_bytes(&child, &sid));
+    sandbox.revoke_filesystem_grants().unwrap();
     assert!(sandbox.granted_objects.is_empty());
 }
 

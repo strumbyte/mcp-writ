@@ -101,10 +101,6 @@ pub(super) fn discovery_policy(
                 discovery_roots.parents.push(root.clone());
             }
         }
-        for file in &helpers.files {
-            // Granted even when missing: git must be able to see that it is.
-            policy.fs.read_only.push(file.display().to_string());
-        }
     }
     let parents = &discovery_roots.parents;
     for dir in parents {

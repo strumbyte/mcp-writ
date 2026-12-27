@@ -53,7 +53,7 @@ fn revoke_objects_impl(
 ) -> Result<(), String> {
     let mut errors = Vec::new();
     for grant in grants.iter_mut() {
-        if let Err(e) = recovery::unpark_propagated(grant) {
+        if let Err(e) = recovery::unpark_propagated(grant, sid) {
             errors.push(format!("{}: {e}", grant.path.display()));
         }
     }

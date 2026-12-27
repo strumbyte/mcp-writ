@@ -715,11 +715,12 @@ pub(crate) fn code_map_dirs(exe: &Path, argv: &[String]) -> Vec<PathBuf> {
 /// through another library, spelled the way dyld opens them.
 pub(crate) fn linked_libraries(exe: &Path) -> Vec<PathBuf> {
     let exe_dir = exe.parent().unwrap_or(Path::new("/"));
-    let mut rpaths = Vec::new();
     let mut found: Vec<PathBuf> = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let mut queue = std::collections::VecDeque::from([exe.to_path_buf()]);
-    while let Some(file) = queue.pop_front() {
+    // Each file with the `@rpath` directories of the files that led to it:
+    // dyld does not search those of an unrelated library.
+    let mut queue = std::collections::VecDeque::from([(exe.to_path_buf(), Vec::new())]);
+    while let Some((file, chain)) = queue.pop_front() {
         let Ok(real) = file.canonicalize() else {
             continue;
         };
@@ -732,6 +733,7 @@ pub(crate) fn linked_libraries(exe: &Path) -> Vec<PathBuf> {
         };
         let loader_dir = real.parent().unwrap_or(Path::new("/"));
         for (libs, file_rpaths) in macho_linkage(&bytes) {
+            let mut rpaths = chain.clone();
             rpaths.extend(
                 file_rpaths
                     .iter()
@@ -746,7 +748,7 @@ pub(crate) fn linked_libraries(exe: &Path) -> Vec<PathBuf> {
                     && !under_base_read_roots(&library)
                     && !found.contains(&library)
                 {
-                    queue.push_back(library.clone());
+                    queue.push_back((library.clone(), rpaths.clone()));
                     found.push(library);
                 }
             }
@@ -1357,6 +1359,15 @@ pub(super) fn sbpl_profile_for_spawn(
             let path = link.to_str().ok_or_else(|| {
                 WardenError::sandbox_setup(SandboxStage::Policy, "non-UTF-8 launch link")
             })?;
+            // Only a helper's configuration is a regular file here. The
+            // helper works without it.
+            if link.symlink_metadata().is_ok_and(|meta| meta.is_file())
+                && denied_canon
+                    .iter()
+                    .any(|denied| covers_or_same_for(denied, path, TargetOs::MacOs))
+            {
+                continue;
+            }
             reject_exec_in_writable(path, path, &writable_canon, &mut writable_carves)?;
             let escaped = escape_sbpl_path(path)?;
             p.push_str(&sbpl_launch_link_rule(&escaped));
@@ -1365,7 +1376,7 @@ pub(super) fn sbpl_profile_for_spawn(
                 path,
                 FsAccess::Execute,
                 GrantOrigin::Runtime,
-                Some("symlink to a launched program or its library"),
+                Some("symlink to a launched program or its library, or its configuration file"),
             );
             // Queue the leaf so its parent is part of the ancestor walk, but
             // suppress the leaf's plainer generic read rule below: SBPL's

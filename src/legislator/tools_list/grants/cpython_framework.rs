@@ -188,15 +188,16 @@ impl SharedRuntime {
                 .is_some_and(|proof| !proof.refused.contains(dir))
     }
 
+    fn require_shared(&self, dir: &Path) -> Result<(), String> {
+        crate::fspriv::require_writable_by_admins_at_most(dir, self.admin_gid)
+            .map_err(|e| e.to_string())
+    }
+
     fn prove(&self, root: &Path) -> Result<Proof, String> {
-        let shared = |dir: &Path| {
-            crate::fspriv::require_writable_by_admins_at_most(dir, self.admin_gid)
-                .map_err(|e| e.to_string())
-        };
         let frameworks = self.framework.parent().unwrap_or(&self.framework);
         crate::fspriv::require_parent_write_restricted(frameworks).map_err(|e| e.to_string())?;
         for dir in root.ancestors().take_while(|a| a.starts_with(frameworks)) {
-            shared(dir)?;
+            self.require_shared(dir)?;
         }
         let files = programs(root, &self.image);
         let programs = TreeSnapshot::take(&files).map_err(|e| format!("program files: {e}"))?;
@@ -205,7 +206,7 @@ impl SharedRuntime {
         // that contains it, and exposes what it contains.
         let mut refused = HashSet::new();
         for dir in &self.directories {
-            if let Err(detail) = shared(dir) {
+            if let Err(detail) = self.require_shared(dir) {
                 tracing::debug!("{detail}");
                 refused.extend(
                     dir.ancestors()
@@ -224,7 +225,8 @@ impl SharedRuntime {
     }
 
     /// Record the granted trees of a qualifying runtime for a comparison after
-    /// the launch. `Err` names an entry the scan did not see.
+    /// the launch. `Err` names an entry the scan did not see, or
+    /// a directory that others can write to by now.
     pub(super) fn watch(&self, collapsed: &[PathBuf]) -> Result<TreeSnapshot, PathBuf> {
         let (Some(root), Some(Some(proof))) = (&self.root, self.proven.get()) else {
             return Ok(TreeSnapshot::default());
@@ -242,6 +244,13 @@ impl SharedRuntime {
             .directories()
             .find(|dir| !self.directories.contains(*dir))
             .or_else(|| snapshot.files().find(|file| !self.files.contains(*file)))
+            // Permissions may have changed since the proof. Checking them after
+            // the snapshot leaves no gap: a later change shows up against it.
+            .or_else(|| {
+                snapshot
+                    .directories()
+                    .find(|dir| self.require_shared(dir).is_err())
+            })
             .map(Path::to_path_buf);
         match unseen {
             Some(path) => Err(path),

@@ -1266,8 +1266,11 @@ macOS の Warden は Landlock/seccomp ではなく、動的に生成した Seatb
 **ほかのコマンドを起動するサーバーのライブ検出。** Homebrew の `/opt/homebrew/bin` にあるのは、`/opt/homebrew/Cellar` に置かれた本体へのリンクである。検出が許可するのは `PATH` 上のフォルダーで、本体の置き場所は許可しない。そのため、起動中に Homebrew の `git` を実行するサーバーは失敗する。その場合はコマンド名を指定する。
 
 ```sh
-mcp-writ generate-policy --live-discovery --discovery-helper git -- python -m mcp_server_git
+mcp-writ generate-policy --live-discovery --unsafe-discovery-best-effort-lifetime \
+  --discovery-helper git -- python -m mcp_server_git
 ```
+
+macOS では、サーバーが起動したプロセスまで必ず終了させる保証ができないため、ライブ検出に `--unsafe-discovery-best-effort-lifetime` が必要である。このとき、それらのプロセスの回収は best-effort になる。
 
 指定すると、そのコマンドのパッケージ（`Cellar/git/<version>`。説明書と翻訳を除く）と、リンクしているライブラリがあるフォルダーに限り、読み取りと実行を許可する。Homebrew と Nix 以外で入れたコマンドでは、本体があるフォルダーを許可する。`git` は Homebrew の `etc/gitconfig` を読めないと起動しないため、このファイルの読み取りも許可する。この指定で Homebrew のほかの部分が許可されることはない。予約された秘密ファイル名の除外、書き込みの制限、通信の遮断も変わらない。
 

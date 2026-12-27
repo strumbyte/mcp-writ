@@ -926,8 +926,8 @@ pub(crate) fn envelope_ids_exhaustive(frame: &OversizeFrame) -> bool {
 /// lookahead byte. When head and tail together cover the whole frame
 /// the reassembled scan anchors depth at the frame's real first byte,
 /// so a member beginning past the head window counts too; with a
-/// dropped middle only head hits count, since a tail hit could be a
-/// nested member promoted by a dropped opener. A server *request*
+/// dropped middle head hits and the reader's own forward scan count, since
+/// a tail hit could be a nested member promoted by a dropped opener. A server *request*
 /// carries neither member at the top level, so proven evidence is
 /// what separates an oversized response — whose `id` may legitimately
 /// complete a client RPC — from a request whose `method` fell into
@@ -938,7 +938,7 @@ pub(crate) fn recover_response_evidence(frame: &OversizeFrame) -> bool {
         // member only proves response shape inside a *valid* envelope,
         // which must also carry `jsonrpc: "2.0"`. A member-named frame
         // without it is not a response completion anything may retire
-        // on; incomplete frames (below) keep the head-only check since
+        // on; incomplete frames (below) skip that check since
         // the `jsonrpc` member can legitimately sit in the dropped
         // middle. The value compares *decoded* — escape spellings such
         // as `"2\u002e0"` resolve to the same `2.0`.
@@ -951,7 +951,7 @@ pub(crate) fn recover_response_evidence(frame: &OversizeFrame) -> bool {
                         .is_some_and(|inner| json_name_eq(inner.as_bytes(), "2.0"))
                 });
     }
-    envelope_response_member(&frame.head, head_continuation(frame))
+    dropped_middle_response(frame)
 }
 
 /// `true` when the retained windows prove the frame is
@@ -967,7 +967,14 @@ pub(crate) fn recover_response_shape(frame: &OversizeFrame) -> bool {
     if let Some(whole) = reassembled_frame(frame) {
         return envelope_response_member(&whole, Some(&[]));
     }
-    envelope_response_member(&frame.head, head_continuation(frame))
+    dropped_middle_response(frame)
+}
+
+/// Response shape of a frame whose middle was dropped: seen in the head
+/// window, or by the reader's forward scan, which counts depth from the
+/// frame's first byte.
+fn dropped_middle_response(frame: &OversizeFrame) -> bool {
+    frame.envelope_ids.response || envelope_response_member(&frame.head, head_continuation(frame))
 }
 
 /// A `result`/`error` member at envelope depth — the shape a frame
