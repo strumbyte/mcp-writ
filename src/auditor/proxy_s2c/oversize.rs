@@ -12,8 +12,8 @@ use crate::auditor::proxy_state::ProxyShared;
 use crate::auditor::proxy_wire::{
     FrameRoot, build_jsonrpc_error, envelope_ids_exhaustive, frame_too_large_message,
     oversize_extra, recover_id_candidates_proven, recover_last_root_id_candidates, recover_method,
-    recover_response_evidence, recover_response_shape, rpc_id_from_raw_id, write_child_frame,
-    write_client_frame,
+    recover_response_evidence, recover_response_shape, response_shape_unknown, rpc_id_from_raw_id,
+    write_child_frame, write_client_frame,
 };
 use crate::auditor::session::RpcId;
 use crate::error::AuditorError;
@@ -318,6 +318,12 @@ where
                         .to_string(),
                 ));
             }
+        } else if response_shape_unknown(frame) && shared.wire.lock().await.has_unanswered(C2S) {
+            // It may have answered one of them, which would then wait forever.
+            return Err(AuditorError::VerificationFailed(
+                "oversized message could not be ruled out as the answer to an in-flight request"
+                    .to_string(),
+            ));
         }
         return Ok(());
     };

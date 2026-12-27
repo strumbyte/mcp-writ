@@ -970,6 +970,15 @@ pub(crate) fn recover_response_shape(frame: &OversizeFrame) -> bool {
     dropped_middle_response(frame)
 }
 
+/// `true` when the frame may be a response although nothing proves it: a
+/// bound stopped the reader's scan before the envelope ended, so a `result`
+/// or `error` may lie in the dropped middle.
+pub(crate) fn response_shape_unknown(frame: &OversizeFrame) -> bool {
+    frame.envelope_ids.gave_up
+        && reassembled_frame(frame).is_none()
+        && !recover_response_shape(frame)
+}
+
 /// Response shape of a frame whose middle was dropped: seen in the head
 /// window, or by the reader's forward scan, which counts depth from the
 /// frame's first byte.

@@ -1480,3 +1480,41 @@ async fn a_response_member_in_the_dropped_middle_still_answers_the_server() {
         .expect("read what the server got");
     assert!(sent.contains("\"id\":9"), "{sent}");
 }
+
+/// The scan stops at its nesting bound before the `result` in the dropped
+/// middle. The frame may be the awaited answer, so the session must end.
+#[tokio::test]
+async fn a_frame_too_deep_to_classify_fails_closed_2025() {
+    let (shared, _rx, _child_read) = shared_for_test();
+    let id = RpcId::from_u64(9);
+    {
+        let mut wire = shared.wire.lock().await;
+        let ext = ExtractedRequest::default();
+        wire.register(
+            S2C,
+            id.clone(),
+            proxy_rpc::TrackedRequest::from_extracted(
+                "sampling/createMessage",
+                SupportedProtocolVersion::Mcp2025November25,
+                true,
+                false,
+                &ext,
+            ),
+        )
+        .expect("register the tracked server request");
+        wire.mark_dispatched(S2C, &id);
+    }
+    let deep = 5_000;
+    let frame = crate::framing::oversize_frame_for_test(&format!(
+        r#"{{"id":9,"x":{}{},"result":"{}"}}"#,
+        "[".repeat(deep),
+        "]".repeat(deep),
+        "x".repeat(20_000)
+    ))
+    .await;
+    let result = c2s_oversize(&shared, &frame).await;
+    assert!(
+        matches!(result, Err(AuditorError::VerificationFailed(_))),
+        "{result:?}"
+    );
+}

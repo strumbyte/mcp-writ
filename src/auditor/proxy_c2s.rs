@@ -17,7 +17,8 @@ use super::proxy_wire::{
     extract_raw_id_json, extract_tool_name_from_json, frame_too_large_message, oversize_extra,
     read_proxy_frame, read_proxy_frame_tracked, recover_id_candidates,
     recover_id_candidates_proven, recover_last_root_id_candidates, recover_method,
-    recover_response_shape, rpc_id_from_raw_id, write_child_frame, write_client_frame,
+    recover_response_shape, response_shape_unknown, rpc_id_from_raw_id, write_child_frame,
+    write_client_frame,
 };
 use super::session::RpcId;
 use crate::error::AuditorError;
@@ -539,7 +540,7 @@ where
     // stranded).
     if kind == "response"
         && !matches!(version, V26)
-        && response_shape
+        && (response_shape || response_shape_unknown(frame))
         && shared.wire.lock().await.has_unanswered(S2C)
     {
         let orphan = envelope_ids_exhaustive(frame)

@@ -31,6 +31,9 @@ pub struct EnvelopeIds {
     /// `false` when the root never closed, a bound was hit, or the bytes
     /// were not JSON, so an `id` may be missing from `literals`.
     pub complete: bool,
+    /// Whether one of this scanner's own bounds stopped it. The frame may be
+    /// valid JSON with members it never saw, a `result` included.
+    pub gave_up: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +75,7 @@ pub(super) struct EnvelopeIdScanner {
     buffer: Vec<u8>,
     ids: Vec<String>,
     response: bool,
+    gave_up: bool,
 }
 
 impl EnvelopeIdScanner {
@@ -84,6 +88,7 @@ impl EnvelopeIdScanner {
             buffer: Vec::new(),
             ids: Vec::new(),
             response: false,
+            gave_up: false,
         }
     }
 
@@ -101,7 +106,13 @@ impl EnvelopeIdScanner {
             complete: self.state == State::Closed,
             literals: self.ids,
             response: self.response,
+            gave_up: self.gave_up,
         }
+    }
+
+    fn give_up(&mut self) {
+        self.gave_up = true;
+        self.state = State::Failed;
     }
 
     fn step(&mut self, byte: u8) {
@@ -172,7 +183,7 @@ impl EnvelopeIdScanner {
                 };
                 self.state = State::Text { escaped: false };
             }
-            b'{' | b'[' if self.open.len() == MAX_DEPTH => self.state = State::Failed,
+            b'{' | b'[' if self.open.len() == MAX_DEPTH => self.give_up(),
             b'{' => self.open.push(b'}'),
             b'[' => self.open.push(b']'),
             b'}' | b']' => {
@@ -240,7 +251,7 @@ impl EnvelopeIdScanner {
 
     fn capture_id_byte(&mut self, byte: u8) {
         if self.buffer.len() == MAX_ID_LITERAL_BYTES {
-            self.state = State::Failed;
+            self.give_up();
         } else {
             self.buffer.push(byte);
         }
@@ -250,7 +261,8 @@ impl EnvelopeIdScanner {
         // Strict UTF-8: replacement characters could alias a tracked id.
         match std::str::from_utf8(&self.buffer) {
             Ok(literal) if self.ids.len() < MAX_ID_LITERALS => self.ids.push(literal.to_owned()),
-            _ => self.state = State::Failed,
+            Ok(_) => self.give_up(),
+            Err(_) => self.state = State::Failed,
         }
         self.buffer.clear();
     }
@@ -404,6 +416,15 @@ mod tests {
         };
         assert_scan(&nested(MAX_DEPTH - 1), &["1"], true);
         assert_scan(&nested(MAX_DEPTH), &[], false);
+        for (frame, gave_up) in [
+            (long, true),
+            (many, true),
+            (nested(MAX_DEPTH), true),
+            (nested(MAX_DEPTH - 1), false),
+            ("not json".to_string(), false),
+        ] {
+            assert_eq!(scan(&frame).gave_up, gave_up);
+        }
     }
 
     #[test]

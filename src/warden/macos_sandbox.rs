@@ -208,11 +208,14 @@ pub(crate) fn sbpl_read_literal_rule(escaped: &str) -> String {
     format!("(allow file-read* (literal \"{escaped}\"))\n")
 }
 
-/// `(allow file-read* file-map-executable (literal "<escaped>"))` — the
-/// launch symlink leaf itself: exec'ing a venv interpreter through its
-/// selected spelling reads and maps the link before resolution.
+/// The launch symlink leaf itself: exec'ing a venv interpreter through its
+/// selected spelling reads and maps the link before resolution. A helper's
+/// configuration file is granted the same way. It may be missing, so the rule
+/// excludes a directory in its place rather than naming the allowed types.
 pub(crate) fn sbpl_launch_link_rule(escaped: &str) -> String {
-    format!("(allow file-read* file-map-executable (literal \"{escaped}\"))\n")
+    format!(
+        "(allow file-read* file-map-executable (require-all (literal \"{escaped}\") (require-not (vnode-type DIRECTORY))))\n"
+    )
 }
 
 /// `(allow file-read-metadata (literal "<escaped>"))` — traversal metadata on
