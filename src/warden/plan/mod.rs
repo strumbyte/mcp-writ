@@ -48,7 +48,8 @@ pub(super) use macos::{
 };
 #[cfg(target_os = "windows")]
 pub(super) use windows::{
-    os_controls, os_egress_layer_status, os_limitations, os_plan_grants, windows_spawn_outcome,
+    os_controls, os_egress_layer_status, os_limitations, os_plan_grants,
+    unrecorded_grants_limitation, windows_spawn_outcome,
 };
 // No non-test caller on Windows — the spawn path consumes
 // `windows_spawn_outcome`; the unit tests exercise the per-control

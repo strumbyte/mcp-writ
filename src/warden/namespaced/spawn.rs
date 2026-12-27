@@ -89,6 +89,8 @@ pub struct NamespacedChild {
 pub struct NamespacedChildTokio {
     pub(super) cleanup_worker: super::launch::StartupCleanupWorker,
     pub child: tokio::process::Child,
+    /// Captured at spawn: `child.id()` is `None` once the child is reaped.
+    pid: i32,
     pub(super) lifetime: NamespaceLifetime,
     pub(super) cgroup: Option<super::super::cgroup::LifetimeCgroup>,
     /// The TUN device inside the child's netns — the proxy's only
@@ -363,7 +365,7 @@ impl NamespacedChildTokio {
 
     /// The child's pid, for process-group teardown.
     pub fn pid(&self) -> i32 {
-        self.child.id().unwrap_or(0) as i32
+        self.pid
     }
 }
 
@@ -872,6 +874,7 @@ pub(super) fn spawn_namespaced_child_tokio(
             lifetime,
             cgroup: cgroup.filter(|cg| cg.member(registered_pid)),
             child,
+            pid: registered_pid as i32,
             tun,
             sock,
             sandbox_applied: std::cell::Cell::new(None),
@@ -1159,6 +1162,7 @@ mod tests {
                 init: super::super::lifetime::open_pidfd(init.id()).unwrap(),
             },
             child,
+            pid: leader,
             cgroup: None,
             tun: Some(std::fs::File::open("/dev/null").unwrap()),
             annotate: super::annotate_init_err,

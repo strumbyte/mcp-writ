@@ -669,6 +669,37 @@ async fn pinned_dry_run_reports_a_workload_that_cannot_exec() {
     assert!(stderr.contains(&refused), "{stderr}");
 }
 
+/// A launcher may ignore SIGCHLD, and the setting survives exec. The guard
+/// must still see the workload end instead of waiting for it forever.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn pinned_dry_run_ends_when_the_launcher_ignores_sigchld() {
+    if !lifetime_namespace_or_skip() {
+        return;
+    }
+    let dir = make_test_dir("dry_run_sigchld");
+    let argv = vec!["/bin/true".to_string()];
+    let (draft, _) = generate_policy(&argv, &["--static-only"]).await;
+    assert!(draft.contains("binary-hash \"sha256:"), "{draft}");
+    let policy = write_policy(dir.path(), &draft);
+    let mut cmd = guard_command(&policy, &argv, &["--dry-run"]);
+    cmd.kill_on_drop(true);
+    // SAFETY: signal(2) is async-signal-safe and touches no memory.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::signal(libc::SIGCHLD, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let out = timeout(Duration::from_secs(TIMEOUT_SECS), cmd.output())
+        .await
+        .expect("the guard noticed that the workload ended")
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+}
+
 #[tokio::test]
 async fn native_binary_hash_binds_and_tamper_fails() {
     let Some(fixture) = common::compiled_open_path_fixture() else {

@@ -315,6 +315,8 @@ fn write_early_failure_report(
 
 #[tokio::main]
 async fn main() {
+    #[cfg(unix)]
+    mcp_writ::warden::restore_child_exit_reporting();
     // A guest entrypoint's exit permits the host to destroy the entire guest,
     // including its LocalAppData and mounted-share namespace. AppContainer
     // recovery here must retain the live owner until ACL verification finishes.

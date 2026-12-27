@@ -798,6 +798,15 @@ pub(crate) fn os_plan_grants(
         .collect()
 }
 
+/// This launch's own limitation, known only once grants are applied.
+pub(in crate::warden) fn unrecorded_grants_limitation(reason: &str) -> String {
+    format!(
+        "Crash recovery has no complete record of this launch's temporary \
+         file permissions ({reason}); if mcp-writ is killed before it \
+         restores them, the unrecorded ones stay behind."
+    )
+}
+
 pub(crate) fn os_limitations(
     _policy: &Policy,
     out: &mut Vec<String>,

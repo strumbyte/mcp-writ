@@ -455,6 +455,20 @@ mod windows_profile;
 #[cfg(windows)]
 #[doc(hidden)]
 pub use windows_profile::recover_host_appcontainers;
+
+/// Undo an inherited `SIG_IGN` for `SIGCHLD`, which survives `execve`: the
+/// kernel then discards every child's exit status, and neither this process
+/// nor its namespace helpers can tell that the workload ended. Call first in
+/// `main`, before any child exists.
+#[cfg(unix)]
+#[doc(hidden)]
+pub fn restore_child_exit_reporting() {
+    // SAFETY: scalar arguments and the constant SIG_DFL disposition.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+    }
+}
 #[cfg(windows)]
 pub(crate) use windows_profile::{
     MAX_RETAINED_GRANT_RESOURCES, WINDOWS_DISCOVERY_SETUP_GRANT_RESERVE, active_recovery_store,

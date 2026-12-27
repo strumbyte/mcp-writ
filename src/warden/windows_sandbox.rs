@@ -52,6 +52,7 @@ mod spawn;
 
 pub(super) use grants::grant_intents;
 pub use spawn::spawn_sandboxed;
+pub(super) use spawn::spawn_sandboxed_noting_gap;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Pipeline stages and abort error

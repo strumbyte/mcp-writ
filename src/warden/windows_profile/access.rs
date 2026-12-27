@@ -38,7 +38,9 @@ pub(super) fn verify_process_image(
     }
 }
 
-fn warn_unrecorded(error: &std::io::Error) {
+fn warn_unrecorded(gap: &RecordGap, error: &std::io::Error) {
+    // The first reason stands for the launch; the log has every one.
+    let _ = gap.set(error.to_string());
     tracing::warn!(
         "temporary file permissions of this launch are not recorded for recovery, \
          and stay behind if the process is killed: {error} \
@@ -319,13 +321,14 @@ fn deny_overlaps_resolved_target(
 /// to each call. Call before the first DACL write of any of them.
 fn recorder<'a>(
     journal: &'a mut Option<journal::GrantJournal>,
+    gap: &RecordGap,
     grant: &GrantedObject,
 ) -> impl FnMut(&[PropagatedObject]) -> Result<(), String> + use<'a> {
     let mut target = journal.as_mut().and_then(|journal| {
         // Without a local volume identity recovery could never find the
         // object again; teardown by handle is unaffected.
         recovery::GrantId::from_pin(grant)
-            .map_err(|e| warn_unrecorded(&e))
+            .map_err(|e| warn_unrecorded(gap, &e))
             .ok()
             .map(|id| (journal, id))
     });
@@ -367,9 +370,10 @@ impl AppContainerSandbox {
         // cannot derive the same name.
         const MAX_CREATE_ATTEMPTS: usize = 4;
         recovery::wait_before_launch();
+        let record_gap = RecordGap::default();
         let mut journal = if recovery::host_cli() {
             journal::GrantJournal::open()
-                .map_err(|e| warn_unrecorded(&e))
+                .map_err(|e| warn_unrecorded(&record_gap, &e))
                 .ok()
         } else {
             None
@@ -428,7 +432,7 @@ impl AppContainerSandbox {
         };
 
         if let Some(Err(e)) = journal.as_mut().map(|j| j.begin(&profile_name)) {
-            warn_unrecorded(&e);
+            warn_unrecorded(&record_gap, &e);
             if let Some(journal) = journal.take() {
                 journal.discard();
             }
@@ -452,6 +456,7 @@ impl AppContainerSandbox {
             is_lpac: lpac_enabled(),
             granted_objects: Vec::new(),
             journal,
+            record_gap,
             grant_indices: Default::default(),
             existing_access: Vec::new(),
             collapsed_access: Vec::new(),
@@ -1182,7 +1187,12 @@ impl AppContainerSandbox {
                 grant_index
             }
         };
-        recorder(&mut self.journal, &self.granted_objects[grant_index])(&[]).map_err(|e| {
+        recorder(
+            &mut self.journal,
+            &self.record_gap,
+            &self.granted_objects[grant_index],
+        )(&[])
+        .map_err(|e| {
             WardenError::sandbox_setup(
                 SandboxStage::Apply,
                 format!("ACL grant for '{path_str}': {e}"),
@@ -1222,7 +1232,7 @@ impl AppContainerSandbox {
                 + usize::from(matches!(target, GrantTarget::CollapsedDirectory));
             let grant = &mut self.granted_objects[grant_index];
             let before_pins = grant.propagated.len();
-            let mut record_ahead = recorder(&mut self.journal, grant);
+            let mut record_ahead = recorder(&mut self.journal, &self.record_gap, grant);
             let result = propagate_grant_object_local(
                 &grant.file,
                 self.container_sid,
@@ -1518,7 +1528,8 @@ impl AppContainerSandbox {
                                 grant.identity,
                                 &target.path,
                             )?;
-                            let mut record_ahead = recorder(&mut self.journal, grant);
+                            let mut record_ahead =
+                                recorder(&mut self.journal, &self.record_gap, grant);
                             let result = propagate_grant_object_local(
                                 &grant.file,
                                 self.container_sid,

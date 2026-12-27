@@ -2153,6 +2153,73 @@ fn winiso_product_grant_barrier_timeout_aborts_before_launch() {
     );
 }
 
+/// A launch that crash recovery cannot name still runs, and its report says so.
+#[cfg(windows)]
+#[test]
+fn winiso_product_reports_grants_missing_from_crash_recovery() {
+    let work = tempfile::tempdir().unwrap();
+    let granted = work.path().join("granted");
+    std::fs::create_dir(&granted).unwrap();
+    let policy = work.path().join("policy.kdl");
+    std::fs::write(
+        &policy,
+        common::sandboxed_policy(
+            &format!(
+                "        allow \"{}\" mode=\"read\"\n",
+                granted.to_string_lossy().replace('\\', "/")
+            ),
+            "",
+        ),
+    )
+    .unwrap();
+    let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+    let limitations = |store: PathBuf| {
+        let report = work.path().join("report.json");
+        remove_stale(&report);
+        let process = Command::new(env!("CARGO_BIN_EXE_mcp-writ"))
+            .args(["run", "--windows-mechanism", "appcontainer", "--policy"])
+            .arg(&policy)
+            .arg("--report")
+            .arg(&report)
+            .arg("--audit-log")
+            .arg(work.path().join("audit.jsonl"))
+            .arg("--")
+            .arg(system.join("cmd.exe"))
+            .args(["/d", "/c", "exit 0"])
+            .env("MCP_WRIT_ACL_RECOVERY_DIR", store)
+            .env_remove("MCP_WRIT_SKIP_SANDBOX")
+            .env("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut proc = ProductRunGuard::new(process);
+        let stderr = drain_pipe(proc.stderr.take().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = proc.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "the launch did not end");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        proc.disarm();
+        let stderr = stderr.recv_timeout(Duration::from_secs(5)).unwrap();
+        let stderr = String::from_utf8_lossy(&stderr);
+        assert!(status.success(), "{status}: {stderr}");
+        let text = std::fs::read_to_string(&report).unwrap();
+        let json = nojson::RawJson::parse(&text).unwrap();
+        let plan = req_member(json.value(), "plan");
+        req_member(plan, "limitations").to_string()
+    };
+    let recorded = limitations(work.path().join("store"));
+    assert!(!recorded.contains("Crash recovery has no"), "{recorded}");
+    // The store itself is created on demand; its parent is not.
+    let unrecorded = limitations(work.path().join("missing").join("store"));
+    assert!(unrecorded.contains("Crash recovery has no"), "{unrecorded}");
+}
+
 /// RF09: the natural-exit path reaps a descendant that outlives the direct
 /// workload. This is the orphan shape `spawn_child` cannot create (its child
 /// is always reaped by the probe itself) and external-kill cannot create (the

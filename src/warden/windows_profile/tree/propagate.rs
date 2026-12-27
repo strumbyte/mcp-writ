@@ -381,7 +381,8 @@ fn write_inheritable_copy(
             is_dir,
         )?);
     }
-    let mut acl = acl.expect("every propagated grant writes at least one ACE");
+    let mut acl =
+        acl.ok_or_else(|| format!("propagated grant for {} has no rights", path.display()))?;
     if deadline_exceeded() {
         return Err("propagation lock-time budget exhausted".to_string());
     }

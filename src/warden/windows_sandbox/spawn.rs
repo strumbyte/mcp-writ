@@ -7,6 +7,7 @@ use crate::error::{SandboxStage, WardenError};
 use crate::policy::Policy;
 
 use super::super::SpawnOptions;
+use super::super::windows_profile::RecordGap;
 use super::grants::{
     grant_intents_for_spawn_with_selected, grant_intents_with_resolution_failure,
     resolve_windows_command_image,
@@ -206,6 +207,22 @@ pub fn spawn_sandboxed(
     opts: &SpawnOptions,
     grants_out: &mut Vec<ProcessGrant>,
 ) -> Result<WindowsChild, WinSpawnError> {
+    let mut gap = RecordGap::default();
+    spawn_sandboxed_noting_gap(policy, program, command, args, opts, grants_out, &mut gap)
+}
+
+/// [`spawn_sandboxed`] that also hands out why crash recovery could not
+/// record this launch's grants. It is filled on failed launches too: their
+/// grants stay in place until the cleanup owner has revoked them.
+pub(in crate::warden) fn spawn_sandboxed_noting_gap(
+    policy: &Policy,
+    program: Option<&Path>,
+    command: &str,
+    args: &[String],
+    opts: &SpawnOptions,
+    grants_out: &mut Vec<ProcessGrant>,
+    record_gap: &mut RecordGap,
+) -> Result<WindowsChild, WinSpawnError> {
     // A policy shape the grant/capability model cannot deliver must
     // refuse the launch before creating the profile.
     if let Some(reason) = appcontainer_policy_refusal(policy) {
@@ -249,6 +266,7 @@ pub fn spawn_sandboxed(
         err
     })?;
     sandbox.launch_pins = pins;
+    *record_gap = RecordGap::clone(&sandbox.record_gap);
     // Check the approved deny targets even if a mutable alias changes
     // while ACLs are being applied. Keep the original spellings too.
     let mut denies = policy.fs.denied_paths.clone();

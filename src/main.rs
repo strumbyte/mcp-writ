@@ -26,6 +26,8 @@ fn run_image_preserves_workload_and_launch_failure_status_after_drain() {
 fn main() {
     #[cfg(windows)]
     mcp_writ::warden::recover_host_appcontainers();
+    #[cfg(unix)]
+    mcp_writ::warden::restore_child_exit_reporting();
     // Internal PR-09 helpers — `namespaced-init` (the process that
     // becomes the workload) and `namespaced-probe` (capability probe).
     // Dispatched BEFORE the tokio runtime starts: the runtime's worker

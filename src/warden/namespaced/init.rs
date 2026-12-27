@@ -908,7 +908,8 @@ pub(crate) fn init_main() -> i32 {
                 break;
             }
             if r < 0 && errno() != libc::EINTR {
-                break;
+                // The exit status is unknown; never report success.
+                return 97;
             }
         }
         if libc::WIFSIGNALED(status) {
@@ -1191,8 +1192,12 @@ fn supervise_workload(workload: libc::pid_t, init_parent: libc::pid_t) -> i32 {
         // is this process's unreaped child.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let r = unsafe { libc::waitpid(workload, &mut status, libc::WNOHANG) };
-        if r == workload || (r < 0 && errno() != libc::EINTR) {
+        if r == workload {
             break;
+        }
+        if r < 0 && errno() != libc::EINTR {
+            // The exit status is unknown; never report success.
+            return 97;
         }
         // A forwarded signal needs nothing here: the workload got it too.
         // SAFETY: `waited` is an initialized set; a null info is allowed.
