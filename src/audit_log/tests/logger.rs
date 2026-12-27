@@ -6,6 +6,7 @@ use std::path::Path;
 
 use super::super::writer::AuditSink;
 use super::super::*;
+use super::fairness::ManualClock;
 use super::{make_test_dir, make_test_event};
 use uuid::Uuid;
 
@@ -52,6 +53,28 @@ fn file_sink_logger(path: &Path, event_capacity: usize, fail_closed: bool) -> Au
         writer_failed,
         session_id,
     )
+}
+
+/// A production file logger whose clock never moves: the periodic
+/// flush cannot run, so anything the file holds before shutdown was
+/// put there by the records' own sync path.
+fn frozen_clock_logger(path: &Path, sync_mode: AuditSyncMode) -> AuditLogger {
+    AuditLogger::to_file_with_clock(path, true, sync_mode, ManualClock::new())
+        .expect("should create logger")
+}
+
+/// Wait until the writer has finished every accepted record. A record
+/// holds its slot permit until its processing ends — any flush and
+/// fsync included — so a full set of permits is the completion signal,
+/// however slow the disk is.
+async fn records_processed(logger: &AuditLogger) {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while logger.inner.event_slots.available_permits() < EVENT_QUEUE_CAPACITY {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the writer must finish the accepted records");
 }
 
 /// A `FileSink` wrapper whose first `write_record` parks until
@@ -372,7 +395,7 @@ async fn test_logger_critical_event_triggers_flush() {
     };
     let path = dir.join("critical.jsonl");
 
-    let logger = AuditLogger::to_file(&path).expect("should create logger");
+    let logger = frozen_clock_logger(&path, AuditSyncMode::Buffered);
 
     let cid = Uuid::now_v7();
     let event = AuditEvent::new(
@@ -384,8 +407,7 @@ async fn test_logger_critical_event_triggers_flush() {
     );
     logger.log(event);
 
-    // Critical events trigger immediate flush; give the writer task a moment
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    records_processed(&logger).await;
 
     let content = std::fs::read_to_string(&path).expect("should read file");
     assert!(
@@ -399,8 +421,7 @@ async fn test_logger_critical_event_triggers_flush() {
 
 /// A High-severity record skips the buffered tail the same way a
 /// Critical one does — it is flushed (and fsync'd) as soon as the
-/// writer dequeues it, so a reader sees it well inside the 1s
-/// periodic-flush window.
+/// writer dequeues it, without waiting for the periodic flush.
 #[tokio::test]
 async fn test_logger_high_severity_persists_immediately() {
     let Some(dir) = make_test_dir("audit_high") else {
@@ -409,7 +430,7 @@ async fn test_logger_high_severity_persists_immediately() {
     };
     let path = dir.join("high.jsonl");
 
-    let logger = AuditLogger::to_file(&path).expect("should create logger");
+    let logger = frozen_clock_logger(&path, AuditSyncMode::Buffered);
     let cid = Uuid::now_v7();
     let event = AuditEvent::new(
         cid,
@@ -420,9 +441,7 @@ async fn test_logger_high_severity_persists_immediately() {
     );
     logger.log(event);
 
-    // High+ records take the immediate sync path; give the writer a
-    // moment well under the 1s periodic flush.
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    records_processed(&logger).await;
 
     let content = std::fs::read_to_string(&path).expect("should read file");
     assert!(
@@ -435,8 +454,8 @@ async fn test_logger_high_severity_persists_immediately() {
 }
 
 /// A sub-High record rides the buffered tail: still in the BufWriter
-/// inside the 1s window, it reaches the file on the periodic flush or
-/// the shutdown flush — never eagerly.
+/// once processed, it reaches the file on the periodic flush or the
+/// shutdown flush — never eagerly.
 #[tokio::test]
 async fn test_logger_medium_stays_buffered() {
     let Some(dir) = make_test_dir("audit_medium") else {
@@ -445,7 +464,7 @@ async fn test_logger_medium_stays_buffered() {
     };
     let path = dir.join("medium.jsonl");
 
-    let logger = AuditLogger::to_file(&path).expect("should create logger");
+    let logger = frozen_clock_logger(&path, AuditSyncMode::Buffered);
     let cid = Uuid::now_v7();
     let event = AuditEvent::new(
         cid,
@@ -456,11 +475,11 @@ async fn test_logger_medium_stays_buffered() {
     );
     logger.log(event);
 
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    records_processed(&logger).await;
     let early = std::fs::read_to_string(&path).expect("should read file");
     assert!(
         early.is_empty(),
-        "medium event must stay buffered inside the flush window, got: {early}"
+        "medium event must stay buffered until a flush, got: {early}"
     );
 
     let _ = logger.shutdown().await;
@@ -479,16 +498,12 @@ async fn test_logger_every_event_syncs_info_records() {
     };
     let path = dir.join("sync.jsonl");
 
-    let logger = AuditLogger::to_file_with_options(&path, true, AuditSyncMode::EveryEvent)
-        .expect("should create logger");
+    let logger = frozen_clock_logger(&path, AuditSyncMode::EveryEvent);
     for _ in 0..3 {
         logger.log(make_test_event());
     }
 
-    // Each record is flushed+fsync'd on dequeue; ~300ms is far under
-    // the 1s tick, so presence here proves the per-record path.
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-
+    records_processed(&logger).await;
     let content = std::fs::read_to_string(&path).expect("should read file");
     let lines: Vec<&str> = content.lines().collect();
     assert_eq!(
