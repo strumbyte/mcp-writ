@@ -337,6 +337,13 @@ pub(super) fn scan_open_dir(
             tree.secrets.push(path);
             continue;
         }
+        // The listing already names most types. Asking again for each file
+        // took a third of the planning time under a large Homebrew prefix.
+        // Everything else, unknown types included, is still looked up.
+        if entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            tree.files.push(path);
+            continue;
+        }
         let meta = match entry.metadata() {
             Ok(meta) => meta,
             Err(_) => {

@@ -2,7 +2,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use super::super::collapse::{
-    CarvePlan, DirectoryTree, collapsed_replacement_cost, filter_unscanned_plan, select_collapses,
+    CarvePlan, DirectoryTree, apply_collapses, collapsed_replacement_cost, filter_unscanned_plan,
+    select_collapses,
 };
 use super::super::plan::merge_scanned_directory_identities;
 use super::super::scan::CarvedTree;
@@ -376,4 +377,32 @@ fn linux_budget_mirrors_final_suppressed_listings() {
     .unwrap();
     assert!(!scopes.directories.contains(&root));
     assert!(scopes.directories.contains(&clean));
+}
+
+#[test]
+fn applied_collapses_cover_their_own_trees_only() {
+    let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+    let mut plan = CarvePlan {
+        files: paths(&["r/a/b/f", "r/a/z", "r/a-b/f", "r/a.f", "r/c/f", "r/e"])
+            .into_iter()
+            .collect(),
+        directories: paths(&["r", "r/a", "r/a/b", "r/a/c", "r/a-b", "r/c"])
+            .into_iter()
+            .collect(),
+        collapsed: Vec::new(),
+        #[cfg(windows)]
+        collapsed_exact: std::collections::HashMap::new(),
+    };
+    // `r/a/z` sorts after the nested `r/a/b`, yet belongs to `r/a`.
+    apply_collapses(&mut plan, &paths(&["r/a", "r/a/b", "r/c"]));
+    assert!(
+        plan.files
+            .into_iter()
+            .eq(paths(&["r/a-b/f", "r/a.f", "r/e"]))
+    );
+    assert!(
+        plan.directories
+            .into_iter()
+            .eq(paths(&["r", "r/a", "r/a/b", "r/a-b", "r/c"]))
+    );
 }

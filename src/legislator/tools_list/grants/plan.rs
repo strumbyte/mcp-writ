@@ -102,18 +102,18 @@ pub(super) fn carve_roots_with_exec_map(
 /// than naming the count, because the pre-collapse failure mode was a
 /// `sandbox-exec` that hangs forever with no diagnostic at all.
 #[cfg(target_os = "macos")]
-pub(super) fn grant_budget_detail(grant_limit: usize) -> String {
+pub(super) fn grant_budget_detail(needed: usize, grant_limit: usize) -> String {
     format!(
-        "discovery requires more than {grant_limit} filesystem grants even after \
-         collapsing every secret-free directory tree — the exact-grant plan cannot \
-         be safely collapsed further"
+        "discovery requires {needed} filesystem grants, more than the limit of \
+         {grant_limit}, even after collapsing every directory tree that can be \
+         granted as a whole"
     )
 }
 
 /// See the macOS sibling.
 #[cfg(not(target_os = "macos"))]
-pub(super) fn grant_budget_detail(grant_limit: usize) -> String {
-    format!("discovery requires more than {grant_limit} filesystem grants")
+pub(super) fn grant_budget_detail(needed: usize, grant_limit: usize) -> String {
+    format!("discovery requires {needed} filesystem grants, more than the limit of {grant_limit}")
 }
 
 /// Every directory whose listing finalization will suppress, precomputed
@@ -511,7 +511,7 @@ pub(super) fn carve_roots_with_limit_and_exec_map(
                 let parent = parents
                     .first()
                     .map_or_else(|| Path::new(""), |p| p.as_path());
-                return Err(error(parent, grant_budget_detail(grant_limit)));
+                return Err(error(parent, grant_budget_detail(total, grant_limit)));
             }
         }
         // macOS has a second, physical budget: the count of entries can
@@ -675,7 +675,7 @@ pub(super) fn carve_roots_with_limit_and_exec_map(
             let parent = parents
                 .first()
                 .map_or_else(|| Path::new(""), |p| p.as_path());
-            return Err(error(parent, grant_budget_detail(grant_limit)));
+            return Err(error(parent, grant_budget_detail(cost, grant_limit)));
         }
         for grant in &merged_files {
             let s = exact_policy_path(grant).map_err(|detail| error(grant, detail))?;
@@ -722,7 +722,7 @@ pub(super) fn carve_roots_with_limit_and_exec_map(
             let parent = parents
                 .first()
                 .map_or_else(|| Path::new(""), |p| p.as_path());
-            return Err(error(parent, grant_budget_detail(grant_limit)));
+            return Err(error(parent, grant_budget_detail(final_total, grant_limit)));
         }
     }
     deny_covered_secrets(&mut next, &secrets, deadline).map_err(|detail| {

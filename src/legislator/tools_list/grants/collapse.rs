@@ -274,11 +274,23 @@ pub(super) fn apply_collapses(plan: &mut CarvePlan, collapses: &[PathBuf]) {
         }
         plan.collapsed_exact = exact;
     }
-    plan.files
-        .retain(|f| !f.ancestors().any(|a| collapsed_set.contains(a)));
-    plan.directories.retain(|d| {
-        collapsed_set.contains(d) || !d.ancestors().skip(1).any(|a| collapsed_set.contains(a))
-    });
+    // Paths sort by component, so a tree directly follows its root: the last
+    // outermost collapse at or before a path is the only one that can hold it.
+    let mut sorted: Vec<&PathBuf> = plan.collapsed.iter().collect();
+    sorted.sort();
+    let mut outermost: Vec<&PathBuf> = Vec::new();
+    for collapse in sorted {
+        if !outermost.last().is_some_and(|o| collapse.starts_with(o)) {
+            outermost.push(collapse);
+        }
+    }
+    let covered = |path: &PathBuf| {
+        let after = outermost.partition_point(|collapse| *collapse <= path);
+        after > 0 && path.starts_with(outermost[after - 1])
+    };
+    plan.files.retain(|f| !covered(f));
+    plan.directories
+        .retain(|d| collapsed_set.contains(d) || !covered(d));
 }
 
 /// Select secret-free subtrees for hierarchical collapse, largest exact-

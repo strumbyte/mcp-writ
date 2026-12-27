@@ -520,7 +520,7 @@ mcp-writ generate-policy [OPTIONS] -- <mcp-server-command> [args...]
 | `--live-discovery` | | off | MCP サーバーを Warden サンドボックス内で実行してツールを検出する（制限環境・deny-all egress・private TMPDIR。デフォルトではない） |
 | `--unsafe-unsandboxed-discovery` | | off | OS サンドボックス無し・周囲の環境のままライブ検出する — 明示的なダウングレード |
 | `--unsafe-discovery-best-effort-lifetime` | | off | Warden サンドボックス内でライブ検出するが、カーネルの子孫プロセス寿命境界だけを外す — 子孫が残存し得る（回収は best-effort）。macOS / writable cgroup v2 の無い Linux 向けの中間ダウングレード。`--static-only`・`--unsafe-unsandboxed-discovery` とは併用不可 |
-| `--discovery-helper <command>` | | *（なし）* | 繰り返し指定可。`git` のように、サーバー自身が起動するコマンド。macOS のライブ検出で、そのコマンドのパッケージと、リンクしているライブラリの読み取りと実行を許可する（[プラットフォーム注記（macOS）](#プラットフォーム注記macos)を参照）。指定できるのは `PATH` 上のコマンド名だけで、パスは指定できない。`--live-discovery` を含意し、`--static-only`・`--unsafe-unsandboxed-discovery` とは併用不可 |
+| `--discovery-helper <command>` | | *（なし）* | 繰り返し指定可。`git` のように、サーバー自身が起動するコマンド。macOS のライブ検出で、そのコマンドのパッケージ（説明書を除く）と、リンクしているライブラリの読み取りと実行を許可する（[プラットフォーム注記（macOS）](#プラットフォーム注記macos)を参照）。指定できるのは `PATH` 上のコマンド名だけで、パスは指定できない。`--live-discovery` を含意し、`--static-only`・`--unsafe-unsandboxed-discovery` とは併用不可 |
 | `--static-only` | | **on** | サーバーを実行せず、バイナリ検査のみ |
 | `--project <dir>` | | *（なし）* | 権限ヒントのためにプロジェクトディレクトリを解析する（明示ディレクトリまたはスクリプトの親のみ。CWD フォールバックなし） |
 | `--self-test` | | off | 草案のあと、サーバーを **Warden 経由**で起動し（制限付き環境と専用 TMPDIR、8 秒）、Auditor / Warden の証拠を集める。Auditor プローブは `checker::check_request`（実プロキシではない）。Warden `pass` は Linux の SIGSYS のみ。起動失敗は `inconclusive` であり `skipped` ではない。`probe-policy:` で診断用 overlay と元ドラフトを区別する。ドラフト補助のみ — ポリシーは自動適用しない。`--unsafe-unsandboxed-discovery` は使わない |
@@ -1269,7 +1269,7 @@ macOS の Warden は Landlock/seccomp ではなく、動的に生成した Seatb
 mcp-writ generate-policy --live-discovery --discovery-helper git -- python -m mcp_server_git
 ```
 
-指定すると、そのコマンドのパッケージ（`Cellar/git/<version>`）と、リンクしているライブラリのパッケージに限り、読み取りと実行を許可する。Homebrew と Nix 以外で入れたコマンドでは、本体があるフォルダーを許可する。`git` は Homebrew の `etc/gitconfig` を読めないと起動しないため、このファイルの読み取りも許可する。この指定で Homebrew のほかの部分が許可されることはない。予約された秘密ファイル名の除外、書き込みの制限、通信の遮断も変わらない。
+指定すると、そのコマンドのパッケージ（`Cellar/git/<version>`。説明書と翻訳を除く）と、リンクしているライブラリがあるフォルダーに限り、読み取りと実行を許可する。Homebrew と Nix 以外で入れたコマンドでは、本体があるフォルダーを許可する。`git` は Homebrew の `etc/gitconfig` を読めないと起動しないため、このファイルの読み取りも許可する。この指定で Homebrew のほかの部分が許可されることはない。予約された秘密ファイル名の除外、書き込みの制限、通信の遮断も変わらない。
 
 指定したコマンドがさらに別のコマンドを起動する場合は、それも指定する。`/usr/bin/git` など Apple の開発ツールの入口は、Xcode や Command Line Tools の中にある本体を起動するため、指定するとエラーになる。Homebrew 版を使うこと。`check -- <command>` でも同じ指定が必要である。この指定が効くのは検出だけで、`run` ではポリシーに、そのコマンド用の `allow` を別に書く。Linux と Windows では何も変わらない。
 
