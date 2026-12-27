@@ -2582,7 +2582,7 @@ Warden on macOS uses `sandbox-exec` with a dynamically generated Seatbelt (SBPL)
 
 - The launched program, after links such as a virtual environment's `bin/python` are resolved, is inside `/Library/Frameworks/Python.framework/Versions/X.Y`. Only that version is covered, including packages installed into it.
 - `/usr/bin/codesign` confirms that the program, the framework's `Python` library and `Python.app` carry a valid Developer ID signature of the Python Software Foundation.
-- Root or the user owns the directories, and no group other than `admin`, no other user and no ACL entry can write to them.
+- Root or the user owns the directories, and no group other than `admin` and `wheel` (root's own group), no other user and no ACL entry can write to them.
 
 Access stays read-only, and a subtree that contains a reserved secret name such as `.env` is never granted whole. Discovery compares the granted directories and the three signed items with their state before the launch. If anything changed, it discards the answer and tries once more; a second change is an error that names the file. This detects a change but does not prevent one: another administrator of the same Mac can add a file that the server reads before it is noticed, and the sandbox then still denies the network and writes outside the private `TMPDIR`. The signature covers the interpreter only, not the standard library's `.py` files or installed packages. `run` and other Python installations (Homebrew, Xcode, pyenv) are not affected by this exception.
 

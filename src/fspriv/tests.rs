@@ -2638,3 +2638,13 @@ fn fd_fuse_check_passes_an_ordinary_kernel_filesystem() {
         "a normal temporary-directory filesystem must not be classified as FUSE"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn only_roots_group_and_the_administrators_are_administrative() {
+    use super::pinned::group_is_administrative;
+    assert!(group_is_administrative(0, 80));
+    assert!(group_is_administrative(80, 80));
+    // macOS `staff`, every ordinary user's primary group.
+    assert!(!group_is_administrative(20, 80));
+}

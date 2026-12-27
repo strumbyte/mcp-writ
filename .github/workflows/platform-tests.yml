@@ -94,6 +94,26 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "Integration tests failed ($LASTEXITCODE)" }
           }
           if ($IsWindows) { & ./scripts/with-windows-null-device.ps1 -Command $tests } else { & $tests }
+      # Live discovery of a Python server takes far longer here than on the
+      # other systems. Record which interpreter runs and where the time goes.
+      - name: Live discovery timing (macos)
+        if: runner.os == 'macOS' && !cancelled()
+        continue-on-error: true
+        run: |
+          python=$(command -v python3)
+          prefix=$(dirname "$(dirname "$python")")
+          echo "python: $python -> $(realpath "$python")"
+          echo "entries below $prefix: $(find "$prefix" 2>/dev/null | wc -l)"
+          start=$SECONDS
+          target/debug/mcp-writ generate-policy --live-discovery \
+            --unsafe-discovery-best-effort-lifetime \
+            --output "$RUNNER_TEMP/timing.kdl" -- \
+            python3 tests/fixtures/mcp_servers/mcp_2025_11_25.py &
+          pid=$!
+          sample "$pid" 60 5 -mayDie -file "$RUNNER_TEMP/sample.txt" >/dev/null || true
+          wait "$pid" || echo "generate-policy exited with $?"
+          echo "elapsed: $((SECONDS - start))s"
+          head -c 60000 "$RUNNER_TEMP/sample.txt"
       - name: Windows Sandbox relay protocol (host)
         if: runner.os == 'Windows'
         env:

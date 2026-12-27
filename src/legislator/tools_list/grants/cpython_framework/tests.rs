@@ -170,7 +170,8 @@ fn writers_other_than_the_administrators_are_refused() {
         Some(&fixture.image),
         &fixture.plan(),
     );
-    assert!(!other_group.permits(&lib));
+    // Root's own group always qualifies, and is the fixture's when run as root.
+    assert_eq!(other_group.permits(&lib), fixture.gid == 0);
 
     for dir in [
         fixture.root.clone(),
@@ -275,10 +276,10 @@ fn code_signed_by_others_is_refused() {
 }
 
 /// Runs against whatever python.org releases the host has; the real-server
-/// tests need one on macOS and fail when its signature does not match.
+/// tests need one on macOS and fail when it does not qualify.
 #[cfg(target_os = "macos")]
 #[test]
-fn installed_python_org_releases_carry_the_expected_signature() {
+fn installed_python_org_releases_qualify() {
     let Ok(versions) = fs::read_dir(Path::new(FRAMEWORK).join("Versions")) else {
         eprintln!("no python.org Python on this host");
         return;
@@ -289,6 +290,10 @@ fn installed_python_org_releases_carry_the_expected_signature() {
         let image = root.join(format!("bin/python{name}"));
         if version_root(Path::new(FRAMEWORK), &image).is_some() && image.exists() {
             verify_signatures(&programs(&root, &image)).unwrap();
+            for dir in root.ancestors().take_while(|a| a.starts_with(FRAMEWORK)) {
+                let gid = crate::fspriv::MACOS_ADMIN_GID;
+                crate::fspriv::require_writable_by_admins_at_most(dir, gid).unwrap();
+            }
         }
     }
 }

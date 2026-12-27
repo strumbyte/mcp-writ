@@ -510,9 +510,15 @@ fn check_restricted_ancestor(
 #[cfg(target_os = "macos")]
 pub(crate) const MACOS_ADMIN_GID: u32 = 80;
 
+#[cfg(any(target_os = "macos", all(test, unix)))]
+pub(super) fn group_is_administrative(gid: u32, admin_gid: u32) -> bool {
+    gid == 0 || gid == admin_gid
+}
+
 /// Refuse `dir` itself unless only root, the caller, and members of
-/// `admin_gid` can add to it. Weaker than [`require_parent_write_restricted`]:
-/// for a runtime that ships that way and was identified by other means.
+/// `admin_gid` can add to it. Group 0 is root's own group (macOS `wheel`).
+/// Weaker than [`require_parent_write_restricted`]: for a runtime that ships
+/// that way and was identified by other means.
 #[cfg(any(target_os = "macos", all(test, unix)))]
 pub(crate) fn require_writable_by_admins_at_most(dir: &Path, admin_gid: u32) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
@@ -534,7 +540,7 @@ pub(crate) fn require_writable_by_admins_at_most(dir: &Path, admin_gid: u32) -> 
     if meta.mode() & 0o002 != 0 {
         return refuse("world-writable");
     }
-    if meta.mode() & 0o020 != 0 && meta.gid() != admin_gid {
+    if meta.mode() & 0o020 != 0 && !group_is_administrative(meta.gid(), admin_gid) {
         return refuse("writable by a group other than the administrators");
     }
     #[cfg(target_os = "macos")]
