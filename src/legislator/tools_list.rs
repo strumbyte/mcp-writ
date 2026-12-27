@@ -285,6 +285,11 @@ pub struct DiscoveryOptions {
     /// and meaningless with `restrict_environment: false`, where no
     /// boundary exists at all.
     pub allow_best_effort_lifetime: bool,
+    /// Commands from `PATH` the server starts itself (`--discovery-helper`).
+    /// On macOS the sandbox additionally lets it read and run each one's own
+    /// package and libraries. Elsewhere, and without the sandbox, they change
+    /// nothing.
+    pub helpers: Vec<String>,
 }
 
 impl Default for DiscoveryOptions {
@@ -292,6 +297,7 @@ impl Default for DiscoveryOptions {
         Self {
             restrict_environment: true,
             allow_best_effort_lifetime: false,
+            helpers: Vec::new(),
         }
     }
 }
@@ -571,11 +577,15 @@ async fn spawn_server(
             return spawn_server_plain_restricted(command, inherit_stderr)
                 .map(|(c, t)| (DiscoveryChild::Plain(Box::new(c)), t));
         }
-        return spawn_server_sandboxed_reporting(command, opts.allow_best_effort_lifetime)
-            .await
-            .map(|(c, t, _report, watched)| {
-                (DiscoveryChild::Sandboxed(Box::new(c), watched), Some(t))
-            });
+        return spawn_server_sandboxed_reporting(
+            command,
+            opts.allow_best_effort_lifetime,
+            &opts.helpers,
+        )
+        .await
+        .map(|(c, t, _report, watched)| {
+            (DiscoveryChild::Sandboxed(Box::new(c), watched), Some(t))
+        });
     }
     spawn_server_plain_ambient(command, inherit_stderr)
         .map(|(c, t)| (DiscoveryChild::Plain(Box::new(c)), t))
@@ -642,7 +652,7 @@ async fn spawn_server_sandboxed(
     allow_best_effort_lifetime: bool,
 ) -> Result<(crate::warden::RunningChild, PathBuf), ToolsListError> {
     let (child, tmp, _report, _watched) =
-        spawn_server_sandboxed_reporting(command, allow_best_effort_lifetime).await?;
+        spawn_server_sandboxed_reporting(command, allow_best_effort_lifetime, &[]).await?;
     Ok((child, tmp))
 }
 
@@ -659,13 +669,14 @@ async fn spawn_server_sandboxed_with_report(
     ToolsListError,
 > {
     let (child, tmp, report, _watched) =
-        spawn_server_sandboxed_reporting(command, allow_best_effort_lifetime).await?;
+        spawn_server_sandboxed_reporting(command, allow_best_effort_lifetime, &[]).await?;
     Ok((child, tmp, report))
 }
 
 async fn spawn_server_sandboxed_reporting(
     command: &[String],
     allow_best_effort_lifetime: bool,
+    helpers: &[String],
 ) -> Result<
     (
         crate::warden::RunningChild,
@@ -711,6 +722,7 @@ async fn spawn_server_sandboxed_reporting(
         let tmp = tmp.clone();
         let resolved = resolved.clone();
         let selected = selected.clone();
+        let helpers = helpers.to_vec();
         move || {
             discovery_policy(
                 &command,
@@ -718,6 +730,7 @@ async fn spawn_server_sandboxed_reporting(
                 allow_best_effort_lifetime,
                 Some(&resolved),
                 Some(&selected),
+                &helpers,
             )
         }
     })

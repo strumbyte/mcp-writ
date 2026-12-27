@@ -8,6 +8,8 @@ use crate::warden::DiscoveryGrants;
 mod collapse;
 #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
 mod cpython_framework;
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+mod helpers;
 mod plan;
 mod roots;
 #[cfg(target_os = "macos")]
@@ -72,6 +74,7 @@ pub(super) fn discovery_policy(
     allow_best_effort_lifetime: bool,
     resolved_image: Option<&Path>,
     selected_image: Option<&Path>,
+    _helpers: &[String],
 ) -> Result<(crate::policy::Policy, DiscoveryGrants, Vec<PathBuf>), ToolsListError> {
     // `prepare_warden_probe_policy` resolves argv[0] internally. Use it
     // only for the command-independent skeleton: discovery's command
@@ -85,13 +88,34 @@ pub(super) fn discovery_policy(
         tmpdir,
         &[],
     );
-    let discovery_roots = command_discovery_root_sets(command, resolved_image, selected_image);
+    #[cfg(target_os = "macos")]
+    let helpers = named_helper_grants(_helpers)?;
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut discovery_roots = command_discovery_root_sets(command, resolved_image, selected_image);
+    #[cfg(target_os = "macos")]
+    {
+        for root in &helpers.roots {
+            // The probe's fixed directories already make these readable, and
+            // carving one would scan it for nothing.
+            if !roots::covered_by_probe_base(root) && !discovery_roots.parents.contains(root) {
+                discovery_roots.parents.push(root.clone());
+            }
+        }
+        for file in &helpers.files {
+            // Granted even when missing: git must be able to see that it is.
+            policy.fs.read_only.push(file.display().to_string());
+        }
+    }
     let parents = &discovery_roots.parents;
     for dir in parents {
         push_discovery_dir_grant(&mut policy.fs.read_only, &format!("{}/**", dir.display()));
     }
     #[cfg(target_os = "macos")]
-    let exec_map_dirs = discovery_exec_map_dirs(resolved_image, selected_image, command);
+    let exec_map_dirs = {
+        let mut dirs = discovery_exec_map_dirs(resolved_image, selected_image, command);
+        dirs.extend(helpers.roots);
+        dirs
+    };
     #[cfg(not(target_os = "macos"))]
     let exec_map_dirs: Vec<PathBuf> = Vec::new();
     #[cfg(not(any(windows, target_os = "linux")))]
@@ -111,7 +135,7 @@ pub(super) fn discovery_policy(
     // a plan the launch lines then push over the compile ceiling.
     #[cfg(target_os = "macos")]
     let launch_links = {
-        let mut links = std::collections::BTreeSet::new();
+        let mut links = helpers.links;
         if let (Some(selected), Some(resolved)) = (selected_image, resolved_image)
             && selected != resolved
         {
@@ -186,6 +210,28 @@ pub(super) fn discovery_policy(
     // surface the spawn installs in `SpawnOptions`, so byte planning and
     // profile rendering cannot diverge through a second dependency walk.
     Ok((policy, scopes, exec_map_dirs))
+}
+
+/// Find each named helper the way the server will, on the same `PATH`.
+#[cfg(target_os = "macos")]
+fn named_helper_grants(names: &[String]) -> Result<helpers::HelperGrants, ToolsListError> {
+    use crate::warden::macos_sandbox::{is_apple_developer_shim, linked_libraries};
+    let fail = |detail: String| ToolsListError::ProcessSpawn(std::io::Error::other(detail));
+    let mut found = Vec::new();
+    for name in names {
+        let resolution = crate::workload::resolve_command_path_with_selection(name)
+            .map_err(|e| fail(format!("discovery helper '{name}': {e}")))?;
+        if is_apple_developer_shim(&resolution.executable) {
+            return Err(fail(format!(
+                "discovery helper '{name}': '{}' only starts the copy inside Xcode or the \
+                 Command Line Tools, which discovery cannot grant; put another build of \
+                 '{name}', such as Homebrew's, first on PATH",
+                resolution.executable.display()
+            )));
+        }
+        found.push((name.clone(), resolution.selected));
+    }
+    helpers::helper_grants(&found, linked_libraries).map_err(fail)
 }
 
 /// Directory entries the secret scan may touch across all command-tree

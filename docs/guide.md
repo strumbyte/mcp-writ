@@ -816,6 +816,7 @@ mcp-writ generate-policy [OPTIONS] -- <mcp-server-command> [args...]
 | `--live-discovery` | | off | Execute the MCP server inside the Warden sandbox (restricted environment, deny-all egress, private TMPDIR) to discover tools (not the default) |
 | `--unsafe-unsandboxed-discovery` | | off | Live discovery without the OS sandbox, in the ambient environment — the explicit downgrade |
 | `--unsafe-discovery-best-effort-lifetime` | | off | Live discovery inside the Warden sandbox but without the kernel descendant-lifetime boundary — descendants can outlive the run and are reaped only best-effort. For macOS / Linux without writable cgroup v2. Conflicts with `--static-only` and `--unsafe-unsandboxed-discovery` |
+| `--discovery-helper <command>` | | *(none)* | Repeatable. A command the server starts itself, such as `git`. On macOS, live discovery then lets the server read and run that command's own package and the libraries it links — see [macOS notes](#platform-notes-macos). Accepts a command name on `PATH`, not a path. Implies `--live-discovery`; conflicts with `--static-only` and `--unsafe-unsandboxed-discovery` |
 | `--static-only` | | **on** | Do not execute the server; inspect the binary only |
 | `--project <dir>` | | *(none)* | Analyze a project directory for permission hints (explicit dir or script parent only; no CWD fallback) |
 | `--self-test` | | off | After drafting, spawn the server **via Warden** (restricted env + private TMPDIR, 8s) and collect Auditor / Warden evidence. Auditor probes are `checker::check_request` (not a live proxy). Warden `pass` is Linux SIGSYS only. Spawn failure is `inconclusive`, not `skipped`. Reports a `probe-policy:` overlay distinct from the original draft. Draft aid only — does not auto-apply. Never uses `--unsafe-unsandboxed-discovery` |
@@ -2206,7 +2207,8 @@ mcp-writ check --policy policy.kdl
 # unreviewed server still belongs inside a throwaway VM or container;
 # `--unsafe-discovery-best-effort-lifetime` is the narrower opt-out
 # that keeps the sandbox but waives only the descendant-lifetime
-# boundary — needed on macOS / Linux without writable cgroup v2)
+# boundary — needed on macOS / Linux without writable cgroup v2;
+# repeat any `--discovery-helper` the draft was generated with)
 # for a fresh tools/list, and the argv also
 # re-checks that binary-hash/entrypoint-hash targets still bind the launch
 mcp-writ check --policy policy.kdl -- python server.py
@@ -2585,6 +2587,16 @@ Warden on macOS uses `sandbox-exec` with a dynamically generated Seatbelt (SBPL)
 - Root or the user owns the directories, and no group other than `admin` and `wheel` (root's own group), no other user and no ACL entry can write to them.
 
 Access stays read-only, and a subtree that contains a reserved secret name such as `.env` is never granted whole. Discovery compares the granted directories and the three signed items with their state before the launch. If anything changed, it discards the answer and tries once more; a second change is an error that names the file. This detects a change but does not prevent one: another administrator of the same Mac can add a file that the server reads before it is noticed, and the sandbox then still denies the network and writes outside the private `TMPDIR`. The signature covers the interpreter only, not the standard library's `.py` files or installed packages. `run` and other Python installations (Homebrew, Xcode, pyenv) are not affected by this exception.
+
+**Live discovery of servers that start other commands.** Homebrew's `/opt/homebrew/bin` contains links to programs stored in `/opt/homebrew/Cellar`. Discovery grants the directories on `PATH`, not that store, so a server that runs a Homebrew `git` while starting fails. Name such a command:
+
+```sh
+mcp-writ generate-policy --live-discovery --discovery-helper git -- python -m mcp_server_git
+```
+
+The server may then read and run files in the command's own package (`Cellar/git/<version>`) and in the packages of the libraries it links. A command outside Homebrew and Nix adds the directory it is in. `git` also gets read access to Homebrew's `etc/gitconfig`, because it does not start without it. The option opens nothing else in Homebrew, and the rules for reserved secret names, write access, and the network do not change.
+
+Programs that the named command starts in turn must be named as well. `/usr/bin/git` and Apple's other developer tool stubs are refused, because they start a copy inside Xcode or the Command Line Tools; use Homebrew's build. `check -- <command>` needs the same option. The option affects discovery only: `run` needs its own `allow` rules for the command. On Linux and Windows it changes nothing.
 
 **Launch reporting.** The per-launch enforcement report records only what is observable on macOS: SBPL profile generation and private `TMPDIR` creation (build phase, `verified`), the `sandbox-exec` spawn result, and a bounded initial-exit check (~150 ms) on the spawned process — a profile `sandbox-exec` rejects, or a workload that cannot exec, exits within milliseconds, but a workload that simply finishes quickly exits the same way, so an exit inside the window is recorded on `os.sandbox` as the child's termination state while the control stays `unknown` (the exit alone is not evidence the sandbox failed to apply). The per-domain controls (`os.fs`, `os.net.outbound`, `os.net.inbound`, `os.process`) stay `unknown` after a successful spawn: `sandbox-exec` exposes no query for kernel acceptance of individual rules, and a process that survives the window is not proof of it. A missing `sandbox-exec` binary fails the spawn itself (`os.sandbox` → `failed`).
 

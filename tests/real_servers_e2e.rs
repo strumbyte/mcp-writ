@@ -646,8 +646,10 @@ fn stage1_live_discovery(spec: &ServerSpec, argv: &[String], work: &Path) {
                 "generate-policy",
                 "--live-discovery",
                 "--unsafe-discovery-best-effort-lifetime",
-                "--output",
             ])
+            // This server runs `git` before it answers anything.
+            .args((spec.name == "git").then_some("--discovery-helper=git"))
+            .arg("--output")
             .arg(&out)
             .arg("--")
             .args(argv)

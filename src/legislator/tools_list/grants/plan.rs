@@ -413,8 +413,17 @@ pub(super) fn carve_roots_with_limit_and_exec_map(
         #[cfg(target_os = "macos")]
         let shared_runtime = SharedRuntime::for_launch(scan_launch_image, &plan);
         #[cfg(target_os = "macos")]
-        let replaceable =
-            |dir: &Path| collapse_has_replaceable_ancestry(dir) && !shared_runtime.permits(dir);
+        let answers = std::cell::RefCell::new(std::collections::HashMap::new());
+        // Every round below asks again; the spawn repeats the check itself.
+        #[cfg(target_os = "macos")]
+        let replaceable = |dir: &Path| {
+            if let Some(answer) = answers.borrow().get(dir) {
+                return *answer;
+            }
+            let answer = collapse_has_replaceable_ancestry(dir) && !shared_runtime.permits(dir);
+            answers.borrow_mut().insert(dir.to_path_buf(), answer);
+            answer
+        };
         #[cfg(not(target_os = "macos"))]
         let replaceable = |_: &Path| false;
 

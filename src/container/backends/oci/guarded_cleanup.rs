@@ -109,8 +109,10 @@ impl GuardedOwner {
             channel: None,
             request_released: false,
         };
+        // PowerShell itself needs more than ten seconds to start on a busy
+        // host; one that fails to start ends the wait at once.
         tokio::select! {
-            result = tokio::time::timeout(Duration::from_secs(10), channel.connect()) => {
+            result = tokio::time::timeout(Duration::from_secs(30), channel.connect()) => {
                 result.map_err(|_| io::ErrorKind::TimedOut)??;
             }
             result = owner.child.wait() => {

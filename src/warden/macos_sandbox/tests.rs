@@ -1842,3 +1842,18 @@ fn discovery_lists_only_scanned_directories_and_transports_large_profiles_by_fil
     drop(temp);
     assert!(!Path::new(&file).exists());
 }
+
+#[test]
+fn only_the_developer_tool_stubs_count_as_shims() {
+    assert!(is_apple_developer_shim(Path::new("/usr/bin/git")));
+    assert!(!is_apple_developer_shim(Path::new("/usr/bin/env")));
+    assert!(!is_apple_developer_shim(Path::new("/bin/sh")));
+}
+
+#[test]
+fn a_program_that_links_only_system_libraries_needs_none_granted() {
+    assert_eq!(
+        linked_libraries(Path::new("/bin/ls")),
+        Vec::<PathBuf>::new()
+    );
+}

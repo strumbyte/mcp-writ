@@ -227,7 +227,11 @@ async fn evaluate(args: CheckArgs) -> CheckReport {
     check_tools_list_pins(
         &bound,
         &args.command,
-        args.unsafe_discovery_best_effort_lifetime,
+        DiscoveryOptions {
+            restrict_environment: true,
+            allow_best_effort_lifetime: args.unsafe_discovery_best_effort_lifetime,
+            helpers: args.discovery_helpers.clone(),
+        },
         &mut report.pins,
     )
     .await;
@@ -643,14 +647,14 @@ async fn image_pin_result(
 /// fresh `tools/list` (the same restricted-environment spawn
 /// `generate-policy` live discovery uses). No command ⇒ `unverified`:
 /// a pin the check could not run is drift, not a pass.
-/// `allow_best_effort_lifetime` forwards the explicit
+/// `discovery` forwards the named helpers and the explicit
 /// `--unsafe-discovery-best-effort-lifetime` opt-out: the respawn
 /// still runs inside the Warden but need not carry a kernel
 /// descendant-lifetime boundary.
 async fn check_tools_list_pins(
     policy: &Policy,
     command: &[String],
-    allow_best_effort_lifetime: bool,
+    discovery: DiscoveryOptions,
     pins: &mut Vec<PinResult>,
 ) {
     if policy.tools_list_hashes.is_empty() {
@@ -675,15 +679,7 @@ async fn check_tools_list_pins(
         return;
     }
 
-    let fetched = fetch_tools_list_detailed_with(
-        command,
-        None,
-        &DiscoveryOptions {
-            restrict_environment: true,
-            allow_best_effort_lifetime,
-        },
-    )
-    .await;
+    let fetched = fetch_tools_list_detailed_with(command, None, &discovery).await;
     let tools = match fetched {
         Ok(fetch) => fetch.tools,
         Err(e) => {

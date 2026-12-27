@@ -830,7 +830,7 @@ mod tests {
         // listing, or collapsed subtree may be produced from it.
         let discovery_tmp = tempfile::tempdir().unwrap();
         let planned =
-            super::super::discovery_policy(&command, discovery_tmp.path(), false, None, None);
+            super::super::discovery_policy(&command, discovery_tmp.path(), false, None, None, &[]);
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe {
             std::env::set_var("PATH", &old_path);

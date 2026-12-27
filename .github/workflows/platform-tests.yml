@@ -108,12 +108,17 @@ jobs:
           target/debug/mcp-writ generate-policy --live-discovery \
             --unsafe-discovery-best-effort-lifetime \
             --output "$RUNNER_TEMP/timing.kdl" -- \
-            python3 tests/fixtures/mcp_servers/mcp_2025_11_25.py &
+            python3 "$PWD/tests/fixtures/mcp_servers/mcp_2025_11_25.py" &
           pid=$!
           sample "$pid" 60 5 -mayDie -file "$RUNNER_TEMP/sample.txt" >/dev/null || true
           wait "$pid" || echo "generate-policy exited with $?"
           echo "elapsed: $((SECONDS - start))s"
-          head -c 60000 "$RUNNER_TEMP/sample.txt"
+          # Only this crate's own frames; the whole report is mostly runtime.
+          awk '/mcp_writ(8commands|10legislator|6warden|6fspriv)/ {
+            for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+$/) break
+            if ($i >= 40) print substr($0, 1, 420)
+          }' "$RUNNER_TEMP/sample.txt" | head -200
+          sed -n '/^Sort by top of stack/,/^Binary Images/p' "$RUNNER_TEMP/sample.txt" | head -40
       - name: Windows Sandbox relay protocol (host)
         if: runner.os == 'Windows'
         env:

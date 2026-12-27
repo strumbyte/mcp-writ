@@ -520,6 +520,7 @@ mcp-writ generate-policy [OPTIONS] -- <mcp-server-command> [args...]
 | `--live-discovery` | | off | MCP サーバーを Warden サンドボックス内で実行してツールを検出する（制限環境・deny-all egress・private TMPDIR。デフォルトではない） |
 | `--unsafe-unsandboxed-discovery` | | off | OS サンドボックス無し・周囲の環境のままライブ検出する — 明示的なダウングレード |
 | `--unsafe-discovery-best-effort-lifetime` | | off | Warden サンドボックス内でライブ検出するが、カーネルの子孫プロセス寿命境界だけを外す — 子孫が残存し得る（回収は best-effort）。macOS / writable cgroup v2 の無い Linux 向けの中間ダウングレード。`--static-only`・`--unsafe-unsandboxed-discovery` とは併用不可 |
+| `--discovery-helper <command>` | | *（なし）* | 繰り返し指定可。`git` のように、サーバー自身が起動するコマンド。macOS のライブ検出で、そのコマンドのパッケージと、リンクしているライブラリの読み取りと実行を許可する（[プラットフォーム注記（macOS）](#プラットフォーム注記macos)を参照）。指定できるのは `PATH` 上のコマンド名だけで、パスは指定できない。`--live-discovery` を含意し、`--static-only`・`--unsafe-unsandboxed-discovery` とは併用不可 |
 | `--static-only` | | **on** | サーバーを実行せず、バイナリ検査のみ |
 | `--project <dir>` | | *（なし）* | 権限ヒントのためにプロジェクトディレクトリを解析する（明示ディレクトリまたはスクリプトの親のみ。CWD フォールバックなし） |
 | `--self-test` | | off | 草案のあと、サーバーを **Warden 経由**で起動し（制限付き環境と専用 TMPDIR、8 秒）、Auditor / Warden の証拠を集める。Auditor プローブは `checker::check_request`（実プロキシではない）。Warden `pass` は Linux の SIGSYS のみ。起動失敗は `inconclusive` であり `skipped` ではない。`probe-policy:` で診断用 overlay と元ドラフトを区別する。ドラフト補助のみ — ポリシーは自動適用しない。`--unsafe-unsandboxed-discovery` は使わない |
@@ -1060,7 +1061,8 @@ mcp-writ check --policy policy.kdl
 # TMPDIR は残る — 未レビューのサーバーは使い捨ての VM やコンテナ
 # の中で扱うこと。`--unsafe-discovery-best-effort-lifetime` は
 # サンドボックスを維持したまま寿命境界だけを外す、より狭い
-# opt-out — macOS / writable cgroup v2 の無い Linux で必要）で spawn
+# opt-out — macOS / writable cgroup v2 の無い Linux で必要。ドラフト
+# 生成時に `--discovery-helper` を付けた場合は同じ指定が必要）で spawn
 # して新しい tools/list を pin と照合し、さらに binary-hash /
 # entrypoint-hash の target がその起動を束縛するかも再検査する
 mcp-writ check --policy policy.kdl -- python server.py
@@ -1260,6 +1262,16 @@ macOS の Warden は Landlock/seccomp ではなく、動的に生成した Seatb
 - フォルダーの所有者が root か本人で、`admin` と `wheel`（root 自身のグループ）以外のグループ、ほかのユーザー、ACL のいずれからも書き込めない。
 
 許可するのは読み取りだけで、`.env` などの予約された秘密ファイル名を含むサブツリーはフォルダー単位では許可しない。検出の終了後、許可したフォルダーと署名を確認した 3 点を起動前の状態と比べる。変わっていれば結果を捨てて 1 回だけやり直し、再び変わっていれば、変わったファイル名を示すエラーにする。これは変更に気づくためのもので、変更を防ぐものではない。同じ Mac の別の管理者が追加したファイルを、気づく前にサーバーが読む可能性は残る。その場合も、サンドボックスは通信と、専用 `TMPDIR` 以外への書き込みを拒否する。署名で確認できるのは Python 本体だけで、標準ライブラリの `.py` ファイルや追加したパッケージは確認できない。`run` と、ほかの方法で入れた Python（Homebrew、Xcode、pyenv）は、この例外の対象外である。
+
+**ほかのコマンドを起動するサーバーのライブ検出。** Homebrew の `/opt/homebrew/bin` にあるのは、`/opt/homebrew/Cellar` に置かれた本体へのリンクである。検出が許可するのは `PATH` 上のフォルダーで、本体の置き場所は許可しない。そのため、起動中に Homebrew の `git` を実行するサーバーは失敗する。その場合はコマンド名を指定する。
+
+```sh
+mcp-writ generate-policy --live-discovery --discovery-helper git -- python -m mcp_server_git
+```
+
+指定すると、そのコマンドのパッケージ（`Cellar/git/<version>`）と、リンクしているライブラリのパッケージに限り、読み取りと実行を許可する。Homebrew と Nix 以外で入れたコマンドでは、本体があるフォルダーを許可する。`git` は Homebrew の `etc/gitconfig` を読めないと起動しないため、このファイルの読み取りも許可する。この指定で Homebrew のほかの部分が許可されることはない。予約された秘密ファイル名の除外、書き込みの制限、通信の遮断も変わらない。
+
+指定したコマンドがさらに別のコマンドを起動する場合は、それも指定する。`/usr/bin/git` など Apple の開発ツールの入口は、Xcode や Command Line Tools の中にある本体を起動するため、指定するとエラーになる。Homebrew 版を使うこと。`check -- <command>` でも同じ指定が必要である。この指定が効くのは検出だけで、`run` ではポリシーに、そのコマンド用の `allow` を別に書く。Linux と Windows では何も変わらない。
 
 **起動レポート。** 起動ごとの enforcement レポートは macOS で観測可能な事実のみを記録する: SBPL プロファイル生成と専用 `TMPDIR` の作成（build フェーズ、`verified`）、`sandbox-exec` の spawn 結果、spawn したプロセスへの有界な初期終了チェック（約 150 ms）。`sandbox-exec` が拒否するプロファイルや exec できない workload は数ミリ秒で終了するが、単にすぐ終わる workload も同じ形で終了するため、窓内の終了は子の終了状態として `os.sandbox` に記録しつつ、コントロールは `unknown` のままとする（終了だけではサンドボックス適用の失敗の証拠にならない）。ドメイン別コントロール（`os.fs`、`os.net.outbound`、`os.net.inbound`、`os.process`）は正常 spawn 後も `unknown` を維持する: `sandbox-exec` は個別規則のカーネル受理を照会する手段を持たず、窓を越えて生存したプロセスもその証明にはならない。`sandbox-exec` バイナリが存在しない場合は spawn 自体が失敗する（`os.sandbox` → `failed`）。
 
