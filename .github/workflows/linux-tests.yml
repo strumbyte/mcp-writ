@@ -158,3 +158,4 @@ jobs:
           --test unotify_e2e --test denial_audit_e2e --test policy_check_e2e
           --test denial_classification --test policy_provenance_e2e
           --test windows_policy_provenance_e2e
+          --test filesystem_approval_e2e --test guest_runner_report_channel
