@@ -1,6 +1,7 @@
 use super::super::reach::{MAX_SCAN_WORK_BYTES, ToolScan};
 use super::super::*;
-use crate::legislator::py_bind::{bind_python, extract_functions};
+use super::python_caps;
+use crate::legislator::py_bind::Parsed;
 use crate::legislator::refs::FileScope;
 
 fn cache_with_budget(bytes: u64) -> ScanCache {
@@ -10,29 +11,13 @@ fn cache_with_budget(bytes: u64) -> ScanCache {
     }
 }
 
-fn scan_python(body: &str, functions: &[SourceFunction], cache: &mut ScanCache) -> ToolScan {
-    let scope = FileScope::default();
-    let file = FileContext::new(InterpreterKind::Python, "", functions, &scope, None);
-    scan_handler(
-        &Handler {
-            body,
-            params: "path",
-            flavor: FunctionFlavor::NORMAL,
-            unresolved_name: None,
-        },
-        &file,
-        cache,
-    )
-}
-
-fn helper(name: String, body: &str) -> SourceFunction {
-    SourceFunction {
-        name,
-        body: body.into(),
-        params: "".into(),
-        top_level: true,
-        function_flavor: FunctionFlavor::NORMAL,
-    }
+/// Scan the first function of `source`.
+fn scan_python(source: &str, cache: &mut ScanCache) -> ToolScan {
+    let parsed = Parsed::new(source).unwrap();
+    let file = PyFile::new(source, &parsed);
+    let context = FileContext::new(FileCode::Python(&file), &file.scope);
+    let handler = Handler::Code(Code::Python(file.functions[0].unit()));
+    scan_handler(&handler, &context, cache)
 }
 
 /// The body cache memoizes on the `Rc` allocation, not on hashing
@@ -41,12 +26,32 @@ fn helper(name: String, body: &str) -> SourceFunction {
 /// is a different identity — never conflated.
 #[test]
 fn body_cache_keys_by_allocation_identity() {
+    let cp_bindings = std::rc::Rc::new(
+        crate::legislator::js_bind::child_process_bindings_with_work("", &mut u64::MAX.clone()),
+    );
+    let scope = FileScope::default();
+    let code = FileCode::JavaScript {
+        source: "",
+        functions: &[],
+        cp_bindings: &cp_bindings,
+    };
+    let file = FileContext::new(code, &scope);
+    let scan = |body: &str, cache: &mut ScanCache| {
+        let handler = Handler::Code(Code::JavaScript {
+            body,
+            params: "path",
+            flavor: FunctionFlavor::NORMAL,
+            kind: None,
+        });
+        scan_handler(&handler, &file, cache)
+    };
     let mut cache = ScanCache::new();
-    let body: std::rc::Rc<str> = std::rc::Rc::from("return open(path, 'w')");
-    let first = scan_python(&body, &[], &mut cache);
+    let body: std::rc::Rc<str> = std::rc::Rc::from("return fetch(path)");
+    let first = scan(&body, &mut cache);
     let spent = MAX_SCAN_WORK_BYTES - cache.work_left;
     assert!(spent > 0);
-    let second = scan_python(&body, &[], &mut cache);
+    let second = scan(&body, &mut cache);
+    assert_eq!(first.perms, [Permission::NetworkOutbound]);
     assert_eq!(first.perms, second.perms);
     assert_eq!(cache.bodies.len(), 1, "one shared allocation scans once");
     assert_eq!(
@@ -54,8 +59,8 @@ fn body_cache_keys_by_allocation_identity() {
         spent,
         "a cache hit must not charge the work budget"
     );
-    let other: std::rc::Rc<str> = std::rc::Rc::from("return open(path, 'w')");
-    scan_python(&other, &[], &mut cache);
+    let other: std::rc::Rc<str> = std::rc::Rc::from("return fetch(path)");
+    scan(&other, &mut cache);
     assert_eq!(
         cache.bodies.len(),
         2,
@@ -73,9 +78,7 @@ fn stacked_decorators_on_one_handler_share_the_scan() {
         src.push_str(&format!("@mcp.tool(name=\"t{i}\")\n"));
     }
     src.push_str("def handler(path):\n    return open(path, 'w').write('x')\n");
-    let bindings = bind_python(&src);
-    let fns = extract_functions(&src);
-    let caps = capabilities_from_bindings(&bindings, &fns, InterpreterKind::Python, &src);
+    let caps = python_caps(&src);
     let bound = caps
         .iter()
         .filter(|c| c.permissions.contains(&Permission::FileWrite))
@@ -92,7 +95,7 @@ fn stacked_decorators_on_one_handler_share_the_scan() {
 #[test]
 fn work_budget_exhaustion_marks_scan_hit_limit() {
     let mut cache = cache_with_budget(4); // smaller than the body
-    let scan = scan_python("return open(path, 'w')\n", &[], &mut cache);
+    let scan = scan_python("def t(path):\n    return open(path, 'w')\n", &mut cache);
     assert!(scan.hit_limit, "a spent budget must report hit_limit");
     assert!(scan.perms.is_empty());
 }
@@ -100,11 +103,12 @@ fn work_budget_exhaustion_marks_scan_hit_limit() {
 /// Helpers a handler does not reach cost it nothing.
 #[test]
 fn many_helpers_do_not_multiply_handler_work() {
-    let helpers: Vec<SourceFunction> = (0..256)
-        .map(|i| helper(format!("h{i}"), "    pass\n"))
-        .collect();
+    let mut src = String::from("def t(path):\n    h0()\n");
+    for i in 0..256 {
+        src.push_str(&format!("def h{i}():\n    pass\n"));
+    }
     let mut cache = ScanCache::new();
-    let scan = scan_python("    h0()\n", &helpers, &mut cache);
+    let scan = scan_python(&src, &mut cache);
     assert!(
         !scan.hit_limit,
         "helper membership must not rescan the body"
@@ -117,11 +121,11 @@ fn many_helpers_do_not_multiply_handler_work() {
 /// read a sink-only result as complete.
 #[test]
 fn partial_scan_is_not_replayed_as_complete() {
-    let body: std::rc::Rc<str> = std::rc::Rc::from("    h0()\n");
+    let src = "def t(path):\n    h0()";
     // Room for exactly the sink scan — the reference scan must fail.
-    let mut cache = cache_with_budget(body.len() as u64);
+    let mut cache = cache_with_budget(src.len() as u64);
     for _ in 0..2 {
-        let scan = scan_python(&body, &[], &mut cache);
+        let scan = scan_python(src, &mut cache);
         assert!(scan.hit_limit);
         assert!(cache.bodies.is_empty());
     }
@@ -131,19 +135,14 @@ fn partial_scan_is_not_replayed_as_complete() {
 /// midway marks the tool rather than dropping the rest of the chain.
 #[test]
 fn helper_chain_exhausting_the_budget_marks_hit_limit() {
-    let helpers: Vec<SourceFunction> = (0..64)
-        .map(|i| {
-            let body = if i == 63 {
-                "    os.system(x)\n".to_string()
-            } else {
-                format!("    h{}()\n", i + 1)
-            };
-            helper(format!("h{i}"), &body)
-        })
-        .collect();
-    let full = scan_python("    h0()\n", &helpers, &mut ScanCache::new());
+    let mut src = String::from("def t(path):\n    h0()\n");
+    for i in 0..63 {
+        src.push_str(&format!("def h{i}():\n    h{}()\n", i + 1));
+    }
+    src.push_str("def h63():\n    os.system(x)\n");
+    let full = scan_python(&src, &mut ScanCache::new());
     assert!(full.perms.contains(&Permission::ProcessExec));
     assert!(!full.hit_limit);
-    let cut = scan_python("    h0()\n", &helpers, &mut cache_with_budget(1000));
+    let cut = scan_python(&src, &mut cache_with_budget(1000));
     assert!(cut.hit_limit);
 }

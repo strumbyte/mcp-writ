@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use crate::legislator::heuristics::Permission;
 use crate::legislator::js_bind;
-use crate::legislator::py_bind;
+use crate::legislator::py_bind::{self, PyBinding};
 use crate::legislator::sinks::{self, ToolCapability};
 use crate::workload::{
     CommandNames, argv_contains_inline_eval_with_exe, first_payload_arg_index_with_exe,
@@ -133,8 +133,8 @@ pub(crate) const MAX_TOOL_BINDINGS: usize = 4096;
 /// Aggregate budget for retained handler/function-body bytes — nested
 /// definitions and nested inline registrations can extract overlapping
 /// substrings, so total body storage is budgeted rather than assumed
-/// proportional to file size. The JavaScript binder charges before copying
-/// and additionally scales this ceiling down with the actual input size so
+/// proportional to file size. Only the JavaScript binder copies bodies; it
+/// charges before copying and additionally scales this ceiling down with the actual input size so
 /// small inputs cannot amplify retention up to the full ceiling.
 pub(crate) const MAX_FUNCTION_BODY_BYTES: usize = 32 * 1024 * 1024;
 /// Ceiling on charged cumulative JavaScript binding-parser work. Nested
@@ -440,6 +440,13 @@ pub fn analyze_source_path(path: &Path) -> io::Result<SourceAnalysis> {
     Ok(analysis)
 }
 
+/// An empty result reads like "this server has no tools". It usually means
+/// registration goes through a form the binder does not know, so report it
+/// through the same Unbound record every other gap uses.
+const NO_REGISTRATION: &str = "Unbound: no tool registration was recognized in this file; tools \
+     registered dynamically, in another module, or through a single call_tool dispatcher are not \
+     analyzed";
+
 pub fn analyze_source(path: &Path, interpreter: InterpreterKind, source: &str) -> SourceAnalysis {
     let limit = MAX_JS_LEX_WORK_BYTES.min(
         source
@@ -456,53 +463,69 @@ fn analyze_source_within(
     source: &str,
     js_lex_work: usize,
 ) -> SourceAnalysis {
-    // The Python reader makes single passes and needs no such limit.
-    let limit = match interpreter {
-        InterpreterKind::Python => None,
-        InterpreterKind::Node | InterpreterKind::Npx => {
-            Some(js_bind::WorkLimit::start(js_lex_work))
+    let (tools, warnings) = match interpreter {
+        InterpreterKind::Python => analyze_python(source),
+        InterpreterKind::Node | InterpreterKind::Npx => analyze_js(source, js_lex_work),
+    };
+    SourceAnalysis {
+        path: path.to_path_buf(),
+        tools,
+        warnings,
+        skip_note: native_skip_note(path),
+        payload_digest: crate::verifier::hash::hash_bytes(source.as_bytes()),
+    }
+}
+
+/// The tools of a file, and what the reviewer must know about them.
+type Tools = (Vec<ToolCapability>, Vec<String>);
+
+fn analyze_python(source: &str) -> Tools {
+    let read = |parsed: &py_bind::Parsed| {
+        let file = py_bind::PyFile::new(source, parsed);
+        let mut bindings = py_bind::bind_python(&file);
+        if bindings.is_empty() {
+            bindings.push(PyBinding::unproven("<unbound>", NO_REGISTRATION));
         }
+        sinks::python_capabilities(&bindings, &file)
     };
-    let (mut bindings, functions) = match interpreter {
-        InterpreterKind::Python => py_bind::bind_python_with_functions(source),
-        // JavaScript bindings and helper extraction must share one pass:
-        // a second extraction would copy helper bodies outside the aggregate
-        // retained-body budget used while resolving identifier handlers.
-        InterpreterKind::Node | InterpreterKind::Npx => js_bind::bind_js_with_functions(source),
-    };
+    let tools = py_bind::with_parsed(source, read).unwrap_or_else(|reason| {
+        vec![ToolCapability::unbound(
+            "<unbound>",
+            Some(format!("Unbound: {reason}")),
+        )]
+    });
+    let unbound = tools.iter().filter(|t| !t.bound);
+    let warnings = unbound
+        .filter_map(|t| t.warning.clone())
+        .chain(incomplete_warnings(&tools))
+        .collect();
+    (tools, warnings)
+}
+
+fn analyze_js(source: &str, lex_work: usize) -> Tools {
+    let limit = js_bind::WorkLimit::start(lex_work);
+    // Bindings and helper extraction must share one pass: a second extraction
+    // would copy helper bodies outside the aggregate retained-body budget used
+    // while resolving identifier handlers.
+    let (mut bindings, functions) = js_bind::bind_js_with_functions(source);
     if bindings.is_empty() {
-        // An empty result reads like "this server has no tools". It usually
-        // means registration goes through a form the binder does not know, so
-        // report it through the same Unbound record every other gap uses.
         bindings.push(ToolBinding {
             tool_name: "<unbound>".into(),
             function_name: None,
             body: std::rc::Rc::default(),
             params: std::rc::Rc::default(),
             bound: false,
-            warning: Some(
-                "Unbound: no tool registration was recognized in this file; tools registered \
-                 dynamically, in another module, or through a single call_tool dispatcher are \
-                 not analyzed"
-                    .into(),
-            ),
+            warning: Some(NO_REGISTRATION.into()),
             function_flavor: FunctionFlavor::NORMAL,
         });
     }
-    let mut tools = sinks::capabilities_from_bindings(&bindings, &functions, interpreter, source);
-    let mut warnings: Vec<String> = bindings.iter().filter_map(|b| b.warning.clone()).collect();
-    // A bound-but-incomplete tool's scan caveat is a file-level finding
-    // — `cross_validate_source` already denies it, but the analysis
-    // surface must carry the reason without an operator diffing tools.
-    for t in &tools {
-        if t.bound
-            && !t.complete
-            && let Some(w) = &t.warning
-        {
-            warnings.push(w.clone());
-        }
-    }
-    if limit.is_some_and(|l| l.reached()) {
+    let mut tools = sinks::js_capabilities(&bindings, &functions, source);
+    let mut warnings: Vec<String> = bindings
+        .iter()
+        .filter_map(|b| b.warning.clone())
+        .chain(incomplete_warnings(&tools))
+        .collect();
+    if limit.reached() {
         // The helpers stopped reading, so any tool may lack code and tools
         // after that point are missing.
         const REASON: &str = "the JavaScript scan reached its work limit; analysis is incomplete";
@@ -515,13 +538,17 @@ fn analyze_source_within(
             });
         }
     }
-    SourceAnalysis {
-        path: path.to_path_buf(),
-        tools,
-        warnings,
-        skip_note: native_skip_note(path),
-        payload_digest: crate::verifier::hash::hash_bytes(source.as_bytes()),
-    }
+    (tools, warnings)
+}
+
+/// A bound-but-incomplete tool's scan caveat is a file-level finding —
+/// `cross_validate_source` already denies it, but the analysis surface must
+/// carry the reason without an operator diffing tools.
+fn incomplete_warnings(tools: &[ToolCapability]) -> impl Iterator<Item = String> + '_ {
+    tools
+        .iter()
+        .filter(|t| t.bound && !t.complete)
+        .filter_map(|t| t.warning.clone())
 }
 
 pub fn format_source_human(analysis: &SourceAnalysis) -> String {

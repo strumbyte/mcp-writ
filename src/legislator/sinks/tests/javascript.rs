@@ -1,6 +1,6 @@
 use super::super::*;
 use super::read_file_cap;
-use crate::legislator::source_bind::analyze_source;
+use crate::legislator::source_bind::{InterpreterKind, analyze_source};
 use std::path::Path;
 
 #[test]

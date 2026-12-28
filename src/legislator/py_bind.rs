@@ -1,437 +1,245 @@
+//! Tool registrations of a Python server, read from its syntax tree.
+
 use std::collections::HashMap;
-use std::rc::Rc;
 
-use crate::legislator::source_bind::{
-    FunctionFlavor, MAX_FUNCTION_BODY_BYTES, MAX_SOURCE_FUNCTIONS, MAX_TOOL_BINDINGS,
-    SourceFunction, ToolBinding,
-};
+use ruff_python_ast::visitor::{Visitor, walk_expr};
+use ruff_python_ast::{Arguments, Decorator, Expr, ExprCall};
 
-mod blocks;
+use crate::legislator::source_bind::{MAX_SOURCE_FUNCTIONS, MAX_TOOL_BINDINGS};
+
+mod file;
+mod parse;
 mod refs;
-mod strings;
-use blocks::{
-    Block, BlockKind, PyFile, find_at_depth0, is_assign_eq, skip_blank, split_args, word_at,
-};
-pub(crate) use refs::{python_scope, python_unit_refs};
-pub(crate) use strings::{
-    py_string_kind_at, skip_fstring_static, skip_py_quoted_end, strip_py_strings_and_comments,
-};
+pub(crate) use file::{PyFile, PyFunction};
+pub(crate) use parse::{Parsed, with_parsed};
+pub(crate) use refs::{PyUnit, member_chain};
 
-#[cfg(test)]
-pub(crate) fn bind_python(source: &str) -> Vec<ToolBinding> {
-    bind_python_with_functions(source).0
+/// A tool and the function that handles it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PyBinding {
+    pub(crate) tool_name: String,
+    pub(crate) function_name: Option<String>,
+    /// Index of the handler in [`PyFile::functions`]. `None` for a bound tool
+    /// means that `function_name` is something other than a file-level `def`;
+    /// the capability scan resolves the name itself and marks the tool
+    /// incomplete when that fails.
+    pub(crate) function: Option<usize>,
+    /// Why the handler is not proven. `None` when the tool is bound.
+    pub(crate) unbound: Option<String>,
 }
 
-#[cfg(test)]
-pub(crate) fn extract_functions(source: &str) -> Vec<SourceFunction> {
-    functions_of(source, &PyFile::parse(source)).functions
+impl PyBinding {
+    pub(crate) fn unproven(tool_name: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self {
+            tool_name: tool_name.into(),
+            function_name: None,
+            function: None,
+            unbound: Some(reason.into()),
+        }
+    }
 }
 
-/// Bind literal decorators and `add_tool` calls without executing Python, and
-/// return the function table they were resolved against, from one parse.
-/// This bounded scanner avoids a full interpreter/parser dependency; dynamic
-/// registrations remain unresolved and need manual review.
-pub(crate) fn bind_python_with_functions(source: &str) -> (Vec<ToolBinding>, Vec<SourceFunction>) {
-    let file = PyFile::parse(source);
-    let table = functions_of(source, &file);
-    let mut bindings = Vec::new();
-    let mut notes = Vec::new();
-    collect_decorator_bindings(source, &file, &table, &mut bindings, &mut notes);
-    collect_add_tool_bindings(source, &file, &table.functions, &mut bindings, &mut notes);
-    if table.truncated {
+/// Bind literal decorators and `add_tool` calls without executing Python.
+/// Dynamic registrations stay unbound and need manual review.
+pub(crate) fn bind_python(file: &PyFile<'_>) -> Vec<PyBinding> {
+    let mut binder = ToolBinder {
+        file,
+        bindings: Vec::new(),
+        truncated: false,
+    };
+    binder.bind_decorators();
+    binder.visit_body(file.body);
+
+    let mut notes: Vec<String> = Vec::new();
+    if binder.truncated {
         notes.push(format!(
-            "the {MAX_SOURCE_FUNCTIONS}-function / {MAX_FUNCTION_BODY_BYTES}-byte function-table \
-             limit was reached; later functions were not analyzed"
+            "the {MAX_TOOL_BINDINGS}-binding limit was reached; later \
+             decorators/registrations were not analyzed"
         ));
     }
+    if file.functions_truncated {
+        notes.push(format!(
+            "the {MAX_SOURCE_FUNCTIONS}-function limit was reached; later functions and \
+             the tools they register were not analyzed"
+        ));
+    }
+    notes.extend(file.syntax_error.map(str::to_string));
+    let mut bindings = binder.bindings;
     if !notes.is_empty() {
-        // Analysis-level truncation record: appended after every
-        // retained binding so it can never displace one — downstream it
-        // is an Unbound ToolCapability, surfacing as a finding in
-        // `cross_validate_source` rather than a note folded onto a
-        // bound binding.
-        bindings.push(unbound("<unbound>".into(), None, notes.join("; ")));
+        // One record for the whole file, after every binding, so it cannot
+        // displace one. It reaches `cross_validate_source` as a finding.
+        bindings.push(PyBinding::unproven("<unbound>", notes.join("; ")));
     }
-    (bindings, table.functions)
+    bindings
 }
 
-fn unbound(tool_name: String, function_name: Option<String>, warning: String) -> ToolBinding {
-    ToolBinding {
-        tool_name,
-        function_name,
-        body: Rc::default(),
-        params: Rc::default(),
-        bound: false,
-        warning: Some(warning),
-        function_flavor: FunctionFlavor::NORMAL,
+/// The arguments of a `@….tool` / `@….tool(…)` decorator, or `None` for any
+/// other decorator.
+#[allow(clippy::option_option)]
+pub(crate) fn tool_registration(decorator: &Decorator) -> Option<Option<&Arguments>> {
+    let (callee, arguments) = match &decorator.expression {
+        Expr::Call(call) => (call.func.as_ref(), Some(&call.arguments)),
+        other => (other, None),
+    };
+    (callee_name(callee) == Some("tool")).then_some(arguments)
+}
+
+/// `f` for both `f` and `value.f`.
+fn callee_name(callee: &Expr) -> Option<&str> {
+    match callee {
+        Expr::Name(name) => Some(name.id.as_str()),
+        Expr::Attribute(attribute) => Some(attribute.attr.as_str()),
+        _ => None,
     }
 }
 
-struct FunctionTable {
-    functions: Vec<SourceFunction>,
-    /// Header line index → position in `functions`.
-    by_line: HashMap<usize, usize>,
-    /// How many definitions share a name at the same visibility.
-    definitions: HashMap<(String, bool), usize>,
-    /// A cap stopped extraction before the end of the file.
+fn string_literal(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::StringLiteral(literal) => Some(literal.value.to_str().to_string()),
+        _ => None,
+    }
+}
+
+struct ToolBinder<'f, 'a> {
+    file: &'f PyFile<'a>,
+    bindings: Vec<PyBinding>,
     truncated: bool,
 }
 
-/// Every `def` in the file, nested ones included — a handler registered
-/// inside a factory function is as real as a top-level one.
-fn functions_of(source: &str, file: &PyFile) -> FunctionTable {
-    let mut table = FunctionTable {
-        functions: Vec::new(),
-        by_line: HashMap::new(),
-        definitions: HashMap::new(),
-        truncated: false,
-    };
-    let mut bytes_left = MAX_FUNCTION_BODY_BYTES;
-    for block in file.blocks.iter().filter(|b| b.kind == BlockKind::Def) {
-        let retained = block.body.len() + block.params.len();
-        if table.functions.len() >= MAX_SOURCE_FUNCTIONS || retained > bytes_left {
-            table.truncated = true;
-            break;
+impl ToolBinder<'_, '_> {
+    fn push(&mut self, binding: impl FnOnce(&Self) -> PyBinding) {
+        if self.bindings.len() >= MAX_TOOL_BINDINGS {
+            self.truncated = true;
+        } else {
+            let binding = binding(self);
+            self.bindings.push(binding);
         }
-        bytes_left -= retained;
-        let top_level = block.indent == 0;
-        *table
-            .definitions
-            .entry((block.name.clone(), top_level))
-            .or_default() += 1;
-        table.by_line.insert(block.line, table.functions.len());
-        table
-            .functions
-            .push(function_from_block(source, block, top_level));
     }
-    table
-}
 
-fn function_from_block(source: &str, block: &Block, top_level: bool) -> SourceFunction {
-    SourceFunction {
-        name: block.name.clone(),
-        body: Rc::from(&source[block.body.clone()]),
-        params: Rc::from(&source[block.params.clone()]),
-        top_level,
-        function_flavor: FunctionFlavor::NORMAL,
-    }
-}
-
-/// Collects decorator bindings into `out`, pushing truncation
-/// diagnostics into `notes`: the pending-overflow note when a decorator
-/// run overran `pending`, and the shared output-cap note when `out`
-/// itself fills and later decorators/registrations go unanalyzed. The
-/// caller emits the joined notes as a separate analysis-level record
-/// after every retained binding, so they reach `cross_validate_source`
-/// as an Unbound finding without ever holding an `out` slot a retained
-/// binding still needs.
-fn collect_decorator_bindings(
-    source: &str,
-    file: &PyFile,
-    table: &FunctionTable,
-    out: &mut Vec<ToolBinding>,
-    notes: &mut Vec<String>,
-) {
-    // `pending` shares the output cap it feeds, so a `def`-less decorator
-    // run cannot grow it without bound. The flag is analysis-level: once any
-    // run overflows, the single returned note covers the analysis — it is
-    // never cleared.
-    let mut pending: Vec<DecoratorName> = Vec::new();
-    let mut pending_capped = false;
-    let def_names: HashMap<usize, &str> = file
-        .blocks
-        .iter()
-        .filter(|b| b.kind == BlockKind::Def)
-        .map(|b| (b.line, b.name.as_str()))
-        .collect();
-    for idx in 0..file.lines.len() {
-        if file.line_text(idx).starts_with('@') {
-            if let Some(name) = tool_decorator_name(source, file, idx) {
-                if pending.len() >= MAX_TOOL_BINDINGS {
-                    pending_capped = true;
+    fn bind_decorators(&mut self) {
+        let file = self.file;
+        let mut definitions: HashMap<(&str, bool), usize> = HashMap::new();
+        for function in &file.functions {
+            *definitions
+                .entry((function.name(), function.top_level))
+                .or_default() += 1;
+        }
+        for (index, function) in file.functions.iter().enumerate() {
+            let name = function.name();
+            for decorator in &function.def.decorator_list {
+                let Some(arguments) = tool_registration(decorator) else {
+                    continue;
+                };
+                let literal = self.decorated_name(decorator, arguments);
+                // Which definition of a repeated name the server registered
+                // depends on evaluation order.
+                let unbound = if definitions[&(name, function.top_level)] > 1 {
+                    Some(duplicate_definition(name))
                 } else {
-                    pending.push(name);
-                }
+                    literal.as_ref().err().cloned()
+                };
+                self.push(|_| PyBinding {
+                    tool_name: literal.ok().flatten().unwrap_or_else(|| name.to_string()),
+                    function_name: Some(name.to_string()),
+                    function: Some(index),
+                    unbound,
+                });
             }
-            continue;
         }
-        if pending.is_empty() {
-            continue;
+        for class in &file.tool_classes {
+            self.push(|_| {
+                PyBinding::unproven(
+                    *class,
+                    "Unbound: a class is registered as a tool; review required",
+                )
+            });
         }
-        let Some(&fn_name) = def_names.get(&idx) else {
-            pending.clear();
-            continue;
+    }
+
+    /// The name a tool decorator gives, `None` when the tool is named after
+    /// the function, or why the name is unknown.
+    fn decorated_name(
+        &self,
+        decorator: &Decorator,
+        arguments: Option<&Arguments>,
+    ) -> Result<Option<String>, String> {
+        let Some(arguments) = arguments else {
+            return Ok(None);
         };
-        for name in pending.drain(..) {
-            if out.len() >= MAX_TOOL_BINDINGS {
-                emit_pending_cap_note(notes, pending_capped);
-                note_once(notes, output_cap_note());
-                return;
+        // An unpacked mapping may carry `name`.
+        let unpacked = arguments.keywords.iter().any(|k| k.arg.is_none());
+        let name = arguments
+            .find_keyword("name")
+            .map(|k| &k.value)
+            .or(arguments.args.first());
+        match name {
+            None if !unpacked => Ok(None),
+            Some(value) if !unpacked && string_literal(value).is_some() => {
+                Ok(string_literal(value))
             }
-            out.push(decorated_binding(name, fn_name, idx, table));
+            _ => {
+                let shown: String = self
+                    .file
+                    .text(&decorator.expression)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(200)
+                    .collect();
+                Err(format!(
+                    "Unbound: dynamic tool name in decorator (@{shown})"
+                ))
+            }
         }
     }
-    emit_pending_cap_note(notes, pending_capped);
-}
 
-fn decorated_binding(
-    name: DecoratorName,
-    fn_name: &str,
-    line: usize,
-    table: &FunctionTable,
-) -> ToolBinding {
-    let (tool_name, mut warning) = match name {
-        DecoratorName::FunctionName => (fn_name.to_string(), None),
-        DecoratorName::Literal(name) => (name, None),
-        DecoratorName::Unbound(reason) => (fn_name.to_string(), Some(reason)),
-    };
-    let function = table.by_line.get(&line).map(|&i| &table.functions[i]);
-    // A name `def`'d more than once is not a provable handler: which
-    // definition the runtime registered depends on evaluation order, so the
-    // binding is Unbound (deny by default downstream).
-    if let Some(f) = function
-        && table
-            .definitions
-            .get(&(f.name.clone(), f.top_level))
-            .is_some_and(|&n| n > 1)
-    {
-        warning = Some(duplicate_definition_note(fn_name));
-    }
-    if function.is_none_or(|f| f.body.trim().is_empty()) {
-        warning.get_or_insert_with(|| {
-            format!("Unbound: the body of handler '{fn_name}' could not be located")
+    /// `add_tool("name", handler)`
+    fn add_tool(&self, call: &ExprCall) -> PyBinding {
+        let arguments = &call.arguments.args;
+        let Some(name) = arguments.first().and_then(string_literal) else {
+            return PyBinding::unproven(
+                "<unbound>",
+                "Unbound: add_tool first argument is not a string literal",
+            );
+        };
+        let Some(Expr::Name(handler)) = arguments.get(1) else {
+            return PyBinding::unproven(
+                name,
+                "Unbound: add_tool handler is not a plain function name; review required",
+            );
+        };
+        let handler = handler.id.as_str();
+        let mut definitions = (0..self.file.functions.len()).filter(|&i| {
+            let function = &self.file.functions[i];
+            function.top_level && function.name() == handler
         });
-    }
-    ToolBinding {
-        tool_name,
-        function_name: Some(fn_name.to_string()),
-        body: function.map(|f| Rc::clone(&f.body)).unwrap_or_default(),
-        params: function.map(|f| Rc::clone(&f.params)).unwrap_or_default(),
-        bound: warning.is_none(),
-        warning,
-        function_flavor: FunctionFlavor::NORMAL,
+        let function = definitions.next();
+        PyBinding {
+            tool_name: name,
+            function_name: Some(handler.to_string()),
+            function,
+            unbound: definitions.next().map(|_| duplicate_definition(handler)),
+        }
     }
 }
 
-fn duplicate_definition_note(name: &str) -> String {
+impl<'a> Visitor<'a> for ToolBinder<'_, 'a> {
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        if let Expr::Call(call) = expr
+            && callee_name(&call.func) == Some("add_tool")
+        {
+            self.push(|binder| binder.add_tool(call));
+        }
+        walk_expr(self, expr);
+    }
+}
+
+fn duplicate_definition(name: &str) -> String {
     format!(
         "Unbound: function '{name}' is defined more than once — the \
          registered handler cannot be proven"
     )
-}
-
-/// The pending-overflow diagnostic — pushed once when any decorator run
-/// overran `pending` during the analysis.
-fn emit_pending_cap_note(notes: &mut Vec<String>, capped: bool) {
-    if capped {
-        notes.push(format!(
-            "Unbound: tool-decorator run exceeds the {MAX_TOOL_BINDINGS}-binding \
-             limit; the rest of the run was not analyzed"
-        ));
-    }
-}
-
-/// The output-cap diagnostic — whichever collector fills `out` first
-/// emits it, so it must be identical for `note_once` to dedupe.
-fn output_cap_note() -> String {
-    format!(
-        "the {MAX_TOOL_BINDINGS}-binding limit was reached; later \
-         decorators/registrations were not analyzed"
-    )
-}
-
-/// Push `note` only when `notes` does not already carry it verbatim.
-fn note_once(notes: &mut Vec<String>, note: String) {
-    if !notes.iter().any(|n| n.as_str() == note) {
-        notes.push(note);
-    }
-}
-
-enum DecoratorName {
-    /// No name argument — the tool is named after the function.
-    FunctionName,
-    Literal(String),
-    Unbound(String),
-}
-
-/// The tool name a `@….tool` / `@….tool(…)` decorator registers, or `None`
-/// for any other decorator.
-fn tool_decorator_name(source: &str, file: &PyFile, line: usize) -> Option<DecoratorName> {
-    let text = file.line_text(line);
-    let base = file.lines[line].range.start;
-    let (mut word, mut at) = word_at(text, skip_blank(text, 1))?;
-    loop {
-        at = skip_blank(text, at);
-        if text.as_bytes().get(at) != Some(&b'.') {
-            break;
-        }
-        (word, at) = word_at(text, skip_blank(text, at + 1))?;
-    }
-    if word != "tool" {
-        return None;
-    }
-    if text.as_bytes().get(at) != Some(&b'(') {
-        return Some(DecoratorName::FunctionName);
-    }
-    let close = find_at_depth0(text, at + 1, |_, _| false);
-    let dynamic = || {
-        let shown: String = source[base..base + close.min(text.len())]
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(200)
-            .collect();
-        DecoratorName::Unbound(format!("Unbound: dynamic tool name in decorator ({shown})"))
-    };
-    let literal = |value: std::ops::Range<usize>| {
-        take_plain_string_literal(&source[base + value.start..base + value.end])
-            .map_or_else(dynamic, DecoratorName::Literal)
-    };
-    let mut found = DecoratorName::FunctionName;
-    for (n, arg) in split_args(text, at + 1..close).into_iter().enumerate() {
-        let from = skip_blank(text, arg.start).min(arg.end);
-        // Strings are masked, so blank text may still be a string argument.
-        if source[base + arg.start..base + arg.end].trim().is_empty() {
-            continue;
-        }
-        if text[from..arg.end].starts_with("**") {
-            // The unpacked mapping may carry `name`.
-            return Some(dynamic());
-        }
-        let eq = find_at_depth0(&text[..arg.end], from, is_assign_eq);
-        if eq < arg.end {
-            if text[from..eq].trim() == "name" {
-                return Some(literal(eq + 1..arg.end));
-            }
-        } else if n == 0 {
-            found = literal(arg);
-        }
-    }
-    Some(found)
-}
-
-fn is_ident_start(c: char) -> bool {
-    c.is_ascii_alphabetic() || c == '_'
-}
-
-fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-fn take_plain_string_literal(s: &str) -> Option<String> {
-    let s = s.trim_start();
-    let quote = s.chars().next()?;
-    if quote != '"' && quote != '\'' {
-        return None;
-    }
-    if s.starts_with("'''") || s.starts_with("\"\"\"") || s.starts_with("f") || s.starts_with("F") {
-        return None;
-    }
-    let mut out = String::new();
-    let mut chars = s[1..].chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            return None;
-        }
-        if c == quote {
-            let rest = chars.as_str().trim_start();
-            if rest.is_empty() || rest.starts_with(',') || rest.starts_with('#') {
-                return Some(out);
-            }
-            return None;
-        }
-        if c == '\n' {
-            return None;
-        }
-        out.push(c);
-    }
-    None
-}
-
-fn collect_add_tool_bindings(
-    source: &str,
-    file: &PyFile,
-    functions: &[SourceFunction],
-    out: &mut Vec<ToolBinding>,
-    notes: &mut Vec<String>,
-) {
-    let scan = file.scan.as_str();
-    for (at, needle) in scan.match_indices("add_tool") {
-        let after = at + needle.len();
-        let whole_word = (at == 0 || !is_ident_byte(scan.as_bytes()[at - 1]))
-            && scan
-                .as_bytes()
-                .get(after)
-                .is_none_or(|&b| !is_ident_byte(b));
-        let open = skip_blank(scan, after);
-        if !whole_word || scan.as_bytes().get(open) != Some(&b'(') {
-            continue;
-        }
-        if out.len() >= MAX_TOOL_BINDINGS {
-            note_once(notes, output_cap_note());
-            return;
-        }
-        out.push(add_tool_binding(source, scan, open + 1, functions));
-    }
-}
-
-/// `add_tool("name", handler)`: `at` is just past the opening parenthesis.
-fn add_tool_binding(
-    source: &str,
-    scan: &str,
-    at: usize,
-    functions: &[SourceFunction],
-) -> ToolBinding {
-    // Neither argument is located by matching brackets: a run of nested
-    // unclosed calls would rescan to end of file once per call.
-    let Some(name) = take_plain_string_literal(&source[at..]) else {
-        return unbound(
-            "<unbound>".into(),
-            None,
-            "Unbound: add_tool first argument is not a string literal".into(),
-        );
-    };
-    // The literal is blank in the masked copy, so the next code byte is the
-    // separator and the handler follows it.
-    let bytes = scan.as_bytes();
-    let comma = skip_blank(scan, at);
-    let handler = if bytes.get(comma) == Some(&b',') {
-        word_at(scan, skip_blank(scan, comma + 1))
-            .filter(|&(_, end)| matches!(bytes.get(skip_blank(scan, end)), Some(b',' | b')')))
-    } else {
-        None
-    };
-    let Some((handler, _)) = handler else {
-        return unbound(
-            name,
-            None,
-            "Unbound: add_tool handler is not a plain function name; review required".into(),
-        );
-    };
-    let mut top = functions
-        .iter()
-        .filter(|f| f.name == handler && f.top_level);
-    let function = top.next();
-    if top.next().is_some() {
-        return unbound(
-            name,
-            Some(handler.to_string()),
-            duplicate_definition_note(handler),
-        );
-    }
-    // A handler with no top-level definition keeps an empty body here; the
-    // capability scan resolves the name itself and marks the tool incomplete
-    // when that fails.
-    ToolBinding {
-        tool_name: name,
-        function_name: Some(handler.to_string()),
-        body: function.map(|f| Rc::clone(&f.body)).unwrap_or_default(),
-        params: function.map(|f| Rc::clone(&f.params)).unwrap_or_default(),
-        bound: true,
-        warning: None,
-        function_flavor: FunctionFlavor::NORMAL,
-    }
 }
 
 #[cfg(test)]

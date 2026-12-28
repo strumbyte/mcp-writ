@@ -1,4 +1,3 @@
-use super::strings::MAX_PY_STRING_NEST;
 use super::*;
 use std::path::Path;
 
@@ -9,10 +8,14 @@ fn fixture(name: &str) -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
+fn bind_python(src: &str) -> Vec<PyBinding> {
+    with_parsed(src, |parsed| super::bind_python(&PyFile::new(src, parsed))).unwrap()
+}
+
 fn bound_names(src: &str) -> Vec<String> {
     bind_python(src)
         .into_iter()
-        .filter(|b| b.bound)
+        .filter(|b| b.unbound.is_none())
         .map(|b| b.tool_name)
         .collect()
 }
@@ -27,7 +30,7 @@ fn decorator_uses_function_name() {
         .find(|b| b.tool_name == "read_file")
         .unwrap();
     assert_eq!(b.function_name.as_deref(), Some("read_file"));
-    assert!(b.bound);
+    assert_eq!(b.unbound, None);
 }
 
 #[test]
@@ -62,18 +65,7 @@ fn add_tool_literal() {
         .find(|b| b.tool_name == "literal_tool")
         .unwrap();
     assert_eq!(b.function_name.as_deref(), Some("handle_literal"));
-    assert!(b.body.contains("return"));
-}
-
-#[test]
-fn strip_keeps_byte_offsets_for_multibyte_string_literals() {
-    let src = "msg = \"日本語\"\nmcp.add_tool(\"literal_tool\", handle_literal)\n";
-    let scan = strip_py_strings_and_comments(src);
-    assert_eq!(scan.len(), src.len());
-    let at = scan.find("add_tool").expect("add_tool remains aligned");
-    assert_eq!(&src[at..at + 8], "add_tool");
-    let names = bound_names(src);
-    assert_eq!(names, vec!["literal_tool"]);
+    assert!(b.function.is_some());
 }
 
 /// F9: the same `def` name twice is not a provable handler — the
@@ -97,10 +89,10 @@ def read_file(path: str):
         .collect();
     assert_eq!(named.len(), 2, "{bindings:?}");
     assert!(
-        named.iter().all(|b| !b.bound
-            && b.warning
-                .as_deref()
-                .is_some_and(|w| w.contains("defined more than once"))),
+        named.iter().all(|b| b
+            .unbound
+            .as_deref()
+            .is_some_and(|w| w.contains("defined more than once"))),
         "{bindings:?}"
     );
 }
@@ -118,9 +110,8 @@ mcp.add_tool("dup_tool", handler)
 "#;
     let bindings = bind_python(src);
     let b = bindings.iter().find(|b| b.tool_name == "dup_tool").unwrap();
-    assert!(!b.bound, "{bindings:?}");
     assert!(
-        b.warning
+        b.unbound
             .as_deref()
             .is_some_and(|w| w.contains("defined more than once")),
         "{bindings:?}"
@@ -134,10 +125,14 @@ fn dynamic_name_is_unbound() {
     assert!(
         bindings
             .iter()
-            .any(|b| !b.bound && b.warning.as_deref().is_some_and(|w| w.contains("Unbound"))),
+            .any(|b| b.unbound.as_deref().is_some_and(|w| w.contains("Unbound"))),
         "{bindings:?}"
     );
-    assert!(!bindings.iter().any(|b| b.bound && b.tool_name == "dynamic"));
+    assert!(
+        !bindings
+            .iter()
+            .any(|b| b.unbound.is_none() && b.tool_name == "dynamic")
+    );
 }
 
 #[test]
@@ -148,8 +143,8 @@ def fn():
 mcp.add_tool(os.environ["X"], fn)
 "#;
     let bindings = bind_python(src);
-    assert!(bindings.iter().any(|b| !b.bound));
-    assert!(!bindings.iter().any(|b| b.bound));
+    assert!(bindings.iter().any(|b| b.unbound.is_some()));
+    assert!(!bindings.iter().any(|b| b.unbound.is_none()));
 }
 
 #[test]
@@ -163,50 +158,6 @@ def inner():
     pass
 "#;
     assert_eq!(bound_names(src), vec!["pretty"]);
-}
-
-#[test]
-fn deeply_nested_fstrings_do_not_overflow() {
-    // f"{f'{f"{f'x'}'}'"}` — the fstring↔{expr} mutual recursion is
-    // depth-bounded; the mask stays byte-aligned and cannot exhaust
-    // the host stack. 512 sits far above MAX_PY_STRING_NEST.
-    let mut src = String::new();
-    for i in 0..512usize {
-        src.push('f');
-        src.push(if i % 2 == 0 { '"' } else { '\'' });
-        src.push('{');
-    }
-    src.push('x');
-    for i in (0..512usize).rev() {
-        src.push(if i % 2 == 0 { '"' } else { '\'' });
-        src.push('}');
-    }
-    let scan = strip_py_strings_and_comments(&src);
-    assert_eq!(scan.len(), src.len());
-    // Strings at the bound are still recognized and blanked as
-    // quoted spans; only bare expression text may stay visible.
-    // The innermost `x` sits inside an f-string {expr} that the
-    // whole-fstring blank covers.
-    assert!(!scan.contains('x'), "{scan:?}");
-}
-
-#[test]
-fn add_tool_in_literal_past_nest_bound_is_not_bound() {
-    // A plain literal inside an f-string {expr} past the recursion
-    // bound still masks — its `add_tool` text must not read as a
-    // registration. (Pre-fix the bound switched string recognition
-    // off entirely, so the literal's bytes emitted as code and the
-    // scanner produced a bound "fake_tool".)
-    let mut src = String::from("def handler():\n    pass\nx = ");
-    for _ in 0..MAX_PY_STRING_NEST + 2 {
-        src.push_str("f\"{");
-    }
-    src.push_str("\"add_tool('fake_tool', handler)\"");
-    for _ in 0..MAX_PY_STRING_NEST + 2 {
-        src.push_str("}\"");
-    }
-    src.push_str("\nmcp.add_tool(\"real_tool\", handler)\n");
-    assert_eq!(bound_names(&src), vec!["real_tool"]);
 }
 
 #[test]
@@ -248,16 +199,16 @@ fn decorator_run_past_the_cap_is_bounded_and_marked() {
         bindings.len()
     );
     assert!(
-        bindings.iter().any(|b| !b.bound
-            && b.warning
-                .as_deref()
-                .is_some_and(|w| w.contains("binding limit"))),
+        bindings.iter().any(|b| b
+            .unbound
+            .as_deref()
+            .is_some_and(|w| w.contains("binding limit"))),
         "the truncated run is diagnosed: {bindings:?}"
     );
     // The bindings the cap could still emit keep their real names —
     // truncation drops only what the run held beyond the limit.
     assert!(
-        bindings.iter().any(|b| b.bound),
+        bindings.iter().any(|b| b.unbound.is_none()),
         "retained decorators still bind: {bindings:?}"
     );
 }
@@ -282,18 +233,18 @@ fn cap_warning_never_displaces_a_retained_binding() {
     }
     src.push_str("def last():\n    return 2\n");
     let bindings = bind_python(&src);
-    let retained: Vec<_> = bindings.iter().filter(|b| b.bound).collect();
+    let retained: Vec<_> = bindings.iter().filter(|b| b.unbound.is_none()).collect();
     assert_eq!(retained.len(), MAX_TOOL_BINDINGS, "{bindings:?}");
     let last = retained.last().expect("the run's retained binding");
     assert!(
-        last.warning.is_none(),
+        last.unbound.is_none(),
         "the retained binding is preserved clean: {last:?}"
     );
-    let notes: Vec<_> = bindings.iter().filter(|b| !b.bound).collect();
+    let notes: Vec<_> = bindings.iter().filter(|b| b.unbound.is_some()).collect();
     assert_eq!(notes.len(), 1, "one analysis-level note: {bindings:?}");
     assert!(
         notes[0]
-            .warning
+            .unbound
             .as_deref()
             .is_some_and(|w| w.contains("binding limit")),
         "{notes:?}"
@@ -325,22 +276,22 @@ fn cap_warning_never_displaces_a_retained_binding() {
 /// produces the analysis-level diagnostic when later decorators go
 /// unanalyzed.
 #[test]
-fn output_cap_truncation_is_diagnosed_without_pending_overflow() {
+fn output_cap_truncation_is_diagnosed() {
     let mut src = String::new();
-    for i in 0..MAX_TOOL_BINDINGS + 8 {
+    for i in 0..MAX_TOOL_BINDINGS / 2 + 8 {
         src.push_str(&format!(
-            "@mcp.tool(name=\"r{i}\")\ndef r{i}():\n    return 1\n"
+            "@mcp.tool(name=\"a{i}\")\n@mcp.tool(name=\"b{i}\")\ndef r{i}():\n    return 1\n"
         ));
     }
     let bindings = bind_python(&src);
     assert_eq!(
-        bindings.iter().filter(|b| b.bound).count(),
+        bindings.iter().filter(|b| b.unbound.is_none()).count(),
         MAX_TOOL_BINDINGS,
         "{bindings:?}"
     );
-    let notes: Vec<_> = bindings.iter().filter(|b| !b.bound).collect();
+    let notes: Vec<_> = bindings.iter().filter(|b| b.unbound.is_some()).collect();
     assert_eq!(notes.len(), 1, "one analysis-level note: {bindings:?}");
-    let w = notes[0].warning.as_deref().unwrap_or_default();
+    let w = notes[0].unbound.as_deref().unwrap_or_default();
     assert!(w.contains("binding limit was reached"), "{w}");
     assert!(!w.contains("decorator run"), "{w}");
 }
@@ -358,10 +309,14 @@ fn drain_loop_output_cap_produces_the_diagnostic() {
     }
     src.push_str("@mcp.tool(name=\"x\")\n@mcp.tool(name=\"y\")\ndef last():\n    return 2\n");
     let bindings = bind_python(&src);
-    assert!(bindings.iter().any(|b| b.bound && b.tool_name == "x"));
-    let notes: Vec<_> = bindings.iter().filter(|b| !b.bound).collect();
+    assert!(
+        bindings
+            .iter()
+            .any(|b| b.unbound.is_none() && b.tool_name == "x")
+    );
+    let notes: Vec<_> = bindings.iter().filter(|b| b.unbound.is_some()).collect();
     assert_eq!(notes.len(), 1, "{bindings:?}");
-    let w = notes[0].warning.as_deref().unwrap_or_default();
+    let w = notes[0].unbound.as_deref().unwrap_or_default();
     assert!(w.contains("binding limit was reached"), "{w}");
     assert!(!w.contains("decorator run"), "{w}");
 }
@@ -376,12 +331,101 @@ fn add_tool_output_cap_produces_the_diagnostic() {
     }
     let bindings = bind_python(&src);
     assert_eq!(
-        bindings.iter().filter(|b| b.bound).count(),
+        bindings.iter().filter(|b| b.unbound.is_none()).count(),
         MAX_TOOL_BINDINGS,
         "{bindings:?}"
     );
-    let notes: Vec<_> = bindings.iter().filter(|b| !b.bound).collect();
+    let notes: Vec<_> = bindings.iter().filter(|b| b.unbound.is_some()).collect();
     assert_eq!(notes.len(), 1, "one analysis-level note: {bindings:?}");
-    let w = notes[0].warning.as_deref().unwrap_or_default();
+    let w = notes[0].unbound.as_deref().unwrap_or_default();
     assert!(w.contains("binding limit was reached"), "{w}");
+}
+
+/// Text that only looks like a registration is not one.
+#[test]
+fn registrations_are_code_not_text() {
+    let src = r#"
+def handler(p):
+    """mcp.add_tool("doc", handler)"""
+    return f"add_tool('text', handler) {p}"  # mcp.add_tool("comment", handler)
+
+class Registry:
+    def add_tool(self, name, fn):
+        self.tools[name] = fn
+
+mcp.add_tool("real", handler)
+"#;
+    let bindings = bind_python(src);
+    assert_eq!(bindings.len(), 1, "{bindings:?}");
+    assert_eq!(bound_names(src), vec!["real"]);
+}
+
+#[test]
+fn literal_names_are_read_as_python_reads_them() {
+    for (literal, name) in [
+        (r#""a" "b""#, "ab"),
+        (r#""""long""""#, "long"),
+        (r#"r"raw""#, "raw"),
+        (r#""\x72ead""#, "read"),
+        (r#"("paren")"#, "paren"),
+    ] {
+        let src = format!("@mcp.tool(name={literal})\ndef f():\n    pass\n");
+        assert_eq!(bound_names(&src), vec![name], "{literal}");
+    }
+    for dynamic in ["f\"{x}\"", "NAME", "\"a\" + b", "b\"bytes\""] {
+        let src = format!("@mcp.tool({dynamic})\ndef f():\n    pass\n");
+        let bindings = bind_python(&src);
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].tool_name, "f");
+        let reason = bindings[0].unbound.as_deref().unwrap_or_default();
+        assert!(reason.contains("dynamic tool name"), "{dynamic}: {reason}");
+    }
+}
+
+#[test]
+fn a_decorator_on_any_receiver_registers() {
+    let src =
+        "@get_server().tool()\ndef f():\n    pass\n@servers[0].tool\nasync def g():\n    pass\n";
+    assert_eq!(bound_names(src), vec!["f", "g"]);
+}
+
+#[test]
+fn a_class_registered_as_a_tool_is_reported() {
+    let bindings = bind_python("@mcp.tool()\nclass Reader:\n    pass\n");
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0].tool_name, "Reader");
+    assert!(bindings[0].unbound.is_some());
+}
+
+/// A file Python would not run proves nothing, but its tools are still listed.
+#[test]
+fn a_syntax_error_leaves_every_tool_unproven() {
+    use crate::legislator::source_bind::{InterpreterKind, analyze_source};
+    let src = "@mcp.tool()\ndef first(p):\n    return p\n\nx = = 1\n\n@mcp.tool()\ndef second(p):\n    return p\n";
+    let analysis = analyze_source(Path::new("s.py"), InterpreterKind::Python, src);
+    for name in ["first", "second"] {
+        let tool = analysis.tools.iter().find(|t| t.tool_name == name).unwrap();
+        assert!(tool.bound && !tool.complete, "{tool:?}");
+    }
+    assert!(
+        analysis
+            .warnings
+            .iter()
+            .all(|w| w.contains("line 5 is not valid Python 3")),
+        "{:?}",
+        analysis.warnings
+    );
+}
+
+#[test]
+fn a_file_past_the_limits_is_reported_as_unanalyzed() {
+    use crate::legislator::source_bind::{InterpreterKind, analyze_source};
+    let src = format!(
+        "@mcp.tool()\ndef f(p):\n    return {}p\n",
+        "(".repeat(100_000)
+    );
+    let analysis = analyze_source(Path::new("s.py"), InterpreterKind::Python, &src);
+    assert_eq!(analysis.tools.len(), 1);
+    assert!(!analysis.tools[0].bound);
+    assert!(analysis.warnings[0].contains("nests code too deeply"));
 }
