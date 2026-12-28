@@ -245,11 +245,13 @@ impl AuditSink for OpReportSink {
 }
 
 /// `file_sink_logger` over `OpReportSink` — returns the logger plus
-/// the receiver the test reads as the drain's completion signal.
-fn reported_file_sink_logger(
+/// the receiver the test reads the completed sink steps from.
+fn reported_file_sink_logger<C: AuditClock>(
     path: &Path,
     event_capacity: usize,
     fail_closed: bool,
+    sync_mode: AuditSyncMode,
+    clock: C,
 ) -> (AuditLogger, std::sync::mpsc::Receiver<(&'static str, bool)>) {
     let file = std::fs::OpenOptions::new()
         .create(true)
@@ -273,9 +275,9 @@ fn reported_file_sink_logger(
     };
     let core = WriterCore::new(
         sink,
-        TokioClock,
+        clock,
         writer_failed.clone(),
-        AuditSyncMode::Buffered,
+        sync_mode,
         session_id.clone(),
         path.to_path_buf(),
     );
@@ -508,7 +510,8 @@ async fn test_logger_medium_stays_buffered() {
 }
 
 /// `AuditSyncMode::EveryEvent` (`--audit-sync`) persists even an Info
-/// record as soon as the writer dequeues it — no buffered tail at all.
+/// record as soon as the writer dequeues it — no buffered tail at all,
+/// and one fsync per record.
 #[tokio::test]
 async fn test_logger_every_event_syncs_info_records() {
     let Some(dir) = make_test_dir("audit_sync_mode") else {
@@ -529,6 +532,31 @@ async fn test_logger_every_event_syncs_info_records() {
         lines.len(),
         3,
         "every-event mode must persist each record eagerly, got: {content}"
+    );
+    let _ = logger.shutdown().await;
+
+    // File content alone cannot tell a flush from an fsync — count the
+    // sink's own calls. The clock is frozen, so no periodic fsync mixes
+    // in before shutdown.
+    let (logger, ops_rx) = reported_file_sink_logger(
+        &dir.join("sync_ops.jsonl"),
+        EVENT_QUEUE_CAPACITY,
+        true,
+        AuditSyncMode::EveryEvent,
+        ManualClock::new(),
+    );
+    for _ in 0..3 {
+        logger.log(make_test_event());
+    }
+    records_processed(&logger).await;
+    let ops: Vec<_> = ops_rx
+        .try_iter()
+        .filter(|(op, _)| matches!(*op, "write_record" | "sync_file"))
+        .collect();
+    assert_eq!(
+        ops,
+        [("write_record", true), ("sync_file", true)].repeat(3),
+        "every-event mode must fsync once after each record"
     );
 
     let _ = logger.shutdown().await;
@@ -835,7 +863,8 @@ async fn test_logger_drop_still_drains() {
     };
     let path = dir.join("drop.jsonl");
     let ops_rx = {
-        let (logger, ops_rx) = reported_file_sink_logger(&path, 8, true);
+        let (logger, ops_rx) =
+            reported_file_sink_logger(&path, 8, true, AuditSyncMode::Buffered, TokioClock);
         for _ in 0..4 {
             logger.log(make_test_event());
         }
