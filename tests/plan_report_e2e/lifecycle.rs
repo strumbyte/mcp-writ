@@ -377,11 +377,11 @@ async fn leader_exit_with_a_stdout_holding_child_is_a_child_exit() {
     }
 }
 
-/// Whether the process has a SIGINT handler installed. Before that the
-/// signal would end the guard by its default disposition, with no
+/// Whether the process has a handler installed for `signal`. Before that
+/// the signal would end the guard by its default disposition, with no
 /// teardown at all.
 #[cfg(target_os = "linux")]
-fn catches_sigint(pid: u32) -> bool {
+fn catches(pid: u32, signal: i32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/status"))
         .ok()
         .and_then(|status| {
@@ -389,7 +389,7 @@ fn catches_sigint(pid: u32) -> bool {
                 .lines()
                 .find_map(|line| u64::from_str_radix(line.strip_prefix("SigCgt:")?.trim(), 16).ok())
         })
-        .is_some_and(|mask| mask & (1 << (libc::SIGINT - 1)) != 0)
+        .is_some_and(|mask| mask & (1 << (signal - 1)) != 0)
 }
 
 /// Whether `pid` still names a process that can run. An entry that is gone,
@@ -413,16 +413,29 @@ fn still_running(pid: u32) -> std::io::Result<bool> {
     Ok(!matches!(state, "Z" | "X"))
 }
 
-/// Interrupting a session whose leader has a child ends the whole tree,
-/// and says nothing else about it: a killed child that is merely waiting
-/// to be reaped must not be reported as a descendant that survived the
-/// teardown sweep.
+/// SIGINT or SIGTERM to the guard ends the whole tree of a session whose
+/// leader has a child and never exits on its own, removes the session's
+/// cgroup, and closes the audit bracket and the report. It says nothing
+/// else about the tree: a killed child that is merely waiting to be reaped
+/// must not be reported as a descendant that survived the teardown sweep.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn interrupted_session_reports_no_surviving_descendant() {
+    interrupted_session(libc::SIGINT, "SIGINT", "sigint").await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn terminated_session_reports_no_surviving_descendant() {
+    interrupted_session(libc::SIGTERM, "SIGTERM", "sigterm").await;
+}
+
+#[cfg(target_os = "linux")]
+async fn interrupted_session(signal: i32, name: &str, reason: &str) {
     let dir = common::real_tempdir();
     let policy = write_policy(&dir);
     let audit_log = dir.path().join("audit.jsonl");
+    let report = dir.path().join("report.json");
     let pidfile = dir.path().join("workload-child.pid");
     let mut child = Command::new(bin())
         .arg("run")
@@ -430,6 +443,8 @@ async fn interrupted_session_reports_no_surviving_descendant() {
         .arg(&policy)
         .arg("--audit-log")
         .arg(&audit_log)
+        .arg("--report")
+        .arg(&report)
         .args(["--", "sh", "-c", "sleep 30 & echo $! > \"$1\"; wait", "sh"])
         .arg(&pidfile)
         .env_remove("MCP_WRIT_SKIP_SANDBOX")
@@ -449,20 +464,20 @@ async fn interrupted_session_reports_no_surviving_descendant() {
         workload_child = std::fs::read_to_string(&pidfile)
             .ok()
             .and_then(|text| text.trim().parse::<u32>().ok());
-        if workload_child.is_some() && catches_sigint(guard) {
+        if workload_child.is_some() && catches(guard, signal) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let workload_child = workload_child.expect("the workload did not record its child");
     assert!(
-        catches_sigint(guard),
-        "the guard never installed its SIGINT handler"
+        catches(guard, signal),
+        "the guard never installed its {name} handler"
     );
     // SAFETY: `guard` is our own child and has not been waited for yet.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    let sent = unsafe { libc::kill(guard as libc::pid_t, libc::SIGINT) };
-    assert_eq!(sent, 0, "SIGINT to the guard failed");
+    let sent = unsafe { libc::kill(guard as libc::pid_t, signal) };
+    assert_eq!(sent, 0, "{name} to the guard failed");
 
     let out = timeout(Duration::from_secs(TIMEOUT_SECS), child.wait_with_output())
         .await
@@ -470,7 +485,43 @@ async fn interrupted_session_reports_no_surviving_descendant() {
         .expect("wait mcp-writ");
     drop(stdin);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(130), "stderr: {stderr}");
+    let code = 128 + signal;
+    assert_eq!(out.status.code(), Some(code), "stderr: {stderr}");
+
+    let types = audit_event_types(&audit_log);
+    assert!(
+        types.ends_with(&[
+            "server.disconnected".into(),
+            "session.ended".into(),
+            "guard.stopped".into()
+        ]),
+        "the audit bracket must close: {types:?}"
+    );
+    let audit = std::fs::read_to_string(&audit_log).unwrap();
+    assert!(audit.contains(&format!("reason={reason} ")), "{audit}");
+    let json = read_report(&report);
+    let result = member(json.value(), "result");
+    assert_eq!(
+        member(result, "status").as_string_str().unwrap(),
+        "interrupted"
+    );
+    assert_eq!(member(result, "detail").as_string_str().unwrap(), name);
+    assert_eq!(
+        member(result, "exit_code").as_integer_str().unwrap(),
+        code.to_string()
+    );
+    // The private cgroup is named after the guard that made it.
+    let leftover: Vec<_> = std::fs::read_dir("/sys/fs/cgroup")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|entry| entry.starts_with(&format!("mcp-writ-run-{guard}-")))
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "the session left its cgroup: {leftover:?}"
+    );
 
     // The child was killed with the tree. Its table entry can outlive the
     // guard as a zombie until whoever inherits it waits for it — and a
@@ -496,6 +547,76 @@ async fn interrupted_session_reports_no_surviving_descendant() {
         !stderr.contains("captured descendant identity remains"),
         "a killed child was reported as surviving the teardown sweep: {stderr}"
     );
+}
+
+/// A signal that arrives while the session is still being set up ends it
+/// like a later one. The guard listens from right before the spawn, so the
+/// signals here are sent as soon as it does.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn signal_during_startup_leaves_no_workload() {
+    for (round, signal) in [libc::SIGTERM, libc::SIGINT]
+        .into_iter()
+        .cycle()
+        .take(10)
+        .enumerate()
+    {
+        let dir = common::real_tempdir();
+        let policy = write_policy(&dir);
+        let audit_log = dir.path().join("audit.jsonl");
+        let mut child = Command::new(bin())
+            .arg("run")
+            .args(["--dry-run", "--policy"])
+            .arg(&policy)
+            .arg("--audit-log")
+            .arg(&audit_log)
+            .args(["--", "sh", "-c", "sleep 30; exit"])
+            .arg(dir.path())
+            .env_remove("MCP_WRIT_SKIP_SANDBOX")
+            .env("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn mcp-writ");
+        let guard = child.id().expect("guard pid");
+        let stdin = child.stdin.take().expect("stdin");
+        let deadline = std::time::Instant::now() + Duration::from_secs(TIMEOUT_SECS);
+        while !catches(guard, signal) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "round {round}: the guard never listened for signal {signal}"
+            );
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        // SAFETY: `guard` is our own child and has not been waited for yet.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let sent = unsafe { libc::kill(guard as libc::pid_t, signal) };
+        assert_eq!(sent, 0, "round {round}: signal {signal} failed");
+        let status = timeout(Duration::from_secs(TIMEOUT_SECS), child.wait())
+            .await
+            .expect("run timed out")
+            .expect("wait mcp-writ");
+        drop(stdin);
+        assert_eq!(status.code(), Some(128 + signal), "round {round}");
+        assert_eq!(
+            audit_event_types(&audit_log).last().map(String::as_str),
+            Some("guard.stopped"),
+            "round {round}"
+        );
+        // The workload carries this round's directory in its arguments.
+        let marker = dir.path().to_str().unwrap();
+        let survivors: Vec<_> = std::fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                std::fs::read_to_string(entry.path().join("cmdline"))
+                    .is_ok_and(|cmdline| cmdline.contains(marker))
+            })
+            .map(|entry| entry.file_name())
+            .collect();
+        assert!(survivors.is_empty(), "round {round}: {survivors:?}");
+    }
 }
 
 /// A refused policy load still brackets the audit stream —

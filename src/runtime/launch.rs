@@ -134,6 +134,9 @@ pub struct Launched {
     /// Post-spawn resources the session owns for its whole lifetime —
     /// see [`SessionKeeps`].
     pub keeps: SessionKeeps,
+    /// Listening since right before the spawn. Unregistered for a guest
+    /// launch, whose runner forwards signals instead.
+    pub stop_signals: crate::runtime::wait::StopSignals,
     /// The Auditor's session call tally — read back at session end
     /// to compute the report's correction candidates.
     pub call_tally: crate::auditor::proxy_state::SharedCallTally,
@@ -284,16 +287,21 @@ pub async fn launch(
     config: LaunchConfig,
     audit_logger: &AuditLogger,
 ) -> Result<Launched, LaunchError> {
+    let component = config.component;
     let mut launch = PreparedLaunch::new(config, audit_logger);
     #[cfg(target_os = "linux")]
     launch.refuse_unenforceable_linux()?;
     let (argv, resolved_exe) = launch.resolve_command()?;
     let code_identity = launch.verify_and_bind(&argv, &resolved_exe)?;
     let exec = launch.exec_spelling(&argv, &resolved_exe, &code_identity)?;
+    let stop_signals = match component {
+        Emitter::Host => crate::runtime::wait::StopSignals::register(),
+        Emitter::Guest => Default::default(),
+    };
     let spawned = launch
         .spawn(&argv, &resolved_exe, &exec, &code_identity)
         .await?;
-    launch.into_session(&resolved_exe, exec, spawned, code_identity)
+    launch.into_session(&resolved_exe, exec, spawned, code_identity, stop_signals)
 }
 
 #[cfg(test)]

@@ -1190,6 +1190,7 @@ async fn injected_auditor_first_poll_failure_is_observed_by_shutdown_reporting()
         report,
         session_audit,
         keeps,
+        stop_signals,
         call_tally,
         declared_tools,
     } = launched;
@@ -1204,7 +1205,7 @@ async fn injected_auditor_first_poll_failure_is_observed_by_shutdown_reporting()
     };
 
     let code = crate::runtime::wait::wait_for_session_shutdown_code_for_test(
-        crate::runtime::wait::ShutdownPolicy::Host,
+        crate::runtime::wait::ShutdownPolicy::Host(stop_signals),
         child,
         auditor_handle,
         fixture.logger.clone(),

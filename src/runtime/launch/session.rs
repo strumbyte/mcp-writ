@@ -76,6 +76,7 @@ impl<'a> PreparedLaunch<'a> {
         #[cfg_attr(not(unix), allow(unused_variables))] exec: ExecSpelling,
         spawned: Spawned,
         code_identity: CodeIdentity,
+        stop_signals: crate::runtime::wait::StopSignals,
     ) -> Result<Launched, LaunchError> {
         let Spawned {
             mut child,
@@ -382,6 +383,7 @@ impl<'a> PreparedLaunch<'a> {
                 #[cfg(all(unix, not(target_os = "linux")))]
                 _exec_staging: exec.fd_exec,
             },
+            stop_signals,
             call_tally,
             declared_tools,
         })

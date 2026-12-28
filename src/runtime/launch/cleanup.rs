@@ -487,13 +487,17 @@ mod tests {
             .spawn_unsandboxed_async(&["/bin/sh".into(), "-c".into(), "exit 23".into()])
             .unwrap();
         let directory = tempfile::tempdir().unwrap();
-        child.lifetime_cgroup = Some(crate::warden::cgroup::LifetimeCgroup {
-            dir: directory.path().to_owned(),
-            fd: std::fs::File::open(directory.path()).unwrap(),
-        });
+        let spawned_cgroup = child
+            .lifetime_cgroup
+            .replace(crate::warden::cgroup::LifetimeCgroup {
+                dir: directory.path().to_owned(),
+                fd: std::fs::File::open(directory.path()).unwrap(),
+            });
         // A missing cgroup.events cannot overwrite the direct child's status.
         assert!(matches!(child.wait_for_natural_exit().await,
             crate::warden::NaturalExit::Exited(Ok(status)) if status.code() == Some(23)));
+        // Removable only once the child has left it.
+        drop(spawned_cgroup);
         assert!(child.finish_linux_descendants().await.is_err());
         assert_eq!(
             child.descendant_cleanup_state(),

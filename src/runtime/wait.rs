@@ -10,9 +10,10 @@ use crate::warden::{ExitObserved, RunningChild};
 
 /// How [`wait_for_shutdown`] reacts to termination signals.
 pub enum ShutdownPolicy {
-    /// Host `mcp-writ run`: ctrl_c kills the child immediately, exit 130.
-    /// No SIGTERM handler.
-    Host,
+    /// Host `mcp-writ run`: ctrl_c or SIGTERM kills the child immediately,
+    /// exit 130/143. No grace period: MCP clients follow SIGTERM with
+    /// SIGKILL, and a guard killed mid-grace leaves the workload running.
+    Host(StopSignals),
     /// Container PID1 on Unix: forward SIGTERM/SIGINT to the child, allow a
     /// fixed grace period, then SIGKILL. Exit 143/130 or the child's own code.
     #[cfg(unix)]
@@ -610,11 +611,92 @@ pub fn spawn_audit_reopen_listener(audit_logger: &AuditLogger, session: &Session
     });
 }
 
-/// Shared ctrl_c shutdown for the host / non-Unix-PID1 loop — used both
+/// A signal that ends the host / non-Unix-PID1 session.
+struct StopSignal {
+    name: &'static str,
+    /// `reason=` of the `server.disconnected` record.
+    reason: &'static str,
+    code: i32,
+}
+
+const INTERRUPT: StopSignal = StopSignal {
+    name: "SIGINT",
+    reason: "sigint",
+    code: 130,
+};
+
+#[cfg(unix)]
+const TERMINATE: StopSignal = StopSignal {
+    name: "SIGTERM",
+    reason: "sigterm",
+    code: 143,
+};
+
+/// The signals the host / non-Unix-PID1 loop ends on. [`launch`] registers
+/// them right before it spawns the server, so one that arrives while the
+/// session is still being set up is held for the wait loop instead of
+/// ending the guard over a running server.
+///
+/// A Unix signal that is not registered keeps its default disposition.
+///
+/// [`launch`]: crate::runtime::launch::launch
+#[derive(Default)]
+pub struct StopSignals {
+    #[cfg(unix)]
+    sigint: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    sigterm: Option<tokio::signal::unix::Signal>,
+}
+
+impl StopSignals {
+    #[cfg(unix)]
+    pub(crate) fn register() -> Self {
+        use tokio::signal::unix::{SignalKind, signal};
+        let listen = |kind| {
+            signal(kind)
+                .inspect_err(|e| tracing::warn!("cannot listen for {kind:?}: {e}"))
+                .ok()
+        };
+        Self {
+            sigint: listen(SignalKind::interrupt()),
+            sigterm: listen(SignalKind::terminate()),
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn register() -> Self {
+        Self {}
+    }
+
+    #[cfg(unix)]
+    async fn recv(&mut self) -> &'static StopSignal {
+        async fn next(signal: &mut Option<tokio::signal::unix::Signal>) {
+            match signal {
+                Some(signal) => {
+                    signal.recv().await;
+                }
+                None => std::future::pending().await,
+            }
+        }
+        tokio::select! {
+            _ = next(&mut self.sigint) => &INTERRUPT,
+            _ = next(&mut self.sigterm) => &TERMINATE,
+        }
+    }
+
+    #[cfg(not(unix))]
+    async fn recv(&mut self) -> &'static StopSignal {
+        let _ = tokio::signal::ctrl_c().await;
+        &INTERRUPT
+    }
+}
+
+/// Shared signal shutdown for the host / non-Unix-PID1 loop — used both
 /// when the signal wins the main `select!` and when it arrives inside
 /// the auditor-first settle window (the relay's win must not swallow
-/// the interrupt).
+/// the signal).
 async fn interrupt_exit(
+    signal: &StopSignal,
     mut child: RunningChild,
     relay: &mut JoinHandle<Result<(), AuditorError>>,
     audit_logger: AuditLogger,
@@ -622,24 +704,24 @@ async fn interrupt_exit(
     session: ShutdownSession,
     report: Option<ReportTarget>,
 ) -> i32 {
-    if let Some(msg) = labels.interrupt {
-        tracing::info!("{msg}");
+    if labels.interrupt {
+        tracing::info!("Received {}, terminating MCP server", signal.name);
     }
     let _ = child.kill().await;
     let outcome = LaunchOutcome {
         status: "interrupted",
-        detail: Some("SIGINT".to_string()),
-        exit_code: Some(130),
+        detail: Some(signal.name.to_string()),
+        exit_code: Some(signal.code),
     };
     abort_relay(relay).await;
     finish_session(
         child,
         &audit_logger,
         session,
-        "sigint",
+        signal.reason,
         report,
         outcome,
-        130,
+        signal.code,
     )
     .await
 }
@@ -652,22 +734,23 @@ struct WaitLabels {
     child_exited: Option<&'static str>,
     /// `eprintln!("{prefix}: {e}")` when waiting on the child fails.
     wait_error: &'static str,
-    /// `tracing::info!` emitted on ctrl_c before killing the child.
-    interrupt: Option<&'static str>,
+    /// Emit `tracing::info!("Received {signal}, terminating MCP server")`
+    /// before killing the child.
+    interrupt: bool,
 }
 
 const HOST_LABELS: WaitLabels = WaitLabels {
     auditor_finished: true,
     child_exited: Some("MCP server exited"),
     wait_error: "Error waiting for MCP server",
-    interrupt: Some("Received SIGINT, terminating MCP server"),
+    interrupt: true,
 };
 
 const PID1_LABELS: WaitLabels = WaitLabels {
     auditor_finished: false,
     child_exited: None,
     wait_error: "mcp-secure-runner: error waiting for child",
-    interrupt: None,
+    interrupt: false,
 };
 
 #[cfg(unix)]
@@ -675,8 +758,8 @@ const PID1_UNIX_LABELS: WaitLabels = WaitLabels {
     auditor_finished: true,
     child_exited: Some("Child exited"),
     wait_error: "mcp-secure-runner: error waiting for child",
-    // Signals are forwarded, not handled by the ctrl_c arm.
-    interrupt: None,
+    // Signals are forwarded, not handled by the interrupt arm.
+    interrupt: false,
 };
 
 /// Wait for the auditor relay, natural child exit, or a termination signal,
@@ -748,8 +831,9 @@ async fn wait_for_session_shutdown_code(
         keeps,
     };
     let code = match policy {
-        ShutdownPolicy::Host => {
+        ShutdownPolicy::Host(stop) => {
             wait_interruptible(
+                stop,
                 child,
                 auditor_handle,
                 audit_logger,
@@ -765,6 +849,7 @@ async fn wait_for_session_shutdown_code(
         }
         ShutdownPolicy::Pid1NonUnix => {
             wait_interruptible(
+                StopSignals::register(),
                 child,
                 auditor_handle,
                 audit_logger,
@@ -897,8 +982,9 @@ fn relay_unless_exit_observed<'a>(
     })
 }
 
-/// Host / non-Unix PID1 wait: auditor, natural child exit, or ctrl_c.
+/// Host / non-Unix PID1 wait: auditor, natural child exit, or a stop signal.
 async fn wait_interruptible(
+    mut stop: StopSignals,
     mut child: RunningChild,
     mut auditor_handle: JoinHandle<Result<(), AuditorError>>,
     audit_logger: AuditLogger,
@@ -938,14 +1024,14 @@ async fn wait_interruptible(
             }
             let relay_code = auditor_exit_code(result, labels.auditor_finished);
             // Keep the interrupt monitored through the settle window —
-            // the relay's win must not swallow a concurrent ctrl_c.
+            // the relay's win must not swallow a concurrent signal.
             tokio::select! {
                 (code, outcome) = settle_relay_exit(&mut child, relay_code) => {
                     child.quiesce_namespaced_proxy().await;
                     finish_session(child, &audit_logger, session, "auditor_closed", report, outcome, code).await
                 }
-                _ = tokio::signal::ctrl_c() => {
-                    interrupt_exit(child, &mut auditor_handle, audit_logger, labels, session, report).await
+                signal = stop.recv() => {
+                    interrupt_exit(signal, child, &mut auditor_handle, audit_logger, labels, session, report).await
                 }
             }
         }
@@ -961,8 +1047,8 @@ async fn wait_interruptible(
                             s,
                             labels.child_exited,
                         ) => result,
-                        _ = tokio::signal::ctrl_c() => {
-                            return interrupt_exit(child, &mut auditor_handle, audit_logger, labels, session, report).await;
+                        signal = stop.recv() => {
+                            return interrupt_exit(signal, child, &mut auditor_handle, audit_logger, labels, session, report).await;
                         }
                     };
                     finish_session(child, &audit_logger, session, "child_exited", report, outcome, code).await
@@ -984,8 +1070,8 @@ async fn wait_interruptible(
                 }
             }
         }
-        _ = tokio::signal::ctrl_c() => {
-            interrupt_exit(child, &mut auditor_handle, audit_logger, labels, session, report).await
+        signal = stop.recv() => {
+            interrupt_exit(signal, child, &mut auditor_handle, audit_logger, labels, session, report).await
         }
         _ = audit_failure_wakes(&audit_watch, &mut fail_watch) => {
             audit_failed_exit(child, &mut auditor_handle, audit_logger, session, report).await
