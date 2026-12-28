@@ -5,15 +5,23 @@
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-fn wait_with_timeout(mut child: std::process::Child, timeout: Duration) -> Output {
-    let deadline = Instant::now() + timeout;
+/// The runner hashes its own image before anything else. A debug build
+/// is over 100 MiB and hashes unoptimized, which takes several seconds
+/// per runner and longer while other tests share the machine.
+const RUNNER_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Panics when the runner outlives the limit, so a slow host is not
+/// reported as a missing refusal.
+fn wait_for_runner(mut child: std::process::Child) -> Output {
+    let deadline = Instant::now() + RUNNER_TIMEOUT;
     loop {
         if child.try_wait().unwrap().is_some() {
             return child.wait_with_output().unwrap();
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
-            return child.wait_with_output().unwrap();
+            let output = child.wait_with_output().unwrap();
+            panic!("the runner did not exit within {RUNNER_TIMEOUT:?}: {output:?}");
         }
         std::thread::sleep(Duration::from_millis(25));
     }
@@ -74,7 +82,7 @@ fn run_write_grant_conflict(
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let output = wait_with_timeout(child, Duration::from_secs(10));
+    let output = wait_for_runner(child);
     (fixture, launch_id, output)
 }
 
@@ -180,7 +188,7 @@ fn runner_publishes_audit_snapshot_for_an_early_abort() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let output = wait_with_timeout(child, Duration::from_secs(10));
+    let output = wait_for_runner(child);
 
     assert!(
         !output.status.success(),
@@ -231,7 +239,7 @@ fn runner_rejects_report_key_supplied_only_through_the_environment() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let output = wait_with_timeout(child, Duration::from_secs(10));
+    let output = wait_for_runner(child);
 
     assert!(
         !output.status.success(),

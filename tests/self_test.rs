@@ -4,8 +4,7 @@
 //! JSON-RPC policy errors are never classified as `warden: pass`.
 
 #[cfg(target_os = "linux")]
-#[path = "common/open_path_fixture.rs"]
-mod open_path_fixture;
+mod common;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -39,7 +38,7 @@ fn fixture_open_path_py() -> Vec<String> {
 
 #[cfg(target_os = "linux")]
 fn compile_open_path_server() -> Option<PathBuf> {
-    match open_path_fixture::compiled_open_path_fixture_detailed() {
+    match common::compiled_open_path_fixture_detailed() {
         Ok(fixture) => Some(fixture.path),
         Err(e) if e.is_compile_failure() => panic!("{e}"),
         Err(_) => None,
@@ -183,6 +182,9 @@ async fn v3_policy_self_test_still_spawns() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn v3_policy_self_test_still_spawns() {
+    if !common::native_boundary_or_skip() {
+        return;
+    }
     let command = compile_open_path_server()
         .map(|bin| vec![bin.to_string_lossy().into_owned()])
         .unwrap_or_else(fixture_open_path_py);

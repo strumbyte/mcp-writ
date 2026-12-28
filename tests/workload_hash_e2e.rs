@@ -193,9 +193,24 @@ fn spawn_guard_report(
 
 fn pinned_session_supported() -> bool {
     #[cfg(target_os = "linux")]
-    if common::linux_cgroup_v2_unwritable() || common::linux_below_landlock_v4() {
+    {
+        common::native_boundary_or_skip()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
+/// Whether a native launch gets as far as workload verification. On Linux
+/// mechanism selection runs first and refuses the route without a mounted
+/// cgroup v2 hierarchy or enforceable Landlock rules. The hierarchy need
+/// not be writable: a refused verification never joins a cgroup.
+fn native_verification_reachable() -> bool {
+    #[cfg(target_os = "linux")]
+    if !common::linux_cgroup_v2_mounted() || common::linux_below_landlock_v4() {
         common::skip_e2e_test(
-            "pinned native launch requires a writable cgroup v2 hierarchy and enforceable Landlock rules",
+            "reaching native verification requires a mounted cgroup v2 hierarchy and enforceable Landlock rules",
         );
         return false;
     }
@@ -751,6 +766,10 @@ async fn native_binary_hash_binds_and_tamper_fails() {
         assert_handshake_ok(&policy_path, &argv).await;
     }
 
+    if !native_verification_reachable() {
+        return;
+    }
+
     // Tamper with the pinned file: the launch must fail closed. The
     // grandchild server exits on stdin EOF after the guard dies; on Windows
     // the exe image stays locked until it does, so poll the write.
@@ -842,6 +861,10 @@ async fn interpreted_entrypoint_hash_binds_and_tamper_fails() {
     let policy_path = write_policy(dir.path(), &draft);
     if pinned_session_supported() {
         assert_handshake_ok(&policy_path, &argv).await;
+    }
+
+    if !native_verification_reachable() {
+        return;
     }
 
     // Tamper with the script: verify_server_hashes catches the mismatch
@@ -1030,11 +1053,13 @@ async fn windows_share_pin_blocks_mid_session_replacement() {
 #[tokio::test]
 async fn unix_native_launch_refuses_replaceable_entrypoint() {
     // No `pinned_session_supported` gate here on purpose: the refusal
-    // under test belongs to the pre-spawn reverify, which runs before
-    // any sandbox capability matters — the launch must die at the
-    // gate even on a cgroup-less or Landlock-less host. If the
-    // pipeline ever reorders sandbox setup ahead of verification this
-    // test failing is exactly the signal that ordering regressed.
+    // under test belongs to the pre-spawn reverify, which runs before the
+    // launch joins a cgroup, so an unwritable hierarchy must not matter.
+    // If the pipeline ever reorders that join ahead of verification, this
+    // test failing is the signal. Only mechanism selection runs earlier.
+    if !native_verification_reachable() {
+        return;
+    }
     let Some(interp) = interpreter_or_skip("unix-entrypoint-gate") else {
         return;
     };
@@ -1254,7 +1279,7 @@ async fn module_and_inline_eval_emit_reason_not_fabricated_hash() {
 
     // When the interpreter itself resolved (binary-hash in the draft), `run`
     // on the inline-eval argv must refuse: inline eval is not hash-bindable.
-    if draft.contains("binary-hash \"") {
+    if draft.contains("binary-hash \"") && native_verification_reachable() {
         let policy_path = write_policy(dir.path(), &draft);
         let (code, stderr) = spawn_and_wait(&policy_path, &argv).await;
         assert_eq!(code, Some(1), "inline eval must be refused: {stderr}");

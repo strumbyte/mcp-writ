@@ -292,6 +292,9 @@ fn linux_skipped_plan_keeps_pinned_requirement_with_policy_waiver() {
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_plan_grants_come_from_the_same_build() {
+    if !super::super::spawn::native_boundary_buildable() {
+        return;
+    }
     let mut policy = policy_with_tools();
     policy.fs.read_only = vec!["/tmp".to_string()];
     policy.fs.read_write = vec!["/definitely/missing/mcp-writ".to_string()];
@@ -720,6 +723,9 @@ mod linux_observations {
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_allow_degraded_does_not_decide_plan_state() {
+    if !super::super::spawn::native_boundary_buildable() {
+        return;
+    }
     // allow_degraded tolerates partial enforcement at apply time; it
     // must not change what the plan claims was requested — the state
     // stays Planned (with a qualifier), not PartiallyApplied.
@@ -1149,8 +1155,9 @@ fn sandbox_skip_marks_os_controls_and_grants_nothing() {
         WindowsNativeMechanism::AppContainer,
     );
     // Every OS control that was Planned in the sandboxed plan is
-    // Skipped here; build-time states (NotApplicable / NotApplied)
-    // survive — they would not have applied anyway.
+    // Skipped here, as is one this host failed to build: a skipped
+    // sandbox is never built. Other build-time states (NotApplicable /
+    // NotApplied) survive — they would not have applied anyway.
     for normal in sandboxed
         .controls
         .iter()
@@ -1158,7 +1165,7 @@ fn sandbox_skip_marks_os_controls_and_grants_nothing() {
     {
         let skipped = plan.controls.iter().find(|c| c.id == normal.id).unwrap();
         match normal.state {
-            ControlState::Planned => assert_eq!(
+            ControlState::Planned | ControlState::Failed => assert_eq!(
                 skipped.state,
                 ControlState::Skipped,
                 "{} should be skipped",

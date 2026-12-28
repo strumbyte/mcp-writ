@@ -167,6 +167,20 @@ fn v6_globally_routable() -> bool {
         .is_ok()
 }
 
+/// Whether the kernel has the IPv6 family at all. The workload's own
+/// `socket(AF_INET6)` fails without it, network namespace or not, so no
+/// v6 packet reaches the route under test. A host that has the family
+/// but no v6 address or route still runs these legs.
+fn ipv6_family_or_skip() -> bool {
+    match UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)) {
+        Err(e) if e.raw_os_error() == Some(libc::EAFNOSUPPORT) => {
+            common::skip_e2e_test("the kernel has no IPv6 support");
+            false
+        }
+        _ => true,
+    }
+}
+
 /// The host's first routable v6 address (global or ULA — anything a
 /// host-side connect could reach), read straight from
 /// `/proc/net/if_inet6` so the test needs no privileges. `None` on a
@@ -1575,10 +1589,16 @@ fn masked_tmp_workload_is_screened_before_spawn() {
     // (the port-scoped TCP allow is native-satisfiable). The selection
     // evidence — native pick, masked token on `missing`, reason naming
     // the blocked root — is the PR-05 contract and holds whether or
-    // not this host can then launch native (a cgroup-less box refuses
-    // the native launch itself, which is a separate environmental
-    // verdict); on a native-capable host the workload also runs and
-    // the spawn record names the masked root.
+    // not this host can then launch native (a host whose cgroup v2
+    // hierarchy is unwritable refuses the native launch itself, which
+    // is a separate environmental verdict); on a native-capable host
+    // the workload also runs and the spawn record names the masked
+    // root. Without a mounted hierarchy native is never selectable.
+    if !common::linux_cgroup_v2_mounted() {
+        let _ = std::fs::remove_file(&masked_exe);
+        common::skip_e2e_test("falling back to native requires a mounted cgroup v2 hierarchy");
+        return;
+    }
     let dir = launch_tempdir();
     let policy = write_policy(dir.path(), "", &rules);
     let run = launch_env(
@@ -1863,7 +1883,7 @@ fn namespaced_configured_nat64_dns_grant_uses_embedded_endpoint() {
 /// evidence that canonicalization ran before the verdict.
 #[test]
 fn namespaced_configured_nat64_v4_deny_refuses_translation_spelling() {
-    if !namespaced_capable() {
+    if !namespaced_capable() || !ipv6_family_or_skip() {
         return;
     }
     if fixture().is_none() {
@@ -1908,7 +1928,7 @@ fn namespaced_configured_nat64_v4_deny_refuses_translation_spelling() {
 /// the v6 spelling the workload dialed.
 #[test]
 fn namespaced_ipv6_udp_deny_drops_and_audits() {
-    if !namespaced_capable() {
+    if !namespaced_capable() || !ipv6_family_or_skip() {
         return;
     }
     if fixture().is_none() {
@@ -1961,7 +1981,7 @@ fn namespaced_ipv6_udp_deny_drops_and_audits() {
 /// because `2001:db8::5` is a doc-net spelling nobody answers.
 #[test]
 fn namespaced_ipv6_allow_verdict_dial_fails_closed() {
-    if !namespaced_capable() {
+    if !namespaced_capable() || !ipv6_family_or_skip() {
         return;
     }
     if fixture().is_none() {

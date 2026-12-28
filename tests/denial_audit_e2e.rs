@@ -472,6 +472,9 @@ fn scenario_b_direct_443_egress_denied_and_audited() {
         common::skip_e2e_test(&format!("kernel lacks unotify support: {e}"));
         return;
     }
+    if !common::native_boundary_or_skip() {
+        return;
+    }
     let dir = workdir("scenario-b");
     let policy = scenario_b_policy(&dir);
     let audit = dir.join("audit.jsonl");
