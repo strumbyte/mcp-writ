@@ -499,7 +499,8 @@ async fn noclwait_inner() -> ! {
             std::process::exit(NOCLDWAIT_RC_UNSUPPORTED);
         }
     }
-    let mut child = spawn_sh("exit 0");
+    // `process::exit` below skips drops, so a cgroup would be left behind.
+    let mut child = spawn_sh_with_cgroup("exit 0", false);
     for _ in 0..500 {
         match child.try_wait() {
             // The unanswerable probe surfaced — the fixed behavior.
@@ -835,11 +836,8 @@ async fn kill_captures_setsid_escapee_before_group_escalation() {
         "python3 -c 'import os,sys,time,pathlib; os.setsid(); pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(30)' \"{}\" & wait",
         pidfile.display()
     );
-    let mut child = spawn_sh(&script);
-    #[cfg(target_os = "linux")]
-    {
-        child.lifetime_cgroup = None;
-    }
+    // No cgroup: its kill sweep would reach the escapee first.
+    let mut child = spawn_sh_with_cgroup(&script, false);
     let mut escapee_pid = None;
     for _ in 0..200 {
         if let Ok(text) = std::fs::read_to_string(&pidfile)

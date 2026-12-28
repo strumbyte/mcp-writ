@@ -320,7 +320,7 @@ fn denied_cidr_connect_is_refused_and_audited() {
 /// the workload wrote.
 #[test]
 fn configured_nat64_v4_deny_is_refused_and_audited() {
-    if !supported() {
+    if !supported() || !common::ipv6_family_or_skip() {
         return;
     }
     let dir = workdir("nat64-deny");
@@ -363,7 +363,7 @@ fn configured_nat64_v4_deny_is_refused_and_audited() {
 /// mistake in the split form.
 #[test]
 fn configured_nat64_split_layout_v4_deny_is_refused() {
-    if !supported() {
+    if !supported() || !common::ipv6_family_or_skip() {
         return;
     }
     let dir = workdir("nat64-split-deny");
@@ -407,7 +407,7 @@ fn configured_nat64_split_layout_v4_deny_is_refused() {
 /// not the embedded-v4 deny, judges it).
 #[test]
 fn configured_nat64_nonzero_u_octet_does_not_translate() {
-    if !supported() {
+    if !supported() || !common::ipv6_family_or_skip() {
         return;
     }
     let dir = workdir("nat64-nonzero-u");
@@ -448,7 +448,7 @@ fn configured_nat64_nonzero_u_octet_does_not_translate() {
 /// other than EPERM) proves the grant scan authorized the connect.
 #[test]
 fn configured_nat64_embedded_grant_authorizes_connect() {
-    if !supported() {
+    if !supported() || !common::ipv6_family_or_skip() {
         return;
     }
     let dir = workdir("nat64-grant");
@@ -489,7 +489,7 @@ fn configured_nat64_embedded_grant_authorizes_connect() {
 /// default-deny posture refuses it.
 #[test]
 fn configured_nat64_v6_allow_does_not_authorize_embedded_endpoint() {
-    if !supported() {
+    if !supported() || !common::ipv6_family_or_skip() {
         return;
     }
     let dir = workdir("nat64-v6-allow");
@@ -531,7 +531,7 @@ fn configured_nat64_v6_allow_does_not_authorize_embedded_endpoint() {
 /// endpoint-agnostic `allow host="*"` can.
 #[test]
 fn configured_nat64_wildcard_v6_cidr_allow_does_not_authorize_embedded_endpoint() {
-    if !supported() {
+    if !supported() || !common::ipv6_family_or_skip() {
         return;
     }
     let dir = workdir("nat64-v6-wildcard-allow");
@@ -558,7 +558,7 @@ fn configured_nat64_wildcard_v6_cidr_allow_does_not_authorize_embedded_endpoint(
 /// mapped spelling.
 #[test]
 fn v4_mapped_connect_is_not_authorized_by_v6_allow() {
-    if !supported() {
+    if !supported() || !common::ipv6_family_or_skip() {
         return;
     }
     let dir = workdir("v4mapped-v6-allow");
@@ -744,7 +744,7 @@ fn port_qualified_allow_scopes_the_verdict() {
 /// deny-all produces the deny event for family=AF_INET6.
 #[test]
 fn ipv6_connect_denied() {
-    if !supported() {
+    if !supported() || !common::ipv6_family_or_skip() {
         return;
     }
     let dir = workdir("v6");
@@ -773,7 +773,7 @@ fn ipv6_connect_denied() {
 /// come from the projected entry.
 #[test]
 fn v4_mapped_v6_connect_denied() {
-    if !supported() {
+    if !supported() || !common::ipv6_family_or_skip() {
         return;
     }
     let dir = workdir("v4mapped");

@@ -34,16 +34,9 @@ use mcp_writ::auditor::checker;
 use mcp_writ::pathutil;
 
 mod common;
+use common::ChildGuard;
 
 const TIMEOUT_SECS: u64 = 20;
-
-struct ChildGuard(tokio::process::Child);
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.start_kill();
-    }
-}
 
 // ─── test layout ─────────────────────────────────────────────────────────────
 
@@ -331,8 +324,10 @@ fn assert_same_object(resolved: &str, resp: &str, ctx: &str) {
 // ─── direct fixture session ─────────────────────────────────────────────────
 
 struct FixtureSession {
-    _guard: ChildGuard,
+    // Fields drop in this order: the fixture exits once stdin closes, and
+    // the guard waits for that exit.
     stdin: tokio::process::ChildStdin,
+    _guard: ChildGuard,
     reader: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
     seq: u64,
 }
@@ -359,8 +354,8 @@ impl FixtureSession {
         let stdin = child.stdin.take().expect("fixture stdin");
         let stdout = child.stdout.take().expect("fixture stdout");
         Some(Self {
-            _guard: ChildGuard(child),
             stdin,
+            _guard: ChildGuard(child),
             reader: BufReader::new(stdout).lines(),
             seq: 0,
         })

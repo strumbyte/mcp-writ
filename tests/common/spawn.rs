@@ -2,6 +2,7 @@
 //! authorize them.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use super::paths::policy_path_str;
 
@@ -107,6 +108,36 @@ pub fn sha256_pin_of(path: &Path) -> String {
 pub fn sandbox_spawn_lock() -> &'static tokio::sync::Mutex<()> {
     static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     &LOCK
+}
+
+/// How long a dropped [`ChildGuard`] lets its child exit by itself.
+const CHILD_EXIT_GRACE: Duration = Duration::from_secs(20);
+
+/// Ends the child when the test does.
+///
+/// Tests close stdin and return, so the child is still tearing its
+/// session down when this drops. Killing it there would leave the
+/// session's private cgroup behind. A child that outlives the grace
+/// period fails the test: either it hangs, or the test still holds its
+/// stdin open. A test that already panicked kills its child at once.
+pub struct ChildGuard(pub tokio::process::Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        drop(self.0.stdin.take());
+        if std::thread::panicking() {
+            let _ = self.0.start_kill();
+            return;
+        }
+        let deadline = Instant::now() + CHILD_EXIT_GRACE;
+        while matches!(self.0.try_wait(), Ok(None)) {
+            if Instant::now() >= deadline {
+                let _ = self.0.start_kill();
+                panic!("the child did not exit within {CHILD_EXIT_GRACE:?} of the test ending");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 }
 
 // ─── sandboxed spawn helpers ─────────────────────────────────────────────

@@ -193,6 +193,21 @@ pub fn linux_below_landlock_v4() -> bool {
     kernel_release_below_landlock_v4(&release)
 }
 
+/// Whether the kernel has the IPv6 family at all. A workload's
+/// `socket(AF_INET6)` fails without it, so no v6 connect or packet
+/// reaches the route under test. A host that has the family but no v6
+/// address or route still runs the test. Reports the skip itself.
+#[cfg(target_os = "linux")]
+pub fn ipv6_family_or_skip() -> bool {
+    match std::net::UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, 0)) {
+        Err(e) if e.raw_os_error() == Some(libc::EAFNOSUPPORT) => {
+            super::skip_e2e_test("the kernel has no IPv6 support");
+            false
+        }
+        _ => true,
+    }
+}
+
 /// True when a cgroup v2 hierarchy is mounted where the launcher looks
 /// for it. Mechanism selection refuses the native route without one,
 /// before it resolves or verifies the workload. A cgroup v1 or hybrid

@@ -167,20 +167,6 @@ fn v6_globally_routable() -> bool {
         .is_ok()
 }
 
-/// Whether the kernel has the IPv6 family at all. The workload's own
-/// `socket(AF_INET6)` fails without it, network namespace or not, so no
-/// v6 packet reaches the route under test. A host that has the family
-/// but no v6 address or route still runs these legs.
-fn ipv6_family_or_skip() -> bool {
-    match UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)) {
-        Err(e) if e.raw_os_error() == Some(libc::EAFNOSUPPORT) => {
-            common::skip_e2e_test("the kernel has no IPv6 support");
-            false
-        }
-        _ => true,
-    }
-}
-
 /// The host's first routable v6 address (global or ULA — anything a
 /// host-side connect could reach), read straight from
 /// `/proc/net/if_inet6` so the test needs no privileges. `None` on a
@@ -1883,7 +1869,7 @@ fn namespaced_configured_nat64_dns_grant_uses_embedded_endpoint() {
 /// evidence that canonicalization ran before the verdict.
 #[test]
 fn namespaced_configured_nat64_v4_deny_refuses_translation_spelling() {
-    if !namespaced_capable() || !ipv6_family_or_skip() {
+    if !namespaced_capable() || !common::ipv6_family_or_skip() {
         return;
     }
     if fixture().is_none() {
@@ -1928,7 +1914,7 @@ fn namespaced_configured_nat64_v4_deny_refuses_translation_spelling() {
 /// the v6 spelling the workload dialed.
 #[test]
 fn namespaced_ipv6_udp_deny_drops_and_audits() {
-    if !namespaced_capable() || !ipv6_family_or_skip() {
+    if !namespaced_capable() || !common::ipv6_family_or_skip() {
         return;
     }
     if fixture().is_none() {
@@ -1981,7 +1967,7 @@ fn namespaced_ipv6_udp_deny_drops_and_audits() {
 /// because `2001:db8::5` is a doc-net spelling nobody answers.
 #[test]
 fn namespaced_ipv6_allow_verdict_dial_fails_closed() {
-    if !namespaced_capable() || !ipv6_family_or_skip() {
+    if !namespaced_capable() || !common::ipv6_family_or_skip() {
         return;
     }
     if fixture().is_none() {
