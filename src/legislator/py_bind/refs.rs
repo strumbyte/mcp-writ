@@ -3,10 +3,10 @@
 use std::ops::Range;
 
 use super::blocks::{
-    BlockKind, PyFile, find_at_depth0, is_assign_eq, is_word_char, logical_lines, skip_blank,
-    split_args, word_at,
+    BlockKind, PyFile, block_head, find_at_depth0, is_assign_eq, is_word_char, logical_lines,
+    params_open, skip_blank, split_args, word_at,
 };
-use super::strip_py_strings_and_comments;
+use super::{strip_py_strings_and_comments, tool_decorator_end};
 use crate::legislator::heuristics::Permission;
 use crate::legislator::refs::{CodeUnit, FileScope, ImportTarget, NameRef, UnitKind, UnitRefs};
 
@@ -23,7 +23,7 @@ pub(crate) fn python_scope(source: &str) -> FileScope {
             CodeUnit {
                 range: block.params.start..block.body.end,
                 kind: UnitKind::Class,
-                file_visible: block.indent == 0,
+                file_visible: !block.nested,
             },
         );
     }
@@ -44,7 +44,7 @@ pub(crate) fn python_scope(source: &str) -> FileScope {
                             CodeUnit {
                                 range: stmt.start + value..stmt.end,
                                 kind: UnitKind::Initializer,
-                                file_visible: line.indent == 0,
+                                file_visible: !line.nested,
                             },
                         );
                     }
@@ -62,21 +62,56 @@ pub(crate) fn python_scope(source: &str) -> FileScope {
     scope
 }
 
-/// Names read, and names bound, by one body. `params` is the handler's
-/// parameter list (empty for a class or an initializer).
-pub(crate) fn python_unit_refs(body: &str, params: &str, kind: Option<UnitKind>) -> UnitRefs {
+/// Names read, and names bound, by one body. `header` runs from the function's
+/// first decorator to the end of its parameter list (empty for a class or an
+/// initializer).
+pub(crate) fn python_unit_refs(body: &str, header: &str, kind: Option<UnitKind>) -> UnitRefs {
     let mut refs = UnitRefs::default();
-    let params = strip_py_strings_and_comments(params);
-    collect_params(&params, 0..params.len(), &mut refs, true);
+    let in_class = kind == Some(UnitKind::Class);
     let scan = strip_py_strings_and_comments(body);
-    collect_locals(&scan, &mut refs);
-    collect_names(
-        &scan,
-        0..scan.len(),
-        kind == Some(UnitKind::Class),
-        &mut refs,
-    );
+    collect_locals(&scan, in_class, &mut refs);
+    collect_names(&scan, 0..scan.len(), in_class, &mut refs);
+    collect_header(&strip_py_strings_and_comments(header), &mut refs);
     refs
+}
+
+/// Bind the parameters, and read what runs outside the function's own scope:
+/// default values and the decorators that wrap it.
+fn collect_header(scan: &str, refs: &mut UnitRefs) {
+    let mut outer = UnitRefs::default();
+    for line in logical_lines(scan) {
+        let text = &scan[line.range];
+        if text.starts_with('@') {
+            if tool_decorator_end(text).is_none() {
+                collect_names(text, 1..text.len(), false, &mut outer);
+                // `@wrap` calls `wrap`.
+                if let Some((name, end)) = word_at(text, skip_blank(text, 1))
+                    && end == text.trim_end().len()
+                {
+                    outer.names.insert(NameRef {
+                        root: name.to_string(),
+                        members: Vec::new(),
+                        used: true,
+                    });
+                }
+            }
+        } else if let Some((_, _, name_end)) = block_head(text) {
+            let open = params_open(text, name_end);
+            for (name, default) in params(text, (open + 1).min(text.len())..text.len()) {
+                refs.locals.insert(name.to_string());
+                collect_names(text, default, false, &mut outer);
+            }
+        }
+    }
+    // In `def t(run=run)` the default is the file's `run`.
+    for name in &outer.names {
+        if refs.locals.remove(&name.root) {
+            refs.nested_locals.insert(name.root.clone());
+        }
+    }
+    refs.names.append(&mut outer.names);
+    refs.perms.append(&mut outer.perms);
+    refs.unresolved.append(&mut outer.unresolved);
 }
 
 const COMPOUND_KEYWORDS: &[&str] = &[
@@ -209,53 +244,87 @@ fn next_char(s: &str, i: usize) -> usize {
     i + s[i..].chars().next().map_or(1, char::len_utf8)
 }
 
-/// Bind each parameter name; with `defaults`, also read the default values —
-/// `def t(cmd, run=os.system)` reaches `os.system`.
-fn collect_params(scan: &str, range: Range<usize>, refs: &mut UnitRefs, defaults: bool) {
+/// Each parameter's name and the range of its default value, empty if none.
+fn params(scan: &str, range: Range<usize>) -> Vec<(&str, Range<usize>)> {
+    let mut out = Vec::new();
     for arg in split_args(scan, range) {
-        let start = skip_blank(scan, arg.start);
-        let name_at = start + scan[start.min(arg.end)..arg.end].len()
-            - scan[start.min(arg.end)..arg.end]
-                .trim_start_matches('*')
-                .len();
-        if let Some((name, _)) = word_at(&scan[..arg.end], name_at.min(arg.end)) {
-            refs.locals.insert(name.to_string());
+        let text = &scan[..arg.end];
+        let mut at = skip_blank(text, arg.start);
+        while text.as_bytes().get(at) == Some(&b'*') {
+            at += 1;
         }
-        if defaults {
-            let eq = find_at_depth0(&scan[..arg.end], arg.start, is_assign_eq);
-            if eq < arg.end {
-                collect_names(scan, eq + 1..arg.end, false, refs);
-            }
+        if let Some((name, _)) = word_at(text, at) {
+            let eq = find_at_depth0(text, at, is_assign_eq);
+            out.push((name, (eq + 1).min(arg.end)..arg.end));
         }
     }
+    out
 }
 
 /// Names bound by statements and expressions of the body. Attribute and item
 /// assignments bind nothing.
-fn collect_locals(scan: &str, refs: &mut UnitRefs) {
+///
+/// Only what the body's own scope binds is local everywhere in it. A class has
+/// no such scope: its methods do not see the names in its body.
+fn collect_locals(scan: &str, in_class: bool, refs: &mut UnitRefs) {
+    let bytes = scan.as_bytes();
+    let mut own = Vec::new();
+    let mut inner = Vec::new();
     let mut declared_outer = Vec::new();
+    // Nested functions and classes, from the end of the name to the end of the
+    // block, in order.
+    let mut nested: Vec<Range<usize>> = Vec::new();
+    let mut block_indent = None;
+    if in_class {
+        nested.push(0..scan.len());
+    }
     for line in logical_lines(scan) {
+        if !in_class {
+            block_indent = block_indent.filter(|&indent| line.indent > indent);
+            if block_indent.is_some() {
+                if let Some(block) = nested.last_mut() {
+                    block.end = line.range.end;
+                }
+            } else if let Some((_, _, name_end)) = block_head(&scan[line.range.clone()]) {
+                block_indent = Some(line.indent);
+                nested.push(line.range.start + name_end..line.range.end);
+            }
+        }
         for stmt in simple_statements(scan, line.range) {
+            let at = stmt.start;
             let text = &scan[stmt];
             if let Some(("global" | "nonlocal", end)) = word_at(text, 0) {
-                declared_outer.extend(text[end..].split(',').map(|n| n.trim().to_string()));
+                declared_outer.extend(text[end..].split(',').map(str::trim));
                 continue;
             }
             let (names, _) = assignment(text);
-            refs.locals
-                .extend(names.into_iter().filter(|n| !n.contains('.')));
+            let scope = if nested.last().is_some_and(|block| block.contains(&at)) {
+                &mut inner
+            } else {
+                &mut own
+            };
+            scope.extend(names.into_iter().filter(|n| !n.contains('.')));
         }
     }
+    let mut blocks = nested.into_iter().peekable();
     let mut i = 0;
+    let mut depth = 0usize;
     let mut last_word: Option<&str> = None;
     while i < scan.len() {
+        while blocks.peek().is_some_and(|block| block.end <= i) {
+            blocks.next();
+        }
+        let in_block = blocks.peek().is_some_and(|block| block.contains(&i));
+        let scope = if in_block { &mut inner } else { &mut own };
         let Some((word, end)) = word_at(scan, i) else {
-            if scan.as_bytes()[i..].starts_with(b":=")
+            if bytes[i..].starts_with(b":=")
                 && let Some(name) = last_word
             {
-                refs.locals.insert(name.to_string());
+                scope.push(name.to_string());
             }
-            i = next_char(scan, i);
+            let next = next_char(scan, i);
+            depth = depth_after(depth, &bytes[i..next]);
+            i = next;
             continue;
         };
         i = end;
@@ -264,38 +333,39 @@ fn collect_locals(scan: &str, refs: &mut UnitRefs) {
             // Loop and comprehension targets run up to `in`; `as` binds one
             // name or a parenthesized tuple of them.
             "for" => {
+                let scope = if depth > 0 { &mut inner } else { scope };
                 while let Some((name, end)) = next_target(scan, i) {
                     i = end;
                     if name == "in" {
                         break;
                     }
-                    refs.locals.insert(name.to_string());
+                    scope.push(name.to_string());
                 }
             }
             "as" => {
                 let open = skip_blank(scan, i);
-                if scan.as_bytes().get(open) == Some(&b'(') {
+                if bytes.get(open) == Some(&b'(') {
                     while let Some((name, end)) = next_target(scan, i) {
                         i = end;
-                        refs.locals.insert(name.to_string());
-                        if scan.as_bytes().get(skip_blank(scan, i)) != Some(&b',') {
+                        scope.push(name.to_string());
+                        if bytes.get(skip_blank(scan, i)) != Some(&b',') {
                             break;
                         }
                     }
                 } else if let Some((name, end)) = word_at(scan, open) {
-                    refs.locals.insert(name.to_string());
+                    scope.push(name.to_string());
                     i = end;
                 }
             }
             "lambda" => {
                 while let Some((name, end)) = next_target(scan, i) {
-                    refs.locals.insert(name.to_string());
+                    inner.push(name.to_string());
                     i = end;
                     let mut sep = skip_blank(scan, i);
-                    if scan.as_bytes().get(sep) == Some(&b'=') {
+                    if bytes.get(sep) == Some(&b'=') {
                         sep = find_at_depth0(scan, sep, |b, i| matches!(b[i], b',' | b':' | b'\n'));
                     }
-                    if scan.as_bytes().get(sep) != Some(&b',') {
+                    if bytes.get(sep) != Some(&b',') {
                         i = sep.max(i);
                         break;
                     }
@@ -303,23 +373,38 @@ fn collect_locals(scan: &str, refs: &mut UnitRefs) {
                 }
             }
             "def" | "class" => {
-                if let Some((name, end)) = word_at(scan, skip_blank(scan, i)) {
-                    refs.locals.insert(name.to_string());
-                    i = end;
-                    let open = skip_blank(scan, end);
-                    if word == "def" && scan.as_bytes().get(open) == Some(&b'(') {
+                if let Some((name, name_end)) = word_at(scan, skip_blank(scan, i)) {
+                    scope.push(name.to_string());
+                    i = name_end;
+                    let open = params_open(scan, name_end);
+                    if word == "def" && bytes.get(open) == Some(&b'(') {
                         let close = find_at_depth0(scan, open + 1, |_, _| false);
-                        collect_params(scan, open + 1..close, refs, false);
-                        i = close;
+                        for (name, _) in params(scan, open + 1..close) {
+                            inner.push(name.to_string());
+                        }
+                        i = open;
                     }
                 }
             }
             _ => {}
         }
+        depth = depth_after(depth, &bytes[end..i]);
     }
+    refs.locals.extend(own);
+    refs.nested_locals.extend(inner);
     for name in declared_outer {
-        refs.locals.remove(&name);
+        refs.locals.remove(name);
+        refs.nested_locals.remove(name);
     }
+}
+
+/// Bracket depth after `code`, starting from `depth`.
+fn depth_after(depth: usize, code: &[u8]) -> usize {
+    code.iter().fold(depth, |depth, b| match b {
+        b'(' | b'[' | b'{' => depth + 1,
+        b')' | b']' | b'}' => depth.saturating_sub(1),
+        _ => depth,
+    })
 }
 
 /// Next identifier of a target list, crossing only `(`, `[`, `,`, `*`, and

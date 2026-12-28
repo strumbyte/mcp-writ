@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::legislator::source_bind::{
@@ -87,34 +87,34 @@ fn functions_of(source: &str, file: &PyFile) -> FunctionTable {
         truncated: false,
     };
     let mut bytes_left = MAX_FUNCTION_BODY_BYTES;
+    // `global go` before a nested `def go` defines the file-level name.
+    let globals: HashSet<&str> = (0..file.lines.len())
+        .filter_map(|i| file.line_text(i).strip_prefix("global "))
+        .flat_map(|names| names.split(',').map(str::trim))
+        .collect();
     for block in file.blocks.iter().filter(|b| b.kind == BlockKind::Def) {
-        let retained = block.body.len() + block.params.len();
+        let header = file.header_start(block)..block.params.end;
+        let retained = block.body.len() + header.len();
         if table.functions.len() >= MAX_SOURCE_FUNCTIONS || retained > bytes_left {
             table.truncated = true;
             break;
         }
         bytes_left -= retained;
-        let top_level = block.indent == 0;
+        let top_level = !block.nested || globals.contains(block.name.as_str());
         *table
             .definitions
             .entry((block.name.clone(), top_level))
             .or_default() += 1;
         table.by_line.insert(block.line, table.functions.len());
-        table
-            .functions
-            .push(function_from_block(source, block, top_level));
+        table.functions.push(SourceFunction {
+            name: block.name.clone(),
+            body: Rc::from(&source[block.body.clone()]),
+            params: Rc::from(&source[header]),
+            top_level,
+            function_flavor: FunctionFlavor::NORMAL,
+        });
     }
     table
-}
-
-fn function_from_block(source: &str, block: &Block, top_level: bool) -> SourceFunction {
-    SourceFunction {
-        name: block.name.clone(),
-        body: Rc::from(&source[block.body.clone()]),
-        params: Rc::from(&source[block.params.clone()]),
-        top_level,
-        function_flavor: FunctionFlavor::NORMAL,
-    }
 }
 
 /// Collects decorator bindings into `out`, pushing truncation
@@ -138,12 +138,7 @@ fn collect_decorator_bindings(
     // never cleared.
     let mut pending: Vec<DecoratorName> = Vec::new();
     let mut pending_capped = false;
-    let def_names: HashMap<usize, &str> = file
-        .blocks
-        .iter()
-        .filter(|b| b.kind == BlockKind::Def)
-        .map(|b| (b.line, b.name.as_str()))
-        .collect();
+    let by_line: HashMap<usize, &Block> = file.blocks.iter().map(|b| (b.line, b)).collect();
     for idx in 0..file.lines.len() {
         if file.line_text(idx).starts_with('@') {
             if let Some(name) = tool_decorator_name(source, file, idx) {
@@ -158,7 +153,7 @@ fn collect_decorator_bindings(
         if pending.is_empty() {
             continue;
         }
-        let Some(&fn_name) = def_names.get(&idx) else {
+        let Some(&block) = by_line.get(&idx) else {
             pending.clear();
             continue;
         };
@@ -168,7 +163,14 @@ fn collect_decorator_bindings(
                 note_once(notes, output_cap_note());
                 return;
             }
-            out.push(decorated_binding(name, fn_name, idx, table));
+            out.push(match block.kind {
+                BlockKind::Def => decorated_binding(name, &block.name, idx, table),
+                BlockKind::Class => unbound(
+                    block.name.clone(),
+                    None,
+                    "Unbound: a class is registered as a tool; review required".into(),
+                ),
+            });
         }
     }
     emit_pending_cap_note(notes, pending_capped);
@@ -254,22 +256,29 @@ enum DecoratorName {
     Unbound(String),
 }
 
+/// Offset just past the callee of a `@….tool` / `@….tool(…)` decorator, or
+/// `None` for any other decorator.
+fn tool_decorator_end(text: &str) -> Option<usize> {
+    let (mut word, mut at) = word_at(text, skip_blank(text, 1))?;
+    loop {
+        let mut next = skip_blank(text, at);
+        // `@get_server().tool`, `@servers[0].tool`
+        while matches!(text.as_bytes().get(next), Some(b'(' | b'[')) {
+            next = skip_blank(text, find_at_depth0(text, next + 1, |_, _| false) + 1);
+        }
+        if text.as_bytes().get(next) != Some(&b'.') {
+            return (word == "tool").then_some(skip_blank(text, at));
+        }
+        (word, at) = word_at(text, skip_blank(text, next + 1))?;
+    }
+}
+
 /// The tool name a `@….tool` / `@….tool(…)` decorator registers, or `None`
 /// for any other decorator.
 fn tool_decorator_name(source: &str, file: &PyFile, line: usize) -> Option<DecoratorName> {
     let text = file.line_text(line);
     let base = file.lines[line].range.start;
-    let (mut word, mut at) = word_at(text, skip_blank(text, 1))?;
-    loop {
-        at = skip_blank(text, at);
-        if text.as_bytes().get(at) != Some(&b'.') {
-            break;
-        }
-        (word, at) = word_at(text, skip_blank(text, at + 1))?;
-    }
-    if word != "tool" {
-        return None;
-    }
+    let at = tool_decorator_end(text)?;
     if text.as_bytes().get(at) != Some(&b'(') {
         return Some(DecoratorName::FunctionName);
     }
@@ -365,7 +374,8 @@ fn collect_add_tool_bindings(
                 .get(after)
                 .is_none_or(|&b| !is_ident_byte(b));
         let open = skip_blank(scan, after);
-        if !whole_word || scan.as_bytes().get(open) != Some(&b'(') {
+        let defined = scan[..at].trim_end().ends_with("def");
+        if !whole_word || defined || scan.as_bytes().get(open) != Some(&b'(') {
             continue;
         }
         if out.len() >= MAX_TOOL_BINDINGS {

@@ -350,3 +350,41 @@ fn deeply_nested_open_reports_both_accesses() {
     assert!(perms.contains(&Permission::FileRead), "{perms:?}");
     assert!(perms.contains(&Permission::FileWrite), "{perms:?}");
 }
+
+/// Capabilities of a tool whose whole body is `expr`.
+fn tool_perms(expr: &str) -> Vec<Permission> {
+    let caps = caps_of(&format!("@mcp.tool()\ndef t(p, mode, a):\n    {expr}\n"));
+    assert!(caps[0].bound, "{expr}: {caps:?}");
+    caps[0].permissions.clone()
+}
+
+/// Unpacked arguments may carry a mode.
+#[test]
+fn open_with_unpacked_arguments_may_write() {
+    use Permission::{FileRead, FileWrite};
+    assert_eq!(tool_perms("open(*a)"), [FileWrite]);
+    assert_eq!(tool_perms("open(p, **a)"), [FileWrite]);
+    assert_eq!(tool_perms("open(p, 'r', **a)"), [FileRead]);
+}
+
+/// Parsing a URL opens no connection.
+#[test]
+fn url_parsing_is_not_network() {
+    let src = "import urllib.parse\n@mcp.tool()\ndef t(p):\n    return urllib.parse.quote(p)\n";
+    let caps = caps_of(src);
+    assert!(
+        caps[0].complete && caps[0].permissions.is_empty(),
+        "{caps:?}"
+    );
+    let src = "import urllib.request\n@mcp.tool()\ndef t(p):\n    urllib.request.urlopen(p)\n";
+    assert_eq!(caps_of(src)[0].permissions, [Permission::NetworkOutbound]);
+}
+
+fn caps_of(src: &str) -> Vec<ToolCapability> {
+    analyze_source(
+        std::path::Path::new("server.py"),
+        InterpreterKind::Python,
+        src,
+    )
+    .tools
+}

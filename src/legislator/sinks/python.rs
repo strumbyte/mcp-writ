@@ -32,8 +32,10 @@ pub(super) fn scan_python_sinks(body: &str) -> (Vec<Permission>, Vec<String>) {
         push_perm(&mut perms, Permission::ProcessExec);
     }
 
-    if contains_substr(&scan, "urllib")
-        || contains_substr(&scan, "urlopen")
+    // `urllib.parse` and `urllib.error` open no connection.
+    if scan.match_indices("urllib").any(|(at, m)| {
+        !scan[at + m.len()..].starts_with(".parse") && !scan[at + m.len()..].starts_with(".error")
+    }) || contains_substr(&scan, "urlopen")
         || contains_substr(&scan, "requests.")
         || contains_substr(&scan, "httpx")
         || contains_substr(&scan, "socket.")
@@ -324,7 +326,11 @@ fn mode_implies_write(args: &str) -> bool {
         // Unknown mode expression — fail-secure: treat as write-capable.
         return true;
     }
-    false
+    // Unpacked arguments may carry a mode.
+    args.contains('*') && {
+        let code = strip_py_strings_and_comments(args);
+        code.trim_start().starts_with('*') || code.contains("**")
+    }
 }
 
 fn mode_chars_write(mode: &str) -> bool {

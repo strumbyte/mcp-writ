@@ -15,6 +15,8 @@ pub(super) struct LogicalLine {
     /// First non-blank byte through the end (excluding the newline).
     pub(super) range: Range<usize>,
     pub(super) indent: usize,
+    /// Inside a `def` or `class`; an `if` or `try` does not count.
+    pub(super) nested: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +32,8 @@ pub(super) struct Block {
     /// Index of the header in [`PyFile::lines`].
     pub(super) line: usize,
     pub(super) indent: usize,
+    /// Inside another `def` or `class`.
+    pub(super) nested: bool,
     /// Parameter list (or base-class list), without the parentheses.
     pub(super) params: Range<usize>,
     /// Text after the header's `:` up to the next line at the same or a
@@ -46,8 +50,8 @@ pub(super) struct PyFile {
 impl PyFile {
     pub(super) fn parse(source: &str) -> Self {
         let scan = strip_py_strings_and_comments(source);
-        let lines = logical_lines(&scan);
-        let blocks = blocks(&scan, &lines);
+        let mut lines = logical_lines(&scan);
+        let blocks = blocks(&scan, &mut lines);
         Self {
             scan,
             lines,
@@ -57,6 +61,15 @@ impl PyFile {
 
     pub(super) fn line_text(&self, idx: usize) -> &str {
         &self.scan[self.lines[idx].range.clone()]
+    }
+
+    /// Start of the first decorator of the block, or of the block itself.
+    pub(super) fn header_start(&self, block: &Block) -> usize {
+        let mut first = block.line;
+        while first > 0 && self.line_text(first - 1).starts_with('@') {
+            first -= 1;
+        }
+        self.lines[first].range.start
     }
 }
 
@@ -167,6 +180,7 @@ pub(super) fn logical_lines(scan: &str) -> Vec<LogicalLine> {
         out.push(LogicalLine {
             range: start..end,
             indent: start - line_start,
+            nested: false,
         });
         i = end + 1;
     }
@@ -174,7 +188,7 @@ pub(super) fn logical_lines(scan: &str) -> Vec<LogicalLine> {
 }
 
 /// `(kind, name, end of name)` when `text` starts a `def` or `class`.
-fn block_head(text: &str) -> Option<(BlockKind, &str, usize)> {
+pub(super) fn block_head(text: &str) -> Option<(BlockKind, &str, usize)> {
     let (mut word, mut end) = word_at(text, 0)?;
     if word == "async" {
         (word, end) = word_at(text, skip_blank(text, end))?;
@@ -188,10 +202,21 @@ fn block_head(text: &str) -> Option<(BlockKind, &str, usize)> {
     Some((kind, name, name_end))
 }
 
-fn blocks(scan: &str, lines: &[LogicalLine]) -> Vec<Block> {
+/// Offset of the parameter (or base-class) list's `(` or, without one, of what
+/// follows the name and its type parameters.
+pub(super) fn params_open(text: &str, name_end: usize) -> usize {
+    let at = skip_blank(text, name_end);
+    if text.as_bytes().get(at) == Some(&b'[') {
+        // PEP 695 type parameters.
+        return skip_blank(text, find_at_depth0(text, at + 1, |_, _| false) + 1);
+    }
+    at
+}
+
+fn blocks(scan: &str, lines: &mut [LogicalLine]) -> Vec<Block> {
     let mut out: Vec<Block> = Vec::new();
     let mut open: Vec<usize> = Vec::new();
-    for (idx, line) in lines.iter().enumerate() {
+    for (idx, line) in lines.iter_mut().enumerate() {
         while let Some(&top) = open.last() {
             if out[top].indent < line.indent {
                 break;
@@ -199,16 +224,13 @@ fn blocks(scan: &str, lines: &[LogicalLine]) -> Vec<Block> {
             out[top].body.end = line.range.start - line.indent;
             open.pop();
         }
+        line.nested = !open.is_empty();
         let base = line.range.start;
         let text = &scan[line.range.clone()];
-        let Some((kind, name, mut at)) = block_head(text) else {
+        let Some((kind, name, name_end)) = block_head(text) else {
             continue;
         };
-        at = skip_blank(text, at);
-        if text.as_bytes().get(at) == Some(&b'[') {
-            // PEP 695 type parameters.
-            at = skip_blank(text, find_at_depth0(text, at + 1, |_, _| false) + 1);
-        }
+        let mut at = params_open(text, name_end);
         let mut params = at..at;
         if text.as_bytes().get(at) == Some(&b'(') {
             let close = find_at_depth0(text, at + 1, |_, _| false);
@@ -227,6 +249,7 @@ fn blocks(scan: &str, lines: &[LogicalLine]) -> Vec<Block> {
             name: name.to_string(),
             line: idx,
             indent: line.indent,
+            nested: line.nested,
             params: base + params.start..base + params.end,
             // An unclosed block runs to end of file.
             body: base + colon + 1..scan.len(),

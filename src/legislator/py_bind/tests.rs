@@ -385,3 +385,37 @@ fn add_tool_output_cap_produces_the_diagnostic() {
     let w = notes[0].warning.as_deref().unwrap_or_default();
     assert!(w.contains("binding limit was reached"), "{w}");
 }
+
+/// Text that only looks like a registration is not one.
+#[test]
+fn registrations_are_code_not_text() {
+    let src = r#"
+def handler(p):
+    """mcp.add_tool("doc", handler)"""
+    return f"add_tool('text', handler) {p}"  # mcp.add_tool("comment", handler)
+
+class Registry:
+    def add_tool(self, name, fn):
+        self.tools[name] = fn
+
+mcp.add_tool("real", handler)
+"#;
+    let bindings = bind_python(src);
+    assert_eq!(bindings.len(), 1, "{bindings:?}");
+    assert_eq!(bound_names(src), vec!["real"]);
+}
+
+#[test]
+fn a_decorator_on_any_receiver_registers() {
+    let src =
+        "@get_server().tool()\ndef f():\n    pass\n@servers[0].tool\nasync def g():\n    pass\n";
+    assert_eq!(bound_names(src), vec!["f", "g"]);
+}
+
+#[test]
+fn a_class_registered_as_a_tool_is_reported() {
+    let bindings = bind_python("@mcp.tool()\nclass Reader:\n    pass\n");
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0].tool_name, "Reader");
+    assert!(!bindings[0].bound);
+}

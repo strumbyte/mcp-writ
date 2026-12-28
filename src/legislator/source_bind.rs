@@ -116,7 +116,8 @@ pub struct ToolBinding {
 pub struct SourceFunction {
     pub name: String,
     pub body: std::rc::Rc<str>,
-    /// Source text of the parameter list.
+    /// Source text of the parameter list. For Python, everything from the first
+    /// decorator up to its end.
     pub params: std::rc::Rc<str>,
     /// Declared at file top level — a same-named helper nested inside
     /// another function or block is a different variable and never

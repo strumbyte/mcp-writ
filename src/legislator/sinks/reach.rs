@@ -86,6 +86,18 @@ impl<'a> FileContext<'a> {
         }
     }
 
+    /// Whether the file defines `name` at file level, other than by import.
+    fn defines(&self, name: &str) -> bool {
+        self.functions_by_name
+            .get(name)
+            .is_some_and(|all| all.iter().any(|&i| self.functions[i].top_level))
+            || self
+                .scope
+                .units_by_name
+                .get(name)
+                .is_some_and(|all| all.iter().any(|&i| self.scope.units[i].file_visible))
+    }
+
     /// Function definitions `name` can refer to: a file-level one shadows
     /// same-named helpers nested in unrelated functions.
     fn functions_named(&self, name: &str) -> Vec<usize> {
@@ -293,10 +305,10 @@ fn scan_unit(
 
 /// Attribute every name in `refs` to file-local code, a known capability, or
 /// the unresolved list.
-fn resolve(refs: UnitRefs, kind: Option<UnitKind>, file: &FileContext<'_>, out: &mut UnitScan) {
-    merge_perms(&mut out.perms, refs.perms);
-    for name in refs.unresolved {
-        push_unresolved(out, &name);
+fn resolve(mut refs: UnitRefs, kind: Option<UnitKind>, file: &FileContext<'_>, out: &mut UnitScan) {
+    merge_perms(&mut out.perms, std::mem::take(&mut refs.perms));
+    for name in &refs.unresolved {
+        push_unresolved(out, name);
     }
     for target in &refs.modules {
         apply_import(target, file.language, out);
@@ -304,7 +316,7 @@ fn resolve(refs: UnitRefs, kind: Option<UnitKind>, file: &FileContext<'_>, out: 
     // Names sharing a root are adjacent; follow each root's code once.
     let mut followed: Option<&str> = None;
     for name in &refs.names {
-        if let Some(root) = resolve_name(name, &refs.locals, kind, file, followed, out) {
+        if let Some(root) = resolve_name(name, &refs, kind, file, followed, out) {
             followed = Some(root);
         }
     }
@@ -316,7 +328,7 @@ fn resolve(refs: UnitRefs, kind: Option<UnitKind>, file: &FileContext<'_>, out: 
 /// the last root returned; its code is already in `out.next`.
 fn resolve_name<'n>(
     name: &'n NameRef,
-    locals: &HashSet<String>,
+    refs: &UnitRefs,
     kind: Option<UnitKind>,
     file: &FileContext<'_>,
     followed: Option<&str>,
@@ -334,18 +346,29 @@ fn resolve_name<'n>(
         return None;
     }
     // An import is honoured even when the name also looks local: which one
-    // wins depends on scoping this scanner does not model.
-    if let Some(targets) = file.scope.imports.get(root) {
+    // wins depends on scoping this scanner does not model. In Python the file
+    // may define the name too (`except ImportError: def loads…`).
+    let imported = file.scope.imports.get(root);
+    if let Some(targets) = imported {
         for target in targets {
             apply_import(&target.with_members(&name.members), file.language, out);
         }
-        return None;
+        if !python || !file.defines(root) {
+            return None;
+        }
     }
     if python && name.members.iter().any(|m| m == "open") {
         push_unresolved(out, ".open()");
     }
-    if locals.contains(root) {
-        return None;
+    if imported.is_none() {
+        let known = || {
+            file.defines(root) || is_reflective(file.language, root) || {
+                python && python_builtin(root) != Reach::Unknown
+            }
+        };
+        if refs.locals.contains(root) || (refs.nested_locals.contains(root) && !known()) {
+            return None;
+        }
     }
     if followed == Some(root) {
         return followed.map(|_| root);

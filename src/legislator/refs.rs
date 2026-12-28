@@ -70,6 +70,10 @@ pub(crate) struct UnitRefs {
     pub(crate) names: BTreeSet<NameRef>,
     /// Names bound inside the unit: parameters, assignments, loop variables.
     pub(crate) locals: HashSet<String>,
+    /// Names bound only in a scope inside the unit (a comprehension, a lambda,
+    /// a nested function): elsewhere in the unit they still mean the file's
+    /// own definition, if there is one.
+    pub(crate) nested_locals: HashSet<String>,
     /// Modules loaded inline with a literal specifier (`require("fs").rm`).
     pub(crate) modules: Vec<ImportTarget>,
     /// Capabilities proven by a method name alone (`p.read_text()`).
