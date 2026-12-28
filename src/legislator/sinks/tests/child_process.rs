@@ -140,6 +140,97 @@ fn a_member_named_at_run_time_is_unproven() {
     }
 }
 
+/// Other code may name a member of it at run time, out of sight.
+#[test]
+fn the_module_handed_to_other_code_is_unproven() {
+    let shared = "const o = { cp }; const ops = {}; ops.cp = cp; \
+                  function f(m, k) { return m[k](1); } \
+                  class C { m = cp; go(a) { return this.m[a.k](a.c); } } \
+                  namespace N { export const n = require(\"child_process\"); }";
+    for body in [
+        "f(cp, a.k);",
+        "f(cp.default, a.k);",
+        "f(cp.promises, a.k);",
+        "f(require(\"child_process\"), a.k);",
+        "f(await import(\"child_process\"), a.k);",
+        "const g = (m) => m[a.k](a.c); g(cp);",
+        "import(\"child_process\").then((m) => m[a.k](a.c));",
+        "import(\"child_process\").then((m) => m[a.k][a.n](a.c)());",
+        "import(\"child_process\").catch(f).then((m) => m[a.k](a.c));",
+        "let m; import(\"child_process\").then((x) => { m = x; }); m[a.k](a.c);",
+        "[cp].map((m) => m[a.k](a.c));",
+        "o.cp[a.k](a.c);",
+        "ops.cp[a.k](a.c);",
+        "Reflect.get(cp, a.k)(a.c);",
+        "Object.values(cp)[a.k](a.c);",
+        "new C().go(a);",
+        "N.n[a.k](a.c);",
+        "return cp;",
+    ] {
+        let t = tool(&format!("{REQUIRE}\n{shared}"), body);
+        assert!(t.bound && !t.complete, "{body}\n{t:?}");
+        let exec = t.permissions.contains(&Permission::ProcessExec);
+        assert!(exec, "{body}\n{t:?}");
+    }
+}
+
+/// A name declared for the module is followed, so nothing is out of sight.
+#[test]
+fn a_declared_name_for_the_module_stays_proven() {
+    for body in [
+        "cp.exec(a.c);",
+        "const m = cp; m.exec(a.c);",
+        "const { exec: run } = cp; run(a.c);",
+        "const m = require(\"child_process\"); m.exec(a.c);",
+        "const m = await import(\"node:child_process\"); m.exec(a.c);",
+        "const m = (await import(\"child_process\")).default; m.exec(a.c);",
+        "const x = 1, m = require(\"child_process\"); m.exec(a.c);",
+        "const { exec } = await import(\"child_process\"); exec(a.c);",
+        "const { execSync } = require(\"child_process\"); return execSync(a.c);",
+    ] {
+        let t = tool(REQUIRE, body);
+        assert!(t.bound && t.complete, "{body}\n{t:?}");
+        assert_eq!(t.permissions, [Permission::ProcessExec], "{body}");
+    }
+}
+
+/// `f[k]` may be `Function` when `f` is a function, whatever it is.
+#[test]
+fn a_call_of_a_member_named_at_run_time_is_unproven() {
+    let prelude = "const table = { a: (x) => x }; const f = () => 1;";
+    for body in [
+        "a[a.k][a.k](a.c)();",
+        "\"\"[a.k][a.k](a.c)();",
+        "a.toString[a.k](a.c)();",
+        "f[a.k](a.c)();",
+        "table[a.k][a.k](a.c)();",
+        "a.x()[a.k](a.c);",
+        "a[a.k]?.[a.k]?.(a.c)();",
+        "a[a.k]![a.k]!(a.c)();",
+        "a[a.k][a.k].call(null, a.c)();",
+        "a[a.k] [a.k] . apply (null, [a.c])();",
+        "new a[a.k][a.k](a.c)();",
+        "a[`x`][`y`](a.c)();",
+    ] {
+        let t = tool(prelude, body);
+        assert!(t.bound && !t.complete, "{body}\n{t:?}");
+    }
+    for body in [
+        "return table[a.k](a.c);",
+        "return table[a.k](a.c).trim();",
+        "return a.rows[a.i][a.j];",
+        "return a.rows[a.i][a.j].trim();",
+        "return a.rows[0].map((x) => x);",
+        "return a.rows[a.i][Symbol.iterator]();",
+        "return a.rows[a.i] ? (a.x) : (a.y);",
+        "return { [a.k](x) { return x; } };",
+        "return table?.[a.k]?.(a.c);",
+    ] {
+        let t = tool(prelude, body);
+        assert!(t.bound && t.complete, "{body}\n{t:?}");
+    }
+}
+
 #[test]
 fn other_things_of_the_same_name_are_not_exec() {
     for (prelude, body) in [

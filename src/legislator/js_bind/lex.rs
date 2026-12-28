@@ -168,7 +168,7 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
 }
 
-fn is_ident_continue_char(c: char) -> bool {
+pub(super) fn is_ident_continue_char(c: char) -> bool {
     c == '$'
         || c == '_'
         || c == '\u{200c}'

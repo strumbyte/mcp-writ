@@ -5,7 +5,7 @@
 //! resolves to nothing the analyzer understands marks the tool incomplete
 //! instead of disappearing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use crate::legislator::heuristics::Permission;
@@ -38,6 +38,10 @@ impl<'a> ImportTarget<'a> {
 /// classifies as unresolved.
 pub(crate) const COMPUTED_MEMBER: &str = "[computed]";
 
+/// Last member of a module, or of a part of it, that `const name = …` receives:
+/// what is done with it is seen at each use of that name.
+pub(crate) const DECLARED_MODULE: &str = "[module]";
+
 /// One identifier read in a code unit, with the literal member chain after it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct NameRef<'a> {
@@ -58,7 +62,7 @@ fn dotted(root: &str, members: &[&str]) -> String {
     let mut out =
         String::with_capacity(root.len() + members.iter().map(|m| m.len() + 1).sum::<usize>());
     out.push_str(root);
-    for member in members {
+    for member in members.iter().filter(|m| **m != DECLARED_MODULE) {
         out.push('.');
         out.push_str(member);
     }
@@ -140,6 +144,8 @@ pub(crate) struct FileScope<'a> {
     pub(crate) units: Vec<CodeUnit>,
     names: HashMap<&'a str, Definitions<'a>>,
     imports: usize,
+    /// Where a declaration's value names a module, as in `const x = fs`.
+    pub(crate) declared_modules: HashSet<usize>,
     /// A cap or the work budget stopped collection — later declarations were
     /// never seen, so no lookup in this scope proves anything.
     pub(crate) truncated: bool,

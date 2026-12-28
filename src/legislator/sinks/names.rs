@@ -13,6 +13,8 @@ pub(super) enum Reach {
     /// No file, network, or process effect of its own.
     Inert,
     Needs(&'static [Permission]),
+    /// It can run a program, and what else it does cannot be told.
+    ExecAndUnknown,
     Unknown,
 }
 
@@ -244,11 +246,18 @@ fn js_fs_member(members: &[&str]) -> Reach {
     }
 }
 
-/// Whatever the code does with the module or a part of it, the worst is that a
-/// program runs. A computed member may lead further, to `Function`.
+/// Whatever the code does with a function of the module, the worst is that a
+/// program runs. A computed member may lead further, to `Function`, and so may
+/// whatever other code does with the module itself (`f(cp)`, `.then(f)`).
 fn js_child_process(members: &[&str]) -> Reach {
     if members.contains(&COMPUTED_MEMBER) {
-        Reach::Unknown
+        return Reach::Unknown;
+    }
+    let handed_over = members
+        .iter()
+        .all(|m| matches!(*m, "default" | "promises" | "then" | "catch" | "finally"));
+    if handed_over {
+        Reach::ExecAndUnknown
     } else {
         EXEC
     }

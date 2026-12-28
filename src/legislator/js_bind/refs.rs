@@ -9,13 +9,17 @@ use std::ops::Range;
 
 use crate::legislator::source_bind::SourceFunction;
 
-use super::lex::{read_ident, skip_ws_and_comments, spend_scan_work, take_ident, type_args_end};
+use super::lex::{
+    is_ident_continue_char, read_ident, skip_ws_and_comments, spend_scan_work, take_ident,
+    type_args_end,
+};
 use super::scan::{
     JsFile, annotation_end, group_end, is_arrow, is_assign_eq, is_ident_byte, next_char, part_end,
     plain_string, return_type_end, skip_ws, split_commas, starts_statement,
 };
 use crate::legislator::refs::{
-    COMPUTED_MEMBER, CodeUnit, FileScope, ImportTarget, NameRef, UnitKind, UnitRefs, Write,
+    COMPUTED_MEMBER, CodeUnit, DECLARED_MODULE, FileScope, ImportTarget, NameRef, UnitKind,
+    UnitRefs, Write,
 };
 
 // ----- File scope -----
@@ -79,7 +83,10 @@ impl<'a> ScopeReader<'a, '_> {
             if prev != b'.' {
                 match word {
                     "import" => self.import_statement(end),
-                    "const" | "let" | "var" => self.declaration(end),
+                    "const" | "let" | "var" => {
+                        // An exported name can be reached through a namespace.
+                        self.declaration(end, prev == b'a' && prev_word == "export");
+                    }
                     "class" | "enum" | "namespace" => self.class(end),
                     // A plain reassignment (`client = new Client()`), which
                     // may set a file-level variable from any function.
@@ -261,7 +268,7 @@ impl<'a> ScopeReader<'a, '_> {
     }
 
     /// The declarators after `const` / `let` / `var`.
-    fn declaration(&mut self, at: usize) {
+    fn declaration(&mut self, at: usize, exported: bool) {
         let mut i = at;
         let mut first = true;
         loop {
@@ -295,6 +302,9 @@ impl<'a> ScopeReader<'a, '_> {
                         self.declarators.insert(at - 1);
                     }
                     let end = self.bind(target, at, false);
+                    if !exported && let Some((_, module_at)) = self.module_value(at..end) {
+                        self.scope.declared_modules.insert(module_at);
+                    }
                     skip_ws(self.scan, end)
                 }
                 Declarator::NoValue(at) => at,
@@ -337,7 +347,7 @@ impl<'a> ScopeReader<'a, '_> {
             self.scope.truncated = true;
             return end;
         }
-        if let Some(import) = self.module_value(at..end) {
+        if let Some((import, _)) = self.module_value(at..end) {
             match target {
                 Target::Name(name) => self.scope.add_import(name, import),
                 Target::Pattern(range) => self.bind_module_pattern(range, &import),
@@ -411,11 +421,11 @@ impl<'a> ScopeReader<'a, '_> {
     /// The module an initializer stands for: `require("m").x`, its bundler
     /// interop wrappers, `await import("m")`, or a member chain on a name
     /// that is itself an import.
-    fn module_value(&self, range: Range<usize>) -> Option<ImportTarget<'a>> {
+    fn module_value(&self, range: Range<usize>) -> Option<(ImportTarget<'a>, usize)> {
         let scan = &self.scan[..range.end];
         let mut i = skip_ws(scan, range.start);
         let mut open = 0usize;
-        let mut import = loop {
+        let (mut import, module_at) = loop {
             if scan.as_bytes().get(i) == Some(&b'(') {
                 open += 1;
                 i = skip_ws(scan, i + 1);
@@ -426,15 +436,16 @@ impl<'a> ScopeReader<'a, '_> {
             match word {
                 "await" => i = after,
                 "require" | "import" if scan.as_bytes().get(after) == Some(&b'(') => {
+                    let at = i;
                     // The specifier is blank in `scan`; step to it in the source.
-                    let at = skip_ws(self.source, after + 1);
-                    let (module, end) = plain_string(self.source, at)?;
+                    let literal = skip_ws(self.source, after + 1);
+                    let (module, end) = plain_string(self.source, literal)?;
                     i = skip_ws(scan, end);
                     if scan.as_bytes().get(i) != Some(&b')') {
                         return None;
                     }
                     i += 1;
-                    break ImportTarget::new(module, Vec::new());
+                    break (ImportTarget::new(module, Vec::new()), at);
                 }
                 "__importStar"
                 | "__importDefault"
@@ -443,8 +454,9 @@ impl<'a> ScopeReader<'a, '_> {
                 | "_interopRequireWildcard" => i = after,
                 _ => match self.scope.imports_of(word) {
                     [only] => {
+                        let at = i;
                         i = end;
-                        break only.clone();
+                        break (only.clone(), at);
                     }
                     _ => return None,
                 },
@@ -453,8 +465,10 @@ impl<'a> ScopeReader<'a, '_> {
         loop {
             i = skip_ws(scan, i);
             match scan.as_bytes().get(i) {
-                None => return Some(import),
-                Some(b';') if skip_ws(scan, i + 1) >= scan.len() => return Some(import),
+                None => return Some((import, module_at)),
+                Some(b';') if skip_ws(scan, i + 1) >= scan.len() => {
+                    return Some((import, module_at));
+                }
                 Some(b')') if open > 0 => {
                     open -= 1;
                     i += 1;
@@ -709,7 +723,17 @@ struct Paren<'a> {
     /// How many names had been read before it.
     names: usize,
     control: bool,
+    /// It calls the member that this index names.
+    index: Option<Index>,
     callee: Option<NameRef<'a>>,
+}
+
+/// `[…]` with anything but one literal in it.
+#[derive(Clone, Copy)]
+struct Index {
+    end: usize,
+    /// It follows a name alone, as in `table[key]`.
+    of_name: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -754,12 +778,15 @@ pub(crate) fn js_unit_refs<'a>(
     }
     for part in [defaults.then_some(head), Some(body)].into_iter().flatten() {
         let mut reader = UnitReader {
+            start: part.start,
             body: &file.source[part.clone()],
             scan: &file.scan[part],
             file_scope,
             work_left,
             refs,
             parens: Vec::new(),
+            brackets: Vec::new(),
+            index: None,
             scopes: Vec::new(),
             head: None,
             depth: 0,
@@ -773,6 +800,8 @@ pub(crate) fn js_unit_refs<'a>(
 }
 
 struct UnitReader<'a, 'w> {
+    /// Where `body` is in the file.
+    start: usize,
     body: &'a str,
     /// `body` blanked.
     scan: &'a str,
@@ -780,6 +809,10 @@ struct UnitReader<'a, 'w> {
     work_left: &'w mut u64,
     refs: UnitRefs<'a>,
     parens: Vec<Paren<'a>>,
+    /// The open `[`: where each is, and whether it follows a name alone.
+    brackets: Vec<(usize, bool)>,
+    /// The index closed last.
+    index: Option<Index>,
     scopes: Vec<Scope<'a>>,
     /// The parameters, or `for` declarations, of the block that follows.
     head: Option<(usize, Vec<&'a str>)>,
@@ -833,6 +866,7 @@ impl<'a> UnitReader<'a, '_> {
                     open: i,
                     names: self.refs.names.len(),
                     control: prev == b'a' && is_control_head(prev_word),
+                    index: self.index_before(i),
                     callee,
                 });
             }
@@ -877,7 +911,8 @@ impl<'a> UnitReader<'a, '_> {
                     self.bind_pattern(after, word == "var")?;
                 }
             } else if matches!(word, "require" | "import") && next == Some(b'(') {
-                inline_module(self.body, scan, after, &mut self.refs);
+                let declared = self.declares_module(i);
+                inline_module(self.body, scan, after, declared, &mut self.refs);
             } else if is_arrow(bytes, after) {
                 self.head = Some((self.refs.names.len(), vec![word]));
             } else if is_keyword(word) || word == "import" {
@@ -894,7 +929,10 @@ impl<'a> UnitReader<'a, '_> {
                     });
                 }
             } else if !is_plain_key(prev, next, bytes, after) {
-                let (members, chain_end) = member_chain(self.body, scan, end);
+                let (mut members, chain_end) = member_chain(self.body, scan, end);
+                if self.declares_module(i) {
+                    members.push(DECLARED_MODULE);
+                }
                 let called = bytes.get(skip_ws(scan, chain_end)) == Some(&b'(');
                 // `run(shell)` hands `shell` to code that may call it.
                 let passed = !self.parens.is_empty()
@@ -973,6 +1011,13 @@ impl<'a> UnitReader<'a, '_> {
                     self.bind_pattern(i, var)?;
                 }
                 self.depth += 1;
+                if b == b'[' {
+                    let base = scan[..i].trim_end();
+                    let base = base.strip_suffix("?.").unwrap_or(base).trim_end();
+                    let before = base.trim_end_matches(is_ident_continue_char);
+                    let of_name = before.len() < base.len() && !before.trim_end().ends_with('.');
+                    self.brackets.push((i, of_name));
+                }
                 if b == b'{' {
                     let (kind, names, bound) = match self.head.take() {
                         Some((names, bound)) => (ScopeKind::Function, names, bound),
@@ -981,7 +1026,15 @@ impl<'a> UnitReader<'a, '_> {
                     self.open_scope(kind, names, bound);
                 }
             }
-            b'}' | b']' => self.close()?,
+            b']' => {
+                if let Some((open, of_name)) = self.brackets.pop() {
+                    let end = i + 1;
+                    self.index =
+                        (!is_literal(&self.body[open + 1..i])).then_some(Index { end, of_name });
+                }
+                self.close()?;
+            }
+            b'}' => self.close()?,
             b'=' if is_arrow(bytes, i) => {
                 let body = skip_ws(scan, i + 2);
                 if bytes.get(body) != Some(&b'{')
@@ -1011,6 +1064,27 @@ impl<'a> UnitReader<'a, '_> {
             _ => {}
         }
         Some(next_char(scan, i))
+    }
+
+    /// The index whose member the `(` at `at` calls: `x[k](`, `x[k]?.(`,
+    /// `x[k].call(`.
+    fn index_before(&self, at: usize) -> Option<Index> {
+        let mut before = self.scan[..at].trim_end();
+        for method in ["call", "apply", "bind"] {
+            if let Some(rest) = before.strip_suffix(method)
+                && rest.trim_end().ends_with('.')
+            {
+                before = rest.trim_end().trim_end_matches(['?', '.']);
+            }
+        }
+        let before = before.strip_suffix("?.").unwrap_or(before).trim_end();
+        let before = before.strip_suffix('!').unwrap_or(before).trim_end();
+        self.index.filter(|index| index.end == before.len())
+    }
+
+    /// Whether the module named at `i` is a declaration's value.
+    fn declares_module(&self, i: usize) -> bool {
+        self.file_scope.declared_modules.contains(&(self.start + i))
     }
 
     fn spend(&mut self, bytes: usize) -> Option<()> {
@@ -1173,6 +1247,16 @@ impl<'a> UnitReader<'a, '_> {
             callee.used &= body.is_none();
             self.refs.names.push(callee);
         }
+        // On a function, a member named at run time may be `constructor`: called
+        // with text, it returns that text as a function. A table of functions
+        // (`table[key](x)`) has no such member.
+        if let Some(index) = paren.index
+            && body.is_none()
+            && (!index.of_name || bytes.get(after) == Some(&b'('))
+            && !self.body[paren.open + 1..close].trim_start().is_empty()
+        {
+            self.refs.unresolved.push("[computed](…)".into());
+        }
         if body.is_some() {
             self.spend(close - paren.open)?;
             let params = paren.open + 1..close;
@@ -1225,6 +1309,13 @@ fn names_a_code_constructor(body: &str, at: usize) -> bool {
         plain_string(body, skip_ws(body, at)),
         Some(("constructor" | "__proto__", _))
     )
+}
+
+/// Whether `text` is one number or plain string.
+fn is_literal(text: &str) -> bool {
+    let text = text.trim();
+    plain_string(text, 0).is_some_and(|(_, end)| end == text.len())
+        || (!text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// `{ name: value }` — an object key, not a read of `name`. The `?` of a
@@ -1287,7 +1378,13 @@ fn read_ident_at(scan: &str, at: usize) -> (&str, usize) {
 }
 
 /// `require("fs").rmSync` / `(await import("fs")).rm` in expression position.
-fn inline_module<'a>(body: &'a str, scan: &'a str, open: usize, refs: &mut UnitRefs<'a>) {
+fn inline_module<'a>(
+    body: &'a str,
+    scan: &'a str,
+    open: usize,
+    declared: bool,
+    refs: &mut UnitRefs<'a>,
+) {
     let bytes = scan.as_bytes();
     let at = skip_ws(body, open + 1);
     let literal =
@@ -1300,6 +1397,9 @@ fn inline_module<'a>(body: &'a str, scan: &'a str, open: usize, refs: &mut UnitR
     while bytes.get(skip_ws(scan, end)) == Some(&b')') {
         end = skip_ws(scan, end) + 1;
     }
-    let (members, _) = member_chain(body, scan, end);
+    let (mut members, _) = member_chain(body, scan, end);
+    if declared {
+        members.push(DECLARED_MODULE);
+    }
     refs.modules.push(ImportTarget::new(module, members));
 }

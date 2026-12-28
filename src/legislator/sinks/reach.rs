@@ -409,6 +409,10 @@ fn apply(reach: Reach, name: impl Fn() -> String, out: &mut UnitScan) {
         Reach::Needs(perms) => {
             merge(&mut out.perms, perms);
         }
+        Reach::ExecAndUnknown => {
+            push_new(&mut out.perms, Permission::ProcessExec);
+            push_unresolved(out, &name());
+        }
         Reach::Unknown => {
             let name = name();
             if matches!(
