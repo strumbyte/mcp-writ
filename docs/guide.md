@@ -694,10 +694,12 @@ mcp-writ run --policy policy.kdl --audit-log /var/log/mcp-audit.jsonl -- ./my-se
 
 **Stopping a session:** Closing stdin passes the end of input to the server,
 and the session ends when the server exits. A server that ignores the end of
-input keeps running until a signal stops it. On Unix, SIGINT (exit 130) and SIGTERM
-(exit 143) kill the server's process tree at once, remove the session's
-cgroup, close the audit bracket, and finish the `--report`. The server gets
-no grace period to handle the signal. SIGKILL cannot be caught: the server
+input keeps running until a signal stops it. On Unix, SIGINT (exit 130), SIGTERM
+(exit 143), and the SIGHUP of a closed terminal (exit 129) kill the server's
+process tree at once, remove the session's cgroup, close the audit bracket,
+and finish the `--report`. The server gets no grace period to handle the
+signal. A `run` started with SIGHUP ignored, as `nohup` does, keeps ignoring
+it. SIGKILL cannot be caught: the server
 can keep running and an empty cgroup can remain, so stop `run` with SIGTERM
 first.
 
@@ -3362,7 +3364,7 @@ lifecycle records:
   event rather than growing the object.
 - `server.disconnected` (`server`) — the link to the child closed;
   `details` names `reason=` (`child_exited`, `auditor_closed`, `sigint`,
-  `sigterm`, `wait_error`, `killed`) plus `session_id` and `exit_code`.
+  `sigterm`, `sighup`, `wait_error`, `killed`) plus `session_id` and `exit_code`.
 - `server.error` (`server`) — a pre-session launch failure (command
   resolve, hash verify, bind, spawn); `details` is `session_id` followed
   by the failure detail. The same `enforcement` member attaches, so a

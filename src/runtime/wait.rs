@@ -10,8 +10,8 @@ use crate::warden::{ExitObserved, RunningChild};
 
 /// How [`wait_for_shutdown`] reacts to termination signals.
 pub enum ShutdownPolicy {
-    /// Host `mcp-writ run`: ctrl_c or SIGTERM kills the child immediately,
-    /// exit 130/143. No grace period: MCP clients follow SIGTERM with
+    /// Host `mcp-writ run`: ctrl_c, SIGTERM or SIGHUP kills the child
+    /// immediately, exit 130/143/129. No grace period: MCP clients follow SIGTERM with
     /// SIGKILL, and a guard killed mid-grace leaves the workload running.
     Host(StopSignals),
     /// Container PID1 on Unix: forward SIGTERM/SIGINT to the child, allow a
@@ -412,6 +412,30 @@ struct ShutdownSession {
     keeps: crate::runtime::launch::SessionKeeps,
 }
 
+/// Send stderr to `/dev/null` once nobody can read it any more, as after a
+/// terminal hangup. `eprintln!` panics on a stream it cannot write to, and
+/// the session still has its audit bracket and report to finish.
+#[cfg(unix)]
+fn discard_dead_stderr() {
+    use std::os::fd::AsRawFd;
+    let mut stderr = libc::pollfd {
+        fd: libc::STDERR_FILENO,
+        events: 0,
+        revents: 0,
+    };
+    // SAFETY: one live `pollfd`, and a zero timeout.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let ready = unsafe { libc::poll(&mut stderr, 1, 0) };
+    if ready == 1
+        && stderr.revents & (libc::POLLERR | libc::POLLHUP) != 0
+        && let Ok(null) = std::fs::OpenOptions::new().write(true).open("/dev/null")
+    {
+        // SAFETY: `null` is open for the call; fd 2 is this process's stderr.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe { libc::dup2(null.as_raw_fd(), libc::STDERR_FILENO) };
+    }
+}
+
 /// Finalize the session while its child and resource owners are still live.
 async fn finish_session(
     mut child: RunningChild,
@@ -422,6 +446,8 @@ async fn finish_session(
     outcome: LaunchOutcome,
     code: i32,
 ) -> i32 {
+    #[cfg(unix)]
+    discard_dead_stderr();
     #[cfg(target_os = "linux")]
     let cleanup = child
         .finish_linux_descendants()
@@ -569,7 +595,7 @@ async fn supervision_lost_exit(
 /// resolves and cannot be overtaken by queued records or shed by a
 /// saturated channel (a fail-closed session still aborts via the
 /// `failure_watch` arm on a reopen failure, as with any sink fault).
-/// SIGHUP stays a termination signal — the PoC commands' `129` —
+/// SIGHUP stays a termination signal — exit `129` —
 /// precisely because rotation must not look like a hangup.
 #[cfg(unix)]
 pub fn spawn_audit_reopen_listener(audit_logger: &AuditLogger, session: &SessionAuditContext) {
@@ -632,6 +658,26 @@ const TERMINATE: StopSignal = StopSignal {
     code: 143,
 };
 
+#[cfg(unix)]
+const HANGUP: StopSignal = StopSignal {
+    name: "SIGHUP",
+    reason: "sighup",
+    code: 129,
+};
+
+/// Whether SIGHUP is ignored, as `nohup` leaves it for the guard it starts.
+#[cfg(unix)]
+fn hangup_ignored() -> bool {
+    // SAFETY: `sigaction` is a POD struct for which all-zero is valid; a
+    // null new action only reads the current one into it.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        let mut current: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut current) == 0
+            && current.sa_sigaction == libc::SIG_IGN
+    }
+}
+
 /// The signals the host / non-Unix-PID1 loop ends on. [`launch`] registers
 /// them right before it spawns the server, so one that arrives while the
 /// session is still being set up is held for the wait loop instead of
@@ -646,6 +692,8 @@ pub struct StopSignals {
     sigint: Option<tokio::signal::unix::Signal>,
     #[cfg(unix)]
     sigterm: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    sighup: Option<tokio::signal::unix::Signal>,
 }
 
 impl StopSignals {
@@ -660,6 +708,9 @@ impl StopSignals {
         Self {
             sigint: listen(SignalKind::interrupt()),
             sigterm: listen(SignalKind::terminate()),
+            sighup: (!hangup_ignored())
+                .then(|| listen(SignalKind::hangup()))
+                .flatten(),
         }
     }
 
@@ -681,6 +732,7 @@ impl StopSignals {
         tokio::select! {
             _ = next(&mut self.sigint) => &INTERRUPT,
             _ = next(&mut self.sigterm) => &TERMINATE,
+            _ = next(&mut self.sighup) => &HANGUP,
         }
     }
 

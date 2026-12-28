@@ -413,7 +413,7 @@ fn still_running(pid: u32) -> std::io::Result<bool> {
     Ok(!matches!(state, "Z" | "X"))
 }
 
-/// SIGINT or SIGTERM to the guard ends the whole tree of a session whose
+/// SIGINT, SIGTERM or SIGHUP to the guard ends the whole tree of a session whose
 /// leader has a child and never exits on its own, removes the session's
 /// cgroup, and closes the audit bracket and the report. It says nothing
 /// else about the tree: a killed child that is merely waiting to be reaped
@@ -428,6 +428,148 @@ async fn interrupted_session_reports_no_surviving_descendant() {
 #[tokio::test]
 async fn terminated_session_reports_no_surviving_descendant() {
     interrupted_session(libc::SIGTERM, "SIGTERM", "sigterm").await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn hung_up_session_reports_no_surviving_descendant() {
+    interrupted_session(libc::SIGHUP, "SIGHUP", "sighup").await;
+}
+
+/// Closing the terminal that `mcp-writ run` was started from sends SIGHUP
+/// and also makes its stderr unwritable. The guard must still finish the
+/// audit bracket and the report.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn closed_terminal_ends_the_session() {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let dir = common::real_tempdir();
+    let policy = write_policy(&dir);
+    let audit_log = dir.path().join("audit.jsonl");
+    let report = dir.path().join("report.json");
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: both descriptors are out-parameters owned below; the null
+    // arguments select the defaults.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let (master, slave) = unsafe {
+        assert_eq!(
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ),
+            0,
+            "openpty: {}",
+            std::io::Error::last_os_error()
+        );
+        // The guard must not hold the terminal's other end open.
+        assert_eq!(libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC), 0);
+        assert_eq!(libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC), 0);
+        (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
+    };
+    let mut cmd = Command::new(bin());
+    cmd.arg("run")
+        .args(["--dry-run", "--policy"])
+        .arg(&policy)
+        .arg("--audit-log")
+        .arg(&audit_log)
+        .arg("--report")
+        .arg(&report)
+        .args(["--", "sh", "-c", "sleep 30; exit"])
+        .env_remove("MCP_WRIT_SKIP_SANDBOX")
+        .env("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1")
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .stderr(slave);
+    // SAFETY: only async-signal-safe calls between fork and exec.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().expect("spawn mcp-writ");
+    // Holds this process's copies of the terminal.
+    drop(cmd);
+    let guard = child.id().expect("guard pid");
+    for _ in 0..(TIMEOUT_SECS * 100) {
+        if catches(guard, libc::SIGHUP) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        catches(guard, libc::SIGHUP),
+        "the guard never listened for SIGHUP"
+    );
+    drop(master);
+    let status = timeout(Duration::from_secs(TIMEOUT_SECS), child.wait())
+        .await
+        .expect("run timed out")
+        .expect("wait mcp-writ");
+    assert_eq!(status.code(), Some(129));
+    assert_eq!(
+        audit_event_types(&audit_log).last().map(String::as_str),
+        Some("guard.stopped")
+    );
+    let json = read_report(&report);
+    let result = member(json.value(), "result");
+    assert_eq!(member(result, "detail").as_string_str().unwrap(), "SIGHUP");
+}
+
+/// `nohup mcp-writ run` starts the guard with SIGHUP ignored, and the
+/// session has to survive the hangup.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn ignored_hangup_does_not_end_the_session() {
+    let dir = common::real_tempdir();
+    let policy = write_policy(&dir);
+    let audit_log = dir.path().join("audit.jsonl");
+    let mut child = Command::new("sh")
+        .args(["-c", "trap '' HUP; exec \"$@\"", "sh"])
+        .arg(bin())
+        .args(["run", "--dry-run", "--policy"])
+        .arg(&policy)
+        .arg("--audit-log")
+        .arg(&audit_log)
+        .args(["--", "cat"])
+        .env_remove("MCP_WRIT_SKIP_SANDBOX")
+        .env("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn mcp-writ");
+    let guard = child.id().expect("guard pid");
+    let stdin = child.stdin.take().expect("stdin");
+    for _ in 0..(TIMEOUT_SECS * 100) {
+        if catches(guard, libc::SIGTERM) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(catches(guard, libc::SIGTERM) && !catches(guard, libc::SIGHUP));
+    // SAFETY: `guard` is our own child and has not been waited for yet.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let sent = unsafe { libc::kill(guard as libc::pid_t, libc::SIGHUP) };
+    assert_eq!(sent, 0, "SIGHUP to the guard failed");
+    assert!(
+        timeout(Duration::from_millis(300), child.wait())
+            .await
+            .is_err(),
+        "an ignored SIGHUP ended the session"
+    );
+    drop(stdin);
+    let status = timeout(Duration::from_secs(TIMEOUT_SECS), child.wait())
+        .await
+        .expect("run timed out")
+        .expect("wait mcp-writ");
+    assert_eq!(status.code(), Some(0));
 }
 
 #[cfg(target_os = "linux")]
@@ -555,10 +697,10 @@ async fn interrupted_session(signal: i32, name: &str, reason: &str) {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn signal_during_startup_leaves_no_workload() {
-    for (round, signal) in [libc::SIGTERM, libc::SIGINT]
+    for (round, signal) in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP]
         .into_iter()
         .cycle()
-        .take(10)
+        .take(12)
         .enumerate()
     {
         let dir = common::real_tempdir();
@@ -589,14 +731,21 @@ async fn signal_during_startup_leaves_no_workload() {
             );
             std::thread::sleep(Duration::from_micros(200));
         }
-        // SAFETY: `guard` is our own child and has not been waited for yet.
-        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        let sent = unsafe { libc::kill(guard as libc::pid_t, signal) };
-        assert_eq!(sent, 0, "round {round}: signal {signal} failed");
-        let status = timeout(Duration::from_secs(TIMEOUT_SECS), child.wait())
-            .await
-            .expect("run timed out")
-            .expect("wait mcp-writ");
+        // tokio drops a signal that lands between its installing the handler
+        // and its creating the listener, so repeat it like a client would.
+        let status = loop {
+            // SAFETY: `guard` is our own child and has not been waited for yet.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            let sent = unsafe { libc::kill(guard as libc::pid_t, signal) };
+            assert_eq!(sent, 0, "round {round}: signal {signal} failed");
+            if let Ok(status) = timeout(Duration::from_secs(1), child.wait()).await {
+                break status.expect("wait mcp-writ");
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "round {round}: signal {signal} did not end the guard"
+            );
+        };
         drop(stdin);
         assert_eq!(status.code(), Some(128 + signal), "round {round}");
         assert_eq!(

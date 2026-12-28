@@ -290,7 +290,7 @@ pub fn session_ended(logger: &AuditLogger, ctx: &SessionAuditContext, outcome: &
 /// `server.disconnected`: the link to the child server ended. `reason`
 /// names how — `child_exited`, `auditor_closed`, `killed` (interrupted
 /// or after an internal failure), `wait_error`, or the name of the signal
-/// that ended the session (`sigterm`, `sigint`).
+/// that ended the session (`sigterm`, `sigint`, `sighup`).
 pub fn server_disconnected(
     logger: &AuditLogger,
     ctx: &SessionAuditContext,

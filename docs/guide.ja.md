@@ -393,7 +393,7 @@ mcp-writ run --fail-on critical --policy policy.kdl --audit-log ./audit.jsonl --
 mcp-writ run --policy policy.kdl --audit-log /var/log/mcp-audit.jsonl -- ./my-server
 ```
 
-**セッションの終了:** クライアントが stdin を閉じると入力の終わりがサーバーに伝わり、サーバーが終了した時点でセッションも終わる。入力の終わりを無視するサーバーは、シグナルで止めるまで動き続ける。Unix では SIGINT（終了コード 130）と SIGTERM（終了コード 143）を受けると、サーバーのプロセスツリーを即座に kill し、セッションの cgroup を削除し、監査の終了記録を書き、`--report` を確定する。サーバーにシグナルを処理する猶予は与えない。SIGKILL は捕捉できない。サーバーが動き続け、空の cgroup が残ることがあるため、`run` はまず SIGTERM で止める。
+**セッションの終了:** クライアントが stdin を閉じると入力の終わりがサーバーに伝わり、サーバーが終了した時点でセッションも終わる。入力の終わりを無視するサーバーは、シグナルで止めるまで動き続ける。Unix では SIGINT（終了コード 130）、SIGTERM（143）、端末を閉じたときの SIGHUP（129）を受けると、サーバーのプロセスツリーを即座に kill し、セッションの cgroup を削除し、監査の終了記録を書き、`--report` を確定する。サーバーにシグナルを処理する猶予は与えない。`nohup` のように SIGHUP を無視する設定で起動した `run` は、SIGHUP を無視し続ける。SIGKILL は捕捉できない。サーバーが動き続け、空の cgroup が残ることがあるため、`run` はまず SIGTERM で止める。
 
 **初見 `tools/list` スキャン:** ページネーション結合後、クライアントに result を渡す**前に**広告ツールをスキャンする（CC-001〜015）。ハッシュ一致でも Critical / High は免除されない。既定 `--fail-on high` では blocking 指摘（Critical / High。同一ツールの fs+net である CC-005、read 名 + write スキーマの CC-007、注釈とスキーマの矛盾である CC-011、リスト内名衝突の CC-012 を含む）は JSON-RPC エラーでセッションを abort する。`tools/list` の result は転送しない。この fail-closed は `--dry-run` でも同じ（変わるのはダイヤル後の実効 blocking だけ）。説明文は剪定・書き換えしない。クリーンなスキャン + ハッシュの後、検証後の転送処理 は hash v4 / スキャン対象フィールド（`name`、`description`、`title`、`inputSchema`、`outputSchema`、`annotations`、`icons`、`execution`、`_meta`）だけから各ツールを**再構築**する。未知の vendor キー（例: `x-system`）は落とす。非文字列の `title` はパース時点で fail-closed。既知フィールドの説明文は剪定・書き換えしない。Medium（CC-004、CC-006、CC-013、CC-014 のリモート http(s) または protocol-relative の raster アイコン、CC-015）は監査ログに `observed` として書き、`run` は止めない（既定では CC-014 の `file:` / `javascript:` / `vbscript:` / `blob:` / 非画像 `data:` / SVG は High なので abort する）。閾値は `--fail-on` / `MCP_WRIT_FAIL_ON`（後述）。ハッシュピン、検証後の転送処理、secret-overlay、Warden、`generate-policy` の `deny=#true` はダイヤルの対象外。
 
@@ -1774,7 +1774,7 @@ logging level="info"
   - `psec` — PSEC 起動時（`--windows-mechanism psec`）のみ: `schema_version`（エンコーダが emit した spec `version`）、`egress_default_deny`（spec は常に deny-all egress を符号化する — `false` は `os.net.outbound` 制御の実効状態が `not_applied` / `failed` だったことを意味する）、`egress_allow_rules` / `egress_rules_refused`（ポリシー→spec 変換で受理／拒否された IPv4 宛先 allow 規則数）。その他の backend では `null`
 
   `details` は平坦な人間向け要約のまま、このメンバが機械向けを担う — この形状で収まらない監査需要が将来出た場合は、オブジェクトを肥大化させず専用イベントへ昇格させる。
-- `server.disconnected`（`server`）— 子へのリンクが閉じた。`details` は `reason=`（`child_exited`、`auditor_closed`、`sigint`、`sigterm`、`wait_error`、`killed`）に `session_id` と `exit_code` を伴う。
+- `server.disconnected`（`server`）— 子へのリンクが閉じた。`details` は `reason=`（`child_exited`、`auditor_closed`、`sigint`、`sigterm`、`sighup`、`wait_error`、`killed`）に `session_id` と `exit_code` を伴う。
 - `server.error`（`server`）— セッション開始前の起動失敗（コマンド解決・ハッシュ検証・バインド・spawn）。`details` は `session_id` に続いて失敗の内容を持つ。同じ `enforcement` メンバも付き、拒否・失敗した起動が試みた計画を示す — `controls` は `planned` / `failed` と読み、暗黙に「適用済み」とはならない。`backend` はその試みの dispatch が結び付けられた機構を名指す（要求された機構がこのホストに存在しないときは `none`）。
 - `session.ended`（`session`）と `guard.stopped`（`system`）— レポート `result` の outcome 語彙（`status`、`exit_code`、`detail`）をそのまま使う。`guard.stopped` は `component` を加え、セッション開始前の拒否では `status=aborted` を報告する。さらに `guard.stopped` はシンク自身の損失計上を締め括る: `dropped=<n>` は監査チャネルが満杯で捨てたレコード数、`writer_failed=<bool>` はそのレコード時点までに観測されたライター障害を報告する — 監査証跡が不完全なセッションは最終行でその旨を示し、完全性を装わない（このレコード自体の書き込み以後の損失は、そのレコード自身では報告できない）。正常終了時の順序は `server.disconnected` → `session.ended` → `guard.stopped`。
 
