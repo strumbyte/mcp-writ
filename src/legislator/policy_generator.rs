@@ -114,6 +114,7 @@ pub fn generate_policy_with_version(
         ));
     }
     push_static_analysis_gaps(&mut out, capability, workload);
+    push_hidden_code_note(&mut out, result, workload);
     out.push_str(&format!("policy version={policy_version}\n"));
     out.push('\n');
     out.push_str("// MCP passage rules default fail-closed: resources/prompts/\n");
@@ -182,6 +183,46 @@ fn push_static_analysis_gaps(
     if let Some(reason) = &workload.unanalyzed {
         out.push_str(&MarkerKind::StaticAnalysis.comment(&escape_kdl_comment(reason)));
         out.push('\n');
+    }
+}
+
+/// Say what source analysis cannot promise, and which Node options refuse the
+/// code it may have missed.
+fn push_hidden_code_note(
+    out: &mut String,
+    result: &CrossValidationResult,
+    workload: &WorkloadHashes,
+) {
+    let (Some(interpreter), None, Some(_)) = (
+        workload.interpreter,
+        &workload.unanalyzed,
+        &workload.payload_path,
+    ) else {
+        return;
+    };
+    out.push_str(
+        "// NOTE: source analysis is no guarantee against code that hides what it does,\n\
+         // such as a member named or text run as code at run time. The OS sandbox of\n\
+         // `run` still limits such code: keep the grants below narrow (guide §4.3).\n",
+    );
+    if interpreter != InterpreterKind::Node {
+        return;
+    }
+    out.push_str(
+        "// Node itself can refuse such code. Options to put before the script:\n\
+         //   --disallow-code-generation-from-strings\n\
+         //     no `eval` or `new Function`; libraries such as `ajv` need them\n",
+    );
+    let runs_programs = result
+        .allowed
+        .iter()
+        .any(|v| v.permission == Permission::ProcessExec);
+    if !runs_programs {
+        out.push_str(
+            "//   --permission --allow-fs-read=<path>\n\
+             //     no child process (no tool allowed here was seen to need one), and no\n\
+             //     file outside the paths given; the server's own package needs one\n",
+        );
     }
 }
 

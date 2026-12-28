@@ -3172,3 +3172,46 @@ fn private_keys_are_not_system_libraries() {
     assert!(!is_system_library_path("/etc/ssl/private/server.key"));
     assert!(!is_system_library_path("/etc/pki/tls/private"));
 }
+
+/// The draft says what source analysis cannot promise, and names only the Node
+/// options that fit the launch and the tools it allows.
+#[test]
+fn draft_names_the_node_options_against_hidden_code() {
+    const NOTE: &str = "source analysis is no guarantee";
+    const NO_CODE: &str = "--disallow-code-generation-from-strings";
+    const PERMISSION: &str = "--permission --allow-fs-read=<path>";
+    let draft = |permission: Option<Permission>, workload: &WorkloadHashes| {
+        let mut result = empty_result();
+        result
+            .allowed
+            .extend(permission.map(|permission| PermissionVerdict {
+                permission,
+                tool_name: Some("t".into()),
+                reason: String::new(),
+                case: VerdictCase::A,
+            }));
+        let kdl = generate_policy(&result, &CapabilityProfile::empty(), None, &[], workload);
+        crate::policy::kdl_loader::parse_kdl_policy(&kdl).expect("the draft loads");
+        [NOTE, NO_CODE, PERMISSION].map(|text| kdl.contains(text))
+    };
+    let script = |interpreter| WorkloadHashes {
+        interpreter: Some(interpreter),
+        payload_path: Some(PathBuf::from("/srv/app/server")),
+        ..Default::default()
+    };
+    let node = script(InterpreterKind::Node);
+    assert_eq!(draft(Some(Permission::FileRead), &node), [true, true, true]);
+    assert_eq!(
+        draft(Some(Permission::ProcessExec), &node),
+        [true, true, false]
+    );
+    let python = script(InterpreterKind::Python);
+    assert_eq!(draft(None, &python), [true, false, false]);
+    // Nothing was analyzed: `static-analysis` says so.
+    let unread = WorkloadHashes {
+        unanalyzed: Some("unreadable".into()),
+        ..node
+    };
+    assert_eq!(draft(None, &unread), [false; 3]);
+    assert_eq!(draft(None, &WorkloadHashes::default()), [false; 3]);
+}

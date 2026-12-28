@@ -654,6 +654,8 @@ fn test_unknown_long_option_fails_closed_as_unbound() {
     // Common valueless flags keep the boundary unambiguous.
     for flag in [
         "--permission",
+        "--allow-child-process",
+        "--disallow-code-generation-from-strings",
         "--trace-uncaught",
         "--abort-on-uncaught-exception",
     ] {
