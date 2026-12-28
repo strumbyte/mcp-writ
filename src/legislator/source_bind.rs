@@ -103,16 +103,21 @@ pub struct ToolBinding {
     pub tool_name: String,
     pub function_name: Option<String>,
     pub body: std::rc::Rc<str>,
+    /// Source text of the handler's parameter list. Names bound here are the
+    /// caller's data, not references to module-level code.
+    pub params: std::rc::Rc<str>,
     pub bound: bool,
     pub warning: Option<String>,
     pub function_flavor: FunctionFlavor,
 }
 
-/// A same-file function used for 1-hop sink inlining.
+/// A same-file function followed when a handler reaches it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceFunction {
     pub name: String,
     pub body: std::rc::Rc<str>,
+    /// Source text of the parameter list.
+    pub params: std::rc::Rc<str>,
     /// Declared at file top level — a same-named helper nested inside
     /// another function or block is a different variable and never
     /// competes for a registration-site identifier binding.
@@ -431,16 +436,32 @@ pub fn analyze_source_path(path: &Path) -> io::Result<SourceAnalysis> {
 }
 
 pub fn analyze_source(path: &Path, interpreter: InterpreterKind, source: &str) -> SourceAnalysis {
-    let (bindings, functions) = match interpreter {
-        InterpreterKind::Python => (
-            py_bind::bind_python(source),
-            py_bind::extract_functions(source),
-        ),
+    let (mut bindings, functions) = match interpreter {
+        InterpreterKind::Python => py_bind::bind_python_with_functions(source),
         // JavaScript bindings and helper extraction must share one pass:
         // a second extraction would copy helper bodies outside the aggregate
         // retained-body budget used while resolving identifier handlers.
         InterpreterKind::Node | InterpreterKind::Npx => js_bind::bind_js_with_functions(source),
     };
+    if bindings.is_empty() {
+        // An empty result reads like "this server has no tools". It usually
+        // means registration goes through a form the binder does not know, so
+        // report it through the same Unbound record every other gap uses.
+        bindings.push(ToolBinding {
+            tool_name: "<unbound>".into(),
+            function_name: None,
+            body: std::rc::Rc::default(),
+            params: std::rc::Rc::default(),
+            bound: false,
+            warning: Some(
+                "Unbound: no tool registration was recognized in this file; tools registered \
+                 dynamically, in another module, or through a single call_tool dispatcher are \
+                 not analyzed"
+                    .into(),
+            ),
+            function_flavor: FunctionFlavor::NORMAL,
+        });
+    }
     let mut warnings = Vec::new();
     for b in &bindings {
         if let Some(w) = &b.warning {

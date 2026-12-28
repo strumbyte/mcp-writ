@@ -1,5 +1,39 @@
+use super::super::reach::{MAX_SCAN_WORK_BYTES, ToolScan};
 use super::super::*;
 use crate::legislator::py_bind::{bind_python, extract_functions};
+use crate::legislator::refs::FileScope;
+
+fn cache_with_budget(bytes: u64) -> ScanCache {
+    ScanCache {
+        work_left: bytes,
+        ..ScanCache::new()
+    }
+}
+
+fn scan_python(body: &str, functions: &[SourceFunction], cache: &mut ScanCache) -> ToolScan {
+    let scope = FileScope::default();
+    let file = FileContext::new(InterpreterKind::Python, "", functions, &scope, None);
+    scan_handler(
+        &Handler {
+            body,
+            params: "path",
+            flavor: FunctionFlavor::NORMAL,
+            unresolved_name: None,
+        },
+        &file,
+        cache,
+    )
+}
+
+fn helper(name: String, body: &str) -> SourceFunction {
+    SourceFunction {
+        name,
+        body: body.into(),
+        params: "".into(),
+        top_level: true,
+        function_flavor: FunctionFlavor::NORMAL,
+    }
+}
 
 /// The body cache memoizes on the `Rc` allocation, not on hashing
 /// the text: one shared handler costs its scan once, cache hits
@@ -8,27 +42,12 @@ use crate::legislator::py_bind::{bind_python, extract_functions};
 #[test]
 fn body_cache_keys_by_allocation_identity() {
     let mut cache = ScanCache::new();
-    let fns: Vec<SourceFunction> = Vec::new();
     let body: std::rc::Rc<str> = std::rc::Rc::from("return open(path, 'w')");
-    let (p1, ..) = scan_with_one_hop(
-        &body,
-        FunctionFlavor::NORMAL,
-        &fns,
-        InterpreterKind::Python,
-        None,
-        &mut cache,
-    );
+    let first = scan_python(&body, &[], &mut cache);
     let spent = MAX_SCAN_WORK_BYTES - cache.work_left;
     assert!(spent > 0);
-    let (p2, ..) = scan_with_one_hop(
-        &body,
-        FunctionFlavor::NORMAL,
-        &fns,
-        InterpreterKind::Python,
-        None,
-        &mut cache,
-    );
-    assert_eq!(p1, p2);
+    let second = scan_python(&body, &[], &mut cache);
+    assert_eq!(first.perms, second.perms);
     assert_eq!(cache.bodies.len(), 1, "one shared allocation scans once");
     assert_eq!(
         MAX_SCAN_WORK_BYTES - cache.work_left,
@@ -36,14 +55,7 @@ fn body_cache_keys_by_allocation_identity() {
         "a cache hit must not charge the work budget"
     );
     let other: std::rc::Rc<str> = std::rc::Rc::from("return open(path, 'w')");
-    scan_with_one_hop(
-        &other,
-        FunctionFlavor::NORMAL,
-        &fns,
-        InterpreterKind::Python,
-        None,
-        &mut cache,
-    );
+    scan_python(&other, &[], &mut cache);
     assert_eq!(
         cache.bodies.len(),
         2,
@@ -79,77 +91,59 @@ fn stacked_decorators_on_one_handler_share_the_scan() {
 /// a complete scan — the tool reports hit_limit and stays denied.
 #[test]
 fn work_budget_exhaustion_marks_scan_hit_limit() {
-    let mut cache = ScanCache::with_budget(4); // smaller than the body
-    let (perms, _risks, _dynamic, hit_limit) = scan_with_one_hop(
-        "def handler():\n    return open(path, 'w')\n",
-        FunctionFlavor::NORMAL,
-        &[],
-        InterpreterKind::Python,
-        None,
-        &mut cache,
-    );
-    assert!(hit_limit, "a spent budget must report hit_limit");
-    assert!(perms.is_empty());
+    let mut cache = cache_with_budget(4); // smaller than the body
+    let scan = scan_python("return open(path, 'w')\n", &[], &mut cache);
+    assert!(scan.hit_limit, "a spent budget must report hit_limit");
+    assert!(scan.perms.is_empty());
 }
 
-/// The callee-name index makes helper membership a set lookup —
-/// helper count no longer multiplies handler-length work against
-/// the budget, so many helpers over one handler do not truncate.
+/// Helpers a handler does not reach cost it nothing.
 #[test]
 fn many_helpers_do_not_multiply_handler_work() {
-    let src = String::from("def handler(path):\n    h0()\n");
     let helpers: Vec<SourceFunction> = (0..256)
-        .map(|i| SourceFunction {
-            name: format!("h{i}"),
-            body: format!("def h{i}():\n    pass\n").into(),
-            top_level: true,
-            function_flavor: FunctionFlavor::NORMAL,
-        })
+        .map(|i| helper(format!("h{i}"), "    pass\n"))
         .collect();
     let mut cache = ScanCache::new();
-    let (_p, _r, _d, hit_limit) = scan_with_one_hop(
-        &src,
-        FunctionFlavor::NORMAL,
-        &helpers,
-        InterpreterKind::Python,
-        None,
-        &mut cache,
+    let scan = scan_python("    h0()\n", &helpers, &mut cache);
+    assert!(
+        !scan.hit_limit,
+        "helper membership must not rescan the body"
     );
-    assert!(!hit_limit, "helper membership must not rescale the body");
-    assert!(cache.work_left > MAX_SCAN_WORK_BYTES / 2);
+    assert_eq!(cache.bodies.len(), 2, "only the handler and h0 are scanned");
 }
 
-/// A callee-name index lost to the budget must stay lost on a
-/// cache hit: the first scan's `hit_limit` marks its own tool, and
-/// the cached `calls` set is empty either way — without the
-/// recorded flag a second binding over the same body would read
-/// the partial scan as complete.
+/// A body whose reference scan did not fit the budget is never cached:
+/// a second binding over the same handler must fail the same way, not
+/// read a sink-only result as complete.
 #[test]
-fn index_budget_failure_survives_the_body_cache() {
-    let body: std::rc::Rc<str> = std::rc::Rc::from("def handler():\n    h0()\n");
-    // Room for exactly the body scan — the index spend must fail.
-    let mut cache = ScanCache::with_budget(body.len() as u64);
-    let fns: Vec<SourceFunction> = Vec::new();
-    let (_p, _r, _d, first) = scan_with_one_hop(
-        &body,
-        FunctionFlavor::NORMAL,
-        &fns,
-        InterpreterKind::Python,
-        None,
-        &mut cache,
-    );
-    assert!(first, "index spend failure marks the first scan");
-    let (_p, _r, _d, second) = scan_with_one_hop(
-        &body,
-        FunctionFlavor::NORMAL,
-        &fns,
-        InterpreterKind::Python,
-        None,
-        &mut cache,
-    );
-    assert_eq!(cache.bodies.len(), 1, "second scan is a cache hit");
-    assert!(
-        second,
-        "a cache hit on an unindexed body must stay incomplete"
-    );
+fn partial_scan_is_not_replayed_as_complete() {
+    let body: std::rc::Rc<str> = std::rc::Rc::from("    h0()\n");
+    // Room for exactly the sink scan — the reference scan must fail.
+    let mut cache = cache_with_budget(body.len() as u64);
+    for _ in 0..2 {
+        let scan = scan_python(&body, &[], &mut cache);
+        assert!(scan.hit_limit);
+        assert!(cache.bodies.is_empty());
+    }
+}
+
+/// A long helper chain is followed to its end; running out of budget
+/// midway marks the tool rather than dropping the rest of the chain.
+#[test]
+fn helper_chain_exhausting_the_budget_marks_hit_limit() {
+    let helpers: Vec<SourceFunction> = (0..64)
+        .map(|i| {
+            let body = if i == 63 {
+                "    os.system(x)\n".to_string()
+            } else {
+                format!("    h{}()\n", i + 1)
+            };
+            helper(format!("h{i}"), &body)
+        })
+        .collect();
+    let full = scan_python("    h0()\n", &helpers, &mut ScanCache::new());
+    assert!(full.perms.contains(&Permission::ProcessExec));
+    assert!(!full.hit_limit);
+    let cut = scan_python("    h0()\n", &helpers, &mut cache_with_budget(1000));
+    assert!(cut.hit_limit);
 }

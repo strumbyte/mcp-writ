@@ -177,6 +177,9 @@ pub(crate) struct SlashScanContext {
     computed_method_prefix: Option<ComputedMethodPrefix>,
     top_level_await_operand: bool,
     ambiguous_top_level_await_slash: bool,
+    /// End of the last line on which a `/` in regex position was never
+    /// closed; 0 when there was none.
+    unclosed_regex_until: usize,
 }
 
 impl Default for SlashScanContext {
@@ -218,6 +221,7 @@ impl Default for SlashScanContext {
             computed_method_prefix: None,
             top_level_await_operand: false,
             ambiguous_top_level_await_slash: false,
+            unclosed_regex_until: 0,
         }
     }
 }
@@ -246,6 +250,12 @@ impl SlashScanContext {
 
     pub(crate) fn saw_ambiguous_top_level_await_slash(&self) -> bool {
         self.ambiguous_top_level_await_slash
+    }
+
+    /// The scan met a `/` that is neither a complete regex literal nor in
+    /// division position, so what it took for code or text may be wrong.
+    pub(crate) fn saw_unclosed_regex(&self) -> bool {
+        self.unclosed_regex_until > 0
     }
 
     pub(crate) fn in_statement_position(&self) -> bool {
@@ -1220,20 +1230,29 @@ impl SlashScanContext {
         self.clear_complete_computed_method_prefix();
         self.clear_member_access();
         self.label_candidate = false;
-        let regex = self.regex_allowed;
+        let mut regex_end = None;
+        if self.regex_allowed && i >= self.unclosed_regex_until {
+            match skip_regex_literal(source, i) {
+                Ok(end) => regex_end = Some(end),
+                // Nothing closes it, so read a division: that keeps the code
+                // after it visible. Later slashes on the line are not tried
+                // again, which would rescan the line once per slash.
+                Err(line_end) => self.unclosed_regex_until = line_end,
+            }
+        }
         self.last_paren_close = None;
         self.arrow_ahead = false;
         self.pending_control = None;
         self.update_operator = None;
         self.prev_decl_keyword = false;
         self.async_token = AsyncTokenState::None;
-        if regex {
+        if let Some(end) = regex_end {
             self.expr_expected = false;
             self.at_statement_start = false;
             self.regex_allowed = false;
             self.prev_significant = Some(0);
             self.trivia_since_significant = false;
-            skip_regex_literal(source, i)
+            end
         } else {
             self.expr_expected = true;
             self.at_statement_start = false;

@@ -29,6 +29,8 @@ pub struct ChildProcessBindings {
     /// `/`. Without module/script knowledge that slash is ambiguous, so
     /// later import or require declarations may have been missed.
     pub ambiguous_top_level_await_slash: bool,
+    /// A `/` in regex position was never closed on its line.
+    pub unclosed_regex: bool,
     /// The whole-file scan ran out of scan-work budget before reaching
     /// the end of the source — later import or require declarations
     /// were never seen, so these sets are a subset of the true
@@ -180,6 +182,7 @@ pub(crate) fn child_process_bindings_with_work(
         imported_fns,
         dynamic_fns,
         ambiguous_top_level_await_slash: slash_ctx.saw_ambiguous_top_level_await_slash(),
+        unclosed_regex: slash_ctx.saw_unclosed_regex(),
         scan_incomplete,
     }
 }
@@ -350,6 +353,7 @@ fn classify_cp_rhs(
             imported_fns: imported.clone(),
             dynamic_fns: dynamic.clone(),
             ambiguous_top_level_await_slash: false,
+            unclosed_regex: false,
             scan_incomplete: false,
         };
         match promisify_cp_call_close(source, i, &tmp, work_left) {

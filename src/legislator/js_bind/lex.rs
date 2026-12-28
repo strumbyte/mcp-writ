@@ -12,7 +12,7 @@ pub(super) use context::SlashScanContext;
 /// charge ever seeing it (a `.bind(cp.exec)` chain of depth N is
 /// re-walked at each of its N positions). Once the budget is exhausted
 /// the caller must treat the analysis as unproven and fail closed.
-pub(super) fn spend_scan_work(work_left: &mut u64, bytes: usize) -> bool {
+pub(crate) fn spend_scan_work(work_left: &mut u64, bytes: usize) -> bool {
     let bytes = bytes as u64;
     if *work_left < bytes {
         *work_left = 0;
@@ -406,17 +406,54 @@ pub(super) fn preceded_by_dot(source: &str, ident_at: usize) -> bool {
     false
 }
 
+/// End of the `<…>` type-argument or type-parameter list opening at `at`.
+/// The look-ahead is bounded, so a run of `<` cannot make callers quadratic;
+/// a comparison or an over-long list is `None`.
+pub(super) fn type_args_end(source: &str, at: usize) -> Option<usize> {
+    const MAX_TYPE_ARGS_BYTES: usize = 1024;
+    let bytes = source.as_bytes();
+    if bytes.get(at) != Some(&b'<') {
+        return None;
+    }
+    let mut angle = 0usize;
+    let mut other = 0usize;
+    for i in at..bytes.len().min(at + MAX_TYPE_ARGS_BYTES) {
+        match bytes[i] {
+            b'<' => angle += 1,
+            // `=>` inside a function type is not a closer.
+            b'>' if bytes[i - 1] == b'=' => {}
+            b'>' => {
+                angle -= 1;
+                if angle == 0 {
+                    return (other == 0).then_some(i + 1);
+                }
+            }
+            b'(' | b'[' | b'{' => other += 1,
+            b')' | b']' | b'}' => other = other.checked_sub(1)?,
+            b';' if other == 0 => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
 pub(super) fn is_line_or_block_comment(source: &str, i: usize) -> bool {
     slice_at(source, i).starts_with("//") || slice_at(source, i).starts_with("/*")
 }
 
-pub(super) fn skip_regex_literal(source: &str, start: usize) -> usize {
+/// End of the regex literal opening at `start`, or `Err` with the end of the
+/// line when no `/` closes it there.
+pub(super) fn skip_regex_literal(source: &str, start: usize) -> Result<usize, usize> {
     let bytes = source.as_bytes();
     let mut i = start + 1;
     let mut escaped = false;
     let mut clazz = false;
     while i < bytes.len() {
         let c = bytes[i];
+        if matches!(c, b'\n' | b'\r') {
+            // A regex literal cannot span lines, escaped or not.
+            break;
+        }
         if escaped {
             escaped = false;
             i += 1;
@@ -436,11 +473,11 @@ pub(super) fn skip_regex_literal(source: &str, start: usize) -> usize {
             while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
                 i += 1;
             }
-            return i;
+            return Ok(i);
         }
         i += 1;
     }
-    source.len()
+    Err(i)
 }
 
 pub(super) fn skip_ws_and_comments(source: &str, mut i: usize) -> usize {

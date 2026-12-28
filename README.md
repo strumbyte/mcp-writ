@@ -390,7 +390,8 @@ For a Python or JavaScript/TypeScript server, `inspect` binds tool
 registrations statically — `@mcp.tool()` decorators and
 `add_tool("name", fn)` calls in Python, literal `server.tool("name", …)` /
 `registerTool("name", …)` calls in JS/TS — and reports each tool's proven
-capabilities, propagated through same-module helper calls:
+capabilities, followed through every same-file function, class, and variable
+the handler reaches:
 
 ```console
 $ mcp-writ inspect server.py
@@ -403,8 +404,12 @@ native analysis skipped; source payload = server.py
 
 A registration it cannot resolve (a dynamic tool name, a non-literal
 `add_tool` argument) is reported `unbound` with a warning rather than
-dropped silently, and `--format json` carries the same data under
-`source_tools` for CI consumption.
+dropped silently, as is a file with no recognizable registration at all.
+A tool whose handler reaches something the analyzer cannot account for — a
+function imported from another module of the server, an unlisted library,
+`eval` — is reported `incomplete` and names it. `generate-policy` emits both
+kinds as `deny=#true` with a `// REVIEW:` comment. `--format json` carries the
+same data under `source_tools` for CI consumption.
 
 ```bash
 # Log and forward tool-call violations without OS sandboxing (server

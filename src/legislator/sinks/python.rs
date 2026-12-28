@@ -3,7 +3,7 @@ use crate::legislator::py_bind::{
     py_string_kind_at, skip_fstring_static, skip_py_quoted_end, strip_py_strings_and_comments,
 };
 
-use super::{contains_call, contains_substr, is_ident_byte, push_perm, push_risk};
+use super::{contains_call, is_ident_byte, push_perm, push_risk};
 
 pub(super) fn scan_python_sinks(body: &str) -> (Vec<Permission>, Vec<String>) {
     let scan = strip_py_strings_and_comments(body);
@@ -13,7 +13,7 @@ pub(super) fn scan_python_sinks(body: &str) -> (Vec<Permission>, Vec<String>) {
     if has_open_write(body) {
         push_perm(&mut perms, Permission::FileWrite);
     }
-    if has_open_read(body) || contains_ident_prefix(&scan, "Path.read") {
+    if has_open_read(body) || contains_substr(&scan, "Path.read") {
         push_perm(&mut perms, Permission::FileRead);
     }
     if contains_substr(&scan, "Path.write")
@@ -53,10 +53,6 @@ pub(super) fn scan_python_sinks(body: &str) -> (Vec<Permission>, Vec<String>) {
     (perms, risks)
 }
 
-fn contains_ident_prefix(s: &str, prefix: &str) -> bool {
-    s.contains(prefix)
-}
-
 /// `subprocess.run` / `subprocess . check_output` — not `subprocess_helper`.
 fn contains_ident_then_dot(s: &str, name: &str) -> bool {
     let bytes = s.as_bytes();
@@ -76,6 +72,10 @@ fn contains_ident_then_dot(s: &str, name: &str) -> bool {
         i += 1;
     }
     false
+}
+
+fn contains_substr(s: &str, pat: &str) -> bool {
+    s.contains(pat)
 }
 
 fn contains_attr_call(s: &str, obj: &str, attr: &str) -> bool {
@@ -295,8 +295,21 @@ fn take_paren_args(after_open: &str) -> String {
 }
 
 fn mode_implies_write(args: &str) -> bool {
-    if let Some(mode) = first_string_after_comma(args) {
-        return mode_chars_write(&mode);
+    if let Some(comma) = top_level_comma(args) {
+        let second = args[comma + 1..].trim_start();
+        if let Some(mode) = take_quoted(second) {
+            return mode_chars_write(&mode);
+        }
+        // A positional mode that is not a literal (`open(p, mode)`) may be
+        // anything. A keyword or a trailing comma leaves the default mode.
+        let value = second
+            .split(['(', '[', ',', '"', '\''])
+            .next()
+            .unwrap_or("");
+        let is_keyword = value.contains('=') && !value.contains("==");
+        if !second.is_empty() && !is_keyword {
+            return true;
+        }
     }
     if has_mode_kwarg(args) {
         if let Some(mode) = named_mode_literal(args) {
@@ -310,11 +323,6 @@ fn mode_implies_write(args: &str) -> bool {
 
 fn mode_chars_write(mode: &str) -> bool {
     mode.contains('w') || mode.contains('a') || mode.contains('x') || mode.contains('+')
-}
-
-fn first_string_after_comma(args: &str) -> Option<String> {
-    let comma = top_level_comma(args)?;
-    take_quoted(&args[comma + 1..])
 }
 
 /// First `,` at bracket depth 0 outside string literals, comments, and

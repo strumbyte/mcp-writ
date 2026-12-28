@@ -372,8 +372,8 @@ Python / JavaScript / TypeScript のサーバーでは、`inspect` がツール�
 静的に束縛します — Python では `@mcp.tool()` デコレータと
 `add_tool("name", fn)` 呼び出し、JS/TS ではリテラルな
 `server.tool("name", …)` / `registerTool("name", …)` 呼び出し — 各ツールの
-証明できた能力を、同一モジュール内のヘルパー呼び出し経由の伝播も含めて
-報告します:
+証明できた能力を、ハンドラから到達する同一ファイル内の関数・クラス・変数を
+すべてたどって報告します:
 
 ```console
 $ mcp-writ inspect server.py
@@ -385,7 +385,11 @@ native analysis skipped; source payload = server.py
 ```
 
 解決できない登録（動的なツール名、非リテラルな `add_tool` 引数）は、
-黙って落とすのではなく `unbound` として警告付きで報告します。
+黙って落とすのではなく `unbound` として警告付きで報告します。登録を 1 件も
+認識できないファイルも同様です。サーバー内の別モジュールから import した関数、
+一覧にないライブラリ、`eval` など、解析で挙動を判断できないものにハンドラが
+到達するツールは、その名前を添えて `incomplete` と報告します。
+`generate-policy` はどちらも `// REVIEW:` コメント付きの `deny=#true` で出力します。
 `--format json` でも同じ内容を `source_tools` 配下に出力するため、
 CI から利用できます。
 

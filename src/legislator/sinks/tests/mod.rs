@@ -1,20 +1,12 @@
 mod javascript;
 mod python;
+mod reach;
 mod scan_budget;
 
 use super::*;
 use crate::legislator::py_bind::{bind_python, extract_functions};
 use crate::legislator::source_bind::analyze_source;
 use std::path::Path;
-
-impl ScanCache {
-    fn with_budget(bytes: u64) -> Self {
-        Self {
-            work_left: bytes,
-            ..Self::new()
-        }
-    }
-}
 
 fn fixture_path(name: &str) -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

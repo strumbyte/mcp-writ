@@ -9,6 +9,7 @@ use super::lex::{
     JsScan, SlashScanContext, brace_block_span_with_function, find_matching, ident_continue_at,
     ident_continue_before, scan_js_expression_until, scan_js_expression_until_with_function,
     scan_unicode_char, skip_quoted, skip_template_literal, skip_ws_and_comments, take_ident,
+    type_args_end,
 };
 
 mod functions;
@@ -127,9 +128,12 @@ fn bind_js_with_limits(
         );
     }
     let mut scan = JsScan::new();
+    // Same token context as the extractor: a quote inside a regex literal
+    // must not open a string that swallows the registrations after it.
+    let mut slash_ctx = SlashScanContext::statement();
     let bytes = source.as_bytes();
     while scan.i < bytes.len() {
-        if scan.skip_inert(source) {
+        if scan.skip_inert_with_context(source, &mut slash_ctx) {
             continue;
         }
         if let Some((kind, start)) = match_tool_call(source, scan.i) {
@@ -137,8 +141,13 @@ fn bind_js_with_limits(
                 CallKind::DotTool => start + ".tool".len(),
                 CallKind::RegisterTool => start + "registerTool".len(),
             };
-            let rest = source[after..].trim_start();
-            if let Some(args) = rest.strip_prefix('(') {
+            // `registerTool<Args>("name", …)` names its type arguments first.
+            let mut open = skip_ws_and_comments(source, after);
+            if let Some(end) = type_args_end(source, open) {
+                open = skip_ws_and_comments(source, end);
+            }
+            if bytes.get(open) == Some(&b'(') {
+                let args = &source[open + 1..];
                 if bindings.len() >= MAX_TOOL_BINDINGS {
                     notes.push(format!(
                         "the {MAX_TOOL_BINDINGS}-binding limit was reached; later \
@@ -147,7 +156,7 @@ fn bind_js_with_limits(
                     break;
                 }
                 bindings.push(parse_js_tool_args(args, &functions, &mut budgets));
-                scan.i = after + 1;
+                scan.advance_to_with_context(source, open + 1, &mut slash_ctx);
                 if budgets.parse_exhausted {
                     notes.push(format!(
                         "the {}-byte JavaScript registration parse work budget was \
@@ -159,7 +168,7 @@ fn bind_js_with_limits(
                 continue;
             }
         }
-        scan.bump(source);
+        scan.bump_with_context(source, &mut slash_ctx);
     }
     if budgets.retained_body.exhausted {
         notes.push(format!(
@@ -176,6 +185,7 @@ fn bind_js_with_limits(
             tool_name: "<unbound>".into(),
             function_name: None,
             body: Rc::default(),
+            params: Rc::default(),
             bound: false,
             warning: Some(notes.join("; ")),
             function_flavor: FunctionFlavor::NORMAL,
@@ -221,6 +231,7 @@ fn parse_js_tool_args(
                 tool_name: name,
                 function_name: cb.fn_name,
                 body: cb.body,
+                params: cb.params,
                 bound: cb.warning.is_none(),
                 warning: cb.warning,
                 function_flavor: cb.function_flavor,
@@ -236,6 +247,7 @@ fn parse_js_tool_args(
                 tool_name: "<unbound>".into(),
                 function_name: None,
                 body: Rc::default(),
+                params: Rc::default(),
                 bound: false,
                 warning: Some(reason.into()),
                 function_flavor: FunctionFlavor::NORMAL,
@@ -275,6 +287,8 @@ fn take_js_string_literal(s: &str) -> Option<(String, &str)> {
 struct CallbackBind {
     fn_name: Option<String>,
     body: Rc<str>,
+    /// Text before the body: the parameter list, with its arrow or keyword.
+    params: Rc<str>,
     warning: Option<String>,
     function_flavor: FunctionFlavor,
 }
@@ -291,6 +305,8 @@ enum ArgClass {
     /// A `function`/`async function` expression or an arrow function —
     /// the body slice to analyze.
     Inline {
+        /// Start of the parameter list (or `function` keyword).
+        head_start: usize,
         body_start: usize,
         body_end: usize,
         function_flavor: FunctionFlavor,
@@ -393,7 +409,7 @@ fn classify_arg(src: &str, lo: usize, hi: usize) -> ArgClass {
         skip_ws_and_comments(src, consumed) >= hi
     }
     /// `=>` directly ahead? On success returns the callback body slice.
-    fn arrow_body(src: &str, i: usize, hi: usize) -> Option<ArgClass> {
+    fn arrow_body(src: &str, head_start: usize, i: usize, hi: usize) -> Option<ArgClass> {
         let bytes = src.as_bytes();
         let mut i = skip_ws_and_comments(src, i);
         if bytes.get(i) == Some(&b':') {
@@ -417,6 +433,7 @@ fn classify_arg(src: &str, lo: usize, hi: usize) -> ArgClass {
         };
         if is_whole(src, body_end, hi) {
             Some(ArgClass::Inline {
+                head_start,
                 body_start,
                 body_end,
                 function_flavor: FunctionFlavor::NORMAL,
@@ -438,7 +455,7 @@ fn classify_arg(src: &str, lo: usize, hi: usize) -> ArgClass {
         }
         // `(` opens either arrow params or a parenthesized expression.
         b'(' => match find_matching(src, i, '(', ')') {
-            Some(close) => arrow_body(src, close + 1, hi).unwrap_or(ArgClass::Compound),
+            Some(close) => arrow_body(src, i, close + 1, hi).unwrap_or(ArgClass::Compound),
             None => ArgClass::Compound,
         },
         _ => {
@@ -506,6 +523,7 @@ fn classify_fn_expr(src: &str, kw_at: usize, hi: usize, base_flavor: FunctionFla
     let end = brace_block_end_or_start(src, brace, function_flavor);
     if skip_ws_and_comments(src, end) >= hi {
         ArgClass::Inline {
+            head_start: kw_at,
             body_start: brace,
             body_end: end,
             function_flavor,
@@ -556,6 +574,7 @@ fn classify_arrow_head(
         };
         if body_start <= body_end && skip_ws_and_comments(src, body_end) >= hi {
             return ArgClass::Inline {
+                head_start: i,
                 body_start,
                 body_end,
                 function_flavor,
@@ -569,6 +588,7 @@ fn parse_work_budget_bind(limit: usize) -> CallbackBind {
     CallbackBind {
         fn_name: None,
         body: Rc::default(),
+        params: Rc::default(),
         warning: Some(format!(
             "Unbound: JavaScript registration parsing exceeded the {limit}-byte \
              parse work budget; analysis is incomplete"
@@ -595,8 +615,9 @@ fn resolve_callback_class(
             // rather than borrowing a body the identifier cannot resolve to.
             let mut top = functions.iter().filter(|f| f.name == *name && f.top_level);
             let mut nested = functions.iter().filter(|f| f.name == *name && !f.top_level);
-            let (body, dup, function_flavor) = match top.next() {
+            let (body, params, dup, function_flavor) = match top.next() {
                 Some(_) if top.next().is_some() => (
+                    Rc::default(),
                     Rc::default(),
                     Some(format!(
                         "Unbound: function '{name}' is defined more than once — the \
@@ -604,8 +625,14 @@ fn resolve_callback_class(
                     )),
                     FunctionFlavor::NORMAL,
                 ),
-                Some(f) => (Rc::clone(&f.body), None, f.function_flavor),
+                Some(f) => (
+                    Rc::clone(&f.body),
+                    Rc::clone(&f.params),
+                    None,
+                    f.function_flavor,
+                ),
                 None if nested.next().is_some() => (
+                    Rc::default(),
                     Rc::default(),
                     Some(format!(
                         "Unbound: function '{name}' is defined only in a nested scope — \
@@ -613,16 +640,21 @@ fn resolve_callback_class(
                     )),
                     FunctionFlavor::NORMAL,
                 ),
-                None => (Rc::default(), None, FunctionFlavor::NORMAL),
+                // Not a function definition in this file: an import, a
+                // wrapped or concise-arrow variable. The capability scan
+                // resolves the name and fails closed when it cannot.
+                None => (Rc::default(), Rc::default(), None, FunctionFlavor::NORMAL),
             };
             Some(CallbackBind {
                 fn_name: Some(name.clone()),
                 body,
+                params,
                 warning: dup,
                 function_flavor,
             })
         }
         ArgClass::Inline {
+            head_start,
             body_start,
             body_end,
             function_flavor,
@@ -636,10 +668,12 @@ fn resolve_callback_class(
                 .strip_prefix('{')
                 .and_then(|r| r.strip_suffix('}'))
                 .unwrap_or(raw);
-            if body_budget.charge(inner.len()) {
+            let head = &after_name[*head_start..*body_start];
+            if body_budget.charge(inner.len() + head.len()) {
                 Some(CallbackBind {
                     fn_name: None,
                     body: Rc::from(inner),
+                    params: Rc::from(head),
                     warning: None,
                     function_flavor: *function_flavor,
                 })
@@ -647,6 +681,7 @@ fn resolve_callback_class(
                 Some(CallbackBind {
                     fn_name: None,
                     body: Rc::default(),
+                    params: Rc::default(),
                     warning: Some(format!(
                         "Unbound: inline callback body would exceed the {}-byte aggregate \
                          retained-body budget; the handler cannot be proven",
@@ -671,16 +706,9 @@ fn callback_from_args(
 ) -> CallbackBind {
     const AMBIGUOUS: &str = "Unbound: ambiguous callback expression — the handler \
         target is not a plain identifier or function/arrow expression; review required";
+    const NO_HANDLER: &str = "Unbound: the registration has no handler argument; review required";
 
     let args = top_level_args(after_name);
-    if args.ranges.is_empty() {
-        return CallbackBind {
-            fn_name: None,
-            body: Rc::default(),
-            warning: None,
-            function_flavor: FunctionFlavor::NORMAL,
-        };
-    }
     // The splitter scanned every byte up to `scanned_end`; classification can
     // walk each disjoint argument once more. Charging both keeps overlapping
     // nested registration parses inside the work budget even when their
@@ -697,16 +725,11 @@ fn callback_from_args(
     }
     // The handler occupies the last argument position; a config object or
     // options literal there means the callback sits one position earlier.
-    let ambiguous = || CallbackBind {
+    let unproven = |reason: &str| CallbackBind {
         fn_name: None,
         body: Rc::default(),
-        warning: Some(AMBIGUOUS.into()),
-        function_flavor: FunctionFlavor::NORMAL,
-    };
-    let none = || CallbackBind {
-        fn_name: None,
-        body: Rc::default(),
-        warning: None,
+        params: Rc::default(),
+        warning: Some(reason.into()),
         function_flavor: FunctionFlavor::NORMAL,
     };
     match classes
@@ -717,7 +740,7 @@ fn callback_from_args(
             resolve_callback_class(last, after_name, functions, &mut budgets.retained_body)
                 .expect("the branch only matches resolvable callback forms")
         }
-        ArgClass::Compound => ambiguous(),
+        ArgClass::Compound => unproven(AMBIGUOUS),
         _ => {
             // Last arg is a literal/empty: look one position back for a
             // single unambiguous callback form.
@@ -739,9 +762,9 @@ fn callback_from_args(
                     .iter()
                     .all(|c| matches!(c, ArgClass::Empty | ArgClass::NonCallback))
             {
-                none()
+                unproven(NO_HANDLER)
             } else {
-                ambiguous()
+                unproven(AMBIGUOUS)
             }
         }
     }

@@ -8,6 +8,7 @@ use super::super::lex::{
     JsScan, SlashScanContext, brace_block_span_with_function, find_matching, ident_continue_at,
     ident_continue_before, is_ident_start, is_line_or_block_comment, read_ident, scan_unicode_char,
     skip_inert_js, skip_quoted, skip_template_literal, skip_ws_and_comments, take_ident,
+    type_args_end,
 };
 use super::RetainedBodyBudget;
 
@@ -54,13 +55,17 @@ pub(super) fn extract_functions_with_budget(
                     Some(span) => (span.body_start, span.body_end, span.end),
                     None => (body_start, body_start, body_start),
                 };
+            // From the declaration's start: which part is the parameter list
+            // depends on the form, and extra names there do no harm.
+            let head = &source[scan.i..body_start];
             let body_len = inner_end.saturating_sub(inner_start);
-            if !budget.charge(body_len) {
+            if !budget.charge(body_len + head.len()) {
                 break;
             }
             out.push(SourceFunction {
                 name,
                 body: Rc::from(&source[inner_start..inner_end]),
+                params: Rc::from(head),
                 top_level: depth == 0,
                 function_flavor,
             });
@@ -317,7 +322,10 @@ fn arrow_param_head(head: &str) -> bool {
 /// TypeScript return types, newlines, and comments. Does not search for a later
 /// `{`, so a different declaration's body cannot be attached to this name.
 pub(super) fn function_body_brace_after_name(source: &str, name_end: usize) -> Option<usize> {
-    let i = skip_ws_and_comments(source, name_end);
+    let mut i = skip_ws_and_comments(source, name_end);
+    if let Some(end) = type_args_end(source, i) {
+        i = skip_ws_and_comments(source, end);
+    }
     if source.as_bytes().get(i) != Some(&b'(') {
         return None;
     }

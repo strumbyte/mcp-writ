@@ -7,6 +7,7 @@ mod project_hints_node;
 mod project_hints_python;
 mod project_hints_shell;
 pub mod py_bind;
+mod refs;
 pub mod self_test;
 mod self_test_auditor;
 mod self_test_warden;

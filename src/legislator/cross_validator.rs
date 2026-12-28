@@ -312,6 +312,20 @@ fn read_only_claim(tool_name: &str, intent: Option<&IntentProfile>) -> bool {
     }
 }
 
+fn push_audit_risks(cap: &ToolCapability, warnings: &mut Vec<PermissionVerdict>) {
+    for risk in &cap.audit_risks {
+        warnings.push(PermissionVerdict {
+            permission: Permission::Unknown,
+            tool_name: Some(cap.tool_name.clone()),
+            reason: format!(
+                "Tool '{}' has dynamic-code/deserialization audit risk ({risk}); not ProcessExec",
+                cap.tool_name
+            ),
+            case: VerdictCase::C,
+        });
+    }
+}
+
 /// Cross-validate per-tool AST Capability against tools/list Intent.
 ///
 /// ELF `CapabilityProfile` is not reshaped. Interpreters use this path so
@@ -331,7 +345,7 @@ pub fn cross_validate_source(
 
         // Unbound tools and bound-but-incomplete tools share the
         // fail-closed branch: a partial capability (unresolvable
-        // `child_process` member, truncated helper scan) must never
+        // `child_process` member, unknown callee, truncated scan) must never
         // produce an allowed verdict. Case C emits the tool denied
         // pending review rather than granting its partial permissions.
         if !cap.bound || !cap.complete {
@@ -353,6 +367,7 @@ pub fn cross_validate_source(
                 }),
                 case: VerdictCase::C,
             });
+            push_audit_risks(cap, &mut warnings);
             continue;
         }
 
@@ -401,17 +416,7 @@ pub fn cross_validate_source(
             }
         }
 
-        for risk in &cap.audit_risks {
-            warnings.push(PermissionVerdict {
-                permission: Permission::Unknown,
-                tool_name: Some(cap.tool_name.clone()),
-                reason: format!(
-                    "Tool '{}' has dynamic-code/deserialization audit risk ({risk}); not ProcessExec",
-                    cap.tool_name
-                ),
-                case: VerdictCase::C,
-            });
-        }
+        push_audit_risks(cap, &mut warnings);
     }
 
     for intent in intents {
