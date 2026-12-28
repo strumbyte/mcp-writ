@@ -22,7 +22,7 @@ pub use sink_guard::{
     report_write_conflict, runner_tree_write_conflict, snapshot_write_conflict,
 };
 use writer::{
-    FileSink, FileWriterSpawn, SinkAnchor, TokioClock, WriterCore, spawn_file_writer,
+    AuditClock, FileSink, FileWriterSpawn, SinkAnchor, TokioClock, WriterCore, spawn_file_writer,
     tracing_writer_task,
 };
 
@@ -288,6 +288,18 @@ impl AuditLogger {
         fail_closed: bool,
         sync_mode: AuditSyncMode,
     ) -> Result<Self, std::io::Error> {
+        Self::to_file_with_clock(path, fail_closed, sync_mode, TokioClock)
+    }
+
+    /// [`AuditLogger::to_file_with_options`] on an explicit writer clock.
+    /// Tests freeze it, so a record they find in the file cannot have
+    /// arrived by the periodic flush.
+    fn to_file_with_clock<C: AuditClock>(
+        path: &Path,
+        fail_closed: bool,
+        sync_mode: AuditSyncMode,
+        clock: C,
+    ) -> Result<Self, std::io::Error> {
         // The sink open is part of the trust boundary: `open_audit_sink`
         // resolves ancestors without following links, refuses a link or
         // non-regular leaf, verifies the opened handle, and tightens it
@@ -305,7 +317,7 @@ impl AuditLogger {
         let sink = FileSink::new(writer, SinkAnchor { dir, leaf });
         let core = WriterCore::new(
             sink,
-            TokioClock,
+            clock,
             writer_failed.clone(),
             sync_mode,
             session_id.clone(),

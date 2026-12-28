@@ -29,7 +29,7 @@ use uuid::Uuid;
 /// reaches their deadline. No executor and no wall time is involved in
 /// the writer's deadline decisions.
 #[derive(Clone)]
-struct ManualClock {
+pub(super) struct ManualClock {
     inner: Arc<Mutex<ManualClockState>>,
 }
 
@@ -39,7 +39,7 @@ struct ManualClockState {
 }
 
 impl ManualClock {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(ManualClockState {
                 now: Instant::now(),

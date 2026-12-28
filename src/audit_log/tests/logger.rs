@@ -6,6 +6,7 @@ use std::path::Path;
 
 use super::super::writer::AuditSink;
 use super::super::*;
+use super::fairness::ManualClock;
 use super::{make_test_dir, make_test_event};
 use uuid::Uuid;
 
@@ -54,26 +55,65 @@ fn file_sink_logger(path: &Path, event_capacity: usize, fail_closed: bool) -> Au
     )
 }
 
-/// A `FileSink` wrapper whose first `write_record` parks until
+/// A production file logger whose clock never moves: the periodic
+/// flush cannot run, so anything the file holds before shutdown was
+/// put there by the records' own sync path.
+fn frozen_clock_logger(path: &Path, sync_mode: AuditSyncMode) -> AuditLogger {
+    AuditLogger::to_file_with_clock(path, true, sync_mode, ManualClock::new())
+        .expect("should create logger")
+}
+
+/// Wait until the writer has finished every accepted record. A record
+/// holds its slot permit until its processing ends — any flush and
+/// fsync included — so a full set of permits is the completion signal,
+/// however slow the disk is.
+async fn records_processed(logger: &AuditLogger) {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while logger.inner.event_slots.available_permits() < EVENT_QUEUE_CAPACITY {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the writer must finish the accepted records");
+}
+
+/// The sink step a `GateSink` parks in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum GatePoint {
+    Write,
+    Fsync,
+}
+
+/// A `FileSink` wrapper whose first call at the gate point parks until
 /// released — the dedicated writer thread sits inside the blocking
 /// I/O, so the intake queue cannot drain while a test fills it.
 struct GateSink {
     inner: FileSink,
+    point: GatePoint,
     gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+}
+
+impl GateSink {
+    fn pass(&mut self, point: GatePoint) {
+        if point == self.point
+            && let Some((entered, proceed)) = self.gate.take()
+        {
+            let _ = entered.send(());
+            let _ = proceed.recv();
+        }
+    }
 }
 
 impl AuditSink for GateSink {
     fn write_record(&mut self, line: &[u8]) -> std::io::Result<()> {
-        if let Some((entered, proceed)) = self.gate.take() {
-            let _ = entered.send(());
-            let _ = proceed.recv();
-        }
+        self.pass(GatePoint::Write);
         self.inner.write_record(line)
     }
     fn flush_buffer(&mut self) -> std::io::Result<()> {
         self.inner.flush_buffer()
     }
     fn sync_file(&mut self) -> std::io::Result<()> {
+        self.pass(GatePoint::Fsync);
         self.inner.sync_file()
     }
     fn needs_dir_sync(&self) -> bool {
@@ -92,9 +132,10 @@ impl AuditSink for GateSink {
 
 /// The `file_sink_logger` fixture behind the write gate — returns the
 /// logger plus the gate's entered/proceed ends, so the test can hold
-/// the writer inside its first write while it fills the queue.
+/// the writer inside its first call at `point`.
 fn gated_file_sink_logger(
     path: &Path,
+    point: GatePoint,
     event_capacity: usize,
     fail_closed: bool,
 ) -> (
@@ -121,6 +162,7 @@ fn gated_file_sink_logger(
                 leaf: None,
             },
         ),
+        point,
         gate: Some((entered_tx, release_rx)),
     };
     let core = WriterCore::new(
@@ -372,7 +414,7 @@ async fn test_logger_critical_event_triggers_flush() {
     };
     let path = dir.join("critical.jsonl");
 
-    let logger = AuditLogger::to_file(&path).expect("should create logger");
+    let logger = frozen_clock_logger(&path, AuditSyncMode::Buffered);
 
     let cid = Uuid::now_v7();
     let event = AuditEvent::new(
@@ -384,8 +426,7 @@ async fn test_logger_critical_event_triggers_flush() {
     );
     logger.log(event);
 
-    // Critical events trigger immediate flush; give the writer task a moment
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    records_processed(&logger).await;
 
     let content = std::fs::read_to_string(&path).expect("should read file");
     assert!(
@@ -399,8 +440,7 @@ async fn test_logger_critical_event_triggers_flush() {
 
 /// A High-severity record skips the buffered tail the same way a
 /// Critical one does — it is flushed (and fsync'd) as soon as the
-/// writer dequeues it, so a reader sees it well inside the 1s
-/// periodic-flush window.
+/// writer dequeues it, without waiting for the periodic flush.
 #[tokio::test]
 async fn test_logger_high_severity_persists_immediately() {
     let Some(dir) = make_test_dir("audit_high") else {
@@ -409,7 +449,7 @@ async fn test_logger_high_severity_persists_immediately() {
     };
     let path = dir.join("high.jsonl");
 
-    let logger = AuditLogger::to_file(&path).expect("should create logger");
+    let logger = frozen_clock_logger(&path, AuditSyncMode::Buffered);
     let cid = Uuid::now_v7();
     let event = AuditEvent::new(
         cid,
@@ -420,9 +460,7 @@ async fn test_logger_high_severity_persists_immediately() {
     );
     logger.log(event);
 
-    // High+ records take the immediate sync path; give the writer a
-    // moment well under the 1s periodic flush.
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    records_processed(&logger).await;
 
     let content = std::fs::read_to_string(&path).expect("should read file");
     assert!(
@@ -435,8 +473,8 @@ async fn test_logger_high_severity_persists_immediately() {
 }
 
 /// A sub-High record rides the buffered tail: still in the BufWriter
-/// inside the 1s window, it reaches the file on the periodic flush or
-/// the shutdown flush — never eagerly.
+/// once processed, it reaches the file on the periodic flush or the
+/// shutdown flush — never eagerly.
 #[tokio::test]
 async fn test_logger_medium_stays_buffered() {
     let Some(dir) = make_test_dir("audit_medium") else {
@@ -445,7 +483,7 @@ async fn test_logger_medium_stays_buffered() {
     };
     let path = dir.join("medium.jsonl");
 
-    let logger = AuditLogger::to_file(&path).expect("should create logger");
+    let logger = frozen_clock_logger(&path, AuditSyncMode::Buffered);
     let cid = Uuid::now_v7();
     let event = AuditEvent::new(
         cid,
@@ -456,11 +494,11 @@ async fn test_logger_medium_stays_buffered() {
     );
     logger.log(event);
 
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    records_processed(&logger).await;
     let early = std::fs::read_to_string(&path).expect("should read file");
     assert!(
         early.is_empty(),
-        "medium event must stay buffered inside the flush window, got: {early}"
+        "medium event must stay buffered until a flush, got: {early}"
     );
 
     let _ = logger.shutdown().await;
@@ -479,16 +517,12 @@ async fn test_logger_every_event_syncs_info_records() {
     };
     let path = dir.join("sync.jsonl");
 
-    let logger = AuditLogger::to_file_with_options(&path, true, AuditSyncMode::EveryEvent)
-        .expect("should create logger");
+    let logger = frozen_clock_logger(&path, AuditSyncMode::EveryEvent);
     for _ in 0..3 {
         logger.log(make_test_event());
     }
 
-    // Each record is flushed+fsync'd on dequeue; ~300ms is far under
-    // the 1s tick, so presence here proves the per-record path.
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-
+    records_processed(&logger).await;
     let content = std::fs::read_to_string(&path).expect("should read file");
     let lines: Vec<&str> = content.lines().collect();
     assert_eq!(
@@ -498,6 +532,53 @@ async fn test_logger_every_event_syncs_info_records() {
     );
 
     let _ = logger.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `records_processed` may only return once the writer is done with a
+/// record: the slot permit stays held while the write, or the fsync
+/// behind it, is still running.
+#[tokio::test]
+async fn test_record_slot_held_until_processing_ends() {
+    let Some(dir) = make_test_dir("audit_slot_held") else {
+        crate::testutil::skip_unless_required("no write-restricted root for audit fixture");
+        return;
+    };
+    for point in [GatePoint::Write, GatePoint::Fsync] {
+        let path = dir.join(format!("{point:?}.jsonl"));
+        let (logger, entered_rx, release_tx) =
+            gated_file_sink_logger(&path, point, EVENT_QUEUE_CAPACITY, true);
+        // High severity takes the durable path: write, flush, fsync.
+        logger.log(AuditEvent::new(
+            Uuid::now_v7(),
+            EventType::ToolCallDenied,
+            Severity::High,
+            Outcome::Failure,
+            Action::Denied,
+        ));
+        tokio::task::spawn_blocking(move || {
+            entered_rx.recv_timeout(std::time::Duration::from_secs(10))
+        })
+        .await
+        .expect("spawn_blocking")
+        .expect("writer must reach the gate");
+
+        let early = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            records_processed(&logger),
+        )
+        .await;
+        assert!(
+            early.is_err(),
+            "a record parked in {point:?} must still count as in progress"
+        );
+
+        release_tx.send(()).unwrap();
+        records_processed(&logger).await;
+        let content = std::fs::read_to_string(&path).expect("should read file");
+        assert!(content.contains("\"severity\":\"high\""));
+        let _ = logger.shutdown().await;
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -522,7 +603,7 @@ async fn test_logger_backpressure_channel_full() {
     // The writer parks inside the first record's write — the queue
     // cannot drain while the test fills it, so permit exhaustion is
     // deterministic instead of racing the sink's write speed.
-    let (logger, entered_rx, release_tx) = gated_file_sink_logger(&path, 2, true);
+    let (logger, entered_rx, release_tx) = gated_file_sink_logger(&path, GatePoint::Write, 2, true);
     logger.log(make_test_event());
     // The blocking closure's receive is bounded too — the outer
     // timeout abandons the await but cannot cancel the parked
@@ -564,7 +645,8 @@ async fn test_logger_channel_full_best_effort_stays_available() {
     // The writer parks inside the first record's write — the queue
     // cannot drain while the submissions land, so the counted drops
     // below are deterministic instead of racing the sink's speed.
-    let (logger, entered_rx, release_tx) = gated_file_sink_logger(&path, 2, false);
+    let (logger, entered_rx, release_tx) =
+        gated_file_sink_logger(&path, GatePoint::Write, 2, false);
     logger.log(make_test_event());
     tokio::time::timeout(
         std::time::Duration::from_secs(10),
