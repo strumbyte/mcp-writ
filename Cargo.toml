@@ -109,13 +109,6 @@ cap-std = "4.0.2"
 # the spec properties — identifier boundaries decide what the sink scan
 # treats as a token, so the tables must match the language being analyzed.
 unicode-id-start = "1.5.0"
-# Python syntax tree for the legislator. Pure Rust; the `stacker` feature,
-# which would add assembly, stays off, and `py_bind::parse` bounds the
-# recursion instead. The crates are published from Ruff's repository as 0.0.x
-# without API stability, so the versions are exact and change together.
-ruff_python_ast = { version = "=0.0.25", default-features = false }
-ruff_python_parser = { version = "=0.0.25", default-features = false }
-ruff_text_size = { version = "=0.0.25", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.189"

@@ -8,7 +8,7 @@ use super::python::scan_python_sinks;
 use super::{merge_perms, push_perm, push_risk, scan_js_sinks};
 use crate::legislator::heuristics::Permission;
 use crate::legislator::js_bind::{ChildProcessBindings, js_unit_refs};
-use crate::legislator::py_bind::{PyFile, PyFunction, PyUnit};
+use crate::legislator::py_bind::python_unit_refs;
 use crate::legislator::refs::{FileScope, NameRef, UnitKind, UnitRefs};
 use crate::legislator::source_bind::{FunctionFlavor, InterpreterKind, SourceFunction};
 
@@ -28,7 +28,11 @@ const MAX_NAMED_UNRESOLVED: usize = 5;
 const MAX_NAME_CHARS: usize = 60;
 
 pub(super) struct ScanCache {
-    /// Scan results by [`Code::identity`].
+    /// Scan results keyed by text *identity* — `(data pointer, len, flavor)` —
+    /// never by content: handler bodies are `Rc<str>` shared between bindings
+    /// and the function table, and initializers are slices of the one source,
+    /// so equal pointers with equal lengths are the same text. Hashing the
+    /// text itself would do attacker-sized work outside the budget.
     pub(super) bodies: HashMap<(usize, usize, FunctionFlavor), Rc<UnitScan>>,
     /// Bytes of scanning left before the analysis declares itself partial.
     pub(super) work_left: u64,
@@ -50,88 +54,35 @@ impl ScanCache {
     }
 }
 
-/// One piece of code to scan.
-#[derive(Clone, Copy)]
-pub(super) enum Code<'a> {
-    JavaScript {
-        body: &'a str,
-        params: &'a str,
-        flavor: FunctionFlavor,
-        kind: Option<UnitKind>,
-    },
-    Python(PyUnit<'a>),
-}
-
-impl Code<'_> {
-    /// Identifies the code by where it is stored, never by content: JavaScript
-    /// handler bodies are `Rc<str>` shared between bindings and the function
-    /// table, and initializers are slices of the one source, so equal pointers
-    /// with equal lengths are the same text. Hashing the text itself would do
-    /// attacker-sized work outside the budget.
-    fn identity(self) -> (usize, usize, FunctionFlavor) {
-        match self {
-            Self::JavaScript { body, flavor, .. } => (body.as_ptr() as usize, body.len(), flavor),
-            Self::Python(unit) => (unit.address(), unit.range().len(), FunctionFlavor::NORMAL),
-        }
-    }
-
-    /// Bytes read by the sink scan and by the reference scan.
-    fn cost(self) -> [usize; 2] {
-        match self {
-            Self::JavaScript { body, params, .. } => [body.len(), body.len() + params.len()],
-            Self::Python(unit) => [unit.range().len(); 2],
-        }
-    }
-}
-
-/// The definitions of a file, as its language's reader returned them.
-#[derive(Clone, Copy)]
-pub(super) enum FileCode<'a> {
-    JavaScript {
-        source: &'a str,
-        functions: &'a [SourceFunction],
-        cp_bindings: &'a Rc<ChildProcessBindings>,
-    },
-    Python(&'a PyFile<'a>),
-}
-
 /// File-level facts every handler scan shares.
 pub(super) struct FileContext<'a> {
-    code: FileCode<'a>,
+    pub(super) language: InterpreterKind,
+    pub(super) source: &'a str,
+    pub(super) functions: &'a [SourceFunction],
     functions_by_name: HashMap<&'a str, Vec<usize>>,
-    scope: &'a FileScope,
+    pub(super) scope: &'a FileScope,
+    pub(super) cp_bindings: Option<&'a Rc<ChildProcessBindings>>,
 }
 
 impl<'a> FileContext<'a> {
-    pub(super) fn new(code: FileCode<'a>, scope: &'a FileScope) -> Self {
-        let names: Vec<&str> = match code {
-            FileCode::JavaScript { functions, .. } => {
-                functions.iter().map(|f| f.name.as_str()).collect()
-            }
-            FileCode::Python(file) => file.functions.iter().map(PyFunction::name).collect(),
-        };
+    pub(super) fn new(
+        language: InterpreterKind,
+        source: &'a str,
+        functions: &'a [SourceFunction],
+        scope: &'a FileScope,
+        cp_bindings: Option<&'a Rc<ChildProcessBindings>>,
+    ) -> Self {
         let mut functions_by_name: HashMap<&str, Vec<usize>> = HashMap::new();
-        for (idx, name) in names.into_iter().enumerate() {
-            functions_by_name.entry(name).or_default().push(idx);
+        for (idx, f) in functions.iter().enumerate() {
+            functions_by_name.entry(&f.name).or_default().push(idx);
         }
         Self {
-            code,
+            language,
+            source,
+            functions,
             functions_by_name,
             scope,
-        }
-    }
-
-    fn language(&self) -> InterpreterKind {
-        match self.code {
-            FileCode::JavaScript { .. } => InterpreterKind::Node,
-            FileCode::Python(_) => InterpreterKind::Python,
-        }
-    }
-
-    fn is_top_level(&self, function: usize) -> bool {
-        match self.code {
-            FileCode::JavaScript { functions, .. } => functions[function].top_level,
-            FileCode::Python(file) => file.functions[function].top_level,
+            cp_bindings,
         }
     }
 
@@ -144,49 +95,9 @@ impl<'a> FileContext<'a> {
         let top: Vec<usize> = all
             .iter()
             .copied()
-            .filter(|&i| self.is_top_level(i))
+            .filter(|&i| self.functions[i].top_level)
             .collect();
         if top.is_empty() { all.clone() } else { top }
-    }
-
-    /// Whether the file itself gives `name` a function, class, or value at
-    /// file level.
-    fn defines(&self, name: &str) -> bool {
-        let functions = self.functions_by_name.get(name).into_iter().flatten();
-        let units = self.scope.units_by_name.get(name).into_iter().flatten();
-        functions.copied().any(|i| self.is_top_level(i))
-            || units.copied().any(|i| self.scope.units[i].file_visible)
-    }
-
-    fn unit(&self, id: UnitId) -> Code<'a> {
-        match (self.code, id) {
-            (FileCode::Python(file), UnitId::Function(i)) => Code::Python(file.functions[i].unit()),
-            (FileCode::Python(file), UnitId::Declaration(i)) => Code::Python(file.declarations[i]),
-            (FileCode::JavaScript { functions, .. }, UnitId::Function(i)) => {
-                let f = &functions[i];
-                Code::JavaScript {
-                    body: &f.body,
-                    params: &f.params,
-                    flavor: f.function_flavor,
-                    kind: None,
-                }
-            }
-            (FileCode::JavaScript { source, .. }, UnitId::Declaration(i)) => {
-                let unit = &self.scope.units[i];
-                let body = &source[unit.range.clone()];
-                let flavor = if body.trim_start().starts_with("async") {
-                    FunctionFlavor::ASYNC
-                } else {
-                    FunctionFlavor::NORMAL
-                };
-                Code::JavaScript {
-                    body,
-                    params: "",
-                    flavor,
-                    kind: Some(unit.kind),
-                }
-            }
-        }
     }
 }
 
@@ -249,11 +160,13 @@ impl ToolScan {
     }
 }
 
-pub(super) enum Handler<'a> {
-    Code(Code<'a>),
-    /// The registered name did not resolve to a function body. The handler is
-    /// then whatever this name refers to.
-    Name(&'a str),
+pub(super) struct Handler<'a> {
+    pub(super) body: &'a str,
+    pub(super) params: &'a str,
+    pub(super) flavor: FunctionFlavor,
+    /// The registered name, when it did not resolve to a function body. The
+    /// handler is then whatever this name refers to.
+    pub(super) unresolved_name: Option<&'a str>,
 }
 
 /// Scan `handler` and, transitively, every same-file function, class, and
@@ -269,8 +182,8 @@ pub(super) fn scan_handler(
     let mut mentions_cp = false;
     let mut unresolved = BTreeSet::new();
 
-    let root = match *handler {
-        Handler::Name(name) => {
+    let root = match handler.unresolved_name {
+        Some(name) => {
             let mut refs = UnitRefs::default();
             refs.names.insert(NameRef {
                 root: name.to_string(),
@@ -281,7 +194,14 @@ pub(super) fn scan_handler(
             resolve(refs, None, file, &mut scan);
             Some(Rc::new(scan))
         }
-        Handler::Code(code) => scan_unit(code, file, cache),
+        None => scan_unit(
+            handler.body,
+            handler.params,
+            handler.flavor,
+            None,
+            file,
+            cache,
+        ),
     };
     let mut current = root;
     loop {
@@ -305,7 +225,22 @@ pub(super) fn scan_handler(
             tool.hit_limit = true;
             break;
         }
-        current = scan_unit(file.unit(id), file, cache);
+        current = match id {
+            UnitId::Function(i) => {
+                let f = &file.functions[i];
+                scan_unit(&f.body, &f.params, f.function_flavor, None, file, cache)
+            }
+            UnitId::Declaration(i) => {
+                let unit = &file.scope.units[i];
+                let text = &file.source[unit.range.clone()];
+                let flavor = if text.trim_start().starts_with("async") {
+                    FunctionFlavor::ASYNC
+                } else {
+                    FunctionFlavor::NORMAL
+                };
+                scan_unit(text, "", flavor, Some(unit.kind), file, cache)
+            }
+        };
     }
     if mentions_cp && !tool.perms.contains(&Permission::ProcessExec) {
         unresolved.insert("child_process".to_string());
@@ -314,43 +249,41 @@ pub(super) fn scan_handler(
     tool
 }
 
-/// `None` when the budget cannot cover the code.
+/// `None` when the budget cannot cover the text.
 fn scan_unit(
-    code: Code<'_>,
+    body: &str,
+    params: &str,
+    flavor: FunctionFlavor,
+    kind: Option<UnitKind>,
     file: &FileContext<'_>,
     cache: &mut ScanCache,
 ) -> Option<Rc<UnitScan>> {
-    let key = code.identity();
+    let key = (body.as_ptr() as usize, body.len(), flavor);
     if let Some(hit) = cache.bodies.get(&key) {
         return Some(Rc::clone(hit));
     }
-    // A result is cached only when both scans ran, so a cache hit is always a
-    // full scan.
-    if !code.cost().into_iter().all(|bytes| cache.spend(bytes)) {
+    // One charge for the sink scan, one for the reference scan. A result is
+    // cached only when both ran, so a cache hit is always a full scan.
+    if !cache.spend(body.len()) || !cache.spend(body.len() + params.len()) {
         return None;
     }
     let mut scan = UnitScan::default();
-    let (refs, kind) = match (code, file.code) {
-        (Code::Python(unit), _) => {
-            (scan.perms, scan.risks) = scan_python_sinks(unit);
-            (unit.refs(), None)
+    let refs = match file.language {
+        InterpreterKind::Python => {
+            (scan.perms, scan.risks) = scan_python_sinks(body);
+            python_unit_refs(body, params, kind)
         }
-        (
-            Code::JavaScript {
-                body,
-                params,
-                flavor,
-                kind,
-            },
-            FileCode::JavaScript { cp_bindings, .. },
-        ) => {
+        InterpreterKind::Node | InterpreterKind::Npx => {
             let blanked = crate::legislator::js_bind::blank_inert_js(body, flavor);
-            (scan.perms, scan.risks, scan.dynamic_cp) =
-                scan_js_sinks(body, &blanked, cp_bindings, flavor, &mut cache.work_left);
-            let refs = js_unit_refs(body, &blanked, params, &mut cache.work_left)?;
-            (refs, kind)
+            (scan.perms, scan.risks, scan.dynamic_cp) = scan_js_sinks(
+                body,
+                &blanked,
+                file.cp_bindings,
+                flavor,
+                &mut cache.work_left,
+            );
+            js_unit_refs(body, &blanked, params, &mut cache.work_left)?
         }
-        (Code::JavaScript { .. }, FileCode::Python(_)) => return None,
     };
     resolve(refs, kind, file, &mut scan);
     let scan = Rc::new(scan);
@@ -366,7 +299,7 @@ fn resolve(refs: UnitRefs, kind: Option<UnitKind>, file: &FileContext<'_>, out: 
         push_unresolved(out, &name);
     }
     for target in &refs.modules {
-        apply_import(target, file.language(), out);
+        apply_import(target, file.language, out);
     }
     // Names sharing a root are adjacent; follow each root's code once.
     let mut followed: Option<&str> = None;
@@ -390,28 +323,23 @@ fn resolve_name<'n>(
     out: &mut UnitScan,
 ) -> Option<&'n str> {
     let root = name.root.as_str();
-    let python = file.language() == InterpreterKind::Python;
+    let python = file.language == InterpreterKind::Python;
     if (python && matches!(root, "self" | "cls")) || (!python && root == "this") {
         // A class or object literal is scanned whole, with everything its own
         // `this` can name; a lone method is not. (The Python reader drops
-        // `self` inside a class itself, and calls the object `self` whatever
-        // the method calls it.)
+        // `self` inside a class itself.)
         if python || kind.is_none() {
             resolve_instance_member(name, file, out);
         }
         return None;
     }
     // An import is honoured even when the name also looks local: which one
-    // wins depends on JavaScript scoping this scanner does not model. (The
-    // Python reader has already dropped local names.)
+    // wins depends on scoping this scanner does not model.
     if let Some(targets) = file.scope.imports.get(root) {
         for target in targets {
-            apply_import(&target.with_members(&name.members), file.language(), out);
+            apply_import(&target.with_members(&name.members), file.language, out);
         }
-        // `try: from fast import f` / `except ImportError: def f(): …`
-        return (python && file.defines(root))
-            .then(|| follow(root, followed, file, out))
-            .flatten();
+        return None;
     }
     if python && name.members.iter().any(|m| m == "open") {
         push_unresolved(out, ".open()");
@@ -419,7 +347,14 @@ fn resolve_name<'n>(
     if locals.contains(root) {
         return None;
     }
-    if let Some(root) = follow(root, followed, file, out) {
+    if followed == Some(root) {
+        return followed.map(|_| root);
+    }
+    let functions = file.functions_named(root);
+    let units = file.scope.lookup_units(root);
+    if !functions.is_empty() || !units.is_empty() {
+        out.next.extend(functions.into_iter().map(UnitId::Function));
+        out.next.extend(units.into_iter().map(UnitId::Declaration));
         return Some(root);
     }
     let reach = if python {
@@ -432,32 +367,12 @@ fn resolve_name<'n>(
     // the name is a way to run code, which must not travel under an alias.
     if name.used {
         apply(reach, &name.dotted(), out);
-    } else if is_reflective(file.language(), root) {
+    } else if is_reflective(file.language, root) {
         push_unresolved(out, root);
     } else if reach != Reach::Unknown {
         apply(reach, root, out);
     }
     None
-}
-
-/// Queue the file-local code `root` stands for. `None` when there is none.
-fn follow<'n>(
-    root: &'n str,
-    followed: Option<&str>,
-    file: &FileContext<'_>,
-    out: &mut UnitScan,
-) -> Option<&'n str> {
-    if followed == Some(root) {
-        return Some(root);
-    }
-    let functions = file.functions_named(root);
-    let units = file.scope.lookup_units(root);
-    if functions.is_empty() && units.is_empty() {
-        return None;
-    }
-    out.next.extend(functions.into_iter().map(UnitId::Function));
-    out.next.extend(units.into_iter().map(UnitId::Declaration));
-    Some(root)
 }
 
 /// `self.run()` in a method that is scanned on its own.
@@ -466,14 +381,14 @@ fn resolve_instance_member(name: &NameRef, file: &FileContext<'_>, out: &mut Uni
         return;
     };
     let mut found = false;
-    if file.language() == InterpreterKind::Python {
+    if file.language == InterpreterKind::Python {
         for &i in file
             .functions_by_name
             .get(member.as_str())
             .into_iter()
             .flatten()
         {
-            if !file.is_top_level(i) {
+            if !file.functions[i].top_level {
                 out.next.push(UnitId::Function(i));
                 found = true;
             }

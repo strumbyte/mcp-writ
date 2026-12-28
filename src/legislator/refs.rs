@@ -136,17 +136,15 @@ impl FileScope {
         targets.push(target);
     }
 
-    /// Whether `unit` was added.
-    pub(crate) fn add_unit(&mut self, names: Vec<String>, unit: CodeUnit) -> bool {
+    pub(crate) fn add_unit(&mut self, names: Vec<String>, unit: CodeUnit) {
         if names.is_empty() || !self.has_room() {
-            return false;
+            return;
         }
         let idx = self.units.len();
         self.units.push(unit);
         for name in names {
             self.units_by_name.entry(name).or_default().push(idx);
         }
-        true
     }
 
     /// Units `name` can refer to: the file-visible ones, or — for a closure

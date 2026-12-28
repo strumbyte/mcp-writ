@@ -1,14 +1,14 @@
 use crate::legislator::heuristics::Permission;
 use crate::legislator::js_bind::{ChildProcessBindings, js_scope};
-use crate::legislator::py_bind::{PyBinding, PyFile};
+use crate::legislator::py_bind::python_scope;
 use crate::legislator::source_bind::{
-    FunctionFlavor, MAX_SOURCE_FUNCTIONS, SourceFunction, ToolBinding,
+    FunctionFlavor, InterpreterKind, MAX_SOURCE_FUNCTIONS, SourceFunction, ToolBinding,
 };
 
 mod names;
 mod python;
 mod reach;
-use reach::{Code, FileCode, FileContext, Handler, ScanCache, ToolScan, scan_handler};
+use reach::{FileContext, Handler, ScanCache, scan_handler};
 
 /// Per-tool Capability derived from bound handler sinks (not ELF-shaped).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,93 +28,26 @@ pub struct ToolCapability {
     pub warning: Option<String>,
 }
 
-impl ToolCapability {
-    pub(crate) fn unbound(tool_name: &str, warning: Option<String>) -> Self {
-        Self {
-            tool_name: tool_name.to_string(),
-            permissions: Vec::new(),
-            bound: false,
-            complete: false,
-            audit_risks: Vec::new(),
-            warning,
-        }
-    }
-
-    /// `caveats` hold for every tool of the file.
-    ///
-    /// Completeness is mandatory per-tool state: a scan that met an
-    /// unresolvable construct or ran out of budget must never emit its partial
-    /// permissions as a proven capability.
-    fn scanned(
-        tool_name: &str,
-        binding_warning: Option<&str>,
-        caveats: &[String],
-        scan: ToolScan,
-    ) -> Self {
-        let mut notes = caveats.to_vec();
-        if scan.dynamic_cp {
-            notes.push("unresolved dynamic child_process invocation".into());
-        }
-        if scan.hit_limit {
-            notes.push("capability scan truncated".into());
-        }
-        notes.extend(scan.unresolved_summary());
-        let complete = notes.is_empty();
-        let warnings: Vec<&str> = binding_warning
-            .into_iter()
-            .chain(notes.iter().map(String::as_str))
-            .collect();
-        Self {
-            tool_name: tool_name.to_string(),
-            permissions: scan.perms,
-            bound: true,
-            complete,
-            audit_risks: scan.risks,
-            warning: (!warnings.is_empty()).then(|| warnings.join("; ")),
-        }
+fn unbound_capability(b: &ToolBinding) -> ToolCapability {
+    ToolCapability {
+        tool_name: b.tool_name.clone(),
+        permissions: Vec::new(),
+        bound: false,
+        complete: false,
+        audit_risks: Vec::new(),
+        warning: b.warning.clone(),
     }
 }
 
-/// A name defined twice may have its second definition past the cap, so even a
-/// handler whose names all resolve is unproven in such a file.
-const DECLARATIONS_TRUNCATED: &str = "file exceeds the declaration limit; analysis is incomplete";
-
-pub(crate) fn python_capabilities(
-    bindings: &[PyBinding],
-    file: &PyFile<'_>,
-) -> Vec<ToolCapability> {
-    let mut caveats: Vec<String> = Vec::new();
-    if file.scope.truncated || file.functions_truncated {
-        caveats.push(DECLARATIONS_TRUNCATED.into());
-    }
-    caveats.extend(file.syntax_error.map(str::to_string));
-    let context = FileContext::new(FileCode::Python(file), &file.scope);
-    let mut cache = ScanCache::new();
-    bindings
-        .iter()
-        .map(|b| {
-            if b.unbound.is_some() {
-                return ToolCapability::unbound(&b.tool_name, b.unbound.clone());
-            }
-            let handler = match (b.function, &b.function_name) {
-                (Some(index), _) => Handler::Code(Code::Python(file.functions[index].unit())),
-                (None, name) => Handler::Name(name.as_deref().unwrap_or(&b.tool_name)),
-            };
-            let scan = scan_handler(&handler, &context, &mut cache);
-            ToolCapability::scanned(&b.tool_name, None, &caveats, scan)
-        })
-        .collect()
-}
-
-pub(crate) fn js_capabilities(
+pub fn capabilities_from_bindings(
     bindings: &[ToolBinding],
     functions: &[SourceFunction],
+    language: InterpreterKind,
     source: &str,
 ) -> Vec<ToolCapability> {
-    let unbound = |b: &ToolBinding| ToolCapability::unbound(&b.tool_name, b.warning.clone());
     if bindings.iter().all(|b| !b.bound) {
         // No handler to resolve: skip the file-wide tables.
-        return bindings.iter().map(unbound).collect();
+        return bindings.iter().map(unbound_capability).collect();
     }
     let mut cache = ScanCache::new();
     // The child_process binding table is file-scoped — parse it once;
@@ -124,43 +57,35 @@ pub(crate) fn js_capabilities(
     // their enclosing expressions once per nesting level, and every
     // per-body cp scan below draws from the same budget, so attacker
     // input cannot multiply scan work past one file-level cap.
-    let cp_bindings = std::rc::Rc::new(
-        crate::legislator::js_bind::child_process_bindings_with_work(source, &mut cache.work_left),
-    );
-    let scope = js_scope(source, &mut cache.work_left);
-    let mut caveats: Vec<String> = Vec::new();
-    if cp_bindings.ambiguous_top_level_await_slash {
-        caveats.push(
-            "top-level await followed by `/` is ambiguous; child_process analysis is incomplete"
-                .into(),
-        );
-    }
-    if cp_bindings.unclosed_regex {
-        caveats.push(
-            "a `/` in the file reads as an unclosed regex literal; analysis is incomplete".into(),
-        );
-    }
-    if cp_bindings.scan_incomplete {
-        caveats.push(
-            "child_process binding scan exhausted its work budget; analysis is incomplete".into(),
-        );
-    }
-    if scope.truncated || functions.len() >= MAX_SOURCE_FUNCTIONS {
-        caveats.push(DECLARATIONS_TRUNCATED.into());
-    }
-    let file = FileContext::new(
-        FileCode::JavaScript {
-            source,
-            functions,
-            cp_bindings: &cp_bindings,
-        },
-        &scope,
-    );
+    let cp_bindings = match language {
+        InterpreterKind::Node | InterpreterKind::Npx => Some(std::rc::Rc::new(
+            crate::legislator::js_bind::child_process_bindings_with_work(
+                source,
+                &mut cache.work_left,
+            ),
+        )),
+        InterpreterKind::Python => None,
+    };
+    let ambiguous_top_level_await_slash = cp_bindings
+        .as_ref()
+        .is_some_and(|bindings| bindings.ambiguous_top_level_await_slash);
+    let unclosed_regex = cp_bindings.as_ref().is_some_and(|b| b.unclosed_regex);
+    let bindings_scan_incomplete = cp_bindings
+        .as_ref()
+        .is_some_and(|bindings| bindings.scan_incomplete);
+    let scope = match language {
+        InterpreterKind::Python => python_scope(source),
+        InterpreterKind::Node | InterpreterKind::Npx => js_scope(source, &mut cache.work_left),
+    };
+    // A name defined twice may have its second definition past the cap, so
+    // even a handler whose names all resolve is unproven here.
+    let declarations_truncated = scope.truncated || functions.len() >= MAX_SOURCE_FUNCTIONS;
+    let file = FileContext::new(language, source, functions, &scope, cp_bindings.as_ref());
     bindings
         .iter()
         .map(|b| {
             if !b.bound {
-                return unbound(b);
+                return unbound_capability(b);
             }
             // The binder leaves the body empty when the registered name has
             // no function definition in the file (an import, a wrapped or
@@ -168,17 +93,62 @@ pub(crate) fn js_capabilities(
             let unresolved_name = b.function_name.as_deref().filter(|name| {
                 b.body.is_empty() && !functions.iter().any(|f| f.top_level && f.name == *name)
             });
-            let handler = match unresolved_name {
-                Some(name) => Handler::Name(name),
-                None => Handler::Code(Code::JavaScript {
+            let scan = scan_handler(
+                &Handler {
                     body: &b.body,
                     params: &b.params,
                     flavor: b.function_flavor,
-                    kind: None,
-                }),
+                    unresolved_name,
+                },
+                &file,
+                &mut cache,
+            );
+            // Completeness is mandatory per-tool state: a scan that met
+            // an unresolvable construct or ran out of budget must never
+            // emit its partial permissions as a proven capability.
+            let mut notes: Vec<String> = Vec::new();
+            if ambiguous_top_level_await_slash {
+                notes.push(
+                    "top-level await followed by `/` is ambiguous; child_process analysis is incomplete"
+                        .into(),
+                );
+            }
+            if unclosed_regex {
+                notes.push(
+                    "a `/` in the file reads as an unclosed regex literal; analysis is incomplete"
+                        .into(),
+                );
+            }
+            if bindings_scan_incomplete {
+                notes.push(
+                    "child_process binding scan exhausted its work budget; analysis is incomplete"
+                        .into(),
+                );
+            }
+            if declarations_truncated {
+                notes.push("file exceeds the declaration limit; analysis is incomplete".into());
+            }
+            if scan.dynamic_cp {
+                notes.push("unresolved dynamic child_process invocation".into());
+            }
+            if scan.hit_limit {
+                notes.push("capability scan truncated".into());
+            }
+            notes.extend(scan.unresolved_summary());
+            let complete = notes.is_empty();
+            let warning = match (b.warning.clone(), complete) {
+                (Some(w), false) => Some(format!("{w}; {}", notes.join("; "))),
+                (None, false) => Some(notes.join("; ")),
+                (w, true) => w,
             };
-            let scan = scan_handler(&handler, &file, &mut cache);
-            ToolCapability::scanned(&b.tool_name, b.warning.as_deref(), &caveats, scan)
+            ToolCapability {
+                tool_name: b.tool_name.clone(),
+                permissions: scan.perms,
+                bound: true,
+                complete,
+                audit_risks: scan.risks,
+                warning,
+            }
         })
         .collect()
 }
@@ -222,21 +192,25 @@ fn is_ident_byte(b: u8) -> bool {
 fn scan_js_sinks(
     body: &str,
     scan: &str,
-    cp_bindings: &std::rc::Rc<ChildProcessBindings>,
+    cp_bindings: Option<&std::rc::Rc<ChildProcessBindings>>,
     function_flavor: FunctionFlavor,
     work_left: &mut u64,
 ) -> (Vec<Permission>, Vec<String>, bool) {
     let mut perms = Vec::new();
     let mut risks = Vec::new();
+    let mut unresolved_cp = false;
 
-    let usage = crate::legislator::js_bind::js_scan_cp_usage_with_function(
-        body,
-        cp_bindings,
-        function_flavor,
-        work_left,
-    );
-    if usage.exec {
-        push_perm(&mut perms, Permission::ProcessExec);
+    if let Some(bindings) = cp_bindings {
+        let usage = crate::legislator::js_bind::js_scan_cp_usage_with_function(
+            body,
+            bindings,
+            function_flavor,
+            work_left,
+        );
+        if usage.exec {
+            push_perm(&mut perms, Permission::ProcessExec);
+        }
+        unresolved_cp = usage.unresolved;
     }
     // Most effects are attributed through the import they come from; these
     // names also cover file handles and injected clients.
@@ -257,7 +231,7 @@ fn scan_js_sinks(
     if contains_call(scan, "eval") {
         push_risk(&mut risks, "eval");
     }
-    (perms, risks, usage.unresolved)
+    (perms, risks, unresolved_cp)
 }
 
 /// `root.` as a whole identifier — `net.` but not `subnet.`.
