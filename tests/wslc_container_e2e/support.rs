@@ -810,14 +810,14 @@ impl DedicatedSessionCleanup {
 
     /// Non-panicking `wslc` call — a second panic while a failed test
     /// unwinds would abort the whole test binary.
-    fn wslc(args: &[&str]) -> Option<std::process::Output> {
+    fn wslc(args: &[&str], secs: u64) -> Option<std::process::Output> {
         let cmd = wslc_driver()?.std_command().ok()?;
-        run_command(cmd, args, CLI_TIMEOUT_SECS).filter(|o| o.status.success())
+        run_command(cmd, args, secs).filter(|o| o.status.success())
     }
 
     /// `None` when the listing itself failed: unknown is not "gone".
-    fn listed(&self) -> Option<bool> {
-        let out = Self::wslc(&["system", "session", "list"])?;
+    fn listed(&self, secs: u64) -> Option<bool> {
+        let out = Self::wslc(&["system", "session", "list"], secs)?;
         Some(
             decode_cli(&out.stdout)
                 .split_whitespace()
@@ -827,8 +827,14 @@ impl DedicatedSessionCleanup {
 
     fn clean_up(&self) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            let error = match self.listed() {
+        // Whole seconds left for one CLI call; `None` once expired.
+        let call_budget = || {
+            let left = deadline.saturating_duration_since(Instant::now());
+            Some(left.as_secs().min(CLI_TIMEOUT_SECS)).filter(|secs| *secs > 0)
+        };
+        let mut error = "cleanup deadline expired".to_string();
+        while let Some(secs) = call_budget() {
+            error = match self.listed(secs) {
                 Some(false) => match std::fs::remove_dir_all(&self.storage) {
                     Ok(()) => return Ok(()),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -838,17 +844,17 @@ impl DedicatedSessionCleanup {
                 },
                 Some(true) => {
                     // `--session` is a global option: rejected after the verb.
-                    let _ =
-                        Self::wslc(&["--session", &self.name, "system", "session", "terminate"]);
+                    if let Some(secs) = call_budget() {
+                        let args = ["--session", &self.name, "system", "session", "terminate"];
+                        let _ = Self::wslc(&args, secs);
+                    }
                     "session is still listed".to_string()
                 }
                 None => "session listing failed".to_string(),
             };
-            if Instant::now() >= deadline {
-                return Err(error);
-            }
             std::thread::sleep(Duration::from_millis(500));
         }
+        Err(error)
     }
 }
 
