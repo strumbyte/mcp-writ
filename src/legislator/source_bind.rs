@@ -50,50 +50,6 @@ impl PayloadDiscovery {
     }
 }
 
-/// Whether a function body permits `await` or `yield` as operators.
-///
-/// JavaScript scanning needs this lexical context because a function body is
-/// retained without the enclosing `async`/`function*` head. Non-JavaScript
-/// binders use [`FunctionFlavor::NORMAL`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct FunctionFlavor {
-    is_async: bool,
-    is_generator: bool,
-}
-
-impl FunctionFlavor {
-    pub const NORMAL: Self = Self::new(false, false);
-    pub const ASYNC: Self = Self::new(true, false);
-    pub const GENERATOR: Self = Self::new(false, true);
-    pub const ASYNC_GENERATOR: Self = Self::new(true, true);
-
-    const fn new(is_async: bool, is_generator: bool) -> Self {
-        Self {
-            is_async,
-            is_generator,
-        }
-    }
-
-    pub(crate) fn permits_await(self) -> bool {
-        self.is_async
-    }
-
-    pub(crate) fn permits_yield(self) -> bool {
-        self.is_generator
-    }
-
-    pub(crate) fn with_generator(mut self) -> Self {
-        self.is_generator = true;
-        self
-    }
-}
-
-impl Default for FunctionFlavor {
-    fn default() -> Self {
-        Self::NORMAL
-    }
-}
-
 /// A literal (or explicitly unbound) tool ↔ handler pair.
 ///
 /// Code is referred to by byte range in the analyzed source.
@@ -106,7 +62,6 @@ pub struct ToolBinding {
     pub params: Range<usize>,
     pub bound: bool,
     pub warning: Option<String>,
-    pub function_flavor: FunctionFlavor,
 }
 
 /// A same-file function followed when a handler reaches it.
@@ -121,7 +76,6 @@ pub struct SourceFunction {
     /// another function or block is a different variable and never
     /// competes for a registration-site identifier binding.
     pub top_level: bool,
-    pub function_flavor: FunctionFlavor,
 }
 
 /// Derived-state caps for the source analyzer: the 16 MiB input bound
@@ -480,7 +434,9 @@ fn analyze_source_within(
     let file = match interpreter {
         InterpreterKind::Python => SourceFile::Python(py_bind::PyFile::parse(source)),
         InterpreterKind::Node | InterpreterKind::Npx => {
-            SourceFile::Js(js_bind::JsFile::new(source))
+            let extension = path.extension().and_then(|e| e.to_str());
+            let types = matches!(extension, Some("ts" | "mts" | "cts"));
+            SourceFile::Js(js_bind::JsFile::new(source, types))
         }
     };
     let (mut bindings, functions) = match &file {
@@ -503,7 +459,6 @@ fn analyze_source_within(
                  not analyzed"
                     .into(),
             ),
-            function_flavor: FunctionFlavor::NORMAL,
         });
     }
     let mut tools = match &file {

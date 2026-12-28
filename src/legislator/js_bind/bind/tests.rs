@@ -33,7 +33,7 @@ fn nested_compound_registrations(depth: usize, filler_bytes: usize) -> String {
 /// The last argument in `src`, the text after a call's name literal, and its
 /// body when it is a function.
 fn last_arg(src: &str) -> (Range<usize>, Option<Range<usize>>) {
-    let file = JsFile::new(src);
+    let file = JsFile::new(src, true);
     let (args, _) = split_commas(&file.scan, 0, src.len(), MAX_ARGS);
     let last = args.last().expect("the split keeps a trailing arg").clone();
     let body = match classify_arg(&file, last.clone()) {
@@ -112,7 +112,7 @@ fn arrow_parameter_matching_follows_template_and_regex_atoms() {
 fn inline_copies_stop_before_exceeding_the_body_budget() {
     let body_budget = 4 * 1024;
     let src = nested_inline_registrations(16, 1024);
-    let (bindings, _) = bind_js_with_limits(&JsFile::new(&src), 1024 * 1024, body_budget);
+    let (bindings, _) = bind_js_with_limits(&JsFile::new(&src, true), 1024 * 1024, body_budget);
     let retained: usize = bindings.iter().map(|b| b.body.len()).sum();
     assert!(
         retained <= body_budget,
@@ -234,7 +234,7 @@ fn nested_compound_registration_scans_are_linear_in_source_size() {
 #[test]
 fn nested_compound_registration_scans_stop_at_parse_budget() {
     let src = nested_compound_registrations(32, 16 * 1024);
-    let (bindings, _) = bind_js_with_limits(&JsFile::new(&src), 64 * 1024, 1024 * 1024);
+    let (bindings, _) = bind_js_with_limits(&JsFile::new(&src, true), 64 * 1024, 1024 * 1024);
     assert!(
         bindings.len() < 16,
         "the parse budget must stop the overlapping rescan early: {} bindings",

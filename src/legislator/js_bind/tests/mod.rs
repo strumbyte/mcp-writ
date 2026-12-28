@@ -1,8 +1,7 @@
 mod budget;
-mod child_process_bindings;
-mod cp_scan;
 mod extraction;
 mod registration;
+mod scan;
 
 use super::JsFile;
 use crate::legislator::source_bind::{SourceFunction, ToolBinding};
@@ -27,7 +26,7 @@ pub(super) fn bind_js(source: &str) -> Vec<WithBody<ToolBinding>> {
         body: source[item.body.clone()].to_string(),
         item,
     };
-    super::bind_js(&JsFile::new(source))
+    super::bind_js(&JsFile::new(source, true))
         .0
         .into_iter()
         .map(with_body)
@@ -39,7 +38,7 @@ pub(super) fn extract_functions(source: &str) -> Vec<WithBody<SourceFunction>> {
         body: source[item.body.clone()].to_string(),
         item,
     };
-    super::bind_js(&JsFile::new(source))
+    super::bind_js(&JsFile::new(source, true))
         .1
         .into_iter()
         .map(with_body)

@@ -9,8 +9,8 @@ use std::ops::Range;
 
 use super::lex::work::{charge, exhausted, walk};
 use super::lex::{
-    JsScan, SlashScanContext, interpolation_started, is_line_or_block_comment, string_end,
-    take_ident, type_args_end,
+    line_end, regex_end, string_end, take_ident, template_text_end, type_args_end, word_end,
+    ws_and_comments_end,
 };
 
 /// A JS/TS source file.
@@ -20,52 +20,219 @@ pub(crate) struct JsFile<'a> {
     /// `${…}` of a template is kept as `(…)`, and a division as `%`, so that
     /// no `/` is left to be taken for a regular expression.
     pub(crate) scan: String,
-    /// A top-level `await` is directly followed by `/`. Without knowing
-    /// whether this is a module or a script that slash is ambiguous, so code
-    /// after it may have been taken for text.
-    pub(crate) ambiguous_top_level_await_slash: bool,
-    /// A `/` in regex position was never closed on its line.
-    pub(crate) unclosed_regex: bool,
+    /// A `/` or a quote in the file can be read in two ways, so code may have
+    /// been taken for text.
+    pub(crate) ambiguous: bool,
+}
+
+/// What [`JsFile::ambiguous`] means for the tools of the file.
+pub(crate) const AMBIGUOUS_NOTE: &str =
+    "a `/` or a quote in the file can be read in two ways; analysis is incomplete";
+
+/// What a `/` would be after the token just read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Slash {
+    Regex,
+    Division,
+    /// `} /` depends on what the braces were; `await`, `yield`, and `of` are
+    /// also names; `<` and `>` may be type arguments.
+    Unclear,
+}
+
+/// What came before the byte being read.
+#[derive(Clone, Copy)]
+struct Before {
+    slash: Slash,
+    /// The word `for`, `if`, `while`, or `with`, whose `(…)` a statement
+    /// follows.
+    control: bool,
+    /// The `.` or `#` before a member name, which is never a keyword.
+    member: bool,
+    /// A line break, with only blanks after it.
+    line_break: bool,
+    /// The byte before, if it was punctuation right before this one and not
+    /// the second of `++` or `--`; and what a `/` there would have been.
+    byte: u8,
+    byte_slash: Slash,
 }
 
 impl<'a> JsFile<'a> {
-    pub(crate) fn new(source: &'a str) -> Self {
-        let mut buf = source.as_bytes().to_vec();
-        let mut scan = JsScan::new();
-        let mut slash_ctx = SlashScanContext::statement();
-        while scan.i < source.len() {
-            let start = scan.i;
-            let in_template = scan.in_template_static() || buf[start] == b'`';
-            if scan.skip_inert_with_context(source, &mut slash_ctx) {
-                blank(&mut buf[start..scan.i]);
-                if in_template && interpolation_started(source, scan.i) {
-                    buf[scan.i - 1] = b'(';
+    /// `types`: the file is TypeScript without JSX, by its name.
+    pub(crate) fn new(source: &'a str, types: bool) -> Self {
+        let bytes = source.as_bytes();
+        let mut buf = bytes.to_vec();
+        let mut ambiguous = false;
+        let mut before = Before {
+            slash: Slash::Regex,
+            control: false,
+            member: false,
+            line_break: true,
+            byte: 0,
+            byte_slash: Slash::Regex,
+        };
+        // Whether each open `(` follows a control word.
+        let mut parens: Vec<bool> = Vec::new();
+        // Open braces in each template's `${…}`.
+        let mut templates: Vec<usize> = Vec::new();
+        // No `/` before this closes a regular expression.
+        let mut unclosed_until = 0;
+        let mut i = 0;
+        if source.starts_with("#!") {
+            i = line_end(source, 0);
+            blank(&mut buf[..i]);
+        }
+        while i < bytes.len() {
+            let start = i;
+            let b = bytes[i];
+            i = ws_and_comments_end(source, i);
+            if i > start {
+                blank(&mut buf[start..i]);
+                let line_end = start + line_end(&source[start..i], 0);
+                if line_end < i {
+                    before.line_break = true;
+                    buf[line_end] = b'\n';
+                }
+                before.byte = 0;
+                continue;
+            }
+            if before.line_break && matches!(b, b'+' | b'-') {
+                // `++` does not apply to a value on the line before.
+                before.slash = Slash::Regex;
+            }
+            let was = before;
+            before = Before {
+                slash: Slash::Division,
+                control: false,
+                member: false,
+                line_break: false,
+                byte: 0,
+                byte_slash: was.slash,
+            };
+            if b == b'`' || (b == b'}' && templates.last() == Some(&0)) {
+                i = template_text_end(source, i + 1);
+                blank(&mut buf[start..i]);
+                if b == b'}' {
+                    templates.pop();
+                    buf[start] = b')';
+                }
+                if bytes[..i].ends_with(b"${") {
+                    templates.push(0);
+                    buf[i - 1] = b'(';
+                    before.slash = Slash::Regex;
                 }
                 continue;
             }
-            match buf[start] {
-                b'/' if !is_line_or_block_comment(source, start) => {
-                    scan.bump_with_context(source, &mut slash_ctx);
-                    if scan.i > start + 1 {
-                        blank(&mut buf[start..scan.i]);
-                    } else {
-                        buf[start] = b'%';
+            if matches!(b, b'"' | b'\'') {
+                match string_end(source, i) {
+                    Some(end) => {
+                        blank(&mut buf[i..end]);
+                        i = end;
                     }
+                    None => {
+                        ambiguous = true;
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            if is_ident_byte(b) {
+                i = word_end(source, i);
+                if was.member {
+                    continue;
+                }
+                match &source[start..i] {
+                    "for" | "if" | "while" | "with" => before.control = true,
+                    "case" | "default" | "delete" | "do" | "else" | "extends" | "in"
+                    | "instanceof" | "new" | "return" | "throw" | "typeof" | "void" => {
+                        before.slash = Slash::Regex;
+                    }
+                    word @ ("await" | "of" | "yield") => {
+                        // `for await (…)`
+                        before.control = word == "await" && was.control;
+                        before.slash = Slash::Unclear;
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            i += 1;
+            before.byte = b;
+            before.slash = match b {
+                b'/' => {
+                    ambiguous |= was.slash == Slash::Unclear;
+                    let regex = (was.slash != Slash::Division && start >= unclosed_until)
+                        .then(|| regex_end(source, start));
+                    if let Some(Ok(end)) = regex {
+                        blank(&mut buf[start..end]);
+                        i = end;
+                        before.byte = 0;
+                        Slash::Division
+                    } else {
+                        // Read as a division, the code after it stays visible.
+                        if let Some(Err(line_end)) = regex {
+                            ambiguous = true;
+                            unclosed_until = line_end;
+                        }
+                        buf[start] = b'%';
+                        Slash::Regex
+                    }
+                }
+                b'(' => {
+                    parens.push(was.control);
+                    Slash::Regex
+                }
+                b')' if parens.pop() == Some(true) => Slash::Regex,
+                b')' | b']' => Slash::Division,
+                b'{' => {
+                    if let Some(depth) = templates.last_mut() {
+                        *depth += 1;
+                    }
+                    Slash::Regex
                 }
                 b'}' => {
-                    scan.bump_with_context(source, &mut slash_ctx);
-                    if scan.in_template_static() {
-                        buf[start] = b')';
+                    if let Some(depth) = templates.last_mut() {
+                        *depth -= 1;
                     }
+                    Slash::Unclear
                 }
-                _ => scan.bump_word_with_context(source, source.len(), &mut slash_ctx),
-            }
+                // `...typeof x` is a keyword again.
+                b'.' if bytes[..i].ends_with(b"...") => Slash::Regex,
+                b'.' | b'#' => {
+                    before.member = true;
+                    Slash::Division
+                }
+                // Like `<!--` below, but only at the start of a line.
+                b'-' if was.line_break && source[start..].starts_with("-->") => {
+                    ambiguous = true;
+                    Slash::Regex
+                }
+                // `x++ / 2`, but `++/a/.lastIndex`.
+                b'+' | b'-' if was.byte == b => {
+                    before.byte = 0;
+                    was.byte_slash
+                }
+                // `x! / 2` in TypeScript. On a new line `!` is a prefix.
+                b'!' if !was.line_break => was.slash,
+                b'<' => {
+                    // Where a value must come this is JSX, whose text is neither
+                    // quotes nor comments. `<!--` is a line comment in a script.
+                    ambiguous |= (!types && was.slash != Slash::Division && was.byte != b'<')
+                        || source[start..].starts_with("<!--");
+                    Slash::Unclear
+                }
+                b'>' if was.byte != b'=' => Slash::Unclear,
+                // An escape in a name: `\u{61}return` is not `return`.
+                b'\\' => {
+                    ambiguous = true;
+                    Slash::Division
+                }
+                _ => Slash::Regex,
+            };
         }
         Self {
             source,
             scan: String::from_utf8(buf).expect("literals and comments are whole characters"),
-            ambiguous_top_level_await_slash: slash_ctx.saw_ambiguous_top_level_await_slash(),
-            unclosed_regex: slash_ctx.saw_unclosed_regex(),
+            ambiguous,
         }
     }
 }

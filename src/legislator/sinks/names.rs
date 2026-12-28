@@ -5,7 +5,7 @@
 //! that the name can do no more than the listed capabilities.
 
 use crate::legislator::heuristics::Permission;
-use crate::legislator::refs::ImportTarget;
+use crate::legislator::refs::{COMPUTED_MEMBER, ImportTarget};
 use crate::legislator::words::Words;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,9 +13,6 @@ pub(super) enum Reach {
     /// No file, network, or process effect of its own.
     Inert,
     Needs(&'static [Permission]),
-    /// `child_process`: whether it is invoked is decided by the dedicated
-    /// binding analysis, not by the name.
-    ChildProcess,
     Unknown,
 }
 
@@ -247,11 +244,21 @@ fn js_fs_member(members: &[&str]) -> Reach {
     }
 }
 
+/// Whatever the code does with the module or a part of it, the worst is that a
+/// program runs. A computed member may lead further, to `Function`.
+fn js_child_process(members: &[&str]) -> Reach {
+    if members.contains(&COMPUTED_MEMBER) {
+        Reach::Unknown
+    } else {
+        EXEC
+    }
+}
+
 pub(super) fn js_import(target: &ImportTarget<'_>) -> Reach {
     let module = target.module.strip_prefix("node:").unwrap_or(target.module);
     match module {
         "fs" | "fs/promises" | "fs-extra" | "graceful-fs" => js_fs_member(&target.members),
-        "child_process" | "child_process/promises" => Reach::ChildProcess,
+        "child_process" | "child_process/promises" => js_child_process(&target.members),
         m if JS_INERT_MODULES.contains(m) || m.starts_with("zod/") => Reach::Inert,
         m if JS_NETWORK_MODULES.contains(m) => NETWORK,
         m if m
@@ -299,6 +306,7 @@ pub(super) fn js_global(root: &str, members: &[&str]) -> Reach {
         },
         // `Function.prototype.call.call(f, …)` names its target `f`.
         "Function" if members.first().is_some_and(|m| *m == "prototype") => Reach::Inert,
+        "child_process" => js_child_process(members),
         "fetch" | "WebSocket" | "EventSource" | "XMLHttpRequest" => NETWORK,
         r if JS_GLOBALS.contains(r) => Reach::Inert,
         _ => Reach::Unknown,

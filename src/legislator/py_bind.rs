@@ -1,8 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::legislator::source_bind::{
-    FunctionFlavor, MAX_FUNCTION_BODY_BYTES, MAX_SOURCE_FUNCTIONS, MAX_TOOL_BINDINGS,
-    SourceFunction, ToolBinding,
+    MAX_FUNCTION_BODY_BYTES, MAX_SOURCE_FUNCTIONS, MAX_TOOL_BINDINGS, SourceFunction, ToolBinding,
 };
 
 mod blocks;
@@ -47,7 +46,6 @@ fn unbound(tool_name: String, function_name: Option<String>, warning: String) ->
         params: 0..0,
         bound: false,
         warning: Some(warning),
-        function_flavor: FunctionFlavor::NORMAL,
     }
 }
 
@@ -96,7 +94,6 @@ fn functions_of(file: &PyFile<'_>) -> FunctionTable {
             body: block.body.clone(),
             params: header,
             top_level,
-            function_flavor: FunctionFlavor::NORMAL,
         });
     }
     table
@@ -196,7 +193,6 @@ fn decorated_binding(
         params: function.map_or(0..0, |f| f.params.clone()),
         bound: warning.is_none(),
         warning,
-        function_flavor: FunctionFlavor::NORMAL,
     }
 }
 
@@ -431,7 +427,6 @@ fn add_tool_binding(
         params: function.map_or(0..0, |f| f.params.clone()),
         bound: true,
         warning: None,
-        function_flavor: FunctionFlavor::NORMAL,
     }
 }
 

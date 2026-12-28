@@ -1,12 +1,7 @@
 use crate::legislator::heuristics::Permission;
-use crate::legislator::js_bind::{
-    ChildProcessBindings, JsFile, child_process_bindings_with_work, js_scan_cp_usage_with_function,
-    js_scope,
-};
+use crate::legislator::js_bind::{AMBIGUOUS_NOTE, JsFile, js_scope};
 use crate::legislator::py_bind::{PyFile, python_scope};
-use crate::legislator::source_bind::{
-    FunctionFlavor, MAX_SOURCE_FUNCTIONS, SourceFunction, ToolBinding,
-};
+use crate::legislator::source_bind::{MAX_SOURCE_FUNCTIONS, SourceFunction, ToolBinding};
 
 mod names;
 mod reach;
@@ -21,7 +16,7 @@ pub struct ToolCapability {
     /// `true` only when the scan covered the handler *and* all same-file
     /// code it reaches, and every name in it resolved to something the
     /// analyzer understands. An unknown import or undefined callee, a
-    /// computed `child_process` member, a file past a declaration cap, or a
+    /// computed module member, a file past a declaration cap, or a
     /// work-budget exit all clear it. `false` means `permissions` /
     /// `audit_risks` are partial — callers must treat the tool as
     /// unproven (denied pending review), never as allowed.
@@ -67,25 +62,13 @@ pub(crate) fn js_capabilities(
         return bindings.iter().map(unbound_capability).collect();
     }
     let mut cache = ScanCache::new();
-    // The child_process binding table is file-scoped, so it is parsed once,
-    // under the same work budget as the scans of the bodies: nested
-    // declarators re-scan their enclosing expressions once per nesting level.
-    let cp = std::rc::Rc::new(child_process_bindings_with_work(file, &mut cache.work_left));
     let mut notes = Vec::new();
-    if file.ambiguous_top_level_await_slash {
-        notes.push(
-            "top-level await followed by `/` is ambiguous; child_process analysis is incomplete",
-        );
-    }
-    if file.unclosed_regex {
-        notes.push("a `/` in the file reads as an unclosed regex literal; analysis is incomplete");
-    }
-    if cp.scan_incomplete {
-        notes.push("child_process binding scan exhausted its work budget; analysis is incomplete");
+    if file.ambiguous {
+        notes.push(AMBIGUOUS_NOTE);
     }
     let scope = js_scope(file, functions, &mut cache.work_left);
     let file = FileContext {
-        code: Code::Js { file, cp: &cp },
+        code: Code::Js(file),
         scope: &scope,
     };
     capabilities(bindings, &file, &mut cache, &notes)
@@ -118,7 +101,6 @@ fn capabilities(
                 &Handler {
                     body: b.body.clone(),
                     params: b.params.clone(),
-                    flavor: b.function_flavor,
                     unresolved_name,
                 },
                 file,
@@ -130,9 +112,6 @@ fn capabilities(
             let mut notes: Vec<String> = file_notes.iter().map(|n| n.to_string()).collect();
             if declarations_truncated {
                 notes.push("file exceeds the declaration limit; analysis is incomplete".into());
-            }
-            if scan.dynamic_cp {
-                notes.push("unresolved dynamic child_process invocation".into());
             }
             if scan.hit_limit {
                 notes.push("capability scan truncated".into());
@@ -172,31 +151,15 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
 }
 
-/// `(permissions, audit_risks, unresolved_cp)` — the last flag means
-/// a `child_process` receiver carried a member access the analyzer
-/// could not resolve, so the body's capability is unproven. `scan` is `body`
-/// with comments and literals blanked.
-fn scan_js_sinks(
-    body: &str,
-    scan: &str,
-    bindings: &std::rc::Rc<ChildProcessBindings>,
-    function_flavor: FunctionFlavor,
-    work_left: &mut u64,
-) -> (Vec<Permission>, Vec<&'static str>, bool) {
-    let mut perms = Vec::new();
-    let mut risks = Vec::new();
-
-    let usage = js_scan_cp_usage_with_function(body, bindings, function_flavor, work_left);
-    if usage.exec {
-        push_new(&mut perms, Permission::ProcessExec);
-    }
+/// What `scan`, a body with comments and literals blanked, shows by itself.
+fn scan_js_sinks(scan: &str, perms: &mut Vec<Permission>, risks: &mut Vec<&'static str>) {
     // Most effects are attributed through the import they come from; these
     // names also cover file handles and injected clients.
     if scan.contains("writeFile") || scan.contains("appendFile") {
-        push_new(&mut perms, Permission::FileWrite);
+        push_new(perms, Permission::FileWrite);
     }
     if scan.contains("readFile") {
-        push_new(&mut perms, Permission::FileRead);
+        push_new(perms, Permission::FileRead);
     }
     if ["http", "https", "net"]
         .iter()
@@ -204,12 +167,11 @@ fn scan_js_sinks(
         || followed_by(scan, "fetch", is_call)
         || scan.contains("axios")
     {
-        push_new(&mut perms, Permission::NetworkOutbound);
+        push_new(perms, Permission::NetworkOutbound);
     }
     if followed_by(scan, "eval", is_call) {
-        push_new(&mut risks, "eval");
+        push_new(risks, "eval");
     }
-    (perms, risks, usage.unresolved)
 }
 
 fn is_call(rest: &str) -> bool {

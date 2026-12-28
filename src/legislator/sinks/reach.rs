@@ -8,10 +8,9 @@ use std::rc::Rc;
 use super::names::{Reach, is_reflective, js_global, js_import, python_builtin, python_import};
 use super::{merge, push_new, scan_js_sinks};
 use crate::legislator::heuristics::Permission;
-use crate::legislator::js_bind::{ChildProcessBindings, JsFile, js_unit_refs};
+use crate::legislator::js_bind::{JsFile, js_unit_refs};
 use crate::legislator::py_bind::{PyFile, python_unit_refs};
 use crate::legislator::refs::{Definitions, FileScope, ImportTarget, NameRef, UnitKind, UnitRefs};
-use crate::legislator::source_bind::FunctionFlavor;
 
 /// Cumulative scan work budget (bytes scanned) for one source analysis:
 /// bindings × reachable code would otherwise multiply attacker-sized bodies
@@ -29,9 +28,9 @@ const MAX_NAMED_UNRESOLVED: usize = 5;
 const MAX_NAME_CHARS: usize = 60;
 
 pub(super) struct ScanCache {
-    /// Scan results by where the code is: `(start, end, flavor)`. Hashing the
-    /// text itself would do attacker-sized work outside the budget.
-    pub(super) bodies: HashMap<(usize, usize, FunctionFlavor), Rc<UnitScan>>,
+    /// Scan results by where the code is. Hashing the text itself would do
+    /// attacker-sized work outside the budget.
+    pub(super) bodies: HashMap<Range<usize>, Rc<UnitScan>>,
     /// Bytes of scanning left before the analysis declares itself partial.
     pub(super) work_left: u64,
 }
@@ -56,10 +55,7 @@ impl ScanCache {
 #[derive(Clone, Copy)]
 pub(super) enum Code<'a> {
     Python(&'a PyFile<'a>),
-    Js {
-        file: &'a JsFile<'a>,
-        cp: &'a Rc<ChildProcessBindings>,
-    },
+    Js(&'a JsFile<'a>),
 }
 
 /// File-level facts every handler scan shares.
@@ -71,16 +67,6 @@ pub(super) struct FileContext<'a> {
 impl FileContext<'_> {
     fn is_python(&self) -> bool {
         matches!(self.code, Code::Python(_))
-    }
-
-    /// How a declaration's own code starts out: `async () => …`.
-    fn declaration_flavor(&self, range: Range<usize>) -> FunctionFlavor {
-        match self.code {
-            Code::Js { file, .. } if file.scan[range.clone()].trim_start().starts_with("async") => {
-                FunctionFlavor::ASYNC
-            }
-            _ => FunctionFlavor::NORMAL,
-        }
     }
 }
 
@@ -96,12 +82,6 @@ enum UnitId {
 pub(super) struct UnitScan {
     perms: Vec<Permission>,
     risks: Vec<&'static str>,
-    /// A `child_process` receiver carried a member access the analyzer could
-    /// not resolve.
-    dynamic_cp: bool,
-    /// `child_process` is mentioned; the tool is only proven if the binding
-    /// analysis turned that into an exec capability.
-    mentions_cp: bool,
     /// File-local code this unit refers to.
     next: Vec<UnitId>,
     /// Names the analyzer cannot account for.
@@ -113,7 +93,6 @@ pub(super) struct UnitScan {
 pub(super) struct ToolScan {
     pub(super) perms: Vec<Permission>,
     pub(super) risks: Vec<&'static str>,
-    pub(super) dynamic_cp: bool,
     /// The work budget ran out before every reachable unit was scanned.
     pub(super) hit_limit: bool,
     pub(super) unresolved: Vec<String>,
@@ -146,7 +125,6 @@ impl ToolScan {
 pub(super) struct Handler<'a> {
     pub(super) body: Range<usize>,
     pub(super) params: Range<usize>,
-    pub(super) flavor: FunctionFlavor,
     /// The registered name, when it did not resolve to a function body. The
     /// handler is then whatever this name refers to.
     pub(super) unresolved_name: Option<&'a str>,
@@ -162,7 +140,6 @@ pub(super) fn scan_handler(
     let mut tool = ToolScan::default();
     let mut seen = HashSet::new();
     let mut queue = Vec::new();
-    let mut mentions_cp = false;
     let mut unresolved = BTreeSet::new();
 
     let root = match handler.unresolved_name {
@@ -180,7 +157,6 @@ pub(super) fn scan_handler(
         None => scan_unit(
             handler.body.clone(),
             handler.params.clone(),
-            handler.flavor,
             None,
             file,
             cache,
@@ -194,8 +170,6 @@ pub(super) fn scan_handler(
         };
         merge(&mut tool.perms, &unit.perms);
         merge(&mut tool.risks, &unit.risks);
-        tool.dynamic_cp |= unit.dynamic_cp;
-        mentions_cp |= unit.mentions_cp;
         unresolved.extend(unit.unresolved.iter().cloned());
         queue.extend(unit.next.iter().copied().filter(|id| seen.insert(*id)));
 
@@ -210,24 +184,13 @@ pub(super) fn scan_handler(
             UnitId::Function(i) => {
                 let f = &file.scope.functions[i];
                 let (body, params) = (f.body.clone(), f.params.clone());
-                scan_unit(body, params, f.function_flavor, None, file, cache)
+                scan_unit(body, params, None, file, cache)
             }
             UnitId::Declaration(i) => {
                 let unit = &file.scope.units[i];
-                let flavor = file.declaration_flavor(unit.range.clone());
-                scan_unit(
-                    unit.range.clone(),
-                    0..0,
-                    flavor,
-                    Some(unit.kind),
-                    file,
-                    cache,
-                )
+                scan_unit(unit.range.clone(), 0..0, Some(unit.kind), file, cache)
             }
         };
-    }
-    if mentions_cp && !tool.perms.contains(&Permission::ProcessExec) {
-        unresolved.insert("child_process".to_string());
     }
     tool.unresolved = unresolved.into_iter().collect();
     tool
@@ -237,13 +200,11 @@ pub(super) fn scan_handler(
 fn scan_unit(
     body: Range<usize>,
     params: Range<usize>,
-    flavor: FunctionFlavor,
     kind: Option<UnitKind>,
     file: &FileContext<'_>,
     cache: &mut ScanCache,
 ) -> Option<Rc<UnitScan>> {
-    let key = (body.start, body.end, flavor);
-    if let Some(hit) = cache.bodies.get(&key) {
+    if let Some(hit) = cache.bodies.get(&body) {
         return Some(Rc::clone(hit));
     }
     // One charge for the sink scan, one for the reference scan. A result is
@@ -251,17 +212,12 @@ fn scan_unit(
     if !cache.spend(body.len()) || !cache.spend(body.len() + params.len()) {
         return None;
     }
+    let key = body.clone();
     let mut scan = UnitScan::default();
     let refs = match file.code {
         Code::Python(source) => python_unit_refs(source, file.scope, body, params, kind),
-        Code::Js { file: source, cp } => {
-            (scan.perms, scan.risks, scan.dynamic_cp) = scan_js_sinks(
-                &source.source[body.clone()],
-                &source.scan[body.clone()],
-                cp,
-                flavor,
-                &mut cache.work_left,
-            );
+        Code::Js(source) => {
+            scan_js_sinks(&source.scan[body.clone()], &mut scan.perms, &mut scan.risks);
             js_unit_refs(source, file.scope, body, params, &mut cache.work_left)?
         }
     };
@@ -284,8 +240,9 @@ fn resolve(
     file: &FileContext<'_>,
     out: &mut UnitScan,
 ) {
-    refs.locals.sort_unstable_by(|a, b| by_length(a, b));
-    refs.nested_locals.sort_unstable_by(|a, b| by_length(a, b));
+    for bound in [&mut refs.locals, &mut refs.nested_locals] {
+        bound.sort_unstable_by(|a, b| by_length(a, b));
+    }
     refs.names.sort_unstable_by(|a, b| {
         by_length(a.root, b.root).then_with(|| (&a.members, a.used).cmp(&(&b.members, b.used)))
     });
@@ -452,7 +409,6 @@ fn apply(reach: Reach, name: impl Fn() -> String, out: &mut UnitScan) {
         Reach::Needs(perms) => {
             merge(&mut out.perms, perms);
         }
-        Reach::ChildProcess => out.mentions_cp = true,
         Reach::Unknown => {
             let name = name();
             if matches!(

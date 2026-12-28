@@ -559,7 +559,8 @@ enum Declarator {
 }
 
 /// The names bound by a destructuring pattern or a parameter list, without
-/// the keys, type annotations, and default values in it.
+/// the keys, type annotations, and default values in it. A key that is
+/// computed adds [`COMPUTED_MEMBER`].
 fn pattern_names(scan: &str, range: Range<usize>) -> Vec<&str> {
     let bytes = scan.as_bytes();
     let mut out = Vec::new();
@@ -581,6 +582,7 @@ fn pattern_names(scan: &str, range: Range<usize>) -> Vec<&str> {
         match b {
             // `{ [key]: name }`
             b'[' if object && matches!(prev, b'{' | b',') => {
+                out.push(COMPUTED_MEMBER);
                 i = group_end(scan, i);
                 continue;
             }
@@ -746,8 +748,10 @@ pub(crate) fn js_unit_refs<'a>(
     let head_scan = &file.scan[head.clone()];
     // Default values run on every call: `(cmd, run = execSync) => …`.
     let defaults = (0..head_scan.len()).any(|i| is_assign_eq(head_scan.as_bytes(), i));
-    refs.locals
-        .extend(pattern_names(head_scan, 0..head_scan.len()));
+    refs.locals = pattern_names(head_scan, 0..head_scan.len());
+    if refs.locals.contains(&COMPUTED_MEMBER) {
+        refs.unresolved.push(COMPUTED_MEMBER.into());
+    }
     for part in [defaults.then_some(head), Some(body)].into_iter().flatten() {
         let mut reader = UnitReader {
             body: &file.source[part.clone()],
@@ -845,6 +849,10 @@ impl<'a> UnitReader<'a, '_> {
             let next = bytes.get(after).copied();
             let member = prev == b'.' && !scan[..i].trim_end().ends_with("...");
             let listed = self.declaration.filter(|&(depth, _)| depth == self.depth);
+            if word == "constructor" && !member && next != Some(b'(') {
+                // `const { constructor: f } = x`
+                self.refs.unresolved.push(".constructor".into());
+            }
             if member {
                 if matches!(word, "constructor" | "__proto__") && !only_identifies(scan, after) {
                     self.refs.unresolved.push(format!(".{word}"));
@@ -1035,11 +1043,21 @@ impl<'a> UnitReader<'a, '_> {
         Some(())
     }
 
+    /// The names of a pattern. `{ [key]: f }` binds what may be anything.
+    fn pattern(&mut self, range: Range<usize>) -> Vec<&'a str> {
+        let names = pattern_names(self.scan, range);
+        if names.contains(&COMPUTED_MEMBER) {
+            self.refs.unresolved.push(COMPUTED_MEMBER.into());
+        }
+        names
+    }
+
     /// Bind the names of the `{…}` or `[…]` at `open`.
     fn bind_pattern(&mut self, open: usize, var: bool) -> Option<()> {
         let close = group_end(self.scan, open);
         self.spend(close - open)?;
-        self.bind(pattern_names(self.scan, open..close), var)
+        let names = self.pattern(open..close);
+        self.bind(names, var)
     }
 
     /// A bracket was closed.
@@ -1162,7 +1180,7 @@ impl<'a> UnitReader<'a, '_> {
                 // Without default values nothing in it runs.
                 self.refs.names.truncate(paren.names);
             }
-            let names = pattern_names(self.scan, params);
+            let names = self.pattern(params);
             self.head = Some((paren.names, names));
         }
         Some(body.unwrap_or(close + 1))

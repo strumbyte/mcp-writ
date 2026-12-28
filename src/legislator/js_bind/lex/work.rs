@@ -62,23 +62,6 @@ pub(in crate::legislator::js_bind) fn walk(
     end
 }
 
-/// Run a helper that looks for a closer. A miss has read to the end of
-/// `source`; `end` gives the position a hit stopped at.
-pub(in crate::legislator::js_bind) fn search<T>(
-    source: &str,
-    from: usize,
-    helper: impl FnOnce() -> Option<T>,
-    end: impl FnOnce(&T) -> usize,
-) -> Option<T> {
-    if exhausted() {
-        return None;
-    }
-    let found = helper();
-    let stopped = found.as_ref().map_or(source.len(), end);
-    charge(stopped.saturating_sub(from));
-    found
-}
-
 pub(in crate::legislator::js_bind) fn charge(bytes: usize) {
     if let Some(left) = LEFT.get() {
         LEFT.set(Some(left.saturating_sub(bytes)));

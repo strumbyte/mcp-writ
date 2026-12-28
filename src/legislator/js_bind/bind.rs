@@ -1,14 +1,14 @@
 use std::ops::Range;
 
 use crate::legislator::source_bind::{
-    FunctionFlavor, MAX_FUNCTION_BODY_BYTES, MAX_JS_BIND_PARSE_WORK_BYTES, MAX_TOOL_BINDINGS,
-    SourceFunction, ToolBinding,
+    MAX_FUNCTION_BODY_BYTES, MAX_JS_BIND_PARSE_WORK_BYTES, MAX_TOOL_BINDINGS, SourceFunction,
+    ToolBinding,
 };
 
 use super::lex::{skip_ws_and_comments, take_ident};
 use super::scan::{
-    JsFile, group_end, is_ident_byte, next_char, plain_string, skip_type_args, skip_ws,
-    split_commas,
+    AMBIGUOUS_NOTE, JsFile, group_end, is_ident_byte, next_char, plain_string, skip_type_args,
+    skip_ws, split_commas,
 };
 
 mod functions;
@@ -113,11 +113,9 @@ fn bind_js_with_limits(
     let functions = extract_functions_with_budget(file, &mut budgets.retained_body);
     let mut bindings = Vec::new();
     let mut notes = Vec::new();
-    if file.ambiguous_top_level_await_slash {
-        notes.push(
-            "top-level await followed by `/` is ambiguous between a regex literal and division; analysis is incomplete"
-                .to_string(),
-        );
+    if file.ambiguous {
+        // A registration may be in what was taken for text.
+        notes.push(AMBIGUOUS_NOTE.to_string());
     }
     let mut i = 0;
     while i < bytes.len() {
@@ -175,7 +173,6 @@ fn bind_js_with_limits(
             params: 0..0,
             bound: false,
             warning: Some(notes.join("; ")),
-            function_flavor: FunctionFlavor::NORMAL,
         });
     }
     (bindings, functions)
@@ -198,7 +195,6 @@ fn parse_js_tool_args(
                 params: cb.params,
                 bound: cb.warning.is_none(),
                 warning: cb.warning,
-                function_flavor: cb.function_flavor,
             }
         }
         None => {
@@ -214,7 +210,6 @@ fn parse_js_tool_args(
                 params: 0..0,
                 bound: false,
                 warning: Some(reason.into()),
-                function_flavor: FunctionFlavor::NORMAL,
             }
         }
     }
@@ -231,7 +226,6 @@ struct CallbackBind {
     /// The parameter list.
     params: Range<usize>,
     warning: Option<String>,
-    function_flavor: FunctionFlavor,
 }
 
 /// How one top-level argument classifies for the callback position.
@@ -248,7 +242,6 @@ enum ArgClass<'a> {
         params: Range<usize>,
         /// The body, with the braces of a block.
         body: Range<usize>,
-        function_flavor: FunctionFlavor,
     },
     /// Everything else (member access, call, `?:`, `||`, `&&`, `,`,
     /// `new`, unary, …) — the runtime target is ambiguous.
@@ -287,7 +280,6 @@ fn classify_arg<'a>(file: &'a JsFile<'_>, arg: Range<usize>) -> ArgClass<'a> {
             ArgClass::Inline {
                 params: function.params,
                 body: start..end,
-                function_flavor: function.flavor,
             }
         } else {
             ArgClass::Compound
@@ -311,7 +303,6 @@ fn parse_work_budget_bind(limit: usize) -> CallbackBind {
             "Unbound: JavaScript registration parsing exceeded the {limit}-byte \
              parse work budget; analysis is incomplete"
         )),
-        function_flavor: FunctionFlavor::NORMAL,
     }
 }
 
@@ -333,7 +324,7 @@ fn resolve_callback_class(
             // rather than borrowing a body the identifier cannot resolve to.
             let mut top = functions.iter().filter(|f| f.name == *name && f.top_level);
             let mut nested = functions.iter().filter(|f| f.name == *name && !f.top_level);
-            let (body, params, dup, function_flavor) = match top.next() {
+            let (body, params, dup) = match top.next() {
                 Some(_) if top.next().is_some() => (
                     0..0,
                     0..0,
@@ -341,9 +332,8 @@ fn resolve_callback_class(
                         "Unbound: function '{name}' is defined more than once — the \
                          registered handler cannot be proven"
                     )),
-                    FunctionFlavor::NORMAL,
                 ),
-                Some(f) => (f.body.clone(), f.params.clone(), None, f.function_flavor),
+                Some(f) => (f.body.clone(), f.params.clone(), None),
                 None if nested.next().is_some() => (
                     0..0,
                     0..0,
@@ -351,26 +341,20 @@ fn resolve_callback_class(
                         "Unbound: function '{name}' is defined only in a nested scope — \
                          the registered handler cannot be proven"
                     )),
-                    FunctionFlavor::NORMAL,
                 ),
                 // Not a function definition in this file: an import, a
                 // wrapped or concise-arrow variable. The capability scan
                 // resolves the name and fails closed when it cannot.
-                None => (0..0, 0..0, None, FunctionFlavor::NORMAL),
+                None => (0..0, 0..0, None),
             };
             Some(CallbackBind {
                 fn_name: Some(name.to_string()),
                 body,
                 params,
                 warning: dup,
-                function_flavor,
             })
         }
-        ArgClass::Inline {
-            params,
-            body,
-            function_flavor,
-        } => {
+        ArgClass::Inline { params, body } => {
             // A `{…}` body slice carries its braces; the scanned body is the
             // block's interior.
             let raw = source[body.clone()].trim();
@@ -388,7 +372,6 @@ fn resolve_callback_class(
                     body,
                     params,
                     warning: None,
-                    function_flavor: *function_flavor,
                 })
             } else {
                 Some(CallbackBind {
@@ -400,7 +383,6 @@ fn resolve_callback_class(
                          retained-body budget; the handler cannot be proven",
                         body_budget.limit
                     )),
-                    function_flavor: *function_flavor,
                 })
             }
         }
@@ -445,7 +427,6 @@ fn callback_from_args(
         body: 0..0,
         params: 0..0,
         warning: Some(reason.into()),
-        function_flavor: FunctionFlavor::NORMAL,
     };
     match classes
         .last()

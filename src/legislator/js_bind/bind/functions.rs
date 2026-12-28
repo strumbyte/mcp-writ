@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use crate::legislator::source_bind::{FunctionFlavor, MAX_SOURCE_FUNCTIONS, SourceFunction};
+use crate::legislator::source_bind::{MAX_SOURCE_FUNCTIONS, SourceFunction};
 
 use super::super::lex::{skip_ws_and_comments, take_ident};
 use super::super::scan::{
@@ -63,7 +63,6 @@ pub(super) fn extract_functions_with_budget(
             body,
             params: function.params,
             top_level: depth == 0,
-            function_flavor: function.flavor,
         });
         i = body_end;
     }
@@ -76,7 +75,6 @@ pub(super) struct Function {
     pub(super) params: Range<usize>,
     /// Where the body starts: its `{`, or an arrow function's expression.
     pub(super) body: usize,
-    pub(super) flavor: FunctionFlavor,
 }
 
 /// The inside of the `{…}` at `open`, and its end. One that is never closed
@@ -90,26 +88,24 @@ fn braced(scan: &str, open: usize) -> (Range<usize>, usize) {
 
 /// `[async] function [*] name(…) {`
 fn function_declaration(scan: &str, at: usize) -> Option<(&str, Function)> {
-    let (after_kw, flavor) = function_keyword(scan, at)?;
+    let after_kw = function_keyword(scan, at)?;
     let (name, name_end) = take_ident(scan, after_kw)?;
-    Some((name, params_and_body(scan, name_end, flavor)?))
+    Some((name, params_and_body(scan, name_end)?))
 }
 
 /// `[async] function [*] [name](…) {` as a value, or an arrow function.
 pub(super) fn function_value(scan: &str, at: usize) -> Option<Function> {
-    let Some((after_kw, flavor)) = function_keyword(scan, at) else {
+    let Some(after_kw) = function_keyword(scan, at) else {
         return arrow_function(scan, at);
     };
     let name_end = take_ident(scan, after_kw).map_or(after_kw, |(_, end)| end);
-    params_and_body(scan, name_end, flavor)
+    params_and_body(scan, name_end)
 }
 
-/// `[async] function [*]`: the end of it with the blanks after, and the flavor.
-fn function_keyword(scan: &str, at: usize) -> Option<(usize, FunctionFlavor)> {
+/// `[async] function [*]`: the end of it with the blanks after.
+fn function_keyword(scan: &str, at: usize) -> Option<usize> {
     let (mut word, mut end) = take_ident(scan, at)?;
-    let mut flavor = FunctionFlavor::NORMAL;
     if word == "async" {
-        flavor = FunctionFlavor::ASYNC;
         (word, end) = take_ident(scan, skip_ws(scan, end))?;
     }
     if word != "function" {
@@ -117,15 +113,14 @@ fn function_keyword(scan: &str, at: usize) -> Option<(usize, FunctionFlavor)> {
     }
     let mut i = skip_ws(scan, end);
     if scan.as_bytes().get(i) == Some(&b'*') {
-        flavor = flavor.with_generator();
         i = skip_ws(scan, i + 1);
     }
-    Some((i, flavor))
+    Some(i)
 }
 
 /// What follows the name: type parameters, the parameter list, a return type,
 /// and the `{` of the body. A later declaration's `{` is never taken for it.
-fn params_and_body(scan: &str, name_end: usize, flavor: FunctionFlavor) -> Option<Function> {
+fn params_and_body(scan: &str, name_end: usize) -> Option<Function> {
     let open = skip_type_args(scan, name_end);
     if scan.as_bytes().get(open) != Some(&b'(') {
         return None;
@@ -140,7 +135,6 @@ fn params_and_body(scan: &str, name_end: usize, flavor: FunctionFlavor) -> Optio
     Some(Function {
         params: open + 1..close,
         body,
-        flavor,
     })
 }
 
@@ -166,12 +160,10 @@ fn function_variable<'a>(file: &'a JsFile<'_>, at: usize) -> Option<(&'a str, Fu
 fn arrow_function(scan: &str, at: usize) -> Option<Function> {
     let bytes = scan.as_bytes();
     let mut i = at;
-    let mut flavor = FunctionFlavor::NORMAL;
     if let Some(("async", end)) = take_ident(scan, at) {
         let next = skip_ws(scan, end);
         // `async => …` has a parameter of that name.
         if !is_arrow(bytes, next) {
-            flavor = FunctionFlavor::ASYNC;
             i = next;
         }
     }
@@ -192,6 +184,5 @@ fn arrow_function(scan: &str, at: usize) -> Option<Function> {
     is_arrow(bytes, i).then(|| Function {
         params,
         body: skip_ws(scan, i + 2),
-        flavor,
     })
 }

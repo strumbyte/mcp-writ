@@ -506,18 +506,14 @@ fn js_unresolved_names_leave_the_tool_unproven() {
         ),
         ("", "[p].forEach(launch);", "`launch`"),
         ("const go = (f) => f();", "go(launch);", "`launch`"),
-        ("", "const { [p]: f } = p; f(p);", "child_process"),
+        ("", "const { [p]: f } = p; f(p);", "`[computed]`"),
+        ("", "const g = ({ [p]: f }) => f(p); g(p);", "`[computed]`"),
+        (
+            "",
+            "const { constructor: f } = p; f(p)();",
+            "`.constructor`",
+        ),
         ("", "eval(p);", "`eval`"),
-        (
-            "const cp = __importStar(require(\"child_process\"));",
-            "cp.execSync(p);",
-            "`child_process`",
-        ),
-        (
-            "const cp = require(\"child_process\");",
-            "cp[\"e\\x78ecSync\"](p);",
-            "`child_process`",
-        ),
     ] {
         let src = js_tool(prelude, extra);
         assert_unproven(&js(&src), name, &src);
@@ -683,7 +679,7 @@ fn js_unterminated_regex_ends_at_the_line() {
     );
     let t = js(&src);
     assert!(t.permissions.contains(&ProcessExec), "{t:?}");
-    assert_unproven(&t, "unclosed regex", &src);
+    assert_unproven(&t, "two ways", &src);
 }
 
 #[test]

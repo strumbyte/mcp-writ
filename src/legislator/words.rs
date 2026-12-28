@@ -43,23 +43,30 @@ impl<const SLOTS: usize> Words<SLOTS> {
 
     /// The value of `word`, empty if it has none, or `None` if it is not here.
     pub(crate) fn get(&self, word: &str) -> Option<&'static str> {
-        let mut slot = finish(word.bytes().fold(SEED, step)) % SLOTS;
-        while self.index[slot] != 0 {
-            let entry = &self.text[usize::from(self.index[slot]) - 1..];
-            if let Some(rest) = entry.strip_prefix(word)
-                && matches!(rest.as_bytes().first(), None | Some(b' ' | b'='))
-            {
-                let rest = rest.split(' ').next().unwrap_or("");
-                return Some(rest.strip_prefix('=').unwrap_or(""));
-            }
-            slot = (slot + 1) % SLOTS;
-        }
-        None
+        find(self.text, &self.index, word)
     }
 
     pub(crate) fn contains(&self, word: &str) -> bool {
         self.get(word).is_some()
     }
+}
+
+/// One function for all sizes of table.
+fn find(text: &'static str, index: &[u16], word: &str) -> Option<&'static str> {
+    // The length is a power of two.
+    let mask = index.len() - 1;
+    let mut slot = finish(word.bytes().fold(SEED, step)) & mask;
+    while index[slot] != 0 {
+        let entry = &text[usize::from(index[slot]) - 1..];
+        if let Some(rest) = entry.strip_prefix(word)
+            && matches!(rest.as_bytes().first(), None | Some(b' ' | b'='))
+        {
+            let rest = rest.split(' ').next().unwrap_or("");
+            return Some(rest.strip_prefix('=').unwrap_or(""));
+        }
+        slot = (slot + 1) & mask;
+    }
+    None
 }
 
 /// FNV-1a. The tables are constants, so no input can make a chain longer.

@@ -23,7 +23,6 @@ fn scan_tools(source: &str, cache: &mut ScanCache) -> Vec<ToolScan> {
         let handler = Handler {
             body: b.body.clone(),
             params: b.params.clone(),
-            flavor: FunctionFlavor::NORMAL,
             unresolved_name: None,
         };
         scan_handler(&handler, &context, cache)
