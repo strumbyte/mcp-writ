@@ -223,7 +223,7 @@ fn lookup_node_source_import(
 
     // Also check built-in Node modules
     match base {
-        "fs" | "node:fs" | "fs/promises" | "node:fs/promises" => {
+        "fs" | "node:fs" => {
             hints.push(PermissionHint {
                 permission: Permission::FileRead,
                 confidence: Confidence::High,

@@ -232,29 +232,6 @@ impl From<ToolsListParseError> for ToolsListError {
     }
 }
 
-/// Fetch tool definitions from an MCP server over stdio.
-///
-/// Client supporting MCP `2026-07-28` and `2025-11-25` simultaneously:
-/// 1. Probe `server/discover` with `2026-07-28` `_meta` on a **disposable
-///    sibling** process (some rmcp servers exit on pre-`initialize` traffic).
-/// 2. For `2026-07-28`, spawn a fresh child and send `tools/list` with the
-///    required `_meta`.
-/// 3. Otherwise, spawn a fresh child and try MCP `2025-11-25` via
-///    `initialize` → `notifications/initialized` → `tools/list`.
-///
-/// A server that advertises only a revision other than those two is rejected.
-/// In particular, a date later than `2026-07-28` is not assumed compatible.
-///
-/// Result-envelope extras (`ttlMs`, `cacheScope`, `resultType`) are ignored.
-/// Per-tool fields (`title`, `outputSchema`, `annotations`, `icons`,
-/// `execution`, `_meta`) are retained for scanning, hash v4, and verified forwarding.
-pub async fn fetch_tools_list(
-    command: &[String],
-    timeout: Option<Duration>,
-) -> Result<Vec<ToolDefinition>, ToolsListError> {
-    Ok(fetch_tools_list_detailed(command, timeout).await?.tools)
-}
-
 /// Options for live tools/list discovery.
 #[derive(Debug, Clone)]
 pub struct DiscoveryOptions {
@@ -302,15 +279,22 @@ impl Default for DiscoveryOptions {
     }
 }
 
-/// Same as [`fetch_tools_list`], but also returns the exact selected revision.
-pub async fn fetch_tools_list_detailed(
-    command: &[String],
-    timeout: Option<Duration>,
-) -> Result<ToolsListFetch, ToolsListError> {
-    fetch_tools_list_detailed_with(command, timeout, &DiscoveryOptions::default()).await
-}
-
-/// Same as [`fetch_tools_list_detailed`] with explicit discovery options.
+/// Fetch tool definitions from an MCP server over stdio.
+///
+/// Client supporting MCP `2026-07-28` and `2025-11-25` simultaneously:
+/// 1. Probe `server/discover` with `2026-07-28` `_meta` on a **disposable
+///    sibling** process (some rmcp servers exit on pre-`initialize` traffic).
+/// 2. For `2026-07-28`, spawn a fresh child and send `tools/list` with the
+///    required `_meta`.
+/// 3. Otherwise, spawn a fresh child and try MCP `2025-11-25` via
+///    `initialize` → `notifications/initialized` → `tools/list`.
+///
+/// A server that advertises only a revision other than those two is rejected.
+/// In particular, a date later than `2026-07-28` is not assumed compatible.
+///
+/// Result-envelope extras (`ttlMs`, `cacheScope`, `resultType`) are ignored.
+/// Per-tool fields (`title`, `outputSchema`, `annotations`, `icons`,
+/// `execution`, `_meta`) are retained for scanning, hash v4, and verified forwarding.
 pub async fn fetch_tools_list_detailed_with(
     command: &[String],
     timeout: Option<Duration>,

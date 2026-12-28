@@ -2,8 +2,8 @@ use crate::inspector::darwin_syscalls;
 use crate::inspector::disasm::{
     CodeScan, SyscallSite, scan_syscalls_in_code, scan_syscalls_in_code_aarch64,
 };
-use crate::inspector::syscall_table;
 use crate::inspector::target::SyscallAbi;
+use crate::linux_syscalls;
 
 /// The result of resolving a syscall instruction's syscall number.
 #[derive(Debug, Clone)]
@@ -57,8 +57,6 @@ pub enum Resolution {
     Resolved,
     /// Could not determine RAX value (e.g., set via function return).
     Unresolved,
-    /// Multiple code paths lead to this syscall with different RAX values.
-    Ambiguous,
 }
 
 /// Maximum number of instructions to scan backward from a syscall site.
@@ -86,7 +84,7 @@ pub fn resolve_syscalls(code_bytes: &[u8], section_vaddr: u64) -> (Vec<ResolvedS
                 backward_slice_rax(code_bytes, section_vaddr, site.offset_in_section);
             match number {
                 Some(number) => {
-                    let name = syscall_table::syscall_name(number).map(String::from);
+                    let name = linux_syscalls::X86_64.name(number).map(String::from);
                     ResolvedSyscall {
                         site,
                         syscall_number: Some(number as i64),
@@ -249,11 +247,9 @@ pub fn resolve_syscalls_aarch64(
                         // number — report no number rather than a
                         // misleading one.
                         _ => match i64::try_from(raw) {
-                            Ok(n) => resolved(
-                                n,
-                                syscall_table::syscall_name_aarch64(raw),
-                                SyscallKind::Unix,
-                            ),
+                            Ok(n) => {
+                                resolved(n, linux_syscalls::AARCH64.name(raw), SyscallKind::Unix)
+                            }
                             Err(_) => ResolvedSyscall {
                                 site: site.clone(),
                                 syscall_number: None,
@@ -501,7 +497,6 @@ mod tests {
     fn test_resolution_enum_equality() {
         assert_eq!(Resolution::Resolved, Resolution::Resolved);
         assert_eq!(Resolution::Unresolved, Resolution::Unresolved);
-        assert_eq!(Resolution::Ambiguous, Resolution::Ambiguous);
         assert_ne!(Resolution::Resolved, Resolution::Unresolved);
     }
 

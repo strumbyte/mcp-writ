@@ -13,7 +13,8 @@ use super::lex::{
 };
 
 mod functions;
-pub use functions::extract_functions;
+#[cfg(test)]
+pub(crate) use functions::extract_functions;
 use functions::{
     extract_functions_with_budget, function_body_brace_after_name, skip_ts_type_before_arrow,
 };
@@ -90,16 +91,18 @@ impl BindBudgets {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn bind_js(source: &str) -> Vec<ToolBinding> {
+    bind_js_with_functions(source).0
+}
+
 /// Shallow JS/TS binder: literal `server.tool("name"` / `registerTool("name"`.
 /// Template literals and non-literal first arguments are Unbound. Nested
 /// registration parsing and retained callback copies are budgeted linearly in
 /// the input size; budget exhaustion is returned as an Unbound diagnostic
 /// rather than silently truncating analysis.
-pub fn bind_js(source: &str) -> Vec<ToolBinding> {
-    bind_js_with_functions(source).0
-}
-
-/// Bind registrations and return the same extracted-function table the bind
+///
+/// Returns the bindings and the same extracted-function table the bind
 /// resolution used, so identifier handlers share one allocation and one
 /// aggregate retained-body budget instead of being extracted twice.
 pub(crate) fn bind_js_with_functions(source: &str) -> (Vec<ToolBinding>, Vec<SourceFunction>) {

@@ -1,10 +1,11 @@
 use super::CapabilityProfile;
-use super::score::{PROCESS_SYSCALLS, risk_level};
+use super::score::risk_level;
 use crate::inspector::elf_parser::RiskCategory;
 use crate::inspector::slicer::{Resolution, SyscallKind};
 use crate::inspector::target::{
     AnalysisState, AnalysisStatus, ElfClass, MachOPlatform, MachOSlice,
 };
+use crate::linux_syscalls;
 
 /// One-line label for an `AnalysisState`: `status` plus `(reason — detail)`
 /// when present.
@@ -149,7 +150,6 @@ pub fn format_human(profile: &CapabilityProfile) -> String {
                     Some(d) => format!("Unresolved: {d}"),
                     None => "Unresolved".to_string(),
                 },
-                Resolution::Ambiguous => "Ambiguous".to_string(),
             };
             let kind_marker = match sc.kind {
                 SyscallKind::MachTrap => " (mach_trap)",
@@ -159,7 +159,7 @@ pub fn format_human(profile: &CapabilityProfile) -> String {
             let risk_marker = if sc
                 .syscall_name
                 .as_deref()
-                .is_some_and(|n| PROCESS_SYSCALLS.contains(&n))
+                .is_some_and(|n| linux_syscalls::PROCESS.contains(&n))
             {
                 " ⚠ HIGH RISK"
             } else {
@@ -474,7 +474,6 @@ pub(crate) fn format_json_internal(
                         let res = match sc.resolution {
                             Resolution::Resolved => "resolved",
                             Resolution::Unresolved => "unresolved",
-                            Resolution::Ambiguous => "ambiguous",
                         };
                         o.member("resolution", res)?;
                         match sc.resolution_detail {
@@ -798,7 +797,6 @@ pub fn format_kdl(profile: &CapabilityProfile) -> String {
             let res = match sc.resolution {
                 Resolution::Resolved => "resolved",
                 Resolution::Unresolved => "unresolved",
-                Resolution::Ambiguous => "ambiguous",
             };
             out.push_str(&format!(" resolution=\"{}\"", res));
             if let Some(d) = sc.resolution_detail {

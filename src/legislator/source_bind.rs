@@ -155,7 +155,6 @@ const LEX_WORK_INPUT_MULTIPLIER: usize = 128;
 #[derive(Debug, Clone)]
 pub struct SourceAnalysis {
     pub path: PathBuf,
-    pub interpreter: InterpreterKind,
     pub tools: Vec<ToolCapability>,
     pub warnings: Vec<String>,
     pub skip_note: String,
@@ -518,7 +517,6 @@ fn analyze_source_within(
     }
     SourceAnalysis {
         path: path.to_path_buf(),
-        interpreter,
         tools,
         warnings,
         skip_note: native_skip_note(path),

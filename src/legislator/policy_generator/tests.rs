@@ -8,6 +8,17 @@ use crate::legislator::heuristics::Permission;
 use crate::tool_def::ToolDefinition;
 use kdl::KdlDocument;
 
+/// A draft with the default policy version.
+fn generate_policy(
+    result: &CrossValidationResult,
+    capability: &CapabilityProfile,
+    project_hint: Option<&crate::legislator::project_hints::ProjectHint>,
+    tools: &[ToolDefinition],
+    workload: &WorkloadHashes,
+) -> String {
+    generate_policy_with_version(result, capability, project_hint, tools, workload, 2)
+}
+
 fn make_capability(
     risk_flags: RiskFlags,
     syscall_names: &[&str],
@@ -1551,6 +1562,79 @@ fn draft_names_what_the_launch_and_threads_need() {
 }
 
 #[test]
+fn draft_never_allows_a_dangerous_syscall_by_itself() {
+    let cap = make_capability(
+        RiskFlags::default(),
+        &["read", "ptrace", "bpf", "bpf", "getppid"],
+        vec![],
+        vec![],
+    );
+    let result = CrossValidationResult {
+        allowed: vec![],
+        blocked: vec![],
+        warnings: vec![],
+    };
+    let kdl = generate_policy(&result, &cap, None, &[], &WorkloadHashes::default());
+    let allowed: Vec<&str> = kdl
+        .lines()
+        .filter(|l| l.trim_start().starts_with("allow "))
+        .collect();
+    assert!(allowed.iter().any(|l| l.contains("\"getppid\"")), "{kdl}");
+    assert!(
+        !allowed
+            .iter()
+            .any(|l| l.contains("ptrace") || l.contains("bpf")),
+        "{kdl}"
+    );
+    assert!(
+        kdl.contains(
+            "REVIEW: syscall-dangerous: detected in binary but not allowed: bpf, ptrace\n"
+        ),
+        "{kdl}"
+    );
+    assert_eq!(
+        crate::policy::review::scan_review_markers(Path::new("p.kdl"), &kdl)
+            .iter()
+            .filter(|m| m.text.contains("syscall-dangerous"))
+            .count(),
+        1
+    );
+}
+
+/// An excess capability that no syscall line shows used to vanish.
+#[test]
+fn unused_capability_known_from_symbols_is_noted() {
+    let draft = |names: &[&str], tools: &[ToolDefinition]| {
+        let cap = make_capability(RiskFlags::default(), names, vec![], vec![]);
+        let result = CrossValidationResult {
+            allowed: vec![],
+            blocked: vec![make_verdict(
+                Permission::NetworkOutbound,
+                None,
+                VerdictCase::B,
+            )],
+            warnings: vec![],
+        };
+        generate_policy(&result, &cap, None, tools, &WorkloadHashes::default())
+    };
+    let note = format!(
+        "// NOTE: {}\n",
+        make_verdict(Permission::NetworkOutbound, None, VerdictCase::B).reason
+    );
+    let tools = [live_tool("echo", "Echo a message")];
+    let symbols_only = draft(&["read"], &tools);
+    assert!(symbols_only.contains(&note), "{symbols_only}");
+    let with_syscall = draft(&["connect"], &tools);
+    assert!(!with_syscall.contains(&note), "{with_syscall}");
+    assert!(
+        with_syscall.contains("connect detected in binary but blocked"),
+        "{with_syscall}"
+    );
+    // Without tool definitions nobody can say what the tools need.
+    assert!(!draft(&["read"], &[]).contains(&note));
+}
+
+#[test]
 fn unanalyzed_payload_is_named_in_the_draft() {
     let cap = CapabilityProfile::empty();
     let result = CrossValidationResult {
@@ -1691,7 +1775,7 @@ fn baseline_merges_into_linux_analyzed_syscalls() {
         blocked: vec![],
         warnings: vec![],
     };
-    let cap = make_capability(RiskFlags::default(), &["ptrace"], vec![], vec![]);
+    let cap = make_capability(RiskFlags::default(), &["syncfs"], vec![], vec![]);
     let workload = crate::legislator::source_bind::WorkloadHashes {
         interpreter: Some(InterpreterKind::Node),
         ..Default::default()
@@ -1699,7 +1783,7 @@ fn baseline_merges_into_linux_analyzed_syscalls() {
     let kdl_str = generate_policy(&result, &cap, None, &[], &workload);
     let policy = load_policy_str(&kdl_str);
     assert!(
-        policy.syscalls.allowed.contains(&"ptrace".to_string()),
+        policy.syscalls.allowed.contains(&"syncfs".to_string()),
         "analyzed name lost: {kdl_str}"
     );
     assert!(

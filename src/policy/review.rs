@@ -337,6 +337,8 @@ pub enum MarkerKind {
     StaticAnalysis,
     /// Syscall detected but withheld under a blocked permission class.
     SyscallBlocked,
+    /// Syscall detected but withheld because it reaches past the sandbox.
+    SyscallDangerous,
     /// Interpreter-baseline names dropped by blocked permissions.
     BaselineDropped,
     /// Shared interpreter baseline, not a workload measurement.
@@ -376,6 +378,7 @@ impl MarkerKind {
         Self::LaunchSyscall,
         Self::StaticAnalysis,
         Self::SyscallBlocked,
+        Self::SyscallDangerous,
         Self::BaselineDropped,
         Self::InterpreterBaseline,
         Self::NonLinuxAbi,
@@ -402,6 +405,7 @@ impl MarkerKind {
             Self::LaunchSyscall => "launch-syscall",
             Self::StaticAnalysis => "static-analysis",
             Self::SyscallBlocked => "syscall-blocked",
+            Self::SyscallDangerous => "syscall-dangerous",
             Self::BaselineDropped => "baseline-dropped",
             Self::InterpreterBaseline => "interpreter-baseline",
             Self::NonLinuxAbi => "non-linux-abi",
@@ -469,6 +473,11 @@ impl MarkerKind {
             Self::SyscallBlocked => {
                 "a syscall the binary can make was kept out of the allowlist \
                  because its permission class was denied as excess"
+            }
+            Self::SyscallDangerous => {
+                "the binary contains syscalls that reach other processes, the \
+                 kernel or the host's configuration, or work around the \
+                 sandbox; the emitted allowlist leaves them out"
             }
             Self::BaselineDropped => {
                 "shared interpreter-baseline syscalls were dropped because \
@@ -580,6 +589,10 @@ impl MarkerKind {
                 "confirm the class stays blocked; if the workload genuinely \
                  needs the call, revisit the permission verdict rather \
                  than editing the allowlist"
+            }
+            Self::SyscallDangerous => {
+                "add one to `allow` only if the server needs it for the \
+                 tools you keep and you accept what it can reach"
             }
             Self::BaselineDropped => {
                 "if the workload breaks on these calls, revisit the \
@@ -911,6 +924,7 @@ mod tests {
                 "launch-syscall",
                 "static-analysis",
                 "syscall-blocked",
+                "syscall-dangerous",
                 "baseline-dropped",
                 "interpreter-baseline",
                 "non-linux-abi",

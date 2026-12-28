@@ -211,15 +211,9 @@ pub(crate) fn skip_py_quoted_end(src: &str, quote_at: usize, quote: u8, triple: 
     bytes.len()
 }
 
-/// Skip f-string literal text. If `stop_at_interp`, return at `{` so the caller
-/// can scan the replacement expression. `{{` is literal.
-pub(crate) fn skip_fstring_static(
-    src: &str,
-    start: usize,
-    quote: u8,
-    triple: bool,
-    stop_at_interp: bool,
-) -> usize {
+/// Skip f-string literal text, up to the end of the string or the `{` of the
+/// next replacement expression. `{{` is literal.
+pub(crate) fn skip_fstring_static(src: &str, start: usize, quote: u8, triple: bool) -> usize {
     let bytes = src.as_bytes();
     let mut i = start;
     while i < bytes.len() {
@@ -238,7 +232,7 @@ pub(crate) fn skip_fstring_static(
             i += 2;
             continue;
         }
-        if stop_at_interp && bytes[i] == b'{' {
+        if bytes[i] == b'{' {
             return i;
         }
         if triple {
@@ -266,7 +260,7 @@ fn mask_py_fstring(src: &str, kind: PyStringKind, out: &mut String, nest: usize)
     emit_spaces(out, src, kind.quote_at, kind.body_start());
     let mut i = kind.body_start();
     loop {
-        let n = skip_fstring_static(src, i, kind.quote, kind.triple, true);
+        let n = skip_fstring_static(src, i, kind.quote, kind.triple);
         emit_spaces(out, src, i, n);
         if src.as_bytes().get(n) == Some(&b'{') {
             out.push('{');

@@ -136,8 +136,6 @@ pub async fn run_generate_policy(args: GenPolicyArgs) {
 
     // Self-test is opt-in. Spawn is always Warden-backed with a restricted
     // environment. Discovery's unsafe opt-outs are never reused.
-    let _ = args.unsafe_unsandboxed_discovery;
-    let _ = args.unsafe_discovery_best_effort_lifetime;
     match crate::legislator::self_test::run_self_test(
         &policy_kdl,
         &args.command,

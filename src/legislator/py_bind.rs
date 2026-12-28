@@ -17,19 +17,20 @@ pub(crate) use strings::{
     py_string_kind_at, skip_fstring_static, skip_py_quoted_end, strip_py_strings_and_comments,
 };
 
-/// Bind literal decorators and `add_tool` calls without executing Python.
-/// This bounded scanner avoids a full interpreter/parser dependency; dynamic
-/// registrations remain unresolved and need manual review.
-pub fn bind_python(source: &str) -> Vec<ToolBinding> {
+#[cfg(test)]
+pub(crate) fn bind_python(source: &str) -> Vec<ToolBinding> {
     bind_python_with_functions(source).0
 }
 
-pub fn extract_functions(source: &str) -> Vec<SourceFunction> {
+#[cfg(test)]
+pub(crate) fn extract_functions(source: &str) -> Vec<SourceFunction> {
     functions_of(source, &PyFile::parse(source)).functions
 }
 
-/// Bind registrations and return the function table they were resolved
-/// against, from one parse.
+/// Bind literal decorators and `add_tool` calls without executing Python, and
+/// return the function table they were resolved against, from one parse.
+/// This bounded scanner avoids a full interpreter/parser dependency; dynamic
+/// registrations remain unresolved and need manual review.
 pub(crate) fn bind_python_with_functions(source: &str) -> (Vec<ToolBinding>, Vec<SourceFunction>) {
     let file = PyFile::parse(source);
     let table = functions_of(source, &file);

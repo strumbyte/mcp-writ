@@ -80,26 +80,6 @@ pub(crate) struct A64Insn {
 }
 
 impl A64Insn {
-    /// Byte offset within the decoded region.
-    #[allow(dead_code)]
-    pub fn offset(&self) -> u64 {
-        self.offset
-    }
-
-    /// Instruction byte length. Part of the minimal decoder interface
-    /// (instruction length/position) — always 4 for AArch64.
-    #[allow(dead_code)]
-    pub fn len(&self) -> u64 {
-        INSN_LEN
-    }
-
-    /// Virtual address of this instruction. `region_vaddr` is untrusted
-    /// input; wrap rather than panic near u64::MAX.
-    #[allow(dead_code)]
-    pub fn address(&self, region_vaddr: u64) -> u64 {
-        region_vaddr.wrapping_add(self.offset)
-    }
-
     /// True when the word decoded to an architecturally allocated encoding.
     /// `Opcode::Invalid` instructions occupy a word but carry no semantics —
     /// they count as uninterpreted coverage and stop backward tracking.

@@ -57,59 +57,36 @@ impl std::fmt::Display for Confidence {
     }
 }
 
-/// Risk level associated with the inferred permissions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum RiskLevel {
-    Low = 0,
-    Medium = 1,
-    High = 2,
-    Critical = 3,
-}
-
-impl std::fmt::Display for RiskLevel {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Low => write!(f, "low"),
-            Self::Medium => write!(f, "medium"),
-            Self::High => write!(f, "high"),
-            Self::Critical => write!(f, "critical"),
-        }
-    }
-}
-
 /// The result of analyzing a single tool definition for its intent.
 #[derive(Debug, Clone)]
 pub struct IntentProfile {
     pub tool_name: String,
     pub required_permissions: Vec<Permission>,
-    pub confidence: Confidence,
-    pub risk_level: RiskLevel,
 }
 
 /// Analyze a single tool definition and infer its required permissions.
 ///
-/// The analysis proceeds in three layers with decreasing confidence:
-/// 1. **Exact name match** (High confidence) — well-known tool names
-/// 2. **Keyword match** (Medium confidence) — keywords in advertised text
+/// The analysis proceeds in three layers, and the first that finds a signal
+/// decides:
+/// 1. **Exact name match** — well-known tool names
+/// 2. **Keyword match** — keywords in advertised text
 ///    (`name`, `description`, `title`, annotations / execution / `_meta`;
 ///    not `icons[].src`)
-/// 3. **Schema inference** (Low confidence) — argument names in input_schema
-///
-/// The highest confidence signal found determines the overall confidence level.
+/// 3. **Schema inference** — argument names in input_schema
 pub fn analyze_tool(tool: &ToolDefinition) -> IntentProfile {
     let name_lower = tool.name.to_lowercase();
 
-    // Layer 1: Exact name match (High confidence)
+    // Layer 1: Exact name match
     if let Some(profile) = match_exact_name(&tool.name, &name_lower) {
         return profile;
     }
 
-    // Layer 2: Keyword match in advertised text (Medium confidence; not icons)
+    // Layer 2: Keyword match in advertised text (not icons)
     if let Some(profile) = match_keywords(tool, &name_lower) {
         return profile;
     }
 
-    // Layer 3: Schema inference (Low confidence)
+    // Layer 3: Schema inference
     if let Some(profile) = match_schema(tool) {
         return profile;
     }
@@ -118,8 +95,6 @@ pub fn analyze_tool(tool: &ToolDefinition) -> IntentProfile {
     IntentProfile {
         tool_name: tool.name.clone(),
         required_permissions: vec![Permission::Unknown],
-        confidence: Confidence::Low,
-        risk_level: RiskLevel::Low,
     }
 }
 
@@ -133,85 +108,43 @@ pub fn analyze_tools(tools: &[ToolDefinition]) -> Vec<IntentProfile> {
 // ---------------------------------------------------------------------------
 
 /// Well-known tool name patterns mapped to permissions.
-/// Each entry: (exact_name, permissions, risk_level)
-const EXACT_NAME_RULES: &[(&str, &[Permission], RiskLevel)] = &[
+/// Each entry: (exact_name, permissions)
+const EXACT_NAME_RULES: &[(&str, &[Permission])] = &[
     // File read
-    ("read_file", &[Permission::FileRead], RiskLevel::Low),
-    ("list_files", &[Permission::FileRead], RiskLevel::Low),
-    ("list_directory", &[Permission::FileRead], RiskLevel::Low),
-    ("get_file_info", &[Permission::FileRead], RiskLevel::Low),
-    ("search_files", &[Permission::FileRead], RiskLevel::Low),
+    ("read_file", &[Permission::FileRead]),
+    ("list_files", &[Permission::FileRead]),
+    ("list_directory", &[Permission::FileRead]),
+    ("get_file_info", &[Permission::FileRead]),
+    ("search_files", &[Permission::FileRead]),
     // File write
-    ("write_file", &[Permission::FileWrite], RiskLevel::Medium),
-    ("delete_file", &[Permission::FileWrite], RiskLevel::High),
-    (
-        "create_directory",
-        &[Permission::FileWrite],
-        RiskLevel::Medium,
-    ),
-    (
-        "move_file",
-        &[Permission::FileRead, Permission::FileWrite],
-        RiskLevel::Medium,
-    ),
-    (
-        "copy_file",
-        &[Permission::FileRead, Permission::FileWrite],
-        RiskLevel::Medium,
-    ),
+    ("write_file", &[Permission::FileWrite]),
+    ("delete_file", &[Permission::FileWrite]),
+    ("create_directory", &[Permission::FileWrite]),
+    ("move_file", &[Permission::FileRead, Permission::FileWrite]),
+    ("copy_file", &[Permission::FileRead, Permission::FileWrite]),
     // Network
-    (
-        "fetch_url",
-        &[Permission::NetworkOutbound],
-        RiskLevel::Medium,
-    ),
-    (
-        "http_request",
-        &[Permission::NetworkOutbound],
-        RiskLevel::Medium,
-    ),
-    (
-        "download",
-        &[Permission::NetworkOutbound],
-        RiskLevel::Medium,
-    ),
-    ("curl", &[Permission::NetworkOutbound], RiskLevel::Medium),
-    ("wget", &[Permission::NetworkOutbound], RiskLevel::Medium),
-    // Process exec (Critical risk)
-    (
-        "execute_command",
-        &[Permission::ProcessExec],
-        RiskLevel::Critical,
-    ),
-    ("run_shell", &[Permission::ProcessExec], RiskLevel::Critical),
-    ("exec", &[Permission::ProcessExec], RiskLevel::Critical),
-    (
-        "spawn_process",
-        &[Permission::ProcessExec],
-        RiskLevel::Critical,
-    ),
-    ("bash", &[Permission::ProcessExec], RiskLevel::Critical),
+    ("fetch_url", &[Permission::NetworkOutbound]),
+    ("http_request", &[Permission::NetworkOutbound]),
+    ("download", &[Permission::NetworkOutbound]),
+    ("curl", &[Permission::NetworkOutbound]),
+    ("wget", &[Permission::NetworkOutbound]),
+    // Process exec
+    ("execute_command", &[Permission::ProcessExec]),
+    ("run_shell", &[Permission::ProcessExec]),
+    ("exec", &[Permission::ProcessExec]),
+    ("spawn_process", &[Permission::ProcessExec]),
+    ("bash", &[Permission::ProcessExec]),
     // Database
-    (
-        "query_database",
-        &[Permission::DatabaseAccess],
-        RiskLevel::Medium,
-    ),
-    (
-        "sql_execute",
-        &[Permission::DatabaseAccess],
-        RiskLevel::High,
-    ),
+    ("query_database", &[Permission::DatabaseAccess]),
+    ("sql_execute", &[Permission::DatabaseAccess]),
 ];
 
 fn match_exact_name(original_name: &str, name_lower: &str) -> Option<IntentProfile> {
-    for &(pattern, perms, risk) in EXACT_NAME_RULES {
+    for &(pattern, perms) in EXACT_NAME_RULES {
         if name_lower == pattern {
             return Some(IntentProfile {
                 tool_name: original_name.to_string(),
                 required_permissions: perms.to_vec(),
-                confidence: Confidence::High,
-                risk_level: risk,
             });
         }
     }
@@ -223,50 +156,46 @@ fn match_exact_name(original_name: &str, name_lower: &str) -> Option<IntentProfi
 // ---------------------------------------------------------------------------
 
 /// Keyword patterns and associated permissions.
-/// Each entry: (keyword, permission, risk_level)
-const KEYWORD_RULES: &[(&str, Permission, RiskLevel)] = &[
+/// Each entry: (keyword, permission)
+const KEYWORD_RULES: &[(&str, Permission)] = &[
     // File system keywords
-    ("file", Permission::FileRead, RiskLevel::Low),
-    ("path", Permission::FileRead, RiskLevel::Low),
-    ("directory", Permission::FileRead, RiskLevel::Low),
-    ("folder", Permission::FileRead, RiskLevel::Low),
-    ("write", Permission::FileWrite, RiskLevel::Medium),
-    ("delete", Permission::FileWrite, RiskLevel::High),
-    ("remove", Permission::FileWrite, RiskLevel::High),
-    ("create", Permission::FileWrite, RiskLevel::Medium),
+    ("file", Permission::FileRead),
+    ("path", Permission::FileRead),
+    ("directory", Permission::FileRead),
+    ("folder", Permission::FileRead),
+    ("write", Permission::FileWrite),
+    ("delete", Permission::FileWrite),
+    ("remove", Permission::FileWrite),
+    ("create", Permission::FileWrite),
     // Network keywords
-    ("url", Permission::NetworkOutbound, RiskLevel::Medium),
-    ("http", Permission::NetworkOutbound, RiskLevel::Medium),
-    ("fetch", Permission::NetworkOutbound, RiskLevel::Medium),
-    ("download", Permission::NetworkOutbound, RiskLevel::Medium),
-    ("request", Permission::NetworkOutbound, RiskLevel::Medium),
-    ("api", Permission::NetworkOutbound, RiskLevel::Medium),
+    ("url", Permission::NetworkOutbound),
+    ("http", Permission::NetworkOutbound),
+    ("fetch", Permission::NetworkOutbound),
+    ("download", Permission::NetworkOutbound),
+    ("request", Permission::NetworkOutbound),
+    ("api", Permission::NetworkOutbound),
     // Process keywords
-    ("execute", Permission::ProcessExec, RiskLevel::Critical),
-    ("command", Permission::ProcessExec, RiskLevel::Critical),
-    ("shell", Permission::ProcessExec, RiskLevel::Critical),
-    ("run", Permission::ProcessExec, RiskLevel::High),
-    ("spawn", Permission::ProcessExec, RiskLevel::Critical),
+    ("execute", Permission::ProcessExec),
+    ("command", Permission::ProcessExec),
+    ("shell", Permission::ProcessExec),
+    ("run", Permission::ProcessExec),
+    ("spawn", Permission::ProcessExec),
     // Database keywords
-    ("database", Permission::DatabaseAccess, RiskLevel::Medium),
-    ("query", Permission::DatabaseAccess, RiskLevel::Medium),
-    ("sql", Permission::DatabaseAccess, RiskLevel::High),
+    ("database", Permission::DatabaseAccess),
+    ("query", Permission::DatabaseAccess),
+    ("sql", Permission::DatabaseAccess),
 ];
 
 fn match_keywords(tool: &ToolDefinition, name_lower: &str) -> Option<IntentProfile> {
     let advertised_lower = tool.advertised_text().to_lowercase();
 
     let mut permissions = Vec::new();
-    let mut max_risk = RiskLevel::Low;
 
-    for &(keyword, ref perm, risk) in KEYWORD_RULES {
-        if name_lower.contains(keyword) || advertised_lower.contains(keyword) {
-            if !permissions.contains(perm) {
-                permissions.push(perm.clone());
-            }
-            if risk > max_risk {
-                max_risk = risk;
-            }
+    for &(keyword, ref perm) in KEYWORD_RULES {
+        if (name_lower.contains(keyword) || advertised_lower.contains(keyword))
+            && !permissions.contains(perm)
+        {
+            permissions.push(perm.clone());
         }
     }
 
@@ -277,8 +206,6 @@ fn match_keywords(tool: &ToolDefinition, name_lower: &str) -> Option<IntentProfi
     Some(IntentProfile {
         tool_name: tool.name.clone(),
         required_permissions: permissions,
-        confidence: Confidence::Medium,
-        risk_level: max_risk,
     })
 }
 
@@ -287,25 +214,24 @@ fn match_keywords(tool: &ToolDefinition, name_lower: &str) -> Option<IntentProfi
 // ---------------------------------------------------------------------------
 
 /// Schema argument names mapped to permissions.
-/// Each entry: (arg_name_substring, permission, risk_level)
-const SCHEMA_ARG_RULES: &[(&str, Permission, RiskLevel)] = &[
-    ("path", Permission::FileRead, RiskLevel::Low),
-    ("file", Permission::FileRead, RiskLevel::Low),
-    ("directory", Permission::FileRead, RiskLevel::Low),
-    ("url", Permission::NetworkOutbound, RiskLevel::Medium),
-    ("uri", Permission::NetworkOutbound, RiskLevel::Medium),
-    ("endpoint", Permission::NetworkOutbound, RiskLevel::Medium),
-    ("command", Permission::ProcessExec, RiskLevel::Critical),
-    ("cmd", Permission::ProcessExec, RiskLevel::Critical),
-    ("query", Permission::DatabaseAccess, RiskLevel::Medium),
-    ("sql", Permission::DatabaseAccess, RiskLevel::High),
+/// Each entry: (arg_name_substring, permission)
+const SCHEMA_ARG_RULES: &[(&str, Permission)] = &[
+    ("path", Permission::FileRead),
+    ("file", Permission::FileRead),
+    ("directory", Permission::FileRead),
+    ("url", Permission::NetworkOutbound),
+    ("uri", Permission::NetworkOutbound),
+    ("endpoint", Permission::NetworkOutbound),
+    ("command", Permission::ProcessExec),
+    ("cmd", Permission::ProcessExec),
+    ("query", Permission::DatabaseAccess),
+    ("sql", Permission::DatabaseAccess),
 ];
 
 fn match_schema(tool: &ToolDefinition) -> Option<IntentProfile> {
     let schema_str = tool.input_schema.as_deref()?;
 
     let mut permissions = Vec::new();
-    let mut max_risk = RiskLevel::Low;
 
     // Try to parse schema as JSON and extract property names
     let property_names = extract_property_names(schema_str);
@@ -314,28 +240,18 @@ fn match_schema(tool: &ToolDefinition) -> Option<IntentProfile> {
         // Use parsed property names for matching
         for prop_name in &property_names {
             let prop_lower = prop_name.to_lowercase();
-            for &(arg_name, ref perm, risk) in SCHEMA_ARG_RULES {
-                if prop_lower.contains(arg_name) {
-                    if !permissions.contains(perm) {
-                        permissions.push(perm.clone());
-                    }
-                    if risk > max_risk {
-                        max_risk = risk;
-                    }
+            for &(arg_name, ref perm) in SCHEMA_ARG_RULES {
+                if prop_lower.contains(arg_name) && !permissions.contains(perm) {
+                    permissions.push(perm.clone());
                 }
             }
         }
     } else {
         // Fallback to substring search if JSON parsing fails
         let schema_lower = schema_str.to_lowercase();
-        for &(arg_name, ref perm, risk) in SCHEMA_ARG_RULES {
-            if schema_lower.contains(arg_name) {
-                if !permissions.contains(perm) {
-                    permissions.push(perm.clone());
-                }
-                if risk > max_risk {
-                    max_risk = risk;
-                }
+        for &(arg_name, ref perm) in SCHEMA_ARG_RULES {
+            if schema_lower.contains(arg_name) && !permissions.contains(perm) {
+                permissions.push(perm.clone());
             }
         }
     }
@@ -347,8 +263,6 @@ fn match_schema(tool: &ToolDefinition) -> Option<IntentProfile> {
     Some(IntentProfile {
         tool_name: tool.name.clone(),
         required_permissions: permissions,
-        confidence: Confidence::Low,
-        risk_level: max_risk,
     })
 }
 
@@ -427,8 +341,6 @@ mod tests {
         let p = analyze_tool(&t);
         assert_eq!(p.tool_name, "read_file");
         assert_eq!(p.required_permissions, vec![Permission::FileRead]);
-        assert_eq!(p.confidence, Confidence::High);
-        assert_eq!(p.risk_level, RiskLevel::Low);
     }
 
     #[test]
@@ -436,17 +348,13 @@ mod tests {
         let t = tool("write_file", "Write content to a file", None);
         let p = analyze_tool(&t);
         assert_eq!(p.required_permissions, vec![Permission::FileWrite]);
-        assert_eq!(p.confidence, Confidence::High);
-        assert_eq!(p.risk_level, RiskLevel::Medium);
     }
 
     #[test]
-    fn test_execute_command_critical_risk() {
+    fn test_execute_command() {
         let t = tool("execute_command", "Execute a shell command", None);
         let p = analyze_tool(&t);
         assert_eq!(p.required_permissions, vec![Permission::ProcessExec]);
-        assert_eq!(p.confidence, Confidence::High);
-        assert_eq!(p.risk_level, RiskLevel::Critical);
     }
 
     #[test]
@@ -454,8 +362,6 @@ mod tests {
         let t = tool("fetch_url", "Fetch content from a URL", None);
         let p = analyze_tool(&t);
         assert_eq!(p.required_permissions, vec![Permission::NetworkOutbound]);
-        assert_eq!(p.confidence, Confidence::High);
-        assert_eq!(p.risk_level, RiskLevel::Medium);
     }
 
     #[test]
@@ -463,24 +369,19 @@ mod tests {
         let t = tool("query_database", "Run a database query", None);
         let p = analyze_tool(&t);
         assert_eq!(p.required_permissions, vec![Permission::DatabaseAccess]);
-        assert_eq!(p.confidence, Confidence::High);
-        assert_eq!(p.risk_level, RiskLevel::Medium);
     }
 
     #[test]
-    fn test_delete_file_high_risk() {
+    fn test_delete_file() {
         let t = tool("delete_file", "Delete a file", None);
         let p = analyze_tool(&t);
         assert_eq!(p.required_permissions, vec![Permission::FileWrite]);
-        assert_eq!(p.confidence, Confidence::High);
-        assert_eq!(p.risk_level, RiskLevel::High);
     }
 
     #[test]
     fn test_exact_name_case_insensitive() {
         let t = tool("Read_File", "Read a file", None);
         let p = analyze_tool(&t);
-        assert_eq!(p.confidence, Confidence::High);
         assert_eq!(p.required_permissions, vec![Permission::FileRead]);
     }
 
@@ -491,7 +392,6 @@ mod tests {
         let t = tool("get_file_contents", "Get contents", None);
         let p = analyze_tool(&t);
         assert!(p.required_permissions.contains(&Permission::FileRead));
-        assert_eq!(p.confidence, Confidence::Medium);
     }
 
     #[test]
@@ -502,7 +402,6 @@ mod tests {
             p.required_permissions
                 .contains(&Permission::NetworkOutbound)
         );
-        assert_eq!(p.confidence, Confidence::Medium);
     }
 
     #[test]
@@ -516,7 +415,6 @@ mod tests {
             "title 'fetch URL' must drive side_effect/RIS, got {:?}",
             p.required_permissions
         );
-        assert_eq!(p.confidence, Confidence::Medium);
     }
 
     #[test]
@@ -537,7 +435,6 @@ mod tests {
         let t = tool("my_tool", "Runs a shell command on the server", None);
         let p = analyze_tool(&t);
         assert!(p.required_permissions.contains(&Permission::ProcessExec));
-        assert_eq!(p.risk_level, RiskLevel::Critical);
     }
 
     #[test]
@@ -549,7 +446,6 @@ mod tests {
             p.required_permissions
                 .contains(&Permission::NetworkOutbound)
         );
-        assert_eq!(p.confidence, Confidence::Medium);
     }
 
     // --- Layer 3: Schema inference ---
@@ -560,7 +456,6 @@ mod tests {
         let t = tool("custom_op", "", Some(schema));
         let p = analyze_tool(&t);
         assert!(p.required_permissions.contains(&Permission::FileRead));
-        assert_eq!(p.confidence, Confidence::Low);
     }
 
     #[test]
@@ -572,7 +467,6 @@ mod tests {
             p.required_permissions
                 .contains(&Permission::NetworkOutbound)
         );
-        assert_eq!(p.confidence, Confidence::Low);
     }
 
     #[test]
@@ -581,8 +475,6 @@ mod tests {
         let t = tool("action", "", Some(schema));
         let p = analyze_tool(&t);
         assert!(p.required_permissions.contains(&Permission::ProcessExec));
-        assert_eq!(p.confidence, Confidence::Low);
-        assert_eq!(p.risk_level, RiskLevel::Critical);
     }
 
     // --- Unknown / no signal ---
@@ -592,8 +484,6 @@ mod tests {
         let t = tool("custom_tool", "Does something special", None);
         let p = analyze_tool(&t);
         assert_eq!(p.required_permissions, vec![Permission::Unknown]);
-        assert_eq!(p.confidence, Confidence::Low);
-        assert_eq!(p.risk_level, RiskLevel::Low);
     }
 
     #[test]
@@ -615,8 +505,6 @@ mod tests {
         ];
         let profiles = analyze_tools(&tools);
         assert_eq!(profiles.len(), 3);
-        assert_eq!(profiles[0].confidence, Confidence::High);
-        assert_eq!(profiles[1].risk_level, RiskLevel::Critical);
         assert_eq!(profiles[2].required_permissions, vec![Permission::Unknown]);
     }
 
@@ -636,13 +524,6 @@ mod tests {
 
     // --- Risk ordering ---
 
-    #[test]
-    fn test_risk_ordering() {
-        assert!(RiskLevel::Critical > RiskLevel::High);
-        assert!(RiskLevel::High > RiskLevel::Medium);
-        assert!(RiskLevel::Medium > RiskLevel::Low);
-    }
-
     // --- Display impls ---
 
     #[test]
@@ -656,20 +537,25 @@ mod tests {
     #[test]
     fn test_exact_takes_priority_over_keyword() {
         // "read_file" matches exact rule AND keyword "file"
-        // Should get High confidence (exact), not Medium (keyword)
-        let t = tool("read_file", "Read a file from the filesystem", None);
-        let p = analyze_tool(&t);
-        assert_eq!(p.confidence, Confidence::High);
+        // The exact name decides; the keywords in the description do not add
+        // `FileWrite` or `NetworkOutbound`.
+        let t = tool("read_file", "Download a url and write a file", None);
+        assert_eq!(
+            analyze_tool(&t).required_permissions,
+            vec![Permission::FileRead]
+        );
     }
 
     #[test]
     fn test_keyword_takes_priority_over_schema() {
-        // Name contains "file" keyword AND schema has "path"
-        // Should get Medium confidence (keyword), not Low (schema)
-        let schema = r#"{"type":"object","properties":{"path":{"type":"string"}}}"#;
+        // The keyword in the name decides; the schema does not add
+        // `ProcessExec`.
+        let schema = r#"{"type":"object","properties":{"command":{"type":"string"}}}"#;
         let t = tool("my_file_tool", "", Some(schema));
-        let p = analyze_tool(&t);
-        assert_eq!(p.confidence, Confidence::Medium);
+        assert_eq!(
+            analyze_tool(&t).required_permissions,
+            vec![Permission::FileRead]
+        );
     }
 
     // --- Move/copy tools have dual permissions ---
@@ -680,6 +566,5 @@ mod tests {
         let p = analyze_tool(&t);
         assert!(p.required_permissions.contains(&Permission::FileRead));
         assert!(p.required_permissions.contains(&Permission::FileWrite));
-        assert_eq!(p.confidence, Confidence::High);
     }
 }

@@ -18,6 +18,7 @@ pub mod fuzz;
 pub mod guest_report;
 pub mod inspector;
 pub mod legislator;
+mod linux_syscalls;
 #[cfg(feature = "measure")]
 #[doc(hidden)]
 pub mod measure;

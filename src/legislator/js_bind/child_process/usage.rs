@@ -14,9 +14,9 @@ use super::super::lex::{
     type_prefix_end,
 };
 use super::{
-    ChildProcessBindings, CpMember, CpRhs, ImportedName, absorb_cp_imports, child_process_bindings,
-    classify_cp_rhs, collect_require_binding, cp_bindings_heap_bytes, cp_module_expr_at,
-    is_cp_method, is_cp_namespace_hop, parse_import_list, require_spec_at, skip_js_atom,
+    ChildProcessBindings, CpMember, CpRhs, ImportedName, absorb_cp_imports, classify_cp_rhs,
+    collect_require_binding, cp_bindings_heap_bytes, cp_module_expr_at, is_cp_method,
+    is_cp_namespace_hop, parse_import_list, require_spec_at, skip_js_atom,
 };
 
 /// What one body proved about its `child_process` use.
@@ -33,29 +33,17 @@ pub(crate) struct CpScan {
     pub unresolved: bool,
 }
 
-/// Fallback scan-work budget for the standalone entry points
-/// (`body_has_child_process_exec`, unit tests). The production pipeline
-/// scans under the shared per-file budget in `sinks::ScanCache`
-/// instead: a per-body cap alone would still let body count multiply
-/// total scan work past any file-level bound.
+/// Scan-work budget of the unit tests. The production pipeline scans under
+/// the shared per-file budget in `sinks::ScanCache`: a per-body cap would
+/// let the number of bodies multiply the total work.
+#[cfg(test)]
 const MAX_CP_SCAN_WORK_BYTES: u64 = 64 * 1024 * 1024;
 
-/// True when `body` calls `child_process` exec/spawn/fork (not RegExp.exec / pool.spawn).
-///
-/// A `true` result means either that child-process usage was found or
-/// that the scan could not prove it absent: when the file-level
-/// binding scan is incomplete its alias table is a subset of the true
-/// bindings, so no clean answer is proven and the wrapper fails
-/// closed. Computed member keys (`child_process[name](…)`) are not
-/// "no exec" either — this convenience wrapper answers only the
-/// `exec` half; the `unresolved` half lives on `js_scan_cp_usage`,
-/// which the capability pipeline consults to keep the tool denied.
-///
-/// Prefer `js_scan_cp_usage` with a bindings table computed once per
-/// file — this convenience wrapper reparses `file_source` on every
-/// call, which is quadratic across a per-binding scan loop.
-pub fn body_has_child_process_exec(body: &str, file_source: &str) -> bool {
-    let bindings = Rc::new(child_process_bindings(file_source));
+/// True when `body` calls `child_process` exec/spawn/fork, or when the scan
+/// of the file's bindings could not prove that it does not.
+#[cfg(test)]
+pub(crate) fn body_has_child_process_exec(body: &str, file_source: &str) -> bool {
+    let bindings = Rc::new(super::child_process_bindings(file_source));
     if bindings.scan_incomplete {
         // The binding scan never reached the end of the file — aliases
         // may be missing, so a negative answer would be unproven.

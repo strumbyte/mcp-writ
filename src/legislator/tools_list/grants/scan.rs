@@ -169,7 +169,7 @@ pub(super) fn open_scan_dir(
     }
 }
 
-#[allow(dead_code)] // direct low-level legacy mode is exercised by tests
+#[cfg(test)]
 pub(in crate::legislator::tools_list) fn carve_dir(
     dir: &Path,
     inside_aws: bool,
@@ -910,7 +910,7 @@ pub(super) fn inside_aws_context(path: &Path) -> bool {
 /// Carve one command-tree root so no reserved secret name stays
 /// reachable beneath it. Returns the literal grant paths plus every
 /// reserved path found (for the coverage deny check).
-#[allow(dead_code)] // direct callers keep the legacy irregular-carve refusal
+#[cfg(test)]
 pub(in crate::legislator::tools_list) fn carved_grant_paths(
     root: &Path,
     budget: &mut usize,

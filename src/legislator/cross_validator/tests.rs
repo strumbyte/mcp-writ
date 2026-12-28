@@ -3,7 +3,7 @@ use crate::inspector::disasm::SyscallSite;
 use crate::inspector::elf_parser::{RiskFlags, SymbolProfile};
 use crate::inspector::slicer::{Resolution, ResolvedSyscall};
 use crate::inspector::strings::StringFindings;
-use crate::legislator::heuristics::{Confidence, IntentProfile, Permission, RiskLevel};
+use crate::legislator::heuristics::{IntentProfile, Permission};
 
 fn make_capability(
     risk_flags: RiskFlags,
@@ -51,8 +51,6 @@ fn make_intent(tool_name: &str, perms: Vec<Permission>) -> IntentProfile {
     IntentProfile {
         tool_name: tool_name.to_string(),
         required_permissions: perms,
-        confidence: Confidence::High,
-        risk_level: RiskLevel::Medium,
     }
 }
 
@@ -109,21 +107,6 @@ fn test_case_a_process_exec() {
 
     assert_eq!(result.allowed.len(), 1);
     assert_eq!(result.allowed[0].permission, Permission::ProcessExec);
-}
-
-#[test]
-fn test_case_a_database_access_via_url() {
-    let cap = make_capability(
-        RiskFlags::default(),
-        &[],
-        vec!["postgres://localhost:5432/mydb"],
-        vec![],
-    );
-    let intents = vec![make_intent("query_db", vec![Permission::DatabaseAccess])];
-    let result = cross_validate(&cap, &intents);
-
-    assert_eq!(result.allowed.len(), 1);
-    assert_eq!(result.allowed[0].permission, Permission::DatabaseAccess);
 }
 
 #[test]
@@ -591,4 +574,39 @@ fn source_unmet_intent_denies_only_a_tool_with_no_proof() {
     assert!(none.allowed.is_empty());
     assert!(none.warnings.iter().all(|v| v.case == VerdictCase::C));
     assert_eq!(none.warnings.len(), 2);
+}
+
+/// `kill` or `prctl` alone must not vouch for a tool that runs commands,
+/// and `write` alone (every stdio server has it) not for one that writes
+/// files.
+#[test]
+fn common_calls_do_not_prove_a_capability() {
+    use crate::inspector::elf_parser::{ImportSymbol, build_risk_flags, classify_symbol};
+    let import = |name: &str| ImportSymbol {
+        name: name.to_string(),
+        library: None,
+        category: classify_symbol(name),
+    };
+    let supports = |imports: &[&str], syscalls: &[&str], perm: Permission| {
+        let mut cap = make_capability(RiskFlags::default(), syscalls, vec![], vec![]);
+        cap.symbols.imports = imports.iter().map(|n| import(n)).collect();
+        cap.symbols.risk_flags = build_risk_flags(&cap.symbols.imports);
+        capability_supports(&cap, &perm)
+    };
+    let common = ["abort", "raise", "kill", "prctl", "poll", "read", "write"];
+    for perm in [
+        Permission::ProcessExec,
+        Permission::NetworkOutbound,
+        Permission::FileRead,
+        Permission::FileWrite,
+    ] {
+        assert!(
+            !supports(&common, &["read", "write", "fstat", "poll"], perm.clone()),
+            "{perm}"
+        );
+    }
+    assert!(supports(&["posix_spawn"], &[], Permission::ProcessExec));
+    assert!(supports(&["getaddrinfo"], &[], Permission::NetworkOutbound));
+    assert!(supports(&["fopen"], &[], Permission::FileWrite));
+    assert!(supports(&[], &["openat"], Permission::FileWrite));
 }

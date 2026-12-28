@@ -2,13 +2,7 @@ use crate::inspector::elf_parser::SymbolProfile;
 use crate::inspector::slicer::ResolvedSyscall;
 use crate::inspector::strings::StringFindings;
 use crate::inspector::target::{AnalysisState, AnalysisStatus, ReasonCode};
-
-/// High-risk syscall names that indicate process execution capability.
-pub(super) const PROCESS_SYSCALLS: &[&str] =
-    &["execve", "execveat", "fork", "vfork", "clone", "clone3"];
-
-/// Syscall names that indicate network capability.
-const NETWORK_SYSCALLS: &[&str] = &["socket", "connect", "bind", "listen", "accept", "accept4"];
+use crate::linux_syscalls;
 
 /// Returns `true` if the symbol profile contains Go or Rust syscall wrapper imports.
 fn has_syscall_wrapper(symbols: &SymbolProfile) -> bool {
@@ -43,7 +37,7 @@ pub(super) fn compute_risk_score(
     if syscalls.iter().any(|s| {
         s.syscall_name
             .as_deref()
-            .is_some_and(|n| PROCESS_SYSCALLS.contains(&n))
+            .is_some_and(|n| linux_syscalls::PROCESS.contains(&n))
     }) {
         score += 30;
     }
@@ -52,7 +46,7 @@ pub(super) fn compute_risk_score(
     if syscalls.iter().any(|s| {
         s.syscall_name
             .as_deref()
-            .is_some_and(|n| NETWORK_SYSCALLS.contains(&n))
+            .is_some_and(|n| linux_syscalls::NETWORK.contains(&n))
     }) {
         score += 20;
     }
@@ -136,7 +130,7 @@ pub(super) fn build_risk_summary(
     let process_names: Vec<&str> = syscalls
         .iter()
         .filter_map(|s| s.syscall_name.as_deref())
-        .filter(|n| PROCESS_SYSCALLS.contains(n))
+        .filter(|n| linux_syscalls::PROCESS.contains(n))
         .collect();
     if !process_names.is_empty() {
         summary.push(format!(
@@ -149,7 +143,7 @@ pub(super) fn build_risk_summary(
     let net_names: Vec<&str> = syscalls
         .iter()
         .filter_map(|s| s.syscall_name.as_deref())
-        .filter(|n| NETWORK_SYSCALLS.contains(n))
+        .filter(|n| linux_syscalls::NETWORK.contains(n))
         .collect();
     if !net_names.is_empty() {
         summary.push(format!(

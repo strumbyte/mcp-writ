@@ -87,7 +87,7 @@ P5〜P6の「Capstoneで〜」手順は yaxpeax-arm の `src/inspector/decoder/`
 | パスを検査しても、通常は元のRPCを転送する | [パス解決](../../src/pathutil.rs)、[要求検査](../../src/auditor/checker.rs)、[転送](../../src/auditor/proxy_c2s.rs) | 検査と実アクセスの同一性を原子的に保証したとは扱わない |
 | 命令解析とスライス処理がiced-x86に依存する | [disasm](../../src/inspector/disasm.rs)、[slicer](../../src/inspector/slicer.rs) | 単純な依存置換では足りず、命令の副作用と停止条件の移植が必要 |
 | 非x86-64 ELFのsyscall解析が空の配列になる | [profile](../../src/inspector/profile/mod.rs) | ARM追加前に「未対応」と「0件」の表現を分離する |
-| 現在のsyscall番号表はLinux x86-64用 | [syscall_table](../../src/inspector/syscall_table.rs) | 命令セットとOS/ABIを分けて番号表を選ぶ |
+| 現在のsyscall番号表はLinux x86-64用 | [linux_syscalls](../../src/linux_syscalls.rs)（当時は `inspector/syscall_table.rs`） | 命令セットとOS/ABIを分けて番号表を選ぶ |
 | ELFを前提にシンボル・セクション・文字列を解析する | [elf_parser](../../src/inspector/elf_parser.rs)、[text_section](../../src/inspector/text_section.rs)、[strings](../../src/inspector/strings.rs) | Mach-Oの入力処理を追加する。既存のgoblinを継続利用する |
 | 人間向け・JSON・KDL出力と生成ポリシーが解析結果を利用する | [出力](../../src/inspector/profile/format.rs)、[生成](../../src/legislator/policy_generator.rs) | 未解析の情報を下流で消さない。出力互換性も検証する |
 

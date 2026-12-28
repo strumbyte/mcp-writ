@@ -1,7 +1,6 @@
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
-use crate::error::InspectorError;
 use crate::inspector::text_section;
 use regex_lite::Regex;
 
@@ -14,17 +13,6 @@ pub struct StringFindings {
     /// A resource bound cut the extraction or the findings off — the
     /// collections are a subset, never the complete picture.
     pub truncated: bool,
-}
-
-/// Extract URL, path, and environment variable strings from ELF binary bytes.
-///
-/// Reads `.rodata` and `.data` sections via goblin, extracts NULL-terminated
-/// and UTF-8 strings (minimum 4 bytes), then classifies them using regex patterns.
-pub fn extract_strings(elf_bytes: &[u8]) -> Result<StringFindings, InspectorError> {
-    #[cfg(feature = "measure")]
-    crate::measure::incr(&crate::measure::INSPECT_ELF_PARSE_CALLS, 1);
-    let elf = crate::inspector::preflight::parse_elf(elf_bytes)?;
-    Ok(extract_strings_from_elf(elf_bytes, &elf))
 }
 
 /// Extract string findings from an already parsed ELF. The integrated
@@ -175,7 +163,8 @@ const MIN_STRING_LEN: usize = 4;
 /// `MAX_STRING_BYTES` on one run — so callers combine it with their
 /// aggregate-limit state and never report a subset as a complete
 /// analysis.
-pub fn extract_strings_from_bytes(data: &[u8]) -> (Vec<String>, bool) {
+#[cfg(test)]
+fn extract_strings_from_bytes(data: &[u8]) -> (Vec<String>, bool) {
     let mut results = Vec::new();
     let truncated = scan_strings_from_bytes(data, |s| results.push(s.to_string()));
     (results, truncated)
@@ -416,7 +405,8 @@ impl StringClassifier {
 /// an aggregate bound; each findings vector is itself bounded at
 /// `MAX_FINDINGS_PER_KIND` — either bound marks the result
 /// `truncated` so consumers cannot read a subset as complete analysis.
-pub fn classify_strings(raw: &[String], input_truncated: bool) -> StringFindings {
+#[cfg(test)]
+fn classify_strings(raw: &[String], input_truncated: bool) -> StringFindings {
     let mut classifier = StringClassifier::new(input_truncated);
     for s in raw {
         classifier.push(s);

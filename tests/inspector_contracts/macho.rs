@@ -20,7 +20,7 @@ use mcp_writ::inspector::target::{
     AnalysisStatus, BinaryFormat, Endianness, Isa, MachOPlatform, ReasonCode, SyscallAbi,
 };
 use mcp_writ::legislator::cross_validator::CrossValidationResult;
-use mcp_writ::legislator::policy_generator::generate_policy;
+use mcp_writ::legislator::policy_generator::generate_policy_with_version;
 
 // ---- Mach-O constants ----
 
@@ -1213,12 +1213,13 @@ fn darwin_findings_never_enter_linux_seccomp_allowlist() {
         Some(PLATFORM_MACOS),
     );
     let profile = profile::analyze(&m).unwrap();
-    let policy = generate_policy(
+    let policy = generate_policy_with_version(
         &empty_validation(),
         &profile,
         None,
         &[],
         &mcp_writ::legislator::source_bind::WorkloadHashes::default(),
+        2,
     );
 
     // No `allow` lines may be emitted for a Darwin target: its names come

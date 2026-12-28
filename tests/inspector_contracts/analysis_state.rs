@@ -13,7 +13,7 @@ use mcp_writ::inspector::profile;
 use mcp_writ::inspector::slicer::Resolution;
 use mcp_writ::inspector::target::{AnalysisStatus, BinaryFormat, Isa, ReasonCode, SyscallAbi};
 use mcp_writ::legislator::cross_validator::CrossValidationResult;
-use mcp_writ::legislator::policy_generator::generate_policy;
+use mcp_writ::legislator::policy_generator::generate_policy_with_version;
 
 const EM_X86_64: u16 = 62;
 const EM_AARCH64: u16 = 183;
@@ -250,12 +250,13 @@ fn undecoded_code_is_partial_in_summary_and_draft() {
             .iter()
             .any(|l| l.contains("Syscall analysis partial"))
     );
-    let kdl_str = generate_policy(
+    let kdl_str = generate_policy_with_version(
         &empty_validation(),
         &profile,
         None,
         &[],
         &mcp_writ::legislator::source_bind::WorkloadHashes::default(),
+        2,
     );
     assert!(
         kdl_str.contains("REVIEW: syscall-analysis: syscall analysis status=partial"),
@@ -389,12 +390,13 @@ fn policy_draft_for_aarch64_uses_linux_table() {
     let elf = elf64_with_text(EM_AARCH64, 0, Some((text, 0x400000)), None);
     let profile = profile::analyze(&elf).unwrap();
 
-    let kdl_str = generate_policy(
+    let kdl_str = generate_policy_with_version(
         &empty_validation(),
         &profile,
         None,
         &[],
         &mcp_writ::legislator::source_bind::WorkloadHashes::default(),
+        2,
     );
     assert!(!kdl_str.contains("status=unsupported"), "{kdl_str}");
     assert!(kdl_str.contains("isa=aarch64"), "{kdl_str}");
@@ -432,12 +434,13 @@ fn aarch64_non_linux_abi_stays_unsupported() {
     );
     assert!(profile.syscalls.is_empty());
 
-    let kdl_str = generate_policy(
+    let kdl_str = generate_policy_with_version(
         &empty_validation(),
         &profile,
         None,
         &[],
         &mcp_writ::legislator::source_bind::WorkloadHashes::default(),
+        2,
     );
     assert!(
         kdl_str.contains("REVIEW: syscall-analysis: syscall analysis status=unsupported"),
@@ -454,12 +457,13 @@ fn policy_draft_for_analyzed_binary_has_no_gap_warning() {
     let bytes = std::fs::read(path).unwrap();
     let profile = profile::analyze(&bytes).unwrap();
 
-    let kdl_str = generate_policy(
+    let kdl_str = generate_policy_with_version(
         &empty_validation(),
         &profile,
         None,
         &[],
         &mcp_writ::legislator::source_bind::WorkloadHashes::default(),
+        2,
     );
     assert!(!kdl_str.contains("status=unsupported"), "{kdl_str}");
     assert!(!kdl_str.contains("status=partial"), "{kdl_str}");

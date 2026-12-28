@@ -1,6 +1,8 @@
+use crate::inspector::elf_parser::starts_process;
 use crate::inspector::profile::CapabilityProfile;
 use crate::legislator::heuristics::{IntentProfile, Permission};
 use crate::legislator::sinks::ToolCapability;
+use crate::linux_syscalls;
 
 /// Result of cross-validating Capability (binary analysis) against Intent (tool definitions).
 #[derive(Debug, Clone)]
@@ -43,106 +45,23 @@ pub enum VerdictCase {
     IntentOnly,
 }
 
-/// Syscall names that indicate file-read capability.
-const FS_READ_SYSCALLS: &[&str] = &[
-    "read",
-    "openat",
-    "open",
-    "stat",
-    "fstat",
-    "lstat",
-    "access",
-    "readlink",
-    "readlinkat",
-    "getdents",
-    "getdents64",
-    "faccessat",
-    "faccessat2",
-    "newfstatat",
-    "statx",
-    "lseek",
-    "pread64",
-];
-
-/// Syscall names that indicate file-write capability.
-const FS_WRITE_SYSCALLS: &[&str] = &[
-    "write",
-    "unlink",
-    "unlinkat",
-    "rename",
-    "renameat",
-    "renameat2",
-    "mkdir",
-    "mkdirat",
-    "rmdir",
-    "creat",
-    "link",
-    "linkat",
-    "symlink",
-    "symlinkat",
-    "chmod",
-    "fchmod",
-    "fchmodat",
-    "chown",
-    "fchown",
-    "fchownat",
-    "lchown",
-    "truncate",
-    "ftruncate",
-    "pwrite64",
-    "writev",
-];
-
-/// Syscall names that indicate network capability.
-const NETWORK_SYSCALLS: &[&str] = &[
-    "socket",
-    "connect",
-    "bind",
-    "listen",
-    "accept",
-    "accept4",
-    "sendto",
-    "recvfrom",
-    "sendmsg",
-    "recvmsg",
-    "shutdown",
-    "setsockopt",
-    "getsockopt",
-    "socketpair",
-    "getsockname",
-    "getpeername",
-];
-
-/// Syscall names that indicate process execution capability.
-const PROCESS_SYSCALLS: &[&str] = &["execve", "execveat", "fork", "vfork", "clone", "clone3"];
-
-/// DB connection string patterns to look for in URLs.
-const DB_URL_PATTERNS: &[&str] = &[
-    "postgres://",
-    "postgresql://",
-    "mysql://",
-    "mongodb://",
-    "redis://",
-    "sqlite://",
-    "mssql://",
-];
-
 /// Check if the capability profile has evidence for the given permission.
 fn capability_supports(cap: &CapabilityProfile, perm: &Permission) -> bool {
     match perm {
         Permission::FileRead => {
-            cap.symbols.risk_flags.file_system || has_any_syscall(cap, FS_READ_SYSCALLS)
+            cap.symbols.risk_flags.file_system || has_any_syscall(cap, linux_syscalls::FILE_READ)
         }
         Permission::FileWrite => {
-            cap.symbols.risk_flags.file_system || has_any_syscall(cap, FS_WRITE_SYSCALLS)
+            cap.symbols.risk_flags.file_system || has_any_syscall(cap, linux_syscalls::FILE_WRITE)
         }
         Permission::NetworkOutbound => {
-            cap.symbols.risk_flags.network || has_any_syscall(cap, NETWORK_SYSCALLS)
+            cap.symbols.risk_flags.network || has_any_syscall(cap, linux_syscalls::NETWORK)
         }
         Permission::ProcessExec => {
-            cap.symbols.risk_flags.process || has_any_syscall(cap, PROCESS_SYSCALLS)
+            cap.symbols.imports.iter().any(|i| starts_process(&i.name))
+                || has_any_syscall(cap, linux_syscalls::PROCESS)
         }
-        Permission::DatabaseAccess => has_db_url_in_strings(cap) || cap.symbols.risk_flags.network,
+        Permission::DatabaseAccess => cap.symbols.risk_flags.network,
         Permission::Unknown => false, // always Case C
     }
 }
@@ -153,14 +72,6 @@ fn has_any_syscall(cap: &CapabilityProfile, names: &[&str]) -> bool {
         sc.syscall_name
             .as_deref()
             .is_some_and(|n| names.contains(&n))
-    })
-}
-
-/// Check if any URL in the string findings matches a DB connection pattern.
-fn has_db_url_in_strings(cap: &CapabilityProfile) -> bool {
-    cap.strings.urls.iter().any(|url| {
-        let lower = url.to_lowercase();
-        DB_URL_PATTERNS.iter().any(|pat| lower.starts_with(pat))
     })
 }
 
@@ -179,12 +90,14 @@ fn detect_excess_capabilities(
         .collect();
 
     // Check for excess process execution
-    if has_any_syscall(cap, PROCESS_SYSCALLS) && !all_required.contains(&&Permission::ProcessExec) {
+    if has_any_syscall(cap, linux_syscalls::PROCESS)
+        && !all_required.contains(&&Permission::ProcessExec)
+    {
         let found: Vec<&str> = cap
             .syscalls
             .iter()
             .filter_map(|sc| sc.syscall_name.as_deref())
-            .filter(|n| PROCESS_SYSCALLS.contains(n))
+            .filter(|n| linux_syscalls::PROCESS.contains(n))
             .collect();
         excess.push((
             Permission::ProcessExec,
@@ -196,7 +109,7 @@ fn detect_excess_capabilities(
     }
 
     // Check for excess network
-    if (has_any_syscall(cap, NETWORK_SYSCALLS) || cap.symbols.risk_flags.network)
+    if (has_any_syscall(cap, linux_syscalls::NETWORK) || cap.symbols.risk_flags.network)
         && !all_required.contains(&&Permission::NetworkOutbound)
         && !all_required.contains(&&Permission::DatabaseAccess)
     {
@@ -208,7 +121,7 @@ fn detect_excess_capabilities(
             .syscalls
             .iter()
             .filter_map(|sc| sc.syscall_name.as_deref())
-            .filter(|n| NETWORK_SYSCALLS.contains(n))
+            .filter(|n| linux_syscalls::NETWORK.contains(n))
             .collect();
         if !net_sc.is_empty() {
             reasons.push(format!("syscalls ({})", net_sc.join(", ")));
@@ -223,7 +136,7 @@ fn detect_excess_capabilities(
     }
 
     // Check for excess file-write
-    if (has_any_syscall(cap, FS_WRITE_SYSCALLS) || cap.symbols.risk_flags.file_system)
+    if (has_any_syscall(cap, linux_syscalls::FILE_WRITE) || cap.symbols.risk_flags.file_system)
         && !all_required.contains(&&Permission::FileWrite)
         && !all_required.contains(&&Permission::FileRead)
     {

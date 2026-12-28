@@ -1,8 +1,6 @@
 use std::rc::Rc;
 
-use crate::legislator::source_bind::{
-    FunctionFlavor, MAX_FUNCTION_BODY_BYTES, MAX_SOURCE_FUNCTIONS, SourceFunction,
-};
+use crate::legislator::source_bind::{FunctionFlavor, MAX_SOURCE_FUNCTIONS, SourceFunction};
 
 use super::super::lex::work::{charge, exhausted, walk};
 use super::super::lex::{
@@ -13,8 +11,10 @@ use super::super::lex::{
 };
 use super::RetainedBodyBudget;
 
-pub fn extract_functions(source: &str) -> Vec<SourceFunction> {
-    let mut budget = RetainedBodyBudget::new(MAX_FUNCTION_BODY_BYTES);
+#[cfg(test)]
+pub(crate) fn extract_functions(source: &str) -> Vec<SourceFunction> {
+    let mut budget =
+        RetainedBodyBudget::new(crate::legislator::source_bind::MAX_FUNCTION_BODY_BYTES);
     extract_functions_with_budget(source, &mut budget).functions
 }
 

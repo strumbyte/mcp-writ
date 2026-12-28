@@ -8,7 +8,8 @@ use super::lex::{
 
 mod usage;
 
-pub use usage::body_has_child_process_exec;
+#[cfg(test)]
+pub(crate) use usage::body_has_child_process_exec;
 pub(crate) use usage::js_scan_cp_usage_with_function;
 #[cfg(test)]
 pub(crate) use usage::{CpScan, js_scan_cp_usage};
@@ -108,18 +109,13 @@ fn skip_js_atom(scan: &mut JsScan, source: &str, slash_ctx: &mut SlashScanContex
     false
 }
 
-/// Standalone budget for the whole-file binding scan when no shared
-/// budget is passed (tests, the convenience wrapper). The production
-/// pipeline scans under the shared per-file budget in `sinks`.
-const BINDINGS_SCAN_WORK_BYTES: u64 = 64 * 1024 * 1024;
-
-/// Collect `require` / `import` aliases for `child_process` from a whole file.
-pub fn child_process_bindings(source: &str) -> ChildProcessBindings {
-    let mut work_left = BINDINGS_SCAN_WORK_BYTES;
-    child_process_bindings_with_work(source, &mut work_left)
+#[cfg(test)]
+pub(crate) fn child_process_bindings(source: &str) -> ChildProcessBindings {
+    child_process_bindings_with_work(source, &mut (64 * 1024 * 1024))
 }
 
-/// [`child_process_bindings`] against a caller-owned scan-work budget.
+/// Collect `require` / `import` aliases for `child_process` from a whole file,
+/// against a caller-owned scan-work budget.
 /// The byte-wise pass charges its length and every forward scan it
 /// triggers charges the span walked: nested declarators (`const a =
 /// () => { const b = …`) re-scan their enclosing RHS once per nesting

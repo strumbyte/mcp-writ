@@ -6,6 +6,7 @@ use crate::inspector::slicer::ResolvedSyscall;
 use crate::legislator::cross_validator::{CrossValidationResult, PermissionVerdict, VerdictCase};
 use crate::legislator::heuristics::Permission;
 use crate::legislator::source_bind::{InterpreterKind, WorkloadHashes};
+use crate::linux_syscalls;
 use crate::policy::opaque::OpaqueField;
 use crate::policy::review::MarkerKind;
 use crate::termutil::{escape_kdl_comment, escape_kdl_string};
@@ -27,33 +28,6 @@ const BASE_SYSCALLS: &[&str] = &[
     "exit_group",
 ];
 
-/// Syscall names that indicate outbound-network capability — shared by
-/// `is_syscall_blocked` and the blocked-permission REVIEW filter so a
-/// name can neither leak into `allow` lines nor go unlisted when
-/// `NetworkOutbound` is denied. Query-only names (`getsockname`,
-/// `getpeername`) are excluded: they read addresses of an already
-/// connected socket and create no connectivity, so a denied
-/// `NetworkOutbound` verdict must not strip them from the draft —
-/// detection calls on non-socket fds also rely on getting `ENOTSOCK`.
-const NETWORK_SYSCALLS: &[&str] = &[
-    "socket",
-    "connect",
-    "bind",
-    "listen",
-    "accept",
-    "accept4",
-    "sendto",
-    "recvfrom",
-    "sendmsg",
-    "recvmsg",
-    "sendmmsg",
-    "recvmmsg",
-    "shutdown",
-    "setsockopt",
-    "getsockopt",
-    "socketpair",
-];
-
 /// Generate a KDL policy draft from cross-validation results and capability profile.
 ///
 /// If `project_hint` is provided, advisory comments are appended based on
@@ -66,23 +40,10 @@ const NETWORK_SYSCALLS: &[&str] = &[
 /// `server` block (`binary-hash` / `entrypoint-hash`, or the reason a target
 /// cannot be bound). Pass `&WorkloadHashes::default()` to emit none.
 ///
-/// The draft declares `policy version=2` — the historical default.
-/// [`generate_policy_with_version`] selects the declared version.
-pub fn generate_policy(
-    result: &CrossValidationResult,
-    capability: &CapabilityProfile,
-    project_hint: Option<&crate::legislator::project_hints::ProjectHint>,
-    tools: &[ToolDefinition],
-    workload: &WorkloadHashes,
-) -> String {
-    generate_policy_with_version(result, capability, project_hint, tools, workload, 2)
-}
-
-/// [`generate_policy`] with an explicit `policy version=` — `--policy-version 3`
-/// emits a draft the v3 grammar accepts directly, so `check` reports
-/// `migration: null` instead of simulating a v2 draft under v3 rules (the
-/// B-02 migration-preview failure). Callers pass only validated versions
-/// (`2` or `3`); the CLI accepts nothing else.
+/// `policy_version` is the version the draft declares, `2` or `3`; the CLI
+/// accepts nothing else. A draft that declares 3 follows the v3 grammar
+/// directly, so `check` reports `migration: null` instead of simulating a v2
+/// draft under v3 rules.
 pub fn generate_policy_with_version(
     result: &CrossValidationResult,
     capability: &CapabilityProfile,
@@ -173,6 +134,9 @@ pub fn generate_policy_with_version(
     // syscalls
     let interpreter_baseline = workload.interpreter.and_then(interpreter_syscall_baseline);
     build_syscalls_section(&mut out, result, capability, interpreter_baseline.as_ref());
+    if !tools.is_empty() {
+        push_unused_capabilities(&mut out, result, capability);
+    }
 
     // network (advisory only — destinations are never inferred)
     build_network_section(&mut out, result, capability);
@@ -1405,7 +1369,9 @@ fn build_syscalls_section(
         for sc in &capability.syscalls {
             if let Some(ref name) = sc.syscall_name {
                 let name_str = name.as_str();
-                if is_syscall_blocked(name_str, &blocked_perms) {
+                if is_syscall_blocked(name_str, &blocked_perms)
+                    || linux_syscalls::DANGEROUS.contains(&name_str)
+                {
                     continue;
                 }
                 if !allowed_set.contains(&name_str) {
@@ -1439,6 +1405,7 @@ fn build_syscalls_section(
         }
 
         push_unnamed_syscalls(out, &capability.syscalls);
+        push_dangerous_syscalls(out, &capability.syscalls, &allowed_set);
         push_launch_syscall(out, &allowed_set);
 
         // REVIEW comments for blocked syscalls — skip verdicts whose
@@ -1452,8 +1419,7 @@ fn build_syscalls_section(
                 Permission::ProcessExec => {
                     for sc in &capability.syscalls {
                         if let Some(ref name) = sc.syscall_name
-                            && ["execve", "execveat", "fork", "vfork", "clone", "clone3"]
-                                .contains(&name.as_str())
+                            && linux_syscalls::PROCESS.contains(&name.as_str())
                         {
                             out.push_str(&format!(
                                 "        {} {} detected in binary but blocked (excess capability){}\n",
@@ -1471,7 +1437,7 @@ fn build_syscalls_section(
                 Permission::NetworkOutbound => {
                     for sc in &capability.syscalls {
                         if let Some(ref name) = sc.syscall_name
-                            && NETWORK_SYSCALLS.contains(&name.as_str())
+                            && linux_syscalls::NETWORK.contains(&name.as_str())
                         {
                             out.push_str(&format!(
                                 "        {} {} detected in binary but blocked (excess capability)\n",
@@ -1592,12 +1558,7 @@ fn build_network_section(
         .syscalls
         .iter()
         .filter_map(|sc| sc.syscall_name.as_deref())
-        .filter(|n| {
-            [
-                "sendto", "sendmsg", "sendmmsg", "recvfrom", "recvmsg", "recvmmsg",
-            ]
-            .contains(n)
-        })
+        .filter(|n| linux_syscalls::DATAGRAM.contains(n))
         .map(escape_kdl_comment)
         .filter(|n| seen_datagram.insert(n.clone()))
         .collect();
@@ -1684,6 +1645,55 @@ fn push_unnamed_syscalls(out: &mut String, sites: &[ResolvedSyscall]) {
     }
 }
 
+/// Capabilities of the program that no tool accounts for and that no syscall
+/// line shows. Nothing in the draft depends on them. Only meaningful when the
+/// tool definitions are known.
+fn push_unused_capabilities(
+    out: &mut String,
+    result: &CrossValidationResult,
+    capability: &CapabilityProfile,
+) {
+    let detected = |class: &[&str]| {
+        capability
+            .syscalls
+            .iter()
+            .filter_map(|sc| sc.syscall_name.as_deref())
+            .any(|n| class.contains(&n))
+    };
+    for verdict in result.blocked.iter().filter(|v| v.tool_name.is_none()) {
+        let shown = match verdict.permission {
+            Permission::ProcessExec => detected(linux_syscalls::PROCESS),
+            Permission::NetworkOutbound => detected(linux_syscalls::NETWORK),
+            _ => false,
+        };
+        if !shown {
+            out.push_str(&format!(
+                "    // NOTE: {}\n",
+                escape_kdl_comment(&verdict.reason)
+            ));
+        }
+    }
+}
+
+/// Detected syscalls that reach past the sandbox. The program may only link
+/// them, so the draft leaves the grant to the reviewer. An interpreter
+/// baseline that lists one has made that decision already.
+fn push_dangerous_syscalls(out: &mut String, sites: &[ResolvedSyscall], allowed: &[&str]) {
+    let names: std::collections::BTreeSet<&str> = sites
+        .iter()
+        .filter_map(|sc| sc.syscall_name.as_deref())
+        .filter(|n| linux_syscalls::DANGEROUS.contains(n) && !allowed.contains(n))
+        .collect();
+    if !names.is_empty() {
+        let names: Vec<&str> = names.into_iter().collect();
+        out.push_str(&format!(
+            "        {} detected in binary but not allowed: {}\n",
+            MarkerKind::SyscallDangerous.comment_head(),
+            names.join(", "),
+        ));
+    }
+}
+
 /// `plan` and `run` refuse a syscall list without `execve`, which starts the
 /// server itself. The draft does not add it: seccomp would allow it to the
 /// server too.
@@ -1698,12 +1708,13 @@ fn push_launch_syscall(out: &mut String, allowed: &[&str]) {
 
 /// Check if a syscall name corresponds to any blocked permission category.
 fn is_syscall_blocked(name: &str, blocked_perms: &[&Permission]) -> bool {
-    if blocked_perms.contains(&&Permission::ProcessExec)
-        && ["execve", "execveat", "fork", "vfork", "clone", "clone3"].contains(&name)
+    if blocked_perms.contains(&&Permission::ProcessExec) && linux_syscalls::PROCESS.contains(&name)
     {
         return true;
     }
-    if blocked_perms.contains(&&Permission::NetworkOutbound) && NETWORK_SYSCALLS.contains(&name) {
+    if blocked_perms.contains(&&Permission::NetworkOutbound)
+        && linux_syscalls::NETWORK.contains(&name)
+    {
         return true;
     }
     false

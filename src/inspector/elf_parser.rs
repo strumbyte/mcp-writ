@@ -1,5 +1,3 @@
-use crate::error::InspectorError;
-
 /// A single imported symbol with its risk classification.
 #[derive(Debug, Clone)]
 pub struct ImportSymbol {
@@ -52,7 +50,39 @@ impl SymbolProfile {
     }
 }
 
+/// Functions that start a program, or the process that will run it.
+const EXEC_SYMBOLS: &[&str] = &[
+    "execve",
+    "execv",
+    "execvp",
+    "execvpe",
+    "execl",
+    "execle",
+    "execlp",
+    "execveat",
+    "fexecve",
+    "fork",
+    "vfork",
+    "clone",
+    "clone3",
+    "system",
+    "popen",
+    "posix_spawn",
+    "posix_spawnp",
+];
+
+/// True when importing `name` is evidence that the program can start others.
+/// Narrower than [`RiskCategory::Process`], which also holds functions that
+/// only change this process or signal another one.
+pub(crate) fn starts_process(name: &str) -> bool {
+    EXEC_SYMBOLS.contains(&name)
+}
+
 /// Classify a symbol name into a risk category.
+///
+/// A category is read as evidence of a capability, so a function that nearly
+/// every program imports, or that works on any open descriptor (`poll`,
+/// `read`, `mmap`), stays `Safe`.
 ///
 /// Also used by the Mach-O parser: symbol names classify identically on
 /// both platforms once the Mach-O `_` prefix is stripped.
@@ -68,42 +98,47 @@ pub(crate) fn classify_symbol(name: &str) -> RiskCategory {
         "send",
         "sendto",
         "sendmsg",
+        "sendmmsg",
         "recv",
         "recvfrom",
         "recvmsg",
+        "recvmmsg",
         "getaddrinfo",
         "gethostbyname",
         "gethostbyname2",
         "setsockopt",
         "getsockopt",
         "shutdown",
-        "inet_pton",
-        "inet_ntop",
-        "inet_addr",
-        "select",
-        "poll",
-        "epoll_create",
-        "epoll_ctl",
-        "epoll_wait",
     ];
 
     // File system-related symbols
     const FS_SYMBOLS: &[&str] = &[
         "open",
+        "open64",
         "openat",
+        "openat64",
         "creat",
-        "close",
-        "read",
-        "write",
+        "creat64",
+        // What a fortified build calls in place of `open` and `openat`.
+        "__open_2",
+        "__open64_2",
+        "__openat_2",
+        "__openat64_2",
+        "fopen",
+        "fopen64",
+        "freopen",
+        "freopen64",
         "pread",
+        "pread64",
         "pwrite",
-        "readv",
-        "writev",
-        "lseek",
+        "pwrite64",
         "ftruncate",
+        "ftruncate64",
         "truncate",
+        "truncate64",
         "unlink",
         "unlinkat",
+        "remove",
         "rename",
         "renameat",
         "renameat2",
@@ -111,9 +146,17 @@ pub(crate) fn classify_symbol(name: &str) -> RiskCategory {
         "mkdirat",
         "rmdir",
         "stat",
-        "fstat",
+        "stat64",
         "lstat",
+        "lstat64",
         "fstatat",
+        "fstatat64",
+        "statx",
+        // `stat` and `lstat` before glibc 2.33.
+        "__xstat",
+        "__xstat64",
+        "__lxstat",
+        "__lxstat64",
         "chmod",
         "fchmod",
         "chown",
@@ -124,32 +167,14 @@ pub(crate) fn classify_symbol(name: &str) -> RiskCategory {
         "linkat",
         "opendir",
         "readdir",
-        "closedir",
+        "readdir64",
         "access",
         "faccessat",
-        "mmap",
-        "munmap",
     ];
 
-    // Process-related symbols (high risk)
+    // Process-related symbols (high risk), next to `EXEC_SYMBOLS`
     const PROCESS_SYMBOLS: &[&str] = &[
-        "execve",
-        "execvp",
-        "execl",
-        "execlp",
-        "execvpe",
-        "fork",
-        "vfork",
-        "clone",
-        "clone3",
-        "system",
-        "popen",
-        "pclose",
-        "posix_spawn",
-        "posix_spawnp",
         "kill",
-        "raise",
-        "abort",
         "ptrace",
         "prctl",
         "setuid",
@@ -181,7 +206,7 @@ pub(crate) fn classify_symbol(name: &str) -> RiskCategory {
         return RiskCategory::FileSystem;
     }
 
-    if PROCESS_SYMBOLS.contains(&name) {
+    if starts_process(name) || PROCESS_SYMBOLS.contains(&name) {
         return RiskCategory::Process;
     }
 
@@ -212,20 +237,6 @@ pub(crate) fn build_risk_flags(imports: &[ImportSymbol]) -> RiskFlags {
         }
     }
     flags
-}
-
-/// Parse an ELF binary from raw bytes and produce a SymbolProfile.
-///
-/// This handles:
-/// - Dynamic library extraction (.dynamic section)
-/// - Import symbol extraction (.dynsym section)
-/// - Risk classification of each symbol
-/// - Stripped binary detection (graceful degradation)
-pub fn parse_elf(data: &[u8]) -> Result<SymbolProfile, InspectorError> {
-    #[cfg(feature = "measure")]
-    crate::measure::incr(&crate::measure::INSPECT_ELF_PARSE_CALLS, 1);
-    let elf = crate::inspector::preflight::parse_elf(data)?;
-    Ok(symbol_profile_from_elf(&elf).0)
 }
 
 /// Build the symbol profile from an already parsed ELF. Keeping the
@@ -297,36 +308,6 @@ pub(crate) fn symbol_profile_from_elf(elf: &goblin::elf::Elf<'_>) -> (SymbolProf
     (profile, truncated)
 }
 
-/// Parse a binary file, detecting format. Currently supports ELF only.
-/// For non-ELF files, returns an UnsupportedFormat error.
-pub fn parse_binary(data: &[u8]) -> Result<SymbolProfile, InspectorError> {
-    // Check ELF magic: 0x7f 'E' 'L' 'F'
-    if data.len() >= 4 && data[0..4] == [0x7f, b'E', b'L', b'F'] {
-        return parse_elf(data);
-    }
-
-    // Check for other formats to give informative errors
-    if data.len() >= 4 && data[0..4] == [0xCF, 0xFA, 0xED, 0xFE] {
-        return Err(InspectorError::UnsupportedFormat(
-            "Mach-O 64-bit binary detected; only ELF is supported".to_string(),
-        ));
-    }
-    if data.len() >= 4 && data[0..4] == [0xFE, 0xED, 0xFA, 0xCF] {
-        return Err(InspectorError::UnsupportedFormat(
-            "Mach-O 64-bit (big-endian) binary detected; only ELF is supported".to_string(),
-        ));
-    }
-    if data.len() >= 2 && data[0..2] == *b"MZ" {
-        return Err(InspectorError::UnsupportedFormat(
-            "PE/COFF binary detected; only ELF is supported".to_string(),
-        ));
-    }
-
-    Err(InspectorError::UnsupportedFormat(
-        "unrecognized binary format".to_string(),
-    ))
-}
-
 /// Library-hint table resolved once per file: the four pattern classes
 /// each pick their first matching DT_NEEDED entry up front, so every
 /// symbol lookup is O(1) instead of rescanning the whole list.
@@ -386,6 +367,12 @@ impl<'a> LibHints<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::InspectorError;
+
+    fn parse_elf(data: &[u8]) -> Result<SymbolProfile, InspectorError> {
+        let elf = crate::inspector::preflight::parse_elf(data)?;
+        Ok(symbol_profile_from_elf(&elf).0)
+    }
 
     // Helper: build a minimal valid ELF64 binary in memory.
     // This creates the smallest possible valid ELF with no sections/symbols.
@@ -449,50 +436,6 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_binary_detects_elf() {
-        let data = minimal_elf64();
-        let profile = parse_binary(&data).expect("should detect ELF");
-        assert!(profile.libraries.is_empty());
-    }
-
-    #[test]
-    fn test_parse_binary_rejects_pe() {
-        let data = b"MZ\x90\x00rest_of_pe_header";
-        let err = parse_binary(data).unwrap_err();
-        match err {
-            InspectorError::UnsupportedFormat(msg) => {
-                assert!(msg.contains("PE/COFF"));
-            }
-            _ => panic!("expected UnsupportedFormat, got {err:?}"),
-        }
-    }
-
-    #[test]
-    fn test_parse_binary_rejects_macho() {
-        // Mach-O 64-bit little-endian magic
-        let data = [0xCF, 0xFA, 0xED, 0xFE, 0x00, 0x00, 0x00, 0x00];
-        let err = parse_binary(&data).unwrap_err();
-        match err {
-            InspectorError::UnsupportedFormat(msg) => {
-                assert!(msg.contains("Mach-O"));
-            }
-            _ => panic!("expected UnsupportedFormat, got {err:?}"),
-        }
-    }
-
-    #[test]
-    fn test_parse_binary_rejects_unknown() {
-        let data = b"NOTABINARY";
-        let err = parse_binary(data).unwrap_err();
-        match err {
-            InspectorError::UnsupportedFormat(msg) => {
-                assert!(msg.contains("unrecognized"));
-            }
-            _ => panic!("expected UnsupportedFormat, got {err:?}"),
-        }
-    }
-
-    #[test]
     fn test_classify_network_symbols() {
         assert_eq!(classify_symbol("socket"), RiskCategory::Network);
         assert_eq!(classify_symbol("connect"), RiskCategory::Network);
@@ -506,8 +449,7 @@ mod tests {
     #[test]
     fn test_classify_filesystem_symbols() {
         assert_eq!(classify_symbol("open"), RiskCategory::FileSystem);
-        assert_eq!(classify_symbol("read"), RiskCategory::FileSystem);
-        assert_eq!(classify_symbol("write"), RiskCategory::FileSystem);
+        assert_eq!(classify_symbol("fopen64"), RiskCategory::FileSystem);
         assert_eq!(classify_symbol("unlink"), RiskCategory::FileSystem);
         assert_eq!(classify_symbol("rename"), RiskCategory::FileSystem);
         assert_eq!(classify_symbol("mkdir"), RiskCategory::FileSystem);
@@ -523,6 +465,36 @@ mod tests {
         assert_eq!(classify_symbol("popen"), RiskCategory::Process);
         assert_eq!(classify_symbol("ptrace"), RiskCategory::Process);
         assert_eq!(classify_symbol("mount"), RiskCategory::Process);
+    }
+
+    /// Nearly every program imports these, so they prove no capability.
+    #[test]
+    fn common_imports_are_not_evidence() {
+        for name in [
+            "abort",
+            "raise",
+            "poll",
+            "select",
+            "epoll_wait",
+            "inet_ntop",
+            "read",
+            "write",
+            "close",
+            "mmap",
+        ] {
+            assert_eq!(classify_symbol(name), RiskCategory::Safe, "{name}");
+        }
+    }
+
+    #[test]
+    fn only_program_starters_count_as_execution() {
+        for name in EXEC_SYMBOLS {
+            assert!(starts_process(name));
+            assert_eq!(classify_symbol(name), RiskCategory::Process, "{name}");
+        }
+        for name in ["kill", "prctl", "setuid", "pclose"] {
+            assert!(!starts_process(name), "{name}");
+        }
     }
 
     #[test]
@@ -618,12 +590,8 @@ mod tests {
         let data = b"not an elf file at all";
         let result = parse_elf(data);
         assert!(result.is_err());
-        match result.unwrap_err() {
-            InspectorError::ParseError(msg) => {
-                assert!(!msg.is_empty());
-            }
-            other => panic!("expected ParseError, got {other:?}"),
-        }
+        let InspectorError::ParseError(msg) = result.unwrap_err();
+        assert!(!msg.is_empty());
     }
 
     #[test]
@@ -632,41 +600,5 @@ mod tests {
         let data = &[0x7f, b'E', b'L', b'F'];
         let result = parse_elf(data);
         assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_parse_binary_empty() {
-        let data: &[u8] = &[];
-        let result = parse_binary(data);
-        assert!(result.is_err());
-        match result.unwrap_err() {
-            InspectorError::UnsupportedFormat(msg) => {
-                assert!(msg.contains("unrecognized"));
-            }
-            other => panic!("expected UnsupportedFormat, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_symbol_profile_fields() {
-        let profile = SymbolProfile {
-            libraries: vec!["libc.so.6".to_string()],
-            imports: vec![ImportSymbol {
-                name: "execve".to_string(),
-                library: Some("libc.so.6".to_string()),
-                category: RiskCategory::Process,
-            }],
-            risk_flags: RiskFlags {
-                process: true,
-                ..Default::default()
-            },
-            is_stripped: false,
-        };
-        assert_eq!(profile.libraries.len(), 1);
-        assert_eq!(profile.imports.len(), 1);
-        assert_eq!(profile.imports[0].name, "execve");
-        assert_eq!(profile.imports[0].category, RiskCategory::Process);
-        assert!(profile.risk_flags.process);
-        assert!(!profile.is_stripped);
     }
 }

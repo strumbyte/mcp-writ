@@ -42,6 +42,7 @@ const LAYERS: &[(&str, u8)] = &[
     ("enforcement", 0),
     ("fsoverlap", 0),
     ("schema_spec", 0),
+    ("linux_syscalls", 0),
     ("elf_magic", 0),
     ("pe_magic", 0),
     ("guest_report", 0),

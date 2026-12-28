@@ -2082,9 +2082,10 @@ async fn test_fetch_tools_list_timeout() {
 
 #[tokio::test]
 async fn test_fetch_tools_list_bad_command() {
-    let result = fetch_tools_list(
+    let result = fetch_tools_list_detailed_with(
         &["__nonexistent_binary_that_should_not_exist__".to_string()],
         Some(Duration::from_millis(500)),
+        &DiscoveryOptions::default(),
     )
     .await;
     assert!(result.is_err());

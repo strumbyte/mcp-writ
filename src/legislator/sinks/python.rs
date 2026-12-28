@@ -214,7 +214,7 @@ impl PyScan {
         let start = self.i;
         if self.in_fstring_static() {
             let frame = self.fstrings.last().expect("f-string frame");
-            let n = skip_fstring_static(src, self.i, frame.quote, frame.triple, true);
+            let n = skip_fstring_static(src, self.i, frame.quote, frame.triple);
             if src.as_bytes().get(n) == Some(&b'{') {
                 if let Some(frame) = self.fstrings.last_mut() {
                     frame.interp_depth = 1;

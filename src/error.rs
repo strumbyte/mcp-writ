@@ -294,29 +294,18 @@ impl std::error::Error for CliError {}
 
 #[derive(Debug)]
 pub enum InspectorError {
-    FileRead(std::io::Error),
     ParseError(String),
-    UnsupportedFormat(String),
 }
 
 impl fmt::Display for InspectorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::FileRead(e) => write!(f, "Failed to read binary file: {e}"),
             Self::ParseError(e) => write!(f, "Binary parse error: {e}"),
-            Self::UnsupportedFormat(e) => write!(f, "Unsupported binary format: {e}"),
         }
     }
 }
 
-impl std::error::Error for InspectorError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::FileRead(e) => Some(e),
-            _ => None,
-        }
-    }
-}
+impl std::error::Error for InspectorError {}
 
 #[derive(Debug)]
 pub enum ContainerError {

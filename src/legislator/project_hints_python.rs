@@ -245,7 +245,7 @@ fn pyproject_dependencies(table: &shiguredo_toml::Table) -> Vec<String> {
 }
 
 /// Parse a requirements.txt file into package names.
-pub fn parse_requirements_txt(content: &str) -> Vec<String> {
+fn parse_requirements_txt(content: &str) -> Vec<String> {
     let mut deps = Vec::new();
     for line in content.lines() {
         let trimmed = line.trim();

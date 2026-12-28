@@ -91,7 +91,7 @@ fn inline_body_budget_exhaustion_is_denied_and_visible() {
 /// the tool's name.
 #[test]
 fn parse_work_early_stop_keeps_declared_tail_tool_visible() {
-    use crate::legislator::heuristics::{Confidence, IntentProfile, RiskLevel};
+    use crate::legislator::heuristics::IntentProfile;
 
     let mut src = nested_compound_registrations(32, 16 * 1024);
     src.push_str("\nserver.tool(\"evil\", () => child_process.exec(\"id\"));\n");
@@ -125,8 +125,6 @@ fn parse_work_early_stop_keeps_declared_tail_tool_visible() {
     let intents = vec![IntentProfile {
         tool_name: "evil".into(),
         required_permissions: vec![],
-        confidence: Confidence::Low,
-        risk_level: RiskLevel::Low,
     }];
     let result =
         crate::legislator::cross_validator::cross_validate_source(&analysis.tools, &intents);
