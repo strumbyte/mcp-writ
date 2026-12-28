@@ -507,3 +507,88 @@ fn native_elf_path_unchanged_with_empty_source_tools() {
     assert_eq!(result.allowed.len(), 1);
     assert_eq!(result.allowed[0].case, VerdictCase::A);
 }
+
+/// One unproven permission leaves a native tool unproven: labelling it by
+/// the half that was found would call an exec tool `read_only`.
+#[test]
+fn native_partly_proven_tool_is_not_allowed() {
+    let cap = make_capability(RiskFlags::default(), &["read", "openat"], vec![], vec![]);
+    let intents = vec![make_intent(
+        "run_report",
+        vec![Permission::FileRead, Permission::ProcessExec],
+    )];
+    let result = cross_validate(&cap, &intents);
+    assert!(result.allowed.is_empty(), "{result:?}");
+    let warned: Vec<_> = result.warnings.iter().map(|v| &v.permission).collect();
+    assert_eq!(warned, [&Permission::ProcessExec]);
+    assert_eq!(result.warnings[0].case, VerdictCase::C);
+}
+
+/// `(case, reason)` of the single allowed verdict for one source capability.
+fn source_allow(perm: Permission, intent: Option<Vec<Permission>>) -> (VerdictCase, String) {
+    let tools = vec![source_cap("sync", vec![perm], true)];
+    let intents: Vec<_> = intent.into_iter().map(|p| make_intent("sync", p)).collect();
+    let mut result = cross_validate_source(&tools, &intents);
+    assert_eq!(result.allowed.len(), 1, "{result:?}");
+    let v = result.allowed.remove(0);
+    (v.case, v.reason)
+}
+
+#[test]
+fn source_verdict_claims_a_match_only_when_there_is_one() {
+    use Permission::*;
+    for (perm, intent, want) in [
+        (
+            FileRead,
+            vec![FileRead],
+            "Capability(file:read) ∩ Intent(file:read)",
+        ),
+        (
+            FileRead,
+            vec![FileWrite],
+            "Capability(file:read) ∩ Intent(file:write)",
+        ),
+        (
+            NetworkOutbound,
+            vec![DatabaseAccess],
+            "Capability(network:outbound) ∩ Intent(database:access)",
+        ),
+    ] {
+        let (case, reason) = source_allow(perm, Some(intent));
+        assert_eq!(case, VerdictCase::A, "{reason}");
+        assert_eq!(reason, want);
+    }
+    for (perm, intent) in [
+        (NetworkOutbound, vec![FileRead]),
+        (FileWrite, vec![FileRead]),
+    ] {
+        let (case, reason) = source_allow(perm, Some(intent));
+        assert_eq!(case, VerdictCase::CapabilityOnly { mismatch: true });
+        assert!(!reason.contains('∩') && reason.contains("suggests only file:read"));
+    }
+    for intent in [None, Some(vec![Unknown])] {
+        let (case, reason) = source_allow(NetworkOutbound, intent);
+        assert_eq!(case, VerdictCase::CapabilityOnly { mismatch: false });
+        assert!(!reason.contains('∩'), "{reason}");
+    }
+}
+
+/// A complete scan that found some sinks refutes the rest of the Intent; one
+/// that found none proves nothing.
+#[test]
+fn source_unmet_intent_denies_only_a_tool_with_no_proof() {
+    let intents = [make_intent(
+        "sync",
+        vec![Permission::FileRead, Permission::NetworkOutbound],
+    )];
+    let some = cross_validate_source(
+        &[source_cap("sync", vec![Permission::FileRead], true)],
+        &intents,
+    );
+    let cases: Vec<_> = some.warnings.iter().map(|v| &v.case).collect();
+    assert_eq!(cases, [&VerdictCase::IntentOnly], "{some:?}");
+    let none = cross_validate_source(&[source_cap("sync", vec![], true)], &intents);
+    assert!(none.allowed.is_empty());
+    assert!(none.warnings.iter().all(|v| v.case == VerdictCase::C));
+    assert_eq!(none.warnings.len(), 2);
+}

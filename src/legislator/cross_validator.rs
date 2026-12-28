@@ -5,11 +5,13 @@ use crate::legislator::sinks::ToolCapability;
 /// Result of cross-validating Capability (binary analysis) against Intent (tool definitions).
 #[derive(Debug, Clone)]
 pub struct CrossValidationResult {
-    /// Case A: Capability and Intent agree — permission is justified.
+    /// Case A, plus source-proven capabilities no Intent vouches for
+    /// ([`VerdictCase::CapabilityOnly`]).
     pub allowed: Vec<PermissionVerdict>,
     /// Case B: Capability exists but no Intent requires it — excess capability.
     pub blocked: Vec<PermissionVerdict>,
-    /// Case C: Intent requires it but Capability lacks evidence — suspicious or dynamic.
+    /// Case C: Intent requires it but Capability lacks evidence — suspicious
+    /// or dynamic — plus [`VerdictCase::IntentOnly`] notes on proven tools.
     pub warnings: Vec<PermissionVerdict>,
 }
 
@@ -25,9 +27,20 @@ pub struct PermissionVerdict {
 /// Which cross-validation case produced this verdict.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerdictCase {
+    /// Capability and Intent name the same permission. `reason` spells the
+    /// matching pair.
     A,
+    /// Capability the Intent does not justify; the tool or class is denied.
     B,
+    /// The tool's capability is unproven; the tool is denied.
     C,
+    /// The source proves the capability, but no Intent agrees with it. With
+    /// `mismatch`, the advertised definition points to something else;
+    /// otherwise there was no definition or it gave no signal.
+    CapabilityOnly { mismatch: bool },
+    /// The Intent suggests a permission that a complete source scan did not
+    /// find. The tool keeps the capabilities that were proven.
+    IntentOnly,
 }
 
 /// Syscall names that indicate file-read capability.
@@ -230,6 +243,10 @@ fn detect_excess_capabilities(
 /// - **Case A** (allowed): Intent requires the permission and the binary has matching capability.
 /// - **Case B** (blocked): Binary has capability but no tool requested the corresponding permission.
 /// - **Case C** (warnings): Tool requests a permission not evidenced in binary capabilities.
+///   The binary is one process-wide profile and its analysis can miss things,
+///   so one unproven permission leaves the whole tool unproven: its other
+///   permissions are not reported as allowed, or the draft would label the
+///   tool by the part that happened to be found.
 pub fn cross_validate(
     capability: &CapabilityProfile,
     intents: &[IntentProfile],
@@ -239,18 +256,19 @@ pub fn cross_validate(
 
     // For each intent, check each required permission
     for intent in intents {
+        let proven = intent
+            .required_permissions
+            .iter()
+            .all(|perm| capability_supports(capability, perm));
         for perm in &intent.required_permissions {
-            if capability_supports(capability, perm) {
+            if proven {
                 allowed.push(PermissionVerdict {
                     permission: perm.clone(),
                     tool_name: Some(intent.tool_name.clone()),
-                    reason: format!(
-                        "Capability({}) intersects Intent({}) for tool '{}'",
-                        perm, perm, intent.tool_name
-                    ),
+                    reason: matched_reason(perm, perm),
                     case: VerdictCase::A,
                 });
-            } else {
+            } else if !capability_supports(capability, perm) {
                 warnings.push(PermissionVerdict {
                     permission: perm.clone(),
                     tool_name: Some(intent.tool_name.clone()),
@@ -280,6 +298,62 @@ pub fn cross_validate(
         allowed,
         blocked,
         warnings,
+    }
+}
+
+fn matched_reason(capability: &Permission, intent: &Permission) -> String {
+    format!("Capability({capability}) ∩ Intent({intent})")
+}
+
+/// The Intent permission that accounts for a proven source capability.
+/// Writing implies reading, and database access runs over the network.
+fn matching_intent<'a>(perm: &Permission, claimed: &'a [Permission]) -> Option<&'a Permission> {
+    let wider = match perm {
+        Permission::FileRead => Some(Permission::FileWrite),
+        Permission::NetworkOutbound => Some(Permission::DatabaseAccess),
+        _ => None,
+    };
+    claimed
+        .iter()
+        .find(|c| *c == perm)
+        .or_else(|| claimed.iter().find(|c| Some(*c) == wider.as_ref()))
+}
+
+/// Judge one proven source capability against what the tool advertises.
+fn source_verdict(
+    cap: &ToolCapability,
+    perm: &Permission,
+    intent: Option<&IntentProfile>,
+) -> PermissionVerdict {
+    let claimed = intent.map_or(&[][..], |i| i.required_permissions.as_slice());
+    let (reason, case) = if let Some(claim) = matching_intent(perm, claimed) {
+        (matched_reason(perm, claim), VerdictCase::A)
+    } else if claimed.iter().any(|c| *c != Permission::Unknown) {
+        let names: Vec<&str> = claimed.iter().map(Permission::as_str).collect();
+        (
+            format!(
+                "source has {perm}, but the advertised definition of tool '{}' suggests only {}",
+                cap.tool_name,
+                names.join(", ")
+            ),
+            VerdictCase::CapabilityOnly { mismatch: true },
+        )
+    } else {
+        let why = if intent.is_some() {
+            "the advertised definition gives no Intent signal"
+        } else {
+            "no advertised definition to compare"
+        };
+        (
+            format!("Capability({perm}) proven from source; {why}"),
+            VerdictCase::CapabilityOnly { mismatch: false },
+        )
+    };
+    PermissionVerdict {
+        permission: perm.clone(),
+        tool_name: Some(cap.tool_name.clone()),
+        reason,
+        case,
     }
 }
 
@@ -376,11 +450,16 @@ pub fn cross_validate_source(
                 || (intent.is_some() && !intent_claims_exec(intent)));
 
         if deny_exec {
+            let claim = if read_only_claim(&cap.tool_name, intent) {
+                "claims read-only/read-named intent"
+            } else {
+                "does not advertise running processes"
+            };
             blocked.push(PermissionVerdict {
                 permission: Permission::ProcessExec,
                 tool_name: Some(cap.tool_name.clone()),
                 reason: format!(
-                    "Tool '{}' claims read-only/read-named intent but source has ProcessExec",
+                    "Tool '{}' {claim} but source has ProcessExec",
                     cap.tool_name
                 ),
                 case: VerdictCase::B,
@@ -391,17 +470,24 @@ pub fn cross_validate_source(
             if deny_exec && *perm == Permission::ProcessExec {
                 continue;
             }
-            allowed.push(PermissionVerdict {
-                permission: perm.clone(),
-                tool_name: Some(cap.tool_name.clone()),
-                reason: format!("Source Capability({}) for tool '{}'", perm, cap.tool_name),
-                case: VerdictCase::A,
-            });
+            allowed.push(source_verdict(cap, perm, intent));
         }
 
         if let Some(intent) = intent {
             for perm in &intent.required_permissions {
-                let proven = cap.permissions.contains(perm);
+                let proven = cap.permissions.contains(perm)
+                    || (*perm == Permission::DatabaseAccess
+                        && cap.permissions.contains(&Permission::NetworkOutbound));
+                let case = if cap.permissions.is_empty() {
+                    VerdictCase::C
+                } else if *perm == Permission::Unknown {
+                    // "No signal" is not a claim the source could contradict.
+                    continue;
+                } else {
+                    // A complete scan that found other sinks shows the tool
+                    // does not have this one.
+                    VerdictCase::IntentOnly
+                };
                 if !proven {
                     warnings.push(PermissionVerdict {
                         permission: perm.clone(),
@@ -410,7 +496,7 @@ pub fn cross_validate_source(
                             "Tool '{}' requires {} but source lacks a matching sink",
                             intent.tool_name, perm
                         ),
-                        case: VerdictCase::C,
+                        case,
                     });
                 }
             }

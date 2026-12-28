@@ -1088,6 +1088,31 @@ fn test_side_effect_read_only_with_write_glob_fails() {
     );
 }
 
+/// The runtime grants a tool inherits from `defaults` include a writable
+/// `/dev/null`; only that exact path is compatible with `read_only`.
+#[test]
+fn read_only_accepts_an_inherited_dev_null_write_grant_only() {
+    for (path, loads) in [
+        ("/dev/null", true),
+        ("/dev/**", false),
+        ("/dev/null/../sda", false),
+        ("/data", false),
+    ] {
+        let kdl = format!(
+            r#"
+policy version=2
+defaults {{ filesystem {{
+    allow "/usr/lib" mode="read"
+    allow "{path}" mode="write"
+}} }}
+server "s" {{ tool "read_file" side_effect="read_only" }}
+"#
+        );
+        let policy = crate::policy::kdl_loader::parse_kdl_policy(&kdl).unwrap();
+        assert_eq!(validate_policy(&policy).is_ok(), loads, "{path}");
+    }
+}
+
 #[test]
 fn test_side_effect_read_only_with_network_subpolicy_fails() {
     let kdl = r#"

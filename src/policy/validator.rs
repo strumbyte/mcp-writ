@@ -229,7 +229,7 @@ fn validate_trajectory_requires_side_effect(policy: &Policy) -> Result<(), Polic
 /// Enforce documented `side_effect` values and their load-time contracts.
 ///
 /// Allowed values: `read_only` / `write` / `network` / `execute`.
-/// `read_only` forbids write globs, a tool-explicit network sub-policy, and
+/// `read_only` forbids write globs (except `/dev/null`), a tool-explicit network sub-policy, and
 /// process exec. `write` combined with process exec (anything other than
 /// `process deny-all`) is an error in v1.
 fn validate_side_effect_consistency(policy: &Policy) -> Result<(), PolicyError> {
@@ -277,10 +277,13 @@ fn validate_side_effect_consistency(policy: &Policy) -> Result<(), PolicyError> 
     Ok(())
 }
 
+/// `/dev/null` does not count: a write to it changes nothing, and tools
+/// inherit it from the interpreter runtime grants (Node and Python open it
+/// read-write at startup). Only that exact spelling is exempt.
 fn tool_has_write_glob(tool: &crate::policy::ToolPolicy) -> bool {
     tool.fs
         .as_ref()
-        .is_some_and(|fs| !fs.read_write_paths.is_empty())
+        .is_some_and(|fs| fs.read_write_paths.iter().any(|p| p != "/dev/null"))
 }
 
 /// Check that the policy version is supported: v1 (open `tool` shape) and

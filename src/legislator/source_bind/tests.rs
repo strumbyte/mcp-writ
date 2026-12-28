@@ -1077,3 +1077,22 @@ fn spelled_path_keeps_the_venv_symlink_location() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `../venv/bin/python` keeps the venv symlink but not the `..`: read grants
+/// are derived from this path, and a `..` in one would name another tree.
+#[cfg(unix)]
+#[test]
+fn spelled_launch_path_resolves_parent_refs_but_not_the_executable() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    for d in ["work", "venv/bin", "base"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    std::fs::copy("/bin/sh", root.join("base/python3")).unwrap();
+    std::os::unix::fs::symlink(root.join("base/python3"), root.join("venv/bin/python")).unwrap();
+    let argv0 = root.join("work/../venv/bin/python");
+    let argv = vec![argv0.to_string_lossy().into_owned()];
+    let hashes = workload_hashes(&argv, &discover_from_argv(&argv), None);
+    assert_eq!(hashes.spelled_path, Some(root.join("venv/bin/python")));
+    assert_eq!(hashes.interpreter_path, Some(root.join("base/python3")));
+}

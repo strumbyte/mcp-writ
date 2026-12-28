@@ -374,12 +374,31 @@ fn spelled_launch_path(argv0: &str, resolution: &LaunchResolution) -> Option<Pat
     };
     let p = Path::new(token);
     if p.is_absolute() {
-        return Some(p.to_path_buf());
+        return Some(without_parent_refs(p.to_path_buf()));
     }
     if token.contains('/') || token.contains('\\') {
-        return std::env::current_dir().ok().map(|cwd| cwd.join(p));
+        return std::env::current_dir()
+            .ok()
+            .map(|cwd| without_parent_refs(cwd.join(p)));
     }
     crate::workload::search_path(token)
+}
+
+/// Resolve the *directory* of a path spelled with `..` (`../venv/bin/python`)
+/// so grants derived from it name the real tree. The last component stays as
+/// spelled: a venv interpreter is itself the symlink that must be kept.
+fn without_parent_refs(path: PathBuf) -> PathBuf {
+    use std::path::Component;
+    if !path.components().any(|c| c == Component::ParentDir) {
+        return path;
+    }
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return path;
+    };
+    match std::fs::canonicalize(dir) {
+        Ok(real) => real.join(name),
+        Err(_) => path,
+    }
 }
 
 /// Absolute spelling for a source payload path: canonicalized when the file

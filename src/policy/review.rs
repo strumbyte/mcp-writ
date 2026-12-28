@@ -347,6 +347,9 @@ pub enum MarkerKind {
     /// A string argument with no `format` may be free-form — the draft
     /// carries a commented-out `arguments { opaque }` candidate.
     OpaqueCandidate,
+    /// Source analysis and the advertised definition disagree about what
+    /// an allowed tool does.
+    IntentMismatch,
     /// Marker text matched no known kind — hand-written or edited.
     Custom,
 }
@@ -371,6 +374,7 @@ impl MarkerKind {
         Self::Datagram,
         Self::RuntimeSeed,
         Self::OpaqueCandidate,
+        Self::IntentMismatch,
     ];
 
     /// The kind's stable name — the `kind` member in `check`'s JSON
@@ -393,6 +397,7 @@ impl MarkerKind {
             Self::Datagram => "datagram",
             Self::RuntimeSeed => "runtime-seed",
             Self::OpaqueCandidate => "opaque-candidate",
+            Self::IntentMismatch => "intent-mismatch",
             Self::Custom => "custom",
         }
     }
@@ -476,6 +481,11 @@ impl MarkerKind {
                  format — if the field never carries a path, host, or URL, \
                  an `arguments { opaque }` declaration keeps its free-form \
                  values out of the unrecognized-argument refusal"
+            }
+            Self::IntentMismatch => {
+                "what the tool's name, description, or schema suggests and \
+                 what its source does are not the same — side_effect follows \
+                 the source"
             }
             Self::Custom => {
                 "a marker matching no known generator kind — a hand-written \
@@ -571,6 +581,11 @@ impl MarkerKind {
                  tool block — secret-path and resource-shaped values are \
                  checked either way (policy-authoring, \"Declaring opaque \
                  argument fields\")"
+            }
+            Self::IntentMismatch => {
+                "read the tool's handler and its advertised definition; keep \
+                 the allow only if the extra or missing capability is \
+                 expected, otherwise set deny=#true (guide §4.3)"
             }
             Self::Custom => {
                 "read the note and decide what it asks; delete the comment \
@@ -863,6 +878,7 @@ mod tests {
                 "datagram",
                 "runtime-seed",
                 "opaque-candidate",
+                "intent-mismatch",
                 "custom",
             ]
         );

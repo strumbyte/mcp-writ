@@ -545,7 +545,7 @@ mcp-writ generate-policy --self-test -- python server.py
 
 **草案の起動対象ハッシュ:** `server "auto-generated"` ブロックは、`run` が束縛するのと同じ起動対象をピンする。`binary-hash` は解決済み `argv[0]`（ネイティブのサーバーバイナリ、または `python server.py` / `node index.js` のインタプリタ）を対象にし、`entrypoint-hash` は最初のペイロード引数がスクリプトファイルのときにそれを対象にする。ダイジェストは**このホスト**のもの — 草案内の REVIEW コメントが、デプロイ先ホストでの再計算と、サーバーまたはインタプリタ更新時の草案再生成を促す。argv からペイロードを束縛できない起動形 — `python -m <module>`、`npx <pkg>`、inline eval（`-c` / `-e` / `--eval` / `--command`、連結・`=` 形式を含む）— では架空のハッシュを出さず、`// REVIEW:` コメントで理由を記録する。`run` 側の強制は[起動対象ハッシュの検証](#41-run--stdio-ラッパー)を参照。
 
-**草案のランタイム既定:** 起動 argv がモデル化済みインタプリタ（`python`/`py`、`node`、`npx` — スクリプトペイロード、`python -m <module>`、inline eval）を指す場合、解釈系サーバーが実際に起動できるよう `defaults` へ argv 由来の事実を投入する。`syscalls` にはインタプリタ共通の Linux ベースライン（`examples/policies/runtime/<rt>.kdl` と同じ許可リスト。`extends` は不要）を埋め込み、`filesystem` には解決済み起動から導いた読み取り許可を足す — 解決済みインタプリタのディレクトリとインストール prefix、`argv[0]` 表記位置の prefix（venv の `bin/python` シンボリンクは `site-packages` を抱えるツリーを指し、その `pyvenv.cfg` の `home=` はコピー型 `python.exe` からは見えないベース prefix を指す）、ペイロードの import が解決されるパッケージツリー（`node_modules` の親、または最寄りの `package.json` / `site-packages` 祖先）、および共有ベースラインファイルが Linux で列挙するホストパス（`/usr/lib`、`/etc/ssl`、`/proc`、`/dev/null` mode=write、Python の TZDB 検索パス）。各シード行には `// seeded from <事実>` の由来コメントと `// REVIEW: runtime-seed:` マーカーが付く — サーバーが実際に読む行だけ残して削る。データ・作業ディレクトリは推測せず、オペレータの許可に任せる。コメントアウトされた `environment` 雛形がランタイム別の固定候補（`NODE_EXTRA_CA_CERTS`、`REQUESTS_CA_BUNDLE`、プロキシ変数など）を列挙する — 草案は何も有効化しないため、名前をアンコメントするまで子の制限環境は変わらない。値と宛先は推測せず、候補名を親環境から走査して集めることもしない。モデル化済みファミリを名指さない起動 — ネイティブバイナリ、`env` 越しや改名されたインタプリタ — には何も投入せず、`defaults` の出力は変わらない。
+**草案のランタイム既定:** 起動 argv がモデル化済みインタプリタ（`python`/`py`、`node`、`npx` — スクリプトペイロード、`python -m <module>`、inline eval）を指す場合、解釈系サーバーが実際に起動できるよう `defaults` へ argv 由来の事実を投入する。`syscalls` にはインタプリタ共通の Linux ベースライン（`examples/policies/runtime/<rt>.kdl` と同じ許可リスト。`extends` は不要）を埋め込み、`filesystem` には解決済み起動から導いた読み取り許可を足す — 解決済みインタプリタのディレクトリとインストール prefix、`argv[0]` 表記位置の prefix（venv の `bin/python` シンボリンクは `site-packages` を抱えるツリーを指し、その `pyvenv.cfg` の `home=` はコピー型 `python.exe` からは見えないベース prefix を指す）、ペイロードの import が解決されるパッケージツリー（`node_modules` の親、または最寄りの `package.json` / `site-packages` 祖先）、および共有ベースラインファイルが Linux で列挙するホストパス（`/usr/lib`、`/etc/ssl`、`/proc`、`/dev/null` mode=write、Python の TZDB 検索パス）。ファイルシステムのルートとホームディレクトリは許可しない。その直下に置いたスクリプトはファイル単体で、そこへインストールしたパッケージは `node_modules` と `package.json` だけを許可する。各シード行には `// seeded from <事実>` の由来コメントと `// REVIEW: runtime-seed:` マーカーが付く — サーバーが実際に読む行だけ残して削る。データ・作業ディレクトリは推測せず、オペレータの許可に任せる。コメントアウトされた `environment` 雛形がランタイム別の固定候補（`NODE_EXTRA_CA_CERTS`、`REQUESTS_CA_BUNDLE`、プロキシ変数など）を列挙する — 草案は何も有効化しないため、名前をアンコメントするまで子の制限環境は変わらない。値と宛先は推測せず、候補名を親環境から走査して集めることもしない。モデル化済みファミリを名指さない起動 — ネイティブバイナリ、`env` 越しや改名されたインタプリタ — には何も投入せず、`defaults` の出力は変わらない。
 
 **ロード時の未解消 `// REVIEW` マーカー:** ポリシー内に残った `// REVIEW` マーカーは、未完了のオペレータ作業を意味する — デプロイ先ホストで再計算されていないハッシュ、生成器が pin できなかったペイロードなど。ポリシーのロードは、ルートファイルと `extends`/`include` が取り込む全ファイルにわたりマーカーを数え（`//` 行コメントと `/* */` ブロックコメント、KDL ノードと同じ行のマーカーを含む。引用・複数行・raw 文字列内の `REVIEW` は文字列でありマーカーではない）、`MCP_WRIT_REVIEW_MODE` に従って扱う。`warn`（既定。未設定・空も同じ）は各マーカーのファイルと行を stderr に出して続行する。`refuse`（別名 `strict`）はロードをポリシー検証エラーで失敗させ、未レビューの草案が起動に到達しないようにする。`off` は意図的に保持する草案向けに警告を黙らせる。不明な値は fail-close で `refuse` になる。例外は `check`（[§4.15](#415-check--ポリシードリフト再検証)）のみ — モードを強制せず、常にマーカーを drift として帯域内に報告する。
 
@@ -591,9 +591,11 @@ flowchart LR
 
 | ケース | 意味 | ポリシーアクション |
 |------|---------|---------------|
-| **A** | 能力が意図に一致 — 権限が正当 | `allowed = true` |
+| **A** | 能力が意図に一致 — 権限が正当 | 許可。草案は一致した組を示し（`// Matched: … [Case A]`）、`side_effect` にはツールが必要とする最も広い区分を書く。データベースアクセスは `network` として扱い、`read_only` にはしない |
 | **B** | 能力はあるがどのツールも必要としていない — 過剰 | `allowed = false`（警告コメント付きでブロック） |
 | **C** | 意図は必要としているがバイナリ / AST に証拠がない — 不審または動的 | `deny=#true` と `// REVIEW:` コメント — 人がレビューするまでツールは拒否のまま。**`side_effect` は書かない** — 人が `side_effect`（と関連サブポリシー）を足すまで、`read_only`×URL 強制と軌跡の武装は効かない。overlay と初見スキャンは独立して適用される |
+
+ソースのペイロードでは能力をツールごとに証明するため、意図と一致しなくても許可になることがある。比較できるツール定義がない場合（`--live-discovery` なし）や、定義から意図を読み取れない場合は、ソースだけから証明した能力であることをコメントに書く。定義が別の能力を示す場合や、最後まで走査しても見つからない権限を示す場合は、`// REVIEW: intent-mismatch:` を付ける。ネイティブバイナリでは、証明できない権限が 1 つあればツール全体がケース C になる。
 
 ソースのペイロードでは、解決できない名前が 1 つあればケース C になる。サーバー内の別モジュールから import した関数、解析器の一覧にないライブラリ、`eval` に到達するハンドラはツールごと拒否し、レビューすべき名前をコメントに列挙する（解析対象は 1 ファイルのみ）。バイナリ / AST 証拠のないツール（ケース C / 未束縛ハンドラ）は草案でも拒否のままである。overlay と初見スキャンは効くが、`side_effect` 付き検査は人が埋めるまで効かない。ディスパッチャ型サーバー — ツールごとのハンドラではなく `@server.call_tool()` / `setRequestHandler` の単一エントリポイントに全呼び出しを集める形 — では、静的な束縛がハンドラ本体を個別ツール名へ対応付けられないため、**全ツールがケース C** になる。この場合、草案はレビュー待ちの `deny=#true` 一色になる。
 
@@ -1436,7 +1438,7 @@ defaults {
 
 読込時の整合:
 
-- `read_only` は write glob（`mode="write"` / `read_write_paths`）、ツール明示の `network` サブポリシー、プロセス実行を禁止する。
+- `read_only` は write glob（`mode="write"` / `read_write_paths`。`/dev/null` は対象外）、ツール明示の `network` サブポリシー、プロセス実行を禁止する。
 - `write` とプロセス実行（`process deny-all` 以外）の組み合わせは読込エラー。v1 は厳格。
 
 Auditor の強制: `side_effect="read_only"` のツールは、引数にホストまたは URL があると拒否される。

@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::inspector::profile::CapabilityProfile;
-use crate::legislator::cross_validator::CrossValidationResult;
+use crate::legislator::cross_validator::{CrossValidationResult, PermissionVerdict, VerdictCase};
 use crate::legislator::heuristics::Permission;
 use crate::legislator::source_bind::{InterpreterKind, WorkloadHashes};
 use crate::policy::opaque::OpaqueField;
@@ -415,22 +415,35 @@ fn build_tools_section(
         .filter_map(|v| v.tool_name.clone())
         .collect();
 
-    let mut warning_notes: HashMap<String, Vec<String>> = HashMap::new();
+    // A tool with any Case-C verdict is unproven as a whole, whatever else
+    // was found for it.
+    let unproven: HashSet<&str> = result
+        .warnings
+        .iter()
+        .filter(|v| v.case == VerdictCase::C)
+        .filter_map(|v| v.tool_name.as_deref())
+        .collect();
+
+    let mut warning_notes: HashMap<String, Vec<&PermissionVerdict>> = HashMap::new();
     for verdict in &result.warnings {
         if let Some(ref tool_name) = verdict.tool_name {
             warning_notes
                 .entry(tool_name.clone())
                 .or_default()
-                .push(verdict.reason.clone());
+                .push(verdict);
         }
     }
 
-    fn warning_comment_block(notes: Option<&Vec<String>>) -> String {
+    fn warning_comment_block(notes: Option<&Vec<&PermissionVerdict>>) -> String {
         let mut s = String::new();
-        if let Some(notes) = notes {
-            for reason in notes {
-                s.push_str(&format!("    // WARNING: {}\n", escape_kdl_comment(reason)));
-            }
+        for verdict in notes.into_iter().flatten() {
+            let reason = escape_kdl_comment(&verdict.reason);
+            let line = if verdict.case == VerdictCase::IntentOnly {
+                MarkerKind::IntentMismatch.comment(&reason)
+            } else {
+                format!("// WARNING: {reason}")
+            };
+            s.push_str(&format!("    {line}\n"));
         }
         s
     }
@@ -461,10 +474,10 @@ fn build_tools_section(
         }
     }
 
-    // Allowed tools (Case A)
+    // Allowed tools: Case A, or proven from source alone.
     for verdict in &result.allowed {
         if let Some(ref tool_name) = verdict.tool_name {
-            if denied.contains(tool_name) {
+            if denied.contains(tool_name) || unproven.contains(tool_name.as_str()) {
                 continue;
             }
             if !seen_tools.insert(tool_name.clone()) {
@@ -481,21 +494,9 @@ fn build_tools_section(
                 continue;
             }
             let side_effect = determine_side_effect(result, tool_name);
-            let perms: Vec<String> = result
-                .allowed
-                .iter()
-                .filter(|v| v.tool_name.as_deref() == Some(tool_name))
-                .map(|v| {
-                    format!(
-                        "Capability({}) ∩ Intent({}) [Case A]",
-                        v.permission, v.permission
-                    )
-                })
-                .collect();
-
             tools.push(format!(
-                "{comments}{warnings}{schema_comment}    // Matched: {}\n    tool \"{}\" side_effect=\"{}\"{schema_prop}{}",
-                perms.join(", "),
+                "{comments}{warnings}{schema_comment}{}    tool \"{}\" side_effect=\"{}\"{schema_prop}{}",
+                grounding_comments(result, tool_name),
                 escape_kdl_string(tool_name),
                 side_effect,
                 opaque_candidate_lines(discovered, tool_name),
@@ -509,6 +510,9 @@ fn build_tools_section(
     // established. Emit it denied with a REVIEW note — the operator
     // unblocks it only after judging the reason.
     for verdict in &result.warnings {
+        if verdict.case != VerdictCase::C {
+            continue;
+        }
         if let Some(ref tool_name) = verdict.tool_name {
             if denied.contains(tool_name) {
                 continue;
@@ -653,7 +657,39 @@ fn emit_workload_hashes(out: &mut String, workload: &WorkloadHashes) {
     }
 }
 
-/// Determine side_effect value for a tool based on its permissions.
+/// What an allow rests on: the Capability/Intent pairs that matched, what the
+/// source proves with no Intent to compare, and a REVIEW line for each
+/// capability the advertised definition does not account for.
+fn grounding_comments(result: &CrossValidationResult, tool_name: &str) -> String {
+    let mut matched: Vec<&str> = Vec::new();
+    let mut others = String::new();
+    for v in &result.allowed {
+        if v.tool_name.as_deref() != Some(tool_name) {
+            continue;
+        }
+        match v.case {
+            VerdictCase::CapabilityOnly { mismatch: true } => others.push_str(&format!(
+                "    {}\n",
+                MarkerKind::IntentMismatch.comment(&escape_kdl_comment(&v.reason))
+            )),
+            VerdictCase::CapabilityOnly { mismatch: false } => {
+                others.push_str(&format!("    // {}\n", escape_kdl_comment(&v.reason)));
+            }
+            _ => matched.push(&v.reason),
+        }
+    }
+    if matched.is_empty() {
+        return others;
+    }
+    format!(
+        "    // Matched: {} [Case A]\n{others}",
+        escape_kdl_comment(&matched.join(", "))
+    )
+}
+
+/// Determine side_effect value for a tool based on its permissions: the
+/// widest class any of them needs. A database is reached over a connection
+/// and can be written to, so it is never `read_only`.
 fn determine_side_effect(result: &CrossValidationResult, tool_name: &str) -> &'static str {
     let tool_perms: Vec<&Permission> = result
         .allowed
@@ -666,7 +702,9 @@ fn determine_side_effect(result: &CrossValidationResult, tool_name: &str) -> &'s
         "execute"
     } else if tool_perms.contains(&&Permission::FileWrite) {
         "write"
-    } else if tool_perms.contains(&&Permission::NetworkOutbound) {
+    } else if tool_perms.contains(&&Permission::NetworkOutbound)
+        || tool_perms.contains(&&Permission::DatabaseAccess)
+    {
         "network"
     } else {
         "read_only"
@@ -692,12 +730,13 @@ fn build_fs_section(
     // seed pass skips what these lines already grant. Each entry keeps
     // its mode: a read grant cannot cover a write-needed seed.
     let mut granted: Vec<(PathBuf, &'static str)> = Vec::new();
+    let mut parent_refs = 0usize;
     for path in &capability.strings.paths {
-        if path.starts_with("/usr/lib")
-            || path.starts_with("/etc/ssl")
-            || path.starts_with("/etc/pki")
-            || path.starts_with("/lib")
-        {
+        if path.split('/').any(|segment| segment == "..") {
+            parent_refs += 1;
+            continue;
+        }
+        if is_system_library_path(path) {
             let glob = if path.contains('.') {
                 path.clone()
             } else {
@@ -711,6 +750,12 @@ fn build_fs_section(
         }
     }
 
+    if parent_refs > 0 {
+        out.push_str(&format!(
+            "        // {parent_refs} path string(s) containing `..` were not turned into grants\n"
+        ));
+    }
+
     build_runtime_seed_grants(out, workload, &mut granted);
 
     let has_fs = result
@@ -722,6 +767,59 @@ fn build_fs_section(
     }
 
     out.push_str("    }\n");
+}
+
+/// A path string from the binary under a directory that holds only shared
+/// libraries or CA certificates. Compared by component: `/library/x` is not
+/// under `/lib`.
+fn is_system_library_path(path: &str) -> bool {
+    const ROOTS: &[&str] = &[
+        "/lib",
+        "/lib32",
+        "/lib64",
+        "/libx32",
+        "/usr/lib",
+        "/usr/lib32",
+        "/usr/lib64",
+        "/usr/libx32",
+        "/usr/libexec",
+        "/etc/ssl",
+        "/etc/pki",
+    ];
+    ROOTS.iter().any(|root| {
+        path.strip_prefix(root)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
+}
+
+/// A directory no seed may grant: the filesystem root, a home directory, or
+/// the directory of homes. A runtime installed or a script saved directly
+/// there says nothing about the rest of the tree, which holds unrelated
+/// private files. `homes` are the spellings of the generating user's home.
+fn is_too_broad(dir: &Path, homes: &[PathBuf]) -> bool {
+    let is_users_dir = |d: &Path| {
+        d.parent().is_some_and(|p| p.parent().is_none())
+            && d.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| ["home", "users"].contains(&n.to_ascii_lowercase().as_str()))
+    };
+    dir.parent().is_none()
+        || dir == Path::new("/root")
+        || homes.iter().any(|h| h == dir)
+        || is_users_dir(dir)
+        || dir.parent().is_some_and(is_users_dir)
+}
+
+/// The generating user's home directory as spelled and as resolved — launch
+/// paths arrive canonicalized, `HOME` may be a symlink.
+fn home_spellings() -> Vec<PathBuf> {
+    ["HOME", "USERPROFILE"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .filter(|h| h.is_absolute())
+        .flat_map(|h| std::fs::canonicalize(&h).into_iter().chain([h.clone()]))
+        .collect()
 }
 
 /// One interpreter-derived filesystem grant the draft seeds: the
@@ -745,6 +843,9 @@ enum SeedOrigin {
     /// The resolved payload — grants for the package tree the
     /// payload's imports resolve from.
     Payload(PathBuf),
+    /// The resolved payload file alone, when its directory is too broad
+    /// to grant.
+    PayloadFile(PathBuf),
     /// The `home=` line of a venv's `pyvenv.cfg` — the base
     /// interpreter prefix a copied `python.exe` does not reveal.
     VenvHome(PathBuf),
@@ -760,7 +861,9 @@ impl SeedOrigin {
         let (label, detail) = match self {
             Self::ResolvedExe(p) => ("resolved interpreter", p.display().to_string()),
             Self::SpelledExe(p) => ("launch argv0", p.display().to_string()),
-            Self::Payload(p) => ("resolved payload", p.display().to_string()),
+            Self::Payload(p) | Self::PayloadFile(p) => {
+                ("resolved payload", p.display().to_string())
+            }
             Self::VenvHome(p) => ("pyvenv.cfg home", p.display().to_string()),
             #[cfg(target_os = "linux")]
             Self::RuntimeFile(f) => ("runtime baseline", (*f).to_string()),
@@ -781,6 +884,11 @@ impl SeedOrigin {
             Self::Payload(_) => {
                 "package tree the payload's imports resolve from — keep \
                  what the server loads"
+            }
+            Self::PayloadFile(_) => {
+                "only the payload file — it sits directly in the filesystem \
+                 root or a home directory, which is too broad to grant; move \
+                 the server to its own directory or add what it reads"
             }
             Self::VenvHome(_) => {
                 "base interpreter prefix a venv's pyvenv.cfg names — the \
@@ -866,6 +974,7 @@ fn build_runtime_seed_grants(
     let Some(interpreter) = workload.interpreter else {
         return;
     };
+    let homes = home_spellings();
     let mut grants: Vec<SeedGrant> = Vec::new();
 
     // The executable's directory and its parent (the install prefix):
@@ -885,16 +994,12 @@ fn build_runtime_seed_grants(
     ] {
         let Some(exe) = exe else { continue };
         if let Some(dir) = exe.parent() {
-            if dir.parent().is_some() {
-                grants.push(SeedGrant {
-                    dir: dir.to_path_buf(),
-                    mode: "read",
-                    origin: ctor(exe.to_path_buf()),
-                });
-            }
-            if let Some(prefix) = dir.parent()
-                && prefix.parent().is_some()
-            {
+            grants.push(SeedGrant {
+                dir: dir.to_path_buf(),
+                mode: "read",
+                origin: ctor(exe.to_path_buf()),
+            });
+            if let Some(prefix) = dir.parent() {
                 grants.push(SeedGrant {
                     dir: prefix.to_path_buf(),
                     mode: "read",
@@ -913,11 +1018,16 @@ fn build_runtime_seed_grants(
                 // sibling trees); otherwise the nearest ancestor holding
                 // `package.json` — a project-local entrypoint that never
                 // reached a node_modules layout.
-                if let Some(root) = payload
+                // `npm install` run in a home directory leaves both there;
+                // then only `node_modules` itself belongs to the server.
+                if let Some(modules) = payload
                     .ancestors()
                     .find(|a| a.file_name().is_some_and(|n| n == "node_modules"))
-                    .and_then(|nm| nm.parent())
                 {
+                    let root = modules
+                        .parent()
+                        .filter(|p| !is_too_broad(p, &homes))
+                        .unwrap_or(modules);
                     grants.push(SeedGrant {
                         dir: root.to_path_buf(),
                         mode: "read",
@@ -927,11 +1037,20 @@ fn build_runtime_seed_grants(
                     .ancestors()
                     .find(|a| a.join("package.json").is_file())
                 {
-                    grants.push(SeedGrant {
-                        dir: pkg.to_path_buf(),
+                    let dirs = if is_too_broad(pkg, &homes) {
+                        ["package.json", "node_modules"]
+                            .map(|name| pkg.join(name))
+                            .into_iter()
+                            .filter(|p| p.exists())
+                            .collect()
+                    } else {
+                        vec![pkg.to_path_buf()]
+                    };
+                    grants.extend(dirs.into_iter().map(|dir| SeedGrant {
+                        dir,
                         mode: "read",
                         origin: SeedOrigin::Payload(payload.to_path_buf()),
-                    });
+                    }));
                 }
             }
             InterpreterKind::Python => {
@@ -953,10 +1072,15 @@ fn build_runtime_seed_grants(
         // The payload's own directory — sibling modules and resources
         // resolve relative to it.
         if let Some(dir) = payload.parent() {
+            let too_broad = is_too_broad(dir, &homes);
             grants.push(SeedGrant {
-                dir: dir.to_path_buf(),
+                dir: if too_broad { payload } else { dir }.to_path_buf(),
                 mode: "read",
-                origin: SeedOrigin::Payload(payload.to_path_buf()),
+                origin: if too_broad {
+                    SeedOrigin::PayloadFile(payload.to_path_buf())
+                } else {
+                    SeedOrigin::Payload(payload.to_path_buf())
+                },
             });
         }
     }
@@ -1000,23 +1124,20 @@ fn build_runtime_seed_grants(
                 // `home` lands before its parent prefix, mirroring the
                 // exe dir→prefix pair, so the line the config actually
                 // names carries the provenance comment.
-                if let Some(home) = pyvenv_home(anc)
-                    && home.is_absolute()
-                    && home.parent().is_some()
-                    && is_python_home(&home)
+                if let Some(base_home) = pyvenv_home(anc)
+                    && base_home.is_absolute()
+                    && is_python_home(&base_home)
                 {
                     grants.push(SeedGrant {
-                        dir: home.clone(),
+                        dir: base_home.clone(),
                         mode: "read",
-                        origin: SeedOrigin::VenvHome(home.clone()),
+                        origin: SeedOrigin::VenvHome(base_home.clone()),
                     });
-                    if let Some(prefix) = home.parent()
-                        && prefix.parent().is_some()
-                    {
+                    if let Some(prefix) = base_home.parent() {
                         grants.push(SeedGrant {
                             dir: prefix.to_path_buf(),
                             mode: "read",
-                            origin: SeedOrigin::VenvHome(home),
+                            origin: SeedOrigin::VenvHome(base_home),
                         });
                     }
                 }
@@ -1073,6 +1194,13 @@ fn build_runtime_seed_grants(
         // interpreter resolves to the same directories as the resolved
         // image whenever no venv or shim intervenes.
         if grant_covered(&grant.dir, granted, grant.mode) {
+            continue;
+        }
+        // The one check every seed passes, whatever it was derived from. A
+        // `..` would make the granted tree differ from the one it spells.
+        if is_too_broad(&grant.dir, &homes)
+            || grant.dir.components().any(|c| c == Component::ParentDir)
+        {
             continue;
         }
         if !seeded {
