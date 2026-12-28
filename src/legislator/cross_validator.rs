@@ -13,7 +13,8 @@ pub struct CrossValidationResult {
     /// Case B: Capability exists but no Intent requires it — excess capability.
     pub blocked: Vec<PermissionVerdict>,
     /// Case C: Intent requires it but Capability lacks evidence — suspicious
-    /// or dynamic — plus [`VerdictCase::IntentOnly`] notes on proven tools.
+    /// or dynamic — plus [`VerdictCase::IntentOnly`] notes on proven tools and
+    /// [`VerdictCase::NothingFound`].
     pub warnings: Vec<PermissionVerdict>,
 }
 
@@ -43,6 +44,9 @@ pub enum VerdictCase {
     /// The Intent suggests a permission that a complete source scan did not
     /// find. The tool keeps the capabilities that were proven.
     IntentOnly,
+    /// A complete source scan found no capability, and there is no Intent to
+    /// compare. Nothing is claimed about the tool either way.
+    NothingFound,
 }
 
 /// Check if the capability profile has evidence for the given permission.
@@ -54,14 +58,14 @@ fn capability_supports(cap: &CapabilityProfile, perm: &Permission) -> bool {
         Permission::FileWrite => {
             cap.symbols.risk_flags.file_system || has_any_syscall(cap, linux_syscalls::FILE_WRITE)
         }
-        Permission::NetworkOutbound => {
+        // A database is reached over a socket.
+        Permission::NetworkOutbound | Permission::DatabaseAccess => {
             cap.symbols.risk_flags.network || has_any_syscall(cap, linux_syscalls::NETWORK)
         }
         Permission::ProcessExec => {
             cap.symbols.imports.iter().any(|i| starts_process(&i.name))
                 || has_any_syscall(cap, linux_syscalls::PROCESS)
         }
-        Permission::DatabaseAccess => cap.symbols.risk_flags.network,
         Permission::Unknown => false, // always Case C
     }
 }
@@ -336,22 +340,27 @@ pub fn cross_validate_source(
         // produce an allowed verdict. Case C emits the tool denied
         // pending review rather than granting its partial permissions.
         if !cap.bound || !cap.complete {
+            let mut reason = cap.warning.clone().unwrap_or_else(|| {
+                if !cap.bound {
+                    format!(
+                        "Tool '{}' is Unbound; Capability is not proven",
+                        cap.tool_name
+                    )
+                } else {
+                    format!(
+                        "Tool '{}' capability analysis is incomplete; Capability is not proven",
+                        cap.tool_name
+                    )
+                }
+            });
+            if !cap.permissions.is_empty() {
+                let found: Vec<&str> = cap.permissions.iter().map(Permission::as_str).collect();
+                reason.push_str(&format!("; found so far: {}", found.join(", ")));
+            }
             warnings.push(PermissionVerdict {
                 permission: Permission::Unknown,
                 tool_name: Some(cap.tool_name.clone()),
-                reason: cap.warning.clone().unwrap_or_else(|| {
-                    if !cap.bound {
-                        format!(
-                            "Tool '{}' is Unbound; Capability is not proven",
-                            cap.tool_name
-                        )
-                    } else {
-                        format!(
-                            "Tool '{}' capability analysis is incomplete; Capability is not proven",
-                            cap.tool_name
-                        )
-                    }
-                }),
+                reason,
                 case: VerdictCase::C,
             });
             push_audit_risks(cap, &mut warnings);
@@ -413,6 +422,17 @@ pub fn cross_validate_source(
                     });
                 }
             }
+        } else if cap.permissions.is_empty() && cap.audit_risks.is_empty() {
+            warnings.push(PermissionVerdict {
+                permission: Permission::Unknown,
+                tool_name: Some(cap.tool_name.clone()),
+                reason: format!(
+                    "Tool '{}': no capability found in the source, and no advertised \
+                     definition to compare",
+                    cap.tool_name
+                ),
+                case: VerdictCase::NothingFound,
+            });
         }
 
         push_audit_risks(cap, &mut warnings);

@@ -160,8 +160,8 @@ server "auto-generated" {
 
 Tools with a source-proven capability are emitted allowed, with a
 `// REVIEW: intent-mismatch:` note when the advertised definition suggests
-something else; everything the analyzer cannot prove comes out
-`deny=#true` with a `// REVIEW:` reason, and payloads it cannot bind
+something else. A tool that starts processes without advertising it is
+denied, and everything the analyzer cannot prove comes out `deny=#true` with a `// REVIEW:` reason, and payloads it cannot bind
 (`npx`, `python -m`, inline eval) are flagged the same way — the draft
 fails closed rather than fabricating coverage.
 

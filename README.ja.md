@@ -141,7 +141,7 @@ server "auto-generated" {
 ```
 
 ソース解析で能力を証明できたツールは許可として出力され、広告された定義が
-別の能力を示す場合は `// REVIEW: intent-mismatch:` が付きます。解析が証明できなかったものは理由付きの `// REVIEW:` コメントと
+別の能力を示す場合は `// REVIEW: intent-mismatch:` が付きます。プロセスを起動するのに定義でそう述べていないツールは拒否します。解析が証明できなかったものは理由付きの `// REVIEW:` コメントと
 `deny=#true` になります。`npx`・`python -m`・inline eval のように
 argv から束縛できないペイロードも同様に REVIEW として記録されます —
 ドラフトはカバレッジを捏造せず fail-closed です。

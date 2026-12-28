@@ -807,7 +807,7 @@ fn stage1_workload_hashes(spec: &ServerSpec, text: &str, out: &Path) {
 }
 
 /// PR-25: turn the stage-1 generated draft into the policy the run stages
-/// actually extend. The draft is dispatcher-shaped — every discovered tool
+/// actually extend. The draft grounds nothing — every discovered tool
 /// was emitted `deny=#true` under a `server "auto-generated"` block — so
 /// the simulated review is the minimal honest transform: rename the server
 /// to its real identity and lift the deny on exactly the tools the stages

@@ -129,25 +129,33 @@ pub(crate) fn analyze_python_project(
 /// Dots in one dotted key or table header. `tool.poetry.group.dev` has three.
 const MAX_TOML_KEY_DOTS: usize = 16;
 
+/// Bytes of one key or table header, all segments together.
+const MAX_TOML_KEY_BYTES: usize = 1024;
+
 /// `shiguredo_toml::from_str` for an untrusted file. The parser copies the
 /// whole key path at every segment and for every value under it, so a 16 KiB
 /// key takes it 20 seconds. A file with such a key yields no hints.
 fn parse_toml(content: &str) -> Option<shiguredo_toml::Table> {
-    if longest_dotted_run(content.as_bytes()) > MAX_TOML_KEY_DOTS {
+    if !toml_keys_are_short(content.as_bytes()) {
         return None;
     }
     shiguredo_toml::from_str(content).ok()
 }
 
-/// Most `.` outside strings and comments without a separator between them.
-fn longest_dotted_run(bytes: &[u8]) -> usize {
-    let mut longest = 0;
-    let mut run = 0;
+/// Whether every key and table header stays within the two limits.
+fn toml_keys_are_short(bytes: &[u8]) -> bool {
+    let mut dots = 0;
+    // Where the text since the last separator starts, and whether that
+    // separator opened a table header.
+    let mut start = 0;
+    let mut header = false;
+    let mut line_start = true;
     let mut i = 0;
     while let Some(&b) = bytes.get(i) {
         match b {
             b'"' | b'\'' => {
                 i = toml_string_end(bytes, i);
+                line_start = false;
                 continue;
             }
             b'#' => {
@@ -156,16 +164,24 @@ fn longest_dotted_run(bytes: &[u8]) -> usize {
                 }
                 continue;
             }
-            b'.' => {
-                run += 1;
-                longest = longest.max(run);
+            b'.' => dots += 1,
+            b'\n' | b',' | b'=' | b'[' | b']' | b'{' | b'}' => {
+                // `=` ends a key. What ends otherwise is a value, which may
+                // be long, unless it is a header.
+                let key = b == b'=' || (b == b']' && header);
+                if dots > MAX_TOML_KEY_DOTS || (key && i - start > MAX_TOML_KEY_BYTES) {
+                    return false;
+                }
+                header = b == b'[' && (line_start || (header && start == i));
+                dots = 0;
+                start = i + 1;
             }
-            b'\n' | b',' | b'=' | b'[' | b']' | b'{' | b'}' => run = 0,
             _ => {}
         }
+        line_start = b == b'\n' || (line_start && b.is_ascii_whitespace());
         i += 1;
     }
-    longest
+    dots <= MAX_TOML_KEY_DOTS
 }
 
 /// End of the string whose quote is at `start`. An unclosed one-line string
@@ -626,6 +642,15 @@ sqlalchemy = "^2.0"
         assert!(with(&format!("[{long}]")).is_empty());
         assert!(with(&format!("{long} = 1")).is_empty());
         assert!(with(&format!("\"x=\"{} = 1", " . \"y,\"".repeat(20_000))).is_empty());
+        // One long name costs as much, copied for every value under it.
+        let name = "a".repeat(2_000);
+        assert!(with(&format!("[{name}]")).is_empty());
+        assert!(with(&format!("[[\"{name}\"]]")).is_empty());
+        assert!(with(&format!("{name} = 1")).is_empty());
+        assert!(with(&format!("x = {{ {name} = 1 }}")).is_empty());
+        assert_eq!(with(&format!("x = \"{name}\"")), ["requests"]);
+        assert_eq!(with(&format!("x = [\"{name}\"]\ny = 1")), ["requests"]);
+        assert_eq!(with(&format!("x = [\n  \"{name}\",\n]")), ["requests"]);
         // Dots in values and comments are not key separators.
         assert_eq!(with(&format!("x = \"{long}\"")), ["requests"]);
         assert_eq!(

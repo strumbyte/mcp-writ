@@ -270,7 +270,8 @@ fn resolve_generate_capability(
                 "WARNING: {}; skipping native binary capability",
                 crate::termutil::sanitize_for_terminal(reason)
             );
-            let gap = format!("the server's code was not analyzed: {reason}");
+            // The hash section of the draft gives the reason.
+            let gap = "the server's code was not analyzed".to_string();
             (CapabilityProfile::empty(), Vec::new(), None, Some(gap))
         }
     }

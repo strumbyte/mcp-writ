@@ -30,14 +30,11 @@ impl std::fmt::Display for Permission {
     }
 }
 
-/// Confidence level of the heuristic match.
+/// How surely a project hint points to its permission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Confidence {
-    /// Schema inference only (lowest).
     Low = 0,
-    /// Keyword partial match in name or description.
     Medium = 1,
-    /// Exact tool name match (highest).
     High = 2,
 }
 
@@ -82,7 +79,7 @@ pub fn analyze_tool(tool: &ToolDefinition) -> IntentProfile {
     }
 
     // Layer 2: Keyword match in advertised text (not icons)
-    if let Some(profile) = match_keywords(tool, &name_lower) {
+    if let Some(profile) = match_keywords(tool) {
         return profile;
     }
 
@@ -155,8 +152,8 @@ fn match_exact_name(original_name: &str, name_lower: &str) -> Option<IntentProfi
 // Layer 2: Keyword match in name or description
 // ---------------------------------------------------------------------------
 
-/// Keyword patterns and associated permissions.
-/// Each entry: (keyword, permission)
+/// Keywords and the permission each points to. A keyword counts where a word
+/// starts with it: `runs`, `runShell`, and `run_shell`, but not `truncated`.
 const KEYWORD_RULES: &[(&str, Permission)] = &[
     // File system keywords
     ("file", Permission::FileRead),
@@ -164,6 +161,7 @@ const KEYWORD_RULES: &[(&str, Permission)] = &[
     ("directory", Permission::FileRead),
     ("folder", Permission::FileRead),
     ("write", Permission::FileWrite),
+    ("overwrite", Permission::FileWrite),
     ("delete", Permission::FileWrite),
     ("remove", Permission::FileWrite),
     ("create", Permission::FileWrite),
@@ -184,20 +182,49 @@ const KEYWORD_RULES: &[(&str, Permission)] = &[
     ("database", Permission::DatabaseAccess),
     ("query", Permission::DatabaseAccess),
     ("sql", Permission::DatabaseAccess),
+    ("mysql", Permission::DatabaseAccess),
+    ("postgres", Permission::DatabaseAccess),
 ];
 
-fn match_keywords(tool: &ToolDefinition, name_lower: &str) -> Option<IntentProfile> {
-    let advertised_lower = tool.advertised_text().to_lowercase();
-
-    let mut permissions = Vec::new();
-
-    for &(keyword, ref perm) in KEYWORD_RULES {
-        if (name_lower.contains(keyword) || advertised_lower.contains(keyword))
-            && !permissions.contains(perm)
-        {
-            permissions.push(perm.clone());
+/// The permissions of every rule whose keyword starts a word in one of
+/// `texts`, in the order of the rules.
+fn permissions_named<'t>(
+    rules: &[(&str, Permission)],
+    texts: impl IntoIterator<Item = &'t str>,
+) -> Vec<Permission> {
+    let mut found = vec![false; rules.len()];
+    for text in texts {
+        let bytes = text.as_bytes();
+        for at in (0..bytes.len()).filter(|&at| starts_word(bytes, at)) {
+            for ((keyword, _), found) in rules.iter().zip(&mut found) {
+                *found |= bytes[at..]
+                    .get(..keyword.len())
+                    .is_some_and(|word| word.eq_ignore_ascii_case(keyword.as_bytes()));
+            }
         }
     }
+    let mut permissions = Vec::new();
+    for ((_, permission), found) in rules.iter().zip(found) {
+        if found && !permissions.contains(permission) {
+            permissions.push(permission.clone());
+        }
+    }
+    permissions
+}
+
+/// `run` in `run_shell`, `dryRun`, and `HTTPRun`, where a word starts.
+fn starts_word(bytes: &[u8], at: usize) -> bool {
+    let is = |i: usize, f: fn(&u8) -> bool| bytes.get(i).is_some_and(f);
+    if !is(at, u8::is_ascii_alphabetic) || at == 0 || !is(at - 1, u8::is_ascii_alphabetic) {
+        return is(at, u8::is_ascii_alphabetic);
+    }
+    is(at, u8::is_ascii_uppercase)
+        && (is(at - 1, u8::is_ascii_lowercase) || is(at + 1, u8::is_ascii_lowercase))
+}
+
+fn match_keywords(tool: &ToolDefinition) -> Option<IntentProfile> {
+    let advertised = tool.advertised_text();
+    let permissions = permissions_named(KEYWORD_RULES, [tool.name.as_str(), &advertised]);
 
     if permissions.is_empty() {
         return None;
@@ -213,8 +240,7 @@ fn match_keywords(tool: &ToolDefinition, name_lower: &str) -> Option<IntentProfi
 // Layer 3: Schema inference
 // ---------------------------------------------------------------------------
 
-/// Schema argument names mapped to permissions.
-/// Each entry: (arg_name_substring, permission)
+/// Words in schema argument names and the permission each points to.
 const SCHEMA_ARG_RULES: &[(&str, Permission)] = &[
     ("path", Permission::FileRead),
     ("file", Permission::FileRead),
@@ -231,30 +257,12 @@ const SCHEMA_ARG_RULES: &[(&str, Permission)] = &[
 fn match_schema(tool: &ToolDefinition) -> Option<IntentProfile> {
     let schema_str = tool.input_schema.as_deref()?;
 
-    let mut permissions = Vec::new();
-
-    // Try to parse schema as JSON and extract property names
     let property_names = extract_property_names(schema_str);
-
-    if !property_names.is_empty() {
-        // Use parsed property names for matching
-        for prop_name in &property_names {
-            let prop_lower = prop_name.to_lowercase();
-            for &(arg_name, ref perm) in SCHEMA_ARG_RULES {
-                if prop_lower.contains(arg_name) && !permissions.contains(perm) {
-                    permissions.push(perm.clone());
-                }
-            }
-        }
+    let permissions = if property_names.is_empty() {
+        permissions_named(SCHEMA_ARG_RULES, [schema_str])
     } else {
-        // Fallback to substring search if JSON parsing fails
-        let schema_lower = schema_str.to_lowercase();
-        for &(arg_name, ref perm) in SCHEMA_ARG_RULES {
-            if schema_lower.contains(arg_name) && !permissions.contains(perm) {
-                permissions.push(perm.clone());
-            }
-        }
-    }
+        permissions_named(SCHEMA_ARG_RULES, property_names.iter().map(String::as_str))
+    };
 
     if permissions.is_empty() {
         return None;
@@ -566,5 +574,46 @@ mod tests {
         let p = analyze_tool(&t);
         assert!(p.required_permissions.contains(&Permission::FileRead));
         assert!(p.required_permissions.contains(&Permission::FileWrite));
+    }
+
+    // --- A keyword counts at the start of a word only ---
+
+    #[test]
+    fn keywords_inside_other_words_do_not_count() {
+        for text in [
+            "Output is truncated",
+            "Capital of a country",
+            "A security note",
+        ] {
+            assert_eq!(
+                analyze_tool(&tool("info", text, None)).required_permissions,
+                vec![Permission::Unknown],
+                "{text}"
+            );
+        }
+        let schema = r#"{"type":"object","properties":{"profile":{"type":"string"}}}"#;
+        assert_eq!(
+            analyze_tool(&tool("info", "", Some(schema))).required_permissions,
+            vec![Permission::Unknown]
+        );
+    }
+
+    #[test]
+    fn keywords_count_in_every_way_of_joining_words() {
+        for (name, text) in [
+            ("dry_run", ""),
+            ("dryRun", ""),
+            ("APIRun", ""),
+            ("x", "Runs a program"),
+            ("x", "この(shell)で実行"),
+            ("x", "これをshellで実行"),
+        ] {
+            assert!(
+                analyze_tool(&tool(name, text, None))
+                    .required_permissions
+                    .contains(&Permission::ProcessExec),
+                "{name} {text}"
+            );
+        }
     }
 }

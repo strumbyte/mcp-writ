@@ -57,8 +57,7 @@ pub fn generate_policy_with_version(
         "generate_policy_with_version accepts only validated versions (2 or 3)"
     );
     // Build the tools section first: when every emitted tool is denied
-    // (dispatcher-shaped servers where nothing could be grounded — F-10)
-    // the draft head must say so, or the operator reads an all-deny
+    // (F-10) the draft head must say so, or the operator reads an all-deny
     // policy as a generation bug.
     let mut tools_out = String::new();
     let (ungrounded_tools, emitted_tools, tools_list_pinned) =
@@ -70,12 +69,11 @@ pub fn generate_policy_with_version(
     out.push_str(&MarkerKind::Header.comment("all entries before deploying"));
     out.push('\n');
     if ungrounded_tools > 0 && ungrounded_tools == emitted_tools {
-        // Every emitted tool lacks grounding — the dispatcher-shaped
-        // case (guide §4.3, "Case C"). The note must say *why* that is,
-        // so an all-deny draft reads as the expected shape instead of a
-        // generation bug. The integrity bullet only claims the
-        // tools-list-hash pin when one was actually emitted — a draft
-        // built without live discovery carries no pin to rest on.
+        // The note says why nothing could be allowed, so an all-deny draft
+        // does not read as a generation bug (guide §4.3, "Case C"). The
+        // integrity bullet only claims the tools-list-hash pin when one was
+        // actually emitted — a draft built without live discovery carries no
+        // pin to rest on.
         let integrity_bullet = if tools_list_pinned {
             "//   - integrity rests on the tools-list-hash pin — the digest of the\n\
              //     tools/list that --live-discovery returned — so `check` and `run`\n\
@@ -89,12 +87,12 @@ pub fn generate_policy_with_version(
         out.push_str(&format!(
             "// NOTE: {ungrounded_tools}/{emitted_tools} tools in this draft carry no \
              capability grounding — every\n\
-             // discovered tool was emitted deny=#true. This is the dispatcher-shaped\n\
-             // case: tool names are not bound to handlers as string literals — calls\n\
+             // discovered tool was emitted deny=#true. The REVIEW marker of each tool\n\
+             // names its reason. The usual ones: its handler reaches code that is not\n\
+             // in the analyzed file or that the analysis does not know, or no handler\n\
+             // is registered under its name as a string literal, because all calls\n\
              // route through one entry point such as @server.call_tool() or\n\
-             // setRequestHandler — so capability analysis (syscalls, strings,\n\
-             // manifest) cannot be attributed per tool and no allowed/blocked\n\
-             // verdict can be proven (guide §4.3, \"Case C\"). What that leaves\n\
+             // setRequestHandler (guide §4.3, \"Case C\"). What that leaves\n\
              // to the operator:\n\
              //   - allow decisions are per tool: lift deny=#true only on tools you\n\
              //     have reviewed and keep; a kept tool needs side_effect and any\n\
@@ -106,8 +104,7 @@ pub fn generate_policy_with_version(
              // examples/policies/ holds maintained starting points.\n"
         ));
     } else if ungrounded_tools > 0 {
-        // Some tools are grounded and some are not — say how many, but
-        // do not claim the whole draft is dispatcher-shaped.
+        // Some tools are grounded and some are not — say how many.
         out.push_str(&format!(
             "// NOTE: {ungrounded_tools}/{emitted_tools} tools in this draft carry no \
              capability grounding —\n\
@@ -455,9 +452,8 @@ fn build_tools_section(
     // F-10 bookkeeping: tools emitted with no capability grounding —
     // Case-C verdicts and finding-only tools that never reached a
     // verdict. A draft where every tool is ungrounded gets the header
-    // note: dispatcher-shaped servers otherwise look like a
-    // generation bug. (Blocked and allowed tools have verdicts and
-    // count as grounded.)
+    // note. (Blocked and allowed tools have verdicts and count as
+    // grounded.)
     let mut ungrounded = 0usize;
 
     // Deny candidates first so a mismatch is not emitted as an allowed tool.
@@ -578,7 +574,12 @@ fn build_tools_section(
     }
 
     let mut tools_list_pinned = false;
-    if !tools.is_empty() || !discovered.is_empty() || workload.has_content() {
+    let nothing_found = |v: &PermissionVerdict| v.case == VerdictCase::NothingFound;
+    if !tools.is_empty()
+        || !discovered.is_empty()
+        || workload.has_content()
+        || result.warnings.iter().any(nothing_found)
+    {
         out.push_str("// === Tools ===\n");
         out.push_str("server \"auto-generated\" {\n");
         emit_workload_hashes(out, workload);
@@ -609,13 +610,19 @@ fn build_tools_section(
             out.push_str(tool_entry);
             out.push('\n');
         }
+        for verdict in result.warnings.iter().filter(|v| nothing_found(v)) {
+            out.push_str(&format!(
+                "    // {} — not listed, so calls to it are denied\n",
+                escape_kdl_comment(&verdict.reason)
+            ));
+        }
         out.push_str("}\n");
     }
 
     // F-10 bookkeeping for the draft head: `ungrounded` entries carry no
     // capability grounding (all Case C / verdict-less). `ungrounded ==
-    // tools.len()` is the dispatcher shape; a smaller nonzero count is
-    // the partial case the head also names.
+    // tools.len()` is the all-deny draft; a smaller nonzero count is the
+    // partial case the head also names.
     (ungrounded, tools.len(), tools_list_pinned)
 }
 
@@ -691,9 +698,10 @@ fn grounding_comments(result: &CrossValidationResult, tool_name: &str) -> String
     )
 }
 
-/// Determine side_effect value for a tool based on its permissions: the
-/// widest class any of them needs. A database is reached over a connection
-/// and can be written to, so it is never `read_only`.
+/// The one `side_effect` a tool's permissions call for: the first of
+/// `execute`, `write`, `network`, and `read_only` that applies. A database is
+/// reached over a connection and can be written to, so it is never
+/// `read_only`.
 fn determine_side_effect(result: &CrossValidationResult, tool_name: &str) -> &'static str {
     let tool_perms: Vec<&Permission> = result
         .allowed
@@ -773,9 +781,10 @@ fn build_fs_section(
     out.push_str("    }\n");
 }
 
-/// A path string from the binary under a directory that holds only shared
-/// libraries or CA certificates. Compared by component: `/library/x` is not
-/// under `/lib`.
+/// A path string from the binary under a directory of the system's libraries,
+/// their helper programs, or its TLS configuration, except the private keys
+/// that sit beside the certificates. Compared by component: `/library/x` is
+/// not under `/lib`.
 fn is_system_library_path(path: &str) -> bool {
     const ROOTS: &[&str] = &[
         "/lib",
@@ -793,25 +802,51 @@ fn is_system_library_path(path: &str) -> bool {
     ROOTS.iter().any(|root| {
         path.strip_prefix(root)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-    })
+    }) && !path.split('/').any(|component| component == "private")
 }
 
 /// A directory no seed may grant: the filesystem root, a home directory, or
-/// the directory of homes. A runtime installed or a script saved directly
-/// there says nothing about the rest of the tree, which holds unrelated
-/// private files. `homes` are the spellings of the generating user's home.
+/// a directory that contains homes. A runtime installed or a script saved
+/// directly there says nothing about the rest of the tree, which holds
+/// unrelated private files. `homes` are the spellings of the generating
+/// user's home.
 fn is_too_broad(dir: &Path, homes: &[PathBuf]) -> bool {
-    let is_users_dir = |d: &Path| {
-        d.parent().is_some_and(|p| p.parent().is_none())
-            && d.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| ["home", "users"].contains(&n.to_ascii_lowercase().as_str()))
-    };
     dir.parent().is_none()
         || dir == Path::new("/root")
-        || homes.iter().any(|h| h == dir)
+        || homes.iter().any(|home| home.starts_with(dir))
         || is_users_dir(dir)
         || dir.parent().is_some_and(is_users_dir)
+}
+
+/// `/home`, `/Users`, `C:\Users`, `/var/home`, or a Windows drive's `Users`
+/// under WSL (`/mnt/c/Users`).
+fn is_users_dir(dir: &Path) -> bool {
+    let Some(parent) = dir.parent() else {
+        return false;
+    };
+    let named = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("home") || n.eq_ignore_ascii_case("users"));
+    named
+        && (parent.parent().is_none()
+            || parent == Path::new("/var")
+            || parent.parent() == Some(Path::new("/mnt")))
+}
+
+/// What to grant of an install prefix: all of it, or, when it is too broad,
+/// the parts a runtime installed there reads.
+fn prefix_parts(prefix: &Path, homes: &[PathBuf]) -> Vec<PathBuf> {
+    let parts: Vec<PathBuf> = ["lib", "lib64", "pyvenv.cfg"]
+        .into_iter()
+        .map(|name| prefix.join(name))
+        .filter(|part| part.exists())
+        .collect();
+    if parts.is_empty() || !is_too_broad(prefix, homes) {
+        // Without any of them the seed pass names the prefix as withheld.
+        return vec![prefix.to_path_buf()];
+    }
+    parts
 }
 
 /// The generating user's home directory as spelled and as resolved — launch
@@ -1003,13 +1038,12 @@ fn build_runtime_seed_grants(
                 mode: "read",
                 origin: ctor(exe.to_path_buf()),
             });
-            if let Some(prefix) = dir.parent() {
-                grants.push(SeedGrant {
-                    dir: prefix.to_path_buf(),
-                    mode: "read",
-                    origin: ctor(exe.to_path_buf()),
-                });
-            }
+            let parts = dir.parent().map_or(Vec::new(), |p| prefix_parts(p, &homes));
+            grants.extend(parts.into_iter().map(|dir| SeedGrant {
+                dir,
+                mode: "read",
+                origin: ctor(exe.to_path_buf()),
+            }));
         }
     }
 
@@ -1115,11 +1149,11 @@ fn build_runtime_seed_grants(
                 if !anc.join("pyvenv.cfg").is_file() {
                     continue;
                 }
-                grants.push(SeedGrant {
-                    dir: anc.to_path_buf(),
+                grants.extend(prefix_parts(anc, &homes).into_iter().map(|dir| SeedGrant {
+                    dir,
                     mode: "read",
                     origin: ctor(base.to_path_buf()),
-                });
+                }));
                 // The `home=` line is operator-controlled config text —
                 // it seeds a grant only when it names a real base
                 // install: an absolute path with a parent whose
@@ -1137,13 +1171,14 @@ fn build_runtime_seed_grants(
                         mode: "read",
                         origin: SeedOrigin::VenvHome(base_home.clone()),
                     });
-                    if let Some(prefix) = base_home.parent() {
-                        grants.push(SeedGrant {
-                            dir: prefix.to_path_buf(),
-                            mode: "read",
-                            origin: SeedOrigin::VenvHome(base_home),
-                        });
-                    }
+                    let parts = base_home
+                        .parent()
+                        .map_or(Vec::new(), |p| prefix_parts(p, &homes));
+                    grants.extend(parts.into_iter().map(|dir| SeedGrant {
+                        dir,
+                        mode: "read",
+                        origin: SeedOrigin::VenvHome(base_home.clone()),
+                    }));
                 }
                 break;
             }
@@ -1193,6 +1228,7 @@ fn build_runtime_seed_grants(
     }
 
     let mut seeded = false;
+    let mut withheld: Vec<PathBuf> = Vec::new();
     for grant in grants {
         // Dedupe against earlier grants as they land — the spelled
         // interpreter resolves to the same directories as the resolved
@@ -1205,6 +1241,9 @@ fn build_runtime_seed_grants(
         if is_too_broad(&grant.dir, &homes)
             || grant.dir.components().any(|c| c == Component::ParentDir)
         {
+            if !withheld.contains(&grant.dir) {
+                withheld.push(grant.dir);
+            }
             continue;
         }
         if !seeded {
@@ -1230,6 +1269,13 @@ fn build_runtime_seed_grants(
             "        allow \"{}\" mode=\"{}\"\n",
             escape_kdl_string(&grant.dir.to_string_lossy()),
             grant.mode
+        ));
+    }
+    for dir in withheld {
+        out.push_str(&format!(
+            "        // not granted, too broad to derive from the launch: {} — if the \
+             server does not start, add what it reads there\n",
+            escape_kdl_comment(&dir.to_string_lossy())
         ));
     }
 }
@@ -1405,8 +1451,8 @@ fn build_syscalls_section(
         }
 
         push_unnamed_syscalls(out, &capability.syscalls);
-        push_dangerous_syscalls(out, &capability.syscalls, &allowed_set);
-        push_launch_syscall(out, &allowed_set);
+        push_dangerous_syscalls(out, capability);
+        push_launch_syscall(out, &allowed_set, interpreter_baseline.is_some());
 
         // REVIEW comments for blocked syscalls — skip verdicts whose
         // permission class another tool was allowed: those syscalls were
@@ -1415,39 +1461,21 @@ fn build_syscalls_section(
             if allowed_perms.contains(&verdict.permission) {
                 continue;
             }
-            match verdict.permission {
-                Permission::ProcessExec => {
-                    for sc in &capability.syscalls {
-                        if let Some(ref name) = sc.syscall_name
-                            && linux_syscalls::PROCESS.contains(&name.as_str())
-                        {
-                            out.push_str(&format!(
-                                "        {} {} detected in binary but blocked (excess capability){}\n",
-                                MarkerKind::SyscallBlocked.comment_head(),
-                                escape_kdl_comment(name),
-                                if name.starts_with("clone") {
-                                    "; starting a thread uses it too"
-                                } else {
-                                    ""
-                                }
-                            ));
-                        }
+            let class = match verdict.permission {
+                Permission::ProcessExec => linux_syscalls::PROCESS,
+                Permission::NetworkOutbound => linux_syscalls::NETWORK,
+                _ => continue,
+            };
+            for name in detected_syscalls(capability, class) {
+                out.push_str(&format!(
+                    "        {} {name} detected in binary but blocked (excess capability){}\n",
+                    MarkerKind::SyscallBlocked.comment_head(),
+                    if name.starts_with("clone") {
+                        "; starting a thread uses it too"
+                    } else {
+                        ""
                     }
-                }
-                Permission::NetworkOutbound => {
-                    for sc in &capability.syscalls {
-                        if let Some(ref name) = sc.syscall_name
-                            && linux_syscalls::NETWORK.contains(&name.as_str())
-                        {
-                            out.push_str(&format!(
-                                "        {} {} detected in binary but blocked (excess capability)\n",
-                                MarkerKind::SyscallBlocked.comment_head(),
-                                escape_kdl_comment(name)
-                            ));
-                        }
-                    }
-                }
-                _ => {}
+                ));
             }
         }
     } else if let Some((baseline_src, names)) = interpreter_baseline {
@@ -1477,7 +1505,7 @@ fn build_syscalls_section(
                 .collect();
             out.push_str(&format!("        allow {}\n", args.join(" ")));
         }
-        push_launch_syscall(out, &usable);
+        push_launch_syscall(out, &usable, true);
         let dropped: Vec<&str> = names
             .iter()
             .map(String::as_str)
@@ -1537,31 +1565,23 @@ fn build_network_section(
     result: &CrossValidationResult,
     capability: &CapabilityProfile,
 ) {
-    if !result
-        .allowed
-        .iter()
-        .any(|v| v.permission == Permission::NetworkOutbound)
-    {
+    if !result.allowed.iter().chain(&result.warnings).any(|v| {
+        v.case != VerdictCase::IntentOnly
+            && matches!(
+                v.permission,
+                Permission::NetworkOutbound | Permission::DatabaseAccess
+            )
+    }) {
         return;
     }
     out.push_str("    // === Network ===\n");
     out.push_str(&format!(
-        "    {} NetworkOutbound capability detected — deny-all stays the\n",
+        "    {} a tool uses or may use the network — deny-all stays the\n",
         MarkerKind::NetworkOutbound.comment_head()
     ));
     out.push_str("    // posture; declare each destination and port explicitly, e.g.\n");
     out.push_str("    //   network { allow host=\"<ip-or-name>\" proto=\"tcp\" port=<port> }\n");
-    // The same syscall name can recur across call sites — the advisory
-    // lists each sanitized name once, in first-seen order.
-    let mut seen_datagram: HashSet<String> = HashSet::new();
-    let datagram: Vec<String> = capability
-        .syscalls
-        .iter()
-        .filter_map(|sc| sc.syscall_name.as_deref())
-        .filter(|n| linux_syscalls::DATAGRAM.contains(n))
-        .map(escape_kdl_comment)
-        .filter(|n| seen_datagram.insert(n.clone()))
-        .collect();
+    let datagram = detected_syscalls(capability, linux_syscalls::DATAGRAM);
     if !datagram.is_empty() {
         out.push_str(&format!(
             "    {} datagram syscalls ({}) — compatible with UDP but\n",
@@ -1645,6 +1665,18 @@ fn push_unnamed_syscalls(out: &mut String, sites: &[ResolvedSyscall]) {
     }
 }
 
+/// The names in `class` that the binary uses, each once, in table order.
+fn detected_syscalls(capability: &CapabilityProfile, class: &[&'static str]) -> Vec<&'static str> {
+    let used: HashSet<&str> = capability
+        .syscalls
+        .iter()
+        .filter_map(|sc| sc.syscall_name.as_deref())
+        .collect();
+    let mut names = class.to_vec();
+    names.retain(|n| used.contains(n));
+    names
+}
+
 /// Capabilities of the program that no tool accounts for and that no syscall
 /// line shows. Nothing in the draft depends on them. Only meaningful when the
 /// tool definitions are known.
@@ -1653,20 +1685,13 @@ fn push_unused_capabilities(
     result: &CrossValidationResult,
     capability: &CapabilityProfile,
 ) {
-    let detected = |class: &[&str]| {
-        capability
-            .syscalls
-            .iter()
-            .filter_map(|sc| sc.syscall_name.as_deref())
-            .any(|n| class.contains(&n))
-    };
     for verdict in result.blocked.iter().filter(|v| v.tool_name.is_none()) {
-        let shown = match verdict.permission {
-            Permission::ProcessExec => detected(linux_syscalls::PROCESS),
-            Permission::NetworkOutbound => detected(linux_syscalls::NETWORK),
-            _ => false,
+        let class = match verdict.permission {
+            Permission::ProcessExec => linux_syscalls::PROCESS,
+            Permission::NetworkOutbound => linux_syscalls::NETWORK,
+            _ => &[],
         };
-        if !shown {
+        if detected_syscalls(capability, class).is_empty() {
             out.push_str(&format!(
                 "    // NOTE: {}\n",
                 escape_kdl_comment(&verdict.reason)
@@ -1676,16 +1701,11 @@ fn push_unused_capabilities(
 }
 
 /// Detected syscalls that reach past the sandbox. The program may only link
-/// them, so the draft leaves the grant to the reviewer. An interpreter
-/// baseline that lists one has made that decision already.
-fn push_dangerous_syscalls(out: &mut String, sites: &[ResolvedSyscall], allowed: &[&str]) {
-    let names: std::collections::BTreeSet<&str> = sites
-        .iter()
-        .filter_map(|sc| sc.syscall_name.as_deref())
-        .filter(|n| linux_syscalls::DANGEROUS.contains(n) && !allowed.contains(n))
-        .collect();
+/// them, so the draft leaves the grant to the reviewer.
+fn push_dangerous_syscalls(out: &mut String, capability: &CapabilityProfile) {
+    let mut names = detected_syscalls(capability, linux_syscalls::DANGEROUS);
+    names.sort_unstable();
     if !names.is_empty() {
-        let names: Vec<&str> = names.into_iter().collect();
         out.push_str(&format!(
             "        {} detected in binary but not allowed: {}\n",
             MarkerKind::SyscallDangerous.comment_head(),
@@ -1695,13 +1715,24 @@ fn push_dangerous_syscalls(out: &mut String, sites: &[ResolvedSyscall], allowed:
 }
 
 /// `plan` and `run` refuse a syscall list without `execve`, which starts the
-/// server itself. The draft does not add it: seccomp would allow it to the
-/// server too.
-fn push_launch_syscall(out: &mut String, allowed: &[&str]) {
-    if !allowed.contains(&"execve") {
+/// server itself. An interpreter also starts threads. The draft adds none of
+/// them: seccomp would allow them to the server too.
+fn push_launch_syscall(out: &mut String, allowed: &[&str], interpreter: bool) {
+    let needed: &[&str] = if interpreter {
+        &["execve", "clone", "clone3"]
+    } else {
+        &["execve"]
+    };
+    let missing: Vec<String> = needed
+        .iter()
+        .filter(|name| !allowed.contains(name))
+        .map(|name| format!("\"{name}\""))
+        .collect();
+    if !missing.is_empty() {
         out.push_str(&format!(
-            "        {} \"execve\" is not in this list, but starting the server needs it\n",
-            MarkerKind::LaunchSyscall.comment_head()
+            "        {} not in this list, but starting the server needs it: {}\n",
+            MarkerKind::LaunchSyscall.comment_head(),
+            missing.join(", ")
         ));
     }
 }

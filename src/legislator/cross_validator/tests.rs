@@ -610,3 +610,37 @@ fn common_calls_do_not_prove_a_capability() {
     assert!(supports(&["fopen"], &[], Permission::FileWrite));
     assert!(supports(&[], &["openat"], Permission::FileWrite));
 }
+
+#[test]
+fn database_intent_is_supported_by_socket_syscalls() {
+    let cap = make_capability(RiskFlags::default(), &["socket", "connect"], vec![], vec![]);
+    let result = cross_validate(&cap, &[make_intent("q", vec![Permission::DatabaseAccess])]);
+    assert_eq!(result.allowed.len(), 1, "{result:?}");
+    assert!(result.warnings.is_empty(), "{result:?}");
+}
+
+#[test]
+fn incomplete_source_tool_says_what_was_found() {
+    let mut cap = source_cap(
+        "t",
+        vec![Permission::FileRead, Permission::ProcessExec],
+        true,
+    );
+    cap.complete = false;
+    let result = cross_validate_source(&[cap], &[]);
+    assert!(result.allowed.is_empty(), "{result:?}");
+    assert!(
+        result.warnings[0]
+            .reason
+            .ends_with("; found so far: file:read, process:exec"),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn source_tool_with_nothing_found_is_reported() {
+    let result = cross_validate_source(&[source_cap("add", vec![], true)], &[]);
+    assert!(result.allowed.is_empty() && result.blocked.is_empty());
+    assert_eq!(result.warnings.len(), 1, "{result:?}");
+    assert_eq!(result.warnings[0].case, VerdictCase::NothingFound);
+}

@@ -983,7 +983,7 @@ fn test_no_opaque_candidate_without_string_fields() {
 
 #[test]
 fn test_all_case_c_draft_gets_header_note() {
-    // F-10: a dispatcher-shaped server grounds nothing — every tool
+    // F-10: when nothing can be grounded, every tool
     // lands in warnings (Case C) and is emitted deny=#true. The draft
     // head must say the denials are unproven, and point at the
     // maintained example policies. With live-discovered tools the
@@ -1011,14 +1011,14 @@ fn test_all_case_c_draft_gets_header_note() {
     );
     assert!(
         kdl_str.contains("every\n// discovered tool was emitted deny=#true"),
-        "dispatcher note must own the all-deny shape: {kdl_str}"
+        "the note must own the all-deny shape: {kdl_str}"
     );
     // The note must explain why nothing could be grounded, what the
     // integrity anchor is, and the operator workflow — not just say
     // "review each entry".
     for phrase in [
-        "tool names are not bound to handlers as string literals",
-        "capability analysis",
+        "code that is not\n// in the analyzed file",
+        "registered under its name as a string literal",
         "allow decisions are per tool",
         "integrity rests on the tools-list-hash pin",
         "regenerate into a separate file",
@@ -1037,7 +1037,7 @@ fn test_all_case_c_draft_gets_header_note() {
 
 #[test]
 fn test_all_case_c_draft_without_pin_says_so() {
-    // Same dispatcher shape, but nothing was discovered — no
+    // The same draft, but nothing was discovered — no
     // tools-list-hash line is emitted, so the head must not claim one.
     // Claiming an absent pin would point the operator at an integrity
     // anchor that does not exist.
@@ -1545,7 +1545,13 @@ fn draft_names_what_the_launch_and_threads_need() {
             &WorkloadHashes::default(),
         )
     };
-    assert!(draft(&["read"], vec![]).contains("REVIEW: launch-syscall: \"execve\""));
+    let kdl = draft(&["read"], vec![]);
+    assert!(
+        kdl.contains(
+            "REVIEW: launch-syscall: not in this list, but starting the server needs it: \"execve\"\n"
+        ),
+        "{kdl}"
+    );
     assert!(!draft(&["execve"], vec![]).contains("launch-syscall"));
 
     let kdl = draft(
@@ -2884,13 +2890,20 @@ fn too_broad_covers_root_and_homes_only() {
         "/Users/bob",
         "/srv/alice",
         "/data/alice",
+        "/srv",
+        "/data",
+        "/var/home",
+        "/var/home/bob",
+        "/mnt/c/Users",
+        "/mnt/c/Users/bob",
     ] {
         assert!(is_too_broad(Path::new(dir), &homes), "{dir}");
     }
     for dir in [
         "/usr",
-        "/srv",
+        "/srv/bob",
         "/opt/app",
+        "/mnt/c/tools",
         "/home/bob/server",
         "/srv/home/x",
     ] {
@@ -3085,4 +3098,77 @@ fn interpreted_draft_with_a_read_only_tool_loads() {
         assert!(kdl.contains("side_effect=\"read_only\""), "{kdl}");
         load_policy_str(&kdl);
     }
+}
+
+/// A runtime installed directly in the home directory keeps what it needs to
+/// start; the rest of the home directory is named, not granted.
+#[test]
+fn runtime_in_a_too_broad_prefix_keeps_its_library() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = std::fs::canonicalize(dir.path()).unwrap();
+    std::fs::create_dir_all(home.join("lib")).unwrap();
+    std::fs::write(home.join("pyvenv.cfg"), "").unwrap();
+    let homes = [home.clone()];
+    assert_eq!(
+        prefix_parts(&home, &homes),
+        [home.join("lib"), home.join("pyvenv.cfg")]
+    );
+    assert_eq!(prefix_parts(&home, &[]), [home]);
+}
+
+#[test]
+fn network_advice_covers_databases_and_unproven_tools() {
+    let cap = make_capability(RiskFlags::default(), &[], vec![], vec![]);
+    let draft = |allowed, warnings| {
+        let result = CrossValidationResult {
+            allowed,
+            blocked: vec![],
+            warnings,
+        };
+        generate_policy(&result, &cap, None, &[], &WorkloadHashes::default())
+    };
+    let verdict = |permission, case| vec![make_verdict(permission, Some("t"), case)];
+    for kdl in [
+        draft(verdict(Permission::DatabaseAccess, VerdictCase::A), vec![]),
+        draft(vec![], verdict(Permission::NetworkOutbound, VerdictCase::C)),
+    ] {
+        assert!(kdl.contains("REVIEW: network-outbound:"), "{kdl}");
+    }
+    let kdl = draft(
+        vec![],
+        verdict(Permission::NetworkOutbound, VerdictCase::IntentOnly),
+    );
+    assert!(!kdl.contains("network-outbound"), "{kdl}");
+}
+
+#[test]
+fn draft_names_each_blocked_syscall_once_and_what_an_interpreter_needs() {
+    let cap = make_capability(
+        RiskFlags::default(),
+        &["execve", "clone3", "execve"],
+        vec![],
+        vec![],
+    );
+    let result = CrossValidationResult {
+        allowed: vec![],
+        blocked: vec![make_verdict(Permission::ProcessExec, None, VerdictCase::B)],
+        warnings: vec![],
+    };
+    let workload = WorkloadHashes {
+        interpreter: Some(InterpreterKind::Node),
+        ..Default::default()
+    };
+    let kdl = generate_policy(&result, &cap, None, &[], &workload);
+    assert_eq!(kdl.matches("execve detected in binary").count(), 1, "{kdl}");
+    assert!(
+        kdl.contains("needs it: \"execve\", \"clone\", \"clone3\"\n"),
+        "{kdl}"
+    );
+}
+
+#[test]
+fn private_keys_are_not_system_libraries() {
+    assert!(is_system_library_path("/etc/ssl/certs"));
+    assert!(!is_system_library_path("/etc/ssl/private/server.key"));
+    assert!(!is_system_library_path("/etc/pki/tls/private"));
 }
