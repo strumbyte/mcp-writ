@@ -66,6 +66,7 @@ async fn wslc_session_model() {
     let sess_name = format!("mcp-writ-wslc-sess-{}", std::process::id());
     let storage = session_storage_root().join(&sess_name);
     std::fs::create_dir_all(&storage).expect("session storage dir");
+    let _cleanup = DedicatedSessionCleanup::new(&sess_name, &storage);
     let storage_arg = storage.display().to_string();
     let bare_name = format!("{sess_name}-bare");
     let bare_enter = wslc_bounded(
@@ -136,11 +137,11 @@ async fn wslc_session_model() {
     // `session terminate` unscoped (that would hit the default).
     if entered {
         let _ = wslc(&[
+            "--session",
+            sess_name.as_str(),
             "system",
             "session",
             "terminate",
-            "--session",
-            sess_name.as_str(),
         ])
         .await;
         let gone = poll(30, 1000, || {

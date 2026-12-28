@@ -380,6 +380,7 @@ async fn wslc_perf_stats() {
     let sess_name = format!("mcp-writ-wslc-cold-{}", std::process::id());
     let storage = session_storage_root().join(&sess_name);
     std::fs::create_dir_all(&storage).expect("session storage dir");
+    let _cleanup = DedicatedSessionCleanup::new(&sess_name, &storage);
     let seed_dir = storage.clone();
     let seeded = blocking(move || seed_session_store(&seed_dir)).await;
     let mut cold_enter_s: Option<f64> = None;
@@ -420,11 +421,11 @@ async fn wslc_perf_stats() {
             }
             let _ = timeout(Duration::from_secs(30), enter.wait()).await;
             let _ = wslc(&[
+                "--session",
+                sess_name.as_str(),
                 "system",
                 "session",
                 "terminate",
-                "--session",
-                sess_name.as_str(),
             ])
             .await;
             assert!(ok, "first scoped run in the cold session must succeed");
@@ -547,6 +548,7 @@ async fn wslc_storage_layout() {
     let sess_name = format!("mcp-writ-wslc-store-{}", std::process::id());
     let storage = session_storage_root().join(&sess_name);
     std::fs::create_dir_all(&storage).expect("session storage dir");
+    let _cleanup = DedicatedSessionCleanup::new(&sess_name, &storage);
     let seed_dir = storage.clone();
     let seeded = blocking(move || seed_session_store(&seed_dir)).await;
     let before = dir_listing(&storage);
@@ -585,11 +587,11 @@ async fn wslc_storage_layout() {
     }
     if entered {
         let _ = wslc(&[
+            "--session",
+            sess_name.as_str(),
             "system",
             "session",
             "terminate",
-            "--session",
-            sess_name.as_str(),
         ])
         .await;
     }

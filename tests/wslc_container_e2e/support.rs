@@ -790,6 +790,91 @@ pub fn seed_session_store(dir: &Path) -> bool {
         .is_some()
 }
 
+/// Drop guard for one dedicated session: terminate it by name, then
+/// delete its storage dir — the seeded VHD is a multi-GB copy. Runs on
+/// a failed assertion too. Declare it before the `enter` child so the
+/// child is dropped first. Storage whose session cannot be confirmed
+/// gone is kept and reported, never deleted under a live VM.
+pub struct DedicatedSessionCleanup {
+    name: String,
+    storage: PathBuf,
+}
+
+impl DedicatedSessionCleanup {
+    pub fn new(name: &str, storage: &Path) -> Self {
+        Self {
+            name: name.to_string(),
+            storage: storage.to_path_buf(),
+        }
+    }
+
+    /// Non-panicking `wslc` call — a second panic while a failed test
+    /// unwinds would abort the whole test binary.
+    fn wslc(args: &[&str], secs: u64) -> Option<std::process::Output> {
+        let cmd = wslc_driver()?.std_command().ok()?;
+        run_command(cmd, args, secs).filter(|o| o.status.success())
+    }
+
+    /// `None` when the listing itself failed: unknown is not "gone".
+    fn listed(&self, secs: u64) -> Option<bool> {
+        let out = Self::wslc(&["system", "session", "list"], secs)?;
+        Some(
+            decode_cli(&out.stdout)
+                .split_whitespace()
+                .any(|column| column == self.name),
+        )
+    }
+
+    fn clean_up(&self) -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        // Whole seconds left for one CLI call; `None` once expired.
+        let call_budget = || {
+            let left = deadline.saturating_duration_since(Instant::now());
+            Some(left.as_secs().min(CLI_TIMEOUT_SECS)).filter(|secs| *secs > 0)
+        };
+        let mut error = "cleanup deadline expired".to_string();
+        while let Some(secs) = call_budget() {
+            error = match self.listed(secs) {
+                Some(false) => match std::fs::remove_dir_all(&self.storage) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                    // The VHD can stay attached briefly after the
+                    // session leaves the listing.
+                    Err(e) => e.to_string(),
+                },
+                Some(true) => {
+                    // `--session` is a global option: rejected after the verb.
+                    if let Some(secs) = call_budget() {
+                        let args = ["--session", &self.name, "system", "session", "terminate"];
+                        let _ = Self::wslc(&args, secs);
+                    }
+                    "session is still listed".to_string()
+                }
+                None => "session listing failed".to_string(),
+            };
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        Err(error)
+    }
+}
+
+impl Drop for DedicatedSessionCleanup {
+    fn drop(&mut self) {
+        if let Err(e) = self.clean_up() {
+            let message = format!(
+                "dedicated session {} left storage at {}: {e}",
+                self.name,
+                self.storage.display()
+            );
+            if std::thread::panicking() {
+                eprintln!("{message}");
+            } else {
+                panic!("{message}");
+            }
+        }
+    }
+}
+
 pub fn session_dirs() -> SessionDirs {
     let root = tempfile::Builder::new()
         .prefix("mcp_writ_wslc_run_")
