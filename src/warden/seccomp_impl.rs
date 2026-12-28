@@ -782,7 +782,12 @@ fn syscall_numbers(name: &str) -> Vec<i64> {
         // can target other processes — the widening is inherent to that
         // call, not this mapping).
         "getrlimit" | "setrlimit" => vec![libc::SYS_prlimit64],
-        "futimesat" => vec![libc::SYS_utimensat],
+        "futimesat" | "utime" | "utimes" => vec![libc::SYS_utimensat],
+        "getdents" => vec![libc::SYS_getdents64],
+        "eventfd" => vec![libc::SYS_eventfd2],
+        "signalfd" => vec![libc::SYS_signalfd4],
+        "inotify_init" => vec![libc::SYS_inotify_init1],
+        "epoll_create" => vec![libc::SYS_epoll_create1],
         _ => Vec::new(),
     };
     if let Some(nr) = HOST.number(name)

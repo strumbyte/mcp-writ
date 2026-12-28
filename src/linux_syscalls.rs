@@ -2,7 +2,8 @@
 //!
 //! The analysis turns numbers into names, the policy draft writes the names,
 //! and seccomp turns them back into numbers. All of them read this one table,
-//! so a name the draft emits is always a name the filter can grant.
+//! so a name the draft emits is one the filter can grant on the same
+//! architecture.
 
 /// The syscalls of one architecture, sorted by number.
 pub struct SyscallTable(&'static [(u16, &'static str)]);
@@ -131,9 +132,12 @@ pub const DANGEROUS: &[&str] = &[
     "process_vm_readv",
     "process_vm_writev",
     "pidfd_getfd",
+    "process_madvise",
+    "kcmp",
     // Namespaces and mounts.
     "unshare",
     "setns",
+    "chroot",
     "mount",
     "umount2",
     "pivot_root",
@@ -144,8 +148,9 @@ pub const DANGEROUS: &[&str] = &[
     "move_mount",
     "open_tree",
     "mount_setattr",
-    // Opens a file by handle, past every path rule.
+    // Reach files past every path rule: by handle, or by watching a mount.
     "open_by_handle_at",
+    "fanotify_init",
     // Operations submitted to a ring do not pass the seccomp filter again.
     // runtime/node.kdl leaves these out on purpose.
     "io_uring_setup",
@@ -173,9 +178,12 @@ pub const DANGEROUS: &[&str] = &[
     "quotactl_fd",
     "ioperm",
     "iopl",
+    "sethostname",
+    "setdomainname",
     "settimeofday",
     "clock_settime",
     "clock_adjtime",
+    "adjtimex",
 ];
 
 /// x86-64, Linux v6.12 (`arch/x86/entry/syscalls/syscall_64.tbl`), without the

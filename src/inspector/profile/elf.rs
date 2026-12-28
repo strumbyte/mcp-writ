@@ -7,7 +7,7 @@ use crate::inspector::target::{
 };
 use crate::inspector::text_section::section_bytes;
 use goblin::elf::program_header::PT_LOAD;
-use goblin::elf::section_header::SHT_NOBITS;
+use goblin::elf::section_header::{SHT_NOBITS, SHT_NULL};
 
 use super::regions::{self, Region, clip};
 
@@ -20,8 +20,9 @@ const MAX_CODE_REGION_NAME_BYTES: usize = 1 << 20;
 ///
 /// Returns the target with its code regions recorded, the analysis state,
 /// and the resolved sites. `Analyzed` means every executable byte of this
-/// file was decoded or holds no syscall instruction; code that is known and
-/// was not decoded is `Partial`.
+/// file was decoded, holds no syscall instruction, or is data by its section
+/// header, which the detail then says; code that is known and was not decoded
+/// is `Partial`.
 pub(super) fn resolve_syscalls(
     elf_bytes: &[u8],
     elf: &goblin::elf::Elf<'_>,
@@ -79,14 +80,21 @@ pub(super) fn resolve_syscalls(
             "{overlapping} executable range(s) overlapping an earlier one were not decoded"
         ));
     }
-    let missed = undecoded_entries(elf_bytes, elf, &covered, target.isa);
-    if missed > 0 {
+    let undecoded = undecoded(elf_bytes, elf, &covered, target.isa);
+    if undecoded.entries > 0 {
         gaps.push(format!(
-            "{missed} possible syscall instruction(s) in executable segment bytes outside every \
-             executable section"
+            "{} possible syscall instruction(s) in executable segment bytes outside every section",
+            undecoded.entries
         ));
     }
-    let (state, syscalls) = regions::decode(&mut target, &decodable, gaps);
+    let (mut state, syscalls) = regions::decode(&mut target, &decodable, gaps);
+    if undecoded.data_bytes > 0 {
+        let note = format!(
+            "{} byte(s) of data sections are mapped executable and were not decoded",
+            undecoded.data_bytes
+        );
+        regions::add_detail(&mut state, &note);
+    }
     (target, state, syscalls)
 }
 
@@ -162,44 +170,60 @@ fn record_code_regions(elf: &goblin::elf::Elf<'_>, target: &mut AnalysisTarget) 
     gaps
 }
 
-/// Syscall instructions, by byte pattern, in bytes that an executable
-/// segment maps but no decoded range covers.
-///
-/// The section table is only a claim: the loader maps segments. Data that
-/// shares an executable segment can match by chance, so a match is a reason
-/// to say `Partial`, never a finding.
-fn undecoded_entries(
+/// What executable segments map outside every decoded range.
+#[derive(Debug, Default, PartialEq)]
+struct Undecoded {
+    /// Syscall instructions, by byte pattern, in bytes no section names.
+    entries: usize,
+    /// Bytes the section table marks as data.
+    data_bytes: usize,
+}
+
+/// The section table is only a claim: the loader maps segments. Bytes that no
+/// section names have no reason to hold a syscall instruction, so they are
+/// searched. Linkers put read-only data next to the code, where the pattern
+/// occurs by chance; those bytes are only counted.
+fn undecoded(
     elf_bytes: &[u8],
     elf: &goblin::elf::Elf<'_>,
-    covered: &[(usize, usize)],
+    decoded: &[(usize, usize)],
     isa: Isa,
-) -> usize {
+) -> Undecoded {
+    let clamp = |v: u64| v.min(elf_bytes.len() as u64) as usize;
+    let range = |offset: u64, size: u64| (clamp(offset), clamp(offset.saturating_add(size)));
     let mut mapped: Vec<(usize, usize)> = elf
         .program_headers
         .iter()
         .filter(|ph| ph.p_type == PT_LOAD && ph.is_executable())
-        .map(|ph| {
-            let end = ph.p_offset.saturating_add(ph.p_filesz);
-            let clamp = |v: u64| v.min(elf_bytes.len() as u64) as usize;
-            (clamp(ph.p_offset), clamp(end))
-        })
+        .map(|ph| range(ph.p_offset, ph.p_filesz))
         .collect();
     mapped.sort_unstable();
+    let code = decoded.iter().map(|&(start, end)| (start, end, false));
+    let data = elf.section_headers.iter().filter_map(|sh| {
+        let (start, end) = range(sh.sh_offset, sh.sh_size);
+        let named = !matches!(sh.sh_type, SHT_NULL | SHT_NOBITS) && !sh.is_executable();
+        (named && start < end).then_some((start, end, true))
+    });
+    let mut sections: Vec<(usize, usize, bool)> = code.chain(data).collect();
+    sections.sort_unstable();
 
-    // `at` never moves back, so each byte is searched once however many
-    // segments map it.
-    let mut found = 0usize;
+    // `at` never moves back, so each byte is counted once however many
+    // segments map it or sections name it.
+    let mut found = Undecoded::default();
     let mut at = 0usize;
-    let mut covered = covered.iter().copied().peekable();
+    let mut sections = sections.into_iter().peekable();
     for (start, end) in mapped {
         at = at.max(start);
         while at < end {
-            while covered.next_if(|&(_, c_end)| c_end <= at).is_some() {}
-            let (gap_end, next) = match covered.peek() {
-                Some(&(c_start, c_end)) if c_start < end => (c_start.max(at), c_end),
-                _ => (end, end),
+            while sections.next_if(|s| s.1 <= at).is_some() {}
+            let (gap_end, next, is_data) = match sections.peek() {
+                Some(&(s, e, is_data)) if s < end => (s.max(at), e.min(end), is_data),
+                _ => (end, end, false),
             };
-            found += count_entries(elf_bytes, at, gap_end, isa);
+            found.entries += count_entries(elf_bytes, at, gap_end, isa);
+            if is_data {
+                found.data_bytes += next - gap_end;
+            }
             at = next;
         }
     }
@@ -277,7 +301,7 @@ fn unsupported_gate(target: &AnalysisTarget) -> Option<AnalysisState> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::inspector::target::BinaryFormat;
+    use crate::inspector::target::{AnalysisStatus, BinaryFormat};
 
     /// Minimal ELF64 (LE, x86-64) with two executable PROGBITS sections
     /// whose names come from one shared shstrtab, plus the null and
@@ -484,14 +508,20 @@ mod tests {
 
     #[test]
     fn syscall_in_a_segment_outside_its_sections_is_partial() {
-        // The second copy is mapped executable, but its section says data.
         let code = [WRITE, WRITE].concat();
         let sections = [(".text", 1, 6, 0x200, 7), (".rodata", 1, 2, 0x207, 7)];
         // Repeated segments must not count the same bytes again.
         let segments = [(PT_LOAD, X, 0x200, 14), (PT_LOAD, X, 0x200, 14)];
-        let (_, state, sites) = resolve(&image(&segments, &sections, &code));
+        let (_, state, sites) = resolve(&image(&segments, &sections[..1], &code));
         assert_eq!(sites.len(), 1);
         assert_partial(&state, "1 possible syscall instruction(s) in executable");
+
+        // A section that says data: matches there are chance, so only noted.
+        let (_, state, sites) = resolve(&image(&segments, &sections, &code));
+        assert_eq!(sites.len(), 1);
+        assert_eq!(state.status, AnalysisStatus::Analyzed);
+        let detail = state.detail.as_deref().unwrap_or_default();
+        assert!(detail.starts_with("7 byte(s) of data sections"), "{detail}");
 
         // The same bytes in a segment without execute permission are data.
         let segments = [(PT_LOAD, X, 0x200, 7), (PT_LOAD, 4, 0x207, 7)];

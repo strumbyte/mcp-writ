@@ -25,6 +25,12 @@ fn analysis_incomplete(state: &AnalysisState) -> bool {
     )
 }
 
+/// `socketpair` is in the class because a policy without network access must
+/// not hand out sockets, but it connects a program to itself only.
+fn is_network(name: &str) -> bool {
+    name != "socketpair" && linux_syscalls::NETWORK.contains(&name)
+}
+
 pub(super) fn compute_risk_score(
     symbols: &SymbolProfile,
     syscalls: &[ResolvedSyscall],
@@ -43,11 +49,10 @@ pub(super) fn compute_risk_score(
     }
 
     // socket/connect syscall detected: +20
-    if syscalls.iter().any(|s| {
-        s.syscall_name
-            .as_deref()
-            .is_some_and(|n| linux_syscalls::NETWORK.contains(&n))
-    }) {
+    if syscalls
+        .iter()
+        .any(|s| s.syscall_name.as_deref().is_some_and(is_network))
+    {
         score += 20;
     }
 
@@ -143,7 +148,7 @@ pub(super) fn build_risk_summary(
     let net_names: Vec<&str> = syscalls
         .iter()
         .filter_map(|s| s.syscall_name.as_deref())
-        .filter(|n| linux_syscalls::NETWORK.contains(n))
+        .filter(|n| is_network(n))
         .collect();
     if !net_names.is_empty() {
         summary.push(format!(

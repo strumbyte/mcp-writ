@@ -21,13 +21,12 @@ use goblin::mach::MachO;
 use goblin::mach::bind_opcodes as op;
 use goblin::mach::constants::{self, cputype};
 use goblin::mach::load_command::{self as lc, CommandVariant};
-use goblin::mach::symbols::Nlist;
+use goblin::mach::symbols::{N_EXT, N_TYPE, N_UNDF};
 
 use crate::error::InspectorError;
 use crate::inspector::elf_parser::{
     ImportSymbol, SymbolProfile, build_risk_flags, classify_symbol,
 };
-use crate::inspector::preflight;
 use crate::inspector::strings::{self, StringFindings};
 use crate::inspector::target::MachOPlatform;
 
@@ -54,27 +53,13 @@ const STRING_SECTIONS: &[&str] = &[
     "__info_plist",
 ];
 
-/// Parse one Mach-O slice (thin file bytes or an extracted fat slice).
-///
-/// A fat slice is a self-contained Mach-O: its load-command file offsets
-/// are relative to the slice start, which is why callers pass the slice
-/// bytes with offset 0 — never conflated with container offsets.
-pub(crate) fn parse_slice(slice_bytes: &[u8]) -> Result<MachO<'_>, InspectorError> {
-    preflight::parse_macho(slice_bytes)
-}
-
 /// Derived-state bounds for executable-region enumeration, mirroring
 /// the ELF path's `MAX_CODE_REGIONS`. The input cap covers file bytes,
 /// not the decode work a hostile section table multiplies: every
 /// declared executable region is independently disassembled downstream,
-/// so the retained set is capped in count and in aggregate bytes.
+/// so the retained set is capped in count. Retained ranges are disjoint,
+/// so their bytes never exceed the slice.
 pub(crate) const MAX_CODE_REGIONS: usize = 4096;
-/// Aggregate decode budget for one slice — the same bound the top-level
-/// read applies to the input. Coalescing below already keeps retained
-/// ranges disjoint, so their sum can never exceed the slice; the
-/// constant makes that invariant an explicit budget rather than an
-/// emergent property.
-pub(crate) const MAX_CODE_REGION_BYTES: u64 = crate::inspector::MAX_ANALYZED_FILE_BYTES;
 /// Executable-section *declarations* retained for coalescing — larger
 /// than `MAX_CODE_REGIONS` so overlapping declarations cannot crowd
 /// later disjoint sections out of the kept set, but still bounded:
@@ -103,13 +88,13 @@ const MAX_STRING_SCAN_BYTES: u64 = crate::inspector::MAX_ANALYZED_FILE_BYTES;
 /// the input bound. A section whose range starts inside an
 /// earlier-kept one is dropped whole rather than clipped — clipping
 /// could start the decode mid-instruction and fabricate sites. Dropped
-/// or budget-cut sections return as a `Some` detail note so the caller
+/// or budget-cut sections are named in the second value so the caller
 /// can mark the analysis `Partial`; the region list never silently
 /// narrows.
 pub(crate) fn executable_sections<'a>(
     macho: &'a MachO<'a>,
     slice_len: u64,
-) -> Result<(Vec<MachOCodeRegion<'a>>, Option<String>), InspectorError> {
+) -> Result<(Vec<MachOCodeRegion<'a>>, Vec<String>), InspectorError> {
     let mut regions = Vec::new();
     let mut candidates_truncated = false;
     'outer: for segment in &macho.segments {
@@ -163,7 +148,6 @@ pub(crate) fn executable_sections<'a>(
     regions.sort_by_key(|r| r.slice_offset);
     let mut kept: Vec<MachOCodeRegion> = Vec::new();
     let mut covered_end = 0u64;
-    let mut kept_bytes = 0u64;
     let mut coalesced = 0usize;
     let mut truncated = false;
     for r in regions {
@@ -171,42 +155,26 @@ pub(crate) fn executable_sections<'a>(
             coalesced += 1;
             continue;
         }
-        if kept.len() >= MAX_CODE_REGIONS
-            || kept_bytes + r.bytes.len() as u64 > MAX_CODE_REGION_BYTES
-        {
+        if kept.len() >= MAX_CODE_REGIONS {
             truncated = true;
             break;
         }
         covered_end = r.slice_offset + r.bytes.len() as u64;
-        kept_bytes += r.bytes.len() as u64;
         kept.push(r);
     }
-    let partial = if coalesced == 0 && !truncated && !candidates_truncated {
-        None
-    } else {
-        let mut note = String::new();
-        if coalesced > 0 {
-            note.push_str(&format!(
-                "{coalesced} executable section(s) overlapping an earlier range \
-                 were coalesced out"
-            ));
-        }
-        if truncated {
-            if !note.is_empty() {
-                note.push_str("; ");
-            }
-            note.push_str("executable region bound reached");
-        }
-        if candidates_truncated {
-            if !note.is_empty() {
-                note.push_str("; ");
-            }
-            note.push_str("executable section declarations truncated");
-        }
-        note.push_str("; syscall findings are a lower bound");
-        Some(note)
-    };
-    Ok((kept, partial))
+    let mut gaps = Vec::new();
+    if coalesced > 0 {
+        gaps.push(format!(
+            "{coalesced} executable section(s) overlapping an earlier range were coalesced out"
+        ));
+    }
+    if truncated {
+        gaps.push("executable region bound reached".to_string());
+    }
+    if candidates_truncated {
+        gaps.push("executable section declarations truncated".to_string());
+    }
+    Ok((kept, gaps))
 }
 
 /// Mach-O symbols/imports for the capability profile.
@@ -411,7 +379,9 @@ impl<'a> SymbolTable<'a> {
             })
     }
 
-    fn entry(&self, index: usize) -> Option<Nlist> {
+    /// The offset of the entry's name, and whether it is an undefined external
+    /// symbol: an import.
+    fn entry(&self, index: usize) -> Option<(usize, bool)> {
         let size = if self.is_64 { 16 } else { 12 };
         let start = self.entries_at.checked_add(index.checked_mul(size)?)?;
         let raw = self.bytes.get(start..start.checked_add(size)?)?;
@@ -423,22 +393,17 @@ impl<'a> SymbolTable<'a> {
                 u32::from_be_bytes(raw)
             }
         };
-        Some(Nlist {
-            n_strx: u32_at(0) as usize,
-            n_type: raw[4],
-            n_sect: usize::from(raw[5]),
-            // Not needed to recognise an import.
-            n_desc: 0,
-            n_value: 0,
-        })
+        let (n_type, n_sect) = (raw[4], raw[5]);
+        let import = n_type & N_TYPE == N_UNDF && n_type & N_EXT != 0 && n_sect == 0;
+        Some((u32_at(0) as usize, import))
     }
 
-    /// The entry's name. The bytes walked come out of `budget`, because many
+    /// The name at `offset`. The bytes walked come out of `budget`, because many
     /// entries can name the same long string.
-    fn name(&self, entry: &Nlist, budget: &mut usize) -> Result<&'a str, NameError> {
+    fn name(&self, offset: usize, budget: &mut usize) -> Result<&'a str, NameError> {
         let rest = self
             .names_at
-            .checked_add(entry.n_strx)
+            .checked_add(offset)
             .and_then(|start| self.bytes.get(start..))
             .ok_or(NameError::Unreadable)?;
         let window = &rest[..rest.len().min(*budget)];
@@ -511,7 +476,7 @@ pub(crate) fn symbol_profile(slice_bytes: &[u8], macho: &MachO) -> (SymbolProfil
         for index in 0..table.count {
             // Entries are contiguous, so the first one past the end of the
             // file is the last one worth asking for: `count` is untrusted.
-            let Some(entry) = table.entry(index) else {
+            let Some((name_at, import)) = table.entry(index) else {
                 sym_err = true;
                 break;
             };
@@ -520,10 +485,10 @@ pub(crate) fn symbol_profile(slice_bytes: &[u8], macho: &MachO) -> (SymbolProfil
                 merge_partial(&mut partial, "symbol table truncated");
                 break;
             }
-            if !(entry.is_undefined() && entry.is_global()) {
+            if !import {
                 continue;
             }
-            let name = match table.name(&entry, &mut names_left) {
+            let name = match table.name(name_at, &mut names_left) {
                 Ok(name) => name,
                 Err(NameError::Unreadable) => {
                     sym_err = true;

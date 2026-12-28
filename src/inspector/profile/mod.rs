@@ -252,7 +252,7 @@ fn analyze_macho(bytes: &[u8], mut target: AnalysisTarget) -> CapabilityProfile 
         );
     };
 
-    let macho = match macho_parser::parse_slice(slice_bytes) {
+    let macho = match crate::inspector::preflight::parse_macho(slice_bytes) {
         Ok(m) => m,
         Err(e) => {
             let state = AnalysisState::failed(
@@ -298,7 +298,7 @@ fn analyze_macho(bytes: &[u8], mut target: AnalysisTarget) -> CapabilityProfile 
     // Executable code regions; file_offset is file-absolute inside the
     // container, slice_offset stays slice-relative — never conflated.
     let (syscalls_state, syscalls) = match macho_parser::executable_sections(&macho, slice.size) {
-        Ok((regions, regions_note)) => {
+        Ok((regions, gaps)) => {
             for r in &regions {
                 target.code_regions.push(CodeRegion {
                     name: r.name.clone(),
@@ -309,22 +309,7 @@ fn analyze_macho(bytes: &[u8], mut target: AnalysisTarget) -> CapabilityProfile 
                     analyzed: false,
                 });
             }
-            let (mut state, syscalls) = analyze_macho_syscalls(&macho, &mut target, &regions);
-            // Coalesced or budget-cut section declarations mean the
-            // decoded set is a subset of what the file claims — Partial
-            // when decoding ran, but never downgrade an Unsupported or
-            // Failed gate that already explains why nothing decoded.
-            if let Some(note) = regions_note
-                && matches!(
-                    state.status,
-                    AnalysisStatus::Analyzed | AnalysisStatus::Partial
-                )
-            {
-                state = AnalysisState::partial(match state.detail.take() {
-                    Some(existing) => format!("{existing}; {note}"),
-                    None => note,
-                });
-            }
+            let (mut state, syscalls) = analyze_macho_syscalls(&macho, &mut target, &regions, gaps);
             note_shared_libraries(&mut state, &symbols.libraries);
             (state, syscalls)
         }
@@ -349,14 +334,16 @@ fn analyze_macho(bytes: &[u8], mut target: AnalysisTarget) -> CapabilityProfile 
 }
 
 /// Decode the selected slice's executable regions under the Darwin ABI.
-/// `regions` must be in the order of `target.code_regions`.
+/// `regions` must be in the order of `target.code_regions`; `gaps` names the
+/// code that is not among them.
 fn analyze_macho_syscalls(
     macho: &goblin::mach::MachO<'_>,
     target: &mut AnalysisTarget,
     regions: &[macho_parser::MachOCodeRegion<'_>],
+    gaps: Vec<String>,
 ) -> (AnalysisState, Vec<ResolvedSyscall>) {
     // --- gates: the slice must be analyzable and the ABI convention known ---
-    let Some(slice) = target.slices.iter().find(|s| s.selected) else {
+    if !target.slices.iter().any(|s| s.selected) {
         // No analyzable slice: report the skip state of the slice nearest
         // to analyzable — an arm64-family variant (arm64e/arm64_32)
         // explains the gap better than a foreign ISA — so the aggregate
@@ -383,8 +370,7 @@ fn analyze_macho_syscalls(
                 )
             });
         return (state, Vec::new());
-    };
-    let _ = slice;
+    }
     if let Err(detail) = macho_parser::supported_slice_variant(macho) {
         return (
             AnalysisState::unsupported(ReasonCode::UnsupportedVariant, detail),
@@ -426,7 +412,7 @@ fn analyze_macho_syscalls(
             bytes: r.bytes,
         })
         .collect();
-    regions::decode(target, &regions, Vec::new())
+    regions::decode(target, &regions, gaps)
 }
 
 /// Assemble a `CapabilityProfile` for a Mach-O target.

@@ -118,14 +118,18 @@ struct StringTables<'a> {
 
 impl StringTables<'_> {
     /// Add the entries of the table at `offset`. An out-of-range table adds
-    /// none: goblin rejects it.
+    /// none: goblin rejects it. A table small enough to stay under the bound
+    /// whatever it holds is not read.
     fn count(&mut self, offset: u64, size: u64) -> Result<(), InspectorError> {
         let range = usize::try_from(offset)
             .ok()
             .zip(usize::try_from(size).ok())
             .and_then(|(start, len)| Some(start..start.checked_add(len)?));
         if let Some(table) = range.and_then(|r| self.bytes.get(r)) {
-            self.entries += table.iter().filter(|b| **b == 0).count() + 1;
+            self.entries += match table.len() {
+                len if self.entries + len < MAX_STRING_TABLE_ENTRIES => len + 1,
+                _ => table.iter().filter(|b| **b == 0).count() + 1,
+            };
         }
         if self.entries > MAX_STRING_TABLE_ENTRIES {
             return Err(refuse(format!(

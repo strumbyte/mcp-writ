@@ -156,20 +156,6 @@ const MAX_FINDINGS_PER_KIND: usize = 20_000;
 /// Minimum string length for extraction.
 const MIN_STRING_LEN: usize = 4;
 
-/// Extract NULL-terminated printable strings from a byte slice.
-///
-/// Returns the strings plus whether a per-buffer bound cut the walk
-/// short — `MAX_STRINGS_PER_BUFFER` on the collection or
-/// `MAX_STRING_BYTES` on one run — so callers combine it with their
-/// aggregate-limit state and never report a subset as a complete
-/// analysis.
-#[cfg(test)]
-fn extract_strings_from_bytes(data: &[u8]) -> (Vec<String>, bool) {
-    let mut results = Vec::new();
-    let truncated = scan_strings_from_bytes(data, |s| results.push(s.to_string()));
-    (results, truncated)
-}
-
 /// Scan printable NULL-terminated strings and emit each valid UTF-8
 /// string as soon as it is complete. The scan rules are the extraction
 /// contract shared by ELF and Mach-O; callers choose whether to collect
@@ -399,21 +385,6 @@ impl StringClassifier {
     }
 }
 
-/// Classify extracted strings into URLs, paths, and environment variable names.
-///
-/// `input_truncated` records that the raw collection was already cut by
-/// an aggregate bound; each findings vector is itself bounded at
-/// `MAX_FINDINGS_PER_KIND` — either bound marks the result
-/// `truncated` so consumers cannot read a subset as complete analysis.
-#[cfg(test)]
-fn classify_strings(raw: &[String], input_truncated: bool) -> StringFindings {
-    let mut classifier = StringClassifier::new(input_truncated);
-    for s in raw {
-        classifier.push(s);
-    }
-    classifier.finish()
-}
-
 /// Check whether a string is compiler/linker noise.
 fn is_noise(s: &str) -> bool {
     if s.len() < 3 {
@@ -491,6 +462,20 @@ mod tests {
         }
         push_sh(shstrtab_name, SHT_STRTAB, 0, strtab_off, strtab_len);
         buf
+    }
+
+    fn extract_strings_from_bytes(data: &[u8]) -> (Vec<String>, bool) {
+        let mut results = Vec::new();
+        let truncated = scan_strings_from_bytes(data, |s| results.push(s.to_string()));
+        (results, truncated)
+    }
+
+    fn classify_strings(raw: &[String], input_truncated: bool) -> StringFindings {
+        let mut classifier = StringClassifier::new(input_truncated);
+        for s in raw {
+            classifier.push(s);
+        }
+        classifier.finish()
     }
 
     // ---------------------------------------------------------------
