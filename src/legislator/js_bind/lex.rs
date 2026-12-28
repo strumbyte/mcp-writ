@@ -3,7 +3,9 @@
 use crate::legislator::source_bind::FunctionFlavor;
 
 mod context;
+pub(super) mod work;
 pub(super) use context::SlashScanContext;
+use work::{charge, exhausted, search, walk};
 
 /// Spend `bytes` of scan work from a byte budget; returns false once
 /// the budget is gone. Every forward scan in the analyzers charges the
@@ -225,15 +227,24 @@ fn find_matching_bounded(
     open: char,
     close: char,
 ) -> Option<usize> {
-    let bytes = source.as_bytes();
-    let end = end.min(bytes.len());
-    if start >= end || bytes[start] as char != open {
+    let source = source.get(..end).unwrap_or(source);
+    if source.as_bytes().get(start) != Some(&(open as u8)) {
         return None;
     }
+    search(
+        source,
+        start,
+        || find_matching_in(source, start, open, close),
+        |close| *close,
+    )
+}
+
+fn find_matching_in(source: &str, start: usize, open: char, close: char) -> Option<usize> {
+    let bytes = source.as_bytes();
     let mut depth = 0i32;
     let mut i = start;
     let mut slash_ctx = SlashScanContext::default();
-    while i < end {
+    while i < bytes.len() {
         if !bytes[i].is_ascii() {
             i = scan_unicode_char(source, i, &mut slash_ctx);
             continue;
@@ -418,6 +429,7 @@ pub(super) fn type_args_end(source: &str, at: usize) -> Option<usize> {
     let mut angle = 0usize;
     let mut other = 0usize;
     for i in at..bytes.len().min(at + MAX_TYPE_ARGS_BYTES) {
+        charge(1);
         match bytes[i] {
             b'<' => angle += 1,
             // `=>` inside a function type is not a closer.
@@ -444,6 +456,13 @@ pub(super) fn is_line_or_block_comment(source: &str, i: usize) -> bool {
 /// End of the regex literal opening at `start`, or `Err` with the end of the
 /// line when no `/` closes it there.
 pub(super) fn skip_regex_literal(source: &str, start: usize) -> Result<usize, usize> {
+    let end = regex_literal_end(source, start);
+    let (Ok(at) | Err(at)) = end;
+    charge(at - start);
+    end
+}
+
+fn regex_literal_end(source: &str, start: usize) -> Result<usize, usize> {
     let bytes = source.as_bytes();
     let mut i = start + 1;
     let mut escaped = false;
@@ -480,7 +499,11 @@ pub(super) fn skip_regex_literal(source: &str, start: usize) -> Result<usize, us
     Err(i)
 }
 
-pub(super) fn skip_ws_and_comments(source: &str, mut i: usize) -> usize {
+pub(super) fn skip_ws_and_comments(source: &str, i: usize) -> usize {
+    walk(source, i, || ws_and_comments_end(source, i))
+}
+
+fn ws_and_comments_end(source: &str, mut i: usize) -> usize {
     let bytes = source.as_bytes();
     loop {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
@@ -534,6 +557,16 @@ pub(super) fn take_string(source: &str, start: usize) -> Option<(String, usize)>
     if quote != b'"' && quote != b'\'' {
         return None;
     }
+    search(
+        source,
+        start,
+        || string_literal(source, start, quote),
+        |(_, end)| *end,
+    )
+}
+
+fn string_literal(source: &str, start: usize, quote: u8) -> Option<(String, usize)> {
+    let bytes = source.as_bytes();
     let mut out = String::new();
     let mut i = start + 1;
     while i < bytes.len() {
@@ -593,6 +626,10 @@ pub(super) fn scan_unicode_char(src: &str, i: usize, slash_ctx: &mut SlashScanCo
 }
 
 pub(super) fn skip_quoted(src: &str, start: usize) -> usize {
+    walk(src, start, || quoted_end(src, start))
+}
+
+fn quoted_end(src: &str, start: usize) -> usize {
     let quote = src.as_bytes()[start];
     let mut i = start + 1;
     let bytes = src.as_bytes();
@@ -615,6 +652,10 @@ pub(super) fn skip_quoted(src: &str, start: usize) -> usize {
 /// call with `from_opener = false` so a following backtick is the closer, not a
 /// new template.
 pub(super) fn skip_template(src: &str, start: usize, from_opener: bool) -> usize {
+    walk(src, start, || template_text_end(src, start, from_opener))
+}
+
+fn template_text_end(src: &str, start: usize, from_opener: bool) -> usize {
     let bytes = src.as_bytes();
     let mut i = start;
     if from_opener && bytes.get(i) == Some(&b'`') {
@@ -691,6 +732,17 @@ fn skip_interpolation_expr(
     nest: usize,
     initial_function: Option<FunctionFlavor>,
 ) -> usize {
+    walk(src, start, || {
+        interpolation_end(src, start, nest, initial_function)
+    })
+}
+
+fn interpolation_end(
+    src: &str,
+    start: usize,
+    nest: usize,
+    initial_function: Option<FunctionFlavor>,
+) -> usize {
     let bytes = src.as_bytes();
     let mut i = start;
     let mut depth = 1i32;
@@ -757,7 +809,12 @@ pub(super) fn brace_block_span_with_function(
     if start >= bytes.len() || bytes[start] != b'{' {
         return None;
     }
-    let (end, closed) = scan_brace_block(src, start, initial_function);
+    let (end, closed) = if exhausted() {
+        (src.len(), false)
+    } else {
+        scan_brace_block(src, start, initial_function)
+    };
+    charge(end - start);
     Some(BraceBlockSpan {
         body_start: start + 1,
         body_end: if closed { end - 1 } else { end },
@@ -1245,6 +1302,17 @@ fn scan_type_args_close(
     angle_at_comma: usize,
     allow_type_defaults: bool,
 ) -> TypeArgsCloseScan {
+    let scan = type_args_close(src, start, angle_at_comma, allow_type_defaults);
+    charge(scan.scanned_end.saturating_sub(start));
+    scan
+}
+
+fn type_args_close(
+    src: &str,
+    start: usize,
+    angle_at_comma: usize,
+    allow_type_defaults: bool,
+) -> TypeArgsCloseScan {
     let bytes = src.as_bytes();
     if angle_at_comma == 0 || angle_at_comma > MAX_TYPE_ARGS_DEPTH {
         return TypeArgsCloseScan {
@@ -1447,6 +1515,25 @@ fn initializer_starts_type_params(src: &str, start: usize) -> bool {
 }
 
 fn scan_js_expression_until_impl(
+    src: &str,
+    start: usize,
+    initial_function: Option<FunctionFlavor>,
+    close_ends_expression: bool,
+) -> JsInitializerScan {
+    if exhausted() {
+        return JsInitializerScan {
+            end: src.len(),
+            scanned_end: src.len(),
+            unresolved: true,
+            type_ranges: Vec::new(),
+        };
+    }
+    let scan = scan_js_expression(src, start, initial_function, close_ends_expression);
+    charge(scan.scanned_end.saturating_sub(start));
+    scan
+}
+
+fn scan_js_expression(
     src: &str,
     start: usize,
     initial_function: Option<FunctionFlavor>,

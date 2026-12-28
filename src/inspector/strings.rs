@@ -23,8 +23,7 @@ pub struct StringFindings {
 pub fn extract_strings(elf_bytes: &[u8]) -> Result<StringFindings, InspectorError> {
     #[cfg(feature = "measure")]
     crate::measure::incr(&crate::measure::INSPECT_ELF_PARSE_CALLS, 1);
-    let elf = goblin::elf::Elf::parse(elf_bytes)
-        .map_err(|e| InspectorError::ParseError(format!("{e}")))?;
+    let elf = crate::inspector::preflight::parse_elf(elf_bytes)?;
     Ok(extract_strings_from_elf(elf_bytes, &elf))
 }
 

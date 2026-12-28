@@ -80,8 +80,7 @@ pub fn analyze(elf_bytes: &[u8]) -> Result<CapabilityProfile, InspectorError> {
 
     #[cfg(feature = "measure")]
     crate::measure::incr(&crate::measure::INSPECT_ELF_PARSE_CALLS, 1);
-    let elf = goblin::elf::Elf::parse(elf_bytes)
-        .map_err(|e| InspectorError::ParseError(format!("{e}")))?;
+    let elf = crate::inspector::preflight::parse_elf(elf_bytes)?;
     let symbols = elf_parser::symbol_profile_from_elf(&elf);
     let string_findings = strings::extract_strings_from_elf(elf_bytes, &elf);
 
@@ -497,7 +496,7 @@ fn analyze_macho(bytes: &[u8], mut target: AnalysisTarget) -> CapabilityProfile 
     target.platform = Some(macho_parser::detect_platform(&macho));
 
     // ISA-agnostic metadata: libraries, imports, symbols, strings.
-    let (symbols, sym_partial) = macho_parser::symbol_profile(&macho);
+    let (symbols, sym_partial) = macho_parser::symbol_profile(slice_bytes, &macho);
     let symbols_state = match sym_partial {
         Some(detail) => AnalysisState::partial(detail),
         None => AnalysisState::analyzed(),

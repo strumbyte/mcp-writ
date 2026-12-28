@@ -330,3 +330,23 @@ def write_file(path):
         "os.system in f-string interpolation must be ProcessExec, got {t:?}"
     );
 }
+
+#[test]
+fn open_modes_are_read_per_call() {
+    let perms = |body: &str| super::super::python::scan_python_sinks(body).0;
+    use crate::legislator::heuristics::Permission::{FileRead, FileWrite};
+    assert_eq!(perms("open(p)"), [FileRead]);
+    assert_eq!(perms("open(p, 'w')"), [FileWrite]);
+    assert_eq!(perms("open(open(p).read(), 'w')"), [FileWrite, FileRead]);
+    assert_eq!(perms("open(p, mode)"), [FileWrite]);
+}
+
+/// Reading the arguments of every nested call again is quadratic. Past the
+/// allowance a mode is unknown, so both accesses are reported.
+#[test]
+fn deeply_nested_open_reports_both_accesses() {
+    let nested = format!("{}{}", "open(".repeat(50_000), ")".repeat(50_000));
+    let (perms, _) = super::super::python::scan_python_sinks(&nested);
+    assert!(perms.contains(&Permission::FileRead), "{perms:?}");
+    assert!(perms.contains(&Permission::FileWrite), "{perms:?}");
+}

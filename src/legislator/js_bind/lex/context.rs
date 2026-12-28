@@ -142,6 +142,9 @@ impl FunctionTypeAnnotation {
 /// their `=>` is streamingly ambiguous with the outer arrow.
 pub(crate) struct SlashScanContext {
     brace_frames: Vec<BraceFrame>,
+    /// Index and flavor of each entry of `brace_frames` that is a function
+    /// body, so the innermost one is found without walking the others.
+    function_frames: Vec<(usize, FunctionFlavor)>,
     paren_kinds: Vec<ParenKind>,
     last_paren_close: Option<ParenKind>,
     ident: [u8; 16],
@@ -186,6 +189,7 @@ impl Default for SlashScanContext {
     fn default() -> Self {
         Self {
             brace_frames: Vec::new(),
+            function_frames: Vec::new(),
             paren_kinds: Vec::new(),
             last_paren_close: None,
             ident: [0; 16],
@@ -321,20 +325,15 @@ impl SlashScanContext {
     }
 
     pub(super) fn current_function_flavor(&self) -> Option<FunctionFlavor> {
+        let innermost = self.function_frames.last().copied();
         if let Some(concise) = self.concise_arrows.last() {
-            return self
-                .brace_frames
-                .iter()
-                .skip(concise.depth.braces)
-                .rev()
-                .find_map(|frame| frame.function)
-                .or(Some(concise.flavor))
-                .or(self.initial_function);
+            return match innermost {
+                Some((index, flavor)) if index >= concise.depth.braces => Some(flavor),
+                _ => Some(concise.flavor),
+            };
         }
-        self.brace_frames
-            .iter()
-            .rev()
-            .find_map(|frame| frame.function)
+        innermost
+            .map(|(_, flavor)| flavor)
             .or(self.initial_function)
     }
 
@@ -744,6 +743,9 @@ impl SlashScanContext {
                 method_container: false,
             }
         };
+        if let Some(flavor) = frame.function {
+            self.function_frames.push((self.brace_frames.len(), flavor));
+        }
         self.brace_frames.push(frame);
         self.arrow_ahead = false;
         self.arrow_flavor = FunctionFlavor::NORMAL;
@@ -778,6 +780,8 @@ impl SlashScanContext {
             self.function_type_annotation = Some(annotation);
         }
         if let Some(frame) = self.brace_frames.pop() {
+            self.function_frames
+                .pop_if(|(index, _)| *index == self.brace_frames.len());
             let expression = frame.close == BraceClose::Expression;
             self.expr_expected = !expression;
             self.at_statement_start = !expression;

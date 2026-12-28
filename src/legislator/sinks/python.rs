@@ -10,10 +10,11 @@ pub(super) fn scan_python_sinks(body: &str) -> (Vec<Permission>, Vec<String>) {
     let mut perms = Vec::new();
     let mut risks = Vec::new();
 
-    if has_open_write(body) {
+    let opens = open_modes(body);
+    if opens.write {
         push_perm(&mut perms, Permission::FileWrite);
     }
-    if has_open_read(body) || contains_substr(&scan, "Path.read") {
+    if opens.read || contains_substr(&scan, "Path.read") {
         push_perm(&mut perms, Permission::FileRead);
     }
     if contains_substr(&scan, "Path.write")
@@ -106,32 +107,25 @@ fn contains_os_exec(s: &str) -> bool {
     NAMES.iter().any(|n| contains_attr_call(s, "os", n))
 }
 
-fn has_open_write(s: &str) -> bool {
-    for args in open_arg_lists(s) {
-        if mode_implies_write(&args) {
-            return true;
-        }
-    }
-    false
+#[derive(Default)]
+struct OpenModes {
+    read: bool,
+    write: bool,
 }
 
-fn has_open_read(s: &str) -> bool {
-    let mut saw = false;
-    for args in open_arg_lists(s) {
-        saw = true;
-        if !mode_implies_write(&args) {
-            return true;
-        }
-    }
-    saw && !has_open_write(s)
-}
-
-fn open_arg_lists(s: &str) -> Vec<String> {
-    let mut out = Vec::new();
+/// How the `open(…)` calls in `s` may access files.
+///
+/// Arguments of nested calls are read once per level, so
+/// `open(open(open(…` would cost the square of its length. Past the
+/// allowance the remaining modes are unknown, which counts as both.
+fn open_modes(s: &str) -> OpenModes {
+    const ARGUMENT_WORK_MULTIPLIER: usize = 8;
+    let mut work_left = s.len().saturating_mul(ARGUMENT_WORK_MULTIPLIER);
+    let mut modes = OpenModes::default();
     let bytes = s.as_bytes();
     let needle = b"open";
     let mut scan = PyScan::new();
-    while scan.i + needle.len() <= bytes.len() {
+    while scan.i + needle.len() <= bytes.len() && !(modes.read && modes.write) {
         if scan.skip_inert(s) {
             continue;
         }
@@ -142,13 +136,25 @@ fn open_arg_lists(s: &str) -> Vec<String> {
             if before_ok && after_ok && !scan.preceded_by_dot() {
                 let rest_start = skip_py_ws(s, after);
                 if bytes.get(rest_start) == Some(&b'(') {
-                    out.push(take_paren_args(&s[rest_start + 1..]));
+                    let args = paren_args(&s[rest_start + 1..]);
+                    if args.len() > work_left {
+                        return OpenModes {
+                            read: true,
+                            write: true,
+                        };
+                    }
+                    work_left -= args.len();
+                    if mode_implies_write(args) {
+                        modes.write = true;
+                    } else {
+                        modes.read = true;
+                    }
                 }
             }
         }
         scan.bump(s);
     }
-    out
+    modes
 }
 
 fn skip_py_ws(s: &str, mut i: usize) -> usize {
@@ -271,7 +277,7 @@ impl PyScan {
     }
 }
 
-fn take_paren_args(after_open: &str) -> String {
+fn paren_args(after_open: &str) -> &str {
     let mut scan = PyScan::new();
     let mut depth = 1i32;
     while scan.i < after_open.len() && depth > 0 {
@@ -291,7 +297,7 @@ fn take_paren_args(after_open: &str) -> String {
         }
         scan.bump(after_open);
     }
-    after_open[..scan.i].to_string()
+    &after_open[..scan.i]
 }
 
 fn mode_implies_write(args: &str) -> bool {

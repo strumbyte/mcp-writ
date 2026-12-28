@@ -144,6 +144,12 @@ pub(crate) const MAX_FUNCTION_BODY_BYTES: usize = 32 * 1024 * 1024;
 /// the actual input size; exhaustion is surfaced as incomplete, fail-closed
 /// analysis.
 pub(crate) const MAX_JS_BIND_PARSE_WORK_BYTES: usize = 128 * 1024 * 1024;
+/// Limits on the bytes all JavaScript lexer helpers walk for one file,
+/// look-ahead included: a multiple of the input between a floor and a
+/// ceiling. Published server bundles need up to 32 times their size.
+const MAX_JS_LEX_WORK_BYTES: usize = 512 * 1024 * 1024;
+const MIN_JS_LEX_WORK_BYTES: usize = 64 * 1024 * 1024;
+const LEX_WORK_INPUT_MULTIPLIER: usize = 128;
 
 /// Result of parsing a source payload (no ELF).
 #[derive(Debug, Clone)]
@@ -436,6 +442,28 @@ pub fn analyze_source_path(path: &Path) -> io::Result<SourceAnalysis> {
 }
 
 pub fn analyze_source(path: &Path, interpreter: InterpreterKind, source: &str) -> SourceAnalysis {
+    let limit = MAX_JS_LEX_WORK_BYTES.min(
+        source
+            .len()
+            .saturating_mul(LEX_WORK_INPUT_MULTIPLIER)
+            .max(MIN_JS_LEX_WORK_BYTES),
+    );
+    analyze_source_within(path, interpreter, source, limit)
+}
+
+fn analyze_source_within(
+    path: &Path,
+    interpreter: InterpreterKind,
+    source: &str,
+    js_lex_work: usize,
+) -> SourceAnalysis {
+    // The Python reader makes single passes and needs no such limit.
+    let limit = match interpreter {
+        InterpreterKind::Python => None,
+        InterpreterKind::Node | InterpreterKind::Npx => {
+            Some(js_bind::WorkLimit::start(js_lex_work))
+        }
+    };
     let (mut bindings, functions) = match interpreter {
         InterpreterKind::Python => py_bind::bind_python_with_functions(source),
         // JavaScript bindings and helper extraction must share one pass:
@@ -462,13 +490,8 @@ pub fn analyze_source(path: &Path, interpreter: InterpreterKind, source: &str) -
             function_flavor: FunctionFlavor::NORMAL,
         });
     }
-    let mut warnings = Vec::new();
-    for b in &bindings {
-        if let Some(w) = &b.warning {
-            warnings.push(w.clone());
-        }
-    }
-    let tools = sinks::capabilities_from_bindings(&bindings, &functions, interpreter, source);
+    let mut tools = sinks::capabilities_from_bindings(&bindings, &functions, interpreter, source);
+    let mut warnings: Vec<String> = bindings.iter().filter_map(|b| b.warning.clone()).collect();
     // A bound-but-incomplete tool's scan caveat is a file-level finding
     // — `cross_validate_source` already denies it, but the analysis
     // surface must carry the reason without an operator diffing tools.
@@ -478,6 +501,19 @@ pub fn analyze_source(path: &Path, interpreter: InterpreterKind, source: &str) -
             && let Some(w) = &t.warning
         {
             warnings.push(w.clone());
+        }
+    }
+    if limit.is_some_and(|l| l.reached()) {
+        // The helpers stopped reading, so any tool may lack code and tools
+        // after that point are missing.
+        const REASON: &str = "the JavaScript scan reached its work limit; analysis is incomplete";
+        warnings.push(REASON.into());
+        for tool in &mut tools {
+            tool.complete = false;
+            tool.warning = Some(match tool.warning.take() {
+                Some(w) => format!("{w}; {REASON}"),
+                None => REASON.into(),
+            });
         }
     }
     SourceAnalysis {

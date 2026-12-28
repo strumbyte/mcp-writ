@@ -3,6 +3,7 @@ mod decoder;
 pub mod disasm;
 pub mod elf_parser;
 mod macho_parser;
+mod preflight;
 pub mod profile;
 pub mod slicer;
 pub mod strings;

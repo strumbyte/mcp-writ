@@ -4,6 +4,7 @@ use crate::legislator::source_bind::{
     FunctionFlavor, MAX_FUNCTION_BODY_BYTES, MAX_SOURCE_FUNCTIONS, SourceFunction,
 };
 
+use super::super::lex::work::{charge, exhausted, walk};
 use super::super::lex::{
     JsScan, SlashScanContext, brace_block_span_with_function, find_matching, ident_continue_at,
     ident_continue_before, is_ident_start, is_line_or_block_comment, read_ident, scan_unicode_char,
@@ -156,6 +157,8 @@ fn match_fn_decl(
             // and would attach that statement's body to this name.
             let mut from = name_end;
             while let Some(brace) = declarator_body_brace(source, from) {
+                // The head is read again for every candidate brace.
+                charge(brace - name_end);
                 if let Some(function_flavor) = declarator_rhs_fn_flavor(&source[name_end..brace]) {
                     return Some((
                         name,
@@ -179,6 +182,16 @@ fn match_fn_decl(
 /// inside `(`/`[` (call args, array literals, destructured params) do
 /// not count.
 fn declarator_body_brace(source: &str, name_end: usize) -> Option<usize> {
+    if exhausted() {
+        return None;
+    }
+    let (end, found) = declarator_brace_or_boundary(source, name_end);
+    charge(end - name_end);
+    found.then_some(end)
+}
+
+/// Where the search stopped, and whether that is at a body brace.
+fn declarator_brace_or_boundary(source: &str, name_end: usize) -> (usize, bool) {
     let bytes = source.as_bytes();
     let mut i = name_end;
     let mut depth = 0i32;
@@ -198,13 +211,13 @@ fn declarator_body_brace(source: &str, name_end: usize) -> Option<usize> {
             }
             b'(' | b'[' => depth += 1,
             b')' | b']' => depth -= 1,
-            b'{' if depth == 0 => return Some(i),
-            b';' | b',' | b'}' if depth == 0 => return None,
+            b'{' if depth == 0 => return (i, true),
+            b';' | b',' | b'}' if depth == 0 => return (i, false),
             _ => {}
         }
         i += 1;
     }
-    None
+    (bytes.len(), false)
 }
 
 /// `between` (the `name`…`{` span) is this declarator's function head
@@ -357,6 +370,10 @@ pub(super) fn skip_ts_type_before_arrow(source: &str, start: usize) -> usize {
 }
 
 fn skip_ts_type_impl(source: &str, start: usize, stop_at_arrow: bool) -> usize {
+    walk(source, start, || ts_type_end(source, start, stop_at_arrow))
+}
+
+fn ts_type_end(source: &str, start: usize, stop_at_arrow: bool) -> usize {
     let bytes = source.as_bytes();
     let mut i = start;
     let mut paren = 0i32;

@@ -224,8 +224,7 @@ pub(crate) fn build_risk_flags(imports: &[ImportSymbol]) -> RiskFlags {
 pub fn parse_elf(data: &[u8]) -> Result<SymbolProfile, InspectorError> {
     #[cfg(feature = "measure")]
     crate::measure::incr(&crate::measure::INSPECT_ELF_PARSE_CALLS, 1);
-    let elf =
-        goblin::elf::Elf::parse(data).map_err(|e| InspectorError::ParseError(format!("{e}")))?;
+    let elf = crate::inspector::preflight::parse_elf(data)?;
     Ok(symbol_profile_from_elf(&elf))
 }
 
