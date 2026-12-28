@@ -8,7 +8,9 @@ use super::blocks::{
 };
 use super::tool_decorator_end;
 use crate::legislator::heuristics::Permission;
-use crate::legislator::refs::{CodeUnit, FileScope, ImportTarget, NameRef, UnitKind, UnitRefs};
+use crate::legislator::refs::{
+    CodeUnit, FileScope, ImportTarget, NameRef, UnitKind, UnitRefs, Write,
+};
 use crate::legislator::source_bind::SourceFunction;
 use crate::legislator::words::Words;
 
@@ -19,7 +21,7 @@ pub(crate) fn python_scope<'a>(
 ) -> FileScope<'a> {
     let mut scope = FileScope::new(functions);
     let mut globals = Vec::new();
-    let mut mutated = Vec::new();
+    let mut writes = Vec::new();
     for block in file.blocks.iter().filter(|b| b.kind == BlockKind::Class) {
         // The base-class list is part of the unit: an inherited method is only
         // as well understood as the class it comes from.
@@ -58,10 +60,11 @@ pub(crate) fn python_scope<'a>(
                     if line.nested {
                         unit.kind = UnitKind::Stored;
                     }
-                    for name in assigned.changed {
-                        mutated.push((name, scope.units.len()));
-                        scope.add_unit(&[name], unit.clone());
-                    }
+                    writes.extend(assigned.changed.into_iter().map(|name| Write {
+                        name,
+                        only_if_defined: false,
+                        unit: unit.clone(),
+                    }));
                 }
                 None => {}
             }
@@ -72,12 +75,7 @@ pub(crate) fn python_scope<'a>(
     for name in globals {
         scope.make_global(name);
     }
-    for (name, idx) in mutated {
-        let of_file = scope.get(name).is_some_and(|d| scope.file_level(d));
-        if let Some(unit) = scope.units.get_mut(idx) {
-            unit.file_visible |= of_file;
-        }
-    }
+    scope.add_writes(writes);
     scope
 }
 

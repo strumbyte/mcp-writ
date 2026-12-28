@@ -1,10 +1,12 @@
 use std::collections::HashSet;
 
 use super::lex::{
-    JsScan, SlashScanContext, find_matching, is_line_or_block_comment, scan_js_expression_until,
-    skip_closing_parens, skip_opening_parens, skip_ws_and_comments, slice_at, spend_scan_work,
-    take_ident, take_string,
+    JsScan, SlashScanContext, find_matching, ident_continue_at, ident_continue_before,
+    is_line_or_block_comment, scan_js_expression_until, skip_closing_parens, skip_opening_parens,
+    skip_ws_and_comments, slice_at, spend_scan_work, take_ident, take_string,
 };
+
+use super::scan::{JsFile, closer, skip_ws};
 
 mod usage;
 
@@ -26,18 +28,29 @@ pub struct ChildProcessBindings {
     /// call or member use of one is an unresolved dynamic invocation:
     /// the tool it appears in is unproven, never "clean".
     pub dynamic_fns: HashSet<String>,
-    /// The whole-file scan saw a top-level `await` directly followed by
-    /// `/`. Without module/script knowledge that slash is ambiguous, so
-    /// later import or require declarations may have been missed.
-    pub ambiguous_top_level_await_slash: bool,
-    /// A `/` in regex position was never closed on its line.
-    pub unclosed_regex: bool,
     /// The whole-file scan ran out of scan-work budget before reaching
     /// the end of the source — later import or require declarations
     /// were never seen, so these sets are a subset of the true
     /// bindings. Callers must treat every scan using this table as
     /// unproven, never clean.
     pub scan_incomplete: bool,
+}
+
+impl ChildProcessBindings {
+    /// Whether `body` holds one of the names. Without one, nothing in it can
+    /// use `child_process`.
+    fn mentioned_in(&self, body: &str, work_left: &mut u64) -> bool {
+        const MAX_SEARCHED_NAMES: usize = 32;
+        let names = [&self.module_aliases, &self.imported_fns, &self.dynamic_fns];
+        let count: usize = names.iter().map(|set| set.len()).sum();
+        count > MAX_SEARCHED_NAMES
+            || !spend_scan_work(work_left, body.len())
+            || names.into_iter().flatten().any(|name| {
+                body.match_indices(name.as_str()).any(|(at, _)| {
+                    !ident_continue_before(body, at) && !ident_continue_at(body, at + name.len())
+                })
+            })
+    }
 }
 
 /// Conservative heap-footprint estimate of a bindings table. `.then`
@@ -111,7 +124,7 @@ fn skip_js_atom(scan: &mut JsScan, source: &str, slash_ctx: &mut SlashScanContex
 
 #[cfg(test)]
 pub(crate) fn child_process_bindings(source: &str) -> ChildProcessBindings {
-    child_process_bindings_with_work(source, &mut (64 * 1024 * 1024))
+    child_process_bindings_with_work(&JsFile::new(source), &mut (64 * 1024 * 1024))
 }
 
 /// Collect `require` / `import` aliases for `child_process` from a whole file,
@@ -124,13 +137,23 @@ pub(crate) fn child_process_bindings(source: &str) -> ChildProcessBindings {
 /// `scan_incomplete` — a subset of the true bindings must never read
 /// as a proven-clean file.
 pub(crate) fn child_process_bindings_with_work(
-    source: &str,
+    file: &JsFile<'_>,
     work_left: &mut u64,
 ) -> ChildProcessBindings {
+    let source = file.source;
     let mut module_aliases = HashSet::new();
     module_aliases.insert("child_process".to_string());
     let mut imported_fns = HashSet::new();
     let mut dynamic_fns = HashSet::new();
+    if !source.contains("child_process") {
+        // Nothing to bind but the locals of computed destructuring keys.
+        collect_computed_destructures(&file.scan, &mut dynamic_fns);
+        return ChildProcessBindings {
+            module_aliases,
+            dynamic_fns,
+            ..ChildProcessBindings::default()
+        };
+    }
     let mut scan = JsScan::new();
     let mut slash_ctx = SlashScanContext::statement();
     spend_scan_work(work_left, source.len());
@@ -177,8 +200,6 @@ pub(crate) fn child_process_bindings_with_work(
         module_aliases,
         imported_fns,
         dynamic_fns,
-        ambiguous_top_level_await_slash: slash_ctx.saw_ambiguous_top_level_await_slash(),
-        unclosed_regex: slash_ctx.saw_unclosed_regex(),
         scan_incomplete,
     }
 }
@@ -274,6 +295,23 @@ fn collect_require_binding(
     }
 }
 
+/// `const { [key]: name } = …` anywhere in a blanked file.
+fn collect_computed_destructures(scan: &str, dynamic: &mut HashSet<String>) {
+    for keyword in ["const", "let", "var"] {
+        for (at, _) in scan.match_indices(keyword) {
+            let open = skip_ws(scan, at + keyword.len());
+            if scan.as_bytes().get(open) == Some(&b'{')
+                && let Some(close) = closer(scan, open)
+            {
+                let inner = &scan[open + 1..close];
+                if inner.contains('[') {
+                    computed_destructure_locals(inner, dynamic);
+                }
+            }
+        }
+    }
+}
+
 /// `{ [key]: local }` — each computed-key destructure binds `local`
 /// to a member the parse cannot name.
 fn computed_destructure_locals(inner: &str, dynamic: &mut HashSet<String>) {
@@ -348,8 +386,6 @@ fn classify_cp_rhs(
             module_aliases: aliases.clone(),
             imported_fns: imported.clone(),
             dynamic_fns: dynamic.clone(),
-            ambiguous_top_level_await_slash: false,
-            unclosed_regex: false,
             scan_incomplete: false,
         };
         match promisify_cp_call_close(source, i, &tmp, work_left) {

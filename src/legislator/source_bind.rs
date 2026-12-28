@@ -456,6 +456,12 @@ fn js_lex_work_limit(source: &str) -> usize {
     )
 }
 
+/// A source file as its language's reader left it.
+enum SourceFile<'a> {
+    Python(py_bind::PyFile<'a>),
+    Js(js_bind::JsFile<'a>),
+}
+
 /// Leaves `payload_digest` to the caller.
 fn analyze_source_within(
     path: &Path,
@@ -465,16 +471,21 @@ fn analyze_source_within(
 ) -> SourceAnalysis {
     // The Python reader passes over the file and over each body it reaches,
     // with bounded look-ahead, and needs no such limit.
-    let (python, limit) = match interpreter {
-        InterpreterKind::Python => (Some(py_bind::PyFile::parse(source)), None),
+    let limit = match interpreter {
+        InterpreterKind::Python => None,
         InterpreterKind::Node | InterpreterKind::Npx => {
-            (None, Some(js_bind::WorkLimit::start(js_lex_work)))
+            Some(js_bind::WorkLimit::start(js_lex_work))
         }
     };
-    let (mut bindings, functions) = match &python {
-        Some(file) => py_bind::bind_python(file),
-        // Bindings and helper extraction share one pass and one budget.
-        None => js_bind::bind_js(source),
+    let file = match interpreter {
+        InterpreterKind::Python => SourceFile::Python(py_bind::PyFile::parse(source)),
+        InterpreterKind::Node | InterpreterKind::Npx => {
+            SourceFile::Js(js_bind::JsFile::new(source))
+        }
+    };
+    let (mut bindings, functions) = match &file {
+        SourceFile::Python(file) => py_bind::bind_python(file),
+        SourceFile::Js(file) => js_bind::bind_js(file),
     };
     if bindings.is_empty() {
         // An empty result reads like "this server has no tools". It usually
@@ -495,9 +506,9 @@ fn analyze_source_within(
             function_flavor: FunctionFlavor::NORMAL,
         });
     }
-    let mut tools = match &python {
-        Some(file) => sinks::python_capabilities(file, &bindings, &functions),
-        None => sinks::js_capabilities(source, &bindings, &functions),
+    let mut tools = match &file {
+        SourceFile::Python(file) => sinks::python_capabilities(file, &bindings, &functions),
+        SourceFile::Js(file) => sinks::js_capabilities(file, &bindings, &functions),
     };
     let mut warnings: Vec<String> = bindings.iter().filter_map(|b| b.warning.clone()).collect();
     // A bound-but-incomplete tool's scan caveat is a file-level finding

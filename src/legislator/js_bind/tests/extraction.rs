@@ -233,10 +233,9 @@ fn top_level_await_slash_marks_binding_analysis_incomplete() {
 #[test]
 fn top_level_await_slash_state_tracks_comments_and_scope() {
     for src in ["await /x/;", "await/* note */ /x/;", "{ await /x/; }"] {
-        let bindings = child_process_bindings(src);
         assert!(
-            bindings.ambiguous_top_level_await_slash,
-            "src={src:?} bindings={bindings:?}"
+            JsFile::new(src).ambiguous_top_level_await_slash,
+            "src={src:?}"
         );
     }
 
@@ -248,10 +247,9 @@ fn top_level_await_slash_state_tracks_comments_and_scope() {
         "await // only a comment\n",
         "await /* note */ x / 2;",
     ] {
-        let bindings = child_process_bindings(src);
         assert!(
-            !bindings.ambiguous_top_level_await_slash,
-            "src={src:?} bindings={bindings:?}"
+            !JsFile::new(src).ambiguous_top_level_await_slash,
+            "src={src:?}"
         );
     }
 }

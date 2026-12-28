@@ -29,18 +29,14 @@ pub(crate) fn spend_scan_work(work_left: &mut u64, bytes: usize) -> bool {
 /// Template literals skip static text only. A `${` interpolation is left at the
 /// expression so callers can scan it as JavaScript.
 pub(super) fn skip_inert_js(source: &str, i: usize) -> usize {
-    let after_ws = skip_ws_and_comments(source, i);
-    if after_ws > i {
-        return after_ws;
-    }
-    let Some(b) = source.as_bytes().get(i).copied() else {
+    let Some(&b) = source.as_bytes().get(i) else {
         return i;
     };
     match b {
-        b'"' | b'\'' => take_string(source, i)
-            .map(|(_, end)| end)
-            .unwrap_or_else(|| next_index(source, i)),
+        b'"' | b'\'' => string_end(source, i).unwrap_or_else(|| next_index(source, i)),
         b'`' => skip_template(source, i, true),
+        b'/' => skip_ws_and_comments(source, i),
+        _ if b.is_ascii_whitespace() || !b.is_ascii() => skip_ws_and_comments(source, i),
         _ => i,
     }
 }
@@ -61,7 +57,7 @@ impl JsScan {
         }
     }
 
-    fn in_template_static(&self) -> bool {
+    pub(super) fn in_template_static(&self) -> bool {
         self.frames.last() == Some(&0)
     }
 
@@ -154,7 +150,25 @@ impl JsScan {
             if self.skip_inert_with_context(source, slash_ctx) {
                 continue;
             }
+            self.bump_word_with_context(source, target, slash_ctx);
+        }
+    }
+
+    /// Like `bump_with_context`, but takes a run of ASCII name characters, up
+    /// to `target`, in one step.
+    pub(super) fn bump_word_with_context(
+        &mut self,
+        source: &str,
+        target: usize,
+        slash_ctx: &mut SlashScanContext,
+    ) {
+        let run = &source.as_bytes()[self.i..target];
+        let len = run.iter().take_while(|&&b| is_ident_byte(b)).count();
+        if len == 0 {
             self.bump_with_context(source, slash_ctx);
+        } else {
+            slash_ctx.note_word(&run[..len]);
+            self.i += len;
         }
     }
 
@@ -175,7 +189,7 @@ impl JsScan {
     }
 }
 
-fn interpolation_started(src: &str, i: usize) -> bool {
+pub(super) fn interpolation_started(src: &str, i: usize) -> bool {
     i >= 2
         && src.is_char_boundary(i - 2)
         && src.as_bytes()[i - 2] == b'$'
@@ -451,7 +465,8 @@ pub(super) fn type_args_end(source: &str, at: usize) -> Option<usize> {
 }
 
 pub(super) fn is_line_or_block_comment(source: &str, i: usize) -> bool {
-    slice_at(source, i).starts_with("//") || slice_at(source, i).starts_with("/*")
+    let bytes = source.as_bytes();
+    bytes.get(i) == Some(&b'/') && matches!(bytes.get(i + 1), Some(b'/' | b'*'))
 }
 
 /// End of the regex literal opening at `start`, or `Err` with the end of the
@@ -514,13 +529,16 @@ fn ws_and_comments_end(source: &str, mut i: usize) -> usize {
             i += 1;
             continue;
         }
-        if slice_at(source, i).starts_with("//") {
+        if bytes.get(i) != Some(&b'/') {
+            return i;
+        }
+        if bytes.get(i + 1) == Some(&b'/') {
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
             continue;
         }
-        if slice_at(source, i).starts_with("/*") {
+        if bytes.get(i + 1) == Some(&b'*') {
             i += 2;
             while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
                 i += 1;
@@ -547,43 +565,47 @@ pub(super) fn take_ident(source: &str, start: usize) -> Option<(&str, usize)> {
     Some(read_ident(source, start))
 }
 
+/// The quoted literal at `start` without its escapes, and its end.
 pub(super) fn take_string(source: &str, start: usize) -> Option<(String, usize)> {
-    let bytes = source.as_bytes();
-    let quote = *bytes.get(start)?;
+    let end = string_end(source, start)?;
+    let mut out = String::new();
+    let mut chars = source[start + 1..end - 1].chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            chars.next();
+        } else {
+            out.push(c);
+        }
+    }
+    Some((out, end))
+}
+
+/// End of the quoted literal at `start`; `None` if there is none or nothing
+/// closes it.
+pub(super) fn string_end(source: &str, start: usize) -> Option<usize> {
+    let quote = *source.as_bytes().get(start)?;
     if quote != b'"' && quote != b'\'' {
         return None;
     }
     search(
         source,
         start,
-        || string_literal(source, start, quote),
-        |(_, end)| *end,
-    )
-}
-
-fn string_literal(source: &str, start: usize, quote: u8) -> Option<(String, usize)> {
-    let bytes = source.as_bytes();
-    let mut out = String::new();
-    let mut i = start + 1;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            // The escaped unit is a whole char, not two bytes — a
-            // multi-byte scalar after the backslash must not leave `i`
-            // mid-sequence (the `source[i..]` slices below panic on a
-            // non-boundary).
-            i += 1;
-            if i < bytes.len() {
-                i += source[i..].chars().next()?.len_utf8();
+        || {
+            let bytes = source.as_bytes();
+            let mut i = start + 1;
+            while i < bytes.len() {
+                match bytes[i] {
+                    // No later byte of an escaped character is a quote.
+                    b'\\' => i += 1,
+                    b if b == quote => return Some(i + 1),
+                    _ => {}
+                }
+                i += 1;
             }
-            continue;
-        }
-        if bytes[i] == quote {
-            return Some((out, i + 1));
-        }
-        out.push(source[i..].chars().next()?);
-        i += source[i..].chars().next()?.len_utf8();
-    }
-    None
+            None
+        },
+        |end| *end,
+    )
 }
 
 fn is_ident_byte(b: u8) -> bool {
@@ -622,24 +644,7 @@ pub(super) fn scan_unicode_char(src: &str, i: usize, slash_ctx: &mut SlashScanCo
 }
 
 pub(super) fn skip_quoted(src: &str, start: usize) -> usize {
-    walk(src, start, || quoted_end(src, start))
-}
-
-fn quoted_end(src: &str, start: usize) -> usize {
-    let quote = src.as_bytes()[start];
-    let mut i = start + 1;
-    let bytes = src.as_bytes();
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            i += 2;
-            continue;
-        }
-        if bytes[i] == quote {
-            return i + 1;
-        }
-        i += 1;
-    }
-    src.len()
+    string_end(src, start).unwrap_or(src.len())
 }
 
 /// Skip template-static text.
@@ -1712,60 +1717,6 @@ fn scan_js_expression(
         unresolved: starts_type_params && type_params_unfinished_evidence,
         type_ranges,
     }
-}
-
-/// Blank comments, string literals, regex literals, and template-static
-/// text to spaces (newlines kept), returning a position-preserving copy
-/// of `source` in which only real code survives — including the
-/// expressions inside `` `${` `}`` interpolations, which execute.
-///
-/// The byte-wise stripper this replaces did not know regex literals: a
-/// regex containing `//` or a quote (`/'/`/`/"/`) blanked real
-/// subsequent code as a phantom comment or string, hiding sinks like
-/// `writeFileSync` from the scan. It also blanked template literals
-/// wholesale, hiding `` `${writeFileSync(f, d)}` `` even though the
-/// interpolation runs. Regex/division disambiguation uses the same
-/// [`SlashScanContext`] token context as the binder, so the two never
-/// disagree about what is a regex.
-pub(crate) fn blank_inert_js(source: &str, initial_function: FunctionFlavor) -> String {
-    fn blank(buf: &mut [u8], start: usize, end: usize) {
-        let end = end.min(buf.len());
-        for b in buf.iter_mut().take(end).skip(start) {
-            if *b != b'\n' {
-                *b = b' ';
-            }
-        }
-    }
-
-    let mut buf = source.as_bytes().to_vec();
-    let mut scan = JsScan::new();
-    let mut slash_ctx = SlashScanContext::statement_with_initial_function(initial_function);
-    while scan.i < source.len() {
-        let start = scan.i;
-        if scan.skip_inert_with_context(source, &mut slash_ctx) {
-            blank(&mut buf, start, scan.i);
-            continue;
-        }
-        let Some(&b) = source.as_bytes().get(scan.i) else {
-            break;
-        };
-        if b == b'/' && !is_line_or_block_comment(source, scan.i) {
-            scan.bump_with_context(source, &mut slash_ctx);
-            // A regex advances past the whole literal; a division slash
-            // is one byte. Blanked either way when it spans more than
-            // the slash itself — division operands stay visible.
-            if scan.i > start + 1 {
-                blank(&mut buf, start, scan.i);
-            }
-            continue;
-        }
-        scan.bump_with_context(source, &mut slash_ctx);
-    }
-    // Code regions are copied verbatim and blanking never splits a
-    // multi-byte scalar (delimiters are ASCII), so the buffer is valid
-    // UTF-8; lossy conversion only matters for a pathological split,
-    // where the ASCII token search is unaffected anyway.
-    String::from_utf8_lossy(&buf).into_owned()
 }
 
 #[cfg(test)]

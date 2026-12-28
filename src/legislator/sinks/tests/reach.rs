@@ -498,6 +498,15 @@ fn js_unresolved_names_leave_the_tool_unproven() {
         ("", "require(p).x();", "dynamic module load"),
         ("", "process.binding(\"spawn_sync\");", "`process.binding`"),
         ("", "const F = Function; F(p)();", "`Function`"),
+        ("", "const F = p.constructor; F(p)();", "`.constructor`"),
+        (
+            "",
+            "p[\"constructor\"][\"constructor\"](p)();",
+            "`.constructor`",
+        ),
+        ("", "[p].forEach(launch);", "`launch`"),
+        ("const go = (f) => f();", "go(launch);", "`launch`"),
+        ("", "const { [p]: f } = p; f(p);", "child_process"),
         ("", "eval(p);", "`eval`"),
         (
             "const cp = __importStar(require(\"child_process\"));",
@@ -513,6 +522,129 @@ fn js_unresolved_names_leave_the_tool_unproven() {
         let src = js_tool(prelude, extra);
         assert_unproven(&js(&src), name, &src);
     }
+}
+
+/// Code written into an object the file defines runs when the object is used.
+#[test]
+fn js_stored_code_is_followed() {
+    let cp = "const { execSync } = require(\"child_process\");\nconst run = (c) => execSync(c);\n";
+    for (prelude, extra) in [
+        ("const ops = {};\nops.run = run;", "ops.run(p);"),
+        ("const ops = {};\nops[\"run\"] = run;", "ops.run(p);"),
+        (
+            "const ops = new Map();\nops.set(\"run\", run);",
+            "ops.get(p)(p);",
+        ),
+        (
+            "const ops = [];\nfunction init() { ops.push(run); }",
+            "ops[0](p);",
+        ),
+        (
+            "const ops = {};\nObject.assign(ops, { run });",
+            "ops.run(p);",
+        ),
+        ("const ops = {};\nops.x ??= run;", "ops.x(p);"),
+        (
+            "function Ops() {}\nOps.prototype.run = run;",
+            "new Ops().run(p);",
+        ),
+        ("let go;\nfunction init() { go = run; }", "go(p);"),
+        ("let a = 1, go = run;", "go(p);"),
+    ] {
+        let src = js_tool(&format!("{cp}{prelude}"), extra);
+        let t = js(&src);
+        assert!(t.permissions.contains(&ProcessExec), "{src}\n{t:?}");
+    }
+    // A builtin that the file writes to stays that builtin.
+    let src = js_tool(
+        "process.env.A = \"1\";\nglobalThis.x = 1;",
+        "process.binding(p);",
+    );
+    assert_unproven(&js(&src), "`process.binding`", &src);
+}
+
+/// A name bound in a block, a parameter list, or a loop hides the file's own
+/// only there.
+#[test]
+fn js_names_resolve_by_scope() {
+    let cp = "const { execSync } = require(\"child_process\");\n\
+              function run(c) { execSync(c); }\n";
+    for extra in [
+        "[1].map((run) => run); run(p);",
+        "[1].map(run => run)\nrun(p)",
+        "const f = run => run\nrun(p)",
+        "{ const run = 1; } run(p);",
+        "for (const run of [1]) { p; } run(p);",
+        "for (const run of [1]) p; run(p);",
+        "try { p; } catch (run) { p; } run(p);",
+        "const o = { run(run) { return 1; } }; run(p);",
+        "const { run: other } = { run: 1 }; run(p);",
+        "const { other = run } = {}; other(p);",
+        "const f = (g = run) => g(p); f();",
+        "const kind = type\nrun(p);",
+        "p ? (run(p)) : null\nif (p) { p; }",
+        "const v = `a ${p} b`; run(p);",
+    ] {
+        let src = js_tool(cp, extra);
+        let t = js(&src);
+        assert!(t.permissions.contains(&ProcessExec), "{src}\n{t:?}");
+    }
+    for extra in [
+        "[1].map((run) => { run(p); });",
+        "[1].map(async (run) => run(p));",
+        "[1].map((x: Run, run?: string): string => run(p));",
+        "for (const run of [1]) { run(p); }",
+        "let a, run; run = p; run(p);",
+        "if (p) { let a = 1, run = p; run(p); }",
+        "if (p) { var run = p; } run(p);",
+    ] {
+        let src = js_tool(cp, extra);
+        assert_proven(&js(&src), &[FileRead], &src);
+    }
+}
+
+#[test]
+fn js_types_run_nothing() {
+    for (prelude, extra) in [
+        (
+            "import type { Opts } from \"./o.js\";",
+            "const f = (o: Opts.A) => o; f(p);",
+        ),
+        (
+            "import { type Opts } from \"./o.js\";",
+            "const o = p as Opts.A;",
+        ),
+        ("interface A { run(): void }", "const a: A.B = p;"),
+        ("", "const ok = p.constructor.name === p;"),
+        ("", "const ok = p.constructor === Object;"),
+    ] {
+        let src = js_tool(prelude, extra);
+        assert_proven(&js(&src), &[FileRead], &src);
+    }
+}
+
+/// The end of a template's `${…}` is no brace of the code around it.
+#[test]
+fn js_template_does_not_end_the_class_around_it() {
+    let src = js_tool(
+        "const cp = require(\"child_process\");\nclass S {\n  \
+         name(x) { return `a ${x} b ${`c ${x}`}`; }\n  \
+         go(x) { return cp.execSync(x); }\n}\nconst s = new S();",
+        "s.go(p);",
+    );
+    assert_proven(&js(&src), &[FileRead, ProcessExec], &src);
+}
+
+/// A trailing comment does not join a value to the next line.
+#[test]
+fn js_statement_ends_before_a_trailing_comment() {
+    let src = js_tool(
+        "const cp = require(\"child_process\");\n\
+         const label = \"x\" // why\nfunction boom() { cp.execSync(\"x\"); }\n\
+         const other = label // why +\nboom()",
+        "return other;",
+    );
+    assert_proven(&js(&src), &[FileRead], &src);
 }
 
 #[test]
@@ -647,6 +779,7 @@ fn file_without_registrations_says_so() {
 fn hostile_nesting_is_not_quadratic() {
     let n = 100 * 1024;
     let fill = |unit: &str| unit.repeat(n / unit.len());
+    let in_js_handler = |code: &str| format!("server.tool(\"x\", {{}}, async () => {{ {code}");
     for (language, src) in [
         (
             InterpreterKind::Python,
@@ -670,6 +803,12 @@ fn hostile_nesting_is_not_quadratic() {
             InterpreterKind::Node,
             format!("server.tool(\"x\", {{}}, () => 1);\n{}", fill("=/[")),
         ),
+        (InterpreterKind::Node, in_js_handler(&fill("import*as "))),
+        (InterpreterKind::Node, in_js_handler(&fill("a => b\n"))),
+        (InterpreterKind::Node, in_js_handler(&fill("a =>\n"))),
+        (InterpreterKind::Node, in_js_handler(&fill("{ var a; "))),
+        (InterpreterKind::Node, in_js_handler(&fill("const { a: "))),
+        (InterpreterKind::Node, in_js_handler(&fill("(a): "))),
     ] {
         let start = std::time::Instant::now();
         analyze(language, &src);

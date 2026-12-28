@@ -139,6 +139,9 @@ pub(crate) fn js_scan_cp_usage_with_function(
     work_left: &mut u64,
 ) -> CpScan {
     let mut out = CpScan::default();
+    if !bindings.mentioned_in(body, work_left) {
+        return out;
+    }
     let mut pending = vec![ScanWork {
         source: ScanSource::Borrowed(body),
         start: 0,

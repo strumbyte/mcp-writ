@@ -267,12 +267,6 @@ impl SlashScanContext {
             .unwrap_or(self.at_statement_start)
     }
 
-    fn ident_is(&self, want: &[u8]) -> bool {
-        !self.ident_overflow
-            && self.ident_len as usize == want.len()
-            && self.ident[..self.ident_len as usize] == *want
-    }
-
     fn clear_ident(&mut self) {
         self.ident_len = 0;
         self.ident_overflow = false;
@@ -490,35 +484,39 @@ impl SlashScanContext {
         }
         let method_star_before_name = self.method_star_before_name;
         self.method_star_before_name = false;
-        let is_function = self.ident_is(b"function");
-        let is_class = self.ident_is(b"class");
-        let is_case = self.ident_is(b"case");
-        let is_default = self.ident_is(b"default");
-        let is_for = self.ident_is(b"for");
-        let is_async = self.ident_is(b"async");
-        let is_await = self.ident_is(b"await");
-        let is_yield = self.ident_is(b"yield");
-        let is_of = self.ident_is(b"of");
-        let is_decl_keyword =
-            self.ident_is(b"const") || self.ident_is(b"let") || self.ident_is(b"var");
-        let is_modifier = is_async || self.ident_is(b"export") || is_default;
-        let is_control = is_for
-            || self.ident_is(b"if")
-            || self.ident_is(b"while")
-            || self.ident_is(b"switch")
-            || self.ident_is(b"with")
-            || self.ident_is(b"catch");
-        let is_statement_start_keyword = self.ident_is(b"else") || self.ident_is(b"do");
-        let is_expr_keyword = self.ident_is(b"return")
-            || self.ident_is(b"throw")
-            || self.ident_is(b"case")
-            || self.ident_is(b"new")
-            || self.ident_is(b"typeof")
-            || self.ident_is(b"void")
-            || self.ident_is(b"delete")
-            || self.ident_is(b"in")
-            || self.ident_is(b"instanceof")
-            || self.ident_is(b"extends");
+        // Longer names and names with other characters are not keywords.
+        let word: &[u8] = if self.ident_overflow {
+            b""
+        } else {
+            &self.ident[..self.ident_len as usize]
+        };
+        let is_function = word == b"function";
+        let is_class = word == b"class";
+        let is_case = word == b"case";
+        let is_default = word == b"default";
+        let is_for = word == b"for";
+        let is_async = word == b"async";
+        let is_await = word == b"await";
+        let is_yield = word == b"yield";
+        let is_of = word == b"of";
+        let is_decl_keyword = matches!(word, b"const" | b"let" | b"var");
+        let is_modifier = is_async || is_default || word == b"export";
+        let is_control =
+            is_for || matches!(word, b"if" | b"while" | b"switch" | b"with" | b"catch");
+        let is_statement_start_keyword = matches!(word, b"else" | b"do");
+        let is_expr_keyword = is_case
+            || matches!(
+                word,
+                b"return"
+                    | b"throw"
+                    | b"new"
+                    | b"typeof"
+                    | b"void"
+                    | b"delete"
+                    | b"in"
+                    | b"instanceof"
+                    | b"extends"
+            );
         let statement_start = self.at_statement_start;
         let after_dot = self.after_dot;
         let async_pending = self.async_token == AsyncTokenState::Pending;
@@ -821,6 +819,19 @@ impl SlashScanContext {
         } else {
             self.note_inert();
         }
+    }
+
+    /// `note_byte` for each of `word`, which holds only name characters: after
+    /// the first one they change nothing but the name itself.
+    pub(super) fn note_word(&mut self, word: &[u8]) {
+        self.note_byte(word[0]);
+        let room = self.ident.len() - self.ident_len as usize;
+        let rest = &word[1..];
+        let kept = rest.len().min(room);
+        let at = self.ident_len as usize;
+        self.ident[at..at + kept].copy_from_slice(&rest[..kept]);
+        self.ident_len += kept as u8;
+        self.ident_overflow |= kept < rest.len();
     }
 
     pub(crate) fn note_byte(&mut self, b: u8) {
@@ -1165,27 +1176,6 @@ impl SlashScanContext {
         self.at_statement_start = false;
         self.regex_allowed = true;
         self.prev_significant = Some(b'{');
-        self.trivia_since_significant = false;
-    }
-
-    pub(crate) fn note_statement_construct(&mut self) {
-        self.finish_ident();
-        self.top_level_await_operand = false;
-        self.method_star_before_name = false;
-        self.method_generator_name = false;
-        self.clear_complete_computed_method_prefix();
-        self.clear_member_access();
-        self.label_candidate = false;
-        self.last_paren_close = None;
-        self.arrow_ahead = false;
-        self.pending_control = None;
-        self.update_operator = None;
-        self.prev_decl_keyword = false;
-        self.async_token = AsyncTokenState::None;
-        self.expr_expected = true;
-        self.at_statement_start = true;
-        self.regex_allowed = true;
-        self.prev_significant = Some(b'}');
         self.trivia_since_significant = false;
     }
 

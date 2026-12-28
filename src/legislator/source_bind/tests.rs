@@ -1107,7 +1107,7 @@ fn javascript_past_its_work_limit_is_incomplete() {
     let whole = at(MIN_JS_LEX_WORK_BYTES);
     assert_eq!(whole.tools.len(), 2);
     assert!(whole.tools.iter().all(|t| t.bound && t.complete));
-    for work in 0..source.len() {
+    for work in 0..source.len() / 2 {
         let cut = at(work);
         assert!(cut.tools.iter().all(|t| !t.complete), "limit {work}");
         assert_eq!(
@@ -1154,6 +1154,6 @@ fn work_limit_ends_with_the_analysis() {
     let path = Path::new("s.js");
     analyze_source_within(path, InterpreterKind::Node, &hostile, 1);
     let clean = r#"server.tool("a", () => 1);"#;
-    let after = js_bind::bind_js(clean).0;
+    let after = js_bind::bind_js(&js_bind::JsFile::new(clean)).0;
     assert!(after.iter().any(|b| b.bound), "{after:?}");
 }

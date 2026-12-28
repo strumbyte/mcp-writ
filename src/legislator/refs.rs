@@ -108,6 +108,15 @@ pub(crate) struct CodeUnit {
     pub(crate) file_visible: bool,
 }
 
+/// `name = …` or `name.member = …`. With `only_if_defined`, a name that the
+/// file defines nowhere is left alone: it is a function's own variable, or a
+/// builtin that keeps its meaning.
+pub(crate) struct Write<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) only_if_defined: bool,
+    pub(crate) unit: CodeUnit,
+}
+
 /// What a file gives one name.
 #[derive(Debug, Default)]
 pub(crate) struct Definitions<'a> {
@@ -118,6 +127,10 @@ pub(crate) struct Definitions<'a> {
     pub(crate) units: Vec<usize>,
     /// Units assigned to `self.name` in Python.
     pub(crate) attributes: Vec<usize>,
+    /// Declared at file level, even if no value is given there.
+    file_declared: bool,
+    /// A TypeScript type: whatever is read from the name runs nothing.
+    pub(crate) type_only: bool,
 }
 
 /// Everything a file defines.
@@ -182,6 +195,31 @@ impl<'a> FileScope<'a> {
         self.imports += 1;
     }
 
+    pub(crate) fn add_type(&mut self, name: &'a str) {
+        self.names.entry(name).or_default().type_only = true;
+    }
+
+    /// `let name;` at file level, whatever is assigned to it later.
+    pub(crate) fn declare_at_file_level(&mut self, name: &'a str) {
+        self.names.entry(name).or_default().file_declared = true;
+    }
+
+    /// Add what the file assigns to, or writes into, names declared elsewhere.
+    pub(crate) fn add_writes(&mut self, writes: Vec<Write<'a>>) {
+        // Judged first, so that one write does not make the next file-level.
+        let of_file: Vec<Option<bool>> = writes
+            .iter()
+            .map(|w| self.get(w.name).map(|d| self.file_level(d)))
+            .collect();
+        for (mut write, of_file) in writes.into_iter().zip(of_file) {
+            if write.only_if_defined && of_file.is_none() {
+                continue;
+            }
+            write.unit.file_visible |= of_file.unwrap_or(false);
+            self.add_unit(&[write.name], write.unit);
+        }
+    }
+
     pub(crate) fn add_unit(&mut self, names: &[&'a str], unit: CodeUnit) {
         self.add_attribute_unit(names, &[], unit);
     }
@@ -221,6 +259,7 @@ impl<'a> FileScope<'a> {
             .iter()
             .any(|&i| self.functions[i].top_level)
             || defined.units.iter().any(|&i| self.units[i].file_visible)
+            || defined.file_declared
     }
 
     /// Function definitions the name can refer to: a file-level one shadows

@@ -4,6 +4,7 @@ mod cp_scan;
 mod extraction;
 mod registration;
 
+use super::JsFile;
 use crate::legislator::source_bind::{SourceFunction, ToolBinding};
 
 /// A binding or function with the text its body range stands for.
@@ -26,7 +27,7 @@ pub(super) fn bind_js(source: &str) -> Vec<WithBody<ToolBinding>> {
         body: source[item.body.clone()].to_string(),
         item,
     };
-    super::bind_js(source)
+    super::bind_js(&JsFile::new(source))
         .0
         .into_iter()
         .map(with_body)
@@ -38,7 +39,7 @@ pub(super) fn extract_functions(source: &str) -> Vec<WithBody<SourceFunction>> {
         body: source[item.body.clone()].to_string(),
         item,
     };
-    super::bind_js(source)
+    super::bind_js(&JsFile::new(source))
         .1
         .into_iter()
         .map(with_body)

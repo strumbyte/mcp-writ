@@ -1,6 +1,7 @@
 use crate::legislator::heuristics::Permission;
 use crate::legislator::js_bind::{
-    ChildProcessBindings, blank_inert_js, child_process_bindings_with_work, js_scope,
+    ChildProcessBindings, JsFile, child_process_bindings_with_work, js_scan_cp_usage_with_function,
+    js_scope,
 };
 use crate::legislator::py_bind::{PyFile, python_scope};
 use crate::legislator::source_bind::{
@@ -58,7 +59,7 @@ pub(crate) fn python_capabilities(
 }
 
 pub(crate) fn js_capabilities(
-    source: &str,
+    file: &JsFile<'_>,
     bindings: &[ToolBinding],
     functions: &[SourceFunction],
 ) -> Vec<ToolCapability> {
@@ -69,30 +70,22 @@ pub(crate) fn js_capabilities(
     // The child_process binding table is file-scoped, so it is parsed once,
     // under the same work budget as the scans of the bodies: nested
     // declarators re-scan their enclosing expressions once per nesting level.
-    let cp = std::rc::Rc::new(child_process_bindings_with_work(
-        source,
-        &mut cache.work_left,
-    ));
+    let cp = std::rc::Rc::new(child_process_bindings_with_work(file, &mut cache.work_left));
     let mut notes = Vec::new();
-    if cp.ambiguous_top_level_await_slash {
+    if file.ambiguous_top_level_await_slash {
         notes.push(
             "top-level await followed by `/` is ambiguous; child_process analysis is incomplete",
         );
     }
-    if cp.unclosed_regex {
+    if file.unclosed_regex {
         notes.push("a `/` in the file reads as an unclosed regex literal; analysis is incomplete");
     }
     if cp.scan_incomplete {
         notes.push("child_process binding scan exhausted its work budget; analysis is incomplete");
     }
-    let scan = blank_inert_js(source, FunctionFlavor::NORMAL);
-    let scope = js_scope(source, &scan, functions, &mut cache.work_left);
+    let scope = js_scope(file, functions, &mut cache.work_left);
     let file = FileContext {
-        code: Code::Js {
-            source,
-            scan: &scan,
-            cp: &cp,
-        },
+        code: Code::Js { file, cp: &cp },
         scope: &scope,
     };
     capabilities(bindings, &file, &mut cache, &notes)
@@ -175,26 +168,6 @@ fn merge<T: PartialEq + Clone>(list: &mut Vec<T>, extra: &[T]) {
     }
 }
 
-fn contains_call(body: &str, name: &str) -> bool {
-    let bytes = body.as_bytes();
-    let n = name.as_bytes();
-    let mut i = 0;
-    while i + n.len() < bytes.len() {
-        if &bytes[i..i + n.len()] == n {
-            let before_ok = i == 0 || !is_ident_byte(bytes[i - 1]);
-            let after = i + n.len();
-            if before_ok {
-                let rest = body[after..].trim_start();
-                if rest.starts_with('(') {
-                    return true;
-                }
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
 fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
 }
@@ -213,12 +186,7 @@ fn scan_js_sinks(
     let mut perms = Vec::new();
     let mut risks = Vec::new();
 
-    let usage = crate::legislator::js_bind::js_scan_cp_usage_with_function(
-        body,
-        bindings,
-        function_flavor,
-        work_left,
-    );
+    let usage = js_scan_cp_usage_with_function(body, bindings, function_flavor, work_left);
     if usage.exec {
         push_new(&mut perms, Permission::ProcessExec);
     }
@@ -230,25 +198,29 @@ fn scan_js_sinks(
     if scan.contains("readFile") {
         push_new(&mut perms, Permission::FileRead);
     }
-    if contains_member_root(scan, "http")
-        || contains_member_root(scan, "https")
-        || contains_member_root(scan, "net")
-        || contains_call(scan, "fetch")
+    if ["http", "https", "net"]
+        .iter()
+        .any(|root| followed_by(scan, root, |rest| rest.starts_with('.')))
+        || followed_by(scan, "fetch", is_call)
         || scan.contains("axios")
     {
         push_new(&mut perms, Permission::NetworkOutbound);
     }
-    if contains_call(scan, "eval") {
+    if followed_by(scan, "eval", is_call) {
         push_new(&mut risks, "eval");
     }
     (perms, risks, usage.unresolved)
 }
 
-/// `root.` as a whole identifier — `net.` but not `subnet.`.
-fn contains_member_root(scan: &str, root: &str) -> bool {
-    scan.match_indices(root).any(|(at, _)| {
-        (at == 0 || !is_ident_byte(scan.as_bytes()[at - 1]))
-            && scan.as_bytes().get(at + root.len()) == Some(&b'.')
+fn is_call(rest: &str) -> bool {
+    rest.trim_start().starts_with('(')
+}
+
+/// `name` where a name starts (`net` but not `subnet`), with `next` true for
+/// the text after it.
+fn followed_by(scan: &str, name: &str, next: impl Fn(&str) -> bool) -> bool {
+    scan.match_indices(name).any(|(at, _)| {
+        (at == 0 || !is_ident_byte(scan.as_bytes()[at - 1])) && next(&scan[at + name.len()..])
     })
 }
 

@@ -30,13 +30,26 @@ fn nested_compound_registrations(depth: usize, filler_bytes: usize) -> String {
     src
 }
 
-fn classify_last_arg(src: &str) -> (ArgClass, usize, usize) {
-    let args = top_level_args(src);
-    let &(lo, hi) = args
-        .ranges
-        .last()
-        .expect("the splitter keeps a trailing arg");
-    (classify_arg(src, lo, hi), lo, hi)
+/// The last argument in `src`, the text after a call's name literal, and its
+/// body when it is a function.
+fn last_arg(src: &str) -> (Range<usize>, Option<Range<usize>>) {
+    let file = JsFile::new(src);
+    let (args, _) = split_commas(&file.scan, 0, src.len(), MAX_ARGS);
+    let last = args.last().expect("the split keeps a trailing arg").clone();
+    let body = match classify_arg(&file, last.clone()) {
+        ArgClass::Inline { body, .. } => Some(body),
+        _ => None,
+    };
+    (last, body)
+}
+
+fn assert_body_within_argument(src: &str) {
+    if let (arg, Some(body)) = last_arg(src) {
+        assert!(
+            arg.start <= body.start && body.end <= arg.end,
+            "body {body:?} crosses argument {arg:?} in {src:?}"
+        );
+    }
 }
 
 #[test]
@@ -50,59 +63,30 @@ fn inline_body_span_cannot_cross_argument_end() {
         "const re = /}/;",
     ] {
         let src = format!(", () => {{\n{filler}\n}});\nserver.tool(\"later\", () => {{}});");
-        let (class, lo, hi) = classify_last_arg(&src);
-        let ArgClass::Inline {
-            body_start,
-            body_end,
-            ..
-        } = class
-        else {
-            panic!("brace callback must classify inline for filler {filler:?}");
-        };
-        assert!(body_start >= lo, "body starts before its argument");
-        assert!(
-            body_end <= hi,
-            "body end {body_end} crosses argument end {hi} for filler {filler:?}"
-        );
+        assert!(last_arg(&src).1.is_some(), "not inline: {src:?}");
+        assert_body_within_argument(&src);
     }
 }
 
 #[test]
 fn mismatched_brace_depth_cannot_cross_argument_end() {
     let src = ", () => {\n{ ]\n});\nserver.tool(\"later\", () => {});";
-    let (class, _, hi) = classify_last_arg(src);
-    if let ArgClass::Inline { body_end, .. } = class {
-        assert!(
-            body_end <= hi,
-            "body end {body_end} crosses argument end {hi}"
-        );
-    }
+    assert_body_within_argument(src);
 }
 
 #[test]
 fn unterminated_block_comment_does_not_escape_argument_end() {
     let src = ", () => 1 /*";
-    let (class, _, hi) = classify_last_arg(src);
-    let ArgClass::Inline { body_end, .. } = class else {
-        panic!("expression callback must classify inline");
-    };
-    assert_eq!(hi, src.len());
-    assert!(
-        body_end <= hi,
-        "body end {body_end} crosses argument end {hi}"
-    );
+    let (arg, body) = last_arg(src);
+    assert_eq!(arg.end, src.len());
+    assert!(body.is_some(), "expression callback must classify inline");
+    assert_body_within_argument(src);
 }
 
 #[test]
 fn mismatched_delimiters_do_not_pull_callback_body_from_after_argument_end() {
     let src = ", ((x]] => 1) ) => { child_process.exec(\"x\"); }";
-    let (class, _, hi) = classify_last_arg(src);
-    if let ArgClass::Inline { body_end, .. } = class {
-        assert!(
-            body_end <= hi,
-            "body end {body_end} crosses argument end {hi}"
-        );
-    }
+    assert_body_within_argument(src);
 }
 
 #[test]
@@ -114,9 +98,8 @@ fn arrow_parameter_matching_follows_template_and_regex_atoms() {
         "value = /\\)/",
     ] {
         let src = format!(", ({params}) => child_process.exec(value));");
-        let (class, _, _) = classify_last_arg(&src);
         assert!(
-            matches!(class, ArgClass::Inline { .. }),
+            last_arg(&src).1.is_some(),
             "parameter default {params:?} must not hide the arrow callback"
         );
     }
@@ -129,7 +112,7 @@ fn arrow_parameter_matching_follows_template_and_regex_atoms() {
 fn inline_copies_stop_before_exceeding_the_body_budget() {
     let body_budget = 4 * 1024;
     let src = nested_inline_registrations(16, 1024);
-    let (bindings, _) = bind_js_with_limits(&src, 1024 * 1024, body_budget);
+    let (bindings, _) = bind_js_with_limits(&JsFile::new(&src), 1024 * 1024, body_budget);
     let retained: usize = bindings.iter().map(|b| b.body.len()).sum();
     assert!(
         retained <= body_budget,
@@ -251,7 +234,7 @@ fn nested_compound_registration_scans_are_linear_in_source_size() {
 #[test]
 fn nested_compound_registration_scans_stop_at_parse_budget() {
     let src = nested_compound_registrations(32, 16 * 1024);
-    let (bindings, _) = bind_js_with_limits(&src, 64 * 1024, 1024 * 1024);
+    let (bindings, _) = bind_js_with_limits(&JsFile::new(&src), 64 * 1024, 1024 * 1024);
     assert!(
         bindings.len() < 16,
         "the parse budget must stop the overlapping rescan early: {} bindings",

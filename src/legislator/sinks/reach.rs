@@ -8,7 +8,7 @@ use std::rc::Rc;
 use super::names::{Reach, is_reflective, js_global, js_import, python_builtin, python_import};
 use super::{merge, push_new, scan_js_sinks};
 use crate::legislator::heuristics::Permission;
-use crate::legislator::js_bind::{ChildProcessBindings, js_unit_refs};
+use crate::legislator::js_bind::{ChildProcessBindings, JsFile, js_unit_refs};
 use crate::legislator::py_bind::{PyFile, python_unit_refs};
 use crate::legislator::refs::{Definitions, FileScope, ImportTarget, NameRef, UnitKind, UnitRefs};
 use crate::legislator::source_bind::FunctionFlavor;
@@ -57,9 +57,7 @@ impl ScanCache {
 pub(super) enum Code<'a> {
     Python(&'a PyFile<'a>),
     Js {
-        source: &'a str,
-        /// `source` with comments and literals blanked, at the same offsets.
-        scan: &'a str,
+        file: &'a JsFile<'a>,
         cp: &'a Rc<ChildProcessBindings>,
     },
 }
@@ -78,7 +76,7 @@ impl FileContext<'_> {
     /// How a declaration's own code starts out: `async () => …`.
     fn declaration_flavor(&self, range: Range<usize>) -> FunctionFlavor {
         match self.code {
-            Code::Js { scan, .. } if scan[range.clone()].trim_start().starts_with("async") => {
+            Code::Js { file, .. } if file.scan[range.clone()].trim_start().starts_with("async") => {
                 FunctionFlavor::ASYNC
             }
             _ => FunctionFlavor::NORMAL,
@@ -256,19 +254,15 @@ fn scan_unit(
     let mut scan = UnitScan::default();
     let refs = match file.code {
         Code::Python(source) => python_unit_refs(source, file.scope, body, params, kind),
-        Code::Js {
-            source,
-            scan: masked,
-            cp,
-        } => {
+        Code::Js { file: source, cp } => {
             (scan.perms, scan.risks, scan.dynamic_cp) = scan_js_sinks(
-                &source[body.clone()],
-                &masked[body.clone()],
+                &source.source[body.clone()],
+                &source.scan[body.clone()],
                 cp,
                 flavor,
                 &mut cache.work_left,
             );
-            js_unit_refs(source, masked, body, params, &mut cache.work_left)?
+            js_unit_refs(source, file.scope, body, params, &mut cache.work_left)?
         }
     };
     resolve(refs, kind, file, &mut scan);
@@ -349,6 +343,13 @@ fn resolve_root(
     let scope = file.scope;
     let nothing = Definitions::default();
     let defined = scope.get(root).unwrap_or(&nothing);
+    if defined.type_only
+        && defined.imports.is_empty()
+        && defined.functions.is_empty()
+        && defined.units.is_empty()
+    {
+        return;
+    }
     let imported = !defined.imports.is_empty();
     if imported {
         for target in &defined.imports {
@@ -367,7 +368,11 @@ fn resolve_root(
         let known = || {
             scope.file_level(defined)
                 || is_reflective(python, root)
-                || (python && python_builtin(root) != Reach::Unknown)
+                || if python {
+                    python_builtin(root) != Reach::Unknown
+                } else {
+                    js_global(root, &[]) != Reach::Unknown
+                }
         };
         let among = |names: &[&str]| names.binary_search_by(|n| by_length(n, root)).is_ok();
         if among(&refs.locals) || (among(&refs.nested_locals) && !known()) {
