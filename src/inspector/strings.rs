@@ -1,8 +1,6 @@
 use std::collections::HashSet;
-use std::sync::LazyLock;
 
 use crate::inspector::text_section;
-use regex_lite::Regex;
 
 /// Findings from string analysis of a binary.
 #[derive(Debug, Clone, Default)]
@@ -290,12 +288,66 @@ const NOISE_PREFIXES: &[&str] = &[
     ".gnu.",
 ];
 
-static URL_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"https?://[^\s"'\x00]+"#).expect("valid regex"));
-static PATH_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"/[a-zA-Z0-9._/-]+").expect("valid regex"));
-static ENV_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Z][A-Z0-9_]{2,}$").expect("valid regex"));
+/// The next `http://…` or `https://…` in `s` at or after `from`. It runs to
+/// the next ASCII whitespace, quote, or NUL.
+fn next_url(s: &str, from: usize) -> Option<&str> {
+    let mut at = from;
+    loop {
+        let start = at + s[at..].find("http")?;
+        at = start + "http".len();
+        let rest = &s[at..];
+        let Some(rest) = rest.strip_prefix('s').unwrap_or(rest).strip_prefix("://") else {
+            continue;
+        };
+        let len = rest
+            .bytes()
+            .position(|b| matches!(b, b'\t'..=b'\r' | b' ' | b'"' | b'\'' | 0))
+            .unwrap_or(rest.len());
+        if len > 0 {
+            return Some(&s[start..s.len() - rest.len() + len]);
+        }
+    }
+}
+
+/// The next `/` in `s` at or after `from` with at least one more character of
+/// a plain path.
+fn next_path(s: &str, from: usize) -> Option<&str> {
+    let bytes = s.as_bytes();
+    let mut at = from;
+    loop {
+        let start = at + bytes[at..].iter().position(|&b| b == b'/')?;
+        let end = bytes[start + 1..]
+            .iter()
+            .position(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-')))
+            .map_or(bytes.len(), |len| start + 1 + len);
+        if end > start + 1 {
+            return Some(&s[start..end]);
+        }
+        at = end;
+    }
+}
+
+/// `PATH`, `API_KEY`: at least three characters, all of them upper-case
+/// letters, digits, or `_`, the first a letter.
+fn is_env_name(s: &str) -> bool {
+    s.len() >= 3
+        && s.as_bytes()[0].is_ascii_uppercase()
+        && s.bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// Every match of `next`, one after the other.
+fn matches<'s>(
+    s: &'s str,
+    next: fn(&'s str, usize) -> Option<&'s str>,
+) -> impl Iterator<Item = &'s str> {
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        let found = next(s, from)?;
+        from = found.as_ptr() as usize - s.as_ptr() as usize + found.len();
+        Some(found)
+    })
+}
 
 /// Incremental classifier state for extracted strings. Feeding strings
 /// as they are scanned avoids materializing the attacker-sized raw
@@ -330,8 +382,9 @@ impl StringClassifier {
         }
 
         // URL extraction: find all URL patterns in the string.
-        for m in URL_RE.find_iter(s) {
-            let url_str = m.as_str();
+        let mut has_url = false;
+        for url_str in matches(s, next_url) {
+            has_url = true;
             if !self.seen_urls.contains(url_str) {
                 if self.urls.len() >= MAX_FINDINGS_PER_KIND {
                     self.truncated = true;
@@ -344,9 +397,8 @@ impl StringClassifier {
         }
 
         // Path extraction: only if NOT a URL (avoid extracting path part of URLs).
-        if !URL_RE.is_match(s) {
-            for m in PATH_RE.find_iter(s) {
-                let p = m.as_str();
+        if !has_url {
+            for p in matches(s, next_path) {
                 if p.len() >= 3 && !is_noise(p) && !self.seen_paths.contains(p) {
                     if self.paths.len() >= MAX_FINDINGS_PER_KIND {
                         self.truncated = true;
@@ -360,7 +412,7 @@ impl StringClassifier {
         }
 
         // Environment variable name: must be the entire string.
-        if ENV_RE.is_match(s) && !is_noise(s) && !self.seen_env.contains(s) {
+        if is_env_name(s) && !self.seen_env.contains(s) {
             if self.env_vars.len() >= MAX_FINDINGS_PER_KIND {
                 self.truncated = true;
                 return;
@@ -765,5 +817,41 @@ mod tests {
         elf[56] = 1; // e_phnum
         elf[64] = 1; // PT_LOAD
         assert!(parse(&elf).is_some_and(|d| d.contains("no section headers")));
+    }
+
+    /// The hand-written scans find what these expressions find.
+    #[test]
+    fn scans_agree_with_their_expressions() {
+        use regex_lite::Regex;
+        let url = Regex::new(r#"https?://[^\s"'\x00]+"#).unwrap();
+        let path = Regex::new(r"/[a-zA-Z0-9._/-]+").unwrap();
+        let env = Regex::new(r"^[A-Z][A-Z0-9_]{2,}$").unwrap();
+        let parts = [
+            "http", "https", "s", "://", ":/", "/", "//", "a", "Z9", "_", ".", "-", " ", "\t",
+            "\u{b}", "\n", "\"", "'", "\0", "é", "\u{a0}", "AB", "h",
+        ];
+        let mut state = 1u32;
+        for _ in 0..200_000 {
+            let mut s = String::new();
+            for _ in 0..(state >> 8) % 9 {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                s.push_str(parts[(state >> 16) as usize % parts.len()]);
+            }
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let found = |re: &Regex| -> Vec<String> {
+                re.find_iter(&s).map(|m| m.as_str().to_string()).collect()
+            };
+            assert_eq!(
+                matches(&s, next_url).collect::<Vec<_>>(),
+                found(&url),
+                "{s:?}"
+            );
+            assert_eq!(
+                matches(&s, next_path).collect::<Vec<_>>(),
+                found(&path),
+                "{s:?}"
+            );
+            assert_eq!(is_env_name(&s), env.is_match(&s), "{s:?}");
+        }
     }
 }
