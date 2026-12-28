@@ -1154,6 +1154,6 @@ fn work_limit_ends_with_the_analysis() {
     let path = Path::new("s.js");
     analyze_source_within(path, InterpreterKind::Node, &hostile, 1);
     let clean = r#"server.tool("a", () => 1);"#;
-    let after = js_bind::bind_js_with_functions(clean).0;
+    let after = js_bind::bind_js(clean).0;
     assert!(after.iter().any(|b| b.bound), "{after:?}");
 }

@@ -1,16 +1,17 @@
 //! Everything a handler can reach inside its own file.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::Range;
 use std::rc::Rc;
 
 use super::names::{Reach, is_reflective, js_global, js_import, python_builtin, python_import};
-use super::python::scan_python_sinks;
-use super::{merge_perms, push_perm, push_risk, scan_js_sinks};
+use super::{merge, push_new, scan_js_sinks};
 use crate::legislator::heuristics::Permission;
 use crate::legislator::js_bind::{ChildProcessBindings, js_unit_refs};
-use crate::legislator::py_bind::python_unit_refs;
-use crate::legislator::refs::{FileScope, NameRef, UnitKind, UnitRefs};
-use crate::legislator::source_bind::{FunctionFlavor, InterpreterKind, SourceFunction};
+use crate::legislator::py_bind::{PyFile, python_unit_refs};
+use crate::legislator::refs::{Definitions, FileScope, ImportTarget, NameRef, UnitKind, UnitRefs};
+use crate::legislator::source_bind::FunctionFlavor;
 
 /// Cumulative scan work budget (bytes scanned) for one source analysis:
 /// bindings × reachable code would otherwise multiply attacker-sized bodies
@@ -28,10 +29,7 @@ const MAX_NAMED_UNRESOLVED: usize = 5;
 const MAX_NAME_CHARS: usize = 60;
 
 pub(super) struct ScanCache {
-    /// Scan results keyed by text *identity* — `(data pointer, len, flavor)` —
-    /// never by content: handler bodies are `Rc<str>` shared between bindings
-    /// and the function table, and initializers are slices of the one source,
-    /// so equal pointers with equal lengths are the same text. Hashing the
+    /// Scan results by where the code is: `(start, end, flavor)`. Hashing the
     /// text itself would do attacker-sized work outside the budget.
     pub(super) bodies: HashMap<(usize, usize, FunctionFlavor), Rc<UnitScan>>,
     /// Bytes of scanning left before the analysis declares itself partial.
@@ -54,62 +52,37 @@ impl ScanCache {
     }
 }
 
-/// File-level facts every handler scan shares.
-pub(super) struct FileContext<'a> {
-    pub(super) language: InterpreterKind,
-    pub(super) source: &'a str,
-    pub(super) functions: &'a [SourceFunction],
-    functions_by_name: HashMap<&'a str, Vec<usize>>,
-    pub(super) scope: &'a FileScope,
-    pub(super) cp_bindings: Option<&'a Rc<ChildProcessBindings>>,
+/// The file, as its language's reader left it.
+#[derive(Clone, Copy)]
+pub(super) enum Code<'a> {
+    Python(&'a PyFile<'a>),
+    Js {
+        source: &'a str,
+        /// `source` with comments and literals blanked, at the same offsets.
+        scan: &'a str,
+        cp: &'a Rc<ChildProcessBindings>,
+    },
 }
 
-impl<'a> FileContext<'a> {
-    pub(super) fn new(
-        language: InterpreterKind,
-        source: &'a str,
-        functions: &'a [SourceFunction],
-        scope: &'a FileScope,
-        cp_bindings: Option<&'a Rc<ChildProcessBindings>>,
-    ) -> Self {
-        let mut functions_by_name: HashMap<&str, Vec<usize>> = HashMap::new();
-        for (idx, f) in functions.iter().enumerate() {
-            functions_by_name.entry(&f.name).or_default().push(idx);
-        }
-        Self {
-            language,
-            source,
-            functions,
-            functions_by_name,
-            scope,
-            cp_bindings,
-        }
+/// File-level facts every handler scan shares.
+pub(super) struct FileContext<'a> {
+    pub(super) code: Code<'a>,
+    pub(super) scope: &'a FileScope<'a>,
+}
+
+impl FileContext<'_> {
+    fn is_python(&self) -> bool {
+        matches!(self.code, Code::Python(_))
     }
 
-    /// Whether the file defines `name` at file level, other than by import.
-    fn defines(&self, name: &str) -> bool {
-        self.functions_by_name
-            .get(name)
-            .is_some_and(|all| all.iter().any(|&i| self.functions[i].top_level))
-            || self
-                .scope
-                .units_by_name
-                .get(name)
-                .is_some_and(|all| all.iter().any(|&i| self.scope.units[i].file_visible))
-    }
-
-    /// Function definitions `name` can refer to: a file-level one shadows
-    /// same-named helpers nested in unrelated functions.
-    fn functions_named(&self, name: &str) -> Vec<usize> {
-        let Some(all) = self.functions_by_name.get(name) else {
-            return Vec::new();
-        };
-        let top: Vec<usize> = all
-            .iter()
-            .copied()
-            .filter(|&i| self.functions[i].top_level)
-            .collect();
-        if top.is_empty() { all.clone() } else { top }
+    /// How a declaration's own code starts out: `async () => …`.
+    fn declaration_flavor(&self, range: Range<usize>) -> FunctionFlavor {
+        match self.code {
+            Code::Js { scan, .. } if scan[range.clone()].trim_start().starts_with("async") => {
+                FunctionFlavor::ASYNC
+            }
+            _ => FunctionFlavor::NORMAL,
+        }
     }
 }
 
@@ -124,7 +97,7 @@ enum UnitId {
 #[derive(Default)]
 pub(super) struct UnitScan {
     perms: Vec<Permission>,
-    risks: Vec<String>,
+    risks: Vec<&'static str>,
     /// A `child_process` receiver carried a member access the analyzer could
     /// not resolve.
     dynamic_cp: bool,
@@ -141,7 +114,7 @@ pub(super) struct UnitScan {
 #[derive(Default)]
 pub(super) struct ToolScan {
     pub(super) perms: Vec<Permission>,
-    pub(super) risks: Vec<String>,
+    pub(super) risks: Vec<&'static str>,
     pub(super) dynamic_cp: bool,
     /// The work budget ran out before every reachable unit was scanned.
     pub(super) hit_limit: bool,
@@ -173,8 +146,8 @@ impl ToolScan {
 }
 
 pub(super) struct Handler<'a> {
-    pub(super) body: &'a str,
-    pub(super) params: &'a str,
+    pub(super) body: Range<usize>,
+    pub(super) params: Range<usize>,
     pub(super) flavor: FunctionFlavor,
     /// The registered name, when it did not resolve to a function body. The
     /// handler is then whatever this name refers to.
@@ -197,8 +170,8 @@ pub(super) fn scan_handler(
     let root = match handler.unresolved_name {
         Some(name) => {
             let mut refs = UnitRefs::default();
-            refs.names.insert(NameRef {
-                root: name.to_string(),
+            refs.names.push(NameRef {
+                root: name,
                 members: Vec::new(),
                 used: true,
             });
@@ -207,8 +180,8 @@ pub(super) fn scan_handler(
             Some(Rc::new(scan))
         }
         None => scan_unit(
-            handler.body,
-            handler.params,
+            handler.body.clone(),
+            handler.params.clone(),
             handler.flavor,
             None,
             file,
@@ -221,10 +194,8 @@ pub(super) fn scan_handler(
             tool.hit_limit = true;
             break;
         };
-        merge_perms(&mut tool.perms, unit.perms.clone());
-        for r in &unit.risks {
-            push_risk(&mut tool.risks, r);
-        }
+        merge(&mut tool.perms, &unit.perms);
+        merge(&mut tool.risks, &unit.risks);
         tool.dynamic_cp |= unit.dynamic_cp;
         mentions_cp |= unit.mentions_cp;
         unresolved.extend(unit.unresolved.iter().cloned());
@@ -239,18 +210,21 @@ pub(super) fn scan_handler(
         }
         current = match id {
             UnitId::Function(i) => {
-                let f = &file.functions[i];
-                scan_unit(&f.body, &f.params, f.function_flavor, None, file, cache)
+                let f = &file.scope.functions[i];
+                let (body, params) = (f.body.clone(), f.params.clone());
+                scan_unit(body, params, f.function_flavor, None, file, cache)
             }
             UnitId::Declaration(i) => {
                 let unit = &file.scope.units[i];
-                let text = &file.source[unit.range.clone()];
-                let flavor = if text.trim_start().starts_with("async") {
-                    FunctionFlavor::ASYNC
-                } else {
-                    FunctionFlavor::NORMAL
-                };
-                scan_unit(text, "", flavor, Some(unit.kind), file, cache)
+                let flavor = file.declaration_flavor(unit.range.clone());
+                scan_unit(
+                    unit.range.clone(),
+                    0..0,
+                    flavor,
+                    Some(unit.kind),
+                    file,
+                    cache,
+                )
             }
         };
     }
@@ -263,14 +237,14 @@ pub(super) fn scan_handler(
 
 /// `None` when the budget cannot cover the text.
 fn scan_unit(
-    body: &str,
-    params: &str,
+    body: Range<usize>,
+    params: Range<usize>,
     flavor: FunctionFlavor,
     kind: Option<UnitKind>,
     file: &FileContext<'_>,
     cache: &mut ScanCache,
 ) -> Option<Rc<UnitScan>> {
-    let key = (body.as_ptr() as usize, body.len(), flavor);
+    let key = (body.start, body.end, flavor);
     if let Some(hit) = cache.bodies.get(&key) {
         return Some(Rc::clone(hit));
     }
@@ -280,21 +254,21 @@ fn scan_unit(
         return None;
     }
     let mut scan = UnitScan::default();
-    let refs = match file.language {
-        InterpreterKind::Python => {
-            (scan.perms, scan.risks) = scan_python_sinks(body);
-            python_unit_refs(body, params, kind)
-        }
-        InterpreterKind::Node | InterpreterKind::Npx => {
-            let blanked = crate::legislator::js_bind::blank_inert_js(body, flavor);
+    let refs = match file.code {
+        Code::Python(source) => python_unit_refs(source, file.scope, body, params, kind),
+        Code::Js {
+            source,
+            scan: masked,
+            cp,
+        } => {
             (scan.perms, scan.risks, scan.dynamic_cp) = scan_js_sinks(
-                body,
-                &blanked,
-                file.cp_bindings,
+                &source[body.clone()],
+                &masked[body.clone()],
+                cp,
                 flavor,
                 &mut cache.work_left,
             );
-            js_unit_refs(body, &blanked, params, &mut cache.work_left)?
+            js_unit_refs(source, masked, body, params, &mut cache.work_left)?
         }
     };
     resolve(refs, kind, file, &mut scan);
@@ -303,120 +277,151 @@ fn scan_unit(
     Some(scan)
 }
 
+/// Any total order groups equal names; this one seldom reads their text.
+fn by_length(a: &str, b: &str) -> Ordering {
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+}
+
 /// Attribute every name in `refs` to file-local code, a known capability, or
 /// the unresolved list.
-fn resolve(mut refs: UnitRefs, kind: Option<UnitKind>, file: &FileContext<'_>, out: &mut UnitScan) {
-    merge_perms(&mut out.perms, std::mem::take(&mut refs.perms));
+fn resolve(
+    mut refs: UnitRefs<'_>,
+    kind: Option<UnitKind>,
+    file: &FileContext<'_>,
+    out: &mut UnitScan,
+) {
+    refs.locals.sort_unstable_by(|a, b| by_length(a, b));
+    refs.nested_locals.sort_unstable_by(|a, b| by_length(a, b));
+    refs.names.sort_unstable_by(|a, b| {
+        by_length(a.root, b.root).then_with(|| (&a.members, a.used).cmp(&(&b.members, b.used)))
+    });
+    refs.names.dedup();
+    merge(&mut out.perms, &refs.perms);
+    merge(&mut out.risks, &refs.risks);
     for name in &refs.unresolved {
         push_unresolved(out, name);
     }
     for target in &refs.modules {
-        apply_import(target, file.language, out);
+        apply_import(target, file.is_python(), out);
     }
-    // Names sharing a root are adjacent; follow each root's code once.
-    let mut followed: Option<&str> = None;
-    for name in &refs.names {
-        if let Some(root) = resolve_name(name, &refs, kind, file, followed, out) {
-            followed = Some(root);
-        }
+    for uses in refs.names.chunk_by(|a, b| a.root == b.root) {
+        resolve_root(uses, &refs, kind, file, out);
+    }
+    // What a parameter's methods do is known when its class is in this file.
+    for defined in refs.types.iter().filter_map(|name| file.scope.get(name)) {
+        out.next.extend(
+            defined
+                .units
+                .iter()
+                .copied()
+                .filter(|&i| file.scope.units[i].kind == UnitKind::Class)
+                .map(UnitId::Declaration),
+        );
     }
     out.next.sort_unstable();
     out.next.dedup();
 }
 
-/// Returns the name's root when it refers to file-local code. `followed` is
-/// the last root returned; its code is already in `out.next`.
-fn resolve_name<'n>(
-    name: &'n NameRef,
-    refs: &UnitRefs,
+/// Resolve `uses`, the names a unit reads that share a root.
+fn resolve_root(
+    uses: &[NameRef<'_>],
+    refs: &UnitRefs<'_>,
     kind: Option<UnitKind>,
     file: &FileContext<'_>,
-    followed: Option<&str>,
     out: &mut UnitScan,
-) -> Option<&'n str> {
-    let root = name.root.as_str();
-    let python = file.language == InterpreterKind::Python;
+) {
+    let root = uses[0].root;
+    let python = file.is_python();
     if (python && matches!(root, "self" | "cls")) || (!python && root == "this") {
         // A class or object literal is scanned whole, with everything its own
         // `this` can name; a lone method is not. (The Python reader drops
         // `self` inside a class itself.)
         if python || kind.is_none() {
-            resolve_instance_member(name, file, out);
+            for name in uses {
+                resolve_instance_member(name, file, out);
+            }
         }
-        return None;
+        return;
     }
     // An import is honoured even when the name also looks local: which one
     // wins depends on scoping this scanner does not model. In Python the file
     // may define the name too (`except ImportError: def loads…`).
-    let imported = file.scope.imports.get(root);
-    if let Some(targets) = imported {
-        for target in targets {
-            apply_import(&target.with_members(&name.members), file.language, out);
+    let scope = file.scope;
+    let nothing = Definitions::default();
+    let defined = scope.get(root).unwrap_or(&nothing);
+    let imported = !defined.imports.is_empty();
+    if imported {
+        for target in &defined.imports {
+            for name in uses {
+                apply_import(&target.with_members(&name.members), python, out);
+            }
         }
-        if !python || !file.defines(root) {
-            return None;
+        if !python || !scope.file_level(defined) {
+            return;
         }
     }
-    if python && name.members.iter().any(|m| m == "open") {
+    if python && uses.iter().any(|name| name.members.contains(&"open")) {
         push_unresolved(out, ".open()");
     }
-    if imported.is_none() {
+    if !imported {
         let known = || {
-            file.defines(root) || is_reflective(file.language, root) || {
-                python && python_builtin(root) != Reach::Unknown
-            }
+            scope.file_level(defined)
+                || is_reflective(python, root)
+                || (python && python_builtin(root) != Reach::Unknown)
         };
-        if refs.locals.contains(root) || (refs.nested_locals.contains(root) && !known()) {
-            return None;
+        let among = |names: &[&str]| names.binary_search_by(|n| by_length(n, root)).is_ok();
+        if among(&refs.locals) || (among(&refs.nested_locals) && !known()) {
+            return;
         }
     }
-    if followed == Some(root) {
-        return followed.map(|_| root);
+    let functions = scope.functions_of(defined);
+    let mut units = scope.units_of(defined);
+    if kind == Some(UnitKind::Stored) {
+        units.retain(|&i| scope.units[i].file_visible);
     }
-    let functions = file.functions_named(root);
-    let units = file.scope.lookup_units(root);
     if !functions.is_empty() || !units.is_empty() {
         out.next.extend(functions.into_iter().map(UnitId::Function));
         out.next.extend(units.into_iter().map(UnitId::Declaration));
-        return Some(root);
+        return;
     }
-    let reach = if python {
-        python_builtin(root)
-    } else {
-        js_global(root, &name.members)
-    };
-    // A bare mention of an undefined name (a type annotation, a value of an
-    // enclosing function passed along) executes nothing by itself — unless
-    // the name is a way to run code, which must not travel under an alias.
-    if name.used {
-        apply(reach, &name.dotted(), out);
-    } else if is_reflective(file.language, root) {
-        push_unresolved(out, root);
-    } else if reach != Reach::Unknown {
-        apply(reach, root, out);
+    let reflective = is_reflective(python, root);
+    let builtin = python.then(|| python_builtin(root));
+    for name in uses {
+        let reach = builtin
+            .clone()
+            .unwrap_or_else(|| js_global(root, &name.members));
+        if kind == Some(UnitKind::Stored) && reach == Reach::Unknown && !reflective {
+            continue;
+        }
+        if name.used {
+            apply(reach, || name.dotted(), out);
+        } else if reflective {
+            // A way to run code must not travel under an alias.
+            push_unresolved(out, root);
+        } else if reach != Reach::Unknown || python {
+            // A bare mention hands the value to other code. In TypeScript it
+            // may also be a type, which runs nothing and is not reported.
+            apply(reach, || root.to_string(), out);
+        }
     }
-    None
 }
 
 /// `self.run()` in a method that is scanned on its own.
-fn resolve_instance_member(name: &NameRef, file: &FileContext<'_>, out: &mut UnitScan) {
+fn resolve_instance_member(name: &NameRef<'_>, file: &FileContext<'_>, out: &mut UnitScan) {
     let Some(member) = name.members.first() else {
         return;
     };
     let mut found = false;
-    if file.language == InterpreterKind::Python {
-        for &i in file
-            .functions_by_name
-            .get(member.as_str())
-            .into_iter()
-            .flatten()
-        {
-            if !file.functions[i].top_level {
+    if file.is_python()
+        && let Some(defined) = file.scope.get(member)
+    {
+        for &i in &defined.functions {
+            if !file.scope.functions[i].top_level {
                 out.next.push(UnitId::Function(i));
                 found = true;
             }
         }
-        for i in file.scope.lookup_units(&format!("self.{member}")) {
+        for &i in &defined.attributes {
             out.next.push(UnitId::Declaration(i));
             found = true;
         }
@@ -426,28 +431,33 @@ fn resolve_instance_member(name: &NameRef, file: &FileContext<'_>, out: &mut Uni
     }
 }
 
-fn apply_import(
-    target: &crate::legislator::refs::ImportTarget,
-    language: InterpreterKind,
-    out: &mut UnitScan,
-) {
-    let reach = match language {
-        InterpreterKind::Python => python_import(target),
-        InterpreterKind::Node | InterpreterKind::Npx => js_import(target),
+fn apply_import(target: &ImportTarget<'_>, python: bool, out: &mut UnitScan) {
+    let reach = if python {
+        python_import(target)
+    } else {
+        js_import(target)
     };
-    apply(reach, &target.dotted(), out);
+    apply(reach, || target.dotted(), out);
 }
 
-fn apply(reach: Reach, name: &str, out: &mut UnitScan) {
+/// `name` spells what was read, for a warning.
+fn apply(reach: Reach, name: impl Fn() -> String, out: &mut UnitScan) {
     match reach {
         Reach::Inert => {}
         Reach::Needs(perms) => {
-            for p in perms {
-                push_perm(&mut out.perms, p.clone());
-            }
+            merge(&mut out.perms, perms);
         }
         Reach::ChildProcess => out.mentions_cp = true,
-        Reach::Unknown => push_unresolved(out, name),
+        Reach::Unknown => {
+            let name = name();
+            if matches!(
+                name.as_str(),
+                "pickle.load" | "pickle.loads" | "pickle.Unpickler"
+            ) {
+                push_new(&mut out.risks, "pickle.loads");
+            }
+            push_unresolved(out, &name);
+        }
     }
 }
 

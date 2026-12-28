@@ -3,9 +3,7 @@ mod child_process;
 mod lex;
 mod refs;
 
-pub(crate) use bind::bind_js_with_functions;
-#[cfg(test)]
-pub(crate) use bind::{bind_js, extract_functions};
+pub(crate) use bind::bind_js;
 pub use child_process::ChildProcessBindings;
 #[cfg(test)]
 pub(crate) use child_process::{body_has_child_process_exec, child_process_bindings};

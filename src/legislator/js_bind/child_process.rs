@@ -144,7 +144,7 @@ pub(crate) fn child_process_bindings_with_work(
             continue;
         }
         if let Some((ident, next)) = take_ident(source, scan.i) {
-            match ident.as_str() {
+            match ident {
                 "const" | "let" | "var" => {
                     collect_require_binding(
                         source,
@@ -249,13 +249,13 @@ fn collect_require_binding(
                     .map(|(rhs, _)| rhs)
                 {
                     Some(CpRhs::Module | CpRhs::PromisesNs) => {
-                        aliases.insert(name);
+                        aliases.insert(name.to_string());
                     }
                     Some(CpRhs::Method) => {
-                        imported.insert(name);
+                        imported.insert(name.to_string());
                     }
                     Some(CpRhs::Unresolved) => {
-                        dynamic.insert(name);
+                        dynamic.insert(name.to_string());
                     }
                     None => {}
                 }
@@ -361,17 +361,17 @@ fn classify_cp_rhs(
         }
     }
     let (ident, after_ident) = take_ident(source, i)?;
-    if aliases.contains(&ident) {
+    if aliases.contains(ident) {
         return classify_after_cp_module(source, after_ident, work_left);
     }
     // A re-alias carries the source's provenance: a dynamically-bound
     // name stays unresolvable (`const g = f` where `f = cp[name]` —
     // including as a destructure's source), an imported method name
     // stays a bare callable (`const g = execFile`).
-    if dynamic.contains(&ident) {
+    if dynamic.contains(ident) {
         return Some((CpRhs::Unresolved, after_ident));
     }
-    if imported.contains(&ident) {
+    if imported.contains(ident) {
         return Some((CpRhs::Method, after_ident));
     }
     None
@@ -434,7 +434,7 @@ fn take_member_name(source: &str, at: usize) -> Option<(String, usize)> {
         }
         return Some((name, i + 1));
     }
-    take_ident(source, i)
+    take_ident(source, i).map(|(name, end)| (name.to_string(), end))
 }
 
 fn collect_import_binding(
@@ -506,21 +506,21 @@ fn take_star_as_alias(source: &str, i: usize) -> Option<(String, usize)> {
         return None;
     }
     let after_as = skip_ws_and_comments(source, after_as);
-    take_ident(source, after_as)
+    take_ident(source, after_as).map(|(name, end)| (name.to_string(), end))
 }
 
 fn bind_default_import(
-    name: Option<String>,
+    name: Option<&str>,
     aliases: &mut HashSet<String>,
     imported: &mut HashSet<String>,
 ) {
     let Some(name) = name else {
         return;
     };
-    aliases.insert(name.clone());
+    aliases.insert(name.to_string());
     // `import execFile from "…"` / `{ default as execFile }` used bare.
-    if is_cp_method(&name) {
-        imported.insert(name);
+    if is_cp_method(name) {
+        imported.insert(name.to_string());
     }
 }
 
@@ -681,7 +681,7 @@ fn simple_ident(s: &str) -> Option<String> {
     let i = skip_ws_and_comments(s, 0);
     let (name, end) = take_ident(s, i)?;
     if skip_ws_and_comments(s, end) == s.len() {
-        Some(name)
+        Some(name.to_string())
     } else {
         None
     }
@@ -699,7 +699,7 @@ fn absorb_cp_imports(
         if n.rest || n.original == "promises" {
             aliases.insert(n.local.clone());
         } else if n.original == "default" {
-            bind_default_import(Some(n.local.clone()), aliases, imported);
+            bind_default_import(Some(&n.local), aliases, imported);
         } else if is_cp_method(&n.original) {
             imported.insert(n.local.clone());
         }

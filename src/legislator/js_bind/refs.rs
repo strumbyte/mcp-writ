@@ -6,13 +6,12 @@
 
 use std::ops::Range;
 
-use super::lex::{
-    blank_inert_js, read_ident, spend_scan_work, take_ident, take_string, type_args_end,
-};
+use crate::legislator::source_bind::SourceFunction;
+
+use super::lex::{read_ident, spend_scan_work, take_ident, take_string, type_args_end};
 use crate::legislator::refs::{
     COMPUTED_MEMBER, CodeUnit, FileScope, ImportTarget, NameRef, UnitKind, UnitRefs,
 };
-use crate::legislator::source_bind::FunctionFlavor;
 
 fn skip_ws(s: &str, mut i: usize) -> usize {
     let bytes = s.as_bytes();
@@ -20,6 +19,14 @@ fn skip_ws(s: &str, mut i: usize) -> usize {
         i += 1;
     }
     i
+}
+
+/// The quoted literal at `at` and its end. `None` when it has an escape: its
+/// text is then not what it spells.
+fn plain_string(source: &str, at: usize) -> Option<(&str, usize)> {
+    let (_, end) = take_string(source, at)?;
+    let text = &source[at + 1..end - 1];
+    (!text.contains('\\')).then_some((text, end))
 }
 
 fn next_char(s: &str, i: usize) -> usize {
@@ -64,16 +71,22 @@ fn is_assign_eq(b: &[u8], i: usize) -> bool {
 // ----- File scope -----
 
 /// Imports, classes, and variable initializers of a whole file.
-pub(crate) fn js_scope(source: &str, work_left: &mut u64) -> FileScope {
-    let mut scope = FileScope::default();
+///
+/// `scan` is `source` blanked.
+pub(crate) fn js_scope<'a>(
+    source: &'a str,
+    scan: &'a str,
+    functions: &'a [SourceFunction],
+    work_left: &mut u64,
+) -> FileScope<'a> {
+    let mut scope = FileScope::new(functions);
     if !spend_scan_work(work_left, source.len().saturating_mul(2)) {
         scope.truncated = true;
         return scope;
     }
-    let scan = blank_inert_js(source, FunctionFlavor::NORMAL);
     let mut reader = ScopeReader {
         source,
-        scan: &scan,
+        scan,
         scope,
         work_left,
         depth: 0,
@@ -82,20 +95,20 @@ pub(crate) fn js_scope(source: &str, work_left: &mut u64) -> FileScope {
     reader.scope
 }
 
-struct ScopeReader<'a> {
+struct ScopeReader<'a, 'w> {
     source: &'a str,
     scan: &'a str,
-    scope: FileScope,
-    work_left: &'a mut u64,
+    scope: FileScope<'a>,
+    work_left: &'w mut u64,
     depth: usize,
 }
 
-impl ScopeReader<'_> {
+impl<'a> ScopeReader<'a, '_> {
     fn read(&mut self) {
         let bytes = self.scan.as_bytes();
         let mut i = 0;
         let mut prev = b';';
-        let mut prev_word = String::new();
+        let mut prev_word = "";
         while i < bytes.len() && !self.scope.truncated {
             let Some((word, end)) = take_ident(self.scan, i) else {
                 match bytes[i] {
@@ -110,7 +123,7 @@ impl ScopeReader<'_> {
                 continue;
             };
             if prev != b'.' {
-                match word.as_str() {
+                match word {
                     "import" => self.import_statement(end),
                     "const" | "let" | "var" => self.declaration(end),
                     "class" | "enum" | "namespace" => self.class(end),
@@ -120,7 +133,7 @@ impl ScopeReader<'_> {
                         && !(prev == b'a' && prev_word == "type") =>
                     {
                         let value = skip_ws(self.scan, end) + 1;
-                        self.bind(Target::Name(word.clone()), value, true);
+                        self.bind(Target::Name(word), value, true);
                     }
                     _ => {}
                 }
@@ -137,7 +150,7 @@ impl ScopeReader<'_> {
         let scan = self.scan;
         let bytes = scan.as_bytes();
         let mut i = skip_ws(scan, at);
-        let mut names: Vec<(String, Vec<String>)> = Vec::new();
+        let mut names: Vec<(&str, Option<&str>)> = Vec::new();
         let mut type_only = false;
         loop {
             i = skip_ws(scan, i);
@@ -150,7 +163,7 @@ impl ScopeReader<'_> {
                     let Some((name, end)) = take_ident(scan, skip_ws(scan, end)) else {
                         return;
                     };
-                    names.push((name, Vec::new()));
+                    names.push((name, None));
                     i = end;
                 }
                 Some(b'{') => {
@@ -163,8 +176,8 @@ impl ScopeReader<'_> {
                         let words: Vec<&str> = part.split_whitespace().collect();
                         match words[..] {
                             ["type", ..] if words.len() > 1 && words[1] != "as" => {}
-                            [name] => names.push((name.into(), vec![name.into()])),
-                            [name, "as", alias] => names.push((alias.into(), vec![name.into()])),
+                            [name] => names.push((name, Some(name))),
+                            [name, "as", alias] => names.push((alias, Some(name))),
                             _ => {}
                         }
                     }
@@ -175,12 +188,12 @@ impl ScopeReader<'_> {
                         return;
                     };
                     i = end;
-                    match word.as_str() {
+                    match word {
                         "from" if !names.is_empty() || type_only => break,
                         "type" if names.is_empty() => type_only = true,
                         // At most one default name precedes `from`.
                         _ if !names.is_empty() => return,
-                        _ => names.push((word, vec!["default".into()])),
+                        _ => names.push((word, Some("default"))),
                     }
                 }
             }
@@ -188,10 +201,12 @@ impl ScopeReader<'_> {
         if type_only {
             return;
         }
-        if let Some((module, _)) = take_string(self.source, skip_ws(self.source, i)) {
-            for (name, members) in names {
-                self.scope
-                    .add_import(name, ImportTarget::new(module.clone(), members));
+        if let Some((module, _)) = plain_string(self.source, skip_ws(self.source, i)) {
+            for (name, member) in names {
+                self.scope.add_import(
+                    name,
+                    ImportTarget::new(module, member.into_iter().collect()),
+                );
             }
         }
     }
@@ -210,7 +225,7 @@ impl ScopeReader<'_> {
         }
         // Starts after the name, so the `extends` clause is part of the unit.
         self.scope.add_unit(
-            vec![name],
+            &[name],
             CodeUnit {
                 range: end..close,
                 kind: UnitKind::Class,
@@ -279,7 +294,7 @@ impl ScopeReader<'_> {
 
     /// Record what `target` is bound to by the expression at `at`; returns
     /// the expression's end.
-    fn bind(&mut self, target: Target, at: usize, reassigned: bool) -> usize {
+    fn bind(&mut self, target: Target<'a>, at: usize, reassigned: bool) -> usize {
         let end = self.expression_end(at);
         if !spend_scan_work(self.work_left, end - at) {
             self.scope.truncated = true;
@@ -297,7 +312,7 @@ impl ScopeReader<'_> {
             Target::Pattern(range) => pattern_names(self.scan, range),
         };
         self.scope.add_unit(
-            names,
+            &names,
             CodeUnit {
                 range: at..end,
                 kind: UnitKind::Initializer,
@@ -308,11 +323,11 @@ impl ScopeReader<'_> {
     }
 
     /// `{ a, b: c, ...rest }` destructured from a module.
-    fn bind_module_pattern(&mut self, range: Range<usize>, import: &ImportTarget) {
+    fn bind_module_pattern(&mut self, range: Range<usize>, import: &ImportTarget<'a>) {
         if self.scan.as_bytes()[range.start] != b'{' {
             for name in pattern_names(self.scan, range) {
                 self.scope
-                    .add_import(name, import.with_members(&[COMPUTED_MEMBER.into()]));
+                    .add_import(name, import.with_members(&[COMPUTED_MEMBER]));
             }
             return;
         }
@@ -328,7 +343,7 @@ impl ScopeReader<'_> {
             let simple = take_ident(self.scan, at).filter(|&(_, e)| e <= part.end);
             let (key, after) = match simple {
                 Some((key, key_end)) => (key, skip_ws(self.scan, key_end)),
-                None => (COMPUTED_MEMBER.to_string(), part.start),
+                None => (COMPUTED_MEMBER, part.start),
             };
             let renamed = after < part.end && self.scan.as_bytes()[after] == b':';
             let value = skip_ws(self.scan, after + 1);
@@ -337,7 +352,7 @@ impl ScopeReader<'_> {
                     .filter(|&(_, e)| e <= part.end)
                     .map(|(n, _)| n)
             } else {
-                (key != COMPUTED_MEMBER).then(|| key.clone())
+                (key != COMPUTED_MEMBER).then_some(key)
             };
             match local {
                 Some(name) => self
@@ -347,7 +362,7 @@ impl ScopeReader<'_> {
                 None => {
                     for name in pattern_names(self.scan, part) {
                         self.scope
-                            .add_import(name, import.with_members(&[COMPUTED_MEMBER.into()]));
+                            .add_import(name, import.with_members(&[COMPUTED_MEMBER]));
                     }
                 }
             }
@@ -357,7 +372,7 @@ impl ScopeReader<'_> {
     /// The module an initializer stands for: `require("m").x`, its bundler
     /// interop wrappers, `await import("m")`, or a member chain on a name
     /// that is itself an import.
-    fn module_value(&self, range: Range<usize>) -> Option<ImportTarget> {
+    fn module_value(&self, range: Range<usize>) -> Option<ImportTarget<'a>> {
         let scan = &self.scan[..range.end];
         let mut i = skip_ws(scan, range.start);
         let mut open = 0usize;
@@ -369,12 +384,12 @@ impl ScopeReader<'_> {
             }
             let (word, end) = take_ident(scan, i)?;
             let after = skip_ws(scan, end);
-            match word.as_str() {
+            match word {
                 "await" => i = after,
                 "require" | "import" if scan.as_bytes().get(after) == Some(&b'(') => {
                     // The specifier is blank in `scan`; step to it in the source.
                     let at = skip_ws(self.source, after + 1);
-                    let (module, end) = take_string(self.source, at)?;
+                    let (module, end) = plain_string(self.source, at)?;
                     i = skip_ws(scan, end);
                     if scan.as_bytes().get(i) != Some(&b')') {
                         return None;
@@ -387,7 +402,7 @@ impl ScopeReader<'_> {
                 | "__toESM"
                 | "_interopRequireDefault"
                 | "_interopRequireWildcard" => i = after,
-                _ => match &self.scope.imports.get(&word)?[..] {
+                _ => match self.scope.imports_of(word) {
                     [only] => {
                         i = end;
                         break only.clone();
@@ -454,7 +469,7 @@ impl ScopeReader<'_> {
         let scan = self.scan.as_bytes();
         if take_ident(self.scan, next).is_some_and(|(w, _)| {
             matches!(
-                w.as_str(),
+                w,
                 "class"
                     | "const"
                     | "export"
@@ -536,8 +551,8 @@ fn annotation_end(scan: &str, at: usize) -> usize {
     bytes.len()
 }
 
-enum Target {
-    Name(String),
+enum Target<'a> {
+    Name(&'a str),
     Pattern(Range<usize>),
 }
 
@@ -569,7 +584,7 @@ fn split_top_level(scan: &str, range: Range<usize>) -> Vec<Range<usize>> {
 /// Every identifier in a destructuring pattern or parameter list. Keys and
 /// default values are included, which can only hide an *undefined* name —
 /// imports are resolved before locals.
-fn pattern_names(scan: &str, range: Range<usize>) -> Vec<String> {
+fn pattern_names(scan: &str, range: Range<usize>) -> Vec<&str> {
     let mut out = Vec::new();
     let mut i = range.start;
     let mut prev = 0u8;
@@ -592,127 +607,141 @@ fn pattern_names(scan: &str, range: Range<usize>) -> Vec<String> {
 
 // ----- Unit references -----
 
-const KEYWORDS: &[&str] = &[
-    "abstract",
-    "as",
-    "async",
-    "await",
-    "break",
-    "case",
-    "catch",
-    "class",
-    "const",
-    "continue",
-    "debugger",
-    "declare",
-    "default",
-    "delete",
-    "do",
-    "else",
-    "enum",
-    "export",
-    "extends",
-    "false",
-    "finally",
-    "for",
-    "function",
-    "get",
-    "if",
-    "implements",
-    "in",
-    "instanceof",
-    "interface",
-    "keyof",
-    "let",
-    "new",
-    "null",
-    "of",
-    "override",
-    "private",
-    "protected",
-    "public",
-    "readonly",
-    "return",
-    "satisfies",
-    "set",
-    "static",
-    "super",
-    "switch",
-    "throw",
-    "true",
-    "try",
-    "type",
-    "typeof",
-    "var",
-    "void",
-    "while",
-    "with",
-    "yield",
-];
+fn is_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "abstract"
+            | "as"
+            | "async"
+            | "await"
+            | "break"
+            | "case"
+            | "catch"
+            | "class"
+            | "const"
+            | "continue"
+            | "debugger"
+            | "declare"
+            | "default"
+            | "delete"
+            | "do"
+            | "else"
+            | "enum"
+            | "export"
+            | "extends"
+            | "false"
+            | "finally"
+            | "for"
+            | "function"
+            | "get"
+            | "if"
+            | "implements"
+            | "in"
+            | "instanceof"
+            | "interface"
+            | "keyof"
+            | "let"
+            | "new"
+            | "null"
+            | "of"
+            | "override"
+            | "private"
+            | "protected"
+            | "public"
+            | "readonly"
+            | "return"
+            | "satisfies"
+            | "set"
+            | "static"
+            | "super"
+            | "switch"
+            | "throw"
+            | "true"
+            | "try"
+            | "type"
+            | "typeof"
+            | "var"
+            | "void"
+            | "while"
+            | "with"
+            | "yield"
+    )
+}
 
 /// Entries of [`KEYWORDS`] that are also legal function and variable names.
-const CONTEXTUAL: &[&str] = &[
-    "abstract",
-    "as",
-    "async",
-    "declare",
-    "get",
-    "implements",
-    "interface",
-    "keyof",
-    "of",
-    "override",
-    "private",
-    "protected",
-    "public",
-    "readonly",
-    "satisfies",
-    "set",
-    "static",
-    "type",
-];
+fn is_contextual(word: &str) -> bool {
+    matches!(
+        word,
+        "abstract"
+            | "as"
+            | "async"
+            | "declare"
+            | "get"
+            | "implements"
+            | "interface"
+            | "keyof"
+            | "of"
+            | "override"
+            | "private"
+            | "protected"
+            | "public"
+            | "readonly"
+            | "satisfies"
+            | "set"
+            | "static"
+            | "type"
+    )
+}
 
 /// Keywords that take a parenthesized head followed by a block.
-const CONTROL_HEADS: &[&str] = &["for", "if", "switch", "while", "with"];
+fn is_control_head(word: &str) -> bool {
+    matches!(word, "for" | "if" | "switch" | "while" | "with")
+}
 
 /// An open `(`: where it is, and — when it directly follows a name — the
 /// reference held back until we know whether this is a call or a method
 /// definition.
-struct Paren {
+struct Paren<'a> {
     open: usize,
     control: bool,
-    callee: Option<NameRef>,
+    callee: Option<NameRef<'a>>,
 }
 
-/// Names read, and names bound, by one body. `scan` is `body` blanked;
-/// `head` is the text before the body (parameter list, arrow head). Returns
-/// `None` when the work budget runs out.
-pub(crate) fn js_unit_refs(
-    body: &str,
-    scan: &str,
-    head: &str,
+/// Names read, and names bound, by one body. `head` is the text before it
+/// (parameter list, arrow head). Returns `None` when the work budget runs out.
+pub(crate) fn js_unit_refs<'a>(
+    source: &'a str,
+    scan: &'a str,
+    body: Range<usize>,
+    head: Range<usize>,
     work_left: &mut u64,
-) -> Option<UnitRefs> {
+) -> Option<UnitRefs<'a>> {
     let mut refs = UnitRefs::default();
-    let head_scan = blank_inert_js(head, FunctionFlavor::NORMAL);
+    let (head, head_scan) = (&source[head.clone()], &scan[head]);
+    let (body, scan) = (&source[body.clone()], &scan[body]);
     // Default values run on every call: `(cmd, run = execSync) => …`.
     if (0..head_scan.len()).any(|i| is_assign_eq(head_scan.as_bytes(), i)) {
-        read_unit(head, &head_scan, work_left, &mut refs)?;
+        read_unit(head, head_scan, work_left, &mut refs)?;
     }
     refs.locals
-        .extend(pattern_names(&head_scan, 0..head_scan.len()));
+        .extend(pattern_names(head_scan, 0..head_scan.len()));
     read_unit(body, scan, work_left, &mut refs)?;
     Some(refs)
 }
 
-fn read_unit(body: &str, scan: &str, work_left: &mut u64, refs: &mut UnitRefs) -> Option<()> {
+fn read_unit<'a>(
+    body: &'a str,
+    scan: &'a str,
+    work_left: &mut u64,
+    refs: &mut UnitRefs<'a>,
+) -> Option<()> {
     let bytes = scan.as_bytes();
     let mut parens: Vec<Paren> = Vec::new();
     let mut i = 0;
     let mut prev = b';';
-    let mut prev_word = String::new();
+    let mut prev_word = "";
     // The name just read, if nothing but blanks has followed it.
-    let mut pending: Option<NameRef> = None;
+    let mut pending: Option<NameRef<'_>> = None;
     // The next name is bound by a declaration rather than read.
     let mut declaring = false;
     while i < bytes.len() {
@@ -733,7 +762,7 @@ fn read_unit(body: &str, scan: &str, work_left: &mut u64, refs: &mut UnitRefs) -
             match b {
                 b'(' => parens.push(Paren {
                     open: i,
-                    control: prev == b'a' && CONTROL_HEADS.contains(&prev_word.as_str()),
+                    control: prev == b'a' && is_control_head(prev_word),
                     callee: pending.take(),
                 }),
                 b')' => {
@@ -744,7 +773,7 @@ fn read_unit(body: &str, scan: &str, work_left: &mut u64, refs: &mut UnitRefs) -
                 _ => {}
             }
             if let Some(name) = pending.take() {
-                refs.names.insert(name);
+                refs.names.push(name);
             }
             // `function* name`
             declaring &= b == b'*';
@@ -753,17 +782,17 @@ fn read_unit(body: &str, scan: &str, work_left: &mut u64, refs: &mut UnitRefs) -
             continue;
         };
         if let Some(name) = pending.take() {
-            refs.names.insert(name);
+            refs.names.push(name);
         }
         let after = skip_ws(scan, end);
         let next = bytes.get(after).copied();
         let member = prev == b'.' && !scan[..i].trim_end().ends_with("...");
         if member {
-            if matches!(word.as_str(), "constructor" | "__proto__") && next == Some(b'(') {
+            if matches!(word, "constructor" | "__proto__") && next == Some(b'(') {
                 refs.unresolved.push(format!(".{word}"));
             }
-        } else if declaring && !KEYWORDS.contains(&word.as_str()) {
-            refs.locals.insert(word.clone());
+        } else if declaring && !is_keyword(word) {
+            refs.locals.push(word);
             if next == Some(b':') {
                 // `const x: T = …` — the annotation runs nothing.
                 let value = annotation_end(scan, after);
@@ -776,7 +805,7 @@ fn read_unit(body: &str, scan: &str, work_left: &mut u64, refs: &mut UnitRefs) -
                 i = value;
                 continue;
             }
-        } else if matches!(word.as_str(), "const" | "let" | "var") {
+        } else if matches!(word, "const" | "let" | "var") {
             if matches!(next, Some(b'{' | b'[')) {
                 let close = group_end(scan, after);
                 if !spend_scan_work(work_left, close - after) {
@@ -784,7 +813,7 @@ fn read_unit(body: &str, scan: &str, work_left: &mut u64, refs: &mut UnitRefs) -
                 }
                 refs.locals.extend(pattern_names(scan, after..close));
             }
-        } else if matches!(word.as_str(), "require" | "import") && next == Some(b'(') {
+        } else if matches!(word, "require" | "import") && next == Some(b'(') {
             inline_module(body, scan, after, refs);
         } else if next == Some(b'=')
             && prev == b','
@@ -792,15 +821,15 @@ fn read_unit(body: &str, scan: &str, work_left: &mut u64, refs: &mut UnitRefs) -
             && parens.is_empty()
         {
             // `const a = 1, b = 2`
-            refs.locals.insert(word.clone());
+            refs.locals.push(word);
         } else if is_arrow(bytes, after) {
-            refs.locals.insert(word.clone());
-        } else if KEYWORDS.contains(&word.as_str()) || word == "import" {
+            refs.locals.push(word);
+        } else if is_keyword(word) || word == "import" {
             // `get(url)` may call a function of that name. Marked unused, so
             // it is followed when the file defines it and ignored otherwise.
-            if CONTEXTUAL.contains(&word.as_str()) && matches!(next, Some(b'(' | b'.')) {
-                refs.names.insert(NameRef {
-                    root: word.clone(),
+            if is_contextual(word) && matches!(next, Some(b'(' | b'.')) {
+                refs.names.push(NameRef {
+                    root: word,
                     members: Vec::new(),
                     used: false,
                 });
@@ -815,13 +844,13 @@ fn read_unit(body: &str, scan: &str, work_left: &mut u64, refs: &mut UnitRefs) -
                         .is_some_and(|e| bytes.get(skip_ws(scan, e)) == Some(&b'('))
                     || bytes[after..].starts_with(b"?.")
                     || (prev == b'a' && prev_word == "new"),
-                root: word.clone(),
+                root: word,
                 members,
             };
             // A type position mentions a name without running it.
             let in_type = prev == b'a'
                 && matches!(
-                    prev_word.as_str(),
+                    prev_word,
                     "as" | "satisfies" | "keyof" | "typeof" | "implements"
                 )
                 && !called;
@@ -829,12 +858,12 @@ fn read_unit(body: &str, scan: &str, work_left: &mut u64, refs: &mut UnitRefs) -
                 if name.members.is_empty() {
                     pending = Some(name);
                 } else {
-                    refs.names.insert(name);
+                    refs.names.push(name);
                 }
             }
         }
         declaring = matches!(
-            word.as_str(),
+            word,
             "const" | "let" | "var" | "function" | "class" | "enum" | "interface" | "type"
         ) && !member
             // `type` and friends are also ordinary names.
@@ -844,7 +873,7 @@ fn read_unit(body: &str, scan: &str, work_left: &mut u64, refs: &mut UnitRefs) -
         i = end;
     }
     if let Some(name) = pending {
-        refs.names.insert(name);
+        refs.names.push(name);
     }
     refs.names
         .extend(parens.into_iter().filter_map(|p| p.callee));
@@ -863,7 +892,7 @@ fn is_plain_key(prev: u8, next: Option<u8>, bytes: &[u8], after: usize) -> bool 
 
 /// Literal member names following an identifier: `.a`, `?.a`, `!.a`, `["a"]`.
 /// A computed one ends the chain as [`COMPUTED_MEMBER`].
-fn member_chain(body: &str, scan: &str, mut end: usize) -> (Vec<String>, usize) {
+fn member_chain<'a>(body: &'a str, scan: &'a str, mut end: usize) -> (Vec<&'a str>, usize) {
     let bytes = scan.as_bytes();
     let mut members = Vec::new();
     loop {
@@ -881,18 +910,15 @@ fn member_chain(body: &str, scan: &str, mut end: usize) -> (Vec<String>, usize) 
         }
         if bytes.get(i) == Some(&b'[') {
             let at = skip_ws(body, i + 1);
-            let literal = take_string(body, at).filter(|&(_, e)| {
-                // `take_string` drops escapes, so an escaped name is not the
-                // name it spells.
-                !body[at..e].contains('\\') && bytes.get(skip_ws(scan, e)) == Some(&b']')
-            });
+            let literal =
+                plain_string(body, at).filter(|&(_, e)| bytes.get(skip_ws(scan, e)) == Some(&b']'));
             match literal {
                 Some((name, e)) => {
                     members.push(name);
                     end = skip_ws(scan, e) + 1;
                 }
                 None => {
-                    members.push(COMPUTED_MEMBER.into());
+                    members.push(COMPUTED_MEMBER);
                     return (members, end);
                 }
             }
@@ -910,20 +936,19 @@ fn member_chain(body: &str, scan: &str, mut end: usize) -> (Vec<String>, usize) 
     }
 }
 
-fn read_ident_at(scan: &str, at: usize) -> (String, usize) {
+fn read_ident_at(scan: &str, at: usize) -> (&str, usize) {
     if at >= scan.len() {
-        return (String::new(), at);
+        return ("", at);
     }
     read_ident(scan, at)
 }
 
 /// `require("fs").rmSync` / `(await import("fs")).rm` in expression position.
-fn inline_module(body: &str, scan: &str, open: usize, refs: &mut UnitRefs) {
+fn inline_module<'a>(body: &'a str, scan: &'a str, open: usize, refs: &mut UnitRefs<'a>) {
     let bytes = scan.as_bytes();
     let at = skip_ws(body, open + 1);
-    let literal = take_string(body, at).filter(|&(_, e)| {
-        !body[at..e].contains('\\') && bytes.get(skip_ws(scan, e)) == Some(&b')')
-    });
+    let literal =
+        plain_string(body, at).filter(|&(_, e)| bytes.get(skip_ws(scan, e)) == Some(&b')'));
     let Some((module, end)) = literal else {
         refs.unresolved.push("dynamic module load".into());
         return;
@@ -938,12 +963,12 @@ fn inline_module(body: &str, scan: &str, open: usize, refs: &mut UnitRefs) {
 
 /// Decide what a finished `( … )` was: a parameter list binds its names, a
 /// call keeps its callee.
-fn close_paren(
-    scan: &str,
-    paren: Paren,
+fn close_paren<'a>(
+    scan: &'a str,
+    paren: Paren<'a>,
     close: usize,
     work_left: &mut u64,
-    refs: &mut UnitRefs,
+    refs: &mut UnitRefs<'a>,
 ) -> Option<()> {
     let bytes = scan.as_bytes();
     let after = skip_ws(scan, close + 1);
@@ -956,7 +981,7 @@ fn close_paren(
     if let Some(mut callee) = paren.callee {
         // `name(…) { … }` defines a method called `name`.
         callee.used &= !is_params;
-        refs.names.insert(callee);
+        refs.names.push(callee);
     }
     if is_params {
         if !spend_scan_work(work_left, close - paren.open) {

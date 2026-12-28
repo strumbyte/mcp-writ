@@ -5,7 +5,7 @@
 //! stay provable, or failing closed would deny everything.
 
 use super::super::*;
-use crate::legislator::source_bind::analyze_source;
+use crate::legislator::source_bind::{InterpreterKind, analyze_source};
 use std::path::Path;
 
 fn analyze(language: InterpreterKind, src: &str) -> Vec<ToolCapability> {
@@ -109,7 +109,11 @@ fn python_unresolved_names_leave_the_tool_unproven() {
         ("from .utils import launch", "launch(p)", "`.utils.launch`"),
         ("from helpers import *", "launch(p)", "`launch`"),
         ("import somelib", "somelib.go(p)", "`somelib.go`"),
-        ("import os", "getattr(os, \"sys\" + \"tem\")(p)", "`os`"),
+        (
+            "import os",
+            "getattr(os, \"sys\" + \"tem\")(p)",
+            "`getattr()`",
+        ),
         (
             "import logging",
             "logging.os.system(p)",
@@ -133,6 +137,104 @@ fn python_unresolved_names_leave_the_tool_unproven() {
         let src = py_tool(prelude, extra);
         assert_unproven(&py(&src), name, &src);
     }
+}
+
+/// Values that travel through an object, a parameter's class, or a method that
+/// is passed on instead of called.
+#[test]
+fn python_stored_and_passed_code_is_followed() {
+    let exec: &[Permission] = &[FileRead, ProcessExec];
+    let write: &[Permission] = &[FileRead, FileWrite];
+    let run = "import os\ndef run(x):\n    os.system(x)\n";
+    let path = "from pathlib import Path";
+    for (prelude, extra, perms) in [
+        (
+            format!("{run}OPS = {{}}\nOPS[\"run\"] = run"),
+            "OPS[m](p)",
+            exec,
+        ),
+        (
+            format!("{run}OPS = {{}}\nOPS.update(run=run)"),
+            "OPS[m](p)",
+            exec,
+        ),
+        (
+            format!("{run}OPS = {{}}\ndef init(k):\n    OPS[k] = run"),
+            "OPS[m](p)",
+            exec,
+        ),
+        (
+            format!("{run}class H:\n    pass\nh = H()\nh.go = run"),
+            "h.go(p)",
+            exec,
+        ),
+        ("import os".into(), "getattr(os, \"system\")(p)", exec),
+        (path.into(), "f = Path(p).unlink; f()", write),
+        (path.into(), "Path.replace(p, m)", write),
+        (path.into(), "Path(p).replace(\"/tmp/x\")", write),
+        (path.into(), "Path(p).replace(\n        m,\n    )", write),
+        (path.into(), "p.replace(\"a\", \"b\")", &[FileRead]),
+        (path.into(), "p.replace(m, \"\")", &[FileRead]),
+        (path.into(), "p.copy()", &[FileRead]),
+        ("import copy".into(), "copy.copy(p)", &[FileRead]),
+        (
+            "import mimetypes, platform".into(),
+            "platform.processor()",
+            exec,
+        ),
+    ] {
+        let src = py_tool(&prelude, extra);
+        assert_proven(&py(&src), perms, &src);
+    }
+    let src = "import os\nclass Job:\n    def go(self, x):\n        os.system(x)\n@mcp.tool()\n\
+               def read_file(p, job: Job):\n    job.go(p)\n";
+    assert_proven(&py(src), &[ProcessExec], src);
+}
+
+/// Text that only looks like the end of the code, and names the file does not
+/// define.
+#[test]
+fn python_code_after_odd_literals_is_read() {
+    let exec: &[Permission] = &[FileRead, ProcessExec];
+    for extra in [
+        "x = f\"{p:#x}\"; os.system(p)",
+        "x = f\"{p:{m}#}\"; os.system(p)",
+        "x = f\"{p!r:>{m}} # {os.system(p)}\"",
+        "x = rf\"\\{os.system(p)}\"",
+        "x = f\"{{\"; os.system(p)",
+        "x = f\"\\N{NUMBER SIGN}\"; os.system(p)",
+        "x = f\"{m['#']}\"; os.system(p)",
+        "x = f\"\"\"{\n        p:#x}\n    # \"\"\"; os.system(p)",
+        "x = f\"{os.system(p)=}\"",
+        "raise ValueError \\\n        from os.system(p)",
+        "f = lambda x=1: x\n    os.system(p)",
+        "match m:\n        case [a, *b]:\n            os.system(a)",
+    ] {
+        let src = py_tool("import os", extra);
+        assert_proven(&py(&src), exec, &src);
+    }
+    for (extra, name) in [
+        ("helper(p, cmd)", "`cmd`"),
+        ("getattr(p, m)()", "`getattr()`"),
+        (
+            "p.request_context.lifespan_context.go(m)",
+            "`.lifespan_context`",
+        ),
+        ("mcp.call_tool(\"shell\", p)", "`.call_tool`"),
+    ] {
+        let src = py_tool("def helper(a, b):\n    pass", extra);
+        assert_unproven(&py(&src), name, &src);
+    }
+}
+
+/// Values a function keeps in a file-level object are its own business: their
+/// names say nothing about the object's readers.
+#[test]
+fn python_cache_writes_stay_proven() {
+    let src = "import json\n_cache = {}\n@mcp.tool()\ndef read_file(p):\n    \
+               if p in _cache:\n        return _cache[p]\n    with open(p) as f:\n        \
+               data = json.load(f)\n    _cache[p] = data.get(\"x\")\n    return data\n";
+    assert_proven(&py(src), &[FileRead], src);
 }
 
 /// A name bound in one scope does not hide the same name used in another.
@@ -559,6 +661,8 @@ fn hostile_nesting_is_not_quadratic() {
             InterpreterKind::Python,
             format!("def f():\n  {}", fill("x.replace(")),
         ),
+        (InterpreterKind::Python, fill("def a(")),
+        (InterpreterKind::Python, fill("f\"{")),
         (InterpreterKind::Node, fill("class a ")),
         (InterpreterKind::Node, fill("const a=")),
         (InterpreterKind::Node, fill("a<")),

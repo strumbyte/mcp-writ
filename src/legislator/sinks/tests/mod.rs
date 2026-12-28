@@ -4,8 +4,7 @@ mod reach;
 mod scan_budget;
 
 use super::*;
-use crate::legislator::py_bind::{bind_python, extract_functions};
-use crate::legislator::source_bind::analyze_source;
+use crate::legislator::source_bind::{InterpreterKind, analyze_source};
 use std::path::Path;
 
 fn fixture_path(name: &str) -> std::path::PathBuf {
@@ -19,10 +18,11 @@ fn fixture(name: &str) -> String {
 }
 
 fn caps_for(name: &str) -> Vec<ToolCapability> {
-    let src = fixture(name);
-    let bindings = bind_python(&src);
-    let fns = extract_functions(&src);
-    capabilities_from_bindings(&bindings, &fns, InterpreterKind::Python, &src)
+    caps_of(&fixture(name))
+}
+
+fn caps_of(src: &str) -> Vec<ToolCapability> {
+    analyze_source(Path::new("server.py"), InterpreterKind::Python, src).tools
 }
 
 fn js_fixture_path(name: &str) -> std::path::PathBuf {

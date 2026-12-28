@@ -396,7 +396,8 @@ pub(super) fn take_fn_adapter(source: &str, at: usize) -> Option<(String, usize)
         }
         (name, i + 1)
     } else {
-        take_ident(source, i)?
+        let (name, end) = take_ident(source, i)?;
+        (name.to_string(), end)
     };
     match name.as_str() {
         "bind" | "call" | "apply" => Some((name, after)),
@@ -535,7 +536,7 @@ fn ws_and_comments_end(source: &str, mut i: usize) -> usize {
     }
 }
 
-pub(super) fn take_ident(source: &str, start: usize) -> Option<(String, usize)> {
+pub(super) fn take_ident(source: &str, start: usize) -> Option<(&str, usize)> {
     if start >= source.len() {
         return None;
     }
@@ -543,12 +544,7 @@ pub(super) fn take_ident(source: &str, start: usize) -> Option<(String, usize)> 
     if !is_ident_start(c) {
         return None;
     }
-    let (name, end) = read_ident(source, start);
-    if name.is_empty() {
-        None
-    } else {
-        Some((name, end))
-    }
+    Some(read_ident(source, start))
 }
 
 pub(super) fn take_string(source: &str, start: usize) -> Option<(String, usize)> {
@@ -875,12 +871,12 @@ pub(super) fn is_ident_start(c: char) -> bool {
     c == '_' || c == '$' || unicode_id_start::is_id_start(c)
 }
 
-pub(crate) fn read_ident(src: &str, start: usize) -> (String, usize) {
+pub(crate) fn read_ident(src: &str, start: usize) -> (&str, usize) {
     let mut end = start;
     for (idx, c) in src[start..].char_indices() {
         if idx == 0 {
             if !is_ident_start(c) {
-                return (String::new(), start + 1);
+                return ("", start + 1);
             }
             end = start + c.len_utf8();
             continue;
@@ -891,7 +887,7 @@ pub(crate) fn read_ident(src: &str, start: usize) -> (String, usize) {
             break;
         }
     }
-    (src[start..end].to_string(), end)
+    (&src[start..end], end)
 }
 
 /// Walk an expression until `,`, `)`, or `;` at paren/bracket/brace depth 0.
@@ -1069,7 +1065,7 @@ impl TypeArgsTypeParser<'_> {
         let Some((ident, end)) = take_ident(self.src, self.i) else {
             return false;
         };
-        if matches!(ident.as_str(), "new" | "class" | "function" | "import") {
+        if matches!(ident, "new" | "class" | "function" | "import") {
             return false;
         }
         self.i = end;
@@ -1579,7 +1575,7 @@ fn scan_js_expression(
                 type_params_unfinished_evidence = true;
             } else if !ident_continue_before(src, i)
                 && let Some((ident, _)) = take_ident(src, i)
-                && matches!(ident.as_str(), "extends" | "const")
+                && matches!(ident, "extends" | "const")
             {
                 type_params_unfinished_evidence = true;
             }

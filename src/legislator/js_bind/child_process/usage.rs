@@ -261,7 +261,7 @@ pub(crate) fn js_scan_cp_usage_with_function(
             }
             if let Some((ident, after_ident)) = take_ident(text, scan.i) {
                 let after = skip_ws_and_comments(text, after_ident);
-                if matches!(ident.as_str(), "async" | "function")
+                if matches!(ident, "async" | "function")
                     && let Some(scope) = nested_param_scope_at(text, scan.i, &bindings, work_left)
                 {
                     let (after, unresolved) = queue_nested_param_scope(
@@ -278,7 +278,7 @@ pub(crate) fn js_scan_cp_usage_with_function(
                     scan.i = after;
                     continue;
                 }
-                if binding_has_cp_name(&bindings, &ident)
+                if binding_has_cp_name(&bindings, ident)
                     && slice_at(text, after).starts_with("=>")
                     && let Some(scope) = nested_param_scope_at(text, scan.i, &bindings, work_left)
                 {
@@ -300,17 +300,17 @@ pub(crate) fn js_scan_cp_usage_with_function(
                 // "child_process"` is both a module alias and a bare
                 // callable — so member lookup first, bare-call lookup when
                 // the member access proves nothing.
-                let mut member = if bindings.module_aliases.contains(&ident) {
+                let mut member = if bindings.module_aliases.contains(ident) {
                     member_cp_usage(text, after, true, work_left)
                 } else {
                     CpMember::No
                 };
                 if member == CpMember::No && !preceded_by_dot(text, scan.i) {
-                    if bindings.dynamic_fns.contains(&ident)
+                    if bindings.dynamic_fns.contains(ident)
                         && dynamic_fn_used(text, after, work_left)
                     {
                         member = CpMember::Unresolved;
-                    } else if bindings.imported_fns.contains(&ident)
+                    } else if bindings.imported_fns.contains(ident)
                         && is_invoked(text, after, work_left)
                     {
                         member = CpMember::Exec;
@@ -597,7 +597,7 @@ fn member_cp_usage(source: &str, at: usize, require_call: bool, work_left: &mut 
                 let Some(member) = take_ident(source, i) else {
                     break 'walk CpMember::No;
                 };
-                member
+                (member.0.to_string(), member.1)
             };
             let after_method = skip_ws_and_comments(source, after_method);
             end = end.max(after_method);
@@ -720,18 +720,18 @@ fn args_ref_cp_usage(args: &str, bindings: &ChildProcessBindings, work_left: &mu
         }
         if let Some((ident, after_ident)) = take_ident(args, scan.i) {
             let after = skip_ws_and_comments(args, after_ident);
-            let mut member = if bindings.module_aliases.contains(&ident) {
+            let mut member = if bindings.module_aliases.contains(ident) {
                 member_cp_usage(args, after, false, work_left)
             } else {
                 CpMember::No
             };
             if member == CpMember::No && !preceded_by_dot(args, scan.i) {
-                if bindings.dynamic_fns.contains(&ident) {
+                if bindings.dynamic_fns.contains(ident) {
                     // `promisify(f)` / `Reflect.apply(f, …)` where `f` is a
                     // dynamically-bound cp member — the wrapped callable
                     // could be exec.
                     member = CpMember::Unresolved;
-                } else if bindings.imported_fns.contains(&ident) {
+                } else if bindings.imported_fns.contains(ident) {
                     member = CpMember::Exec;
                 }
             }
@@ -862,7 +862,7 @@ fn cp_alias_postfix_is_complete(source: &str, mut at: usize, work_left: &mut u64
             continue;
         }
         if let Some((keyword, after_keyword)) = take_ident(source, at)
-            && matches!(keyword.as_str(), "as" | "satisfies")
+            && matches!(keyword, "as" | "satisfies")
         {
             let Some(after_type) = consume_type_assertion(source, after_keyword, work_left) else {
                 return false;
@@ -933,10 +933,10 @@ fn param_default_rhs_invokes_cp(
         return false;
     };
     let after = skip_ws_and_comments(expression, after_ident);
-    if bindings.module_aliases.contains(&ident) {
+    if bindings.module_aliases.contains(ident) {
         return member_cp_usage(expression, after, true, work_left) == CpMember::Exec;
     }
-    bindings.imported_fns.contains(&ident) && is_invoked(expression, after, work_left)
+    bindings.imported_fns.contains(ident) && is_invoked(expression, after, work_left)
 }
 
 fn is_object_key_position(
@@ -990,11 +990,11 @@ fn param_default_has_uninvoked_cp_reference(
         }
         if let Some((ident, after_ident)) = take_ident(expression, start) {
             if !preceded_by_dot(expression, start)
-                && (bindings.module_aliases.contains(&ident)
-                    || bindings.imported_fns.contains(&ident)
-                    || bindings.dynamic_fns.contains(&ident))
+                && (bindings.module_aliases.contains(ident)
+                    || bindings.imported_fns.contains(ident)
+                    || bindings.dynamic_fns.contains(ident))
                 && !is_object_key_position(expression, after_ident, previous_significant)
-                && (bindings.dynamic_fns.contains(&ident)
+                && (bindings.dynamic_fns.contains(ident)
                     || !param_default_rhs_invokes_cp(
                         slice_at(expression, start),
                         bindings,
@@ -1433,7 +1433,7 @@ fn scan_low_operators(
             && !ident_continue_before(expression, i)
             && !preceded_by_dot(expression, i)
             && let Some((keyword, after_keyword)) = take_ident(expression, i)
-            && matches!(keyword.as_str(), "as" | "satisfies")
+            && matches!(keyword, "as" | "satisfies")
         {
             let type_start = skip_ws_and_comments(expression, after_keyword);
             let Some(type_end) = type_prefix_end(expression, type_start, end) else {
@@ -1662,7 +1662,7 @@ fn cp_preserving_postfix(source: &str, mut at: usize, end: usize, work_left: &mu
             continue;
         }
         if let Some((keyword, after_keyword)) = take_ident(source, at)
-            && matches!(keyword.as_str(), "as" | "satisfies")
+            && matches!(keyword, "as" | "satisfies")
         {
             let type_start = skip_ws_and_comments(source, after_keyword);
             let Some(type_end) = type_prefix_end(source, type_start, end) else {
@@ -2251,7 +2251,7 @@ fn collect_assign_bindings(
             break;
         }
         if let Some((ident, next)) = take_ident(source, i) {
-            if matches!(ident.as_str(), "const" | "let" | "var") {
+            if matches!(ident, "const" | "let" | "var") {
                 collect_require_binding(source, next, aliases, imported, dynamic, work_left);
             }
             i = next;
@@ -2364,8 +2364,8 @@ fn take_callback_param_and_body(
         i = skip_ws_and_comments(source, close + 1);
     } else if !is_fn {
         let (a, next) = take_ident(source, i)?;
-        param_bound_names = HashSet::from([a.clone()]);
-        param = Some(ThenFirstParam::ModuleAlias(a));
+        param_bound_names = HashSet::from([a.to_string()]);
+        param = Some(ThenFirstParam::ModuleAlias(a.to_string()));
         param_initializers = Vec::new();
         param_scan_unresolved = false;
         i = skip_ws_and_comments(source, next);
@@ -2373,7 +2373,7 @@ fn take_callback_param_and_body(
         return None;
     }
     if let Some(name) = function_name {
-        param_bound_names.insert(name);
+        param_bound_names.insert(name.to_string());
     }
     if !is_fn && bytes.get(i) == Some(&b':') {
         let type_scan = scan_arrow_return_type_annotation(source, i + 1);
@@ -2435,7 +2435,7 @@ fn first_then_param(inner: &str) -> Option<ThenFirstParam> {
         }
         return Some(ThenFirstParam::Destructure(names));
     }
-    take_ident(inner, i).map(|(n, _)| ThenFirstParam::ModuleAlias(n))
+    take_ident(inner, i).map(|(n, _)| ThenFirstParam::ModuleAlias(n.to_string()))
 }
 
 struct ParamInitializerScan {
@@ -2531,8 +2531,8 @@ impl ParamInitializerCollector<'_> {
                 .map(|end| (end, None)),
             _ => {
                 if let Some((name, end)) = take_ident(self.inner, i) {
-                    self.bound_names.insert(name.clone());
-                    Some((end, Some(name)))
+                    self.bound_names.insert(name.to_string());
+                    Some((end, Some(name.to_string())))
                 } else {
                     self.unresolved = true;
                     Some((next_index(self.inner, i), None))
@@ -2661,14 +2661,14 @@ impl ParamInitializerCollector<'_> {
             return self.scan_binding_element(i + 1, depth, work_left);
         }
         if is_shorthand_ident && let Some(name) = &shorthand_name {
-            self.bound_names.insert(name.clone());
+            self.bound_names.insert(name.to_string());
         }
         if !is_shorthand_ident {
             self.unresolved = true;
         }
         if self.byte(i) == Some(b'=') {
             let binding = match shorthand_name {
-                Some(name) => DefaultBinding::Simple(name),
+                Some(name) => DefaultBinding::Simple(name.to_string()),
                 None => DefaultBinding::Unbindable,
             };
             i = self.scan_initializer(i, binding, work_left)?;
@@ -2710,7 +2710,7 @@ impl ParamInitializerCollector<'_> {
             }
             _ => {
                 if let Some((name, end)) = take_ident(self.inner, i) {
-                    self.bound_names.insert(name.clone());
+                    self.bound_names.insert(name.to_string());
                     target_name = Some(name);
                     i = end;
                 } else {
@@ -2722,7 +2722,7 @@ impl ParamInitializerCollector<'_> {
         i = self.skip_ws(i);
         if self.byte(i) == Some(b'=') {
             let binding = match target_name {
-                Some(name) => DefaultBinding::Simple(name),
+                Some(name) => DefaultBinding::Simple(name.to_string()),
                 None => DefaultBinding::Unbindable,
             };
             i = self.scan_initializer(i, binding, work_left)?;
@@ -2742,7 +2742,7 @@ impl ParamInitializerCollector<'_> {
             Some(b'[') => self.scan_pattern_target(i, '[', ']', depth + 1, work_left),
             _ => {
                 if let Some((name, end)) = take_ident(self.inner, i) {
-                    self.bound_names.insert(name);
+                    self.bound_names.insert(name.to_string());
                     Some(end)
                 } else {
                     self.unresolved = true;
@@ -2862,7 +2862,7 @@ fn scan_type_annotation(source: &str, start: usize, arrow_is_end: bool) -> Param
                 b'<' => {}
                 _ => {
                     if let Some((ident, end)) = take_ident(source, i) {
-                        match ident.as_str() {
+                        match ident {
                             "abstract" if !type_fn_abstract && !type_fn_new => {
                                 type_fn_abstract = true;
                             }

@@ -1,5 +1,3 @@
-use std::rc::Rc;
-
 use crate::legislator::source_bind::{FunctionFlavor, MAX_SOURCE_FUNCTIONS, SourceFunction};
 
 use super::super::lex::work::{charge, exhausted, walk};
@@ -10,13 +8,6 @@ use super::super::lex::{
     type_args_end,
 };
 use super::RetainedBodyBudget;
-
-#[cfg(test)]
-pub(crate) fn extract_functions(source: &str) -> Vec<SourceFunction> {
-    let mut budget =
-        RetainedBodyBudget::new(crate::legislator::source_bind::MAX_FUNCTION_BODY_BYTES);
-    extract_functions_with_budget(source, &mut budget).functions
-}
 
 pub(super) struct FunctionExtraction {
     pub(super) functions: Vec<SourceFunction>,
@@ -58,15 +49,15 @@ pub(super) fn extract_functions_with_budget(
                 };
             // From the declaration's start: which part is the parameter list
             // depends on the form, and extra names there do no harm.
-            let head = &source[scan.i..body_start];
+            let head = scan.i..body_start;
             let body_len = inner_end.saturating_sub(inner_start);
             if !budget.charge(body_len + head.len()) {
                 break;
             }
             out.push(SourceFunction {
                 name,
-                body: Rc::from(&source[inner_start..inner_end]),
-                params: Rc::from(head),
+                body: inner_start..inner_end,
+                params: head,
                 top_level: depth == 0,
                 function_flavor,
             });
@@ -138,7 +129,7 @@ fn match_fn_decl(
             } else {
                 ExtractedFunctionForm::Expression
             };
-            return Some((name, brace, form, function_flavor));
+            return Some((name.to_string(), brace, form, function_flavor));
         }
     }
     for prefix in ["const ", "let ", "var "] {
@@ -161,7 +152,7 @@ fn match_fn_decl(
                 charge(brace - name_end);
                 if let Some(function_flavor) = declarator_rhs_fn_flavor(&source[name_end..brace]) {
                     return Some((
-                        name,
+                        name.to_string(),
                         brace,
                         ExtractedFunctionForm::Expression,
                         function_flavor,
@@ -483,7 +474,7 @@ fn ts_type_end(source: &str, start: usize, stop_at_arrow: bool) -> usize {
             }
             _ => {
                 if let Some((ident, next)) = take_ident(source, i) {
-                    if depth0 && seen_atom && is_fn_body_stop_ident(&ident) {
+                    if depth0 && seen_atom && is_fn_body_stop_ident(ident) {
                         return i;
                     }
                     for c in source[i..next].chars() {

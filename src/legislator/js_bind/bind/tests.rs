@@ -1,3 +1,4 @@
+use super::super::tests::bind_js;
 use super::*;
 
 fn nested_inline_registrations(depth: usize, filler_bytes: usize) -> String {

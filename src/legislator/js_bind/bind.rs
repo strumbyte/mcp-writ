@@ -1,4 +1,4 @@
-use std::rc::Rc;
+use std::ops::Range;
 
 use crate::legislator::source_bind::{
     FunctionFlavor, MAX_FUNCTION_BODY_BYTES, MAX_JS_BIND_PARSE_WORK_BYTES, MAX_TOOL_BINDINGS,
@@ -13,16 +13,12 @@ use super::lex::{
 };
 
 mod functions;
-#[cfg(test)]
-pub(crate) use functions::extract_functions;
 use functions::{
     extract_functions_with_budget, function_body_brace_after_name, skip_ts_type_before_arrow,
 };
 
-/// Retained handler copies are substrings of the input. If no copied bodies
-/// overlap, their total is already below the input size; allowing two
-/// input-sized copies covers bounded overlap while keeping retention linear
-/// instead of merely capped at the absolute 32 MiB ceiling.
+/// Bodies that do not overlap sum to less than the input. Twice the input
+/// covers bounded overlap and keeps the later scans of them linear.
 const RETAINED_BODY_INPUT_MULTIPLIER: usize = 2;
 /// The argument splitter and classifier are bounded linear passes. Eight
 /// input-sized charge units leave headroom for those passes and their small
@@ -30,8 +26,8 @@ const RETAINED_BODY_INPUT_MULTIPLIER: usize = 2;
 const PARSE_WORK_INPUT_MULTIPLIER: usize = 8;
 
 /// Aggregate byte budget for handler bodies retained by one JS analysis.
-/// A failed charge never partially retains the body; the caller surfaces the
-/// exhaustion as an Unbound analysis record.
+/// A failed charge drops the whole body; the caller surfaces the exhaustion
+/// as an Unbound analysis record.
 struct RetainedBodyBudget {
     limit: usize,
     bytes_left: usize,
@@ -59,7 +55,7 @@ impl RetainedBodyBudget {
 
 /// Binding-parser budgets shared by every registration discovered in one
 /// source. The parse-work leg bounds overlapping nested-call rescans; the
-/// retained-body leg bounds copies that outlive the parse.
+/// retained-body leg bounds the scans that follow.
 struct BindBudgets {
     retained_body: RetainedBodyBudget,
     parse_work_limit: usize,
@@ -91,21 +87,16 @@ impl BindBudgets {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn bind_js(source: &str) -> Vec<ToolBinding> {
-    bind_js_with_functions(source).0
-}
-
 /// Shallow JS/TS binder: literal `server.tool("name"` / `registerTool("name"`.
 /// Template literals and non-literal first arguments are Unbound. Nested
-/// registration parsing and retained callback copies are budgeted linearly in
+/// registration parsing and retained callback bodies are budgeted linearly in
 /// the input size; budget exhaustion is returned as an Unbound diagnostic
 /// rather than silently truncating analysis.
 ///
 /// Returns the bindings and the same extracted-function table the bind
 /// resolution used, so identifier handlers share one allocation and one
 /// aggregate retained-body budget instead of being extracted twice.
-pub(crate) fn bind_js_with_functions(source: &str) -> (Vec<ToolBinding>, Vec<SourceFunction>) {
+pub(crate) fn bind_js(source: &str) -> (Vec<ToolBinding>, Vec<SourceFunction>) {
     bind_js_with_limits(
         source,
         MAX_JS_BIND_PARSE_WORK_BYTES.min(source.len().saturating_mul(PARSE_WORK_INPUT_MULTIPLIER)),
@@ -150,7 +141,6 @@ fn bind_js_with_limits(
                 open = skip_ws_and_comments(source, end);
             }
             if bytes.get(open) == Some(&b'(') {
-                let args = &source[open + 1..];
                 if bindings.len() >= MAX_TOOL_BINDINGS {
                     notes.push(format!(
                         "the {MAX_TOOL_BINDINGS}-binding limit was reached; later \
@@ -158,7 +148,12 @@ fn bind_js_with_limits(
                     ));
                     break;
                 }
-                bindings.push(parse_js_tool_args(args, &functions, &mut budgets));
+                bindings.push(parse_js_tool_args(
+                    source,
+                    open + 1,
+                    &functions,
+                    &mut budgets,
+                ));
                 scan.advance_to_with_context(source, open + 1, &mut slash_ctx);
                 if budgets.parse_exhausted {
                     notes.push(format!(
@@ -187,8 +182,8 @@ fn bind_js_with_limits(
         bindings.push(ToolBinding {
             tool_name: "<unbound>".into(),
             function_name: None,
-            body: Rc::default(),
-            params: Rc::default(),
+            body: 0..0,
+            params: 0..0,
             bound: false,
             warning: Some(notes.join("; ")),
             function_flavor: FunctionFlavor::NORMAL,
@@ -222,14 +217,16 @@ fn match_tool_call(source: &str, i: usize) -> Option<(CallKind, usize)> {
 }
 
 fn parse_js_tool_args(
-    after_paren: &str,
+    source: &str,
+    args_at: usize,
     functions: &[SourceFunction],
     budgets: &mut BindBudgets,
 ) -> ToolBinding {
-    let trimmed = after_paren.trim_start();
+    let trimmed = source[args_at..].trim_start();
     match take_js_string_literal(trimmed) {
         Some((name, after_name)) => {
-            let cb = callback_from_args(after_name, functions, budgets);
+            let cb =
+                callback_from_args(source, source.len() - after_name.len(), functions, budgets);
             ToolBinding {
                 tool_name: name,
                 function_name: cb.fn_name,
@@ -249,8 +246,8 @@ fn parse_js_tool_args(
             ToolBinding {
                 tool_name: "<unbound>".into(),
                 function_name: None,
-                body: Rc::default(),
-                params: Rc::default(),
+                body: 0..0,
+                params: 0..0,
                 bound: false,
                 warning: Some(reason.into()),
                 function_flavor: FunctionFlavor::NORMAL,
@@ -289,9 +286,9 @@ fn take_js_string_literal(s: &str) -> Option<(String, &str)> {
 /// function body to the tool.
 struct CallbackBind {
     fn_name: Option<String>,
-    body: Rc<str>,
+    body: Range<usize>,
     /// Text before the body: the parameter list, with its arrow or keyword.
-    params: Rc<str>,
+    params: Range<usize>,
     warning: Option<String>,
     function_flavor: FunctionFlavor,
 }
@@ -465,14 +462,14 @@ fn classify_arg(src: &str, lo: usize, hi: usize) -> ArgClass {
             let Some((ident, next)) = take_ident(src, i) else {
                 return ArgClass::Compound;
             };
-            match ident.as_str() {
+            match ident {
                 // Keyword literals are not function-valued.
                 "null" | "true" | "false" | "undefined" | "this" | "NaN" | "Infinity" => {
                     ArgClass::NonCallback
                 }
                 "async" => {
                     let j = skip_ws_and_comments(src, next);
-                    match take_ident(src, j).map(|(k, _)| k).as_deref() {
+                    match take_ident(src, j).map(|(k, _)| k) {
                         Some("function") => classify_fn_expr(src, j, hi, FunctionFlavor::ASYNC),
                         _ => classify_arrow_head(src, j, hi, FunctionFlavor::ASYNC),
                     }
@@ -482,7 +479,7 @@ fn classify_arg(src: &str, lo: usize, hi: usize) -> ArgClass {
                 "new" | "typeof" | "delete" | "await" | "yield" | "void" => ArgClass::Compound,
                 _ => {
                     if is_whole(src, next, hi) {
-                        ArgClass::Ident(ident)
+                        ArgClass::Ident(ident.to_string())
                     } else {
                         // `x => …` or `x: T => …` — a bare-param arrow.
                         classify_arrow_head(src, i, hi, FunctionFlavor::NORMAL)
@@ -590,8 +587,8 @@ fn classify_arrow_head(
 fn parse_work_budget_bind(limit: usize) -> CallbackBind {
     CallbackBind {
         fn_name: None,
-        body: Rc::default(),
-        params: Rc::default(),
+        body: 0..0,
+        params: 0..0,
         warning: Some(format!(
             "Unbound: JavaScript registration parsing exceeded the {limit}-byte \
              parse work budget; analysis is incomplete"
@@ -605,7 +602,8 @@ fn parse_work_budget_bind(limit: usize) -> CallbackBind {
 /// Unbound rather than first-match attributed.
 fn resolve_callback_class(
     class: &ArgClass,
-    after_name: &str,
+    source: &str,
+    name_end: usize,
     functions: &[SourceFunction],
     body_budget: &mut RetainedBodyBudget,
 ) -> Option<CallbackBind> {
@@ -620,23 +618,18 @@ fn resolve_callback_class(
             let mut nested = functions.iter().filter(|f| f.name == *name && !f.top_level);
             let (body, params, dup, function_flavor) = match top.next() {
                 Some(_) if top.next().is_some() => (
-                    Rc::default(),
-                    Rc::default(),
+                    0..0,
+                    0..0,
                     Some(format!(
                         "Unbound: function '{name}' is defined more than once — the \
                          registered handler cannot be proven"
                     )),
                     FunctionFlavor::NORMAL,
                 ),
-                Some(f) => (
-                    Rc::clone(&f.body),
-                    Rc::clone(&f.params),
-                    None,
-                    f.function_flavor,
-                ),
+                Some(f) => (f.body.clone(), f.params.clone(), None, f.function_flavor),
                 None if nested.next().is_some() => (
-                    Rc::default(),
-                    Rc::default(),
+                    0..0,
+                    0..0,
                     Some(format!(
                         "Unbound: function '{name}' is defined only in a nested scope — \
                          the registered handler cannot be proven"
@@ -646,7 +639,7 @@ fn resolve_callback_class(
                 // Not a function definition in this file: an import, a
                 // wrapped or concise-arrow variable. The capability scan
                 // resolves the name and fails closed when it cannot.
-                None => (Rc::default(), Rc::default(), None, FunctionFlavor::NORMAL),
+                None => (0..0, 0..0, None, FunctionFlavor::NORMAL),
             };
             Some(CallbackBind {
                 fn_name: Some(name.clone()),
@@ -663,28 +656,29 @@ fn resolve_callback_class(
             function_flavor,
         } => {
             // A `{…}` body slice carries its braces; the scanned body is the
-            // block's interior. Charge the exact retained bytes before the
-            // `Rc` copies them — overlapping nested bodies must never allocate
-            // first and meet the aggregate budget afterwards.
-            let raw = after_name[*body_start..*body_end].trim();
+            // block's interior.
+            let raw = source[name_end + *body_start..name_end + *body_end].trim();
             let inner = raw
                 .strip_prefix('{')
                 .and_then(|r| r.strip_suffix('}'))
                 .unwrap_or(raw);
-            let head = &after_name[*head_start..*body_start];
-            if body_budget.charge(inner.len() + head.len()) {
+            // `inner` is a part of `source`.
+            let inner_at = inner.as_ptr() as usize - source.as_ptr() as usize;
+            let body = inner_at..inner_at + inner.len();
+            let params = name_end + *head_start..name_end + *body_start;
+            if body_budget.charge(body.len() + params.len()) {
                 Some(CallbackBind {
                     fn_name: None,
-                    body: Rc::from(inner),
-                    params: Rc::from(head),
+                    body,
+                    params,
                     warning: None,
                     function_flavor: *function_flavor,
                 })
             } else {
                 Some(CallbackBind {
                     fn_name: None,
-                    body: Rc::default(),
-                    params: Rc::default(),
+                    body: 0..0,
+                    params: 0..0,
                     warning: Some(format!(
                         "Unbound: inline callback body would exceed the {}-byte aggregate \
                          retained-body budget; the handler cannot be proven",
@@ -703,7 +697,8 @@ fn resolve_callback_class(
 /// compound expressions mark the binding Unbound with a review warning
 /// rather than guessing which of the combined names is the handler.
 fn callback_from_args(
-    after_name: &str,
+    source: &str,
+    name_end: usize,
     functions: &[SourceFunction],
     budgets: &mut BindBudgets,
 ) -> CallbackBind {
@@ -711,6 +706,7 @@ fn callback_from_args(
         target is not a plain identifier or function/arrow expression; review required";
     const NO_HANDLER: &str = "Unbound: the registration has no handler argument; review required";
 
+    let after_name = &source[name_end..];
     let args = top_level_args(after_name);
     // The splitter scanned every byte up to `scanned_end`; classification can
     // walk each disjoint argument once more. Charging both keeps overlapping
@@ -730,8 +726,8 @@ fn callback_from_args(
     // options literal there means the callback sits one position earlier.
     let unproven = |reason: &str| CallbackBind {
         fn_name: None,
-        body: Rc::default(),
-        params: Rc::default(),
+        body: 0..0,
+        params: 0..0,
         warning: Some(reason.into()),
         function_flavor: FunctionFlavor::NORMAL,
     };
@@ -739,10 +735,14 @@ fn callback_from_args(
         .last()
         .expect("top_level_args always returns the trailing argument")
     {
-        last @ (ArgClass::Ident(_) | ArgClass::Inline { .. }) => {
-            resolve_callback_class(last, after_name, functions, &mut budgets.retained_body)
-                .expect("the branch only matches resolvable callback forms")
-        }
+        last @ (ArgClass::Ident(_) | ArgClass::Inline { .. }) => resolve_callback_class(
+            last,
+            source,
+            name_end,
+            functions,
+            &mut budgets.retained_body,
+        )
+        .expect("the branch only matches resolvable callback forms"),
         ArgClass::Compound => unproven(AMBIGUOUS),
         _ => {
             // Last arg is a literal/empty: look one position back for a
@@ -755,7 +755,8 @@ fn callback_from_args(
             if callbackish.len() == 1 && earlier.iter().all(|c| !matches!(c, ArgClass::Compound)) {
                 resolve_callback_class(
                     callbackish[0],
-                    after_name,
+                    source,
+                    name_end,
                     functions,
                     &mut budgets.retained_body,
                 )

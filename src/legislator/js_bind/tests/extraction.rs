@@ -1,6 +1,6 @@
 use super::super::child_process::js_scan_cp_usage;
 use super::super::*;
-use super::compact_ws;
+use super::{bind_js, compact_ws, extract_functions};
 
 #[test]
 fn function_decl_skips_param_destructure_brace() {

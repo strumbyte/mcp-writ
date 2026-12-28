@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
 
 use crate::legislator::source_bind::{
     FunctionFlavor, MAX_FUNCTION_BODY_BYTES, MAX_SOURCE_FUNCTIONS, MAX_TOOL_BINDINGS,
@@ -9,35 +8,20 @@ use crate::legislator::source_bind::{
 mod blocks;
 mod refs;
 mod strings;
-use blocks::{
-    Block, BlockKind, PyFile, find_at_depth0, is_assign_eq, skip_blank, split_args, word_at,
-};
+pub(crate) use blocks::PyFile;
+use blocks::{Block, BlockKind, find_at_depth0, is_assign_eq, skip_blank, split_args, word_at};
 pub(crate) use refs::{python_scope, python_unit_refs};
-pub(crate) use strings::{
-    py_string_kind_at, skip_fstring_static, skip_py_quoted_end, strip_py_strings_and_comments,
-};
-
-#[cfg(test)]
-pub(crate) fn bind_python(source: &str) -> Vec<ToolBinding> {
-    bind_python_with_functions(source).0
-}
-
-#[cfg(test)]
-pub(crate) fn extract_functions(source: &str) -> Vec<SourceFunction> {
-    functions_of(source, &PyFile::parse(source)).functions
-}
 
 /// Bind literal decorators and `add_tool` calls without executing Python, and
-/// return the function table they were resolved against, from one parse.
+/// return the function table they were resolved against.
 /// This bounded scanner avoids a full interpreter/parser dependency; dynamic
 /// registrations remain unresolved and need manual review.
-pub(crate) fn bind_python_with_functions(source: &str) -> (Vec<ToolBinding>, Vec<SourceFunction>) {
-    let file = PyFile::parse(source);
-    let table = functions_of(source, &file);
+pub(crate) fn bind_python(file: &PyFile<'_>) -> (Vec<ToolBinding>, Vec<SourceFunction>) {
+    let table = functions_of(file);
     let mut bindings = Vec::new();
     let mut notes = Vec::new();
-    collect_decorator_bindings(source, &file, &table, &mut bindings, &mut notes);
-    collect_add_tool_bindings(source, &file, &table.functions, &mut bindings, &mut notes);
+    collect_decorator_bindings(file, &table, &mut bindings, &mut notes);
+    collect_add_tool_bindings(file, &table.functions, &mut bindings, &mut notes);
     if table.truncated {
         notes.push(format!(
             "the {MAX_SOURCE_FUNCTIONS}-function / {MAX_FUNCTION_BODY_BYTES}-byte function-table \
@@ -59,8 +43,8 @@ fn unbound(tool_name: String, function_name: Option<String>, warning: String) ->
     ToolBinding {
         tool_name,
         function_name,
-        body: Rc::default(),
-        params: Rc::default(),
+        body: 0..0,
+        params: 0..0,
         bound: false,
         warning: Some(warning),
         function_flavor: FunctionFlavor::NORMAL,
@@ -79,7 +63,7 @@ struct FunctionTable {
 
 /// Every `def` in the file, nested ones included — a handler registered
 /// inside a factory function is as real as a top-level one.
-fn functions_of(source: &str, file: &PyFile) -> FunctionTable {
+fn functions_of(file: &PyFile<'_>) -> FunctionTable {
     let mut table = FunctionTable {
         functions: Vec::new(),
         by_line: HashMap::new(),
@@ -100,16 +84,17 @@ fn functions_of(source: &str, file: &PyFile) -> FunctionTable {
             break;
         }
         bytes_left -= retained;
-        let top_level = !block.nested || globals.contains(block.name.as_str());
+        let name = file.name(block);
+        let top_level = !block.nested || globals.contains(name);
         *table
             .definitions
-            .entry((block.name.clone(), top_level))
+            .entry((name.to_string(), top_level))
             .or_default() += 1;
         table.by_line.insert(block.line, table.functions.len());
         table.functions.push(SourceFunction {
-            name: block.name.clone(),
-            body: Rc::from(&source[block.body.clone()]),
-            params: Rc::from(&source[header]),
+            name: name.to_string(),
+            body: block.body.clone(),
+            params: header,
             top_level,
             function_flavor: FunctionFlavor::NORMAL,
         });
@@ -126,8 +111,7 @@ fn functions_of(source: &str, file: &PyFile) -> FunctionTable {
 /// as an Unbound finding without ever holding an `out` slot a retained
 /// binding still needs.
 fn collect_decorator_bindings(
-    source: &str,
-    file: &PyFile,
+    file: &PyFile<'_>,
     table: &FunctionTable,
     out: &mut Vec<ToolBinding>,
     notes: &mut Vec<String>,
@@ -141,7 +125,7 @@ fn collect_decorator_bindings(
     let by_line: HashMap<usize, &Block> = file.blocks.iter().map(|b| (b.line, b)).collect();
     for idx in 0..file.lines.len() {
         if file.line_text(idx).starts_with('@') {
-            if let Some(name) = tool_decorator_name(source, file, idx) {
+            if let Some(name) = tool_decorator_name(file, idx) {
                 if pending.len() >= MAX_TOOL_BINDINGS {
                     pending_capped = true;
                 } else {
@@ -164,9 +148,9 @@ fn collect_decorator_bindings(
                 return;
             }
             out.push(match block.kind {
-                BlockKind::Def => decorated_binding(name, &block.name, idx, table),
+                BlockKind::Def => decorated_binding(file, name, file.name(block), idx, table),
                 BlockKind::Class => unbound(
-                    block.name.clone(),
+                    file.name(block).to_string(),
                     None,
                     "Unbound: a class is registered as a tool; review required".into(),
                 ),
@@ -177,6 +161,7 @@ fn collect_decorator_bindings(
 }
 
 fn decorated_binding(
+    file: &PyFile<'_>,
     name: DecoratorName,
     fn_name: &str,
     line: usize,
@@ -199,7 +184,7 @@ fn decorated_binding(
     {
         warning = Some(duplicate_definition_note(fn_name));
     }
-    if function.is_none_or(|f| f.body.trim().is_empty()) {
+    if function.is_none_or(|f| file.source[f.body.clone()].trim().is_empty()) {
         warning.get_or_insert_with(|| {
             format!("Unbound: the body of handler '{fn_name}' could not be located")
         });
@@ -207,8 +192,8 @@ fn decorated_binding(
     ToolBinding {
         tool_name,
         function_name: Some(fn_name.to_string()),
-        body: function.map(|f| Rc::clone(&f.body)).unwrap_or_default(),
-        params: function.map(|f| Rc::clone(&f.params)).unwrap_or_default(),
+        body: function.map_or(0..0, |f| f.body.clone()),
+        params: function.map_or(0..0, |f| f.params.clone()),
         bound: warning.is_none(),
         warning,
         function_flavor: FunctionFlavor::NORMAL,
@@ -275,8 +260,8 @@ fn tool_decorator_end(text: &str) -> Option<usize> {
 
 /// The tool name a `@….tool` / `@….tool(…)` decorator registers, or `None`
 /// for any other decorator.
-fn tool_decorator_name(source: &str, file: &PyFile, line: usize) -> Option<DecoratorName> {
-    let text = file.line_text(line);
+fn tool_decorator_name(file: &PyFile<'_>, line: usize) -> Option<DecoratorName> {
+    let (source, text) = (file.source, file.line_text(line));
     let base = file.lines[line].range.start;
     let at = tool_decorator_end(text)?;
     if text.as_bytes().get(at) != Some(&b'(') {
@@ -320,12 +305,19 @@ fn tool_decorator_name(source: &str, file: &PyFile, line: usize) -> Option<Decor
     Some(found)
 }
 
-fn is_ident_start(c: char) -> bool {
-    c.is_ascii_alphabetic() || c == '_'
-}
-
+/// Outside strings Python uses non-ASCII characters in names only.
 fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+    // A table, because every byte of the file is asked about.
+    const IDENT: [bool; 256] = {
+        let mut table = [false; 256];
+        let mut b = 0;
+        while b < 256 {
+            table[b] = b >= 0x80 || (b as u8).is_ascii_alphanumeric() || b == b'_' as usize;
+            b += 1;
+        }
+        table
+    };
+    IDENT[usize::from(b)]
 }
 
 fn take_plain_string_literal(s: &str) -> Option<String> {
@@ -359,8 +351,7 @@ fn take_plain_string_literal(s: &str) -> Option<String> {
 }
 
 fn collect_add_tool_bindings(
-    source: &str,
-    file: &PyFile,
+    file: &PyFile<'_>,
     functions: &[SourceFunction],
     out: &mut Vec<ToolBinding>,
     notes: &mut Vec<String>,
@@ -382,7 +373,7 @@ fn collect_add_tool_bindings(
             note_once(notes, output_cap_note());
             return;
         }
-        out.push(add_tool_binding(source, scan, open + 1, functions));
+        out.push(add_tool_binding(file.source, scan, open + 1, functions));
     }
 }
 
@@ -436,8 +427,8 @@ fn add_tool_binding(
     ToolBinding {
         tool_name: name,
         function_name: Some(handler.to_string()),
-        body: function.map(|f| Rc::clone(&f.body)).unwrap_or_default(),
-        params: function.map(|f| Rc::clone(&f.params)).unwrap_or_default(),
+        body: function.map_or(0..0, |f| f.body.clone()),
+        params: function.map_or(0..0, |f| f.params.clone()),
         bound: true,
         warning: None,
         function_flavor: FunctionFlavor::NORMAL,

@@ -1,4 +1,5 @@
 use super::super::*;
+use super::bind_js;
 
 /// Nested inline callbacks whose bodies all carry one large inert
 /// suffix. The suffix is what makes overlapping retained bodies

@@ -1,4 +1,5 @@
 use std::io;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use crate::legislator::heuristics::Permission;
@@ -95,17 +96,14 @@ impl Default for FunctionFlavor {
 
 /// A literal (or explicitly unbound) tool ↔ handler pair.
 ///
-/// `body` is reference-counted: K decorators/registrations on one
-/// handler share a single allocation instead of each retaining a full
-/// copy of an attacker-sized function body.
+/// Code is referred to by byte range in the analyzed source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolBinding {
     pub tool_name: String,
     pub function_name: Option<String>,
-    pub body: std::rc::Rc<str>,
-    /// Source text of the handler's parameter list. Names bound here are the
-    /// caller's data, not references to module-level code.
-    pub params: std::rc::Rc<str>,
+    pub body: Range<usize>,
+    /// The handler's parameter list, as in [`SourceFunction::params`].
+    pub params: Range<usize>,
     pub bound: bool,
     pub warning: Option<String>,
     pub function_flavor: FunctionFlavor,
@@ -115,10 +113,10 @@ pub struct ToolBinding {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceFunction {
     pub name: String,
-    pub body: std::rc::Rc<str>,
-    /// Source text of the parameter list. For Python, everything from the first
-    /// decorator up to its end.
-    pub params: std::rc::Rc<str>,
+    pub body: Range<usize>,
+    /// The parameter list. For Python, everything from the first decorator up
+    /// to its end.
+    pub params: Range<usize>,
     /// Declared at file top level — a same-named helper nested inside
     /// another function or block is a different variable and never
     /// competes for a registration-site identifier binding.
@@ -131,12 +129,10 @@ pub struct SourceFunction {
 /// many registrations reference them.
 pub(crate) const MAX_SOURCE_FUNCTIONS: usize = 4096;
 pub(crate) const MAX_TOOL_BINDINGS: usize = 4096;
-/// Aggregate budget for retained handler/function-body bytes — nested
-/// definitions and nested inline registrations can extract overlapping
-/// substrings, so total body storage is budgeted rather than assumed
-/// proportional to file size. The JavaScript binder charges before copying
-/// and additionally scales this ceiling down with the actual input size so
-/// small inputs cannot amplify retention up to the full ceiling.
+/// Aggregate budget for handler and function bodies: nested definitions and
+/// nested inline registrations overlap, so their sum is not proportional to
+/// the file size, and each body is scanned on its own. The JavaScript binder
+/// also scales this ceiling down with the input size.
 pub(crate) const MAX_FUNCTION_BODY_BYTES: usize = 32 * 1024 * 1024;
 /// Ceiling on charged cumulative JavaScript binding-parser work. Nested
 /// registrations overlap, so the 16 MiB input bound alone does not bound
@@ -436,40 +432,49 @@ pub fn analyze_source_path(path: &Path) -> io::Result<SourceAnalysis> {
                 format!("cannot determine source language for {}", path.display()),
             )
         })?;
-    let mut analysis = analyze_source(&path, interpreter, &source);
+    let limit = js_lex_work_limit(&source);
+    let mut analysis = analyze_source_within(&path, interpreter, &source, limit);
     analysis.payload_digest = payload_digest;
     Ok(analysis)
 }
 
+/// Analyze text that was not read from a file here; its digest is that of the
+/// text.
 pub fn analyze_source(path: &Path, interpreter: InterpreterKind, source: &str) -> SourceAnalysis {
-    let limit = MAX_JS_LEX_WORK_BYTES.min(
+    let limit = js_lex_work_limit(source);
+    let mut analysis = analyze_source_within(path, interpreter, source, limit);
+    analysis.payload_digest = crate::verifier::hash::hash_bytes(source.as_bytes());
+    analysis
+}
+
+fn js_lex_work_limit(source: &str) -> usize {
+    MAX_JS_LEX_WORK_BYTES.min(
         source
             .len()
             .saturating_mul(LEX_WORK_INPUT_MULTIPLIER)
             .max(MIN_JS_LEX_WORK_BYTES),
-    );
-    analyze_source_within(path, interpreter, source, limit)
+    )
 }
 
+/// Leaves `payload_digest` to the caller.
 fn analyze_source_within(
     path: &Path,
     interpreter: InterpreterKind,
     source: &str,
     js_lex_work: usize,
 ) -> SourceAnalysis {
-    // The Python reader makes single passes and needs no such limit.
-    let limit = match interpreter {
-        InterpreterKind::Python => None,
+    // The Python reader passes over the file and over each body it reaches,
+    // with bounded look-ahead, and needs no such limit.
+    let (python, limit) = match interpreter {
+        InterpreterKind::Python => (Some(py_bind::PyFile::parse(source)), None),
         InterpreterKind::Node | InterpreterKind::Npx => {
-            Some(js_bind::WorkLimit::start(js_lex_work))
+            (None, Some(js_bind::WorkLimit::start(js_lex_work)))
         }
     };
-    let (mut bindings, functions) = match interpreter {
-        InterpreterKind::Python => py_bind::bind_python_with_functions(source),
-        // JavaScript bindings and helper extraction must share one pass:
-        // a second extraction would copy helper bodies outside the aggregate
-        // retained-body budget used while resolving identifier handlers.
-        InterpreterKind::Node | InterpreterKind::Npx => js_bind::bind_js_with_functions(source),
+    let (mut bindings, functions) = match &python {
+        Some(file) => py_bind::bind_python(file),
+        // Bindings and helper extraction share one pass and one budget.
+        None => js_bind::bind_js(source),
     };
     if bindings.is_empty() {
         // An empty result reads like "this server has no tools". It usually
@@ -478,8 +483,8 @@ fn analyze_source_within(
         bindings.push(ToolBinding {
             tool_name: "<unbound>".into(),
             function_name: None,
-            body: std::rc::Rc::default(),
-            params: std::rc::Rc::default(),
+            body: 0..0,
+            params: 0..0,
             bound: false,
             warning: Some(
                 "Unbound: no tool registration was recognized in this file; tools registered \
@@ -490,7 +495,10 @@ fn analyze_source_within(
             function_flavor: FunctionFlavor::NORMAL,
         });
     }
-    let mut tools = sinks::capabilities_from_bindings(&bindings, &functions, interpreter, source);
+    let mut tools = match &python {
+        Some(file) => sinks::python_capabilities(file, &bindings, &functions),
+        None => sinks::js_capabilities(source, &bindings, &functions),
+    };
     let mut warnings: Vec<String> = bindings.iter().filter_map(|b| b.warning.clone()).collect();
     // A bound-but-incomplete tool's scan caveat is a file-level finding
     // — `cross_validate_source` already denies it, but the analysis
@@ -521,7 +529,7 @@ fn analyze_source_within(
         tools,
         warnings,
         skip_note: native_skip_note(path),
-        payload_digest: crate::verifier::hash::hash_bytes(source.as_bytes()),
+        payload_digest: String::new(),
     }
 }
 

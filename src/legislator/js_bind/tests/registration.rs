@@ -1,5 +1,5 @@
 use super::super::*;
-use super::bound_names;
+use super::{bind_js, bound_names};
 
 #[test]
 fn server_tool_literal() {

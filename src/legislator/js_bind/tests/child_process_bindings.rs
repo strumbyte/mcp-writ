@@ -1,4 +1,5 @@
 use super::super::*;
+use super::bind_js;
 
 #[test]
 fn require_child_process_exec_is_detected() {
