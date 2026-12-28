@@ -34,10 +34,7 @@ impl RegWriteTracker {
 }
 
 impl X86Insn {
-    /// Instruction byte length. Part of the minimal decoder interface
-    /// (instruction length/position); consumed by coverage checks added
-    /// alongside the AArch64 backend.
-    #[allow(dead_code)]
+    /// Instruction byte length.
     pub fn len(&self) -> u64 {
         self.inner.len() as u64
     }
@@ -50,6 +47,21 @@ impl X86Insn {
     /// True if this is a `syscall` entry instruction.
     pub fn is_syscall_entry(&self) -> bool {
         self.inner.code() == Code::Syscall
+    }
+
+    /// True if this enters the kernel through the 32-bit call table
+    /// (`int 0x80`, `sysenter`), which 64-bit code can do too.
+    pub fn is_compat_syscall_entry(&self) -> bool {
+        match self.inner.code() {
+            Code::Int_imm8 => self.inner.immediate8() == 0x80,
+            Code::Sysenter => true,
+            _ => false,
+        }
+    }
+
+    /// True if the bytes at this address are not a valid instruction.
+    pub fn is_invalid(&self) -> bool {
+        self.inner.is_invalid()
     }
 
     /// True if control may leave the fall-through path (call/jmp/ret/int/…),

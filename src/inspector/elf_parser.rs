@@ -225,22 +225,25 @@ pub fn parse_elf(data: &[u8]) -> Result<SymbolProfile, InspectorError> {
     #[cfg(feature = "measure")]
     crate::measure::incr(&crate::measure::INSPECT_ELF_PARSE_CALLS, 1);
     let elf = crate::inspector::preflight::parse_elf(data)?;
-    Ok(symbol_profile_from_elf(&elf))
+    Ok(symbol_profile_from_elf(&elf).0)
 }
 
 /// Build the symbol profile from an already parsed ELF. Keeping the
 /// goblin parse at the orchestration boundary lets the integrated
 /// analyzer share one parse across symbols, strings, and syscall
-/// resolution without changing this module's output contract.
-pub(crate) fn symbol_profile_from_elf(elf: &goblin::elf::Elf<'_>) -> SymbolProfile {
+/// resolution without changing this module's output contract. The flag is
+/// true when a bound cut the library or import list.
+pub(crate) fn symbol_profile_from_elf(elf: &goblin::elf::Elf<'_>) -> (SymbolProfile, bool) {
     use crate::inspector::macho_parser::{MAX_IMPORT_NAME_BYTES, MAX_IMPORTED_LIBS, MAX_IMPORTS};
 
     // Extract dynamic libraries — DT_NEEDED count is attacker-chosen,
     // so the retained list is capped like every derived collection.
     let mut name_bytes = 0usize;
+    let mut truncated = false;
     let mut libraries: Vec<String> = Vec::new();
     for &s in elf.libraries.iter() {
         if libraries.len() >= MAX_IMPORTED_LIBS || name_bytes + s.len() > MAX_IMPORT_NAME_BYTES {
+            truncated = true;
             break;
         }
         name_bytes += s.len();
@@ -265,6 +268,7 @@ pub(crate) fn symbol_profile_from_elf(elf: &goblin::elf::Elf<'_>) -> SymbolProfi
             _ => continue,
         };
         if imports.len() >= MAX_IMPORTS || name_bytes + name.len() > MAX_IMPORT_NAME_BYTES {
+            truncated = true;
             break;
         }
 
@@ -284,12 +288,13 @@ pub(crate) fn symbol_profile_from_elf(elf: &goblin::elf::Elf<'_>) -> SymbolProfi
 
     let risk_flags = build_risk_flags(&imports);
 
-    SymbolProfile {
+    let profile = SymbolProfile {
         libraries,
         imports,
         risk_flags,
         is_stripped,
-    }
+    };
+    (profile, truncated)
 }
 
 /// Parse a binary file, detecting format. Currently supports ELF only.

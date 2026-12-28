@@ -329,6 +329,12 @@ pub enum MarkerKind {
     UnboundWorkload,
     /// Syscall analysis did not complete; the allowlist may be short.
     SyscallAnalysis,
+    /// A detected syscall has no name to put in the allowlist.
+    SyscallUnresolved,
+    /// The launch itself needs a syscall the allowlist omits.
+    LaunchSyscall,
+    /// Part of the program was not analyzed for anything but syscalls.
+    StaticAnalysis,
     /// Syscall detected but withheld under a blocked permission class.
     SyscallBlocked,
     /// Interpreter-baseline names dropped by blocked permissions.
@@ -366,6 +372,9 @@ impl MarkerKind {
         Self::RegenerateOnUpdate,
         Self::UnboundWorkload,
         Self::SyscallAnalysis,
+        Self::SyscallUnresolved,
+        Self::LaunchSyscall,
+        Self::StaticAnalysis,
         Self::SyscallBlocked,
         Self::BaselineDropped,
         Self::InterpreterBaseline,
@@ -389,6 +398,9 @@ impl MarkerKind {
             Self::RegenerateOnUpdate => "regenerate-on-update",
             Self::UnboundWorkload => "unbound-workload",
             Self::SyscallAnalysis => "syscall-analysis",
+            Self::SyscallUnresolved => "syscall-unresolved",
+            Self::LaunchSyscall => "launch-syscall",
+            Self::StaticAnalysis => "static-analysis",
             Self::SyscallBlocked => "syscall-blocked",
             Self::BaselineDropped => "baseline-dropped",
             Self::InterpreterBaseline => "interpreter-baseline",
@@ -441,6 +453,18 @@ impl MarkerKind {
                 "syscall analysis did not complete, so the emitted allowlist \
                  was built on incomplete data and may be missing names the \
                  workload needs"
+            }
+            Self::SyscallUnresolved => {
+                "the binary makes syscalls whose number or name the analysis \
+                 could not determine, so the emitted allowlist leaves them out"
+            }
+            Self::LaunchSyscall => {
+                "starting the server takes a syscall this allowlist omits, so \
+                 `plan` and `run` refuse the policy as written"
+            }
+            Self::StaticAnalysis => {
+                "part of the program was not analyzed, so a capability it has \
+                 may be missing from this draft"
             }
             Self::SyscallBlocked => {
                 "a syscall the binary can make was kept out of the allowlist \
@@ -538,6 +562,19 @@ impl MarkerKind {
             Self::SyscallAnalysis => {
                 "read the status and reason; run the workload and add the \
                  syscalls that `unknown syscall` or EPERM denials name"
+            }
+            Self::SyscallUnresolved => {
+                "run the workload and add the syscalls that `unknown syscall` \
+                 or EPERM denials name"
+            }
+            Self::LaunchSyscall => {
+                "add the named syscall to `allow` if the server may start \
+                 other programs too — seccomp cannot allow it for the launch \
+                 only"
+            }
+            Self::StaticAnalysis => {
+                "read the reason and review the unanalyzed part by hand \
+                 before you allow its tools"
             }
             Self::SyscallBlocked => {
                 "confirm the class stays blocked; if the workload genuinely \
@@ -870,6 +907,9 @@ mod tests {
                 "regenerate-on-update",
                 "unbound-workload",
                 "syscall-analysis",
+                "syscall-unresolved",
+                "launch-syscall",
+                "static-analysis",
                 "syscall-blocked",
                 "baseline-dropped",
                 "interpreter-baseline",

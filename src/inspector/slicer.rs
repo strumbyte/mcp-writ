@@ -1,6 +1,6 @@
 use crate::inspector::darwin_syscalls;
 use crate::inspector::disasm::{
-    Aarch64Scan, SyscallSite, scan_syscalls_in_code, scan_syscalls_in_code_aarch64,
+    CodeScan, SyscallSite, scan_syscalls_in_code, scan_syscalls_in_code_aarch64,
 };
 use crate::inspector::syscall_table;
 use crate::inspector::target::SyscallAbi;
@@ -72,13 +72,15 @@ const MAX_BACKWARD_BYTES: u64 = 480;
 ///
 /// Uses `disasm::scan_syscalls_in_code` to find syscall sites, then performs
 /// backward slicing on each to determine the RAX register value. Returns the
-/// resolutions plus a `truncated` flag propagated from the site scan — `true`
-/// means the site collection hit its bound and this list is a lower bound.
-pub fn resolve_syscalls(code_bytes: &[u8], section_vaddr: u64) -> (Vec<ResolvedSyscall>, bool) {
-    let (sites, truncated) = scan_syscalls_in_code(code_bytes, section_vaddr);
+/// resolutions plus the scan coverage, so the caller can decide whether the
+/// region was fully analyzed.
+pub fn resolve_syscalls(code_bytes: &[u8], section_vaddr: u64) -> (Vec<ResolvedSyscall>, CodeScan) {
+    let scan = scan_syscalls_in_code(code_bytes, section_vaddr);
 
-    let resolved = sites
-        .into_iter()
+    let resolved = scan
+        .sites
+        .iter()
+        .cloned()
         .map(|site| {
             let (number, detail) =
                 backward_slice_rax(code_bytes, section_vaddr, site.offset_in_section);
@@ -105,7 +107,7 @@ pub fn resolve_syscalls(code_bytes: &[u8], section_vaddr: u64) -> (Vec<ResolvedS
             }
         })
         .collect();
-    (resolved, truncated)
+    (resolved, scan)
 }
 
 /// Attempt to determine the value loaded into RAX before a syscall instruction.
@@ -193,12 +195,12 @@ pub fn resolve_syscalls_aarch64(
     code_bytes: &[u8],
     section_vaddr: u64,
     abi: SyscallAbi,
-) -> (Vec<ResolvedSyscall>, Aarch64Scan) {
+) -> (Vec<ResolvedSyscall>, CodeScan) {
     use crate::inspector::decoder::aarch64::{A64Resolution, SyscallConvention};
     let convention = match abi {
         SyscallAbi::Linux => SyscallConvention::Linux,
         SyscallAbi::Darwin => SyscallConvention::Darwin,
-        _ => return (Vec::new(), Aarch64Scan::default()),
+        _ => return (Vec::new(), CodeScan::default()),
     };
     let scan = scan_syscalls_in_code_aarch64(code_bytes, section_vaddr, abi);
 

@@ -1371,6 +1371,32 @@ async fn generate_policy_version_3_draft_reports_null_migration() {
 }
 
 #[tokio::test]
+async fn draft_for_unreadable_source_names_the_gap() {
+    let name = if cfg!(windows) { "py" } else { "python3" };
+    let dir = common::real_tempdir();
+    let script = dir.path().join("server.py");
+    std::fs::write(&script, b"x = '\xff\xfe'\n").unwrap();
+
+    let mut cmd = Command::new(bin());
+    cmd.args(["generate-policy", "--static-only", "--", name])
+        .arg(&script)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out = timeout(Duration::from_secs(TIMEOUT_SECS), cmd.output())
+        .await
+        .expect("generate-policy timed out")
+        .expect("run generate-policy");
+    assert!(out.status.success(), "stderr: {}", stderr_text(&out));
+    let draft = String::from_utf8_lossy(&out.stdout);
+    let marker = draft
+        .lines()
+        .find(|l| l.starts_with("// REVIEW: static-analysis: source "))
+        .unwrap_or_else(|| panic!("no static-analysis marker: {draft}"));
+    assert!(marker.contains("server.py"), "{marker}");
+}
+
+#[tokio::test]
 async fn generate_policy_version_2_draft_migration_never_fails() {
     // The default draft declares `policy version=2`; `check`'s v3
     // migration preview replays it under v3 rules and must never come

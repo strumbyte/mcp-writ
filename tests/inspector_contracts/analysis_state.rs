@@ -218,12 +218,24 @@ fn elf_without_text_is_analyzed_empty() {
 }
 
 #[test]
-fn exec_code_without_text_is_partial_not_analyzed() {
-    // Code lives in a renamed exec section: the decoder only covers an
-    // executable .text, so empty findings must not read as a completed
-    // analysis.
+fn exec_code_outside_text_is_decoded() {
+    // Code in a renamed executable section is code all the same.
     let text: &[u8] = &[0xB8, 1, 0, 0, 0, 0x0F, 0x05];
     let elf = elf64_with_section(EM_X86_64, 0, ".init", 0x6, Some((text, 0x400000)), None);
+    let profile = profile::analyze(&elf).expect("ELF must analyze");
+
+    assert_eq!(profile.analysis.syscalls.status, AnalysisStatus::Analyzed);
+    assert_eq!(profile.syscalls.len(), 1);
+    assert_eq!(profile.syscalls[0].syscall_name.as_deref(), Some("write"));
+    let regions = &profile.analysis.target.code_regions;
+    assert!(regions.iter().any(|r| r.name == ".init" && r.analyzed));
+}
+
+#[test]
+fn undecoded_code_is_partial_in_summary_and_draft() {
+    // `int 0x80` enters the kernel with a 32-bit number no table resolves.
+    let text: &[u8] = &[0xB8, 1, 0, 0, 0, 0xCD, 0x80];
+    let elf = elf64_with_text(EM_X86_64, 0, Some((text, 0x400000)), None);
     let profile = profile::analyze(&elf).expect("ELF must analyze");
 
     assert_eq!(profile.analysis.syscalls.status, AnalysisStatus::Partial);
@@ -232,15 +244,6 @@ fn exec_code_without_text_is_partial_not_analyzed() {
         Some(ReasonCode::PartialCoverage)
     );
     assert!(profile.syscalls.is_empty());
-    let init_region = profile
-        .analysis
-        .target
-        .code_regions
-        .iter()
-        .find(|r| r.name == ".init")
-        .expect(".init region must be recorded");
-    assert!(!init_region.analyzed);
-    // The gap must surface in the risk summary and policy draft.
     assert!(
         profile
             .risk_summary

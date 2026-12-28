@@ -1372,6 +1372,8 @@ fn generated_review_markers_all_classify() {
     );
     cap.analysis.syscalls =
         crate::inspector::target::AnalysisState::partial("truncated code range");
+    cap.analysis.symbols = crate::inspector::target::AnalysisState::partial("import list cut");
+    cap.syscalls[0].syscall_name = None;
     let discovered = vec![
         ToolDefinition {
             name: "poison".into(),
@@ -1417,6 +1419,9 @@ fn generated_review_markers_all_classify() {
         MarkerKind::RegenerateOnUpdate,
         MarkerKind::UnboundWorkload,
         MarkerKind::SyscallAnalysis,
+        MarkerKind::SyscallUnresolved,
+        MarkerKind::LaunchSyscall,
+        MarkerKind::StaticAnalysis,
         MarkerKind::SyscallBlocked,
         MarkerKind::NetworkOutbound,
         MarkerKind::Datagram,
@@ -1483,6 +1488,90 @@ fn generated_review_markers_all_classify() {
         !kinds.contains(&MarkerKind::Custom),
         "generated markers must not fall back to custom: {kdl}"
     );
+}
+
+#[test]
+fn syscalls_without_a_name_are_listed_for_review() {
+    let mut cap = make_capability(RiskFlags::default(), &["read"; 12], vec![], vec![]);
+    for (i, sc) in cap.syscalls.iter_mut().enumerate() {
+        // Ten unknown numbers, then the same unnamed number twice.
+        sc.syscall_name = None;
+        sc.syscall_number = (i >= 10).then_some(9999);
+    }
+    let result = CrossValidationResult {
+        allowed: vec![],
+        blocked: vec![],
+        warnings: vec![],
+    };
+    let kdl = generate_policy(&result, &cap, None, &[], &WorkloadHashes::default());
+    assert!(
+        kdl.contains(
+            "// REVIEW: syscall-unresolved: the number is unknown at 10 of 12 syscall site(s): \
+             0x1000, 0x1010, 0x1020, 0x1030, 0x1040, 0x1050, 0x1060, 0x1070, ...\n"
+        ),
+        "{kdl}"
+    );
+    assert!(
+        kdl.contains("detected syscall number(s) without a known name: 9999\n"),
+        "{kdl}"
+    );
+}
+
+#[test]
+fn draft_names_what_the_launch_and_threads_need() {
+    let result = |blocked| CrossValidationResult {
+        allowed: vec![],
+        blocked,
+        warnings: vec![],
+    };
+    let draft = |names: &[&str], blocked| {
+        let cap = make_capability(RiskFlags::default(), names, vec![], vec![]);
+        generate_policy(
+            &result(blocked),
+            &cap,
+            None,
+            &[],
+            &WorkloadHashes::default(),
+        )
+    };
+    assert!(draft(&["read"], vec![]).contains("REVIEW: launch-syscall: \"execve\""));
+    assert!(!draft(&["execve"], vec![]).contains("launch-syscall"));
+
+    let kdl = draft(
+        &["execve", "clone3"],
+        vec![make_verdict(Permission::ProcessExec, None, VerdictCase::B)],
+    );
+    assert!(kdl.contains("REVIEW: launch-syscall:"), "{kdl}");
+    assert!(
+        kdl.contains(
+            "clone3 detected in binary but blocked (excess capability); starting a thread"
+        ),
+        "{kdl}"
+    );
+}
+
+#[test]
+fn unanalyzed_payload_is_named_in_the_draft() {
+    let cap = CapabilityProfile::empty();
+    let result = CrossValidationResult {
+        allowed: vec![],
+        blocked: vec![],
+        warnings: vec![],
+    };
+    let workload = WorkloadHashes {
+        unanalyzed: Some("source 'a.py' was not analyzed: invalid\nutf-8".into()),
+        ..Default::default()
+    };
+    let kdl = generate_policy(&result, &cap, None, &[], &workload);
+    let line = kdl
+        .lines()
+        .find(|l| l.starts_with("// REVIEW: static-analysis:"))
+        .expect("marker emitted");
+    assert!(line.contains("source 'a.py' was not analyzed"), "{line}");
+    load_policy_str(&kdl);
+
+    let kdl = generate_policy(&result, &cap, None, &[], &WorkloadHashes::default());
+    assert!(!kdl.contains("static-analysis"), "{kdl}");
 }
 
 #[test]

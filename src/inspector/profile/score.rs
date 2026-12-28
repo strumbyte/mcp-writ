@@ -1,7 +1,7 @@
 use crate::inspector::elf_parser::SymbolProfile;
 use crate::inspector::slicer::ResolvedSyscall;
 use crate::inspector::strings::StringFindings;
-use crate::inspector::target::{AnalysisState, AnalysisStatus};
+use crate::inspector::target::{AnalysisState, AnalysisStatus, ReasonCode};
 
 /// High-risk syscall names that indicate process execution capability.
 pub(super) const PROCESS_SYSCALLS: &[&str] =
@@ -103,8 +103,12 @@ pub(super) fn compute_risk_score(
     }
 
     // Syscall analysis incomplete/unsupported: +10. An unanalyzed binary is
-    // not a clean binary — findings may be missing entirely.
-    if analysis_incomplete(syscall_state) {
+    // not a clean binary — findings may be missing entirely. Loading shared
+    // libraries is not such a gap: nearly every binary does, and what the
+    // libraries are used for is scored through the imports above.
+    if analysis_incomplete(syscall_state)
+        && syscall_state.reason != Some(ReasonCode::SharedLibraries)
+    {
         score += 10;
     }
 

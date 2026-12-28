@@ -824,6 +824,11 @@ fn macho_symbols_imports_and_strings() {
         "libraries: {:?}",
         profile.symbols.libraries
     );
+    // libSystem makes most of the syscalls, so decoding this file is not all.
+    assert_eq!(
+        profile.analysis.syscalls.reason,
+        Some(ReasonCode::SharedLibraries)
+    );
     assert!(!profile.symbols.is_stripped);
     assert!(
         matches!(

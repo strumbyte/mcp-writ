@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use crate::inspector::profile::CapabilityProfile;
+use crate::inspector::slicer::ResolvedSyscall;
 use crate::legislator::cross_validator::{CrossValidationResult, PermissionVerdict, VerdictCase};
 use crate::legislator::heuristics::Permission;
 use crate::legislator::source_bind::{InterpreterKind, WorkloadHashes};
@@ -154,6 +155,7 @@ pub fn generate_policy_with_version(
              // on tools you have reviewed and keep.\n"
         ));
     }
+    push_static_analysis_gaps(&mut out, capability, workload);
     out.push_str(&format!("policy version={policy_version}\n"));
     out.push('\n');
     out.push_str("// MCP passage rules default fail-closed: resources/prompts/\n");
@@ -193,6 +195,44 @@ pub fn generate_policy_with_version(
     }
 
     out
+}
+
+/// Name every part of the program the analysis did not cover, so an absent
+/// capability is not read as a proven absence. Syscalls have their own
+/// markers inside `defaults`.
+fn push_static_analysis_gaps(
+    out: &mut String,
+    capability: &CapabilityProfile,
+    workload: &WorkloadHashes,
+) {
+    use crate::inspector::target::AnalysisStatus;
+    let report = &capability.analysis;
+    for (what, state) in [("symbol", &report.symbols), ("string", &report.strings)] {
+        if matches!(
+            state.status,
+            AnalysisStatus::Analyzed | AnalysisStatus::NotApplicable
+        ) {
+            continue;
+        }
+        let line = format!("{what} analysis {}", state_summary(state));
+        out.push_str(&MarkerKind::StaticAnalysis.comment(&line));
+        out.push('\n');
+    }
+    if let Some(reason) = &workload.unanalyzed {
+        out.push_str(&MarkerKind::StaticAnalysis.comment(&escape_kdl_comment(reason)));
+        out.push('\n');
+    }
+}
+
+/// `status=… reason=… — detail`, safe inside a KDL comment.
+fn state_summary(state: &crate::inspector::target::AnalysisState) -> String {
+    let reason = state.reason.map_or("none", |r| r.as_str());
+    let detail = state
+        .detail
+        .as_deref()
+        .map(|d| format!(" — {}", escape_kdl_comment(d)))
+        .unwrap_or_default();
+    format!("status={} reason={reason}{detail}", state.status.as_str())
 }
 
 /// `input_schema` copied verbatim only helps when the Auditor's evaluator
@@ -1328,18 +1368,10 @@ fn build_syscalls_section(
     // below is built on incomplete data and must be reviewed manually.
     let sc_state = &capability.analysis.syscalls;
     if sc_state.status != crate::inspector::target::AnalysisStatus::Analyzed {
-        let reason = sc_state.reason.map(|r| r.as_str()).unwrap_or("none");
-        let detail = sc_state
-            .detail
-            .as_deref()
-            .map(|d| format!(" — {}", escape_kdl_comment(d)))
-            .unwrap_or_default();
         out.push_str(&format!(
-            "        {} syscall analysis status={} reason={}{}\n",
+            "        {} syscall analysis {}\n",
             MarkerKind::SyscallAnalysis.comment_head(),
-            sc_state.status.as_str(),
-            reason,
-            detail,
+            state_summary(sc_state),
         ));
         out.push_str(&format!(
             "        {} allowlist below may be incomplete; do not deploy without manual review\n",
@@ -1406,6 +1438,9 @@ fn build_syscalls_section(
             out.push_str(&format!("        allow {}\n", args.join(" ")));
         }
 
+        push_unnamed_syscalls(out, &capability.syscalls);
+        push_launch_syscall(out, &allowed_set);
+
         // REVIEW comments for blocked syscalls — skip verdicts whose
         // permission class another tool was allowed: those syscalls were
         // kept in the allowlist above and "blocked" would misreport them.
@@ -1421,9 +1456,14 @@ fn build_syscalls_section(
                                 .contains(&name.as_str())
                         {
                             out.push_str(&format!(
-                                "        {} {} detected in binary but blocked (excess capability)\n",
+                                "        {} {} detected in binary but blocked (excess capability){}\n",
                                 MarkerKind::SyscallBlocked.comment_head(),
-                                escape_kdl_comment(name)
+                                escape_kdl_comment(name),
+                                if name.starts_with("clone") {
+                                    "; starting a thread uses it too"
+                                } else {
+                                    ""
+                                }
                             ));
                         }
                     }
@@ -1471,6 +1511,7 @@ fn build_syscalls_section(
                 .collect();
             out.push_str(&format!("        allow {}\n", args.join(" ")));
         }
+        push_launch_syscall(out, &usable);
         let dropped: Vec<&str> = names
             .iter()
             .map(String::as_str)
@@ -1603,6 +1644,54 @@ fn build_project_hints_section(
             escape_kdl_comment(h.confidence.as_str()),
             escape_kdl_comment(&h.source.to_string()),
             escape_kdl_comment(&h.evidence)
+        ));
+    }
+}
+
+/// Sites that no `allow` line can stand for: the number was not resolved, or
+/// this build has no name for it.
+fn push_unnamed_syscalls(out: &mut String, sites: &[ResolvedSyscall]) {
+    const LISTED: usize = 8;
+    let list = |items: Vec<String>| {
+        let more = if items.len() > LISTED { ", ..." } else { "" };
+        format!("{}{more}", items[..items.len().min(LISTED)].join(", "))
+    };
+    let unresolved: Vec<String> = sites
+        .iter()
+        .filter(|sc| sc.syscall_number.is_none())
+        .map(|sc| format!("0x{:x}", sc.site.address))
+        .collect();
+    if !unresolved.is_empty() {
+        out.push_str(&format!(
+            "        {} the number is unknown at {} of {} syscall site(s): {}\n",
+            MarkerKind::SyscallUnresolved.comment_head(),
+            unresolved.len(),
+            sites.len(),
+            list(unresolved),
+        ));
+    }
+    let unnamed: std::collections::BTreeSet<i64> = sites
+        .iter()
+        .filter(|sc| sc.syscall_name.is_none())
+        .filter_map(|sc| sc.syscall_number)
+        .collect();
+    if !unnamed.is_empty() {
+        out.push_str(&format!(
+            "        {} detected syscall number(s) without a known name: {}\n",
+            MarkerKind::SyscallUnresolved.comment_head(),
+            list(unnamed.iter().map(i64::to_string).collect()),
+        ));
+    }
+}
+
+/// `plan` and `run` refuse a syscall list without `execve`, which starts the
+/// server itself. The draft does not add it: seccomp would allow it to the
+/// server too.
+fn push_launch_syscall(out: &mut String, allowed: &[&str]) {
+    if !allowed.contains(&"execve") {
+        out.push_str(&format!(
+            "        {} \"execve\" is not in this list, but starting the server needs it\n",
+            MarkerKind::LaunchSyscall.comment_head()
         ));
     }
 }

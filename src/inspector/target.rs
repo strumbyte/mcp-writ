@@ -189,6 +189,9 @@ pub enum ReasonCode {
     NonNativePayload,
     /// Only part of the executable ranges could be analyzed.
     PartialCoverage,
+    /// The file was decoded, but shared libraries it loads make syscalls
+    /// that are not in it.
+    SharedLibraries,
 }
 
 /// Status + reason for one analysis component.
@@ -337,6 +340,7 @@ impl ReasonCode {
             Self::MalformedInput => "malformed_input",
             Self::NonNativePayload => "non_native_payload",
             Self::PartialCoverage => "partial_coverage",
+            Self::SharedLibraries => "shared_libraries",
         }
     }
 }
@@ -861,5 +865,6 @@ mod tests {
         assert_eq!(ReasonCode::MalformedInput.as_str(), "malformed_input");
         assert_eq!(ReasonCode::NonNativePayload.as_str(), "non_native_payload");
         assert_eq!(ReasonCode::PartialCoverage.as_str(), "partial_coverage");
+        assert_eq!(ReasonCode::SharedLibraries.as_str(), "shared_libraries");
     }
 }

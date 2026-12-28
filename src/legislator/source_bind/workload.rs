@@ -38,6 +38,9 @@ pub struct WorkloadHashes {
     pub entrypoint: Option<HashLine>,
     /// Why launch targets could not be pinned (empty when fully bound).
     pub unbound_reasons: Vec<String>,
+    /// Why the payload's code was not analyzed at all; `None` when it was.
+    /// The draft then has no tool entry that could carry the reason.
+    pub unanalyzed: Option<String>,
     /// The modeled interpreter family this workload launches under —
     /// the payload's family for `Source` / `InlineEval` kinds, else the
     /// family the launch argv itself names (`python -m` runs CPython

@@ -494,7 +494,7 @@ mcp-writ inspect --format kdl /usr/local/bin/my-mcp-server
 - **文字列検出結果**: 抽出された URL、ファイルシステムパス、環境変数参照
 - **リスクスコア**: 0〜100 の複合スコアと人間が読めるサマリ
 - **リスクフラグ**: ストリップ済みバイナリ、Go ラッパー検出、機密パスアクセス
-- **ターゲットと解析状態**: 検出したファイル形式 / ISA / ABI / エンディアンと、コンポーネントごとの解析状態（`analyzed` / `partial` / `unsupported` / `not_applicable` / `failed`）と理由コード。JSON では `target` と `analysis` オブジェクト、KDL では `target`・`code_region`・`analysis` ノード、human 出力では `Target:`・`Analysis:` 行。システムコールの検出 0 件は **`analyzed` のときのみ**「検出なし」を意味する。`unsupported`（例: Linux 以外の `EI_OSABI`、big-endian または ELF32 の AArch64 ELF、arm64 以外の Mach-O slice、PE コンテナ）は「システムコールを発行しない」ではなく「デコードしていない」ことを示す。AArch64 ELF64 little-endian の Linux バイナリは x86-64 と同じ経路で解析され、`svc` 入口を AArch64 の syscall 番号表で解決する（`svc` 即値は Linux では補助情報）。
+- **ターゲットと解析状態**: 検出したファイル形式 / ISA / ABI / エンディアンと、コンポーネントごとの解析状態（`analyzed` / `partial` / `unsupported` / `not_applicable` / `failed`）と理由コード。JSON では `target` と `analysis` オブジェクト、KDL では `target`・`code_region`・`analysis` ノード、human 出力では `Target:`・`Analysis:` 行。システムコールの検出 0 件は **`analyzed` のときのみ**「検出なし」を意味する。`unsupported`（例: Linux 以外の `EI_OSABI`、big-endian または ELF32 の AArch64 ELF、arm64 以外の Mach-O slice、PE コンテナ）は「システムコールを発行しない」ではなく「デコードしていない」ことを示す。理由コード `shared_libraries` の `partial` は、動的リンクされたバイナリの通常の結果である。このファイルはデコードしたが、読み込むライブラリも別にシステムコールを発行する。`partial_coverage` の `partial` は、このファイルの実行可能なバイトをすべてはデコードできなかったことを示し、該当箇所は詳細に出る。AArch64 ELF64 little-endian の Linux バイナリは x86-64 と同じ経路で解析され、`svc` 入口を AArch64 の syscall 番号表で解決する（`svc` 即値は Linux では補助情報）。
 - **Mach-O / Darwin ARM64**: thin と fat（`universal`）の Mach-O を slice 単位で識別する。解析可能な plain `arm64` slice をデコードし、それ以外の slice（x86-64、arm64e、arm64_32）は個別の `unsupported` 状態を保持するため、arm64 slice だけの解析で universal 全体が検証済みには見えない。Darwin ABI では `svc #0x80` のみが syscall 入口で、番号レジスタは `x16`。非負の値は XNU の BSD syscall 表、負の値は Mach trap 表で解決する（出力では `kind="mach_trap"`、番号は符号付き）。Darwin の検出結果は生成ポリシーの Linux seccomp `allow` 行へは決して出力されず、`syscalls` セクションにはレビュー用コメントのみが残る。
 
 ### 4.3 `generate-policy` — ポリシー自動生成
@@ -542,6 +542,15 @@ mcp-writ generate-policy --self-test -- python server.py
 ```
 
 `--self-test` は必ず草案を出したあと、stderr に `auditor: pass/fail` と別行の `warden:` を出す。Auditor プローブの詳細は checker の結果であり、実プロキシの観察ではない。JSON-RPC のポリシーエラー、MCP の `isError`、捏造した `EACCES` 文言は Warden pass にしない。Warden `pass` は、ハンドシェイクと制御呼び出しのあと Linux で SIGSYS を観測した場合だけである。非 Linux では子が起動できれば `warden: skipped`、起動失敗なら `warden: inconclusive`。stderr には `spawn:` があり、Linux では診断用 overlay（元ドラフトではない）を示す `probe-policy:` もある。草案の自動適用はしない。
+
+**草案に出る解析の抜け:** 解析できなかった部分は `// REVIEW:` コメントになる。見つからなかった能力を「能力がない」と読み違えないためである。
+
+| マーカー | 意味 |
+|---|---|
+| `syscall-analysis` | システムコール解析が `analyzed` ではない。動的リンクされたネイティブサーバーには必ず付く。ライブラリが発行するシステムコールが一覧に入らないためである。 |
+| `syscall-unresolved` | 番号を特定できない、または番号に対応する名前がないシステムコールがある。どの `allow` 行にも含まれない。 |
+| `launch-syscall` | 一覧に `execve` がない。サーバーの起動に必要なので、`plan` と `run` はこのポリシーを拒否する。追加すると、サーバーが別のプログラムを起動することも許可される。 |
+| `static-analysis` | シンボルか文字列の解析が不完全、またはサーバーのコードをまったく解析していない（読めないソース、インラインコード、`npx` などのランチャー）。 |
 
 **草案の起動対象ハッシュ:** `server "auto-generated"` ブロックは、`run` が束縛するのと同じ起動対象をピンする。`binary-hash` は解決済み `argv[0]`（ネイティブのサーバーバイナリ、または `python server.py` / `node index.js` のインタプリタ）を対象にし、`entrypoint-hash` は最初のペイロード引数がスクリプトファイルのときにそれを対象にする。ダイジェストは**このホスト**のもの — 草案内の REVIEW コメントが、デプロイ先ホストでの再計算と、サーバーまたはインタプリタ更新時の草案再生成を促す。argv からペイロードを束縛できない起動形 — `python -m <module>`、`npx <pkg>`、inline eval（`-c` / `-e` / `--eval` / `--command`、連結・`=` 形式を含む）— では架空のハッシュを出さず、`// REVIEW:` コメントで理由を記録する。`run` 側の強制は[起動対象ハッシュの検証](#41-run--stdio-ラッパー)を参照。
 

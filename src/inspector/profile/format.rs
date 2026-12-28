@@ -124,6 +124,11 @@ pub fn format_human(profile: &CapabilityProfile) -> String {
     if profile.syscalls.is_empty() {
         match profile.analysis.syscalls.status {
             AnalysisStatus::Analyzed => out.push_str("  (none)\n"),
+            // The reason is on the `Analysis:` line; "not analyzed" would
+            // deny the part that was.
+            AnalysisStatus::Partial => {
+                out.push_str("  (none in the analyzed part; see Analysis above)\n");
+            }
             _ => out.push_str(&format!(
                 "  (not analyzed: {})\n",
                 state_label(&profile.analysis.syscalls)

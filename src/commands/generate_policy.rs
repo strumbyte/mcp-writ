@@ -8,7 +8,8 @@ pub async fn run_generate_policy(args: GenPolicyArgs) {
     init_tracing(args.verbose);
 
     let discovery = crate::legislator::source_bind::discover_from_argv(&args.command);
-    let (capability, tool_caps, analyzed) = resolve_generate_capability(&args, &discovery);
+    let (capability, tool_caps, analyzed, unanalyzed) =
+        resolve_generate_capability(&args, &discovery);
 
     // Launch-target hashes are computed BEFORE live discovery executes the
     // workload: the analyzed bytes' digest is what gets pinned, and any
@@ -16,11 +17,12 @@ pub async fn run_generate_policy(args: GenPolicyArgs) {
     // that rewrites itself during tools/list can never make the draft
     // certify bytes the analysis skipped — at `run` the pin either matches
     // the current bytes or the launch is refused.
-    let workload = crate::legislator::source_bind::workload_hashes(
+    let mut workload = crate::legislator::source_bind::workload_hashes(
         &args.command,
         &discovery,
         analyzed.as_ref(),
     );
+    workload.unanalyzed = unanalyzed;
 
     let fetched = if args.static_only {
         eprintln!(
@@ -158,7 +160,8 @@ pub async fn run_generate_policy(args: GenPolicyArgs) {
 /// consumed: `Some` when a workload file was read (the native launch image
 /// or the source payload), carrying its digest so `workload_hashes` pins
 /// exactly those bytes instead of re-reading a path the executed payload
-/// could have swapped.
+/// could have swapped. The last element says why the payload was not analyzed
+/// at all, for the draft; `None` when it was.
 fn resolve_generate_capability(
     args: &GenPolicyArgs,
     discovery: &crate::legislator::source_bind::PayloadDiscovery,
@@ -166,6 +169,7 @@ fn resolve_generate_capability(
     crate::inspector::profile::CapabilityProfile,
     Vec<crate::legislator::sinks::ToolCapability>,
     Option<crate::legislator::source_bind::AnalyzedDigest>,
+    Option<String>,
 ) {
     use crate::inspector::profile::CapabilityProfile;
     use crate::legislator::source_bind::{AnalyzedDigest, PayloadKind};
@@ -217,7 +221,7 @@ fn resolve_generate_capability(
                 digest: crate::verifier::hash::hash_bytes(&data),
                 binds_launch_image: args.binary_path.is_none(),
             };
-            (capability, Vec::new(), Some(analyzed))
+            (capability, Vec::new(), Some(analyzed), None)
         }
         PayloadKind::Source { path, .. } => {
             eprintln!(
@@ -236,7 +240,12 @@ fn resolve_generate_capability(
                         digest: analysis.payload_digest.clone(),
                         binds_launch_image: false,
                     };
-                    (CapabilityProfile::empty(), analysis.tools, Some(analyzed))
+                    (
+                        CapabilityProfile::empty(),
+                        analysis.tools,
+                        Some(analyzed),
+                        None,
+                    )
                 }
                 Err(e) => {
                     eprintln!(
@@ -244,7 +253,8 @@ fn resolve_generate_capability(
                         crate::termutil::sanitize_for_terminal(&path.display().to_string()),
                         crate::termutil::sanitize_for_terminal(&e.to_string())
                     );
-                    (CapabilityProfile::empty(), Vec::new(), None)
+                    let gap = format!("source '{}' was not analyzed: {e}", path.display());
+                    (CapabilityProfile::empty(), Vec::new(), None, Some(gap))
                 }
             }
         }
@@ -254,14 +264,16 @@ fn resolve_generate_capability(
                 crate::termutil::sanitize_for_terminal(&interpreter.to_string()),
                 crate::termutil::sanitize_for_terminal(flag)
             );
-            (CapabilityProfile::empty(), Vec::new(), None)
+            let gap = format!("inline code passed to {interpreter} {flag} was not analyzed");
+            (CapabilityProfile::empty(), Vec::new(), None, Some(gap))
         }
         PayloadKind::Unresolved { reason } => {
             eprintln!(
                 "WARNING: {}; skipping native binary capability",
                 crate::termutil::sanitize_for_terminal(reason)
             );
-            (CapabilityProfile::empty(), Vec::new(), None)
+            let gap = format!("the server's code was not analyzed: {reason}");
+            (CapabilityProfile::empty(), Vec::new(), None, Some(gap))
         }
     }
 }

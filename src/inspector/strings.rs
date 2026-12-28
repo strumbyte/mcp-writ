@@ -113,6 +113,27 @@ fn extract_strings_from_elf_with_limits(
     classifier.finish()
 }
 
+/// Why string extraction could not see the file's data, if it could not.
+///
+/// Only the section table says where `.rodata` and `.data` are, so a file
+/// that loads data without one, or places them outside itself, was not read.
+pub(crate) fn unread_elf_strings(elf_bytes: &[u8], elf: &goblin::elf::Elf<'_>) -> Option<String> {
+    use goblin::elf::{program_header::PT_LOAD, section_header::SHT_NOBITS};
+    if elf.section_headers.is_empty() {
+        let loads = elf.program_headers.iter().any(|ph| ph.p_type == PT_LOAD);
+        return loads.then(|| "no section headers; .rodata and .data were not located".into());
+    }
+    let unreadable = elf.section_headers.iter().any(|sh| {
+        sh.sh_type != SHT_NOBITS
+            && elf
+                .shdr_strtab
+                .get_at(sh.sh_name)
+                .is_some_and(|name| STRING_SECTIONS.contains(&name))
+            && text_section::section_bytes(elf_bytes, sh.sh_offset, sh.sh_size).is_err()
+    });
+    unreadable.then(|| "a .rodata or .data section extends beyond the file".into())
+}
+
 /// Section names that contain interesting string data.
 const STRING_SECTIONS: &[&str] = &[".rodata", ".data"];
 
@@ -748,5 +769,26 @@ mod tests {
         let (strings, _) = extract_strings_from_bytes(data);
         let findings = classify_strings(&strings, false);
         assert!(!findings.truncated);
+    }
+
+    #[test]
+    fn data_without_a_section_table_is_reported_unread() {
+        let mut elf = vec![0u8; 64 + 56];
+        elf[..8].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+        elf[16] = 2; // ET_EXEC
+        elf[18] = 62; // EM_X86_64
+        elf[20] = 1; // EV_CURRENT
+        elf[32] = 64; // e_phoff
+        elf[52] = 64; // e_ehsize
+        elf[54] = 56; // e_phentsize
+        elf[58] = 64; // e_shentsize
+        let parse = |bytes: &[u8]| {
+            let parsed = goblin::elf::Elf::parse(bytes).expect("test ELF parses");
+            unread_elf_strings(bytes, &parsed)
+        };
+        assert_eq!(parse(&elf), None);
+        elf[56] = 1; // e_phnum
+        elf[64] = 1; // PT_LOAD
+        assert!(parse(&elf).is_some_and(|d| d.contains("no section headers")));
     }
 }
