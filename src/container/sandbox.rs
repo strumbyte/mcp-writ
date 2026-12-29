@@ -8,6 +8,7 @@ use crate::enforcement::*;
 use crate::execution::{ExecutionTarget, IsolationKind, IsolationUnit, TargetArch, TargetOs};
 use crate::guest_report;
 use crate::pe_magic;
+use crate::stop_signal::{INTERRUPT, StopSignals};
 use crate::verifier::fail_on::FailOn;
 
 /// Host paths for the explicit command backend. Bulk state has no C: default.
@@ -600,10 +601,10 @@ pub async fn run(options: &SandboxRunOptions) -> Result<i32, Box<dyn std::error:
             &mut session_runner_identity,
             &report_key,
         ) => result,
-        _ = tokio::signal::ctrl_c() => Ok(backends::SessionEnd::Interrupted),
+        _ = tokio::signal::ctrl_c() => Ok(backends::SessionEnd::Interrupted(&INTERRUPT)),
     };
     if let Some(dir) = &session_dir {
-        if matches!(result, Ok(backends::SessionEnd::Interrupted))
+        if matches!(result, Ok(backends::SessionEnd::Interrupted(_)))
             && let Some(identity) = &session_runner_identity
         {
             let _ = collect(
@@ -646,9 +647,9 @@ pub async fn run(options: &SandboxRunOptions) -> Result<i32, Box<dyn std::error:
             exit_code: Some(*code),
             detail: None,
         },
-        Ok(backends::SessionEnd::Interrupted) => LaunchOutcome {
+        Ok(backends::SessionEnd::Interrupted(signal)) => LaunchOutcome {
             status: "interrupted",
-            exit_code: Some(130),
+            exit_code: Some(signal.code),
             detail: Some("Ctrl-C".into()),
         },
         Err(e) => LaunchOutcome {
@@ -666,7 +667,7 @@ pub async fn run(options: &SandboxRunOptions) -> Result<i32, Box<dyn std::error:
     }
     match result {
         Ok(backends::SessionEnd::Exited(code)) => Ok(code),
-        Ok(backends::SessionEnd::Interrupted) => Ok(130),
+        Ok(backends::SessionEnd::Interrupted(signal)) => Ok(signal.code),
         Err(e) => Err(e.into()),
     }
 }
@@ -847,7 +848,7 @@ async fn run_inner(
             report
                 .write_to(&dir.join("launch-report.json"))
                 .map_err(|e| e.to_string())?;
-            backends::drive_stdio_session(handle.as_mut())
+            backends::drive_stdio_session(handle.as_mut(), &mut StopSignals::register())
                 .await
                 .map_err(|e| e.to_string())
         }

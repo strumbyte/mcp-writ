@@ -136,7 +136,7 @@ pub struct Launched {
     pub keeps: SessionKeeps,
     /// Listening since right before the spawn. Unregistered for a guest
     /// launch, whose runner forwards signals instead.
-    pub stop_signals: crate::runtime::wait::StopSignals,
+    pub stop_signals: crate::stop_signal::StopSignals,
     /// The Auditor's session call tally — read back at session end
     /// to compute the report's correction candidates.
     pub call_tally: crate::auditor::proxy_state::SharedCallTally,
@@ -295,7 +295,7 @@ pub async fn launch(
     let code_identity = launch.verify_and_bind(&argv, &resolved_exe)?;
     let exec = launch.exec_spelling(&argv, &resolved_exe, &code_identity)?;
     let stop_signals = match component {
-        Emitter::Host => crate::runtime::wait::StopSignals::register(),
+        Emitter::Host => crate::stop_signal::StopSignals::register(),
         Emitter::Guest => Default::default(),
     };
     let spawned = launch

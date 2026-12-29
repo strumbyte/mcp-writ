@@ -46,6 +46,7 @@ const LAYERS: &[(&str, u8)] = &[
     ("elf_magic", 0),
     ("pe_magic", 0),
     ("guest_report", 0),
+    ("stop_signal", 0),
     // Measurement façade (`measure` feature): leaf counters every
     // instrumented site may reference — sits with the other shared
     // leaves, like `testutil`.

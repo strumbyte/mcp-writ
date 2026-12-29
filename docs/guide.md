@@ -1097,10 +1097,18 @@ informational metadata; that env does not satisfy the requirement.
 **Exit code:** the workload's own. An `exited` outcome propagates the
 container's exit status — a nonzero workload exit is reported as that code,
 not flattened to `1`, and a guest-side signal death surfaces through the
-runner as `128 + sig`. An `interrupted` launch (SIGINT on the host) exits
-`130`. Only host-side failures — a refused launch, an engine/substrate
-error, a failed `--report` write — exit `1`. The report's
+runner as `128 + sig`. On Unix, SIGINT, SIGTERM and SIGHUP end an
+`interrupted` launch with `130`, `143` and `129`. Only host-side failures — a
+refused launch, an engine/substrate error, a failed `--report` write — exit
+`1`. The report's
 `result.exit_code` records the same value the process exits with.
+
+**Stopping a launch:** On those signals `run-image` removes the container and
+the staged launch files, then finishes the `--report`. The container is killed
+without a grace period, so its guest report is not collected. A signal that
+arrives while the container is being started takes effect once the engine has
+created it. A `run-image` started with SIGHUP ignored, as `nohup` does, keeps
+ignoring it. SIGKILL cannot be caught and leaves the container running.
 
 **Volume Mounts:**
 

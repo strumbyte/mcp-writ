@@ -76,7 +76,7 @@ impl<'a> PreparedLaunch<'a> {
         #[cfg_attr(not(unix), allow(unused_variables))] exec: ExecSpelling,
         spawned: Spawned,
         code_identity: CodeIdentity,
-        stop_signals: crate::runtime::wait::StopSignals,
+        stop_signals: crate::stop_signal::StopSignals,
     ) -> Result<Launched, LaunchError> {
         let Spawned {
             mut child,

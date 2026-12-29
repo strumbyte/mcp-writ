@@ -732,6 +732,8 @@ mcp-writ run-image -v --policy custom-policy.kdl --log-dir ./logs my-server-secu
 
 オペレーター選択のオーバーライド（`--runner-binary` または `MCP_SECURE_RUNNER_PATH`）はインストールパスのプロビナンスを持たないため、一致する `MCP_WRIT_RUNNER_SHA256` pin がある場合にだけ受理されます。malformed または不一致の pin はパスプロビナンスへフォールバックせず fail-closed します。バイナリ隣の `runners/` ドロップから自動解決されるランナーは、信頼パス walk で検証されるパッケージインストール自体をプロビナンスとするため pin は不要です。
 
+**起動の終了:** Unix では SIGINT（終了コード 130）、SIGTERM（143）、SIGHUP（129）を受けると、`run-image` はコンテナと準備用の一時ファイルを削除し、`--report` を `interrupted` で確定する。コンテナには猶予を与えずに kill するため、ゲストレポートは回収しない。コンテナの起動中に届いたシグナルは、エンジンがコンテナを作成した時点で効く。`nohup` のように SIGHUP を無視する設定で起動した `run-image` は、SIGHUP を無視し続ける。SIGKILL は捕捉できず、コンテナが動き続ける。
+
 **ボリュームマウント:**
 
 | ホストパス | コンテナパス | モード |

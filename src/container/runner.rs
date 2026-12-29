@@ -13,6 +13,7 @@ use crate::enforcement::{
 };
 use crate::execution::{ExecutionTarget, IsolationKind, TargetOs};
 use crate::guest_report::{self, GuestReportRead};
+use crate::stop_signal::{StopSignal, StopSignals};
 
 /// True when the image reference is pinned to an immutable digest.
 pub fn image_ref_is_digest_pinned(image: &str) -> bool {
@@ -111,8 +112,8 @@ struct HostRunRec {
     guest_detail: Option<String>,
     /// Verbatim validated guest report JSON.
     guest_report_json: Option<String>,
-    /// Set when SIGINT ended the wait — reported as `interrupted`.
-    interrupted: bool,
+    /// The signal that ended the wait — reported as `interrupted`.
+    interrupted: Option<&'static StopSignal>,
     /// What the launch's hash pins bound — the image identity record is
     /// assembled at the image-reference stage and completed once the
     /// bound policy's `docker-manifest-hash` pins are known.
@@ -196,7 +197,7 @@ impl HostRunRec {
             guest_state: GuestReportState::NotRequested,
             guest_detail: None,
             guest_report_json: None,
-            interrupted: false,
+            interrupted: None,
             identity: None,
             isolation: IsolationRecord {
                 configured: isolation,
@@ -327,18 +328,21 @@ pub async fn run_image(options: &RunImageOptions) -> Result<i32, Box<dyn std::er
     );
     let outcome = run_image_inner(options, &mut rec).await;
 
-    let outcome = match outcome {
-        Ok(code) => LaunchOutcome {
+    #[cfg(unix)]
+    crate::stop_signal::discard_dead_stderr();
+
+    let outcome = match (outcome, rec.interrupted) {
+        (Ok(code), _) => LaunchOutcome {
             status: "exited",
             detail: None,
             exit_code: Some(code),
         },
-        Err(e) if rec.interrupted => LaunchOutcome {
+        (Err(e), Some(signal)) => LaunchOutcome {
             status: "interrupted",
             detail: Some(format!("{}: {e}", rec.stage)),
-            exit_code: Some(130),
+            exit_code: Some(signal.code),
         },
-        Err(e) => LaunchOutcome {
+        (Err(e), None) => LaunchOutcome {
             status: "failed",
             detail: Some(format!("{}: {e}", rec.stage)),
             exit_code: Some(1),
@@ -939,6 +943,11 @@ async fn run_image_inner_with_engine(
         Some("policy bound and exported self-contained".to_string()),
     );
 
+    // From here on there is something to clean up: a signal that arrives
+    // before the wait is held for it, by which time the container has an
+    // identity to remove it by.
+    let mut stop = StopSignals::register();
+
     // One private temp dir carries the exported policy, the guest
     // report mount, and the container id file.
     let mut temp_dir =
@@ -1474,7 +1483,7 @@ async fn run_image_inner_with_engine(
     //    unit by its recorded id, and reports `interrupted`; a partial
     //    failure still releases what the launch created.
     rec.stage = "wait for container";
-    let session_end = backends::drive_stdio_session(handle.as_mut()).await;
+    let session_end = backends::drive_stdio_session(handle.as_mut(), &mut stop).await;
     // The substrate may have written the unit id after launch's bounded
     // poll — refresh the record now that the session has settled so a
     // late id is still reported on every end path.
@@ -1483,9 +1492,9 @@ async fn run_image_inner_with_engine(
     }
     let code = match session_end {
         Ok(backends::SessionEnd::Exited(code)) => code,
-        Ok(backends::SessionEnd::Interrupted) => {
-            rec.interrupted = true;
-            return Err("interrupted by SIGINT".into());
+        Ok(backends::SessionEnd::Interrupted(signal)) => {
+            rec.interrupted = Some(signal);
+            return Err(format!("interrupted by {}", signal.name).into());
         }
         Err(e) => {
             return Err(format!("container session failed: {}", temp_dir.backend_error(e)).into());

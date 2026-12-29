@@ -30,6 +30,7 @@ pub mod protocol;
 pub mod runtime;
 mod schema_spec;
 pub mod secret_paths;
+pub mod stop_signal;
 pub mod termutil;
 #[cfg(test)]
 mod testutil;
