@@ -108,7 +108,8 @@ pub(crate) fn sample_arguments(schema: Option<&str>, path: Option<(&str, &str)>)
         members.retain(|(k, _)| k != key);
         members.push((key.to_string(), value));
     }
-    Some(object_text(&members))
+    let text = object_text(&members);
+    (text.len() <= MAX_SAMPLE_BYTES).then_some(text)
 }
 
 fn object_text(members: &[(String, String)]) -> String {
@@ -126,7 +127,8 @@ fn sample_members(schema: RawJsonValue<'_, '_>, depth: usize) -> Option<Vec<(Str
     };
     let properties = member_opt(schema, "properties");
     let mut out = Vec::new();
-    let mut bytes = 0usize;
+    // The braces, and with each member its colon and comma.
+    let mut bytes = 2usize;
     for name in required.to_array().ok()? {
         if out.len() == MAX_SAMPLE_LEN {
             return None;
@@ -136,7 +138,7 @@ fn sample_members(schema: RawJsonValue<'_, '_>, depth: usize) -> Option<Vec<(Str
             Some(sub) => sample_value(sub, depth + 1)?,
             None => "\"sample\"".to_string(),
         };
-        bytes += name.len() + value.len();
+        bytes += Json(&name).to_string().len() + value.len() + 2;
         if bytes > MAX_SAMPLE_BYTES {
             return None;
         }
@@ -193,7 +195,7 @@ fn sample_value(schema: RawJsonValue<'_, '_>, depth: usize) -> Option<String> {
                 Some(items) => sample_value(items, depth + 1)?,
                 None => "\"sample\"".to_string(),
             };
-            if (item.len() + 1) * len > MAX_SAMPLE_BYTES {
+            if (item.len() + 1) * len + 1 > MAX_SAMPLE_BYTES {
                 return None;
             }
             Some(format!("[{}]", vec![item; len].join(",")))
@@ -274,6 +276,37 @@ mod tests {
     fn a_schema_that_cannot_be_sampled_gives_nothing() {
         let schema = r##"{"properties":{"a":{"$ref":"#/$defs/A"}},"required":["a"]}"##;
         assert_eq!(sample_arguments(Some(schema), None), None);
+    }
+
+    /// The bound is on the text as it is sent: names as JSON writes them, the
+    /// punctuation, and the path that the caller adds.
+    #[test]
+    fn the_sample_bound_counts_the_text_that_is_sent() {
+        let schema = |unit: &str, len: usize| {
+            let names: Vec<String> = (0..MAX_SAMPLE_LEN)
+                .map(|i| Json(format!("{i:03}{}", unit.repeat(len))).to_string())
+                .collect();
+            let properties: Vec<String> = names
+                .iter()
+                .map(|n| format!(r#"{n}:{{"type":"boolean"}}"#))
+                .collect();
+            format!(
+                r#"{{"required":[{}],"properties":{{{}}}}}"#,
+                names.join(","),
+                properties.join(",")
+            )
+        };
+        let fits = schema("a", 200);
+        let text = sample_arguments(Some(&fits), None).unwrap();
+        assert!(text.len() <= MAX_SAMPLE_BYTES);
+        let path = "/a".repeat(MAX_SAMPLE_BYTES / 2);
+        for (schema, path) in [
+            (schema("a", 248), None),
+            (schema("\u{1}", 60), None),
+            (fits, Some(("path", path.as_str()))),
+        ] {
+            assert_eq!(sample_arguments(Some(&schema), path), None);
+        }
     }
 
     /// Each level multiplies the one inside it, and each member adds to the
