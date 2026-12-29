@@ -59,6 +59,12 @@ pub(super) fn read_remote(pid: u32, addr: u64, buf: &mut [u8]) -> io::Result<()>
         iov_base: addr as usize as *mut libc::c_void,
         iov_len: buf.len(),
     };
+    // `syscall` takes its arguments as they are. The kernel reads the counts
+    // and the flags as `unsigned long`, and the seventh argument travels on
+    // the stack, where a 32-bit `0` leaves the upper half undefined: the call
+    // then fails with EINVAL, depending on what was there before.
+    let one: libc::c_ulong = 1;
+    let no_flags: libc::c_ulong = 0;
     // Safety: both iovecs describe live, correctly-sized buffers.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let n = unsafe {
@@ -66,10 +72,10 @@ pub(super) fn read_remote(pid: u32, addr: u64, buf: &mut [u8]) -> io::Result<()>
             libc::SYS_process_vm_readv,
             pid as libc::pid_t,
             &local,
-            1,
+            one,
             &remote,
-            1,
-            0,
+            one,
+            no_flags,
         )
     };
     if n < 0 {

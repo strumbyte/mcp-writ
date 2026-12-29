@@ -249,7 +249,7 @@ async fn linux_auditor_and_warden_are_independent() {
             report.warden,
             WardenVerdict::Pass | WardenVerdict::Inconclusive
         ),
-        "Warden must be recorded independently (pass=SIGSYS, inconclusive=JSON-RPC only), got {}: {stderr}",
+        "Warden must be recorded independently (pass=OS deny seen, inconclusive=JSON-RPC only), got {}: {stderr}",
         report.warden.as_str()
     );
     assert!(
@@ -260,6 +260,27 @@ async fn linux_auditor_and_warden_are_independent() {
         stderr.contains("probe-policy:") || stderr.contains("diagnostic overlay"),
         "report must distinguish the overlay policy: {stderr}"
     );
+}
+
+/// Where the sandbox can run, the OS deny must be seen. The tests above accept
+/// `inconclusive`, so a self-test that never gets that far would pass them.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_warden_observes_the_os_deny() {
+    if !common::native_boundary_or_skip() {
+        return;
+    }
+    let Some(server) = compile_open_path_server() else {
+        common::skip_e2e_test("the open-path fixture could not be built");
+        return;
+    };
+    let command = [server.to_string_lossy().into_owned()];
+    let report = run_self_test(warden_probe_kdl(), &command, Duration::from_secs(8))
+        .await
+        .expect("self-test should parse");
+    let stderr = report.format_stderr();
+    assert_eq!(report.warden, WardenVerdict::Pass, "{stderr}");
+    assert!(stderr.contains("warden: pass"), "{stderr}");
 }
 
 #[cfg(target_os = "linux")]
