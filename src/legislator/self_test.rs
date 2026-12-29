@@ -3,7 +3,7 @@
 //! Collects **limited execution evidence** for a generated draft:
 //! - Auditor: JSON-RPC policy errors (deny tool / out-of-schema / secret path /
 //!   path granted for the server process), and a sample call to each allowed
-//!   tool. Never labeled as Warden evidence.
+//!   tool whose schema one can be made for. Never labeled as Warden evidence.
 //! - Warden (Linux): `pass` only on SIGSYS after handshake + control call.
 //!   JSON-RPC text (including fabricated `EACCES`) is `inconclusive`.
 //!   Spawn that was never attempted is reported as `not attempted`, not
