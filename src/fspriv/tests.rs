@@ -2734,3 +2734,24 @@ fn a_scratch_directory_removes_what_a_killed_process_left() {
     drop((live, next));
     assert!(paths.iter().all(|path| !path.exists()));
 }
+
+/// A job that starts while others sweep still gets a directory that a later
+/// job can recognize.
+#[cfg(unix)]
+#[test]
+fn scratch_directories_created_at_the_same_time_are_all_held() {
+    use super::ScratchDir;
+    use super::tempdir::HELD_SUFFIX;
+    let label = format!("scratch-race-{}", std::process::id());
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                for _ in 0..100 {
+                    let dir = ScratchDir::create(&label).unwrap();
+                    assert!(dir.path().is_dir());
+                    assert!(dir.path().to_string_lossy().ends_with(HELD_SUFFIX));
+                }
+            });
+        }
+    });
+}

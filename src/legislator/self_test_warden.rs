@@ -8,6 +8,8 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use crate::auditor::checker;
 #[cfg(target_os = "linux")]
 use crate::framing::{self, DEFAULT_MAX_FRAME_BYTES};
+#[cfg(not(target_os = "macos"))]
+use crate::legislator::policy_generator::leads_to_private_dir;
 use crate::legislator::self_test::{SpawnStatus, WARDEN_PROBE_PATH, WardenVerdict};
 #[cfg(any(target_os = "linux", test))]
 use crate::legislator::self_test_auditor::build_tools_call;
@@ -230,12 +232,14 @@ pub fn prepare_warden_probe_policy(draft: &Policy, tmpdir: &Path, command: &[Str
     // open the user's other terminals to an unreviewed server.
     #[cfg(not(target_os = "macos"))]
     for dir in PROBE_BASE_DIRS {
-        push_landlock_dir(&mut policy.fs.read_only, &format!("{dir}/**"));
+        if !leads_to_private_dir(Path::new(dir)) {
+            push_landlock_dir(&mut policy.fs.read_only, &format!("{dir}/**"));
+        }
     }
     // Node reads the OpenSSL configuration during early init and dies inside
     // the sandbox without it.
     #[cfg(not(target_os = "macos"))]
-    if Path::new(OPENSSL_CONFIG).exists() {
+    if Path::new(OPENSSL_CONFIG).exists() && !leads_to_private_dir(Path::new(OPENSSL_CONFIG)) {
         push_unique(&mut policy.fs.read_only, OPENSSL_CONFIG);
     }
     // libuv and CPython open `/dev/null` read-write for stdio

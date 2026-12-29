@@ -3621,6 +3621,26 @@ fn a_draft_grants_no_directory_that_holds_tls_keys() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn a_link_into_a_private_directory_is_no_public_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    for name in ["private", "certs"] {
+        std::fs::create_dir(base.join(name)).unwrap();
+        std::fs::write(base.join(name).join("file.pem"), "x").unwrap();
+    }
+    let link = |target: &str, name: &str| {
+        let link = base.join(name);
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        link
+    };
+    assert!(leads_to_private_dir(&link("private/file.pem", "cert.pem")));
+    assert!(leads_to_private_dir(&link("private", "keys")));
+    assert!(!leads_to_private_dir(&link("certs/file.pem", "ca.pem")));
+    assert!(!leads_to_private_dir(&base.join("missing")));
+}
+
 #[test]
 fn public_tls_paths_are_the_ones_the_host_has() {
     assert!(public_tls_paths("/etc/ssl/private").is_empty());

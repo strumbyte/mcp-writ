@@ -895,7 +895,7 @@ fn build_fs_section(
             parent_refs += 1;
             continue;
         }
-        if is_system_library_path(path) {
+        if is_system_library_path(path) && !leads_to_private_dir(Path::new(path)) {
             // `/lib/` and `/usr//lib` name the same directories as `/lib` and
             // `/usr/lib`, and a binary often holds more than one spelling.
             let path = path.split('/').filter(|segment| !segment.is_empty()).fold(
@@ -1008,12 +1008,25 @@ fn may_hold_tls_keys(dir: &str) -> bool {
         && !PUBLIC_TLS_PATHS.iter().any(|path| dir.starts_with(path))
 }
 
+/// Whether `path` resolves into a directory named `private`. A grant follows
+/// the link, whatever the name it was written under.
+pub(super) fn leads_to_private_dir(path: &Path) -> bool {
+    path.canonicalize().is_ok_and(|real| {
+        // macOS keeps `/etc`, `/tmp` and `/var` in `/private`.
+        real.strip_prefix("/private")
+            .unwrap_or(&real)
+            .components()
+            .any(|component| component.as_os_str() == "private")
+    })
+}
+
 /// The [`PUBLIC_TLS_PATHS`] under `dir` that this host has, without a link
-/// into another one of them.
+/// into another one of them or to a private key.
 fn public_tls_paths(dir: &str) -> Vec<&'static str> {
     let mut found: Vec<(&'static str, PathBuf)> = Vec::new();
     for path in PUBLIC_TLS_PATHS {
         if Path::new(path).starts_with(dir)
+            && !leads_to_private_dir(Path::new(path))
             && let Ok(real) = Path::new(path).canonicalize()
             && !found.iter().any(|(_, covering)| real.starts_with(covering))
         {

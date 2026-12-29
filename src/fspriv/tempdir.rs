@@ -204,11 +204,15 @@ impl ScratchDir {
             fs::DirBuilder::new().mode(0o700).create(&dir)?;
             // The umask can take bits off the creation mode, the owner's
             // included.
-            if let Err(e) = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)) {
-                let _ = fs::remove_dir(&dir);
-                return Err(e);
+            match fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)) {
+                // Another job's sweep took it: `create_held_dir` finds that
+                // out and asks for a new one.
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    let _ = fs::remove_dir(&dir);
+                    Err(e)
+                }
+                _ => Ok(dir),
             }
-            Ok(dir)
         };
         let (path, held) = match create_held_dir(|| create(HELD_SUFFIX)) {
             Ok((path, held)) => (path, Some(held)),

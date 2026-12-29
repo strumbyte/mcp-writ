@@ -427,7 +427,8 @@ mod tests {
     /// runs one.
     fn self_test_dirs() -> Vec<PathBuf> {
         let prefix = format!("mcp-writ-self-test-{}-", std::process::id());
-        let sample = ScratchDir::create("self-test")
+        // Another label: creating a self-test directory removes leftovers.
+        let sample = ScratchDir::create("test-parent")
             .unwrap()
             .path()
             .to_path_buf();
