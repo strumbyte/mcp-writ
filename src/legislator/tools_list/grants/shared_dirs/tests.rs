@@ -146,6 +146,9 @@ fn a_change_an_administrator_can_make_is_noticed() {
 fn a_change_during_the_scan_is_noticed() {
     let brew = Fixture::new();
     let dirs = brew.dirs();
+    // Linux stamps a change with a clock that can lag some milliseconds
+    // behind the one the start of the scan is read from.
+    std::thread::sleep(std::time::Duration::from_millis(20));
     fs::create_dir(brew.at("Cellar/added")).unwrap();
     let watch = |dir: &str| dirs.watch(&[brew.at(dir)]).map(|_| ());
     assert_eq!(watch("Cellar/node"), Err(brew.at("Cellar")));
