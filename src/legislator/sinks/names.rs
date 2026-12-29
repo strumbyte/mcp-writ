@@ -21,6 +21,8 @@ pub(super) enum Reach {
 const READ: Reach = Reach::Needs(&[Permission::FileRead]);
 const WRITE: Reach = Reach::Needs(&[Permission::FileWrite]);
 const READ_WRITE: Reach = Reach::Needs(&[Permission::FileRead, Permission::FileWrite]);
+/// A database in files, not on a server.
+const FILE_DATABASE: Reach = Reach::Needs(&[Permission::DatabaseAccess]);
 const NETWORK: Reach = Reach::Needs(&[Permission::NetworkOutbound]);
 const DOWNLOAD: Reach = Reach::Needs(&[Permission::NetworkOutbound, Permission::FileWrite]);
 const EXEC: Reach = Reach::Needs(&[Permission::ProcessExec]);
@@ -112,7 +114,7 @@ fn leads_to_other_library(rest: &str) -> bool {
 // ----- Python -----
 
 /// Packages and their members with what using them takes: `r` read, `w` write,
-/// `n` network, `x` run a program, `?` can run or load any other code, and
+/// `n` network, `d` a database in files, `x` run a program, `?` can run or load any other code, and
 /// nothing for none of these. The entry closest to a name decides. Includes
 /// the MCP server-side API: registration, context, result types.
 static PY_LIBRARY: Words<1024> = Words::new(
@@ -158,7 +160,7 @@ static PY_LIBRARY: Words<1024> = Words::new(
     shutil.copy2=rw shutil.copyfile=rw shutil.copyfileobj=rw shutil.copymode=rw \
     shutil.copystat=rw shutil.copytree=rw shutil.disk_usage=r shutil.get_terminal_size \
     shutil.make_archive=rw shutil.move=rw shutil.rmtree=w shutil.unpack_archive=rw \
-    shutil.which=r signal smtplib=n socket=n sqlite3=rw ssl=n stat statistics string \
+    shutil.which=r signal smtplib=n socket=n sqlite3=d ssl=n stat statistics string \
     struct subprocess=x sys.argv sys.byteorder sys.exc_info sys.executable sys.exit \
     sys.getdefaultencoding sys.getrecursionlimit sys.getsizeof sys.maxsize sys.path \
     sys.platform sys.stderr sys.stdin sys.stdout sys.version sys.version_info \
@@ -190,6 +192,7 @@ pub(super) fn python_import(target: &ImportTarget<'_>) -> Reach {
                 "w" => WRITE,
                 "rw" => READ_WRITE,
                 "n" => NETWORK,
+                "d" => FILE_DATABASE,
                 "nw" => DOWNLOAD,
                 "x" => EXEC,
                 _ => Reach::Unknown,

@@ -12,6 +12,9 @@ use reach::{Code, FileContext, Handler, ScanCache, scan_handler};
 pub struct ToolCapability {
     pub tool_name: String,
     pub permissions: Vec<Permission>,
+    /// `Some` when the tool uses a database library that keeps its data in
+    /// files, with those of `permissions` that nothing else in the tool needs.
+    pub database_files: Option<Vec<Permission>>,
     pub bound: bool,
     /// `true` only when the scan covered the handler *and* all same-file
     /// code it reaches, and every name in it resolved to something the
@@ -29,6 +32,7 @@ fn unbound_capability(b: &ToolBinding) -> ToolCapability {
     ToolCapability {
         tool_name: b.tool_name.clone(),
         permissions: Vec::new(),
+        database_files: None,
         bound: false,
         complete: false,
         audit_risks: Vec::new(),
@@ -123,9 +127,11 @@ fn capabilities(
                 (None, false) => Some(notes.join("; ")),
                 (w, true) => w,
             };
+            let (permissions, database_files) = split_database_files(scan.perms);
             ToolCapability {
                 tool_name: b.tool_name.clone(),
-                permissions: scan.perms,
+                permissions,
+                database_files,
                 bound: true,
                 complete,
                 audit_risks: scan.risks.iter().map(|r| r.to_string()).collect(),
@@ -133,6 +139,21 @@ fn capabilities(
             }
         })
         .collect()
+}
+
+/// The scan records a file database as [`Permission::DatabaseAccess`]. What it
+/// takes from the system is reading and writing files.
+fn split_database_files(mut perms: Vec<Permission>) -> (Vec<Permission>, Option<Vec<Permission>>) {
+    let Some(at) = perms.iter().position(|p| *p == Permission::DatabaseAccess) else {
+        return (perms, None);
+    };
+    perms.remove(at);
+    let only: Vec<Permission> = [Permission::FileRead, Permission::FileWrite]
+        .into_iter()
+        .filter(|p| !perms.contains(p))
+        .collect();
+    perms.extend(only.iter().cloned());
+    (perms, Some(only))
 }
 
 fn push_new<T: PartialEq>(list: &mut Vec<T>, item: T) {

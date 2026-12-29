@@ -840,3 +840,31 @@ fn hostile_nesting_is_not_quadratic() {
         );
     }
 }
+
+#[test]
+fn a_file_database_is_told_from_other_file_access() {
+    use Permission::{FileRead, FileWrite};
+    let tool = |body: &str| {
+        py(&format!(
+            "import sqlite3\n@mcp.tool()\ndef read_file(p: str) -> str:\n    {body}\n"
+        ))
+    };
+    for (body, permissions, only_database) in [
+        (
+            "return str(sqlite3.connect(p).execute(p).fetchall())",
+            vec![FileRead, FileWrite],
+            Some(vec![FileRead, FileWrite]),
+        ),
+        (
+            "return str(sqlite3.connect(open(p).read()))",
+            vec![FileRead, FileWrite],
+            Some(vec![FileWrite]),
+        ),
+        ("return open(p, \"w\").name", vec![FileWrite], None),
+    ] {
+        let found = tool(body);
+        // The database is not reported as a server to connect to.
+        assert_proven(&found, &permissions, body);
+        assert_eq!(found.database_files, only_database, "{body}");
+    }
+}

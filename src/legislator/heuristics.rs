@@ -213,7 +213,7 @@ fn permissions_named<'t>(
 }
 
 /// `run` in `run_shell`, `dryRun`, and `HTTPRun`, where a word starts.
-fn starts_word(bytes: &[u8], at: usize) -> bool {
+pub(super) fn starts_word(bytes: &[u8], at: usize) -> bool {
     let is = |i: usize, f: fn(&u8) -> bool| bytes.get(i).is_some_and(f);
     if !is(at, u8::is_ascii_alphabetic) || at == 0 || !is(at - 1, u8::is_ascii_alphabetic) {
         return is(at, u8::is_ascii_alphabetic);
@@ -253,6 +253,20 @@ const SCHEMA_ARG_RULES: &[(&str, Permission)] = &[
     ("query", Permission::DatabaseAccess),
     ("sql", Permission::DatabaseAccess),
 ];
+
+/// Whether an argument's name says that it holds a file or a URL: `image_url`,
+/// `configFile`. `path` is left to `pathutil::is_path_field_name`, which tells
+/// `repoPath` from `xPath` and `pathology`.
+pub(super) fn names_file_or_url(argument: &str) -> bool {
+    const RULES: &[(&str, Permission)] = &[
+        ("file", Permission::FileRead),
+        ("directory", Permission::FileRead),
+        ("url", Permission::NetworkOutbound),
+        ("uri", Permission::NetworkOutbound),
+        ("endpoint", Permission::NetworkOutbound),
+    ];
+    !permissions_named(RULES, [argument]).is_empty()
+}
 
 fn match_schema(tool: &ToolDefinition) -> Option<IntentProfile> {
     let schema_str = tool.input_schema.as_deref()?;

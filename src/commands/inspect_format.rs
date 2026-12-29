@@ -217,6 +217,7 @@ mod tests {
         let tools = vec![crate::legislator::sinks::ToolCapability {
             tool_name: "read_file".into(),
             permissions: vec![crate::legislator::heuristics::Permission::NetworkOutbound],
+            database_files: None,
             bound: true,
             complete: true,
             audit_risks: vec![],

@@ -172,6 +172,21 @@ fn resolve_generate_capability(
     use crate::inspector::profile::CapabilityProfile;
     use crate::legislator::source_bind::{AnalyzedDigest, PayloadKind};
 
+    if let Some(binary) = &args.binary_path
+        && !matches!(discovery.kind, PayloadKind::Native)
+    {
+        let missing = if binary.exists() {
+            ""
+        } else {
+            " (no such file)"
+        };
+        eprintln!(
+            "WARNING: --binary '{}'{missing} was not analyzed: it applies only when the server \
+             itself is a native binary",
+            crate::termutil::sanitize_for_terminal(&binary.display().to_string())
+        );
+    }
+
     match &discovery.kind {
         PayloadKind::Native => {
             let binary_path = match args.binary_path.clone() {

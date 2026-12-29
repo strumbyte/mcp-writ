@@ -368,6 +368,7 @@ fn source_cap(name: &str, perms: Vec<Permission>, bound: bool) -> ToolCapability
     ToolCapability {
         tool_name: name.into(),
         permissions: perms,
+        database_files: None,
         bound,
         complete: bound,
         audit_risks: vec![],
@@ -433,6 +434,7 @@ fn source_incomplete_is_case_c_not_allowed() {
     let tools = vec![ToolCapability {
         tool_name: "read_file".into(),
         permissions: vec![Permission::FileRead],
+        database_files: None,
         bound: true,
         complete: false,
         audit_risks: vec![],
@@ -466,6 +468,7 @@ fn source_eval_risk_is_not_process_exec_block() {
     let tools = vec![ToolCapability {
         tool_name: "read_file".into(),
         permissions: vec![Permission::FileRead],
+        database_files: None,
         bound: true,
         complete: true,
         audit_risks: vec!["eval".into()],
@@ -643,4 +646,63 @@ fn source_tool_with_nothing_found_is_reported() {
     assert!(result.allowed.is_empty() && result.blocked.is_empty());
     assert_eq!(result.warnings.len(), 1, "{result:?}");
     assert_eq!(result.warnings[0].case, VerdictCase::NothingFound);
+}
+
+/// The name counts by its first word, however the words are joined.
+#[test]
+fn source_read_name_is_found_in_every_spelling() {
+    for (name, denied) in [
+        ("get_status", true),
+        ("getStatus", true),
+        ("GetStatus", true),
+        ("get-status", true),
+        ("get.status", true),
+        ("GETStatus", true),
+        ("get", true),
+        ("searchFiles", true),
+        ("getaway", false),
+        ("listen", false),
+        ("LISTEN", false),
+        ("readiness_probe", false),
+        ("runStatus", false),
+    ] {
+        let tools = [source_cap(name, vec![Permission::ProcessExec], true)];
+        let result = cross_validate_source(&tools, &[]);
+        assert_eq!(!result.blocked.is_empty(), denied, "{name}: {result:?}");
+        assert_eq!(result.allowed.is_empty(), denied, "{name}: {result:?}");
+    }
+    // A tool that says it runs commands is not denied for its name.
+    let tools = [source_cap("getStatus", vec![Permission::ProcessExec], true)];
+    let intents = [make_intent("getStatus", vec![Permission::ProcessExec])];
+    let result = cross_validate_source(&tools, &intents);
+    assert!(result.blocked.is_empty(), "{result:?}");
+}
+
+/// `sqlite3` reads and writes files, which is what a tool that advertises a
+/// database then does. Files that something else in the tool uses still differ
+/// from what it advertises.
+#[test]
+fn source_file_database_matches_database_intent() {
+    let intents = [make_intent("query_notes", vec![Permission::DatabaseAccess])];
+    let files = vec![Permission::FileRead, Permission::FileWrite];
+    let check = |database_files: Option<Vec<Permission>>| {
+        let mut cap = source_cap("query_notes", files.clone(), true);
+        cap.database_files = database_files;
+        let result = cross_validate_source(&[cap], &intents);
+        let mismatches: Vec<_> = result
+            .allowed
+            .iter()
+            .filter(|v| v.case == VerdictCase::CapabilityOnly { mismatch: true })
+            .map(|v| v.permission.clone())
+            .collect();
+        (mismatches, result.warnings.len())
+    };
+    assert_eq!(check(Some(files.clone())), (vec![], 0));
+    assert_eq!(
+        check(Some(vec![Permission::FileRead])),
+        (vec![Permission::FileWrite], 0)
+    );
+    assert_eq!(check(Some(vec![])), (files.clone(), 0));
+    // No database library at all: the advertised database is missing too.
+    assert_eq!(check(None), (files.clone(), 1));
 }

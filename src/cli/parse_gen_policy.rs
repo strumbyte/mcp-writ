@@ -11,7 +11,7 @@ pub(super) fn parse_gen_policy_args(
     // --binary <path> (optional; defaults to command[0])
     let binary_taken = noargs::opt("binary")
         .short('b')
-        .doc("Path to binary to inspect (default: first element of command)")
+        .doc("Native binary to inspect (default: first element of command); ignored for a script")
         .take(&mut raw);
     let binary_path = if binary_taken.is_value_present() {
         Some(PathBuf::from(binary_taken.value()))
