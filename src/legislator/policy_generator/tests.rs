@@ -3621,6 +3621,68 @@ fn a_draft_grants_no_directory_that_holds_tls_keys() {
     }
 }
 
+/// Keys often lie beside the certificates, outside a `private` directory.
+#[test]
+fn a_draft_grants_no_file_that_may_be_a_tls_key() {
+    let keys = [
+        "/etc/pki/consumer/key.pem",
+        "/etc/pki/nssdb/key4.db",
+        "/etc/ssl/certs/.key",
+        "/etc/ssl/certs/server.KEY",
+        "/etc/ssl/server.key",
+        "/etc/ssl/server.pem",
+    ];
+    let public = [
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+        "/etc/pki/tls/ct_log_list.cnf",
+        "/etc/ssl/cert.pem",
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/ssl/server.crt",
+        "/usr/lib/app/translation.key",
+    ];
+    let strings = keys.iter().chain(&public).copied().collect();
+    let cap = make_capability(RiskFlags::default(), &["read"], vec![], strings);
+    let kdl = generate_policy(&empty_result(), &cap, None, &[], &WorkloadHashes::default());
+    assert_eq!(load_policy_str(&kdl).fs.read_only, public, "{kdl}");
+    for key in keys {
+        let note = format!("// not granted, it may be a private key: {key}\n");
+        assert_eq!(kdl.matches(&note).count(), 1, "{key}\n{kdl}");
+    }
+}
+
+/// The server needs the certificate directory, so the draft keeps the grant
+/// and says that it reaches the key.
+#[test]
+fn a_key_below_a_granted_directory_is_not_called_withheld() {
+    let strings = vec!["/etc/ssl/certs", "/etc/ssl/certs/server.key"];
+    let cap = make_capability(RiskFlags::default(), &["read"], vec![], strings);
+    for interpreter in [None, Some(InterpreterKind::Python)] {
+        let workload = WorkloadHashes {
+            interpreter,
+            ..Default::default()
+        };
+        let kdl = generate_policy(&empty_result(), &cap, None, &[], &workload);
+        assert!(!kdl.contains("not granted, it may be"), "{kdl}");
+        let marker = "// REVIEW: readable-key: a grant above covers this file: \
+                      /etc/ssl/certs/server.key\n";
+        assert_eq!(kdl.matches(marker).count(), 1, "{kdl}");
+        load_policy_str(&kdl);
+    }
+}
+
+#[test]
+fn key_files_are_found_by_name() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["ca.pem", "server.key", ".KEY", "keys"] {
+        std::fs::write(dir.path().join(name), "x").unwrap();
+    }
+    let mut found = key_files_in(dir.path());
+    found.sort();
+    let expected = [".KEY", "server.key"].map(|name| dir.path().join(name));
+    assert_eq!(found, expected.map(|path| path.display().to_string()));
+    assert!(key_files_in(&dir.path().join("missing")).is_empty());
+}
+
 #[cfg(unix)]
 #[test]
 fn a_link_into_a_private_directory_is_no_public_path() {

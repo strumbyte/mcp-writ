@@ -154,6 +154,12 @@ pub enum WardenError {
     /// A sandbox stage that provably failed. `stage` identifies where the
     /// error originated; `detail` is the original error text.
     SandboxSetup { stage: SandboxStage, detail: String },
+    /// A path the discovery scan saw is gone or is another object now, so the
+    /// scan no longer describes the disk. Nothing was started.
+    ScannedPathChanged {
+        path: std::path::PathBuf,
+        detail: String,
+    },
     /// Spawn was attempted and failed; the failing stage is undetermined.
     /// Never rendered as a sandbox-apply failure.
     ProcessSpawn(std::io::Error),
@@ -176,6 +182,13 @@ impl fmt::Display for WardenError {
                 f,
                 "Sandbox setup failed during '{stage}' stage on {}: {detail}",
                 std::env::consts::OS
+            ),
+            Self::ScannedPathChanged { path, detail } => write!(
+                f,
+                "Sandbox setup failed during '{}' stage on {}: scanned path '{}' changed: {detail}",
+                SandboxStage::Prepare,
+                std::env::consts::OS,
+                path.display()
             ),
             Self::ProcessSpawn(e) => write!(f, "Process spawn failed: {e}"),
         }

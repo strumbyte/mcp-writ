@@ -52,7 +52,12 @@ pub(super) use spellings::resolved_path_covers;
 #[cfg(test)]
 pub(super) use spellings::{glob_pattern_seals_candidate, overlap_components};
 
-/// Build the filesystem policy for the discovery handshake.
+/// The deny-by-default policy a discovery server runs under: egress
+/// stays fully denied (tools/list is stdio-only), the fs surface
+/// covers the command's own tree plus the interpreter runtime, the
+/// private TMPDIR is the only writable surface, and the secrets
+/// overlay stays on — the server must not read credentials while
+/// answering the protocol handshake.
 ///
 /// Command-tree grants are carved around reserved secret names
 /// (`.env`, `.env.*`, `.ssh`, `.gnupg`, `.aws/credentials`): the
