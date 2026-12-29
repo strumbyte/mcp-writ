@@ -69,6 +69,46 @@ fn is_reexport(member: &str) -> bool {
     ) || (member.starts_with('_') && !member.starts_with("__"))
 }
 
+/// Whether `rest`, the members that follow a harmless package, leads into
+/// another library: `codecs.open` in `json.codecs.open`. The standard library's
+/// modules hold the modules they import, and the entry of the first one says
+/// nothing about those.
+fn leads_to_other_library(rest: &str) -> bool {
+    // Libraries that have no entry of their own, or only for some members.
+    const LIBRARIES: &[&str] = &[
+        "anyio",
+        "asyncio",
+        "codecs",
+        "concurrent",
+        "encodings",
+        "fcntl",
+        "genericpath",
+        "http",
+        "inspect",
+        "io",
+        "ntpath",
+        "pathlib",
+        "pickle",
+        "posixpath",
+        "shutil",
+        "tokenize",
+        "urllib",
+    ];
+    let mut members = rest.trim_start_matches('.').split('.').peekable();
+    while let Some(member) = members.next() {
+        let has_effect = |name: &str| PY_LIBRARY.get(name).is_some_and(|e| !e.is_empty());
+        if LIBRARIES.contains(&member)
+            || has_effect(member)
+            || members
+                .peek()
+                .is_some_and(|next| has_effect(&format!("{member}.{next}")))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 // ----- Python -----
 
 /// Packages and their members with what using them takes: `r` read, `w` write,
@@ -144,6 +184,7 @@ pub(super) fn python_import(target: &ImportTarget<'_>) -> Reach {
     loop {
         if let Some(effect) = PY_LIBRARY.get(name) {
             return match effect {
+                "" if leads_to_other_library(&path[name.len()..]) => Reach::Unknown,
                 "" => Reach::Inert,
                 "r" => READ,
                 "w" => WRITE,

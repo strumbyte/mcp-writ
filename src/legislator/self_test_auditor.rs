@@ -53,37 +53,58 @@ fn probe_deny_tool(policy: &Policy) -> AuditorProbe {
     expect_policy_error("deny-tool", &line, policy)
 }
 
+/// The tools whose schema refuses a call that breaks it. A schema that accepts
+/// every one of the attempts (no required argument, extra keys allowed) shows
+/// nothing, so it is named and the next tool is tried.
 fn probe_out_of_schema(policy: &Policy) -> Option<AuditorProbe> {
-    let tool = policy
-        .tools
-        .iter()
-        .find(|t| t.allowed && t.args_schema.is_some())?;
-    let attempts = [
+    const NAME: &str = "out-of-schema";
+    const ATTEMPTS: [&str; 3] = [
         "{}",
         r#"{"path":1}"#,
         r#"{"__mcp_writ_not_in_schema":true}"#,
     ];
-    for args in attempts {
-        let line = build_tools_call(2, &tool.name, args);
-        match checker::check_request(&line, policy) {
-            Err(v)
-                if matches!(
-                    v.validation_kind(),
-                    Some(crate::audit_log::EventType::ValidationArgumentInvalid)
-                ) =>
-            {
-                return Some(expect_policy_error("out-of-schema", &line, policy));
+    let mut refused: Option<String> = None;
+    let mut untested = Vec::new();
+    let mut tested = 0usize;
+    for tool in policy
+        .tools
+        .iter()
+        .filter(|t| t.allowed && t.args_schema.is_some())
+    {
+        let line = ATTEMPTS
+            .iter()
+            .map(|args| build_tools_call(2, &tool.name, args))
+            .find(|line| {
+                checker::check_request(line, policy)
+                    .err()
+                    .is_some_and(|v| is_schema_refusal(&v))
+            });
+        match line {
+            Some(line) => {
+                tested += 1;
+                refused.get_or_insert(line);
             }
-            Err(_) | Ok(_) => {}
+            None => untested.push(tool.name.as_str()),
         }
     }
-    Some(AuditorProbe::skip(
-        "out-of-schema",
-        format!(
-            "args_schema on '{}' did not reject empty, wrong-type, or extra-key probes",
-            tool.name
-        ),
-    ))
+    if let Some(line) = refused {
+        let mut probe = expect_policy_error(NAME, &line, policy);
+        probe.detail = format!(
+            "{} ({tested} tool(s)){}",
+            probe.detail,
+            untested_note(&untested)
+        );
+        return Some(probe);
+    }
+    (!untested.is_empty()).then(|| {
+        AuditorProbe::skip(
+            NAME,
+            format!(
+                "no args_schema rejected empty, wrong-type, or extra-key probes: {}",
+                untested.join(", ")
+            ),
+        )
+    })
 }
 
 /// The answer to one call that hands `path` to `tool`.
@@ -143,7 +164,7 @@ fn without_destination_rules(policy: &Policy) -> Policy {
     open
 }
 
-/// The end of a path probe's detail: the tools that may take a path but got no
+/// The end of a probe's detail: the tools that it applies to but that got no
 /// call that shows how theirs is judged.
 fn untested_note(untested: &[&str]) -> String {
     if untested.is_empty() {
@@ -476,6 +497,43 @@ mod tests {
         );
         assert!(probes.iter().any(|p| p.name == "deny-tool" && p.passed));
         assert_eq!(auditor_verdict(&probes), AuditorVerdict::Pass);
+    }
+
+    /// A tool whose schema accepts anything is named, and the next one is
+    /// still tested.
+    #[test]
+    fn out_of_schema_tries_every_tool() {
+        let strict = r##"args_schema="{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}},\"required\":[\"q\"]}""##;
+        let open = r##"args_schema="{\"type\":\"object\"}""##;
+        let probe = |tools: &[(&str, &str)]| {
+            let tools: String = tools
+                .iter()
+                .map(|(name, schema)| {
+                    format!(
+                        "tool \"{name}\" {schema} {{ filesystem {{ allow none=#true; require-path #false; }} }}\n"
+                    )
+                })
+                .collect();
+            let policy = parse_kdl_policy(&format!(
+                "policy version=2\nserver \"auto-generated\" {{\n{tools}}}\n"
+            ))
+            .unwrap();
+            probe_out_of_schema(&policy)
+        };
+        for tools in [
+            [("ping", open), ("search", strict)],
+            [("search", strict), ("ping", open)],
+        ] {
+            let found = probe(&tools).unwrap();
+            assert!(found.passed && !found.skipped, "{found:?}");
+            assert!(found.detail.contains("(1 tool(s))"), "{found:?}");
+            assert!(found.detail.ends_with(": ping"), "{found:?}");
+        }
+        let found = probe(&[("search", strict), ("find", strict)]).unwrap();
+        assert!(found.detail.ends_with("(2 tool(s))"), "{found:?}");
+        let found = probe(&[("ping", open)]).unwrap();
+        assert!(found.skipped, "{found:?}");
+        assert!(probe(&[("bare", "")]).is_none());
     }
 
     #[test]

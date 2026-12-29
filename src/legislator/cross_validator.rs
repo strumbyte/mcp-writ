@@ -63,11 +63,19 @@ fn capability_supports(cap: &CapabilityProfile, perm: &Permission) -> bool {
             cap.symbols.risk_flags.network || has_any_syscall(cap, linux_syscalls::NETWORK)
         }
         Permission::ProcessExec => {
-            cap.symbols.imports.iter().any(|i| starts_process(&i.name))
-                || has_any_syscall(cap, linux_syscalls::PROCESS)
+            process_imports(cap).next().is_some() || has_any_syscall(cap, linux_syscalls::PROCESS)
         }
         Permission::Unknown => false, // always Case C
     }
+}
+
+/// Imported functions that start a program or the process that will run it.
+pub(crate) fn process_imports(cap: &CapabilityProfile) -> impl Iterator<Item = &str> {
+    cap.symbols
+        .imports
+        .iter()
+        .map(|i| i.name.as_str())
+        .filter(|n| starts_process(n))
 }
 
 /// Check if any resolved syscall matches one of the given names.
@@ -94,20 +102,38 @@ fn detect_excess_capabilities(
         .collect();
 
     // Check for excess process execution
-    if has_any_syscall(cap, linux_syscalls::PROCESS)
+    if capability_supports(cap, &Permission::ProcessExec)
         && !all_required.contains(&&Permission::ProcessExec)
     {
-        let found: Vec<&str> = cap
+        let syscalls: Vec<&str> = cap
             .syscalls
             .iter()
             .filter_map(|sc| sc.syscall_name.as_deref())
             .filter(|n| linux_syscalls::PROCESS.contains(n))
             .collect();
+        // A dynamically linked program makes the system call inside libc, so
+        // its imports are the only trace.
+        let mut functions: Vec<&str> = process_imports(cap).collect();
+        functions.sort_unstable();
+        functions.dedup();
+        let mut found = Vec::new();
+        if !syscalls.is_empty() {
+            found.push(format!(
+                "process execution syscalls ({})",
+                syscalls.join(", ")
+            ));
+        }
+        if !functions.is_empty() {
+            found.push(format!(
+                "imports that can start other programs ({})",
+                functions.join(", ")
+            ));
+        }
         excess.push((
             Permission::ProcessExec,
             format!(
-                "Binary has process execution syscalls ({}) but no tool requires ProcessExec",
-                found.join(", ")
+                "Binary has {} but no tool requires ProcessExec",
+                found.join(" and ")
             ),
         ));
     }

@@ -119,6 +119,30 @@ fn python_unresolved_names_leave_the_tool_unproven() {
             "logging.os.system(p)",
             "`logging.os.system`",
         ),
+        // Other libraries that a harmless one holds.
+        (
+            "import json",
+            "json.codecs.open(p, 'w').write(m)",
+            "`json.codecs.open`",
+        ),
+        (
+            "from json import codecs as c",
+            "c.open(p, 'w').write(m)",
+            "`json.codecs.open`",
+        ),
+        ("import csv", "csv.io.open(p, 'w')", "`csv.io.open`"),
+        ("import csv", "csv.io.FileIO(p, 'w')", "`csv.io.FileIO`"),
+        ("import json", "f(json.codecs)", "`json.codecs`"),
+        (
+            "import traceback",
+            "traceback.linecache.getline(p, 1)",
+            "`traceback.linecache.getline`",
+        ),
+        (
+            "import enum",
+            "enum.types.FunctionType(p, {})()",
+            "`enum.types.FunctionType`",
+        ),
         ("", "eval(p)", "`eval`"),
         ("", "e = eval; e(p)", "`eval`"),
         ("", "o = open; o(p, 'w')", "`open`"),

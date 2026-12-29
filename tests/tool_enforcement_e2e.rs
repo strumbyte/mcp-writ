@@ -1103,8 +1103,8 @@ fn generate_policy_self_test_cli_runs() {
         "draft should be printed, stdout={stdout} stderr={stderr}"
     );
     assert!(
-        stderr.contains("auditor:"),
-        "self-test path must print auditor: line, stderr={stderr}"
+        stderr.lines().any(|l| l.starts_with("auditor: pass")),
+        "a generated draft must pass the auditor probes, stderr={stderr}"
     );
     let code = output.status.code().unwrap_or(1);
     assert!(

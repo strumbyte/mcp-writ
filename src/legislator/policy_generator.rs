@@ -3,7 +3,9 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::inspector::profile::CapabilityProfile;
 use crate::inspector::slicer::ResolvedSyscall;
-use crate::legislator::cross_validator::{CrossValidationResult, PermissionVerdict, VerdictCase};
+use crate::legislator::cross_validator::{
+    CrossValidationResult, PermissionVerdict, VerdictCase, process_imports,
+};
 use crate::legislator::heuristics::Permission;
 use crate::legislator::sample_args::schema_names_path;
 use crate::legislator::source_bind::{InterpreterKind, UNBOUND_NAME, WorkloadHashes};
@@ -942,17 +944,101 @@ fn is_system_library_path(path: &str) -> bool {
     }) && !path.split('/').any(|component| component == "private")
 }
 
-/// A directory no seed may grant: the filesystem root, a home directory, or
-/// a directory that contains homes. A runtime installed or a script saved
-/// directly there says nothing about the rest of the tree, which holds
-/// unrelated private files. `homes` are the spellings of the generating
-/// user's home.
+/// A directory no seed may grant: the filesystem root, a home directory, a
+/// directory that contains homes, or one that unrelated programs share. A
+/// runtime installed or a script saved directly there says nothing about the
+/// rest of the tree, which holds unrelated private files. `homes` are the
+/// spellings of the generating user's home.
 fn is_too_broad(dir: &Path, homes: &[PathBuf]) -> bool {
     dir.parent().is_none()
+        || is_shared_dir(dir, homes)
         || dir == Path::new("/root")
         || homes.iter().any(|home| home.starts_with(dir))
         || is_users_dir(dir)
         || dir.parent().is_some_and(is_users_dir)
+}
+
+/// A directory of the system or of a home where programs, users, and services
+/// each keep their own files: `/tmp`, `/etc`, `~/.local`. What is below one of
+/// them (`/opt/app`) belongs to somebody and is not matched.
+fn is_shared_dir(dir: &Path, homes: &[PathBuf]) -> bool {
+    // Below the filesystem root or a drive.
+    const SYSTEM: &[&str] = &[
+        "tmp",
+        "etc",
+        "opt",
+        "srv",
+        "var",
+        "var/lib",
+        "var/opt",
+        "var/tmp",
+        "run",
+        "dev/shm",
+        "mnt",
+        "media",
+        // macOS, where `/tmp`, `/etc`, and `/var` resolve into `/private`.
+        "private",
+        "private/tmp",
+        "private/etc",
+        "private/var",
+        "private/var/tmp",
+        "Applications",
+        "Library",
+        "Volumes",
+        // Windows
+        "Program Files",
+        "Program Files (x86)",
+        "ProgramData",
+        "Temp",
+        "Windows",
+        "Windows/Temp",
+    ];
+    const HOME: &[&str] = &[
+        ".cache",
+        ".config",
+        ".local",
+        ".local/share",
+        "AppData",
+        "AppData/Local",
+        "AppData/Local/Temp",
+        "AppData/Roaming",
+        "Desktop",
+        "Documents",
+        "Downloads",
+        "Library",
+    ];
+    let listed = |below: &Path, list: &[&str]| {
+        list.iter().any(|entry| {
+            let mut names = entry.split('/');
+            below.components().all(|c| {
+                names
+                    .next()
+                    .is_some_and(|n| c.as_os_str().eq_ignore_ascii_case(n))
+            }) && names.next().is_none()
+        })
+    };
+    let below_root: PathBuf = dir
+        .components()
+        .filter(|c| matches!(c, Component::Normal(_)))
+        .collect();
+    listed(&below_root, SYSTEM)
+        || homes
+            .iter()
+            .filter_map(|home| dir.strip_prefix(home).ok())
+            .any(|below| listed(below, HOME))
+        // A Windows drive under WSL (`/mnt/c`).
+        || (dir.parent() == Some(Path::new("/mnt"))
+            && dir.file_name().is_some_and(|n| n.len() == 1))
+        || is_temp_dir(dir)
+}
+
+/// The temporary directory of the generating user, such as
+/// `/var/folders/…/T` on macOS.
+fn is_temp_dir(dir: &Path) -> bool {
+    let temp = std::env::temp_dir(); // nosemgrep: rust.lang.security.temp-dir.temp-dir
+    // Without the trailing separator that some systems spell it with.
+    let temp: PathBuf = temp.components().collect();
+    dir == temp || std::fs::canonicalize(&temp).is_ok_and(|resolved| dir == resolved)
 }
 
 /// `/home`, `/Users`, `C:\Users`, `/var/home`, or a Windows drive's `Users`
@@ -1022,6 +1108,8 @@ enum SeedOrigin {
     /// The resolved payload file alone, when its directory is too broad
     /// to grant.
     PayloadFile(PathBuf),
+    /// The interpreter alone, for the same reason.
+    ExeFile(PathBuf),
     /// The `home=` line of a venv's `pyvenv.cfg` — the base
     /// interpreter prefix a copied `python.exe` does not reveal.
     VenvHome(PathBuf),
@@ -1040,6 +1128,7 @@ impl SeedOrigin {
             Self::Payload(p) | Self::PayloadFile(p) => {
                 ("resolved payload", p.display().to_string())
             }
+            Self::ExeFile(p) => ("launch interpreter", p.display().to_string()),
             Self::VenvHome(p) => ("pyvenv.cfg home", p.display().to_string()),
             #[cfg(target_os = "linux")]
             Self::RuntimeFile(f) => ("runtime baseline", (*f).to_string()),
@@ -1062,9 +1151,16 @@ impl SeedOrigin {
                  what the server loads"
             }
             Self::PayloadFile(_) => {
-                "only the payload file — it sits directly in the filesystem \
-                 root or a home directory, which is too broad to grant; move \
-                 the server to its own directory or add what it reads"
+                "only the payload file — it sits directly in a directory \
+                 that also holds unrelated files (the filesystem root, a \
+                 home directory, /tmp, /etc, ...), which is too broad to \
+                 grant; move the server to its own directory or add what it \
+                 reads, such as modules beside it"
+            }
+            Self::ExeFile(_) => {
+                "only the interpreter file — its directory also holds \
+                 unrelated files and is too broad to grant; add what the \
+                 runtime loads from there"
             }
             Self::VenvHome(_) => {
                 "base interpreter prefix a venv's pyvenv.cfg names — the \
@@ -1170,10 +1266,15 @@ fn build_runtime_seed_grants(
     ] {
         let Some(exe) = exe else { continue };
         if let Some(dir) = exe.parent() {
+            let too_broad = is_too_broad(dir, &homes);
             grants.push(SeedGrant {
-                dir: dir.to_path_buf(),
+                dir: if too_broad { exe } else { dir }.to_path_buf(),
                 mode: "read",
-                origin: ctor(exe.to_path_buf()),
+                origin: if too_broad {
+                    SeedOrigin::ExeFile(exe.to_path_buf())
+                } else {
+                    ctor(exe.to_path_buf())
+                },
             });
             let parts = dir.parent().map_or(Vec::new(), |p| prefix_parts(p, &homes));
             grants.extend(parts.into_iter().map(|dir| SeedGrant {
@@ -1539,9 +1640,19 @@ fn build_syscalls_section(
     // keys its advisory off `result.allowed` the same way).
     let allowed_perms: HashSet<&Permission> =
         result.allowed.iter().map(|v| &v.permission).collect();
+    let process_only_imported = process_imports(capability).next().is_some()
+        && detected_syscalls(capability, linux_syscalls::PROCESS).is_empty();
     let blocked_perms: Vec<&Permission> = result
         .blocked
         .iter()
+        // An import shows what the program can do, not which syscalls to take
+        // out: an interpreter imports `fork`, and without `clone` in its
+        // baseline it cannot start a thread.
+        .filter(|v| {
+            !(process_only_imported
+                && v.tool_name.is_none()
+                && v.permission == Permission::ProcessExec)
+        })
         .map(|v| &v.permission)
         .filter(|p| !allowed_perms.contains(p))
         .collect();
@@ -1815,8 +1926,8 @@ fn detected_syscalls(capability: &CapabilityProfile, class: &[&'static str]) -> 
 }
 
 /// Capabilities of the program that no tool accounts for and that no syscall
-/// line shows. Nothing in the draft depends on them. Only meaningful when the
-/// tool definitions are known.
+/// line shows, or not in full. Nothing in the draft depends on them. Only
+/// meaningful when the tool definitions are known.
 fn push_unused_capabilities(
     out: &mut String,
     result: &CrossValidationResult,
@@ -1828,7 +1939,9 @@ fn push_unused_capabilities(
             Permission::NetworkOutbound => linux_syscalls::NETWORK,
             _ => &[],
         };
-        if detected_syscalls(capability, class).is_empty() {
+        let imported = verdict.permission == Permission::ProcessExec
+            && process_imports(capability).next().is_some();
+        if imported || detected_syscalls(capability, class).is_empty() {
             out.push_str(&format!(
                 "    // NOTE: {}\n",
                 escape_kdl_comment(&verdict.reason)

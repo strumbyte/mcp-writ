@@ -133,8 +133,95 @@ fn test_review_comments_for_blocked() {
     };
 
     let kdl_str = generate_policy(&result, &cap, None, &[], &WorkloadHashes::default());
-    assert!(kdl_str.contains("REVIEW"));
-    assert!(kdl_str.contains("execve"));
+    let lines: Vec<&str> = kdl_str
+        .lines()
+        .filter(|l| l.contains("REVIEW: syscall-blocked:"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{kdl_str}");
+    assert!(lines[0].contains("execve detected in binary"), "{kdl_str}");
+    let policy = load_policy_str(&kdl_str);
+    assert!(!policy.syscalls.allowed.iter().any(|s| s == "execve"));
+}
+
+/// The strongest effect a tool has names it: one that starts programs is not
+/// `read_only`, whatever else it does.
+#[test]
+fn side_effect_names_the_strongest_permission() {
+    use Permission::*;
+    for (perms, label) in [
+        (&[FileRead][..], "read_only"),
+        (&[FileRead, NetworkOutbound], "network"),
+        (&[DatabaseAccess], "network"),
+        (&[FileRead, NetworkOutbound, FileWrite], "write"),
+        (&[FileRead, FileWrite, ProcessExec], "execute"),
+        (&[ProcessExec], "execute"),
+    ] {
+        let result = CrossValidationResult {
+            allowed: perms
+                .iter()
+                .map(|p| make_verdict(p.clone(), Some("t"), VerdictCase::A))
+                .collect(),
+            ..empty_result()
+        };
+        assert_eq!(determine_side_effect(&result, "t"), label, "{perms:?}");
+    }
+}
+
+/// A capability profile whose imports are `names`.
+fn importing(names: &[&str], syscalls: &[&str]) -> CapabilityProfile {
+    let mut cap = make_capability(RiskFlags::default(), syscalls, vec![], vec![]);
+    cap.symbols.imports = names
+        .iter()
+        .map(|name| crate::inspector::elf_parser::ImportSymbol {
+            name: name.to_string(),
+            library: None,
+            category: crate::inspector::elf_parser::classify_symbol(name),
+        })
+        .collect();
+    cap
+}
+
+/// A program that starts others through libc is reported, though its own code
+/// holds no such system call.
+#[test]
+fn imported_process_functions_are_reported() {
+    use crate::legislator::cross_validator::cross_validate;
+    let tool = live_tool("read_file", "Read a file");
+    let intents = [crate::legislator::heuristics::IntentProfile {
+        tool_name: "read_file".into(),
+        required_permissions: vec![Permission::FileRead],
+    }];
+    let draft = |cap: &CapabilityProfile, workload: &WorkloadHashes| {
+        generate_policy(
+            &cross_validate(cap, &intents),
+            cap,
+            None,
+            std::slice::from_ref(&tool),
+            workload,
+        )
+    };
+    let none = WorkloadHashes::default();
+    let kdl = draft(&importing(&["system", "execlp", "kill"], &["read"]), &none);
+    assert!(
+        kdl.contains("// NOTE: Binary has imports that can start other programs (execlp, system)"),
+        "{kdl}"
+    );
+    // A thread's `clone` must not hide the import.
+    let kdl = draft(&importing(&["system"], &["read", "clone"]), &none);
+    assert!(kdl.contains("start other programs (system)"), "{kdl}");
+    // `kill` starts nothing.
+    let kdl = draft(&importing(&["kill"], &["read"]), &none);
+    assert!(!kdl.contains("ProcessExec"), "{kdl}");
+
+    // An interpreter imports `fork` too, and cannot run without its threads.
+    let python = WorkloadHashes {
+        interpreter: Some(InterpreterKind::Python),
+        ..Default::default()
+    };
+    let with = load_policy_str(&draft(&importing(&["fork"], &["read"]), &python));
+    let without = load_policy_str(&draft(&importing(&[], &["read"]), &python));
+    assert_eq!(with.syscalls.allowed, without.syscalls.allowed);
+    assert!(with.syscalls.allowed.iter().any(|s| s == "clone"));
 }
 
 #[test]
@@ -3072,7 +3159,7 @@ fn string_path_grants_are_matched_by_component_without_parent_refs() {
 }
 
 #[test]
-fn too_broad_covers_root_and_homes_only() {
+fn too_broad_covers_root_homes_and_shared_directories() {
     let homes = [PathBuf::from("/srv/alice"), PathBuf::from("/data/alice")];
     for dir in [
         "/",
@@ -3088,6 +3175,23 @@ fn too_broad_covers_root_and_homes_only() {
         "/var/home/bob",
         "/mnt/c/Users",
         "/mnt/c/Users/bob",
+        "/tmp",
+        "/var/tmp",
+        "/etc",
+        "/opt",
+        "/var",
+        "/var/lib",
+        "/run",
+        "/dev/shm",
+        "/mnt",
+        "/mnt/c",
+        "/private",
+        "/private/tmp",
+        "/Library",
+        "/data/alice/.local",
+        "/data/alice/.local/share",
+        "/data/alice/.config",
+        "/data/alice/Downloads",
     ] {
         assert!(is_too_broad(Path::new(dir), &homes), "{dir}");
     }
@@ -3098,16 +3202,98 @@ fn too_broad_covers_root_and_homes_only() {
         "/mnt/c/tools",
         "/home/bob/server",
         "/srv/home/x",
+        "/usr/local",
+        "/usr/local/bin",
+        "/tmp/app",
+        "/etc/ssl",
+        "/var/lib/app",
+        "/mnt/data",
+        "/app",
+        "/workspace",
+        "/proc",
+        "/data/alice/.local/bin",
+        "/data/alice/.local/lib",
+        "/data/alice/.local/share/uv",
+        "/data/alice/src",
+        "/data/bob/.local",
     ] {
         assert!(!is_too_broad(Path::new(dir), &homes), "{dir}");
     }
 }
 
-/// A script saved directly in `/` or a home directory is granted by itself.
+#[cfg(windows)]
+#[test]
+fn too_broad_covers_shared_windows_directories() {
+    let homes = [PathBuf::from(r"C:\Users\alice")];
+    for (dir, broad) in [
+        (r"C:\", true),
+        (r"C:\Windows", true),
+        (r"C:\windows\temp", true),
+        (r"C:\Program Files", true),
+        (r"\\?\C:\ProgramData", true),
+        (r"C:\Users\alice\AppData\Local", true),
+        (r"C:\Program Files\nodejs", false),
+        (r"C:\Users\alice\AppData\Local\Programs\Python", false),
+        (r"C:\app", false),
+    ] {
+        assert_eq!(is_too_broad(Path::new(dir), &homes), broad, "{dir}");
+    }
+}
+
+#[test]
+fn temporary_directory_is_too_broad_but_not_what_is_in_it() {
+    assert!(is_too_broad(&std::env::temp_dir(), &[]));
+    let dir = tempfile::tempdir().unwrap();
+    assert!(!is_too_broad(dir.path(), &[]));
+}
+
+/// The parts of a launch are never granted through a `..`, which would open
+/// another tree than the one the line spells.
+#[cfg(unix)]
+#[test]
+fn seeds_never_contain_parent_components() {
+    let workload = WorkloadHashes {
+        interpreter: Some(InterpreterKind::Python),
+        interpreter_path: Some(PathBuf::from("/opt/py/bin/python3")),
+        spelled_path: Some(PathBuf::from("/opt/venv/x/../../bin/python3")),
+        payload_path: Some(PathBuf::from("/srv/app/../../etc/x/server.py")),
+        ..Default::default()
+    };
+    let kdl = generate_policy(
+        &empty_result(),
+        &CapabilityProfile::empty(),
+        None,
+        &[],
+        &workload,
+    );
+    assert_eq!(
+        allow_lines(&kdl, "/opt/py").len() + allow_lines(&kdl, "/opt/py/bin").len(),
+        2
+    );
+    assert!(
+        !kdl.lines()
+            .any(|l| l.trim().starts_with("allow") && l.contains("..")),
+        "{kdl}"
+    );
+    assert!(
+        kdl.contains("not granted, too broad to derive from the launch: /srv/app/../../etc/x"),
+        "{kdl}"
+    );
+}
+
+/// A script saved directly in a directory that holds unrelated files is
+/// granted by itself.
 #[cfg(unix)]
 #[test]
 fn payload_in_a_broad_directory_grants_only_the_file() {
-    for payload in ["/server.py", "/root/server.py", "/home/alice/server.py"] {
+    for payload in [
+        "/server.py",
+        "/root/server.py",
+        "/home/alice/server.py",
+        "/etc/server.py",
+        "/opt/server.py",
+        "/tmp/server.py",
+    ] {
         let workload = WorkloadHashes {
             interpreter: Some(InterpreterKind::Python),
             interpreter_path: Some(PathBuf::from("/home/alice/bin/python3")),
@@ -3123,10 +3309,26 @@ fn payload_in_a_broad_directory_grants_only_the_file() {
         );
         assert_eq!(allow_lines(&kdl, payload).len(), 1, "{kdl}");
         assert_eq!(allow_lines(&kdl, "/home/alice/bin").len(), 1, "{kdl}");
-        for broad in ["/", "/root", "/home", "/home/alice"] {
+        for broad in ["/", "/root", "/home", "/home/alice", "/etc", "/opt", "/tmp"] {
             assert!(allow_lines(&kdl, broad).is_empty(), "{broad}:\n{kdl}");
         }
     }
+}
+
+/// An interpreter saved directly in such a directory can still be started.
+#[cfg(unix)]
+#[test]
+fn interpreter_in_a_broad_directory_grants_only_the_file() {
+    let kdl = generate_policy(
+        &empty_result(),
+        &CapabilityProfile::empty(),
+        None,
+        &[],
+        &node_launch_workload(Path::new("/opt/node"), Path::new("/srv/app/index.js")),
+    );
+    assert_eq!(allow_lines(&kdl, "/opt/node").len(), 1, "{kdl}");
+    assert_eq!(allow_lines(&kdl, "/srv/app").len(), 1, "{kdl}");
+    assert!(allow_lines(&kdl, "/opt").is_empty(), "{kdl}");
 }
 
 /// `npm install` run in a home directory puts `node_modules` there.
