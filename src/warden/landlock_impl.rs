@@ -1716,12 +1716,16 @@ fn open_discovery_object(
         path: path.to_path_buf(),
         detail,
     };
-    let error = |e: std::io::Error| match e.kind() {
-        ErrorKind::NotFound | ErrorKind::NotADirectory => changed(e.to_string()),
-        _ => WardenError::sandbox_setup(
+    let error = |e: std::io::Error| {
+        if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+            || e.raw_os_error() == Some(libc::ELOOP)
+        {
+            return changed(e.to_string());
+        }
+        WardenError::sandbox_setup(
             SandboxStage::Prepare,
             format!("Landlock: open scanned path '{}': {e}", path.display()),
-        ),
+        )
     };
     let fd = std::fs::OpenOptions::new()
         .read(true)

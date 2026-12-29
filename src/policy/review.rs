@@ -352,6 +352,8 @@ pub enum MarkerKind {
     /// Runtime defaults seeded into the draft — argv-resolved read
     /// grants and commented-out `environment` candidates.
     RuntimeSeed,
+    /// A granted certificate directory holds what may be a private key.
+    ReadableKey,
     /// A string argument with no `format` may be free-form — the draft
     /// carries a commented-out `arguments { opaque }` candidate.
     OpaqueCandidate,
@@ -387,6 +389,7 @@ impl MarkerKind {
         Self::NetworkOutbound,
         Self::Datagram,
         Self::RuntimeSeed,
+        Self::ReadableKey,
         Self::OpaqueCandidate,
         Self::IntentMismatch,
         Self::ToolPaths,
@@ -415,6 +418,7 @@ impl MarkerKind {
             Self::NetworkOutbound => "network-outbound",
             Self::Datagram => "datagram",
             Self::RuntimeSeed => "runtime-seed",
+            Self::ReadableKey => "readable-key",
             Self::OpaqueCandidate => "opaque-candidate",
             Self::IntentMismatch => "intent-mismatch",
             Self::ToolPaths => "tool-paths",
@@ -507,6 +511,10 @@ impl MarkerKind {
                 "datagram-family syscalls are UDP-compatible but not proof \
                  UDP is required — UDP/QUIC is never inferred and a TCP \
                  allow never covers it"
+            }
+            Self::ReadableKey => {
+                "the grant of a certificate directory covers every file in it, and this one may \
+                 be a private key"
             }
             Self::RuntimeSeed => {
                 "the entry was seeded from launch-time facts — the resolved \
@@ -626,6 +634,10 @@ impl MarkerKind {
                 "if the workload needs UDP, declare proto=\"udp\" \
                  explicitly; on Linux `run`, UDP grants are enforced only \
                  on the namespaced route"
+            }
+            Self::ReadableKey => {
+                "move the private key out of the certificate directory, or narrow that grant to \
+                 the certificate files the server reads"
             }
             Self::RuntimeSeed => {
                 "keep only the grants the server reads under and delete the \
@@ -947,6 +959,7 @@ mod tests {
                 "network-outbound",
                 "datagram",
                 "runtime-seed",
+                "readable-key",
                 "opaque-candidate",
                 "intent-mismatch",
                 "tool-paths",

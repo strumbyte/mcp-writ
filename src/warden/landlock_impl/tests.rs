@@ -1293,9 +1293,11 @@ fn a_scanned_path_that_changed_is_told_apart() {
     let file = base.join("file");
     std::fs::write(&file, "x").unwrap();
     open_discovery_object(&file, false, None).unwrap();
+    std::os::unix::fs::symlink("loop", base.join("loop")).unwrap();
     for (path, directory) in [
         (base.join("gone"), false),
         (file.join("below"), false),
+        (base.join("loop/below"), false),
         (file.clone(), true),
     ] {
         let error = open_discovery_object(&path, directory, None).unwrap_err();
