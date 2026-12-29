@@ -579,6 +579,23 @@ fn build_tools_section(
     let mut ungrounded = 0usize;
     let mut gaps: Vec<String> = Vec::new();
 
+    // A policy cannot name such a tool: one entry would keep the whole draft
+    // from loading. Counted as seen, it gets none.
+    let unnamed = [&result.blocked, &result.allowed, &result.warnings]
+        .into_iter()
+        .flatten()
+        .filter_map(|verdict| verdict.tool_name.as_deref())
+        .chain(discovered.iter().map(|tool| tool.name.as_str()))
+        .filter(|name| name.trim().is_empty());
+    seen_tools.extend(unnamed.map(str::to_string));
+    if !seen_tools.is_empty() {
+        gaps.push(
+            "    // left out, a policy cannot name it: a tool with an empty name; calls to it \
+             are denied\n"
+                .to_string(),
+        );
+    }
+
     // Deny candidates first so a mismatch is not emitted as an allowed tool.
     for verdict in &result.blocked {
         if let Some(ref tool_name) = verdict.tool_name {
@@ -908,14 +925,15 @@ fn build_fs_section(
                 },
             );
             let on_host = Path::new(&path);
+            let tls_path = tls_spelling(&path);
             let is_tree = !on_host.is_file() && (!path.contains('.') || on_host.is_dir());
-            let parts = if is_tree && may_hold_tls_keys(&path) {
+            let parts = if is_tree && may_hold_tls_keys(&tls_path) {
                 narrowed.insert(path.clone());
-                public_tls_paths(&path)
+                public_tls_paths(&tls_path)
                     .into_iter()
                     .map(str::to_string)
                     .collect()
-            } else if !is_tree && may_be_tls_key(&path) {
+            } else if !is_tree && (may_be_tls_key(&tls_path) || leads_to_tls_key(&tls_path)) {
                 possible_keys.insert(path);
                 continue;
             } else {
@@ -952,8 +970,10 @@ fn build_fs_section(
 
     build_runtime_seed_grants(out, workload, &mut granted);
 
-    for (dir, _) in granted.iter().filter(|(dir, _)| is_in_tls_dir(dir)) {
-        possible_keys.extend(key_files_in(dir));
+    for (dir, _) in &granted {
+        if is_in_tls_dir(Path::new(&tls_spelling(&dir.to_string_lossy()))) {
+            possible_keys.extend(key_files_in(dir));
+        }
     }
     for key in possible_keys {
         let path = Path::new(&key);
@@ -1030,6 +1050,27 @@ fn is_in_tls_dir(path: &Path) -> bool {
     path.starts_with("/etc/ssl") || path.starts_with("/etc/pki")
 }
 
+/// `path` as the rules for `/etc/ssl` and `/etc/pki` have to see it: a link
+/// into them, such as Debian's `/usr/lib/ssl/certs`, by what it leads to.
+fn tls_spelling(path: &str) -> String {
+    if !is_in_tls_dir(Path::new(path))
+        && let Some(real) = crate::fsoverlap::resolve_grant_spelling(path)
+        && is_in_tls_dir(&real)
+    {
+        return real.to_string_lossy().into_owned();
+    }
+    path.to_string()
+}
+
+/// Whether `path` in `/etc/ssl` or `/etc/pki` is a link to a file named like
+/// a private key.
+fn leads_to_tls_key(path: &str) -> bool {
+    is_in_tls_dir(Path::new(path))
+        && Path::new(path)
+            .canonicalize()
+            .is_ok_and(|real| has_key_name(&real.to_string_lossy()))
+}
+
 /// Whether the file `path` in `/etc/ssl` or `/etc/pki` may be a private key:
 /// its name says so, or it is outside [`PUBLIC_TLS_PATHS`] and has no extension
 /// that is only used for certificates and settings.
@@ -1090,6 +1131,7 @@ fn public_tls_paths(dir: &str) -> Vec<&'static str> {
     for path in PUBLIC_TLS_PATHS {
         if Path::new(path).starts_with(dir)
             && !leads_to_private_dir(Path::new(path))
+            && !leads_to_tls_key(path)
             && let Ok(real) = Path::new(path).canonicalize()
             && !found.iter().any(|(_, covering)| real.starts_with(covering))
         {

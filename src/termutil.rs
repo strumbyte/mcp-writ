@@ -180,7 +180,8 @@ pub fn escape_kdl_comment(input: &str) -> String {
     out
 }
 
-/// Escape a string for a KDL quoted value, including control characters.
+/// Escape a string for a KDL quoted value, including control characters and
+/// the others KDL does not take literally there: its line breaks and U+FEFF.
 pub fn escape_kdl_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -190,7 +191,10 @@ pub fn escape_kdl_string(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if c.is_control() || is_bidi_or_format(c) => {
+            c if c.is_control()
+                || is_bidi_or_format(c)
+                || matches!(c, '\u{2028}' | '\u{2029}' | '\u{FEFF}') =>
+            {
                 out.push_str(&format!("\\u{{{:04x}}}", c as u32));
             }
             c => out.push(c),
@@ -258,6 +262,19 @@ mod tests {
             vec![b"first".to_vec(), b"second".to_vec(), b"rest".to_vec()]
         );
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn a_kdl_string_holds_any_character() {
+        for block in (0..=0xFFFF_u32).collect::<Vec<_>>().chunks(0x400) {
+            let text: String = block.iter().copied().filter_map(char::from_u32).collect();
+            let doc = format!("a \"{}\"\n", escape_kdl_string(&text));
+            let parsed: kdl::KdlDocument = doc
+                .parse()
+                .unwrap_or_else(|e| panic!("from U+{:04X}: {e:?}", block[0]));
+            let value = parsed.nodes()[0].entries()[0].value().as_string();
+            assert_eq!(value, Some(text.as_str()), "from U+{:04X}", block[0]);
+        }
     }
 
     /// `escape_kdl_comment` must neutralize every code point the KDL
