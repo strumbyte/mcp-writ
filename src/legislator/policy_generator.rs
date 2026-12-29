@@ -1011,13 +1011,20 @@ fn may_hold_tls_keys(dir: &str) -> bool {
 /// Whether `path` resolves into a directory named `private`. A grant follows
 /// the link, whatever the name it was written under.
 pub(super) fn leads_to_private_dir(path: &Path) -> bool {
-    path.canonicalize().is_ok_and(|real| {
-        // macOS keeps `/etc`, `/tmp` and `/var` in `/private`.
-        real.strip_prefix("/private")
-            .unwrap_or(&real)
-            .components()
-            .any(|component| component.as_os_str() == "private")
-    })
+    path.canonicalize().is_ok_and(|real| in_private_dir(&real))
+}
+
+fn in_private_dir(real: &Path) -> bool {
+    // macOS keeps `/etc`, `/tmp` and `/var` in `/private`.
+    let system = if cfg!(target_os = "macos") {
+        "/private"
+    } else {
+        "/"
+    };
+    real.strip_prefix(system)
+        .unwrap_or(real)
+        .components()
+        .any(|component| component.as_os_str() == "private")
 }
 
 /// The [`PUBLIC_TLS_PATHS`] under `dir` that this host has, without a link

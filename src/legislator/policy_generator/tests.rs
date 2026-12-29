@@ -3641,6 +3641,22 @@ fn a_link_into_a_private_directory_is_no_public_path() {
     assert!(!leads_to_private_dir(&base.join("missing")));
 }
 
+/// `/private` itself holds keys anywhere but on macOS.
+#[test]
+fn only_macos_has_system_files_in_private() {
+    let macos = cfg!(target_os = "macos");
+    assert_eq!(in_private_dir(Path::new("/private/server.key")), !macos);
+    assert_eq!(
+        in_private_dir(Path::new("/private/etc/ssl/cert.pem")),
+        !macos
+    );
+    assert!(in_private_dir(Path::new(
+        "/private/etc/ssl/private/server.key"
+    )));
+    assert!(in_private_dir(Path::new("/etc/ssl/private/server.key")));
+    assert!(!in_private_dir(Path::new("/etc/ssl/certs/ca.pem")));
+}
+
 #[test]
 fn public_tls_paths_are_the_ones_the_host_has() {
     assert!(public_tls_paths("/etc/ssl/private").is_empty());
