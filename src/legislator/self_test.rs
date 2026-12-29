@@ -452,7 +452,8 @@ mod tests {
     /// runs one.
     fn self_test_dirs() -> Vec<PathBuf> {
         let prefix = format!("mcp-writ-self-test-{}-", std::process::id());
-        std::fs::read_dir(std::env::temp_dir())
+        let sample = SelfTestDir::create().unwrap().0.clone();
+        std::fs::read_dir(sample.parent().unwrap())
             .unwrap()
             .filter_map(|entry| Some(entry.ok()?.path()))
             .filter(|path| {
