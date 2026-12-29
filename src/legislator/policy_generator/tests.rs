@@ -3567,6 +3567,146 @@ fn private_keys_are_not_system_libraries() {
     assert!(!is_system_library_path("/etc/pki/tls/private"));
 }
 
+/// `/etc/ssl` as a whole would open `/etc/ssl/private` to a server that runs
+/// as root.
+#[test]
+fn a_draft_grants_no_directory_that_holds_tls_keys() {
+    let strings = [
+        "/etc/ssl",
+        "/etc/ssl/",
+        "/etc/pki",
+        "/etc/pki/tls",
+        "/etc/pki/CA",
+        "/etc/ssl/certs",
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/ca-trust/extracted",
+    ];
+    for interpreter in [
+        None,
+        Some(InterpreterKind::Python),
+        Some(InterpreterKind::Node),
+    ] {
+        let cap = make_capability(RiskFlags::default(), &["read"], vec![], strings.to_vec());
+        let workload = WorkloadHashes {
+            interpreter,
+            ..Default::default()
+        };
+        let kdl = generate_policy(&empty_result(), &cap, None, &[], &workload);
+        let grants = load_policy_str(&kdl).fs.read_only;
+        for grant in &grants {
+            let base = Path::new(grant.trim_end_matches("/**"));
+            for keys in [
+                "/etc/ssl/private",
+                "/etc/pki/tls/private",
+                "/etc/pki/CA/private",
+            ] {
+                assert!(!Path::new(keys).starts_with(base), "{grant}\n{kdl}");
+            }
+        }
+        for kept in [
+            "/etc/ssl/certs/**",
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/pki/ca-trust/extracted/**",
+        ] {
+            assert_eq!(
+                grants.iter().filter(|g| *g == kept).count(),
+                1,
+                "{kept}\n{kdl}"
+            );
+        }
+        for dir in ["/etc/ssl", "/etc/pki", "/etc/pki/tls", "/etc/pki/CA"] {
+            let note = format!("it may hold private keys: {dir}\n");
+            assert_eq!(kdl.matches(&note).count(), 1, "{dir}\n{kdl}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_into_a_private_directory_is_no_public_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    for name in ["private", "certs"] {
+        std::fs::create_dir(base.join(name)).unwrap();
+        std::fs::write(base.join(name).join("file.pem"), "x").unwrap();
+    }
+    let link = |target: &str, name: &str| {
+        let link = base.join(name);
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        link
+    };
+    assert!(leads_to_private_dir(&link("private/file.pem", "cert.pem")));
+    assert!(leads_to_private_dir(&link("private", "keys")));
+    assert!(!leads_to_private_dir(&link("certs/file.pem", "ca.pem")));
+    assert!(!leads_to_private_dir(&base.join("missing")));
+}
+
+/// `/private` itself holds keys anywhere but on macOS.
+#[test]
+fn only_macos_has_system_files_in_private() {
+    let macos = cfg!(target_os = "macos");
+    assert_eq!(in_private_dir(Path::new("/private/server.key")), !macos);
+    assert_eq!(
+        in_private_dir(Path::new("/private/etc/ssl/cert.pem")),
+        !macos
+    );
+    assert!(in_private_dir(Path::new(
+        "/private/etc/ssl/private/server.key"
+    )));
+    assert!(in_private_dir(Path::new("/etc/ssl/private/server.key")));
+    assert!(!in_private_dir(Path::new("/etc/ssl/certs/ca.pem")));
+}
+
+#[test]
+fn public_tls_paths_are_the_ones_the_host_has() {
+    assert!(public_tls_paths("/etc/ssl/private").is_empty());
+    let found = public_tls_paths("/etc/ssl");
+    for path in &found {
+        assert!(
+            path.starts_with("/etc/ssl/") && Path::new(path).exists(),
+            "{path}"
+        );
+    }
+    assert_eq!(
+        found.contains(&"/etc/ssl/certs"),
+        Path::new("/etc/ssl/certs").exists()
+    );
+}
+
+/// A file without an extension is not spelled as a directory.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_the_host_has_is_granted_as_a_file() {
+    let file = ["/usr/lib", "/usr/libexec"]
+        .iter()
+        .flat_map(|root| walk_two_levels(Path::new(root)))
+        .find(|path| path.is_file() && !path.to_string_lossy().contains('.'))
+        .expect("a system without one such file");
+    let file = file.to_str().unwrap();
+    let cap = make_capability(RiskFlags::default(), &["read"], vec![], vec![file]);
+    let kdl = generate_policy(&empty_result(), &cap, None, &[], &WorkloadHashes::default());
+    assert_eq!(load_policy_str(&kdl).fs.read_only, [file], "{kdl}");
+}
+
+#[cfg(target_os = "linux")]
+fn walk_two_levels(root: &Path) -> Vec<PathBuf> {
+    let list = |dir: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| Some(entry.ok()?.path()))
+            .collect()
+    };
+    list(root)
+        .into_iter()
+        .flat_map(|path| {
+            let mut found = list(&path);
+            found.push(path);
+            found
+        })
+        .collect()
+}
+
 /// The draft says what source analysis cannot promise, and names only the Node
 /// options that fit the launch and the tools it allows.
 #[test]
@@ -3661,7 +3801,6 @@ fn binary_path_strings_are_granted_once_per_directory() {
         "/usr/lib/foo/",
         "/usr/lib/python3.13/",
         "/usr/lib/python3.13",
-        "/etc/ssl/",
     ];
     let mut cap = make_capability(RiskFlags::default(), &["read"], vec![], vec![]);
     cap.strings.paths = paths.iter().map(|p| p.to_string()).collect();
@@ -3681,7 +3820,6 @@ fn binary_path_strings_are_granted_once_per_directory() {
             "lib/**\" mode=\"read\"",
             "usr/lib/foo/**\" mode=\"read\"",
             "usr/lib/python3.13\" mode=\"read\"",
-            "etc/ssl/**\" mode=\"read\"",
         ],
         "{draft}"
     );

@@ -16,8 +16,9 @@
 //! `--unsafe-unsandboxed-discovery`.
 
 use std::io::{self, Write};
-use std::path::PathBuf;
 use std::time::Duration;
+
+use crate::fspriv::ScratchDir;
 
 pub use super::self_test_auditor::{
     build_tools_call, evaluate_auditor_probes, is_policy_jsonrpc_error,
@@ -264,8 +265,8 @@ pub async fn run_self_test(
     command: &[String],
     timeout: Duration,
 ) -> Result<SelfTestReport, SelfTestError> {
-    let work = SelfTestDir::create()?;
-    let draft_path = work.0.join("draft.kdl");
+    let work = ScratchDir::create("self-test")?;
+    let draft_path = work.path().join("draft.kdl");
     std::fs::write(&draft_path, draft_kdl)?;
 
     // The draft just came off the generator — its `// REVIEW` markers are
@@ -285,7 +286,7 @@ pub async fn run_self_test(
     let auditor_probes = evaluate_auditor_probes(&policy);
     let auditor = auditor_verdict(&auditor_probes);
 
-    let tmpdir = work.0.join("tmp");
+    let tmpdir = work.path().join("tmp");
     std::fs::create_dir_all(&tmpdir)?;
     #[cfg(unix)]
     {
@@ -315,33 +316,6 @@ pub async fn run_self_test(
         verified,
         unverified,
     })
-}
-
-/// The directory of one self-test, removed however the test ends.
-struct SelfTestDir(PathBuf);
-
-impl SelfTestDir {
-    fn create() -> io::Result<Self> {
-        let path = std::env::temp_dir() // nosemgrep: rust.lang.security.temp-dir.temp-dir
-            .join(format!(
-                "mcp-writ-self-test-{}",
-                crate::fspriv::unique_suffix()
-            ));
-        std::fs::create_dir_all(&path)?;
-        let dir = Self(path);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700))?;
-        }
-        Ok(dir)
-    }
-}
-
-impl Drop for SelfTestDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
 }
 
 pub(crate) fn auditor_verdict(probes: &[AuditorProbe]) -> AuditorVerdict {
@@ -431,6 +405,7 @@ pub fn eprint_report(report: &SelfTestReport) {
 mod tests {
     use super::*;
     use crate::policy::kdl_loader::parse_kdl_policy;
+    use std::path::PathBuf;
 
     fn draft_with_read_file_schema() -> crate::policy::Policy {
         let kdl = r##"
@@ -452,7 +427,11 @@ mod tests {
     /// runs one.
     fn self_test_dirs() -> Vec<PathBuf> {
         let prefix = format!("mcp-writ-self-test-{}-", std::process::id());
-        let sample = SelfTestDir::create().unwrap().0.clone();
+        // Another label: creating a self-test directory removes leftovers.
+        let sample = ScratchDir::create("test-parent")
+            .unwrap()
+            .path()
+            .to_path_buf();
         std::fs::read_dir(sample.parent().unwrap())
             .unwrap()
             .filter_map(|entry| Some(entry.ok()?.path()))

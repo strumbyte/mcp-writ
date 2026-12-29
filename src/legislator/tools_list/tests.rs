@@ -147,7 +147,7 @@ async fn discovery_starts_protected_windows_powershell() {
         matches!(&cleanup_drain, Ok(Ok(()))),
         "Windows sandbox cleanup did not finish: {cleanup_drain:?}"
     );
-    remove_discovery_tmpdir(Some(tmp));
+    drop(tmp);
     assert!(status.success(), "{status}: {response}");
     assert_eq!(response.trim(), "discovery-powershell-ok");
 }
@@ -182,7 +182,7 @@ printf '%s\n' "$module_result"
     })
     .await;
     drop(child);
-    remove_discovery_tmpdir(Some(tmp));
+    drop(tmp);
     assert!(result.unwrap().success());
     assert_eq!(output.trim_end(), "sibling-loaded");
 }
@@ -209,7 +209,7 @@ async fn discovery_appcontainer_lists_scanned_directory_without_inheriting_file_
     stdout.read_to_string(&mut response).await.unwrap();
     let status = child.wait().await.unwrap();
     drop(child);
-    remove_discovery_tmpdir(Some(tmp));
+    drop(tmp);
     assert!(status.success(), "{status}: {response}");
     assert_eq!(
         response.trim(),
@@ -2301,7 +2301,7 @@ async fn venv_spelling_imports_venv_only_package_and_reports_venv_prefix() {
     .await
     .expect("sandboxed venv probe timed out");
     drop(child);
-    remove_discovery_tmpdir(Some(tmp));
+    drop(tmp);
     assert!(status.success(), "{status}: {venv_out}");
     assert!(
         venv_out.contains("import-ok"),
@@ -2934,7 +2934,7 @@ async fn foreign_package_family_deny_image_launches_through_discovery_handoff() 
         "Windows sandbox cleanup failed: {cleanup:?}"
     );
     drop(child);
-    remove_discovery_tmpdir(Some(tmp));
+    drop(tmp);
 
     let image_grant = report
         .plan
@@ -3146,7 +3146,7 @@ async fn overlapping_unscanned_ancestor_still_launches_exact_payload_image() {
         .expect("the exact overlap image timed out")
         .unwrap();
     drop(child);
-    remove_discovery_tmpdir(Some(tmp));
+    drop(tmp);
     assert!(status.success(), "{status}");
 }
 
@@ -3305,7 +3305,7 @@ async fn node_modules_metadata_dependency_fails_before_resume() {
     match spawn_server_sandboxed(&command, false).await {
         Ok((child, tmp)) => {
             drop(child);
-            remove_discovery_tmpdir(Some(tmp));
+            drop(tmp);
             panic!("a metadata-only node_modules dependency must not reach resume");
         }
         Err(err) => {

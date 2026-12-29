@@ -2709,3 +2709,49 @@ fn a_directory_taken_before_its_lock_is_created_again() {
     .unwrap();
     assert_eq!(dir, root.path().join("3"));
 }
+
+#[cfg(unix)]
+#[test]
+fn a_scratch_directory_removes_what_a_killed_process_left() {
+    use super::ScratchDir;
+    use super::tempdir::HELD_SUFFIX;
+    use std::os::unix::fs::PermissionsExt;
+    let label = format!("scratch-test-{}", std::process::id());
+    let live = ScratchDir::create(&label).unwrap();
+    let mode = std::fs::metadata(live.path()).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+    let left = live
+        .path()
+        .with_file_name(format!("mcp-writ-{label}-left{HELD_SUFFIX}"));
+    std::fs::create_dir(&left).unwrap();
+    std::fs::write(left.join("file"), "x").unwrap();
+
+    let next = ScratchDir::create(&label).unwrap();
+    assert!(!left.exists(), "nobody holds it");
+    assert!(live.path().exists(), "its owner still lives");
+
+    let paths = [live.path().to_path_buf(), next.path().to_path_buf()];
+    drop((live, next));
+    assert!(paths.iter().all(|path| !path.exists()));
+}
+
+/// A job that starts while others sweep still gets a directory that a later
+/// job can recognize.
+#[cfg(unix)]
+#[test]
+fn scratch_directories_created_at_the_same_time_are_all_held() {
+    use super::ScratchDir;
+    use super::tempdir::HELD_SUFFIX;
+    let label = format!("scratch-race-{}", std::process::id());
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                for _ in 0..100 {
+                    let dir = ScratchDir::create(&label).unwrap();
+                    assert!(dir.path().is_dir());
+                    assert!(dir.path().to_string_lossy().ends_with(HELD_SUFFIX));
+                }
+            });
+        }
+    });
+}
