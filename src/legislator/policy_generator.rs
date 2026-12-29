@@ -6,7 +6,7 @@ use crate::inspector::slicer::ResolvedSyscall;
 use crate::legislator::cross_validator::{
     CrossValidationResult, PermissionVerdict, VerdictCase, process_imports,
 };
-use crate::legislator::heuristics::Permission;
+use crate::legislator::heuristics::{Permission, names_file_or_url};
 use crate::legislator::sample_args::schema_names_path;
 use crate::legislator::source_bind::{InterpreterKind, UNBOUND_NAME, WorkloadHashes};
 use crate::linux_syscalls;
@@ -290,9 +290,11 @@ fn schema_type_includes(ty: nojson::RawJsonValue<'_, '_>, name: &str) -> bool {
 
 /// Top-level `inputSchema` properties whose values may be free-form
 /// text — `type: string` (type arrays and `items` of arrays included)
-/// with no `format` carrying stronger resource semantics. These are the
-/// fields `arguments { opaque }` could legitimately cover; the draft
-/// only *comments* the candidate out, never enables it (PR-04).
+/// with no `format` or name carrying stronger resource semantics. These
+/// are the fields `arguments { opaque }` could legitimately cover; the
+/// draft only *comments* the candidate out, never enables it (PR-04).
+/// The Auditor checks `path` and `url` as what they are, declared or not,
+/// and one like `image_url` belongs in `deputy extract`.
 ///
 /// Each member is returned as its `/params/arguments/…` declaration
 /// pointer with `~0`/`~1`-escaped segments, so a property literally
@@ -315,7 +317,11 @@ fn opaque_candidate_fields(schema_str: &str) -> Vec<String> {
         let Ok(name) = crate::schema_spec::str_val(k) else {
             continue;
         };
-        if crate::schema_spec::member_opt(sub, "format").is_some() {
+        if crate::schema_spec::member_opt(sub, "format").is_some()
+            || crate::pathutil::is_path_field_name(&name)
+            || crate::pathutil::is_network_field_name(&name)
+            || names_file_or_url(&name)
+        {
             continue;
         }
         let Some(ty) = crate::schema_spec::member_opt(sub, "type") else {
@@ -882,16 +888,30 @@ fn build_fs_section(
     // its mode: a read grant cannot cover a write-needed seed.
     let mut granted: Vec<(PathBuf, &'static str)> = Vec::new();
     let mut parent_refs = 0usize;
+    let mut written: HashSet<String> = HashSet::new();
     for path in &capability.strings.paths {
         if path.split('/').any(|segment| segment == "..") {
             parent_refs += 1;
             continue;
         }
         if is_system_library_path(path) {
+            // `/lib/` and `/usr//lib` name the same directories as `/lib` and
+            // `/usr/lib`, and a binary often holds more than one spelling.
+            let path = path.split('/').filter(|segment| !segment.is_empty()).fold(
+                String::new(),
+                |mut joined, segment| {
+                    joined.push('/');
+                    joined.push_str(segment);
+                    joined
+                },
+            );
+            if !written.insert(path.clone()) {
+                continue;
+            }
             let glob = if path.contains('.') {
-                path.clone()
+                path
             } else {
-                granted.push((PathBuf::from(path), "read"));
+                granted.push((PathBuf::from(&path), "read"));
                 format!("{path}/**")
             };
             out.push_str(&format!(

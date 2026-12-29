@@ -301,3 +301,35 @@ fn inherited_tool_fs_would_steal_warden_probe() {
     assert!(prepared.tools.iter().all(|t| t.fs.is_none()));
     assert!(checker::check_request(&line, &prepared).is_ok());
 }
+
+/// `--binary` says nothing about a server that is a script.
+#[test]
+fn binary_option_is_reported_when_the_server_is_a_script() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("server.py");
+    std::fs::write(&script, "print('hello')\n").unwrap();
+    let missing = dir.path().join("missing-binary");
+    let stderr = |options: &[&std::ffi::OsStr]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_mcp-writ"))
+            .arg("generate-policy")
+            .args(options)
+            .args(["--", "python3"])
+            .arg(&script)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{stderr}");
+        stderr
+    };
+    let with_missing = stderr(&["--binary".as_ref(), missing.as_os_str()]);
+    assert!(
+        with_missing.contains("WARNING: --binary") && with_missing.contains("(no such file)"),
+        "{with_missing}"
+    );
+    let with_other = stderr(&["--binary".as_ref(), script.as_os_str()]);
+    assert!(
+        with_other.contains("was not analyzed") && !with_other.contains("(no such file)"),
+        "{with_other}"
+    );
+    assert!(!stderr(&[]).contains("--binary"));
+}

@@ -833,7 +833,7 @@ mcp-writ generate-policy [OPTIONS] -- <mcp-server-command> [args...]
 
 | Option | Short | Default | Description |
 |--------|-------|---------|-------------|
-| `--binary <path>` | `-b` | *(command[0])* | Path to binary to inspect (defaults to first element of command) |
+| `--binary <path>` | `-b` | *(command[0])* | Path to binary to inspect (defaults to first element of command). Used only when the server is a native binary; for a script it is ignored with a warning |
 | `--output <path>` | `-o` | *(stdout)* | Write generated policy to file |
 | `--policy-version <2\|3>` | | `2` | `policy version=` the draft declares — `3` emits a draft the v3 grammar accepts directly, so `check` reports `migration: null` for it |
 | `--verbose` | `-v` | off | Increase log verbosity |
@@ -843,7 +843,7 @@ mcp-writ generate-policy [OPTIONS] -- <mcp-server-command> [args...]
 | `--discovery-helper <command>` | | *(none)* | Repeatable. A command the server starts itself, such as `git`. On macOS, live discovery then lets the server read and run that command's own package, without its documentation, and the libraries it links — see [macOS notes](#platform-notes-macos). Accepts a command name on `PATH`, not a path. Implies `--live-discovery`; conflicts with `--static-only` and `--unsafe-unsandboxed-discovery` |
 | `--static-only` | | **on** | Do not execute the server; inspect the binary only |
 | `--project <dir>` | | *(none)* | Analyze a project directory for permission hints (explicit dir or script parent only; no CWD fallback) |
-| `--self-test` | | off | After drafting, spawn the server **via Warden** (restricted env + private TMPDIR, 8s) and collect Auditor / Warden evidence. Auditor probes are `checker::check_request` (not a live proxy). Warden `pass` is Linux SIGSYS only. Spawn failure is `inconclusive`, not `skipped`. Reports a `probe-policy:` overlay distinct from the original draft. Draft aid only — does not auto-apply. Never uses `--unsafe-unsandboxed-discovery` |
+| `--self-test` | | off | After drafting, spawn the server **via Warden** (restricted env + private TMPDIR, 8s) and collect Auditor / Warden evidence. Auditor probes are `checker::check_request` (not a live proxy). Warden `pass` is Linux only: the kernel reports the server's own open of a denied path and it is refused. Spawn failure is `inconclusive`, not `skipped`. Reports a `probe-policy:` overlay distinct from the original draft. Draft aid only — does not auto-apply. Never uses `--unsafe-unsandboxed-discovery` |
 
 **Example:**
 
@@ -855,13 +855,13 @@ mcp-writ generate-policy -- node my-mcp-server.js
 mcp-writ generate-policy --live-discovery -- node my-mcp-server.js
 
 # Save to file with explicit binary path
-mcp-writ generate-policy --binary /usr/bin/node --output policy.kdl -- node my-mcp-server.js
+mcp-writ generate-policy --binary ./target/release/my-server --output policy.kdl -- my-server
 
 # Warden-backed evidence on the draft (stdout still prints the KDL; exit 0 = evidence, 2 = insufficient, 1 = parse/generate failure)
 mcp-writ generate-policy --self-test -- python server.py
 ```
 
-`--self-test` always prints the draft, then reports `auditor: pass/fail` and a separate `warden:` line on stderr. Auditor probes check that a denied tool, an out-of-schema call, a secret path, and a path granted only to the server process are refused, and try one sample call to each allowed tool: a tool that takes no path must accept it. A tool that still waits for a grant, or whose schema no sample could be made for, is named, not failed. The secret path is tried again with its directory granted to the tools, to show that the overlay holds after you add your data. A tool that takes paths but could not be tested with one is named. Auditor probe details are labeled as checker results, not live-proxy observations. A JSON-RPC policy error, MCP `isError`, or fabricated `EACCES` text is never a Warden pass. Warden `pass` is Linux SIGSYS after a successful handshake and control call. Non-Linux: `warden: skipped` when the child starts, `warden: inconclusive` when spawn fails. stderr includes `spawn:` and, on Linux, `probe-policy:` describing the diagnostic overlay (not the original draft). The draft is never applied automatically.
+`--self-test` always prints the draft, then reports `auditor: pass/fail` and a separate `warden:` line on stderr. Auditor probes check that a denied tool, an out-of-schema call, a secret path, and a path granted only to the server process are refused, and try one sample call to each allowed tool: a tool that takes no path must accept it. A tool that still waits for a grant, or whose schema no sample could be made for, is named, not failed. The secret path is tried again with its directory granted to the tools, to show that the overlay holds after you add your data. A tool that takes paths but could not be tested with one is named. Auditor probe details are labeled as checker results, not live-proxy observations. A JSON-RPC policy error, MCP `isError`, or fabricated `EACCES` text is never a Warden pass. Warden `pass` is Linux only: after a successful handshake and control call, the kernel reports the server's own open of the probe path through seccomp user notification, and the supervisor answers it with `EACCES`. What the server then says does not matter. The control call uses the tool `read_file`; a draft that does not allow a tool of that name is `inconclusive`. Non-Linux: `warden: skipped` when the child starts, `warden: inconclusive` when spawn fails. stderr includes `spawn:` and, on Linux, `probe-policy:` describing the diagnostic overlay (not the original draft). The draft is never applied automatically.
 
 **Analysis gaps in the draft:** What the analysis did not cover becomes a `// REVIEW:` comment, so a missing capability is not read as an absent one:
 
@@ -3035,7 +3035,7 @@ Warden-backed evidence on a draft. The KDL is still printed; nothing is auto-app
 | Evidence | Meaning |
 |----------|---------|
 | Auditor | `checker::check_request` results: policy errors (deny tool, secret path, path granted to the server process, …) and a sample call to each allowed tool. **Not** a live proxy observation. The `auditor:` line never says `warden`. |
-| Warden | Linux SIGSYS after handshake + control call (`warden: pass`). JSON-RPC `EACCES` / `isError` text is **not** OS evidence (`inconclusive`). Spawn failure is `inconclusive`. Non-Linux start: `skipped`. The probe uses a diagnostic overlay (`probe-policy:`), not the original draft. |
+| Warden | Linux: the server's open of the probe path, reported by the kernel (seccomp user notification) and refused, after handshake + control call (`warden: pass`). JSON-RPC `EACCES` / `isError` text is **not** OS evidence (`inconclusive`). Spawn failure is `inconclusive`. Non-Linux start: `skipped`. The probe uses a diagnostic overlay (`probe-policy:`), not the original draft. |
 
 Exit codes: `0` evidence collected, `2` insufficient, `1` generate/parse failure.
 

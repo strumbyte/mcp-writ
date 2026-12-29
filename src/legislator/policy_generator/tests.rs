@@ -3609,3 +3609,78 @@ fn draft_names_the_node_options_against_hidden_code() {
     assert_eq!(draft(None, &unread), [false; 3]);
     assert_eq!(draft(None, &WorkloadHashes::default()), [false; 3]);
 }
+
+/// The Auditor checks an argument named like a path or a host as one, declared
+/// opaque or not, and a URL under another name is no free text either.
+#[test]
+fn opaque_candidates_leave_out_names_of_files_and_urls() {
+    let fields = |names: &[&str]| {
+        let properties: Vec<String> = names
+            .iter()
+            .map(|n| format!(r#""{n}":{{"type":"string"}}"#))
+            .collect();
+        opaque_candidate_fields(&format!(
+            r#"{{"type":"object","properties":{{{}}}}}"#,
+            properties.join(",")
+        ))
+    };
+    assert!(
+        fields(&[
+            "path",
+            "output_path",
+            "repoPath",
+            "cwd",
+            "target",
+            "url",
+            "host",
+            "server",
+            "image_url",
+            "webhookUrl",
+            "config_file",
+        ])
+        .is_empty()
+    );
+    assert_eq!(
+        fields(&["note", "profile", "curl_note"]),
+        [
+            "/params/arguments/note",
+            "/params/arguments/profile",
+            "/params/arguments/curl_note",
+        ]
+    );
+}
+
+#[test]
+fn binary_path_strings_are_granted_once_per_directory() {
+    let paths = [
+        "/lib/",
+        "/lib",
+        "/usr/lib//foo",
+        "/usr/lib/foo/",
+        "/usr/lib/python3.13/",
+        "/usr/lib/python3.13",
+        "/etc/ssl/",
+    ];
+    let mut cap = make_capability(RiskFlags::default(), &["read"], vec![], vec![]);
+    cap.strings.paths = paths.iter().map(|p| p.to_string()).collect();
+    let result = CrossValidationResult {
+        allowed: vec![],
+        blocked: vec![],
+        warnings: vec![],
+    };
+    let draft = generate_policy(&result, &cap, None, &[], &WorkloadHashes::default());
+    let grants: Vec<&str> = draft
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("allow \"/"))
+        .collect();
+    assert_eq!(
+        grants,
+        [
+            "lib/**\" mode=\"read\"",
+            "usr/lib/foo/**\" mode=\"read\"",
+            "usr/lib/python3.13\" mode=\"read\"",
+            "etc/ssl/**\" mode=\"read\"",
+        ],
+        "{draft}"
+    );
+}

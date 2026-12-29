@@ -1,6 +1,6 @@
 use crate::inspector::elf_parser::starts_process;
 use crate::inspector::profile::CapabilityProfile;
-use crate::legislator::heuristics::{IntentProfile, Permission};
+use crate::legislator::heuristics::{IntentProfile, Permission, starts_word};
 use crate::legislator::sinks::ToolCapability;
 use crate::linux_syscalls;
 
@@ -249,9 +249,21 @@ fn matched_reason(capability: &Permission, intent: &Permission) -> String {
 }
 
 /// The Intent permission that accounts for a proven source capability.
-/// Writing implies reading, and database access runs over the network.
-fn matching_intent<'a>(perm: &Permission, claimed: &'a [Permission]) -> Option<&'a Permission> {
+/// Writing implies reading, and database access runs over the network or, with
+/// a library like `sqlite3`, on files.
+fn matching_intent<'a>(
+    cap: &ToolCapability,
+    perm: &Permission,
+    claimed: &'a [Permission],
+) -> Option<&'a Permission> {
+    let for_database = cap
+        .database_files
+        .as_ref()
+        .is_some_and(|only| only.contains(perm));
     let wider = match perm {
+        _ if for_database && claimed.contains(&Permission::DatabaseAccess) => {
+            Some(Permission::DatabaseAccess)
+        }
         Permission::FileRead => Some(Permission::FileWrite),
         Permission::NetworkOutbound => Some(Permission::DatabaseAccess),
         _ => None,
@@ -269,7 +281,7 @@ fn source_verdict(
     intent: Option<&IntentProfile>,
 ) -> PermissionVerdict {
     let claimed = intent.map_or(&[][..], |i| i.required_permissions.as_slice());
-    let (reason, case) = if let Some(claim) = matching_intent(perm, claimed) {
+    let (reason, case) = if let Some(claim) = matching_intent(cap, perm, claimed) {
         (matched_reason(perm, claim), VerdictCase::A)
     } else if claimed.iter().any(|c| *c != Permission::Unknown) {
         let names: Vec<&str> = claimed.iter().map(Permission::as_str).collect();
@@ -300,11 +312,20 @@ fn source_verdict(
     }
 }
 
+/// Whether the first word of a tool's name reads: `get_status`, `getStatus`,
+/// and `get-status`, but not `getaway`.
 fn is_read_named(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    const PREFIXES: &[&str] = &["get_", "list_", "find_", "read_", "fetch_", "search_"];
-    const EXACT: &[&str] = &["get", "list", "find", "read", "fetch", "search"];
-    PREFIXES.iter().any(|p| n.starts_with(p)) || EXACT.contains(&n.as_str())
+    const VERBS: &[&str] = &["get", "list", "find", "read", "fetch", "search"];
+    let bytes = name.as_bytes();
+    VERBS.iter().any(|verb| {
+        let end = verb.len();
+        bytes
+            .get(..end)
+            .is_some_and(|word| word.eq_ignore_ascii_case(verb.as_bytes()))
+            && bytes
+                .get(end)
+                .is_none_or(|next| !next.is_ascii_alphanumeric() || starts_word(bytes, end))
+    })
 }
 
 fn intent_claims_exec(intent: Option<&IntentProfile>) -> bool {
@@ -425,7 +446,8 @@ pub fn cross_validate_source(
             for perm in &intent.required_permissions {
                 let proven = cap.permissions.contains(perm)
                     || (*perm == Permission::DatabaseAccess
-                        && cap.permissions.contains(&Permission::NetworkOutbound));
+                        && (cap.database_files.is_some()
+                            || cap.permissions.contains(&Permission::NetworkOutbound)));
                 let case = if cap.permissions.is_empty() {
                     VerdictCase::C
                 } else if *perm == Permission::Unknown {

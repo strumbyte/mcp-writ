@@ -4,7 +4,8 @@
 //! - Auditor: JSON-RPC policy errors (deny tool / out-of-schema / secret path /
 //!   path granted for the server process), and a sample call to each allowed
 //!   tool whose schema one can be made for. Never labeled as Warden evidence.
-//! - Warden (Linux): `pass` only on SIGSYS after handshake + control call.
+//! - Warden (Linux): `pass` only when, after handshake + control call, the
+//!   seccomp notification watcher refuses the server's open of the probe path.
 //!   JSON-RPC text (including fabricated `EACCES`) is `inconclusive`.
 //!   Spawn that was never attempted is reported as `not attempted`, not
 //!   `failed`. Other OS: `skipped` when the child starts, else `inconclusive`.
@@ -263,8 +264,8 @@ pub async fn run_self_test(
     command: &[String],
     timeout: Duration,
 ) -> Result<SelfTestReport, SelfTestError> {
-    let work = create_self_test_dir()?;
-    let draft_path = work.join("draft.kdl");
+    let work = SelfTestDir::create()?;
+    let draft_path = work.0.join("draft.kdl");
     std::fs::write(&draft_path, draft_kdl)?;
 
     // The draft just came off the generator — its `// REVIEW` markers are
@@ -284,7 +285,7 @@ pub async fn run_self_test(
     let auditor_probes = evaluate_auditor_probes(&policy);
     let auditor = auditor_verdict(&auditor_probes);
 
-    let tmpdir = work.join("tmp");
+    let tmpdir = work.0.join("tmp");
     std::fs::create_dir_all(&tmpdir)?;
     #[cfg(unix)]
     {
@@ -303,7 +304,6 @@ pub async fn run_self_test(
         spawn,
         &warden_policy_notes,
     );
-    let _ = std::fs::remove_dir_all(&work);
     Ok(SelfTestReport {
         auditor,
         auditor_probes,
@@ -317,19 +317,31 @@ pub async fn run_self_test(
     })
 }
 
-fn create_self_test_dir() -> io::Result<PathBuf> {
-    let dir = std::env::temp_dir() // nosemgrep: rust.lang.security.temp-dir.temp-dir
-        .join(format!(
-            "mcp-writ-self-test-{}",
-            crate::fspriv::unique_suffix()
-        ));
-    std::fs::create_dir_all(&dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+/// The directory of one self-test, removed however the test ends.
+struct SelfTestDir(PathBuf);
+
+impl SelfTestDir {
+    fn create() -> io::Result<Self> {
+        let path = std::env::temp_dir() // nosemgrep: rust.lang.security.temp-dir.temp-dir
+            .join(format!(
+                "mcp-writ-self-test-{}",
+                crate::fspriv::unique_suffix()
+            ));
+        std::fs::create_dir_all(&path)?;
+        let dir = Self(path);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(dir)
     }
-    Ok(dir)
+}
+
+impl Drop for SelfTestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 pub(crate) fn auditor_verdict(probes: &[AuditorProbe]) -> AuditorVerdict {
@@ -434,6 +446,28 @@ mod tests {
             }
         "##;
         parse_kdl_policy(kdl).unwrap()
+    }
+
+    /// Every directory this process made for a self-test. No other unit test
+    /// runs one.
+    fn self_test_dirs() -> Vec<PathBuf> {
+        let prefix = format!("mcp-writ-self-test-{}-", std::process::id());
+        std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .filter_map(|entry| Some(entry.ok()?.path()))
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(&prefix))
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_draft_that_does_not_load_leaves_no_directory() {
+        let command = ["server".to_string()];
+        let result = run_self_test("tool {", &command, Duration::from_secs(1)).await;
+        assert!(matches!(result, Err(SelfTestError::Parse(_))));
+        assert_eq!(self_test_dirs(), Vec::<PathBuf>::new());
     }
 
     #[test]
