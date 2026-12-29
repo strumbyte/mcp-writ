@@ -768,6 +768,37 @@ fn zombie_leader_with_a_running_thread_is_not_exit_evidence() {
     assert!(!gone, "live threads must keep the identity present");
 }
 
+/// A killed process ends when it next runs, which a busy system can delay:
+/// the sweep waits for it, and still names one that does not end in time.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_process_that_ends_late_is_waited_for_and_a_live_one_is_named() {
+    use std::time::{Duration, Instant};
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn sleep");
+    let identity = reap::process_identity(child.id()).expect("child identity");
+    let live = reap::still_present_after(vec![identity], Duration::from_millis(50));
+
+    let killer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        child.kill().expect("kill sleep");
+        child
+    });
+    let started = Instant::now();
+    let left = reap::still_present_after(vec![identity], Duration::from_secs(20));
+    let waited = started.elapsed();
+    killer.join().unwrap().wait().unwrap();
+
+    assert_eq!(live, [identity], "a live process must be named");
+    assert!(left.is_empty(), "the process had ended: {left:?}");
+    assert!(
+        waited < Duration::from_secs(10),
+        "waited on after the end: {waited:?}"
+    );
+}
+
 /// While one generation is active, another teardown request must join
 /// it rather than queue a second scan/signal pass; once that generation
 /// completes, a later request starts a fresh one. The controlled work

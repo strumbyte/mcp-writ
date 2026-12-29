@@ -329,6 +329,26 @@ pub(super) fn kill_process_identities(processes: &[ProcessIdentity]) {
     }
 }
 
+/// Wait up to `limit`, for all of `processes` together, until each is proven
+/// gone. Returns those that are not.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn still_present_after(
+    mut processes: Vec<ProcessIdentity>,
+    limit: std::time::Duration,
+) -> Vec<ProcessIdentity> {
+    let deadline = std::time::Instant::now() + limit;
+    let mut delay = std::time::Duration::from_micros(50);
+    loop {
+        processes.retain(|&identity| !process_identity_definitely_gone(identity));
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if processes.is_empty() || left.is_zero() {
+            return processes;
+        }
+        std::thread::sleep(delay.min(left));
+        delay = (delay * 2).min(std::time::Duration::from_millis(10));
+    }
+}
+
 /// Live launch leaders this guard still supervises, each with the
 /// lineage [`launch_tag`] stamped into its workload environment. A pid
 /// enters at spawn and leaves at teardown, so the orphan sweep can

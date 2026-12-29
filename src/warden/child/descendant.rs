@@ -8,6 +8,11 @@ use super::reap::kill_unix_process_group;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::reap::{capture_frozen_descendants, kill_process_identities};
 
+/// How long a sweep waits for its SIGKILLs to end the captured processes:
+/// each must get the CPU once more to end, which a busy system delays.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const KILL_TAKES_EFFECT: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Owned inputs for one Unix descendant sweep. The sweep runs on a
 /// dedicated detached thread owned by [`DescendantSweepCoordinator`]:
 /// caller cancellation can abandon the wait, but never the capture/kill
@@ -106,26 +111,12 @@ impl DescendantSweep {
         {
             kill_process_identities(&descendants);
             // A captured descendant's kill is not proven by the leader's
-            // exit status or by retaining the leader zombie. Probe each
-            // recorded process identity after the signal; a bounded yield
-            // loop accommodates the kernel's asynchronous teardown without
-            // treating absence of evidence as confirmation.
-            for &identity in &descendants {
-                let mut gone = super::reap::process_identity_definitely_gone(identity);
-                for _ in 0..64 {
-                    if gone {
-                        break;
-                    }
-                    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-                    unsafe { libc::sched_yield() };
-                    gone = super::reap::process_identity_definitely_gone(identity);
-                }
-                if !gone {
-                    tracing::warn!(
-                        pid = identity.pid,
-                        "captured descendant identity remains present or unreadable after the teardown sweep"
-                    );
-                }
+            // exit status or by retaining the leader zombie.
+            for identity in super::reap::still_present_after(descendants, KILL_TAKES_EFFECT) {
+                tracing::warn!(
+                    pid = identity.pid,
+                    "captured descendant identity remains present or unreadable after the teardown sweep"
+                );
             }
         }
         #[cfg(target_os = "linux")]
