@@ -57,7 +57,7 @@ fn main() {
     // binary lets a guard start one.
     #[cfg(target_os = "macos")]
     {
-        if std::env::args_os().nth(1).as_deref() // nosemgrep: rust.lang.security.args.args
+        if std::env::args_os().nth(1).as_deref() // nosemgrep: rust.lang.security.args-os.args-os
             == Some(std::ffi::OsStr::new(mcp_writ::stop_signal::owner::SUBCOMMAND))
         {
             std::process::exit(mcp_writ::commands::cleanup_owner::entry());
