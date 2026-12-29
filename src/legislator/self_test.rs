@@ -4,8 +4,8 @@
 //! - Auditor: JSON-RPC policy errors (deny tool / out-of-schema / secret path /
 //!   path granted for the server process), and a sample call to each allowed
 //!   tool whose schema one can be made for. Never labeled as Warden evidence.
-//! - Warden (Linux): `pass` only when, after handshake + control call, the
-//!   seccomp notification watcher refuses the server's open of the probe path.
+//! - Warden (Linux): `pass` only when handshake + control call succeed and the
+//!   seccomp notification watcher refused the server's open of the probe path.
 //!   JSON-RPC text (including fabricated `EACCES`) is `inconclusive`.
 //!   Spawn that was never attempted is reported as `not attempted`, not
 //!   `failed`. Other OS: `skipped` when the child starts, else `inconclusive`.

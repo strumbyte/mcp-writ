@@ -3641,11 +3641,13 @@ fn opaque_candidates_leave_out_names_of_files_and_urls() {
         .is_empty()
     );
     assert_eq!(
-        fields(&["note", "profile", "curl_note"]),
+        fields(&["note", "profile", "curl_note", "pathology", "nodeXPath"]),
         [
             "/params/arguments/note",
             "/params/arguments/profile",
             "/params/arguments/curl_note",
+            "/params/arguments/pathology",
+            "/params/arguments/nodeXPath",
         ]
     );
 }

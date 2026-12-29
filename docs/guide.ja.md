@@ -539,13 +539,13 @@ mcp-writ generate-policy -- node my-mcp-server.js
 mcp-writ generate-policy --live-discovery -- node my-mcp-server.js
 
 # 明示的なバイナリパスを指定してファイルに保存
-mcp-writ generate-policy --binary ./target/release/my-server --output policy.kdl -- my-server
+mcp-writ generate-policy --binary ./target/release/my-server --output policy.kdl -- ./target/release/my-server
 
 # ドラフトに対する Warden 付き証拠（stdout には引き続き KDL。終了 0 = 証拠あり、2 = 不足、1 = パース / 生成失敗）
 mcp-writ generate-policy --self-test -- python server.py
 ```
 
-`--self-test` は必ず草案を出したあと、stderr に `auditor: pass/fail` と別行の `warden:` を出す。Auditor プローブは、deny ツール、スキーマ外の呼び出し、秘密パス、サーバープロセスにだけ許可したパスが拒否されることを確かめ、許可した各ツールへの見本の呼び出しを 1 回試みる。パスを取らないツールは受け付けなければならない。許可の追加待ちのツールと、スキーマから見本を作れなかったツールは、失敗とせず名前を示す。秘密パスは、親ディレクトリをツールに許可した状態でも試し、データを足した後も overlay が効くことを示す。パスを取るのに試せなかったツールは名前を示す。Auditor プローブの詳細は checker の結果であり、実プロキシの観察ではない。JSON-RPC のポリシーエラー、MCP の `isError`、捏造した `EACCES` 文言は Warden pass にしない。Warden `pass` は Linux だけで出る。ハンドシェイクと制御呼び出しのあと、サーバー自身がプローブ対象のパスを開こうとしたことを seccomp のユーザー通知でカーネルが知らせ、監視側が `EACCES` で拒否した場合に限る。その後のサーバーの応答は判定に使わない。制御呼び出しには `read_file` というツールを使い、この名前のツールを許可していない草案は `inconclusive` になる。非 Linux では子が起動できれば `warden: skipped`、起動失敗なら `warden: inconclusive`。stderr には `spawn:` があり、Linux では診断用 overlay（元ドラフトではない）を示す `probe-policy:` もある。草案の自動適用はしない。
+`--self-test` は必ず草案を出したあと、stderr に `auditor: pass/fail` と別行の `warden:` を出す。Auditor プローブは、deny ツール、スキーマ外の呼び出し、秘密パス、サーバープロセスにだけ許可したパスが拒否されることを確かめ、許可した各ツールへの見本の呼び出しを 1 回試みる。パスを取らないツールは受け付けなければならない。許可の追加待ちのツールと、スキーマから見本を作れなかったツールは、失敗とせず名前を示す。秘密パスは、親ディレクトリをツールに許可した状態でも試し、データを足した後も overlay が効くことを示す。パスを取るのに試せなかったツールは名前を示す。Auditor プローブの詳細は checker の結果であり、実プロキシの観察ではない。JSON-RPC のポリシーエラー、MCP の `isError`、捏造した `EACCES` 文言は Warden pass にしない。Warden `pass` は Linux だけで出る。ハンドシェイクと制御呼び出しに成功し、サーバー自身がプローブ対象のパスを開こうとしたことを seccomp のユーザー通知でカーネルが知らせ、監視側が `EACCES` で拒否した場合に限る。プローブ呼び出しへの応答は、この証拠の代わりにならない。応答の `id` が違う場合や、時間内に応答がない場合は `inconclusive` になる。制御呼び出しには `read_file` というツールを使い、この名前のツールを許可していない草案は `inconclusive` になる。非 Linux では子が起動できれば `warden: skipped`、起動失敗なら `warden: inconclusive`。stderr には `spawn:` があり、Linux では診断用 overlay（元ドラフトではない）を示す `probe-policy:` もある。草案の自動適用はしない。
 
 **草案に出る解析の抜け:** 解析できなかった部分は `// REVIEW:` コメントになる。見つからなかった能力を「能力がない」と読み違えないためである。
 
@@ -1594,7 +1594,7 @@ filesystem / network / 軌跡の各ゲートは従来どおり適用される。
 | 証拠 | 意味 |
 |------|------|
 | Auditor | `checker::check_request` の結果。ポリシーエラー（deny ツール、秘密パス、サーバープロセスにだけ許可したパスなど）と、許可した各ツールへの見本の呼び出し。**実プロキシの観察ではない**。`auditor:` 行に `warden` は出さない。 |
-| Warden | Linux で、ハンドシェイクと制御呼び出しのあと、サーバーがプローブ対象のパスを開こうとしたことをカーネルが通知し（seccomp のユーザー通知）、それを拒否した場合（`warden: pass`）。JSON-RPC の `EACCES` / `isError` 文言は OS 証拠ではない（`inconclusive`）。起動失敗は `inconclusive`。非 Linux で起動できれば `skipped`。プローブは診断用 overlay（`probe-policy:`）であり、元ドラフトではない。 |
+| Warden | Linux で、ハンドシェイクと制御呼び出しに成功し、サーバーがプローブ対象のパスを開こうとしたことをカーネルが通知し（seccomp のユーザー通知）、それを拒否した場合（`warden: pass`）。JSON-RPC の `EACCES` / `isError` 文言は OS 証拠ではない（`inconclusive`）。起動失敗は `inconclusive`。非 Linux で起動できれば `skipped`。プローブは診断用 overlay（`probe-policy:`）であり、元ドラフトではない。 |
 
 終了コード: `0` は証拠あり、`2` は不足、`1` は生成 / パース失敗。
 

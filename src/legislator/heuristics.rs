@@ -255,11 +255,17 @@ const SCHEMA_ARG_RULES: &[(&str, Permission)] = &[
 ];
 
 /// Whether an argument's name says that it holds a file or a URL: `image_url`,
-/// `configFile`.
+/// `configFile`. `path` is left to `pathutil::is_path_field_name`, which tells
+/// `repoPath` from `xPath` and `pathology`.
 pub(super) fn names_file_or_url(argument: &str) -> bool {
-    permissions_named(SCHEMA_ARG_RULES, [argument])
-        .iter()
-        .any(|p| matches!(p, Permission::FileRead | Permission::NetworkOutbound))
+    const RULES: &[(&str, Permission)] = &[
+        ("file", Permission::FileRead),
+        ("directory", Permission::FileRead),
+        ("url", Permission::NetworkOutbound),
+        ("uri", Permission::NetworkOutbound),
+        ("endpoint", Permission::NetworkOutbound),
+    ];
+    !permissions_named(RULES, [argument]).is_empty()
 }
 
 fn match_schema(tool: &ToolDefinition) -> Option<IntentProfile> {
