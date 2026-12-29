@@ -1277,22 +1277,24 @@ macOS の Warden は Landlock/seccomp ではなく、動的に生成した Seatb
 
 | 制御 | 振る舞い |
 |---------|----------|
-| ファイルシステム（OS） | **グローバル** の `defaults.filesystem` リストから `file-read*` / `file-write*` の `subpath` 規則を生成。固定のシステムパスと起動ごとの専用 `TMPDIR` も含む。ツール単位の `filesystem` は Auditor 検査のみ。 |
+| ファイルシステム（OS） | **グローバル** の `defaults.filesystem` リストから `file-read*` / `file-write*` の `subpath` 規則を生成。固定のシステムパスと起動ごとの専用 `TMPDIR` も含む。`dir` と `dir/**` は、どちらも `dir` 以下のツリー全体を許可する。SBPL はパスを文字どおりに比べるため、`dir/*` や `/srv/*/data` のようなそれ以外のワイルドカードを含む `allow` は、この層では何も許可しない。ツール単位の `filesystem` は Auditor 検査のみ。 |
 | アウトバウンド（OS） | deny-all モード（`deny host="*"`）: 表現できるのは **loopback** の TCP ポートのみ。ローカルポートへ解決できるエントリ — `"443"`、`localhost:8080`、`*:443`、`127.0.0.1:80` — は `(remote tcp "localhost:PORT")` 規則になる。`api.example.com` のようなリモートホスト名は、localhost へ黙って写像せず spawn を **失敗** させる。ポートなしの `localhost` 単体は OS 規則を生成しない。TCP をカバーしない規則（`proto="udp"`）は `remote tcp` 規則を emit しない — SBPL は proto 修飾を表現できず、emit は拡大を拒否してスキップする。無制限モード（`allow host="*"` / `deny_all_others=false`）は包括的な `network-outbound` 許可を出力し、`inbound allow=#true` のとき `network-bind` を追加する。 |
 | ツール単位の `network` / `filesystem` | Auditor のみ（Linux では許可ツールの `filesystem` パスが Landlock ルールセットへ合成されるのと異なる）。Auditor を通過しても OS 層でアクセスが許可されるとは限らない。 |
 | システムコールポリシー | **未適用。** SBPL には seccomp 相当の許可リストがなく、`defaults.syscalls` は macOS では OS 効果を持たない。 |
 
 **SBPL のサポート状況。** `sandbox-exec` と SBPL プロファイル言語はレガシー機構であり、Apple は SBPL をサードパーティー向けの安定したサポート対象契約として文書化していない（[Apple DTS の説明](https://developer.apple.com/forums/thread/661939)を参照）。macOS での保護を Linux の Landlock/seccomp と同等の保証として扱わないこと。SBPL の挙動は macOS リリース間で変わり得る。生成プロファイルは CI の `macos-latest` ランナー上の `warden::` テストで検証されており、実際の `sandbox-exec` spawn（書き込み拒否、専用 `TMPDIR`、loopback 拒否）と起動レポートの検証を含む。mcp-writ を実行するホストで macOS をアップグレードしたあとは、そのホストで `cargo test --locked --lib warden::` を再実行し、サンドボックスを最後に検証した OS 版を記録すること。
 
-**python.org 版 Python でのライブ検出。** ライブの `tools/list` 検出（`generate-policy --live-discovery` と、`tools-list-hash` のピンがある場合の `check`）は、読み取りをファイル単位で許可する。Python のファイル数は、1 つの Seatbelt プロファイルに書ける量を超えることがある。その場合はフォルダー単位で許可するが、root と本人以外が書き込めないフォルダーに限る。python.org のインストーラーは、フォルダーを `admin` グループが書き込める状態で作る。そのため検出では、次のすべてを満たす場合に限り、管理者が書き込めるフォルダーもフォルダー単位で許可する。
+**python.org 版 Python でのライブ検出。** ライブの `tools/list` 検出（`generate-policy --live-discovery` と、`tools-list-hash` のピンがある場合の `check`）は、読み取りをファイル単位で許可する。Python のファイル数は、1 つの Seatbelt プロファイルに書ける量を超えることがある。その場合はフォルダー単位で許可するが、そのフォルダーと中のすべてのフォルダーに、root と本人以外が書き込めない場合に限る。python.org のインストーラーは、フォルダーを `admin` グループが書き込める状態で作る。そのため検出では、次のすべてを満たす場合に限り、管理者が書き込めるフォルダーもフォルダー単位で許可する。
 
 - 起動するプログラムが、仮想環境の `bin/python` などのリンクを解決した後で、`/Library/Frameworks/Python.framework/Versions/X.Y` の中にある。対象はそのバージョンだけで、そこに直接入れたパッケージを含む。
 - そのプログラム、フレームワークの `Python` ライブラリ、`Python.app` に、Python Software Foundation の有効な Developer ID 署名があることを `/usr/bin/codesign` で確認できる。
 - フォルダーの所有者が root か本人で、`admin` と `wheel`（root 自身のグループ）以外のグループ、ほかのユーザー、ACL のいずれからも書き込めない。
 
-許可するのは読み取りだけで、`.env` などの予約された秘密ファイル名を含むサブツリーはフォルダー単位では許可しない。検出の終了後、許可したフォルダーと署名を確認した 3 点を起動前の状態と比べる。変わっていれば結果を捨てて 1 回だけやり直し、再び変わっていれば、変わったファイル名を示すエラーにする。これは変更に気づくためのもので、変更を防ぐものではない。同じ Mac の別の管理者が追加したファイルを、気づく前にサーバーが読む可能性は残る。その場合も、サンドボックスは通信と、専用 `TMPDIR` 以外への書き込みを拒否する。署名で確認できるのは Python 本体だけで、標準ライブラリの `.py` ファイルや追加したパッケージは確認できない。`run` と、ほかの方法で入れた Python（Homebrew、Xcode、pyenv）は、この例外の対象外である。
+許可するのは読み取りだけで、`.env` などの予約された秘密ファイル名を含むサブツリーはフォルダー単位では許可しない。検出の終了後、許可したフォルダーと署名を確認した 3 点を起動前の状態と比べる。変わっていれば結果を捨てて 1 回だけやり直し、再び変わっていれば、変わったファイル名を示すエラーにする。これは変更に気づくためのもので、変更を防ぐものではない。同じ Mac の別の管理者が追加したファイルを、気づく前にサーバーが読む可能性は残る。その場合も、サンドボックスは通信と、専用 `TMPDIR` 以外への書き込みを拒否する。署名で確認できるのは Python 本体だけで、標準ライブラリの `.py` ファイルや追加したパッケージは確認できない。`run` と、ほかの方法で入れた Python（Xcode、pyenv）は、この例外の対象外である。Homebrew には次の例外がある。
 
-**ほかのコマンドを起動するサーバーのライブ検出。** Homebrew の `/opt/homebrew/bin` にあるのは、`/opt/homebrew/Cellar` に置かれた本体へのリンクである。検出が許可するのは `PATH` 上のフォルダーで、本体の置き場所は許可しない。そのため、起動中に Homebrew の `git` を実行するサーバーは失敗する。その場合はコマンド名を指定する。
+**Homebrew のプログラムでのライブ検出。** Homebrew は、`/opt/homebrew` の `Cellar` や `lib` など一部のフォルダーを `admin` グループが書き込める状態で作る。起動するプログラムが、リンクを解決した後で `/opt/homebrew` の中にある場合、検出はその中のフォルダーを、管理者が書き込めてもフォルダー単位で許可する。管理者以外も書き込める場合は許可しない。Homebrew の Node と Python、その Python で作った仮想環境が対象になる。Homebrew のプログラムには発行元の署名がないため、署名は確認しない。代わりに、管理者が書き込めるフォルダーを起動前の状態と比べる。別の管理者がファイルを追加したり置き換えたりすると、必ずそのどれかが変わる。変わっていた場合の扱いは python.org 版と同じである。データベースなど、本人のサービスがその下に書き込むファイルは変更とみなさない。これも変更に気づくためのもので、変更を防ぐものではない。
+
+**ほかのコマンドを起動するサーバーのライブ検出。** Homebrew の `/opt/homebrew/bin` にあるのは、`/opt/homebrew/Cellar` に置かれた本体へのリンクである。検出は、許可したフォルダーの中にあるシンボリックリンクをたどるが、開けるのはリンク先も許可されている場合だけである。許可するのは `PATH` 上のフォルダーで、本体の置き場所は許可しない。そのため、起動中に Homebrew の `git` を実行するサーバーは失敗する。その場合はコマンド名を指定する。
 
 ```sh
 mcp-writ generate-policy --live-discovery --unsafe-discovery-best-effort-lifetime \

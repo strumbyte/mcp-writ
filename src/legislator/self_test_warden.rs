@@ -218,6 +218,9 @@ pub fn prepare_warden_probe_policy(draft: &Policy, tmpdir: &Path, command: &[Str
     // only the control file under `tmpdir`, the command's own directory,
     // and the runtime libraries below — broad workspace authority would
     // grant the diagnostic child rights the draft never asked for.
+    // The macOS profile has system rules of its own, and all of `/dev` would
+    // open the user's other terminals to an unreviewed server.
+    #[cfg(not(target_os = "macos"))]
     for dir in PROBE_BASE_DIRS {
         push_landlock_dir(&mut policy.fs.read_only, &format!("{dir}/**"));
     }

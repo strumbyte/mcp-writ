@@ -188,7 +188,8 @@ pub(crate) fn sbpl_read_subpath_rule(escaped: &str) -> String {
 /// Recursive read coverage of a collapsed discovery tree. Exact discovery
 /// grants only ever cover regular files and directory listings, so the
 /// collapsed form names those two vnode types explicitly rather than
-/// widening existing FIFOs, sockets, devices, or links into the grant.
+/// widening existing FIFOs, sockets, or devices into the grant. Links have a
+/// rule of their own, [`sbpl_scanned_links_rule`].
 pub(crate) fn sbpl_collapsed_read_rules(escaped: &str) -> String {
     format!(
         "(allow file-read* (require-all (subpath \"{escaped}\") (vnode-type REGULAR-FILE)))\n\
@@ -216,6 +217,39 @@ pub(crate) fn sbpl_launch_link_rule(escaped: &str) -> String {
     format!(
         "(allow file-read* file-map-executable (require-all (literal \"{escaped}\") (require-not (vnode-type DIRECTORY))))\n"
     )
+}
+
+/// Following the links in a tree that discovery scanned. It opens what the
+/// links say, not what they point at: the target needs a grant of its own.
+pub(crate) fn sbpl_scanned_links_rule(escaped: &str, exclusions: &[String]) -> String {
+    let mut carved = String::new();
+    for exclusion in exclusions {
+        carved.push_str(&format!(" (require-not (subpath \"{exclusion}\"))"));
+    }
+    format!(
+        "(allow file-read* (require-all (subpath \"{escaped}\") (vnode-type SYMLINK){carved}))\n"
+    )
+}
+
+/// The trees whose links discovery may follow, each with the paths inside it
+/// that stay closed. `scanned` holds every directory the scan granted.
+pub(crate) fn scanned_link_trees<'a>(
+    scanned: impl Iterator<Item = &'a PathBuf>,
+    closed: &[&'a Path],
+) -> Vec<(&'a Path, Vec<&'a Path>)> {
+    let scanned: std::collections::BTreeSet<&Path> = scanned.map(PathBuf::as_path).collect();
+    let mut trees: Vec<(&Path, Vec<&Path>)> = Vec::new();
+    // A directory sorts before everything below it.
+    for dir in scanned {
+        if trees.iter().any(|(tree, _)| dir.starts_with(tree))
+            || closed.iter().any(|path| dir.starts_with(path))
+        {
+            continue;
+        }
+        let inside = closed.iter().filter(|path| path.starts_with(dir));
+        trees.push((dir, inside.copied().collect()));
+    }
+    trees
 }
 
 /// `(allow file-read-metadata (literal "<escaped>"))` — traversal metadata on
@@ -882,13 +916,12 @@ pub(super) fn sbpl_profile_for_spawn(
         Ok(())
     };
     verify()?;
-    // SBPL subpaths are literal path strings. Use the same approved
-    // spelling for both conflict checks and emission, retaining any
-    // suffix instead of broadening a glob into a grant on its prefix.
-    let grant_path = |spelling: &str| match bindings.and_then(|b| b.get(spelling)) {
+    // Use the same approved spelling for both conflict checks and emission.
+    let approved_pattern = |spelling: &str| match bindings.and_then(|b| b.get(spelling)) {
         Some(bound) => bound.resolved_pattern(),
         None => canonical_grant_path(spelling),
     };
+    let grant_path = |spelling: &str| grant_subtree(approved_pattern(spelling));
     let mut p = String::with_capacity(2048);
     let mut grants: Vec<ProcessGrant> = Vec::new();
 
@@ -1173,7 +1206,7 @@ pub(super) fn sbpl_profile_for_spawn(
         .fs
         .denied_paths
         .iter()
-        .map(|d| grant_path(d))
+        .map(|d| approved_pattern(d))
         .collect();
 
     // The same canonical-form argument applies to the writable set: the
@@ -1407,6 +1440,28 @@ pub(super) fn sbpl_profile_for_spawn(
                 Some("discovery directory listing"),
             );
             walk_inputs.push(path.to_owned());
+        }
+        // Homebrew's programs open their libraries through links, and so do
+        // packages that pnpm installed.
+        let closed: Vec<&Path> = (discovery.unscanned.iter().map(PathBuf::as_path))
+            .chain(denied_canon.iter().map(Path::new))
+            .collect();
+        let escape = |path: &Path| {
+            escape_sbpl_path(path.to_str().ok_or_else(|| {
+                WardenError::sandbox_setup(SandboxStage::Policy, "non-UTF-8 discovery directory")
+            })?)
+        };
+        let scanned = discovery.directories.iter().chain(&discovery.collapsed);
+        for (tree, inside) in scanned_link_trees(scanned, &closed) {
+            let inside: Vec<String> = inside.into_iter().map(escape).collect::<Result<_, _>>()?;
+            p.push_str(&sbpl_scanned_links_rule(&escape(tree)?, &inside));
+            fs_grant(
+                &mut grants,
+                &tree.to_string_lossy(),
+                FsAccess::Traverse,
+                GrantOrigin::Runtime,
+                Some("symlinks in a scanned discovery tree"),
+            );
         }
     }
 
@@ -1913,6 +1968,20 @@ pub(crate) fn canonical_grant_path(path: &str) -> String {
             },
         }
     }
+}
+
+/// The path an SBPL `subpath` filter takes for the grant `pattern`. The
+/// filter compares literal strings and covers the path and everything below
+/// it, which is what a trailing `/**` says, so that suffix goes. Any other
+/// wildcard stays and matches nothing: dropping it would grant more than the
+/// policy names.
+pub(crate) fn grant_subtree(mut pattern: String) -> String {
+    let root = pattern.trim_end_matches("/**");
+    // `/**` alone names the whole filesystem, never an empty path.
+    if !root.is_empty() && !root.split('/').any(|part| matches!(part, "*" | "**")) {
+        pattern.truncate(root.len());
+    }
+    pattern
 }
 
 /// A canonicalized grant must not equal, contain, or sit inside a

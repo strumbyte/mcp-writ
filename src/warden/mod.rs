@@ -62,8 +62,9 @@ pub struct DiscoveryGrants {
     pub(crate) collapsed: std::collections::HashSet<PathBuf>,
     /// Recursively granted trees that administrators can write to, as they
     /// were before the launch, with the program files whose signature was
-    /// checked. Discovery discards the server's answer when they differ
-    /// afterwards.
+    /// checked. Of Homebrew only the directories shared with administrators
+    /// are recorded. Discovery discards the server's answer when anything
+    /// differs afterwards.
     #[cfg(target_os = "macos")]
     pub(crate) watched: crate::fspriv::TreeSnapshot,
     /// Exact scan entries a collapsed root replaces. Windows keeps them

@@ -507,20 +507,22 @@ fn approved_sbpl_uses_the_reviewed_target_and_rejects_a_link_swap() {
 }
 
 #[test]
-fn approved_sbpl_keeps_missing_tails_system_aliases_and_glob_suffixes() {
+fn approved_sbpl_keeps_missing_tails_system_aliases_and_inner_globs() {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let spelled = dir.path().display();
     let root = dir.path().canonicalize().unwrap();
     let resolved = root.display();
     let mut policy = default_policy();
     policy.fs.read_only.push(format!("{spelled}/output"));
-    policy.fs.read_write.push(format!("{spelled}/pattern/**"));
+    policy.fs.read_write.push(format!("{spelled}/tree/**"));
+    policy.fs.read_write.push(format!("{spelled}/pattern/*/x"));
     policy.grant_bindings = crate::policy::grant_binding::GrantBindings::capture(&policy).unwrap();
     let sbpl = generate_sbpl(&policy).unwrap();
     assert!(sbpl.contains(&sbpl_read_subpath_rule(&format!("{resolved}/output"))));
     assert!(sbpl.contains(&sbpl_read_literal_rule("/tmp")));
+    assert!(sbpl.contains(&sbpl_read_write_subpath_rule(&format!("{resolved}/tree"))));
     assert!(sbpl.contains(&sbpl_read_write_subpath_rule(&format!(
-        "{resolved}/pattern/**"
+        "{resolved}/pattern/*/x"
     ))));
     assert!(!sbpl.contains(&sbpl_read_write_subpath_rule(&format!(
         "{resolved}/pattern"
@@ -685,14 +687,15 @@ fn test_collapsed_tree_exec_maps_only_the_code_root_intersection() {
         .collect();
     assert_eq!(
         collapsed_read_rules.len(),
-        2,
-        "the collapsed tree must use exactly the two vnode-filtered recursive read rules: {sbpl}"
+        3,
+        "the collapsed tree must use exactly the three vnode-filtered recursive read rules: {sbpl}"
     );
     assert!(
         collapsed_read_rules.iter().all(|line| {
             line.contains("(require-all")
                 && (line.contains("(vnode-type REGULAR-FILE)")
-                    || line.contains("(vnode-type DIRECTORY)"))
+                    || line.contains("(vnode-type DIRECTORY)")
+                    || line.contains("(vnode-type SYMLINK)"))
         }),
         "every recursive read allowance for the collapsed root must carry a vnode-type restriction: {sbpl}"
     );
@@ -744,12 +747,11 @@ fn test_collapsed_tree_exec_maps_only_the_code_root_intersection() {
         "the nested scan keeps metadata on the broader root: {sbpl}"
     );
     assert!(
-        !sbpl.lines().any(|line| rule_grants_op_on_path(
-            line,
-            "file-read*",
-            "/opt/scanned/bin/tool"
-        )),
-        "the broader code root must not gain recursive read access rooted at /opt/scanned: {sbpl}"
+        !sbpl.lines().any(|line| {
+            rule_grants_op_on_path(line, "file-read*", "/opt/scanned/bin/tool")
+                && !line.contains("(vnode-type SYMLINK)")
+        }),
+        "the broader code root must not gain recursive read access to more than links: {sbpl}"
     );
 }
 
@@ -1891,5 +1893,118 @@ fn a_launch_link_rule_never_covers_a_directory() {
     assert!(
         !listed && stderr.contains("Operation not permitted"),
         "{stderr}"
+    );
+}
+
+#[test]
+fn only_a_trailing_recursive_wildcard_names_a_subtree() {
+    for (pattern, path) in [
+        ("/a/b", "/a/b"),
+        ("/a/b/**", "/a/b"),
+        ("/a/b/**/**", "/a/b"),
+        ("/a/b*/**", "/a/b*"),
+        ("/a/b/*", "/a/b/*"),
+        ("/a/*/b/**", "/a/*/b/**"),
+        ("/a/**/b", "/a/**/b"),
+        ("/**", "/**"),
+    ] {
+        assert_eq!(grant_subtree(pattern.into()), path, "{pattern}");
+    }
+}
+
+/// Asks the real sandbox what `allow "dir/**"` opens: the tree, in its mode,
+/// and nothing beside it.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_recursive_grant_opens_its_tree_and_nothing_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let file = |name: &str| {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"text").unwrap();
+        path
+    };
+    let read = file("read/deep/file");
+    let write = file("write/deep/file");
+    let beside = file("read-not/file");
+    let child = file("children/file");
+    let inner = file("inner/x/data/file");
+    let mut policy = default_policy();
+    policy.fs.read_only = vec![
+        format!("{}/read/**", root.display()),
+        format!("{}/children/*", root.display()),
+        format!("{}/inner/*/data/**", root.display()),
+    ];
+    policy.fs.read_write = vec![format!("{}/write/**", root.display())];
+    policy.grant_bindings = crate::policy::grant_binding::GrantBindings::capture(&policy).unwrap();
+    let profile = generate_sbpl(&policy).unwrap();
+    let run = |script: &str, path: &Path| {
+        std::process::Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", &profile, "/bin/sh", "-c", script, "sh"])
+            .arg(path)
+            .current_dir("/")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    let (reads, writes) = (
+        "read -r _ < \"$1\"; [ $? -le 1 ] && : < \"$1\"",
+        ": >> \"$1\"",
+    );
+
+    assert!(run(reads, &read), "a file below a read grant");
+    assert!(!run(writes, &read), "a read grant must not allow writing");
+    assert!(run(reads, &write), "a file below a write grant");
+    assert!(run(writes, &write), "a write grant must allow writing");
+    assert!(!run(reads, &beside), "a name that only starts the same");
+    assert!(!run(reads, &child), "a single star is no recursive grant");
+    assert!(!run(reads, &inner), "an inner wildcard is not expanded");
+}
+
+/// A writable tree inside a code directory stays unable to supply code when
+/// both are spelled as patterns, and a deny still refuses its parent.
+#[test]
+fn a_recursive_grant_keeps_the_code_and_deny_checks() {
+    let mut policy = default_policy();
+    policy.fs.executable = vec!["/opt/code/**".into()];
+    policy.fs.read_write = vec!["/opt/code/out/**".into()];
+    let sbpl = generate_sbpl(&policy).unwrap();
+    let allow = sbpl.find(&sbpl_exec_read_rule("/opt/code", &[])).unwrap();
+    let carve = sbpl
+        .find(&sbpl_deny_exec_map_rule("/opt/code/out"))
+        .unwrap();
+    assert!(allow < carve, "the last matching rule wins:\n{sbpl}");
+
+    policy.fs.executable = vec!["/opt/code/out/bin/**".into()];
+    assert!(
+        generate_sbpl(&policy).is_err(),
+        "code below a writable tree"
+    );
+
+    policy.fs.executable.clear();
+    policy.fs.denied_paths = vec!["/opt/code/out/*/.ssh/**".into()];
+    assert!(generate_sbpl(&policy).is_err(), "a deny below the grant");
+    policy.fs.denied_paths = vec!["/opt/**".into()];
+    assert!(generate_sbpl(&policy).is_err(), "a deny above the grant");
+}
+
+#[test]
+fn links_are_followed_outside_closed_paths_only() {
+    let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+    let scanned = paths(&["/a", "/a/b", "/a-b", "/shut/in", "/shut"]);
+    let closed = [Path::new("/a/b/no"), Path::new("/shut")];
+    assert_eq!(
+        scanned_link_trees(scanned.iter(), &closed),
+        [
+            (Path::new("/a"), vec![Path::new("/a/b/no")]),
+            (Path::new("/a-b"), vec![]),
+        ]
+    );
+    assert_eq!(
+        sbpl_scanned_links_rule("/a", &["/a/b/no".into()]),
+        "(allow file-read* (require-all (subpath \"/a\") (vnode-type SYMLINK) \
+         (require-not (subpath \"/a/b/no\"))))\n"
     );
 }

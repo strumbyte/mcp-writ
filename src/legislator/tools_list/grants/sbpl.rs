@@ -87,6 +87,12 @@ impl SbplEstimateCache {
         resolved
     }
 
+    /// The path the renderer emits for the grant `spelled`.
+    fn grant(&mut self, spelled: &str) -> String {
+        let resolved = self.canonical(Path::new(spelled));
+        crate::warden::macos_sandbox::grant_subtree(resolved.to_string_lossy().into_owned())
+    }
+
     fn is_symlink(&mut self, path: &Path) -> bool {
         if let Some(cached) = self.symlinks.get(path) {
             return *cached;
@@ -340,6 +346,21 @@ pub(super) fn estimate_discovery_sbpl_bytes(
         walk_inputs.push(link.to_string_lossy().into_owned());
     }
 
+    let closed: Vec<&Path> = (unscanned.iter().map(PathBuf::as_path))
+        .chain(denied_canon.iter().map(Path::new))
+        .collect();
+    let scanned = plan.directories.iter().chain(&plan.collapsed);
+    for (tree, inside) in crate::warden::macos_sandbox::scanned_link_trees(scanned, &closed) {
+        let inside: Vec<String> = inside.into_iter().map(sbpl_path_escaped).collect();
+        len = len.saturating_add(
+            crate::warden::macos_sandbox::sbpl_scanned_links_rule(
+                &sbpl_path_escaped(tree),
+                &inside,
+            )
+            .len(),
+        );
+    }
+
     // The private tmpdir is variable-length and, through a host TMPDIR,
     // variable-depth: it cannot hide inside the fixed-skeleton margin.
     // Charge its own read+write line, feed the spelled chain to the
@@ -438,7 +459,7 @@ pub(super) fn estimate_discovery_sbpl_bytes(
         let canonical = if exact || collapsed {
             spelled.clone()
         } else {
-            cache.canonical(path).to_string_lossy().into_owned()
+            cache.grant(spelled)
         };
         if exact {
             let exec_mappable = map_dirs
@@ -491,10 +512,7 @@ pub(super) fn estimate_discovery_sbpl_bytes(
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Err("carve deadline expired".to_string());
         }
-        let canonical = cache
-            .canonical(Path::new(spelled))
-            .to_string_lossy()
-            .into_owned();
+        let canonical = cache.grant(spelled);
         len = len.saturating_add(
             crate::warden::macos_sandbox::sbpl_read_write_subpath_rule(&sbpl_escape_lenient(
                 &canonical,
@@ -515,10 +533,7 @@ pub(super) fn estimate_discovery_sbpl_bytes(
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Err("carve deadline expired".to_string());
         }
-        let canonical = cache
-            .canonical(Path::new(spelled))
-            .to_string_lossy()
-            .into_owned();
+        let canonical = cache.grant(spelled);
         len = len.saturating_add(
             crate::warden::macos_sandbox::sbpl_exec_read_rule(
                 &sbpl_escape_lenient(&canonical),

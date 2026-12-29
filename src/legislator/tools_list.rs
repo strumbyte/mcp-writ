@@ -203,7 +203,7 @@ impl fmt::Display for ToolsListError {
             }
             Self::RuntimeChanged(path) => write!(
                 f,
-                "the Python installation changed during discovery ('{}'); \
+                "the installation the server runs from changed during discovery ('{}'); \
                  run the command again once its update has finished",
                 path.display()
             ),

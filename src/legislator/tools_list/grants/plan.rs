@@ -23,6 +23,8 @@ use super::sbpl::{
 };
 use super::scan::{CarvedTree, carved_grant_paths_for_discovery};
 use super::secrets::deny_covered_secrets;
+#[cfg(target_os = "macos")]
+use super::shared_dirs::SharedDirs;
 use super::spellings::{canonicalize_deepest, exact_policy_path};
 use super::{DISCOVERY_EXACT_GRANT_BUDGET, SECRET_SCAN_MAX_ENTRIES};
 use crate::warden::DiscoveryGrants;
@@ -251,6 +253,8 @@ pub(super) fn carve_roots_with_limit_and_exec_map(
     // several roots were processed, and a partially carved policy must
     // never be reusable by a retry. Build the complete replacement first;
     // `policy` is exchanged only after the final deny pass succeeds.
+    #[cfg(target_os = "macos")]
+    let scan_started = std::time::SystemTime::now();
     let mut next = policy.clone();
     next.fs.read_only.retain(|entry| {
         !parents
@@ -413,6 +417,8 @@ pub(super) fn carve_roots_with_limit_and_exec_map(
         #[cfg(target_os = "macos")]
         let shared_runtime = SharedRuntime::for_launch(scan_launch_image, &plan);
         #[cfg(target_os = "macos")]
+        let shared_dirs = SharedDirs::for_launch(scan_launch_image, &plan, scan_started);
+        #[cfg(target_os = "macos")]
         let answers = std::cell::RefCell::new(std::collections::HashMap::new());
         // Every round below asks again; the spawn repeats the check itself.
         #[cfg(target_os = "macos")]
@@ -420,7 +426,9 @@ pub(super) fn carve_roots_with_limit_and_exec_map(
             if let Some(answer) = answers.borrow().get(dir) {
                 return *answer;
             }
-            let answer = collapse_has_replaceable_ancestry(dir) && !shared_runtime.permits(dir);
+            let answer = (collapse_has_replaceable_ancestry(dir) || shared_dirs.seal(dir))
+                && !shared_dirs.permits(dir)
+                && !shared_runtime.permits(dir);
             answers.borrow_mut().insert(dir.to_path_buf(), answer);
             answer
         };
@@ -596,9 +604,15 @@ pub(super) fn carve_roots_with_limit_and_exec_map(
             // evidence for the backend's existing oversize-profile
             // error, and `sbpl_profile_for_spawn` stays the authoritative
             // fail-closed gate at the real compile ceiling.
-            watched = shared_runtime
+            let mut snapshot = shared_runtime
                 .watch(&plan.collapsed)
                 .map_err(ToolsListError::RuntimeChanged)?;
+            snapshot.include(
+                shared_dirs
+                    .watch(&plan.collapsed)
+                    .map_err(ToolsListError::RuntimeChanged)?,
+            );
+            watched = snapshot;
         }
     }
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]

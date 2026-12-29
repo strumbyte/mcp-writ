@@ -853,7 +853,7 @@ impl Warden {
                                     )
                                 })?;
                             // The planner identified these as the launched
-                            // python.org CPython before accepting its
+                            // python.org CPython or Homebrew before accepting
                             // administrators as writers.
                             let ancestry = if scopes.watched.is_of(collapsed) {
                                 collapsed.ancestors().try_for_each(|dir| {
