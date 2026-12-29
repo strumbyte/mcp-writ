@@ -132,7 +132,14 @@ server "auto-generated" {
     binary-hash     "sha256:…" target="…/bin/node"
     entrypoint-hash "sha256:…" target="…/@modelcontextprotocol/server-filesystem/dist/index.js"
     tools-list-hash "sha256:356bc86b…"  // 提示された 14 ツール面
+    // The grants in `defaults` are for the server process, not for tool arguments. …
+    server-defaults {
+        filesystem {
+            allow none=#true
+        }
+    }
     // Matched: Capability(file:read) ∩ Intent(file:read) [Case A]
+    // REVIEW: tool-paths: calls are denied until this tool has the paths it may use, e.g. { filesystem { allow "/data/**" mode="read" } }
     tool "read_file" side_effect="read_only" args_schema="{…}"
     // REVIEW: Tool 'directory_tree' requires file:read but source lacks a matching sink
     tool "directory_tree" deny=#true args_schema="{…}"

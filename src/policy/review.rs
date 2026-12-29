@@ -358,6 +358,8 @@ pub enum MarkerKind {
     /// Source analysis and the advertised definition disagree about what
     /// an allowed tool does.
     IntentMismatch,
+    /// An allowed tool takes paths, and none are granted to it yet.
+    ToolPaths,
     /// Marker text matched no known kind — hand-written or edited.
     Custom,
 }
@@ -387,6 +389,7 @@ impl MarkerKind {
         Self::RuntimeSeed,
         Self::OpaqueCandidate,
         Self::IntentMismatch,
+        Self::ToolPaths,
     ];
 
     /// The kind's stable name — the `kind` member in `check`'s JSON
@@ -414,6 +417,7 @@ impl MarkerKind {
             Self::RuntimeSeed => "runtime-seed",
             Self::OpaqueCandidate => "opaque-candidate",
             Self::IntentMismatch => "intent-mismatch",
+            Self::ToolPaths => "tool-paths",
             Self::Custom => "custom",
         }
     }
@@ -519,6 +523,11 @@ impl MarkerKind {
                 "what the tool's name, description, or schema suggests and \
                  what its source does are not the same — side_effect follows \
                  the source"
+            }
+            Self::ToolPaths => {
+                "the tool takes paths, but which data it may use cannot be \
+                 inferred — every call to it is denied until it has an `allow` \
+                 of its own"
             }
             Self::Custom => {
                 "a marker matching no known generator kind — a hand-written \
@@ -636,6 +645,13 @@ impl MarkerKind {
                 "read the tool's handler and its advertised definition; keep \
                  the allow only if the extra or missing capability is \
                  expected, otherwise set deny=#true (guide §4.3)"
+            }
+            Self::ToolPaths => {
+                "add `filesystem { allow \"/data/**\" mode=\"read\" }` inside \
+                 the tool, with the paths it may use; on macOS and Windows add \
+                 them to `defaults.filesystem` too. For a tool that turns out \
+                 to take no path, add `filesystem { require-path #false }` \
+                 instead (policy-authoring, \"Tools with no path argument\")"
             }
             Self::Custom => {
                 "read the note and decide what it asks; delete the comment \
@@ -933,6 +949,7 @@ mod tests {
                 "runtime-seed",
                 "opaque-candidate",
                 "intent-mismatch",
+                "tool-paths",
                 "custom",
             ]
         );

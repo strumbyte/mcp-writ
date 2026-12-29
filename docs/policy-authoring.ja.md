@@ -205,12 +205,13 @@ mcp-writ generate-policy --live-discovery --output policy.discovered.kdl -- pyth
 `--live-discovery` は既定で Warden サンドボックス内で `tools/list` を実行します — 制限された環境、deny-all の外向き通信、private TMPDIR、解決済みコマンドツリーとインタプリタランタイムへの読み取り許可、secret overlay、子孫プロセスの追跡を持つ発見用ポリシーで動き、サンドボックスを構築できない場合はプレーン実行へ戻らず fail-closed で失敗します。読み取り許可には各パス引数の親ディレクトリも含まれます — 予約名の carve は既知の秘密名だけを外すため、エントリポイントと同じディレクトリの兄弟ファイルはサンドボックス内から読め、deny-all egress が閉じるのはネットワークだけです。サーバー自身が返す `tools/list` はツール説明文に読み取った内容を載せられるため、未レビューのサーバーに `--live-discovery` を向けるときは、使い捨ての起動ディレクトリや VM／コンテナなど、隔離されたデータに限定してください。明示的なダウングレードは2通りあります — `--unsafe-unsandboxed-discovery` は周囲の親環境のまま直接実行し、親環境の内容すべてがサーバーへ届くため、未レビューのサーバーは使い捨ての VM かコンテナの中に限定してください。`MCP_WRIT_SKIP_SANDBOX` は OS サンドボックスと子孫プロセスの寿命管理を外しますが、制限環境と専用 TMPDIR は維持します。
 認証情報などの環境変数が渡らず検出に失敗する場合は、手動で設定を作る方法もあります。`run` は既定で子の環境を制限します — 親の環境変数が届くのは `defaults.environment` に `inherit-parent #true` を宣言するか `allow` に列挙した場合だけです。
 
-草案は既定で `policy version=2` を宣言します。`--policy-version 3` を渡すと `version=3` の草案になり、後述の「`policy version=3` — 既定は追加、置換は明示」の加算既定の合成規則でそのまま読めます — v3 では `require-path #false` のブロックに `replace=#true` と併記した明示的な `allow none=#true` が要るため、生成テンプレートが v3 の文法に反する書き方をすることはありません。v3 の草案に対する `check` は `migration: null`（シミュレーション対象外）を返し、既定の v2 草案の移行プレビューは `fields_differ` か `unchanged` で、`simulation_failed` にはなりません。
+草案は既定で `policy version=2` を宣言します。`--policy-version 3` を渡すと `version=3` の草案になり、後述の「`policy version=3` — 既定は追加、置換は明示」の加算既定の合成規則でそのまま読めます — v3 では必須で v2 では使えない `replace=#true` を、ツールを閉じる `allow none=#true` に併記します。v3 の草案に対する `check` は `migration: null`（シミュレーション対象外）を返します。パスを取らないツールを含む v2 の草案では、移行プレビューが `simulation_failed` になります。v3 の規則では、単独の `allow none=#true` が `defaults` の許可を消さなくなるためです。これは情報表示だけで、status も終了コードも変わりません。version 3 へ移るときは `--policy-version 3` で草案を生成し直してください。
 
 生成した草案を土台にする前に、次を確認します。
 
 - `server` / `tool` がない場合は、利用する実際のツールを追加する。ポリシーにないツールは拒否される。
-- `filesystem` に許可パスがない場合は、起動用ファイルとツールの対象パスを補う。
+- `defaults.filesystem` に許可パスがない場合は、起動用ファイルを補う。
+- `// REVIEW: tool-paths:` の付いたツールには、使ってよいデータをツール内に足す（`filesystem { allow "/data/**" mode="read" }`）。草案は `server-defaults { filesystem { allow none=#true } }` で全ツールを閉じているため、`defaults.filesystem` に足すだけではツールに届かない。macOS と Windows では両方に足す。自分で許可または追加したツールがパスを取らない場合は `filesystem { require-path #false }` が要る（スキーマから分かるものには草案が付ける）。
 - `REVIEW` / `WARNING` の理由を確認する。未束縛のハンドラや証拠不足のツールには、`side_effect` が付かないことがある。
 - ライブ検出で得た `args_schema` と `tools-list-hash` は内容を確認して引き継ぐ。手動で架空のハッシュを記入しない。
 - `// REVIEW: schema-unsupported: inputSchema uses unsupported schema features` というコメントは、検出したスキーマが**コピーされなかった**ことを示す — そのツールの引数検証に頼る前に、レビュー済みの `args_schema` を自分で書く。
@@ -651,6 +652,7 @@ defaults {
 ### パスを受け取らないツール
 
 計算や echo などのツールでは、起動用のファイル許可を継承すると、パス引数を要求されることがあります。
+`generate-policy` の草案は対処済みです。自分で書くポリシーには次のブロックが要ります。
 ファイル用ポリシーの `server` 内に追加する例は次のとおりです。
 
 ```kdl

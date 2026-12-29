@@ -1,8 +1,9 @@
 //! Policy self-test harness for `generate-policy --self-test`.
 //!
 //! Collects **limited execution evidence** for a generated draft:
-//! - Auditor: JSON-RPC policy errors (deny tool / out-of-schema / secret path).
-//!   Never labeled as Warden evidence.
+//! - Auditor: JSON-RPC policy errors (deny tool / out-of-schema / secret path /
+//!   path granted for the server process), and a sample call to each allowed
+//!   tool whose schema one can be made for. Never labeled as Warden evidence.
 //! - Warden (Linux): `pass` only on SIGSYS after handshake + control call.
 //!   JSON-RPC text (including fabricated `EACCES`) is `inconclusive`.
 //!   Spawn that was never attempted is reported as `not attempted`, not
@@ -354,7 +355,9 @@ fn scope_text(
     let mut verified = Vec::new();
     if auditor == AuditorVerdict::Pass {
         for p in probes {
-            if p.passed {
+            if p.name == "sample-call" && p.passed {
+                verified.push(format!("{} accepted by the checker", p.name));
+            } else if p.passed {
                 verified.push(format!("{} checker policy error", p.name));
             }
         }

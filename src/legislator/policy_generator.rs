@@ -5,6 +5,7 @@ use crate::inspector::profile::CapabilityProfile;
 use crate::inspector::slicer::ResolvedSyscall;
 use crate::legislator::cross_validator::{CrossValidationResult, PermissionVerdict, VerdictCase};
 use crate::legislator::heuristics::Permission;
+use crate::legislator::sample_args::schema_names_path;
 use crate::legislator::source_bind::{InterpreterKind, UNBOUND_NAME, WorkloadHashes};
 use crate::linux_syscalls;
 use crate::policy::opaque::OpaqueField;
@@ -61,7 +62,7 @@ pub fn generate_policy_with_version(
     // policy as a generation bug.
     let mut tools_out = String::new();
     let (ungrounded_tools, emitted_tools, tools_list_pinned) =
-        build_tools_section(&mut tools_out, result, tools, workload);
+        build_tools_section(&mut tools_out, result, tools, workload, policy_version);
 
     let mut out = String::new();
 
@@ -377,6 +378,77 @@ fn opaque_candidate_lines(tools: &[ToolDefinition], tool_name: &str) -> String {
     )
 }
 
+/// Whether a call to the tool may name a path, as its `inputSchema` says.
+/// `None` without a schema to read.
+fn takes_path(tools: &[ToolDefinition], tool_name: &str) -> Option<bool> {
+    let tool = tools.iter().find(|t| t.name == tool_name)?;
+    Some(schema_names_path(tool.input_schema.as_deref()?))
+}
+
+/// The `filesystem` block of a tool that takes no path. `server-defaults`
+/// leaves every tool without paths, and such a tool would refuse a call for
+/// naming none. A path is still refused.
+const PATHLESS_BLOCK: &str = " { filesystem { require-path #false } }";
+
+/// [`PATHLESS_BLOCK`] for a denied tool whose schema names no path, so that
+/// lifting `deny` is the only edit the tool needs.
+fn denied_tool_block(tools: &[ToolDefinition], tool_name: &str) -> &'static str {
+    if takes_path(tools, tool_name) == Some(false) {
+        PATHLESS_BLOCK
+    } else {
+        ""
+    }
+}
+
+/// `(review_comment, block)` for an allowed tool; one of them is empty. With
+/// no schema, a tool that was seen to use files is taken to be told which.
+fn allowed_tool_paths(
+    result: &CrossValidationResult,
+    tools: &[ToolDefinition],
+    tool_name: &str,
+) -> (String, &'static str) {
+    let has = |permission: Permission| {
+        result
+            .allowed
+            .iter()
+            .any(|v| v.tool_name.as_deref() == Some(tool_name) && v.permission == permission)
+    };
+    let writes = has(Permission::FileWrite);
+    if !takes_path(tools, tool_name).unwrap_or(writes || has(Permission::FileRead)) {
+        return (String::new(), PATHLESS_BLOCK);
+    }
+    let mode = if writes { "write" } else { "read" };
+    let comment = MarkerKind::ToolPaths.comment(&format!(
+        "calls are denied until this tool has the paths it may use, e.g. \
+         {{ filesystem {{ allow \"/data/**\" mode=\"{mode}\" }} }}"
+    ));
+    (format!("    {comment}\n"), "")
+}
+
+/// Close every tool's path allow-list. Without this a tool inherits the grants
+/// in `defaults`, which are there for the server process to start: a call could
+/// read `/proc/self/environ`, and a tool that takes no path would refuse every
+/// call.
+fn emit_server_defaults(out: &mut String, policy_version: u32) {
+    // v3 adds to inherited grants unless told to replace them; v2 always
+    // replaces, and has no such property.
+    let replace = if policy_version >= 3 {
+        "replace=#true "
+    } else {
+        ""
+    };
+    out.push_str(&format!(
+        "    // The grants in `defaults` are for the server process, not for tool arguments.\n\
+         \u{20}   // A tool takes the paths in its own `filesystem {{ allow \"…\" }}`, and one that\n\
+         \u{20}   // takes no path needs `filesystem {{ require-path #false }}`.\n\
+         \u{20}   server-defaults {{\n\
+         \u{20}       filesystem {replace}{{\n\
+         \u{20}           allow none=#true\n\
+         \u{20}       }}\n\
+         \u{20}   }}\n"
+    ));
+}
+
 fn findings_by_tool(findings: &[ManifestFinding]) -> HashMap<String, Vec<ManifestFinding>> {
     let mut map: HashMap<String, Vec<ManifestFinding>> = HashMap::new();
     for finding in findings {
@@ -444,6 +516,7 @@ fn build_tools_section(
     result: &CrossValidationResult,
     discovered: &[ToolDefinition],
     workload: &WorkloadHashes,
+    policy_version: u32,
 ) -> (usize, usize, bool) {
     let findings_map = findings_by_tool(&scan_manifest(discovered));
     let ris_map = ris_by_tool(discovered);
@@ -508,10 +581,11 @@ fn build_tools_section(
             let warnings = warning_comment_block(warning_notes.get(tool_name));
             let (schema_comment, schema_prop) = args_schema_parts(discovered, tool_name);
             tools.push(format!(
-                "{comments}{warnings}{schema_comment}    {}\n    tool \"{}\" deny=#true{schema_prop}",
+                "{comments}{warnings}{schema_comment}    {}\n    tool \"{}\" deny=#true{schema_prop}{}",
                 MarkerKind::BlockedCapability
                     .comment(&escape_kdl_comment(&verdict.reason)),
                 escape_kdl_string(tool_name),
+                denied_tool_block(discovered, tool_name),
             ));
         }
     }
@@ -530,14 +604,16 @@ fn build_tools_section(
             let (schema_comment, schema_prop) = args_schema_parts(discovered, tool_name);
             if tool_has_blocking(&findings_map, tool_name) {
                 tools.push(format!(
-                    "{comments}{warnings}{schema_comment}    tool \"{}\" deny=#true{schema_prop}",
+                    "{comments}{warnings}{schema_comment}    tool \"{}\" deny=#true{schema_prop}{}",
                     escape_kdl_string(tool_name),
+                    denied_tool_block(discovered, tool_name),
                 ));
                 continue;
             }
             let side_effect = determine_side_effect(result, tool_name);
+            let (path_comment, path_block) = allowed_tool_paths(result, discovered, tool_name);
             tools.push(format!(
-                "{comments}{warnings}{schema_comment}{}    tool \"{}\" side_effect=\"{}\"{schema_prop}{}",
+                "{comments}{warnings}{schema_comment}{}{path_comment}    tool \"{}\" side_effect=\"{}\"{schema_prop}{path_block}{}",
                 grounding_comments(result, tool_name),
                 escape_kdl_string(tool_name),
                 side_effect,
@@ -577,16 +653,18 @@ fn build_tools_section(
             let (schema_comment, schema_prop) = args_schema_parts(discovered, tool_name);
             if tool_has_blocking(&findings_map, tool_name) {
                 tools.push(format!(
-                    "{comments}{warnings}{schema_comment}    tool \"{}\" deny=#true{schema_prop}",
+                    "{comments}{warnings}{schema_comment}    tool \"{}\" deny=#true{schema_prop}{}",
                     escape_kdl_string(tool_name),
+                    denied_tool_block(discovered, tool_name),
                 ));
                 continue;
             }
             ungrounded += 1;
             tools.push(format!(
-                "{comments}{warnings}{schema_comment}    {}\n    tool \"{}\" deny=#true{schema_prop}{}",
+                "{comments}{warnings}{schema_comment}    {}\n    tool \"{}\" deny=#true{schema_prop}{}{}",
                 MarkerKind::UnboundTool.comment(&escape_kdl_comment(&verdict.reason)),
                 escape_kdl_string(tool_name),
+                denied_tool_block(discovered, tool_name),
                 opaque_candidate_lines(discovered, tool_name),
             ));
         }
@@ -608,8 +686,9 @@ fn build_tools_section(
         let (schema_comment, schema_prop) = args_schema_parts(discovered, &live.name);
         if tool_has_blocking(&findings_map, &live.name) {
             tools.push(format!(
-                "{comments}{schema_comment}    tool \"{}\" deny=#true{schema_prop}",
+                "{comments}{schema_comment}    tool \"{}\" deny=#true{schema_prop}{}",
                 escape_kdl_string(&live.name),
+                denied_tool_block(discovered, &live.name),
             ));
         } else {
             // Findings without a capability verdict — unproven, not
@@ -617,9 +696,10 @@ fn build_tools_section(
             // tool before it can be called.
             ungrounded += 1;
             tools.push(format!(
-                "{comments}{schema_comment}    {}\n    tool \"{}\" deny=#true{schema_prop}{}",
+                "{comments}{schema_comment}    {}\n    tool \"{}\" deny=#true{schema_prop}{}{}",
                 MarkerKind::UnboundTool.comment("manifest findings without a capability verdict"),
                 escape_kdl_string(&live.name),
+                denied_tool_block(discovered, &live.name),
                 opaque_candidate_lines(discovered, &live.name),
             ));
         }
@@ -659,6 +739,7 @@ fn build_tools_section(
                 }
             }
         }
+        emit_server_defaults(out, policy_version);
         for tool_entry in &tools {
             out.push_str(tool_entry);
             out.push('\n');

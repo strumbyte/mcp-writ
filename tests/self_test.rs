@@ -211,7 +211,13 @@ async fn linux_auditor_and_warden_are_independent() {
         .map(|bin| vec![bin.to_string_lossy().into_owned()])
         .unwrap_or_else(fixture_open_path_py);
 
-    let report = run_self_test(warden_probe_kdl(), &command, Duration::from_secs(8))
+    // Closed the way the generator closes a draft: `read_file` does not take
+    // the grants in `defaults` as its own.
+    let draft = warden_probe_kdl().replace(
+        "server \"auto-generated\" {",
+        "server \"auto-generated\" {\n    server-defaults { filesystem { allow none=#true; } }",
+    );
+    let report = run_self_test(&draft, &command, Duration::from_secs(8))
         .await
         .expect("self-test should parse");
 

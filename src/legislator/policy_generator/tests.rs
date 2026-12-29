@@ -2742,7 +2742,7 @@ fn b02_capability_and_result() -> (CapabilityProfile, CrossValidationResult) {
 }
 
 /// Put a `filesystem` block on the draft's `read_file` tool — the
-/// generated template emits it as a bare `side_effect` line.
+/// generated template leaves a tool that takes paths without one.
 fn with_tool_fs_block(kdl: &str, fs_block: &str) -> String {
     let tool_line = "tool \"read_file\" side_effect=\"read_only\"";
     assert!(
@@ -2784,21 +2784,185 @@ fn policy_version_2_is_the_default_and_unchanged() {
     assert_eq!(default, explicit_v2);
 }
 
-/// The v3 draft is byte-identical to the default draft apart from the
-/// declared version line — the compatibility property a snapshot of
-/// the prior output would pin, stated here as the delta between the
-/// two generated outputs (the emitted body carries no
-/// version-sensitive spelling either grammar rejects).
+/// The v3 draft differs from the default one in the declared version and in the
+/// `replace=#true` that v3 asks for beside `allow none=#true`.
 #[test]
-fn policy_version_3_differs_only_in_the_version_line() {
+fn policy_version_3_differs_only_in_version_sensitive_spellings() {
     let (cap, result) = b02_capability_and_result();
     let v2 = generate_policy(&result, &cap, None, &[], &WorkloadHashes::default());
     let v3 = generate_policy_with_version(&result, &cap, None, &[], &WorkloadHashes::default(), 3);
+    let server_defaults = "server-defaults {\n        filesystem {";
+    assert_eq!(v2.matches(server_defaults).count(), 1, "{v2}");
     assert_eq!(
-        v2.replacen("policy version=2\n", "policy version=3\n", 1),
+        v2.replacen("policy version=2\n", "policy version=3\n", 1)
+            .replacen(
+                server_defaults,
+                "server-defaults {\n        filesystem replace=#true {",
+                1
+            ),
         v3,
-        "the v3 draft must differ only in the declared version:\n{v3}"
     );
+}
+
+// ── Tool arguments under a generated draft ──
+
+/// A draft as live discovery leaves it: the server process holds runtime
+/// grants, `status` and `read_file` are allowed, and `echo` is denied.
+fn draft_with_runtime_grants(version: u32) -> String {
+    let cap = make_capability(
+        RiskFlags::default(),
+        &["read", "openat"],
+        vec![],
+        vec!["/usr/lib/python3", "/etc/ssl"],
+    );
+    let tool = |name: &str, schema: &str| ToolDefinition {
+        name: name.into(),
+        description: "test".into(),
+        input_schema: Some(schema.into()),
+        ..Default::default()
+    };
+    let discovered = [
+        tool("status", r#"{"type":"object","properties":{}}"#),
+        tool(
+            "read_file",
+            r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#,
+        ),
+        tool(
+            "query_db",
+            r#"{"type":"object","properties":{"sql":{"type":"string"}},"required":["sql"]}"#,
+        ),
+        tool(
+            "echo",
+            r#"{"type":"object","properties":{"text":{"type":"string"}}}"#,
+        ),
+    ];
+    let result = CrossValidationResult {
+        allowed: vec![
+            make_verdict(Permission::ProcessExec, Some("status"), VerdictCase::A),
+            make_verdict(Permission::FileRead, Some("read_file"), VerdictCase::A),
+            // Uses files, but its caller never names one.
+            make_verdict(Permission::FileWrite, Some("query_db"), VerdictCase::A),
+        ],
+        blocked: vec![],
+        warnings: vec![make_verdict(
+            Permission::FileRead,
+            Some("echo"),
+            VerdictCase::C,
+        )],
+    };
+    generate_policy_with_version(
+        &result,
+        &cap,
+        None,
+        &discovered,
+        &WorkloadHashes::default(),
+        version,
+    )
+}
+
+/// The Auditor's answer to one call: `Ok`, or the reason for the refusal.
+fn call(kdl: &str, tool: &str, args: &str) -> Result<(), String> {
+    let policy = compose(kdl, None).unwrap_or_else(|e| panic!("draft must load: {e}\n{kdl}"));
+    let line = crate::legislator::self_test::build_tools_call(1, tool, args);
+    crate::auditor::checker::check_request(&line, &policy)
+        .map(|_| ())
+        .map_err(|e| e.reason)
+}
+
+#[test]
+fn a_draft_accepts_calls_to_tools_that_take_no_path() {
+    for version in [2, 3] {
+        let kdl = draft_with_runtime_grants(version);
+        assert_eq!(call(&kdl, "status", "{}"), Ok(()), "{kdl}");
+        assert_eq!(
+            call(&kdl, "query_db", r#"{"sql":"select a.b from t"}"#),
+            Ok(()),
+            "{kdl}"
+        );
+    }
+}
+
+#[test]
+fn a_draft_does_not_hand_the_servers_own_grants_to_its_tools() {
+    for version in [2, 3] {
+        let kdl = draft_with_runtime_grants(version);
+        assert!(kdl.contains("allow \"/usr/lib/python3/**\""), "{kdl}");
+        for (tool, args) in [
+            ("read_file", r#"{"path":"/usr/lib/python3/x"}"#),
+            ("read_file", r#"{"path":"/etc/ssl/x"}"#),
+            ("status", r#"{"path":"/usr/lib/python3/x"}"#),
+            ("query_db", r#"{"sql":"/usr/lib/python3/x"}"#),
+        ] {
+            assert!(call(&kdl, tool, args).is_err(), "{tool} {args}\n{kdl}");
+        }
+    }
+}
+
+/// The edits the draft's comments ask for work as they are written.
+#[test]
+fn a_draft_opens_with_the_edits_it_names() {
+    use crate::policy::review::MarkerKind;
+    for version in [2, 3] {
+        let kdl = draft_with_runtime_grants(version);
+        let markers: Vec<&str> = kdl
+            .lines()
+            .filter(|l| l.contains(&MarkerKind::ToolPaths.comment_head()))
+            .collect();
+        assert_eq!(markers.len(), 1, "only read_file takes a path: {kdl}");
+        let (_, block) = markers[0].split_once("e.g. ").unwrap();
+        let lines: Vec<String> = kdl
+            .lines()
+            .map(|l| {
+                if l.trim_start().starts_with("tool \"read_file\"") {
+                    format!("{l} {block}")
+                } else {
+                    l.replace("tool \"echo\" deny=#true", "tool \"echo\"")
+                }
+            })
+            .collect();
+        let edited = lines.join("\n");
+        let read = |path: &str| call(&edited, "read_file", &format!("{{\"path\":\"{path}\"}}"));
+        assert_eq!(read("/data/a.txt"), Ok(()), "{edited}");
+        assert!(read("/usr/lib/python3/x").is_err(), "{edited}");
+        assert!(read("/data/.ssh/id_rsa").is_err(), "{edited}");
+        assert!(call(&kdl, "echo", r#"{"text":"hi"}"#).is_err());
+        assert_eq!(call(&edited, "echo", r#"{"text":"hi"}"#), Ok(()));
+    }
+}
+
+/// Without a schema, only a tool that was seen to use files waits for paths.
+#[test]
+fn a_static_draft_asks_for_paths_only_where_files_are_used() {
+    let cap = make_capability(RiskFlags::default(), &["read"], vec![], vec!["/usr/lib/x"]);
+    let result = CrossValidationResult {
+        allowed: vec![
+            make_verdict(Permission::FileWrite, Some("save"), VerdictCase::A),
+            make_verdict(Permission::NetworkOutbound, Some("fetch"), VerdictCase::A),
+        ],
+        blocked: vec![],
+        warnings: vec![],
+    };
+    let kdl = generate_policy(&result, &cap, None, &[], &WorkloadHashes::default());
+    assert_eq!(kdl.matches("REVIEW: tool-paths:").count(), 1, "{kdl}");
+    assert!(kdl.contains("allow \"/data/**\" mode=\"write\""), "{kdl}");
+    assert_eq!(call(&kdl, "fetch", "{}"), Ok(()), "{kdl}");
+    assert!(call(&kdl, "save", "{}").is_err(), "{kdl}");
+}
+
+/// The self-test finds nothing wrong with what the generator writes.
+#[test]
+fn a_draft_passes_the_auditor_probes() {
+    for version in [2, 3] {
+        let policy = compose(&draft_with_runtime_grants(version), None).unwrap();
+        let probes = crate::legislator::self_test::evaluate_auditor_probes(&policy);
+        for name in ["deny-tool", "secret-path", "runtime-path", "sample-call"] {
+            assert!(
+                probes.iter().any(|p| p.name == name && p.passed),
+                "{name}: {probes:?}"
+            );
+        }
+        assert!(probes.iter().all(|p| p.passed || p.skipped), "{probes:?}");
+    }
 }
 
 /// `--policy-version 3` emits a draft that declares `version=3` and

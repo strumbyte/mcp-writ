@@ -41,10 +41,8 @@ pub(super) fn parse_gen_policy_args(
     };
 
     // --policy-version <2|3> (optional; default 2 — 3 declares
-    // `policy version=3`. The generated template carries no
-    // version-sensitive spellings — no `require-path`, no bare
-    // `allow none=#true`, no `replace` — so the declaration alone
-    // makes the draft valid under either grammar)
+    // `policy version=3`. The draft also writes `replace=#true` beside
+    // `allow none=#true` then, which v3 requires and v2 refuses)
     let policy_version_taken = noargs::opt("policy-version")
         .doc("Policy schema version to declare in the draft: 2 (default) or 3")
         .take(&mut raw);
