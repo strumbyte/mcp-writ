@@ -890,6 +890,7 @@ fn build_fs_section(
     let mut parent_refs = 0usize;
     let mut written: HashSet<String> = HashSet::new();
     let mut narrowed: BTreeSet<String> = BTreeSet::new();
+    let mut possible_keys: BTreeSet<String> = BTreeSet::new();
     for path in &capability.strings.paths {
         if path.split('/').any(|segment| segment == "..") {
             parent_refs += 1;
@@ -914,6 +915,9 @@ fn build_fs_section(
                     .into_iter()
                     .map(str::to_string)
                     .collect()
+            } else if !is_tree && may_be_tls_key(&path) {
+                possible_keys.insert(path);
+                continue;
             } else {
                 vec![path]
             };
@@ -937,6 +941,12 @@ fn build_fs_section(
     for path in narrowed {
         out.push_str(&format!(
             "        // not granted as a whole, it may hold private keys: {}\n",
+            escape_kdl_comment(&path)
+        ));
+    }
+    for path in possible_keys {
+        out.push_str(&format!(
+            "        // not granted, it may be a private key: {}\n",
             escape_kdl_comment(&path)
         ));
     }
@@ -1002,10 +1012,27 @@ const PUBLIC_TLS_PATHS: &[&str] = &[
 /// [`PUBLIC_TLS_PATHS`] or under one.
 fn may_hold_tls_keys(dir: &str) -> bool {
     let dir = Path::new(dir);
-    ["/etc/ssl", "/etc/pki"]
-        .iter()
-        .any(|root| dir.starts_with(root))
-        && !PUBLIC_TLS_PATHS.iter().any(|path| dir.starts_with(path))
+    is_in_tls_dir(dir) && !PUBLIC_TLS_PATHS.iter().any(|path| dir.starts_with(path))
+}
+
+fn is_in_tls_dir(path: &Path) -> bool {
+    path.starts_with("/etc/ssl") || path.starts_with("/etc/pki")
+}
+
+/// Whether the file `path` in `/etc/ssl` or `/etc/pki` may be a private key:
+/// its extension says so, or it is outside [`PUBLIC_TLS_PATHS`] and has none
+/// that is only used for certificates and settings.
+fn may_be_tls_key(path: &str) -> bool {
+    let extension = Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "key" => is_in_tls_dir(Path::new(path)),
+        "crt" | "cer" | "cnf" => false,
+        _ => may_hold_tls_keys(path),
+    }
 }
 
 /// Whether `path` resolves into a directory named `private`. A grant follows

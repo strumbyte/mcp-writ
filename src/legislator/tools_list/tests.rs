@@ -2157,14 +2157,6 @@ fn interpreter_prefixes_keep_selected_venv_and_canonical_base() {
     );
 }
 
-/// Runtime fixture for the spelling-preservation contract: launching the
-/// venv's own `bin/python` spelling through the sandboxed discovery path
-/// must put the process inside the venv — `sys.prefix` is the venv and a
-/// package installed only there imports — while launching the canonical base
-/// interpreter spelling must NOT see that package. The positive launch goes
-/// through `spawn_server_sandboxed` so the Warden argv/image handoff itself is
-/// covered; the direct negative control shows what preserving the spelling
-/// protects. Skipped when no python3 with venv support is available.
 #[cfg(all(unix, target_os = "macos"))]
 fn copy_tree_for_venv_fixture(
     source: &std::path::Path,
@@ -2211,14 +2203,28 @@ fn relocated_xcode_python_fixture(dir: &std::path::Path) -> Option<std::path::Pa
         .then_some(python)
 }
 
+/// Runtime fixture for the spelling-preservation contract: launching the
+/// venv's own `bin/python` spelling through the sandboxed discovery path
+/// must put the process inside the venv — `sys.prefix` is the venv and a
+/// package installed only there imports — while launching the canonical base
+/// interpreter spelling must NOT see that package. The positive launch goes
+/// through `spawn_server_sandboxed` so the Warden argv/image handoff itself is
+/// covered; the direct negative control shows what preserving the spelling
+/// protects. Skipped when no python3 with venv support is available.
+///
+/// The relative spelling has discovery scan the working directory, so the test
+/// has one of its own, where nothing else comes and goes.
 #[cfg(unix)]
 #[tokio::test]
 async fn venv_spelling_imports_venv_only_package_and_reports_venv_prefix() {
+    if crate::testutil::run_in_isolated_test_process(
+        "legislator::tools_list::tests::venv_spelling_imports_venv_only_package_and_reports_venv_prefix",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::env::set_current_dir(dir.path()).unwrap();
     let cwd = std::env::current_dir().unwrap();
-    let dir = tempfile::Builder::new()
-        .prefix("mcp-writ-venv-")
-        .tempdir_in(&cwd)
-        .unwrap();
     #[cfg(target_os = "macos")]
     let relocated = relocated_xcode_python_fixture(dir.path());
     #[cfg(not(target_os = "macos"))]
@@ -2244,7 +2250,7 @@ async fn venv_spelling_imports_venv_only_package_and_reports_venv_prefix() {
         eprintln!("python3 with venv support unavailable; skipping");
         return;
     };
-    let venv = dir.path().join("venv");
+    let venv = cwd.join("venv");
     let created = std::process::Command::new(python3)
         .args(["-m", "venv"])
         .arg(&venv)
@@ -3524,6 +3530,23 @@ async fn a_runtime_change_discards_the_answer_and_gets_one_more_attempt() {
     .await;
     assert!(matches!(other, Err(ToolsListError::ParseError(_))));
     assert_eq!(made, 1);
+}
+
+#[test]
+fn only_a_changed_path_makes_a_refused_launch_repeatable() {
+    use crate::error::{SandboxStage, WardenError};
+    let changed = WardenError::ScannedPathChanged {
+        path: PathBuf::from("lib/os.pyc"),
+        detail: "gone".into(),
+    };
+    assert!(matches!(
+        sandboxed_spawn_error(changed, false),
+        ToolsListError::RuntimeChanged(path) if path == Path::new("lib/os.pyc")
+    ));
+    let refused = WardenError::sandbox_setup(SandboxStage::Prepare, "no Landlock");
+    let error = sandboxed_spawn_error(refused, false);
+    assert!(matches!(error, ToolsListError::ProcessSpawn(_)));
+    assert!(error.to_string().contains("no Landlock"), "{error}");
 }
 
 /// Discovery runs a server nobody has reviewed. The macOS profile already

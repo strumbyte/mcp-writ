@@ -1285,3 +1285,23 @@ fn test_ruleset_skips_deny_covered_allow() {
     assert_eq!(grant.state, ControlState::Skipped);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn a_scanned_path_that_changed_is_told_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let file = base.join("file");
+    std::fs::write(&file, "x").unwrap();
+    open_discovery_object(&file, false, None).unwrap();
+    for (path, directory) in [
+        (base.join("gone"), false),
+        (file.join("below"), false),
+        (file.clone(), true),
+    ] {
+        let error = open_discovery_object(&path, directory, None).unwrap_err();
+        assert!(
+            matches!(&error, WardenError::ScannedPathChanged { path: named, .. } if *named == path),
+            "{error}"
+        );
+    }
+}

@@ -159,6 +159,7 @@ impl WinSpawnError {
                 e.kind(),
                 format!("{e} ({} stage)", self.stage.label()),
             )),
+            changed @ WardenError::ScannedPathChanged { .. } => changed,
         }
     }
 }

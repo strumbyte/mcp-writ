@@ -1710,12 +1710,18 @@ fn open_discovery_object(
     directory: bool,
     expected_identity: Option<crate::fspriv::FileIdentity>,
 ) -> Result<std::fs::File, WardenError> {
+    use std::io::ErrorKind;
     use std::os::unix::fs::OpenOptionsExt;
-    let error = |e: std::io::Error| {
-        WardenError::sandbox_setup(
+    let changed = |detail: String| WardenError::ScannedPathChanged {
+        path: path.to_path_buf(),
+        detail,
+    };
+    let error = |e: std::io::Error| match e.kind() {
+        ErrorKind::NotFound | ErrorKind::NotADirectory => changed(e.to_string()),
+        _ => WardenError::sandbox_setup(
             SandboxStage::Prepare,
             format!("Landlock: open scanned path '{}': {e}", path.display()),
-        )
+        ),
     };
     let fd = std::fs::OpenOptions::new()
         .read(true)
@@ -1730,10 +1736,7 @@ fn open_discovery_object(
             crate::fspriv::file_identity(&fd).map_err(error).ok() != Some(expected)
         })
     {
-        return Err(WardenError::sandbox_setup(
-            SandboxStage::Prepare,
-            format!("Landlock: scanned path '{}' changed", path.display()),
-        ));
+        return Err(changed("it is another object now".to_string()));
     }
     Ok(fd)
 }

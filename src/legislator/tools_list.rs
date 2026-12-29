@@ -149,8 +149,8 @@ pub enum ToolsListError {
     },
     /// Pagination could not be completed safely (exceeded limit or loop detected).
     PaginationIncomplete(String),
-    /// The Python installation the server ran from changed meanwhile, so what
-    /// the server could read is not what was checked. Names one entry.
+    /// The files the server runs from changed meanwhile, so what it could read
+    /// is not what was checked. Names one entry.
     RuntimeChanged(PathBuf),
 }
 
@@ -201,8 +201,8 @@ impl fmt::Display for ToolsListError {
             }
             Self::RuntimeChanged(path) => write!(
                 f,
-                "the installation the server runs from changed during discovery ('{}'); \
-                 run the command again once its update has finished",
+                "the files the server runs from changed during discovery ('{}'); \
+                 run the command again once nothing changes them",
                 path.display()
             ),
         }
@@ -308,8 +308,8 @@ pub async fn fetch_tools_list_detailed_with(
     repeat_once_if_runtime_changed(|| fetch_tools_list_once(command, timeout, opts)).await
 }
 
-/// The change is often only another Python writing its bytecode cache, so it
-/// gets one more attempt, from a new scan.
+/// The change is often only another Python writing its bytecode cache, or a
+/// temporary file that is gone, so it gets one more attempt, from a new scan.
 async fn repeat_once_if_runtime_changed<T, F>(
     mut attempt: impl FnMut() -> F,
 ) -> Result<T, ToolsListError>
@@ -585,23 +585,10 @@ fn env_skip_sandbox() -> bool {
         .unwrap_or(false)
 }
 
-/// The deny-by-default policy a discovery server runs under: egress
-/// stays fully denied (tools/list is stdio-only), the fs surface
-/// covers the command's own tree plus the interpreter runtime, the
-/// private TMPDIR is the only writable surface, and the secrets
-/// overlay stays on — the server must not read credentials while
 fn create_discovery_tmpdir() -> Result<ScratchDir, ToolsListError> {
     ScratchDir::create("discover").map_err(ToolsListError::ProcessSpawn)
 }
 
-/// The Warden-isolated spawn. Fail closed: when the sandbox cannot be
-/// established (unsupported mechanism, unbuildable ruleset), discovery
-/// errors rather than run the server outside it.
-/// `allow_best_effort_lifetime` is the explicit
-/// `--unsafe-discovery-best-effort-lifetime` downgrade — the spawn is
-/// still Warden-backed but need not carry a kernel
-/// descendant-lifetime boundary, and the opt-in is announced once per
-/// process so the waived guarantee is never silent.
 #[cfg(test)]
 async fn spawn_server_sandboxed(
     command: &[String],
@@ -629,6 +616,14 @@ async fn spawn_server_sandboxed_with_report(
     Ok((child, tmp, report))
 }
 
+/// The Warden-isolated spawn. Fail closed: when the sandbox cannot be
+/// established (unsupported mechanism, unbuildable ruleset), discovery
+/// errors rather than run the server outside it.
+/// `allow_best_effort_lifetime` is the explicit
+/// `--unsafe-discovery-best-effort-lifetime` downgrade — the spawn is
+/// still Warden-backed but need not carry a kernel
+/// descendant-lifetime boundary, and the opt-in is announced once per
+/// process so the waived guarantee is never silent.
 async fn spawn_server_sandboxed_reporting(
     command: &[String],
     allow_best_effort_lifetime: bool,
@@ -794,11 +789,23 @@ async fn spawn_server_sandboxed_reporting(
     let crate::warden::SpawnAttempt { report, outcome } = attempt;
     match outcome {
         Ok(child) => Ok((child, tmp, report, watched)),
-        Err(e) => Err(ToolsListError::ProcessSpawn(io::Error::other(format!(
-            "sandboxed discovery spawn failed: {e}{}",
-            lifetime_boundary_hint(&e.to_string(), allow_best_effort_lifetime)
-        )))),
+        Err(e) => Err(sandboxed_spawn_error(e, allow_best_effort_lifetime)),
     }
+}
+
+/// A file that went away between the scan and the launch, often another
+/// program's temporary one, is worth a new scan; any other refusal is final.
+fn sandboxed_spawn_error(
+    error: crate::error::WardenError,
+    allow_best_effort_lifetime: bool,
+) -> ToolsListError {
+    if let crate::error::WardenError::ScannedPathChanged { path, .. } = error {
+        return ToolsListError::RuntimeChanged(path);
+    }
+    ToolsListError::ProcessSpawn(io::Error::other(format!(
+        "sandboxed discovery spawn failed: {error}{}",
+        lifetime_boundary_hint(&error.to_string(), allow_best_effort_lifetime)
+    )))
 }
 
 #[cfg(windows)]

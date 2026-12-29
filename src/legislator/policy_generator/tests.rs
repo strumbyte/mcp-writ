@@ -3621,6 +3621,34 @@ fn a_draft_grants_no_directory_that_holds_tls_keys() {
     }
 }
 
+/// Keys often lie beside the certificates, outside a `private` directory.
+#[test]
+fn a_draft_grants_no_file_that_may_be_a_tls_key() {
+    let keys = [
+        "/etc/pki/consumer/key.pem",
+        "/etc/pki/nssdb/key4.db",
+        "/etc/ssl/certs/server.KEY",
+        "/etc/ssl/server.key",
+        "/etc/ssl/server.pem",
+    ];
+    let public = [
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+        "/etc/pki/tls/ct_log_list.cnf",
+        "/etc/ssl/cert.pem",
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/ssl/server.crt",
+        "/usr/lib/app/translation.key",
+    ];
+    let strings = keys.iter().chain(&public).copied().collect();
+    let cap = make_capability(RiskFlags::default(), &["read"], vec![], strings);
+    let kdl = generate_policy(&empty_result(), &cap, None, &[], &WorkloadHashes::default());
+    assert_eq!(load_policy_str(&kdl).fs.read_only, public, "{kdl}");
+    for key in keys {
+        let note = format!("// not granted, it may be a private key: {key}\n");
+        assert_eq!(kdl.matches(&note).count(), 1, "{key}\n{kdl}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_link_into_a_private_directory_is_no_public_path() {
