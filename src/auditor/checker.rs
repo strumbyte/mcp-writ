@@ -23,6 +23,10 @@ pub const REQUEST_STATE_MAX_BYTES: usize = 65_536;
 /// collapses both authorization refusals into, so the two cannot be
 /// told apart by the client.
 pub(crate) const REASON_TOOL_NOT_ALLOWED: &str = "tool is not allowed";
+/// The tools/call denial reason for a call that names no path to a tool
+/// that must be given one.
+pub(crate) const REASON_MISSING_PATH: &str = "filesystem-restricted tool is missing a path target \
+     (checked path/file/uri and nested string fields)";
 /// The tools/call denial reason for a name with no policy entry at
 /// all. Distinct in the audit record; identical on the wire.
 const REASON_TOOL_NOT_FOUND: &str = "tool not found in policy (default deny)";

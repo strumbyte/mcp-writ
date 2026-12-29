@@ -791,7 +791,6 @@ async fn read_jsonrpc_line<R: tokio::io::AsyncRead + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::legislator::self_test_auditor::first_allowed_tool;
     use crate::policy::kdl_loader::parse_kdl_policy;
 
     #[test]
@@ -1006,10 +1005,6 @@ mod tests {
         "##;
         let fetch_only = parse_kdl_policy(only_fetch).unwrap();
         assert!(file_reading_tool(&fetch_only).is_none());
-        assert_eq!(
-            first_allowed_tool(&fetch_only).map(|t| t.name.as_str()),
-            Some("fetch_url")
-        );
     }
 
     #[test]

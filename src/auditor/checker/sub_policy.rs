@@ -263,8 +263,7 @@ pub(super) fn check_tool_sub_policy(
                 return Err(PolicyViolation::new(
                     tool.name.clone(),
                     DenialKind::Other,
-                    "filesystem-restricted tool is missing a path target \
-                     (checked path/file/uri and nested string fields)",
+                    super::REASON_MISSING_PATH,
                 ));
             }
             // The policy side is fixed for the whole request — resolve

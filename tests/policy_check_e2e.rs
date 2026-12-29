@@ -1399,10 +1399,11 @@ async fn draft_for_unreadable_source_names_the_gap() {
 #[tokio::test]
 async fn generate_policy_version_2_draft_migration_never_fails() {
     // The default draft declares `policy version=2`; `check`'s v3
-    // migration preview replays it under v3 rules and must never come
-    // back `simulation_failed` — B-02 was the generated template
-    // producing exactly that report. `fields_differ` or `unchanged`
-    // are both fine; the generated shape decides which.
+    // migration preview replays it under v3 rules. A draft with no tools
+    // must not come back `simulation_failed`: `fields_differ` or
+    // `unchanged` are both fine. One with a tool that takes no path does,
+    // as `check_v2_require_path_migration_preview_is_simulation_failed`
+    // shows for the same block.
     let name = if cfg!(windows) { "py" } else { "python3" };
     if mcp_writ::workload::resolve_command_path(name).is_err() {
         common::skip_e2e_test("generate-policy v2: interpreter not on PATH");
@@ -1452,6 +1453,73 @@ async fn generate_policy_version_2_draft_migration_never_fails() {
         status == "fields_differ" || status == "unchanged",
         "the generated template must not drive simulation_failed, got {status}"
     );
+}
+
+/// A tool that takes no path gets a block whose v2 spelling the v3 preview
+/// cannot replay. The preview only informs: `check` answers for both drafts
+/// alike.
+#[tokio::test]
+async fn a_draft_with_a_pathless_tool_previews_as_information_only() {
+    let name = if cfg!(windows) { "py" } else { "python3" };
+    if mcp_writ::workload::resolve_command_path(name).is_err() {
+        common::skip_e2e_test("generate-policy pathless: interpreter not on PATH");
+        return;
+    }
+    let Some(dir) = common::restricted_tempdir() else {
+        common::skip_e2e_test("generate-policy pathless: no write-restricted temp root");
+        return;
+    };
+    let script = dir.path().join("server.py");
+    std::fs::write(
+        &script,
+        "import subprocess\n\
+         from mcp.server.fastmcp import FastMCP\n\
+         mcp = FastMCP('x')\n\
+         @mcp.tool()\n\
+         def run_command(command: str) -> str:\n\
+         \x20   \"\"\"Execute a shell command\"\"\"\n\
+         \x20   return subprocess.run(command, shell=True).stdout\n",
+    )
+    .unwrap();
+
+    let mut checks = Vec::new();
+    for version in ["2", "3"] {
+        let draft = dir.path().join(format!("draft{version}.kdl"));
+        let mut cmd = Command::new(bin());
+        cmd.args(["generate-policy", "--policy-version", version, "--output"])
+            .arg(&draft)
+            .args(["--", name])
+            .arg(&script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let out = timeout(Duration::from_secs(TIMEOUT_SECS), cmd.output())
+            .await
+            .expect("generate-policy timed out")
+            .expect("run generate-policy");
+        assert!(out.status.success(), "stderr: {}", stderr_text(&out));
+        let text = std::fs::read_to_string(&draft).unwrap();
+        assert!(text.contains("require-path #false } }"), "{text}");
+
+        let out = run_check(&["--policy".into(), policy_arg(&draft)]).await;
+        let json = check_json(&out.stdout);
+        let migration = member(json.value(), "migration");
+        if version == "2" {
+            assert_eq!(
+                member(migration, "status").as_string_str().unwrap(),
+                "simulation_failed"
+            );
+        } else {
+            assert!(
+                migration.kind().is_null(),
+                "{}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+        let status = member(json.value(), "status").as_string_str().unwrap();
+        checks.push((status.to_string(), out.status.code()));
+    }
+    assert_eq!(checks[0], checks[1], "the preview changes neither");
 }
 
 #[tokio::test]

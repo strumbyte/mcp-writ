@@ -545,7 +545,7 @@ mcp-writ generate-policy --binary /usr/bin/node --output policy.kdl -- node my-m
 mcp-writ generate-policy --self-test -- python server.py
 ```
 
-`--self-test` は必ず草案を出したあと、stderr に `auditor: pass/fail` と別行の `warden:` を出す。Auditor プローブの詳細は checker の結果であり、実プロキシの観察ではない。JSON-RPC のポリシーエラー、MCP の `isError`、捏造した `EACCES` 文言は Warden pass にしない。Warden `pass` は、ハンドシェイクと制御呼び出しのあと Linux で SIGSYS を観測した場合だけである。非 Linux では子が起動できれば `warden: skipped`、起動失敗なら `warden: inconclusive`。stderr には `spawn:` があり、Linux では診断用 overlay（元ドラフトではない）を示す `probe-policy:` もある。草案の自動適用はしない。
+`--self-test` は必ず草案を出したあと、stderr に `auditor: pass/fail` と別行の `warden:` を出す。Auditor プローブは、deny ツール、スキーマ外の呼び出し、秘密パス、サーバープロセスにだけ許可したパスが拒否されることを確かめ、許可した各ツールへ見本の呼び出しを 1 回行う。パスを取らないツールは受け付けなければならず、許可の追加待ちのツールは失敗とせず名前を示す。秘密パスは、親ディレクトリをツールに許可した状態でも試し、データを足した後も overlay が効くことを示す。Auditor プローブの詳細は checker の結果であり、実プロキシの観察ではない。JSON-RPC のポリシーエラー、MCP の `isError`、捏造した `EACCES` 文言は Warden pass にしない。Warden `pass` は、ハンドシェイクと制御呼び出しのあと Linux で SIGSYS を観測した場合だけである。非 Linux では子が起動できれば `warden: skipped`、起動失敗なら `warden: inconclusive`。stderr には `spawn:` があり、Linux では診断用 overlay（元ドラフトではない）を示す `probe-policy:` もある。草案の自動適用はしない。
 
 **草案に出る解析の抜け:** 解析できなかった部分は `// REVIEW:` コメントになる。見つからなかった能力を「能力がない」と読み違えないためである。
 
@@ -560,6 +560,8 @@ mcp-writ generate-policy --self-test -- python server.py
 **草案の起動対象ハッシュ:** `server "auto-generated"` ブロックは、`run` が束縛するのと同じ起動対象をピンする。`binary-hash` は解決済み `argv[0]`（ネイティブのサーバーバイナリ、または `python server.py` / `node index.js` のインタプリタ）を対象にし、`entrypoint-hash` は最初のペイロード引数がスクリプトファイルのときにそれを対象にする。ダイジェストは**このホスト**のもの — 草案内の REVIEW コメントが、デプロイ先ホストでの再計算と、サーバーまたはインタプリタ更新時の草案再生成を促す。argv からペイロードを束縛できない起動形 — `python -m <module>`、`npx <pkg>`、inline eval（`-c` / `-e` / `--eval` / `--command`、連結・`=` 形式を含む）— では架空のハッシュを出さず、`// REVIEW:` コメントで理由を記録する。`run` 側の強制は[起動対象ハッシュの検証](#41-run--stdio-ラッパー)を参照。
 
 **草案のランタイム既定:** 起動 argv がモデル化済みインタプリタ（`python`/`py`、`node`、`npx` — スクリプトペイロード、`python -m <module>`、inline eval）を指す場合、解釈系サーバーが実際に起動できるよう `defaults` へ argv 由来の事実を投入する。`syscalls` にはインタプリタ共通の Linux ベースライン（`examples/policies/runtime/<rt>.kdl` と同じ許可リスト。`extends` は不要）を埋め込み、`filesystem` には解決済み起動から導いた読み取り許可を足す — 解決済みインタプリタのディレクトリとインストール prefix、`argv[0]` 表記位置の prefix（venv の `bin/python` シンボリンクは `site-packages` を抱えるツリーを指し、その `pyvenv.cfg` の `home=` はコピー型 `python.exe` からは見えないベース prefix を指す）、ペイロードの import が解決されるパッケージツリー（`node_modules` の親、または最寄りの `package.json` / `site-packages` 祖先）、および共有ベースラインファイルが Linux で列挙するホストパス（`/usr/lib`、`/etc/ssl`、`/proc`、`/dev/null` mode=write、Python の TZDB 検索パス）。ファイルシステムのルートとホームディレクトリは許可しない。その直下に置いたスクリプトはファイル単体で、そこへインストールしたパッケージは `node_modules` と `package.json` だけ、インタプリタは `lib`・`lib64`・`pyvenv.cfg` だけを許可する。何も許可できなかったディレクトリは草案のコメントに名前が出る。各シード行には `// seeded from <事実>` の由来コメントと `// REVIEW: runtime-seed:` マーカーが付く — サーバーが実際に読む行だけ残して削る。データ・作業ディレクトリは推測せず、オペレータの許可に任せる。コメントアウトされた `environment` 雛形がランタイム別の固定候補（`NODE_EXTRA_CA_CERTS`、`REQUESTS_CA_BUNDLE`、プロキシ変数など）を列挙する — 草案は何も有効化しないため、名前をアンコメントするまで子の制限環境は変わらない。値と宛先は推測せず、候補名を親環境から走査して集めることもしない。モデル化済みファミリを名指さない起動 — ネイティブバイナリ、`env` 越しや改名されたインタプリタ — には何も投入せず、`defaults` の出力は変わらない。
+
+**草案のツール引数:** `defaults.filesystem` の許可はサーバープロセスを起動するためのもので、呼び出し側が指定してよいパスではない。そのため草案は `server-defaults { filesystem { allow none=#true } }`（version 3 の草案では `replace=#true` 付き）で全ツールを閉じる。インタプリタに必要な許可を通じて `/proc/self/environ` を読む呼び出しは通らない。パスを取らないツールには `filesystem { require-path #false }` が付き、そのまま呼び出せる。パスを取るツールには `// REVIEW: tool-paths:` マーカーが付き、`filesystem { allow "/data/**" mode="read" }` のように対象データをツール内へ足すまで、すべての呼び出しを拒否する。`defaults.filesystem` に足すだけではツールには開かない。Linux ではツール内の `allow` がプロセスにも許可されるため、それだけで足りる。macOS と Windows では `defaults.filesystem` にも同じパスが要る。パスを取るかどうかは `inputSchema` の引数名で判断し、スキーマがない場合（静的な草案）はソースがファイルを使うかで判断する。
 
 **ロード時の未解消 `// REVIEW` マーカー:** ポリシー内に残った `// REVIEW` マーカーは、未完了のオペレータ作業を意味する — デプロイ先ホストで再計算されていないハッシュ、生成器が pin できなかったペイロードなど。ポリシーのロードは、ルートファイルと `extends`/`include` が取り込む全ファイルにわたりマーカーを数え（`//` 行コメントと `/* */` ブロックコメント、KDL ノードと同じ行のマーカーを含む。引用・複数行・raw 文字列内の `REVIEW` は文字列でありマーカーではない）、`MCP_WRIT_REVIEW_MODE` に従って扱う。`warn`（既定。未設定・空も同じ）は各マーカーのファイルと行を stderr に出して続行する。`refuse`（別名 `strict`）はロードをポリシー検証エラーで失敗させ、未レビューの草案が起動に到達しないようにする。`off` は意図的に保持する草案向けに警告を黙らせる。不明な値は fail-close で `refuse` になる。例外は `check`（[§4.15](#415-check--ポリシードリフト再検証)）のみ — モードを強制せず、常にマーカーを drift として帯域内に報告する。
 
@@ -1591,7 +1593,7 @@ filesystem / network / 軌跡の各ゲートは従来どおり適用される。
 
 | 証拠 | 意味 |
 |------|------|
-| Auditor | `checker::check_request` のポリシーエラー（deny ツール、秘密パスなど）。**実プロキシの観察ではない**。`auditor:` 行に `warden` は出さない。 |
+| Auditor | `checker::check_request` の結果。ポリシーエラー（deny ツール、秘密パス、サーバープロセスにだけ許可したパスなど）と、許可した各ツールへの見本の呼び出し。**実プロキシの観察ではない**。`auditor:` 行に `warden` は出さない。 |
 | Warden | ハンドシェイクと制御呼び出しのあと Linux で SIGSYS（`warden: pass`）。JSON-RPC の `EACCES` / `isError` 文言は OS 証拠ではない（`inconclusive`）。起動失敗は `inconclusive`。非 Linux で起動できれば `skipped`。プローブは診断用 overlay（`probe-policy:`）であり、元ドラフトではない。 |
 
 終了コード: `0` は証拠あり、`2` は不足、`1` は生成 / パース失敗。
