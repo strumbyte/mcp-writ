@@ -333,3 +333,41 @@ fn binary_option_is_reported_when_the_server_is_a_script() {
     );
     assert!(!stderr(&[]).contains("--binary"));
 }
+
+/// An interrupted discovery cannot remove its private directory; the next one
+/// does.
+#[cfg(unix)]
+#[test]
+fn an_interrupted_discovery_leaves_nothing_for_good() {
+    let temp = tempfile::tempdir().unwrap();
+    let discover = |server: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_mcp-writ"))
+            .args(["generate-policy", "--live-discovery", "--"])
+            .args(server)
+            .env("TMPDIR", temp.path())
+            .env("MCP_WRIT_SKIP_SANDBOX", "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let left = || -> Vec<PathBuf> {
+        std::fs::read_dir(temp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect()
+    };
+
+    let mut interrupted = discover(&["sleep", "20"]);
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while left().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "no discovery started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    interrupted.kill().unwrap();
+    interrupted.wait().unwrap();
+    assert_eq!(left().len(), 1, "a killed process removes nothing");
+
+    discover(&["true"]).wait().unwrap();
+    assert_eq!(left(), Vec::<PathBuf>::new());
+}

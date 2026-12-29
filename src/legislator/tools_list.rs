@@ -4,11 +4,9 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
+use crate::fspriv::ScratchDir;
 use crate::protocol::tools_list::{
     MAX_PAGES, MAX_TOTAL_PAGE_BYTES, MAX_TOTAL_TOOLS, ToolsListParseError,
     parse_tools_list_response_page,
@@ -555,7 +553,7 @@ async fn spawn_server(
     command: &[String],
     inherit_stderr: bool,
     opts: &DiscoveryOptions,
-) -> Result<(DiscoveryChild, Option<PathBuf>), ToolsListError> {
+) -> Result<(DiscoveryChild, Option<ScratchDir>), ToolsListError> {
     if opts.restrict_environment {
         if env_skip_sandbox() {
             return spawn_server_plain_restricted(command, inherit_stderr)
@@ -592,34 +590,8 @@ fn env_skip_sandbox() -> bool {
 /// covers the command's own tree plus the interpreter runtime, the
 /// private TMPDIR is the only writable surface, and the secrets
 /// overlay stays on — the server must not read credentials while
-fn create_discovery_tmpdir() -> Result<PathBuf, ToolsListError> {
-    let tmp = std::env::temp_dir() // nosemgrep: rust.lang.security.temp-dir.temp-dir
-        .join(format!(
-            "mcp-writ-discover-{}",
-            crate::fspriv::unique_suffix()
-        ));
-    // Exclusive create at the requested mode: the private TMPDIR
-    // never exists first with default (or pre-existing) permissions.
-    #[cfg(unix)]
-    let created = {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new().mode(0o700).create(&tmp)
-    };
-    #[cfg(not(unix))]
-    let created = std::fs::DirBuilder::new().create(&tmp);
-    created.map_err(ToolsListError::ProcessSpawn)?;
-    #[cfg(unix)]
-    {
-        // The creation mode is masked by the process umask — chmod
-        // the exact 0700 so owner access cannot be masked away. On
-        // failure the fresh dir is removed: neither discovery path
-        // may run against a directory with unusable permissions.
-        if let Err(e) = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700)) {
-            let _ = std::fs::remove_dir_all(&tmp);
-            return Err(ToolsListError::ProcessSpawn(e));
-        }
-    }
-    Ok(tmp)
+fn create_discovery_tmpdir() -> Result<ScratchDir, ToolsListError> {
+    ScratchDir::create("discover").map_err(ToolsListError::ProcessSpawn)
 }
 
 /// The Warden-isolated spawn. Fail closed: when the sandbox cannot be
@@ -634,7 +606,7 @@ fn create_discovery_tmpdir() -> Result<PathBuf, ToolsListError> {
 async fn spawn_server_sandboxed(
     command: &[String],
     allow_best_effort_lifetime: bool,
-) -> Result<(crate::warden::RunningChild, PathBuf), ToolsListError> {
+) -> Result<(crate::warden::RunningChild, ScratchDir), ToolsListError> {
     let (child, tmp, _report, _watched) =
         spawn_server_sandboxed_reporting(command, allow_best_effort_lifetime, &[]).await?;
     Ok((child, tmp))
@@ -647,7 +619,7 @@ async fn spawn_server_sandboxed_with_report(
 ) -> Result<
     (
         crate::warden::RunningChild,
-        PathBuf,
+        ScratchDir,
         crate::warden::WardenReport,
     ),
     ToolsListError,
@@ -664,7 +636,7 @@ async fn spawn_server_sandboxed_reporting(
 ) -> Result<
     (
         crate::warden::RunningChild,
-        PathBuf,
+        ScratchDir,
         crate::warden::WardenReport,
         crate::fspriv::TreeSnapshot,
     ),
@@ -703,7 +675,7 @@ async fn spawn_server_sandboxed_reporting(
     // fails the spawn exactly like a policy error does.
     let (policy, _discovery_grants, _discovery_exec_map_dirs) = match tokio::task::spawn_blocking({
         let command = command.to_vec();
-        let tmp = tmp.clone();
+        let tmp = tmp.path().to_path_buf();
         let resolved = resolved.clone();
         let selected = selected.clone();
         let helpers = helpers.to_vec();
@@ -720,11 +692,8 @@ async fn spawn_server_sandboxed_reporting(
     })
     .await
     {
-        Ok(policy) => policy.inspect_err(|_| {
-            let _ = std::fs::remove_dir_all(&tmp);
-        })?,
+        Ok(policy) => policy.inspect_err(|_| {})?,
         Err(e) => {
-            let _ = std::fs::remove_dir_all(&tmp);
             return Err(ToolsListError::ProcessSpawn(io::Error::other(format!(
                 "discovery policy worker failed: {e}"
             ))));
@@ -739,7 +708,7 @@ async fn spawn_server_sandboxed_reporting(
         discovery_grants: Some(_discovery_grants),
         restrict_environment: true,
         allowed_names: Vec::new(),
-        tmpdir: Some(tmp.clone()),
+        tmpdir: Some(tmp.path().to_path_buf()),
         // The deny-by-default filesystem never grants the caller's
         // workspace, and an ungranted inherited cwd makes getcwd(2)
         // fail under sandbox-exec — which kills shells and the
@@ -751,7 +720,7 @@ async fn spawn_server_sandboxed_reporting(
         cwd: if needs_inherited_cwd(command) {
             None
         } else {
-            Some(tmp.clone())
+            Some(tmp.path().to_path_buf())
         },
         ..Default::default()
     };
@@ -789,7 +758,6 @@ async fn spawn_server_sandboxed_reporting(
         let recheck = match std::fs::canonicalize(&selected) {
             Ok(recheck) => recheck,
             Err(e) => {
-                let _ = std::fs::remove_dir_all(&tmp);
                 return Err(ToolsListError::ProcessSpawn(io::Error::other(format!(
                     "selected interpreter '{}' cannot be revalidated before launch: {e}",
                     selected.display()
@@ -797,7 +765,6 @@ async fn spawn_server_sandboxed_reporting(
             }
         };
         if recheck != resolved {
-            let _ = std::fs::remove_dir_all(&tmp);
             return Err(ToolsListError::ProcessSpawn(io::Error::other(format!(
                 "selected interpreter '{}' now resolves to '{}' instead of the pinned image '{}'",
                 selected.display(),
@@ -811,7 +778,6 @@ async fn spawn_server_sandboxed_reporting(
     let launch_command = {
         let mut launch_command = command.to_vec();
         let Some(selected) = program.to_str() else {
-            let _ = std::fs::remove_dir_all(&tmp);
             return Err(ToolsListError::ProcessSpawn(io::Error::other(format!(
                 "selected interpreter '{}' is not representable as launch argv",
                 program.display()
@@ -828,13 +794,10 @@ async fn spawn_server_sandboxed_reporting(
     let crate::warden::SpawnAttempt { report, outcome } = attempt;
     match outcome {
         Ok(child) => Ok((child, tmp, report, watched)),
-        Err(e) => {
-            let _ = std::fs::remove_dir_all(&tmp);
-            Err(ToolsListError::ProcessSpawn(io::Error::other(format!(
-                "sandboxed discovery spawn failed: {e}{}",
-                lifetime_boundary_hint(&e.to_string(), allow_best_effort_lifetime)
-            ))))
-        }
+        Err(e) => Err(ToolsListError::ProcessSpawn(io::Error::other(format!(
+            "sandboxed discovery spawn failed: {e}{}",
+            lifetime_boundary_hint(&e.to_string(), allow_best_effort_lifetime)
+        )))),
     }
 }
 
@@ -866,7 +829,7 @@ fn lifetime_boundary_hint(detail: &str, best_effort_armed: bool) -> &'static str
 fn spawn_server_plain_restricted(
     command: &[String],
     inherit_stderr: bool,
-) -> Result<(tokio::process::Child, Option<PathBuf>), ToolsListError> {
+) -> Result<(tokio::process::Child, Option<ScratchDir>), ToolsListError> {
     static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         eprintln!(
@@ -904,9 +867,9 @@ fn spawn_server_plain_restricted(
             }
         }
     }
-    cmd.env("TMPDIR", &tmp);
-    cmd.env("TMP", &tmp);
-    cmd.env("TEMP", &tmp);
+    cmd.env("TMPDIR", tmp.path());
+    cmd.env("TMP", tmp.path());
+    cmd.env("TEMP", tmp.path());
     match cmd.spawn() {
         Ok(mut child) => {
             if inherit_stderr {
@@ -914,10 +877,7 @@ fn spawn_server_plain_restricted(
             }
             Ok((child, Some(tmp)))
         }
-        Err(e) => {
-            let _ = std::fs::remove_dir_all(&tmp);
-            Err(ToolsListError::ProcessSpawn(e))
-        }
+        Err(e) => Err(ToolsListError::ProcessSpawn(e)),
     }
 }
 
@@ -926,7 +886,7 @@ fn spawn_server_plain_restricted(
 fn spawn_server_plain_ambient(
     command: &[String],
     inherit_stderr: bool,
-) -> Result<(tokio::process::Child, Option<PathBuf>), ToolsListError> {
+) -> Result<(tokio::process::Child, Option<ScratchDir>), ToolsListError> {
     let mut cmd = tokio::process::Command::new(&command[0]);
     cmd.args(&command[1..])
         .stdin(Stdio::piped())
@@ -996,20 +956,14 @@ async fn shutdown_child(child: &mut DiscoveryChild) {
     }
 }
 
-fn remove_discovery_tmpdir(dir: Option<PathBuf>) {
-    if let Some(dir) = dir {
-        let _ = std::fs::remove_dir_all(dir);
-    }
-}
-
 /// End the server, then refuse its answer if a tree it could read whole is no
 /// longer what the secret scan saw.
 async fn finish_server(
     mut child: DiscoveryChild,
-    tmpdir: Option<PathBuf>,
+    tmpdir: Option<ScratchDir>,
 ) -> Result<(), ToolsListError> {
     shutdown_child(&mut child).await;
-    remove_discovery_tmpdir(tmpdir);
+    drop(tmpdir);
     let DiscoveryChild::Sandboxed(_, watched) = child else {
         return Ok(());
     };

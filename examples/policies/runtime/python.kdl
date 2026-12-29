@@ -16,7 +16,8 @@
 // carries a `// seeded from …` provenance comment and a REVIEW marker;
 // data directories are never inferred and stay the operator's grants.
 // On Linux additionally grant, when present: /usr/lib, /lib,
-// /lib64, /usr/local/lib, /etc/ssl, and /proc; /dev/null needs
+// /lib64, /usr/local/lib, /etc/ssl/certs, /etc/ssl/openssl.cnf (not all
+// of /etc/ssl: its private/ holds keys), and /proc; /dev/null needs
 // mode="write" — runtimes open it read-write for stdio redirection.
 // Zone-aware servers (e.g. mcp-server-time via ZoneInfo) also need the
 // host TZDB search path — /usr/share/zoneinfo et al.: a denied lookup

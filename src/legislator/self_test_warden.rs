@@ -197,13 +197,21 @@ fn warden_probe_policy_notes() -> String {
 /// The system trees the probe policy grants read-only wherever they
 /// exist — an interpreter install prefix beneath one of these needs
 /// no new grant, so discovery must not spend its scan budget carving
-/// it either. `/etc/ssl` carries the OpenSSL configuration: Node
-/// reads `openssl.cnf` during early init and dies inside the sandbox
-/// without it, and the dir cannot cover WARDEN_PROBE_PATH, so the
-/// OS-deny evidence stands.
+/// it either. None covers WARDEN_PROBE_PATH, so the OS-deny evidence
+/// stands, or `/etc/ssl/private`.
 pub(crate) const PROBE_BASE_DIRS: &[&str] = &[
-    "/usr", "/lib", "/lib64", "/bin", "/sbin", "/proc", "/dev", "/etc/ssl",
+    "/usr",
+    "/lib",
+    "/lib64",
+    "/bin",
+    "/sbin",
+    "/proc",
+    "/dev",
+    "/etc/ssl/certs",
 ];
+
+#[cfg(not(target_os = "macos"))]
+const OPENSSL_CONFIG: &str = "/etc/ssl/openssl.cnf";
 
 /// Build the diagnostic policy: tool FS empty, secret-overlay off, defaults Landlock only.
 pub fn prepare_warden_probe_policy(draft: &Policy, tmpdir: &Path, command: &[String]) -> Policy {
@@ -223,6 +231,12 @@ pub fn prepare_warden_probe_policy(draft: &Policy, tmpdir: &Path, command: &[Str
     #[cfg(not(target_os = "macos"))]
     for dir in PROBE_BASE_DIRS {
         push_landlock_dir(&mut policy.fs.read_only, &format!("{dir}/**"));
+    }
+    // Node reads the OpenSSL configuration during early init and dies inside
+    // the sandbox without it.
+    #[cfg(not(target_os = "macos"))]
+    if Path::new(OPENSSL_CONFIG).exists() {
+        push_unique(&mut policy.fs.read_only, OPENSSL_CONFIG);
     }
     // libuv and CPython open `/dev/null` read-write for stdio
     // redirection — a read-only `/dev/**` grant cannot satisfy the
@@ -921,7 +935,8 @@ mod tests {
             );
             // `/dev/null` is the intended *file* grant — libuv/CPython
             // open it read-write for stdio, so it stays a literal
-            // spelling the backend hands file-scoped rights. Every
+            // spelling the backend hands file-scoped rights, and so does
+            // the OpenSSL configuration. Every
             // other grant must name a directory: Landlock PathBeneath
             // rejects file fds whose mask carries directory-only
             // rights (EINVAL).
@@ -937,7 +952,7 @@ mod tests {
                 .chain(prepared.fs.read_write.iter())
             {
                 let base = path.trim_end_matches("/**").trim_end_matches("/*");
-                if base == "/dev/null" {
+                if base == "/dev/null" || path == OPENSSL_CONFIG {
                     continue;
                 }
                 assert!(

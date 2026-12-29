@@ -59,12 +59,14 @@ pub(crate) use pinned::{path_under_share_root, replaceable_permitted_for};
 #[cfg(unix)]
 pub(crate) use pinned::{require_root_controlled_chain, require_root_controlled_file};
 pub(crate) use snapshot::TreeSnapshot;
+pub(crate) use tempdir::ScratchDir;
 #[cfg(target_os = "linux")]
 pub(crate) use tempdir::create_held_dir;
 #[cfg(windows)]
 pub use tempdir::restrict_handle_owner_only;
 #[cfg(target_os = "macos")]
 pub(crate) use tempdir::take_abandoned;
+#[cfg(test)]
 pub(crate) use tempdir::unique_suffix;
 #[cfg(unix)]
 pub(crate) use tempdir::{HELD_SUFFIX, abandoned_dirs, create_held_tempdir};

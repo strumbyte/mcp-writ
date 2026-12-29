@@ -175,6 +175,68 @@ pub(crate) fn take_abandoned(dir: &Path) -> Option<fs::File> {
         .then_some(held)
 }
 
+/// The directory of one short-lived job, removed when dropped. A process
+/// that ends without dropping it, as on Ctrl+C or a SIGKILL, leaves it
+/// behind: on Unix the next job with the same label removes it.
+pub(crate) struct ScratchDir {
+    path: PathBuf,
+    /// `None` where the filesystem has no locks: the directory is then
+    /// left alone by later jobs.
+    #[cfg(unix)]
+    _held: Option<fs::File>,
+}
+
+impl ScratchDir {
+    /// Create `mcp-writ-<label>-…` under the system temp dir, mode 0700 on
+    /// Unix.
+    #[cfg(unix)]
+    pub(crate) fn create(label: &str) -> io::Result<Self> {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let temp = std::env::temp_dir(); // nosemgrep: rust.lang.security.temp-dir.temp-dir
+        let prefix = format!("mcp-writ-{label}-");
+        for (dir, _held) in abandoned_dirs(&temp, &prefix) {
+            let _ = fs::remove_dir_all(dir);
+        }
+        let create = |suffix: &str| {
+            let dir = temp.join(format!("{prefix}{}{suffix}", unique_suffix()));
+            // Exclusive create at the requested mode: the directory never
+            // exists first with default (or pre-existing) permissions.
+            fs::DirBuilder::new().mode(0o700).create(&dir)?;
+            // The umask can take bits off the creation mode, the owner's
+            // included.
+            if let Err(e) = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)) {
+                let _ = fs::remove_dir(&dir);
+                return Err(e);
+            }
+            Ok(dir)
+        };
+        let (path, held) = match create_held_dir(|| create(HELD_SUFFIX)) {
+            Ok((path, held)) => (path, Some(held)),
+            Err(_) => (create("")?, None),
+        };
+        Ok(Self { path, _held: held })
+    }
+
+    /// Create `mcp-writ-<label>-…` under the system temp dir.
+    #[cfg(not(unix))]
+    pub(crate) fn create(label: &str) -> io::Result<Self> {
+        let path = std::env::temp_dir() // nosemgrep: rust.lang.security.temp-dir.temp-dir
+            .join(format!("mcp-writ-{label}-{}", unique_suffix()));
+        fs::create_dir(&path)?;
+        Ok(Self { path })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
 /// Restrict `dir` to the current user. Unix sets mode 0700 (and macOS
 /// refuses residual extended-ACL access grants — read/list/search as
 /// well as write/control, since a Darwin allow ACE overrides the mode

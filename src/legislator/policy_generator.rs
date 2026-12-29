@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use crate::inspector::profile::CapabilityProfile;
@@ -889,6 +889,7 @@ fn build_fs_section(
     let mut granted: Vec<(PathBuf, &'static str)> = Vec::new();
     let mut parent_refs = 0usize;
     let mut written: HashSet<String> = HashSet::new();
+    let mut narrowed: BTreeSet<String> = BTreeSet::new();
     for path in &capability.strings.paths {
         if path.split('/').any(|segment| segment == "..") {
             parent_refs += 1;
@@ -905,20 +906,39 @@ fn build_fs_section(
                     joined
                 },
             );
-            if !written.insert(path.clone()) {
-                continue;
-            }
-            let glob = if path.contains('.') {
-                path
+            let on_host = Path::new(&path);
+            let is_tree = !on_host.is_file() && (!path.contains('.') || on_host.is_dir());
+            let parts = if is_tree && may_hold_tls_keys(&path) {
+                narrowed.insert(path.clone());
+                public_tls_paths(&path)
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect()
             } else {
-                granted.push((PathBuf::from(&path), "read"));
-                format!("{path}/**")
+                vec![path]
             };
-            out.push_str(&format!(
-                "        allow \"{}\" mode=\"read\"\n",
-                escape_kdl_string(&glob)
-            ));
+            for path in parts {
+                if !written.insert(path.clone()) {
+                    continue;
+                }
+                granted.push((PathBuf::from(&path), "read"));
+                let glob = if path.contains('.') || Path::new(&path).is_file() {
+                    path
+                } else {
+                    format!("{path}/**")
+                };
+                out.push_str(&format!(
+                    "        allow \"{}\" mode=\"read\"\n",
+                    escape_kdl_string(&glob)
+                ));
+            }
         }
+    }
+    for path in narrowed {
+        out.push_str(&format!(
+            "        // not granted as a whole, it may hold private keys: {}\n",
+            escape_kdl_comment(&path)
+        ));
     }
 
     if parent_refs > 0 {
@@ -962,6 +982,45 @@ fn is_system_library_path(path: &str) -> bool {
         path.strip_prefix(root)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     }) && !path.split('/').any(|component| component == "private")
+}
+
+/// The certificates and OpenSSL settings under `/etc/ssl` and `/etc/pki`.
+/// Programs read these; the private keys lie beside them.
+const PUBLIC_TLS_PATHS: &[&str] = &[
+    "/etc/ssl/certs",
+    "/etc/ssl/cert.pem",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/ssl/openssl.cnf",
+    "/etc/pki/ca-trust",
+    "/etc/pki/tls/certs",
+    "/etc/pki/tls/cert.pem",
+    "/etc/pki/tls/cacert.pem",
+    "/etc/pki/tls/openssl.cnf",
+];
+
+/// Whether the directory `dir` is in `/etc/ssl` or `/etc/pki` and not one of
+/// [`PUBLIC_TLS_PATHS`] or under one.
+fn may_hold_tls_keys(dir: &str) -> bool {
+    let dir = Path::new(dir);
+    ["/etc/ssl", "/etc/pki"]
+        .iter()
+        .any(|root| dir.starts_with(root))
+        && !PUBLIC_TLS_PATHS.iter().any(|path| dir.starts_with(path))
+}
+
+/// The [`PUBLIC_TLS_PATHS`] under `dir` that this host has, without a link
+/// into another one of them.
+fn public_tls_paths(dir: &str) -> Vec<&'static str> {
+    let mut found: Vec<(&'static str, PathBuf)> = Vec::new();
+    for path in PUBLIC_TLS_PATHS {
+        if Path::new(path).starts_with(dir)
+            && let Ok(real) = Path::new(path).canonicalize()
+            && !found.iter().any(|(_, covering)| real.starts_with(covering))
+        {
+            found.push((path, real));
+        }
+    }
+    found.into_iter().map(|(path, _)| path).collect()
 }
 
 /// A directory no seed may grant: the filesystem root, a home directory, a
@@ -1451,14 +1510,8 @@ fn build_runtime_seed_grants(
             InterpreterKind::Node | InterpreterKind::Npx => "examples/policies/runtime/node.kdl",
             InterpreterKind::Python => "examples/policies/runtime/python.kdl",
         };
-        let mut dirs: Vec<&str> = vec![
-            "/usr/lib",
-            "/lib",
-            "/lib64",
-            "/usr/local/lib",
-            "/etc/ssl",
-            "/proc",
-        ];
+        let mut dirs: Vec<&str> = vec!["/usr/lib", "/lib", "/lib64", "/usr/local/lib", "/proc"];
+        dirs.extend(public_tls_paths("/etc/ssl"));
         // python.kdl: zone-aware servers need the host TZDB search
         // path — a denied lookup aborts rather than falling back.
         if matches!(interpreter, InterpreterKind::Python) {
