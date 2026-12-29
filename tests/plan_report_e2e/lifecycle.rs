@@ -778,7 +778,16 @@ async fn killed_guard_leaves_nothing_after_the_next_launch() {
             stopped(server_child).await,
             "the server's child outlived the next launch"
         );
-        assert_eq!(cgroups(), 0, "the killed session's cgroup is still there");
+        // A launch of a parallel test may be the one that removes it.
+        let mut left = cgroups();
+        for _ in 0..500 {
+            if left == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            left = cgroups();
+        }
+        assert_eq!(left, 0, "the killed session's cgroup is still there");
     } else {
         // Without the cgroup nothing names the child as ours.
         // SAFETY: a plain signal to the test's own process.
