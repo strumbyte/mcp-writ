@@ -343,6 +343,31 @@ fn execve_deny_refuses_spawn_even_under_allow_degraded() {
     assert!(require_execve_allowance(&policy).is_ok());
 }
 
+/// Every name an analysis can put into a draft must become a rule on the
+/// architecture it was measured on, or the server fails at run time.
+#[test]
+fn every_host_syscall_name_produces_a_rule() {
+    let mut policy = Policy::default();
+    policy.syscalls.allowed = (0..1000)
+        .filter_map(|nr| HOST.name(nr))
+        .map(str::to_string)
+        .collect();
+    assert!(policy.syscalls.allowed.len() > 300);
+    let rules = collect_syscall_rules(&policy, &policy.syscalls.allowed, false).unwrap();
+    for name in &policy.syscalls.allowed {
+        assert!(
+            rules.contains_key(&HOST.number(name).unwrap()),
+            "{name} has no rule"
+        );
+    }
+    compile_seccomp(&policy).unwrap();
+}
+
+#[test]
+fn unknown_syscall_name_produces_no_rule() {
+    assert!(syscall_numbers("no_such_call").is_empty());
+}
+
 #[test]
 fn io_uring_grants_are_surfaced_as_dangerous() {
     let mut policy = Policy::default();

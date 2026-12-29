@@ -347,3 +347,62 @@ fn estimate_never_underestimates_the_real_render() {
         );
     }
 }
+
+/// Homebrew's programs name their libraries through links. Asks the real
+/// sandbox that discovery follows a link to a file it granted, and that a
+/// link opens nothing else, with exact grants and with a collapsed tree.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_link_in_a_scanned_tree_opens_only_what_is_granted() {
+    use std::os::unix::fs::symlink;
+    let fixture = tempfile::tempdir().unwrap();
+    let base = fixture.path().canonicalize().unwrap();
+    let root = base.join("prefix");
+    let file = |name: &str| {
+        let path = base.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"text").unwrap();
+    };
+    file("prefix/Cellar/lib/1.0/data");
+    file("prefix/project/.env");
+    file("outside/data");
+    std::fs::create_dir(root.join("opt")).unwrap();
+    symlink("../Cellar/lib/1.0", root.join("opt/lib")).unwrap();
+    symlink("Cellar/lib/1.0/data", root.join("data")).unwrap();
+    symlink("project/.env", root.join("settings")).unwrap();
+    symlink("../outside", root.join("away")).unwrap();
+    symlink("prefix/data", base.join("beside")).unwrap();
+    let tmpdir = tempfile::tempdir().unwrap();
+
+    for budget in [100usize, 6] {
+        let mut policy = crate::policy::Policy::default();
+        let roots = std::slice::from_ref(&root);
+        let grants = carve_roots_with_limit(&mut policy, roots, &[], None, budget).unwrap();
+        assert_eq!(grants.collapsed.is_empty(), budget == 100, "{grants:?}");
+        let profile = crate::warden::macos_sandbox::generate_sbpl_for_spawn(
+            &policy,
+            &tmpdir.path().to_string_lossy(),
+            &[],
+            Some(&grants),
+        )
+        .unwrap();
+        for (name, readable) in [
+            ("prefix/Cellar/lib/1.0/data", true),
+            ("prefix/opt/lib/data", true),
+            ("prefix/data", true),
+            ("prefix/project/.env", false),
+            ("prefix/settings", false),
+            ("prefix/away/data", false),
+            ("beside", false),
+        ] {
+            let output = std::process::Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", &profile, "/bin/cat"])
+                .arg(base.join(name))
+                .current_dir("/")
+                .output()
+                .unwrap();
+            let read = output.status.success() && output.stdout == b"text";
+            assert_eq!(read, readable, "budget {budget}: {name}: {output:?}");
+        }
+    }
+}

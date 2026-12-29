@@ -442,7 +442,7 @@ pub struct EnforcementObservation {
 /// - `"failed"` — a launch, spawn, auditor, or wait failure aborted the
 ///   session; `detail` names the failed stage.
 /// - `"interrupted"` — a termination signal ended the session
-///   (`exit_code` 130/143 or the forwarded child's code).
+///   (`exit_code` 129/130/143 or the forwarded child's code).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchOutcome {
     pub status: &'static str,

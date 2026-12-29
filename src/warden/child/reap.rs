@@ -136,30 +136,29 @@ fn process_terminated_after_first(pid: u32, first: &str) -> bool {
     }
 }
 
-/// No termination state is read on macOS: a matching identity stays
-/// `Same` there, exactly as before the Linux zombie check existed.
-#[cfg(target_os = "macos")]
-fn process_terminated(_pid: u32) -> bool {
-    false
-}
-
 /// macOS process identity from `PROC_PIDTBSDINFO` — the same syscall
 /// the process-table scan already uses, so snapshot and validation are
-/// the kernel's same start timestamp.
+/// the kernel's same start timestamp. A zombie has none.
 #[cfg(target_os = "macos")]
 pub(super) fn process_identity(pid: u32) -> Option<ProcessIdentity> {
+    process_identity_and_zombie(pid).and_then(|(identity, zombie)| (!zombie).then_some(identity))
+}
+
+/// The identity at `pid`, and whether it is a zombie: ended, and only
+/// awaiting its parent's wait.
+#[cfg(target_os = "macos")]
+fn process_identity_and_zombie(pid: u32) -> Option<(ProcessIdentity, bool)> {
     let raw = libc::pid_t::try_from(pid).ok()?;
-    let info = proc_bsd_info(raw)?;
+    let info = proc_bsd_info(raw, true)?;
     if info.pbi_pid != pid {
         return None;
     }
-    Some(ProcessIdentity {
-        pid,
-        start: info
-            .pbi_start_tvsec
-            .saturating_mul(1_000_000)
-            .saturating_add(info.pbi_start_tvusec),
-    })
+    let start = info
+        .pbi_start_tvsec
+        .saturating_mul(1_000_000)
+        .saturating_add(info.pbi_start_tvusec);
+    let zombie = info.pbi_status == libc::SZOMB;
+    Some((ProcessIdentity { pid, start }, zombie))
 }
 
 /// Observation of a captured process identity. Identity absence is not
@@ -167,10 +166,10 @@ pub(super) fn process_identity(pid: u32) -> Option<ProcessIdentity> {
 /// while the process still runs. Only `Exited` and `Recycled` are positive
 /// evidence that the captured process instance is gone.
 ///
-/// On Linux `Exited` includes a zombie: the same pid and start timestamp
-/// whose whole thread group has terminated and whose table entry only
-/// awaits its parent's wait. Such an entry stays readable until that wait
-/// — which, for an orphan this guard adopted as subreaper, is the guard's
+/// `Exited` includes a zombie: the same pid and start timestamp whose
+/// whole thread group has terminated and whose table entry only awaits its
+/// parent's wait. Such an entry stays readable until that wait — which, on
+/// Linux, for an orphan this guard adopted as subreaper, is the guard's
 /// own — so reading it as `Same` would report a killed descendant as
 /// still present, and no amount of waiting could change the answer.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -195,10 +194,10 @@ pub(super) fn observe_process_identity(identity: ProcessIdentity) -> ProcessIden
         };
     }
     #[cfg(target_os = "macos")]
-    if let Some(current) = process_identity(identity.pid) {
+    if let Some((current, zombie)) = process_identity_and_zombie(identity.pid) {
         return if current.start != identity.start {
             ProcessIdentityObservation::Recycled
-        } else if process_terminated(identity.pid) {
+        } else if zombie {
             ProcessIdentityObservation::Exited
         } else {
             ProcessIdentityObservation::Same
@@ -329,6 +328,26 @@ pub(super) fn kill_process_identities(processes: &[ProcessIdentity]) {
     }
 }
 
+/// Wait up to `limit`, for all of `processes` together, until each is proven
+/// gone. Returns those that are not.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn still_present_after(
+    mut processes: Vec<ProcessIdentity>,
+    limit: std::time::Duration,
+) -> Vec<ProcessIdentity> {
+    let deadline = std::time::Instant::now() + limit;
+    let mut delay = std::time::Duration::from_micros(50);
+    loop {
+        processes.retain(|&identity| !process_identity_definitely_gone(identity));
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if processes.is_empty() || left.is_zero() {
+            return processes;
+        }
+        std::thread::sleep(delay.min(left));
+        delay = (delay * 2).min(std::time::Duration::from_millis(10));
+    }
+}
+
 /// Live launch leaders this guard still supervises, each with the
 /// lineage [`launch_tag`] stamped into its workload environment. A pid
 /// enters at spawn and leaves at teardown, so the orphan sweep can
@@ -386,8 +405,9 @@ pub(super) fn unregister_launch_root_if_tag(pid: u32, tag: u64) {
 /// it exists or only after registration — never the unprotected
 /// window in between. `launch_tag` is the value `apply_unix_process_*`
 /// stamped into the environment — descendants inherit it, so the sweep
-/// can name this session's escapees exactly. On non-Linux unix there
-/// is no orphan sweep; the helper passes the spawn through untouched.
+/// can name this session's escapees exactly. Other unix systems have no
+/// orphan sweep; macOS names the leader to the cleanup owner instead, so
+/// that its tree ends with the guard (see [`end_left_process`]).
 #[cfg(unix)]
 pub(crate) fn spawn_and_register<T>(
     spawn: impl FnOnce() -> std::io::Result<T>,
@@ -401,11 +421,88 @@ pub(crate) fn spawn_and_register<T>(
         live.insert(pid(&spawned), launch_tag);
         Ok(spawned)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = launch_tag;
+        let spawned = spawn()?;
+        leave_to_cleanup_owner(pid(&spawned));
+        Ok(spawned)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (pid, launch_tag);
         spawn()
     }
+}
+
+/// The kind of a cleanup owner record that names a workload leader by its
+/// [`ProcessIdentity`].
+#[cfg(target_os = "macos")]
+pub(crate) const LEFT_PROCESS: &str = "process";
+
+/// Have the cleanup owner end the process tree of `pid`, a leader just
+/// spawned and not yet waited for, should the guard end first. macOS has
+/// no parent-death signal.
+#[cfg(target_os = "macos")]
+fn leave_to_cleanup_owner(pid: u32) {
+    // An id that never materialized, or a leader already gone.
+    if pid == 0 {
+        return;
+    }
+    let Some(leader) = process_identity(pid) else {
+        return;
+    };
+    let record = [
+        LEFT_PROCESS,
+        &leader.pid.to_string(),
+        &leader.start.to_string(),
+    ];
+    if let Err(e) = crate::stop_signal::owner::after_guard(&record) {
+        tracing::warn!("cannot have the workload ended if this guard is killed with SIGKILL: {e}");
+    }
+}
+
+/// The cleanup owner's part of a [`LEFT_PROCESS`] record, once the guard
+/// has ended: end the leader's process tree as the guard's own teardown
+/// does. A leader that has ended, or whose pid now names another process,
+/// is left alone, and so is its group, whose number may then name an
+/// unrelated one.
+#[cfg(target_os = "macos")]
+pub(crate) fn end_left_process(fields: &[String]) {
+    let [pid, start] = fields else {
+        return;
+    };
+    let (Ok(pid), Ok(start)) = (pid.parse::<u32>(), start.parse::<u64>()) else {
+        return;
+    };
+    // `kill` reads 0 as the caller's own group and 1 as every process.
+    if pid <= 1 {
+        return;
+    }
+    let leader = ProcessIdentity { pid, start };
+    // Stopped, the leader cannot end on its own, so its pid, and the group
+    // named after it, stay its own.
+    if !signal_process_identity(leader, libc::SIGSTOP) {
+        return;
+    }
+    match observe_process_identity(leader) {
+        ProcessIdentityObservation::Same => {}
+        observed => {
+            // The pid changed hands between the check and the signal.
+            if observed == ProcessIdentityObservation::Recycled
+                && let Ok(pid) = libc::pid_t::try_from(pid)
+            {
+                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+                unsafe { libc::kill(pid, libc::SIGCONT) };
+            }
+            return;
+        }
+    }
+    let descendants = capture_frozen_descendants(pid, pid);
+    kill_unix_process_group(pid);
+    kill_process_identities(&descendants);
+    // A leader that moved to another group is not in its own.
+    let _ = signal_process_identity(leader, libc::SIGKILL);
 }
 
 /// Kill workload descendants orphaned onto *this* guard process. With
@@ -618,7 +715,7 @@ fn children_of_all(root_pid: u32) -> std::collections::HashMap<u32, Vec<ProcessI
 /// keeping it in one helper makes scan and identity validation use the
 /// same kernel representation.
 #[cfg(target_os = "macos")]
-fn proc_bsd_info(raw: i32) -> Option<libc::proc_bsdinfo> {
+fn proc_bsd_info(raw: i32, zombies: bool) -> Option<libc::proc_bsdinfo> {
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     // Safety: `info` is a live, correctly-sized out-buffer.
@@ -627,7 +724,7 @@ fn proc_bsd_info(raw: i32) -> Option<libc::proc_bsdinfo> {
         libc::proc_pidinfo(
             raw,
             libc::PROC_PIDTBSDINFO,
-            0,
+            u64::from(zombies),
             &mut info as *mut libc::proc_bsdinfo as *mut libc::c_void,
             std::mem::size_of::<libc::proc_bsdinfo>() as i32,
         )
@@ -669,7 +766,7 @@ fn children_of_all(root_pid: u32) -> std::collections::HashMap<u32, Vec<ProcessI
         if pid == 0 || pid == root_pid {
             continue;
         }
-        let Some(info) = proc_bsd_info(raw) else {
+        let Some(info) = proc_bsd_info(raw, false) else {
             continue;
         };
         let start = info

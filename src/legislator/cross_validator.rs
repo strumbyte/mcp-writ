@@ -1,15 +1,20 @@
+use crate::inspector::elf_parser::starts_process;
 use crate::inspector::profile::CapabilityProfile;
 use crate::legislator::heuristics::{IntentProfile, Permission};
 use crate::legislator::sinks::ToolCapability;
+use crate::linux_syscalls;
 
 /// Result of cross-validating Capability (binary analysis) against Intent (tool definitions).
 #[derive(Debug, Clone)]
 pub struct CrossValidationResult {
-    /// Case A: Capability and Intent agree — permission is justified.
+    /// Case A, plus source-proven capabilities no Intent vouches for
+    /// ([`VerdictCase::CapabilityOnly`]).
     pub allowed: Vec<PermissionVerdict>,
     /// Case B: Capability exists but no Intent requires it — excess capability.
     pub blocked: Vec<PermissionVerdict>,
-    /// Case C: Intent requires it but Capability lacks evidence — suspicious or dynamic.
+    /// Case C: Intent requires it but Capability lacks evidence — suspicious
+    /// or dynamic — plus [`VerdictCase::IntentOnly`] notes on proven tools and
+    /// [`VerdictCase::NothingFound`].
     pub warnings: Vec<PermissionVerdict>,
 }
 
@@ -25,111 +30,42 @@ pub struct PermissionVerdict {
 /// Which cross-validation case produced this verdict.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerdictCase {
+    /// Capability and Intent name the same permission. `reason` spells the
+    /// matching pair.
     A,
+    /// Capability the Intent does not justify; the tool or class is denied.
     B,
+    /// The tool's capability is unproven; the tool is denied.
     C,
+    /// The source proves the capability, but no Intent agrees with it. With
+    /// `mismatch`, the advertised definition points to something else;
+    /// otherwise there was no definition or it gave no signal.
+    CapabilityOnly { mismatch: bool },
+    /// The Intent suggests a permission that a complete source scan did not
+    /// find. The tool keeps the capabilities that were proven.
+    IntentOnly,
+    /// A complete source scan found no capability, and there is no Intent to
+    /// compare. Nothing is claimed about the tool either way.
+    NothingFound,
 }
-
-/// Syscall names that indicate file-read capability.
-const FS_READ_SYSCALLS: &[&str] = &[
-    "read",
-    "openat",
-    "open",
-    "stat",
-    "fstat",
-    "lstat",
-    "access",
-    "readlink",
-    "readlinkat",
-    "getdents",
-    "getdents64",
-    "faccessat",
-    "faccessat2",
-    "newfstatat",
-    "statx",
-    "lseek",
-    "pread64",
-];
-
-/// Syscall names that indicate file-write capability.
-const FS_WRITE_SYSCALLS: &[&str] = &[
-    "write",
-    "unlink",
-    "unlinkat",
-    "rename",
-    "renameat",
-    "renameat2",
-    "mkdir",
-    "mkdirat",
-    "rmdir",
-    "creat",
-    "link",
-    "linkat",
-    "symlink",
-    "symlinkat",
-    "chmod",
-    "fchmod",
-    "fchmodat",
-    "chown",
-    "fchown",
-    "fchownat",
-    "lchown",
-    "truncate",
-    "ftruncate",
-    "pwrite64",
-    "writev",
-];
-
-/// Syscall names that indicate network capability.
-const NETWORK_SYSCALLS: &[&str] = &[
-    "socket",
-    "connect",
-    "bind",
-    "listen",
-    "accept",
-    "accept4",
-    "sendto",
-    "recvfrom",
-    "sendmsg",
-    "recvmsg",
-    "shutdown",
-    "setsockopt",
-    "getsockopt",
-    "socketpair",
-    "getsockname",
-    "getpeername",
-];
-
-/// Syscall names that indicate process execution capability.
-const PROCESS_SYSCALLS: &[&str] = &["execve", "execveat", "fork", "vfork", "clone", "clone3"];
-
-/// DB connection string patterns to look for in URLs.
-const DB_URL_PATTERNS: &[&str] = &[
-    "postgres://",
-    "postgresql://",
-    "mysql://",
-    "mongodb://",
-    "redis://",
-    "sqlite://",
-    "mssql://",
-];
 
 /// Check if the capability profile has evidence for the given permission.
 fn capability_supports(cap: &CapabilityProfile, perm: &Permission) -> bool {
     match perm {
         Permission::FileRead => {
-            cap.symbols.risk_flags.file_system || has_any_syscall(cap, FS_READ_SYSCALLS)
+            cap.symbols.risk_flags.file_system || has_any_syscall(cap, linux_syscalls::FILE_READ)
         }
         Permission::FileWrite => {
-            cap.symbols.risk_flags.file_system || has_any_syscall(cap, FS_WRITE_SYSCALLS)
+            cap.symbols.risk_flags.file_system || has_any_syscall(cap, linux_syscalls::FILE_WRITE)
         }
-        Permission::NetworkOutbound => {
-            cap.symbols.risk_flags.network || has_any_syscall(cap, NETWORK_SYSCALLS)
+        // A database is reached over a socket.
+        Permission::NetworkOutbound | Permission::DatabaseAccess => {
+            cap.symbols.risk_flags.network || has_any_syscall(cap, linux_syscalls::NETWORK)
         }
         Permission::ProcessExec => {
-            cap.symbols.risk_flags.process || has_any_syscall(cap, PROCESS_SYSCALLS)
+            cap.symbols.imports.iter().any(|i| starts_process(&i.name))
+                || has_any_syscall(cap, linux_syscalls::PROCESS)
         }
-        Permission::DatabaseAccess => has_db_url_in_strings(cap) || cap.symbols.risk_flags.network,
         Permission::Unknown => false, // always Case C
     }
 }
@@ -140,14 +76,6 @@ fn has_any_syscall(cap: &CapabilityProfile, names: &[&str]) -> bool {
         sc.syscall_name
             .as_deref()
             .is_some_and(|n| names.contains(&n))
-    })
-}
-
-/// Check if any URL in the string findings matches a DB connection pattern.
-fn has_db_url_in_strings(cap: &CapabilityProfile) -> bool {
-    cap.strings.urls.iter().any(|url| {
-        let lower = url.to_lowercase();
-        DB_URL_PATTERNS.iter().any(|pat| lower.starts_with(pat))
     })
 }
 
@@ -166,12 +94,14 @@ fn detect_excess_capabilities(
         .collect();
 
     // Check for excess process execution
-    if has_any_syscall(cap, PROCESS_SYSCALLS) && !all_required.contains(&&Permission::ProcessExec) {
+    if has_any_syscall(cap, linux_syscalls::PROCESS)
+        && !all_required.contains(&&Permission::ProcessExec)
+    {
         let found: Vec<&str> = cap
             .syscalls
             .iter()
             .filter_map(|sc| sc.syscall_name.as_deref())
-            .filter(|n| PROCESS_SYSCALLS.contains(n))
+            .filter(|n| linux_syscalls::PROCESS.contains(n))
             .collect();
         excess.push((
             Permission::ProcessExec,
@@ -183,7 +113,7 @@ fn detect_excess_capabilities(
     }
 
     // Check for excess network
-    if (has_any_syscall(cap, NETWORK_SYSCALLS) || cap.symbols.risk_flags.network)
+    if (has_any_syscall(cap, linux_syscalls::NETWORK) || cap.symbols.risk_flags.network)
         && !all_required.contains(&&Permission::NetworkOutbound)
         && !all_required.contains(&&Permission::DatabaseAccess)
     {
@@ -195,7 +125,7 @@ fn detect_excess_capabilities(
             .syscalls
             .iter()
             .filter_map(|sc| sc.syscall_name.as_deref())
-            .filter(|n| NETWORK_SYSCALLS.contains(n))
+            .filter(|n| linux_syscalls::NETWORK.contains(n))
             .collect();
         if !net_sc.is_empty() {
             reasons.push(format!("syscalls ({})", net_sc.join(", ")));
@@ -210,7 +140,7 @@ fn detect_excess_capabilities(
     }
 
     // Check for excess file-write
-    if (has_any_syscall(cap, FS_WRITE_SYSCALLS) || cap.symbols.risk_flags.file_system)
+    if (has_any_syscall(cap, linux_syscalls::FILE_WRITE) || cap.symbols.risk_flags.file_system)
         && !all_required.contains(&&Permission::FileWrite)
         && !all_required.contains(&&Permission::FileRead)
     {
@@ -230,6 +160,10 @@ fn detect_excess_capabilities(
 /// - **Case A** (allowed): Intent requires the permission and the binary has matching capability.
 /// - **Case B** (blocked): Binary has capability but no tool requested the corresponding permission.
 /// - **Case C** (warnings): Tool requests a permission not evidenced in binary capabilities.
+///   The binary is one process-wide profile and its analysis can miss things,
+///   so one unproven permission leaves the whole tool unproven: its other
+///   permissions are not reported as allowed, or the draft would label the
+///   tool by the part that happened to be found.
 pub fn cross_validate(
     capability: &CapabilityProfile,
     intents: &[IntentProfile],
@@ -239,18 +173,19 @@ pub fn cross_validate(
 
     // For each intent, check each required permission
     for intent in intents {
+        let proven = intent
+            .required_permissions
+            .iter()
+            .all(|perm| capability_supports(capability, perm));
         for perm in &intent.required_permissions {
-            if capability_supports(capability, perm) {
+            if proven {
                 allowed.push(PermissionVerdict {
                     permission: perm.clone(),
                     tool_name: Some(intent.tool_name.clone()),
-                    reason: format!(
-                        "Capability({}) intersects Intent({}) for tool '{}'",
-                        perm, perm, intent.tool_name
-                    ),
+                    reason: matched_reason(perm, perm),
                     case: VerdictCase::A,
                 });
-            } else {
+            } else if !capability_supports(capability, perm) {
                 warnings.push(PermissionVerdict {
                     permission: perm.clone(),
                     tool_name: Some(intent.tool_name.clone()),
@@ -283,6 +218,62 @@ pub fn cross_validate(
     }
 }
 
+fn matched_reason(capability: &Permission, intent: &Permission) -> String {
+    format!("Capability({capability}) ∩ Intent({intent})")
+}
+
+/// The Intent permission that accounts for a proven source capability.
+/// Writing implies reading, and database access runs over the network.
+fn matching_intent<'a>(perm: &Permission, claimed: &'a [Permission]) -> Option<&'a Permission> {
+    let wider = match perm {
+        Permission::FileRead => Some(Permission::FileWrite),
+        Permission::NetworkOutbound => Some(Permission::DatabaseAccess),
+        _ => None,
+    };
+    claimed
+        .iter()
+        .find(|c| *c == perm)
+        .or_else(|| claimed.iter().find(|c| Some(*c) == wider.as_ref()))
+}
+
+/// Judge one proven source capability against what the tool advertises.
+fn source_verdict(
+    cap: &ToolCapability,
+    perm: &Permission,
+    intent: Option<&IntentProfile>,
+) -> PermissionVerdict {
+    let claimed = intent.map_or(&[][..], |i| i.required_permissions.as_slice());
+    let (reason, case) = if let Some(claim) = matching_intent(perm, claimed) {
+        (matched_reason(perm, claim), VerdictCase::A)
+    } else if claimed.iter().any(|c| *c != Permission::Unknown) {
+        let names: Vec<&str> = claimed.iter().map(Permission::as_str).collect();
+        (
+            format!(
+                "source has {perm}, but the advertised definition of tool '{}' suggests only {}",
+                cap.tool_name,
+                names.join(", ")
+            ),
+            VerdictCase::CapabilityOnly { mismatch: true },
+        )
+    } else {
+        let why = if intent.is_some() {
+            "the advertised definition gives no Intent signal"
+        } else {
+            "no advertised definition to compare"
+        };
+        (
+            format!("Capability({perm}) proven from source; {why}"),
+            VerdictCase::CapabilityOnly { mismatch: false },
+        )
+    };
+    PermissionVerdict {
+        permission: perm.clone(),
+        tool_name: Some(cap.tool_name.clone()),
+        reason,
+        case,
+    }
+}
+
 fn is_read_named(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     const PREFIXES: &[&str] = &["get_", "list_", "find_", "read_", "fetch_", "search_"];
@@ -312,6 +303,20 @@ fn read_only_claim(tool_name: &str, intent: Option<&IntentProfile>) -> bool {
     }
 }
 
+fn push_audit_risks(cap: &ToolCapability, warnings: &mut Vec<PermissionVerdict>) {
+    for risk in &cap.audit_risks {
+        warnings.push(PermissionVerdict {
+            permission: Permission::Unknown,
+            tool_name: Some(cap.tool_name.clone()),
+            reason: format!(
+                "Tool '{}' has dynamic-code/deserialization audit risk ({risk}); not ProcessExec",
+                cap.tool_name
+            ),
+            case: VerdictCase::C,
+        });
+    }
+}
+
 /// Cross-validate per-tool AST Capability against tools/list Intent.
 ///
 /// ELF `CapabilityProfile` is not reshaped. Interpreters use this path so
@@ -331,28 +336,34 @@ pub fn cross_validate_source(
 
         // Unbound tools and bound-but-incomplete tools share the
         // fail-closed branch: a partial capability (unresolvable
-        // `child_process` member, truncated helper scan) must never
+        // `child_process` member, unknown callee, truncated scan) must never
         // produce an allowed verdict. Case C emits the tool denied
         // pending review rather than granting its partial permissions.
         if !cap.bound || !cap.complete {
+            let mut reason = cap.warning.clone().unwrap_or_else(|| {
+                if !cap.bound {
+                    format!(
+                        "Tool '{}' is Unbound; Capability is not proven",
+                        cap.tool_name
+                    )
+                } else {
+                    format!(
+                        "Tool '{}' capability analysis is incomplete; Capability is not proven",
+                        cap.tool_name
+                    )
+                }
+            });
+            if !cap.permissions.is_empty() {
+                let found: Vec<&str> = cap.permissions.iter().map(Permission::as_str).collect();
+                reason.push_str(&format!("; found so far: {}", found.join(", ")));
+            }
             warnings.push(PermissionVerdict {
                 permission: Permission::Unknown,
                 tool_name: Some(cap.tool_name.clone()),
-                reason: cap.warning.clone().unwrap_or_else(|| {
-                    if !cap.bound {
-                        format!(
-                            "Tool '{}' is Unbound; Capability is not proven",
-                            cap.tool_name
-                        )
-                    } else {
-                        format!(
-                            "Tool '{}' capability analysis is incomplete; Capability is not proven",
-                            cap.tool_name
-                        )
-                    }
-                }),
+                reason,
                 case: VerdictCase::C,
             });
+            push_audit_risks(cap, &mut warnings);
             continue;
         }
 
@@ -361,11 +372,16 @@ pub fn cross_validate_source(
                 || (intent.is_some() && !intent_claims_exec(intent)));
 
         if deny_exec {
+            let claim = if read_only_claim(&cap.tool_name, intent) {
+                "claims read-only/read-named intent"
+            } else {
+                "does not advertise running processes"
+            };
             blocked.push(PermissionVerdict {
                 permission: Permission::ProcessExec,
                 tool_name: Some(cap.tool_name.clone()),
                 reason: format!(
-                    "Tool '{}' claims read-only/read-named intent but source has ProcessExec",
+                    "Tool '{}' {claim} but source has ProcessExec",
                     cap.tool_name
                 ),
                 case: VerdictCase::B,
@@ -376,17 +392,24 @@ pub fn cross_validate_source(
             if deny_exec && *perm == Permission::ProcessExec {
                 continue;
             }
-            allowed.push(PermissionVerdict {
-                permission: perm.clone(),
-                tool_name: Some(cap.tool_name.clone()),
-                reason: format!("Source Capability({}) for tool '{}'", perm, cap.tool_name),
-                case: VerdictCase::A,
-            });
+            allowed.push(source_verdict(cap, perm, intent));
         }
 
         if let Some(intent) = intent {
             for perm in &intent.required_permissions {
-                let proven = cap.permissions.contains(perm);
+                let proven = cap.permissions.contains(perm)
+                    || (*perm == Permission::DatabaseAccess
+                        && cap.permissions.contains(&Permission::NetworkOutbound));
+                let case = if cap.permissions.is_empty() {
+                    VerdictCase::C
+                } else if *perm == Permission::Unknown {
+                    // "No signal" is not a claim the source could contradict.
+                    continue;
+                } else {
+                    // A complete scan that found other sinks shows the tool
+                    // does not have this one.
+                    VerdictCase::IntentOnly
+                };
                 if !proven {
                     warnings.push(PermissionVerdict {
                         permission: perm.clone(),
@@ -395,23 +418,24 @@ pub fn cross_validate_source(
                             "Tool '{}' requires {} but source lacks a matching sink",
                             intent.tool_name, perm
                         ),
-                        case: VerdictCase::C,
+                        case,
                     });
                 }
             }
-        }
-
-        for risk in &cap.audit_risks {
+        } else if cap.permissions.is_empty() && cap.audit_risks.is_empty() {
             warnings.push(PermissionVerdict {
                 permission: Permission::Unknown,
                 tool_name: Some(cap.tool_name.clone()),
                 reason: format!(
-                    "Tool '{}' has dynamic-code/deserialization audit risk ({risk}); not ProcessExec",
+                    "Tool '{}': no capability found in the source, and no advertised \
+                     definition to compare",
                     cap.tool_name
                 ),
-                case: VerdictCase::C,
+                case: VerdictCase::NothingFound,
             });
         }
+
+        push_audit_risks(cap, &mut warnings);
     }
 
     for intent in intents {

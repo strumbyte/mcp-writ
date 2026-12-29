@@ -377,11 +377,11 @@ async fn leader_exit_with_a_stdout_holding_child_is_a_child_exit() {
     }
 }
 
-/// Whether the process has a SIGINT handler installed. Before that the
-/// signal would end the guard by its default disposition, with no
+/// Whether the process has a handler installed for `signal`. Before that
+/// the signal would end the guard by its default disposition, with no
 /// teardown at all.
 #[cfg(target_os = "linux")]
-fn catches_sigint(pid: u32) -> bool {
+fn catches(pid: u32, signal: i32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/status"))
         .ok()
         .and_then(|status| {
@@ -389,7 +389,7 @@ fn catches_sigint(pid: u32) -> bool {
                 .lines()
                 .find_map(|line| u64::from_str_radix(line.strip_prefix("SigCgt:")?.trim(), 16).ok())
         })
-        .is_some_and(|mask| mask & (1 << (libc::SIGINT - 1)) != 0)
+        .is_some_and(|mask| mask & (1 << (signal - 1)) != 0)
 }
 
 /// Whether `pid` still names a process that can run. An entry that is gone,
@@ -413,16 +413,171 @@ fn still_running(pid: u32) -> std::io::Result<bool> {
     Ok(!matches!(state, "Z" | "X"))
 }
 
-/// Interrupting a session whose leader has a child ends the whole tree,
-/// and says nothing else about it: a killed child that is merely waiting
-/// to be reaped must not be reported as a descendant that survived the
-/// teardown sweep.
+/// SIGINT, SIGTERM or SIGHUP to the guard ends the whole tree of a session whose
+/// leader has a child and never exits on its own, removes the session's
+/// cgroup, and closes the audit bracket and the report. It says nothing
+/// else about the tree: a killed child that is merely waiting to be reaped
+/// must not be reported as a descendant that survived the teardown sweep.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn interrupted_session_reports_no_surviving_descendant() {
+    interrupted_session(libc::SIGINT, "SIGINT", "sigint").await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn terminated_session_reports_no_surviving_descendant() {
+    interrupted_session(libc::SIGTERM, "SIGTERM", "sigterm").await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn hung_up_session_reports_no_surviving_descendant() {
+    interrupted_session(libc::SIGHUP, "SIGHUP", "sighup").await;
+}
+
+/// Closing the terminal that `mcp-writ run` was started from sends SIGHUP
+/// and also makes its stderr unwritable. The guard must still finish the
+/// audit bracket and the report.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn closed_terminal_ends_the_session() {
+    use std::os::fd::{FromRawFd, OwnedFd};
     let dir = common::real_tempdir();
     let policy = write_policy(&dir);
     let audit_log = dir.path().join("audit.jsonl");
+    let report = dir.path().join("report.json");
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: both descriptors are out-parameters owned below; the null
+    // arguments select the defaults.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let (master, slave) = unsafe {
+        assert_eq!(
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ),
+            0,
+            "openpty: {}",
+            std::io::Error::last_os_error()
+        );
+        // The guard must not hold the terminal's other end open.
+        assert_eq!(libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC), 0);
+        assert_eq!(libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC), 0);
+        (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
+    };
+    let mut cmd = Command::new(bin());
+    cmd.arg("run")
+        .args(["--dry-run", "--policy"])
+        .arg(&policy)
+        .arg("--audit-log")
+        .arg(&audit_log)
+        .arg("--report")
+        .arg(&report)
+        .args(["--", "sh", "-c", "sleep 30; exit"])
+        .env_remove("MCP_WRIT_SKIP_SANDBOX")
+        .env("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1")
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .stderr(slave);
+    // SAFETY: only async-signal-safe calls between fork and exec.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().expect("spawn mcp-writ");
+    // Holds this process's copies of the terminal.
+    drop(cmd);
+    let guard = child.id().expect("guard pid");
+    for _ in 0..(TIMEOUT_SECS * 100) {
+        if catches(guard, libc::SIGHUP) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        catches(guard, libc::SIGHUP),
+        "the guard never listened for SIGHUP"
+    );
+    drop(master);
+    let status = timeout(Duration::from_secs(TIMEOUT_SECS), child.wait())
+        .await
+        .expect("run timed out")
+        .expect("wait mcp-writ");
+    assert_eq!(status.code(), Some(129));
+    assert_eq!(
+        audit_event_types(&audit_log).last().map(String::as_str),
+        Some("guard.stopped")
+    );
+    let json = read_report(&report);
+    let result = member(json.value(), "result");
+    assert_eq!(member(result, "detail").as_string_str().unwrap(), "SIGHUP");
+}
+
+/// `nohup mcp-writ run` starts the guard with SIGHUP ignored, and the
+/// session has to survive the hangup.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn ignored_hangup_does_not_end_the_session() {
+    let dir = common::real_tempdir();
+    let policy = write_policy(&dir);
+    let audit_log = dir.path().join("audit.jsonl");
+    let mut child = Command::new("sh")
+        .args(["-c", "trap '' HUP; exec \"$@\"", "sh"])
+        .arg(bin())
+        .args(["run", "--dry-run", "--policy"])
+        .arg(&policy)
+        .arg("--audit-log")
+        .arg(&audit_log)
+        .args(["--", "cat"])
+        .env_remove("MCP_WRIT_SKIP_SANDBOX")
+        .env("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn mcp-writ");
+    let guard = child.id().expect("guard pid");
+    let stdin = child.stdin.take().expect("stdin");
+    for _ in 0..(TIMEOUT_SECS * 100) {
+        if catches(guard, libc::SIGTERM) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(catches(guard, libc::SIGTERM) && !catches(guard, libc::SIGHUP));
+    // SAFETY: `guard` is our own child and has not been waited for yet.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let sent = unsafe { libc::kill(guard as libc::pid_t, libc::SIGHUP) };
+    assert_eq!(sent, 0, "SIGHUP to the guard failed");
+    assert!(
+        timeout(Duration::from_millis(300), child.wait())
+            .await
+            .is_err(),
+        "an ignored SIGHUP ended the session"
+    );
+    drop(stdin);
+    let status = timeout(Duration::from_secs(TIMEOUT_SECS), child.wait())
+        .await
+        .expect("run timed out")
+        .expect("wait mcp-writ");
+    assert_eq!(status.code(), Some(0));
+}
+
+#[cfg(target_os = "linux")]
+async fn interrupted_session(signal: i32, name: &str, reason: &str) {
+    let dir = common::real_tempdir();
+    let policy = write_policy(&dir);
+    let audit_log = dir.path().join("audit.jsonl");
+    let report = dir.path().join("report.json");
     let pidfile = dir.path().join("workload-child.pid");
     let mut child = Command::new(bin())
         .arg("run")
@@ -430,6 +585,8 @@ async fn interrupted_session_reports_no_surviving_descendant() {
         .arg(&policy)
         .arg("--audit-log")
         .arg(&audit_log)
+        .arg("--report")
+        .arg(&report)
         .args(["--", "sh", "-c", "sleep 30 & echo $! > \"$1\"; wait", "sh"])
         .arg(&pidfile)
         .env_remove("MCP_WRIT_SKIP_SANDBOX")
@@ -449,20 +606,20 @@ async fn interrupted_session_reports_no_surviving_descendant() {
         workload_child = std::fs::read_to_string(&pidfile)
             .ok()
             .and_then(|text| text.trim().parse::<u32>().ok());
-        if workload_child.is_some() && catches_sigint(guard) {
+        if workload_child.is_some() && catches(guard, signal) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let workload_child = workload_child.expect("the workload did not record its child");
     assert!(
-        catches_sigint(guard),
-        "the guard never installed its SIGINT handler"
+        catches(guard, signal),
+        "the guard never installed its {name} handler"
     );
     // SAFETY: `guard` is our own child and has not been waited for yet.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    let sent = unsafe { libc::kill(guard as libc::pid_t, libc::SIGINT) };
-    assert_eq!(sent, 0, "SIGINT to the guard failed");
+    let sent = unsafe { libc::kill(guard as libc::pid_t, signal) };
+    assert_eq!(sent, 0, "{name} to the guard failed");
 
     let out = timeout(Duration::from_secs(TIMEOUT_SECS), child.wait_with_output())
         .await
@@ -470,7 +627,43 @@ async fn interrupted_session_reports_no_surviving_descendant() {
         .expect("wait mcp-writ");
     drop(stdin);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(130), "stderr: {stderr}");
+    let code = 128 + signal;
+    assert_eq!(out.status.code(), Some(code), "stderr: {stderr}");
+
+    let types = audit_event_types(&audit_log);
+    assert!(
+        types.ends_with(&[
+            "server.disconnected".into(),
+            "session.ended".into(),
+            "guard.stopped".into()
+        ]),
+        "the audit bracket must close: {types:?}"
+    );
+    let audit = std::fs::read_to_string(&audit_log).unwrap();
+    assert!(audit.contains(&format!("reason={reason} ")), "{audit}");
+    let json = read_report(&report);
+    let result = member(json.value(), "result");
+    assert_eq!(
+        member(result, "status").as_string_str().unwrap(),
+        "interrupted"
+    );
+    assert_eq!(member(result, "detail").as_string_str().unwrap(), name);
+    assert_eq!(
+        member(result, "exit_code").as_integer_str().unwrap(),
+        code.to_string()
+    );
+    // The private cgroup is named after the guard that made it.
+    let leftover: Vec<_> = std::fs::read_dir("/sys/fs/cgroup")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|entry| entry.starts_with(&format!("mcp-writ-run-{guard}-")))
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "the session left its cgroup: {leftover:?}"
+    );
 
     // The child was killed with the tree. Its table entry can outlive the
     // guard as a zombie until whoever inherits it waits for it — and a
@@ -496,6 +689,349 @@ async fn interrupted_session_reports_no_surviving_descendant() {
         !stderr.contains("captured descendant identity remains"),
         "a killed child was reported as surviving the teardown sweep: {stderr}"
     );
+}
+
+/// SIGKILL gives the guard no chance to clean up. The kernel ends the server
+/// with it, even one that ignores the end of its input; what the server
+/// started, and the cgroup, go with the next launch.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn killed_guard_leaves_nothing_after_the_next_launch() {
+    let dir = common::real_tempdir();
+    let policy = write_policy(&dir);
+    let launch = |args: &[&str]| {
+        Command::new(bin())
+            .args(["run", "--dry-run", "--policy"])
+            .arg(&policy)
+            .arg("--")
+            .args(args)
+            .env_remove("MCP_WRIT_SKIP_SANDBOX")
+            .env("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn mcp-writ")
+    };
+    let pidfile = dir.path().join("pids");
+    let mut guard = launch(&[
+        "sh",
+        "-c",
+        "sleep 60 & echo $$ $! > \"$1\"; wait",
+        "sh",
+        pidfile.to_str().unwrap(),
+    ]);
+    let guard_pid = guard.id().expect("guard pid");
+    let cgroups = || {
+        std::fs::read_dir("/sys/fs/cgroup")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| {
+                let name = entry.file_name();
+                let prefix = format!("mcp-writ-run-{guard_pid}-");
+                name.to_string_lossy().starts_with(&prefix)
+            })
+            .count()
+    };
+    let stopped = async |pid: u32| {
+        for _ in 0..500 {
+            if matches!(still_running(pid), Ok(false)) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    };
+    let mut pids = Vec::new();
+    for _ in 0..(TIMEOUT_SECS * 100) {
+        pids = std::fs::read_to_string(&pidfile)
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(|pid| pid.parse::<u32>().unwrap())
+            .collect();
+        if pids.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let [server, server_child] = pids[..] else {
+        panic!("the workload did not record its processes: {pids:?}");
+    };
+    let has_cgroup = cgroups() == 1;
+
+    // The client stays connected, so the end of its input does not end the
+    // server.
+    let stdin = guard.stdin.take();
+    guard.kill().await.expect("kill the guard");
+    assert!(stopped(server).await, "the server outlived its guard");
+    drop(stdin);
+
+    let next = timeout(Duration::from_secs(TIMEOUT_SECS), launch(&["true"]).wait())
+        .await
+        .expect("the next launch timed out")
+        .expect("wait mcp-writ");
+    assert_eq!(next.code(), Some(0));
+    if has_cgroup {
+        assert!(
+            stopped(server_child).await,
+            "the server's child outlived the next launch"
+        );
+        // A launch of a parallel test may be the one that removes it.
+        let mut left = cgroups();
+        for _ in 0..500 {
+            if left == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            left = cgroups();
+        }
+        assert_eq!(left, 0, "the killed session's cgroup is still there");
+    } else {
+        // Without the cgroup nothing names the child as ours.
+        // SAFETY: a plain signal to the test's own process.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe { libc::kill(server_child as libc::pid_t, libc::SIGKILL) };
+    }
+}
+
+/// Whether `pid` still names a process that can run: not gone, and not a
+/// zombie waiting to be collected.
+#[cfg(target_os = "macos")]
+fn running(pid: u32) -> bool {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .expect("ps");
+    let stat = String::from_utf8_lossy(&out.stdout);
+    let stat = stat.trim();
+    !stat.is_empty() && !stat.starts_with('Z')
+}
+
+#[cfg(target_os = "macos")]
+async fn ends(pid: u32) -> bool {
+    for _ in 0..(TIMEOUT_SECS * 10) {
+        if !running(pid) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
+/// A `run` whose server, started with a child, ignores the end of its input:
+/// under `sandbox-exec`, or with `--dry-run` without a sandbox. Returns the
+/// guard with its stdin, so that only a signal ends the session, and the
+/// pids of the server and of its child.
+#[cfg(target_os = "macos")]
+async fn macos_session(
+    dir: &tempfile::TempDir,
+    sandboxed: bool,
+) -> (tokio::process::Child, u32, u32) {
+    use tokio::io::AsyncBufReadExt;
+    let policy = write_policy(dir);
+    let mut cmd = Command::new(bin());
+    cmd.arg("run");
+    if !sandboxed {
+        cmd.arg("--dry-run");
+    }
+    // The guard relays the server's stderr; the sandbox lets it write
+    // nothing else this test can read.
+    let mut guard = cmd
+        .arg("--policy")
+        .arg(&policy)
+        .arg("--")
+        .args(["sh", "-c", "sleep 60 & echo \"pids $$ $!\" >&2; wait"])
+        .env_remove("MCP_WRIT_SKIP_SANDBOX")
+        .env("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn mcp-writ");
+    let mut stderr = tokio::io::BufReader::new(guard.stderr.take().expect("stderr")).lines();
+    let pids = timeout(Duration::from_secs(TIMEOUT_SECS), async {
+        while let Some(line) = stderr.next_line().await.expect("read stderr") {
+            let Some(rest) = line.split("pids ").nth(1) else {
+                continue;
+            };
+            let pids: Vec<u32> = rest
+                .split_whitespace()
+                .filter_map(|pid| pid.parse().ok())
+                .collect();
+            if let [server, server_child] = pids[..] {
+                return Some((server, server_child));
+            }
+        }
+        None
+    })
+    .await
+    .expect("the workload did not report its processes in time")
+    .expect("the guard ended before the workload reported its processes");
+    // Keep draining, so that the guard never blocks on a full pipe.
+    tokio::spawn(async move { while let Ok(Some(_)) = stderr.next_line().await {} });
+    (guard, pids.0, pids.1)
+}
+
+/// SIGKILL gives the guard no chance to clean up, and macOS has no
+/// parent-death signal: the guard's cleanup owner ends the server and what
+/// it started once the guard is gone, also a server that ignores the end of
+/// its input. Killed with the guard, the owner leaves the server running.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn killed_guard_has_its_server_ended_by_the_cleanup_owner() {
+    for (sandboxed, owner_killed_too) in [(true, false), (false, false), (true, true)] {
+        let dir = common::real_tempdir();
+        let (mut guard, server, server_child) = macos_session(&dir, sandboxed).await;
+        let owner = common::cleanup_owner_of(guard.id().expect("guard pid") as libc::pid_t);
+        if owner_killed_too {
+            // SAFETY: a plain signal to a process of this test's own.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            let sent = unsafe { libc::kill(owner, libc::SIGKILL) };
+            assert_eq!(sent, 0, "SIGKILL to the cleanup owner");
+            assert!(
+                ends(owner as u32).await,
+                "the cleanup owner outlived SIGKILL"
+            );
+        }
+
+        // The client stays connected, so the end of its input does not end
+        // the server.
+        let stdin = guard.stdin.take();
+        guard.kill().await.expect("kill the guard");
+        if owner_killed_too {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let left = running(server) && running(server_child);
+            // SAFETY: the server leads a group of its own and still runs.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            unsafe { libc::kill(-(server as libc::pid_t), libc::SIGKILL) };
+            assert!(left, "nothing but the cleanup owner ends the server");
+        } else {
+            let route = if sandboxed {
+                "sandbox-exec"
+            } else {
+                "no sandbox"
+            };
+            assert!(ends(server).await, "{route}: the server outlived its guard");
+            assert!(
+                ends(server_child).await,
+                "{route}: the server's child outlived its guard"
+            );
+            assert!(
+                ends(owner as u32).await,
+                "{route}: the cleanup owner did not end"
+            );
+        }
+        drop(stdin);
+    }
+}
+
+/// A guard that cleaned up after itself leaves its cleanup owner nothing to
+/// do, and the owner ends with it.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn cleanup_owner_ends_with_a_guard_that_cleaned_up() {
+    let dir = common::real_tempdir();
+    let (guard, server, server_child) = macos_session(&dir, true).await;
+    let guard_pid = guard.id().expect("guard pid");
+    let owner = common::cleanup_owner_of(guard_pid as libc::pid_t);
+    // SAFETY: `guard` is our own child and has not been waited for yet.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let sent = unsafe { libc::kill(guard_pid as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(sent, 0, "SIGTERM to the guard");
+    let out = timeout(Duration::from_secs(TIMEOUT_SECS), guard.wait_with_output())
+        .await
+        .expect("run timed out")
+        .expect("wait mcp-writ");
+    assert_eq!(out.status.code(), Some(143));
+    assert!(ends(server).await, "the server outlived SIGTERM");
+    assert!(
+        ends(server_child).await,
+        "the server's child outlived SIGTERM"
+    );
+    assert!(
+        ends(owner as u32).await,
+        "the cleanup owner outlived its guard"
+    );
+}
+
+/// A signal that arrives while the session is still being set up ends it
+/// like a later one. The guard listens from right before the spawn, so the
+/// signals here are sent as soon as it does.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn signal_during_startup_leaves_no_workload() {
+    for (round, signal) in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP]
+        .into_iter()
+        .cycle()
+        .take(12)
+        .enumerate()
+    {
+        let dir = common::real_tempdir();
+        let policy = write_policy(&dir);
+        let audit_log = dir.path().join("audit.jsonl");
+        let mut child = Command::new(bin())
+            .arg("run")
+            .args(["--dry-run", "--policy"])
+            .arg(&policy)
+            .arg("--audit-log")
+            .arg(&audit_log)
+            .args(["--", "sh", "-c", "sleep 30; exit"])
+            .arg(dir.path())
+            .env_remove("MCP_WRIT_SKIP_SANDBOX")
+            .env("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn mcp-writ");
+        let guard = child.id().expect("guard pid");
+        let stdin = child.stdin.take().expect("stdin");
+        let deadline = std::time::Instant::now() + Duration::from_secs(TIMEOUT_SECS);
+        while !catches(guard, signal) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "round {round}: the guard never listened for signal {signal}"
+            );
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        // tokio drops a signal that lands between its installing the handler
+        // and its creating the listener, so repeat it like a client would.
+        let status = loop {
+            // SAFETY: `guard` is our own child and has not been waited for yet.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            let sent = unsafe { libc::kill(guard as libc::pid_t, signal) };
+            assert_eq!(sent, 0, "round {round}: signal {signal} failed");
+            if let Ok(status) = timeout(Duration::from_secs(1), child.wait()).await {
+                break status.expect("wait mcp-writ");
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "round {round}: signal {signal} did not end the guard"
+            );
+        };
+        drop(stdin);
+        assert_eq!(status.code(), Some(128 + signal), "round {round}");
+        assert_eq!(
+            audit_event_types(&audit_log).last().map(String::as_str),
+            Some("guard.stopped"),
+            "round {round}"
+        );
+        // The workload carries this round's directory in its arguments.
+        let marker = dir.path().to_str().unwrap();
+        let survivors: Vec<_> = std::fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                std::fs::read_to_string(entry.path().join("cmdline"))
+                    .is_ok_and(|cmdline| cmdline.contains(marker))
+            })
+            .map(|entry| entry.file_name())
+            .collect();
+        assert!(survivors.is_empty(), "round {round}: {survivors:?}");
+    }
 }
 
 /// A refused policy load still brackets the audit stream —

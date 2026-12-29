@@ -57,8 +57,11 @@ pub fn create_owner_private_dir(dir: &Path) -> io::Result<()> {
 ///
 /// Fails closed if the directory already exists or permissions cannot be set.
 pub fn create_private_tempdir(label: &str) -> io::Result<PathBuf> {
-    let dir = std::env::temp_dir() // nosemgrep: rust.lang.security.temp-dir.temp-dir
-        .join(format!("mcp-writ-{label}-{}", unique_suffix()));
+    create_named_tempdir(&format!("mcp-writ-{label}-{}", unique_suffix()))
+}
+
+fn create_named_tempdir(name: &str) -> io::Result<PathBuf> {
+    let dir = std::env::temp_dir().join(name); // nosemgrep: rust.lang.security.temp-dir.temp-dir
     create_owner_private_dir(&dir)?;
     // Return the real spelling: `$TMPDIR` may traverse a platform link
     // (macOS `/var` → `/private/var`), and strict `O_NOFOLLOW` ancestor
@@ -73,6 +76,103 @@ pub fn create_private_tempdir(label: &str) -> io::Result<PathBuf> {
             Ok(dir)
         }
     })
+}
+
+/// Ends the name of a directory whose owner holds a lock on it for as long
+/// as it lives. A directory without it says nothing about its owner — an
+/// earlier version made it — so [`abandoned_dirs`] leaves it alone.
+#[cfg(unix)]
+pub(crate) const HELD_SUFFIX: &str = ".held";
+
+/// Create a directory with `create` and mark it as in use: the kernel drops
+/// the lock on the returned handle when this process ends, however it ends.
+/// Keep the handle for as long as the directory is used.
+#[cfg(unix)]
+pub(crate) fn create_held_dir(
+    mut create: impl FnMut() -> io::Result<PathBuf>,
+) -> io::Result<(PathBuf, fs::File)> {
+    // A concurrent sweep can take the new directory before it is locked.
+    for _ in 0..16 {
+        let dir = create()?;
+        let held = match fs::File::open(&dir) {
+            Ok(held) => held,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                let _ = fs::remove_dir(&dir);
+                return Err(e);
+            }
+        };
+        match held.try_lock() {
+            Ok(()) if still_names(&dir, &held) => return Ok((dir, held)),
+            Ok(()) | Err(fs::TryLockError::WouldBlock) => {}
+            Err(fs::TryLockError::Error(e)) => {
+                let _ = fs::remove_dir(&dir);
+                return Err(e);
+            }
+        }
+    }
+    Err(io::Error::other("new directories keep being removed"))
+}
+
+/// Whether `dir` is still the directory `held` was opened from.
+#[cfg(unix)]
+fn still_names(dir: &Path, held: &fs::File) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    matches!(
+        (fs::symlink_metadata(dir), held.metadata()),
+        (Ok(named), Ok(held)) if (named.dev(), named.ino()) == (held.dev(), held.ino())
+    )
+}
+
+/// [`create_private_tempdir`] for a directory [`abandoned_dirs`] can find
+/// once this process is gone.
+#[cfg(unix)]
+pub(crate) fn create_held_tempdir(label: &str) -> io::Result<(PathBuf, fs::File)> {
+    create_held_dir(|| {
+        create_named_tempdir(&format!(
+            "mcp-writ-{label}-{}{HELD_SUFFIX}",
+            unique_suffix()
+        ))
+    })
+}
+
+/// The held directories of the current user in `parent` whose name starts
+/// with `prefix` and whose owner is gone, each with the lock
+/// [`take_abandoned`] took.
+#[cfg(unix)]
+pub(crate) fn abandoned_dirs(parent: &Path, prefix: &str) -> Vec<(PathBuf, fs::File)> {
+    fs::read_dir(parent)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            let name = path.file_name()?.to_str()?;
+            if !name.starts_with(prefix) || !name.ends_with(HELD_SUFFIX) {
+                return None;
+            }
+            let held = take_abandoned(&path)?;
+            Some((path, held))
+        })
+        .collect()
+}
+
+/// Lock `dir`, a held directory of the current user whose owner is gone,
+/// so that no other process takes it at the same time. `None` when it is
+/// not there, is someone else's, or is still held.
+#[cfg(unix)]
+pub(crate) fn take_abandoned(dir: &Path) -> Option<fs::File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)
+        .ok()?;
+    // SAFETY: argument-free query.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let user = unsafe { libc::geteuid() };
+    // Another sweep may have removed it before the lock.
+    (held.metadata().ok()?.uid() == user && held.try_lock().is_ok() && still_names(dir, &held))
+        .then_some(held)
 }
 
 /// Restrict `dir` to the current user. Unix sets mode 0700 (and macOS

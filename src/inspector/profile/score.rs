@@ -1,14 +1,8 @@
 use crate::inspector::elf_parser::SymbolProfile;
 use crate::inspector::slicer::ResolvedSyscall;
 use crate::inspector::strings::StringFindings;
-use crate::inspector::target::{AnalysisState, AnalysisStatus};
-
-/// High-risk syscall names that indicate process execution capability.
-pub(super) const PROCESS_SYSCALLS: &[&str] =
-    &["execve", "execveat", "fork", "vfork", "clone", "clone3"];
-
-/// Syscall names that indicate network capability.
-const NETWORK_SYSCALLS: &[&str] = &["socket", "connect", "bind", "listen", "accept", "accept4"];
+use crate::inspector::target::{AnalysisState, AnalysisStatus, ReasonCode};
+use crate::linux_syscalls;
 
 /// Returns `true` if the symbol profile contains Go or Rust syscall wrapper imports.
 fn has_syscall_wrapper(symbols: &SymbolProfile) -> bool {
@@ -31,6 +25,12 @@ fn analysis_incomplete(state: &AnalysisState) -> bool {
     )
 }
 
+/// `socketpair` is in the class because a policy without network access must
+/// not hand out sockets, but it connects a program to itself only.
+fn is_network(name: &str) -> bool {
+    name != "socketpair" && linux_syscalls::NETWORK.contains(&name)
+}
+
 pub(super) fn compute_risk_score(
     symbols: &SymbolProfile,
     syscalls: &[ResolvedSyscall],
@@ -43,17 +43,16 @@ pub(super) fn compute_risk_score(
     if syscalls.iter().any(|s| {
         s.syscall_name
             .as_deref()
-            .is_some_and(|n| PROCESS_SYSCALLS.contains(&n))
+            .is_some_and(|n| linux_syscalls::PROCESS.contains(&n))
     }) {
         score += 30;
     }
 
     // socket/connect syscall detected: +20
-    if syscalls.iter().any(|s| {
-        s.syscall_name
-            .as_deref()
-            .is_some_and(|n| NETWORK_SYSCALLS.contains(&n))
-    }) {
+    if syscalls
+        .iter()
+        .any(|s| s.syscall_name.as_deref().is_some_and(is_network))
+    {
         score += 20;
     }
 
@@ -103,8 +102,12 @@ pub(super) fn compute_risk_score(
     }
 
     // Syscall analysis incomplete/unsupported: +10. An unanalyzed binary is
-    // not a clean binary — findings may be missing entirely.
-    if analysis_incomplete(syscall_state) {
+    // not a clean binary — findings may be missing entirely. Loading shared
+    // libraries is not such a gap: nearly every binary does, and what the
+    // libraries are used for is scored through the imports above.
+    if analysis_incomplete(syscall_state)
+        && syscall_state.reason != Some(ReasonCode::SharedLibraries)
+    {
         score += 10;
     }
 
@@ -132,7 +135,7 @@ pub(super) fn build_risk_summary(
     let process_names: Vec<&str> = syscalls
         .iter()
         .filter_map(|s| s.syscall_name.as_deref())
-        .filter(|n| PROCESS_SYSCALLS.contains(n))
+        .filter(|n| linux_syscalls::PROCESS.contains(n))
         .collect();
     if !process_names.is_empty() {
         summary.push(format!(
@@ -145,7 +148,7 @@ pub(super) fn build_risk_summary(
     let net_names: Vec<&str> = syscalls
         .iter()
         .filter_map(|s| s.syscall_name.as_deref())
-        .filter(|n| NETWORK_SYSCALLS.contains(n))
+        .filter(|n| is_network(n))
         .collect();
     if !net_names.is_empty() {
         summary.push(format!(

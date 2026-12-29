@@ -25,6 +25,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::container::engine::{BoxFuture, ContainerEngine, EngineError, EngineKind};
 use crate::execution::{IsolationKind, IsolationUnit, TargetArch, TargetOs};
+use crate::stop_signal::{StopSignal, StopSignals};
 
 pub mod apple;
 pub mod hyperv;
@@ -322,9 +323,9 @@ pub trait IsolationHandle: Send {
 pub enum SessionEnd {
     /// The workload exited on its own; carries the observed exit code.
     Exited(i32),
-    /// A termination request (Ctrl-C) ended the session — the backend
+    /// A termination request ended the session — the backend
     /// was asked to terminate and clean up before this was returned.
-    Interrupted,
+    Interrupted(&'static StopSignal),
 }
 
 /// One implemented backend's registry entry. [`IMPLEMENTED`] is the
@@ -1165,24 +1166,19 @@ pub fn ensure_confirmed(spec: &LaunchSpec, check: &IsolationCheck) -> Result<(),
 
 /// Drive one isolated session end-to-end on the host's own stdio:
 /// relay stdin to the workload and its stdout back, wait for exit or a
-/// Ctrl-C interruption, and release the backend's resources on every
+/// stop signal, and release the backend's resources on every
 /// path — normal exit, interruption, partial launch failure, and wait
 /// errors all end in `cleanup`.
 pub async fn drive_stdio_session(
     handle: &mut dyn IsolationHandle,
+    stop: &mut StopSignals,
 ) -> Result<SessionEnd, BackendError> {
-    drive_session_io(
-        handle,
-        tokio::io::stdin(),
-        tokio::io::stdout(),
-        tokio::signal::ctrl_c(),
-    )
-    .await
+    drive_session_io(handle, tokio::io::stdin(), tokio::io::stdout(), stop.recv()).await
 }
 
 /// [`drive_stdio_session`] split for testability: `input`, `output`,
 /// and `interrupt` are the host-side endpoints — production passes host
-/// stdin/stdout and `tokio::signal::ctrl_c`; tests drive the same code
+/// stdin/stdout and the registered stop signals; tests drive the same code
 /// with in-memory channels and a scripted interrupt.
 async fn drive_session_io<I, O, F>(
     handle: &mut dyn IsolationHandle,
@@ -1193,8 +1189,21 @@ async fn drive_session_io<I, O, F>(
 where
     I: AsyncRead + Send + Unpin + 'static,
     O: AsyncWrite + Send + Unpin + 'static,
-    F: Future,
+    F: Future<Output = &'static StopSignal>,
 {
+    let mut interrupt = std::pin::pin!(interrupt);
+    // A signal held since the launch ends the session before the pipes are
+    // taken: that waits for the unit, which never appears when the signal
+    // reached the engine CLI too, as Ctrl-C in a terminal does.
+    let held = tokio::select! {
+        biased;
+        signal = &mut interrupt => Some(signal),
+        () = std::future::ready(()) => None,
+    };
+    if let Some(signal) = held {
+        return interrupt_session(handle, signal).await;
+    }
+
     // Taking the pipes is part of the launch surface: when the backend
     // cannot hand them over the session fails — and still releases the
     // resources the launch created.
@@ -1223,7 +1232,7 @@ where
 
     enum Outcome {
         Exited(i32),
-        Interrupted,
+        Interrupted(&'static StopSignal),
         WaitFailed(BackendError),
     }
     let outcome = tokio::select! {
@@ -1231,7 +1240,7 @@ where
             Ok(code) => Outcome::Exited(code),
             Err(e) => Outcome::WaitFailed(e),
         },
-        _ = interrupt => Outcome::Interrupted,
+        signal = &mut interrupt => Outcome::Interrupted(signal),
     };
     match outcome {
         Outcome::Exited(code) => {
@@ -1253,16 +1262,23 @@ where
             stdout_task.abort();
             Err(cleanup_after_error(handle, e).await)
         }
-        Outcome::Interrupted => {
+        Outcome::Interrupted(signal) => {
             stdin_task.abort();
             stdout_task.abort();
-            if let Err(error) = handle.terminate().await {
-                return Err(cleanup_after_error(handle, error).await);
-            }
-            confirm_session_cleanup(handle).await?;
-            Ok(SessionEnd::Interrupted)
+            interrupt_session(handle, signal).await
         }
     }
+}
+
+async fn interrupt_session(
+    handle: &mut dyn IsolationHandle,
+    signal: &'static StopSignal,
+) -> Result<SessionEnd, BackendError> {
+    if let Err(error) = handle.terminate().await {
+        return Err(cleanup_after_error(handle, error).await);
+    }
+    confirm_session_cleanup(handle).await?;
+    Ok(SessionEnd::Interrupted(signal))
 }
 
 async fn confirm_session_cleanup(handle: &mut dyn IsolationHandle) -> Result<(), BackendError> {
@@ -1287,6 +1303,7 @@ async fn cleanup_after_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stop_signal::INTERRUPT;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -1805,7 +1822,7 @@ mod tests {
             &mut handle,
             tokio::io::empty(),
             Vec::new(),
-            std::future::pending::<()>(),
+            std::future::pending(),
         )
         .await
         .expect("session drives to exit");
@@ -1839,7 +1856,7 @@ mod tests {
             &mut handle,
             &b"client-input"[..],
             out_w,
-            std::future::pending::<()>(),
+            std::future::pending(),
         )
         .await
         .expect("session drives to exit");
@@ -1873,6 +1890,7 @@ mod tests {
         let driver = tokio::spawn(async move {
             drive_session_io(&mut handle, tokio::io::empty(), Vec::new(), async move {
                 let _ = rx.await;
+                &INTERRUPT
             })
             .await
         });
@@ -1880,7 +1898,7 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let _ = tx.send(());
         let end = driver.await.unwrap().expect("interrupted session");
-        assert_eq!(end, SessionEnd::Interrupted);
+        assert_eq!(end, SessionEnd::Interrupted(&INTERRUPT));
         assert_eq!(cleanups.load(Ordering::SeqCst), 1);
         let events = events.lock().unwrap().clone();
         assert_eq!(
@@ -1888,6 +1906,31 @@ mod tests {
             vec!["wait", "terminate", "cleanup"],
             "interrupt order: {events:?}"
         );
+    }
+
+    /// A signal that arrived during the launch ends the session at once,
+    /// without waiting for the unit's stdio.
+    #[tokio::test]
+    async fn session_held_interrupt_skips_the_stdio_wait() {
+        let (backend, events) = fake_backend(
+            IsolationKind::Container,
+            FakeOpts {
+                exit_code: None,
+                fail_stdio: true, // taking the pipes would fail the session
+                ..Default::default()
+            },
+        );
+        let mut handle = backend.handle();
+        let end = drive_session_io(
+            &mut handle,
+            tokio::io::empty(),
+            Vec::new(),
+            std::future::ready(&INTERRUPT),
+        )
+        .await
+        .expect("interrupted session");
+        assert_eq!(end, SessionEnd::Interrupted(&INTERRUPT));
+        assert_eq!(*events.lock().unwrap(), vec!["terminate", "cleanup"]);
     }
 
     // -- contract: partial launch failure ------------------------------
@@ -1909,7 +1952,7 @@ mod tests {
             &mut handle,
             tokio::io::empty(),
             Vec::new(),
-            std::future::pending::<()>(),
+            std::future::pending(),
         )
         .await
         .expect_err("stdio failure is an error");
@@ -1935,7 +1978,7 @@ mod tests {
             &mut handle,
             tokio::io::empty(),
             Vec::new(),
-            std::future::pending::<()>(),
+            std::future::pending(),
         )
         .await
         .expect_err("wait failure is an error");
@@ -1959,6 +2002,7 @@ mod tests {
                 if !interrupt {
                     std::future::pending::<()>().await;
                 }
+                &INTERRUPT
             })
             .await
             .expect_err("cleanup must be confirmed before reporting completion");
@@ -1984,7 +2028,7 @@ mod tests {
                 &mut handle,
                 tokio::io::empty(),
                 Vec::new(),
-                std::future::pending::<()>(),
+                std::future::pending(),
             )
             .await
             .unwrap_err();
@@ -2031,7 +2075,7 @@ mod tests {
             &mut handle,
             tokio::io::empty(),
             Vec::new(),
-            std::future::pending::<()>(),
+            std::future::pending(),
         )
         .await
         .unwrap();

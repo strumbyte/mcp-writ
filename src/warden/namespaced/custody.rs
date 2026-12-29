@@ -190,6 +190,7 @@ fn observe() -> io::Result<()> {
                     .file_name()
                     .and_then(|n| n.to_str())
                     .and_then(|n| n.strip_prefix(&format!("mcp-writ-ns-{parent}-")))
+                    .and_then(|n| n.strip_suffix(crate::fspriv::HELD_SUFFIX))
                     .is_some_and(|nonce| nonce.parse::<u64>().is_ok())
                 && let (Ok(held), Ok(named)) = (fs::metadata(fd_path), fs::symlink_metadata(path))
                 && (held.dev(), held.ino()) == (named.dev(), named.ino())

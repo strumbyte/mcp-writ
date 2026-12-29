@@ -180,9 +180,10 @@ pub(super) fn boot_epoch_ns() -> u64 {
     rt().saturating_sub(bt())
 }
 
-/// Create `/sys/fs/cgroup/mcp-writ-ebpf-<pid>-<nonce>` and open it plus
+/// Create `/sys/fs/cgroup/mcp-writ-ebpf-<pid>-<nonce>.held` and open it plus
 /// a `cgroup.procs` write fd for the child.
 fn create_private_cgroup() -> Result<(PrivateCgroup, File), PrepareError> {
+    crate::warden::cgroup::remove_abandoned();
     let cgroup = PrivateCgroup::create("ebpf").map_err(|e| err("private cgroup create", e))?;
     let procs_w = match std::fs::OpenOptions::new()
         .write(true)

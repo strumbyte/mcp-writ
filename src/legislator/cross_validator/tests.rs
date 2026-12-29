@@ -3,7 +3,7 @@ use crate::inspector::disasm::SyscallSite;
 use crate::inspector::elf_parser::{RiskFlags, SymbolProfile};
 use crate::inspector::slicer::{Resolution, ResolvedSyscall};
 use crate::inspector::strings::StringFindings;
-use crate::legislator::heuristics::{Confidence, IntentProfile, Permission, RiskLevel};
+use crate::legislator::heuristics::{IntentProfile, Permission};
 
 fn make_capability(
     risk_flags: RiskFlags,
@@ -51,8 +51,6 @@ fn make_intent(tool_name: &str, perms: Vec<Permission>) -> IntentProfile {
     IntentProfile {
         tool_name: tool_name.to_string(),
         required_permissions: perms,
-        confidence: Confidence::High,
-        risk_level: RiskLevel::Medium,
     }
 }
 
@@ -109,21 +107,6 @@ fn test_case_a_process_exec() {
 
     assert_eq!(result.allowed.len(), 1);
     assert_eq!(result.allowed[0].permission, Permission::ProcessExec);
-}
-
-#[test]
-fn test_case_a_database_access_via_url() {
-    let cap = make_capability(
-        RiskFlags::default(),
-        &[],
-        vec!["postgres://localhost:5432/mydb"],
-        vec![],
-    );
-    let intents = vec![make_intent("query_db", vec![Permission::DatabaseAccess])];
-    let result = cross_validate(&cap, &intents);
-
-    assert_eq!(result.allowed.len(), 1);
-    assert_eq!(result.allowed[0].permission, Permission::DatabaseAccess);
 }
 
 #[test]
@@ -506,4 +489,158 @@ fn native_elf_path_unchanged_with_empty_source_tools() {
     let result = cross_validate(&cap, &intents);
     assert_eq!(result.allowed.len(), 1);
     assert_eq!(result.allowed[0].case, VerdictCase::A);
+}
+
+/// One unproven permission leaves a native tool unproven: labelling it by
+/// the half that was found would call an exec tool `read_only`.
+#[test]
+fn native_partly_proven_tool_is_not_allowed() {
+    let cap = make_capability(RiskFlags::default(), &["read", "openat"], vec![], vec![]);
+    let intents = vec![make_intent(
+        "run_report",
+        vec![Permission::FileRead, Permission::ProcessExec],
+    )];
+    let result = cross_validate(&cap, &intents);
+    assert!(result.allowed.is_empty(), "{result:?}");
+    let warned: Vec<_> = result.warnings.iter().map(|v| &v.permission).collect();
+    assert_eq!(warned, [&Permission::ProcessExec]);
+    assert_eq!(result.warnings[0].case, VerdictCase::C);
+}
+
+/// `(case, reason)` of the single allowed verdict for one source capability.
+fn source_allow(perm: Permission, intent: Option<Vec<Permission>>) -> (VerdictCase, String) {
+    let tools = vec![source_cap("sync", vec![perm], true)];
+    let intents: Vec<_> = intent.into_iter().map(|p| make_intent("sync", p)).collect();
+    let mut result = cross_validate_source(&tools, &intents);
+    assert_eq!(result.allowed.len(), 1, "{result:?}");
+    let v = result.allowed.remove(0);
+    (v.case, v.reason)
+}
+
+#[test]
+fn source_verdict_claims_a_match_only_when_there_is_one() {
+    use Permission::*;
+    for (perm, intent, want) in [
+        (
+            FileRead,
+            vec![FileRead],
+            "Capability(file:read) ∩ Intent(file:read)",
+        ),
+        (
+            FileRead,
+            vec![FileWrite],
+            "Capability(file:read) ∩ Intent(file:write)",
+        ),
+        (
+            NetworkOutbound,
+            vec![DatabaseAccess],
+            "Capability(network:outbound) ∩ Intent(database:access)",
+        ),
+    ] {
+        let (case, reason) = source_allow(perm, Some(intent));
+        assert_eq!(case, VerdictCase::A, "{reason}");
+        assert_eq!(reason, want);
+    }
+    for (perm, intent) in [
+        (NetworkOutbound, vec![FileRead]),
+        (FileWrite, vec![FileRead]),
+    ] {
+        let (case, reason) = source_allow(perm, Some(intent));
+        assert_eq!(case, VerdictCase::CapabilityOnly { mismatch: true });
+        assert!(!reason.contains('∩') && reason.contains("suggests only file:read"));
+    }
+    for intent in [None, Some(vec![Unknown])] {
+        let (case, reason) = source_allow(NetworkOutbound, intent);
+        assert_eq!(case, VerdictCase::CapabilityOnly { mismatch: false });
+        assert!(!reason.contains('∩'), "{reason}");
+    }
+}
+
+/// A complete scan that found some sinks refutes the rest of the Intent; one
+/// that found none proves nothing.
+#[test]
+fn source_unmet_intent_denies_only_a_tool_with_no_proof() {
+    let intents = [make_intent(
+        "sync",
+        vec![Permission::FileRead, Permission::NetworkOutbound],
+    )];
+    let some = cross_validate_source(
+        &[source_cap("sync", vec![Permission::FileRead], true)],
+        &intents,
+    );
+    let cases: Vec<_> = some.warnings.iter().map(|v| &v.case).collect();
+    assert_eq!(cases, [&VerdictCase::IntentOnly], "{some:?}");
+    let none = cross_validate_source(&[source_cap("sync", vec![], true)], &intents);
+    assert!(none.allowed.is_empty());
+    assert!(none.warnings.iter().all(|v| v.case == VerdictCase::C));
+    assert_eq!(none.warnings.len(), 2);
+}
+
+/// `kill` or `prctl` alone must not vouch for a tool that runs commands,
+/// and `write` alone (every stdio server has it) not for one that writes
+/// files.
+#[test]
+fn common_calls_do_not_prove_a_capability() {
+    use crate::inspector::elf_parser::{ImportSymbol, build_risk_flags, classify_symbol};
+    let import = |name: &str| ImportSymbol {
+        name: name.to_string(),
+        library: None,
+        category: classify_symbol(name),
+    };
+    let supports = |imports: &[&str], syscalls: &[&str], perm: Permission| {
+        let mut cap = make_capability(RiskFlags::default(), syscalls, vec![], vec![]);
+        cap.symbols.imports = imports.iter().map(|n| import(n)).collect();
+        cap.symbols.risk_flags = build_risk_flags(&cap.symbols.imports);
+        capability_supports(&cap, &perm)
+    };
+    let common = ["abort", "raise", "kill", "prctl", "poll", "read", "write"];
+    for perm in [
+        Permission::ProcessExec,
+        Permission::NetworkOutbound,
+        Permission::FileRead,
+        Permission::FileWrite,
+    ] {
+        assert!(
+            !supports(&common, &["read", "write", "fstat", "poll"], perm.clone()),
+            "{perm}"
+        );
+    }
+    assert!(supports(&["posix_spawn"], &[], Permission::ProcessExec));
+    assert!(supports(&["getaddrinfo"], &[], Permission::NetworkOutbound));
+    assert!(supports(&["fopen"], &[], Permission::FileWrite));
+    assert!(supports(&[], &["openat"], Permission::FileWrite));
+}
+
+#[test]
+fn database_intent_is_supported_by_socket_syscalls() {
+    let cap = make_capability(RiskFlags::default(), &["socket", "connect"], vec![], vec![]);
+    let result = cross_validate(&cap, &[make_intent("q", vec![Permission::DatabaseAccess])]);
+    assert_eq!(result.allowed.len(), 1, "{result:?}");
+    assert!(result.warnings.is_empty(), "{result:?}");
+}
+
+#[test]
+fn incomplete_source_tool_says_what_was_found() {
+    let mut cap = source_cap(
+        "t",
+        vec![Permission::FileRead, Permission::ProcessExec],
+        true,
+    );
+    cap.complete = false;
+    let result = cross_validate_source(&[cap], &[]);
+    assert!(result.allowed.is_empty(), "{result:?}");
+    assert!(
+        result.warnings[0]
+            .reason
+            .ends_with("; found so far: file:read, process:exec"),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn source_tool_with_nothing_found_is_reported() {
+    let result = cross_validate_source(&[source_cap("add", vec![], true)], &[]);
+    assert!(result.allowed.is_empty() && result.blocked.is_empty());
+    assert_eq!(result.warnings.len(), 1, "{result:?}");
+    assert_eq!(result.warnings[0].case, VerdictCase::NothingFound);
 }

@@ -118,6 +118,7 @@ async fn server_negotiating_old_version_is_diagnosed_and_session_continues() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
+    drop(stdin);
 }
 
 /// The client requests `initialize` with `protocolVersion: "2025-06-18"`
@@ -167,6 +168,7 @@ async fn client_requesting_old_version_is_diagnosed_and_session_continues() {
     )
     .await;
     assert!(has_result(&pong), "ping after the denial must pass: {pong}");
+    drop(stdin);
 }
 
 /// The negotiated-version record does not depend on the verdict: an
@@ -204,6 +206,7 @@ async fn allowed_initialize_records_negotiated_version() {
             && !l.contains("supported=")),
         "allowed initialize response must record the negotiated version:\n{audit}"
     );
+    drop(stdin);
 }
 
 /// A hostile `protocolVersion` cannot forge `k=v` fields in the flat
@@ -240,4 +243,5 @@ async fn malicious_protocol_version_cannot_forge_details_fields() {
                 && !l.contains("supported=2026-07-28")),
         "a forged field must not survive encoding:\n{audit}"
     );
+    drop(stdin);
 }

@@ -329,8 +329,16 @@ pub enum MarkerKind {
     UnboundWorkload,
     /// Syscall analysis did not complete; the allowlist may be short.
     SyscallAnalysis,
+    /// A detected syscall has no name to put in the allowlist.
+    SyscallUnresolved,
+    /// The launch itself needs a syscall the allowlist omits.
+    LaunchSyscall,
+    /// Part of the program was not analyzed for anything but syscalls.
+    StaticAnalysis,
     /// Syscall detected but withheld under a blocked permission class.
     SyscallBlocked,
+    /// Syscall detected but withheld because it reaches past the sandbox.
+    SyscallDangerous,
     /// Interpreter-baseline names dropped by blocked permissions.
     BaselineDropped,
     /// Shared interpreter baseline, not a workload measurement.
@@ -347,6 +355,9 @@ pub enum MarkerKind {
     /// A string argument with no `format` may be free-form — the draft
     /// carries a commented-out `arguments { opaque }` candidate.
     OpaqueCandidate,
+    /// Source analysis and the advertised definition disagree about what
+    /// an allowed tool does.
+    IntentMismatch,
     /// Marker text matched no known kind — hand-written or edited.
     Custom,
 }
@@ -363,7 +374,11 @@ impl MarkerKind {
         Self::RegenerateOnUpdate,
         Self::UnboundWorkload,
         Self::SyscallAnalysis,
+        Self::SyscallUnresolved,
+        Self::LaunchSyscall,
+        Self::StaticAnalysis,
         Self::SyscallBlocked,
+        Self::SyscallDangerous,
         Self::BaselineDropped,
         Self::InterpreterBaseline,
         Self::NonLinuxAbi,
@@ -371,6 +386,7 @@ impl MarkerKind {
         Self::Datagram,
         Self::RuntimeSeed,
         Self::OpaqueCandidate,
+        Self::IntentMismatch,
     ];
 
     /// The kind's stable name — the `kind` member in `check`'s JSON
@@ -385,7 +401,11 @@ impl MarkerKind {
             Self::RegenerateOnUpdate => "regenerate-on-update",
             Self::UnboundWorkload => "unbound-workload",
             Self::SyscallAnalysis => "syscall-analysis",
+            Self::SyscallUnresolved => "syscall-unresolved",
+            Self::LaunchSyscall => "launch-syscall",
+            Self::StaticAnalysis => "static-analysis",
             Self::SyscallBlocked => "syscall-blocked",
+            Self::SyscallDangerous => "syscall-dangerous",
             Self::BaselineDropped => "baseline-dropped",
             Self::InterpreterBaseline => "interpreter-baseline",
             Self::NonLinuxAbi => "non-linux-abi",
@@ -393,6 +413,7 @@ impl MarkerKind {
             Self::Datagram => "datagram",
             Self::RuntimeSeed => "runtime-seed",
             Self::OpaqueCandidate => "opaque-candidate",
+            Self::IntentMismatch => "intent-mismatch",
             Self::Custom => "custom",
         }
     }
@@ -437,9 +458,26 @@ impl MarkerKind {
                  was built on incomplete data and may be missing names the \
                  workload needs"
             }
+            Self::SyscallUnresolved => {
+                "the binary makes syscalls whose number or name the analysis \
+                 could not determine, so the emitted allowlist leaves them out"
+            }
+            Self::LaunchSyscall => {
+                "starting the server takes a syscall this allowlist omits, so \
+                 `plan` and `run` refuse the policy as written"
+            }
+            Self::StaticAnalysis => {
+                "part of the program was not analyzed, so a capability it has \
+                 may be missing from this draft"
+            }
             Self::SyscallBlocked => {
                 "a syscall the binary can make was kept out of the allowlist \
                  because its permission class was denied as excess"
+            }
+            Self::SyscallDangerous => {
+                "the binary contains syscalls that reach other processes, the \
+                 kernel or the host's configuration, or work around the \
+                 sandbox; the emitted allowlist leaves them out"
             }
             Self::BaselineDropped => {
                 "shared interpreter-baseline syscalls were dropped because \
@@ -476,6 +514,11 @@ impl MarkerKind {
                  format — if the field never carries a path, host, or URL, \
                  an `arguments { opaque }` declaration keeps its free-form \
                  values out of the unrecognized-argument refusal"
+            }
+            Self::IntentMismatch => {
+                "what the tool's name, description, or schema suggests and \
+                 what its source does are not the same — side_effect follows \
+                 the source"
             }
             Self::Custom => {
                 "a marker matching no known generator kind — a hand-written \
@@ -529,10 +572,27 @@ impl MarkerKind {
                 "read the status and reason; run the workload and add the \
                  syscalls that `unknown syscall` or EPERM denials name"
             }
+            Self::SyscallUnresolved => {
+                "run the workload and add the syscalls that `unknown syscall` \
+                 or EPERM denials name"
+            }
+            Self::LaunchSyscall => {
+                "add the named syscall to `allow` if the server may start \
+                 other programs too — seccomp cannot allow it for the launch \
+                 only"
+            }
+            Self::StaticAnalysis => {
+                "read the reason and review the unanalyzed part by hand \
+                 before you allow its tools"
+            }
             Self::SyscallBlocked => {
                 "confirm the class stays blocked; if the workload genuinely \
                  needs the call, revisit the permission verdict rather \
                  than editing the allowlist"
+            }
+            Self::SyscallDangerous => {
+                "add one to `allow` only if the server needs it for the \
+                 tools you keep and you accept what it can reach"
             }
             Self::BaselineDropped => {
                 "if the workload breaks on these calls, revisit the \
@@ -571,6 +631,11 @@ impl MarkerKind {
                  tool block — secret-path and resource-shaped values are \
                  checked either way (policy-authoring, \"Declaring opaque \
                  argument fields\")"
+            }
+            Self::IntentMismatch => {
+                "read the tool's handler and its advertised definition; keep \
+                 the allow only if the extra or missing capability is \
+                 expected, otherwise set deny=#true (guide §4.3)"
             }
             Self::Custom => {
                 "read the note and decide what it asks; delete the comment \
@@ -855,7 +920,11 @@ mod tests {
                 "regenerate-on-update",
                 "unbound-workload",
                 "syscall-analysis",
+                "syscall-unresolved",
+                "launch-syscall",
+                "static-analysis",
                 "syscall-blocked",
+                "syscall-dangerous",
                 "baseline-dropped",
                 "interpreter-baseline",
                 "non-linux-abi",
@@ -863,6 +932,7 @@ mod tests {
                 "datagram",
                 "runtime-seed",
                 "opaque-candidate",
+                "intent-mismatch",
                 "custom",
             ]
         );

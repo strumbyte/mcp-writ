@@ -561,3 +561,60 @@ fn absolute_alias_and_deny_bind_to_the_resolved_objects() {
     policy.fs.executable.push(alias.to_str().unwrap().into());
     assert!(GrantBindings::capture(&policy).is_err());
 }
+
+/// A handle that pins a grant asks for no more than naming it: what the
+/// user can search but not list is pinned, and a FIFO without a writer
+/// does not hold up the launch.
+#[cfg(unix)]
+#[test]
+fn a_pin_needs_no_right_to_list_and_does_not_wait() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(root.path()).unwrap();
+    let dir = base.join("search-only");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o111)).unwrap();
+    let fifo = base.join("fifo");
+    let name = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    // SAFETY: `name` is a NUL-terminated path that outlives the call.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let link = base.join("link");
+    std::os::unix::fs::symlink(&dir, &link).unwrap();
+
+    let (done, result) = std::sync::mpsc::channel();
+    let paths = [dir, fifo];
+    std::thread::spawn(move || {
+        let pinned = paths.map(|path| pin(&path).map(|file| real_path_of(&file).unwrap() == path));
+        done.send(pinned).unwrap();
+    });
+    let pinned = result
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("a pin waited for the object");
+    assert!(pinned.iter().all(|p| matches!(p, Ok(true))), "{pinned:?}");
+    assert!(pin(&link).is_err(), "a link must not be followed");
+}
+
+/// macOS mounts its automounter on `/home`, which refuses to be opened for
+/// reading. A deny below it binds to the real directory all the same.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_deny_below_the_automount_directory_is_bound() {
+    let Ok(home) = fs::canonicalize("/home") else {
+        crate::testutil::skip_unless_required("/home does not exist");
+        return;
+    };
+    let spelling = "/home/*/.ssh/**";
+    let mut policy = Policy::default();
+    policy.fs.denied_paths.push(spelling.into());
+    let bindings = GrantBindings::capture(&policy).unwrap().unwrap();
+    let grant = bindings.get(spelling).unwrap();
+    assert_eq!(grant.resolved, home);
+    assert!(grant.identity.is_some());
+    assert_eq!(
+        bindings.approved_pattern(spelling).unwrap(),
+        format!("{}/*/.ssh/**", home.display())
+    );
+    bindings.verify().unwrap();
+    bindings.approval_digest("policy").unwrap();
+}

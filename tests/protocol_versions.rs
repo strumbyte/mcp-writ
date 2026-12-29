@@ -158,9 +158,12 @@ async fn sibling_probe_must_not_kill_real_child() {
         let prior = std::env::var_os("MCP_WRIT_SKIP_SANDBOX");
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe { std::env::set_var("MCP_WRIT_SKIP_SANDBOX", "1") };
-        let result =
-            mcp_writ::legislator::tools_list::fetch_tools_list_detailed(&command, fetch_timeout())
-                .await;
+        let result = mcp_writ::legislator::tools_list::fetch_tools_list_detailed_with(
+            &command,
+            fetch_timeout(),
+            &DiscoveryOptions::default(),
+        )
+        .await;
         // Restore the exact prior value — set back when it was
         // present, removed only when it was originally absent.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage

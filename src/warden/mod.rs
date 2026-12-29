@@ -62,8 +62,9 @@ pub struct DiscoveryGrants {
     pub(crate) collapsed: std::collections::HashSet<PathBuf>,
     /// Recursively granted trees that administrators can write to, as they
     /// were before the launch, with the program files whose signature was
-    /// checked. Discovery discards the server's answer when they differ
-    /// afterwards.
+    /// checked. Of Homebrew only the directories shared with administrators
+    /// are recorded. Discovery discards the server's answer when anything
+    /// differs afterwards.
     #[cfg(target_os = "macos")]
     pub(crate) watched: crate::fspriv::TreeSnapshot,
     /// Exact scan entries a collapsed root replaces. Windows keeps them
@@ -496,6 +497,9 @@ pub use plan::{SpawnAttempt, WardenReport};
 pub(crate) use child::DescendantCleanupState;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use child::NamespacedRuntime;
+/// What the cleanup owner ends for a guard that got SIGKILL on macOS.
+#[cfg(target_os = "macos")]
+pub(crate) use child::{LEFT_PROCESS, end_left_process};
 use child::{RunningChildInner, apply_unix_process_group, apply_unix_process_group_tokio};
 use env::apply_spawn_env;
 

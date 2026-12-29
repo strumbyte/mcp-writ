@@ -692,6 +692,30 @@ mcp-writ run --fail-on critical --policy policy.kdl --audit-log ./audit.jsonl --
 mcp-writ run --policy policy.kdl --audit-log /var/log/mcp-audit.jsonl -- ./my-server
 ```
 
+**Stopping a session:** Closing stdin passes the end of input to the server,
+and the session ends when the server exits. A server that ignores the end of
+input keeps running until a signal stops it. On Unix, SIGINT (exit 130), SIGTERM
+(exit 143), and the SIGHUP of a closed terminal (exit 129) kill the server's
+process tree at once, remove the session's cgroup, close the audit bracket,
+and finish the `--report`. The server gets no grace period to handle the
+signal. A `run` started with SIGHUP ignored, as `nohup` does, keeps ignoring
+it.
+
+SIGKILL cannot be caught, so stop `run` with SIGTERM first: after a SIGKILL
+the audit log has no closing records and the `--report` stays `running`. On
+Linux the kernel then kills the server process itself. Processes the server
+started, and the session's cgroup, remain until the same user next starts a
+session that has a private cgroup, which removes them. This needs a writable
+cgroup v2 hierarchy at `/sys/fs/cgroup`; without one, such processes remain. A
+server that turns its parent-death signal off, or that can read the hierarchy
+and locks the cgroup directory, can avoid this cleanup. macOS has no such
+signal, so there the guard starts a cleanup owner: a copy of `mcp-writ` in a
+process group of its own that, once the guard has ended, kills the server's
+process tree at once, as SIGTERM does. It acts only on a server that still
+runs: once the server itself has ended, the processes it started remain,
+because the number of its process group may then name another group. If the
+cleanup owner was killed as well, the server keeps running.
+
 **First-seen `tools/list` scan:** After pagination is assembled, Auditor scans the advertised tools (CC-001–015) **before** the client sees a result. A hash match does **not** waive Critical/High findings. Under the default `--fail-on high`, blocking findings (Critical/High, including CC-005 same-tool fs+net, CC-007 read-named write schema, CC-011 annotation/schema contradiction, and CC-012 intra-list name collision) abort the session with a JSON-RPC error — the `tools/list` result is not forwarded. This fail-closed path applies even under `--dry-run` (only the dial's effective blocking changes). Descriptions are not pruned or rewritten. After scan and hash verification, Auditor **rebuilds** each tool from the hash-v4 / scanned field set only (`name`, `description`, `title`, `inputSchema`, `outputSchema`, `annotations`, `icons`, `execution`, `_meta`). Unknown vendor keys (for example `x-system`) are dropped. A non-string `title` fails closed at parse. Descriptions of known fields are not pruned or rewritten. Medium findings (CC-004, CC-006, CC-013, CC-014 remote http(s) or protocol-relative raster icons, CC-015) are written to the audit log as `observed` and do not stop `run` (under the default, CC-014 `file:` / `javascript:` / `vbscript:` / `blob:` / non-image `data:` / SVG is High and does abort). The threshold is `--fail-on` / `MCP_WRIT_FAIL_ON` (below). Hash pin, verified response forwarding, secret-overlay, Warden, and `generate-policy` `deny=#true` are outside the dial.
 
 `notifications/tools/list_changed` **does** trigger an internal re-list. The notification is not forwarded until pagination is reassembled, `scan_manifest` runs, and the tools-list hash verifies. Effectively blocking CC findings abort like first-seen at the **same** `--fail-on` threshold (notification is dropped). A JSON-RPC error on the internal relist also aborts; `list_busy` stays set until the session abort completes so concurrent `tools/call` cannot slip through. While the list is stale or a re-list is in flight, `tools/call` is denied (fail-secure). `last_verified` is updated only after a successful scan + hash.
@@ -790,7 +814,7 @@ mcp-writ inspect --format kdl /usr/local/bin/my-mcp-server
 - **String findings**: extracted URLs, filesystem paths, and environment variable references
 - **Risk score**: 0–100 composite score with human-readable summary
 - **Risk flags**: stripped binary, Go wrapper detection, sensitive path access
-- **Target + analysis state**: detected format/ISA/ABI/endianness and the per-component analysis status (`analyzed` / `partial` / `unsupported` / `not_applicable` / `failed`) with a reason code. In JSON these are the `target` and `analysis` objects; in KDL the `target`, `code_region`, and `analysis` nodes; in human output the `Target:` and `Analysis:` lines. An empty syscall list is meaningful **only** under `analyzed` — `unsupported` (for example a non-Linux `EI_OSABI`, a big-endian or ELF32 AArch64 ELF, a non-arm64 Mach-O slice, or a PE container) means the binary was not decoded, not that it makes no syscalls. AArch64 ELF64 little-endian Linux binaries are analyzed through the same pipeline as x86-64, resolving `svc` entries against the AArch64 syscall table (the `svc` immediate is auxiliary info under Linux).
+- **Target + analysis state**: detected format/ISA/ABI/endianness and the per-component analysis status (`analyzed` / `partial` / `unsupported` / `not_applicable` / `failed`) with a reason code. In JSON these are the `target` and `analysis` objects; in KDL the `target`, `code_region`, and `analysis` nodes; in human output the `Target:` and `Analysis:` lines. An empty syscall list is meaningful **only** under `analyzed` — `unsupported` (for example a non-Linux `EI_OSABI`, a big-endian or ELF32 AArch64 ELF, a non-arm64 Mach-O slice, or a PE container) means the binary was not decoded, not that it makes no syscalls. `partial` with reason `shared_libraries` is the normal result for a dynamically linked binary: this file was decoded, but the libraries it loads make syscalls of their own. `partial` with `partial_coverage` means executable bytes of this file were not fully decoded; the detail says which. Data sections that are merely mapped executable, such as `.rodata`, are named in the detail but do not change the status. AArch64 ELF64 little-endian Linux binaries are analyzed through the same pipeline as x86-64, resolving `svc` entries against the AArch64 syscall table (the `svc` immediate is auxiliary info under Linux).
 - **Mach-O / Darwin ARM64**: thin and fat (`universal`) Mach-O files are identified per slice. The analyzable plain `arm64` slice is decoded; every other slice (x86-64, arm64e, arm64_32) keeps its own `unsupported` state so a fat binary never looks fully validated from the arm64 slice alone. Under the Darwin ABI only `svc #0x80` is a syscall entry and the number register is `x16`: non-negative values resolve against the XNU BSD syscall table, negative values against the Mach trap table (`kind="mach_trap"`, signed numbers in output). Darwin findings are never emitted into Linux seccomp `allow` lines in generated policies — the `syscalls` section carries review comments only.
 
 ### 4.3 `generate-policy` — Policy Auto-Generation
@@ -839,9 +863,19 @@ mcp-writ generate-policy --self-test -- python server.py
 
 `--self-test` always prints the draft, then reports `auditor: pass/fail` and a separate `warden:` line on stderr. Auditor probe details are labeled as checker results, not live-proxy observations. A JSON-RPC policy error, MCP `isError`, or fabricated `EACCES` text is never a Warden pass. Warden `pass` is Linux SIGSYS after a successful handshake and control call. Non-Linux: `warden: skipped` when the child starts, `warden: inconclusive` when spawn fails. stderr includes `spawn:` and, on Linux, `probe-policy:` describing the diagnostic overlay (not the original draft). The draft is never applied automatically.
 
+**Analysis gaps in the draft:** What the analysis did not cover becomes a `// REVIEW:` comment, so a missing capability is not read as an absent one:
+
+| Marker | Meaning |
+|---|---|
+| `syscall-analysis` | Syscall analysis is not `analyzed`. A dynamically linked native server always has this marker, because the syscalls its libraries make are not in the list. |
+| `syscall-unresolved` | The binary makes syscalls whose number was not found, or whose number has no known name. No `allow` line covers them. |
+| `launch-syscall` | `execve` is not in the list. `plan` and `run` refuse such a policy, because starting the server needs it. If you add it, the server can start other programs too. For an interpreter the marker also names `clone` and `clone3`, which it needs to start threads. |
+| `syscall-dangerous` | The binary contains syscalls such as `ptrace`, `mount`, `bpf`, or `io_uring_setup`, which reach other processes, the kernel, or the host's configuration, or work around the sandbox. The draft names them but does not allow them. |
+| `static-analysis` | Symbol or string analysis is incomplete, or the server's code was not analyzed at all (unreadable source, inline code, a launcher such as `npx`). |
+
 **Launch-target hashes in the draft:** The `server "auto-generated"` block pins the launch target the same way `run` binds it. `binary-hash` covers the resolved `argv[0]` (a native server binary, or the interpreter for `python server.py` / `node index.js`); `entrypoint-hash` covers the first payload argument when it is a script file. The digests are **this host's** — REVIEW comments in the draft tell the operator to recompute them on the deployment host and to regenerate the draft when the server or interpreter is updated. When the payload cannot be bound from argv — `python -m <module>`, `npx <pkg>`, or inline eval (`-c` / `-e` / `--eval` / `--command`; `-p` / `--print` on node, `-E` on perl — incl. attached and `=` spellings) — no hash is fabricated; a `// REVIEW:` comment records the reason. See [Launch-target hash verification](#41-run--stdio-wrapper) for what `run` enforces.
 
-**Runtime defaults in the draft:** A launch whose argv names a modeled interpreter (`python`/`py`, `node`, `npx` — a script payload, `python -m <module>`, or inline eval) seeds `defaults` with argv-grounded facts so the interpreted server can actually start: `syscalls` inlines the interpreter's shared Linux baseline (the `examples/policies/runtime/<rt>.kdl` list, so no `extends` is needed), and `filesystem` gains read grants derived from the resolved launch — the resolved interpreter's directory and install prefix, the `argv[0]`-spelled location's own prefix (a venv `bin/python` symlink names the tree that holds `site-packages`, and its `pyvenv.cfg` `home=` names the base prefix a copied `python.exe` hides), the package tree the payload's imports resolve from (the `node_modules` parent, or the nearest `package.json` / `site-packages` ancestor), plus the host paths the shared baseline file enumerates on Linux (`/usr/lib`, `/etc/ssl`, `/proc`, `/dev/null` mode=write, the Python TZDB search path). Every seeded line carries a `// seeded from <fact>` provenance comment and a `// REVIEW: runtime-seed:` marker — trim the lines the server does not read; data/work directories are never inferred and stay the operator's grants. A commented-out `environment` template lists fixed per-runtime candidates (`NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, proxy variables, …) — the draft enables none of them, so the child's restricted environment is unchanged until the operator uncomments names. Values and destinations are never inferred, and the parent environment is never scanned for names. Launches naming no modeled family — native binaries, `env`-wrapped or renamed interpreters — seed none of this; their `defaults` output is unchanged.
+**Runtime defaults in the draft:** A launch whose argv names a modeled interpreter (`python`/`py`, `node`, `npx` — a script payload, `python -m <module>`, or inline eval) seeds `defaults` with argv-grounded facts so the interpreted server can actually start: `syscalls` inlines the interpreter's shared Linux baseline (the `examples/policies/runtime/<rt>.kdl` list, so no `extends` is needed), and `filesystem` gains read grants derived from the resolved launch — the resolved interpreter's directory and install prefix, the `argv[0]`-spelled location's own prefix (a venv `bin/python` symlink names the tree that holds `site-packages`, and its `pyvenv.cfg` `home=` names the base prefix a copied `python.exe` hides), the package tree the payload's imports resolve from (the `node_modules` parent, or the nearest `package.json` / `site-packages` ancestor), plus the host paths the shared baseline file enumerates on Linux (`/usr/lib`, `/etc/ssl`, `/proc`, `/dev/null` mode=write, the Python TZDB search path). The filesystem root and home directories are never granted: a script saved directly in one is granted as a single file; only `node_modules` and `package.json` of a package installed there are granted, and only `lib`, `lib64`, and `pyvenv.cfg` of an interpreter. A directory of which nothing could be granted is named in a comment. Every seeded line carries a `// seeded from <fact>` provenance comment and a `// REVIEW: runtime-seed:` marker — trim the lines the server does not read; data/work directories are never inferred and stay the operator's grants. A commented-out `environment` template lists fixed per-runtime candidates (`NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, proxy variables, …) — the draft enables none of them, so the child's restricted environment is unchanged until the operator uncomments names. Values and destinations are never inferred, and the parent environment is never scanned for names. Launches naming no modeled family — native binaries, `env`-wrapped or renamed interpreters — seed none of this; their `defaults` output is unchanged.
 
 **Unresolved `// REVIEW` markers at load:** Every `// REVIEW` marker still present in a policy is an operator task that was never resolved — a hash never recomputed on the deployment host, a payload the generator could not pin. Policy loading counts them across the root file and every `extends`/`include` file (`//` line comments and `/* */` block comments, including markers on a line that also carries KDL nodes; `REVIEW` inside a quoted, multiline, or raw string is text, not a marker) and applies `MCP_WRIT_REVIEW_MODE`: `warn` (the default; unset or empty selects it) prints each marker's file and line to stderr and continues; `refuse` (alias `strict`) fails the load as a policy-validation error so a never-reviewed draft cannot reach launch; `off` silences the warning for a draft kept deliberately. An unrecognized value fails closed to `refuse`. `check` ([§4.15](#415-check--policy-drift-re-verification)) is the exception — it never enforces the mode and always reports markers in-band as drift.
 
@@ -887,13 +921,24 @@ flowchart LR
 
 | Case | Meaning | Policy Action |
 |------|---------|---------------|
-| **A** | Capability matches Intent — permission is justified | `allowed = true` |
-| **B** | Capability exists but no tool needs it — excess | `allowed = false` (blocked, with warning comment) |
+| **A** | Capability matches Intent — permission is justified | Allowed. The draft names the matching pair (`// Matched: … [Case A]`) and sets `side_effect` to the first of `execute`, `write`, `network`, and `read_only` that applies; database access counts as `network` |
+| **B** | Native binary: the program has a capability no tool needs. Source payload: a tool starts processes, but its name reads like a query (`get_…`, `read_…`) or its definition does not mention it | Native binary: the syscalls of that class are left out of `allow` and named in a `// REVIEW: syscall-blocked:` or `// NOTE:` comment. Source payload: the tool is `deny=#true` with `// REVIEW: blocked-capability:` |
 | **C** | Intent requires it but binary / AST lacks evidence — suspicious or dynamic | `deny=#true` with a `// REVIEW:` comment — the tool stays denied until a human reviews it. **No `side_effect` is written** — `read_only`×URL enforcement and trajectory arming do not apply until a human adds `side_effect` (and related sub-policies). Overlay and first-seen scan still apply independently |
 
-Tools without binary/AST evidence (Case C / unbound handlers) therefore stay denied in the draft: overlay and first-seen scan still apply, but `side_effect`-gated checks do not until a human fills them in. A dispatcher-style server — one that routes all calls through a single `@server.call_tool()` / `setRequestHandler` entry point instead of per-tool handlers — makes *every* tool Case C: static binding cannot attribute the handler body to an individual tool name, so the whole draft lands `deny=#true` pending review.
+For a source payload the capability is proven per tool, so a tool can also be allowed without a match. With no advertised definition to compare (no `--live-discovery`), or one that gives no signal, the comment says the capability was proven from source alone. A tool in which nothing was found, and which has no definition, is named in a comment only; it is not listed, so calls to it are denied. When the definition points to something else, or suggests a permission a complete scan did not find, the tool carries `// REVIEW: intent-mismatch:`. For a native binary, one unproven permission leaves the whole tool at Case C.
 
-When every emitted tool lacks grounding the draft head carries a `// NOTE` saying so — and *why*: tool names are not bound to handlers as string literals, so capability analysis (syscalls, strings, manifest) cannot be attributed per tool and no `allowed`/`blocked` verdict can be proven. The note spells out what the operator then owns: allow decisions are per tool — lift `deny=#true` only on tools you have reviewed and keep, and a kept tool needs `side_effect` (and any sub-policies) written by hand; the integrity anchor is the `tools-list-hash` pin — the digest of the `tools/list` `--live-discovery` returned — which `check` and `run` keep verifying against the live server, so a later change in the advertised tool set surfaces as drift — or, when no pin was emitted (no live discovery), an explicit statement that the pin is absent plus a call for `--live-discovery` or another reviewed integrity measure; on a server update, regenerate into a separate file and diff-review the change (see [§8.2](#82-pinning-launcher-based-workloads-npx-python--m-)). A draft where only *some* tools lack grounding shows the same accounting without claiming the dispatcher shape — its head reads `K/N tools in this draft carry no capability grounding` and names the denied entries for review.
+For a source payload, one unresolved name is enough for Case C: a handler that reaches a function imported from another module of the server, a library the analyzer has no entry for, or `eval` is denied as a whole, and the comment lists the names to review and the capabilities found up to there — analysis covers a single file. Analysis work is bounded too: a file whose nesting or unclosed brackets make it cost far more than its size is not read to the end, every tool in it is denied, and the warning says that a limit was reached. Tools without binary/AST evidence (Case C / unbound handlers) therefore stay denied in the draft: overlay and first-seen scan still apply, but `side_effect`-gated checks do not until a human fills them in. A dispatcher-style server — one that routes all calls through a single `@server.call_tool()` / `setRequestHandler` entry point instead of per-tool handlers — makes *every* tool Case C: static binding cannot attribute the handler body to an individual tool name, so the whole draft lands `deny=#true` pending review.
+
+**Code that hides what it does:** Source analysis describes ordinary code. It is no guarantee against code written to deceive it: `const g = a.x[k]; g(text)()` runs any text once `k` is `"constructor"`, and cannot be told from reading data. Rely on the OS sandbox of `run` and keep its grants narrow. Node can refuse such code as well, with options before the script:
+
+| Option | Refuses | Note |
+|---|---|---|
+| `--disallow-code-generation-from-strings` | `eval` and `new Function`, also when reached as above | Not the `vm` module. Libraries that compile code, such as `ajv`, fail when they do |
+| `--permission --allow-fs-read=<path>` | Child processes, native addons, workers, and files outside the paths given | The server's own package needs a path. Outbound network is not limited on Node 22 and 24. Write `--allow-fs-read=<path>` with `=`: with a blank, the script cannot be told from the option's value, and no `entrypoint-hash` is written |
+
+The draft names these options when the payload is a Node script, and leaves out `--permission` when a tool it allows runs programs. If the server needs one of them, add `--allow-child-process`, `--allow-addons`, `--allow-wasi`, or `--allow-worker`.
+
+When every emitted tool lacks grounding the draft head carries a `// NOTE` saying so, with the usual reasons: the handlers reach code outside the analyzed file or unknown to the analysis, or tool names are not bound to handlers as string literals (a dispatcher). Each tool's `// REVIEW:` marker names the reason that applies to it. The note spells out what the operator then owns: allow decisions are per tool — lift `deny=#true` only on tools you have reviewed and keep, and a kept tool needs `side_effect` (and any sub-policies) written by hand; the integrity anchor is the `tools-list-hash` pin — the digest of the `tools/list` `--live-discovery` returned — which `check` and `run` keep verifying against the live server, so a later change in the advertised tool set surfaces as drift — or, when no pin was emitted (no live discovery), an explicit statement that the pin is absent plus a call for `--live-discovery` or another reviewed integrity measure; on a server update, regenerate into a separate file and diff-review the change (see [§8.2](#82-pinning-launcher-based-workloads-npx-python--m-)). When only *some* tools lack grounding, the head reads `K/N tools in this draft carry no capability grounding` and names the denied entries for review.
 
 ### 4.4 `wrap-image` — Container Wrapping
 
@@ -1065,10 +1110,31 @@ informational metadata; that env does not satisfy the requirement.
 **Exit code:** the workload's own. An `exited` outcome propagates the
 container's exit status — a nonzero workload exit is reported as that code,
 not flattened to `1`, and a guest-side signal death surfaces through the
-runner as `128 + sig`. An `interrupted` launch (SIGINT on the host) exits
-`130`. Only host-side failures — a refused launch, an engine/substrate
-error, a failed `--report` write — exit `1`. The report's
+runner as `128 + sig`. On Unix, SIGINT, SIGTERM and SIGHUP end an
+`interrupted` launch with `130`, `143` and `129`. Only host-side failures — a
+refused launch, an engine/substrate error, a failed `--report` write — exit
+`1`. The report's
 `result.exit_code` records the same value the process exits with.
+
+**Stopping a launch:** On those signals `run-image` removes the container and
+the staged launch files, then finishes the `--report`. The container is killed
+without a grace period, so its guest report is not collected. A signal that
+arrives while the container is being started takes effect once the engine has
+created it. A `run-image` started with SIGHUP ignored, as `nohup` does, keeps
+ignoring it.
+
+SIGKILL cannot be caught, so stop `run-image` with SIGTERM first: after a
+SIGKILL the `--report` is not written. On Linux the engine CLI then receives
+SIGTERM and passes it to the container, which ends within the runner's grace
+period. If the CLI was killed too, a server that ignores the end of input keeps
+its container running. macOS sends the CLI no such signal, so there each launch
+starts a cleanup owner: a copy of `mcp-writ` in a process group of its own
+that, once the guard has ended, removes the container without a grace period
+and the staged launch files, also when the CLI was killed too. A container left
+on Linux, or on macOS when the cleanup owner was killed as well, is removed
+with the staged launch files by the next `run-image` of the same user with the
+same engine and `TMPDIR`. On Windows that recovery does not exist: the staged
+files, and such a container, remain.
 
 **Volume Mounts:**
 
@@ -1910,7 +1976,7 @@ with the launcher's credentials (see the privilege split below).
   silently remove that barrier, so the child refuses anything short
   of full enforcement.
 - Each launch creates a **private cgroup** directly under the cgroup
-  v2 root (`/sys/fs/cgroup/mcp-writ-ebpf-<pid>-<nonce>`); the workload
+  v2 root (`/sys/fs/cgroup/mcp-writ-ebpf-<pid>-<nonce>.held`); the workload
   tree moves into it via the child's
   `cgroup.procs` write in `pre_exec`. Unrelated processes are never
   enrolled. Teardown removes the directory on normal completion and on
@@ -1923,7 +1989,8 @@ with the launcher's credentials (see the privilege split below).
   still list after the bounded sweep keep the programs attached
   instead. If the supervisor itself dies abruptly (`SIGKILL`), the
   cgroup and attached programs can be left behind — leftover members
-  stay kernel-denied until the residue is removed. Enforcement
+  stay kernel-denied until the same user's next launch kills them and
+  removes the cgroup. Enforcement
   attaches with legacy
   `BPF_PROG_ATTACH` (`BPF_LINK_CREATE` is rejected for this hook on
   some kernels); detach plus cgroup removal releases the programs.
@@ -1995,7 +2062,8 @@ enforced-but-unsupervised or block the `rmdir` — members the bounded
 sweep cannot reap keep the hooks attached rather than losing
 enforcement live), and a supervisor
 that dies abruptly can leave the cgroup + attached programs behind —
-leftover members stay kernel-denied until the residue is removed;
+leftover members stay kernel-denied until the next launch removes the
+residue;
 the capability requirements above; the in-kernel expiry clock may let
 a grant live marginally past its second-granularity TTL, and under a
 Linux time namespace `CLOCK_BOOTTIME` carries the namespace offset
@@ -2301,8 +2369,8 @@ its `kind`, the kind's `why` (what needs deciding), and `how` (a
 representative way to resolve it); a kind with several markers
 collapses to a count, a capped location list, and the guidance once.
 `remediation[]` then enumerates one next action per kind present, so a
-dispatcher-shaped draft with a dozen `unbound-tool` markers still
-reads as a short task list.
+draft with a dozen `unbound-tool` markers still reads as a short task
+list.
 
 `check` always evaluates the **native** target — the artifacts visible
 on this host. A policy gating on another platform's mechanisms (say, a
@@ -2480,7 +2548,7 @@ Policy files are written in [KDL](https://kdl.dev/). MCP Writ validates the poli
 | `extends` / `include` | string path | No | — | Inherit or split KDL files (relative to the including file; cycles rejected). Declared fields override the inherited values — including values an included file's ancestors or matching `when` blocks set — and a merge that weakens a fail-secure posture (a listener grant, open egress, `secret-overlay`, audit flags, the `environment` restriction) warns at load naming the file that declared it |
 | `defaults.filesystem` | `allow` / `deny` | No | empty | Linux Landlock paths; `mode="read"` (default), `mode="write"`, or `mode="exec"`. Landlock is additive; policies that deny a child path beneath an allowed parent are rejected because the OS layer cannot express that restriction. `mode="exec"` marks a directory the workload may *map code from* — macOS emits `file-read*` + `file-map-executable` so dyld can load its dylibs; on Linux it is read-equivalent (Landlock's read rights already include `Execute`); on Windows it lands as a read-only grant (execution follows readability). Exec implies read, never write — a path overlapping a writable grant, in either direction, is rejected at load (a writable+executable dir is a drop-and-run channel). `mode="exec"` is global-only: a per-tool `filesystem` has no launch-time code mapping, so the spelling is rejected there. **Windows:** these paths become AppContainer ACL grants from the **global** lists only; matching is **case-insensitive**. POSIX roots such as `/workspace` are not rewritten to the current drive |
 | `defaults.filesystem` `secret-overlay` | bool | No | `#true` | Reserved secret paths stay denied even when an allow glob matches. `#false` opts out. Allow globs cannot override the reserved set. TOCTOU (swap between the Auditor check and the child's `open`) is Warden's job |
-| `defaults.syscalls` | `allow` names | No | empty | seccomp allowlist |
+| `defaults.syscalls` | `allow` names | No | empty | seccomp allowlist. Accepts every Linux v6.12 syscall name of the host architecture; other names are skipped with a warning |
 | `defaults.environment` | `allow` names, `inherit-parent` | No | absent = restricted | Child-process environment policy. By default — including when the node is absent — the server gets `PATH`, the Windows system vars, TMPDIR/TMP/TEMP overridden to the private temp dir only when the spawn path assigns one (macOS sandboxed, self-test, discovery; AppContainer remaps to `AC\Temp`), and each `allow`ed name copied from the parent — a listed name absent on the parent stays unset (diagnosed by name — never value — on the `launch.env` control/observation, the `server.connected` `env_missing=`/`env_path_missing=` tokens, and stderr warnings; a single-absolute-path value that does not exist lands on `env_path_missing=`); every other variable is dropped. `inherit-parent #true` restores full ambient inheritance as an explicit downgrade opt-in (recorded on `server.connected` and the launch report; secrets reachable in the parent's environment reach the workload). `allow` and `inherit-parent` are mutually exclusive. Applied by the Warden at spawn on Linux/macOS/Windows, including `--dry-run` and `MCP_WRIT_SKIP_SANDBOX` runs. `environment` under a tool/profile/server-defaults/server is rejected at load. Names must be non-empty and contain no `=` or NUL; lookup is case-insensitive on Windows, exact elsewhere. Under `--windows-mechanism psec` a non-empty `allow` list and `inherit-parent #true` are both refused at load (PSEC manages the child environment itself — see Platform notes) |
 | `defaults.network` | `allow` / `deny` `host=` | No | empty | Outbound host check at the Auditor. Accepted `host` values are a hostname, `*`, `*.example.com`, IPv4, or IPv6 (`::1` or `[::1]`). A URL or `host:port` value **is accepted** and folded to that hostname by `normalize_policy_host` before comparison (scheme and port are not enforced separately). Linux Landlock ABI 4 TCP port controls do not cover hostnames or UDP. **Windows:** AppContainer cannot enforce a per-host allowlist — a nonempty `allow` list together with `deny host="*"` (`deny_all_others=true`) is rejected at load, so use an empty allow list (OS deny-all) or unrestricted outbound (`allow host="*"`) and keep destination checks on `tool.network` / Auditor. Under `--windows-mechanism psec` the combination loads when every `allow` entry is a bare IPv4 literal (real egress rules); hostnames, IPv6, and `host:port` forms refuse. `allow`/`deny` also take `cidr="ADDR/PREFIX"` (IPv4/IPv6): an IP-layer rule distinct from the `host=` name layer — canonicalized by masking host bits, matched against literal-IP destinations, and under `psec` only IPv4 `/32` entries are expressible. An IP literal in `host=` still projects onto the IP layer as a `/32`/`/128` rule. `host=` entries are also the name policy of the [`dns-gate` resolver](#49-dns-gate--policy-evaluating-dns-resolver) for workloads whose resolver is pointed at it. On Linux the opt-in [`unotify-run` PoC](#410-unotify-run--seccomp-user-notification-ip-layer-poc) enforces the IP-layer projection — `cidr=` rules, IP-literal `host=` rules, and live `dns-gate` grants — on `connect(2)`; the privileged opt-in [`ebpf-run` route](#412-ebpf-run--cgroup-ebpf-socket-addr-hooks-privileged-opt-in) enforces the same projection in-kernel. Schema v2 adds `allow unix=`: an AF_UNIX opt-in for the restricted Linux native route — `"*"` opens the whole family, an absolute socket path reopens connection-oriented unix sockets scoped by Landlock `ResolveUnix` to the exact socket inode present at launch (ABI v9, kernel 7.1; the launch refuses on older kernels rather than silently opening the family). The pin constrains server sockets created outside the sandboxed Landlock domain; server sockets created in the same or a more deeply nested domain remain reachable without that path check. `unix=` is allow-only, takes no `proto=`/`port=`, and is rejected at load on non-Linux targets and at selection on the namespaced route, which cannot express it |
 | `server` / `tool` | nodes | No | no tools | Tools not listed are denied (default-deny) |
@@ -2573,22 +2641,24 @@ Warden on macOS uses `sandbox-exec` with a dynamically generated Seatbelt (SBPL)
 
 | Control | Behavior |
 |---------|----------|
-| Filesystem (OS) | `file-read*` / `file-write*` `subpath` rules generated from the **global** `defaults.filesystem` lists, plus fixed system paths and a per-launch private `TMPDIR`. Per-tool `filesystem` is an Auditor check only. |
+| Filesystem (OS) | `file-read*` / `file-write*` `subpath` rules generated from the **global** `defaults.filesystem` lists, plus fixed system paths and a per-launch private `TMPDIR`. `dir` and `dir/**` both grant the whole tree below `dir`. SBPL compares literal paths, so an `allow` with any other wildcard, such as `dir/*` or `/srv/*/data`, grants nothing at this layer. Per-tool `filesystem` is an Auditor check only. |
 | Outbound network (OS) | Deny-all mode (`deny host="*"`): only **loopback** TCP ports are expressible. Entries that resolve to a local port — `"443"`, `localhost:8080`, `*:443`, `127.0.0.1:80` — become `(remote tcp "localhost:PORT")` rules. A remote hostname such as `api.example.com` makes the spawn **fail** rather than silently map to localhost. A bare `localhost` with no port produces no OS rule. A rule that covers no TCP (`proto="udp"`) emits no `remote tcp` rule — SBPL cannot carry the proto qualifier, so the entry is skipped rather than widened. Unrestricted mode (`allow host="*"` / `deny_all_others=false`) emits a blanket `network-outbound` allow, plus `network-bind` when `inbound allow=#true`. |
 | Per-tool `network` / `filesystem` | Auditor-only (unlike Linux, where allowed tools' `filesystem` paths merge into the Landlock ruleset). Passing the Auditor does not prove the OS layer permits the access. |
 | Syscall policy | **Not applied.** SBPL has no seccomp-style syscall allowlist; `defaults.syscalls` has no OS effect on macOS. |
 
 **SBPL support status.** `sandbox-exec` and the SBPL profile language are a legacy mechanism: Apple does not document SBPL as a stable, supported contract for third-party use (see the [Apple DTS explanation](https://developer.apple.com/forums/thread/661939)). Do not treat macOS coverage as equivalent to Linux Landlock/seccomp guarantees. SBPL behavior can change across macOS releases. The generated profile is exercised on the CI `macos-latest` runner by the `warden::` tests, which include real `sandbox-exec` spawns (write denial, private `TMPDIR`, loopback denial) and launch-report checks. After a macOS upgrade on a host that runs mcp-writ, re-run `cargo test --locked --lib warden::` on that host and record the OS version on which the sandbox was last verified.
 
-**Live discovery with python.org's Python.** Live `tools/list` discovery (`generate-policy --live-discovery`, and `check` with a `tools-list-hash` pin) grants read access file by file. A Python installation can hold more files than one Seatbelt profile can name, so discovery then grants whole directories — but only where nobody except root and the user can write. python.org's installer leaves its directories writable by the `admin` group, so discovery makes one exception. It grants a directory whole although administrators can write to it when all of these hold:
+**Live discovery with python.org's Python.** Live `tools/list` discovery (`generate-policy --live-discovery`, and `check` with a `tools-list-hash` pin) grants read access file by file. A Python installation can hold more files than one Seatbelt profile can name, so discovery then grants whole directories — but only where nobody except root and the user can write to the directory or to any directory in it. python.org's installer leaves its directories writable by the `admin` group, so discovery makes one exception. It grants a directory whole although administrators can write to it when all of these hold:
 
 - The launched program, after links such as a virtual environment's `bin/python` are resolved, is inside `/Library/Frameworks/Python.framework/Versions/X.Y`. Only that version is covered, including packages installed into it.
 - `/usr/bin/codesign` confirms that the program, the framework's `Python` library and `Python.app` carry a valid Developer ID signature of the Python Software Foundation.
 - Root or the user owns the directories, and no group other than `admin` and `wheel` (root's own group), no other user and no ACL entry can write to them.
 
-Access stays read-only, and a subtree that contains a reserved secret name such as `.env` is never granted whole. Discovery compares the granted directories and the three signed items with their state before the launch. If anything changed, it discards the answer and tries once more; a second change is an error that names the file. This detects a change but does not prevent one: another administrator of the same Mac can add a file that the server reads before it is noticed, and the sandbox then still denies the network and writes outside the private `TMPDIR`. The signature covers the interpreter only, not the standard library's `.py` files or installed packages. `run` and other Python installations (Homebrew, Xcode, pyenv) are not affected by this exception.
+Access stays read-only, and a subtree that contains a reserved secret name such as `.env` is never granted whole. Discovery compares the granted directories and the three signed items with their state before the launch. If anything changed, it discards the answer and tries once more; a second change is an error that names the file. This detects a change but does not prevent one: another administrator of the same Mac can add a file that the server reads before it is noticed, and the sandbox then still denies the network and writes outside the private `TMPDIR`. The signature covers the interpreter only, not the standard library's `.py` files or installed packages. `run` and other Python installations (Xcode, pyenv) are not affected by this exception. Homebrew has one of its own.
 
-**Live discovery of servers that start other commands.** Homebrew's `/opt/homebrew/bin` contains links to programs stored in `/opt/homebrew/Cellar`. Discovery grants the directories on `PATH`, not that store, so a server that runs a Homebrew `git` while starting fails. Name such a command:
+**Live discovery with Homebrew's programs.** Homebrew leaves some directories below `/opt/homebrew`, such as `Cellar` and `lib`, writable by the `admin` group. When the launched program, after links are resolved, is inside `/opt/homebrew`, discovery grants a directory there whole although administrators can write to it, as long as nobody else can. That covers Homebrew's Node and Python and virtual environments made from that Python. Homebrew's programs carry no publisher's signature, so discovery checks none. It compares the directories that administrators can write to with their state before the launch. Another administrator cannot add or replace a file without changing one of them, and a change is handled as for python.org's Python. Files that the user's own services write below such a directory, such as a database, do not count as a change. Neither does a rewrite of an existing file in place: discovery checks who can write to the directories, not to the files in them, so it does not notice when another administrator edits a file that the `admin` group can write to. As above, this detects a change but does not prevent one.
+
+**Live discovery of servers that start other commands.** Homebrew's `/opt/homebrew/bin` contains links to programs stored in `/opt/homebrew/Cellar`. Discovery follows a symbolic link in a directory it granted only to a file it also granted. It grants the directories on `PATH`, not that store, so a server that runs a Homebrew `git` while starting fails. Name such a command:
 
 ```sh
 mcp-writ generate-policy --live-discovery --unsafe-discovery-best-effort-lifetime \
@@ -2831,7 +2901,7 @@ Allowed values: `read_only`, `write`, `network`, `execute`. Unknown values fail 
 
 Load-time consistency:
 
-- `read_only` forbids write globs (`mode="write"` / `read_write_paths`), a tool-explicit `network` sub-policy, and process execution.
+- `read_only` forbids write globs (`mode="write"` / `read_write_paths`; `/dev/null` is exempt), a tool-explicit `network` sub-policy, and process execution.
 - `write` combined with process execution (anything other than `process deny-all`) is a load error. v1 is strict.
 
 Auditor enforcement: a tool with `side_effect="read_only"` is rejected when arguments contain a host or URL.
@@ -3332,7 +3402,7 @@ lifecycle records:
   event rather than growing the object.
 - `server.disconnected` (`server`) — the link to the child closed;
   `details` names `reason=` (`child_exited`, `auditor_closed`, `sigint`,
-  `sigterm`, `wait_error`, `killed`) plus `session_id` and `exit_code`.
+  `sigterm`, `sighup`, `wait_error`, `killed`) plus `session_id` and `exit_code`.
 - `server.error` (`server`) — a pre-session launch failure (command
   resolve, hash verify, bind, spawn); `details` is `session_id` followed
   by the failure detail. The same `enforcement` member attaches, so a

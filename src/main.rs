@@ -52,6 +52,18 @@ fn main() {
             _ => {}
         }
     }
+    // The process a guard starts to clean up after it should it get
+    // SIGKILL; never in `--help`. Only this binary serves it, so only this
+    // binary lets a guard start one.
+    #[cfg(target_os = "macos")]
+    {
+        if std::env::args_os().nth(1).as_deref() // nosemgrep: rust.lang.security.args-os.args-os
+            == Some(std::ffi::OsStr::new(mcp_writ::stop_signal::owner::SUBCOMMAND))
+        {
+            std::process::exit(mcp_writ::commands::cleanup_owner::entry());
+        }
+        mcp_writ::stop_signal::owner::allow();
+    }
     // Parse and dispatch synchronous commands before constructing a
     // Tokio runtime. `inspect`, `capability-matrix`, `policy resolve`,
     // help/version output, and parse errors never await anything; paying
@@ -688,11 +700,11 @@ async fn real_main(output: CliOutput) {
     #[cfg(unix)]
     mcp_writ::runtime::wait::spawn_audit_reopen_listener(&audit_logger, &launched.session_audit);
 
-    // 7. Wait for child exit, auditor completion, or SIGINT. The wait
-    //    loop closes the audit bracket (server.disconnected →
+    // 7. Wait for child exit, auditor completion, or a stop signal. The
+    //    wait loop closes the audit bracket (server.disconnected →
     //    session.ended → guard.stopped) on every exit path.
     mcp_writ::runtime::wait::wait_for_session_shutdown(
-        mcp_writ::runtime::wait::ShutdownPolicy::Host,
+        mcp_writ::runtime::wait::ShutdownPolicy::Host(launched.stop_signals),
         launched.child,
         launched.auditor_handle,
         audit_logger,

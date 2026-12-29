@@ -43,20 +43,8 @@ const PROBE_BUDGET: Duration = Duration::from_millis(500);
 
 // ─── shared helpers ──────────────────────────────────────────────────
 
-/// A workspace-private temp dir that survives a failed run for
-/// inspection (next run truncates it) — same convention as
-/// `unotify_e2e`. Rooted at the real temp spelling: `$TMPDIR`
-/// traverses a platform link on macOS (`/var` → `/private/var`) that
-/// the spawned binary's strict `O_NOFOLLOW` ancestor walk refuses.
-fn workdir(tag: &str) -> PathBuf {
-    let dir = common::real_temp_base().join(format!(
-        "mcp-writ-denial-audit-e2e-{}-{}",
-        std::process::id(),
-        tag
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn workdir(tag: &str) -> common::WorkDir {
+    common::WorkDir::new(&format!("mcp-writ-denial-audit-e2e-{tag}-"))
 }
 
 /// Compile a `tests/fixtures/…` rustc fixture once per test binary —
@@ -472,6 +460,9 @@ fn scenario_b_direct_443_egress_denied_and_audited() {
         common::skip_e2e_test(&format!("kernel lacks unotify support: {e}"));
         return;
     }
+    if !common::native_boundary_or_skip() {
+        return;
+    }
     let dir = workdir("scenario-b");
     let policy = scenario_b_policy(&dir);
     let audit = dir.join("audit.jsonl");
@@ -651,30 +642,6 @@ fn udp_query_budgeted(
     None
 }
 
-/// The gate binds *both* UDP and TCP on its listen port
-/// (`dnsgate::server`), so the probe must prove both transports take
-/// the pick. Administratively excluded port ranges (`netsh int ipv4
-/// show excludedportrange` — Hyper-V/WinNAT reserve large swaths on dev
-/// boxes) refuse an explicit bind with WSAEACCES even when the
-/// ephemeral allocator handed the port out, so the pick is verified by
-/// actually rebinding it on each transport.
-fn pick_gate_port() -> Option<std::net::SocketAddr> {
-    for _ in 0..16 {
-        let Ok(probe) = std::net::UdpSocket::bind("127.0.0.1:0") else {
-            continue;
-        };
-        let Ok(listen) = probe.local_addr() else {
-            continue;
-        };
-        drop(probe);
-        if std::net::UdpSocket::bind(listen).is_ok() && std::net::TcpListener::bind(listen).is_ok()
-        {
-            return Some(listen);
-        }
-    }
-    None
-}
-
 /// A loopback-bind failure on the gate's stderr: WSAEACCES (10013)
 /// from an administratively excluded port range (Windows
 /// `excludedportrange`), or a lost release-then-bind race —
@@ -725,7 +692,7 @@ fn spawn_dns_gate(
     // the gate dying on its bind: retry with a fresh pick before
     // treating the environment as unable to host the gate.
     for attempt in 1..=3usize {
-        let Some(listen) = pick_gate_port() else {
+        let Some(listen) = common::free_udp_tcp_addr() else {
             common::skip_e2e_test("no loopback port bindable on both UDP and TCP for dns-gate");
             return None;
         };

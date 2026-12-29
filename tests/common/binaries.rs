@@ -193,6 +193,43 @@ pub fn linux_below_landlock_v4() -> bool {
     kernel_release_below_landlock_v4(&release)
 }
 
+/// Whether the kernel has the IPv6 family at all. A workload's
+/// `socket(AF_INET6)` fails without it, so no v6 connect or packet
+/// reaches the route under test. A host that has the family but no v6
+/// address or route still runs the test. Reports the skip itself.
+#[cfg(target_os = "linux")]
+pub fn ipv6_family_or_skip() -> bool {
+    match std::net::UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, 0)) {
+        Err(e) if e.raw_os_error() == Some(libc::EAFNOSUPPORT) => {
+            super::skip_e2e_test("the kernel has no IPv6 support");
+            false
+        }
+        _ => true,
+    }
+}
+
+/// True when a cgroup v2 hierarchy is mounted where the launcher looks
+/// for it. Mechanism selection refuses the native route without one,
+/// before it resolves or verifies the workload. A cgroup v1 or hybrid
+/// host (v2 at `/sys/fs/cgroup/unified`) reads as unmounted.
+#[cfg(target_os = "linux")]
+pub fn linux_cgroup_v2_mounted() -> bool {
+    std::path::Path::new("/sys/fs/cgroup/cgroup.controllers").exists()
+}
+
+/// Whether this host can start a supervised native launch under the
+/// default `sandbox require_lifetime_boundary`. Reports the skip itself.
+#[cfg(target_os = "linux")]
+pub fn native_boundary_or_skip() -> bool {
+    let supported = !linux_cgroup_v2_unwritable() && !linux_below_landlock_v4();
+    if !supported {
+        super::skip_e2e_test(
+            "a supervised native launch requires a writable cgroup v2 hierarchy and enforceable Landlock rules",
+        );
+    }
+    supported
+}
+
 /// True when this host cannot arm the per-launch descendant-lifetime
 /// boundary — the capability `sandbox require_lifetime_boundary`
 /// demands. The probe performs the same steps a launch does: create a
@@ -210,7 +247,7 @@ pub fn linux_below_landlock_v4() -> bool {
 #[cfg(target_os = "linux")]
 pub fn linux_cgroup_v2_unwritable() -> bool {
     let root = std::path::Path::new("/sys/fs/cgroup");
-    if !root.join("cgroup.controllers").exists() {
+    if !linux_cgroup_v2_mounted() {
         return true;
     }
     // Concurrent boundary probes in one process share the pid — the

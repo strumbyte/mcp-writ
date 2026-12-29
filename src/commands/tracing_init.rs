@@ -14,6 +14,9 @@ pub fn init_tracing_with_level(level: tracing::Level) {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_max_level(level)
+        // A failed write would be reported on stderr, the stream that just
+        // failed, and that panics.
+        .log_internal_errors(false)
         .try_init()
         .ok();
 }

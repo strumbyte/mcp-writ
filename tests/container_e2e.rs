@@ -1183,98 +1183,12 @@ async fn test_container_entrypoint_cmd_preserved() {
 #[tokio::test]
 async fn test_container_run_image_guest_report_attached() {
     let _lock = DOCKER_LOCK.lock().await;
-    let Some(engine) = get_engine_cmd().await else {
-        common::skip_container_test("no container engine");
+    let Some(launch) = ReportLaunch::prepare().await else {
         return;
     };
-
-    let (runner_path, _runner_dir) = match get_linux_runner(engine).await {
-        Ok(v) => v,
-        Err(e) => {
-            common::skip_container_test(&format!("failed to get Linux runner: {e}"));
-            return;
-        }
-    };
-
-    let base_image = unique_image_name("base");
-    let secure_image = unique_image_name("secure");
-
-    if let Err(e) = build_base_echo_image(engine, &base_image).await {
-        common::skip_container_test(&format!("failed to build base image: {e}"));
-        return;
-    }
-
-    // Record the runner's capability the way wrap-image would — the marker
-    // claim and the in-binary marker carry the same version.
-    let caps_json = format!(
-        "{{\"v\":\"{}\",\"caps\":[\"guest-report-1\"]}}",
-        env!("CARGO_PKG_VERSION")
-    );
-    if let Err(e) = build_secure_image(
-        engine,
-        &base_image,
-        &secure_image,
-        &runner_path,
-        Some(&caps_json),
-    )
-    .await
-    {
-        delete_image(engine, &base_image).await;
-        common::skip_container_test(&format!("failed to build secure image: {e}"));
-        return;
-    }
-
-    let temp_dir = match create_temp_dir() {
-        Ok(d) => TestDirGuard(d),
-        Err(e) => {
-            delete_image(engine, &base_image).await;
-            delete_image(engine, &secure_image).await;
-            panic!("failed to create temp dir: {e}");
-        }
-    };
-    let log_dir = temp_dir.path().join("logs");
-    std::fs::create_dir_all(&log_dir).unwrap();
-    let report_path = temp_dir.path().join("report.json");
-    let policy_path = temp_dir.path().join("policy.kdl");
-    if let Err(e) =
-        copy_test_policy(&policy_path, engine, Some((&secure_image, &runner_path))).await
-    {
-        delete_image(engine, &base_image).await;
-        delete_image(engine, &secure_image).await;
-        panic!("failed to write policy: {e}");
-    }
-
-    let bin = common::mcp_writ_bin();
-    let mut child = Command::new(&bin)
-        .args([
-            "run-image",
-            "--engine",
-            engine,
-            "--policy",
-            &policy_path.to_string_lossy(),
-            "--log-dir",
-            &log_dir.to_string_lossy(),
-            "--report",
-            &report_path.to_string_lossy(),
-            "--allow-mutable-tag",
-            "--runner-binary",
-            &runner_path.to_string_lossy(),
-            &secure_image,
-        ])
-        // The fixture policy lives in a user-owned temporary tree and an
-        // operator-selected runner override requires a digest pin — wire
-        // both production-accurate authorities or the launch gates refuse
-        // before the container substrate is ever reached.
-        .env(
-            mcp_writ::policy::authority::POLICY_APPROVAL_SHA256_ENV,
-            common::fixture_document_digest(&policy_path, Some("test-server")),
-        )
-        .env(
-            "MCP_WRIT_RUNNER_SHA256",
-            common::sha256_pin_of(&runner_path),
-        )
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+    let report_path = &launch.report_path;
+    let mut child = launch
+        .command()
         .stderr(Stdio::inherit())
         .spawn()
         .expect("failed to spawn mcp-writ run-image");
@@ -1301,7 +1215,7 @@ async fn test_container_run_image_guest_report_attached() {
         .expect("run-image did not exit after stdin EOF")
         .expect("failed to wait on run-image");
 
-    let report_text = std::fs::read_to_string(&report_path)
+    let report_text = std::fs::read_to_string(report_path)
         .unwrap_or_else(|e| panic!("report should exist at {:?}: {e}", report_path));
     let report = nojson::RawJson::parse(&report_text).expect("report should be valid JSON");
     let root = report.value();
@@ -1391,8 +1305,445 @@ async fn test_container_run_image_guest_report_attached() {
         "runner capabilities should include guest-report-1: {cap_names:?}"
     );
 
-    delete_image(engine, &base_image).await;
-    delete_image(engine, &secure_image).await;
+    launch.delete_images().await;
+}
+
+/// A signal ends the session and leaves nothing behind: not the container,
+/// not the staged launch files, and no unfinished report. SIGHUP comes with
+/// a stderr nobody reads any more, as when the terminal is closed.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_container_run_image_signal_cleans_up() {
+    let _lock = DOCKER_LOCK.lock().await;
+    let Some(launch) = ReportLaunch::prepare().await else {
+        return;
+    };
+    for (signal, name) in [
+        (libc::SIGINT, "SIGINT"),
+        (libc::SIGTERM, "SIGTERM"),
+        (libc::SIGHUP, "SIGHUP"),
+    ] {
+        let child = launch
+            .command()
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("failed to spawn mcp-writ run-image");
+        let mut child = ChildGuard(child);
+        let mut stdin = child.0.stdin.take().expect("stdin should be piped");
+        let mut reader = BufReader::new(child.0.stdout.take().unwrap()).lines();
+        session_handshake(&mut stdin, &mut reader).await;
+        assert_eq!(launch.containers().await.len(), 1, "{name}: not running");
+
+        let stderr = child.0.stderr.take();
+        if signal == libc::SIGHUP {
+            drop(stderr);
+        }
+        send_signal(&child.0, signal);
+        launch.assert_ended_by(&mut child.0, signal, name).await;
+    }
+    launch.delete_images().await;
+}
+
+/// A signal that arrives while the container is still being started is not
+/// lost, and the container does not outlive the launch.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_container_run_image_signal_during_startup_cleans_up() {
+    let _lock = DOCKER_LOCK.lock().await;
+    let Some(launch) = ReportLaunch::prepare().await else {
+        return;
+    };
+    for (signal, name) in [
+        (libc::SIGINT, "SIGINT"),
+        (libc::SIGTERM, "SIGTERM"),
+        (libc::SIGHUP, "SIGHUP"),
+    ] {
+        let child = launch
+            .command()
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("failed to spawn mcp-writ run-image");
+        let mut child = ChildGuard(child);
+        let _stdin = child.0.stdin.take();
+        // The staged files are created once the signals are handled, and
+        // well before the engine is asked for the container.
+        timeout(Duration::from_secs(TIMEOUT_SECS), async {
+            while launch.staged_files().is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{name}: the launch staged nothing"));
+        send_signal(&child.0, signal);
+        launch.assert_ended_by(&mut child.0, signal, name).await;
+    }
+    launch.delete_images().await;
+}
+
+/// SIGKILL gives the guard no chance to clean up. The engine CLI then ends
+/// even a container that ignores the end of its input; the next launch
+/// removes the staged files, and the container if the CLI was killed too.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_container_run_image_killed_guard_is_cleaned_up() {
+    let _lock = DOCKER_LOCK.lock().await;
+    let Some(launch) = ReportLaunch::prepare().await else {
+        return;
+    };
+    for with_cli in [false, true] {
+        let child = launch
+            .command()
+            .process_group(0)
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("failed to spawn mcp-writ run-image");
+        let mut child = ChildGuard(child);
+        let mut stdin = child.0.stdin.take().expect("stdin should be piped");
+        let mut reader = BufReader::new(child.0.stdout.take().unwrap()).lines();
+        session_handshake(&mut stdin, &mut reader).await;
+        let request = r#"{"jsonrpc":"2.0","id":90,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"/workspace/outlive-stdin"}}}"#;
+        let response = send_and_recv(&mut stdin, &mut reader, request).await;
+        assert!(
+            result_text(&response).is_some_and(|text| text.contains("outlive-stdin")),
+            "the server should have got the request: {response}"
+        );
+
+        let guard = child.0.id().expect("run-image is still running") as libc::pid_t;
+        // SAFETY: our own child, not waited for yet, and the group it leads.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let sent = unsafe { libc::kill(if with_cli { -guard } else { guard }, libc::SIGKILL) };
+        assert_eq!(sent, 0);
+        child.0.wait().await.unwrap();
+        drop(stdin);
+        if with_cli {
+            // Longer than a server that ends with its input takes.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert_eq!(launch.containers().await.len(), 1, "nothing to clean up");
+        } else {
+            timeout(Duration::from_secs(TIMEOUT_SECS), async {
+                while !launch.containers().await.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .expect("the container outlived its killed guard");
+        }
+        assert_eq!(launch.staged_files().len(), 1);
+
+        let mut next = ChildGuard(
+            launch
+                .command()
+                .stderr(Stdio::inherit())
+                .spawn()
+                .expect("failed to spawn mcp-writ run-image"),
+        );
+        let mut stdin = next.0.stdin.take().expect("stdin should be piped");
+        let mut reader = BufReader::new(next.0.stdout.take().unwrap()).lines();
+        session_handshake(&mut stdin, &mut reader).await;
+        assert_eq!(launch.containers().await.len(), 1, "only its own container");
+        assert_eq!(launch.staged_files().len(), 1, "only its own files");
+        send_signal(&next.0, libc::SIGTERM);
+        launch
+            .assert_ended_by(&mut next.0, libc::SIGTERM, "SIGTERM")
+            .await;
+    }
+    launch.delete_images().await;
+}
+
+/// SIGKILL gives the guard no chance to clean up. On macOS its cleanup
+/// owner, in a process group of its own, then removes even a container that
+/// ignores the end of its input, and the staged files, whether the engine
+/// CLI was killed too or not. If the owner was killed as well, the next
+/// launch removes them.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn test_container_run_image_killed_guard_is_cleaned_up_by_its_owner() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Killed {
+        Guard,
+        GuardAndCli,
+        OwnerAndGuard,
+    }
+    let _lock = DOCKER_LOCK.lock().await;
+    let Some(launch) = ReportLaunch::prepare().await else {
+        return;
+    };
+    for killed in [Killed::Guard, Killed::GuardAndCli, Killed::OwnerAndGuard] {
+        let child = launch
+            .command()
+            .process_group(0)
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("failed to spawn mcp-writ run-image");
+        let mut child = ChildGuard(child);
+        let mut stdin = child.0.stdin.take().expect("stdin should be piped");
+        let mut reader = BufReader::new(child.0.stdout.take().unwrap()).lines();
+        session_handshake(&mut stdin, &mut reader).await;
+        let request = r#"{"jsonrpc":"2.0","id":90,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"/workspace/outlive-stdin"}}}"#;
+        let response = send_and_recv(&mut stdin, &mut reader, request).await;
+        assert!(
+            result_text(&response).is_some_and(|text| text.contains("outlive-stdin")),
+            "{killed:?}: the server should have got the request: {response}"
+        );
+
+        let guard = child.0.id().expect("run-image is still running") as libc::pid_t;
+        let owner = common::cleanup_owner_of(guard);
+        let kill = |pid: libc::pid_t| {
+            // SAFETY: a process this test started, or the group it leads.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            let sent = unsafe { libc::kill(pid, libc::SIGKILL) };
+            assert_eq!(sent, 0, "{killed:?}: kill {pid}");
+        };
+        match killed {
+            Killed::Guard => kill(guard),
+            Killed::GuardAndCli => kill(-guard),
+            Killed::OwnerAndGuard => {
+                kill(owner);
+                kill(guard);
+            }
+        }
+        child.0.wait().await.unwrap();
+        drop(stdin);
+        if killed == Killed::OwnerAndGuard {
+            // Longer than a server that ends with its input takes.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert_eq!(launch.containers().await.len(), 1, "nothing to clean up");
+            assert_eq!(launch.staged_files().len(), 1);
+        } else {
+            timeout(Duration::from_secs(TIMEOUT_SECS), async {
+                while !launch.containers().await.is_empty() || !launch.staged_files().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{killed:?}: the launch outlived its killed guard"));
+        }
+
+        let mut next = ChildGuard(
+            launch
+                .command()
+                .stderr(Stdio::inherit())
+                .spawn()
+                .expect("failed to spawn mcp-writ run-image"),
+        );
+        let mut stdin = next.0.stdin.take().expect("stdin should be piped");
+        let mut reader = BufReader::new(next.0.stdout.take().unwrap()).lines();
+        session_handshake(&mut stdin, &mut reader).await;
+        assert_eq!(launch.containers().await.len(), 1, "only its own container");
+        assert_eq!(launch.staged_files().len(), 1, "only its own files");
+        send_signal(&next.0, libc::SIGTERM);
+        launch
+            .assert_ended_by(&mut next.0, libc::SIGTERM, "SIGTERM")
+            .await;
+    }
+    launch.delete_images().await;
+}
+
+#[cfg(unix)]
+fn send_signal(child: &tokio::process::Child, signal: i32) {
+    let pid = child.id().expect("run-image is still running");
+    // SAFETY: `child` is our own child and has not been waited for yet.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let sent = unsafe { libc::kill(pid as libc::pid_t, signal) };
+    assert_eq!(sent, 0, "signal {signal} failed");
+}
+
+/// The secure image and the launch inputs of a `run-image --report` run.
+struct ReportLaunch {
+    engine: &'static str,
+    runner_path: PathBuf,
+    runner_pin: String,
+    _runner_dir: Option<TestDirGuard>,
+    base_image: String,
+    secure_image: String,
+    temp_dir: TestDirGuard,
+    report_path: PathBuf,
+    policy_path: PathBuf,
+}
+
+impl ReportLaunch {
+    /// `None` when a prerequisite is missing and the test is skipped.
+    async fn prepare() -> Option<Self> {
+        let Some(engine) = get_engine_cmd().await else {
+            common::skip_container_test("no container engine");
+            return None;
+        };
+
+        let (runner_path, runner_dir) = match get_linux_runner(engine).await {
+            Ok(v) => v,
+            Err(e) => {
+                common::skip_container_test(&format!("failed to get Linux runner: {e}"));
+                return None;
+            }
+        };
+
+        let base_image = unique_image_name("base");
+        let secure_image = unique_image_name("secure");
+
+        if let Err(e) = build_base_echo_image(engine, &base_image).await {
+            common::skip_container_test(&format!("failed to build base image: {e}"));
+            return None;
+        }
+
+        // Record the runner's capability the way wrap-image would — the marker
+        // claim and the in-binary marker carry the same version.
+        let caps_json = format!(
+            "{{\"v\":\"{}\",\"caps\":[\"guest-report-1\"]}}",
+            env!("CARGO_PKG_VERSION")
+        );
+        if let Err(e) = build_secure_image(
+            engine,
+            &base_image,
+            &secure_image,
+            &runner_path,
+            Some(&caps_json),
+        )
+        .await
+        {
+            delete_image(engine, &base_image).await;
+            common::skip_container_test(&format!("failed to build secure image: {e}"));
+            return None;
+        }
+
+        let temp_dir = match create_temp_dir() {
+            Ok(d) => TestDirGuard(d),
+            Err(e) => {
+                delete_image(engine, &base_image).await;
+                delete_image(engine, &secure_image).await;
+                panic!("failed to create temp dir: {e}");
+            }
+        };
+        let launch = Self {
+            engine,
+            runner_pin: common::sha256_pin_of(&runner_path),
+            runner_path,
+            _runner_dir: runner_dir,
+            base_image,
+            secure_image,
+            report_path: temp_dir.path().join("report.json"),
+            policy_path: temp_dir.path().join("policy.kdl"),
+            temp_dir,
+        };
+        std::fs::create_dir_all(launch.log_dir()).unwrap();
+        std::fs::create_dir_all(launch.staging_dir()).unwrap();
+        if let Err(e) = copy_test_policy(
+            &launch.policy_path,
+            engine,
+            Some((&launch.secure_image, &launch.runner_path)),
+        )
+        .await
+        {
+            launch.delete_images().await;
+            panic!("failed to write policy: {e}");
+        }
+        Some(launch)
+    }
+
+    fn log_dir(&self) -> PathBuf {
+        self.temp_dir.path().join("logs")
+    }
+
+    /// The launch's own temporary directory, so that a test sees what the
+    /// launch leaves there.
+    fn staging_dir(&self) -> PathBuf {
+        self.temp_dir.path().join("staging")
+    }
+
+    /// `run-image` with piped stdin and stdout.
+    fn command(&self) -> Command {
+        let mut command = Command::new(common::mcp_writ_bin());
+        command
+            .args([
+                "run-image",
+                "--engine",
+                self.engine,
+                "--policy",
+                &self.policy_path.to_string_lossy(),
+                "--log-dir",
+                &self.log_dir().to_string_lossy(),
+                "--report",
+                &self.report_path.to_string_lossy(),
+                "--allow-mutable-tag",
+                "--runner-binary",
+                &self.runner_path.to_string_lossy(),
+                &self.secure_image,
+            ])
+            // The fixture policy lives in a user-owned temporary tree and an
+            // operator-selected runner override requires a digest pin — wire
+            // both production-accurate authorities or the launch gates refuse
+            // before the container substrate is ever reached.
+            .env(
+                mcp_writ::policy::authority::POLICY_APPROVAL_SHA256_ENV,
+                common::fixture_document_digest(&self.policy_path, Some("test-server")),
+            )
+            .env("MCP_WRIT_RUNNER_SHA256", &self.runner_pin)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        #[cfg(unix)]
+        command.env("TMPDIR", self.staging_dir());
+        command
+    }
+
+    #[cfg(unix)]
+    fn staged_files(&self) -> Vec<PathBuf> {
+        std::fs::read_dir(self.staging_dir())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect()
+    }
+
+    /// Ids of the secure image's containers, running or not.
+    #[cfg(unix)]
+    async fn containers(&self) -> Vec<String> {
+        let filter = format!("ancestor={}", self.secure_image);
+        let out = Command::new(self.engine)
+            .args(["ps", "-aq", "--filter", &filter])
+            .output()
+            .await
+            .expect("list containers");
+        assert!(out.status.success(), "{out:?}");
+        let ids = String::from_utf8(out.stdout).unwrap();
+        ids.lines().map(str::to_string).collect()
+    }
+
+    /// `child` ends with `128 + signal`, reports it, and leaves nothing.
+    #[cfg(unix)]
+    async fn assert_ended_by(&self, child: &mut tokio::process::Child, signal: i32, name: &str) {
+        let status = timeout(Duration::from_secs(TIMEOUT_SECS), child.wait())
+            .await
+            .unwrap_or_else(|_| panic!("{name}: run-image did not end"))
+            .expect("failed to wait on run-image");
+        let left = self.containers().await;
+        for id in &left {
+            let _ = Command::new(self.engine)
+                .args(["rm", "-f", id])
+                .output()
+                .await;
+        }
+        assert_eq!(status.code(), Some(128 + signal), "{name}: {status:?}");
+        assert!(left.is_empty(), "{name}: containers left: {left:?}");
+        let staged = self.staged_files();
+        assert!(staged.is_empty(), "{name}: files left: {staged:?}");
+
+        let text = std::fs::read_to_string(&self.report_path).expect("read report");
+        let report = nojson::RawJson::parse(&text).expect("report should be valid JSON");
+        let result = report
+            .value()
+            .to_member("result")
+            .unwrap()
+            .required()
+            .unwrap();
+        let member = |key| result.to_member(key).unwrap().required().unwrap();
+        let text = |key| member(key).to_unquoted_string_str().unwrap().into_owned();
+        assert_eq!(text("status"), "interrupted", "{name}");
+        assert!(text("detail").contains(name), "{name}: {}", text("detail"));
+        assert_eq!(member("exit_code").as_raw_str(), (128 + signal).to_string());
+    }
+
+    async fn delete_images(&self) {
+        delete_image(self.engine, &self.base_image).await;
+        delete_image(self.engine, &self.secure_image).await;
+    }
 }
 
 // ─── Test 5: run-image --report refuses a legacy runner ──────────────────────

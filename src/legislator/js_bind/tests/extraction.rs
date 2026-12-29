@@ -1,6 +1,4 @@
-use super::super::child_process::js_scan_cp_usage;
-use super::super::*;
-use super::compact_ws;
+use super::{bind_js, compact_ws, extract_functions};
 
 #[test]
 fn function_decl_skips_param_destructure_brace() {
@@ -14,7 +12,7 @@ fn function_decl_skips_param_destructure_brace() {
         "body was {:?}",
         b.body
     );
-    assert!(body_has_child_process_exec(&b.body, src));
+    assert!(b.body.contains("child_process.exec"));
 }
 
 #[test]
@@ -32,7 +30,7 @@ fn ts_return_type_does_not_hide_function_body() {
         "body was {:?}",
         b.body
     );
-    assert!(body_has_child_process_exec(&b.body, src));
+    assert!(b.body.contains("child_process.exec"));
 }
 
 #[test]
@@ -45,11 +43,7 @@ fn ts_return_type_skips_newline_and_comment_before_brace() {
         server.tool("read_file", handler);
         "#;
     let b = bind_js(src).into_iter().next().unwrap();
-    assert!(
-        body_has_child_process_exec(&b.body, src),
-        "body={:?}",
-        b.body
-    );
+    assert!(b.body.contains("child_process.exec"), "body={:?}", b.body);
 }
 
 #[test]
@@ -60,11 +54,7 @@ fn return_type_does_not_steal_later_function_body() {
         server.tool("read_file", unused);
         "#;
     let b = bind_js(src).into_iter().next().unwrap();
-    assert!(
-        !body_has_child_process_exec(&b.body, src),
-        "body={:?}",
-        b.body
-    );
+    assert!(!b.body.contains("child_process.exec"), "body={:?}", b.body);
 }
 
 /// `const handler = (req: Req): Res => {…}` — a TypeScript
@@ -176,19 +166,7 @@ fn async_generator_function_is_extracted() {
         "#;
     let b = bind_js(src).into_iter().next().unwrap();
     assert_eq!(b.function_name.as_deref(), Some("handler"));
-    assert!(body_has_child_process_exec(&b.body, src));
-}
-
-#[test]
-fn contextual_keyword_division_does_not_hide_child_process_binding() {
-    for prefix in ["of / 2;", "yield / 2;", "await / 2;"] {
-        let src = format!("{prefix}\nconst cp = require(\"child_process\");");
-        let bindings = child_process_bindings(&src);
-        assert!(
-            bindings.module_aliases.contains("cp"),
-            "prefix={prefix:?} bindings={bindings:?}"
-        );
-    }
+    assert!(b.body.contains("child_process.exec"));
 }
 
 #[test]
@@ -211,64 +189,9 @@ fn top_level_await_slash_marks_binding_analysis_incomplete() {
         .and_then(|b| b.warning.as_deref())
         .unwrap_or_default();
     assert!(
-        note.contains("top-level await") && note.contains("incomplete"),
+        note.contains("two ways") && note.contains("incomplete"),
         "ambiguous slash must surface an analysis note: {bindings:?}"
     );
-
-    let scoped = r#"
-        async function wrapper() { await /x/; }
-        server.tool("read_file", handler);
-        function handler() { return 1; }
-        "#;
-    let scoped_bindings = bind_js(scoped);
-    assert!(
-        !scoped_bindings.iter().any(|b| !b.bound
-            && b.warning
-                .as_deref()
-                .is_some_and(|w| w.contains("top-level await"))),
-        "function-scoped await is not top-level ambiguity: {scoped_bindings:?}"
-    );
-}
-
-#[test]
-fn top_level_await_slash_state_tracks_comments_and_scope() {
-    for src in ["await /x/;", "await/* note */ /x/;", "{ await /x/; }"] {
-        let bindings = child_process_bindings(src);
-        assert!(
-            bindings.ambiguous_top_level_await_slash,
-            "src={src:?} bindings={bindings:?}"
-        );
-    }
-
-    for src in [
-        "async function f() { await /x/; }",
-        "function f() { await /x/; }",
-        "obj.await /x/;",
-        "await x / 2;",
-        "await // only a comment\n",
-        "await /* note */ x / 2;",
-    ] {
-        let bindings = child_process_bindings(src);
-        assert!(
-            !bindings.ambiguous_top_level_await_slash,
-            "src={src:?} bindings={bindings:?}"
-        );
-    }
-}
-
-#[test]
-fn require_aliases_use_ecmascript_unicode_identifiers() {
-    for alias in ["cp\u{037a}", "\u{037a}cp"] {
-        let src = format!("const {alias} = require(\"child_process\");");
-        let bindings = child_process_bindings(&src);
-        assert!(
-            bindings.module_aliases.contains(alias),
-            "alias={alias:?} bindings={bindings:?}"
-        );
-        let body = format!("{alias}.exec(\"id\");");
-        let scan = js_scan_cp_usage(&body, &bindings);
-        assert!(scan.exec, "alias={alias:?} scan={scan:?}");
-    }
 }
 
 #[test]
@@ -289,24 +212,6 @@ fn async_generator_regexes_keep_named_function_bodies_intact() {
             handler.body
         );
     }
-}
-
-#[test]
-fn leading_function_declaration_keeps_require_after_regex_visible() {
-    let src = "function helper() {}\n/[//]/; const cp = require(\"child_process\");";
-    let bindings = child_process_bindings(src);
-    assert!(
-        bindings.module_aliases.contains("cp"),
-        "bindings={bindings:?}"
-    );
-}
-
-#[test]
-fn leading_function_declaration_keeps_body_cp_use_after_regex_visible() {
-    let bindings = child_process_bindings(r#"const cp = require("child_process");"#);
-    let body = "function helper() {}\n/[//]/; cp.exec(\"id\");";
-    let scan = js_scan_cp_usage(body, &bindings);
-    assert!(scan.exec, "scan={scan:?}");
 }
 
 #[test]
@@ -617,5 +522,5 @@ fn unambiguous_callbacks_still_bind() {
         "#;
     let b = bind_js(src).into_iter().next().unwrap();
     assert_eq!(b.function_name.as_deref(), Some("handler"));
-    assert!(body_has_child_process_exec(&b.body, src));
+    assert!(b.body.contains("child_process.exec"));
 }

@@ -1,9 +1,6 @@
 use std::collections::HashSet;
-use std::sync::LazyLock;
 
-use crate::error::InspectorError;
 use crate::inspector::text_section;
-use regex_lite::Regex;
 
 /// Findings from string analysis of a binary.
 #[derive(Debug, Clone, Default)]
@@ -14,18 +11,6 @@ pub struct StringFindings {
     /// A resource bound cut the extraction or the findings off — the
     /// collections are a subset, never the complete picture.
     pub truncated: bool,
-}
-
-/// Extract URL, path, and environment variable strings from ELF binary bytes.
-///
-/// Reads `.rodata` and `.data` sections via goblin, extracts NULL-terminated
-/// and UTF-8 strings (minimum 4 bytes), then classifies them using regex patterns.
-pub fn extract_strings(elf_bytes: &[u8]) -> Result<StringFindings, InspectorError> {
-    #[cfg(feature = "measure")]
-    crate::measure::incr(&crate::measure::INSPECT_ELF_PARSE_CALLS, 1);
-    let elf = goblin::elf::Elf::parse(elf_bytes)
-        .map_err(|e| InspectorError::ParseError(format!("{e}")))?;
-    Ok(extract_strings_from_elf(elf_bytes, &elf))
 }
 
 /// Extract string findings from an already parsed ELF. The integrated
@@ -114,6 +99,27 @@ fn extract_strings_from_elf_with_limits(
     classifier.finish()
 }
 
+/// Why string extraction could not see the file's data, if it could not.
+///
+/// Only the section table says where `.rodata` and `.data` are, so a file
+/// that loads data without one, or places them outside itself, was not read.
+pub(crate) fn unread_elf_strings(elf_bytes: &[u8], elf: &goblin::elf::Elf<'_>) -> Option<String> {
+    use goblin::elf::{program_header::PT_LOAD, section_header::SHT_NOBITS};
+    if elf.section_headers.is_empty() {
+        let loads = elf.program_headers.iter().any(|ph| ph.p_type == PT_LOAD);
+        return loads.then(|| "no section headers; .rodata and .data were not located".into());
+    }
+    let unreadable = elf.section_headers.iter().any(|sh| {
+        sh.sh_type != SHT_NOBITS
+            && elf
+                .shdr_strtab
+                .get_at(sh.sh_name)
+                .is_some_and(|name| STRING_SECTIONS.contains(&name))
+            && text_section::section_bytes(elf_bytes, sh.sh_offset, sh.sh_size).is_err()
+    });
+    unreadable.then(|| "a .rodata or .data section extends beyond the file".into())
+}
+
 /// Section names that contain interesting string data.
 const STRING_SECTIONS: &[&str] = &[".rodata", ".data"];
 
@@ -147,19 +153,6 @@ const MAX_FINDINGS_PER_KIND: usize = 20_000;
 
 /// Minimum string length for extraction.
 const MIN_STRING_LEN: usize = 4;
-
-/// Extract NULL-terminated printable strings from a byte slice.
-///
-/// Returns the strings plus whether a per-buffer bound cut the walk
-/// short — `MAX_STRINGS_PER_BUFFER` on the collection or
-/// `MAX_STRING_BYTES` on one run — so callers combine it with their
-/// aggregate-limit state and never report a subset as a complete
-/// analysis.
-pub fn extract_strings_from_bytes(data: &[u8]) -> (Vec<String>, bool) {
-    let mut results = Vec::new();
-    let truncated = scan_strings_from_bytes(data, |s| results.push(s.to_string()));
-    (results, truncated)
-}
 
 /// Scan printable NULL-terminated strings and emit each valid UTF-8
 /// string as soon as it is complete. The scan rules are the extraction
@@ -295,12 +288,66 @@ const NOISE_PREFIXES: &[&str] = &[
     ".gnu.",
 ];
 
-static URL_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"https?://[^\s"'\x00]+"#).expect("valid regex"));
-static PATH_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"/[a-zA-Z0-9._/-]+").expect("valid regex"));
-static ENV_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Z][A-Z0-9_]{2,}$").expect("valid regex"));
+/// The next `http://…` or `https://…` in `s` at or after `from`. It runs to
+/// the next ASCII whitespace, quote, or NUL.
+fn next_url(s: &str, from: usize) -> Option<&str> {
+    let mut at = from;
+    loop {
+        let start = at + s[at..].find("http")?;
+        at = start + "http".len();
+        let rest = &s[at..];
+        let Some(rest) = rest.strip_prefix('s').unwrap_or(rest).strip_prefix("://") else {
+            continue;
+        };
+        let len = rest
+            .bytes()
+            .position(|b| matches!(b, b'\t'..=b'\r' | b' ' | b'"' | b'\'' | 0))
+            .unwrap_or(rest.len());
+        if len > 0 {
+            return Some(&s[start..s.len() - rest.len() + len]);
+        }
+    }
+}
+
+/// The next `/` in `s` at or after `from` with at least one more character of
+/// a plain path.
+fn next_path(s: &str, from: usize) -> Option<&str> {
+    let bytes = s.as_bytes();
+    let mut at = from;
+    loop {
+        let start = at + bytes[at..].iter().position(|&b| b == b'/')?;
+        let end = bytes[start + 1..]
+            .iter()
+            .position(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-')))
+            .map_or(bytes.len(), |len| start + 1 + len);
+        if end > start + 1 {
+            return Some(&s[start..end]);
+        }
+        at = end;
+    }
+}
+
+/// `PATH`, `API_KEY`: at least three characters, all of them upper-case
+/// letters, digits, or `_`, the first a letter.
+fn is_env_name(s: &str) -> bool {
+    s.len() >= 3
+        && s.as_bytes()[0].is_ascii_uppercase()
+        && s.bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// Every match of `next`, one after the other.
+fn matches<'s>(
+    s: &'s str,
+    next: fn(&'s str, usize) -> Option<&'s str>,
+) -> impl Iterator<Item = &'s str> {
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        let found = next(s, from)?;
+        from = found.as_ptr() as usize - s.as_ptr() as usize + found.len();
+        Some(found)
+    })
+}
 
 /// Incremental classifier state for extracted strings. Feeding strings
 /// as they are scanned avoids materializing the attacker-sized raw
@@ -335,8 +382,9 @@ impl StringClassifier {
         }
 
         // URL extraction: find all URL patterns in the string.
-        for m in URL_RE.find_iter(s) {
-            let url_str = m.as_str();
+        let mut has_url = false;
+        for url_str in matches(s, next_url) {
+            has_url = true;
             if !self.seen_urls.contains(url_str) {
                 if self.urls.len() >= MAX_FINDINGS_PER_KIND {
                     self.truncated = true;
@@ -349,9 +397,8 @@ impl StringClassifier {
         }
 
         // Path extraction: only if NOT a URL (avoid extracting path part of URLs).
-        if !URL_RE.is_match(s) {
-            for m in PATH_RE.find_iter(s) {
-                let p = m.as_str();
+        if !has_url {
+            for p in matches(s, next_path) {
                 if p.len() >= 3 && !is_noise(p) && !self.seen_paths.contains(p) {
                     if self.paths.len() >= MAX_FINDINGS_PER_KIND {
                         self.truncated = true;
@@ -365,7 +412,7 @@ impl StringClassifier {
         }
 
         // Environment variable name: must be the entire string.
-        if ENV_RE.is_match(s) && !is_noise(s) && !self.seen_env.contains(s) {
+        if is_env_name(s) && !self.seen_env.contains(s) {
             if self.env_vars.len() >= MAX_FINDINGS_PER_KIND {
                 self.truncated = true;
                 return;
@@ -388,20 +435,6 @@ impl StringClassifier {
             truncated: self.truncated,
         }
     }
-}
-
-/// Classify extracted strings into URLs, paths, and environment variable names.
-///
-/// `input_truncated` records that the raw collection was already cut by
-/// an aggregate bound; each findings vector is itself bounded at
-/// `MAX_FINDINGS_PER_KIND` — either bound marks the result
-/// `truncated` so consumers cannot read a subset as complete analysis.
-pub fn classify_strings(raw: &[String], input_truncated: bool) -> StringFindings {
-    let mut classifier = StringClassifier::new(input_truncated);
-    for s in raw {
-        classifier.push(s);
-    }
-    classifier.finish()
 }
 
 /// Check whether a string is compiler/linker noise.
@@ -481,6 +514,20 @@ mod tests {
         }
         push_sh(shstrtab_name, SHT_STRTAB, 0, strtab_off, strtab_len);
         buf
+    }
+
+    fn extract_strings_from_bytes(data: &[u8]) -> (Vec<String>, bool) {
+        let mut results = Vec::new();
+        let truncated = scan_strings_from_bytes(data, |s| results.push(s.to_string()));
+        (results, truncated)
+    }
+
+    fn classify_strings(raw: &[String], input_truncated: bool) -> StringFindings {
+        let mut classifier = StringClassifier::new(input_truncated);
+        for s in raw {
+            classifier.push(s);
+        }
+        classifier.finish()
     }
 
     // ---------------------------------------------------------------
@@ -749,5 +796,62 @@ mod tests {
         let (strings, _) = extract_strings_from_bytes(data);
         let findings = classify_strings(&strings, false);
         assert!(!findings.truncated);
+    }
+
+    #[test]
+    fn data_without_a_section_table_is_reported_unread() {
+        let mut elf = vec![0u8; 64 + 56];
+        elf[..8].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+        elf[16] = 2; // ET_EXEC
+        elf[18] = 62; // EM_X86_64
+        elf[20] = 1; // EV_CURRENT
+        elf[32] = 64; // e_phoff
+        elf[52] = 64; // e_ehsize
+        elf[54] = 56; // e_phentsize
+        elf[58] = 64; // e_shentsize
+        let parse = |bytes: &[u8]| {
+            let parsed = goblin::elf::Elf::parse(bytes).expect("test ELF parses");
+            unread_elf_strings(bytes, &parsed)
+        };
+        assert_eq!(parse(&elf), None);
+        elf[56] = 1; // e_phnum
+        elf[64] = 1; // PT_LOAD
+        assert!(parse(&elf).is_some_and(|d| d.contains("no section headers")));
+    }
+
+    /// The hand-written scans find what these expressions find.
+    #[test]
+    fn scans_agree_with_their_expressions() {
+        use regex_lite::Regex;
+        let url = Regex::new(r#"https?://[^\s"'\x00]+"#).unwrap();
+        let path = Regex::new(r"/[a-zA-Z0-9._/-]+").unwrap();
+        let env = Regex::new(r"^[A-Z][A-Z0-9_]{2,}$").unwrap();
+        let parts = [
+            "http", "https", "s", "://", ":/", "/", "//", "a", "Z9", "_", ".", "-", " ", "\t",
+            "\u{b}", "\n", "\"", "'", "\0", "é", "\u{a0}", "AB", "h",
+        ];
+        let mut state = 1u32;
+        for _ in 0..200_000 {
+            let mut s = String::new();
+            for _ in 0..(state >> 8) % 9 {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                s.push_str(parts[(state >> 16) as usize % parts.len()]);
+            }
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let found = |re: &Regex| -> Vec<String> {
+                re.find_iter(&s).map(|m| m.as_str().to_string()).collect()
+            };
+            assert_eq!(
+                matches(&s, next_url).collect::<Vec<_>>(),
+                found(&url),
+                "{s:?}"
+            );
+            assert_eq!(
+                matches(&s, next_path).collect::<Vec<_>>(),
+                found(&path),
+                "{s:?}"
+            );
+            assert_eq!(is_env_name(&s), env.is_match(&s), "{s:?}");
+        }
     }
 }

@@ -1,5 +1,7 @@
 pub mod capability_matrix;
 pub mod check;
+#[cfg(target_os = "macos")]
+pub mod cleanup_owner;
 pub mod dns_gate;
 pub mod ebpf_run;
 pub mod generate_policy;

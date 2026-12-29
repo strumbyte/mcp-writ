@@ -181,14 +181,15 @@ pub enum ReasonCode {
     UnknownAbi,
     /// ELF class/endianness combination not supported.
     UnsupportedVariant,
-    /// No executable code region present in the input.
-    NoCodeRegion,
     /// Input is corrupt or truncated beyond safe handling.
     MalformedInput,
     /// Native analysis does not apply (interpreter payloads).
     NonNativePayload,
     /// Only part of the executable ranges could be analyzed.
     PartialCoverage,
+    /// The file was decoded, but shared libraries it loads make syscalls
+    /// that are not in it.
+    SharedLibraries,
 }
 
 /// Status + reason for one analysis component.
@@ -257,6 +258,7 @@ pub struct AnalysisReport {
 
 impl AnalysisReport {
     /// Report for a fully analyzed target.
+    #[cfg(test)]
     pub fn analyzed(target: AnalysisTarget) -> Self {
         Self {
             target,
@@ -266,8 +268,8 @@ impl AnalysisReport {
         }
     }
 
-    /// Linux x86-64 ELF target metadata (used by tests and callers that build
-    /// synthetic profiles for the primary supported target).
+    /// The same for a Linux x86-64 ELF.
+    #[cfg(test)]
     pub fn analyzed_linux_x86_64() -> Self {
         Self::analyzed(AnalysisTarget {
             format: BinaryFormat::Elf,
@@ -333,10 +335,10 @@ impl ReasonCode {
             Self::UnsupportedIsa => "unsupported_isa",
             Self::UnknownAbi => "unknown_abi",
             Self::UnsupportedVariant => "unsupported_variant",
-            Self::NoCodeRegion => "no_code_region",
             Self::MalformedInput => "malformed_input",
             Self::NonNativePayload => "non_native_payload",
             Self::PartialCoverage => "partial_coverage",
+            Self::SharedLibraries => "shared_libraries",
         }
     }
 }
@@ -857,9 +859,9 @@ mod tests {
         assert_eq!(AnalysisStatus::Failed.as_str(), "failed");
         assert_eq!(ReasonCode::UnsupportedIsa.as_str(), "unsupported_isa");
         assert_eq!(ReasonCode::UnknownAbi.as_str(), "unknown_abi");
-        assert_eq!(ReasonCode::NoCodeRegion.as_str(), "no_code_region");
         assert_eq!(ReasonCode::MalformedInput.as_str(), "malformed_input");
         assert_eq!(ReasonCode::NonNativePayload.as_str(), "non_native_payload");
         assert_eq!(ReasonCode::PartialCoverage.as_str(), "partial_coverage");
+        assert_eq!(ReasonCode::SharedLibraries.as_str(), "shared_libraries");
     }
 }

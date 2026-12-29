@@ -1077,3 +1077,83 @@ fn spelled_path_keeps_the_venv_symlink_location() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `../venv/bin/python` keeps the venv symlink but not the `..`: read grants
+/// are derived from this path, and a `..` in one would name another tree.
+#[cfg(unix)]
+#[test]
+fn spelled_launch_path_resolves_parent_refs_but_not_the_executable() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    for d in ["work", "venv/bin", "base"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    std::fs::copy("/bin/sh", root.join("base/python3")).unwrap();
+    std::os::unix::fs::symlink(root.join("base/python3"), root.join("venv/bin/python")).unwrap();
+    let argv0 = root.join("work/../venv/bin/python");
+    let argv = vec![argv0.to_string_lossy().into_owned()];
+    let hashes = workload_hashes(&argv, &discover_from_argv(&argv), None);
+    assert_eq!(hashes.spelled_path, Some(root.join("venv/bin/python")));
+    assert_eq!(hashes.interpreter_path, Some(root.join("base/python3")));
+}
+
+/// A JavaScript file that costs more look-ahead than its limit proves
+/// nothing: every tool found so far is incomplete, and the file says why.
+#[test]
+fn javascript_past_its_work_limit_is_incomplete() {
+    let source = r#"server.tool("a", () => 1); server.tool("b", () => 2);"#;
+    let at =
+        |work| analyze_source_within(Path::new("server.js"), InterpreterKind::Node, source, work);
+    let whole = at(MIN_JS_LEX_WORK_BYTES);
+    assert_eq!(whole.tools.len(), 2);
+    assert!(whole.tools.iter().all(|t| t.bound && t.complete));
+    for work in 0..source.len() / 2 {
+        let cut = at(work);
+        assert!(cut.tools.iter().all(|t| !t.complete), "limit {work}");
+        assert_eq!(
+            cut.warnings
+                .iter()
+                .filter(|w| w.contains("work limit"))
+                .count(),
+            1,
+            "limit {work}: {:?}",
+            cut.warnings
+        );
+    }
+}
+
+/// Each of these costs the square of its length: every look-ahead runs to the
+/// end of the file and starts again at the next token. Reaching the limit
+/// shows that the look-ahead is counted.
+#[test]
+fn repeated_unclosed_javascript_reaches_the_work_limit() {
+    let reached = |unit: &str| {
+        let source = unit.repeat(64 * 1024 / unit.len());
+        let limit = source.len() * LEX_WORK_INPUT_MULTIPLIER;
+        analyze_source_within(Path::new("s.js"), InterpreterKind::Node, &source, limit)
+            .warnings
+            .iter()
+            .any(|w| w.contains("work limit"))
+    };
+    let uncounted: Vec<&str> = [
+        "function a(",
+        "async function a(",
+        "const a = (",
+        "function a(): {",
+        "\\\"",
+    ]
+    .into_iter()
+    .filter(|unit| !reached(unit))
+    .collect();
+    assert_eq!(uncounted, Vec::<&str>::new());
+}
+
+#[test]
+fn work_limit_ends_with_the_analysis() {
+    let hostile = "function a(".repeat(1000);
+    let path = Path::new("s.js");
+    analyze_source_within(path, InterpreterKind::Node, &hostile, 1);
+    let clean = r#"server.tool("a", () => 1);"#;
+    let after = js_bind::bind_js(&js_bind::JsFile::new(clean, false)).0;
+    assert!(after.iter().any(|b| b.bound), "{after:?}");
+}

@@ -1,7 +1,6 @@
 use super::super::*;
-use super::{caps_for, fixture_path};
-use crate::legislator::py_bind::{bind_python, extract_functions};
-use crate::legislator::source_bind::analyze_source;
+use super::{caps_for, caps_of, fixture_path};
+use crate::legislator::source_bind::{InterpreterKind, analyze_source};
 
 #[test]
 fn read_file_urlopen_is_network() {
@@ -15,18 +14,17 @@ fn read_file_urlopen_is_network() {
 }
 
 #[test]
-fn unbound_call_does_not_prove_exec() {
+fn undefined_name_does_not_prove_exec() {
     let src = r#"
 @mcp.tool()
 def read_file(path):
     mystery(path)
-    getattr(os, "system")(path)
+    os.system(path)
 "#;
-    let bindings = bind_python(src);
-    let fns = extract_functions(src);
-    let caps = capabilities_from_bindings(&bindings, &fns, InterpreterKind::Python, src);
+    let caps = caps_of(src);
     let t = caps.iter().find(|c| c.tool_name == "read_file").unwrap();
     assert!(!t.permissions.contains(&Permission::ProcessExec));
+    assert!(!t.complete);
 }
 
 #[test]
@@ -87,9 +85,7 @@ fn python_open_mode_literals_are_classified() {
     ];
     for (open_expr, expect, present) in cases {
         let src = format!("@mcp.tool()\ndef write_file(path):\n    {open_expr}\n    return 1\n");
-        let bindings = bind_python(&src);
-        let fns = extract_functions(&src);
-        let caps = capabilities_from_bindings(&bindings, &fns, InterpreterKind::Python, &src);
+        let caps = caps_of(&src);
         let t = caps.iter().find(|c| c.tool_name == "write_file").unwrap();
         assert_eq!(
             t.permissions.contains(&expect),
@@ -102,9 +98,7 @@ fn python_open_mode_literals_are_classified() {
 def write_file(path):
     open(path, mode=f())
 "#;
-    let bindings = bind_python(unknown);
-    let fns = extract_functions(unknown);
-    let caps = capabilities_from_bindings(&bindings, &fns, InterpreterKind::Python, unknown);
+    let caps = caps_of(unknown);
     let t = caps.iter().find(|c| c.tool_name == "write_file").unwrap();
     assert!(
         t.permissions.contains(&Permission::FileWrite),
@@ -116,9 +110,7 @@ def write_file(path):
 def write_file(path):
     p.open(path, "w")
 "#;
-    let bindings = bind_python(attr);
-    let fns = extract_functions(attr);
-    let caps = capabilities_from_bindings(&bindings, &fns, InterpreterKind::Python, attr);
+    let caps = caps_of(attr);
     let t = caps.iter().find(|c| c.tool_name == "write_file").unwrap();
     assert!(
         !t.permissions.contains(&Permission::FileWrite),
@@ -136,9 +128,7 @@ fn python_open_attribute_receivers_are_not_builtin_open() {
         "x . open(path, \"a\")",
     ] {
         let src = format!("@mcp.tool()\ndef write_file(path):\n    {open_expr}\n    return 1\n");
-        let bindings = bind_python(&src);
-        let fns = extract_functions(&src);
-        let caps = capabilities_from_bindings(&bindings, &fns, InterpreterKind::Python, &src);
+        let caps = caps_of(&src);
         let t = caps.iter().find(|c| c.tool_name == "write_file").unwrap();
         assert!(
             !t.permissions.contains(&Permission::FileWrite),
@@ -161,9 +151,7 @@ def write_file(path):
     triple = """open(path, "x")"""
     return msg
 "#;
-    let bindings = bind_python(src);
-    let fns = extract_functions(src);
-    let caps = capabilities_from_bindings(&bindings, &fns, InterpreterKind::Python, src);
+    let caps = caps_of(src);
     let t = caps.iter().find(|c| c.tool_name == "write_file").unwrap();
     assert!(
         !t.permissions.contains(&Permission::FileWrite),
@@ -183,9 +171,7 @@ def write_file(path):
     open(")", "w")
     return 1
 "#;
-    let bindings = bind_python(src);
-    let fns = extract_functions(src);
-    let caps = capabilities_from_bindings(&bindings, &fns, InterpreterKind::Python, src);
+    let caps = caps_of(src);
     let t = caps.iter().find(|c| c.tool_name == "write_file").unwrap();
     assert!(
         t.permissions.contains(&Permission::FileWrite),
@@ -204,9 +190,7 @@ fn python_open_comma_inside_filename_still_finds_mode() {
     ];
     for (open_expr, expect, present) in cases {
         let src = format!("@mcp.tool()\ndef write_file(path):\n    {open_expr}\n    return 1\n");
-        let bindings = bind_python(&src);
-        let fns = extract_functions(&src);
-        let caps = capabilities_from_bindings(&bindings, &fns, InterpreterKind::Python, &src);
+        let caps = caps_of(&src);
         let t = caps.iter().find(|c| c.tool_name == "write_file").unwrap();
         assert_eq!(
             t.permissions.contains(&expect),
@@ -224,9 +208,7 @@ def write_file(path):
     open("mode=w.txt")
     return 1
 "#;
-    let bindings = bind_python(src);
-    let fns = extract_functions(src);
-    let caps = capabilities_from_bindings(&bindings, &fns, InterpreterKind::Python, src);
+    let caps = caps_of(src);
     let t = caps.iter().find(|c| c.tool_name == "write_file").unwrap();
     assert!(
         !t.permissions.contains(&Permission::FileWrite),
@@ -248,9 +230,7 @@ fn python_open_after_dot_in_comment_or_string_is_still_builtin() {
     ];
     for stmt in cases {
         let src = format!("@mcp.tool()\ndef write_file(path):\n    {stmt}\n    return 1\n");
-        let bindings = bind_python(&src);
-        let fns = extract_functions(&src);
-        let caps = capabilities_from_bindings(&bindings, &fns, InterpreterKind::Python, &src);
+        let caps = caps_of(&src);
         let t = caps.iter().find(|c| c.tool_name == "write_file").unwrap();
         assert!(
             t.permissions.contains(&Permission::FileWrite),
@@ -269,9 +249,7 @@ def write_file(path):
     x . open(path, "w")
     return 1
 "#;
-    let bindings = bind_python(src);
-    let fns = extract_functions(src);
-    let caps = capabilities_from_bindings(&bindings, &fns, InterpreterKind::Python, src);
+    let caps = caps_of(src);
     let t = caps.iter().find(|c| c.tool_name == "write_file").unwrap();
     assert!(
         !t.permissions.contains(&Permission::FileWrite),
@@ -289,9 +267,7 @@ fn python_open_inside_fstring_interpolation_is_file_write() {
     for open_expr in cases {
         let src =
             format!("@mcp.tool()\ndef write_file(path):\n    x = {open_expr}\n    return x\n");
-        let bindings = bind_python(&src);
-        let fns = extract_functions(&src);
-        let caps = capabilities_from_bindings(&bindings, &fns, InterpreterKind::Python, &src);
+        let caps = caps_of(&src);
         let t = caps.iter().find(|c| c.tool_name == "write_file").unwrap();
         assert!(
             t.permissions.contains(&Permission::FileWrite),
@@ -304,9 +280,7 @@ def write_file(path):
     open(path, 'w')
     return 1
 "#;
-    let bindings = bind_python(src);
-    let fns = extract_functions(src);
-    let caps = capabilities_from_bindings(&bindings, &fns, InterpreterKind::Python, src);
+    let caps = caps_of(src);
     let t = caps.iter().find(|c| c.tool_name == "write_file").unwrap();
     assert!(
         t.permissions.contains(&Permission::FileWrite),
@@ -317,16 +291,68 @@ def write_file(path):
 #[test]
 fn python_os_system_inside_fstring_interpolation_is_process_exec() {
     let src = r#"
+import os
 @mcp.tool()
 def write_file(path):
     return f"out {os.system('id')}"
 "#;
-    let bindings = bind_python(src);
-    let fns = extract_functions(src);
-    let caps = capabilities_from_bindings(&bindings, &fns, InterpreterKind::Python, src);
+    let caps = caps_of(src);
     let t = caps.iter().find(|c| c.tool_name == "write_file").unwrap();
     assert!(
         t.permissions.contains(&Permission::ProcessExec),
         "os.system in f-string interpolation must be ProcessExec, got {t:?}"
     );
+}
+
+#[test]
+fn open_modes_are_read_per_call() {
+    use Permission::{FileRead, FileWrite};
+    assert_eq!(tool_perms("open(p)"), [FileRead]);
+    assert_eq!(tool_perms("open(p, 'w')"), [FileWrite]);
+    assert_eq!(
+        tool_perms("open(open(p).read(), 'w')"),
+        [FileWrite, FileRead]
+    );
+    assert_eq!(tool_perms("open(p, mode)"), [FileWrite]);
+    assert_eq!(tool_perms("open(p, 'r' 'w')"), [FileWrite]);
+    assert_eq!(tool_perms("open(p, '\\x77')"), [FileWrite]);
+    assert_eq!(tool_perms("open(p, encoding='w')"), [FileRead]);
+}
+
+/// Reading the arguments of every nested call again is quadratic. Past the
+/// look-ahead a mode is unknown, so both accesses are reported.
+#[test]
+fn deeply_nested_open_reports_both_accesses() {
+    let perms = tool_perms(&format!("{}{}", "open(".repeat(50_000), ")".repeat(50_000)));
+    assert!(perms.contains(&Permission::FileRead), "{perms:?}");
+    assert!(perms.contains(&Permission::FileWrite), "{perms:?}");
+}
+
+/// Capabilities of a tool whose whole body is `expr`.
+fn tool_perms(expr: &str) -> Vec<Permission> {
+    let caps = caps_of(&format!("@mcp.tool()\ndef t(p, mode, a):\n    {expr}\n"));
+    assert!(caps[0].bound, "{expr}: {caps:?}");
+    caps[0].permissions.clone()
+}
+
+/// Unpacked arguments may carry a mode.
+#[test]
+fn open_with_unpacked_arguments_may_write() {
+    use Permission::{FileRead, FileWrite};
+    assert_eq!(tool_perms("open(*a)"), [FileWrite]);
+    assert_eq!(tool_perms("open(p, **a)"), [FileWrite]);
+    assert_eq!(tool_perms("open(p, 'r', **a)"), [FileRead]);
+}
+
+/// Parsing a URL opens no connection.
+#[test]
+fn url_parsing_is_not_network() {
+    let src = "import urllib.parse\n@mcp.tool()\ndef t(p):\n    return urllib.parse.quote(p)\n";
+    let caps = caps_of(src);
+    assert!(
+        caps[0].complete && caps[0].permissions.is_empty(),
+        "{caps:?}"
+    );
+    let src = "import urllib.request\n@mcp.tool()\ndef t(p):\n    urllib.request.urlopen(p)\n";
+    assert_eq!(caps_of(src)[0].permissions, [Permission::NetworkOutbound]);
 }

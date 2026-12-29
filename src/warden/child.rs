@@ -31,6 +31,8 @@ mod tests;
 pub(in crate::warden) use descendant::DescendantSweepCoordinator;
 #[cfg(unix)]
 use reap::kill_unix_process_group;
+#[cfg(target_os = "macos")]
+pub(crate) use reap::{LEFT_PROCESS, end_left_process};
 #[cfg(target_os = "linux")]
 use reap::{arm_child_subreaper, kill_orphan_descendants};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -408,6 +410,7 @@ pub(super) fn apply_unix_process_group(cmd: &mut std::process::Command) -> u64 {
         cmd.process_group(0);
         #[cfg(target_os = "linux")]
         {
+            crate::stop_signal::end_with_guard(cmd, libc::SIGKILL);
             // Lineage marker inherited by every workload descendant —
             // the orphan sweep's attribution signal for processes that
             // escaped the launch's process group.
@@ -450,6 +453,7 @@ pub(super) fn apply_unix_process_group_tokio(cmd: &mut tokio::process::Command) 
         cmd.process_group(0);
         #[cfg(target_os = "linux")]
         {
+            crate::stop_signal::end_with_guard(cmd.as_std_mut(), libc::SIGKILL);
             cmd.env(reap::SPAWN_TAG, launch_tag.to_string());
             // Safety: same contract as `apply_unix_process_group`.
             unsafe {

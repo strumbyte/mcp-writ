@@ -4,6 +4,7 @@ use super::prereq::{
     ApplePrereq, kernel_detail, macos_major, parse_system_status, parse_version, probe_with,
 };
 use super::*;
+use crate::stop_signal::INTERRUPT;
 
 // Exercise the real create/inspect/start commands and session driver on every
 // host. The fixture only manages a marker in this test's temporary directory.
@@ -72,7 +73,7 @@ async fn short_lived_workloads_relay_stdout_and_actual_exit_code() {
             handle.as_mut(),
             tokio::io::empty(),
             out,
-            std::future::pending::<()>(),
+            std::future::pending(),
         )
         .await
         .unwrap();
@@ -169,11 +170,11 @@ async fn dropping_a_live_attached_session_closes_the_cli_and_removes_the_unit() 
         interrupted.as_mut(),
         tokio::io::empty(),
         tokio::io::sink(),
-        std::future::ready(()),
+        std::future::ready(&INTERRUPT),
     )
     .await
     .unwrap();
-    assert_eq!(end, super::super::SessionEnd::Interrupted);
+    assert_eq!(end, super::super::SessionEnd::Interrupted(&INTERRUPT));
     assert!(dir.path().join("absence-confirmed").exists());
     assert!(!dir.path().join("unit").exists());
 }

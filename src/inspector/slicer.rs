@@ -1,9 +1,9 @@
 use crate::inspector::darwin_syscalls;
 use crate::inspector::disasm::{
-    Aarch64Scan, SyscallSite, scan_syscalls_in_code, scan_syscalls_in_code_aarch64,
+    CodeScan, SyscallSite, scan_syscalls_in_code, scan_syscalls_in_code_aarch64,
 };
-use crate::inspector::syscall_table;
 use crate::inspector::target::SyscallAbi;
+use crate::linux_syscalls;
 
 /// The result of resolving a syscall instruction's syscall number.
 #[derive(Debug, Clone)]
@@ -20,6 +20,28 @@ pub struct ResolvedSyscall {
     /// Why a number could not be resolved (e.g. "control-flow boundary"),
     /// when `resolution` is `Unresolved`. `None` for resolved sites.
     pub resolution_detail: Option<&'static str>,
+}
+
+impl ResolvedSyscall {
+    fn new(
+        site: SyscallSite,
+        number: Option<i64>,
+        name: Option<&'static str>,
+        kind: SyscallKind,
+        detail: Option<&'static str>,
+    ) -> Self {
+        Self {
+            site,
+            syscall_number: number,
+            syscall_name: name.map(String::from),
+            kind,
+            resolution: match number {
+                Some(_) => Resolution::Resolved,
+                None => Resolution::Unresolved,
+            },
+            resolution_detail: detail,
+        }
+    }
 }
 
 /// Which syscall-entry namespace a site resolves into.
@@ -57,8 +79,6 @@ pub enum Resolution {
     Resolved,
     /// Could not determine RAX value (e.g., set via function return).
     Unresolved,
-    /// Multiple code paths lead to this syscall with different RAX values.
-    Ambiguous,
 }
 
 /// Maximum number of instructions to scan backward from a syscall site.
@@ -72,40 +92,22 @@ const MAX_BACKWARD_BYTES: u64 = 480;
 ///
 /// Uses `disasm::scan_syscalls_in_code` to find syscall sites, then performs
 /// backward slicing on each to determine the RAX register value. Returns the
-/// resolutions plus a `truncated` flag propagated from the site scan — `true`
-/// means the site collection hit its bound and this list is a lower bound.
-pub fn resolve_syscalls(code_bytes: &[u8], section_vaddr: u64) -> (Vec<ResolvedSyscall>, bool) {
-    let (sites, truncated) = scan_syscalls_in_code(code_bytes, section_vaddr);
+/// resolutions plus the scan coverage, so the caller can decide whether the
+/// region was fully analyzed.
+pub fn resolve_syscalls(code_bytes: &[u8], section_vaddr: u64) -> (Vec<ResolvedSyscall>, CodeScan) {
+    let mut scan = scan_syscalls_in_code(code_bytes, section_vaddr);
 
-    let resolved = sites
+    let resolved = std::mem::take(&mut scan.sites)
         .into_iter()
         .map(|site| {
             let (number, detail) =
                 backward_slice_rax(code_bytes, section_vaddr, site.offset_in_section);
-            match number {
-                Some(number) => {
-                    let name = syscall_table::syscall_name(number).map(String::from);
-                    ResolvedSyscall {
-                        site,
-                        syscall_number: Some(number as i64),
-                        syscall_name: name,
-                        kind: SyscallKind::Unix,
-                        resolution: Resolution::Resolved,
-                        resolution_detail: None,
-                    }
-                }
-                None => ResolvedSyscall {
-                    site,
-                    syscall_number: None,
-                    syscall_name: None,
-                    kind: SyscallKind::Unix,
-                    resolution: Resolution::Unresolved,
-                    resolution_detail: detail,
-                },
-            }
+            let name = number.and_then(|n| linux_syscalls::X86_64.name(n));
+            let number = number.map(|n| n as i64);
+            ResolvedSyscall::new(site, number, name, SyscallKind::Unix, detail)
         })
         .collect();
-    (resolved, truncated)
+    (resolved, scan)
 }
 
 /// Attempt to determine the value loaded into RAX before a syscall instruction.
@@ -175,8 +177,8 @@ fn backward_slice_rax(
 
 /// Resolve syscall numbers for all `svc` sites in AArch64 code bytes.
 ///
-/// Returns the per-site resolutions plus the scan coverage (uninterpreted
-/// words, nonstandard-immediate `svc`s kept as auxiliary info, trailing
+/// Returns the per-site resolutions plus the scan coverage (its sites moved
+/// into them; uninterpreted words, nonstandard-immediate `svc`s kept as auxiliary info, trailing
 /// bytes) so the caller can decide whether the region was fully analyzed.
 ///
 /// `abi` selects the entry convention and the number table:
@@ -193,93 +195,61 @@ pub fn resolve_syscalls_aarch64(
     code_bytes: &[u8],
     section_vaddr: u64,
     abi: SyscallAbi,
-) -> (Vec<ResolvedSyscall>, Aarch64Scan) {
+) -> (Vec<ResolvedSyscall>, CodeScan) {
     use crate::inspector::decoder::aarch64::{A64Resolution, SyscallConvention};
     let convention = match abi {
         SyscallAbi::Linux => SyscallConvention::Linux,
         SyscallAbi::Darwin => SyscallConvention::Darwin,
-        _ => return (Vec::new(), Aarch64Scan::default()),
+        _ => return (Vec::new(), CodeScan::default()),
     };
-    let scan = scan_syscalls_in_code_aarch64(code_bytes, section_vaddr, abi);
+    let mut scan = scan_syscalls_in_code_aarch64(code_bytes, section_vaddr, abi);
 
-    let resolved = scan
-        .sites
-        .iter()
+    let resolved = std::mem::take(&mut scan.sites)
+        .into_iter()
         .map(|site| {
-            match crate::inspector::decoder::aarch64::resolve_syscall_reg(
+            let value = crate::inspector::decoder::aarch64::resolve_syscall_reg(
                 code_bytes,
                 site.offset_in_section,
                 convention,
-            ) {
-                A64Resolution::Resolved(raw) => {
-                    let resolved =
-                        |number: i64, name: Option<&'static str>, kind| ResolvedSyscall {
-                            site: site.clone(),
-                            syscall_number: Some(number),
-                            syscall_name: name.map(String::from),
-                            kind,
-                            resolution: Resolution::Resolved,
-                            resolution_detail: None,
-                        };
-                    match abi {
-                        SyscallAbi::Darwin => {
-                            // Darwin dispatch: sign of x16 selects the
-                            // namespace. Keep the signed value verbatim.
-                            let v = raw as i64;
-                            if v < 0 {
-                                resolved(
-                                    v,
-                                    darwin_syscalls::mach_trap_name(v),
-                                    SyscallKind::MachTrap,
-                                )
-                            } else {
-                                resolved(
-                                    v,
-                                    darwin_syscalls::darwin_bsd_name(v as u64),
-                                    SyscallKind::Unix,
-                                )
-                            }
-                        }
-                        // The number field is signed for Darwin's Mach
-                        // traps; a Linux x8 value is unsigned. A constant
-                        // with bit63 set cannot be represented without
-                        // printing as a bogus negative (Mach-trap-looking)
-                        // number — report no number rather than a
-                        // misleading one.
-                        _ => match i64::try_from(raw) {
-                            Ok(n) => resolved(
-                                n,
-                                syscall_table::syscall_name_aarch64(raw),
-                                SyscallKind::Unix,
-                            ),
-                            Err(_) => ResolvedSyscall {
-                                site: site.clone(),
-                                syscall_number: None,
-                                syscall_name: None,
-                                kind: SyscallKind::Unix,
-                                resolution: Resolution::Unresolved,
-                                resolution_detail: Some(
-                                    "x8 constant exceeds the signed syscall-number range",
-                                ),
-                            },
-                        },
-                    }
+            );
+            let (number, name, kind, detail) = match (value, abi) {
+                // Darwin dispatch: the sign of x16 selects the namespace.
+                // Keep the signed value verbatim.
+                (A64Resolution::Resolved(raw), SyscallAbi::Darwin) => {
+                    let number = raw as i64;
+                    let (name, kind) = if number < 0 {
+                        (
+                            darwin_syscalls::mach_trap_name(number),
+                            SyscallKind::MachTrap,
+                        )
+                    } else {
+                        (darwin_syscalls::darwin_bsd_name(raw), SyscallKind::Unix)
+                    };
+                    (Some(number), name, kind, None)
                 }
-                A64Resolution::Unresolved(detail) => ResolvedSyscall {
-                    site: site.clone(),
-                    syscall_number: None,
-                    syscall_name: None,
-                    // Under Linux the entry class is known (x8 = unix
-                    // syscall); under Darwin an unresolved `x16` could be
-                    // either a BSD syscall or a Mach trap.
-                    kind: match abi {
-                        SyscallAbi::Darwin => SyscallKind::Unknown,
-                        _ => SyscallKind::Unix,
-                    },
-                    resolution: Resolution::Unresolved,
-                    resolution_detail: Some(detail),
+                // The number field is signed for Darwin's Mach traps; a Linux
+                // x8 value is unsigned. A constant with bit63 set would print
+                // as a bogus negative (Mach-trap-looking) number, so report
+                // no number rather than a misleading one.
+                (A64Resolution::Resolved(raw), _) => match i64::try_from(raw) {
+                    Ok(number) => {
+                        let name = linux_syscalls::AARCH64.name(raw);
+                        (Some(number), name, SyscallKind::Unix, None)
+                    }
+                    Err(_) => {
+                        let detail = "x8 constant exceeds the signed syscall-number range";
+                        (None, None, SyscallKind::Unix, Some(detail))
+                    }
                 },
-            }
+                // An unresolved `x16` could be a BSD syscall or a Mach trap.
+                (A64Resolution::Unresolved(detail), SyscallAbi::Darwin) => {
+                    (None, None, SyscallKind::Unknown, Some(detail))
+                }
+                (A64Resolution::Unresolved(detail), _) => {
+                    (None, None, SyscallKind::Unix, Some(detail))
+                }
+            };
+            ResolvedSyscall::new(site, number, name, kind, detail)
         })
         .collect();
 
@@ -499,7 +469,6 @@ mod tests {
     fn test_resolution_enum_equality() {
         assert_eq!(Resolution::Resolved, Resolution::Resolved);
         assert_eq!(Resolution::Unresolved, Resolution::Unresolved);
-        assert_eq!(Resolution::Ambiguous, Resolution::Ambiguous);
         assert_ne!(Resolution::Resolved, Resolution::Unresolved);
     }
 

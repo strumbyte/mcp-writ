@@ -1,3 +1,5 @@
+//! The seccomp-BPF filter built from a policy's syscall list.
+
 use std::collections::BTreeMap;
 
 use seccompiler::{
@@ -7,27 +9,8 @@ use seccompiler::{
 
 use crate::enforcement::{ControlState, GrantOrigin, GrantSubject, ProcessGrant};
 use crate::error::WardenError;
+use crate::linux_syscalls::{self, HOST};
 use crate::policy::Policy;
-
-/// Syscall names that are blocked by default even if the policy lists them,
-/// unless the policy *explicitly* includes them in `syscalls.allowed`.
-///
-/// These are high-privilege operations that an MCP server should almost
-/// never need.  If the policy does allow them, a warning is logged.
-/// `io_uring_*` is listed because work submitted to a ring executes without
-/// re-entering this filter — a policy that allows it takes that bypass
-/// tradeoff explicitly (runtime/node.kdl deliberately omits it, so the
-/// warning does not fire for the shared Node baseline).
-const DANGEROUS_SYSCALLS: &[&str] = &[
-    "ptrace",
-    "keyctl",
-    "unshare",
-    "mount",
-    "umount2",
-    "io_uring_setup",
-    "io_uring_enter",
-    "io_uring_register",
-];
 
 /// Compile a seccomp-BPF program based on the given policy.
 ///
@@ -152,7 +135,7 @@ pub fn syscall_grant_intents(
                     .to_string(),
             );
         }
-        if DANGEROUS_SYSCALLS.contains(&name.as_str()) {
+        if linux_syscalls::DANGEROUS.contains(&name.as_str()) {
             reason.push("dangerous syscall explicitly allowed by policy".to_string());
         }
         if name == "socket" {
@@ -335,7 +318,7 @@ fn collect_syscall_rules(
     let denied_nrs = denied_syscall_numbers(policy);
 
     for name in allowed_syscalls {
-        if DANGEROUS_SYSCALLS.contains(&name.as_str()) {
+        if linux_syscalls::DANGEROUS.contains(&name.as_str()) {
             tracing::warn!("seccomp: dangerous syscall '{name}' is explicitly allowed by policy");
         }
 
@@ -713,20 +696,6 @@ pub fn apply_seccomp_program(program: &BpfProgram) -> std::io::Result<()> {
     })
 }
 
-/// Apply a seccomp-BPF filter based on the given policy.
-#[allow(dead_code)]
-pub fn apply_seccomp(policy: &Policy) -> Result<(), WardenError> {
-    let program = compile_seccomp(policy)?;
-    apply_seccomp_program(&program).map_err(|e| {
-        WardenError::sandbox_setup(
-            crate::error::SandboxStage::Apply,
-            format!("seccomp: failed to apply filter: {e}"),
-        )
-    })?;
-    tracing::info!("seccomp: syscall filter applied successfully");
-    Ok(())
-}
-
 /// Set the `PR_SET_NO_NEW_PRIVS` bit via `prctl(2)`.
 ///
 /// This is a prerequisite for unprivileged seccomp filter installation.
@@ -778,17 +747,12 @@ fn target_arch() -> Result<TargetArch, WardenError> {
 /// Returns an empty vec for unrecognised names so the caller can log a
 /// warning without aborting the whole filter setup.
 fn syscall_numbers(name: &str) -> Vec<i64> {
-    if let Some(nr) = direct_number(name) {
-        return vec![nr];
-    }
-
     // Operation aliases: the canonical nr(s) carrying the operation on
-    // every supported arch. Where a name has no direct mapping at all it
-    // only lives here — e.g. aarch64 has no `open`, libc emits `openat`.
+    // every supported arch — e.g. aarch64 has no `open`, libc emits `openat`.
     let mut nrs: Vec<i64> = match name {
         "open" | "creat" => vec![libc::SYS_openat],
         // Path-based stat only: `fstat` is a real fd-based syscall on
-        // both arches (aarch64 nr 80) and lives in `direct_number`.
+        // both arches (aarch64 nr 80), not an alias.
         "stat" | "lstat" => vec![libc::SYS_newfstatat],
         "access" => vec![libc::SYS_faccessat, libc::SYS_faccessat2],
         "readlink" => vec![libc::SYS_readlinkat],
@@ -814,243 +778,24 @@ fn syscall_numbers(name: &str) -> Vec<i64> {
         // no flag granularity for it on either arch.
         "fork" | "vfork" => vec![libc::SYS_clone],
         "accept" => vec![libc::SYS_accept, libc::SYS_accept4],
-        // aarch64 dropped get/setrlimit; prlimit64 carries both (its pid
-        // argument can target other processes — the widening is inherent
-        // to the generic ABI, not this mapping).
+        // libc implements get/setrlimit through prlimit64 (its pid argument
+        // can target other processes — the widening is inherent to that
+        // call, not this mapping).
         "getrlimit" | "setrlimit" => vec![libc::SYS_prlimit64],
-        "futimesat" => vec![libc::SYS_utimensat],
+        "futimesat" | "utime" | "utimes" => vec![libc::SYS_utimensat],
+        "getdents" => vec![libc::SYS_getdents64],
+        "eventfd" => vec![libc::SYS_eventfd2],
+        "signalfd" => vec![libc::SYS_signalfd4],
+        "inotify_init" => vec![libc::SYS_inotify_init1],
+        "epoll_create" => vec![libc::SYS_epoll_create1],
         _ => Vec::new(),
     };
-    nrs.extend(native_number(name));
-    nrs
-}
-
-/// The native legacy nr for an aliased name, where the architecture
-/// still provides it. aarch64 provides none of them.
-#[cfg(target_arch = "x86_64")]
-fn native_number(name: &str) -> Option<i64> {
-    match name {
-        "open" => Some(libc::SYS_open),
-        "creat" => Some(libc::SYS_creat),
-        "stat" => Some(libc::SYS_stat),
-        "lstat" => Some(libc::SYS_lstat),
-        "access" => Some(libc::SYS_access),
-        "readlink" => Some(libc::SYS_readlink),
-        "pipe" => Some(libc::SYS_pipe),
-        "dup2" => Some(libc::SYS_dup2),
-        "poll" => Some(libc::SYS_poll),
-        "select" => Some(libc::SYS_select),
-        "epoll_wait" => Some(libc::SYS_epoll_wait),
-        "mkdir" => Some(libc::SYS_mkdir),
-        "mknod" => Some(libc::SYS_mknod),
-        "unlink" => Some(libc::SYS_unlink),
-        "rmdir" => Some(libc::SYS_rmdir),
-        "chmod" => Some(libc::SYS_chmod),
-        "chown" => Some(libc::SYS_chown),
-        "lchown" => Some(libc::SYS_lchown),
-        "link" => Some(libc::SYS_link),
-        "symlink" => Some(libc::SYS_symlink),
-        "rename" => Some(libc::SYS_rename),
-        "fork" => Some(libc::SYS_fork),
-        "vfork" => Some(libc::SYS_vfork),
-        "getrlimit" => Some(libc::SYS_getrlimit),
-        "setrlimit" => Some(libc::SYS_setrlimit),
-        "futimesat" => Some(libc::SYS_futimesat),
-        "arch_prctl" => Some(libc::SYS_arch_prctl),
-        _ => None,
+    if let Some(nr) = HOST.number(name)
+        && !nrs.contains(&nr)
+    {
+        nrs.push(nr);
     }
-}
-
-/// aarch64 has no legacy syscall nrs; every aliased name resolves to its
-/// canonical nr only.
-#[cfg(not(target_arch = "x86_64"))]
-fn native_number(_name: &str) -> Option<i64> {
-    None
-}
-
-/// Syscall names that map to exactly one nr on every supported arch.
-fn direct_number(name: &str) -> Option<i64> {
-    // Common syscalls present on both x86_64 and aarch64.
-    let nr: Option<i64> = match name {
-        "read" => Some(libc::SYS_read),
-        "write" => Some(libc::SYS_write),
-        "close" => Some(libc::SYS_close),
-        "openat" => Some(libc::SYS_openat),
-        "newfstatat" => Some(libc::SYS_newfstatat),
-        "fstat" => Some(libc::SYS_fstat),
-        "lseek" => Some(libc::SYS_lseek),
-        "mmap" => Some(libc::SYS_mmap),
-        "mprotect" => Some(libc::SYS_mprotect),
-        "munmap" => Some(libc::SYS_munmap),
-        "brk" => Some(libc::SYS_brk),
-        "rt_sigaction" => Some(libc::SYS_rt_sigaction),
-        "rt_sigprocmask" => Some(libc::SYS_rt_sigprocmask),
-        "ioctl" => Some(libc::SYS_ioctl),
-        "pread64" => Some(libc::SYS_pread64),
-        "pwrite64" => Some(libc::SYS_pwrite64),
-        "readv" => Some(libc::SYS_readv),
-        "writev" => Some(libc::SYS_writev),
-        "getcwd" => Some(libc::SYS_getcwd),
-        "chdir" => Some(libc::SYS_chdir),
-        "fcntl" => Some(libc::SYS_fcntl),
-        "flock" => Some(libc::SYS_flock),
-        "fsync" => Some(libc::SYS_fsync),
-        "dup" => Some(libc::SYS_dup),
-        "dup3" => Some(libc::SYS_dup3),
-        "pipe2" => Some(libc::SYS_pipe2),
-        "clone" => Some(libc::SYS_clone),
-        "execve" => Some(libc::SYS_execve),
-        "exit" => Some(libc::SYS_exit),
-        "exit_group" => Some(libc::SYS_exit_group),
-        "wait4" => Some(libc::SYS_wait4),
-        "kill" => Some(libc::SYS_kill),
-        "getpid" => Some(libc::SYS_getpid),
-        // Go runtime thread identity and asynchronous preemption.
-        "gettid" => Some(libc::SYS_gettid),
-        "tgkill" => Some(libc::SYS_tgkill),
-        "getppid" => Some(libc::SYS_getppid),
-        "getuid" => Some(libc::SYS_getuid),
-        "getgid" => Some(libc::SYS_getgid),
-        "geteuid" => Some(libc::SYS_geteuid),
-        "getegid" => Some(libc::SYS_getegid),
-        "setsid" => Some(libc::SYS_setsid),
-        "sigaltstack" => Some(libc::SYS_sigaltstack),
-        "socket" => Some(libc::SYS_socket),
-        "connect" => Some(libc::SYS_connect),
-        "bind" => Some(libc::SYS_bind),
-        "listen" => Some(libc::SYS_listen),
-        "accept4" => Some(libc::SYS_accept4),
-        "sendto" => Some(libc::SYS_sendto),
-        "recvfrom" => Some(libc::SYS_recvfrom),
-        "shutdown" => Some(libc::SYS_shutdown),
-        "setsockopt" => Some(libc::SYS_setsockopt),
-        "getsockopt" => Some(libc::SYS_getsockopt),
-        "epoll_create1" => Some(libc::SYS_epoll_create1),
-        "epoll_ctl" => Some(libc::SYS_epoll_ctl),
-        "eventfd2" => Some(libc::SYS_eventfd2),
-        "futex" => Some(libc::SYS_futex),
-        "nanosleep" => Some(libc::SYS_nanosleep),
-        "clock_gettime" => Some(libc::SYS_clock_gettime),
-        "clock_nanosleep" => Some(libc::SYS_clock_nanosleep),
-        "getrandom" => Some(libc::SYS_getrandom),
-        "umask" => Some(libc::SYS_umask),
-        "prctl" => Some(libc::SYS_prctl),
-        // Thread/process lifecycle (needed by glibc and tokio runtime).
-        "set_tid_address" => Some(libc::SYS_set_tid_address),
-        "set_robust_list" => Some(libc::SYS_set_robust_list),
-        "sched_getaffinity" => Some(libc::SYS_sched_getaffinity),
-        "sched_yield" => Some(libc::SYS_sched_yield),
-        "rt_sigreturn" => Some(libc::SYS_rt_sigreturn),
-        "madvise" => Some(libc::SYS_madvise),
-        "epoll_pwait" => Some(libc::SYS_epoll_pwait),
-        "prlimit64" => Some(libc::SYS_prlimit64),
-        "rseq" => Some(libc::SYS_rseq),
-        "clone3" => Some(libc::SYS_clone3),
-        "getdents64" => Some(libc::SYS_getdents64),
-        // Modern names present on both arches; libc emits these directly.
-        "faccessat" => Some(libc::SYS_faccessat),
-        "faccessat2" => Some(libc::SYS_faccessat2),
-        "readlinkat" => Some(libc::SYS_readlinkat),
-        "statx" => Some(libc::SYS_statx),
-        "mkdirat" => Some(libc::SYS_mkdirat),
-        "unlinkat" => Some(libc::SYS_unlinkat),
-        "fchmodat" => Some(libc::SYS_fchmodat),
-        "fchownat" => Some(libc::SYS_fchownat),
-        "linkat" => Some(libc::SYS_linkat),
-        "symlinkat" => Some(libc::SYS_symlinkat),
-        "renameat2" => Some(libc::SYS_renameat2),
-        "openat2" => Some(libc::SYS_openat2),
-        "execveat" => Some(libc::SYS_execveat),
-        "ppoll" => Some(libc::SYS_ppoll),
-        "pselect6" => Some(libc::SYS_pselect6),
-        "memfd_create" => Some(libc::SYS_memfd_create),
-        "close_range" => Some(libc::SYS_close_range),
-        "sendmsg" => Some(libc::SYS_sendmsg),
-        "recvmsg" => Some(libc::SYS_recvmsg),
-        "sendmmsg" => Some(libc::SYS_sendmmsg),
-        "recvmmsg" => Some(libc::SYS_recvmmsg),
-        "getsockname" => Some(libc::SYS_getsockname),
-        "getpeername" => Some(libc::SYS_getpeername),
-        "socketpair" => Some(libc::SYS_socketpair),
-        "sendfile" => Some(libc::SYS_sendfile),
-        "ftruncate" => Some(libc::SYS_ftruncate),
-        "truncate" => Some(libc::SYS_truncate),
-        "fchmod" => Some(libc::SYS_fchmod),
-        "fchown" => Some(libc::SYS_fchown),
-        "statfs" => Some(libc::SYS_statfs),
-        "fstatfs" => Some(libc::SYS_fstatfs),
-        "utimensat" => Some(libc::SYS_utimensat),
-        "mknodat" => Some(libc::SYS_mknodat),
-        "inotify_init1" => Some(libc::SYS_inotify_init1),
-        "inotify_add_watch" => Some(libc::SYS_inotify_add_watch),
-        "inotify_rm_watch" => Some(libc::SYS_inotify_rm_watch),
-        "copy_file_range" => Some(libc::SYS_copy_file_range),
-        "splice" => Some(libc::SYS_splice),
-        "readahead" => Some(libc::SYS_readahead),
-        "fadvise64" => Some(libc::SYS_fadvise64),
-        "pidfd_open" => Some(libc::SYS_pidfd_open),
-        "pidfd_send_signal" => Some(libc::SYS_pidfd_send_signal),
-        "uname" => Some(libc::SYS_uname),
-        "sysinfo" => Some(libc::SYS_sysinfo),
-        "waitid" => Some(libc::SYS_waitid),
-        "getxattr" => Some(libc::SYS_getxattr),
-        "setxattr" => Some(libc::SYS_setxattr),
-        "listxattr" => Some(libc::SYS_listxattr),
-        "removexattr" => Some(libc::SYS_removexattr),
-        "fgetxattr" => Some(libc::SYS_fgetxattr),
-        "fsetxattr" => Some(libc::SYS_fsetxattr),
-        "flistxattr" => Some(libc::SYS_flistxattr),
-        "fremovexattr" => Some(libc::SYS_fremovexattr),
-        "lgetxattr" => Some(libc::SYS_lgetxattr),
-        "lsetxattr" => Some(libc::SYS_lsetxattr),
-        "llistxattr" => Some(libc::SYS_llistxattr),
-        "lremovexattr" => Some(libc::SYS_lremovexattr),
-        "timer_create" => Some(libc::SYS_timer_create),
-        "timer_settime" => Some(libc::SYS_timer_settime),
-        "timer_gettime" => Some(libc::SYS_timer_gettime),
-        "timer_delete" => Some(libc::SYS_timer_delete),
-        "timerfd_create" => Some(libc::SYS_timerfd_create),
-        "timerfd_gettime" => Some(libc::SYS_timerfd_gettime),
-        "timerfd_settime" => Some(libc::SYS_timerfd_settime),
-        "signalfd4" => Some(libc::SYS_signalfd4),
-        "getcpu" => Some(libc::SYS_getcpu),
-        "sched_getattr" => Some(libc::SYS_sched_getattr),
-        "sched_setattr" => Some(libc::SYS_sched_setattr),
-        "sched_getparam" => Some(libc::SYS_sched_getparam),
-        "sched_setparam" => Some(libc::SYS_sched_setparam),
-        "sched_getscheduler" => Some(libc::SYS_sched_getscheduler),
-        "sched_setscheduler" => Some(libc::SYS_sched_setscheduler),
-        "getpriority" => Some(libc::SYS_getpriority),
-        "setpriority" => Some(libc::SYS_setpriority),
-        "ioprio_get" => Some(libc::SYS_ioprio_get),
-        "ioprio_set" => Some(libc::SYS_ioprio_set),
-        "get_mempolicy" => Some(libc::SYS_get_mempolicy),
-        "set_mempolicy" => Some(libc::SYS_set_mempolicy),
-        "msync" => Some(libc::SYS_msync),
-        "mincore" => Some(libc::SYS_mincore),
-        "mlock" => Some(libc::SYS_mlock),
-        "mlock2" => Some(libc::SYS_mlock2),
-        "mlockall" => Some(libc::SYS_mlockall),
-        "munlock" => Some(libc::SYS_munlock),
-        "munlockall" => Some(libc::SYS_munlockall),
-        "personality" => Some(libc::SYS_personality),
-        "capget" => Some(libc::SYS_capget),
-        // io_uring operations submitted to a ring execute without
-        // re-entering this filter; mapping the names only lets a policy
-        // take that tradeoff explicitly (see runtime/node.kdl).
-        "io_uring_setup" => Some(libc::SYS_io_uring_setup),
-        "io_uring_enter" => Some(libc::SYS_io_uring_enter),
-        "io_uring_register" => Some(libc::SYS_io_uring_register),
-        "membarrier" => Some(libc::SYS_membarrier),
-        // Dangerous syscalls — mapped so that explicit policy entries work.
-        "ptrace" => Some(libc::SYS_ptrace),
-        "keyctl" => Some(libc::SYS_keyctl),
-        "unshare" => Some(libc::SYS_unshare),
-        "mount" => Some(libc::SYS_mount),
-        "umount2" => Some(libc::SYS_umount2),
-        _ => None,
-    };
-    nr
+    nrs
 }
 
 #[cfg(test)]

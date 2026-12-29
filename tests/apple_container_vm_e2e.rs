@@ -1355,6 +1355,32 @@ fn spawn_run_image(
     engine: Option<&str>,
     runner: Option<&Path>,
 ) -> (tokio::process::Child, tokio::task::JoinHandle<Vec<u8>>) {
+    spawn_with_stderr_drain(run_image_command(image, dirs, report_path, engine, runner))
+}
+
+/// Spawn `cmd` with its stderr drained into the returned task.
+fn spawn_with_stderr_drain(
+    mut cmd: Command,
+) -> (tokio::process::Child, tokio::task::JoinHandle<Vec<u8>>) {
+    let mut child = cmd.spawn().expect("mcp-writ run-image failed to spawn");
+    let mut stderr = child.stderr.take().unwrap();
+    let stderr_task = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let _ = stderr.read_to_end(&mut buf).await;
+        buf
+    });
+    (child, stderr_task)
+}
+
+/// `run-image --isolation apple-container` with piped stdio.
+fn run_image_command(
+    image: &str,
+    dirs: &SessionDirs,
+    report_path: &Path,
+    engine: Option<&str>,
+    runner: Option<&Path>,
+) -> Command {
     let mut cmd = Command::new(common::mcp_writ_bin());
     #[cfg(unix)]
     if std::env::var_os("MCP_WRIT_CONTAINER_EXE").is_none()
@@ -1400,15 +1426,7 @@ fn spawn_run_image(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn().expect("mcp-writ run-image failed to spawn");
-    let mut stderr = child.stderr.take().unwrap();
-    let stderr_task = tokio::spawn(async move {
-        use tokio::io::AsyncReadExt;
-        let mut buf = Vec::new();
-        let _ = stderr.read_to_end(&mut buf).await;
-        buf
-    });
-    (child, stderr_task)
+    cmd
 }
 
 /// The id of the running unit whose recorded image reference names the
@@ -1813,6 +1831,145 @@ async fn run_image_apple_sigint_interrupts_and_cleans_up() {
         stop_t.elapsed().as_secs_f64()
     );
     std::fs::write(dirs._root.path().join("lifecycle.json"), lifecycle).unwrap();
+}
+
+/// SIGKILL gives `run-image` no chance to clean up, and Apple's substrate
+/// keeps the record of a unit after its server has ended. The cleanup
+/// owner removes the unit and the staged files once the guard is gone,
+/// whether the `container` CLI was killed too or not. If the owner was
+/// killed as well, the next launch removes them.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn run_image_apple_killed_guard_is_cleaned_up() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Killed {
+        Guard,
+        GuardAndCli,
+        OwnerAndGuard,
+    }
+    if let Some(reason) = blocking(check_prereqs).await {
+        common::skip_apple_test(&reason);
+        return;
+    }
+    let _vm_guard = VM_LOCK.lock().await;
+    let Some(probe) = blocking(compiled_vm_probe).await else {
+        return;
+    };
+    let Some(runner) = blocking(linux_runner).await else {
+        return;
+    };
+    let image = match shared_secure_image(&runner, &probe).await {
+        Ok(tag) => tag,
+        Err(e) => {
+            common::skip_apple_test(&format!("image build failed: {e}"));
+            return;
+        }
+    };
+    let initialize = request(
+        0,
+        "initialize",
+        "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"apple-run-image-sigkill\",\"version\":\"0\"}}",
+    );
+    let session = |child: &mut tokio::process::Child| Wire {
+        lines: Vec::new(),
+        reader: BufReader::new(child.stdout.take().unwrap()),
+        writer: Some(child.stdin.take().unwrap()),
+    };
+    for killed in [Killed::Guard, Killed::GuardAndCli, Killed::OwnerAndGuard] {
+        let dirs = blocking(session_dirs).await;
+        let staging = dirs._root.path().join("staging");
+        std::fs::create_dir(&staging).unwrap();
+        let staged = || std::fs::read_dir(&staging).unwrap().count();
+        let report = dirs.report.join("host-launch-report.json");
+        let mut cmd = run_image_command(&image, &dirs, &report, None, Some(&runner));
+        cmd.env("TMPDIR", &staging).process_group(0);
+        let (mut child, _stderr_drain) = spawn_with_stderr_drain(cmd);
+        let mut wire = session(&mut child);
+        wire.send(&initialize).await;
+        wire.wait_id(0, SESSION_TIMEOUT_SECS)
+            .await
+            .expect("initialize response never arrived — the apple VM failed to come up");
+        let unit = poll_some(STOP_TIMEOUT_SECS, 500, || {
+            let image = image.clone();
+            async move { running_unit_for(&image).await }
+        })
+        .await
+        .expect("no running unit for the wrapped image");
+        let _unit_guard = ContainerGuard(unit.clone());
+
+        let guard = child.id().expect("run-image pid") as libc::pid_t;
+        let owner = common::cleanup_owner_of(guard);
+        let kill = |pid: libc::pid_t| {
+            // SAFETY: a process this test started, or the group it leads.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            let sent = unsafe { libc::kill(pid, libc::SIGKILL) };
+            assert_eq!(sent, 0, "{killed:?}: kill {pid}");
+        };
+        let stop_t = Instant::now();
+        match killed {
+            Killed::Guard => kill(guard),
+            Killed::GuardAndCli => kill(-guard),
+            Killed::OwnerAndGuard => {
+                kill(owner);
+                kill(guard);
+            }
+        }
+        child.wait().await.expect("wait failed");
+        drop(wire);
+
+        if killed != Killed::OwnerAndGuard {
+            // The owner removes the files once the unit is proven gone.
+            let gone = poll(STOP_TIMEOUT_SECS, 200, || {
+                let unit = unit.clone();
+                async move { container_state(&unit).await.is_none() && staged() == 0 }
+            })
+            .await;
+            assert!(
+                gone,
+                "{killed:?}: the launch outlived its killed guard: unit {:?}, files {:?}",
+                container_state(&unit).await,
+                std::fs::read_dir(&staging)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect::<Vec<_>>()
+            );
+            eprintln!(
+                "[apple-e2e] {killed:?}: unit {unit} removed {:.3}s after SIGKILL",
+                stop_t.elapsed().as_secs_f64()
+            );
+            continue;
+        }
+
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let state = container_state(&unit).await;
+        assert!(state.is_some(), "nothing else removes unit {unit}");
+        assert_eq!(staged(), 1);
+        let next_report = dirs.report.join("host-interrupt-report.json");
+        let mut cmd = run_image_command(&image, &dirs, &next_report, None, Some(&runner));
+        cmd.env("TMPDIR", &staging);
+        let (mut next, _next_stderr) = spawn_with_stderr_drain(cmd);
+        let mut wire = session(&mut next);
+        wire.send(&initialize).await;
+        wire.wait_id(0, SESSION_TIMEOUT_SECS)
+            .await
+            .expect("initialize response never arrived — the apple VM failed to come up");
+        assert!(
+            container_state(&unit).await.is_none(),
+            "the next launch removes the {} unit {unit}",
+            state.unwrap()
+        );
+        assert_eq!(staged(), 1, "only its own files");
+        // SAFETY: our own child, not waited for yet.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let sent = unsafe { libc::kill(next.id().unwrap() as libc::pid_t, libc::SIGTERM) };
+        assert_eq!(sent, 0);
+        let status = timeout(Duration::from_secs(STOP_TIMEOUT_SECS), next.wait())
+            .await
+            .expect("run-image did not exit after SIGTERM")
+            .expect("wait failed");
+        assert_eq!(status.code(), Some(143), "{status:?}");
+        assert_eq!(staged(), 0, "the next launch leaves nothing");
+    }
 }
 
 /// `--isolation apple-container` with an `--engine` flag must refuse —

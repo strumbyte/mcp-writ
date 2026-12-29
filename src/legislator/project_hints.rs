@@ -9,8 +9,6 @@ use super::project_hints_python::analyze_python_project;
 use super::project_hints_shell::analyze_shell_project;
 use super::source_bind::{PayloadKind, discover_from_argv};
 
-pub use super::project_hints_python::parse_requirements_txt;
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Types
 // ─────────────────────────────────────────────────────────────────────────────

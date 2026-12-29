@@ -1518,10 +1518,13 @@ fn masked_tmp_workload_is_screened_before_spawn() {
     let Some(bin) = fixture() else { return };
 
     // Copy the fixture under `/tmp` — the tree init masks when the
-    // resolv.conf redirect takes its bind-mount branch. A per-pid name
-    // keeps parallel runs from colliding; `fs::copy` carries the exec
-    // mode over.
-    let masked_exe = PathBuf::from(format!("/tmp/mcp-writ-e2e-masked-{}", std::process::id()));
+    // resolv.conf redirect takes its bind-mount branch. `fs::copy`
+    // carries the exec mode over.
+    let masked_dir = tempfile::Builder::new()
+        .prefix("mcp-writ-e2e-masked-")
+        .tempdir_in("/tmp")
+        .expect("directory under /tmp");
+    let masked_exe = masked_dir.path().join("fixture");
     std::fs::copy(&bin, &masked_exe).expect("copy fixture under /tmp");
     let force: &[(&str, &str)] = &[("MCP_WRIT_NS_FORCE_TMP_MASK", "1")];
     let rules = format!(
@@ -1575,10 +1578,15 @@ fn masked_tmp_workload_is_screened_before_spawn() {
     // (the port-scoped TCP allow is native-satisfiable). The selection
     // evidence — native pick, masked token on `missing`, reason naming
     // the blocked root — is the PR-05 contract and holds whether or
-    // not this host can then launch native (a cgroup-less box refuses
-    // the native launch itself, which is a separate environmental
-    // verdict); on a native-capable host the workload also runs and
-    // the spawn record names the masked root.
+    // not this host can then launch native (a host whose cgroup v2
+    // hierarchy is unwritable refuses the native launch itself, which
+    // is a separate environmental verdict); on a native-capable host
+    // the workload also runs and the spawn record names the masked
+    // root. Without a mounted hierarchy native is never selectable.
+    if !common::linux_cgroup_v2_mounted() {
+        common::skip_e2e_test("falling back to native requires a mounted cgroup v2 hierarchy");
+        return;
+    }
     let dir = launch_tempdir();
     let policy = write_policy(dir.path(), "", &rules);
     let run = launch_env(
@@ -1635,8 +1643,6 @@ fn masked_tmp_workload_is_screened_before_spawn() {
             run.stderr
         );
     }
-
-    let _ = std::fs::remove_file(&masked_exe);
 }
 
 /// The previously unverified leg from
@@ -1863,7 +1869,7 @@ fn namespaced_configured_nat64_dns_grant_uses_embedded_endpoint() {
 /// evidence that canonicalization ran before the verdict.
 #[test]
 fn namespaced_configured_nat64_v4_deny_refuses_translation_spelling() {
-    if !namespaced_capable() {
+    if !namespaced_capable() || !common::ipv6_family_or_skip() {
         return;
     }
     if fixture().is_none() {
@@ -1908,7 +1914,7 @@ fn namespaced_configured_nat64_v4_deny_refuses_translation_spelling() {
 /// the v6 spelling the workload dialed.
 #[test]
 fn namespaced_ipv6_udp_deny_drops_and_audits() {
-    if !namespaced_capable() {
+    if !namespaced_capable() || !common::ipv6_family_or_skip() {
         return;
     }
     if fixture().is_none() {
@@ -1961,7 +1967,7 @@ fn namespaced_ipv6_udp_deny_drops_and_audits() {
 /// because `2001:db8::5` is a doc-net spelling nobody answers.
 #[test]
 fn namespaced_ipv6_allow_verdict_dial_fails_closed() {
-    if !namespaced_capable() {
+    if !namespaced_capable() || !common::ipv6_family_or_skip() {
         return;
     }
     if fixture().is_none() {

@@ -11,16 +11,9 @@ use tokio::process::Command;
 use tokio::time::{Duration, timeout};
 
 use crate::common;
+pub use crate::common::ChildGuard;
 
 pub const TIMEOUT_SECS: u64 = 15;
-
-pub struct ChildGuard(pub tokio::process::Child);
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.start_kill();
-    }
-}
 
 pub fn make_test_dir(label: &str) -> TempDir {
     tempfile::Builder::new()

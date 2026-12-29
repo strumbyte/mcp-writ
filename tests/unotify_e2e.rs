@@ -12,6 +12,8 @@
 //! Every test skips via `common::skip_e2e_test` when the kernel lacks
 //! user notification / CONTINUE — `check_support()` is the same probe
 //! the command runs, so a skip mirrors the command's own refusal path.
+//! Tests that start the workload also skip where the host cannot arm the
+//! default lifetime boundary.
 //! `MCP_WRIT_REQUIRE_E2E_TESTS=1` turns the skip into a failure, so a
 //! mandatory run can never pass unexecuted.
 
@@ -71,18 +73,8 @@ fn fixture() -> PathBuf {
     fixture_named("connect_probe")
 }
 
-/// A workspace-private temp dir that survives a failed run for
-/// inspection (next run truncates it).
-fn workdir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir() // nosemgrep: rust.lang.security.temp-dir.temp-dir
-        .join(format!(
-            "mcp-writ-unotify-e2e-{}-{}",
-            std::process::id(),
-            tag
-        ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn workdir(tag: &str) -> common::WorkDir {
+    common::WorkDir::new(&format!("mcp-writ-unotify-e2e-{tag}-"))
 }
 
 /// Fixture policy: `deny cidr="192.0.2.0/24"` + `deny host="*"`
@@ -299,6 +291,12 @@ fn supported() -> bool {
     }
 }
 
+/// `supported`, and the host can start the supervised workload. Tests of
+/// a refusal that precedes the spawn need only `supported`.
+fn spawn_supported() -> bool {
+    supported() && common::native_boundary_or_skip()
+}
+
 // ─── tests ───────────────────────────────────────────────────────────
 
 /// A direct-IP connect inside `deny cidr=` is refused at the IP layer
@@ -306,7 +304,7 @@ fn supported() -> bool {
 /// the PoC contract.
 #[test]
 fn denied_cidr_connect_is_refused_and_audited() {
-    if !supported() {
+    if !spawn_supported() {
         return;
     }
     let dir = workdir("denied-cidr");
@@ -342,7 +340,7 @@ fn denied_cidr_connect_is_refused_and_audited() {
 /// `decision=not-allowed` — the same vocabulary the name layer emits.
 #[test]
 fn unmatched_connect_denied_under_deny_all() {
-    if !supported() {
+    if !spawn_supported() {
         return;
     }
     let dir = workdir("deny-all");
@@ -387,7 +385,7 @@ fn unmatched_connect_denied_under_deny_all() {
 /// answered.
 #[test]
 fn dynamic_grant_allows_connect() {
-    if !supported() {
+    if !spawn_supported() {
         return;
     }
     let dir = workdir("grant");
@@ -460,7 +458,7 @@ fn dynamic_grant_allows_connect() {
 /// appeared.
 #[test]
 fn snapshot_publication_pause_does_not_deny_granted_connect() {
-    if !supported() {
+    if !spawn_supported() {
         return;
     }
     let dir = workdir("paused-publication");
@@ -618,7 +616,7 @@ fn snapshot_publication_pause_does_not_deny_granted_connect() {
 /// the number at emulation time would invert both.
 #[test]
 fn fd_substitution_after_pin_cannot_redirect_emulated_connect() {
-    if !supported() {
+    if !spawn_supported() {
         return;
     }
     // The pinned-object witness needs the emulated connect to reach
@@ -841,7 +839,7 @@ fn run_abstract_probe(label: &str, network: &str) -> (Run, u32, std::os::unix::n
 /// refuse them itself wherever the sandbox keeps the scope.
 #[test]
 fn abstract_unix_connect_cannot_leave_the_sandbox_scope() {
-    if !supported() {
+    if !spawn_supported() {
         return;
     }
     for (label, network) in [
@@ -876,7 +874,7 @@ fn abstract_unix_connect_cannot_leave_the_sandbox_scope() {
 fn abstract_unix_peer_credentials_name_the_supervisor() {
     use std::os::fd::AsRawFd;
 
-    if !supported() {
+    if !spawn_supported() {
         return;
     }
     // The one policy shape under which the sandbox waives the scope.
@@ -922,7 +920,7 @@ fn abstract_unix_peer_credentials_name_the_supervisor() {
 /// supervisor's own clock decides, so a just-expired grant denies.
 #[test]
 fn expired_grant_denies() {
-    if !supported() {
+    if !spawn_supported() {
         return;
     }
     let dir = workdir("expired");
@@ -970,7 +968,7 @@ fn expired_grant_denies() {
 /// readable statement of what enforced what.
 #[test]
 fn report_records_capability_and_layers() {
-    if !supported() {
+    if !spawn_supported() {
         return;
     }
     let dir = workdir("report");
@@ -1077,7 +1075,7 @@ fn report_records_capability_and_layers() {
 /// itself needs no MCP session.
 #[test]
 fn denied_without_explicit_server_binding() {
-    if !supported() {
+    if !spawn_supported() {
         return;
     }
     let dir = workdir("noserver");
@@ -1157,7 +1155,7 @@ fn missing_command_is_a_parse_error() {
 /// the supervised group and exits with the conventional code.
 #[test]
 fn sigterm_terminates_supervised_child() {
-    if !supported() {
+    if !spawn_supported() {
         return;
     }
     let dir = workdir("sigterm");
@@ -1201,7 +1199,7 @@ fn sigterm_terminates_supervised_child() {
 /// own kill-on-supervisor-loss handling.
 #[test]
 fn dropped_listener_makes_connects_enosys() {
-    if !supported() {
+    if !spawn_supported() {
         return;
     }
     let dir = workdir("suplost");
@@ -1248,7 +1246,7 @@ fn dropped_listener_makes_connects_enosys() {
 /// the child, an unlisted parent variable is dropped.
 #[test]
 fn environment_allowlist_filters_child_environment() {
-    if !supported() {
+    if !spawn_supported() {
         return;
     }
     let dir = workdir("envallow");
@@ -1299,7 +1297,7 @@ fn environment_allowlist_filters_child_environment() {
 /// fixture still launches (its denied connect exits 10).
 #[test]
 fn binary_hash_pin_launches() {
-    if !supported() {
+    if !spawn_supported() {
         return;
     }
     let dir = workdir("hashpin");

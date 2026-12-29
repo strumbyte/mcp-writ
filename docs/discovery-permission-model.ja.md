@@ -30,7 +30,7 @@
 - `src/legislator/tools_list/grants/roots.rs` は Linux と macOS で PATH の候補を組み込み、Windows は子トークンの既存アクセスを利用する。Linux の第5案は Warden が明確に仲介不能と判定した PATH 由来の追加だけを除く。必須 root は残す。Windows でも保護ランタイム用フィルターを必須の引数・依存ツリーに適用しない。
 - `grants/scan.rs` の走査上限超過は現在もエラー。上限は全 root 合計 262,144 エントリ。ここで一部成功を導入しない。
 - `grants/plan.rs` の件数超過と macOS の容量超過の2か所が、個別許可を `select_collapses` / `select_byte_collapses` で再帰許可へ変更する。既存テスト `clean_tree_collapses_secret_free_subtrees_under_budget_pressure` は7ファイルと3一覧を、上限5のとき再帰許可にまとめることを期待している。成功時の意味が変わるため、共通仕様を決めた後に期待値を見直す。
-- macOS では、root と本人以外が書き込めるフォルダーを再帰許可にしない。例外は `grants/cpython_framework.rs` が場所・署名・書き込み権を確認した python.org 版 Python だけで、起動の前後で中身を比べ、変わっていれば結果を捨てる。
+- macOS では、root と本人以外が書き込めるフォルダーと、それを中に含むフォルダーを再帰許可にしない。例外は 2 つある。`grants/cpython_framework.rs` が場所・署名・書き込み権を確認した python.org 版 Python は、起動の前後で中身を比べる。`grants/shared_dirs.rs` が場所と書き込み権を確認した Homebrew は、管理者と共有するフォルダーだけを比べる。どちらも変わっていれば結果を捨てる。
 - Linux は 32,768 件、Windows は保持資源 32,768 から起動用 1,024 を引いた 31,744 単位。macOS は件数の判定値 2,048 に加え、実際のプロファイルに 640 KiB のガードがある。OS ごとの単位は異なる。最小値への統一は互換性を落とし、問題を解消しない。
 - `grants.rs` から macOS の `discovery_exec_map_dirs` が PATH を別途読み取る。読み取りと実行マップの両方を同じ起動入力から作る。バージョン確認と本取得は別プロセスなので、起動対象と検索順の一貫性を確認し、各起動の直前に再検証する。前回の FD や権限を無条件に流用しない。
 

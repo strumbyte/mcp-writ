@@ -205,6 +205,7 @@ async fn oversized_response_with_trailing_id_fails_only_its_request() {
             .any(|l| l.contains("dir=s2c") && l.contains("frame-too-large")),
         "s2c frame-too-large denial must be audited:\n{audit}"
     );
+    drop(stdin);
 }
 
 /// An oversized response with no `id` at all names no request: the client
@@ -359,6 +360,7 @@ async fn two_mib_response_passes_under_the_default_cap() {
         "the ~2 MiB result must forward intact under the default cap"
     );
     assert_eq!(json_id(&resp).as_deref(), Some("43"));
+    drop(stdin);
 }
 
 /// A *configured* cap above the fixture's ~2 MiB response forwards it —
@@ -388,6 +390,7 @@ async fn configured_larger_cap_passes_the_two_mib_response() {
         "the ~2 MiB result must forward intact under the raised cap"
     );
     assert_eq!(json_id(&resp).as_deref(), Some("45"));
+    drop(stdin);
 }
 
 /// A >cap client→server request never reaches the server — the client
@@ -444,6 +447,7 @@ async fn oversized_request_is_denied_and_never_forwarded() {
             .any(|l| l.contains("forwarded=true") && l.contains(r#""request_id":"9""#)),
         "the oversized request must never have been forwarded:\n{audit}"
     );
+    drop(stdin);
 }
 
 /// An oversized client *notification* is dropped without a reply — a
@@ -494,6 +498,7 @@ async fn oversized_notification_dropped_without_client_error() {
             .any(|l| l.contains("notification") && l.contains("frame-too-large")),
         "the oversized notification must audit as a dropped frame:\n{audit}"
     );
+    drop(stdin);
 }
 
 /// An oversized response whose recovered id names no tracked request is
@@ -536,6 +541,7 @@ async fn oversized_uncorrelated_response_errors_null_and_continues() {
         has_result(&second) && json_id(&second).as_deref() == Some("51"),
         "the call's real answer must still arrive: {second}"
     );
+    drop(stdin);
 }
 
 /// An oversized client→server *response* to a server request resolves
@@ -594,6 +600,7 @@ async fn oversized_client_response_rejects_the_server_request() {
                 && l.contains("frame-too-large")),
         "the oversized c2s response must audit as denied:\n{audit}"
     );
+    drop(stdin);
 }
 
 /// A client-facing tools/list refused on size unwinds the pending
@@ -634,6 +641,7 @@ async fn oversized_client_listing_errors_and_continues() {
         has_result(&ok) && json_id(&ok).as_deref() == Some("62"),
         "the session must continue after the refused listing: {ok}"
     );
+    drop(stdin);
 }
 
 /// An oversized server→client *request* is refused before it reaches
@@ -677,6 +685,7 @@ async fn oversized_s2c_request_errors_back_to_server_2025() {
                 && l.contains("frame-too-large")),
         "the oversized s2c request must audit as denied:\n{audit}"
     );
+    drop(stdin);
 }
 
 /// The same oversized server→client request under 2026 is dropped
@@ -720,6 +729,7 @@ async fn oversized_s2c_request_is_dropped_2026() {
                 && l.contains("frame-too-large")),
         "the dropped s2c request must audit as denied:\n{audit}"
     );
+    drop(stdin);
 }
 
 /// A request whose `id` member sits between the retained head/tail
@@ -778,6 +788,7 @@ async fn oversized_request_with_mid_frame_id_errors_on_that_id() {
                 && l.contains("frame-too-large")),
         "the mid-window-id request must audit as a denied request:\n{audit}"
     );
+    drop(stdin);
 }
 
 /// The Auditor's own internal tools/list answer refused on size can

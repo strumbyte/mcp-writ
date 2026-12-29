@@ -291,9 +291,12 @@ The evidence e2e tests (`path_resolution_e2e`, `environment_e2e`,
 `workload_hash_e2e`, `denial_audit_e2e`) skip when a prerequisite is
 missing: no `rustc` for the `open_path_server` fixture, no interpreter, a
 sandboxed spawn the host cannot perform, or unavailable symlink/junction
-creation. To require them to execute — so a skipped test is never counted
-as verification evidence — run with `MCP_WRIT_REQUIRE_E2E_TESTS=1`. The
-CI, Platform tests, and Linux tests workflows set it.
+creation. On Linux a supervised native launch needs a writable cgroup v2
+hierarchy mounted at `/sys/fs/cgroup`; the CI workflows delegate it, while a
+cgroup v1 or hybrid host skips those legs. To require them to execute — so
+a skipped test is never counted as verification evidence — run with
+`MCP_WRIT_REQUIRE_E2E_TESTS=1`. The CI, Platform tests, and Linux tests
+workflows set it.
 
 ### Denial-audit regression
 

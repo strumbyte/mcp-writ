@@ -807,7 +807,7 @@ fn stage1_workload_hashes(spec: &ServerSpec, text: &str, out: &Path) {
 }
 
 /// PR-25: turn the stage-1 generated draft into the policy the run stages
-/// actually extend. The draft is dispatcher-shaped — every discovered tool
+/// actually extend. The draft grounds nothing — every discovered tool
 /// was emitted `deny=#true` under a `server "auto-generated"` block — so
 /// the simulated review is the minimal honest transform: rename the server
 /// to its real identity and lift the deny on exactly the tools the stages
@@ -2541,14 +2541,17 @@ async fn fetch_stages() {
     // under a base the mount setup leaves reachable ($HOME on hosted
     // runners; the test root as fallback). Other OSes mask nothing.
     #[cfg(target_os = "linux")]
-    let scratch = {
+    let (_scratch, scratch) = {
         let base = std::env::var_os("HOME")
             .map(PathBuf::from)
             .filter(|p| p.is_dir())
             .unwrap_or_else(|| root.clone());
-        let s = base.join(format!("mcp-writ-fetch-scratch-{}", std::process::id()));
-        std::fs::create_dir_all(&s).expect("mkdir scratch under non-masked base");
-        s.canonicalize().unwrap_or(s)
+        let dir = tempfile::Builder::new()
+            .prefix("mcp-writ-fetch-scratch-")
+            .tempdir_in(base)
+            .expect("mkdir scratch under non-masked base");
+        let path = dir.path().canonicalize().expect("canonical scratch");
+        (dir, path)
     };
     #[cfg(not(target_os = "linux"))]
     let scratch = {

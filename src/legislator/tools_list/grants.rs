@@ -16,6 +16,8 @@ mod roots;
 mod sbpl;
 mod scan;
 mod secrets;
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+mod shared_dirs;
 mod spellings;
 
 use plan::carve_roots_with_exec_map;
@@ -278,7 +280,7 @@ pub(super) const DISCOVERY_MAX_GRANTS: usize = crate::warden::MAX_RETAINED_GRANT
 /// beneath a collapsed tree can only come from a trusted external
 /// process. Where a principal other than root and the caller could make that
 /// addition the tree keeps exact grants, except the launched python.org
-/// CPython (see `cpython_framework`). The scan-time secret exclusion is never collapsed — a
+/// CPython (see `cpython_framework`) and Homebrew (see `shared_dirs`). The scan-time secret exclusion is never collapsed — a
 /// subtree with a reserved name
 /// anywhere beneath it keeps exact-file grants.
 #[cfg_attr(

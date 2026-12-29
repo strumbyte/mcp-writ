@@ -1,6 +1,10 @@
-use super::strings::MAX_PY_STRING_NEST;
+use super::strings::{MAX_PY_STRING_NEST, mask_strings_and_comments};
 use super::*;
 use std::path::Path;
+
+fn bind_python(source: &str) -> Vec<ToolBinding> {
+    super::bind_python(&PyFile::parse(source)).0
+}
 
 fn fixture(name: &str) -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -62,13 +66,13 @@ fn add_tool_literal() {
         .find(|b| b.tool_name == "literal_tool")
         .unwrap();
     assert_eq!(b.function_name.as_deref(), Some("handle_literal"));
-    assert!(b.body.contains("return"));
+    assert!(src[b.body.clone()].contains("return"));
 }
 
 #[test]
 fn strip_keeps_byte_offsets_for_multibyte_string_literals() {
     let src = "msg = \"日本語\"\nmcp.add_tool(\"literal_tool\", handle_literal)\n";
-    let scan = strip_py_strings_and_comments(src);
+    let scan = mask_strings_and_comments(src);
     assert_eq!(scan.len(), src.len());
     let at = scan.find("add_tool").expect("add_tool remains aligned");
     assert_eq!(&src[at..at + 8], "add_tool");
@@ -181,7 +185,7 @@ fn deeply_nested_fstrings_do_not_overflow() {
         src.push(if i % 2 == 0 { '"' } else { '\'' });
         src.push('}');
     }
-    let scan = strip_py_strings_and_comments(&src);
+    let scan = mask_strings_and_comments(&src);
     assert_eq!(scan.len(), src.len());
     // Strings at the bound are still recognized and blanked as
     // quoted spans; only bare expression text may stay visible.
@@ -384,4 +388,38 @@ fn add_tool_output_cap_produces_the_diagnostic() {
     assert_eq!(notes.len(), 1, "one analysis-level note: {bindings:?}");
     let w = notes[0].warning.as_deref().unwrap_or_default();
     assert!(w.contains("binding limit was reached"), "{w}");
+}
+
+/// Text that only looks like a registration is not one.
+#[test]
+fn registrations_are_code_not_text() {
+    let src = r#"
+def handler(p):
+    """mcp.add_tool("doc", handler)"""
+    return f"add_tool('text', handler) {p}"  # mcp.add_tool("comment", handler)
+
+class Registry:
+    def add_tool(self, name, fn):
+        self.tools[name] = fn
+
+mcp.add_tool("real", handler)
+"#;
+    let bindings = bind_python(src);
+    assert_eq!(bindings.len(), 1, "{bindings:?}");
+    assert_eq!(bound_names(src), vec!["real"]);
+}
+
+#[test]
+fn a_decorator_on_any_receiver_registers() {
+    let src =
+        "@get_server().tool()\ndef f():\n    pass\n@servers[0].tool\nasync def g():\n    pass\n";
+    assert_eq!(bound_names(src), vec!["f", "g"]);
+}
+
+#[test]
+fn a_class_registered_as_a_tool_is_reported() {
+    let bindings = bind_python("@mcp.tool()\nclass Reader:\n    pass\n");
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0].tool_name, "Reader");
+    assert!(!bindings[0].bound);
 }

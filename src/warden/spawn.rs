@@ -81,17 +81,26 @@ async fn pinned_unsandboxed_service_manager_child_cannot_claim_guest_boundary() 
     assert!(error.to_string().contains("guest runner is not PID 1"));
 }
 
+/// Whether this host can build the native sandbox under the default
+/// `require_lifetime_boundary`. Reports the skip itself.
 #[cfg(all(test, target_os = "linux"))]
-#[tokio::test]
-async fn required_host_boundary_reports_conflicting_grant() {
-    if landlock_impl::kernel_abi() < 4
-        || !Path::new(cgroup::CGROUP_ROOT)
+pub(super) fn native_boundary_buildable() -> bool {
+    let buildable = landlock_impl::kernel_abi() >= 4
+        && Path::new(cgroup::CGROUP_ROOT)
             .join("cgroup.controllers")
-            .is_file()
-    {
+            .is_file();
+    if !buildable {
         crate::testutil::skip_unless_required(
             "host case needs Landlock ABI 4 and a mounted cgroup v2",
         );
+    }
+    buildable
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn required_host_boundary_reports_conflicting_grant() {
+    if !native_boundary_buildable() {
         return;
     }
     let mut policy = crate::policy::Policy::default();
@@ -844,7 +853,7 @@ impl Warden {
                                     )
                                 })?;
                             // The planner identified these as the launched
-                            // python.org CPython before accepting its
+                            // python.org CPython or Homebrew before accepting
                             // administrators as writers.
                             let ancestry = if scopes.watched.is_of(collapsed) {
                                 collapsed.ancestors().try_for_each(|dir| {

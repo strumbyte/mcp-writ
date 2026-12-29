@@ -18,17 +18,9 @@ use tokio::process::Command;
 use tokio::time::{Duration, timeout};
 
 mod common;
+use common::ChildGuard;
 
 const TIMEOUT_SECS: u64 = 10;
-
-/// Drop guard that ensures the child process is killed even if a test panics.
-struct ChildGuard(tokio::process::Child);
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.start_kill();
-    }
-}
 
 fn policy_path() -> String {
     format!("{}/policy.example.kdl", env!("CARGO_MANIFEST_DIR"))

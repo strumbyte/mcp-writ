@@ -1035,6 +1035,13 @@ impl UnitRemovalWorker {
     }
 }
 
+/// Remove a container no handle owns any more. `true` once it is proven
+/// absent.
+#[cfg(unix)]
+pub(crate) fn remove_unit(engine: &dyn ContainerEngine, unit: &str) -> bool {
+    EngineRunHandle::remove_unit_blocking(engine, unit)
+}
+
 impl EngineRunHandle {
     /// Bounded synchronous removal for an owner dropped during an async
     /// operation, both before and after the unit has an attached CLI.

@@ -499,7 +499,8 @@ async fn noclwait_inner() -> ! {
             std::process::exit(NOCLDWAIT_RC_UNSUPPORTED);
         }
     }
-    let mut child = spawn_sh("exit 0");
+    // `process::exit` below skips drops, so a cgroup would be left behind.
+    let mut child = spawn_sh_with_cgroup("exit 0", false);
     for _ in 0..500 {
         match child.try_wait() {
             // The unanswerable probe surfaced — the fixed behavior.
@@ -542,6 +543,57 @@ fn process_identity_validation_rejects_mismatched_start() {
     assert!(correct_probe, "correct identity must be probeable");
     assert!(!mismatched_probe, "mismatched start must not be signaled");
     assert!(unchanged, "probes must not alter the live process");
+}
+
+/// The cleanup owner ends a leader that outlived its guard, and what the
+/// leader started. A record whose start time names another instance of the
+/// pid stops nothing and kills nothing.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_left_process_ends_with_its_tree_only_while_it_is_the_same() {
+    use std::io::BufRead;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    let mut leader = std::process::Command::new("sh")
+        .args(["-c", "sleep 30 & echo $!; wait"])
+        .stdout(std::process::Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .expect("spawn leader");
+    let mut line = String::new();
+    std::io::BufReader::new(leader.stdout.take().expect("stdout"))
+        .read_line(&mut line)
+        .expect("read the leader's child");
+    let child: u32 = line.trim().parse().expect("the leader's child pid");
+    let pid = leader.id();
+    let identity = reap::process_identity(pid).expect("leader identity");
+    let record = |start: u64| [pid.to_string(), start.to_string()];
+    let stopped = |pid: u32| {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .expect("ps");
+        String::from_utf8_lossy(&out.stdout).trim().starts_with('T')
+    };
+
+    reap::end_left_process(&record(identity.start.wrapping_add(1)));
+    let spared = reap::process_identity(pid) == Some(identity)
+        && reap::process_identity(child).is_some()
+        && !stopped(pid)
+        && !stopped(child);
+    reap::end_left_process(&record(identity.start));
+    let status = leader.wait().expect("wait leader");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while reap::process_identity(child).is_some() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let child_left = reap::process_identity(child).is_some();
+    if child_left {
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe { libc::kill(child as libc::pid_t, libc::SIGKILL) };
+    }
+    assert!(spared, "a record of another instance must touch nothing");
+    assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
+    assert!(!child_left, "the leader's child outlived it");
 }
 
 /// One `/proc/<pid>/stat` line in the kernel's layout, with the three
@@ -587,7 +639,7 @@ fn stat_termination_requires_a_fully_exited_thread_group() {
 
 /// Block until `pid`, a child of this process, has exited, and leave it
 /// unreaped: `WNOWAIT` reports the exit without consuming the zombie.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn wait_until_zombie(pid: u32) {
     loop {
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
@@ -614,13 +666,13 @@ fn wait_until_zombie(pid: u32) {
     }
 }
 
-/// A killed process that nobody has waited for keeps its `/proc` entry and
-/// start timestamp, but it is over. The teardown probe must read it as
-/// exit evidence: a descendant orphaned onto this guard stays in exactly
+/// A killed process that nobody has waited for keeps its process table
+/// entry and start timestamp, but it is over. The teardown probe must read
+/// it as exit evidence: a descendant orphaned onto this guard stays in exactly
 /// this state until the guard's own wait, so reading it as a live identity
 /// reported every such descendant as surviving the sweep. Nor may a signal
 /// still be aimed at it.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn unreaped_zombie_is_exit_evidence_not_a_live_identity() {
     let mut child = std::process::Command::new("sleep")
@@ -638,7 +690,11 @@ fn unreaped_zombie_is_exit_evidence_not_a_live_identity() {
     let zombie_signaled = reap::signal_process_identity(identity, 0);
     child.wait().expect("reap zombie probe");
     assert_eq!(running, reap::ProcessIdentityObservation::Same);
-    assert!(still_listed, "an unreaped zombie keeps its /proc identity");
+    assert_eq!(
+        still_listed,
+        cfg!(target_os = "linux"),
+        "only Linux lists an unreaped zombie by its identity"
+    );
     assert_eq!(zombie, reap::ProcessIdentityObservation::Exited);
     assert!(zombie_gone, "a zombie is positive evidence of exit");
     assert!(!zombie_signaled, "a terminated instance is not signaled");
@@ -714,6 +770,37 @@ fn zombie_leader_with_a_running_thread_is_not_exit_evidence() {
     );
     assert_eq!(observed, reap::ProcessIdentityObservation::Same);
     assert!(!gone, "live threads must keep the identity present");
+}
+
+/// A killed process ends when it next runs, which a busy system can delay:
+/// the sweep waits for it, and still names one that does not end in time.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_process_that_ends_late_is_waited_for_and_a_live_one_is_named() {
+    use std::time::{Duration, Instant};
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn sleep");
+    let identity = reap::process_identity(child.id()).expect("child identity");
+    let live = reap::still_present_after(vec![identity], Duration::from_millis(50));
+
+    let killer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        child.kill().expect("kill sleep");
+        child
+    });
+    let started = Instant::now();
+    let left = reap::still_present_after(vec![identity], Duration::from_secs(20));
+    let waited = started.elapsed();
+    killer.join().unwrap().wait().unwrap();
+
+    assert_eq!(live, [identity], "a live process must be named");
+    assert!(left.is_empty(), "the process had ended: {left:?}");
+    assert!(
+        waited < Duration::from_secs(10),
+        "waited on after the end: {waited:?}"
+    );
 }
 
 /// While one generation is active, another teardown request must join
@@ -835,11 +922,8 @@ async fn kill_captures_setsid_escapee_before_group_escalation() {
         "python3 -c 'import os,sys,time,pathlib; os.setsid(); pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(30)' \"{}\" & wait",
         pidfile.display()
     );
-    let mut child = spawn_sh(&script);
-    #[cfg(target_os = "linux")]
-    {
-        child.lifetime_cgroup = None;
-    }
+    // No cgroup: its kill sweep would reach the escapee first.
+    let mut child = spawn_sh_with_cgroup(&script, false);
     let mut escapee_pid = None;
     for _ in 0..200 {
         if let Ok(text) = std::fs::read_to_string(&pidfile)

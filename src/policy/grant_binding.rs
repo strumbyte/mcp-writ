@@ -587,19 +587,32 @@ fn capture_path(path: &Path, suffix: Option<String>, relative: bool) -> io::Resu
     })
 }
 
+/// Open `path` to name its object, not to read it.
 #[cfg(unix)]
 fn pin(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
+    let open = |flags| {
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(flags | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .open(path)
+    };
     #[cfg(target_os = "linux")]
-    let flags = libc::O_PATH;
+    let file = open(libc::O_PATH)?;
+    // `O_EVTONLY` alone asks to read, which an automount directory such as
+    // `/home` refuses or answers late, so ask only to search a directory.
+    // It stays in both: the handle must not keep a volume from unmounting.
     #[cfg(target_os = "macos")]
-    let flags = libc::O_EVTONLY;
+    let file = match open(libc::O_EVTONLY | libc::O_SEARCH) {
+        // Not a directory, or one that can be read but not searched.
+        // Opening a FIFO must not wait for its writer.
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTDIR | libc::EACCES)) => {
+            open(libc::O_EVTONLY | libc::O_NONBLOCK)?
+        }
+        opened => opened?,
+    };
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let flags = libc::O_NONBLOCK;
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(flags | libc::O_CLOEXEC | libc::O_NOFOLLOW)
-        .open(path)?;
+    let file = open(libc::O_NONBLOCK)?;
     if file.metadata()?.is_symlink() {
         return Err(io::Error::other("grant became a symbolic link"));
     }

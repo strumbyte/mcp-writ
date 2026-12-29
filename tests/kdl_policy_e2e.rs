@@ -18,26 +18,9 @@ use tokio::process::Command;
 use tokio::time::{Duration, timeout};
 
 mod common;
+use common::ChildGuard;
 
 const TIMEOUT_SECS: u64 = 10;
-
-/// Drop guard that ensures the child process is killed even if a test panics.
-struct ChildGuard(tokio::process::Child);
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.start_kill();
-        // Reap the child process to avoid zombies. try_wait() is synchronous,
-        // unlike wait() which is async and unusable in Drop.
-        for _ in 0..20 {
-            match self.0.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
-                Err(_) => return,
-            }
-        }
-    }
-}
 
 /// Create a unique temp directory under /tmp for test isolation.
 /// Returns a TempDir that automatically deletes the directory when dropped.

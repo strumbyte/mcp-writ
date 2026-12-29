@@ -2082,9 +2082,10 @@ async fn test_fetch_tools_list_timeout() {
 
 #[tokio::test]
 async fn test_fetch_tools_list_bad_command() {
-    let result = fetch_tools_list(
+    let result = fetch_tools_list_detailed_with(
         &["__nonexistent_binary_that_should_not_exist__".to_string()],
         Some(Duration::from_millis(500)),
+        &DiscoveryOptions::default(),
     )
     .await;
     assert!(result.is_err());
@@ -3523,4 +3524,28 @@ async fn a_runtime_change_discards_the_answer_and_gets_one_more_attempt() {
     .await;
     assert!(matches!(other, Err(ToolsListError::ParseError(_))));
     assert_eq!(made, 1);
+}
+
+/// Discovery runs a server nobody has reviewed. The macOS profile already
+/// names the system files a program needs, so the policy adds no system tree
+/// to them, least of all `/dev` with the user's other terminals.
+#[cfg(target_os = "macos")]
+#[test]
+fn discovery_grants_no_system_tree_on_macos() {
+    let tmpdir = tempfile::tempdir().unwrap();
+    let command = ["/bin/sh".to_string()];
+    let sh = Path::new("/bin/sh");
+    let (policy, _, _) =
+        grants::discovery_policy(&command, tmpdir.path(), false, Some(sh), Some(sh), &[]).unwrap();
+    for path in ["/dev/ttys000", "/usr/local/etc/file", "/etc/ssl/file"] {
+        assert!(
+            !policy
+                .fs
+                .read_only
+                .iter()
+                .any(|grant| crate::policy::validator::covers_or_same(grant, path)),
+            "{path}: {:?}",
+            policy.fs.read_only
+        );
+    }
 }

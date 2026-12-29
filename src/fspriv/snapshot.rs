@@ -50,6 +50,8 @@ impl Stamp {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TreeSnapshot {
     roots: Vec<PathBuf>,
+    /// Directories recorded without what is in them.
+    alone: Vec<PathBuf>,
     entries: BTreeMap<PathBuf, Stamp>,
 }
 
@@ -68,8 +70,32 @@ impl TreeSnapshot {
         }
         Ok(Self {
             roots: roots.to_vec(),
+            alone: Vec::new(),
             entries,
         })
+    }
+
+    /// Record `directories` without what is in them. That still notices an
+    /// entry added to one, removed or replaced, but no change inside an entry.
+    /// `Err` names a directory that cannot be read.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn take_alone(
+        directories: impl IntoIterator<Item = PathBuf>,
+    ) -> Result<Self, PathBuf> {
+        let mut snapshot = Self {
+            alone: directories.into_iter().collect(),
+            ..Self::default()
+        };
+        snapshot.stamp_alone()?;
+        Ok(snapshot)
+    }
+
+    fn stamp_alone(&mut self) -> Result<(), PathBuf> {
+        for dir in &self.alone {
+            let meta = fs::symlink_metadata(dir).map_err(|_| dir.clone())?;
+            self.entries.insert(dir.clone(), Stamp::of(&meta));
+        }
+        Ok(())
     }
 
     #[cfg(any(target_os = "macos", test))]
@@ -88,10 +114,12 @@ impl TreeSnapshot {
             .map(|(path, _)| path.as_path())
     }
 
-    /// Whether `path` is one of the trees this was taken of.
+    /// Whether `path` is one of the trees this was taken of, or contains or
+    /// is in a directory that was recorded alone.
     #[cfg(any(target_os = "macos", test))]
     pub(crate) fn is_of(&self, path: &Path) -> bool {
         self.roots.iter().any(|root| root == path)
+            || (self.alone.iter()).any(|dir| dir.starts_with(path) || path.starts_with(dir))
     }
 
     /// Add the entries of another snapshot. Where both hold an entry, the
@@ -99,16 +127,21 @@ impl TreeSnapshot {
     #[cfg(any(target_os = "macos", test))]
     pub(crate) fn include(&mut self, earlier: Self) {
         self.roots.extend(earlier.roots);
+        self.alone.extend(earlier.alone);
         self.entries.extend(earlier.entries);
     }
 
     /// The first path that is new, gone, or different now. `None` when the
     /// trees are as they were. A tree that can no longer be read has changed.
     pub(crate) fn changed_path(&self) -> Option<PathBuf> {
-        let now = match Self::take(&self.roots) {
+        let mut now = match Self::take(&self.roots) {
             Ok(now) => now,
             Err(_) => return self.roots.first().cloned(),
         };
+        now.alone.clone_from(&self.alone);
+        if let Err(gone) = now.stamp_alone() {
+            return Some(gone);
+        }
         // A new entry also changes its directory; name the entry.
         now.entries
             .keys()
@@ -177,6 +210,34 @@ mod tests {
         snapshot.include(earlier);
         assert!(snapshot.is_of(dir.path()) && snapshot.is_of(&file));
         assert_eq!(snapshot.changed_path(), Some(file));
+    }
+
+    #[test]
+    fn a_directory_recorded_alone_ignores_what_changes_inside_its_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("shared");
+        let nested = shared.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        let snapshot = TreeSnapshot::take_alone([shared.clone()]).unwrap();
+        assert!([dir.path(), &shared, &nested].map(|p| snapshot.is_of(p)) == [true; 3]);
+        assert!(!snapshot.is_of(&dir.path().join("other")));
+
+        fs::write(nested.join("log"), b"").unwrap();
+        assert_eq!(snapshot.changed_path(), None);
+
+        #[cfg(unix)]
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            fs::write(shared.join("added"), b"").unwrap();
+            assert_eq!(snapshot.changed_path(), Some(shared.clone()));
+        }
+
+        fs::remove_dir_all(&shared).unwrap();
+        assert_eq!(snapshot.changed_path(), Some(shared.clone()));
+        assert_eq!(
+            TreeSnapshot::take_alone([shared.clone()]).err(),
+            Some(shared)
+        );
     }
 
     /// Same length and a restored modification time still count as a change.

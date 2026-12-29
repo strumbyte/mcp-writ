@@ -3,7 +3,7 @@
 //! raw UDP/TCP client helpers used by every submodule.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -243,31 +243,12 @@ pub struct MockUpstream {
 
 pub async fn spawn_mock_upstream(table: HashMap<String, MockAnswer>) -> MockUpstream {
     let table = Arc::new(table);
-    // Both sockets share one port, so a candidate is good only when it
-    // is free in the TCP and UDP namespaces at once. Probing with `:0`
-    // loses badly under parallel tests: the OS hands out ephemeral ports
-    // sequentially, the gate listeners a sibling test just claimed sit
-    // exactly in that sequence, and a freed probe port is dealt back to
-    // the next attempt — every retry collides with the same long-lived
-    // holder. Sweep a sparsely used range below the ephemeral band from
-    // a per-process offset instead: attempts are independent of the
-    // sequential allocator and of each other.
-    let seed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos() as usize ^ ((std::process::id() as usize) << 12))
-        .unwrap_or(0);
-    let (udp, tcp, port) = 'bind: {
-        for attempt in 0..64usize {
-            let port = (20000 + (seed + attempt) % 25000) as u16;
-            if let Ok(tcp) = TcpListener::bind(("127.0.0.1", port)).await
-                && let Ok(udp) = UdpSocket::bind(("127.0.0.1", port)).await
-            {
-                break 'bind (udp, tcp, port);
-            }
-        }
-        panic!("mock upstream could not claim a shared udp+tcp port");
-    };
-    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let (udp, tcp) = common::bind_udp_tcp().expect("a port free on UDP and TCP");
+    let addr = udp.local_addr().unwrap();
+    udp.set_nonblocking(true).unwrap();
+    tcp.set_nonblocking(true).unwrap();
+    let udp = UdpSocket::from_std(udp).unwrap();
+    let tcp = TcpListener::from_std(tcp).unwrap();
 
     let udp_task = {
         let table = table.clone();
@@ -353,14 +334,6 @@ pub fn policy_with(outbound: OutboundPolicy) -> Policy {
     p
 }
 
-/// Bind an ephemeral loopback port for the gate's listeners (the port
-/// is released before the gate binds — the standard ephemeral-probe
-/// trick; on loopback the race window is harmless for a test).
-pub async fn free_port() -> u16 {
-    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    probe.local_addr().unwrap().port()
-}
-
 pub async fn start_gate(
     policy: Policy,
     upstream_table: HashMap<String, MockAnswer>,
@@ -388,8 +361,9 @@ pub async fn start_gate(
     // alive AND answers the probe (a probe answered by a stranger's
     // gate while ours died is caught by the final is_finished check).
     let (listen, tx, task) = 'outer: {
+        let mut last = None;
         for _ in 0..32 {
-            let listen = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), free_port().await);
+            let listen = common::free_udp_tcp_addr().expect("a port free on UDP and TCP");
             let config = GateConfig {
                 listen,
                 upstream: upstream.addr,
@@ -423,6 +397,7 @@ pub async fn start_gate(
             let probe_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
             loop {
                 if task.is_finished() {
+                    last = Some(task.await);
                     break; // bind lost the race — retry on a new port
                 }
                 if udp_probe(listen).await {
@@ -438,7 +413,7 @@ pub async fn start_gate(
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }
-        panic!("dns gate could not claim a port after 32 tries");
+        panic!("dns gate could not claim a port after 32 tries: {last:?}");
     };
 
     Some(GateHandle {

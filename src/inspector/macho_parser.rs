@@ -15,9 +15,13 @@
 //! - indirect calls, dynamic loading and code inside shared libraries are
 //!   not tracked — the slice's own bytes are all we decode.
 
+use std::collections::HashSet;
+
 use goblin::mach::MachO;
+use goblin::mach::bind_opcodes as op;
 use goblin::mach::constants::{self, cputype};
 use goblin::mach::load_command::{self as lc, CommandVariant};
+use goblin::mach::symbols::{N_EXT, N_TYPE, N_UNDF};
 
 use crate::error::InspectorError;
 use crate::inspector::elf_parser::{
@@ -49,27 +53,13 @@ const STRING_SECTIONS: &[&str] = &[
     "__info_plist",
 ];
 
-/// Parse one Mach-O slice (thin file bytes or an extracted fat slice).
-///
-/// A fat slice is a self-contained Mach-O: its load-command file offsets
-/// are relative to the slice start, which is why callers pass the slice
-/// bytes with offset 0 — never conflated with container offsets.
-pub(crate) fn parse_slice(slice_bytes: &[u8]) -> Result<MachO<'_>, InspectorError> {
-    MachO::parse(slice_bytes, 0).map_err(|e| InspectorError::ParseError(format!("{e}")))
-}
-
 /// Derived-state bounds for executable-region enumeration, mirroring
 /// the ELF path's `MAX_CODE_REGIONS`. The input cap covers file bytes,
 /// not the decode work a hostile section table multiplies: every
 /// declared executable region is independently disassembled downstream,
-/// so the retained set is capped in count and in aggregate bytes.
+/// so the retained set is capped in count. Retained ranges are disjoint,
+/// so their bytes never exceed the slice.
 pub(crate) const MAX_CODE_REGIONS: usize = 4096;
-/// Aggregate decode budget for one slice — the same bound the top-level
-/// read applies to the input. Coalescing below already keeps retained
-/// ranges disjoint, so their sum can never exceed the slice; the
-/// constant makes that invariant an explicit budget rather than an
-/// emergent property.
-pub(crate) const MAX_CODE_REGION_BYTES: u64 = crate::inspector::MAX_ANALYZED_FILE_BYTES;
 /// Executable-section *declarations* retained for coalescing — larger
 /// than `MAX_CODE_REGIONS` so overlapping declarations cannot crowd
 /// later disjoint sections out of the kept set, but still bounded:
@@ -98,13 +88,13 @@ const MAX_STRING_SCAN_BYTES: u64 = crate::inspector::MAX_ANALYZED_FILE_BYTES;
 /// the input bound. A section whose range starts inside an
 /// earlier-kept one is dropped whole rather than clipped — clipping
 /// could start the decode mid-instruction and fabricate sites. Dropped
-/// or budget-cut sections return as a `Some` detail note so the caller
+/// or budget-cut sections are named in the second value so the caller
 /// can mark the analysis `Partial`; the region list never silently
 /// narrows.
 pub(crate) fn executable_sections<'a>(
     macho: &'a MachO<'a>,
     slice_len: u64,
-) -> Result<(Vec<MachOCodeRegion<'a>>, Option<String>), InspectorError> {
+) -> Result<(Vec<MachOCodeRegion<'a>>, Vec<String>), InspectorError> {
     let mut regions = Vec::new();
     let mut candidates_truncated = false;
     'outer: for segment in &macho.segments {
@@ -158,7 +148,6 @@ pub(crate) fn executable_sections<'a>(
     regions.sort_by_key(|r| r.slice_offset);
     let mut kept: Vec<MachOCodeRegion> = Vec::new();
     let mut covered_end = 0u64;
-    let mut kept_bytes = 0u64;
     let mut coalesced = 0usize;
     let mut truncated = false;
     for r in regions {
@@ -166,50 +155,33 @@ pub(crate) fn executable_sections<'a>(
             coalesced += 1;
             continue;
         }
-        if kept.len() >= MAX_CODE_REGIONS
-            || kept_bytes + r.bytes.len() as u64 > MAX_CODE_REGION_BYTES
-        {
+        if kept.len() >= MAX_CODE_REGIONS {
             truncated = true;
             break;
         }
         covered_end = r.slice_offset + r.bytes.len() as u64;
-        kept_bytes += r.bytes.len() as u64;
         kept.push(r);
     }
-    let partial = if coalesced == 0 && !truncated && !candidates_truncated {
-        None
-    } else {
-        let mut note = String::new();
-        if coalesced > 0 {
-            note.push_str(&format!(
-                "{coalesced} executable section(s) overlapping an earlier range \
-                 were coalesced out"
-            ));
-        }
-        if truncated {
-            if !note.is_empty() {
-                note.push_str("; ");
-            }
-            note.push_str("executable region bound reached");
-        }
-        if candidates_truncated {
-            if !note.is_empty() {
-                note.push_str("; ");
-            }
-            note.push_str("executable section declarations truncated");
-        }
-        note.push_str("; syscall findings are a lower bound");
-        Some(note)
-    };
-    Ok((kept, partial))
+    let mut gaps = Vec::new();
+    if coalesced > 0 {
+        gaps.push(format!(
+            "{coalesced} executable section(s) overlapping an earlier range were coalesced out"
+        ));
+    }
+    if truncated {
+        gaps.push("executable region bound reached".to_string());
+    }
+    if candidates_truncated {
+        gaps.push("executable section declarations truncated".to_string());
+    }
+    Ok((kept, gaps))
 }
 
 /// Mach-O symbols/imports for the capability profile.
 ///
-/// `imports()` resolves the bind opcodes (`LC_DYLD_INFO*` / chained
-/// fixups); when bind info is absent or fails to decode, undefined
-/// external symbols in `LC_SYMTAB` are listed as imports instead so the
-/// findings stay non-empty rather than silently empty. The returned detail
+/// Imports come from the bind opcodes (`LC_DYLD_INFO*`) and from undefined
+/// external symbols in `LC_SYMTAB`, which are the only source when bind info
+/// is absent (chained fixups, object files). The returned detail
 /// string flags a partial import view (`Partial` state upstream).
 ///
 /// Derived-metadata budgets: the input cap bounds file bytes, not the
@@ -229,10 +201,230 @@ fn merge_partial(partial: &mut Option<String>, msg: &str) {
     });
 }
 
+/// How a walk over the bind opcodes ended.
+enum BindWalk {
+    Complete,
+    /// `import` returned false.
+    Stopped,
+    Malformed,
+}
+
+/// Call `import(name, library)` for each bind instruction in the eager and
+/// lazy streams of `LC_DYLD_INFO*`.
+///
+/// Goblin's interpreter is not used: it collects one entry per bound address,
+/// so a repeat count taken from the file can ask for 2^64 of them, and it
+/// panics on a library ordinal that names no library. An instruction that
+/// binds a run of addresses is one import here.
+fn bind_imports<'a>(
+    bytes: &'a [u8],
+    macho: &MachO<'a>,
+    mut import: impl FnMut(&'a str, Option<&'a str>) -> bool,
+) -> BindWalk {
+    let info = macho
+        .load_commands
+        .iter()
+        .rev()
+        .find_map(|c| match c.command {
+            CommandVariant::DyldInfo(i) | CommandVariant::DyldInfoOnly(i) => Some(i),
+            _ => None,
+        });
+    let Some(info) = info else {
+        return BindWalk::Complete;
+    };
+    let mut malformed = false;
+    for (offset, size) in [
+        (info.bind_off, info.bind_size),
+        (info.lazy_bind_off, info.lazy_bind_size),
+    ] {
+        if size == 0 {
+            continue;
+        }
+        let start = offset as usize;
+        let Some(stream) = bytes.get(start..start.saturating_add(size as usize)) else {
+            malformed = true;
+            continue;
+        };
+        match walk_bind_stream(stream, &macho.libs, &mut import) {
+            Some(true) => {}
+            Some(false) => return BindWalk::Stopped,
+            None => malformed = true,
+        }
+    }
+    if malformed {
+        BindWalk::Malformed
+    } else {
+        BindWalk::Complete
+    }
+}
+
+/// `None` for a stream that ends inside an instruction or carries a name
+/// that is not UTF-8; `Some(false)` when `import` asked to stop.
+fn walk_bind_stream<'a>(
+    stream: &'a [u8],
+    libs: &[&'a str],
+    import: &mut impl FnMut(&'a str, Option<&'a str>) -> bool,
+) -> Option<bool> {
+    /// ULEB128; bits past 64 are dropped. Also skips a SLEB128 operand.
+    fn uleb(stream: &[u8], at: &mut usize) -> Option<u64> {
+        let mut value = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let byte = *stream.get(*at)?;
+            *at += 1;
+            value |= u64::from(byte & 0x7f).checked_shl(shift).unwrap_or(0);
+            if byte & 0x80 == 0 {
+                return Some(value);
+            }
+            shift = shift.saturating_add(7);
+        }
+    }
+
+    let mut name = "";
+    let mut ordinal = 0u64;
+    let mut at = 0usize;
+    while let Some(&byte) = stream.get(at) {
+        at += 1;
+        let immediate = byte & op::BIND_IMMEDIATE_MASK;
+        let bound = match byte & op::BIND_OPCODE_MASK {
+            op::BIND_OPCODE_DONE => {
+                name = "";
+                ordinal = 0;
+                false
+            }
+            op::BIND_OPCODE_SET_DYLIB_ORDINAL_IMM => {
+                ordinal = u64::from(immediate);
+                false
+            }
+            op::BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB => {
+                ordinal = uleb(stream, &mut at)?;
+                false
+            }
+            // Negative ordinals (main executable, flat lookup): no library.
+            op::BIND_OPCODE_SET_DYLIB_SPECIAL_IMM => {
+                ordinal = 0;
+                false
+            }
+            op::BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM => {
+                let rest = &stream[at..];
+                let len = rest.iter().position(|b| *b == 0)?;
+                name = std::str::from_utf8(&rest[..len]).ok()?;
+                at += len + 1;
+                false
+            }
+            op::BIND_OPCODE_SET_ADDEND_SLEB
+            | op::BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB
+            | op::BIND_OPCODE_ADD_ADDR_ULEB => {
+                uleb(stream, &mut at)?;
+                false
+            }
+            op::BIND_OPCODE_DO_BIND | op::BIND_OPCODE_DO_BIND_ADD_ADDR_IMM_SCALED => true,
+            op::BIND_OPCODE_DO_BIND_ADD_ADDR_ULEB => {
+                uleb(stream, &mut at)?;
+                true
+            }
+            op::BIND_OPCODE_DO_BIND_ULEB_TIMES_SKIPPING_ULEB => {
+                let count = uleb(stream, &mut at)?;
+                uleb(stream, &mut at)?;
+                count > 0
+            }
+            _ => false,
+        };
+        if bound && !name.is_empty() {
+            // Index 0 is the image itself.
+            let library = usize::try_from(ordinal)
+                .ok()
+                .filter(|o| *o > 0)
+                .and_then(|o| libs.get(o).copied());
+            if !import(name, library) {
+                return Some(false);
+            }
+        }
+    }
+    Some(true)
+}
+
+/// `LC_SYMTAB`, read entry by entry. Goblin's iterator reads the name of
+/// every entry, however long, and keeps going past the end of the file.
+struct SymbolTable<'a> {
+    bytes: &'a [u8],
+    entries_at: usize,
+    names_at: usize,
+    count: usize,
+    is_64: bool,
+    little_endian: bool,
+}
+
+enum NameError {
+    Unreadable,
+    BudgetSpent,
+}
+
+impl<'a> SymbolTable<'a> {
+    fn of(bytes: &'a [u8], macho: &MachO) -> Option<Self> {
+        macho
+            .load_commands
+            .iter()
+            .rev()
+            .find_map(|c| match c.command {
+                CommandVariant::Symtab(s) => Some(Self {
+                    bytes,
+                    entries_at: s.symoff as usize,
+                    names_at: s.stroff as usize,
+                    count: s.nsyms as usize,
+                    is_64: macho.is_64,
+                    little_endian: macho.little_endian,
+                }),
+                _ => None,
+            })
+    }
+
+    /// The offset of the entry's name, and whether it is an undefined external
+    /// symbol: an import.
+    fn entry(&self, index: usize) -> Option<(usize, bool)> {
+        let size = if self.is_64 { 16 } else { 12 };
+        let start = self.entries_at.checked_add(index.checked_mul(size)?)?;
+        let raw = self.bytes.get(start..start.checked_add(size)?)?;
+        let u32_at = |at: usize| {
+            let raw = [raw[at], raw[at + 1], raw[at + 2], raw[at + 3]];
+            if self.little_endian {
+                u32::from_le_bytes(raw)
+            } else {
+                u32::from_be_bytes(raw)
+            }
+        };
+        let (n_type, n_sect) = (raw[4], raw[5]);
+        let import = n_type & N_TYPE == N_UNDF && n_type & N_EXT != 0 && n_sect == 0;
+        Some((u32_at(0) as usize, import))
+    }
+
+    /// The name at `offset`. The bytes walked come out of `budget`, because many
+    /// entries can name the same long string.
+    fn name(&self, offset: usize, budget: &mut usize) -> Result<&'a str, NameError> {
+        let rest = self
+            .names_at
+            .checked_add(offset)
+            .and_then(|start| self.bytes.get(start..))
+            .ok_or(NameError::Unreadable)?;
+        let window = &rest[..rest.len().min(*budget)];
+        let Some(len) = window.iter().position(|b| *b == 0) else {
+            let cut = window.len() < rest.len();
+            *budget -= window.len();
+            return Err(if cut {
+                NameError::BudgetSpent
+            } else {
+                NameError::Unreadable
+            });
+        };
+        *budget -= len;
+        std::str::from_utf8(&window[..len]).map_err(|_| NameError::Unreadable)
+    }
+}
+
 /// Import `name`s keep their raw Mach-O form (leading `_` and all) for
 /// display and evidence; classification strips the `_` prefix so risk
 /// categories match the ELF path.
-pub(crate) fn symbol_profile(macho: &MachO) -> (SymbolProfile, Option<String>) {
+pub(crate) fn symbol_profile(slice_bytes: &[u8], macho: &MachO) -> (SymbolProfile, Option<String>) {
     let mut partial: Option<String> = None;
     let mut name_bytes = 0usize;
 
@@ -247,30 +439,31 @@ pub(crate) fn symbol_profile(macho: &MachO) -> (SymbolProfile, Option<String>) {
     }
 
     let mut imports: Vec<ImportSymbol> = Vec::new();
+    let mut push = |name: &str, library: Option<&str>| -> bool {
+        let bytes = name.len() + library.map_or(0, str::len);
+        if imports.len() >= MAX_IMPORTS || name_bytes + bytes > MAX_IMPORT_NAME_BYTES {
+            return false;
+        }
+        name_bytes += bytes;
+        imports.push(ImportSymbol {
+            name: name.to_string(),
+            library: library.map(str::to_string),
+            category: classify_symbol(name.strip_prefix('_').unwrap_or(name)),
+        });
+        true
+    };
     // O(1) membership for the undefined-symbol dedup — a linear scan
     // per symbol is quadratic work on a hostile LC_SYMTAB.
-    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    match macho.imports() {
-        Ok(list) => {
-            for imp in list {
-                if imports.len() >= MAX_IMPORTS
-                    || name_bytes + imp.name.len() + imp.dylib.len() > MAX_IMPORT_NAME_BYTES
-                {
-                    merge_partial(&mut partial, "import list truncated");
-                    break;
-                }
-                name_bytes += imp.name.len() + imp.dylib.len();
-                seen.insert(imp.name);
-                let normalized = imp.name.strip_prefix('_').unwrap_or(imp.name);
-                imports.push(ImportSymbol {
-                    name: imp.name.to_string(),
-                    library: (imp.dylib != "self").then(|| imp.dylib.to_string()),
-                    category: classify_symbol(normalized),
-                });
-            }
-        }
-        Err(e) => {
-            merge_partial(&mut partial, &format!("bind/dyld info unavailable: {e}"));
+    let mut seen: HashSet<&str> = HashSet::new();
+    let binds = bind_imports(slice_bytes, macho, |name, library| {
+        seen.insert(name);
+        push(name, library)
+    });
+    match binds {
+        BindWalk::Complete => {}
+        BindWalk::Stopped => merge_partial(&mut partial, "import list truncated"),
+        BindWalk::Malformed => {
+            merge_partial(&mut partial, "bind/dyld info partially unreadable");
         }
     }
 
@@ -278,34 +471,41 @@ pub(crate) fn symbol_profile(macho: &MachO) -> (SymbolProfile, Option<String>) {
     // the only source for object files, which have no bind opcodes).
     let mut sym_count = 0usize;
     let mut sym_err = false;
-    for sym in macho.symbols() {
-        match sym {
-            Ok((name, nlist)) => {
-                sym_count += 1;
-                if sym_count > MAX_SYMTAB_SCAN {
+    let mut names_left = MAX_STRING_SCAN_BYTES as usize;
+    if let Some(table) = SymbolTable::of(slice_bytes, macho) {
+        for index in 0..table.count {
+            // Entries are contiguous, so the first one past the end of the
+            // file is the last one worth asking for: `count` is untrusted.
+            let Some((name_at, import)) = table.entry(index) else {
+                sym_err = true;
+                break;
+            };
+            sym_count += 1;
+            if sym_count > MAX_SYMTAB_SCAN {
+                merge_partial(&mut partial, "symbol table truncated");
+                break;
+            }
+            if !import {
+                continue;
+            }
+            let name = match table.name(name_at, &mut names_left) {
+                Ok(name) => name,
+                Err(NameError::Unreadable) => {
+                    sym_err = true;
+                    continue;
+                }
+                Err(NameError::BudgetSpent) => {
                     merge_partial(&mut partial, "symbol table truncated");
                     break;
                 }
-                if nlist.is_undefined() && nlist.is_global() && !name.is_empty() {
-                    if seen.contains(name) {
-                        continue;
-                    }
-                    if imports.len() >= MAX_IMPORTS
-                        || name_bytes + name.len() > MAX_IMPORT_NAME_BYTES
-                    {
-                        merge_partial(&mut partial, "import list truncated");
-                        break;
-                    }
-                    name_bytes += name.len();
-                    seen.insert(name);
-                    imports.push(ImportSymbol {
-                        name: name.to_string(),
-                        library: None,
-                        category: classify_symbol(name.strip_prefix('_').unwrap_or(name)),
-                    });
-                }
+            };
+            if name.is_empty() || !seen.insert(name) {
+                continue;
             }
-            Err(_) => sym_err = true,
+            if !push(name, None) {
+                merge_partial(&mut partial, "import list truncated");
+                break;
+            }
         }
     }
     if sym_err {
@@ -341,7 +541,7 @@ pub(crate) fn string_findings(macho: &MachO) -> Result<StringFindings, Inspector
     // findings, so dedup is not itself a truncation. The distinct-range
     // count and cumulative scanned bytes are both capped; either bound
     // marks the findings truncated rather than silently narrowing.
-    let mut seen_ranges = std::collections::HashSet::new();
+    let mut seen_ranges = HashSet::new();
     let mut scanned_bytes = 0u64;
     'outer: for segment in &macho.segments {
         // Lazy section iteration — see `executable_sections` above; a

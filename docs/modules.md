@@ -24,8 +24,10 @@ See the [user guide](guide.md) for configuration and behavior.
 | `schema_spec` | Shared declaration of the `args_schema` JSON Schema subset | Supported-keyword list, local `$ref` resolution, the runtime keyword guard and the static `unsupported_schema_findings` scan — single source consumed by the Auditor evaluator, the policy loader's version check, and `generate-policy`'s draft drop, so the three cannot drift |
 | `secret_paths` | Secret-overlay path classification | Deny decisions shared by the Auditor and the Verifier |
 | `workload` | Executable/path resolution and interpreter classification | `argv[0]` resolution, PATH search, file identity, payload-argument scanning, interpreter families and image-repository reference matching shared by Warden, Legislator, runtime, container inspect and Verifier |
+| `linux_syscalls` | Linux syscall table | Names and numbers for x86-64 and AArch64, and the process, network, file and dangerous classes — single source for `inspector`, `legislator` and the `warden` seccomp filter |
 | `pe_magic` / `elf_magic` | Native executable-format probes | Leaf parsers: PE machine architecture, MSVC-redistributable import detection, static import-table and forwarded-export scanning, and the ELF magic-byte test — shared by container image wrapping and the Warden's PSEC launch-spec builder |
 | `guest_report` | Guest launch-report channel and runner capability contract | Leaf transport, signing, validation, and audit-snapshot helpers shared by container launchers and the in-guest runtime; backend orchestration and mount construction stay in `container` |
+| `stop_signal` | Signals that end a host-side session | Registration, exit codes and names shared by `runtime` and `container`; each of them owns its own teardown. Also what cleans up after a guard that got SIGKILL: the Linux parent-death signal, and on macOS the cleanup owner, which reads its guard's records until the guard's end closes the pipe; `warden` and `container` define what a record names and how it is cleaned up, and `commands` dispatches them |
 
 `main.rs`, `bin/mcp-secure-runner.rs` and `bin/mcp-writ-wsb-relay.rs` are executable entry points.
 `container::sandbox` stages command payloads and assembles Windows Sandbox
@@ -58,7 +60,7 @@ may reference another.
 | 3 | `auditor`, `warden` |
 | 2 | `dnsgate`, `verifier`, `inspector` |
 | 1 | `policy` |
-| 0 | `error`, `termutil`, `pathutil`, `fspriv`, `tool_def`, `framing`, `protocol`, `audit_log`, `secret_paths`, `workload`, `execution`, `enforcement`, `fsoverlap`, `schema_spec`, `elf_magic`, `pe_magic`, `guest_report`, `measure` (internal-counter façade — `#[cfg(feature = "measure")]`, compiled only for the sibling `bench/` package; every instrumented site is feature-gated so the default build is unaffected) |
+| 0 | `error`, `termutil`, `pathutil`, `fspriv`, `tool_def`, `framing`, `protocol`, `audit_log`, `secret_paths`, `workload`, `execution`, `enforcement`, `fsoverlap`, `schema_spec`, `linux_syscalls`, `elf_magic`, `pe_magic`, `guest_report`, `stop_signal`, `measure` (internal-counter façade — `#[cfg(feature = "measure")]`, compiled only for the sibling `bench/` package; every instrumented site is feature-gated so the default build is unaffected) |
 
 `tests/module_layering.rs` enforces the rule: it scans `src/` for
 `crate::<module>` and `mcp_writ::<module>` references (including grouped and

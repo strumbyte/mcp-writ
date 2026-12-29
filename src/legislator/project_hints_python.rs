@@ -75,8 +75,10 @@ pub(crate) fn analyze_python_project(
 ) {
     // Parse pyproject.toml
     let pyproject_path = dir.join("pyproject.toml");
-    if let Some(content) = super::project_hints::read_hint_file(&pyproject_path) {
-        let deps = parse_pyproject_dependencies(&content);
+    if let Some(table) =
+        super::project_hints::read_hint_file(&pyproject_path).and_then(|c| parse_toml(&c))
+    {
+        let deps = pyproject_dependencies(&table);
         for dep in &deps {
             lookup_python_knowledge_base(dep, hints);
         }
@@ -84,7 +86,7 @@ pub(crate) fn analyze_python_project(
         // Extract entry point from pyproject.toml [project.scripts].
         // Same safety rule as package.json `main`: the generated path must
         // resolve inside the project directory.
-        if let Some(ep) = extract_pyproject_entry_point(&content) {
+        if let Some(ep) = pyproject_entry_point(&table) {
             push_safe_entry_point(dir, &ep, entry_points);
         }
     }
@@ -124,12 +126,93 @@ pub(crate) fn analyze_python_project(
     }
 }
 
-/// Parse dependencies from pyproject.toml using shiguredo_toml.
-fn parse_pyproject_dependencies(content: &str) -> Vec<String> {
+/// Dots in one dotted key or table header. `tool.poetry.group.dev` has three.
+const MAX_TOML_KEY_DOTS: usize = 16;
+
+/// Bytes of one key or table header, all segments together.
+const MAX_TOML_KEY_BYTES: usize = 1024;
+
+/// `shiguredo_toml::from_str` for an untrusted file. The parser copies the
+/// whole key path at every segment and for every value under it, so a 16 KiB
+/// key takes it 20 seconds. A file with such a key yields no hints.
+fn parse_toml(content: &str) -> Option<shiguredo_toml::Table> {
+    if !toml_keys_are_short(content.as_bytes()) {
+        return None;
+    }
+    shiguredo_toml::from_str(content).ok()
+}
+
+/// Whether every key and table header stays within the two limits.
+fn toml_keys_are_short(bytes: &[u8]) -> bool {
+    let mut dots = 0;
+    // Where the text since the last separator starts, and whether that
+    // separator opened a table header.
+    let mut start = 0;
+    let mut header = false;
+    let mut line_start = true;
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        match b {
+            b'"' | b'\'' => {
+                i = toml_string_end(bytes, i);
+                line_start = false;
+                continue;
+            }
+            b'#' => {
+                while bytes.get(i).is_some_and(|b| *b != b'\n') {
+                    i += 1;
+                }
+                continue;
+            }
+            b'.' => dots += 1,
+            b'\n' | b',' | b'=' | b'[' | b']' | b'{' | b'}' => {
+                // `=` ends a key. What ends otherwise is a value, which may
+                // be long, unless it is a header.
+                let key = b == b'=' || (b == b']' && header);
+                if dots > MAX_TOML_KEY_DOTS || (key && i - start > MAX_TOML_KEY_BYTES) {
+                    return false;
+                }
+                header = b == b'[' && (line_start || (header && start == i));
+                dots = 0;
+                start = i + 1;
+            }
+            _ => {}
+        }
+        line_start = b == b'\n' || (line_start && b.is_ascii_whitespace());
+        i += 1;
+    }
+    dots <= MAX_TOML_KEY_DOTS
+}
+
+/// End of the string whose quote is at `start`. An unclosed one-line string
+/// ends at its newline; the parser rejects the file there.
+fn toml_string_end(bytes: &[u8], start: usize) -> usize {
+    let quote = bytes[start];
+    let triple = bytes.get(start..start + 3) == Some(&[quote; 3][..]);
+    let mut i = start + if triple { 3 } else { 1 };
+    while let Some(&b) = bytes.get(i) {
+        match b {
+            b'\\' if quote == b'"' => i += 1,
+            b'\n' if !triple => return i,
+            _ if b == quote && !triple => return i + 1,
+            _ if b == quote && bytes.get(i..i + 3) == Some(&[quote; 3][..]) => {
+                // Up to two quotes may precede the closing three.
+                i += 3;
+                while bytes.get(i) == Some(&quote) {
+                    i += 1;
+                }
+                return i;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+/// Parse dependencies from pyproject.toml.
+fn pyproject_dependencies(table: &shiguredo_toml::Table) -> Vec<String> {
     let mut deps = Vec::new();
-    let Ok(table) = shiguredo_toml::from_str(content) else {
-        return deps;
-    };
 
     // [project.dependencies] - PEP 631 format
     if let Some(project) = table.get("project").and_then(|v| v.as_table()) {
@@ -178,7 +261,7 @@ fn parse_pyproject_dependencies(content: &str) -> Vec<String> {
 }
 
 /// Parse a requirements.txt file into package names.
-pub fn parse_requirements_txt(content: &str) -> Vec<String> {
+fn parse_requirements_txt(content: &str) -> Vec<String> {
     let mut deps = Vec::new();
     for line in content.lines() {
         let trimmed = line.trim();
@@ -214,8 +297,7 @@ fn extract_python_package_name(spec: &str) -> Option<String> {
 }
 
 /// Extract entry point module path from pyproject.toml scripts section.
-fn extract_pyproject_entry_point(content: &str) -> Option<String> {
-    let table = shiguredo_toml::from_str(content).ok()?;
+fn pyproject_entry_point(table: &shiguredo_toml::Table) -> Option<String> {
     let scripts = table.get("project")?.get("scripts")?.as_table()?;
 
     // Take the first script entry: "name = module:func"
@@ -347,6 +429,10 @@ fn lookup_python_source_import(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn dependencies_of(content: &str) -> Vec<String> {
+        parse_toml(content).map_or_else(Vec::new, |t| pyproject_dependencies(&t))
+    }
     use crate::legislator::project_hints::{ProjectType, analyze_project};
     use std::fs;
 
@@ -381,7 +467,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest"]
 "#;
-        let deps = parse_pyproject_dependencies(content);
+        let deps = dependencies_of(content);
         assert!(deps.contains(&"requests".to_string()));
         assert!(deps.contains(&"psycopg2_binary".to_string()));
         assert!(deps.contains(&"pytest".to_string()));
@@ -397,7 +483,7 @@ name = "my-server"
 my-server = "mypackage.cli:main"
 "#;
         assert_eq!(
-            extract_pyproject_entry_point(content),
+            parse_toml(content).and_then(|t| pyproject_entry_point(&t)),
             Some("mypackage/cli.py".to_string())
         );
     }
@@ -484,7 +570,7 @@ python = "^3.10"
 httpx = "^0.24"
 sqlalchemy = "^2.0"
 "#;
-        let deps = parse_pyproject_dependencies(content);
+        let deps = dependencies_of(content);
         assert!(deps.contains(&"httpx".to_string()));
         assert!(deps.contains(&"sqlalchemy".to_string()));
         assert!(!deps.contains(&"python".to_string()));
@@ -545,5 +631,34 @@ sqlalchemy = "^2.0"
             extract_python_package_name("Flask==2.0.0"),
             Some("flask".to_string())
         );
+    }
+
+    #[test]
+    fn overlong_dotted_key_yields_no_hints() {
+        let project = "[project]\ndependencies = [\"requests==2.0\"]\n";
+        let with = |extra: &str| dependencies_of(&format!("{project}{extra}\n"));
+        let long = format!("a{}", ".a".repeat(20_000));
+        assert_eq!(with("[tool.a.b.c]"), ["requests"]);
+        assert!(with(&format!("[{long}]")).is_empty());
+        assert!(with(&format!("{long} = 1")).is_empty());
+        assert!(with(&format!("\"x=\"{} = 1", " . \"y,\"".repeat(20_000))).is_empty());
+        // One long name costs as much, copied for every value under it.
+        let name = "a".repeat(2_000);
+        assert!(with(&format!("[{name}]")).is_empty());
+        assert!(with(&format!("[[\"{name}\"]]")).is_empty());
+        assert!(with(&format!("{name} = 1")).is_empty());
+        assert!(with(&format!("x = {{ {name} = 1 }}")).is_empty());
+        assert_eq!(with(&format!("x = \"{name}\"")), ["requests"]);
+        assert_eq!(with(&format!("x = [\"{name}\"]\ny = 1")), ["requests"]);
+        assert_eq!(with(&format!("x = [\n  \"{name}\",\n]")), ["requests"]);
+        // Dots in values and comments are not key separators.
+        assert_eq!(with(&format!("x = \"{long}\"")), ["requests"]);
+        assert_eq!(
+            with(&format!("x = \"\"\"\n\\\"{long}\"\"\"\"")),
+            ["requests"]
+        );
+        assert_eq!(with(&format!("x = '\\' # {long}")), ["requests"]);
+        let versions = "\"a==1.2.3\", ".repeat(200);
+        assert_eq!(with(&format!("x = [{versions}]")), ["requests"]);
     }
 }

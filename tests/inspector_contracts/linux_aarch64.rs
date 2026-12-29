@@ -21,7 +21,7 @@ use mcp_writ::inspector::target::{
     AnalysisStatus, BinaryFormat, ElfClass, Endianness, Isa, ReasonCode, SyscallAbi,
 };
 use mcp_writ::legislator::cross_validator::CrossValidationResult;
-use mcp_writ::legislator::policy_generator::generate_policy;
+use mcp_writ::legislator::policy_generator::generate_policy_with_version;
 
 const EM_AARCH64: u16 = 183;
 
@@ -730,12 +730,13 @@ fn aarch64_outputs_and_policy_propagate() {
         Some("analyzed")
     );
 
-    let policy = generate_policy(
+    let policy = generate_policy_with_version(
         &empty_validation(),
         &profile,
         None,
         &[],
         &mcp_writ::legislator::source_bind::WorkloadHashes::default(),
+        2,
     );
     assert!(!policy.contains("status=unsupported"), "{policy}");
     let loaded = crate::analysis_state::load_generated_policy(&policy);
