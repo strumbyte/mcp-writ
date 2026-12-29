@@ -2196,7 +2196,8 @@ pub fn spawn_sandboxed(
         super::attach_fd_hygiene(&mut cmd, &[])
             .map_err(|e| WardenError::sandbox_setup(SandboxStage::Prepare, e.to_string()))?;
     }
-    let mut child = cmd.spawn().map_err(WardenError::ProcessSpawn)?;
+    let mut child = super::child::spawn_and_register(|| cmd.spawn(), |c| c.id(), 0)
+        .map_err(WardenError::ProcessSpawn)?;
     if let Some(err) = child.stderr.take()
         && let Err(error) = crate::termutil::relay_child_stderr_blocking(err)
     {

@@ -1037,7 +1037,7 @@ impl UnitRemovalWorker {
 
 /// Remove a container no handle owns any more. `true` once it is proven
 /// absent.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub(crate) fn remove_unit(engine: &dyn ContainerEngine, unit: &str) -> bool {
     EngineRunHandle::remove_unit_blocking(engine, unit)
 }

@@ -27,7 +27,7 @@ See the [user guide](guide.md) for configuration and behavior.
 | `linux_syscalls` | Linux syscall table | Names and numbers for x86-64 and AArch64, and the process, network, file and dangerous classes — single source for `inspector`, `legislator` and the `warden` seccomp filter |
 | `pe_magic` / `elf_magic` | Native executable-format probes | Leaf parsers: PE machine architecture, MSVC-redistributable import detection, static import-table and forwarded-export scanning, and the ELF magic-byte test — shared by container image wrapping and the Warden's PSEC launch-spec builder |
 | `guest_report` | Guest launch-report channel and runner capability contract | Leaf transport, signing, validation, and audit-snapshot helpers shared by container launchers and the in-guest runtime; backend orchestration and mount construction stay in `container` |
-| `stop_signal` | Signals that end a host-side session | Registration, exit codes and names shared by `runtime` and `container`; each of them owns its own teardown. Also the parent-death signal that ends a child after the guard got SIGKILL |
+| `stop_signal` | Signals that end a host-side session | Registration, exit codes and names shared by `runtime` and `container`; each of them owns its own teardown. Also what cleans up after a guard that got SIGKILL: the Linux parent-death signal, and on macOS the cleanup owner, which reads its guard's records until the guard's end closes the pipe; `warden` and `container` define what a record names and how it is cleaned up, and `commands` dispatches them |
 
 `main.rs`, `bin/mcp-secure-runner.rs` and `bin/mcp-writ-wsb-relay.rs` are executable entry points.
 `container::sandbox` stages command payloads and assembles Windows Sandbox

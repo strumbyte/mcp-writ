@@ -15,6 +15,11 @@ use crate::execution::{ExecutionTarget, IsolationKind, TargetOs};
 use crate::guest_report::{self, GuestReportRead};
 use crate::stop_signal::{StopSignal, StopSignals};
 
+#[cfg(unix)]
+mod abandoned;
+#[cfg(target_os = "macos")]
+pub(crate) use abandoned::{LEFT_LAUNCH, remove_left_launch};
+
 /// True when the image reference is pinned to an immutable digest.
 pub fn image_ref_is_digest_pinned(image: &str) -> bool {
     image.contains("@sha256:")
@@ -26,8 +31,8 @@ pub fn image_ref_is_digest_pinned(image: &str) -> bool {
 struct TempLaunchDir {
     dir: PathBuf,
     retain: bool,
-    /// Its lock tells [`remove_abandoned_launches`] that the launch lives.
-    #[cfg(target_os = "linux")]
+    /// Its lock tells [`abandoned`] that the launch lives.
+    #[cfg(unix)]
     _held: std::fs::File,
 }
 
@@ -36,41 +41,10 @@ fn unit_name(launch_id: uuid::Uuid) -> String {
     format!("mcp-writ-{}", launch_id.simple())
 }
 
-/// Remove the containers and the staged files of `run-image` launches that
-/// were killed, or that could not confirm their own cleanup. Files whose
-/// container is not proven gone stay for the next launch.
-#[cfg(target_os = "linux")]
-fn remove_abandoned_launches(engine: &dyn ContainerEngine) {
-    let temp = std::env::temp_dir(); // nosemgrep: rust.lang.security.temp-dir.temp-dir
-    let prefix = format!("mcp-writ-run-image-{}-", engine.name());
-    for (dir, _held) in crate::fspriv::abandoned_dirs(&temp, &prefix) {
-        // Any program of this user can create such a directory, so it may
-        // name nothing but a launch's container.
-        let Some(launch_id) = dir
-            .file_name()
-            .and_then(|name| name.to_str()?.strip_prefix(&prefix)?.split('-').next())
-            .and_then(|id| uuid::Uuid::try_parse(id).ok())
-        else {
-            continue;
-        };
-        if !backends::oci::remove_unit(engine, &unit_name(launch_id)) {
-            eprintln!(
-                "[run-image] a killed launch's container may still run; its files stay at {}",
-                dir.display()
-            );
-            // An engine that does not answer is slow to fail.
-            break;
-        }
-        if let Err(e) = std::fs::remove_dir_all(&dir) {
-            eprintln!("[run-image] cannot remove {}: {e}", dir.display());
-        }
-    }
-}
-
 impl TempLaunchDir {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     fn new(engine: &str, launch_id: uuid::Uuid) -> Result<Self, std::io::Error> {
-        let label = format!("run-image-{engine}-{}", launch_id.simple());
+        let label = abandoned::staging_label(engine, launch_id);
         let (dir, held) = crate::fspriv::create_held_tempdir(&label)?;
         Ok(Self {
             dir,
@@ -79,7 +53,7 @@ impl TempLaunchDir {
         })
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(unix))]
     fn new(_engine: &str, _launch_id: uuid::Uuid) -> Result<Self, std::io::Error> {
         let dir = crate::fspriv::create_private_tempdir("run-launch")?;
         Ok(Self { dir, retain: false })
@@ -994,8 +968,8 @@ async fn run_image_inner_with_engine(
         Some("policy bound and exported self-contained".to_string()),
     );
 
-    #[cfg(target_os = "linux")]
-    remove_abandoned_launches(engine.as_ref());
+    #[cfg(unix)]
+    abandoned::remove_abandoned_launches(engine.as_ref());
 
     // From here on there is something to clean up: a signal that arrives
     // before the wait is held for it, by which time the container has an
@@ -1006,6 +980,8 @@ async fn run_image_inner_with_engine(
     // report mount, and the container id file.
     let mut temp_dir = TempLaunchDir::new(&engine_name, rec.launch_id)
         .map_err(|e| format!("failed to create temp dir for policy: {e}"))?;
+    #[cfg(target_os = "macos")]
+    abandoned::leave_to_cleanup_owner(&engine_name, &temp_dir.dir);
     let temp_policy_dir = temp_dir.policy_dir();
     std::fs::create_dir(&temp_policy_dir)
         .map_err(|e| format!("failed to create policy dir for mount: {e}"))?;

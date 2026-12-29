@@ -545,6 +545,57 @@ fn process_identity_validation_rejects_mismatched_start() {
     assert!(unchanged, "probes must not alter the live process");
 }
 
+/// The cleanup owner ends a leader that outlived its guard, and what the
+/// leader started. A record whose start time names another instance of the
+/// pid stops nothing and kills nothing.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_left_process_ends_with_its_tree_only_while_it_is_the_same() {
+    use std::io::BufRead;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    let mut leader = std::process::Command::new("sh")
+        .args(["-c", "sleep 30 & echo $!; wait"])
+        .stdout(std::process::Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .expect("spawn leader");
+    let mut line = String::new();
+    std::io::BufReader::new(leader.stdout.take().expect("stdout"))
+        .read_line(&mut line)
+        .expect("read the leader's child");
+    let child: u32 = line.trim().parse().expect("the leader's child pid");
+    let pid = leader.id();
+    let identity = reap::process_identity(pid).expect("leader identity");
+    let record = |start: u64| [pid.to_string(), start.to_string()];
+    let stopped = |pid: u32| {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .expect("ps");
+        String::from_utf8_lossy(&out.stdout).trim().starts_with('T')
+    };
+
+    reap::end_left_process(&record(identity.start.wrapping_add(1)));
+    let spared = reap::process_identity(pid) == Some(identity)
+        && reap::process_identity(child).is_some()
+        && !stopped(pid)
+        && !stopped(child);
+    reap::end_left_process(&record(identity.start));
+    let status = leader.wait().expect("wait leader");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while reap::process_identity(child).is_some() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let child_left = reap::process_identity(child).is_some();
+    if child_left {
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe { libc::kill(child as libc::pid_t, libc::SIGKILL) };
+    }
+    assert!(spared, "a record of another instance must touch nothing");
+    assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
+    assert!(!child_left, "the leader's child outlived it");
+}
+
 /// One `/proc/<pid>/stat` line in the kernel's layout, with the three
 /// fields the termination check depends on left to the caller.
 #[cfg(target_os = "linux")]

@@ -362,3 +362,27 @@ pub fn sandboxed_policy_with_sandbox(
         "policy version=1\ndefaults {{\n    filesystem {{\n        secret-overlay #true\n{fs_allows}    }}\n{syscalls}}}\n{sandbox}logging level=\"info\" fail_closed=#false\n{server_kdl}"
     )
 }
+
+/// The cleanup owner a guard started on macOS: its child that runs the
+/// owner command.
+#[cfg(target_os = "macos")]
+pub fn cleanup_owner_of(guard: libc::pid_t) -> libc::pid_t {
+    let out = std::process::Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid=,command="])
+        .output()
+        .expect("list processes");
+    assert!(out.status.success(), "{out:?}");
+    let owners: Vec<libc::pid_t> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let pid = fields.next()?.parse().ok()?;
+            let parent: libc::pid_t = fields.next()?.parse().ok()?;
+            let _exe = fields.next()?;
+            (parent == guard && fields.next()? == mcp_writ::stop_signal::owner::SUBCOMMAND)
+                .then_some(pid)
+        })
+        .collect();
+    assert_eq!(owners.len(), 1, "the cleanup owners of {guard}: {owners:?}");
+    owners[0]
+}

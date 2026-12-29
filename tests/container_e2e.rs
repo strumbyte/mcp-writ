@@ -1450,6 +1450,95 @@ async fn test_container_run_image_killed_guard_is_cleaned_up() {
     launch.delete_images().await;
 }
 
+/// SIGKILL gives the guard no chance to clean up. On macOS its cleanup
+/// owner, in a process group of its own, then removes even a container that
+/// ignores the end of its input, and the staged files, whether the engine
+/// CLI was killed too or not. If the owner was killed as well, the next
+/// launch removes them.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn test_container_run_image_killed_guard_is_cleaned_up_by_its_owner() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Killed {
+        Guard,
+        GuardAndCli,
+        OwnerAndGuard,
+    }
+    let _lock = DOCKER_LOCK.lock().await;
+    let Some(launch) = ReportLaunch::prepare().await else {
+        return;
+    };
+    for killed in [Killed::Guard, Killed::GuardAndCli, Killed::OwnerAndGuard] {
+        let child = launch
+            .command()
+            .process_group(0)
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("failed to spawn mcp-writ run-image");
+        let mut child = ChildGuard(child);
+        let mut stdin = child.0.stdin.take().expect("stdin should be piped");
+        let mut reader = BufReader::new(child.0.stdout.take().unwrap()).lines();
+        session_handshake(&mut stdin, &mut reader).await;
+        let request = r#"{"jsonrpc":"2.0","id":90,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"/workspace/outlive-stdin"}}}"#;
+        let response = send_and_recv(&mut stdin, &mut reader, request).await;
+        assert!(
+            result_text(&response).is_some_and(|text| text.contains("outlive-stdin")),
+            "{killed:?}: the server should have got the request: {response}"
+        );
+
+        let guard = child.0.id().expect("run-image is still running") as libc::pid_t;
+        let owner = common::cleanup_owner_of(guard);
+        let kill = |pid: libc::pid_t| {
+            // SAFETY: a process this test started, or the group it leads.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            let sent = unsafe { libc::kill(pid, libc::SIGKILL) };
+            assert_eq!(sent, 0, "{killed:?}: kill {pid}");
+        };
+        match killed {
+            Killed::Guard => kill(guard),
+            Killed::GuardAndCli => kill(-guard),
+            Killed::OwnerAndGuard => {
+                kill(owner);
+                kill(guard);
+            }
+        }
+        child.0.wait().await.unwrap();
+        drop(stdin);
+        if killed == Killed::OwnerAndGuard {
+            // Longer than a server that ends with its input takes.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert_eq!(launch.containers().await.len(), 1, "nothing to clean up");
+            assert_eq!(launch.staged_files().len(), 1);
+        } else {
+            timeout(Duration::from_secs(TIMEOUT_SECS), async {
+                while !launch.containers().await.is_empty() || !launch.staged_files().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{killed:?}: the launch outlived its killed guard"));
+        }
+
+        let mut next = ChildGuard(
+            launch
+                .command()
+                .stderr(Stdio::inherit())
+                .spawn()
+                .expect("failed to spawn mcp-writ run-image"),
+        );
+        let mut stdin = next.0.stdin.take().expect("stdin should be piped");
+        let mut reader = BufReader::new(next.0.stdout.take().unwrap()).lines();
+        session_handshake(&mut stdin, &mut reader).await;
+        assert_eq!(launch.containers().await.len(), 1, "only its own container");
+        assert_eq!(launch.staged_files().len(), 1, "only its own files");
+        send_signal(&next.0, libc::SIGTERM);
+        launch
+            .assert_ended_by(&mut next.0, libc::SIGTERM, "SIGTERM")
+            .await;
+    }
+    launch.delete_images().await;
+}
+
 #[cfg(unix)]
 fn send_signal(child: &tokio::process::Child, signal: i32) {
     let pid = child.id().expect("run-image is still running");

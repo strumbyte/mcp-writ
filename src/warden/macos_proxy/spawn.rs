@@ -107,7 +107,7 @@ pub(crate) async fn spawn_proxy_child(
 ) -> Result<ProxyChild, WardenError> {
     let (mut cmd, tmpdir) =
         build_proxy_command(policy, program, command, args, opts, endpoint).await?;
-    crate::warden::child::apply_unix_process_group_tokio(&mut cmd);
+    let launch_tag = crate::warden::child::apply_unix_process_group_tokio(&mut cmd);
     // fd hygiene + fd-exec handoff: the child's pre_exec seals every
     // ambient descriptor above stdio, then uncloaks the pin's dup'd
     // descriptors so the `/dev/fd` spellings stay resolvable through
@@ -117,7 +117,12 @@ pub(crate) async fn spawn_proxy_child(
     crate::warden::attach_fd_hygiene_tokio(&mut cmd, &opts.exec_uncloak_fds).map_err(|e| {
         WardenError::sandbox_setup(crate::error::SandboxStage::Prepare, e.to_string())
     })?;
-    let mut child = cmd.spawn().map_err(WardenError::ProcessSpawn)?;
+    let mut child = crate::warden::child::spawn_and_register(
+        || cmd.spawn(),
+        |c| c.id().unwrap_or(0),
+        launch_tag,
+    )
+    .map_err(WardenError::ProcessSpawn)?;
     if let Some(err) = child.stderr.take() {
         crate::termutil::relay_child_stderr(err);
     }

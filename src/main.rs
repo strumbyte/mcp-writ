@@ -52,6 +52,18 @@ fn main() {
             _ => {}
         }
     }
+    // The process a guard starts to clean up after it should it get
+    // SIGKILL; never in `--help`. Only this binary serves it, so only this
+    // binary lets a guard start one.
+    #[cfg(target_os = "macos")]
+    {
+        if std::env::args_os().nth(1).as_deref() // nosemgrep: rust.lang.security.args.args
+            == Some(std::ffi::OsStr::new(mcp_writ::stop_signal::owner::SUBCOMMAND))
+        {
+            std::process::exit(mcp_writ::commands::cleanup_owner::entry());
+        }
+        mcp_writ::stop_signal::owner::allow();
+    }
     // Parse and dispatch synchronous commands before constructing a
     // Tokio runtime. `inspect`, `capability-matrix`, `policy resolve`,
     // help/version output, and parse errors never await anything; paying

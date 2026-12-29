@@ -708,8 +708,13 @@ started, and the session's cgroup, remain until the same user next starts a
 session that has a private cgroup, which removes them. This needs a writable
 cgroup v2 hierarchy at `/sys/fs/cgroup`; without one, such processes remain. A
 server that turns its parent-death signal off, or that can read the hierarchy
-and locks the cgroup directory, can avoid this cleanup. On macOS a server that
-ignores the end of input keeps running.
+and locks the cgroup directory, can avoid this cleanup. macOS has no such
+signal, so there the guard starts a cleanup owner: a copy of `mcp-writ` in a
+process group of its own that, once the guard has ended, kills the server's
+process tree at once, as SIGTERM does. It acts only on a server that still
+runs: once the server itself has ended, the processes it started remain,
+because the number of its process group may then name another group. If the
+cleanup owner was killed as well, the server keeps running.
 
 **First-seen `tools/list` scan:** After pagination is assembled, Auditor scans the advertised tools (CC-001–015) **before** the client sees a result. A hash match does **not** waive Critical/High findings. Under the default `--fail-on high`, blocking findings (Critical/High, including CC-005 same-tool fs+net, CC-007 read-named write schema, CC-011 annotation/schema contradiction, and CC-012 intra-list name collision) abort the session with a JSON-RPC error — the `tools/list` result is not forwarded. This fail-closed path applies even under `--dry-run` (only the dial's effective blocking changes). Descriptions are not pruned or rewritten. After scan and hash verification, Auditor **rebuilds** each tool from the hash-v4 / scanned field set only (`name`, `description`, `title`, `inputSchema`, `outputSchema`, `annotations`, `icons`, `execution`, `_meta`). Unknown vendor keys (for example `x-system`) are dropped. A non-string `title` fails closed at parse. Descriptions of known fields are not pruned or rewritten. Medium findings (CC-004, CC-006, CC-013, CC-014 remote http(s) or protocol-relative raster icons, CC-015) are written to the audit log as `observed` and do not stop `run` (under the default, CC-014 `file:` / `javascript:` / `vbscript:` / `blob:` / non-image `data:` / SVG is High and does abort). The threshold is `--fail-on` / `MCP_WRIT_FAIL_ON` (below). Hash pin, verified response forwarding, secret-overlay, Warden, and `generate-policy` `deny=#true` are outside the dial.
 
@@ -1122,10 +1127,14 @@ SIGKILL cannot be caught, so stop `run-image` with SIGTERM first: after a
 SIGKILL the `--report` is not written. On Linux the engine CLI then receives
 SIGTERM and passes it to the container, which ends within the runner's grace
 period. If the CLI was killed too, a server that ignores the end of input keeps
-its container running. The next `run-image` of the same user with the same
-engine and `TMPDIR` removes such a container and the staged launch files. On
-macOS and Windows that recovery does not exist: the staged files, and such a
-container, remain.
+its container running. macOS sends the CLI no such signal, so there each launch
+starts a cleanup owner: a copy of `mcp-writ` in a process group of its own
+that, once the guard has ended, removes the container without a grace period
+and the staged launch files, also when the CLI was killed too. A container left
+on Linux, or on macOS when the cleanup owner was killed as well, is removed
+with the staged launch files by the next `run-image` of the same user with the
+same engine and `TMPDIR`. On Windows that recovery does not exist: the staged
+files, and such a container, remain.
 
 **Volume Mounts:**
 

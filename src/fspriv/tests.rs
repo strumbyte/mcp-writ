@@ -2649,7 +2649,7 @@ fn only_roots_group_and_the_administrators_are_administrative() {
     assert!(!group_is_administrative(20, 80));
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn only_the_marked_directories_of_a_gone_owner_are_abandoned() {
     use super::tempdir::{HELD_SUFFIX, abandoned_dirs, create_held_dir};
@@ -2675,7 +2675,7 @@ fn only_the_marked_directories_of_a_gone_owner_are_abandoned() {
 }
 
 /// A sweep can take a directory between its creation and its lock.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn a_directory_taken_before_its_lock_is_created_again() {
     use super::tempdir::create_held_dir;

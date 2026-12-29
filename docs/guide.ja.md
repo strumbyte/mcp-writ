@@ -395,7 +395,7 @@ mcp-writ run --policy policy.kdl --audit-log /var/log/mcp-audit.jsonl -- ./my-se
 
 **セッションの終了:** クライアントが stdin を閉じると入力の終わりがサーバーに伝わり、サーバーが終了した時点でセッションも終わる。入力の終わりを無視するサーバーは、シグナルで止めるまで動き続ける。Unix では SIGINT（終了コード 130）、SIGTERM（143）、端末を閉じたときの SIGHUP（129）を受けると、サーバーのプロセスツリーを即座に kill し、セッションの cgroup を削除し、監査の終了記録を書き、`--report` を確定する。サーバーにシグナルを処理する猶予は与えない。`nohup` のように SIGHUP を無視する設定で起動した `run` は、SIGHUP を無視し続ける。
 
-SIGKILL は捕捉できないため、`run` はまず SIGTERM で止める。SIGKILL の後は監査の終了記録がなく、`--report` は `running` のまま残る。Linux では、カーネルがサーバーのプロセス自体を kill する。サーバーが起動した別のプロセスとセッションの cgroup は残り、同じユーザーが次に私有 cgroup 付きのセッションを起動したときに片付けられる。これには `/sys/fs/cgroup` に書き込める cgroup v2 が必要で、なければそれらのプロセスは残る。親の死亡通知を自分で解除したサーバーや、cgroup 階層を読めてディレクトリをロックしたサーバーは、この後始末を避けられる。macOS では、入力の終わりを無視するサーバーが動き続ける。
+SIGKILL は捕捉できないため、`run` はまず SIGTERM で止める。SIGKILL の後は監査の終了記録がなく、`--report` は `running` のまま残る。Linux では、カーネルがサーバーのプロセス自体を kill する。サーバーが起動した別のプロセスとセッションの cgroup は残り、同じユーザーが次に私有 cgroup 付きのセッションを起動したときに片付けられる。これには `/sys/fs/cgroup` に書き込める cgroup v2 が必要で、なければそれらのプロセスは残る。親の死亡通知を自分で解除したサーバーや、cgroup 階層を読めてディレクトリをロックしたサーバーは、この後始末を避けられる。macOS にはこの通知がないため、ガードは後片付け用のプロセスを起動する。これは専用のプロセスグループで動く `mcp-writ` の複製で、ガードの終了後に、SIGTERM のときと同じくサーバーのプロセスツリーをすぐに kill する。対象はまだ動いているサーバーだけである。サーバー自体が終了した後は、そのプロセスグループの番号が別のグループを指し得るため、サーバーが起動したプロセスは残る。後片付け用のプロセスも kill された場合、サーバーは動き続ける。
 
 **初見 `tools/list` スキャン:** ページネーション結合後、クライアントに result を渡す**前に**広告ツールをスキャンする（CC-001〜015）。ハッシュ一致でも Critical / High は免除されない。既定 `--fail-on high` では blocking 指摘（Critical / High。同一ツールの fs+net である CC-005、read 名 + write スキーマの CC-007、注釈とスキーマの矛盾である CC-011、リスト内名衝突の CC-012 を含む）は JSON-RPC エラーでセッションを abort する。`tools/list` の result は転送しない。この fail-closed は `--dry-run` でも同じ（変わるのはダイヤル後の実効 blocking だけ）。説明文は剪定・書き換えしない。クリーンなスキャン + ハッシュの後、検証後の転送処理 は hash v4 / スキャン対象フィールド（`name`、`description`、`title`、`inputSchema`、`outputSchema`、`annotations`、`icons`、`execution`、`_meta`）だけから各ツールを**再構築**する。未知の vendor キー（例: `x-system`）は落とす。非文字列の `title` はパース時点で fail-closed。既知フィールドの説明文は剪定・書き換えしない。Medium（CC-004、CC-006、CC-013、CC-014 のリモート http(s) または protocol-relative の raster アイコン、CC-015）は監査ログに `observed` として書き、`run` は止めない（既定では CC-014 の `file:` / `javascript:` / `vbscript:` / `blob:` / 非画像 `data:` / SVG は High なので abort する）。閾値は `--fail-on` / `MCP_WRIT_FAIL_ON`（後述）。ハッシュピン、検証後の転送処理、secret-overlay、Warden、`generate-policy` の `deny=#true` はダイヤルの対象外。
 
@@ -736,7 +736,7 @@ mcp-writ run-image -v --policy custom-policy.kdl --log-dir ./logs my-server-secu
 
 **起動の終了:** Unix では SIGINT（終了コード 130）、SIGTERM（143）、SIGHUP（129）を受けると、`run-image` はコンテナと準備用の一時ファイルを削除し、`--report` を `interrupted` で確定する。コンテナには猶予を与えずに kill するため、ゲストレポートは回収しない。コンテナの起動中に届いたシグナルは、エンジンがコンテナを作成した時点で効く。`nohup` のように SIGHUP を無視する設定で起動した `run-image` は、SIGHUP を無視し続ける。
 
-SIGKILL は捕捉できないため、`run-image` はまず SIGTERM で止める。SIGKILL の後は `--report` が書かれない。Linux では、エンジンの CLI が SIGTERM を受け取ってコンテナへ渡し、コンテナは runner の猶予時間内に終了する。CLI も同時に kill された場合、入力の終わりを無視するサーバーのコンテナは動き続ける。同じユーザーが同じエンジンと `TMPDIR` で次に `run-image` を起動すると、そのコンテナと準備用の一時ファイルが削除される。macOS と Windows にはこの回収がなく、一時ファイルとそのようなコンテナは残る。
+SIGKILL は捕捉できないため、`run-image` はまず SIGTERM で止める。SIGKILL の後は `--report` が書かれない。Linux では、エンジンの CLI が SIGTERM を受け取ってコンテナへ渡し、コンテナは runner の猶予時間内に終了する。CLI も同時に kill された場合、入力の終わりを無視するサーバーのコンテナは動き続ける。macOS では CLI にこのシグナルが届かないため、起動ごとに後片付け用のプロセスを起動する。これは専用のプロセスグループで動く `mcp-writ` の複製で、ガードの終了後にコンテナを猶予なしで削除し、準備用の一時ファイルも削除する。CLI も同時に kill された場合も同じである。Linux で残ったコンテナと、後片付け用のプロセスも kill された macOS で残ったコンテナは、同じユーザーが同じエンジンと `TMPDIR` で次に `run-image` を起動したときに、準備用の一時ファイルとともに削除される。Windows にはこの回収がなく、一時ファイルとそのようなコンテナは残る。
 
 **ボリュームマウント:**
 

@@ -787,6 +787,167 @@ async fn killed_guard_leaves_nothing_after_the_next_launch() {
     }
 }
 
+/// Whether `pid` still names a process that can run: not gone, and not a
+/// zombie waiting to be collected.
+#[cfg(target_os = "macos")]
+fn running(pid: u32) -> bool {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .expect("ps");
+    let stat = String::from_utf8_lossy(&out.stdout);
+    let stat = stat.trim();
+    !stat.is_empty() && !stat.starts_with('Z')
+}
+
+#[cfg(target_os = "macos")]
+async fn ends(pid: u32) -> bool {
+    for _ in 0..(TIMEOUT_SECS * 10) {
+        if !running(pid) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
+/// A `run` whose server, started with a child, ignores the end of its input:
+/// under `sandbox-exec`, or with `--dry-run` without a sandbox. Returns the
+/// guard with its stdin, so that only a signal ends the session, and the
+/// pids of the server and of its child.
+#[cfg(target_os = "macos")]
+async fn macos_session(
+    dir: &tempfile::TempDir,
+    sandboxed: bool,
+) -> (tokio::process::Child, u32, u32) {
+    use tokio::io::AsyncBufReadExt;
+    let policy = write_policy(dir);
+    let mut cmd = Command::new(bin());
+    cmd.arg("run");
+    if !sandboxed {
+        cmd.arg("--dry-run");
+    }
+    // The guard relays the server's stderr; the sandbox lets it write
+    // nothing else this test can read.
+    let mut guard = cmd
+        .arg("--policy")
+        .arg(&policy)
+        .arg("--")
+        .args(["sh", "-c", "sleep 60 & echo \"pids $$ $!\" >&2; wait"])
+        .env_remove("MCP_WRIT_SKIP_SANDBOX")
+        .env("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn mcp-writ");
+    let mut stderr = tokio::io::BufReader::new(guard.stderr.take().expect("stderr")).lines();
+    let pids = timeout(Duration::from_secs(TIMEOUT_SECS), async {
+        while let Some(line) = stderr.next_line().await.expect("read stderr") {
+            let Some(rest) = line.split("pids ").nth(1) else {
+                continue;
+            };
+            let pids: Vec<u32> = rest
+                .split_whitespace()
+                .filter_map(|pid| pid.parse().ok())
+                .collect();
+            if let [server, server_child] = pids[..] {
+                return Some((server, server_child));
+            }
+        }
+        None
+    })
+    .await
+    .expect("the workload did not report its processes in time")
+    .expect("the guard ended before the workload reported its processes");
+    // Keep draining, so that the guard never blocks on a full pipe.
+    tokio::spawn(async move { while let Ok(Some(_)) = stderr.next_line().await {} });
+    (guard, pids.0, pids.1)
+}
+
+/// SIGKILL gives the guard no chance to clean up, and macOS has no
+/// parent-death signal: the guard's cleanup owner ends the server and what
+/// it started once the guard is gone, also a server that ignores the end of
+/// its input. Killed with the guard, the owner leaves the server running.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn killed_guard_has_its_server_ended_by_the_cleanup_owner() {
+    for (sandboxed, owner_killed_too) in [(true, false), (false, false), (true, true)] {
+        let dir = common::real_tempdir();
+        let (mut guard, server, server_child) = macos_session(&dir, sandboxed).await;
+        let owner = common::cleanup_owner_of(guard.id().expect("guard pid") as libc::pid_t);
+        if owner_killed_too {
+            // SAFETY: a plain signal to a process of this test's own.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            let sent = unsafe { libc::kill(owner, libc::SIGKILL) };
+            assert_eq!(sent, 0, "SIGKILL to the cleanup owner");
+            assert!(
+                ends(owner as u32).await,
+                "the cleanup owner outlived SIGKILL"
+            );
+        }
+
+        // The client stays connected, so the end of its input does not end
+        // the server.
+        let stdin = guard.stdin.take();
+        guard.kill().await.expect("kill the guard");
+        if owner_killed_too {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let left = running(server) && running(server_child);
+            // SAFETY: the server leads a group of its own and still runs.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            unsafe { libc::kill(-(server as libc::pid_t), libc::SIGKILL) };
+            assert!(left, "nothing but the cleanup owner ends the server");
+        } else {
+            let route = if sandboxed {
+                "sandbox-exec"
+            } else {
+                "no sandbox"
+            };
+            assert!(ends(server).await, "{route}: the server outlived its guard");
+            assert!(
+                ends(server_child).await,
+                "{route}: the server's child outlived its guard"
+            );
+            assert!(
+                ends(owner as u32).await,
+                "{route}: the cleanup owner did not end"
+            );
+        }
+        drop(stdin);
+    }
+}
+
+/// A guard that cleaned up after itself leaves its cleanup owner nothing to
+/// do, and the owner ends with it.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn cleanup_owner_ends_with_a_guard_that_cleaned_up() {
+    let dir = common::real_tempdir();
+    let (guard, server, server_child) = macos_session(&dir, true).await;
+    let guard_pid = guard.id().expect("guard pid");
+    let owner = common::cleanup_owner_of(guard_pid as libc::pid_t);
+    // SAFETY: `guard` is our own child and has not been waited for yet.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let sent = unsafe { libc::kill(guard_pid as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(sent, 0, "SIGTERM to the guard");
+    let out = timeout(Duration::from_secs(TIMEOUT_SECS), guard.wait_with_output())
+        .await
+        .expect("run timed out")
+        .expect("wait mcp-writ");
+    assert_eq!(out.status.code(), Some(143));
+    assert!(ends(server).await, "the server outlived SIGTERM");
+    assert!(
+        ends(server_child).await,
+        "the server's child outlived SIGTERM"
+    );
+    assert!(
+        ends(owner as u32).await,
+        "the cleanup owner outlived its guard"
+    );
+}
+
 /// A signal that arrives while the session is still being set up ends it
 /// like a later one. The guard listens from right before the spawn, so the
 /// signals here are sent as soon as it does.

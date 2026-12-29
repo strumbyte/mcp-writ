@@ -31,6 +31,8 @@ mod tests;
 pub(in crate::warden) use descendant::DescendantSweepCoordinator;
 #[cfg(unix)]
 use reap::kill_unix_process_group;
+#[cfg(target_os = "macos")]
+pub(crate) use reap::{LEFT_PROCESS, end_left_process};
 #[cfg(target_os = "linux")]
 use reap::{arm_child_subreaper, kill_orphan_descendants};
 #[cfg(any(target_os = "linux", target_os = "macos"))]

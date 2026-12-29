@@ -1,5 +1,10 @@
-//! The signals that end a host-side session (`run`, `run-image`), and the
-//! one that ends its child when the guard could not: after a SIGKILL.
+//! The signals that end a host-side session (`run`, `run-image`), and what
+//! cleans up after a guard that could not: after a SIGKILL. Linux has the
+//! kernel signal the guard's child ([`end_with_guard`]); macOS has a
+//! cleanup owner ([`owner`]).
+
+#[cfg(target_os = "macos")]
+pub mod owner;
 
 /// A signal that ends a host-side session.
 #[derive(Debug, PartialEq, Eq)]

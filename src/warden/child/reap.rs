@@ -386,8 +386,9 @@ pub(super) fn unregister_launch_root_if_tag(pid: u32, tag: u64) {
 /// it exists or only after registration — never the unprotected
 /// window in between. `launch_tag` is the value `apply_unix_process_*`
 /// stamped into the environment — descendants inherit it, so the sweep
-/// can name this session's escapees exactly. On non-Linux unix there
-/// is no orphan sweep; the helper passes the spawn through untouched.
+/// can name this session's escapees exactly. Other unix systems have no
+/// orphan sweep; macOS names the leader to the cleanup owner instead, so
+/// that its tree ends with the guard (see [`end_left_process`]).
 #[cfg(unix)]
 pub(crate) fn spawn_and_register<T>(
     spawn: impl FnOnce() -> std::io::Result<T>,
@@ -401,11 +402,88 @@ pub(crate) fn spawn_and_register<T>(
         live.insert(pid(&spawned), launch_tag);
         Ok(spawned)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = launch_tag;
+        let spawned = spawn()?;
+        leave_to_cleanup_owner(pid(&spawned));
+        Ok(spawned)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (pid, launch_tag);
         spawn()
     }
+}
+
+/// The kind of a cleanup owner record that names a workload leader by its
+/// [`ProcessIdentity`].
+#[cfg(target_os = "macos")]
+pub(crate) const LEFT_PROCESS: &str = "process";
+
+/// Have the cleanup owner end the process tree of `pid`, a leader just
+/// spawned and not yet waited for, should the guard end first. macOS has
+/// no parent-death signal.
+#[cfg(target_os = "macos")]
+fn leave_to_cleanup_owner(pid: u32) {
+    // An id that never materialized, or a leader already gone.
+    if pid == 0 {
+        return;
+    }
+    let Some(leader) = process_identity(pid) else {
+        return;
+    };
+    let record = [
+        LEFT_PROCESS,
+        &leader.pid.to_string(),
+        &leader.start.to_string(),
+    ];
+    if let Err(e) = crate::stop_signal::owner::after_guard(&record) {
+        tracing::warn!("cannot have the workload ended if this guard is killed with SIGKILL: {e}");
+    }
+}
+
+/// The cleanup owner's part of a [`LEFT_PROCESS`] record, once the guard
+/// has ended: end the leader's process tree as the guard's own teardown
+/// does. A leader that has ended, or whose pid now names another process,
+/// is left alone, and so is its group, whose number may then name an
+/// unrelated one.
+#[cfg(target_os = "macos")]
+pub(crate) fn end_left_process(fields: &[String]) {
+    let [pid, start] = fields else {
+        return;
+    };
+    let (Ok(pid), Ok(start)) = (pid.parse::<u32>(), start.parse::<u64>()) else {
+        return;
+    };
+    // `kill` reads 0 as the caller's own group and 1 as every process.
+    if pid <= 1 {
+        return;
+    }
+    let leader = ProcessIdentity { pid, start };
+    // Stopped, the leader cannot end on its own, so its pid, and the group
+    // named after it, stay its own.
+    if !signal_process_identity(leader, libc::SIGSTOP) {
+        return;
+    }
+    match observe_process_identity(leader) {
+        ProcessIdentityObservation::Same => {}
+        observed => {
+            // The pid changed hands between the check and the signal.
+            if observed == ProcessIdentityObservation::Recycled
+                && let Ok(pid) = libc::pid_t::try_from(pid)
+            {
+                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+                unsafe { libc::kill(pid, libc::SIGCONT) };
+            }
+            return;
+        }
+    }
+    let descendants = capture_frozen_descendants(pid, pid);
+    kill_unix_process_group(pid);
+    kill_process_identities(&descendants);
+    // A leader that moved to another group is not in its own.
+    let _ = signal_process_identity(leader, libc::SIGKILL);
 }
 
 /// Kill workload descendants orphaned onto *this* guard process. With

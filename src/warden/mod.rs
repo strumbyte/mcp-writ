@@ -496,6 +496,9 @@ pub use plan::{SpawnAttempt, WardenReport};
 pub(crate) use child::DescendantCleanupState;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use child::NamespacedRuntime;
+/// What the cleanup owner ends for a guard that got SIGKILL on macOS.
+#[cfg(target_os = "macos")]
+pub(crate) use child::{LEFT_PROCESS, end_left_process};
 use child::{RunningChildInner, apply_unix_process_group, apply_unix_process_group_tokio};
 use env::apply_spawn_env;
 
