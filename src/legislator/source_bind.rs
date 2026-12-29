@@ -50,6 +50,10 @@ impl PayloadDiscovery {
     }
 }
 
+/// Stands for the tool name in a record of what the analysis did not cover.
+/// Drafts turn it into a note, never into a tool entry.
+pub(crate) const UNBOUND_NAME: &str = "<unbound>";
+
 /// A literal (or explicitly unbound) tool ↔ handler pair.
 ///
 /// Code is referred to by byte range in the analyzed source.
@@ -448,7 +452,7 @@ fn analyze_source_within(
         // means registration goes through a form the binder does not know, so
         // report it through the same Unbound record every other gap uses.
         bindings.push(ToolBinding {
-            tool_name: "<unbound>".into(),
+            tool_name: UNBOUND_NAME.into(),
             function_name: None,
             body: 0..0,
             params: 0..0,

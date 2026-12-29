@@ -5,7 +5,7 @@ use crate::inspector::profile::CapabilityProfile;
 use crate::inspector::slicer::ResolvedSyscall;
 use crate::legislator::cross_validator::{CrossValidationResult, PermissionVerdict, VerdictCase};
 use crate::legislator::heuristics::Permission;
-use crate::legislator::source_bind::{InterpreterKind, WorkloadHashes};
+use crate::legislator::source_bind::{InterpreterKind, UNBOUND_NAME, WorkloadHashes};
 use crate::linux_syscalls;
 use crate::policy::opaque::OpaqueField;
 use crate::policy::review::MarkerKind;
@@ -496,6 +496,7 @@ fn build_tools_section(
     // note. (Blocked and allowed tools have verdicts and count as
     // grounded.)
     let mut ungrounded = 0usize;
+    let mut gaps: Vec<String> = Vec::new();
 
     // Deny candidates first so a mismatch is not emitted as an allowed tool.
     for verdict in &result.blocked {
@@ -555,6 +556,16 @@ fn build_tools_section(
             continue;
         }
         if let Some(ref tool_name) = verdict.tool_name {
+            // A gap in the analysis names no tool, so it gets no entry.
+            if tool_name == UNBOUND_NAME {
+                let reason = escape_kdl_comment(&verdict.reason);
+                let review = MarkerKind::UnboundTool.comment(&reason);
+                let note = format!("    // WARNING: {reason}\n    {review}\n");
+                if !gaps.contains(&note) {
+                    gaps.push(note);
+                }
+                continue;
+            }
             if denied.contains(tool_name) {
                 continue;
             }
@@ -617,6 +628,7 @@ fn build_tools_section(
     let mut tools_list_pinned = false;
     let nothing_found = |v: &PermissionVerdict| v.case == VerdictCase::NothingFound;
     if !tools.is_empty()
+        || !gaps.is_empty()
         || !discovered.is_empty()
         || workload.has_content()
         || result.warnings.iter().any(nothing_found)
@@ -650,6 +662,9 @@ fn build_tools_section(
         for tool_entry in &tools {
             out.push_str(tool_entry);
             out.push('\n');
+        }
+        for gap in &gaps {
+            out.push_str(gap);
         }
         for verdict in result.warnings.iter().filter(|v| nothing_found(v)) {
             out.push_str(&format!(

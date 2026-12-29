@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::legislator::source_bind::{
     MAX_FUNCTION_BODY_BYTES, MAX_SOURCE_FUNCTIONS, MAX_TOOL_BINDINGS, SourceFunction, ToolBinding,
+    UNBOUND_NAME,
 };
 
 mod blocks;
@@ -33,7 +34,7 @@ pub(crate) fn bind_python(file: &PyFile<'_>) -> (Vec<ToolBinding>, Vec<SourceFun
         // is an Unbound ToolCapability, surfacing as a finding in
         // `cross_validate_source` rather than a note folded onto a
         // bound binding.
-        bindings.push(unbound("<unbound>".into(), None, notes.join("; ")));
+        bindings.push(unbound(UNBOUND_NAME.into(), None, notes.join("; ")));
     }
     (bindings, table.functions)
 }
@@ -384,7 +385,7 @@ fn add_tool_binding(
     // unclosed calls would rescan to end of file once per call.
     let Some(name) = take_plain_string_literal(&source[at..]) else {
         return unbound(
-            "<unbound>".into(),
+            UNBOUND_NAME.into(),
             None,
             "Unbound: add_tool first argument is not a string literal".into(),
         );

@@ -1070,6 +1070,34 @@ fn test_all_case_c_draft_without_pin_says_so() {
     );
 }
 
+/// A gap in the analysis is reported, but the server has no such tool: a
+/// draft that listed one would count and deny a tool that does not exist.
+#[test]
+fn an_analysis_gap_is_a_note_and_not_a_tool() {
+    let cap = make_capability(RiskFlags::default(), &[], vec![], vec![]);
+    let gap = || make_verdict(Permission::Unknown, Some(UNBOUND_NAME), VerdictCase::C);
+    let mut result = CrossValidationResult {
+        allowed: vec![],
+        blocked: vec![],
+        warnings: vec![gap(), gap()],
+    };
+    let note = "    // WARNING: test verdict for Unknown\n    \
+                // REVIEW: unbound-tool: test verdict for Unknown\n";
+    let draft = |result: &CrossValidationResult| {
+        generate_policy(result, &cap, None, &[], &WorkloadHashes::default())
+    };
+    let alone = draft(&result);
+    assert_eq!(alone.matches(note).count(), 1, "{alone}");
+    assert!(!alone.contains("tool \""), "{alone}");
+
+    let real = make_verdict(Permission::FileRead, Some("read"), VerdictCase::C);
+    result.warnings.push(real);
+    let mixed = draft(&result);
+    assert!(mixed.contains(note), "{mixed}");
+    assert_eq!(mixed.matches("\n    tool \"").count(), 1, "{mixed}");
+    assert!(mixed.contains("// NOTE: 1/1 tools"), "{mixed}");
+}
+
 #[test]
 fn test_mixed_denied_and_grounded_gets_partial_header_note() {
     // A blocked (Case B) tool has a verdict — it is grounded even

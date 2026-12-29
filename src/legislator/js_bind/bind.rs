@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use crate::legislator::source_bind::{
     MAX_FUNCTION_BODY_BYTES, MAX_JS_BIND_PARSE_WORK_BYTES, MAX_TOOL_BINDINGS, SourceFunction,
-    ToolBinding,
+    ToolBinding, UNBOUND_NAME,
 };
 
 use super::lex::{skip_ws_and_comments, take_ident};
@@ -167,7 +167,7 @@ fn bind_js_with_limits(
         // binding so it can never displace one — downstream it is an Unbound
         // ToolCapability, surfacing as a finding rather than silent loss.
         bindings.push(ToolBinding {
-            tool_name: "<unbound>".into(),
+            tool_name: UNBOUND_NAME.into(),
             function_name: None,
             body: 0..0,
             params: 0..0,
@@ -204,7 +204,7 @@ fn parse_js_tool_args(
                 "Unbound: tool name is not a string literal"
             };
             ToolBinding {
-                tool_name: "<unbound>".into(),
+                tool_name: UNBOUND_NAME.into(),
                 function_name: None,
                 body: 0..0,
                 params: 0..0,
