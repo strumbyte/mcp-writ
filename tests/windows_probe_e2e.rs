@@ -63,7 +63,7 @@ fn compiled_stub() -> Option<PathBuf> {
             .stderr(Stdio::inherit())
             .status();
         match status {
-            Ok(s) if s.success() && out.exists() => Some(dir.keep().join(name)),
+            Ok(s) if s.success() && out.exists() => Some(common::remove_at_exit(dir).join(name)),
             Ok(s) => {
                 common::skip_e2e_test(&format!("rustc windows_probe_stub.rs failed: {s}"));
                 None

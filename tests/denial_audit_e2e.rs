@@ -43,20 +43,8 @@ const PROBE_BUDGET: Duration = Duration::from_millis(500);
 
 // ─── shared helpers ──────────────────────────────────────────────────
 
-/// A workspace-private temp dir that survives a failed run for
-/// inspection (next run truncates it) — same convention as
-/// `unotify_e2e`. Rooted at the real temp spelling: `$TMPDIR`
-/// traverses a platform link on macOS (`/var` → `/private/var`) that
-/// the spawned binary's strict `O_NOFOLLOW` ancestor walk refuses.
-fn workdir(tag: &str) -> PathBuf {
-    let dir = common::real_temp_base().join(format!(
-        "mcp-writ-denial-audit-e2e-{}-{}",
-        std::process::id(),
-        tag
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn workdir(tag: &str) -> common::WorkDir {
+    common::WorkDir::new(&format!("mcp-writ-denial-audit-e2e-{tag}-"))
 }
 
 /// Compile a `tests/fixtures/…` rustc fixture once per test binary —

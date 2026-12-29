@@ -55,14 +55,8 @@ fn fixture() -> PathBuf {
     .clone()
 }
 
-/// A workspace-private temp dir that survives a failed run for
-/// inspection (next run truncates it).
-fn workdir(tag: &str) -> PathBuf {
-    let dir =
-        std::env::temp_dir().join(format!("mcp-writ-ebpf-e2e-{}-{}", std::process::id(), tag)); // nosemgrep: rust.lang.security.temp-dir.temp-dir
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn workdir(tag: &str) -> common::WorkDir {
+    common::WorkDir::new(&format!("mcp-writ-ebpf-e2e-{tag}-"))
 }
 
 /// Fixture policy: `deny cidr="192.0.2.0/24"` + `deny host="*"`

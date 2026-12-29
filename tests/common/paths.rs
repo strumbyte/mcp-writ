@@ -3,10 +3,10 @@
 //! audit-log path handed to spawned `mcp-writ run` processes.
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
-static AUDIT_DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
+static AUDIT_DIR: OnceLock<PathBuf> = OnceLock::new();
 static AUDIT_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Real spelling of the system temp dir, resolving platform links such
@@ -28,6 +28,63 @@ pub fn real_tempdir() -> tempfile::TempDir {
     tempfile::Builder::new()
         .tempdir_in(real_temp_base())
         .expect("tempdir under the real temp base")
+}
+
+/// A directory for one test. It is removed with this value, unless the test
+/// is failing: then it stays for inspection.
+pub struct WorkDir(tempfile::TempDir);
+
+impl WorkDir {
+    pub fn new(prefix: &str) -> Self {
+        let dir = tempfile::Builder::new()
+            .prefix(prefix)
+            .tempdir_in(real_temp_base())
+            .expect("work directory under the real temp base");
+        Self(dir)
+    }
+}
+
+impl std::ops::Deref for WorkDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+impl AsRef<Path> for WorkDir {
+    fn as_ref(&self) -> &Path {
+        self
+    }
+}
+
+impl Drop for WorkDir {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.disable_cleanup(true);
+            eprintln!("kept for inspection: {}", self.0.path().display());
+        }
+    }
+}
+
+/// Remove `dir`, which all tests of this binary share, when the binary ends.
+/// A static is never dropped, so it cannot own the directory.
+pub fn remove_at_exit(dir: tempfile::TempDir) -> PathBuf {
+    static DIRS: Mutex<Vec<tempfile::TempDir>> = Mutex::new(Vec::new());
+    extern "C" fn remove() {
+        if let Ok(mut dirs) = DIRS.lock() {
+            dirs.clear();
+        }
+    }
+    let path = dir.path().to_path_buf();
+    let mut dirs = DIRS.lock().unwrap();
+    if dirs.is_empty() {
+        // SAFETY: `remove` is a plain function that does not unwind.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        assert_eq!(unsafe { libc::atexit(remove) }, 0);
+    }
+    dirs.push(dir);
+    path
 }
 
 /// A `TempDir` under a root every ancestor of which passes the guard's
@@ -114,12 +171,13 @@ pub fn temp_root_abs(posix: &str) -> String {
 /// Unique fail-closed audit log path for spawned `mcp-writ run` processes.
 pub fn next_audit_log_path() -> PathBuf {
     let dir = AUDIT_DIR.get_or_init(|| {
-        tempfile::Builder::new()
+        let dir = tempfile::Builder::new()
             .prefix("mcp_writ_audit_")
             .tempdir_in(real_temp_base())
-            .expect("failed to create audit log temp directory")
+            .expect("failed to create audit log temp directory");
+        remove_at_exit(dir)
     });
-    dir.path().join(format!(
+    dir.join(format!(
         "audit-{}.jsonl",
         AUDIT_SEQ.fetch_add(1, Ordering::Relaxed)
     ))

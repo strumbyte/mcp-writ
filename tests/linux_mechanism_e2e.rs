@@ -1518,10 +1518,13 @@ fn masked_tmp_workload_is_screened_before_spawn() {
     let Some(bin) = fixture() else { return };
 
     // Copy the fixture under `/tmp` — the tree init masks when the
-    // resolv.conf redirect takes its bind-mount branch. A per-pid name
-    // keeps parallel runs from colliding; `fs::copy` carries the exec
-    // mode over.
-    let masked_exe = PathBuf::from(format!("/tmp/mcp-writ-e2e-masked-{}", std::process::id()));
+    // resolv.conf redirect takes its bind-mount branch. `fs::copy`
+    // carries the exec mode over.
+    let masked_dir = tempfile::Builder::new()
+        .prefix("mcp-writ-e2e-masked-")
+        .tempdir_in("/tmp")
+        .expect("directory under /tmp");
+    let masked_exe = masked_dir.path().join("fixture");
     std::fs::copy(&bin, &masked_exe).expect("copy fixture under /tmp");
     let force: &[(&str, &str)] = &[("MCP_WRIT_NS_FORCE_TMP_MASK", "1")];
     let rules = format!(
@@ -1581,7 +1584,6 @@ fn masked_tmp_workload_is_screened_before_spawn() {
     // the workload also runs and the spawn record names the masked
     // root. Without a mounted hierarchy native is never selectable.
     if !common::linux_cgroup_v2_mounted() {
-        let _ = std::fs::remove_file(&masked_exe);
         common::skip_e2e_test("falling back to native requires a mounted cgroup v2 hierarchy");
         return;
     }
@@ -1641,8 +1643,6 @@ fn masked_tmp_workload_is_screened_before_spawn() {
             run.stderr
         );
     }
-
-    let _ = std::fs::remove_file(&masked_exe);
 }
 
 /// The previously unverified leg from

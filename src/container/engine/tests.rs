@@ -166,13 +166,30 @@ fn image_build_args_place_no_cache_before_context() {
     );
 }
 
+/// A stub CLI, removed with its directory when dropped.
+struct CliStub(std::path::PathBuf);
+
+impl std::ops::Deref for CliStub {
+    type Target = std::path::Path;
+
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for CliStub {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.0.parent().unwrap());
+    }
+}
+
 /// A stub CLI printing `body`'s command output — `.cmd` on Windows
 /// (std spawns batch files through cmd.exe), a shell script
 /// elsewhere. The stub must live under an owner-only directory: an
 /// ambient temp dir can inherit write grants to other named
 /// principals, and the Caller-class override path resolution refuses
 /// those — exactly as it refuses them for real operator overrides.
-fn cli_stub(body: &str) -> std::path::PathBuf {
+fn cli_stub(body: &str) -> CliStub {
     let dir = crate::fspriv::create_private_tempdir("cli-stub").unwrap();
     #[cfg(windows)]
     let (name, script) = ("stub.cmd", format!("{body}\r\n"));
@@ -187,7 +204,7 @@ fn cli_stub(body: &str) -> std::path::PathBuf {
         perms.set_mode(0o755);
         std::fs::set_permissions(&path, perms).unwrap();
     }
-    path
+    CliStub(path)
 }
 
 /// A wedged CLI is bounded, not waited on forever —
@@ -512,7 +529,7 @@ fn removal_probe_rejects_partial_output_and_expired_deadlines() {
 
 /// A stub `wslc` CLI answering `--version` with `wslc <ver>` —
 /// the fixture ignores every argument.
-fn wslc_stub(version: &str) -> std::path::PathBuf {
+fn wslc_stub(version: &str) -> CliStub {
     #[cfg(windows)]
     let body = format!("@echo wslc {version}");
     #[cfg(not(windows))]
@@ -532,7 +549,7 @@ fn resolve_engine_wslc_resolves_the_validated_line() {
     let stub = wslc_stub("3.0.1.0");
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     unsafe {
-        std::env::set_var(crate::container::windows_probe::WSLC_EXE_ENV, &stub);
+        std::env::set_var(crate::container::windows_probe::WSLC_EXE_ENV, &*stub);
     }
     let engine = resolve_engine(Some(EngineKind::Wslc)).expect("the validated-line stub resolves");
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
@@ -561,7 +578,7 @@ fn resolve_engine_wslc_refuses_an_unvalidated_version() {
         let stub = wslc_stub(version);
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe {
-            std::env::set_var(crate::container::windows_probe::WSLC_EXE_ENV, &stub);
+            std::env::set_var(crate::container::windows_probe::WSLC_EXE_ENV, &*stub);
         }
         let result = resolve_engine(Some(EngineKind::Wslc));
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
