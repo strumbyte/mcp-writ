@@ -545,7 +545,7 @@ mcp-writ generate-policy --binary /usr/bin/node --output policy.kdl -- node my-m
 mcp-writ generate-policy --self-test -- python server.py
 ```
 
-`--self-test` は必ず草案を出したあと、stderr に `auditor: pass/fail` と別行の `warden:` を出す。Auditor プローブは、deny ツール、スキーマ外の呼び出し、秘密パス、サーバープロセスにだけ許可したパスが拒否されることを確かめ、許可した各ツールへ見本の呼び出しを 1 回行う。パスを取らないツールは受け付けなければならず、許可の追加待ちのツールは失敗とせず名前を示す。秘密パスは、親ディレクトリをツールに許可した状態でも試し、データを足した後も overlay が効くことを示す。Auditor プローブの詳細は checker の結果であり、実プロキシの観察ではない。JSON-RPC のポリシーエラー、MCP の `isError`、捏造した `EACCES` 文言は Warden pass にしない。Warden `pass` は、ハンドシェイクと制御呼び出しのあと Linux で SIGSYS を観測した場合だけである。非 Linux では子が起動できれば `warden: skipped`、起動失敗なら `warden: inconclusive`。stderr には `spawn:` があり、Linux では診断用 overlay（元ドラフトではない）を示す `probe-policy:` もある。草案の自動適用はしない。
+`--self-test` は必ず草案を出したあと、stderr に `auditor: pass/fail` と別行の `warden:` を出す。Auditor プローブは、deny ツール、スキーマ外の呼び出し、秘密パス、サーバープロセスにだけ許可したパスが拒否されることを確かめ、許可した各ツールへ見本の呼び出しを 1 回行う。パスを取らないツールは受け付けなければならず、許可の追加待ちのツールは失敗とせず名前を示す。秘密パスは、親ディレクトリをツールに許可した状態でも試し、データを足した後も overlay が効くことを示す。パスを取るのに試せなかったツールは名前を示す。Auditor プローブの詳細は checker の結果であり、実プロキシの観察ではない。JSON-RPC のポリシーエラー、MCP の `isError`、捏造した `EACCES` 文言は Warden pass にしない。Warden `pass` は、ハンドシェイクと制御呼び出しのあと Linux で SIGSYS を観測した場合だけである。非 Linux では子が起動できれば `warden: skipped`、起動失敗なら `warden: inconclusive`。stderr には `spawn:` があり、Linux では診断用 overlay（元ドラフトではない）を示す `probe-policy:` もある。草案の自動適用はしない。
 
 **草案に出る解析の抜け:** 解析できなかった部分は `// REVIEW:` コメントになる。見つからなかった能力を「能力がない」と読み違えないためである。
 

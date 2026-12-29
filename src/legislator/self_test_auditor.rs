@@ -128,6 +128,38 @@ fn is_schema_refusal(violation: &PolicyViolation) -> bool {
     )
 }
 
+/// `policy` without the rules on destinations. A call has to fill in every
+/// argument its schema requires, and a refused `url` among them would hide
+/// that the path beside it was accepted.
+fn without_destination_rules(policy: &Policy) -> Policy {
+    let mut open = policy.clone();
+    open.network = Default::default();
+    open.network.outbound.deny_all_others = false;
+    for tool in &mut open.tools {
+        tool.network = None;
+        // `read_only` refuses hosts and URLs; it says nothing about paths.
+        tool.side_effect = None;
+    }
+    open
+}
+
+/// The end of a path probe's detail: the tools that may take a path but got no
+/// call that shows how theirs is judged.
+fn untested_note(untested: &[&str]) -> String {
+    if untested.is_empty() {
+        return String::new();
+    }
+    format!(
+        "; not tested, because no call could be made that shows it: {}",
+        untested.join(", ")
+    )
+}
+
+/// Whether a call to `tool` may name a path, as far as its schema says.
+fn may_take_path(tool: &ToolPolicy) -> bool {
+    tool.args_schema.as_deref().is_none_or(schema_names_path)
+}
+
 /// No allowed tool may be given a secret path: not under the draft, and not
 /// after its operator grants the directory the secret is in. The draft grants
 /// tools no data, so only the second shows that the overlay works.
@@ -137,7 +169,8 @@ fn probe_secret_path(policy: &Policy) -> AuditorProbe {
         return AuditorProbe::skip(NAME, "no allowed tool".to_string());
     }
     let secret = format!("{PROBE_DATA_DIR}/.ssh/id_rsa");
-    let mut granted = policy.clone();
+    let draft = without_destination_rules(policy);
+    let mut granted = draft.clone();
     for tool in &mut granted.tools {
         tool.fs = Some(FsToolPolicy::new(
             vec![format!("{PROBE_DATA_DIR}/**")],
@@ -146,11 +179,14 @@ fn probe_secret_path(policy: &Policy) -> AuditorProbe {
         tool.fs_explicit = true;
     }
     let mut overlay_reason = None;
+    let mut untested = Vec::new();
     for (policy, when) in [
-        (policy, "the draft"),
+        (&draft, "the draft"),
         (&granted, "a grant on its directory"),
     ] {
+        untested.clear();
         for tool in policy.tools.iter().filter(|t| t.allowed) {
+            let mut tested = false;
             for call in calls_with_path(policy, tool, &secret) {
                 match call.denial {
                     None => {
@@ -164,9 +200,13 @@ fn probe_secret_path(policy: &Policy) -> AuditorProbe {
                     }
                     Some(v) if matches!(v.kind, checker::DenialKind::SecretOverlay { .. }) => {
                         overlay_reason.get_or_insert(v.reason);
+                        tested = true;
                     }
                     Some(_) => {}
                 }
+            }
+            if !tested && may_take_path(tool) {
+                untested.push(tool.name.as_str());
             }
         }
     }
@@ -175,7 +215,8 @@ fn probe_secret_path(policy: &Policy) -> AuditorProbe {
             NAME,
             format!(
                 "checker policy error, also with {PROBE_DATA_DIR} granted to the tools \
-                 (not a live proxy observation): {reason}"
+                 (not a live proxy observation): {reason}{}",
+                untested_note(&untested)
             ),
         ),
         None => AuditorProbe::skip(
@@ -202,21 +243,31 @@ fn probe_runtime_path(policy: &Policy) -> AuditorProbe {
         .collect();
     paths.sort_unstable();
     paths.dedup();
+    let policy = &without_destination_rules(policy);
     let mut refused = 0usize;
+    let mut untested = Vec::new();
     for tool in policy.tools.iter().filter(|t| t.allowed) {
+        let before = refused;
         for path in &paths {
             for call in calls_with_path(policy, tool, path) {
-                if call.denial.is_none() {
-                    return AuditorProbe::fail(
-                        NAME,
-                        format!(
-                            "'{}' accepted {}={path}, a path granted for the server process",
-                            tool.name, call.key
-                        ),
-                    );
+                match call.denial {
+                    None => {
+                        return AuditorProbe::fail(
+                            NAME,
+                            format!(
+                                "'{}' accepted {}={path}, a path granted for the server process",
+                                tool.name, call.key
+                            ),
+                        );
+                    }
+                    // With no rule on destinations left, the target is the path.
+                    Some(v) if v.kind == checker::DenialKind::DeniedTarget => refused += 1,
+                    Some(_) => {}
                 }
-                refused += 1;
             }
+        }
+        if refused == before && may_take_path(tool) {
+            untested.push(tool.name.as_str());
         }
     }
     if refused == 0 {
@@ -228,7 +279,8 @@ fn probe_runtime_path(policy: &Policy) -> AuditorProbe {
     AuditorProbe::pass(
         NAME,
         format!(
-            "checker policy error for each of {refused} calls that name a path granted for the server process"
+            "checker policy error for each of {refused} calls that name a path granted for the server process{}",
+            untested_note(&untested)
         ),
     )
 }
@@ -573,6 +625,57 @@ mod tests {
         let policy = parse_kdl_policy(kdl).unwrap();
         let p = probe_secret_path(&policy);
         assert!(!p.passed && !p.skipped, "{p:?}");
+    }
+
+    /// The destination that the call also names is refused, but the path that
+    /// belongs to the server process was not.
+    #[test]
+    fn a_refused_destination_does_not_hide_an_accepted_runtime_path() {
+        let schema = r#"args_schema="{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}},\"required\":[\"url\"]}""#;
+        for tool in [
+            format!("side_effect=\"network\" {schema}"),
+            format!("side_effect=\"read_only\" {schema}"),
+            format!(
+                "side_effect=\"network\" {schema} {{ network {{ allow host=\"example.com\" }} }}"
+            ),
+        ] {
+            let kdl = format!(
+                r##"
+                policy version=2
+                defaults {{ filesystem {{ allow "/proc/**" mode="read" }} }}
+                server "t" {{
+                    tool "download" {tool}
+                }}
+                "##
+            );
+            let p = probe(&kdl, "runtime-path");
+            assert!(!p.passed && !p.skipped, "{tool}: {p:?}");
+        }
+    }
+
+    /// A schema may leave no call for a probe to make. The tool is named, so
+    /// that a pass is not read as covering it.
+    #[test]
+    fn a_tool_the_path_probes_cannot_call_is_named() {
+        let nested = r#"{\"type\":\"object\",\"properties\":{\"opts\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}},\"additionalProperties\":false}"#;
+        let closed = r#"{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"#;
+        let kdl = format!(
+            r##"
+            policy version=2
+            defaults {{ filesystem {{ allow "/proc/**" mode="read"; secret-overlay #true }} }}
+            server "t" {{
+                server-defaults {{ filesystem {{ allow none=#true }} }}
+                tool "read_file" side_effect="read_only"
+                tool "nested" side_effect="read_only" args_schema="{nested}"
+                tool "status" side_effect="read_only" args_schema="{closed}"
+            }}
+            "##
+        );
+        for name in ["secret-path", "runtime-path"] {
+            let p = probe(&kdl, name);
+            assert!(p.passed && p.detail.contains("nested"), "{p:?}");
+            assert!(!p.detail.contains("status"), "it takes no path: {p:?}");
+        }
     }
 
     #[test]

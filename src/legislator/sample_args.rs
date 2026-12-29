@@ -9,6 +9,9 @@ use crate::schema_spec::{member_opt, str_val};
 const MAX_DEPTH: usize = 32;
 /// Bound on a sampled string or array, whatever minimum the schema asks for.
 const MAX_SAMPLE_LEN: usize = 256;
+/// Bound on the text of a whole sample. Nested arrays multiply, so the bound
+/// on each one does not hold the sample down.
+const MAX_SAMPLE_BYTES: usize = 64 * 1024;
 
 /// `true` when `schema` declares, at any depth, an argument that the Auditor
 /// reads as a path by its name. A schema that cannot be read, or that nests
@@ -32,8 +35,8 @@ fn names_path(value: RawJsonValue<'_, '_>, depth: usize) -> bool {
 }
 
 /// The `properties` of one schema object whose names the Auditor reads as
-/// paths, with whether the argument is an array. A number or a boolean never
-/// carries a path, whatever its name.
+/// paths. One that can only be a number or a boolean never carries a path,
+/// whatever its name.
 fn path_arguments<'t, 'r>(
     schema: RawJsonValue<'t, 'r>,
 ) -> impl Iterator<Item = (String, RawJsonValue<'t, 'r>)> {
@@ -43,11 +46,12 @@ fn path_arguments<'t, 'r>(
         .flatten()
         .filter_map(|(k, sub)| Some((str_val(k).ok()?.into_owned(), sub)))
         .filter(|(name, sub)| {
+            let types = type_names(*sub);
             crate::pathutil::is_path_field_name(name)
-                && !matches!(
-                    type_name(*sub).as_deref(),
-                    Some("integer" | "number" | "boolean")
-                )
+                && (types.is_empty()
+                    || types
+                        .iter()
+                        .any(|t| !matches!(t.as_str(), "integer" | "number" | "boolean")))
         })
 }
 
@@ -58,17 +62,20 @@ pub(crate) fn top_level_path_arguments(schema: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The first type a schema names other than `null`.
-fn type_name(schema: RawJsonValue<'_, '_>) -> Option<String> {
-    let ty = member_opt(schema, "type")?;
-    match ty.to_array() {
-        Ok(types) => types
-            .into_iter()
-            .filter_map(|t| str_val(t).ok())
-            .find(|t| t != "null")
-            .map(|t| t.into_owned()),
-        Err(_) => str_val(ty).ok().map(|t| t.into_owned()),
-    }
+/// The types a schema names, other than `null`.
+fn type_names(schema: RawJsonValue<'_, '_>) -> Vec<String> {
+    let Some(ty) = member_opt(schema, "type") else {
+        return Vec::new();
+    };
+    let names: Vec<_> = match ty.to_array() {
+        Ok(types) => types.collect(),
+        Err(_) => vec![ty],
+    };
+    names
+        .into_iter()
+        .filter_map(|t| Some(str_val(t).ok()?.into_owned()))
+        .filter(|t| t != "null")
+        .collect()
 }
 
 /// The smallest `arguments` object `schema` should accept, plus `path` under
@@ -89,7 +96,10 @@ pub(crate) fn sample_arguments(schema: Option<&str>, path: Option<(&str, &str)>)
         let takes_array = parsed
             .as_ref()
             .and_then(|json| member_opt(member_opt(json.value(), "properties")?, key))
-            .is_some_and(|sub| type_name(sub).as_deref() == Some("array"));
+            .map(type_names)
+            .is_some_and(|types| {
+                types.iter().any(|t| t == "array") && !types.iter().any(|t| t == "string")
+            });
         let value = if takes_array {
             Json([path]).to_string()
         } else {
@@ -109,19 +119,27 @@ fn object_text(members: &[(String, String)]) -> String {
     format!("{{{}}}", body.join(","))
 }
 
-/// A value for each member `schema` requires.
+/// A value for each member `schema` requires. `None` past the bounds.
 fn sample_members(schema: RawJsonValue<'_, '_>, depth: usize) -> Option<Vec<(String, String)>> {
     let Some(required) = member_opt(schema, "required") else {
         return Some(Vec::new());
     };
     let properties = member_opt(schema, "properties");
     let mut out = Vec::new();
+    let mut bytes = 0usize;
     for name in required.to_array().ok()? {
+        if out.len() == MAX_SAMPLE_LEN {
+            return None;
+        }
         let name = str_val(name).ok()?.into_owned();
         let value = match properties.and_then(|p| member_opt(p, &name)) {
             Some(sub) => sample_value(sub, depth + 1)?,
             None => "\"sample\"".to_string(),
         };
+        bytes += name.len() + value.len();
+        if bytes > MAX_SAMPLE_BYTES {
+            return None;
+        }
         out.push((name, value));
     }
     Some(out)
@@ -149,7 +167,7 @@ fn sample_value(schema: RawJsonValue<'_, '_>, depth: usize) -> Option<String> {
             .and_then(|v| v.as_raw_str().parse().ok())
             .unwrap_or(0)
     };
-    match type_name(schema)?.as_str() {
+    match type_names(schema).first()?.as_str() {
         "string" => {
             let len = count("minLength").max("sample".len()).min(MAX_SAMPLE_LEN);
             let max = member_opt(schema, "maxLength").map_or(len, |_| count("maxLength"));
@@ -175,6 +193,9 @@ fn sample_value(schema: RawJsonValue<'_, '_>, depth: usize) -> Option<String> {
                 Some(items) => sample_value(items, depth + 1)?,
                 None => "\"sample\"".to_string(),
             };
+            if (item.len() + 1) * len > MAX_SAMPLE_BYTES {
+                return None;
+            }
             Some(format!("[{}]", vec![item; len].join(",")))
         }
         "object" => Some(object_text(&sample_members(schema, depth)?)),
@@ -191,6 +212,7 @@ mod tests {
         for schema in [
             r#"{"type":"object","properties":{"path":{"type":"string"}}}"#,
             r#"{"properties":{"repoPath":{"type":["string","null"]}}}"#,
+            r#"{"properties":{"path":{"type":["integer","string"]}}}"#,
             r#"{"properties":{"paths":{"type":"array","items":{"type":"string"}}}}"#,
             r#"{"properties":{"edit":{"type":"object","properties":{"file":{"type":"string"}}}}}"#,
             r##"{"properties":{"a":{"$ref":"#/$defs/A"}},"$defs":{"A":{"properties":{"dir":{}}}}}"##,
@@ -208,6 +230,7 @@ mod tests {
             r#"{"type":"object"}"#,
             r#"{"properties":{"url":{"type":"string"},"sql":{"type":"string"}}}"#,
             r#"{"properties":{"root":{"type":"integer"},"xPath":{"type":"string"}}}"#,
+            r#"{"properties":{"root":{"type":["null","integer","boolean"]}}}"#,
             r#"{"required":["path"],"properties":{"note":{"description":"path"}}}"#,
         ] {
             assert!(!schema_names_path(schema), "{schema}");
@@ -251,5 +274,28 @@ mod tests {
     fn a_schema_that_cannot_be_sampled_gives_nothing() {
         let schema = r##"{"properties":{"a":{"$ref":"#/$defs/A"}},"required":["a"]}"##;
         assert_eq!(sample_arguments(Some(schema), None), None);
+    }
+
+    /// Each level multiplies the one inside it, and each member adds to the
+    /// rest, so a bound on one array does not bound the sample.
+    #[test]
+    fn a_small_schema_cannot_ask_for_a_large_sample() {
+        let mut nested = r#"{"type":"string"}"#.to_string();
+        for _ in 0..3 {
+            nested = format!(r#"{{"type":"array","minItems":200,"items":{nested}}}"#);
+        }
+        let many: Vec<String> = (0..200).map(|i| format!("\"k{i}\"")).collect();
+        let wide = format!(
+            r#"{{"type":"object","additionalProperties":true,"required":[{}],"properties":{{{}}}}}"#,
+            many.join(","),
+            many.iter()
+                .map(|k| format!(r#"{k}:{{"type":"array","minItems":200}}"#))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let nested = format!(r#"{{"required":["a"],"properties":{{"a":{nested}}}}}"#);
+        for schema in [nested, wide] {
+            assert_eq!(sample_arguments(Some(&schema), None), None);
+        }
     }
 }
