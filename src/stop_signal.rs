@@ -1,4 +1,5 @@
-//! The signals that end a host-side session (`run`, `run-image`).
+//! The signals that end a host-side session (`run`, `run-image`), and the
+//! one that ends its child when the guard could not: after a SIGKILL.
 
 /// A signal that ends a host-side session.
 #[derive(Debug, PartialEq, Eq)]
@@ -127,5 +128,35 @@ pub fn discard_dead_stderr() {
         // SAFETY: `null` is open for the call; fd 2 is this process's stderr.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe { libc::dup2(null.as_raw_fd(), libc::STDERR_FILENO) };
+    }
+}
+
+/// Have the kernel send `signal` to the child of `cmd` when this process
+/// dies, which SIGKILL gives no chance to do. It reaches that child alone,
+/// not its descendants, and the child can turn it off.
+///
+/// The kernel acts on the end of the *thread* that spawns `cmd`: spawn it
+/// from the calling thread or from one that also lasts until the process
+/// ends. Of the callers, only the main thread is known to, so a command
+/// prepared on another one is left as it is.
+#[cfg(target_os = "linux")]
+pub fn end_with_guard(cmd: &mut std::process::Command, signal: libc::c_int) {
+    use std::os::unix::process::CommandExt;
+    let guard = std::process::id() as libc::pid_t;
+    // SAFETY: an argument-free query, and a closure of scalar-only,
+    // async-signal-safe system calls.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        if libc::gettid() != guard {
+            return;
+        }
+        cmd.pre_exec(move || {
+            libc::prctl(libc::PR_SET_PDEATHSIG, signal);
+            // The guard may have died before the call above.
+            if libc::getppid() != guard {
+                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
     }
 }

@@ -26,10 +26,61 @@ pub fn image_ref_is_digest_pinned(image: &str) -> bool {
 struct TempLaunchDir {
     dir: PathBuf,
     retain: bool,
+    /// Its lock tells [`remove_abandoned_launches`] that the launch lives.
+    #[cfg(target_os = "linux")]
+    _held: std::fs::File,
+}
+
+/// The name a launch gives its container.
+fn unit_name(launch_id: uuid::Uuid) -> String {
+    format!("mcp-writ-{}", launch_id.simple())
+}
+
+/// Remove the containers and the staged files of `run-image` launches that
+/// were killed, or that could not confirm their own cleanup. Files whose
+/// container is not proven gone stay for the next launch.
+#[cfg(target_os = "linux")]
+fn remove_abandoned_launches(engine: &dyn ContainerEngine) {
+    let temp = std::env::temp_dir(); // nosemgrep: rust.lang.security.temp-dir.temp-dir
+    let prefix = format!("mcp-writ-run-image-{}-", engine.name());
+    for (dir, _held) in crate::fspriv::abandoned_dirs(&temp, &prefix) {
+        // Any program of this user can create such a directory, so it may
+        // name nothing but a launch's container.
+        let Some(launch_id) = dir
+            .file_name()
+            .and_then(|name| name.to_str()?.strip_prefix(&prefix)?.split('-').next())
+            .and_then(|id| uuid::Uuid::try_parse(id).ok())
+        else {
+            continue;
+        };
+        if !backends::oci::remove_unit(engine, &unit_name(launch_id)) {
+            eprintln!(
+                "[run-image] a killed launch's container may still run; its files stay at {}",
+                dir.display()
+            );
+            // An engine that does not answer is slow to fail.
+            break;
+        }
+        if let Err(e) = std::fs::remove_dir_all(&dir) {
+            eprintln!("[run-image] cannot remove {}: {e}", dir.display());
+        }
+    }
 }
 
 impl TempLaunchDir {
-    fn new() -> Result<Self, std::io::Error> {
+    #[cfg(target_os = "linux")]
+    fn new(engine: &str, launch_id: uuid::Uuid) -> Result<Self, std::io::Error> {
+        let label = format!("run-image-{engine}-{}", launch_id.simple());
+        let (dir, held) = crate::fspriv::create_held_tempdir(&label)?;
+        Ok(Self {
+            dir,
+            retain: false,
+            _held: held,
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn new(_engine: &str, _launch_id: uuid::Uuid) -> Result<Self, std::io::Error> {
         let dir = crate::fspriv::create_private_tempdir("run-launch")?;
         Ok(Self { dir, retain: false })
     }
@@ -943,6 +994,9 @@ async fn run_image_inner_with_engine(
         Some("policy bound and exported self-contained".to_string()),
     );
 
+    #[cfg(target_os = "linux")]
+    remove_abandoned_launches(engine.as_ref());
+
     // From here on there is something to clean up: a signal that arrives
     // before the wait is held for it, by which time the container has an
     // identity to remove it by.
@@ -950,8 +1004,8 @@ async fn run_image_inner_with_engine(
 
     // One private temp dir carries the exported policy, the guest
     // report mount, and the container id file.
-    let mut temp_dir =
-        TempLaunchDir::new().map_err(|e| format!("failed to create temp dir for policy: {e}"))?;
+    let mut temp_dir = TempLaunchDir::new(&engine_name, rec.launch_id)
+        .map_err(|e| format!("failed to create temp dir for policy: {e}"))?;
     let temp_policy_dir = temp_dir.policy_dir();
     std::fs::create_dir(&temp_policy_dir)
         .map_err(|e| format!("failed to create policy dir for mount: {e}"))?;
@@ -1176,7 +1230,7 @@ async fn run_image_inner_with_engine(
         // publishes the substrate id *after* creation, so a cancellation
         // inside that gap would leave a detached, unnameable unit. The
         // launch id is a fresh uuid, making the name unique per launch.
-        unit_name: Some(format!("mcp-writ-{}", rec.launch_id.simple())),
+        unit_name: Some(unit_name(rec.launch_id)),
     };
     // The guest runner itself: a host-resolved binary is mounted
     // read-only over the image's entrypoint path — the bytes at that

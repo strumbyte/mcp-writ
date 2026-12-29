@@ -64,7 +64,7 @@ pub const LIMITATIONS: &[&str] = &[
     "if the supervisor itself dies abruptly (SIGKILL on the launcher) \
      the private cgroup and its attached programs can be left behind \
      — leftover members stay kernel-denied (fail-closed) until the \
-     residue is removed with rmdir + bpftool detach",
+     same user's next launch kills them and removes the cgroup",
     "no fallback: if this route cannot start it refuses the launch — \
      it never silently substitutes unotify or the ordinary pipeline",
 ];

@@ -60,7 +60,7 @@
 //!   supervised child cannot keep running enforced-but-unsupervised
 //!   (or block the rmdir). If the supervisor itself dies abruptly the
 //!   cgroup and attached programs are left behind; members stay
-//!   kernel-denied until the residue is removed.
+//!   kernel-denied until the next launch removes the residue.
 
 #[cfg(test)]
 mod tests;

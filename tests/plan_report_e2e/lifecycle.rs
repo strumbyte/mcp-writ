@@ -691,6 +691,102 @@ async fn interrupted_session(signal: i32, name: &str, reason: &str) {
     );
 }
 
+/// SIGKILL gives the guard no chance to clean up. The kernel ends the server
+/// with it, even one that ignores the end of its input; what the server
+/// started, and the cgroup, go with the next launch.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn killed_guard_leaves_nothing_after_the_next_launch() {
+    let dir = common::real_tempdir();
+    let policy = write_policy(&dir);
+    let launch = |args: &[&str]| {
+        Command::new(bin())
+            .args(["run", "--dry-run", "--policy"])
+            .arg(&policy)
+            .arg("--")
+            .args(args)
+            .env_remove("MCP_WRIT_SKIP_SANDBOX")
+            .env("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn mcp-writ")
+    };
+    let pidfile = dir.path().join("pids");
+    let mut guard = launch(&[
+        "sh",
+        "-c",
+        "sleep 60 & echo $$ $! > \"$1\"; wait",
+        "sh",
+        pidfile.to_str().unwrap(),
+    ]);
+    let guard_pid = guard.id().expect("guard pid");
+    let cgroups = || {
+        std::fs::read_dir("/sys/fs/cgroup")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| {
+                let name = entry.file_name();
+                let prefix = format!("mcp-writ-run-{guard_pid}-");
+                name.to_string_lossy().starts_with(&prefix)
+            })
+            .count()
+    };
+    let stopped = async |pid: u32| {
+        for _ in 0..500 {
+            if matches!(still_running(pid), Ok(false)) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    };
+    let mut pids = Vec::new();
+    for _ in 0..(TIMEOUT_SECS * 100) {
+        pids = std::fs::read_to_string(&pidfile)
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(|pid| pid.parse::<u32>().unwrap())
+            .collect();
+        if pids.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let [server, server_child] = pids[..] else {
+        panic!("the workload did not record its processes: {pids:?}");
+    };
+    let has_cgroup = cgroups() == 1;
+
+    // The client stays connected, so the end of its input does not end the
+    // server.
+    let stdin = guard.stdin.take();
+    guard.kill().await.expect("kill the guard");
+    assert!(stopped(server).await, "the server outlived its guard");
+    drop(stdin);
+
+    let next = timeout(Duration::from_secs(TIMEOUT_SECS), launch(&["true"]).wait())
+        .await
+        .expect("the next launch timed out")
+        .expect("wait mcp-writ");
+    assert_eq!(next.code(), Some(0));
+    if has_cgroup {
+        assert!(
+            stopped(server_child).await,
+            "the server's child outlived the next launch"
+        );
+        assert_eq!(cgroups(), 0, "the killed session's cgroup is still there");
+    } else {
+        // Without the cgroup nothing names the child as ours.
+        // SAFETY: a plain signal to the test's own process.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe { libc::kill(server_child as libc::pid_t, libc::SIGKILL) };
+    }
+}
+
 /// A signal that arrives while the session is still being set up ends it
 /// like a later one. The guard listens from right before the spawn, so the
 /// signals here are sent as soon as it does.

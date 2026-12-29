@@ -62,6 +62,8 @@ pub(crate) use snapshot::TreeSnapshot;
 #[cfg(windows)]
 pub use tempdir::restrict_handle_owner_only;
 pub(crate) use tempdir::unique_suffix;
+#[cfg(target_os = "linux")]
+pub(crate) use tempdir::{HELD_SUFFIX, abandoned_dirs, create_held_dir, create_held_tempdir};
 pub use tempdir::{create_owner_private_dir, create_private_tempdir, restrict_owner_only};
 #[cfg(windows)]
 pub(crate) use winsec::{

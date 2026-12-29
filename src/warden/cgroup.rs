@@ -50,7 +50,8 @@ pub(crate) struct CgroupView {
 /// teardown are SIGKILLed by the caller before the rmdir (see
 /// [`CgroupView::kill_members`]); the directory only outlives the
 /// workload when a member's reaping outruns the rmdir window or the
-/// supervisor itself dies abruptly — a documented residue, not a leak.
+/// supervisor itself dies abruptly — a residue the next launch removes
+/// (see [`remove_abandoned`]).
 pub(crate) struct LifetimeCgroup {
     pub(crate) dir: PathBuf,
     /// Open dir fd — the eBPF route attaches its programs to it; kept
@@ -146,19 +147,44 @@ fn mono_nanos() -> u64 {
     t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
 }
 
-impl LifetimeCgroup {
-    /// Create `/sys/fs/cgroup/mcp-writ-<tag>-<pid>-<nonce>` and open it.
-    pub(crate) fn create(tag: &str) -> io::Result<Self> {
-        let nonce = format!("mcp-writ-{tag}-{}-{}", std::process::id(), mono_nanos());
-        let dir = Path::new(CGROUP_ROOT).join(nonce);
-        std::fs::create_dir(&dir)?;
-        match File::open(&dir) {
-            Ok(fd) => Ok(Self { dir, fd }),
-            Err(e) => {
-                let _ = std::fs::remove_dir(&dir);
-                Err(e)
-            }
+/// Kill what the sessions of killed guards left running and remove their
+/// cgroups. A guard that got SIGKILL ends its server alone, if at all; the
+/// next launch finds the rest here. A workload that can read the hierarchy
+/// can hold the lock itself and stay.
+pub(crate) fn remove_abandoned() {
+    for (dir, _held) in crate::fspriv::abandoned_dirs(Path::new(CGROUP_ROOT), "mcp-writ-") {
+        let view = CgroupView { dir };
+        let left = view.kill_members();
+        let removed = std::fs::remove_dir(&view.dir);
+        tracing::warn!(
+            "Warden: ended what a killed session left in {}{}",
+            view.dir.display(),
+            removed
+                .err()
+                .map_or_else(String::new, |e| format!(" (not removed: {e})"))
+        );
+        // The wait for a member that does not die is long: one per launch.
+        if left > 0 {
+            break;
         }
+    }
+}
+
+impl LifetimeCgroup {
+    /// Create `/sys/fs/cgroup/mcp-writ-<tag>-<pid>-<nonce>.held` and open
+    /// it. The lock on `fd` tells [`remove_abandoned`] that it is in use.
+    pub(crate) fn create(tag: &str) -> io::Result<Self> {
+        let (dir, fd) = crate::fspriv::create_held_dir(|| {
+            let dir = Path::new(CGROUP_ROOT).join(format!(
+                "mcp-writ-{tag}-{}-{}{}",
+                std::process::id(),
+                mono_nanos(),
+                crate::fspriv::HELD_SUFFIX
+            ));
+            std::fs::create_dir(&dir)?;
+            Ok(dir)
+        })?;
+        Ok(Self { dir, fd })
     }
 
     /// Create the private cgroup *before* spawn and return it with a
@@ -177,6 +203,7 @@ impl LifetimeCgroup {
         if !Path::new(CGROUP_ROOT).join("cgroup.controllers").exists() {
             return None;
         }
+        remove_abandoned();
         let cg = Self::create(tag).ok()?;
         match std::fs::OpenOptions::new()
             .write(true)

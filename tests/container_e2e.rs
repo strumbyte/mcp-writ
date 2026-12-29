@@ -1380,6 +1380,76 @@ async fn test_container_run_image_signal_during_startup_cleans_up() {
     launch.delete_images().await;
 }
 
+/// SIGKILL gives the guard no chance to clean up. The engine CLI then ends
+/// even a container that ignores the end of its input; the next launch
+/// removes the staged files, and the container if the CLI was killed too.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_container_run_image_killed_guard_is_cleaned_up() {
+    let _lock = DOCKER_LOCK.lock().await;
+    let Some(launch) = ReportLaunch::prepare().await else {
+        return;
+    };
+    for with_cli in [false, true] {
+        let child = launch
+            .command()
+            .process_group(0)
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("failed to spawn mcp-writ run-image");
+        let mut child = ChildGuard(child);
+        let mut stdin = child.0.stdin.take().expect("stdin should be piped");
+        let mut reader = BufReader::new(child.0.stdout.take().unwrap()).lines();
+        session_handshake(&mut stdin, &mut reader).await;
+        let request = r#"{"jsonrpc":"2.0","id":90,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"/workspace/outlive-stdin"}}}"#;
+        let response = send_and_recv(&mut stdin, &mut reader, request).await;
+        assert!(
+            result_text(&response).is_some_and(|text| text.contains("outlive-stdin")),
+            "the server should have got the request: {response}"
+        );
+
+        let guard = child.0.id().expect("run-image is still running") as libc::pid_t;
+        // SAFETY: our own child, not waited for yet, and the group it leads.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let sent = unsafe { libc::kill(if with_cli { -guard } else { guard }, libc::SIGKILL) };
+        assert_eq!(sent, 0);
+        child.0.wait().await.unwrap();
+        drop(stdin);
+        if with_cli {
+            // Longer than a server that ends with its input takes.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert_eq!(launch.containers().await.len(), 1, "nothing to clean up");
+        } else {
+            timeout(Duration::from_secs(TIMEOUT_SECS), async {
+                while !launch.containers().await.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .expect("the container outlived its killed guard");
+        }
+        assert_eq!(launch.staged_files().len(), 1);
+
+        let mut next = ChildGuard(
+            launch
+                .command()
+                .stderr(Stdio::inherit())
+                .spawn()
+                .expect("failed to spawn mcp-writ run-image"),
+        );
+        let mut stdin = next.0.stdin.take().expect("stdin should be piped");
+        let mut reader = BufReader::new(next.0.stdout.take().unwrap()).lines();
+        session_handshake(&mut stdin, &mut reader).await;
+        assert_eq!(launch.containers().await.len(), 1, "only its own container");
+        assert_eq!(launch.staged_files().len(), 1, "only its own files");
+        send_signal(&next.0, libc::SIGTERM);
+        launch
+            .assert_ended_by(&mut next.0, libc::SIGTERM, "SIGTERM")
+            .await;
+    }
+    launch.delete_images().await;
+}
+
 #[cfg(unix)]
 fn send_signal(child: &tokio::process::Child, signal: i32) {
     let pid = child.id().expect("run-image is still running");

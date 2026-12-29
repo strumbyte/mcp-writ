@@ -2648,3 +2648,55 @@ fn only_roots_group_and_the_administrators_are_administrative() {
     // macOS `staff`, every ordinary user's primary group.
     assert!(!group_is_administrative(20, 80));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn only_the_marked_directories_of_a_gone_owner_are_abandoned() {
+    use super::tempdir::{HELD_SUFFIX, abandoned_dirs, create_held_dir};
+    let root = tempfile::tempdir().unwrap();
+    let make = |name: String| {
+        let dir = root.path().join(name);
+        std::fs::create_dir(&dir).map(|()| dir)
+    };
+    let (live, held) = create_held_dir(|| make(format!("writ-live{HELD_SUFFIX}"))).unwrap();
+    make("writ-unmarked".into()).unwrap();
+    make(format!("other{HELD_SUFFIX}")).unwrap();
+    let target = make("target".into()).unwrap();
+    std::os::unix::fs::symlink(target, root.path().join(format!("writ-link{HELD_SUFFIX}")))
+        .unwrap();
+    let abandoned = || abandoned_dirs(root.path(), "writ-");
+    assert!(abandoned().is_empty(), "the owner still lives");
+
+    drop(held);
+    let taken = abandoned();
+    assert_eq!(taken.len(), 1);
+    assert_eq!(taken[0].0, live);
+    assert!(abandoned().is_empty(), "another process is removing it");
+}
+
+/// A sweep can take a directory between its creation and its lock.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_directory_taken_before_its_lock_is_created_again() {
+    use super::tempdir::create_held_dir;
+    let root = tempfile::tempdir().unwrap();
+    let mut made = 0;
+    let mut sweeper = None;
+    let (dir, _held) = create_held_dir(|| {
+        made += 1;
+        let dir = root.path().join(made.to_string());
+        std::fs::create_dir(&dir)?;
+        match made {
+            1 => std::fs::remove_dir(&dir)?,
+            2 => {
+                let lock = std::fs::File::open(&dir)?;
+                lock.lock()?;
+                sweeper = Some(lock);
+            }
+            _ => {}
+        }
+        Ok(dir)
+    })
+    .unwrap();
+    assert_eq!(dir, root.path().join("3"));
+}

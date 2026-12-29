@@ -419,6 +419,9 @@ fn spawn_container_run<'a>(
             cmd.stdin(std::process::Stdio::piped());
         }
         cmd.stdout(std::process::Stdio::piped());
+        // The CLI forwards SIGTERM to the container, and `--rm` removes it.
+        #[cfg(target_os = "linux")]
+        crate::stop_signal::end_with_guard(cmd.as_std_mut(), libc::SIGTERM);
         spawn_with_terminal_safe_stderr(&mut cmd).map_err(EngineError::from)
     })
 }

@@ -699,9 +699,17 @@ input keeps running until a signal stops it. On Unix, SIGINT (exit 130), SIGTERM
 process tree at once, remove the session's cgroup, close the audit bracket,
 and finish the `--report`. The server gets no grace period to handle the
 signal. A `run` started with SIGHUP ignored, as `nohup` does, keeps ignoring
-it. SIGKILL cannot be caught: the server
-can keep running and an empty cgroup can remain, so stop `run` with SIGTERM
-first.
+it.
+
+SIGKILL cannot be caught, so stop `run` with SIGTERM first: after a SIGKILL
+the audit log has no closing records and the `--report` stays `running`. On
+Linux the kernel then kills the server process itself. Processes the server
+started, and the session's cgroup, remain until the same user next starts a
+session that has a private cgroup, which removes them. This needs a writable
+cgroup v2 hierarchy at `/sys/fs/cgroup`; without one, such processes remain. A
+server that turns its parent-death signal off, or that can read the hierarchy
+and locks the cgroup directory, can avoid this cleanup. On macOS a server that
+ignores the end of input keeps running.
 
 **First-seen `tools/list` scan:** After pagination is assembled, Auditor scans the advertised tools (CC-001–015) **before** the client sees a result. A hash match does **not** waive Critical/High findings. Under the default `--fail-on high`, blocking findings (Critical/High, including CC-005 same-tool fs+net, CC-007 read-named write schema, CC-011 annotation/schema contradiction, and CC-012 intra-list name collision) abort the session with a JSON-RPC error — the `tools/list` result is not forwarded. This fail-closed path applies even under `--dry-run` (only the dial's effective blocking changes). Descriptions are not pruned or rewritten. After scan and hash verification, Auditor **rebuilds** each tool from the hash-v4 / scanned field set only (`name`, `description`, `title`, `inputSchema`, `outputSchema`, `annotations`, `icons`, `execution`, `_meta`). Unknown vendor keys (for example `x-system`) are dropped. A non-string `title` fails closed at parse. Descriptions of known fields are not pruned or rewritten. Medium findings (CC-004, CC-006, CC-013, CC-014 remote http(s) or protocol-relative raster icons, CC-015) are written to the audit log as `observed` and do not stop `run` (under the default, CC-014 `file:` / `javascript:` / `vbscript:` / `blob:` / non-image `data:` / SVG is High and does abort). The threshold is `--fail-on` / `MCP_WRIT_FAIL_ON` (below). Hash pin, verified response forwarding, secret-overlay, Warden, and `generate-policy` `deny=#true` are outside the dial.
 
@@ -1108,7 +1116,16 @@ the staged launch files, then finishes the `--report`. The container is killed
 without a grace period, so its guest report is not collected. A signal that
 arrives while the container is being started takes effect once the engine has
 created it. A `run-image` started with SIGHUP ignored, as `nohup` does, keeps
-ignoring it. SIGKILL cannot be caught and leaves the container running.
+ignoring it.
+
+SIGKILL cannot be caught, so stop `run-image` with SIGTERM first: after a
+SIGKILL the `--report` is not written. On Linux the engine CLI then receives
+SIGTERM and passes it to the container, which ends within the runner's grace
+period. If the CLI was killed too, a server that ignores the end of input keeps
+its container running. The next `run-image` of the same user with the same
+engine and `TMPDIR` removes such a container and the staged launch files. On
+macOS and Windows that recovery does not exist: the staged files, and such a
+container, remain.
 
 **Volume Mounts:**
 
@@ -1950,7 +1967,7 @@ with the launcher's credentials (see the privilege split below).
   silently remove that barrier, so the child refuses anything short
   of full enforcement.
 - Each launch creates a **private cgroup** directly under the cgroup
-  v2 root (`/sys/fs/cgroup/mcp-writ-ebpf-<pid>-<nonce>`); the workload
+  v2 root (`/sys/fs/cgroup/mcp-writ-ebpf-<pid>-<nonce>.held`); the workload
   tree moves into it via the child's
   `cgroup.procs` write in `pre_exec`. Unrelated processes are never
   enrolled. Teardown removes the directory on normal completion and on
@@ -1963,7 +1980,8 @@ with the launcher's credentials (see the privilege split below).
   still list after the bounded sweep keep the programs attached
   instead. If the supervisor itself dies abruptly (`SIGKILL`), the
   cgroup and attached programs can be left behind — leftover members
-  stay kernel-denied until the residue is removed. Enforcement
+  stay kernel-denied until the same user's next launch kills them and
+  removes the cgroup. Enforcement
   attaches with legacy
   `BPF_PROG_ATTACH` (`BPF_LINK_CREATE` is rejected for this hook on
   some kernels); detach plus cgroup removal releases the programs.
@@ -2035,7 +2053,8 @@ enforced-but-unsupervised or block the `rmdir` — members the bounded
 sweep cannot reap keep the hooks attached rather than losing
 enforcement live), and a supervisor
 that dies abruptly can leave the cgroup + attached programs behind —
-leftover members stay kernel-denied until the residue is removed;
+leftover members stay kernel-denied until the next launch removes the
+residue;
 the capability requirements above; the in-kernel expiry clock may let
 a grant live marginally past its second-granularity TTL, and under a
 Linux time namespace `CLOCK_BOOTTIME` carries the namespace offset

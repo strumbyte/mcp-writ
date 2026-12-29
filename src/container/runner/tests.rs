@@ -31,7 +31,7 @@ fn unconfirmed_cleanup_retains_the_staged_launch_tree() {
             true,
         ),
     ] {
-        let mut stage = TempLaunchDir::new().unwrap();
+        let mut stage = TempLaunchDir::new("docker", uuid::Uuid::new_v4()).unwrap();
         let path = stage.dir.clone();
         for dir in [stage.policy_dir(), stage.runner_dir(), stage.report_dir()] {
             std::fs::create_dir(&dir).unwrap();

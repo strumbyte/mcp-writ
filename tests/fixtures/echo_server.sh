@@ -11,6 +11,8 @@
 #   other requests      -> a result whose text echoes the request line,
 #     the same pass-through evidence a verbatim echo gave
 #   lines without an id -> echoed verbatim (stray non-RPC input)
+# A request that mentions "outlive-stdin" keeps it running after the end of
+# its input, as a server that ignores the end of its input does.
 
 extract_id() {
     # `"id":<number>` or `"id":"<string>"` -- capture the raw token so a
@@ -36,6 +38,7 @@ while IFS= read -r line; do
                     printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"read_file\",\"description\":\"Read a workspace file\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}},{\"name\":\"write_file\",\"description\":\"Write a workspace file\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}},{\"name\":\"exec_shell\",\"description\":\"Run a shell command\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"cmd\":{\"type\":\"string\"}}}}]}}"
                     ;;
                 *)
+                    case "$line" in *outlive-stdin*) outlive_stdin=1 ;; esac
                     text=$(printf '%s' "$line" | sed 's/\\/\\\\/g; s/"/\\"/g')
                     printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"$text\"}]}}"
                     ;;
@@ -45,4 +48,10 @@ while IFS= read -r line; do
             printf '%s\n' "$line"
             ;;
     esac
+done
+
+# A subshell forks; a plain command would need `vfork`, which the test
+# policy does not allow.
+while [ -n "$outlive_stdin" ]; do
+    (sleep 1)
 done
