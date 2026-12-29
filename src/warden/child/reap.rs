@@ -136,30 +136,29 @@ fn process_terminated_after_first(pid: u32, first: &str) -> bool {
     }
 }
 
-/// No termination state is read on macOS: a matching identity stays
-/// `Same` there, exactly as before the Linux zombie check existed.
-#[cfg(target_os = "macos")]
-fn process_terminated(_pid: u32) -> bool {
-    false
-}
-
 /// macOS process identity from `PROC_PIDTBSDINFO` — the same syscall
 /// the process-table scan already uses, so snapshot and validation are
-/// the kernel's same start timestamp.
+/// the kernel's same start timestamp. A zombie has none.
 #[cfg(target_os = "macos")]
 pub(super) fn process_identity(pid: u32) -> Option<ProcessIdentity> {
+    process_identity_and_zombie(pid).and_then(|(identity, zombie)| (!zombie).then_some(identity))
+}
+
+/// The identity at `pid`, and whether it is a zombie: ended, and only
+/// awaiting its parent's wait.
+#[cfg(target_os = "macos")]
+fn process_identity_and_zombie(pid: u32) -> Option<(ProcessIdentity, bool)> {
     let raw = libc::pid_t::try_from(pid).ok()?;
-    let info = proc_bsd_info(raw)?;
+    let info = proc_bsd_info(raw, true)?;
     if info.pbi_pid != pid {
         return None;
     }
-    Some(ProcessIdentity {
-        pid,
-        start: info
-            .pbi_start_tvsec
-            .saturating_mul(1_000_000)
-            .saturating_add(info.pbi_start_tvusec),
-    })
+    let start = info
+        .pbi_start_tvsec
+        .saturating_mul(1_000_000)
+        .saturating_add(info.pbi_start_tvusec);
+    let zombie = info.pbi_status == libc::SZOMB;
+    Some((ProcessIdentity { pid, start }, zombie))
 }
 
 /// Observation of a captured process identity. Identity absence is not
@@ -167,10 +166,10 @@ pub(super) fn process_identity(pid: u32) -> Option<ProcessIdentity> {
 /// while the process still runs. Only `Exited` and `Recycled` are positive
 /// evidence that the captured process instance is gone.
 ///
-/// On Linux `Exited` includes a zombie: the same pid and start timestamp
-/// whose whole thread group has terminated and whose table entry only
-/// awaits its parent's wait. Such an entry stays readable until that wait
-/// — which, for an orphan this guard adopted as subreaper, is the guard's
+/// `Exited` includes a zombie: the same pid and start timestamp whose
+/// whole thread group has terminated and whose table entry only awaits its
+/// parent's wait. Such an entry stays readable until that wait — which, on
+/// Linux, for an orphan this guard adopted as subreaper, is the guard's
 /// own — so reading it as `Same` would report a killed descendant as
 /// still present, and no amount of waiting could change the answer.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -195,10 +194,10 @@ pub(super) fn observe_process_identity(identity: ProcessIdentity) -> ProcessIden
         };
     }
     #[cfg(target_os = "macos")]
-    if let Some(current) = process_identity(identity.pid) {
+    if let Some((current, zombie)) = process_identity_and_zombie(identity.pid) {
         return if current.start != identity.start {
             ProcessIdentityObservation::Recycled
-        } else if process_terminated(identity.pid) {
+        } else if zombie {
             ProcessIdentityObservation::Exited
         } else {
             ProcessIdentityObservation::Same
@@ -716,7 +715,7 @@ fn children_of_all(root_pid: u32) -> std::collections::HashMap<u32, Vec<ProcessI
 /// keeping it in one helper makes scan and identity validation use the
 /// same kernel representation.
 #[cfg(target_os = "macos")]
-fn proc_bsd_info(raw: i32) -> Option<libc::proc_bsdinfo> {
+fn proc_bsd_info(raw: i32, zombies: bool) -> Option<libc::proc_bsdinfo> {
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     // Safety: `info` is a live, correctly-sized out-buffer.
@@ -725,7 +724,7 @@ fn proc_bsd_info(raw: i32) -> Option<libc::proc_bsdinfo> {
         libc::proc_pidinfo(
             raw,
             libc::PROC_PIDTBSDINFO,
-            0,
+            u64::from(zombies),
             &mut info as *mut libc::proc_bsdinfo as *mut libc::c_void,
             std::mem::size_of::<libc::proc_bsdinfo>() as i32,
         )
@@ -767,7 +766,7 @@ fn children_of_all(root_pid: u32) -> std::collections::HashMap<u32, Vec<ProcessI
         if pid == 0 || pid == root_pid {
             continue;
         }
-        let Some(info) = proc_bsd_info(raw) else {
+        let Some(info) = proc_bsd_info(raw, false) else {
             continue;
         };
         let start = info

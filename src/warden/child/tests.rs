@@ -639,7 +639,7 @@ fn stat_termination_requires_a_fully_exited_thread_group() {
 
 /// Block until `pid`, a child of this process, has exited, and leave it
 /// unreaped: `WNOWAIT` reports the exit without consuming the zombie.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn wait_until_zombie(pid: u32) {
     loop {
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
@@ -666,13 +666,13 @@ fn wait_until_zombie(pid: u32) {
     }
 }
 
-/// A killed process that nobody has waited for keeps its `/proc` entry and
-/// start timestamp, but it is over. The teardown probe must read it as
-/// exit evidence: a descendant orphaned onto this guard stays in exactly
+/// A killed process that nobody has waited for keeps its process table
+/// entry and start timestamp, but it is over. The teardown probe must read
+/// it as exit evidence: a descendant orphaned onto this guard stays in exactly
 /// this state until the guard's own wait, so reading it as a live identity
 /// reported every such descendant as surviving the sweep. Nor may a signal
 /// still be aimed at it.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn unreaped_zombie_is_exit_evidence_not_a_live_identity() {
     let mut child = std::process::Command::new("sleep")
@@ -690,7 +690,11 @@ fn unreaped_zombie_is_exit_evidence_not_a_live_identity() {
     let zombie_signaled = reap::signal_process_identity(identity, 0);
     child.wait().expect("reap zombie probe");
     assert_eq!(running, reap::ProcessIdentityObservation::Same);
-    assert!(still_listed, "an unreaped zombie keeps its /proc identity");
+    assert_eq!(
+        still_listed,
+        cfg!(target_os = "linux"),
+        "only Linux lists an unreaped zombie by its identity"
+    );
     assert_eq!(zombie, reap::ProcessIdentityObservation::Exited);
     assert!(zombie_gone, "a zombie is positive evidence of exit");
     assert!(!zombie_signaled, "a terminated instance is not signaled");

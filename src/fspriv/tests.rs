@@ -2668,7 +2668,16 @@ fn only_the_marked_directories_of_a_gone_owner_are_abandoned() {
     assert!(abandoned().is_empty(), "the owner still lives");
 
     drop(held);
-    let taken = abandoned();
+    // A process that a parallel test is starting shares the lock from its
+    // fork to its exec.
+    let mut taken = abandoned();
+    for _ in 0..500 {
+        if !taken.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        taken = abandoned();
+    }
     assert_eq!(taken.len(), 1);
     assert_eq!(taken[0].0, live);
     assert!(abandoned().is_empty(), "another process is removing it");
