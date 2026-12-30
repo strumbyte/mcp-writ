@@ -3951,3 +3951,66 @@ fn binary_path_strings_are_granted_once_per_directory() {
         "{draft}"
     );
 }
+
+/// A named command gets its program file. Without a name, the draft says what
+/// a server that starts one needs.
+#[test]
+fn a_command_the_server_starts_is_allowed_or_mentioned() {
+    let draft = |workload: &WorkloadHashes| {
+        generate_policy(
+            &empty_result(),
+            &make_capability(RiskFlags::default(), &[], vec![], vec![]),
+            None,
+            &[],
+            workload,
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("tool");
+    std::fs::write(&program, "").unwrap();
+    let hint = "--discovery-helper <command>";
+    for interpreter in [None, Some(InterpreterKind::Python)] {
+        let mut workload = WorkloadHashes {
+            interpreter,
+            ..Default::default()
+        };
+        assert!(draft(&workload).contains(hint));
+        workload.helpers = vec![program.clone()];
+        let kdl = draft(&workload);
+        let allow = format!(
+            "allow \"{}\" mode=\"read\"",
+            escape_kdl_string(&program.to_string_lossy())
+        );
+        assert_eq!(kdl.matches(&allow).count(), 1, "{kdl}");
+        assert!(!kdl.contains(hint));
+        crate::policy::kdl_loader::parse_kdl_policy(&kdl).expect("the draft loads");
+    }
+}
+
+/// macOS has to read the link to a command too, so a grant for the program
+/// behind it does not stand in for one that names the link.
+#[cfg(unix)]
+#[test]
+fn a_link_to_a_command_is_allowed_beside_its_program() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (prefix, links) = (root.join("prefix"), root.join("links"));
+    std::fs::create_dir_all(prefix.join("bin")).unwrap();
+    std::fs::create_dir(&links).unwrap();
+    let program = prefix.join("bin/tool");
+    std::fs::write(&program, "").unwrap();
+    let link = links.join("tool");
+    std::os::unix::fs::symlink(&program, &link).unwrap();
+    let grants = |helper: &Path, granted: &Path| {
+        let workload = WorkloadHashes {
+            helpers: vec![helper.to_path_buf()],
+            ..Default::default()
+        };
+        let mut out = String::new();
+        build_runtime_seed_grants(&mut out, &workload, &mut vec![(granted.into(), "read")]);
+        out.contains(&format!("allow \"{}\"", helper.display()))
+    };
+    assert!(grants(&link, &prefix));
+    assert!(!grants(&link, &root));
+    assert!(!grants(&program, &prefix));
+}

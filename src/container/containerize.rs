@@ -389,6 +389,14 @@ fn require_command(info: &SourceRuntimeInfo, source_dir: &Path) -> Result<(), Co
         return Ok(());
     }
     let reason = match info.runtime_type {
+        RuntimeType::NodeJs if let Some(problem) = package_json_problem(source_dir) => {
+            format!("Node.js cannot start with this package.json: {problem}")
+        }
+        RuntimeType::NodeJs if package_json_is_too_large(source_dir) => {
+            "package.json is larger than 1 MiB, so its `main` and `bin` are not read, and \
+             there is no index.js — add one that starts the server"
+                .to_string()
+        }
         RuntimeType::NodeJs => {
             "package.json has no `main` that names a file of the image and no `bin` that \
              `npx .` can start, and there is no index.js — build the project first, or add \
@@ -455,7 +463,9 @@ fn infer_runtime_from_dir(source_dir: &Path, layout: &GuestLayout) -> (RuntimeTy
             return (RuntimeType::NodeJs, command);
         }
         // A Python project may have a package.json for its tools alone.
-        if (has_python_manifest || !package_names_server(source_dir))
+        let for_tools =
+            || package_json_problem(source_dir).is_none() && !package_names_server(source_dir);
+        if (has_python_manifest || for_tools())
             && let Some(command) = python_command(source_dir, app)
         {
             return (RuntimeType::Python, command);
@@ -498,8 +508,12 @@ const MAX_SOURCE_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_PACKAGE_JSON_BYTES: u64 = 1024 * 1024;
 
 /// The first of `main`, `bin` and Node's default index.js that is there. An
-/// unbuilt project names files that are not.
+/// unbuilt project names files that are not. Node starts nothing beside a
+/// package.json that it cannot parse.
 fn node_command(source_dir: &Path, app: &str) -> Option<Vec<String>> {
+    if package_json_problem(source_dir).is_some() {
+        return None;
+    }
     let main = read_package_json_main(source_dir);
     if let Some(main) = main.filter(|main| node_finds(source_dir, main)) {
         return Some(vec!["node".to_string(), format!("{app}/{main}")]);
@@ -603,11 +617,46 @@ fn read_package_json<T>(
     source_dir: &Path,
     read: impl FnOnce(nojson::RawJsonValue<'_, '_>) -> Option<T>,
 ) -> Option<T> {
-    let content =
-        crate::fspriv::read_text_bounded(&source_dir.join("package.json"), MAX_PACKAGE_JSON_BYTES)
-            .ok()?;
+    let content = package_json_text(source_dir).ok()?;
     let json = nojson::RawJson::parse(&content).ok()?;
     read(json.value())
+}
+
+/// The text of package.json. Node and npm both ignore a byte order mark.
+fn package_json_text(source_dir: &Path) -> std::io::Result<String> {
+    let path = source_dir.join("package.json");
+    let mut text = crate::fspriv::read_text_bounded(&path, MAX_PACKAGE_JSON_BYTES)?;
+    if text.starts_with('\u{feff}') {
+        text.drain(..'\u{feff}'.len_utf8());
+    }
+    Ok(text)
+}
+
+/// Whether package.json is over the limit of what is read here. Node.js has no
+/// such limit.
+fn package_json_is_too_large(source_dir: &Path) -> bool {
+    std::fs::metadata(source_dir.join("package.json"))
+        .is_ok_and(|file| file.len() > MAX_PACKAGE_JSON_BYTES)
+}
+
+/// Why Node.js refuses the package.json that the image gets, if it does.
+fn package_json_problem(source_dir: &Path) -> Option<String> {
+    if !is_copied_file(source_dir, "package.json") || package_json_is_too_large(source_dir) {
+        return None;
+    }
+    let text = match package_json_text(source_dir) {
+        Ok(text) => text,
+        Err(e) => return Some(format!("it cannot be read: {e}")),
+    };
+    match nojson::RawJson::parse(&text) {
+        Ok(json) if json.value().to_object().is_ok() => None,
+        Ok(_) => Some("it is not a JSON object".to_string()),
+        Err(e) => {
+            let before = text.get(..e.position()).unwrap_or(&text);
+            let line = before.matches('\n').count() + 1;
+            Some(format!("it is not valid JSON (line {line})"))
+        }
+    }
 }
 
 /// The command for a Python script with a common name, or an `app` package.
@@ -949,6 +998,56 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&elsewhere);
+    }
+
+    #[test]
+    fn a_broken_package_json_is_named_as_the_reason() {
+        let dir = make_temp_dir("detect_broken_json");
+        let package = |json: &[u8]| fs::write(dir.join("package.json"), json).unwrap();
+        let detect = || {
+            let info = detect_runtime_from_source(&dir, Some("img"), &guest_layout::LINUX).unwrap();
+            require_command(&info, &dir)
+                .map(|()| info.command.join(" "))
+                .map_err(|e| e.to_string())
+        };
+        fs::write(dir.join("index.js"), "").unwrap();
+        fs::write(dir.join("s.js"), "").unwrap();
+        // Node and npm take a file that begins with a byte order mark.
+        package(b"\xef\xbb\xbf{\"main\":\"s.js\"}");
+        assert_eq!(detect().unwrap(), "node /app/s.js");
+        for (json, reason) in [
+            (
+                &b"{\n  \"main\": \"s.js\",\n}"[..],
+                "not valid JSON (line 3)",
+            ),
+            (b"", "not valid JSON (line 1)"),
+            (b"[]", "not a JSON object"),
+            (b"\xff\xfe{\0}\0", "cannot be read"),
+        ] {
+            package(json);
+            let error = detect().unwrap_err();
+            assert!(error.contains(reason), "{error}");
+        }
+        // It may be the package.json of a server, unless Python has its own.
+        fs::write(dir.join("server.py"), "").unwrap();
+        assert!(detect().is_err());
+        fs::write(dir.join("requirements.txt"), "").unwrap();
+        assert_eq!(detect().unwrap(), "python /app/server.py");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_large_package_json_is_not_reported_as_broken() {
+        let dir = make_temp_dir("detect_large_json");
+        let spaces = " ".repeat(MAX_PACKAGE_JSON_BYTES as usize);
+        fs::write(dir.join("package.json"), format!("{{{spaces}}}")).unwrap();
+        let detect =
+            || detect_runtime_from_source(&dir, Some("img"), &guest_layout::LINUX).unwrap();
+        let error = require_command(&detect(), &dir).unwrap_err().to_string();
+        assert!(error.contains("larger than 1 MiB"), "{error}");
+        fs::write(dir.join("index.js"), "").unwrap();
+        assert_eq!(detect().command, ["node", "/app/index.js"]);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

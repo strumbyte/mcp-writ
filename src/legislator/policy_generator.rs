@@ -1308,6 +1308,8 @@ enum SeedOrigin {
     PayloadFile(PathBuf),
     /// The interpreter alone, for the same reason.
     ExeFile(PathBuf),
+    /// A program the server starts itself (`--discovery-helper`).
+    Helper(PathBuf),
     /// The `home=` line of a venv's `pyvenv.cfg` — the base
     /// interpreter prefix a copied `python.exe` does not reveal.
     VenvHome(PathBuf),
@@ -1327,6 +1329,7 @@ impl SeedOrigin {
                 ("resolved payload", p.display().to_string())
             }
             Self::ExeFile(p) => ("launch interpreter", p.display().to_string()),
+            Self::Helper(p) => ("command the server starts", p.display().to_string()),
             Self::VenvHome(p) => ("pyvenv.cfg home", p.display().to_string()),
             #[cfg(target_os = "linux")]
             Self::RuntimeFile(f) => ("runtime baseline", (*f).to_string()),
@@ -1360,6 +1363,10 @@ impl SeedOrigin {
                  unrelated files and is too broad to grant; add what the \
                  runtime loads from there"
             }
+            Self::Helper(_) => {
+                "only the program file — add what else the program reads, such as \
+                 its libraries, its configuration and the programs it starts"
+            }
             Self::VenvHome(_) => {
                 "base interpreter prefix a venv's pyvenv.cfg names — the \
                  real standard library lives there"
@@ -1388,6 +1395,12 @@ fn grant_covered(dir: &Path, granted: &[(PathBuf, &'static str)], need: &'static
         let base = std::fs::canonicalize(g).unwrap_or_else(|_| g.clone());
         mode_covers && (canon == base || canon.starts_with(&base))
     })
+}
+
+/// Whether `path` leads through a link that no grant covers as it is spelled.
+/// macOS lets a server follow a link only if a grant names it.
+fn is_link_outside(path: &Path, granted: &[(PathBuf, &'static str)]) -> bool {
+    path.ancestors().any(Path::is_symlink) && !granted.iter().any(|(g, _)| path.starts_with(g))
 }
 
 /// `pyvenv.cfg` is a handful of `key = value` lines the venv tool
@@ -1441,10 +1454,84 @@ fn build_runtime_seed_grants(
     workload: &WorkloadHashes,
     granted: &mut Vec<(PathBuf, &'static str)>,
 ) {
-    let Some(interpreter) = workload.interpreter else {
-        return;
-    };
     let homes = home_spellings();
+    let mut grants = workload.interpreter.map_or(Vec::new(), |interpreter| {
+        interpreter_seed_grants(workload, interpreter, &homes)
+    });
+    grants.extend(workload.helpers.iter().map(|program| SeedGrant {
+        dir: program.clone(),
+        mode: "read",
+        origin: SeedOrigin::Helper(program.clone()),
+    }));
+    let mut seeded = false;
+    let mut withheld: Vec<PathBuf> = Vec::new();
+    for grant in grants {
+        // Dedupe against earlier grants as they land — the spelled
+        // interpreter resolves to the same directories as the resolved
+        // image whenever no venv or shim intervenes.
+        if grant_covered(&grant.dir, granted, grant.mode)
+            && !(matches!(grant.origin, SeedOrigin::Helper(_))
+                && is_link_outside(&grant.dir, granted))
+        {
+            continue;
+        }
+        // The one check every seed passes, whatever it was derived from. A
+        // `..` would make the granted tree differ from the one it spells.
+        if is_too_broad(&grant.dir, &homes)
+            || grant.dir.components().any(|c| c == Component::ParentDir)
+        {
+            if !withheld.contains(&grant.dir) {
+                withheld.push(grant.dir);
+            }
+            continue;
+        }
+        if !seeded {
+            out.push_str("        // === Runtime defaults ===\n");
+            out.push_str(
+                "        // Read paths the resolved interpreter layout needs — grounded in\n",
+            );
+            out.push_str(
+                "        // the launch argv like the seeded syscall baseline. The server's\n",
+            );
+            out.push_str(
+                "        // data/work directories cannot be inferred — grant those by hand.\n",
+            );
+            seeded = true;
+        }
+        granted.push((grant.dir.clone(), grant.mode));
+        out.push_str(&format!("        {}\n", grant.origin.comment()));
+        out.push_str(&format!(
+            "        {}\n",
+            MarkerKind::RuntimeSeed.comment(grant.origin.detail())
+        ));
+        out.push_str(&format!(
+            "        allow \"{}\" mode=\"{}\"\n",
+            escape_kdl_string(&grant.dir.to_string_lossy()),
+            grant.mode
+        ));
+    }
+    for dir in withheld {
+        out.push_str(&format!(
+            "        // not granted, too broad to derive from the launch: {} — if the \
+             server does not start, add what it reads there\n",
+            escape_kdl_comment(&dir.to_string_lossy())
+        ));
+    }
+    if workload.helpers.is_empty() {
+        out.push_str(
+            "        // A command that the server starts, such as git, needs an `allow` for its\n\
+             \x20       // program file. Without it the server may fail to start. Add it here, or\n\
+             \x20       // regenerate with --discovery-helper <command>.\n",
+        );
+    }
+}
+
+/// What the interpreter of the launch and its payload read.
+fn interpreter_seed_grants(
+    workload: &WorkloadHashes,
+    interpreter: InterpreterKind,
+    homes: &[PathBuf],
+) -> Vec<SeedGrant> {
     let mut grants: Vec<SeedGrant> = Vec::new();
 
     // The executable's directory and its parent (the install prefix):
@@ -1464,7 +1551,7 @@ fn build_runtime_seed_grants(
     ] {
         let Some(exe) = exe else { continue };
         if let Some(dir) = exe.parent() {
-            let too_broad = is_too_broad(dir, &homes);
+            let too_broad = is_too_broad(dir, homes);
             grants.push(SeedGrant {
                 dir: if too_broad { exe } else { dir }.to_path_buf(),
                 mode: "read",
@@ -1474,7 +1561,7 @@ fn build_runtime_seed_grants(
                     ctor(exe.to_path_buf())
                 },
             });
-            let parts = dir.parent().map_or(Vec::new(), |p| prefix_parts(p, &homes));
+            let parts = dir.parent().map_or(Vec::new(), |p| prefix_parts(p, homes));
             grants.extend(parts.into_iter().map(|dir| SeedGrant {
                 dir,
                 mode: "read",
@@ -1500,7 +1587,7 @@ fn build_runtime_seed_grants(
                 {
                     let root = modules
                         .parent()
-                        .filter(|p| !is_too_broad(p, &homes))
+                        .filter(|p| !is_too_broad(p, homes))
                         .unwrap_or(modules);
                     grants.push(SeedGrant {
                         dir: root.to_path_buf(),
@@ -1511,7 +1598,7 @@ fn build_runtime_seed_grants(
                     .ancestors()
                     .find(|a| a.join("package.json").is_file())
                 {
-                    let dirs = if is_too_broad(pkg, &homes) {
+                    let dirs = if is_too_broad(pkg, homes) {
                         ["package.json", "node_modules"]
                             .map(|name| pkg.join(name))
                             .into_iter()
@@ -1546,7 +1633,7 @@ fn build_runtime_seed_grants(
         // The payload's own directory — sibling modules and resources
         // resolve relative to it.
         if let Some(dir) = payload.parent() {
-            let too_broad = is_too_broad(dir, &homes);
+            let too_broad = is_too_broad(dir, homes);
             grants.push(SeedGrant {
                 dir: if too_broad { payload } else { dir }.to_path_buf(),
                 mode: "read",
@@ -1585,7 +1672,7 @@ fn build_runtime_seed_grants(
                 if !anc.join("pyvenv.cfg").is_file() {
                     continue;
                 }
-                grants.extend(prefix_parts(anc, &homes).into_iter().map(|dir| SeedGrant {
+                grants.extend(prefix_parts(anc, homes).into_iter().map(|dir| SeedGrant {
                     dir,
                     mode: "read",
                     origin: ctor(base.to_path_buf()),
@@ -1609,7 +1696,7 @@ fn build_runtime_seed_grants(
                     });
                     let parts = base_home
                         .parent()
-                        .map_or(Vec::new(), |p| prefix_parts(p, &homes));
+                        .map_or(Vec::new(), |p| prefix_parts(p, homes));
                     grants.extend(parts.into_iter().map(|dir| SeedGrant {
                         dir,
                         mode: "read",
@@ -1656,58 +1743,7 @@ fn build_runtime_seed_grants(
             });
         }
     }
-
-    let mut seeded = false;
-    let mut withheld: Vec<PathBuf> = Vec::new();
-    for grant in grants {
-        // Dedupe against earlier grants as they land — the spelled
-        // interpreter resolves to the same directories as the resolved
-        // image whenever no venv or shim intervenes.
-        if grant_covered(&grant.dir, granted, grant.mode) {
-            continue;
-        }
-        // The one check every seed passes, whatever it was derived from. A
-        // `..` would make the granted tree differ from the one it spells.
-        if is_too_broad(&grant.dir, &homes)
-            || grant.dir.components().any(|c| c == Component::ParentDir)
-        {
-            if !withheld.contains(&grant.dir) {
-                withheld.push(grant.dir);
-            }
-            continue;
-        }
-        if !seeded {
-            out.push_str("        // === Runtime defaults ===\n");
-            out.push_str(
-                "        // Read paths the resolved interpreter layout needs — grounded in\n",
-            );
-            out.push_str(
-                "        // the launch argv like the seeded syscall baseline. The server's\n",
-            );
-            out.push_str(
-                "        // data/work directories cannot be inferred — grant those by hand.\n",
-            );
-            seeded = true;
-        }
-        granted.push((grant.dir.clone(), grant.mode));
-        out.push_str(&format!("        {}\n", grant.origin.comment()));
-        out.push_str(&format!(
-            "        {}\n",
-            MarkerKind::RuntimeSeed.comment(grant.origin.detail())
-        ));
-        out.push_str(&format!(
-            "        allow \"{}\" mode=\"{}\"\n",
-            escape_kdl_string(&grant.dir.to_string_lossy()),
-            grant.mode
-        ));
-    }
-    for dir in withheld {
-        out.push_str(&format!(
-            "        // not granted, too broad to derive from the launch: {} — if the \
-             server does not start, add what it reads there\n",
-            escape_kdl_comment(&dir.to_string_lossy())
-        ));
-    }
+    grants
 }
 
 /// The `environment` draft — commented-out candidates only. The child
