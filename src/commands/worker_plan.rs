@@ -111,8 +111,9 @@ fn worker(plan: &WorkerPlan, local: bool) -> WorkerRecord {
 
 /// The mechanisms that keep a deny only for what existed at launch.
 fn conditional(deny: &str) -> &'static [&'static str] {
-    let unified = deny.replace('\\', "/");
-    match DenyPattern::new(deny, &unified, TargetOs::Linux).map(|d| d.shape()) {
+    // The two mechanisms that differ by shape read a backslash as a part of
+    // the name.
+    match DenyPattern::new(deny, deny, TargetOs::Linux).map(|d| d.shape()) {
         Ok(DenyShape::Literal) => &["appcontainer", "psec"],
         Ok(DenyShape::LastName) => &["linux", "appcontainer", "psec"],
         Ok(DenyShape::MiddleName) | Err(_) => &["linux", "macos", "appcontainer", "psec"],
@@ -393,6 +394,19 @@ fn policy_servers(plan: &IsolationPlan) -> usize {
     let mut servers: Vec<_> = plan.workers.iter().map(|w| &w.id.server).collect();
     servers.dedup();
     servers.len()
+}
+
+#[cfg(test)]
+#[test]
+fn a_backslash_does_not_hide_a_condition() {
+    for (deny, expected) in [
+        (r"/data/key\**", &["linux", "appcontainer", "psec"][..]),
+        ("/data/key", &["appcontainer", "psec"]),
+        (r"C:\work\key", &["appcontainer", "psec"]),
+        ("/data/*/key", &["linux", "macos", "appcontainer", "psec"]),
+    ] {
+        assert_eq!(conditional(deny), expected, "{deny}");
+    }
 }
 
 /// Print the human summary on stderr.

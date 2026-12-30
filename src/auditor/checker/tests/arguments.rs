@@ -69,6 +69,16 @@ impl Case {
     }
 }
 
+/// One that can allow single destinations.
+fn linux() -> ExecutionTarget {
+    ExecutionTarget {
+        host_os: TargetOs::Linux,
+        substrate_os: TargetOs::Linux,
+        workload_os: TargetOs::Linux,
+        ..ExecutionTarget::native()
+    }
+}
+
 const NOT_ALLOWED: &str = "not in tool fs allowed paths";
 const DENIED: &str = "denied by tool fs sub-policy";
 
@@ -98,6 +108,88 @@ fn a_named_allow_is_for_that_argument_only() {
     case.refuses(r#""options":{"source":"%/in/a"}"#, NOT_ALLOWED);
     // Some argument may name a path, so a call without one is refused.
     case.refuses(r#""source":7,"note":"x""#, "missing a path target");
+}
+
+/// A deny may take the only allow of an argument away. The argument must not
+/// fall back to what the others may name.
+#[test]
+fn a_cancelled_named_allow_still_restricts_its_argument() {
+    let case = Case::new(
+        "",
+        r#"filesystem {
+            allow "%/common/**"
+            allow "%/in/key.pem" argument="source"
+            deny "%/in/*.pem"
+        }"#,
+    );
+    case.passes(r#""path":"%/common/a""#);
+    case.refuses(r#""source":"%/common/a""#, NOT_ALLOWED);
+    case.refuses(r#""source":"%/in/key.pem""#, DENIED);
+
+    let case = Case::on(
+        &linux(),
+        "",
+        r#"network {
+            allow host="open.example.com"
+            allow host="api.example.org" argument="url"
+            deny host="*.example.org"
+        }"#,
+    );
+    case.passes(r#""other":"https://open.example.com/""#);
+    for host in ["open.example.com", "api.example.org"] {
+        let call = format!(r#""url":"https://{host}/""#);
+        assert!(case.call(&call).is_err(), "{host}");
+    }
+}
+
+#[test]
+fn a_deny_without_a_folder_is_for_the_working_directory() {
+    let here = std::env::current_dir().unwrap().canonicalize().unwrap();
+    let here = crate::pathutil::to_match_string(&here);
+    let case = Case::new(
+        "",
+        &format!(
+            r#"filesystem {{
+                allow "{here}/**"
+                allow "%/**"
+                deny "*.blocked"
+                deny "**/.env"
+            }}"#
+        ),
+    );
+    case.passes(&format!(r#""path":"{here}/a""#));
+    case.refuses(&format!(r#""path":"{here}/a.blocked""#), DENIED);
+    case.refuses(r#""path":"a.blocked""#, DENIED);
+    case.refuses(&format!(r#""path":"{here}/sub/.env""#), DENIED);
+    case.passes(r#""path":"%/a.blocked""#);
+    // `**` in front is refused as an argument wherever the file is.
+    case.refuses(r#""path":"%/.env""#, DENIED);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_is_denied_by_its_own_name_too() {
+    let case = Case::new(
+        "",
+        r#"filesystem {
+            allow "%/in/**"
+            deny "%/in/*.blocked"
+        }"#,
+    );
+    std::fs::write(case.root.join("in/public"), "").unwrap();
+    for (link, to) in [
+        ("in/a.blocked", "public"),
+        ("in/b", "public"),
+        ("way", "in"),
+    ] {
+        std::os::unix::fs::symlink(to, case.root.join(link)).unwrap();
+    }
+    case.passes(r#""path":"%/in/public""#);
+    case.passes(r#""path":"%/in/b""#);
+    case.refuses(r#""path":"%/in/a.blocked""#, DENIED);
+    // Reached through another link, the folder still has the denied name.
+    case.passes(r#""path":"%/way/b""#);
+    case.refuses(r#""path":"%/way/a.blocked""#, DENIED);
 }
 
 #[test]
@@ -206,14 +298,8 @@ fn a_deny_with_a_folder_wildcard_holds_for_arguments() {
 #[test]
 fn destinations_follow_the_same_rules() {
     // Not every mechanism can keep a server to destinations.
-    let linux = ExecutionTarget {
-        host_os: TargetOs::Linux,
-        substrate_os: TargetOs::Linux,
-        workload_os: TargetOs::Linux,
-        ..ExecutionTarget::native()
-    };
     let case = Case::on(
-        &linux,
+        &linux(),
         r#"network { allow host="runtime.example"; }"#,
         r#"network {
             allow host="open.example"

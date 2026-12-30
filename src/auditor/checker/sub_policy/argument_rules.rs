@@ -145,8 +145,5 @@ pub(super) fn has_destination_allow(network: &ToolNetworkPolicy) -> bool {
     !network.allowed_hosts.is_empty()
         || !network.allowed_cidrs.is_empty()
         || network.egress_rules.iter().any(|rule| rule.allow)
-        || network
-            .scoped
-            .iter()
-            .any(|s| s.rule.allow && s.scope.name().is_some())
+        || network.scoped_allows().any(|s| s.scope.name().is_some())
 }

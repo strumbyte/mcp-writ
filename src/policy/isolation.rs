@@ -328,23 +328,30 @@ impl FsToolPolicy {
     fn scoped_paths(&self, access: PathAccess) -> impl Iterator<Item = &String> {
         self.scoped
             .iter()
-            .filter(move |s| s.access == access)
+            .filter(move |s| s.access == access && !self.cancels(s))
             .map(|s| &s.path)
+    }
+
+    /// Whether an unnamed deny takes the whole allow away.
+    fn cancels(&self, rule: &ScopedPath) -> bool {
+        rule.is_allow() && is_denied(&rule.path, &self.denied_paths)
     }
 
     /// Whether a rule lets some argument name a path.
     pub fn has_named_allow(&self) -> bool {
         self.scoped
             .iter()
-            .any(|s| s.is_allow() && s.scope.name().is_some())
+            .any(|s| s.is_allow() && s.scope.name().is_some() && !self.cancels(s))
     }
 
     /// Drop scoped allows an unnamed deny covers. A named deny only
-    /// narrows its argument, so it never removes an OS grant.
+    /// narrows its argument, so it never removes an OS grant. An allow for a
+    /// named argument stays: without it, the argument would fall back to the
+    /// unnamed allows.
     pub(crate) fn prune_scoped(&mut self) {
         let denied = &self.denied_paths;
         self.scoped
-            .retain(|s| !s.is_allow() || !is_denied(&s.path, denied));
+            .retain(|s| !s.is_allow() || s.scope.name().is_some() || !is_denied(&s.path, denied));
     }
 
     pub(crate) fn merge_scoped(&mut self, over: &[ScopedPath], replace_allows: bool) {
@@ -364,7 +371,7 @@ impl ToolNetworkPolicy {
             .into_iter()
             .filter(|r| r.allow)
             .collect();
-        for scoped in self.scoped.iter().filter(|s| s.rule.allow) {
+        for scoped in self.scoped_allows() {
             if !rules.contains(&scoped.rule) {
                 rules.push(scoped.rule.clone());
             }
@@ -372,15 +379,29 @@ impl ToolNetworkPolicy {
         rules
     }
 
+    /// The allows with a scope that no unnamed deny takes away.
+    pub(crate) fn scoped_allows(&self) -> impl Iterator<Item = &ScopedEgress> {
+        let covered = |s: &ScopedEgress| {
+            dest_covered_by_deny(&s.rule.dest, &self.denied_hosts, &self.denied_cidrs)
+        };
+        self.scoped
+            .iter()
+            .filter(move |s| s.rule.allow && !covered(s))
+    }
+
     pub(crate) fn has_scoped_allow(&self) -> bool {
         self.scoped.iter().any(|s| s.rule.allow)
     }
 
+    /// As [`FsToolPolicy::prune_scoped`].
     pub(crate) fn prune_scoped(&mut self) {
         let hosts = &self.denied_hosts;
         let cidrs = &self.denied_cidrs;
-        self.scoped
-            .retain(|s| !s.rule.allow || !dest_covered_by_deny(&s.rule.dest, hosts, cidrs));
+        self.scoped.retain(|s| {
+            !s.rule.allow
+                || s.scope.name().is_some()
+                || !dest_covered_by_deny(&s.rule.dest, hosts, cidrs)
+        });
     }
 
     pub(crate) fn merge_scoped(&mut self, over: &[ScopedEgress], replace_allows: bool) {

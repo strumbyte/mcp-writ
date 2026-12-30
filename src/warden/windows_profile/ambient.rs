@@ -34,6 +34,27 @@ fn packages(last: u32) -> Vec<u32> {
         .collect()
 }
 
+/// Whether this user may use the content of `path`. An AppContainer gets
+/// nothing its user does not have, so if not, no server can either.
+pub(in crate::warden) fn usable_by_user(path: &Path) -> bool {
+    let is_dir = std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir());
+    let last = if is_dir { DELETE_CHILD } else { EXECUTE };
+    [0x1, 0x2, 0x4, last, 0x4_0000, 0x8_0000]
+        .into_iter()
+        .any(|right| {
+            let opened = std::fs::OpenOptions::new()
+                .access_mode(right)
+                .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+                .custom_flags(
+                    FILE_FLAG_BACKUP_SEMANTICS.0
+                        | windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT.0,
+                )
+                .open(path);
+            // Any other error says nothing about the permissions.
+            !opened.is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+        })
+}
+
 /// Whether the permissions of `path` let any AppContainer use its content.
 /// Entries that take access away are not counted, so the answer may be too
 /// careful. For a folder, what files in it inherit counts too.
@@ -80,7 +101,7 @@ pub(in crate::warden) fn open_to_packages(path: &Path, lpac: bool) -> std::io::R
         if !is_dir && flags & windows::Win32::Security::INHERIT_ONLY_ACE.0 != 0 {
             continue;
         }
-        let mut content = DATA | CONTROL;
+        let mut content = DATA | CONTROL | capabilities::DELETE;
         if is_dir {
             content |= DELETE_CHILD;
         }

@@ -93,6 +93,12 @@ pub(crate) enum ScanError {
         denied: PathBuf,
         alias: PathBuf,
     },
+    /// A denied file has a second name, and an allowed folder that cannot be
+    /// listed may hold it.
+    HiddenNames {
+        denied: PathBuf,
+        folder: PathBuf,
+    },
     Links {
         path: PathBuf,
     },
@@ -138,6 +144,13 @@ impl fmt::Display for ScanError {
                  remove the link, or deny that name too",
                 denied.display(),
                 alias.display()
+            ),
+            Self::HiddenNames { denied, folder } => write!(
+                f,
+                "the denied file '{}' has more than one name, and the allowed folder '{}', where \
+                 another one may be, cannot be listed; make the folder readable, or deny it",
+                denied.display(),
+                folder.display()
             ),
             Self::Links { path } => write!(
                 f,
@@ -227,6 +240,8 @@ pub(crate) struct Scan {
     pub(crate) kernel: BTreeSet<PathBuf>,
     /// What denied links point at, denied like the links.
     pub(crate) link_targets: Vec<(PathBuf, PathBuf)>,
+    /// The denied files with more than one name.
+    pub(crate) linked: HashMap<FileIdentity, PathBuf>,
     /// Entries read in the pass that looked for denied places.
     pub(crate) entries: usize,
 }
@@ -429,26 +444,44 @@ pub(crate) fn count_objects(
 ) -> Result<usize, ScanError> {
     let mut budget = Budget::new(limits);
     let mut count = 0;
-    scan.walk_allowed(grants, &mut budget, &mut |_| {
-        count += 1;
+    scan.walk_allowed(grants, &mut budget, &mut |seen| {
+        count += usize::from(matches!(seen, Seen::Object(_)));
         Ok(())
     })?;
     Ok(count)
 }
 
-/// `grants` without those that lie in another one.
-fn outermost(grants: &[PathBuf]) -> Vec<&PathBuf> {
-    let sorted: BTreeSet<&PathBuf> = grants.iter().collect();
-    let mut out: Vec<&PathBuf> = Vec::new();
-    for grant in sorted {
-        if !out.iter().any(|outer| grant.starts_with(outer)) {
-            out.push(grant);
-        }
-    }
-    out
+/// What a walk through the allowed ranges comes to.
+enum Seen<'a> {
+    Object(&'a Path),
+    /// A folder that cannot be listed, though the server could open files in
+    /// it by name.
+    Unlisted(&'a Path),
 }
 
 impl Scan {
+    /// `grants` without those that a walk from another one comes to.
+    fn outermost<'a>(&self, grants: &'a [PathBuf]) -> Vec<&'a PathBuf> {
+        let sorted: BTreeSet<&PathBuf> = grants.iter().collect();
+        let mut out: Vec<&PathBuf> = Vec::new();
+        for grant in sorted {
+            // No walk enters these folders.
+            let shut = |outer: &Path| {
+                self.excluded
+                    .iter()
+                    .chain(&self.foreign)
+                    .any(|dir| dir.starts_with(outer) && grant != dir && grant.starts_with(dir))
+            };
+            if !out
+                .iter()
+                .any(|outer| grant.starts_with(outer) && !shut(outer))
+            {
+                out.push(grant);
+            }
+        }
+        out
+    }
+
     fn live_at(&self, path: &Path) -> Result<Live, ()> {
         let text = crate::pathutil::to_match_string(path);
         let mut live = Live::new();
@@ -796,13 +829,13 @@ impl Scan {
         &self,
         grants: &[PathBuf],
         budget: &mut Budget,
-        each: &mut dyn FnMut(&Path) -> Result<(), ScanError>,
+        each: &mut dyn FnMut(Seen<'_>) -> Result<(), ScanError>,
     ) -> Result<(), ScanError> {
-        for root in outermost(grants) {
+        for root in self.outermost(grants) {
             let Ok(live) = self.live_at(root) else {
                 continue;
             };
-            each(root)?;
+            each(Seen::Object(root))?;
             let mut stack = vec![(root.clone(), live)];
             while let Some((folder, live)) = stack.pop() {
                 if self.excluded.contains(&folder) || self.is_kernel_dir(&folder) {
@@ -810,6 +843,10 @@ impl Scan {
                 }
                 let listing = match fsops::open(&folder) {
                     Ok(Opened::Dir(listing)) => listing,
+                    Ok(Opened::Closed(Closed::Reachable)) => {
+                        each(Seen::Unlisted(&folder))?;
+                        continue;
+                    }
                     Ok(_) => continue,
                     Err(error) => {
                         return Err(ScanError::Read {
@@ -829,7 +866,7 @@ impl Scan {
                         return Ok(());
                     }
                     let path = folder.join(&entry.name);
-                    each(&path)?;
+                    each(Seen::Object(&path))?;
                     if entry.kind == Kind::Dir {
                         stack.push((path, next));
                     }
@@ -847,33 +884,20 @@ impl Scan {
         Ok(())
     }
 
-    /// Refuse when a denied file has another name in the allowed ranges.
-    /// The ranges are searched only if some denied file has two names.
-    fn refuse_hard_links(
-        &mut self,
-        grants: &[PathBuf],
+    /// Visit every denied file and folder, and all that lies below one.
+    /// Returns the folders that could not be listed.
+    fn walk_denied(
+        &self,
         budget: &mut Budget,
-    ) -> Result<(), ScanError> {
-        budget.restart();
-        let mut linked: HashMap<FileIdentity, PathBuf> = HashMap::new();
-        let mut unverified = BTreeSet::new();
+        each: &mut dyn FnMut(&Path) -> Result<(), ScanError>,
+    ) -> Result<BTreeSet<PathBuf>, ScanError> {
+        let mut unlisted = BTreeSet::new();
         let mut folders = Vec::new();
-        let mut look = |path: PathBuf, folders: &mut Vec<PathBuf>| match fsops::object(&path) {
-            Ok(object) => {
-                match object.kind {
-                    Kind::Dir => folders.push(path),
-                    Kind::File if object.links > 1 => {
-                        linked.insert(object.identity, path);
-                    }
-                    _ => {}
-                }
-                Ok(())
-            }
-            Err(e) if fsops::is_absent(&e) => Ok(()),
-            Err(error) => Err(ScanError::Read { path, error }),
-        };
         for place in &self.denied {
-            look(place.path.clone(), &mut folders)?;
+            each(&place.path)?;
+            if place.is_dir {
+                folders.push(place.path.clone());
+            }
         }
         while let Some(folder) = folders.pop() {
             if self.is_kernel_dir(&folder) {
@@ -883,7 +907,7 @@ impl Scan {
                 Ok(Opened::Dir(listing)) => listing,
                 Ok(Opened::Gone) => continue,
                 Ok(Opened::Closed(_)) => {
-                    unverified.insert(folder);
+                    unlisted.insert(folder);
                     continue;
                 }
                 Err(error) => {
@@ -897,15 +921,15 @@ impl Scan {
             let read = listing.for_each(&folder, |entry| {
                 count += 1;
                 budget.spend(&folder, count)?;
-                let path = folder.join(&entry.name);
-                match entry.kind {
-                    Kind::Dir => {
-                        folders.push(path);
-                        Ok(())
-                    }
-                    Kind::Link => Ok(()),
-                    Kind::File => look(path, &mut folders),
+                if entry.kind == Kind::Link {
+                    return Ok(());
                 }
+                let path = folder.join(&entry.name);
+                each(&path)?;
+                if entry.kind == Kind::Dir {
+                    folders.push(path);
+                }
+                Ok(())
             })?;
             if let Err(error) = read {
                 return Err(ScanError::Read {
@@ -915,24 +939,61 @@ impl Scan {
             }
             budget.note(&folder, count);
         }
-        self.unverified.append(&mut unverified);
+        Ok(unlisted)
+    }
+
+    /// [`walk_denied`](Self::walk_denied) for whoever adds the grants.
+    #[cfg(windows)]
+    pub(crate) fn each_denied(
+        &self,
+        limits: ScanLimits,
+        mut each: impl FnMut(&Path),
+    ) -> Result<(), ScanError> {
+        self.walk_denied(&mut Budget::new(limits), &mut |path| {
+            each(path);
+            Ok(())
+        })
+        .map(|_| ())
+    }
+
+    /// Refuse when a denied file has another name in the allowed ranges.
+    /// The ranges are searched only if some denied file has two names.
+    fn refuse_hard_links(
+        &mut self,
+        grants: &[PathBuf],
+        budget: &mut Budget,
+    ) -> Result<(), ScanError> {
+        budget.restart();
+        let mut linked: HashMap<FileIdentity, PathBuf> = HashMap::new();
+        let unlisted = self.walk_denied(budget, &mut |path| {
+            if let Some(object) = object_at(path)?
+                && object.kind == Kind::File
+                && object.links > 1
+            {
+                linked.insert(object.identity, path.to_path_buf());
+            }
+            Ok(())
+        })?;
+        self.unverified.extend(unlisted);
         self.unverified.extend(self.excluded.iter().cloned());
-        if linked.is_empty() {
+        let Some(first) = linked.values().min().cloned() else {
             return Ok(());
-        }
+        };
         budget.restart();
         // The index a listing reports can differ from the file's own on
         // stacked file systems, so every file is asked.
-        self.walk_allowed(grants, budget, &mut |path| {
-            let object = match fsops::object(path) {
-                Ok(object) => object,
-                Err(e) if fsops::is_absent(&e) => return Ok(()),
-                Err(error) => {
-                    return Err(ScanError::Read {
-                        path: path.to_path_buf(),
-                        error,
+        self.walk_allowed(grants, budget, &mut |seen| {
+            let path = match seen {
+                Seen::Object(path) => path,
+                Seen::Unlisted(folder) => {
+                    return Err(ScanError::HiddenNames {
+                        denied: first.clone(),
+                        folder: folder.to_path_buf(),
                     });
                 }
+            };
+            let Some(object) = object_at(path)? else {
+                return Ok(());
             };
             match linked.get(&object.identity) {
                 Some(denied) if !self.is_denied(path) => Err(ScanError::HardLink {
@@ -941,7 +1002,21 @@ impl Scan {
                 }),
                 _ => Ok(()),
             }
-        })
+        })?;
+        self.linked = linked;
+        Ok(())
+    }
+}
+
+/// What is at `path`, or `None` when it is gone.
+fn object_at(path: &Path) -> Result<Option<fsops::Object>, ScanError> {
+    match fsops::object(path) {
+        Ok(object) => Ok(Some(object)),
+        Err(e) if fsops::is_absent(&e) => Ok(None),
+        Err(error) => Err(ScanError::Read {
+            path: path.to_path_buf(),
+            error,
+        }),
     }
 }
 

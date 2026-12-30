@@ -623,13 +623,7 @@ fn resolve_fs_patterns(
             .verify_cwd()
             .map_err(|reason| PolicyViolation::new(tool.name.clone(), DenialKind::Other, reason))?;
     }
-    let resolve = |pattern: &str, bindings: Option<&GrantBindings>| {
-        let result = match bindings {
-            Some(snapshot) => snapshot.approved_pattern(pattern),
-            // An allow of version 4 has no wildcard that differs.
-            None if isolated => crate::pathutil::resolve_deny_names(pattern),
-            None => crate::pathutil::resolve_policy_pattern(pattern),
-        };
+    let or_refuse = |pattern: &str, result: Result<String, String>| {
         result.map_err(|e| {
             PolicyViolation::new(
                 tool.name.clone(),
@@ -638,20 +632,28 @@ fn resolve_fs_patterns(
             )
         })
     };
+    let unrooted =
+        |pattern: &str| or_refuse(pattern, crate::pathutil::resolve_policy_pattern(pattern));
+    let resolve = |pattern: &str| match bindings {
+        Some(snapshot) => or_refuse(pattern, snapshot.approved_pattern(pattern)),
+        // An allow of version 4 has no wildcard that differs.
+        None if isolated => or_refuse(pattern, crate::pathutil::resolve_deny_names(pattern)),
+        None => unrooted(pattern),
+    };
     let mut denied = Vec::new();
     for pattern in &rules.denied {
-        denied.push(resolve(pattern, bindings)?);
+        denied.push(resolve(pattern)?);
         // resolve_policy_pattern leaves any first component containing
         // '*' unrooted. Preserve its absolute-path denial as well, even
         // for a literal Unix name such as "reports*". In version 4 that is
         // a pattern in the working directory.
-        if bindings.is_some()
+        if (bindings.is_some() || isolated)
             && pattern
                 .split(std::path::is_separator)
                 .next()
                 .is_some_and(|name| matches!(name, "*" | "**") || (!isolated && name.contains('*')))
         {
-            denied.push(resolve(pattern, None)?);
+            denied.push(unrooted(pattern)?);
         }
     }
     Ok(ResolvedFsPatterns {
@@ -659,9 +661,27 @@ fn resolve_fs_patterns(
         allowed: rules
             .allowed
             .iter()
-            .map(|pattern| resolve(pattern, bindings))
+            .map(|pattern| resolve(pattern))
             .collect::<Result<_, _>>()?,
     })
+}
+
+/// The names `path` goes by before a link in it is followed: as written, and
+/// with only the folder it lies in resolved. Those equal to `resolved` are
+/// left out.
+fn link_spellings(path: &str, resolved: &str) -> Vec<String> {
+    let Ok(written) = std::path::absolute(path) else {
+        return Vec::new();
+    };
+    let written = crate::pathutil::lexical_normalize_str(&written.to_string_lossy());
+    let in_folder = written.rsplit_once('/').and_then(|(folder, name)| {
+        let folder = crate::pathutil::resolve_for_authorization(&format!("{folder}/")).ok()?;
+        Some(format!("{}/{name}", folder.trim_end_matches('/')))
+    });
+    let mut names = vec![written];
+    names.extend(in_folder);
+    names.retain(|name| name != resolved);
+    names
 }
 
 fn authorize_one_path_prepared(
@@ -690,18 +710,26 @@ fn authorize_one_path_prepared(
     })?;
 
     let matches_pattern = |pattern: &str| crate::pathutil::path_matches_lexical(&resolved, pattern);
+    // Version 4 denies a link by its own name too, as the OS rules do.
+    let names = if isolated {
+        link_spellings(&effective, &resolved)
+    } else {
+        Vec::new()
+    };
 
     for denied in &patterns.denied {
         // Version 4 reads `**` as any number of folders wherever it stands,
         // and `*.pem` as a pattern, like the OS rules made from the same
         // deny. The older versions know `**` only at the end.
-        let covered = isolated
-            && crate::policy::validator::deny_covers(
+        let covers = |path: &str| {
+            crate::policy::validator::deny_covers(
                 denied,
-                &resolved,
+                path,
                 crate::execution::TargetOs::host(),
                 crate::policy::validator::DenyNames::Partial,
-            );
+            )
+        };
+        let covered = isolated && (covers(&resolved) || names.iter().any(|name| covers(name)));
         if covered || matches_pattern(denied) {
             return Err(PolicyViolation::new(
                 tool.name.clone(),

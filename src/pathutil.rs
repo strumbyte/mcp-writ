@@ -416,9 +416,12 @@ pub fn resolve_policy_pattern(pattern: &str) -> Result<String, String> {
 /// [`resolve_policy_pattern`] for a deny of version 4, where `?` is a
 /// wildcard too.
 pub(crate) fn resolve_deny_names(pattern: &str) -> Result<String, String> {
-    resolve_pattern_before(pattern, |unified| {
-        first_wildcard_name(unified, cfg!(windows))
-    })
+    let first = |path: &str| first_wildcard_name(path, cfg!(windows));
+    if first(pattern) == Some(0) {
+        // `*.pem` and `**/.env` stand for places in the working directory.
+        return resolve_pattern_before(&format!("./{pattern}"), first);
+    }
+    resolve_pattern_before(pattern, first)
 }
 
 /// `wildcard` finds the first one, or the start of the name that holds it.

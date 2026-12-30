@@ -1048,7 +1048,7 @@ fn origins(
             for rule in network.egress_rule_set().iter().filter(|r| r.allow) {
                 add(connect_text(rule), from.clone());
             }
-            for scoped in network.scoped.iter().filter(|s| s.rule.allow) {
+            for scoped in network.scoped_allows() {
                 add(
                     connect_text(&scoped.rule),
                     format!("{from} {}", scoped.scope.to_kdl()),

@@ -393,6 +393,15 @@ fn name_covers(pattern: &str, name: &str, os: TargetOs, names: DenyNames) -> boo
     )
 }
 
+/// [`name_covers`] for any component of a pattern but `**`.
+fn component_covers(pattern: &str, name: &str, os: TargetOs, names: DenyNames) -> bool {
+    if pattern == "*" {
+        // One name, while the `**` of a rule stands for any number.
+        return !(names == DenyNames::PartialOfRule && name == "**");
+    }
+    name_covers(pattern, name, os, names)
+}
+
 pub(super) fn pattern_components(path: &str, os: TargetOs) -> Vec<String> {
     let unified = if os.separates_backslash() {
         let unified = path.replace('\\', "/");
@@ -520,13 +529,12 @@ fn pattern_components_cover(
                 next[text_index] || (text_index < text_parts.len() && current[text_index + 1])
             } else {
                 text_index < text_parts.len()
-                    && (pattern_parts[pattern_index] == "*"
-                        || name_covers(
-                            &pattern_parts[pattern_index],
-                            &text_parts[text_index],
-                            os,
-                            names,
-                        ))
+                    && component_covers(
+                        &pattern_parts[pattern_index],
+                        &text_parts[text_index],
+                        os,
+                        names,
+                    )
                     && next[text_index + 1]
             };
         }

@@ -133,11 +133,15 @@ fn access_every_package_has_is_found() {
         (&file, "D:P(A;;FA;;;OW)(A;;FR;;;AC)", true),
         (&file, "D:P(A;;FA;;;OW)(A;;0x80;;;AC)", false),
         (&file, "D:P(A;;FA;;;OW)(A;;FX;;;AC)", true),
+        (&file, "D:P(A;;FA;;;OW)(A;;SD;;;AC)", true),
         (&folder, "D:P(A;OICI;FA;;;OW)(A;;0x20;;;AC)", false),
         (&folder, "D:P(A;OICI;FA;;;OW)(A;OICIIO;FR;;;AC)", true),
     ] {
         crate::testutil::set_dacl_from_sddl(path, sddl);
         assert_eq!(open_to_packages(path, false).unwrap(), open, "{sddl}");
         assert!(!open_to_packages(path, true).unwrap(), "{sddl}");
+        assert!(usable_by_user(path), "{sddl}");
     }
+    crate::testutil::set_dacl_from_sddl(&file, "D:P(A;;0x120080;;;OW)");
+    assert!(!usable_by_user(&file));
 }

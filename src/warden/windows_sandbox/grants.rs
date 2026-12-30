@@ -3,6 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use crate::enforcement::{ControlState, FsAccess, GrantOrigin, GrantSubject, ProcessGrant};
+use crate::execution::TargetOs;
+use crate::policy::validator::DenyNames;
 use crate::policy::{Policy, TransportType};
 
 use super::super::SpawnOptions;
@@ -17,11 +19,16 @@ use super::worker::{self, WorkerGrant};
 /// re-allow it — so [`grant_intents`] records it `Skipped` instead of
 /// applying it.
 pub(super) fn deny_covered_grant(policy: &Policy, spelling: &str) -> bool {
+    let names = if policy.uses_isolation() {
+        DenyNames::Partial
+    } else {
+        DenyNames::Whole
+    };
     policy
         .fs
         .denied_paths
         .iter()
-        .any(|d| crate::policy::validator::deny_pattern_covers(d, spelling))
+        .any(|d| crate::policy::validator::deny_covers(d, spelling, TargetOs::host(), names))
 }
 
 /// Deny coverage for one executable-image spelling. A PATH entry or a

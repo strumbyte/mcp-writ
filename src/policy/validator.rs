@@ -131,12 +131,16 @@ fn validate_workers(policy: &Policy, target: &ExecutionTarget) -> Result<(), Pol
         }
         // Wildcard denies become the places they match at launch. What is
         // above the wildcard is still resolved as a path.
-        for path in &mut fs.denied_paths {
-            let backslash = target.workload_os.separates_backslash();
-            if let Some(start) = crate::pathutil::first_wildcard_name(path, backslash) {
-                path.truncate(start);
-            }
-        }
+        let backslash = target.workload_os.separates_backslash();
+        fs.denied_paths.retain_mut(|path| {
+            let Some(start) = crate::pathutil::first_wildcard_name(path, backslash) else {
+                return true;
+            };
+            path.truncate(start);
+            // `/**/.env` holds for the drive the server starts on, which only
+            // the launch knows.
+            !matches!(path.as_str(), "/" | "\\")
+        });
         validate_psec_expressibility(&worker.process_policy, target)?;
     }
     Ok(())

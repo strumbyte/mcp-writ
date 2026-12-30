@@ -536,8 +536,11 @@ pub(in crate::warden) fn spawn_sandboxed_noting_gap(
                         grant.reason = Some("ACL grant written".into());
                     } else {
                         grant.state = ControlState::Verified;
-                        if worker_reason.is_some() {
-                            grant.reason = worker_reason;
+                        if let Some((reason, complete)) = worker_reason {
+                            grant.reason = Some(reason);
+                            if !complete {
+                                grant.state = ControlState::PartiallyApplied;
+                            }
                         }
                     }
                 } else if matches!(

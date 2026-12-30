@@ -315,6 +315,44 @@ fn closed_folders_leave_the_range() {
     assert_eq!(scan.excluded.len(), 2);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_second_name_in_a_folder_without_a_listing_stops_the_launch() {
+    use std::os::unix::fs::PermissionsExt;
+    if crate::fspriv::running_as_root() {
+        return;
+    }
+    let tree = Tree::new(&["secret", "sub/.env", "blind/a", "open/a"]);
+    let scan = |grants: &[&str], denies: &[&str]| {
+        let mode = |mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(tree.at("blind"), mode).unwrap();
+        };
+        mode(0o111);
+        let found = tree.scan_from(grants, denies);
+        mode(0o755);
+        found
+    };
+    // Nothing denied has a second name.
+    assert!(scan(&[""], &["secret"]).is_ok());
+
+    std::fs::hard_link(tree.at("secret"), tree.at("blind/public")).unwrap();
+    let err = scan(&[""], &["secret"]).unwrap_err();
+    let ScanError::HiddenNames { folder, .. } = &err else {
+        panic!("{err}");
+    };
+    assert_eq!(folder, &tree.at("blind"));
+    assert!(scan(&["open"], &["secret"]).is_ok());
+    assert!(scan(&[""], &["secret", "blind"]).is_ok());
+
+    // A wildcard takes the folder out of the range, but not what another
+    // allow names in it.
+    std::fs::hard_link(tree.at("sub/.env"), tree.at("blind/env")).unwrap();
+    assert!(scan(&[""], &["**/.env"]).is_ok());
+    let err = scan(&["", "blind/env"], &["**/.env"]).unwrap_err();
+    assert!(matches!(err, ScanError::HardLink { .. }), "{err}");
+}
+
 /// Prints what a scan of `CARVE_ROOT` costs. Run by hand:
 /// `CARVE_ROOT=/usr CARVE_DENY='/**/.env' cargo test --release carve_cost -- --ignored --nocapture`
 #[test]

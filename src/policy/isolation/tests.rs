@@ -690,7 +690,7 @@ fn a_deny_wildcard_may_stand_for_a_part_of_a_name() {
     ];
     for (block, name) in blocks {
         for pattern in ["/srv/*.pem", "/**/key?", "/srv/**/id_*/x"] {
-            load("partial", &text(block, pattern, name), &other_os())
+            load("partial_ok", &text(block, pattern, name), &other_os())
                 .unwrap_or_else(|e| panic!("{pattern}: {e}"));
         }
         for (pattern, reason) in [
@@ -698,7 +698,7 @@ fn a_deny_wildcard_may_stand_for_a_part_of_a_name() {
             ("/srv/**.pem", "a name of its own"),
             ("/srv/id_*/../x", "cannot follow a wildcard"),
         ] {
-            let err = refused("partial", &text(block, pattern, name));
+            let err = refused("partial_bad", &text(block, pattern, name));
             assert!(err.contains(reason), "{pattern}: {err}");
         }
     }
@@ -746,6 +746,12 @@ fn a_deny_by_extension_is_kept_like_any_other() {
         assert_eq!(tools(&plan("ext_split", &text)).len(), workers, "{other}");
     }
 
+    // `*` is one folder, `**` also none: the denies differ on `/srv/key`.
+    let one = format!("workers \"shared\"; {shared}");
+    let text = two(&one, &deny("/srv/**/key"), &deny("/srv/*/key"));
+    let err = refused("ext_depth", &text);
+    assert!(err.contains("denies '/srv/**/key'"), "{err}");
+
     // A deny that covers the other makes the smaller worker.
     let text = two(&split, &deny("/srv/k*.pem"), &deny("/srv/*.pem"));
     let plan = plan("ext_wider", &text);
@@ -764,7 +770,9 @@ fn a_deny_by_extension_takes_an_allowed_file_away() {
     assert_eq!(messages(&found, LoadWarningKind::CancelledAllow).len(), 3);
     let fs = policy.tools[0].fs.as_ref().unwrap();
     assert_eq!(fs.allowed_paths, ["/srv/c"]);
-    assert!(!fs.scoped.iter().any(|s| s.is_allow()));
+    // The allow of `p` stays known, or `p` could name what the others may.
+    assert!(fs.scoped.iter().any(|s| s.is_allow()));
+    assert_eq!(fs.process_reads().collect::<Vec<_>>(), ["/srv/c"]);
     let plan = plan_policy(&policy, &other_os()).unwrap();
     assert_eq!(plan.workers[0].process_policy.fs.read_only, ["/srv/c"]);
 }
@@ -1326,6 +1334,7 @@ fn psec_takes_wildcard_denies_below_an_absolute_path() {
         "C:/**/id_?/key",
         "C:\\\\work\\\\**\\\\.env",
         "C:/work/key",
+        "/**/.env",
     ] {
         load(deny).unwrap_or_else(|e| panic!("{deny}: {e}"));
     }

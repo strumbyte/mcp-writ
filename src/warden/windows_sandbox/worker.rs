@@ -12,7 +12,7 @@ use crate::policy::Policy;
 use crate::policy::isolation::carve::{Coverage, Piece, PieceKind, ScanLimits};
 use crate::warden::worker_files::{self, MAX_ACL_WRITES, Place, WorkerFiles};
 
-use super::super::windows_profile::{lpac_enabled, open_to_packages};
+use super::super::windows_profile::{lpac_enabled, open_to_packages, usable_by_user};
 use super::{AppContainerSandbox, WinApply};
 
 /// One path of the policy, or the private temporary folder.
@@ -37,11 +37,12 @@ impl WorkerGrant {
     }
 
     /// Write the entries. Returns what the report should say about a range
-    /// granted piece by piece. A failed entry leaves its place closed.
+    /// granted piece by piece, and whether every piece got its entry. A
+    /// failed entry leaves its place closed.
     pub(super) fn apply(
         &self,
         sandbox: &mut AppContainerSandbox,
-    ) -> Result<Option<String>, WardenError> {
+    ) -> Result<Option<(String, bool)>, WardenError> {
         let Some(pieces) = &self.pieces else {
             let kind = if self.path.is_dir() {
                 PieceKind::Tree
@@ -74,12 +75,30 @@ impl WorkerGrant {
         }
         let reason = worker_files::pieces_reason(&self.path, pieces, changed);
         match failed {
-            None => Ok(Some(reason)),
+            None => Ok(Some((reason, changed == 0))),
             Some((count, first)) => Err(WardenError::sandbox_setup(
                 SandboxStage::Apply,
                 format!("{reason}; {count} of them failed, first: {first}"),
             )),
         }
+    }
+}
+
+/// Why the denied `path` would not stay closed, if so.
+fn open_place(path: &Path) -> Option<String> {
+    match open_to_packages(path, lpac_enabled()) {
+        Ok(false) => None,
+        Ok(true) => Some(
+            "is open to every AppContainer by its own permissions (ALL APPLICATION PACKAGES), \
+             which a policy cannot take away; change its permissions, or use \
+             --windows-mechanism psec"
+                .to_string(),
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && !usable_by_user(path) => None,
+        Err(e) => Some(format!(
+            "may be open to every AppContainer: its permissions cannot be read: {e}"
+        )),
     }
 }
 
@@ -108,32 +127,22 @@ pub(in crate::warden) fn prepare(
             files.too_many("ACL entries", writes, MAX_ACL_WRITES),
         ));
     }
-    for place in &files.scan.denied {
-        let denied = &files.scan.denies()[place.deny].spelling;
-        match open_to_packages(&place.path, lpac_enabled()) {
-            Ok(false) => {}
-            Ok(true) => {
-                return Err(refuse(format!(
-                    "'{}', denied by '{denied}', is open to every AppContainer by its own \
-                     permissions (ALL APPLICATION PACKAGES), which a policy cannot take away; \
-                     change its permissions, or use --windows-mechanism psec",
-                    place.path.display()
-                )));
+    // Below a denied folder too: a file there can have permissions of its own.
+    let mut open = None;
+    files
+        .scan
+        .each_denied(ScanLimits::default(), |path| {
+            if open.is_none() {
+                open = open_place(path).map(|problem| (path.to_path_buf(), problem));
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            // Whoever may not even read the permissions is not its owner.
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => tracing::warn!(
-                "cannot check whether '{}', denied by '{denied}', is open to every AppContainer: \
-                 {e}",
-                place.path.display()
-            ),
-            Err(e) => {
-                return Err(refuse(format!(
-                    "cannot read the permissions of '{}', denied by '{denied}': {e}",
-                    place.path.display()
-                )));
-            }
-        }
+        })
+        .map_err(|e| WardenError::sandbox_setup(SandboxStage::Prepare, e.to_string()))?;
+    if let Some((path, problem)) = open {
+        return Err(refuse(format!(
+            "'{}', denied by '{}', {problem}",
+            path.display(),
+            files.denial_of(&path).unwrap_or_default()
+        )));
     }
     Ok(files)
 }

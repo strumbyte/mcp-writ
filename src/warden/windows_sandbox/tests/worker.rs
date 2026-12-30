@@ -114,6 +114,24 @@ fn a_denied_place_open_to_every_package_stops_the_launch() {
 }
 
 #[test]
+fn an_open_file_below_a_denied_folder_stops_the_launch() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("private\\sub")).unwrap();
+    let file = root.join("private\\sub\\file");
+    std::fs::write(&file, "x").unwrap();
+    let policy = worker(&root, &[deny(&root.join("private"))]);
+    prepare_worker(&policy, None).expect("nothing else can open it");
+    crate::testutil::set_dacl_from_sddl(&file, "D:P(A;;FA;;;OW)(A;;FR;;;AC)");
+    let text = match prepare_worker(&policy, None) {
+        Ok(_) => panic!("the file stays open to every container"),
+        Err(e) => e.to_string(),
+    };
+    assert!(text.contains("ALL APPLICATION PACKAGES"), "{text}");
+    assert!(text.contains("sub\\file"), "{text}");
+}
+
+#[test]
 fn the_private_folder_is_granted_beside_wildcard_denies() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().canonicalize().unwrap();

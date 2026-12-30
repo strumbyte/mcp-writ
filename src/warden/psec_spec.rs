@@ -1017,7 +1017,12 @@ pub(crate) fn build_launch_spec(
                     for dep in deps {
                         let dep_host_s = dep.path.to_string_lossy().into_owned();
                         let dep_spec_s = spec_fs_spelling(&dep_host_s);
-                        if let Some(denied) = covering(&dep.path, &deny) {
+                        // A second name of a denied file is no way to it.
+                        let linked = || {
+                            let linked = &worker.as_ref()?.scan.linked;
+                            Some(linked.get(&dep.identity)?.display().to_string())
+                        };
+                        if let Some(denied) = covering(&dep.path, &deny).or_else(linked) {
                             push(
                                 GrantSubject::FsPath {
                                     path: dep_host_s,
