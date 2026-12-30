@@ -1,4 +1,4 @@
-use landlock::{Access as _, Ruleset, RulesetAttr as _};
+use landlock::Ruleset;
 
 use super::*;
 use crate::fspriv::ScratchDir;
@@ -95,4 +95,20 @@ fn only_exec_paths_start_programs() {
     assert!(rights(FsAccess::ReadWrite).contains(write));
     assert!(!rights(FsAccess::Read).contains(write));
     assert!(!rights(FsAccess::Execute).contains(write));
+}
+
+#[test]
+fn a_check_refuses_what_the_launch_would() {
+    let root = ScratchDir::create("landlock-check").unwrap();
+    let path = root.path().canonicalize().unwrap();
+    for name in [".env", "a", "b"] {
+        std::fs::write(path.join(name), name).unwrap();
+    }
+    let text = path.display().to_string();
+    let policy = worker(std::slice::from_ref(&text), &[format!("{text}/.env")]);
+    check_file_rules(&policy).unwrap();
+    std::fs::create_dir(path.join("pub")).unwrap();
+    std::fs::hard_link(path.join(".env"), path.join("pub/alias")).unwrap();
+    let error = check_file_rules(&policy).unwrap_err().to_string();
+    assert!(error.contains("hard link"), "{error}");
 }

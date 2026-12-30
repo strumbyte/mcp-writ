@@ -13,6 +13,7 @@ use crate::policy::Policy;
 use crate::policy::grant_binding::GrantBindings;
 
 mod worker;
+pub(in crate::warden) use worker::check_file_rules;
 
 /// The ruleset built for a policy together with the process-wide grant
 /// entries it produced — the launch report describes exactly this data.
@@ -1733,7 +1734,7 @@ fn open_discovery_object(
     expected_identity: Option<crate::fspriv::FileIdentity>,
 ) -> Result<std::fs::File, WardenError> {
     use std::io::ErrorKind;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let changed = |detail: String| WardenError::ScannedPathChanged {
         path: path.to_path_buf(),
         detail,
@@ -1754,13 +1755,16 @@ fn open_discovery_object(
         .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
         .open(path)
         .map_err(error)?;
-    let kind = fd.metadata().map_err(error)?.file_type();
+    let meta = fd.metadata().map_err(error)?;
+    let kind = meta.file_type();
+    let identity = crate::fspriv::FileIdentity {
+        device: meta.dev(),
+        index: meta.ino(),
+    };
     if kind.is_symlink()
         || kind.is_dir() != directory
         || crate::fspriv::real_path_of(&fd).map_err(error)? != path
-        || expected_identity.is_some_and(|expected| {
-            crate::fspriv::file_identity(&fd).map_err(error).ok() != Some(expected)
-        })
+        || expected_identity.is_some_and(|expected| identity != expected)
     {
         return Err(changed("it is another object now".to_string()));
     }
