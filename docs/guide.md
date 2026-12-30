@@ -1175,9 +1175,11 @@ mcp-writ containerize --source-dir ./server --policy policy.kdl --tag my-server-
 `npx .`, else `index.js`. A Python tree starts `main.py`, `app.py`, `server.py`,
 `__main__.py` or the package `app` (`app/__main__.py`), whichever is found first;
 it needs no `requirements.txt`. A `package.json` with nothing to start does not
-get in its way. One that is not valid JSON is refused, because Node.js does not start with it. The file has to be there, and not as a symbolic
-link, because links are not copied. Without one, `containerize` stops with an
-error, so build a TypeScript project first.
+get in its way. Beside one that is not valid JSON, nothing is started with
+Node.js, which would refuse to run; only a Python tree with a manifest such as
+`requirements.txt` still starts. The file to start has to be there, and not as a
+symbolic link, because links are not copied. Without one, `containerize` stops
+with an error, so build a TypeScript project first.
 
 **Dependencies are not installed.** Installing them would run third-party code
 during the build, so `containerize` does not, and it does not copy

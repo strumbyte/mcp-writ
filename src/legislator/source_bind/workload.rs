@@ -80,7 +80,7 @@ pub fn helper_program(name: &str) -> Result<PathBuf, String> {
     let found =
         crate::workload::resolve_command_path_with_selection(name).map_err(|e| e.to_string())?;
     Ok(plain_path(if cfg!(target_os = "macos") {
-        found.selected
+        without_parent_refs(found.selected)
     } else {
         found.executable
     }))

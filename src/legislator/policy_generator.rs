@@ -1397,6 +1397,12 @@ fn grant_covered(dir: &Path, granted: &[(PathBuf, &'static str)], need: &'static
     })
 }
 
+/// Whether `path` leads through a link that no grant covers as it is spelled.
+/// macOS lets a server follow a link only if a grant names it.
+fn is_link_outside(path: &Path, granted: &[(PathBuf, &'static str)]) -> bool {
+    path.ancestors().any(Path::is_symlink) && !granted.iter().any(|(g, _)| path.starts_with(g))
+}
+
 /// `pyvenv.cfg` is a handful of `key = value` lines the venv tool
 /// writes — anything past this bound is not a legitimate config. The
 /// file sits beside an attacker-selected interpreter, so it goes
@@ -1463,7 +1469,10 @@ fn build_runtime_seed_grants(
         // Dedupe against earlier grants as they land — the spelled
         // interpreter resolves to the same directories as the resolved
         // image whenever no venv or shim intervenes.
-        if grant_covered(&grant.dir, granted, grant.mode) {
+        if grant_covered(&grant.dir, granted, grant.mode)
+            && !(matches!(grant.origin, SeedOrigin::Helper(_))
+                && is_link_outside(&grant.dir, granted))
+        {
             continue;
         }
         // The one check every seed passes, whatever it was derived from. A

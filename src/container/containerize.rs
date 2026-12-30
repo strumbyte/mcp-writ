@@ -392,6 +392,11 @@ fn require_command(info: &SourceRuntimeInfo, source_dir: &Path) -> Result<(), Co
         RuntimeType::NodeJs if let Some(problem) = package_json_problem(source_dir) => {
             format!("Node.js cannot start with this package.json: {problem}")
         }
+        RuntimeType::NodeJs if package_json_is_too_large(source_dir) => {
+            "package.json is larger than 1 MiB, so its `main` and `bin` are not read, and \
+             there is no index.js — add one that starts the server"
+                .to_string()
+        }
         RuntimeType::NodeJs => {
             "package.json has no `main` that names a file of the image and no `bin` that \
              `npx .` can start, and there is no index.js — build the project first, or add \
@@ -627,9 +632,16 @@ fn package_json_text(source_dir: &Path) -> std::io::Result<String> {
     Ok(text)
 }
 
-/// Why the package.json that the image gets is of no use, if it is not.
+/// Whether package.json is over the limit of what is read here. Node.js has no
+/// such limit.
+fn package_json_is_too_large(source_dir: &Path) -> bool {
+    std::fs::metadata(source_dir.join("package.json"))
+        .is_ok_and(|file| file.len() > MAX_PACKAGE_JSON_BYTES)
+}
+
+/// Why Node.js refuses the package.json that the image gets, if it does.
 fn package_json_problem(source_dir: &Path) -> Option<String> {
-    if !is_copied_file(source_dir, "package.json") {
+    if !is_copied_file(source_dir, "package.json") || package_json_is_too_large(source_dir) {
         return None;
     }
     let text = match package_json_text(source_dir) {
@@ -1021,6 +1033,20 @@ mod tests {
         assert!(detect().is_err());
         fs::write(dir.join("requirements.txt"), "").unwrap();
         assert_eq!(detect().unwrap(), "python /app/server.py");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_large_package_json_is_not_reported_as_broken() {
+        let dir = make_temp_dir("detect_large_json");
+        let spaces = " ".repeat(MAX_PACKAGE_JSON_BYTES as usize);
+        fs::write(dir.join("package.json"), format!("{{{spaces}}}")).unwrap();
+        let detect =
+            || detect_runtime_from_source(&dir, Some("img"), &guest_layout::LINUX).unwrap();
+        let error = require_command(&detect(), &dir).unwrap_err().to_string();
+        assert!(error.contains("larger than 1 MiB"), "{error}");
+        fs::write(dir.join("index.js"), "").unwrap();
+        assert_eq!(detect().command, ["node", "/app/index.js"]);
         let _ = fs::remove_dir_all(&dir);
     }
 

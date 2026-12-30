@@ -3986,3 +3986,31 @@ fn a_command_the_server_starts_is_allowed_or_mentioned() {
         crate::policy::kdl_loader::parse_kdl_policy(&kdl).expect("the draft loads");
     }
 }
+
+/// macOS has to read the link to a command too, so a grant for the program
+/// behind it does not stand in for one that names the link.
+#[cfg(unix)]
+#[test]
+fn a_link_to_a_command_is_allowed_beside_its_program() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (prefix, links) = (root.join("prefix"), root.join("links"));
+    std::fs::create_dir_all(prefix.join("bin")).unwrap();
+    std::fs::create_dir(&links).unwrap();
+    let program = prefix.join("bin/tool");
+    std::fs::write(&program, "").unwrap();
+    let link = links.join("tool");
+    std::os::unix::fs::symlink(&program, &link).unwrap();
+    let grants = |helper: &Path, granted: &Path| {
+        let workload = WorkloadHashes {
+            helpers: vec![helper.to_path_buf()],
+            ..Default::default()
+        };
+        let mut out = String::new();
+        build_runtime_seed_grants(&mut out, &workload, &mut vec![(granted.into(), "read")]);
+        out.contains(&format!("allow \"{}\"", helper.display()))
+    };
+    assert!(grants(&link, &prefix));
+    assert!(!grants(&link, &root));
+    assert!(!grants(&program, &prefix));
+}
