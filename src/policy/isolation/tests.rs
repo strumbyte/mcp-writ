@@ -674,3 +674,288 @@ server "other" { tool "c" { filesystem { allow "/c/**" } } }
         .is_empty()
     );
 }
+
+#[test]
+fn a_server_can_drop_the_shared_startup_grants() {
+    let text = r#"
+policy version=4
+runtime {
+    filesystem { allow "/usr/**"; allow "/etc/**"; deny "/etc/secret" }
+    network { allow host="*"; inbound allow=#true }
+}
+server "s" {
+    runtime {
+        filesystem replace=#true { allow "/usr/lib/**" }
+        network replace=#true { allow host="boot.test" }
+    }
+    tool "a" {}
+}
+server "empty" {
+    runtime {
+        filesystem replace=#true {}
+        network replace=#true {}
+    }
+    tool "b" {}
+}
+server "other" { tool "c" {} }
+"#;
+    // A deny under a shared allow is refused; keep it off to one side.
+    let text = &text.replace("; deny \"/etc/secret\"", "; deny \"/srv/secret\"");
+    let to = other_os();
+    let (policy, _) = load("alone", text, &to).unwrap();
+    let kdl = crate::policy::kdl_emit::to_kdl(&policy);
+    let (again, _) = load("alone_again", &kdl, &to).unwrap_or_else(|e| panic!("{e}\n{kdl}"));
+    assert!(
+        crate::policy::kdl_emit::policies_equivalent_for_export(&policy, &again),
+        "{kdl}"
+    );
+    for policy in [policy, again] {
+        let s = policy.effective_runtime(Some("s"));
+        assert_eq!(s.fs.read_only, ["/usr/lib/**"]);
+        assert_eq!(s.fs.denied_paths, ["/srv/secret"], "denies stay");
+        assert!(s.network.outbound.deny_all_others);
+        assert!(!s.network.inbound.allow_listen);
+        assert_eq!(s.network.outbound.allowed, ["boot.test"]);
+        let empty = policy.effective_runtime(Some("empty"));
+        assert!(empty.fs.read_only.is_empty());
+        assert!(empty.network.outbound.deny_all_others);
+        let other = policy.effective_runtime(Some("other"));
+        assert_eq!(other.fs.read_only, ["/usr/**", "/etc/**"]);
+        assert!(other.network.inbound.allow_listen);
+    }
+}
+
+#[test]
+fn a_replacement_outlives_later_layers() {
+    let root = dir("alone_layers");
+    std::fs::write(
+        root.join("base.kdl"),
+        "policy version=4\nruntime { filesystem { allow \"/usr/**\" } }\n\
+         server \"s\" { runtime { filesystem replace=#true { allow \"/a/**\" } }; tool \"t\" {} }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("child.kdl"),
+        "extends \"base.kdl\"\npolicy version=4\n\
+         server \"s\" { runtime { filesystem { allow \"/b/**\" } } }\n",
+    )
+    .unwrap();
+    let (policy, diagnostics) = load_file(&root.join("child.kdl"), &other_os()).unwrap();
+    let runtime = policy.effective_runtime(Some("s"));
+    assert_eq!(runtime.fs.read_only, ["/a/**", "/b/**"]);
+    assert_eq!(diagnostics.replace_warnings().count(), 0);
+}
+
+#[test]
+fn replaced_grants_are_reported() {
+    let root = dir("replaced");
+    std::fs::write(
+        root.join("base.kdl"),
+        r#"
+policy version=4
+server "s" {
+    runtime {
+        filesystem { allow "/usr/**" }
+        network { allow host="boot.test" }
+    }
+    tool "t" {
+        filesystem { allow "/in/**" argument="source"; deny "/in/k" argument="source" }
+        network { allow host="api.test" argument="url" }
+    }
+}
+"#,
+    )
+    .unwrap();
+    let body = |replace: &str| {
+        format!(
+            r#"
+server "s" {{
+    runtime {{
+        filesystem {replace} {{ allow "/etc/**" }}
+        network {replace} {{ allow host="other.test" }}
+    }}
+    tool "t" {{
+        filesystem {replace} {{ allow "/out/**" argument="source" }}
+        network {replace} {{ allow host="new.test" argument="url" }}
+    }}
+}}
+"#
+        )
+    };
+    let fields = [
+        "server \"s\".runtime.filesystem.allow",
+        "server \"s\".runtime.network.allow",
+        "server \"s\".tool \"t\".filesystem.argument",
+        "server \"s\".tool \"t\".network.argument",
+    ];
+    for (replace, when) in [
+        ("", false),
+        ("replace=#true", false),
+        ("replace=#true", true),
+    ] {
+        let body = body(replace);
+        let body = if when {
+            format!("when environment=\"default\" {{\n{body}\n}}\n")
+        } else {
+            body
+        };
+        let child = format!("extends \"base.kdl\"\npolicy version=4\n{body}");
+        std::fs::write(root.join("child.kdl"), child).unwrap();
+        let (policy, diagnostics) = load_file(&root.join("child.kdl"), &other_os()).unwrap();
+        let found: Vec<&String> = diagnostics.replace_warnings().map(|w| &w.message).collect();
+        if replace.is_empty() {
+            assert!(found.is_empty(), "{found:?}");
+            continue;
+        }
+        assert_eq!(found.len(), fields.len(), "{found:?}");
+        for field in fields {
+            assert!(
+                found
+                    .iter()
+                    .any(|m| m.contains(field) && m.contains("replaced 1 ")),
+                "{field}: {found:?}"
+            );
+        }
+        let tool = &policy.tools[0];
+        assert_eq!(tool.fs.as_ref().unwrap().scoped.len(), 2, "the deny stays");
+    }
+}
+
+#[test]
+fn openings_of_a_server_or_a_tool_are_a_weaker_posture() {
+    let root = dir("posture");
+    let base = "policy version=4\nserver \"s\" { workers \"shared\"\n tool \"t\" {} }\n";
+    let open = r#"
+server "s" {
+    runtime { network { allow host="*"; inbound allow=#true }; process { allow } }
+    tool "t" { network { inbound allow=#true }; process { allow } }
+}
+runtime { process { allow } }
+"#;
+    let load_child = |base: &str, child: &str| {
+        std::fs::write(root.join("base.kdl"), base).unwrap();
+        let child = format!("extends \"base.kdl\"\npolicy version=4\n{child}");
+        std::fs::write(root.join("child.kdl"), child).unwrap();
+        let (_, found) = load_file(&root.join("child.kdl"), &other_os()).unwrap();
+        messages(&found, LoadWarningKind::Posture)
+    };
+    let mut found = load_child(base, open);
+    found.sort();
+    assert_eq!(
+        found,
+        [
+            "lets every worker of server 's' accept connections",
+            "lets every worker of server 's' connect to any destination",
+            "lets every worker of server 's' start child processes",
+            "lets every worker start child processes",
+            "lets tool 't' accept connections",
+            "lets tool 't' start child processes",
+        ]
+    );
+    // Restating what the base already opened weakens nothing.
+    let already = format!("policy version=4\n{open}");
+    assert!(load_child(&already, open).is_empty());
+    // A later block that closes it again leaves no warning behind.
+    let restored = "server \"s\" { runtime { network { allow host=\"*\" } } }\n\
+                    when environment=\"default\" { server \"s\" { runtime { network { deny host=\"*\" } } } }\n";
+    assert!(load_child(base, restored).is_empty());
+}
+
+#[test]
+fn a_wildcard_deny_that_removes_argument_allows_warns() {
+    let load_tool = |rules: &str| {
+        let text = format!(
+            "policy version=4\nserver \"s\" {{ tool \"t\" {{ network {{ {rules} }} }} }}\n"
+        );
+        let (_, found) = load("shadowed", &text, &other_os()).unwrap();
+        messages(&found, LoadWarningKind::ShadowedAllow).len()
+    };
+    let allow = r#"allow host="api.test" argument="url""#;
+    assert_eq!(load_tool(&format!("deny host=\"*\"; {allow}")), 1);
+    // A deny for one argument leaves the others alone.
+    let scoped = r#"deny host="*" argument="other"; allow host="api.test""#;
+    assert_eq!(load_tool(scoped), 0);
+}
+
+#[test]
+fn a_servers_unix_socket_is_checked_per_worker() {
+    let text = "policy version=4\nserver \"s\" {\n\
+                runtime { network { allow unix=\"/run/x.sock\" } }\ntool \"a\" {}\n}\n";
+    load("unix_linux", text, &target(TargetOs::Linux)).unwrap();
+    let err = load("unix_mac", text, &target(TargetOs::MacOs)).unwrap_err();
+    assert!(err.contains("Linux-only"), "{err}");
+    let psec =
+        target(TargetOs::Windows).with_native_windows_mechanism(WindowsNativeMechanism::Psec);
+    let err = load("unix_psec", text, &psec).unwrap_err();
+    assert!(err.contains("Linux-only"), "{err}");
+}
+
+#[test]
+fn only_a_deny_of_the_whole_place_silences_the_overlap() {
+    let root = dir("partial");
+    std::fs::create_dir_all(root.join("work/out")).unwrap();
+    let here = format!("{}/work", root.display());
+    for to in [ExecutionTarget::native(), other_os()] {
+        let overlaps = |extra: &str| {
+            let text = format!(
+                "policy version=4\nserver \"s\" {{ tool \"copy\" {{ filesystem {{\n\
+                 allow \"{here}/**\" argument=\"source\"\n\
+                 allow \"{here}/out/**\" mode=\"write\" argument=\"destination\"\n{extra}\n}} }} }}\n"
+            );
+            let (_, found) = load("partial_policy", &text, &to).unwrap();
+            messages(&found, LoadWarningKind::WriteOverlap).len()
+        };
+        let deny = |pattern: &str| format!("deny \"{pattern}\" argument=\"source\"");
+        assert_eq!(overlaps(&deny(&format!("{here}/out/*/*"))), 1);
+        assert_eq!(overlaps(&deny(&format!("{here}/out/sub/**"))), 1);
+        assert_eq!(overlaps(&deny(&format!("{here}/out"))), 0);
+        assert_eq!(overlaps(&deny(&format!("{here}/out/**"))), 0);
+        assert_eq!(overlaps(&deny(&format!("{here}/*"))), 0);
+        assert_eq!(overlaps(&deny("/**/out/**")), 0);
+        // Writing to the null device is no reason to write elsewhere.
+        let null = "allow \"/dev/null\" mode=\"write\" argument=\"source\"";
+        assert_eq!(overlaps(null), 1);
+    }
+}
+
+#[test]
+fn denies_are_listed_where_something_is_allowed() {
+    let runtime = r#"runtime { network { allow host="*"; deny host="evil.test" } }"#;
+    let listed = |plan: &IsolationPlan| -> Vec<(String, Vec<String>)> {
+        let denials = plan.workers[0].denials.iter();
+        denials.map(|d| (d.grant.clone(), d.from.clone())).collect()
+    };
+    let open = plan("denies", &two(runtime, "", ""));
+    let evil = "never connect to evil.test".to_string();
+    assert_eq!(listed(&open), [(evil, vec!["runtime".to_string()])]);
+
+    let rules =
+        r#"network { allow cidr="10.0.0.0/8"; deny host="10.0.0.1"; deny host="far.test" }"#;
+    let tools = plan("denies_tools", &two("", rules, rules));
+    let from = vec!["tool 'a'".to_string(), "tool 'b'".to_string()];
+    assert_eq!(
+        listed(&tools),
+        [("never connect to 10.0.0.1".to_string(), from)]
+    );
+}
+
+#[test]
+fn tools_may_share_a_deny() {
+    for rules in [
+        r#"network { allow host="*"; deny host="evil.test" }"#,
+        r#"filesystem { allow "/work/in/**"; deny "/work/**/.env" }"#,
+    ] {
+        let shared = plan("same_deny", &two("", rules, rules));
+        assert_eq!(tools(&shared), [["a", "b"]]);
+        let defaults = two(&format!("server-defaults {{ {rules} }}"), "", "");
+        assert_eq!(tools(&plan("defaults_deny", &defaults)), [["a", "b"]]);
+        // One tool without it still brings the grant to the whole process.
+        let bare = rules.split_once("; ").unwrap().0.to_string() + " }";
+        let err = refused("one_deny", &two("workers \"shared\"", rules, &bare));
+        assert!(err.contains("tool 'a' denies"), "{err}");
+    }
+    let range = r#"network { allow host="*"; deny cidr="10.0.0.0/8" }"#;
+    let part = r#"network { allow host="*"; deny cidr="10.1.0.0/16" }"#;
+    let err = refused("wider_deny", &two("workers \"shared\"", range, part));
+    assert!(err.contains("tool 'a' denies"), "{err}");
+}

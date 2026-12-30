@@ -44,6 +44,8 @@ pub struct WorkerPlan {
     /// this worker's tools; there are no per-tool rules left in it.
     pub process_policy: Policy,
     pub origins: Vec<GrantSource>,
+    /// Destinations refused although a rule of this worker reaches them.
+    pub denials: Vec<GrantSource>,
 }
 
 /// Every worker of a policy, with the findings that do not refuse it.
@@ -158,6 +160,7 @@ pub fn plan_workers(
             tools: group.iter().map(|t| t.name.clone()).collect(),
             process_policy: process_policy(policy, authority),
             origins: origins(&runtime, group),
+            denials: denials(&runtime, group, authority),
         });
     }
     Ok(plan)
@@ -323,8 +326,9 @@ fn refuse_runtime_write_over_reads(
     Ok(())
 }
 
-/// A deny only reaches the OS as a missing grant, so it is void as soon as
-/// `runtime` or another tool in the same process brings the grant.
+/// A deny only holds in the whole process, so it is void as soon as
+/// `runtime` or another tool in the same process brings the grant. A tool
+/// that declares the same deny does not: it allows only the rest.
 fn refuse_denies_covered_by_others(
     label: &str,
     runtime: &EffectiveRuntime,
@@ -369,7 +373,14 @@ fn refuse_denies_covered_by_others(
                     return Err(conflict(&tool.name, deny, "'runtime'", allow));
                 }
             }
-            for other in group.iter().filter(|t| t.name != tool.name) {
+            let without_it = group.iter().filter(|t| {
+                t.name != tool.name
+                    && !t
+                        .fs
+                        .as_ref()
+                        .is_some_and(|fs| fs.denied_paths.contains(deny))
+            });
+            for other in without_it {
                 let allows = other
                     .fs
                     .iter()
@@ -386,7 +397,12 @@ fn refuse_denies_covered_by_others(
             let runtime_egress = runtime_egress(runtime);
             let from_others = group
                 .iter()
-                .filter(|t| t.name != tool.name)
+                .filter(|t| {
+                    t.name != tool.name
+                        && !t.network.as_ref().is_some_and(|n| {
+                            super::dest_covered_by_deny(deny, &n.denied_hosts, &n.denied_cidrs)
+                        })
+                })
                 .flat_map(|t| {
                     let rules = t.network.iter().flat_map(|n| n.process_allows());
                     rules.map(|r| (format!("tool '{}'", t.name), r))
@@ -699,16 +715,9 @@ fn authority_key(authority: &Authority, os: TargetOs) -> AuthorityKey {
             key.insert(format!("connect to {}", rule.describe()));
         }
     }
-    // A deny matters only where something is allowed.
-    let denies = authority
-        .denied_hosts
-        .iter()
-        .cloned()
-        .map(EgressDest::Host)
-        .chain(authority.denied_cidrs.iter().cloned().map(EgressDest::Cidr));
-    for deny in denies {
-        if authority.open_egress || rules.iter().any(|r| dests_overlap(&deny, &r.dest)) {
-            key.insert(format!("never connect to {}", dest_text(&deny)));
+    for deny in deny_dests(&authority.denied_hosts, &authority.denied_cidrs) {
+        if deny_matters(authority, &deny) {
+            key.insert(deny_text(&deny));
         }
     }
     if authority.inbound {
@@ -718,6 +727,24 @@ fn authority_key(authority: &Authority, os: TargetOs) -> AuthorityKey {
         key.insert(CHILD_PROCESSES.into());
     }
     key
+}
+
+fn deny_dests<'a>(
+    hosts: &'a [String],
+    cidrs: &'a [String],
+) -> impl Iterator<Item = EgressDest> + 'a {
+    let hosts = hosts.iter().cloned().map(EgressDest::Host);
+    hosts.chain(cidrs.iter().cloned().map(EgressDest::Cidr))
+}
+
+/// A deny matters only where something is allowed.
+fn deny_matters(authority: &Authority, deny: &EgressDest) -> bool {
+    let mut rules = authority.rules.iter();
+    authority.open_egress || rules.any(|r| dests_overlap(deny, &r.dest))
+}
+
+fn deny_text(deny: &EgressDest) -> String {
+    format!("never connect to {}", dest_text(deny))
 }
 
 /// Whether a process with `outer` can do everything one with `inner` can.
@@ -957,6 +984,48 @@ fn origins(runtime: &EffectiveRuntime, tools: &[&ToolPolicy]) -> Vec<GrantSource
         }
         if tool.process_exec_allowed {
             add(CHILD_PROCESSES.into(), from.clone());
+        }
+    }
+    out
+}
+
+fn denials(
+    runtime: &EffectiveRuntime,
+    tools: &[&ToolPolicy],
+    authority: &Authority,
+) -> Vec<GrantSource> {
+    let of_runtime = &runtime.network.outbound;
+    let mut out: Vec<GrantSource> = Vec::new();
+    let mut add = |deny: EgressDest, from: String| {
+        if !deny_matters(authority, &deny) {
+            return;
+        }
+        let grant = deny_text(&deny);
+        match out.iter_mut().find(|g| g.grant == grant) {
+            Some(known) => push_new(&mut known.from, [from]),
+            None => out.push(GrantSource {
+                grant,
+                from: vec![from],
+            }),
+        }
+    };
+    for deny in deny_dests(&of_runtime.denied_hosts, &of_runtime.denied_cidrs) {
+        add(deny, "runtime".into());
+    }
+    for tool in tools {
+        let Some(network) = &tool.network else {
+            continue;
+        };
+        for deny in deny_dests(&network.denied_hosts, &network.denied_cidrs) {
+            // Every tool carries the denies of `runtime`.
+            let inherited = match &deny {
+                EgressDest::Host(h) => of_runtime.denied_hosts.contains(h),
+                EgressDest::Cidr(c) => of_runtime.denied_cidrs.contains(c),
+                EgressDest::Unix(_) => false,
+            };
+            if !inherited {
+                add(deny, format!("tool '{}'", tool.name));
+            }
         }
     }
     out

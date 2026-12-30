@@ -1721,6 +1721,46 @@ async fn check_and_plan_show_the_workers_of_a_v4_policy() {
 }
 
 #[tokio::test]
+async fn a_denied_destination_is_shown_with_what_enforces_it() {
+    let dir = TempDir::new().unwrap();
+    let policy = dir.path().join("policy.kdl");
+    std::fs::write(
+        &policy,
+        r#"
+policy version=4
+runtime { network { allow host="*"; deny host="evil.example.com"; inbound allow=#true } }
+server "s" { tool "a" {} }
+"#,
+    )
+    .unwrap();
+    let out = run_check(&["--policy".into(), policy_arg(&policy)]).await;
+    assert!(
+        stderr_text(&out).contains("never connect to evil.example.com (runtime)"),
+        "{}",
+        stderr_text(&out)
+    );
+    let json = check_json(&out.stdout);
+    let record = member(json.value(), "worker_plan");
+    let worker = member(record, "workers")
+        .to_array()
+        .unwrap()
+        .next()
+        .unwrap();
+    let denies = member(worker, "denies").as_raw_str().to_string();
+    assert_eq!(
+        denies,
+        r#"[{"deny":"never connect to evil.example.com","from":["runtime"]}]"#
+    );
+    for mechanism in member(record, "mechanisms").to_array().unwrap() {
+        assert!(
+            mechanism.as_raw_str().contains("destination_limits"),
+            "{}",
+            mechanism.as_raw_str()
+        );
+    }
+}
+
+#[tokio::test]
 async fn commands_that_launch_refuse_a_v4_policy() {
     let dir = TempDir::new().unwrap();
     let policy = dir.path().join("policy.kdl");

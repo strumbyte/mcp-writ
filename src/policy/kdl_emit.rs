@@ -55,11 +55,13 @@ fn emit_network_rule(rule: &crate::policy::EgressRule, indent: &str, tool_level:
 }
 
 /// The `filesystem` block of `defaults`/`runtime`. `top_level` is false
-/// for a server's own `runtime`, which has no launch-wide settings.
+/// for a server's own `runtime`, which has no launch-wide settings;
+/// `replace` is its `replace=#true`.
 fn emit_startup_filesystem(
     out: &mut String,
     fs: &crate::policy::FsPolicy,
     top_level: bool,
+    replace: bool,
     indent: &str,
 ) {
     let escape_kdl = crate::termutil::escape_kdl_string;
@@ -67,8 +69,9 @@ fn emit_startup_filesystem(
         || !fs.read_write.is_empty()
         || !fs.executable.is_empty()
         || !fs.denied_paths.is_empty();
-    if has_fs || (top_level && !fs.secret_overlay) {
-        out.push_str(&format!("{indent}filesystem {{\n"));
+    if has_fs || replace || (top_level && !fs.secret_overlay) {
+        let replace = if replace { " replace=#true" } else { "" };
+        out.push_str(&format!("{indent}filesystem{replace} {{\n"));
         // Overlay beats explicit allow. TOCTOU after this check is Warden's job.
         if !top_level {
             // Only the whole launch has this setting.
@@ -171,11 +174,20 @@ fn emit_server_isolation(out: &mut String, entry: &crate::policy::isolation::Ser
         return;
     };
     out.push_str("    runtime {\n");
-    emit_startup_filesystem(out, &runtime.fs, false, "        ");
+    emit_startup_filesystem(out, &runtime.fs, false, runtime.fs_alone, "        ");
     let mut rules = runtime.outbound.egress_rules();
-    if !rules.is_empty() || runtime.open_egress.is_some() || runtime.inbound.is_some() {
+    if !rules.is_empty()
+        || runtime.network_alone
+        || runtime.open_egress.is_some()
+        || runtime.inbound.is_some()
+    {
         crate::policy::sort_egress_rules(&mut rules);
-        out.push_str("        network {\n");
+        let replace = if runtime.network_alone {
+            " replace=#true"
+        } else {
+            ""
+        };
+        out.push_str(&format!("        network{replace} {{\n"));
         for rule in &rules {
             out.push_str(&emit_network_rule(rule, "            ", false));
         }
@@ -235,7 +247,7 @@ pub(crate) fn to_kdl(policy: &Policy) -> String {
     // they are part of `defaults`.
     if policy.uses_isolation() {
         out.push_str("runtime {\n");
-        emit_startup_filesystem(&mut out, &policy.fs, true, "    ");
+        emit_startup_filesystem(&mut out, &policy.fs, true, false, "    ");
         emit_startup_network(&mut out, &policy.network, "    ");
         emit_startup_process(&mut out, policy.runtime_process, "    ");
         out.push_str("}\n\n");
@@ -244,7 +256,7 @@ pub(crate) fn to_kdl(policy: &Policy) -> String {
     // Defaults
     out.push_str("defaults {\n");
     if !policy.uses_isolation() {
-        emit_startup_filesystem(&mut out, &policy.fs, true, "    ");
+        emit_startup_filesystem(&mut out, &policy.fs, true, false, "    ");
     }
 
     if !policy.syscalls.allowed.is_empty() || !policy.syscalls.denied.is_empty() {
@@ -804,7 +816,7 @@ fn normalized_for_export(policy: &Policy) -> Policy {
             entry.server = None;
         }
         if let Some(runtime) = &mut entry.runtime {
-            // `replace=#true` is spent once the policy is composed.
+            // Spent once the policy is composed; `*_alone` carries on.
             runtime.fs_replace = false;
             runtime.network_replace = false;
             let out = &mut runtime.outbound;

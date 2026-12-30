@@ -444,15 +444,16 @@ server "files" {
 | 宣言 | 意味 |
 |---|---|
 | `runtime { filesystem; network; process }` | 全ワーカーの起動に必要な権限。最上位か `server` に書く。v4 が拒否する `defaults.filesystem`・`defaults.network` の代わりで、ツールの引数の許可にはならない |
+| `server` の `runtime` の `filesystem replace=#true`・`network replace=#true` | そのサーバーのワーカーには、このブロックの `allow` だけを渡す。最上位の `runtime` と前の層の `allow` は外れ、`deny` は残る |
 | `workers "split"` / `workers "shared"` | 権限の組み合わせごとに1ワーカー、または全ツールで1ワーカー。ファイル・通信・子プロセスの権限がツール間で違えば必須。`control="ツール名"` で、ツール呼び出し以外の要求を処理するワーカーを選ぶ |
 | `tool "x" worker="名前"` | `"split"` のとき、同じ名前のツールを1ワーカーにまとめる |
 | ツールの `allow`・`deny` の `argument="source"` | その引数だけに効く規則。自分の `allow` を持つ引数には、名前のない `allow` を使わない |
 | ツールの `allow` の `argument=#false` | プロセスには必要だが、引数では指定させない |
 | ツールの `network { inbound allow=#true }`、`process { allow }` | 接続の待ち受けと子プロセスの起動。書かなければ禁止 |
 
-どのワーカー構成でも守れない指定は、読み込み時に拒否します。`runtime` か同じワーカーの他ツールの `allow` と重なる `deny`、ツールが読み取りだけを許したパスへの `runtime` の書き込み、`exec` と `write` の重なり、末尾の `/**` 以外のワイルドカードを使った `allow`、`extends`・`include` による旧版との混在が該当します。読み取り専用の引数がワーカーの書ける場所を指定できる場合（`write-overlap`）と、許可したパスが存在しない場合（`missing-path`）は警告します。
+どのワーカー構成でも守れない指定は、読み込み時に拒否します。`runtime` の `allow` や、同じ `deny` を持たない同じワーカーの他ツールの `allow` と重なる `deny`、ツールが読み取りだけを許したパスへの `runtime` の書き込み、`exec` と `write` の重なり、末尾の `/**` 以外のワイルドカードを使った `allow`、`extends`・`include` による旧版との混在が該当します。読み取り専用の引数がワーカーの書ける場所を指定できる場合（`write-overlap`）と、許可したパスが存在しない場合（`missing-path`）は警告します。
 
-`check` と `plan` は、この構成を `worker_plan` に出します。各ワーカーのツールと権限、権限の由来となった宣言に加え、Linux・macOS・AppContainer・PSEC のそれぞれについて、拒否する理由と、保証できない保護を示します。
+`check` と `plan` は、この構成を `worker_plan` に出します。各ワーカーのツールと権限、権限の由来となった宣言、接続させない宛先（`denies`）に加え、Linux・macOS・AppContainer・PSEC のそれぞれについて、拒否する理由と、保証できない保護を示します。
 
 #### 信頼する NAT64 translation prefix
 

@@ -544,15 +544,16 @@ server "files" {
 | Declaration | Meaning |
 |---|---|
 | `runtime { filesystem; network; process }` | What every worker needs to start, at the top level or in a `server`. It replaces `defaults.filesystem`/`defaults.network`, which version 4 refuses, and never permits a tool argument |
+| `filesystem replace=#true` / `network replace=#true` in a server's `runtime` | The server's workers get only that block's allows: those of the top-level `runtime` and of earlier layers are dropped. Denies stay |
 | `workers "split"` / `workers "shared"` | One worker per distinct set of permissions, or one worker for all tools. Required as soon as tools differ in file, network or child-process permissions. `control="tool"` chooses the worker for requests other than tool calls |
 | `tool "x" worker="name"` | With `"split"`: tools with the same name share a worker |
 | `argument="source"` on a tool's `allow`/`deny` | The rule applies to that argument only. An argument with its own `allow` uses no unnamed `allow` |
 | `argument=#false` on a tool's `allow` | The process needs it, no argument may name it |
 | tool `network { inbound allow=#true }`, `process { allow }` | Accepting connections and starting child processes, both refused unless declared |
 
-The load refuses what no worker layout can keep: a tool's `deny` that overlaps an `allow` of `runtime` or of another tool in the same worker, a `runtime` write over a path a tool only reads, `exec` over `write`, an `allow` wildcard other than a trailing `/**`, and mixing version 4 with older files through `extends`/`include`. It warns when a read-only argument can name a place its worker may write (`write-overlap`) and when an allowed path does not exist (`missing-path`).
+The load refuses what no worker layout can keep: a tool's `deny` that overlaps an `allow` of `runtime`, or of another tool in the same worker that does not declare the same `deny`, a `runtime` write over a path a tool only reads, `exec` over `write`, an `allow` wildcard other than a trailing `/**`, and mixing version 4 with older files through `extends`/`include`. It warns when a read-only argument can name a place its worker may write (`write-overlap`) and when an allowed path does not exist (`missing-path`).
 
-`check` and `plan` report the layout as `worker_plan`: the tools and permissions of each worker with the declaration behind each permission, and, for Linux, macOS, AppContainer and PSEC, why the mechanism would refuse the policy and which protections it cannot promise.
+`check` and `plan` report the layout as `worker_plan`: the tools and permissions of each worker with the declaration behind each permission, the destinations it must not reach (`denies`), and, for Linux, macOS, AppContainer and PSEC, why the mechanism would refuse the policy and which protections it cannot promise.
 
 #### Trusted NAT64 translation prefixes
 

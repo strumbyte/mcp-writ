@@ -179,6 +179,7 @@ fn parse_server_runtime(
     };
     if let Some(fs) = unique_child(children, "filesystem", context)? {
         grants.fs_replace = super::parse_replace_flag(fs, context, version)?;
+        grants.fs_alone = grants.fs_replace;
         if let Some(rules) = fs.children() {
             only_top_level(rules, "secret-overlay", context)?;
             grants.fs = parse_fs_allows(rules)?;
@@ -186,6 +187,7 @@ fn parse_server_runtime(
     }
     if let Some(net) = unique_child(children, "network", context)? {
         grants.network_replace = super::parse_replace_flag(net, context, version)?;
+        grants.network_alone = grants.network_replace;
         if let Some(rules) = net.children() {
             only_top_level(rules, "nat64", context)?;
             let parsed = parse_network_rules(rules, version)?;

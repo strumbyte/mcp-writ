@@ -835,16 +835,13 @@ fn check_tool_network_entries(
     };
     let mut wildcard_deny: Option<&KdlNode> = None;
     let mut has_allow = false;
-    // A rule with `argument` narrows or opens one argument; only the
-    // rules for all of them can shadow each other here.
-    let unscoped = children
-        .nodes()
-        .iter()
-        .filter(|n| n.get("argument").is_none());
-    for child in unscoped {
+    for child in children.nodes() {
         match child.name().value() {
             "deny" => {
+                // A deny with `argument` narrows that argument only; one
+                // without it also removes the allows that name one.
                 if wildcard_deny.is_none()
+                    && child.get("argument").is_none()
                     && child
                         .get("host")
                         .and_then(|v| v.as_string())

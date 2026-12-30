@@ -54,8 +54,7 @@ impl PathSpace {
         self.resolves
     }
 
-    /// The comparable forms of a path: resolved, then as spelled. A deny
-    /// with wildcards cannot be resolved; its spelling stands for both.
+    /// The comparable forms of a path: resolved, then as spelled.
     fn forms(&self, spelling: &str) -> Vec<String> {
         if !self.resolves {
             return vec![spelling.to_string()];
@@ -71,6 +70,38 @@ impl PathSpace {
                 None => vec![spelling.to_string(); 2],
             })
             .clone()
+    }
+
+    /// [`forms`](Self::forms) of a deny pattern: only the part before the
+    /// first wildcard names a place, the rest stays a pattern.
+    fn deny_forms(&self, deny: &str) -> Vec<String> {
+        if !self.resolves {
+            return vec![deny.to_string()];
+        }
+        let separator = |c: char| c == '/' || (c == '\\' && self.os.separates_backslash());
+        let mut start = 0;
+        for part in deny.split(separator) {
+            if part == "*" || part == "**" {
+                break;
+            }
+            start += part.len() + 1;
+        }
+        if start >= deny.len() {
+            return self.forms(deny);
+        }
+        let (place, pattern) = deny.split_at(start);
+        if place.is_empty() {
+            // Not tied to a place: the spelling stands for both.
+            return vec![deny.to_string(); 2];
+        }
+        let place = match place.trim_end_matches(separator) {
+            "" => "/",
+            trimmed => trimmed,
+        };
+        self.forms(place)
+            .iter()
+            .map(|form| format!("{}/{pattern}", form.trim_end_matches('/')))
+            .collect()
     }
 
     /// The parts both grants reach, one per form in which they overlap.
@@ -105,7 +136,7 @@ impl PathSpace {
     /// Whether the deny pattern and the grant can name the same path, in
     /// either direction.
     pub fn deny_touches(&self, deny: &str, grant: &str) -> bool {
-        self.forms(deny)
+        self.deny_forms(deny)
             .iter()
             .zip(self.forms(grant))
             .any(|(deny, grant)| {
@@ -114,11 +145,16 @@ impl PathSpace {
             })
     }
 
-    /// Whether `denies` remove everything `read` and `write` share.
+    /// Whether `denies` remove everything `read` and `write` share: the
+    /// place itself, and with it everything below.
     fn removed(&self, read: &str, write: &str, denies: &[&str]) -> bool {
         self.intersections(read, write).iter().all(|shared| {
+            let shared = shared
+                .strip_suffix("/**")
+                .or_else(|| shared.strip_suffix("\\**"))
+                .unwrap_or(shared);
             denies.iter().any(|deny| {
-                self.forms(deny)
+                self.deny_forms(deny)
                     .iter()
                     .any(|deny| path_covers(deny, shared, self.os))
             })
@@ -237,12 +273,15 @@ fn read_only_sets(fs: &FsToolPolicy) -> Vec<(Option<&str>, Vec<&str>)> {
             .iter()
             .filter(|s| s.is_allow() && s.scope == scope)
             .collect();
+        let only_reads = allows
+            .iter()
+            .all(|s| s.access == PathAccess::Read || s.path == NULL_DEVICE);
         if allows.is_empty() {
             // Only denies: the argument keeps the unnamed allows.
             if !unnamed_writes && !unnamed_reads.is_empty() {
                 out.push((Some(name), unnamed_reads.clone()));
             }
-        } else if allows.iter().all(|s| s.access == PathAccess::Read) {
+        } else if only_reads {
             out.push((Some(name), allows.iter().map(|s| s.path.as_str()).collect()));
         }
     }

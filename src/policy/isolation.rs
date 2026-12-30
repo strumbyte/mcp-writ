@@ -84,7 +84,12 @@ impl ScopedPath {
     }
 
     pub fn describe(&self) -> String {
-        format!("{} {}", self.path, self.scope.to_kdl())
+        let mode = match self.access {
+            PathAccess::Read => "read",
+            PathAccess::Write => "write",
+            PathAccess::Deny => "deny",
+        };
+        format!("{mode} {} {}", self.path, self.scope.to_kdl())
     }
 }
 
@@ -97,7 +102,8 @@ pub struct ScopedEgress {
 
 impl ScopedEgress {
     pub fn describe(&self) -> String {
-        format!("{} {}", self.rule.describe(), self.scope.to_kdl())
+        let effect = if self.rule.allow { "allow" } else { "deny" };
+        format!("{effect} {} {}", self.rule.describe(), self.scope.to_kdl())
     }
 }
 
@@ -134,6 +140,11 @@ pub struct RuntimeGrants {
     /// The block carried `replace=#true`; consumed by composition.
     pub fs_replace: bool,
     pub network_replace: bool,
+    /// Some layer of this block carried `replace=#true`, so it adds
+    /// nothing from the top-level `runtime` but the denies. Unlike the
+    /// two flags above this outlives composition.
+    pub fs_alone: bool,
+    pub network_alone: bool,
 }
 
 /// The isolation declarations of one `server` block.
@@ -209,6 +220,12 @@ impl RuntimeGrants {
     fn merge(&mut self, over: &Self) {
         union_fs(&mut self.fs, &over.fs, over.fs_replace);
         union_outbound(&mut self.outbound, &over.outbound, over.network_replace);
+        if over.network_replace {
+            self.open_egress = None;
+            self.inbound = None;
+        }
+        self.fs_alone |= over.fs_alone;
+        self.network_alone |= over.network_alone;
         self.open_egress = over.open_egress.or(self.open_egress);
         self.inbound = over.inbound.or(self.inbound);
         self.process = over.process.or(self.process);
@@ -219,6 +236,35 @@ impl RuntimeGrants {
         if over.network_replace || over.outbound != OutboundPolicy::default() {
             self.network_replace = over.network_replace;
         }
+    }
+
+    /// The allow side of `filesystem`, spelled for the write log.
+    pub(crate) fn fs_items(&self) -> Vec<String> {
+        [
+            ("read", &self.fs.read_only),
+            ("write", &self.fs.read_write),
+            ("exec", &self.fs.executable),
+        ]
+        .into_iter()
+        .flat_map(|(mode, paths)| paths.iter().map(move |p| format!("{mode} {p}")))
+        .collect()
+    }
+
+    /// The allow side of `network`, spelled for the write log.
+    pub(crate) fn network_items(&self) -> Vec<String> {
+        let rules = self.outbound.egress_rules();
+        let mut items: Vec<String> = rules
+            .iter()
+            .filter(|r| r.allow)
+            .map(|r| r.describe())
+            .collect();
+        if self.open_egress == Some(true) {
+            items.push("host=*".into());
+        }
+        if self.inbound == Some(true) {
+            items.push("inbound".into());
+        }
+        items
     }
 }
 
@@ -359,7 +405,8 @@ fn dest_covered_by_deny(dest: &EgressDest, hosts: &[String], cidrs: &[String]) -
     }
 }
 
-/// `runtime` for one server: the top-level block plus the server's own.
+/// `runtime` for one server: the top-level block plus the server's own,
+/// or only the denies of the former where the latter says `replace=#true`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EffectiveRuntime {
     pub fs: FsPolicy,
@@ -391,8 +438,16 @@ impl Policy {
             .server_isolation(server)
             .and_then(|e| e.runtime.as_ref())
         {
-            union_fs(&mut runtime.fs, &own.fs, false);
-            union_outbound(&mut runtime.network.outbound, &own.outbound, false);
+            union_fs(&mut runtime.fs, &own.fs, own.fs_alone);
+            union_outbound(
+                &mut runtime.network.outbound,
+                &own.outbound,
+                own.network_alone,
+            );
+            if own.network_alone {
+                runtime.network.outbound.deny_all_others = true;
+                runtime.network.inbound.allow_listen = false;
+            }
             if let Some(open) = own.open_egress {
                 runtime.network.outbound.deny_all_others = !open;
             }

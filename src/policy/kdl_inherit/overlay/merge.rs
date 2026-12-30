@@ -4,7 +4,9 @@ use crate::policy::Policy;
 use crate::policy::provenance::Provenance;
 
 use super::tool::{merge_tool_fs, merge_tool_network, merge_tool_syscalls, seed_tool_fields};
-use super::{OverlayDecl, fs_deny_covers, prune_covered, tool_key};
+use super::{
+    OverlayDecl, apply_server_isolation, fs_deny_covers, prune_covered, server_key, tool_key,
+};
 
 /// Merge `overlay` policy on top of `base` (in place).
 ///
@@ -424,18 +426,13 @@ pub(in crate::policy::kdl_inherit) fn merge_into_policy(
         let (f, l) = decl.origin("defaults.process", file);
         prov.set("runtime.process", f, l);
     }
-    crate::policy::isolation::merge_server_isolation(&mut base.isolation, &overlay.isolation, true);
-    for entry in &overlay.isolation {
-        let server = entry.server.as_deref().unwrap_or("<unnamed>");
-        let key = format!("server {server:?}");
-        let (f, l) = decl.origin(&key, file);
-        if entry.mode.is_some() {
-            prov.set(format!("{key}.workers"), f, l);
-        }
-        if entry.runtime.is_some() {
-            prov.set(format!("{key}.runtime"), f, l);
-        }
-    }
+    apply_server_isolation(
+        &mut base.isolation,
+        &overlay.isolation,
+        true,
+        prov,
+        |server| decl.origin(&server_key(server), file),
+    );
 
     // logging: overlay wins only if the overlay side declared it
     if decl.logging {

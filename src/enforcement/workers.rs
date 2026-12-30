@@ -14,6 +14,15 @@ pub struct WorkerGrantRecord {
     pub skipped: bool,
 }
 
+/// A destination refused although a rule of the worker reaches it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerDenyRecord {
+    /// `never connect to <host or range>`.
+    pub deny: String,
+    /// `runtime`, or the tool that declares it.
+    pub from: Vec<String>,
+}
+
 /// One process of a server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerRecord {
@@ -23,6 +32,7 @@ pub struct WorkerRecord {
     pub control: bool,
     pub tools: Vec<String>,
     pub grants: Vec<WorkerGrantRecord>,
+    pub denies: Vec<WorkerDenyRecord>,
 }
 
 /// How far a mechanism goes for one property.
@@ -122,6 +132,9 @@ impl WorkerPlanRecord {
                     grant.from.join("; ")
                 ));
             }
+            for deny in &worker.denies {
+                out.push(format!("  {} ({})", deny.deny, deny.from.join("; ")));
+            }
         }
         if !self.links_compared {
             out.push(
@@ -174,6 +187,18 @@ impl WorkerPlanRecord {
                                         f.member("grant", g.grant.as_str())?;
                                         f.member("from", &g.from)?;
                                         f.member("skipped", g.skipped)
+                                    }))?;
+                                }
+                                Ok(())
+                            }),
+                        )?;
+                        f.member(
+                            "denies",
+                            nojson::array(|f| {
+                                for d in &w.denies {
+                                    f.element(nojson::object(|f| {
+                                        f.member("deny", d.deny.as_str())?;
+                                        f.member("from", &d.from)
                                     }))?;
                                 }
                                 Ok(())

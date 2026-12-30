@@ -2,7 +2,8 @@
 //! `policy version=4` policy.
 
 use crate::enforcement::{
-    MechanismOutlook, OutlookItem, OutlookStatus, WorkerGrantRecord, WorkerPlanRecord, WorkerRecord,
+    MechanismOutlook, OutlookItem, OutlookStatus, WorkerDenyRecord, WorkerGrantRecord,
+    WorkerPlanRecord, WorkerRecord,
 };
 use crate::error::PolicyError;
 use crate::execution::{ExecutionTarget, TargetOs, WindowsNativeMechanism};
@@ -79,6 +80,14 @@ fn worker(plan: &WorkerPlan, local: bool) -> WorkerRecord {
                     .any(|path| missing.iter().any(|m| m == path)),
             })
             .collect(),
+        denies: plan
+            .denials
+            .iter()
+            .map(|d| WorkerDenyRecord {
+                deny: d.grant.clone(),
+                from: d.from.clone(),
+            })
+            .collect(),
     }
 }
 
@@ -148,12 +157,13 @@ fn outlook(mechanism: Mechanism, policy: &Policy, plan: &IsolationPlan) -> Mecha
     let network = |test: fn(&WorkerPlan) -> bool| plan.workers.iter().any(test);
     let inbound = network(|w| w.process_policy.network.inbound.allow_listen);
     let limited = network(|w| {
-        w.process_policy
-            .network
-            .outbound
-            .egress_rules
-            .iter()
-            .any(|r| r.allow && !matches!(r.dest, EgressDest::Unix(_)))
+        !w.denials.is_empty()
+            || w.process_policy
+                .network
+                .outbound
+                .egress_rules
+                .iter()
+                .any(|r| r.allow && !matches!(r.dest, EgressDest::Unix(_)))
     });
     let no_children = network(|w| w.process_policy.runtime_process != Some(true));
     let syscalls = !policy.syscalls.allowed.is_empty() || !policy.syscalls.denied.is_empty();

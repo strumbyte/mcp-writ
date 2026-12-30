@@ -23,8 +23,8 @@ use super::tool::{
     tool_network_base,
 };
 use super::{
-    OverlayDecl, PendingWarnings, declares_network_posture, fs_deny_covers, node_line,
-    prune_covered, tool_key,
+    OverlayDecl, PendingWarnings, apply_server_isolation, declares_network_posture, fs_deny_covers,
+    node_line, prune_covered, tool_key,
 };
 
 /// The line the `server "name"` node starts on — attribution for the
@@ -466,17 +466,9 @@ fn apply_overrides_from_doc(
         prov.set("runtime.process", path, line);
     }
     let isolation = parse_server_isolation(doc, policy.version)?;
-    for entry in &isolation {
-        let server = entry.server.as_deref().unwrap_or("<unnamed>");
-        let line = server_node_line(doc, content, entry.server.as_deref());
-        if entry.mode.is_some() {
-            prov.set(format!("server {server:?}.workers"), path, line);
-        }
-        if entry.runtime.is_some() {
-            prov.set(format!("server {server:?}.runtime"), path, line);
-        }
-    }
-    crate::policy::isolation::merge_server_isolation(&mut policy.isolation, &isolation, false);
+    apply_server_isolation(&mut policy.isolation, &isolation, false, prov, |server| {
+        (path, server_node_line(doc, content, server))
+    });
 
     // logging override (level and fail_closed are independent)
     if let Some(logging_node) = doc.get("logging") {

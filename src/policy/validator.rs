@@ -105,6 +105,8 @@ fn validate_policy_inner(
 /// permissions that worker would really receive.
 fn validate_workers(policy: &Policy, target: &ExecutionTarget) -> Result<(), PolicyError> {
     for mut worker in super::isolation::plan::plan_policy(policy, target)?.workers {
+        // A server's own `runtime` only shows up in the worker.
+        validate_unix_optins(&worker.process_policy, Some(target))?;
         validate_target_network_enforcement(&worker.process_policy, target)?;
         // PSEC takes literal paths and covers what is below them, which is
         // what the trailing `/**` says.

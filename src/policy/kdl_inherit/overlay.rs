@@ -6,6 +6,7 @@ use std::path::Path;
 
 use kdl::{KdlDocument, KdlNode};
 
+use crate::policy::isolation::{ServerIsolation, merge_server_isolation};
 use crate::policy::provenance::Provenance;
 use crate::policy::validator::deny_pattern_covers;
 
@@ -46,6 +47,97 @@ pub(super) fn prune_covered(
     if !dropped.is_empty() {
         prov.prune(field, file, line, dropped);
     }
+}
+
+/// Record what a merge did to a list whose spelled items are computed
+/// after the fact: `before` and `after` are the contents around the
+/// merge, `over` what the overlay declared. With `replace` everything
+/// `over` does not restate is a replacement; what is missing from
+/// `after` beyond that was dropped by a deny.
+#[expect(clippy::too_many_arguments)]
+pub(super) fn record_list(
+    prov: &mut Provenance,
+    field: &str,
+    file: &Path,
+    line: Option<u32>,
+    before: Vec<String>,
+    over: Vec<String>,
+    after: &[String],
+    replace: bool,
+) {
+    let mut expected = over;
+    if replace {
+        if !before.is_empty() || !expected.is_empty() {
+            prov.replace(field, file, line, expected.clone());
+        }
+    } else {
+        prov.union(field, file, line, expected.iter().cloned());
+        expected.extend(before);
+    }
+    expected.retain(|item| !after.contains(item));
+    expected.sort();
+    expected.dedup();
+    prov.prune(field, file, line, expected);
+}
+
+/// Compose server `runtime`/`workers` declarations onto `base` and record
+/// them. `new_document` as in [`merge_server_isolation`]; `origin` finds
+/// the declaration of a server.
+pub(super) fn apply_server_isolation<'a>(
+    base: &mut Vec<ServerIsolation>,
+    over: &[ServerIsolation],
+    new_document: bool,
+    prov: &mut Provenance,
+    origin: impl Fn(Option<&str>) -> (&'a Path, Option<u32>),
+) {
+    type Items = (Vec<String>, Vec<String>);
+    let items = |entries: &[ServerIsolation], server: &Option<String>| -> Items {
+        entries
+            .iter()
+            .find(|e| e.server == *server)
+            .and_then(|e| e.runtime.as_ref())
+            .map(|r| (r.fs_items(), r.network_items()))
+            .unwrap_or_default()
+    };
+    let before: Vec<Items> = over.iter().map(|e| items(base, &e.server)).collect();
+    merge_server_isolation(base, over, new_document);
+    for (entry, (fs_before, network_before)) in over.iter().zip(before) {
+        let key = server_key(entry.server.as_deref());
+        let (file, line) = origin(entry.server.as_deref());
+        if entry.mode.is_some() {
+            prov.set(format!("{key}.workers"), file, line);
+        }
+        let Some(runtime) = &entry.runtime else {
+            continue;
+        };
+        prov.set(format!("{key}.runtime"), file, line);
+        let (fs_after, network_after) = items(base, &entry.server);
+        record_list(
+            prov,
+            &format!("{key}.runtime.filesystem.allow"),
+            file,
+            line,
+            fs_before,
+            runtime.fs_items(),
+            &fs_after,
+            runtime.fs_replace,
+        );
+        record_list(
+            prov,
+            &format!("{key}.runtime.network.allow"),
+            file,
+            line,
+            network_before,
+            runtime.network_items(),
+            &network_after,
+            runtime.network_replace,
+        );
+    }
+}
+
+/// The provenance field key for a server's own declarations.
+pub(super) fn server_key(server: Option<&str>) -> String {
+    format!("server {:?}", server.unwrap_or("<unnamed>"))
 }
 
 /// The 1-based line a node starts on inside its source text — `None`
