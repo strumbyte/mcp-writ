@@ -325,6 +325,10 @@ fn outlook(mechanism: Mechanism, policy: &Policy, plan: &IsolationPlan) -> Mecha
                 "may accept connections only if it may also connect to any destination, without \
                  exceptions"
             }
+            // Without a listener nothing above says that the exception is lost.
+            (Mechanism::AppContainer, false, true) if !worker.denials.is_empty() => {
+                "cannot be kept from single destinations: all of them or none"
+            }
             (Mechanism::AppContainer, false, false) => {
                 "may connect to any destination only if it may also accept connections"
             }

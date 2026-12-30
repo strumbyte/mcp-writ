@@ -1764,6 +1764,36 @@ server "s" { tool "a" {} }
 }
 
 #[tokio::test]
+async fn appcontainer_refuses_a_destination_it_cannot_leave_out() {
+    for (network, refused) in [
+        (r#"allow host="*"; deny host="evil.example.com""#, true),
+        (r#"allow host="*"; deny cidr="10.0.0.0/8""#, true),
+        // Nothing can be reached, so there is nothing to leave out.
+        (r#"deny host="evil.example.com""#, false),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let policy = dir.path().join("policy.kdl");
+        let text = format!(
+            "policy version=4\nserver \"s\" {{ tool \"a\" {{ network {{ {network} }} }} }}\n"
+        );
+        std::fs::write(&policy, text).unwrap();
+        let out = run_check(&["--policy".into(), policy_arg(&policy)]).await;
+        let json = check_json(&out.stdout);
+        let appcontainer = member(member(json.value(), "worker_plan"), "mechanisms")
+            .to_array()
+            .unwrap()
+            .find(|m| m.as_raw_str().contains(r#""appcontainer""#))
+            .unwrap();
+        let refusals = member(appcontainer, "refusals").as_raw_str();
+        assert_eq!(
+            refusals.contains("cannot be kept from single destinations"),
+            refused,
+            "{network}: {refusals}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn commands_that_launch_refuse_a_v4_policy() {
     let dir = TempDir::new().unwrap();
     let policy = dir.path().join("policy.kdl");
