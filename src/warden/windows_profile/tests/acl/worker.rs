@@ -142,6 +142,25 @@ fn access_every_package_has_is_found() {
         assert!(!open_to_packages(path, true).unwrap(), "{sddl}");
         assert!(usable_by_user(path), "{sddl}");
     }
-    crate::testutil::set_dacl_from_sddl(&file, "D:P(A;;0x120080;;;OW)");
-    assert!(!usable_by_user(&file));
+}
+
+#[test]
+fn a_right_to_delete_counts_as_use() {
+    let fixture = tempfile::tempdir().unwrap();
+    // Whoever may delete in the folder may delete the file whatever its own
+    // permissions say, so this folder does not give that right.
+    let held = fixture.path().canonicalize().unwrap().join("held");
+    std::fs::create_dir(&held).unwrap();
+    let files = [("0x120080", false), ("0x130080", true)].map(|(mask, usable)| {
+        let path = held.join(mask);
+        std::fs::write(&path, b"").unwrap();
+        crate::testutil::set_dacl_from_sddl(&path, &format!("D:P(A;;{mask};;;OW)"));
+        (path, usable)
+    });
+    crate::testutil::set_dacl_from_sddl(&held, "D:P(A;;0x1600A9;;;OW)");
+    let found = files.map(|(path, usable)| (usable_by_user(&path), usable));
+    crate::testutil::set_dacl_from_sddl(&held, "D:P(A;OICI;FA;;;OW)");
+    for (found, usable) in found {
+        assert_eq!(found, usable);
+    }
 }

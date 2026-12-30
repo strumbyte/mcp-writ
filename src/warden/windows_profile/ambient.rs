@@ -39,7 +39,8 @@ fn packages(last: u32) -> Vec<u32> {
 pub(in crate::warden) fn usable_by_user(path: &Path) -> bool {
     let is_dir = std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir());
     let last = if is_dir { DELETE_CHILD } else { EXECUTE };
-    [0x1, 0x2, 0x4, last, 0x4_0000, 0x8_0000]
+    let delete = capabilities::DELETE;
+    [0x1, 0x2, 0x4, last, delete, 0x4_0000, 0x8_0000]
         .into_iter()
         .any(|right| {
             let opened = std::fs::OpenOptions::new()
