@@ -172,7 +172,8 @@ fn a_denied_part_stays_closed_while_the_server_runs() {
         deny "{d}/data/secret"
         deny "{d}/data/later"
         deny "{d}/out/keep/key"
-        deny "/**/.env""#
+        deny "/**/.env"
+        deny "{d}/data/**/*.pem""#
     );
     std::fs::create_dir_all(dir.path().join("out")).unwrap();
     let policy = policy(dir.path(), &rules, r#"tool "t""#);
@@ -181,6 +182,8 @@ fn a_denied_part_stays_closed_while_the_server_runs() {
         ("read_below", "cat data/app/sub/deep"),
         ("read_env", "cat data/app/.env"),
         ("read_secret", "cat data/secret/k"),
+        ("read_pem", "cat data/certs/server.pem"),
+        ("read_beside_pem", "cat data/certs/server.pem.txt"),
         ("list_split", "ls data/app"),
         ("write_read_only", "echo x > data/app/sub/new"),
         ("run_from_read", "data/app/prog"),
@@ -203,6 +206,7 @@ fn a_denied_part_stays_closed_while_the_server_runs() {
     let second = [
         ("still_neighbour", "cat data/app/ok"),
         ("replaced_env", "cat data/app/.env"),
+        ("new_pem_beside", "cat data/certs/new.pem"),
         ("later_literal", "cat data/later"),
         ("replaced_neighbour", "cat data/app/swapped"),
         ("later_below", "cat data/app/sub/later"),
@@ -221,6 +225,8 @@ fn a_denied_part_stays_closed_while_the_server_runs() {
             "data/app/.env",
             "data/app/sub/deep",
             "data/secret/k",
+            "data/certs/server.pem",
+            "data/certs/server.pem.txt",
             "out/keep/key",
             "out/keep/other",
             "out/work/old",
@@ -244,6 +250,7 @@ fn a_denied_part_stays_closed_while_the_server_runs() {
             std::fs::rename(dir.path().join("data/app/tmp"), dir.path().join(name)).unwrap();
         }
         write(dir.path().join("data/later"), "later");
+        write(dir.path().join("data/certs/new.pem"), "later");
         write(dir.path().join("data/app/sub/later"), "later");
         write(dir.path().join("out/work/go"), "");
         let (ok, text) = finish(child);
@@ -255,6 +262,8 @@ fn a_denied_part_stays_closed_while_the_server_runs() {
                 ("read_below", true),
                 ("read_env", false),
                 ("read_secret", false),
+                ("read_pem", false),
+                ("read_beside_pem", true),
                 ("list_split", true),
                 ("write_read_only", false),
                 ("run_from_read", false),
@@ -269,6 +278,8 @@ fn a_denied_part_stays_closed_while_the_server_runs() {
                 ("hard_link_to_env", false),
                 ("still_neighbour", true),
                 ("replaced_env", false),
+                // Its folder already had one, so it was granted by entry.
+                ("new_pem_beside", false),
                 ("later_literal", false),
                 // The price of leaving something out of a folder.
                 ("replaced_neighbour", false),

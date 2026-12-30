@@ -108,7 +108,7 @@ fn discovery_grants_enforce_denies_resolved_through_a_link() {
     let recursive_deny = format!("{}\\*\\private", alias.display());
     let denies = vec![exact_deny, listing_deny, recursive_deny];
     let mut sandbox = AppContainerSandbox::new("discovery-deny-resolved").unwrap();
-    sandbox.set_discovery_denied_paths(&denies);
+    sandbox.set_discovery_denied_paths(&denies, DenyNames::Whole);
     for result in [
         sandbox.grant_carved_file(&payload, false).map(|_| ()),
         sandbox.grant_directory_list(&scan).map(|_| ()),

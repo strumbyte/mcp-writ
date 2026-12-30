@@ -250,7 +250,22 @@ pub struct ResolvedDenyPattern {
 }
 
 pub fn resolve_deny_pattern_parts(spelling: &str) -> Option<ResolvedDenyPattern> {
-    let Some(wildcard_start) = first_whole_component_wildcard(spelling) else {
+    resolve_deny_parts_before(spelling, first_whole_component_wildcard(spelling))
+}
+
+/// [`resolve_deny_pattern_parts`] for a deny of version 4, where a wildcard
+/// can also stand for a part of a name.
+pub(crate) fn resolve_deny_names_parts(spelling: &str) -> Option<ResolvedDenyPattern> {
+    let backslash = crate::execution::TargetOs::host().separates_backslash();
+    let start = crate::pathutil::first_wildcard_name(spelling, backslash);
+    resolve_deny_parts_before(spelling, start)
+}
+
+fn resolve_deny_parts_before(
+    spelling: &str,
+    wildcard_start: Option<usize>,
+) -> Option<ResolvedDenyPattern> {
+    let Some(wildcard_start) = wildcard_start else {
         return resolve_grant_spelling(spelling).map(|resolved| ResolvedDenyPattern {
             literal_prefix: resolved,
             wildcard_suffix: None,
@@ -265,20 +280,26 @@ pub fn resolve_deny_pattern_parts(spelling: &str) -> Option<ResolvedDenyPattern>
 }
 
 pub fn resolve_deny_pattern_spelling(spelling: &str) -> Option<PathBuf> {
-    let parts = resolve_deny_pattern_parts(spelling)?;
-    let Some(suffix) = parts.wildcard_suffix else {
-        return Some(parts.literal_prefix);
-    };
-    let mut out = parts.literal_prefix.to_string_lossy().into_owned();
-    if !out
-        .as_bytes()
-        .last()
-        .is_some_and(|byte| deny_pattern_separator(*byte))
-    {
-        out.push(std::path::MAIN_SEPARATOR);
+    resolve_deny_pattern_parts(spelling).map(ResolvedDenyPattern::into_path)
+}
+
+impl ResolvedDenyPattern {
+    pub(crate) fn into_path(self) -> PathBuf {
+        let parts = self;
+        let Some(suffix) = parts.wildcard_suffix else {
+            return parts.literal_prefix;
+        };
+        let mut out = parts.literal_prefix.to_string_lossy().into_owned();
+        if !out
+            .as_bytes()
+            .last()
+            .is_some_and(|byte| deny_pattern_separator(*byte))
+        {
+            out.push(std::path::MAIN_SEPARATOR);
+        }
+        out.push_str(&suffix);
+        PathBuf::from(out)
     }
-    out.push_str(&suffix);
-    Some(PathBuf::from(out))
 }
 
 fn first_whole_component_wildcard(spelling: &str) -> Option<usize> {

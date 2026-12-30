@@ -17,7 +17,6 @@ use super::{
 };
 use crate::error::PolicyError;
 use crate::execution::ExecutionTarget;
-use crate::policy::validator::deny_pattern_covers;
 
 pub(crate) mod carve;
 pub mod launch;
@@ -206,10 +205,18 @@ fn union_fs(base: &mut FsPolicy, over: &FsPolicy, replace: bool) {
     prune_fs(base);
 }
 
+/// Whether one of `denies` takes the whole allow away.
+fn is_denied(allow: &str, denies: &[String]) -> bool {
+    let os = crate::execution::TargetOs::host();
+    denies
+        .iter()
+        .any(|deny| overlap::rule_denied_by(allow, deny, os))
+}
+
 /// Deny wins: a covered allow never reaches the additive OS rulesets.
 fn prune_fs(fs: &mut FsPolicy) {
     let denied = &fs.denied_paths;
-    let kept = |p: &String| !denied.iter().any(|d| deny_pattern_covers(d, p));
+    let kept = |p: &String| !is_denied(p, denied);
     fs.read_only.retain(kept);
     fs.read_write.retain(kept);
     fs.executable.retain(kept);
@@ -337,7 +344,7 @@ impl FsToolPolicy {
     pub(crate) fn prune_scoped(&mut self) {
         let denied = &self.denied_paths;
         self.scoped
-            .retain(|s| !s.is_allow() || !denied.iter().any(|d| deny_pattern_covers(d, &s.path)));
+            .retain(|s| !s.is_allow() || !is_denied(&s.path, denied));
     }
 
     pub(crate) fn merge_scoped(&mut self, over: &[ScopedPath], replace_allows: bool) {
@@ -514,6 +521,15 @@ pub(crate) fn close_tool(tool: &mut ToolPolicy) {
     let fs = tool.fs.get_or_insert_default();
     fs.allow_specified = true;
     fs.prune_scoped();
+    // The merge compares whole names, as the older versions do.
+    let denied = &fs.denied_paths;
+    for list in [
+        &mut fs.allowed_paths,
+        &mut fs.read_only_paths,
+        &mut fs.read_write_paths,
+    ] {
+        list.retain(|path| !is_denied(path, denied));
+    }
     let network = tool.network.get_or_insert_default();
     network.allow_specified = true;
     network.prune_scoped();

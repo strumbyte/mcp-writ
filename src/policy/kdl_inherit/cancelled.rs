@@ -10,9 +10,10 @@ use std::path::{Path, PathBuf};
 use kdl::{KdlDocument, KdlNode};
 
 use super::overlay::node_line;
+use crate::execution::TargetOs;
 use crate::policy::isolation::ISOLATION_VERSION;
 use crate::policy::provenance::{LoadWarning, LoadWarningKind};
-use crate::policy::validator::deny_pattern_covers;
+use crate::policy::validator::{DenyNames, deny_covers};
 
 /// Where a rule is declared. `None` is wider than any name.
 #[derive(Clone, PartialEq, Eq)]
@@ -31,6 +32,8 @@ impl Scope {
 struct Rule {
     scope: Scope,
     path: String,
+    /// How the version of its document reads the names of a deny.
+    names: DenyNames,
     file: PathBuf,
     line: Option<u32>,
 }
@@ -108,11 +111,17 @@ impl PathRules {
         content: &str,
         version: u32,
     ) {
+        let names = if version < ISOLATION_VERSION {
+            DenyNames::Whole
+        } else {
+            DenyNames::PartialOfRule
+        };
         let rules = |name| {
             children(fs, name).filter_map(|node| {
                 Some(Rule {
                     scope: scope.clone(),
                     path: node.get(0)?.as_string()?.to_string(),
+                    names,
                     file: file.to_path_buf(),
                     line: node_line(content, node),
                 })
@@ -151,7 +160,7 @@ impl PathRules {
                             .alone
                             .iter()
                             .any(|s| *s != allow.scope && s.contains(&deny.scope)));
-                applies && deny_pattern_covers(&deny.path, &allow.path)
+                applies && deny_covers(&deny.path, &allow.path, TargetOs::host(), deny.names)
             };
             let everywhere = |deny: &&Rule| deny.scope.contains(&allow.scope);
             let mut found: Vec<&Rule> = self.denies.iter().filter(cancels).collect();

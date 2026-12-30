@@ -815,3 +815,59 @@ fn pr03_corpus_matches_reference() {
         }
     }
 }
+
+#[test]
+fn a_wildcard_can_stand_for_a_part_of_a_name() {
+    for (pattern, name, expected) in [
+        ("*.pem", "key.pem", true),
+        ("*.pem", ".pem", true),
+        ("*.pem", "a.pem.pem", true),
+        ("*.pem", "key.pem.bak", false),
+        ("*.pem", "key.PEM", false),
+        ("*.pem", "keypem", false),
+        ("id_*", "id_rsa", true),
+        ("id_*", "id_", true),
+        ("id_*", "xid_rsa", false),
+        ("key?", "key1", true),
+        ("key?", "keyé", true),
+        ("key?", "key", false),
+        ("key?", "key12", false),
+        ("a*b*c", "a-b-b-c", true),
+        ("a*b*c", "a-c-b", false),
+        ("*a?", "aaab", true),
+        ("?", "*", true),
+    ] {
+        assert_eq!(
+            wildcard_name_matches(pattern, name, false, false),
+            expected,
+            "{pattern} on {name}"
+        );
+    }
+    assert!(wildcard_name_matches("*.pem", "Key.PEM", true, false));
+    // The name of a rule: `a*` is more than `a?`.
+    assert!(!wildcard_name_matches("a?", "a*", false, true));
+    assert!(!wildcard_name_matches("?*", "**", false, true));
+    assert!(wildcard_name_matches("a*", "a?", false, true));
+    assert!(wildcard_name_matches("*.pem", "k*.pem", false, true));
+    // No name makes it slow.
+    let long = "a".repeat(4000);
+    assert!(!wildcard_name_matches("*a*a*a*a*a*b", &long, false, false));
+}
+
+#[test]
+fn the_first_wildcard_name_is_found_behind_a_verbatim_prefix() {
+    for (path, backslash, expected) in [
+        ("/srv/*.pem", false, Some("*.pem")),
+        ("/srv/a/key?/x", false, Some("key?/x")),
+        ("**/x", false, Some("**/x")),
+        ("/srv/plain", false, None),
+        (r"C:\work\*.pem", true, Some("*.pem")),
+        (r"/srv/a\*.pem", false, Some(r"a\*.pem")),
+        (r"\\?\C:\work", true, None),
+        (r"\\?\C:\work\id_*", true, Some("id_*")),
+        ("//?/C:/work/id_*", true, Some("id_*")),
+    ] {
+        let found = first_wildcard_name(path, backslash).map(|start| &path[start..]);
+        assert_eq!(found, expected, "{path}");
+    }
+}

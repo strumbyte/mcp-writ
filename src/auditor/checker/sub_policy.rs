@@ -360,7 +360,8 @@ pub(super) fn check_tool_sub_policy(
                 // The policy side is fixed for the whole request — resolve
                 // its patterns once instead of canonicalizing per target.
                 let rules = PathRules::of(fs_policy, *argument);
-                let patterns = resolve_fs_patterns(tool, &rules, policy.grant_bindings.as_deref())?;
+                let patterns =
+                    resolve_fs_patterns(tool, &rules, policy.grant_bindings.as_deref(), isolated)?;
                 for path in &targets.paths {
                     authorize_one_path_prepared(tool, fs_policy, &patterns, path, isolated)?;
                 }
@@ -615,6 +616,7 @@ fn resolve_fs_patterns(
     tool: &ToolPolicy,
     rules: &PathRules<'_>,
     bindings: Option<&GrantBindings>,
+    isolated: bool,
 ) -> Result<ResolvedFsPatterns, PolicyViolation> {
     if let Some(bindings) = bindings {
         bindings
@@ -624,6 +626,8 @@ fn resolve_fs_patterns(
     let resolve = |pattern: &str, bindings: Option<&GrantBindings>| {
         let result = match bindings {
             Some(snapshot) => snapshot.approved_pattern(pattern),
+            // An allow of version 4 has no wildcard that differs.
+            None if isolated => crate::pathutil::resolve_deny_names(pattern),
             None => crate::pathutil::resolve_policy_pattern(pattern),
         };
         result.map_err(|e| {
@@ -639,12 +643,13 @@ fn resolve_fs_patterns(
         denied.push(resolve(pattern, bindings)?);
         // resolve_policy_pattern leaves any first component containing
         // '*' unrooted. Preserve its absolute-path denial as well, even
-        // for a literal Unix name such as "reports*".
+        // for a literal Unix name such as "reports*". In version 4 that is
+        // a pattern in the working directory.
         if bindings.is_some()
             && pattern
                 .split(std::path::is_separator)
                 .next()
-                .is_some_and(|name| name.contains('*'))
+                .is_some_and(|name| matches!(name, "*" | "**") || (!isolated && name.contains('*')))
         {
             denied.push(resolve(pattern, None)?);
         }
@@ -688,13 +693,14 @@ fn authorize_one_path_prepared(
 
     for denied in &patterns.denied {
         // Version 4 reads `**` as any number of folders wherever it stands,
-        // like the OS rules made from the same deny. The comparison of the
-        // older versions knows it only at the end.
+        // and `*.pem` as a pattern, like the OS rules made from the same
+        // deny. The older versions know `**` only at the end.
         let covered = isolated
-            && crate::policy::validator::path_covers(
+            && crate::policy::validator::deny_covers(
                 denied,
                 &resolved,
                 crate::execution::TargetOs::host(),
+                crate::policy::validator::DenyNames::Partial,
             );
         if covered || matches_pattern(denied) {
             return Err(PolicyViolation::new(
@@ -731,7 +737,7 @@ pub(super) fn authorize_one_path(
     fs_policy: &crate::policy::FsToolPolicy,
     path: &str,
 ) -> Result<(), PolicyViolation> {
-    let patterns = resolve_fs_patterns(tool, &PathRules::of(fs_policy, None), None)?;
+    let patterns = resolve_fs_patterns(tool, &PathRules::of(fs_policy, None), None, false)?;
     authorize_one_path_prepared(tool, fs_policy, &patterns, path, false)
 }
 

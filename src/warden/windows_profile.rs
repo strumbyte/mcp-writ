@@ -40,6 +40,7 @@ use windows::core::HSTRING;
 
 use crate::error::{SandboxStage, WardenError};
 use crate::policy::Policy;
+use crate::policy::validator::DenyNames;
 
 mod recovery;
 pub use recovery::recover_host_appcontainers;
@@ -146,6 +147,7 @@ pub struct AppContainerSandbox {
     /// targets are planned after policy merging, so the sandbox carries the
     /// list for their carved, collapsed, and listing ACE writes.
     discovery_denied_paths: Vec<String>,
+    deny_names: DenyNames,
     collapsed_identity_validation: bool,
     carved_identity_validation: bool,
     directory_identity_validation: bool,

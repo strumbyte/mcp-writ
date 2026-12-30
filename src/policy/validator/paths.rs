@@ -199,6 +199,20 @@ pub fn deny_pattern_covers(deny: &str, allow: &str) -> bool {
     path_covers(deny, allow, TargetOs::host())
 }
 
+/// How a deny compares one name of a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DenyNames {
+    /// Up to version 3: `*` and `**` are wildcards, every other name is
+    /// itself, `*.pem` included.
+    Whole,
+    /// Version 4, against the path of a file: `*` and `?` also stand for a
+    /// part of a name.
+    Partial,
+    /// [`Partial`](Self::Partial), against what another rule spells. Its
+    /// wildcards are not characters of a name.
+    PartialOfRule,
+}
+
 /// Whether any path matched by `deny` can exist at-or-beneath the
 /// recursive grant root `grant`. Literal descendants use the ordinary
 /// coverage relation; whole-component `*` consumes exactly one component
@@ -214,8 +228,19 @@ pub(crate) fn deny_pattern_intersects_recursive_grant_for(
     grant: &str,
     os: TargetOs,
 ) -> bool {
+    deny_can_match_below(deny, grant, os, DenyNames::Whole)
+}
+
+/// [`deny_pattern_intersects_recursive_grant_for`], with a choice of how
+/// names compare.
+pub(crate) fn deny_can_match_below(
+    deny: &str,
+    grant: &str,
+    os: TargetOs,
+    names: DenyNames,
+) -> bool {
     let candidate = grant_root_components(grant, os);
-    deny_pattern_intersects_grant_components(deny, &candidate, os)
+    deny_pattern_intersects_grant_components(deny, &candidate, os, names)
 }
 
 #[cfg(target_os = "linux")]
@@ -230,13 +255,14 @@ pub(crate) fn deny_pattern_intersects_literal_recursive_grant_for(
     os: TargetOs,
 ) -> bool {
     let candidate = pattern_components(grant, os);
-    deny_pattern_intersects_grant_components(deny, &candidate, os)
+    deny_pattern_intersects_grant_components(deny, &candidate, os, DenyNames::Whole)
 }
 
 fn deny_pattern_intersects_grant_components(
     deny: &str,
     candidate: &[String],
     os: TargetOs,
+    names: DenyNames,
 ) -> bool {
     let pattern = pattern_components(deny, os);
     fn close(pattern: &[String], positions: &mut [bool]) {
@@ -262,8 +288,8 @@ fn deny_pattern_intersects_grant_components(
             match pattern[i].as_str() {
                 "*" => next[i + 1] = true,
                 "**" => next[i] = true,
-                literal => {
-                    if path_seg_eq(literal, component, os) {
+                name => {
+                    if name_covers(name, component, os, names) {
                         next[i + 1] = true;
                     }
                 }
@@ -354,6 +380,19 @@ fn path_seg_eq(a: &str, b: &str, os: TargetOs) -> bool {
     }
 }
 
+/// Whether `pattern`, a name other than `*` and `**`, covers `name`.
+fn name_covers(pattern: &str, name: &str, os: TargetOs, names: DenyNames) -> bool {
+    if names == DenyNames::Whole || !pattern.contains(['*', '?']) {
+        return path_seg_eq(pattern, name, os);
+    }
+    crate::pathutil::wildcard_name_matches(
+        pattern,
+        name,
+        os.paths_case_insensitive(),
+        names == DenyNames::PartialOfRule,
+    )
+}
+
 pub(super) fn pattern_components(path: &str, os: TargetOs) -> Vec<String> {
     let unified = if os.separates_backslash() {
         let unified = path.replace('\\', "/");
@@ -418,7 +457,7 @@ pub(crate) fn deny_pattern_with_literal_prefix_covers_for(
         return false;
     }
     let remainder = &target_parts[fixed_prefix_len..];
-    pattern_components_cover(&suffix_parts, remainder, os)
+    pattern_components_cover(&suffix_parts, remainder, os, DenyNames::Whole)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -464,7 +503,12 @@ fn literal_suffix_after_prefix(
     (fixed_prefix_len, suffix_parts)
 }
 
-fn pattern_components_cover(pattern_parts: &[String], text_parts: &[String], os: TargetOs) -> bool {
+fn pattern_components_cover(
+    pattern_parts: &[String],
+    text_parts: &[String],
+    os: TargetOs,
+    names: DenyNames,
+) -> bool {
     if pattern_parts.is_empty() {
         return true;
     }
@@ -477,7 +521,12 @@ fn pattern_components_cover(pattern_parts: &[String], text_parts: &[String], os:
             } else {
                 text_index < text_parts.len()
                     && (pattern_parts[pattern_index] == "*"
-                        || path_seg_eq(&pattern_parts[pattern_index], &text_parts[text_index], os))
+                        || name_covers(
+                            &pattern_parts[pattern_index],
+                            &text_parts[text_index],
+                            os,
+                            names,
+                        ))
                     && next[text_index + 1]
             };
         }
@@ -493,6 +542,11 @@ fn pattern_components_cover(pattern_parts: &[String], text_parts: &[String], os:
 /// have to match. Once the whole allow pattern has matched, a denied
 /// path continuing beneath that point is covered as a descendant.
 pub(crate) fn path_covers(allowed: &str, denied: &str, os: TargetOs) -> bool {
+    deny_covers(allowed, denied, os, DenyNames::Whole)
+}
+
+/// [`path_covers`], with a choice of how names compare.
+pub(crate) fn deny_covers(allowed: &str, denied: &str, os: TargetOs, names: DenyNames) -> bool {
     let allow_parts = pattern_components(allowed, os);
     let deny_parts = pattern_components(denied, os);
     if allow_parts.is_empty() {
@@ -506,7 +560,7 @@ pub(crate) fn path_covers(allowed: &str, denied: &str, os: TargetOs) -> bool {
         return false;
     }
     for index in 0..fixed_prefix {
-        if !path_seg_eq(&allow_parts[index], &deny_parts[index], os) {
+        if !name_covers(&allow_parts[index], &deny_parts[index], os, names) {
             return false;
         }
     }
@@ -517,7 +571,7 @@ pub(crate) fn path_covers(allowed: &str, denied: &str, os: TargetOs) -> bool {
     }
     // Bottom-up wildcard dynamic programming: no recursion depth grows with
     // the length of a policy-supplied path.
-    pattern_components_cover(allow_parts, deny_parts, os)
+    pattern_components_cover(allow_parts, deny_parts, os, names)
 }
 
 fn is_root_path_spelling(path: &str, os: TargetOs) -> bool {

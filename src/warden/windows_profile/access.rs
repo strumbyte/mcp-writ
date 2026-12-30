@@ -8,6 +8,7 @@ use super::lifecycle::{
 use super::tree::*;
 use super::*;
 use crate::enforcement::FsAccess;
+use crate::execution::TargetOs;
 use crate::policy::isolation::carve::PieceKind;
 
 /// Ask the kernel whether the suspended process's image section came from
@@ -347,14 +348,20 @@ fn pin_target_at_path_against_rename(
 
 fn deny_overlaps_resolved_target(
     denied_paths: &[String],
+    names: DenyNames,
     target_is_recursive: bool,
     target_is_dir: bool,
     resolved_spelling: &str,
 ) -> bool {
     let deny_spellings = |denied: &String| {
         let mut spellings = vec![denied.clone()];
-        if let Some(resolved_deny) = crate::fsoverlap::resolve_deny_pattern_spelling(denied)
-            .map(|path| path.to_string_lossy().into_owned())
+        let parts = if names == DenyNames::Whole {
+            crate::fsoverlap::resolve_deny_pattern_parts(denied)
+        } else {
+            crate::fsoverlap::resolve_deny_names_parts(denied)
+        };
+        if let Some(resolved_deny) = parts
+            .map(|parts| parts.into_path().to_string_lossy().into_owned())
             .filter(|spelling| spelling != denied)
         {
             spellings.push(resolved_deny);
@@ -364,16 +371,23 @@ fn deny_overlaps_resolved_target(
     if target_is_recursive && target_is_dir {
         denied_paths.iter().any(|denied| {
             deny_spellings(denied).iter().any(|denied| {
-                crate::policy::validator::deny_pattern_intersects_recursive_grant(
+                crate::policy::validator::deny_can_match_below(
                     denied,
                     resolved_spelling,
+                    TargetOs::Windows,
+                    names,
                 )
             })
         })
     } else {
         denied_paths.iter().any(|denied| {
             deny_spellings(denied).iter().any(|denied| {
-                crate::policy::validator::deny_pattern_covers(denied, resolved_spelling)
+                crate::policy::validator::deny_covers(
+                    denied,
+                    resolved_spelling,
+                    TargetOs::Windows,
+                    names,
+                )
             })
         })
     }
@@ -527,6 +541,7 @@ impl AppContainerSandbox {
             file_scan_identities: std::collections::HashMap::new(),
             directory_scan_identities: std::collections::HashMap::new(),
             discovery_denied_paths: Vec::new(),
+            deny_names: DenyNames::Whole,
             collapsed_identity_validation: false,
             carved_identity_validation: false,
             directory_identity_validation: false,
@@ -662,8 +677,14 @@ impl AppContainerSandbox {
     /// entries are additive to the policy after scanning, so the pathname-only
     /// intent pass cannot prove that a canonical scan path is outside a deny
     /// spelled through a link or wildcard prefix.
-    pub(in crate::warden) fn set_discovery_denied_paths(&mut self, denied_paths: &[String]) {
+    /// `names` is how the policy's version reads them.
+    pub(in crate::warden) fn set_discovery_denied_paths(
+        &mut self,
+        denied_paths: &[String],
+        names: DenyNames,
+    ) {
         self.discovery_denied_paths = denied_paths.to_vec();
+        self.deny_names = names;
     }
 
     pub(in crate::warden) fn grant_carved_file(
@@ -995,6 +1016,7 @@ impl AppContainerSandbox {
             let resolved_spelling = resolved.to_string_lossy();
             if deny_overlaps_resolved_target(
                 denied_paths,
+                self.deny_names,
                 target_is_recursive,
                 target_is_dir,
                 &resolved_spelling,
@@ -1130,6 +1152,7 @@ impl AppContainerSandbox {
             if let Some(denied_paths) = target_denied_paths.filter(|paths| !paths.is_empty())
                 && deny_overlaps_resolved_target(
                     denied_paths,
+                    self.deny_names,
                     target_is_recursive,
                     target_is_dir,
                     &resolved_spelling,

@@ -253,3 +253,24 @@ fn a_startup_deny_holds_for_arguments_too() {
         assert!(case.call(&format!(r#""path":"{path}""#)).is_err(), "{path}");
     }
 }
+
+/// Beside a file that is really called `*.pem`, which must not narrow it.
+#[test]
+fn a_deny_by_extension_refuses_each_file_that_fits() {
+    let case = Case::new(
+        "",
+        r#"filesystem {
+            allow "%/in/**"
+            deny "%/in/**/*.pem"
+            deny "%/in/id_?" argument="other"
+        }"#,
+    );
+    case.passes(r#""path":"%/in/key.pem.txt""#);
+    case.passes(r#""path":"%/in/id_1""#);
+    for path in ["%/in/key.pem", "%/in/sub/new.pem", "%/in/x.pem/inside"] {
+        case.refuses(&format!(r#""path":"{path}""#), DENIED);
+        case.refuses(&format!(r#""other":"{path}""#), DENIED);
+    }
+    case.refuses(r#""other":"%/in/id_1""#, DENIED);
+    case.passes(r#""other":"%/in/id_12""#);
+}

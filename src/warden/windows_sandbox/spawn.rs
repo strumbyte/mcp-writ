@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use crate::enforcement::{ControlState, FsAccess, GrantOrigin, GrantSubject, ProcessGrant};
 use crate::error::{SandboxStage, WardenError};
 use crate::policy::Policy;
+use crate::policy::validator::DenyNames;
 
 use super::super::SpawnOptions;
 use super::super::windows_profile::RecordGap;
@@ -294,7 +295,12 @@ pub(in crate::warden) fn spawn_sandboxed_noting_gap(
             }
         }
     }
-    sandbox.set_discovery_denied_paths(&denies);
+    let names = if policy.uses_isolation() {
+        DenyNames::Partial
+    } else {
+        DenyNames::Whole
+    };
+    sandbox.set_discovery_denied_paths(&denies, names);
 
     if let Some(scopes) = opts.discovery_grants.as_ref() {
         sandbox.set_scan_identities(

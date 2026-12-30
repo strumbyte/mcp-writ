@@ -25,12 +25,24 @@ fn patterns_match_components() {
         ("/a/*/c", "/a/c", false),
         ("/**/**/k", "/k", true),
         ("/**", "/", true),
+        ("/**/*.pem", "/a/b/k.pem", true),
+        ("/**/*.pem", "/a/x.pem/inside", true),
+        ("/**/*.pem", "/a/k.pem.txt", false),
+        ("/srv/*.pem", "/srv/sub/k.pem", false),
+        ("/srv/id_*/key?", "/srv/id_a/key1", true),
+        ("/srv/id_*/key?", "/srv/id_a/key", false),
     ] {
         assert_eq!(deny(pattern).covers(path), expected, "{pattern} on {path}");
     }
     let mac = DenyPattern::new("/A/.Env", "/A/.Env", TargetOs::MacOs).unwrap();
     assert!(mac.covers("/a/.ENV"));
     assert!(!deny("/A/.Env").covers("/a/.env"));
+    let mac = DenyPattern::new("/**/*.pem", "/**/*.pem", TargetOs::MacOs).unwrap();
+    assert!(mac.covers("/a/K.PEM"));
+    // A name that exists is no pattern.
+    let literal = DenyPattern::literal("/a/k*", TargetOs::Linux).unwrap();
+    assert!(literal.covers("/a/k*") && !literal.covers("/a/key"));
+    assert_eq!(literal.shape(), DenyShape::Literal);
 }
 
 #[test]
@@ -44,6 +56,10 @@ fn shapes_say_which_denies_hold_later() {
         ("/**/secrets/**", DenyShape::LastName),
         ("/**/secrets/*", DenyShape::MiddleName),
         ("/srv/*/key", DenyShape::MiddleName),
+        ("/srv/*.pem", DenyShape::LastName),
+        ("/**/*.pem", DenyShape::LastName),
+        ("/srv/id_*/key", DenyShape::MiddleName),
+        ("/**/id_*/*", DenyShape::MiddleName),
     ] {
         assert_eq!(deny(pattern).shape(), expected, "{pattern}");
     }
@@ -221,6 +237,38 @@ fn hard_links_out_of_a_denied_place_are_refused() {
     assert_eq!(alias, &tree.at("app/alias"));
     // Denying the other name as well settles it.
     assert!(tree.scan_from(grants, &["secret", "app/alias"]).is_ok());
+}
+
+#[test]
+fn a_part_of_a_name_selects_the_entries() {
+    let tree = Tree::new(&["a/k.pem", "a/ok", "b/x", "id_1/key", "k.pem.d/x", "top.pem"]);
+    let scan = tree.scan(&["**/*.pem", "id_?/key"]).unwrap();
+    assert_eq!(
+        tree.pieces(&scan, ""),
+        ["F a/ok", "L", "L a", "L id_1", "T b", "T k.pem.d"]
+    );
+    let denied: std::collections::BTreeSet<_> =
+        scan.denied.iter().map(|place| place.path.clone()).collect();
+    assert_eq!(
+        denied,
+        ["a/k.pem", "id_1/key", "top.pem"]
+            .map(|p| tree.at(p))
+            .into()
+    );
+}
+
+/// The folder is found through its link, and an entry that is really called
+/// `*.pem` does not turn the pattern into that one name.
+#[cfg(unix)]
+#[test]
+fn a_part_of_a_name_is_looked_for_behind_a_link() {
+    use std::os::unix::fs::symlink;
+    let tree = Tree::new(&["real/k.pem", "real/ok"]);
+    symlink("real", tree.at("alias")).unwrap();
+    symlink("ok", tree.at("real/*.pem")).unwrap();
+    let deny = tree.deny("alias/*.pem");
+    assert_eq!(deny.pattern, format!("{}/*.pem", tree.at("real").display()));
+    assert!(deny.covers(tree.at("real/k.pem").to_str().unwrap()));
 }
 
 #[cfg(unix)]

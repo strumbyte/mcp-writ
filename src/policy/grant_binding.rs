@@ -28,6 +28,8 @@ pub(crate) mod windows;
 #[derive(Debug, PartialEq, Eq)]
 pub struct GrantBindings {
     pub(crate) cwd: BoundGrant,
+    /// Whether a wildcard can stand for a part of a name (version 4).
+    partial_names: bool,
     pub(crate) entries: BTreeMap<String, BoundGrant>,
     pub(crate) scans: super::isolation::carve::ScanCache,
 }
@@ -100,15 +102,17 @@ impl GrantBindings {
             return Ok(None);
         }
         let cwd = current_root()?;
+        let partial_names = policy.uses_isolation();
         let mut entries = BTreeMap::new();
         for spelling in paths {
             if !entries.contains_key(spelling) {
-                let grant = bind(spelling, &cwd.resolved)?;
+                let grant = bind(spelling, &cwd.resolved, partial_names)?;
                 entries.insert(spelling.clone(), grant);
             }
         }
         let result = Self {
             cwd,
+            partial_names,
             entries,
             scans: Default::default(),
         };
@@ -125,7 +129,7 @@ impl GrantBindings {
     pub(crate) fn verify(&self) -> Result<(), String> {
         self.verify_cwd()?;
         for (spelling, expected) in &self.entries {
-            if bind(spelling, &self.cwd.resolved)? != *expected {
+            if bind(spelling, &self.cwd.resolved, self.partial_names)? != *expected {
                 return Err(format!(
                     "filesystem grant '{spelling}' changed after approval"
                 ));
@@ -151,7 +155,7 @@ impl GrantBindings {
             .ok_or_else(|| format!("unbound policy path '{spelling}'"))?;
         // Do not let a new object at the same name inherit an approved
         // root. A missing tail can be created under its pinned ancestor.
-        let now = bind(spelling, &self.cwd.resolved)?;
+        let now = bind(spelling, &self.cwd.resolved, self.partial_names)?;
         if now.resolved != grant.resolved
             || (grant.identity.is_some() && *grant != now)
             || (grant.identity.is_none() && !grant.anchor_unchanged()?)
@@ -176,7 +180,7 @@ impl GrantBindings {
             } else {
                 spelling
             };
-            if !Path::new(name).is_absolute() || !grant.static_path(name)? {
+            if !Path::new(name).is_absolute() || !grant.static_path(name, self.partial_names)? {
                 return Err(format!(
                     "filesystem grant '{spelling}' depends on the working directory or a mutable link; review 'policy resolve --format json' and set {} for this launch",
                     super::authority::POLICY_APPROVAL_SHA256_ENV
@@ -342,16 +346,17 @@ impl BoundGrant {
         Ok(file_identity(&file).map_err(|e| e.to_string())? == self.anchor_id)
     }
 
-    fn static_path(&self, spelling: &str) -> Result<bool, String> {
+    fn static_path(&self, spelling: &str, partial_names: bool) -> Result<bool, String> {
         #[cfg(windows)]
         {
+            let _ = partial_names;
             // The same handle walk that selected the target must prove
             // there was no reparse hop. A second name lookup can race.
             Ok(Path::new(spelling).is_absolute() && self.direct)
         }
         #[cfg(unix)]
         {
-            let (path, _) = split(spelling)?;
+            let (path, _) = split(spelling, partial_names)?;
             // Predict the exact canonical target from literal components
             // and only aliases whose complete chain is operator controlled.
             // A separate lstat walk followed by realpath could observe two
@@ -426,9 +431,10 @@ fn current_root() -> Result<BoundGrant, String> {
     Ok(root)
 }
 
-/// Split on whole wildcard components only. In particular, foo* is a
-/// filename on Unix. Preserve the drive-root separator in C:/*.
-fn split(spelling: &str) -> Result<(PathBuf, Option<String>), String> {
+/// Split before the first wildcard. Up to version 3 that is a whole
+/// component: foo* is a filename on Unix. Preserve the drive-root
+/// separator in C:/*.
+fn split(spelling: &str, partial_names: bool) -> Result<(PathBuf, Option<String>), String> {
     if spelling.is_empty() || spelling.contains('\0') {
         return Err("empty or NUL-containing filesystem grant".into());
     }
@@ -438,10 +444,9 @@ fn split(spelling: &str) -> Result<(PathBuf, Option<String>), String> {
     let spelling = unified.as_str();
     let mut start = 0;
     for part in spelling.split('/') {
-        let wildcard = matches!(part, "*" | "**");
-        #[cfg(windows)]
-        let wildcard = wildcard
-            || (part.contains(['*', '?']) && !(start == 2 && spelling.starts_with("//?/")));
+        let verbatim = cfg!(windows) && start == 2 && spelling.starts_with("//?/");
+        let wildcard = matches!(part, "*" | "**")
+            || ((cfg!(windows) || partial_names) && part.contains(['*', '?']) && !verbatim);
         if wildcard {
             let suffix = &spelling[start..];
             if suffix.split('/').any(|s| s == "..") {
@@ -461,8 +466,8 @@ fn split(spelling: &str) -> Result<(PathBuf, Option<String>), String> {
     Ok((PathBuf::from(spelling), None))
 }
 
-fn bind(spelling: &str, cwd: &Path) -> Result<BoundGrant, String> {
-    let (path, suffix) = split(spelling)?;
+fn bind(spelling: &str, cwd: &Path, partial_names: bool) -> Result<BoundGrant, String> {
+    let (path, suffix) = split(spelling, partial_names)?;
     #[cfg(windows)]
     {
         use std::path::Prefix;

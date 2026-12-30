@@ -13,9 +13,7 @@ use crate::policy::{
     Policy, ToolPolicy, host,
 };
 
-use crate::policy::validator::path_covers;
-
-use super::overlap::{NULL_DEVICE, OverlapWarning, PathSpace, read_only_arguments};
+use super::overlap::{NULL_DEVICE, OverlapWarning, PathSpace, read_only_arguments, rule_denied_by};
 use super::{EffectiveRuntime, MAX_WORKERS, ScopedPath, WorkerMode};
 
 /// How a report spells the permission to start child processes.
@@ -293,18 +291,25 @@ fn check_allow_path(path: &str, context: &str) -> Result<(), PolicyError> {
     Ok(())
 }
 
-/// A deny names whole components: `*` one, `**` any number of them. A
-/// pattern such as `*.pem` would be compared as that exact name and deny
-/// nothing.
+/// Two spellings of a deny that would leave out less than they seem to.
 fn check_deny_path(path: &str, context: &str) -> Result<(), PolicyError> {
     let unified = path.replace('\\', "/");
     let unified = unified.strip_prefix("//?/").unwrap_or(&unified);
-    let partial = |part: &&str| !matches!(*part, "*" | "**") && part.contains(['*', '?']);
-    if let Some(part) = unified.split('/').find(partial) {
-        return Err(refusal(format!(
-            "{context} denies '{path}', but a wildcard must stand for a whole name: '*' for one, \
-             '**' for any number of folders; '{part}' would deny nothing"
-        )));
+    let mut after_wildcard = false;
+    for part in unified.split('/') {
+        if part != "**" && part.contains("**") {
+            return Err(refusal(format!(
+                "{context} denies '{path}', but '**' stands for folders and cannot be a part of \
+                 the name '{part}'; write '**' as a name of its own, as in '/dir/**/*.pem'"
+            )));
+        }
+        if part == ".." && after_wildcard {
+            return Err(refusal(format!(
+                "{context} denies '{path}', but '..' cannot follow a wildcard; write the path \
+                 without it"
+            )));
+        }
+        after_wildcard |= part.contains(['*', '?']);
     }
     Ok(())
 }
@@ -392,7 +397,7 @@ fn refuse_denies_covered_by_others(
                 t.name != tool.name
                     && !t.fs.as_ref().is_some_and(|fs| {
                         let mut denies = fs.denied_paths.iter();
-                        denies.any(|d| d == deny || path_covers(d, deny, space.os()))
+                        denies.any(|d| d == deny || rule_denied_by(deny, d, space.os()))
                     })
             });
             for other in without_it {
@@ -828,7 +833,7 @@ fn authority_covers(outer: &Authority, inner: &Authority, os: TargetOs) -> bool 
         && {
             let space = PathSpace::lexical(os);
             o.denied_paths.iter().all(|deny| {
-                i.denied_paths.iter().any(|d| path_covers(d, deny, os))
+                i.denied_paths.iter().any(|d| rule_denied_by(deny, d, os))
                     || !fs_allows(i).any(|allow| space.deny_touches(deny, allow))
             })
         };
@@ -984,7 +989,7 @@ fn origins(
             .fs
             .denied_paths
             .iter()
-            .any(|deny| super::deny_pattern_covers(deny, path))
+            .any(|deny| rule_denied_by(path, deny, TargetOs::host()))
     };
     let mut out: Vec<GrantSource> = Vec::new();
     let mut add = |grant: String, from: String| match out.iter_mut().find(|g| g.grant == grant) {
@@ -1078,9 +1083,8 @@ fn path_denials(
                 carriers.map(|t| format!("tool '{}'", t.name)).collect()
             };
             // One that names a place in there was refused.
-            let floating = deny
-                .split(['/', '\\'])
-                .any(|part| part == "*" || part == "**")
+            let backslash = space.os().separates_backslash();
+            let floating = crate::pathutil::first_wildcard_name(deny, backslash).is_some()
                 && space.names_inside_kernel_dir(deny).is_none();
             let not_kept_in = super::carve::kernel_dirs(space.os())
                 .iter()

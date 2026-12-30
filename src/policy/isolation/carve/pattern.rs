@@ -1,14 +1,18 @@
 //! Deny patterns, matched one path component at a time so that a tree walk
 //! carries the match state down instead of comparing whole paths.
 //!
-//! `*` stands for one component and `**` for any number of them. A trailing
-//! `/**` adds nothing: denying a place denies everything below it.
+//! `*` stands for one component and `**` for any number of them. In a longer
+//! name, `*` stands for any characters and `?` for one. A trailing `/**`
+//! adds nothing: denying a place denies everything below it.
 
 use crate::execution::TargetOs;
+use crate::pathutil::wildcard_name_matches;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Part {
     Name(String),
+    /// A name with a wildcard in it: `*.pem`.
+    Glob(String),
     One,
     Any,
 }
@@ -32,7 +36,7 @@ pub(crate) struct DenyPattern {
 pub(crate) enum DenyShape {
     /// No wildcard.
     Literal,
-    /// Only the last name decides: `/**/.env`.
+    /// Only the last name decides: `/**/.env`, `/dir/*.pem`.
     LastName,
     /// The name of a folder on the way decides too: `/**/secrets/*`.
     MiddleName,
@@ -50,6 +54,7 @@ impl DenyPattern {
             let part = match component {
                 "*" => Part::One,
                 "**" => Part::Any,
+                name if name.contains(['*', '?']) => Part::Glob(name.to_string()),
                 name => Part::Name(name.to_string()),
             };
             // `**/**` says no more than `**`.
@@ -60,6 +65,21 @@ impl DenyPattern {
         while parts.last() == Some(&Part::Any) {
             parts.pop();
         }
+        Self::from_parts(spelling, pattern, parts, os)
+    }
+
+    /// The deny of one place that exists: no name in `path` is a wildcard.
+    pub(super) fn literal(path: &str, os: TargetOs) -> Result<Self, String> {
+        let names = components(path).map(|name| Part::Name(name.to_string()));
+        Self::from_parts(path, path, names.collect(), os)
+    }
+
+    fn from_parts(
+        spelling: &str,
+        pattern: &str,
+        parts: Vec<Part>,
+        os: TargetOs,
+    ) -> Result<Self, String> {
         if parts.len() >= State::BITS as usize {
             return Err(format!(
                 "deny path '{spelling}' has more than {} components",
@@ -76,7 +96,7 @@ impl DenyPattern {
 
     /// Resolve `spelling` on this machine.
     pub(crate) fn resolve(spelling: &str) -> Result<Self, String> {
-        let parts = crate::fsoverlap::resolve_deny_pattern_parts(spelling)
+        let parts = crate::fsoverlap::resolve_deny_names_parts(spelling)
             .ok_or_else(|| format!("deny path '{spelling}' cannot be resolved"))?;
         let mut pattern = crate::pathutil::to_match_string(&parts.literal_prefix);
         if let Some(suffix) = parts.wildcard_suffix {
@@ -141,7 +161,12 @@ impl DenyPattern {
                 Part::Any => next |= 1 << index,
                 Part::One => next |= 1 << (index + 1),
                 Part::Name(expected) if self.same_name(expected, name) => next |= 1 << (index + 1),
-                Part::Name(_) => {}
+                Part::Glob(pattern)
+                    if wildcard_name_matches(pattern, name, self.ignore_case, false) =>
+                {
+                    next |= 1 << (index + 1);
+                }
+                Part::Name(_) | Part::Glob(_) => {}
             }
         }
         self.close(next)

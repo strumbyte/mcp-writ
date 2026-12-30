@@ -14,11 +14,13 @@ pub(crate) use paths::covers_or_same_for;
 pub(crate) use paths::deny_pattern_intersects_literal_recursive_grant;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 pub(crate) use paths::deny_pattern_intersects_recursive_grant;
+#[cfg(target_os = "macos")]
+pub(crate) use paths::deny_pattern_intersects_recursive_grant_for;
 #[cfg(target_os = "linux")]
 pub(crate) use paths::deny_pattern_with_literal_prefix_covers;
 pub(crate) use paths::landlock_grant_base;
+pub(crate) use paths::{DenyNames, deny_can_match_below, deny_covers};
 pub use paths::{covers_or_same, deny_pattern_covers, normalize_fs_pattern};
-pub(crate) use paths::{deny_pattern_intersects_recursive_grant_for, path_covers};
 #[cfg(any(target_os = "windows", test))]
 pub(crate) use psec::{
     NAME_LAYER_GUIDANCE, entry_needs_name_layer, psec_fs_path_expressible, psec_ipv4_expressible,
@@ -130,13 +132,9 @@ fn validate_workers(policy: &Policy, target: &ExecutionTarget) -> Result<(), Pol
         // Wildcard denies become the places they match at launch. What is
         // above the wildcard is still resolved as a path.
         for path in &mut fs.denied_paths {
-            let mut end = 0;
-            for name in path.split(['/', '\\']) {
-                if matches!(name, "*" | "**") {
-                    path.truncate(end);
-                    break;
-                }
-                end += name.len() + 1;
+            let backslash = target.workload_os.separates_backslash();
+            if let Some(start) = crate::pathutil::first_wildcard_name(path, backslash) {
+                path.truncate(start);
             }
         }
         validate_psec_expressibility(&worker.process_policy, target)?;

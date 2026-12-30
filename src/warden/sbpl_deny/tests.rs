@@ -45,6 +45,9 @@ fn wildcards_become_expressions_that_ignore_case() {
         ("/a/**/b/**", r"^/[aA]/(.*/)?[bB](/.*)?$"),
         (r"/a+(b)[c]\d", r"^/[aA]\+\([bB]\)\[[cC]\]\\[dD](/.*)?$"),
         ("/データ/_", r"^/データ/_(/.*)?$"),
+        ("/**/*.pem", r"^/(.*/)?[^/]*\.[pP][eE][mM](/.*)?$"),
+        ("/a/k?", r"^/[aA]/[kK][^/][^ -~]*(/.*)?$"),
+        ("/a/i*_?/b", r"^/[aA]/[iI][^/]*_[^/][^ -~]*/[bB](/.*)?$"),
     ] {
         assert_eq!(regex(&deny(pattern)), expected);
     }
@@ -76,6 +79,7 @@ fn folders_a_deny_depends_on_keep_their_names() {
     assert_eq!(kept_by("$/w/a/k", &["$/w"]), all);
     assert_eq!(kept_by("$/w/a/k/later", &["$/w"])[..2], all);
     assert_eq!(kept_by("$/w/a/*", &["$/w"]), all);
+    assert_eq!(kept_by("$/w/a/k*", &["$/w"]), all);
     assert_eq!(kept_by("$/w/a/k", &["$/w/a"]), [kept("$/w/a")]);
     assert!(kept_by("$/r/a/k", &["$/w"]).is_empty());
     // The name alone decides, wherever the file goes.

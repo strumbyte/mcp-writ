@@ -62,6 +62,21 @@ fn push_name(out: &mut String, name: &str, ignore_case: bool) {
     }
 }
 
+/// `*` and `?` in a name, neither of which reaches the next folder. A
+/// letter with an accent can take several bytes, or be a plain letter and
+/// the accent after it, so what is not ASCII may follow the one character
+/// of a `?`.
+fn push_glob(out: &mut String, name: &str, ignore_case: bool) {
+    for piece in name.split_inclusive(['*', '?']) {
+        push_name(out, piece.trim_end_matches(['*', '?']), ignore_case);
+        if piece.ends_with('*') {
+            out.push_str("[^/]*");
+        } else if piece.ends_with('?') {
+            out.push_str("[^/][^ -~]*");
+        }
+    }
+}
+
 /// The denied place and everything below it, as a regular expression.
 fn regex(deny: &DenyPattern) -> String {
     let mut out = String::from("^/");
@@ -75,6 +90,7 @@ fn regex(deny: &DenyPattern) -> String {
             }
             Part::One => out.push_str("[^/]+"),
             Part::Name(name) => push_name(&mut out, name, deny.ignores_case()),
+            Part::Glob(name) => push_glob(&mut out, name, deny.ignores_case()),
         }
         if index < last {
             out.push('/');

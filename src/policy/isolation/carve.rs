@@ -341,9 +341,8 @@ pub(crate) fn scan(
             if denies.iter().any(|deny| deny.covers(&text)) {
                 continue;
             }
-            // The path came from the file system, so it has no wildcards
-            // and stays below the component bound unless it is absurd.
-            match DenyPattern::new(&text, &text, TargetOs::host()) {
+            // It stays below the component bound unless it is absurd.
+            match DenyPattern::literal(&text, TargetOs::host()) {
                 Ok(deny) => denies.push(deny),
                 Err(_) => return Err(ScanError::Links { path: link }),
             }
