@@ -8,13 +8,14 @@ use crate::policy::Policy;
 
 use super::super::SpawnOptions;
 use super::super::windows_profile::RecordGap;
+use super::super::worker_files::WorkerFiles;
 use super::grants::{
     grant_intents_for_spawn_with_selected, grant_intents_with_resolution_failure,
     resolve_windows_command_image,
 };
 use super::{
     AppContainerSandbox, WinApply, WinSpawnError, WinStage, WindowsChild,
-    appcontainer_policy_refusal,
+    appcontainer_policy_refusal, prepare_worker,
 };
 
 type ExactFallbackOutcome = (PathBuf, bool, Result<bool, String>);
@@ -152,13 +153,14 @@ fn record_discovery_resolution_failure_intents(
     command: &str,
     resolution_error: &str,
     opts: &SpawnOptions,
+    worker: Option<&WorkerFiles>,
     grants_out: &mut Vec<ProcessGrant>,
 ) {
     // The planner receives the authoritative lookup failure explicitly: no
     // placeholder image path is invented, and entries already skipped for
     // their own reasons keep those reasons untouched.
     let (intents, _) =
-        grant_intents_with_resolution_failure(policy, command, resolution_error, opts);
+        grant_intents_with_resolution_failure(policy, command, resolution_error, opts, worker);
     for (mut unreached, apply) in intents {
         if apply.is_some() {
             unreached.state = ControlState::Skipped;
@@ -241,6 +243,17 @@ pub(in crate::warden) fn spawn_sandboxed_noting_gap(
             }
         })?;
 
+    // Nothing is created while the files of a version 4 worker can still be
+    // refused.
+    let worker = policy
+        .uses_isolation()
+        .then(|| prepare_worker(policy, opts.tmpdir.as_deref()))
+        .transpose()
+        .map_err(|source| WinSpawnError {
+            stage: WinStage::PolicyCheck,
+            source,
+        })?;
+
     // Generate a unique sandbox name from the command
     let sanitized_cmd = command
         .rsplit(['/', '\\'])
@@ -309,6 +322,7 @@ pub(in crate::warden) fn spawn_sandboxed_noting_gap(
                     command,
                     &error.to_string(),
                     opts,
+                    worker.as_ref(),
                     grants_out,
                 );
                 return Err(WinSpawnError {
@@ -326,6 +340,7 @@ pub(in crate::warden) fn spawn_sandboxed_noting_gap(
         command,
         opts,
         selected_image.as_deref(),
+        worker.as_ref(),
     );
     let mut pending: Vec<ProcessGrant> = Vec::with_capacity(intents.len());
     let mut existing_access = Vec::new();
@@ -346,12 +361,17 @@ pub(in crate::warden) fn spawn_sandboxed_noting_gap(
         // The pre-resume token checks below decide how that evidence is
         // reported; it is never silently treated as a fresh ACL write.
         let mut exact_fallback = Vec::new();
+        let mut worker_reason = None;
         let result = match &apply {
             WinApply::Capability(name) => sandbox.add_capability(name).map(|_| true),
             WinApply::GrantPath { path, read_only } => sandbox
                 .grant_path_with_denied_paths(path, *read_only, &denies)
                 .map(|_| true),
             WinApply::Traverse(path) => sandbox.grant_traverse(path).map(|_| true),
+            WinApply::Worker(files) => files.apply(&mut sandbox).map(|reason| {
+                worker_reason = reason;
+                true
+            }),
             WinApply::CarvedFile(path) => {
                 let executable = matches!(
                     grant.subject,
@@ -510,6 +530,9 @@ pub(in crate::warden) fn spawn_sandboxed_noting_gap(
                         grant.reason = Some("ACL grant written".into());
                     } else {
                         grant.state = ControlState::Verified;
+                        if worker_reason.is_some() {
+                            grant.reason = worker_reason;
+                        }
                     }
                 } else if matches!(
                     apply,
@@ -549,6 +572,9 @@ pub(in crate::warden) fn spawn_sandboxed_noting_gap(
                             if read_only { "read" } else { "read-write" },
                             path.display()
                         );
+                    }
+                    WinApply::Worker(files) if !binding_failure => {
+                        tracing::warn!("ACL grant failed for '{}': {e}", files.path().display());
                     }
                     WinApply::Traverse(path) if !binding_failure => {
                         tracing::warn!("traverse ACL grant failed for '{}': {e}", path.display());

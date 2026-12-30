@@ -4,3 +4,4 @@ mod collapsed;
 mod concurrency;
 mod grants;
 mod inheritance;
+mod worker;

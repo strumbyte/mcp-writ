@@ -10,7 +10,7 @@ mod revoke;
 mod verify;
 mod walk;
 
-pub(super) use dacl::stored_dacl_names_sid;
+pub(super) use dacl::{file_stored_access_mask, stored_dacl_names_sid};
 pub(super) use inheritance::{
     ensure_collapsed_tree_inheritance_is_sound, ensure_policy_tree_inheritance_is_reversible,
     verify_collapsed_tree_propagation,
@@ -34,6 +34,39 @@ pub(super) use walk::{
     release_directory_query_for_test,
 };
 pub(super) use walk::{open_verification_directory_with_access, verify_tree_access};
+
+/// How a recursive grant spreads its rights over a tree. Windows uses one
+/// bit for running a file and for passing through a folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TreeShape {
+    /// Files and folders get the same rights.
+    Uniform,
+    /// Execute reaches folders only.
+    FolderExecute,
+    /// Execute reaches folders and program files, and the grant must cover
+    /// the whole tree: a protected DACL in it is an error.
+    Collapsed,
+}
+
+impl TreeShape {
+    /// Folders get two entries, so that files do not inherit execute.
+    pub(super) fn splits_execute(self) -> bool {
+        self != Self::Uniform
+    }
+
+    fn object_mask(self, path: &Path, is_dir: bool, mask: u32) -> u32 {
+        match self {
+            Self::Uniform => mask,
+            Self::FolderExecute if is_dir => mask,
+            Self::FolderExecute => without_execute(mask),
+            Self::Collapsed => walk::collapsed_object_access_mask(path, is_dir, mask),
+        }
+    }
+}
+
+pub(super) fn without_execute(mask: u32) -> u32 {
+    mask & !super::capabilities::GENERIC_EXECUTE & !super::capabilities::FILE_TRAVERSE
+}
 
 /// `(volume serial, file index)` of an open handle — the stable object
 /// identity that survives path renames.

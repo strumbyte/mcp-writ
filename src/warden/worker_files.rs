@@ -14,7 +14,7 @@ use crate::policy::Policy;
 use crate::policy::grant_binding::GrantBindings;
 use crate::policy::isolation::carve::pattern::DenyPattern;
 use crate::policy::isolation::carve::{
-    Coverage, Piece, PieceKind, Scan, ScanLimits, busiest_text, scan,
+    Coverage, Piece, PieceKind, Scan, ScanLimits, busiest_text, count_objects, scan,
 };
 
 pub(crate) struct WorkerFiles {
@@ -154,6 +154,11 @@ pub(crate) fn unconfirmed_denies(any: bool) -> Option<&'static str> {
 /// each costs start time.
 pub(crate) const MAX_LANDLOCK_RULES: usize = 100_000;
 
+/// How many files and folders an AppContainer launch may write ACL entries
+/// to for one worker. Each keeps a handle open until the server ends; 1,024
+/// of the 32,768 handles are kept for what the launch itself needs.
+pub(crate) const MAX_ACL_WRITES: usize = 31_744;
+
 /// How many places of one kind a report names.
 const NAMED_PLACES: usize = 20;
 
@@ -181,6 +186,31 @@ impl WorkerFiles {
     pub(crate) fn withheld(&self, spelling: &str) -> Option<&'static str> {
         let grant = self.grants.iter().find(|g| g.spelling == spelling)?;
         grant.withheld()
+    }
+
+    /// The deny that covers `path`, as the policy spells it.
+    pub(crate) fn denial_of(&self, path: &Path) -> Option<&str> {
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        self.scan
+            .denies()
+            .iter()
+            .find(|deny| deny.covers_path(&path))
+            .map(|deny| deny.spelling.as_str())
+    }
+
+    /// How many ACL entries AppContainer needs: one for every file and
+    /// folder that stays readable. This reads all ranges again.
+    pub(crate) fn acl_writes(&self, limits: ScanLimits) -> Result<usize, WardenError> {
+        let mut count = 0;
+        for grant in &self.grants {
+            if let (None, Place::Found { path, .. }) = (grant.withheld(), &grant.place) {
+                count +=
+                    count_objects(&self.scan, std::slice::from_ref(path), limits).map_err(|e| {
+                        WardenError::sandbox_setup(SandboxStage::Prepare, e.to_string())
+                    })?;
+            }
+        }
+        Ok(count)
     }
 
     /// How many rules Landlock needs. Counted without merging equal ones.

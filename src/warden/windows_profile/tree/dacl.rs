@@ -7,7 +7,7 @@ use super::acl_object_identity;
 
 pub(super) const WRITE_DAC_ACCESS: u32 = 0x0004_0000;
 
-pub(super) fn file_stored_access_mask(mask: u32) -> u32 {
+pub(in crate::warden::windows_profile) fn file_stored_access_mask(mask: u32) -> u32 {
     use windows::Win32::Storage::FileSystem::{
         FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
     };

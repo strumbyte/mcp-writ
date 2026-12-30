@@ -4,8 +4,8 @@ use super::super::acl::*;
 use super::super::capabilities::*;
 use super::super::*;
 use super::dacl::{reopen_for_write, stored_dacl_covers_collapsed_grant, stored_dacl_covers_grant};
-use super::walk::{collapsed_object_access_mask, walk_tree_objects_impl_with_deadline};
-use super::{acl_object_identity, file_is_non_reparse_directory};
+use super::walk::walk_tree_objects_impl_with_deadline;
+use super::{TreeShape, acl_object_identity, file_is_non_reparse_directory, without_execute};
 
 #[cfg(test)]
 thread_local! {
@@ -53,7 +53,7 @@ pub(in crate::warden::windows_profile) fn force_propagation_deadline_after_write
 /// already carries sufficient rights — because cleanup must later be able to
 /// remove that ACE without depending on a path reopen. The upgrade binds the
 /// same object; the DACL is reread on the writable handle before any write.
-/// Protected DACLs are inheritance boundaries: with `reject_protected` the
+/// Protected DACLs are inheritance boundaries: for `TreeShape::Collapsed` the
 /// walk fails closed (a collapsed grant promises whole-tree coverage);
 /// otherwise the protected subtree is skipped before any NULL-DACL
 /// inspection, mirroring what Windows propagation would have reached.
@@ -64,7 +64,7 @@ pub(in crate::warden::windows_profile) fn propagate_grant_object_local(
     root_file: &std::fs::File,
     sid: PSID,
     access_mask: u32,
-    reject_protected: bool,
+    shape: TreeShape,
     resource_base: usize,
     out: &mut Vec<PropagatedObject>,
     record_ahead: &mut dyn FnMut(&[PropagatedObject]) -> Result<(), String>,
@@ -77,6 +77,7 @@ pub(in crate::warden::windows_profile) fn propagate_grant_object_local(
         }
         mutation_deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline)
     };
+    let reject_protected = shape == TreeShape::Collapsed;
     if reject_protected {
         // A hard-linked file has one shared DACL, while the collapsed mask is
         // extension-dependent. If one alias is a native image and another is a
@@ -108,7 +109,7 @@ pub(in crate::warden::windows_profile) fn propagate_grant_object_local(
             let is_dir = file.metadata().map_err(|e| e.to_string())?.is_dir();
             let identity = acl_object_identity(file)
                 .ok_or_else(|| format!("identify propagated object {}: failed", path.display()))?;
-            let mask = collapsed_object_access_mask(path, is_dir, access_mask);
+            let mask = shape.object_mask(path, is_dir, access_mask);
             if let Some(previous) = shape_by_identity.insert(identity, mask) {
                 if previous != mask {
                     return Err(format!(
@@ -181,11 +182,7 @@ pub(in crate::warden::windows_profile) fn propagate_grant_object_local(
             let recursive_dir = file_is_non_reparse_directory(file)?;
             let identity = acl_object_identity(file)
                 .ok_or_else(|| format!("identify propagated object {}: failed", path.display()))?;
-            let object_access_mask = if reject_protected {
-                collapsed_object_access_mask(path, is_dir, access_mask)
-            } else {
-                access_mask
-            };
+            let object_access_mask = shape.object_mask(path, is_dir, access_mask);
             if reject_protected
                 && let Some(previous) = write_shape_by_identity.insert(identity, object_access_mask)
                 && previous != object_access_mask
@@ -250,13 +247,13 @@ pub(in crate::warden::windows_profile) fn propagate_grant_object_local(
                 is_dir,
             });
             if is_dir || batch.writes.len() >= WRITE_BATCH {
-                batch.flush(out, record_ahead, sid, reject_protected, &deadline_exceeded)?;
+                batch.flush(out, record_ahead, sid, shape, &deadline_exceeded)?;
             }
             Ok(true)
         },
     );
-    let result = walked
-        .and_then(|()| batch.flush(out, record_ahead, sid, reject_protected, &deadline_exceeded));
+    let result =
+        walked.and_then(|()| batch.flush(out, record_ahead, sid, shape, &deadline_exceeded));
     if result.is_err() {
         // Pins that were never recorded were never written either. Kept, a
         // later grant would take them for recorded ones.
@@ -289,7 +286,7 @@ impl WriteBatch {
         pins: &[PropagatedObject],
         record_ahead: &mut dyn FnMut(&[PropagatedObject]) -> Result<(), String>,
         sid: PSID,
-        reject_protected: bool,
+        shape: TreeShape,
         deadline_exceeded: &dyn Fn() -> bool,
     ) -> Result<(), String> {
         if self.recorded < pins.len() {
@@ -297,13 +294,7 @@ impl WriteBatch {
             self.recorded = pins.len();
         }
         for write in self.writes.drain(..) {
-            write_inheritable_copy(
-                &pins[write.pin].file,
-                &write,
-                sid,
-                reject_protected,
-                deadline_exceeded,
-            )?;
+            write_inheritable_copy(&pins[write.pin].file, &write, sid, shape, deadline_exceeded)?;
         }
         Ok(())
     }
@@ -313,7 +304,7 @@ fn write_inheritable_copy(
     pinned: &std::fs::File,
     write: &PendingWrite,
     sid: PSID,
-    reject_protected: bool,
+    shape: TreeShape,
     deadline_exceeded: &dyn Fn() -> bool,
 ) -> Result<(), String> {
     let write_handle = HANDLE(pinned.as_raw_handle() as _);
@@ -330,7 +321,7 @@ fn write_inheritable_copy(
             path.display()
         ));
     }
-    let covered = if reject_protected {
+    let covered = if shape.splits_execute() {
         stored_dacl_covers_collapsed_grant(&current, sid, object_access_mask, is_dir)?
     } else {
         stored_dacl_covers_grant(&current, sid, object_access_mask, true, is_dir)?
@@ -350,8 +341,8 @@ fn write_inheritable_copy(
     // pre-existing ACE in place and append exactly the requested grant;
     // repeated copies are removed together by revoke because they all
     // belong to this profile SID.
-    let aces = if reject_protected && is_dir {
-        let read_mask = object_access_mask & !GENERIC_EXECUTE & !FILE_TRAVERSE;
+    let aces = if shape.splits_execute() && is_dir {
+        let read_mask = without_execute(object_access_mask);
         let execute_mask = object_access_mask & (GENERIC_EXECUTE | FILE_TRAVERSE);
         let mut aces = Vec::new();
         if read_mask != 0 {

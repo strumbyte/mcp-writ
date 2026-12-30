@@ -766,11 +766,6 @@ impl Scan {
         Coverage::Pieces(pieces)
     }
 
-    /// Whether anything is granted entry by entry.
-    pub(crate) fn splits(&self) -> bool {
-        !self.carved.is_empty()
-    }
-
     /// The folders granted entry by entry, with the number of grants each
     /// needs, in path order.
     pub(crate) fn split_folders(&self) -> BTreeMap<&Path, usize> {

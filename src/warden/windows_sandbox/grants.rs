@@ -7,7 +7,9 @@ use crate::policy::{Policy, TransportType};
 
 use super::super::SpawnOptions;
 use super::super::windows_profile::capabilities_for_policy;
+use super::super::worker_files::WorkerFiles;
 use super::WinApply;
+use super::worker::{self, WorkerGrant};
 
 /// Deny-wins coverage for one grant spelling: a grant covered by a
 /// `denied_paths` entry contributes nothing — the policy semantics
@@ -218,14 +220,26 @@ fn scanned_image_match<'a>(
 /// capabilities → policy fs paths → tmpdir → executable image + parent
 /// traversal → loopback. Both the spawn path and the plan-only report
 /// enumerate the same intents; the spawn path additionally applies each
-/// and records the outcome on the grant entry.
+/// and records the outcome on the grant entry. `worker` holds the files of
+/// a version 4 worker.
+pub(in crate::warden) fn planned_intents(
+    policy: &Policy,
+    program: Option<&Path>,
+    command: &str,
+    opts: &SpawnOptions,
+    worker: Option<&WorkerFiles>,
+) -> Vec<(ProcessGrant, Option<WinApply>)> {
+    grant_intents_detailed(policy, program, command, opts, None, None, worker).0
+}
+
+#[cfg(test)]
 pub(in crate::warden) fn grant_intents(
     policy: &Policy,
     program: Option<&Path>,
     command: &str,
     opts: &SpawnOptions,
 ) -> Vec<(ProcessGrant, Option<WinApply>)> {
-    grant_intents_detailed(policy, program, command, opts, None, None).0
+    planned_intents(policy, program, command, opts, None)
 }
 
 #[cfg(test)]
@@ -235,7 +249,7 @@ pub(super) fn grant_intents_for_spawn(
     command: &str,
     opts: &SpawnOptions,
 ) -> (Vec<(ProcessGrant, Option<WinApply>)>, Option<usize>) {
-    grant_intents_for_spawn_with_selected(policy, program, command, opts, None)
+    grant_intents_for_spawn_with_selected(policy, program, command, opts, None, None)
 }
 
 pub(super) fn grant_intents_for_spawn_with_selected(
@@ -244,8 +258,9 @@ pub(super) fn grant_intents_for_spawn_with_selected(
     command: &str,
     opts: &SpawnOptions,
     selected_image: Option<&Path>,
+    worker: Option<&WorkerFiles>,
 ) -> (Vec<(ProcessGrant, Option<WinApply>)>, Option<usize>) {
-    grant_intents_detailed(policy, program, command, opts, None, selected_image)
+    grant_intents_detailed(policy, program, command, opts, None, selected_image, worker)
 }
 
 pub(super) fn grant_intents_with_resolution_failure(
@@ -253,8 +268,17 @@ pub(super) fn grant_intents_with_resolution_failure(
     command: &str,
     resolution_error: &str,
     opts: &SpawnOptions,
+    worker: Option<&WorkerFiles>,
 ) -> (Vec<(ProcessGrant, Option<WinApply>)>, Option<usize>) {
-    grant_intents_detailed(policy, None, command, opts, Some(resolution_error), None)
+    grant_intents_detailed(
+        policy,
+        None,
+        command,
+        opts,
+        Some(resolution_error),
+        None,
+        worker,
+    )
 }
 
 fn grant_intents_detailed(
@@ -264,6 +288,7 @@ fn grant_intents_detailed(
     opts: &SpawnOptions,
     resolution_error: Option<&str>,
     selected_image: Option<&Path>,
+    worker: Option<&WorkerFiles>,
 ) -> (Vec<(ProcessGrant, Option<WinApply>)>, Option<usize>) {
     let mut out: Vec<(ProcessGrant, Option<WinApply>)> = Vec::new();
     let mut push = |subject: GrantSubject,
@@ -343,13 +368,14 @@ fn grant_intents_detailed(
     // are covered by ALL_APPLICATION_PACKAGES ACEs that a non-elevated
     // user cannot modify anyway (SetNamedSecurityInfoW returns
     // ERROR_ACCESS_DENIED). Access problems surface at the operation.
-    for (list, access, read_only) in [
+    let listed = [
         (&policy.fs.read_only, FsAccess::Read, true),
         (&policy.fs.read_write, FsAccess::ReadWrite, false),
         // The read-only ACE includes execution. Existing permissions on a
         // carved target must independently satisfy the reported access.
         (&policy.fs.executable, FsAccess::Execute, true),
-    ] {
+    ];
+    for (list, access, read_only) in listed.into_iter().filter(|_| worker.is_none()) {
         for path_str in list {
             // Keep the authored spelling in the report and in deny
             // precedence. Only an approved literal may name an ACL target.
@@ -481,7 +507,17 @@ fn grant_intents_detailed(
             }
         }
     }
-    if let Some(scopes) = &opts.discovery_grants {
+    if let Some(files) = worker {
+        for (grant, apply) in worker::intents(files) {
+            push(
+                grant.subject,
+                grant.origin,
+                grant.state,
+                grant.reason,
+                apply,
+            );
+        }
+    } else if let Some(scopes) = &opts.discovery_grants {
         for directory in &scopes.directories {
             if !deny_covered_grant(policy, &directory.to_string_lossy()) {
                 push(
@@ -507,13 +543,16 @@ fn grant_intents_detailed(
         };
         let tmp_spelling = tmp.to_string_lossy();
         let tmp_deny_covered = deny_covered_grant(policy, &tmp_spelling);
-        let overlaps_denied_descendant = tmp_deny_covered
-            || policy.fs.denied_paths.iter().any(|denied| {
-                crate::policy::validator::deny_pattern_intersects_recursive_grant(
-                    denied,
-                    &tmp_spelling,
-                )
-            });
+        // The folder is new and empty. For a version 4 worker only a deny of
+        // the folder itself counts, and `worker::prepare` refuses that.
+        let overlaps_denied_descendant = worker.is_none()
+            && (tmp_deny_covered
+                || policy.fs.denied_paths.iter().any(|denied| {
+                    crate::policy::validator::deny_pattern_intersects_recursive_grant(
+                        denied,
+                        &tmp_spelling,
+                    )
+                }));
         if overlaps_denied_descendant {
             push(
                 subject,
@@ -532,9 +571,15 @@ fn grant_intents_detailed(
                 GrantOrigin::Runtime,
                 ControlState::Planned,
                 Some("private TMPDIR".to_string()),
-                Some(WinApply::GrantPath {
-                    path: tmp.to_path_buf(),
-                    read_only: false,
+                Some(match worker {
+                    Some(_) => WinApply::Worker(WorkerGrant::whole(
+                        tmp.canonicalize().unwrap_or_else(|_| tmp.to_path_buf()),
+                        FsAccess::ReadWrite,
+                    )),
+                    None => WinApply::GrantPath {
+                        path: tmp.to_path_buf(),
+                        read_only: false,
+                    },
                 }),
             );
         } else {
@@ -687,7 +732,8 @@ fn grant_intents_detailed(
                 FsAccess::Read
             },
         };
-        if deny_covered_image_spelling(policy, &exe.to_string_lossy())
+        if worker.is_some_and(|files| files.denial_of(&exe).is_some())
+            || deny_covered_image_spelling(policy, &exe.to_string_lossy())
             || deny_covered_image_spelling(policy, &selected_image_spelling)
             || exe_canonical
                 .as_ref()
@@ -774,12 +820,16 @@ fn grant_intents_detailed(
             },
             GrantOrigin::Policy,
             ControlState::Skipped,
-            Some(
+            Some(if worker.is_some() {
+                "no ACL entry is written for a deny: the allowed ranges leave the denied places \
+                 out"
+                .to_string()
+            } else {
                 "regular AppContainer applies additive ACL grants only; \
                  explicit denies are not enforced — refused unless LPAC \
                  mode makes ambient access absent"
-                    .to_string(),
-            ),
+                    .to_string()
+            }),
             None,
         );
     }
@@ -825,19 +875,21 @@ fn grant_intents_detailed(
                 | WinApply::ListDirectory(path)
                 | WinApply::CollapsedDirectory(path),
             ) => Some(path.clone()),
+            Some(WinApply::Worker(grant)) => Some(grant.path().clone()),
             _ => None,
         })
         .collect();
     let mut ancestors: Vec<PathBuf> = Vec::new();
     for (_, apply) in &out {
-        let Some(
-            WinApply::GrantPath { path, .. }
-            | WinApply::CarvedFile(path)
-            | WinApply::ListDirectory(path)
-            | WinApply::CollapsedDirectory(path),
-        ) = apply
-        else {
-            continue;
+        let path = match apply {
+            Some(
+                WinApply::GrantPath { path, .. }
+                | WinApply::CarvedFile(path)
+                | WinApply::ListDirectory(path)
+                | WinApply::CollapsedDirectory(path),
+            ) => path,
+            Some(WinApply::Worker(grant)) => grant.path(),
+            _ => continue,
         };
         for ancestor in path.ancestors().skip(1) {
             if !ancestor.as_os_str().is_empty() && !seen.contains(ancestor) && ancestor.is_dir() {

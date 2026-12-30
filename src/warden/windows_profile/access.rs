@@ -7,6 +7,8 @@ use super::lifecycle::{
 };
 use super::tree::*;
 use super::*;
+use crate::enforcement::FsAccess;
+use crate::policy::isolation::carve::PieceKind;
 
 /// Ask the kernel whether the suspended process's image section came from
 /// this FILE_EXECUTE handle. A path string could already name another file.
@@ -185,6 +187,60 @@ pub(super) enum GrantTarget {
     /// spelling already names the scanned canonical object, so the
     /// no-follow identity checks must apply.
     CollapsedDirectory,
+    /// A place of a version 4 worker, by its path with the links resolved.
+    Worker {
+        kind: PieceKind,
+        /// What the scan saw there. `None` for a range it did not split.
+        scanned: Option<crate::fspriv::FileIdentity>,
+        executable: bool,
+    },
+}
+
+impl GrantTarget {
+    fn shape(self) -> TreeShape {
+        match self {
+            Self::CollapsedDirectory => TreeShape::Collapsed,
+            Self::Worker {
+                executable: false, ..
+            } => TreeShape::FolderExecute,
+            _ => TreeShape::Uniform,
+        }
+    }
+}
+
+/// Whether `file`, opened from `path`, is still what the scan of a worker's
+/// range saw there. The path has no links, so neither may the object's own.
+fn check_worker_object(
+    file: &std::fs::File,
+    path: &Path,
+    kind: PieceKind,
+    scanned: Option<crate::fspriv::FileIdentity>,
+) -> Result<(), WardenError> {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    let changed = |detail: String| WardenError::ScannedPathChanged {
+        path: path.to_path_buf(),
+        detail,
+    };
+    let metadata = file.metadata().map_err(|e| changed(e.to_string()))?;
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err(changed("it is a link now".to_string()));
+    }
+    if metadata.is_dir() == (kind == PieceKind::File) {
+        return Err(changed("a file and a folder were exchanged".to_string()));
+    }
+    let real = crate::fspriv::real_path_of(file).map_err(|e| changed(e.to_string()))?;
+    if !crate::fsoverlap::path_spellings_equal(&real, path) {
+        return Err(changed(format!("it leads to '{}' now", real.display())));
+    }
+    if let Some(scanned) = scanned {
+        let now = crate::fspriv::file_identity(file).map_err(|e| changed(e.to_string()))?;
+        if now != scanned {
+            return Err(changed("it is another object now".to_string()));
+        }
+    }
+    Ok(())
 }
 
 /// Look up scan identity evidence by the same spelling normalization used
@@ -534,6 +590,37 @@ impl AppContainerSandbox {
         .map(|_| ())
     }
 
+    /// Grant one place of a version 4 worker. `path` has its links resolved
+    /// and is refused when it no longer names what the scan saw. Only
+    /// [`FsAccess::Execute`] lets the server start programs from files.
+    pub(in crate::warden) fn grant_worker_object(
+        &mut self,
+        path: &Path,
+        kind: PieceKind,
+        scanned: Option<crate::fspriv::FileIdentity>,
+        access: FsAccess,
+    ) -> Result<(), WardenError> {
+        let executable = access == FsAccess::Execute;
+        let rights = if access == FsAccess::ReadWrite {
+            FILE_DATA_WRITE
+        } else {
+            GENERIC_READ | GENERIC_EXECUTE
+        };
+        let mask = match kind {
+            PieceKind::List => {
+                FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE
+            }
+            PieceKind::File if !executable => without_execute(rights),
+            PieceKind::File | PieceKind::Tree => rights,
+        };
+        let target = GrantTarget::Worker {
+            kind,
+            scanned,
+            executable,
+        };
+        self.grant_access(path, mask, target).map(|_| ())
+    }
+
     /// Grant traverse-only access on a directory: the AppContainer can
     /// pass through to named children and stat the directory itself, but
     /// cannot list the contents or read file data.
@@ -672,7 +759,12 @@ impl AppContainerSandbox {
         // teardown re-verify it before every mutation.
         let target_is_recursive = matches!(
             target,
-            GrantTarget::PolicyPath | GrantTarget::CollapsedDirectory
+            GrantTarget::PolicyPath
+                | GrantTarget::CollapsedDirectory
+                | GrantTarget::Worker {
+                    kind: PieceKind::Tree,
+                    ..
+                }
         );
         let discovery_denied_paths = self.discovery_denied_paths.clone();
         let target_denied_paths = if matches!(target, GrantTarget::PolicyPath) {
@@ -690,10 +782,18 @@ impl AppContainerSandbox {
         if matches!(target, GrantTarget::CollapsedDirectory) {
             self.last_collapsed_grant_mutated = false;
         }
-        let discovery = !matches!(target, GrantTarget::PolicyPath | GrantTarget::Traverse);
+        let worker = matches!(target, GrantTarget::Worker { .. });
+        let discovery =
+            !worker && !matches!(target, GrantTarget::PolicyPath | GrantTarget::Traverse);
         let approved = self.launch_pins.contains(path);
-        let follow_reparse = !discovery && !approved;
+        let follow_reparse = !discovery && !worker && !approved;
         let open_error = |e: std::io::Error| {
+            if worker && e.kind() == std::io::ErrorKind::NotFound {
+                return WardenError::ScannedPathChanged {
+                    path: path.to_path_buf(),
+                    detail: "it is gone".to_string(),
+                };
+            }
             // System-owned objects often deny WRITE_DAC. A vanished or
             // otherwise unopenable approved name must abort the launch.
             let stage = if approved && e.raw_os_error() != Some(5) {
@@ -722,6 +822,9 @@ impl AppContainerSandbox {
                     format!("approved ACL target '{path_str}' changed: {e}"),
                 )
             })?;
+        if let GrantTarget::Worker { kind, scanned, .. } = target {
+            check_worker_object(&file, path, kind, scanned)?;
+        }
         if discovery {
             // The no-follow open only redirects the final component — the
             // object must additionally not *be* a reparse point, or the ACE
@@ -859,7 +962,14 @@ impl AppContainerSandbox {
             })?
             .is_dir();
         let inherit_children = target_is_recursive && target_is_dir;
-        let policy_target_is_directory = if matches!(target, GrantTarget::PolicyPath) {
+        let policy_target_is_directory = if matches!(
+            target,
+            GrantTarget::PolicyPath
+                | GrantTarget::Worker {
+                    kind: PieceKind::Tree,
+                    ..
+                }
+        ) {
             Some(target_is_dir)
         } else {
             None
@@ -1124,8 +1234,8 @@ impl AppContainerSandbox {
         // unrelated ACE — on the root or any descendant — is rewritten in
         // either direction.
         let build_acl = || -> Result<Vec<usize>, String> {
-            if matches!(target, GrantTarget::CollapsedDirectory) && inherit_children {
-                let read_mask = access_mask & !GENERIC_EXECUTE & !FILE_TRAVERSE;
+            if target.shape().splits_execute() && inherit_children {
+                let read_mask = without_execute(access_mask);
                 let execute_mask = access_mask & (GENERIC_EXECUTE | FILE_TRAVERSE);
                 let mut aces = Vec::new();
                 if read_mask != 0 {
@@ -1150,7 +1260,7 @@ impl AppContainerSandbox {
                     };
                     acl = Some(ordered_acl_copy(source, None, Some(ace))?);
                 }
-                return acl.ok_or_else(|| "collapsed grant produced no root ACE".to_string());
+                return acl.ok_or_else(|| "recursive grant produced no root ACE".to_string());
             }
             let ace = access_allowed_ace_bytes(self.container_sid, access_mask, inheritance)?;
             ordered_acl_copy(stored.dacl, None, Some(&ace))
@@ -1243,7 +1353,7 @@ impl AppContainerSandbox {
                 &grant.file,
                 self.container_sid,
                 access_mask,
-                matches!(target, GrantTarget::CollapsedDirectory),
+                target.shape(),
                 base,
                 &mut grant.propagated,
                 &mut record_ahead,
@@ -1540,7 +1650,7 @@ impl AppContainerSandbox {
                                 &grant.file,
                                 self.container_sid,
                                 target.required,
-                                true,
+                                TreeShape::Collapsed,
                                 base,
                                 &mut grant.propagated,
                                 &mut record_ahead,

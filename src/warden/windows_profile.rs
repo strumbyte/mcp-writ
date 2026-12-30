@@ -51,6 +51,7 @@ pub(crate) use recovery::{active_store as active_recovery_store, is_recovery_sto
 
 mod access;
 mod acl;
+mod ambient;
 mod capabilities;
 mod journal;
 mod lifecycle;
@@ -61,6 +62,7 @@ pub(in crate::warden) use access::scan_identity_for_path;
 pub(crate) use access::{
     set_collapsed_grant_prewrite_hook, set_late_collapsed_reconciliation_hook,
 };
+pub(in crate::warden) use ambient::open_to_packages;
 #[cfg(test)]
 pub(super) use capabilities::capability_sid_string;
 pub(super) use capabilities::{capabilities_for_policy, lpac_enabled};
