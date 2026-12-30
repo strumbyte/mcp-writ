@@ -375,15 +375,25 @@ const NO_SERVER_FOUND: &str = "no package.json, no requirements.txt, pyproject.t
 /// Refuse a source tree in which nothing to start was found. A base image
 /// alone cannot make up for that.
 fn require_command(info: &SourceRuntimeInfo, source_dir: &Path) -> Result<(), ContainerError> {
-    if info.command.is_empty() {
-        return Err(ContainerError::RuntimeDetect(format!(
-            "cannot detect the server command for source directory '{}': it has {} \
-             the base image can run",
-            source_dir.display(),
-            NO_SERVER_FOUND
-        )));
+    if !info.command.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    let reason = match info.runtime_type {
+        RuntimeType::NodeJs => {
+            "package.json has no `main` that names a file of the image and no `bin` that \
+             `npx .` can start, and there is no index.js — build the project first, or add \
+             one of them"
+                .to_string()
+        }
+        RuntimeType::Python => "it has no main.py, app.py, server.py or __main__.py, and no \
+             app/__main__.py — add one that starts the server"
+            .to_string(),
+        _ => format!("it has {NO_SERVER_FOUND} the base image can run"),
+    };
+    Err(ContainerError::RuntimeDetect(format!(
+        "cannot detect the server command for source directory '{}': {reason}",
+        source_dir.display()
+    )))
 }
 
 /// Say that the packages the server needs have to come from the base image.
@@ -428,17 +438,8 @@ fn infer_runtime_from_dir(source_dir: &Path, layout: &GuestLayout) -> (RuntimeTy
     let app = layout.app_dir;
     // Check for Node.js indicators
     if source_dir.join("package.json").exists() {
-        // Try to extract the main entry point from package.json
-        let main_entry = read_package_json_main(source_dir);
-        let cmd = match main_entry {
-            Some(entry) => vec!["node".to_string(), format!("{app}/{entry}")],
-            // Node's default entry point. `npx .` needs a `bin`.
-            None if !package_has_bin(source_dir) && source_dir.join("index.js").exists() => {
-                vec!["node".to_string(), format!("{app}/index.js")]
-            }
-            None => vec!["npx".to_string(), ".".to_string()],
-        };
-        return (RuntimeType::NodeJs, cmd);
+        let command = node_command(source_dir, app).unwrap_or_default();
+        return (RuntimeType::NodeJs, command);
     }
 
     // Check for Python indicators
@@ -446,13 +447,8 @@ fn infer_runtime_from_dir(source_dir: &Path, layout: &GuestLayout) -> (RuntimeTy
         || source_dir.join("setup.py").exists()
         || source_dir.join("requirements.txt").exists()
     {
-        // Try to find a main entry module
-        let entry = find_python_entry(source_dir);
-        let cmd = match entry {
-            Some(module) => vec!["python".to_string(), format!("{app}/{module}")],
-            None => vec!["python".to_string(), "-m".to_string(), "app".to_string()],
-        };
-        return (RuntimeType::Python, cmd);
+        let command = python_command(source_dir, app).unwrap_or_default();
+        return (RuntimeType::Python, command);
     }
 
     // Check for a native binary the guest can execute.
@@ -465,11 +461,8 @@ fn infer_runtime_from_dir(source_dir: &Path, layout: &GuestLayout) -> (RuntimeTy
     }
 
     // A script needs no manifest.
-    if let Some(module) = find_python_entry(source_dir) {
-        return (
-            RuntimeType::Python,
-            vec!["python".to_string(), format!("{app}/{module}")],
-        );
+    if let Some(command) = python_command(source_dir, app) {
+        return (RuntimeType::Python, command);
     }
 
     (RuntimeType::Unknown, vec![])
@@ -486,24 +479,94 @@ const MAX_SOURCE_FILE_BYTES: u64 = 512 * 1024 * 1024;
 /// through the bounded reader instead of an unlimited `read_to_string`.
 const MAX_PACKAGE_JSON_BYTES: u64 = 1024 * 1024;
 
-/// Try to extract the "main" field from package.json without serde.
-fn read_package_json_main(source_dir: &Path) -> Option<String> {
-    read_package_json(source_dir, |json| {
-        let main_val = json.to_member("main").ok()?.optional()?;
-        Some(main_val.as_string_str().ok()?.to_string())
-    })
+/// The first of `main`, `bin` and Node's default index.js that is there. An
+/// unbuilt project names files that are not.
+fn node_command(source_dir: &Path, app: &str) -> Option<Vec<String>> {
+    let main = read_package_json_main(source_dir);
+    if let Some(main) = main.filter(|main| node_finds(source_dir, main)) {
+        return Some(vec!["node".to_string(), format!("{app}/{main}")]);
+    }
+    if npx_finds(source_dir) {
+        return Some(vec!["npx".to_string(), ".".to_string()]);
+    }
+    node_finds(source_dir, "index.js").then(|| vec!["node".to_string(), format!("{app}/index.js")])
 }
 
-/// Whether package.json names an executable for `npx .` to run.
-fn package_has_bin(source_dir: &Path) -> bool {
-    read_package_json(source_dir, |json| {
-        if json.to_member("bin").ok()?.optional().is_some() {
-            return Some(true);
+/// Whether `node <path>` finds a file in the image: the path itself, with an
+/// extension that Node adds, or a directory with an entry of its own.
+fn node_finds(source_dir: &Path, path: &str) -> bool {
+    let is_file = |path: &str| is_copied_file(source_dir, path);
+    let path = path.trim_end_matches('/');
+    is_file(path)
+        || ["js", "json", "node"]
+            .iter()
+            .any(|extension| is_file(&format!("{path}.{extension}")))
+        || is_file(&format!("{path}/index.js"))
+        || !matches!(path, "" | ".") && is_file(&format!("{path}/package.json"))
+}
+
+/// Whether `path` in the source tree is a file that the image gets. Symbolic
+/// links and some names are not copied. `..` is resolved as Node does it,
+/// without a look at the file system.
+fn is_copied_file(source_dir: &Path, path: &str) -> bool {
+    let mut names = Vec::new();
+    for name in path.split('/') {
+        match name {
+            "" | "." => {}
+            ".." if names.pop().is_none() => return false,
+            ".." => {}
+            name => names.push(name),
         }
-        let directories = json.to_member("directories").ok()?.optional()?;
-        Some(directories.to_member("bin").ok()?.optional().is_some())
+    }
+    let mut file = source_dir.to_path_buf();
+    for name in names {
+        file.push(name);
+        if crate::fspriv::should_skip_build_entry(name) || file.is_symlink() {
+            return false;
+        }
+    }
+    file.is_file()
+}
+
+/// Whether `npx .` finds an executable. npm needs a package name, and starts
+/// the `bin` that all commands share or else the one with that name. It does
+/// not look into `directories.bin`.
+fn npx_finds(source_dir: &Path) -> bool {
+    read_package_json(source_dir, |json| {
+        let name = json.to_member("name").ok()?.optional()?;
+        let name = name.to_unquoted_string_str().ok()?;
+        let command = name.rsplit('/').next()?;
+        let bin = json.to_member("bin").ok()?.optional()?;
+        let Ok(commands) = bin.to_object() else {
+            let path = bin.to_unquoted_string_str().ok()?;
+            return Some(is_copied_file(source_dir, &path));
+        };
+        let mut shared: Option<String> = None;
+        let mut named = None;
+        let mut differ = false;
+        for (key, path) in commands {
+            let Ok(path) = path.to_unquoted_string_str() else {
+                continue;
+            };
+            let path = path.trim_start_matches("./").to_string();
+            if key.to_unquoted_string_str().is_ok_and(|key| key == command) {
+                named = Some(path.clone());
+            }
+            differ |= shared.as_ref().is_some_and(|shared| *shared != path);
+            shared = Some(path);
+        }
+        let started = if differ { named } else { shared };
+        Some(is_copied_file(source_dir, &started?))
     })
     .unwrap_or(false)
+}
+
+/// The "main" field of package.json.
+fn read_package_json_main(source_dir: &Path) -> Option<String> {
+    read_package_json(source_dir, |json| {
+        let main = json.to_member("main").ok()?.optional()?;
+        Some(main.to_unquoted_string_str().ok()?.into_owned())
+    })
 }
 
 fn read_package_json<T>(
@@ -517,15 +580,15 @@ fn read_package_json<T>(
     read(json.value())
 }
 
-/// Try to find a Python entry point in the source directory.
-fn find_python_entry(source_dir: &Path) -> Option<String> {
-    // Common entry point names
-    for name in &["main.py", "app.py", "server.py", "__main__.py"] {
-        if source_dir.join(name).exists() {
-            return Some(name.to_string());
+/// The command for a Python script with a common name, or an `app` package.
+fn python_command(source_dir: &Path, app: &str) -> Option<Vec<String>> {
+    for name in ["main.py", "app.py", "server.py", "__main__.py"] {
+        if is_copied_file(source_dir, name) {
+            return Some(vec!["python".to_string(), format!("{app}/{name}")]);
         }
     }
-    None
+    let package = is_copied_file(source_dir, "app/__main__.py");
+    package.then(|| ["python", "-m", "app"].map(str::to_string).to_vec())
 }
 
 /// Try to find a native binary the guest can execute in the source
@@ -535,7 +598,7 @@ fn find_native_binary_in_dir(source_dir: &Path, guest_os: TargetOs) -> Option<st
     let entries = std::fs::read_dir(source_dir).ok()?;
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_file() {
+        if !is_copied_file(source_dir, &entry.file_name().to_string_lossy()) {
             continue;
         }
         // A library, such as a Python extension module, is no server.
@@ -672,6 +735,7 @@ mod tests {
             r#"{"name":"test","main":"server.js"}"#,
         )
         .unwrap();
+        fs::write(dir.join("server.js"), "").unwrap();
 
         let (rt, cmd) = infer_runtime_from_dir(&dir, &guest_layout::LINUX);
         assert_eq!(rt, RuntimeType::NodeJs);
@@ -687,30 +751,115 @@ mod tests {
 
         let (rt, cmd) = infer_runtime_from_dir(&dir, &guest_layout::LINUX);
         assert_eq!(rt, RuntimeType::NodeJs);
-        assert_eq!(cmd, vec!["npx", "."]);
+        assert!(cmd.is_empty(), "{cmd:?}");
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn a_package_without_main_starts_index_js_or_its_bin() {
-        let dir = make_temp_dir("detect_node_index");
-        fs::write(dir.join("index.js"), "").unwrap();
-        for (package, expected) in [
-            (r#"{"name":"t"}"#, ["node", "/app/index.js"]),
-            (
-                r#"{"name":"t","directories":{}}"#,
-                ["node", "/app/index.js"],
-            ),
-            (r#"{"name":"t","bin":"cli.js"}"#, ["npx", "."]),
-            (r#"{"name":"t","directories":{"bin":"b"}}"#, ["npx", "."]),
-            (r#"{"name":"t","main":"m.js"}"#, ["node", "/app/m.js"]),
-        ] {
+    fn a_package_starts_the_first_file_that_is_there() {
+        let dir = make_temp_dir("detect_node_start");
+        for file in ["m.js", "cli.js", "lib/index.js", "node_modules/x/x.js"] {
+            fs::create_dir_all(dir.join(file).parent().unwrap()).unwrap();
+            fs::write(dir.join(file), "").unwrap();
+        }
+        let command = |package: &str| {
             fs::write(dir.join("package.json"), package).unwrap();
-            let (_, cmd) = infer_runtime_from_dir(&dir, &guest_layout::LINUX);
-            assert_eq!(cmd, expected, "{package}");
+            let info = detect_runtime_from_source(&dir, None, &guest_layout::LINUX).unwrap();
+            assert_eq!(info.runtime_type, RuntimeType::NodeJs, "{package}");
+            (require_command(&info, &dir).is_ok(), info.command.join(" "))
+        };
+        let nothing_there = [
+            "{}",
+            r#"{"directories":{}}"#,
+            r#"{"main":"dist/index.js"}"#,
+            r#"{"main":"node_modules/x/x.js"}"#,
+            r#"{"main":"../m.js"}"#,
+            r#"{"name":"t","bin":"dist/cli.js"}"#,
+            r#"{"name":"t","bin":{"a":"dist/cli.js"}}"#,
+            // `npx .` cannot start these.
+            r#"{"bin":"cli.js"}"#,
+            r#"{"name":"t","bin":{"a":"dist/cli.js","b":"./cli.js"}}"#,
+            r#"{"name":"t","directories":{"bin":"lib"}}"#,
+        ];
+        for package in nothing_there {
+            assert_eq!(command(package), (false, String::new()), "{package}");
+        }
+        assert_eq!(command(r#"{"main":"."}"#), (false, String::new()));
+        for (package, expected) in [
+            (r#"{"main":"m.js","bin":"cli.js"}"#, "node /app/m.js"),
+            (r#"{"main":"./m.js"}"#, "node /app/./m.js"),
+            (r#"{"main":"m"}"#, "node /app/m"),
+            (r#"{"main":"lib"}"#, "node /app/lib"),
+            (r#"{"main":"m.js/"}"#, "node /app/m.js/"),
+            (r#"{"main":"dist/../m.js"}"#, "node /app/dist/../m.js"),
+            (r#"{"name":"t","main":"dist/a.js","bin":"cli.js"}"#, "npx ."),
+            (r#"{"name":"t","bin":{"a":"cli.js"}}"#, "npx ."),
+            (
+                r#"{"name":"t","bin":{"a":"cli.js","b":"./cli.js"}}"#,
+                "npx .",
+            ),
+            (
+                r#"{"name":"@s/t","bin":{"a":"dist/a.js","t":"cli.js"}}"#,
+                "npx .",
+            ),
+        ] {
+            assert_eq!(command(package), (true, expected.into()), "{package}");
+        }
+
+        fs::write(dir.join("index.js"), "").unwrap();
+        for package in nothing_there {
+            let expected = (true, "node /app/index.js".to_string());
+            assert_eq!(command(package), expected, "{package}");
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_python_project_needs_a_script_or_an_app_package() {
+        for manifest in ["requirements.txt", "pyproject.toml", "setup.py"] {
+            let dir = make_temp_dir("detect_python_start");
+            fs::write(dir.join(manifest), "").unwrap();
+            fs::create_dir(dir.join("app")).unwrap();
+            fs::write(dir.join("app").join("__init__.py"), "").unwrap();
+            let info = detect_runtime_from_source(&dir, None, &guest_layout::LINUX).unwrap();
+            assert_eq!(info.runtime_type, RuntimeType::Python);
+            let err = require_command(&info, &dir).unwrap_err().to_string();
+            assert!(err.contains("app/__main__.py"), "{err}");
+
+            fs::write(dir.join("app").join("__main__.py"), "").unwrap();
+            let info = detect_runtime_from_source(&dir, None, &guest_layout::LINUX).unwrap();
+            assert_eq!(info.command, ["python", "-m", "app"]);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symbolic_link_is_not_copied_and_so_not_started() {
+        use std::os::unix::fs::symlink;
+        let dir = make_temp_dir("detect_symlink");
+        let elsewhere = make_temp_dir("detect_symlink_target");
+        for file in ["__main__.py", "index.js"] {
+            fs::write(elsewhere.join(file), "").unwrap();
+        }
+        fs::write(elsewhere.join("native"), b"\x7fELF\0\0\0\0").unwrap();
+        symlink(&elsewhere, dir.join("app")).unwrap();
+        for link in ["native", "server.py", "index.js"] {
+            let target = if link == "native" { link } else { "index.js" };
+            symlink(elsewhere.join(target), dir.join(link)).unwrap();
+        }
+        assert_eq!(
+            infer_runtime_from_dir(&dir, &guest_layout::LINUX),
+            (RuntimeType::Unknown, vec![])
+        );
+        for package in ["{}", r#"{"main":"index.js"}"#, r#"{"main":"app"}"#] {
+            fs::write(dir.join("package.json"), package).unwrap();
+            let (_, cmd) = infer_runtime_from_dir(&dir, &guest_layout::LINUX);
+            assert!(cmd.is_empty(), "{package}: {cmd:?}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&elsewhere);
     }
 
     #[test]
@@ -792,7 +941,7 @@ mod tests {
 
         let (rt, cmd) = infer_runtime_from_dir(&dir, &guest_layout::LINUX);
         assert_eq!(rt, RuntimeType::Python);
-        assert_eq!(cmd, vec!["python", "-m", "app"]);
+        assert!(cmd.is_empty(), "{cmd:?}");
 
         let _ = fs::remove_dir_all(&dir);
     }
