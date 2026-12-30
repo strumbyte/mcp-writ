@@ -79,7 +79,7 @@ fn process_grant(block: Option<&KdlDocument>, context: &str) -> Result<Option<bo
         .map(|c| unique_child(c, "process", context))
         .transpose()?
         .flatten()
-        .map(parse_process_exec_allowed)
+        .map(|node| parse_process_exec_allowed(node, ISOLATION_VERSION))
         .transpose()
 }
 

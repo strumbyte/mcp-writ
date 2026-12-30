@@ -551,7 +551,7 @@ server "files" {
 | `argument=#false` on a tool's `allow` | The process needs it, no argument may name it |
 | tool `network { inbound allow=#true }`, `process { allow }` | Accepting connections and starting child processes, both refused unless declared |
 
-The load refuses what no worker layout can keep: a tool's `deny` that overlaps an `allow` of `runtime`, or of another tool in the same worker that does not declare the same `deny`, a `runtime` write over a path a tool only reads, `exec` over `write`, an `allow` wildcard other than a trailing `/**`, and mixing version 4 with older files through `extends`/`include`. It warns when a read-only argument can name a place its worker may write (`write-overlap`) and when an allowed path does not exist (`missing-path`).
+The load refuses what no worker layout can keep: a `runtime` `deny` that reaches into a `runtime` `allow` (`/**/.env` with `/srv/**`), a tool's `deny` that overlaps an `allow` of `runtime`, or of another tool in the same worker that does not declare the same `deny`, a `runtime` write over a path a tool only reads, `exec` over `write`, an `allow` wildcard other than a trailing `/**`, and mixing version 4 with older files through `extends`/`include`. It warns when a read-only argument can name a place its worker may write (`write-overlap`) and when an allowed path does not exist (`missing-path`).
 
 `check` and `plan` report the layout as `worker_plan`: the tools and permissions of each worker with the declaration behind each permission, the destinations it must not reach (`denies`), and, for Linux, macOS, AppContainer and PSEC, why the mechanism would refuse the policy and which protections it cannot promise.
 

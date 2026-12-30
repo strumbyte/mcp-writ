@@ -281,7 +281,8 @@ fn server_label(server: Option<&str>) -> String {
 }
 
 /// A grant covers everything below it, so no mechanism can keep a deny
-/// inside it. The top-level and the server's block only meet here.
+/// that reaches into it. The top-level and the server's block only meet
+/// here.
 fn refuse_runtime_deny_under_allow(
     context: &str,
     runtime: &EffectiveRuntime,
@@ -289,7 +290,7 @@ fn refuse_runtime_deny_under_allow(
 ) -> Result<(), PolicyError> {
     for deny in &runtime.fs.denied_paths {
         for allow in fs_allows(&runtime.fs) {
-            if space.covers(allow, deny) {
+            if space.deny_touches(deny, allow) {
                 return Err(refusal(format!(
                     "{context}: 'runtime' denies '{deny}' under '{allow}', which it allows; the \
                      OS cannot leave out a part of an allowed directory"
@@ -342,6 +343,16 @@ fn refuse_denies_covered_by_others(
         ))
     };
     for tool in group {
+        // The loader compares spellings only; a link can still lead a
+        // grant of the tool to a place it denies, or `runtime` does.
+        if let Some(fs) = &tool.fs {
+            for deny in &fs.denied_paths {
+                let mut allows = fs.process_reads().chain(fs.process_writes());
+                if let Some(allow) = allows.find(|allow| space.covers(allow, deny)) {
+                    return Err(conflict(&tool.name, deny, "the same tool", allow));
+                }
+            }
+        }
         let denied = |list: Option<&Vec<String>>, inherited: &[String]| -> Vec<String> {
             list.into_iter()
                 .flatten()
@@ -771,23 +782,13 @@ fn authority_covers(outer: &Authority, inner: &Authority, os: TargetOs) -> bool 
     let inner_allows = |dest: &EgressDest| {
         inner.open_egress || inner.rules.iter().any(|r| dests_overlap(dest, &r.dest))
     };
-    let outer_denies = outer
-        .denied_hosts
-        .iter()
-        .filter(|h| !inner.denied_hosts.contains(h))
-        .cloned()
-        .map(EgressDest::Host)
-        .chain(
-            outer
-                .denied_cidrs
-                .iter()
-                .filter(|c| !inner.denied_cidrs.contains(c))
-                .cloned()
-                .map(EgressDest::Cidr),
-        );
+    // A deny of `outer` that `inner` has too, or a wider one, takes
+    // nothing away from `inner`.
+    let mut outer_denies = deny_dests(&outer.denied_hosts, &outer.denied_cidrs)
+        .filter(|d| !super::dest_covered_by_deny(d, &inner.denied_hosts, &inner.denied_cidrs));
     let network = (outer.open_egress || !inner.open_egress)
         && inner.rules.iter().all(reaches)
-        && !outer_denies.into_iter().any(|d| inner_allows(&d))
+        && !outer_denies.any(|d| inner_allows(&d))
         && (outer.inbound || !inner.inbound);
     files && network && (outer.process || !inner.process)
 }

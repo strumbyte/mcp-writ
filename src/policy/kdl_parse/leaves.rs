@@ -41,7 +41,10 @@ fn parse_argument_scope(
 }
 
 /// `inbound allow=#bool`, the only spelling of a listener grant.
-fn parse_inbound_node(node: &kdl::KdlNode) -> Result<bool, PolicyError> {
+fn parse_inbound_node(node: &kdl::KdlNode, version: u32) -> Result<bool, PolicyError> {
+    if version >= ISOLATION_VERSION {
+        refuse_extras(node, &["allow"], 0, "'inbound'")?;
+    }
     node.get("allow").and_then(|v| v.as_bool()).ok_or_else(|| {
         PolicyError::KdlParse(
             "'inbound' node in network must have allow=#true or allow=#false".into(),
@@ -49,8 +52,63 @@ fn parse_inbound_node(node: &kdl::KdlNode) -> Result<bool, PolicyError> {
     })
 }
 
+/// Version 4: a property, argument or child that would be ignored reads
+/// like a limit that is not there. `args` arguments are accepted.
+fn refuse_extras(
+    node: &kdl::KdlNode,
+    props: &[&str],
+    args: usize,
+    context: &str,
+) -> Result<(), PolicyError> {
+    let unexpected = |what: String| {
+        Err(PolicyError::KdlParse(format!(
+            "unexpected {what} on {context}"
+        )))
+    };
+    for entry in node.entries() {
+        if let Some(name) = entry.name()
+            && !props.contains(&name.value())
+        {
+            return unexpected(format!("property '{}'", name.value()));
+        }
+    }
+    let given = node.entries().iter().filter(|e| e.name().is_none()).count();
+    if given > args {
+        return unexpected("argument".into());
+    }
+    if node.children().is_some() {
+        return unexpected("children".into());
+    }
+    Ok(())
+}
+
+/// The version 4 form of a `process` block, checked before it is read.
+fn check_process_node(node: &kdl::KdlNode) -> Result<(), PolicyError> {
+    let mut entries = node.clone();
+    entries.clear_children();
+    refuse_extras(&entries, &["deny-all"], 0, "'process'")?;
+    for child in node.children().into_iter().flat_map(|c| c.nodes()) {
+        match child.name().value() {
+            "allow" => refuse_extras(child, &[], 0, "'allow' in 'process'; write a bare 'allow'")?,
+            "deny-all" => refuse_extras(child, &[], 1, "'deny-all' in 'process'")?,
+            name => {
+                return Err(PolicyError::KdlParse(format!(
+                    "unexpected node '{name}' in 'process'; expected 'allow' or 'deny-all'"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `process deny-all=#true` means no exec grant. `#false` or `allow` grants exec.
-pub(crate) fn parse_process_exec_allowed(node: &kdl::KdlNode) -> Result<bool, PolicyError> {
+pub(crate) fn parse_process_exec_allowed(
+    node: &kdl::KdlNode,
+    version: u32,
+) -> Result<bool, PolicyError> {
+    if version >= ISOLATION_VERSION {
+        check_process_node(node)?;
+    }
     let deny_all_prop = node.get("deny-all");
     let mut allow_child = false;
     let mut deny_all_child = None;
@@ -762,7 +820,7 @@ pub(crate) fn parse_tool_network(
                         "duplicate 'inbound' in network block".into(),
                     ));
                 }
-                inbound = Some(parse_inbound_node(node)?);
+                inbound = Some(parse_inbound_node(node, version)?);
                 continue;
             }
             _ => {
@@ -1085,7 +1143,7 @@ pub(crate) fn parse_network_rules(
                     ));
                 }
                 inbound_seen = true;
-                inbound.allow_listen = parse_inbound_node(node)?;
+                inbound.allow_listen = parse_inbound_node(node, version)?;
             }
             _ => {
                 return Err(PolicyError::KdlParse(format!(

@@ -119,7 +119,12 @@ fn validate_workers(policy: &Policy, target: &ExecutionTarget) -> Result<(), Pol
                 .strip_suffix("/**")
                 .or_else(|| path.strip_suffix("\\**"))
             {
-                *path = base.to_string();
+                // A drive root needs its separator: `C:` is relative.
+                *path = if base.ends_with(':') {
+                    format!("{base}/")
+                } else {
+                    base.to_string()
+                };
             }
         }
         validate_psec_expressibility(&worker.process_policy, target)?;

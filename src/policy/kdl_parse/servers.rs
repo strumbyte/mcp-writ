@@ -300,7 +300,7 @@ pub(crate) fn parse_servers(
 
             let (process_exec_allowed, process_explicit) = if let Some(tc) = tool_children {
                 if let Some(proc_node) = unique_child(tc, "process", &tool_ctx)? {
-                    (parse_process_exec_allowed(proc_node)?, true)
+                    (parse_process_exec_allowed(proc_node, version)?, true)
                 } else {
                     (false, false)
                 }

@@ -315,16 +315,15 @@ fn outlook(mechanism: Mechanism, policy: &Policy, plan: &IsolationPlan) -> Mecha
     }
     for worker in &plan.workers {
         let network = &worker.process_policy.network;
-        let reason = match (
-            mechanism,
-            network.inbound.allow_listen,
-            network.outbound.deny_all_others,
-        ) {
+        // One denied destination is enough to need a filter.
+        let limited = network.outbound.deny_all_others || !worker.denials.is_empty();
+        let reason = match (mechanism, network.inbound.allow_listen, limited) {
             (Mechanism::Linux | Mechanism::Psec, true, _) => {
                 "cannot be allowed to accept connections"
             }
             (Mechanism::Macos | Mechanism::AppContainer, true, true) => {
-                "may accept connections only if it may also connect to any destination"
+                "may accept connections only if it may also connect to any destination, without \
+                 exceptions"
             }
             (Mechanism::AppContainer, false, false) => {
                 "may connect to any destination only if it may also accept connections"

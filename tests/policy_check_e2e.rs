@@ -1757,6 +1757,9 @@ server "s" { tool "a" {} }
             "{}",
             mechanism.as_raw_str()
         );
+        // None can listen and keep the exception.
+        let refusals = member(mechanism, "refusals").as_raw_str();
+        assert!(refusals.contains("accept connections"), "{refusals}");
     }
 }
 

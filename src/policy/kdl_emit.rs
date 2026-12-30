@@ -819,6 +819,10 @@ fn normalized_for_export(policy: &Policy) -> Policy {
             // Spent once the policy is composed; `*_alone` carries on.
             runtime.fs_replace = false;
             runtime.network_replace = false;
+            // A deny may have taken the last allow; the text cannot tell.
+            let fs = &mut runtime.fs;
+            fs.allow_specified =
+                !(fs.read_only.is_empty() && fs.read_write.is_empty() && fs.executable.is_empty());
             let out = &mut runtime.outbound;
             out.egress_rules = out.egress_rules();
             normalize_net_lists(

@@ -451,7 +451,7 @@ server "files" {
 | ツールの `allow` の `argument=#false` | プロセスには必要だが、引数では指定させない |
 | ツールの `network { inbound allow=#true }`、`process { allow }` | 接続の待ち受けと子プロセスの起動。書かなければ禁止 |
 
-どのワーカー構成でも守れない指定は、読み込み時に拒否します。`runtime` の `allow` や、同じ `deny` を持たない同じワーカーの他ツールの `allow` と重なる `deny`、ツールが読み取りだけを許したパスへの `runtime` の書き込み、`exec` と `write` の重なり、末尾の `/**` 以外のワイルドカードを使った `allow`、`extends`・`include` による旧版との混在が該当します。読み取り専用の引数がワーカーの書ける場所を指定できる場合（`write-overlap`）と、許可したパスが存在しない場合（`missing-path`）は警告します。
+どのワーカー構成でも守れない指定は、読み込み時に拒否します。`runtime` の `allow` の範囲に届く `runtime` の `deny`（`/srv/**` に対する `/**/.env` など）、`runtime` の `allow` や、同じ `deny` を持たない同じワーカーの他ツールの `allow` と重なる `deny`、ツールが読み取りだけを許したパスへの `runtime` の書き込み、`exec` と `write` の重なり、末尾の `/**` 以外のワイルドカードを使った `allow`、`extends`・`include` による旧版との混在が該当します。読み取り専用の引数がワーカーの書ける場所を指定できる場合（`write-overlap`）と、許可したパスが存在しない場合（`missing-path`）は警告します。
 
 `check` と `plan` は、この構成を `worker_plan` に出します。各ワーカーのツールと権限、権限の由来となった宣言、接続させない宛先（`denies`）に加え、Linux・macOS・AppContainer・PSEC のそれぞれについて、拒否する理由と、保証できない保護を示します。
 

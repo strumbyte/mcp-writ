@@ -815,7 +815,8 @@ fn apply_overrides_from_doc(
                         );
                     }
                     if let Some(proc_node) = unique_child(tc, "process", &tool_ctx)? {
-                        existing.process_exec_allowed = parse_process_exec_allowed(proc_node)?;
+                        existing.process_exec_allowed =
+                            parse_process_exec_allowed(proc_node, policy.version)?;
                         existing.process_explicit = true;
                         prov.set(format!("{tkey}.process"), path, tline);
                     }

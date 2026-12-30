@@ -959,3 +959,153 @@ fn tools_may_share_a_deny() {
     let err = refused("wider_deny", &two("workers \"shared\"", range, part));
     assert!(err.contains("tool 'a' denies"), "{err}");
 }
+
+#[test]
+fn a_limit_that_would_be_ignored_is_refused() {
+    for process in [
+        "allow #false",
+        "allow { bash }",
+        "deny-all #true 1",
+        "alow",
+        "allow when=\"x\"",
+    ] {
+        let block = format!("process {{ {process} }}");
+        let err = refused(
+            "process_extra",
+            &two(&format!("runtime {{ {block} }}"), "", ""),
+        );
+        assert!(err.contains("unexpected"), "{process}: {err}");
+        let err = refused("process_tool", &two("", &block, &block));
+        assert!(err.contains("unexpected"), "{process}: {err}");
+        let when = format!(
+            "policy version=4\nserver \"s\" {{ tool \"a\" {{}} }}\n\
+             when environment=\"default\" {{ server \"s\" {{ tool \"a\" {{ {block} }} }} }}\n"
+        );
+        let err = refused("process_when", &when);
+        assert!(err.contains("unexpected"), "{process}: {err}");
+    }
+    for inbound in [
+        "inbound allow=#true port=8080",
+        "inbound 8080 allow=#true",
+        "inbound allow=#true { port 8080 }",
+    ] {
+        let block = format!("network {{ {inbound} }}");
+        let err = refused("inbound_tool", &two("", &block, &block));
+        assert!(err.contains("unexpected"), "{inbound}: {err}");
+        let err = refused(
+            "inbound_run",
+            &two(&format!("runtime {{ {block} }}"), "", ""),
+        );
+        assert!(err.contains("unexpected"), "{inbound}: {err}");
+    }
+    for allowed in ["{ allow }", "{ deny-all #true }", "deny-all=#true"] {
+        let block = format!("process {allowed}");
+        load("process_ok", &two("", &block, &block), &other_os()).unwrap();
+    }
+    // Older versions keep what they accepted.
+    let old = "policy version=3\nserver \"s\" { tool \"a\" { process { allow #false } } }\n";
+    load("process_v3", old, &other_os()).unwrap();
+}
+
+#[test]
+fn a_wildcard_deny_cannot_reach_into_a_shared_allow() {
+    let text = |deny: &str| {
+        format!(
+            "policy version=4\nruntime {{ filesystem {{ deny \"{deny}\" }} }}\n\
+             server \"s\" {{ runtime {{ filesystem {{ allow \"/srv\" }} }}; tool \"a\" {{}} }}\n"
+        )
+    };
+    let err = refused("runtime_glob", &text("/**/.env"));
+    assert!(err.contains("denies '/**/.env'"), "{err}");
+    load("runtime_glob_ok", &text("/home/**/.env"), &other_os()).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_cannot_lead_a_tool_into_a_denied_place() {
+    let root = dir("deny_link");
+    std::fs::create_dir_all(root.join("srv/secret")).unwrap();
+    std::os::unix::fs::symlink(root.join("srv"), root.join("alias")).unwrap();
+    let root = root.display();
+    let deny = format!("filesystem {{ deny \"{root}/srv/secret\" }}");
+    let allow = format!("allow \"{root}/alias\" argument=\"path\"");
+    let from_runtime = format!(
+        "policy version=4\nserver \"s\" {{\nruntime {{ {deny} }}\n\
+         tool \"a\" {{ filesystem {{ {allow} }} }}\n}}\n"
+    );
+    let own = format!(
+        "policy version=4\nserver \"s\" {{ tool \"a\" {{ filesystem {{\n\
+         {allow}\ndeny \"{root}/srv/secret\"\n}} }} }}\n"
+    );
+    for text in [from_runtime, own] {
+        let err = load("deny_link_policy", &text, &ExecutionTarget::native()).unwrap_err();
+        assert!(err.contains("the same tool allows"), "{err}");
+    }
+}
+
+#[test]
+fn a_wider_deny_makes_the_smaller_worker() {
+    let tool = |deny: &str| format!("network {{ allow host=\"*\"; deny {deny} }}");
+    for (wide, narrow) in [
+        (r#"host="*.example.com""#, r#"host="evil.example.com""#),
+        (r#"cidr="10.0.0.0/8""#, r#"cidr="10.1.0.0/16""#),
+        (r#"cidr="10.0.0.0/8""#, r#"host="10.1.2.3""#),
+    ] {
+        let text = two("workers \"split\"", &tool(narrow), &tool(wide));
+        let plan = plan("wider", &text);
+        let control: Vec<_> = plan.workers.iter().filter(|w| w.control).collect();
+        assert_eq!(control.len(), 1);
+        assert_eq!(control[0].tools, ["b"], "{wide}");
+    }
+}
+
+#[test]
+fn an_export_without_its_last_allow_still_matches() {
+    let root = dir("emit_denied");
+    let server = |rule: &str| {
+        format!(
+            "server \"s\" {{ runtime {{ filesystem {{ {rule} \"/a\" }} }}; tool \"t\" {{}} }}\n"
+        )
+    };
+    let base = format!("policy version=4\n{}", server("allow"));
+    std::fs::write(root.join("base.kdl"), base).unwrap();
+    let child = format!("extends \"base.kdl\"\npolicy version=4\n{}", server("deny"));
+    std::fs::write(root.join("child.kdl"), child).unwrap();
+    let (policy, _) = load_file(&root.join("child.kdl"), &other_os()).unwrap();
+    let kdl = crate::policy::kdl_emit::to_kdl(&policy);
+    let (again, _) = load("emit_denied_again", &kdl, &other_os()).unwrap();
+    assert!(
+        crate::policy::kdl_emit::policies_equivalent_for_export(&policy, &again),
+        "{kdl}"
+    );
+}
+
+#[test]
+fn a_drive_root_stays_absolute_for_psec() {
+    let psec =
+        target(TargetOs::Windows).with_native_windows_mechanism(WindowsNativeMechanism::Psec);
+    for root in ["C:/**", "C:\\\\**", "C:/work/**"] {
+        let text = two(
+            &format!("runtime {{ filesystem {{ allow \"{root}\" }} }}"),
+            "",
+            "",
+        );
+        load("drive_root", &text, &psec).unwrap_or_else(|e| panic!("{root}: {e}"));
+    }
+}
+
+#[test]
+fn a_restated_default_is_the_tools_own_read() {
+    let warned = |tool: &str| {
+        let text = format!(
+            "policy version=2\ndefaults {{ filesystem {{\nallow \"/data/in/**\"\n\
+             allow \"/data/**\" mode=\"write\"\n}} }}\n\
+             server \"s\" {{ tool \"a\" {{ filesystem {{ {tool} }} }} }}\n"
+        );
+        let (_, found) = load("restated", &text, &other_os()).unwrap();
+        messages(&found, LoadWarningKind::ToolUnion).len()
+    };
+    assert_eq!(warned(r#"allow "/data/in/**""#), 1);
+    // Only a deny: the reads are the inherited ones.
+    assert_eq!(warned(r#"deny "/elsewhere/**""#), 0);
+}

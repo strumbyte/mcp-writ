@@ -86,9 +86,18 @@ pub fn union_findings(policy: &Policy, os: TargetOs) -> Vec<UnionFinding<'_>> {
                 }
             }
         }
+        // Inherited defaults come as a whole. If one is missing for any
+        // other reason than a deny, the tool replaced them and every path
+        // is its own declaration.
+        let defaults = policy.fs.read_only.iter().chain(&policy.fs.read_write);
+        let inherits = defaults
+            .filter(|p| {
+                let mut denies = fs.denied_paths.iter();
+                !denies.any(|d| crate::policy::validator::deny_pattern_covers(d, p))
+            })
+            .all(|p| fs.allowed_paths.contains(p));
         for path in &fs.read_only_paths {
-            // An inherited default is not the tool's own declaration.
-            if policy.fs.read_only.contains(path) {
+            if inherits && policy.fs.read_only.contains(path) {
                 continue;
             }
             let writable = policy.fs.read_write.iter();
