@@ -28,6 +28,11 @@ automatic PR triggers.
 | VM tests | [vm-tests.yml](../.github/workflows/vm-tests.yml) | dispatch only (per-method input) | no — self-hosted virtualization hosts only | `[self-hosted, linux, kata]`, `[self-hosted, macos, apple-container]`, `[self-hosted, windows, hyperv]`, `[self-hosted, windows, windows-sandbox]`, `[self-hosted, windows, wslc]`, `[self-hosted, windows, winiso]` | `MCP_WRIT_REQUIRE_{KATA,APPLE,HYPERV,WSB,WSLC,WINISO}_TESTS=1` set inside each `scripts/validate-*` job | — (self-hosted) |
 | Release | [release.yml](../.github/workflows/release.yml) | pushed `v*` tag | — | packaging runners | — | — |
 
+A manual Platform tests run takes an `os` input: `all` (the default, and
+what Release runs) or `windows-latest`, which starts no macOS runner and adds
+the AppContainer measurements. `scripts/release-preflight.sh` does not accept
+a Windows-only run.
+
 Release calls CI, Platform tests, Container tests, and Go runtime before
 building artifacts. Linux tests and MCP server verification stay
 manual-dispatch on the release commit (see [Releasing](releasing.md)),

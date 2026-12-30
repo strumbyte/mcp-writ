@@ -1,7 +1,15 @@
 name: Platform tests
+# scripts/release-preflight.sh tells a run of every system by this name.
+run-name: Platform tests (${{ inputs.os || 'all' }})
 
 on:
   workflow_dispatch:
+    inputs:
+      os:
+        description: Systems to test. Only "all" counts for a release.
+        type: choice
+        options: [all, windows-latest]
+        default: all
   workflow_call:
 
 permissions:
@@ -17,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        os: ${{ fromJSON(inputs.os == 'windows-latest' && '["windows-latest"]' || '["windows-latest", "macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     env:
@@ -126,3 +134,12 @@ jobs:
         run: >-
           cargo test --locked --test windows_sandbox_vm_e2e -- --nocapture
           --skip wsb_relay_stdio_session --skip wsb_relay_sandbox --skip wsb_product_
+      # What the limits on ACL entries and the plan for several workers in
+      # docs/tool-permission-isolation.ja.md rest on. Not a check.
+      - name: AppContainer measurements
+        if: runner.os == 'Windows' && inputs.os == 'windows-latest' && !cancelled()
+        continue-on-error: true
+        timeout-minutes: 8
+        run: >-
+          cargo test --locked --lib --features fuzzing windows_profile::tests::measure
+          -- --ignored --nocapture --test-threads 1

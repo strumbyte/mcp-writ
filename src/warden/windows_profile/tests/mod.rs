@@ -3,4 +3,5 @@
 mod acl;
 mod api;
 mod lifecycle;
+mod measure;
 mod support;
