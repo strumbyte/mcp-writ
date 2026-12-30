@@ -599,24 +599,44 @@ fn test_wrap_image_of_a_local_image() {
     let base = format!("mcp-writ-test-local:{}", std::process::id());
     let tag = format!("mcp-writ-test-local-wrapped:{}", std::process::id());
     docker(&["build", "-t", &base, context.to_str().unwrap()]);
+    let base_id = docker(&["image", "inspect", "--format", "{{.Id}}", &base]);
+    let temporary_tags = || {
+        let filter = "reference=mcp-writ-base-*";
+        docker(&[
+            "image",
+            "ls",
+            "--filter",
+            filter,
+            "--format",
+            "{{.Repository}}",
+        ])
+    };
+    let tags_before = temporary_tags();
 
-    let (_, stderr, code) = run_wrap_image(&[
-        "--runner-binary",
-        runner.to_str().unwrap(),
-        "--policy",
-        policy_path.to_str().unwrap(),
-        "--tag",
-        &tag,
-        &base,
-    ]);
-    assert_eq!(code, 0, "build should succeed: stderr={stderr}");
-    let marker = docker(&["run", "--rm", "--entrypoint", "cat", &tag, "/marker"]);
-    assert_eq!(marker, "local base");
-    docker(&["image", "inspect", &base]);
-    let left = docker(&["image", "ls", "-q", "--filter", "reference=mcp-writ-base-*"]);
-    assert_eq!(left, "", "temporary base tag left behind");
+    // The second build takes over the only name of the base image.
+    for output in [&tag, &base] {
+        let (_, stderr, code) = run_wrap_image(&[
+            "--runner-binary",
+            runner.to_str().unwrap(),
+            "--policy",
+            policy_path.to_str().unwrap(),
+            "--tag",
+            output,
+            &base,
+        ]);
+        assert_eq!(code, 0, "build should succeed: stderr={stderr}");
+        let marker = docker(&["run", "--rm", "--entrypoint", "cat", output, "/marker"]);
+        assert_eq!(marker, "local base");
+        docker(&["image", "inspect", &base_id]);
+        for name in temporary_tags().lines() {
+            assert!(tags_before.contains(name), "{name} was left behind");
+        }
+    }
 
     docker(&["image", "rm", &tag, &base]);
+    let _ = Command::new("docker")
+        .args(["image", "rm", &base_id])
+        .output();
     let _ = fs::remove_dir_all(&dir);
 }
 

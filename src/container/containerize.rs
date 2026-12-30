@@ -1,9 +1,8 @@
 use std::path::Path;
 
 use crate::container::common::{
-    BuildBase, BuildContext, build_image_from, refuse_wslc_non_linux_guest,
-    resolve_engine_for_build, resolve_runner_checked, validate_policy_path,
-    write_dockerfile_to_path,
+    BuildBase, BuildContext, build_image, refuse_wslc_non_linux_guest, resolve_engine_for_build,
+    resolve_runner_checked, validate_policy_path, write_dockerfile_to_path,
 };
 use crate::container::containerize_dockerfile::{ContainerizeDockerfileTemplate, CopyEntry};
 use crate::container::guest_layout::{self, GuestLayout};
@@ -263,7 +262,7 @@ pub async fn containerize(options: &ContainerizeOptions) -> Result<BuildOutcome,
         .unwrap_or_else(|| make_containerize_tag(&options.source_dir));
 
     // 10. Build image
-    let build_result = build_image_from(
+    let build_result = build_image(
         engine.as_ref(),
         &build_base,
         &dockerfile_path,
@@ -539,9 +538,15 @@ fn find_native_binary_in_dir(source_dir: &Path, guest_os: TargetOs) -> Option<st
         if !path.is_file() {
             continue;
         }
+        // A library, such as a Python extension module, is no server.
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
         let matches = match guest_os {
-            TargetOs::Windows => crate::pe_magic::looks_like_pe(&path),
-            _ => looks_like_elf(&path),
+            TargetOs::Windows => {
+                !name.ends_with(".dll")
+                    && !name.ends_with(".pyd")
+                    && crate::pe_magic::looks_like_pe(&path)
+            }
+            _ => !name.ends_with(".so") && !name.contains(".so.") && looks_like_elf(&path),
         };
         if matches {
             return Some(path);
@@ -716,6 +721,12 @@ mod tests {
         assert_eq!(info.runtime_type, RuntimeType::Python);
         assert_eq!(info.command, ["python", "/app/server.py"]);
         assert!(require_command(&info, &dir).is_ok());
+
+        for library in ["_cffi_backend.cpython-312-x86_64-linux-gnu.so", "libz.so.1"] {
+            fs::write(dir.join(library), b"\x7fELF\0\0\0\0").unwrap();
+        }
+        let (rt, _) = infer_runtime_from_dir(&dir, &guest_layout::LINUX);
+        assert_eq!(rt, RuntimeType::Python);
 
         fs::write(dir.join("native"), b"\x7fELF\0\0\0\0").unwrap();
         let (rt, _) = infer_runtime_from_dir(&dir, &guest_layout::LINUX);

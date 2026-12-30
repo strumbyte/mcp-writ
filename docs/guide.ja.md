@@ -776,7 +776,7 @@ mcp-writ containerize --source-dir ./server --policy policy.kdl --tag my-server-
 **依存パッケージはインストールしない。** インストールするとビルド中に第三者のコードが動くためである。`node_modules`、`venv`、`.venv` などドットで始まるディレクトリもコピーしない。パッケージが必要と思われる場合は、その旨の note を表示する。次のどちらかの方法で用意する。
 
 - 依存パッケージを含むベースイメージを作り、`--base-image <image>:<tag> --allow-mutable-tag` で指定する。レジストリへの登録は不要。Node は、ベースイメージの `/app` にある `node_modules` も読み込む。
-- ソースツリーに含める。Node のサーバーは1ファイルにバンドルする。Python のサーバーは、イメージと同じ Python のバージョンとプラットフォームで `pip install --target <ソースディレクトリ>` を実行する。
+- ソースツリーに含める。Node のサーバーは1ファイルにバンドルする。Python のサーバーは、イメージと同じ Python のバージョンとプラットフォームで `pip install --target <ソースディレクトリ> -r requirements.txt` を実行する。
 
 ### 4.7 `plan` — 起動前診断
 

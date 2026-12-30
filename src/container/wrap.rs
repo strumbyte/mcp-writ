@@ -1,7 +1,6 @@
 use crate::container::common::{
-    BuildBase, BuildContext, build_image_from, refuse_wslc_non_linux_guest,
-    resolve_engine_for_build, resolve_runner_checked, stage_crt_dlls, validate_policy_path,
-    write_dockerfile_to_path,
+    BuildBase, BuildContext, build_image, refuse_wslc_non_linux_guest, resolve_engine_for_build,
+    resolve_runner_checked, stage_crt_dlls, validate_policy_path, write_dockerfile_to_path,
 };
 use crate::container::dockerfile::{DockerfileTemplate, EntrypointValue};
 use crate::container::guest_layout;
@@ -190,7 +189,7 @@ pub async fn wrap_image(options: &WrapOptions) -> Result<BuildOutcome, Container
         .unwrap_or_else(|| make_default_tag(&options.image));
 
     // 10. Build image
-    let build_result = build_image_from(
+    let build_result = build_image(
         engine.as_ref(),
         &base,
         &dockerfile_path,

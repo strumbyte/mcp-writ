@@ -921,41 +921,36 @@ impl BuildBase {
             tagged: None,
         }
     }
-}
 
-/// [`build_image`] with the temporary tag of `base` in place.
-pub async fn build_image_from(
-    engine: &dyn ContainerEngine,
-    base: &BuildBase,
-    dockerfile_path: &Path,
-    tag: &str,
-    context_dir: &Path,
-    no_cache: bool,
-) -> Result<(), ContainerError> {
-    let build = build_image(engine, dockerfile_path, tag, context_dir, no_cache);
-    let Some(image) = &base.tagged else {
-        return build.await;
-    };
-    let inspected = engine.inspect(image).await.map_err(|e| {
-        ContainerError::BuildFailed(format!("cannot inspect the base image '{image}': {e}"))
-    })?;
-    if !image_has_name(&inspected) {
-        return Err(ContainerError::BuildFailed(format!(
-            "the base image has no name, and removing the build's temporary one would \
-             delete it — name it first: docker image tag {image} <name>:<tag>"
-        )));
+    async fn add_tag(&self, engine: &dyn ContainerEngine) -> Result<(), ContainerError> {
+        let Some(image) = &self.tagged else {
+            return Ok(());
+        };
+        let inspected = engine.inspect(image).await.map_err(|e| {
+            ContainerError::BuildFailed(format!("cannot inspect the base image '{image}': {e}"))
+        })?;
+        if !image_has_name(&inspected) {
+            return Err(ContainerError::BuildFailed(format!(
+                "the base image has no name, and removing the build's temporary one would \
+                 delete it — name it first: docker image tag {image} <name>:<tag>"
+            )));
+        }
+        engine.tag(image, &self.from).await.map_err(|e| {
+            ContainerError::BuildFailed(format!("cannot tag the base image for the build: {e}"))
+        })
     }
-    engine.tag(image, &base.from).await.map_err(|e| {
-        ContainerError::BuildFailed(format!("cannot tag the base image for the build: {e}"))
-    })?;
-    let built = build.await;
-    let removed = engine.remove_image(&base.from).await.map_err(|e| {
-        ContainerError::BuildFailed(format!(
-            "image built and tagged '{tag}', but removing temporary tag '{}' failed: {e}",
-            base.from
-        ))
-    });
-    built.and(removed)
+
+    async fn remove_tag(&self, engine: &dyn ContainerEngine) -> Result<(), ContainerError> {
+        if self.tagged.is_none() {
+            return Ok(());
+        }
+        engine.remove_image(&self.from).await.map_err(|e| {
+            ContainerError::BuildFailed(format!(
+                "removing the base image's temporary tag '{}' failed: {e}",
+                self.from
+            ))
+        })
+    }
 }
 
 /// Build a container image using the resolved engine, with optional `--no-cache`.
@@ -969,8 +964,9 @@ pub async fn build_image_from(
 /// image under `tag` count as this build's output. The image under the
 /// unique tag is the success fact — verified by `image inspect` — and
 /// only then is it associated with the requested tag.
-async fn build_image(
+pub async fn build_image(
     engine: &dyn ContainerEngine,
+    base: &BuildBase,
     dockerfile_path: &Path,
     tag: &str,
     context_dir: &Path,
@@ -981,7 +977,8 @@ async fn build_image(
         "mcp-writ-build-{}:tmp",
         &uuid::Uuid::now_v7().simple().to_string()[..12]
     );
-    engine
+    base.add_tag(engine).await?;
+    let built = engine
         .build(
             &dockerfile_path.display().to_string(),
             &build_tag,
@@ -997,7 +994,11 @@ async fn build_image(
             other => ContainerError::BuildFailed(format!(
                 "{other}\n\nTip: try '{engine_name} image prune' to free up disk space"
             )),
-        })?;
+        });
+    // Before `tag` is set: it may be the base image's only other name, and the
+    // image would be deleted with its last one.
+    let untagged = base.remove_tag(engine).await;
+    built?;
 
     // The image under the unique tag is the success fact — an exit-0
     // fake failure cannot fake a tag that never existed before. Every
@@ -1058,7 +1059,7 @@ async fn build_image(
              '{build_tag}' failed: {e}"
         ))
     });
-    post_build.and(removed)
+    post_build.and(removed).and(untagged)
 }
 
 /// The `[0].Id`/`Id` member of an `image inspect` answer — `None` when

@@ -1184,8 +1184,8 @@ when the server may need packages. Provide them in one of these ways:
   --allow-mutable-tag`; it need not be in a registry. Node also finds a
   `node_modules` that the base image has in `/app`.
 - Put them into the source tree: bundle a Node server into one file, or run
-  `pip install --target <source-dir>` for a Python server, with the Python
-  version and platform of the image.
+  `pip install --target <source-dir> -r requirements.txt` for a Python server,
+  with the Python version and platform of the image.
 
 ### 4.7 `plan` — Pre-launch Diagnostics
 
