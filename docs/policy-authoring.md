@@ -570,7 +570,7 @@ runtime {
 }
 ```
 
-In a `deny`, `*` as a whole name stands for one name and `**` for any number of folders. Inside a name, `*` stands for any characters and `?` for one: `/srv/*.pem` covers the files directly in `/srv`, `/srv/**/*.pem` those at any depth. What fits is denied with everything below it. A renamed file no longer fits.
+In a `deny`, `*` as a whole name stands for one name and `**` for any number of folders. Inside a name, `*` stands for any characters and `?` for one: `/srv/*.pem` covers the files directly in `/srv`, `/srv/**/*.pem` those at any depth. What fits is denied with everything below it. A renamed file no longer fits. On Windows, `/**/.env` covers only the drive of the working directory; write `C:/**/.env` for each drive you allow something on.
 
 The OS then refuses to open the denied places. Their names can remain visible. A `deny` always wins over an `allow`, whatever their order or width, so there is no way to allow a part of a denied range. Keep in mind:
 
