@@ -44,9 +44,9 @@ fn a_denied_part_stays_closed_to_the_server() {
         std::fs::write(root.join(name), text).unwrap();
     }
     let at = |name: &str| root.join(name).display().to_string().replace(r"\\?\", "");
-    // No script file: cmd.exe did not start one that may only be read and
-    // written. No `>nul`: a container cannot open that device on every
-    // machine.
+    // No batch file: cmd.exe did not start one in a container, whatever
+    // access was granted. No `>nul`: a container cannot open that device on
+    // every machine.
     let mut steps = Vec::new();
     for name in [".env", "private\\key", "open\\.env", "open\\data", "data"] {
         steps.push(format!("type {}", at(name)));
