@@ -275,6 +275,37 @@ pub fn escape_json_string(s: &str) -> String {
     out
 }
 
+/// Escape a path of a `COPY ["src","dst"]` array for the pass that expands
+/// variables and removes quotes, which the array form goes through too.
+pub fn escape_copy_word(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for c in path.chars() {
+        if matches!(c, '\\' | '$' | '"' | '\'') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Escape a source path of a `COPY` array, which is a glob pattern as well.
+///
+/// `*` and `?` are written as a range around them: BuildKit replaces either
+/// one even in brackets, and then leaves the file out without an error.
+pub fn escape_copy_source(path: &str) -> String {
+    let mut pattern = String::with_capacity(path.len());
+    for c in path.chars() {
+        match c {
+            '*' => pattern.push_str("[)-+]"),
+            '?' => pattern.push_str("[>-@]"),
+            '[' => pattern.push_str("[[]"),
+            '\\' => pattern.push_str("[\\\\]"),
+            c => pattern.push(c),
+        }
+    }
+    escape_copy_word(&pattern)
+}
+
 /// Escape a value for use inside double quotes in a Dockerfile ENV instruction.
 ///
 /// Escapes backslashes, double quotes, and dollar signs.
@@ -294,6 +325,22 @@ pub fn escape_dockerfile_env(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Files with such names were copied by a BuildKit build of these forms.
+    #[test]
+    fn copy_paths_name_exactly_one_file() {
+        for (path, source, word) in [
+            ("a b.js", "a b.js", "a b.js"),
+            ("[id].js", "[[]id].js", "[id].js"),
+            ("a*b?c", "a[)-+]b[>-@]c", "a*b?c"),
+            ("$HOME", r"\$HOME", r"\$HOME"),
+            (r#"it's "q""#, r#"it\'s \"q\""#, r#"it\'s \"q\""#),
+            (r"a\b", r"a[\\\\]b", r"a\\b"),
+        ] {
+            assert_eq!(escape_copy_source(path), source);
+            assert_eq!(escape_copy_word(path), word);
+        }
+    }
 
     #[test]
     fn test_generate_basic_dockerfile() {

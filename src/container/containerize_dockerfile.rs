@@ -1,4 +1,6 @@
-use crate::container::dockerfile::{escape_dockerfile_env, escape_json_string};
+use crate::container::dockerfile::{
+    escape_copy_source, escape_copy_word, escape_dockerfile_env, escape_json_string,
+};
 use crate::container::runtime_detect::RuntimeType;
 use crate::error::ContainerError;
 
@@ -170,9 +172,9 @@ impl ContainerizeDockerfileTemplate {
     fn emit_tail(&self, out: &mut String) {
         for entry in &self.extra_copies {
             out.push_str("COPY [\"");
-            out.push_str(&escape_json_string(&entry.src));
+            out.push_str(&escape_json_string(&escape_copy_source(&entry.src)));
             out.push_str("\", \"");
-            out.push_str(&escape_json_string(&entry.dst));
+            out.push_str(&escape_json_string(&escape_copy_word(&entry.dst)));
             out.push_str("\"]\n");
         }
 
@@ -480,8 +482,8 @@ mod tests {
         }];
         let df = t.generate().unwrap();
 
-        // Quotes in paths must be escaped in JSON form
-        assert!(df.contains(r#"COPY ["file\"name.js", "/app/file\"name.js"]"#));
+        // Escaped for the word expansion, then for the JSON form.
+        assert!(df.contains(r#"COPY ["file\\\"name.js", "/app/file\\\"name.js"]"#));
     }
 
     // ── JSON control character escaping ──────────────────────────────

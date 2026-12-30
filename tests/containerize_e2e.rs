@@ -43,6 +43,9 @@ fn write_policy(dir: &Path, content: &str) -> PathBuf {
     path
 }
 
+/// A file name that `COPY` would take for a pattern and a variable.
+const ODD_NAME: &str = "[id] $HOME's.js";
+
 /// Create a minimal Node.js MCP server source directory with package.json.
 fn create_nodejs_source(dir: &Path) -> PathBuf {
     let source = dir.join("myapp");
@@ -57,6 +60,7 @@ fn create_nodejs_source(dir: &Path) -> PathBuf {
         r#"console.log("MCP server running");"#,
     )
     .unwrap();
+    fs::write(source.join(ODD_NAME), "").unwrap();
     source
 }
 
@@ -625,7 +629,9 @@ fn test_containerize_nodejs_basic() {
     );
     let ls_output = String::from_utf8_lossy(&source_check.stdout);
     assert!(
-        ls_output.contains("server.js") || ls_output.contains("package.json"),
+        ["server.js", "package.json", ODD_NAME]
+            .iter()
+            .all(|name| ls_output.contains(name)),
         "source files should be visible in /app/: {ls_output}"
     );
 
