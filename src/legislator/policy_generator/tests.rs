@@ -3951,3 +3951,38 @@ fn binary_path_strings_are_granted_once_per_directory() {
         "{draft}"
     );
 }
+
+/// A named command gets its program file. Without a name, the draft says what
+/// a server that starts one needs.
+#[test]
+fn a_command_the_server_starts_is_allowed_or_mentioned() {
+    let draft = |workload: &WorkloadHashes| {
+        generate_policy(
+            &empty_result(),
+            &make_capability(RiskFlags::default(), &[], vec![], vec![]),
+            None,
+            &[],
+            workload,
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("tool");
+    std::fs::write(&program, "").unwrap();
+    let hint = "--discovery-helper <command>";
+    for interpreter in [None, Some(InterpreterKind::Python)] {
+        let mut workload = WorkloadHashes {
+            interpreter,
+            ..Default::default()
+        };
+        assert!(draft(&workload).contains(hint));
+        workload.helpers = vec![program.clone()];
+        let kdl = draft(&workload);
+        let allow = format!(
+            "allow \"{}\" mode=\"read\"",
+            escape_kdl_string(&program.to_string_lossy())
+        );
+        assert_eq!(kdl.matches(&allow).count(), 1, "{kdl}");
+        assert!(!kdl.contains(hint));
+        crate::policy::kdl_loader::parse_kdl_policy(&kdl).expect("the draft loads");
+    }
+}

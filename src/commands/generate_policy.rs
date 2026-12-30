@@ -23,6 +23,16 @@ pub async fn run_generate_policy(args: GenPolicyArgs) {
         analyzed.as_ref(),
     );
     workload.unanalyzed = unanalyzed;
+    for name in &args.discovery_helpers {
+        match crate::legislator::source_bind::helper_program(name) {
+            Ok(program) => workload.helpers.push(program),
+            Err(e) => eprintln!(
+                "WARNING: the draft has no grant for the command '{}': {}",
+                crate::termutil::sanitize_for_terminal(name),
+                crate::termutil::sanitize_for_terminal(&e)
+            ),
+        }
+    }
 
     let fetched = if args.static_only {
         eprintln!(

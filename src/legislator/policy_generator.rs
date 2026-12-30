@@ -1308,6 +1308,8 @@ enum SeedOrigin {
     PayloadFile(PathBuf),
     /// The interpreter alone, for the same reason.
     ExeFile(PathBuf),
+    /// A program the server starts itself (`--discovery-helper`).
+    Helper(PathBuf),
     /// The `home=` line of a venv's `pyvenv.cfg` — the base
     /// interpreter prefix a copied `python.exe` does not reveal.
     VenvHome(PathBuf),
@@ -1327,6 +1329,7 @@ impl SeedOrigin {
                 ("resolved payload", p.display().to_string())
             }
             Self::ExeFile(p) => ("launch interpreter", p.display().to_string()),
+            Self::Helper(p) => ("command the server starts", p.display().to_string()),
             Self::VenvHome(p) => ("pyvenv.cfg home", p.display().to_string()),
             #[cfg(target_os = "linux")]
             Self::RuntimeFile(f) => ("runtime baseline", (*f).to_string()),
@@ -1359,6 +1362,10 @@ impl SeedOrigin {
                 "only the interpreter file — its directory also holds \
                  unrelated files and is too broad to grant; add what the \
                  runtime loads from there"
+            }
+            Self::Helper(_) => {
+                "only the program file — add what else the program reads, such as \
+                 its libraries, its configuration and the programs it starts"
             }
             Self::VenvHome(_) => {
                 "base interpreter prefix a venv's pyvenv.cfg names — the \
@@ -1441,222 +1448,15 @@ fn build_runtime_seed_grants(
     workload: &WorkloadHashes,
     granted: &mut Vec<(PathBuf, &'static str)>,
 ) {
-    let Some(interpreter) = workload.interpreter else {
-        return;
-    };
     let homes = home_spellings();
-    let mut grants: Vec<SeedGrant> = Vec::new();
-
-    // The executable's directory and its parent (the install prefix):
-    // shared libraries and runtime data load from under the prefix.
-    // Run it for the resolved image and again for the argv0/shebang
-    // spelling — a venv `bin/python` symlink resolves away from the
-    // tree the interpreter reads `pyvenv.cfg` and site-packages from.
-    for (exe, ctor) in [
-        (
-            workload.interpreter_path.as_deref(),
-            SeedOrigin::ResolvedExe as fn(PathBuf) -> SeedOrigin,
-        ),
-        (
-            workload.spelled_path.as_deref(),
-            SeedOrigin::SpelledExe as fn(PathBuf) -> SeedOrigin,
-        ),
-    ] {
-        let Some(exe) = exe else { continue };
-        if let Some(dir) = exe.parent() {
-            let too_broad = is_too_broad(dir, &homes);
-            grants.push(SeedGrant {
-                dir: if too_broad { exe } else { dir }.to_path_buf(),
-                mode: "read",
-                origin: if too_broad {
-                    SeedOrigin::ExeFile(exe.to_path_buf())
-                } else {
-                    ctor(exe.to_path_buf())
-                },
-            });
-            let parts = dir.parent().map_or(Vec::new(), |p| prefix_parts(p, &homes));
-            grants.extend(parts.into_iter().map(|dir| SeedGrant {
-                dir,
-                mode: "read",
-                origin: ctor(exe.to_path_buf()),
-            }));
-        }
-    }
-
-    // The package tree the payload's imports resolve from.
-    if let Some(payload) = workload.payload_path.as_deref() {
-        match interpreter {
-            InterpreterKind::Node | InterpreterKind::Npx => {
-                // Nearest `node_modules` the payload sits under → its
-                // parent (the package root covering `package.json` and
-                // sibling trees); otherwise the nearest ancestor holding
-                // `package.json` — a project-local entrypoint that never
-                // reached a node_modules layout.
-                // `npm install` run in a home directory leaves both there;
-                // then only `node_modules` itself belongs to the server.
-                if let Some(modules) = payload
-                    .ancestors()
-                    .find(|a| a.file_name().is_some_and(|n| n == "node_modules"))
-                {
-                    let root = modules
-                        .parent()
-                        .filter(|p| !is_too_broad(p, &homes))
-                        .unwrap_or(modules);
-                    grants.push(SeedGrant {
-                        dir: root.to_path_buf(),
-                        mode: "read",
-                        origin: SeedOrigin::Payload(payload.to_path_buf()),
-                    });
-                } else if let Some(pkg) = payload
-                    .ancestors()
-                    .find(|a| a.join("package.json").is_file())
-                {
-                    let dirs = if is_too_broad(pkg, &homes) {
-                        ["package.json", "node_modules"]
-                            .map(|name| pkg.join(name))
-                            .into_iter()
-                            .filter(|p| p.exists())
-                            .collect()
-                    } else {
-                        vec![pkg.to_path_buf()]
-                    };
-                    grants.extend(dirs.into_iter().map(|dir| SeedGrant {
-                        dir,
-                        mode: "read",
-                        origin: SeedOrigin::Payload(payload.to_path_buf()),
-                    }));
-                }
-            }
-            InterpreterKind::Python => {
-                // A payload inside `site-packages`/`dist-packages` —
-                // the same tree holds the server's installed
-                // dependencies, so the payload dir alone is not enough.
-                if let Some(site) = payload.ancestors().find(|a| {
-                    a.file_name()
-                        .is_some_and(|n| n == "site-packages" || n == "dist-packages")
-                }) {
-                    grants.push(SeedGrant {
-                        dir: site.to_path_buf(),
-                        mode: "read",
-                        origin: SeedOrigin::Payload(payload.to_path_buf()),
-                    });
-                }
-            }
-        }
-        // The payload's own directory — sibling modules and resources
-        // resolve relative to it.
-        if let Some(dir) = payload.parent() {
-            let too_broad = is_too_broad(dir, &homes);
-            grants.push(SeedGrant {
-                dir: if too_broad { payload } else { dir }.to_path_buf(),
-                mode: "read",
-                origin: if too_broad {
-                    SeedOrigin::PayloadFile(payload.to_path_buf())
-                } else {
-                    SeedOrigin::Payload(payload.to_path_buf())
-                },
-            });
-        }
-    }
-
-    // Python: the venv / site-packages prefix — `pyvenv.cfg` above a
-    // `bin/` or `Scripts/` ancestor names the venv root, and its
-    // `home=` line names the base interpreter prefix a copied
-    // `python.exe` (a Windows venv) does not reveal.
-    if matches!(interpreter, InterpreterKind::Python) {
-        for (base, ctor) in [
-            (
-                workload.spelled_path.as_deref(),
-                SeedOrigin::SpelledExe as fn(PathBuf) -> SeedOrigin,
-            ),
-            (
-                workload.interpreter_path.as_deref(),
-                SeedOrigin::ResolvedExe as fn(PathBuf) -> SeedOrigin,
-            ),
-        ] {
-            let Some(base) = base else { continue };
-            // `pyvenv.cfg` lives in the venv root — beside the exe or
-            // one level above its `bin/`/`Scripts/` directory. Anything
-            // higher cannot be a venv root, so the lookup stays within
-            // those two directories and a stray config further up the
-            // tree is not mistaken for one.
-            let dir = base.parent();
-            for anc in [dir, dir.and_then(Path::parent)].into_iter().flatten() {
-                if !anc.join("pyvenv.cfg").is_file() {
-                    continue;
-                }
-                grants.extend(prefix_parts(anc, &homes).into_iter().map(|dir| SeedGrant {
-                    dir,
-                    mode: "read",
-                    origin: ctor(base.to_path_buf()),
-                }));
-                // The `home=` line is operator-controlled config text —
-                // it seeds a grant only when it names a real base
-                // install: an absolute path with a parent whose
-                // directory holds a `python*` entry (`/`, a missing
-                // path, or an unrelated absolute dir seeds nothing).
-                // `home` lands before its parent prefix, mirroring the
-                // exe dir→prefix pair, so the line the config actually
-                // names carries the provenance comment.
-                if let Some(base_home) = pyvenv_home(anc)
-                    && base_home.is_absolute()
-                    && is_python_home(&base_home)
-                {
-                    grants.push(SeedGrant {
-                        dir: base_home.clone(),
-                        mode: "read",
-                        origin: SeedOrigin::VenvHome(base_home.clone()),
-                    });
-                    let parts = base_home
-                        .parent()
-                        .map_or(Vec::new(), |p| prefix_parts(p, &homes));
-                    grants.extend(parts.into_iter().map(|dir| SeedGrant {
-                        dir,
-                        mode: "read",
-                        origin: SeedOrigin::VenvHome(base_home.clone()),
-                    }));
-                }
-                break;
-            }
-        }
-    }
-
-    // Documented host paths the runtime needs on Linux, when present —
-    // the shared baseline file's own list, not an inference.
-    #[cfg(target_os = "linux")]
-    {
-        let runtime_file = match interpreter {
-            InterpreterKind::Node | InterpreterKind::Npx => "examples/policies/runtime/node.kdl",
-            InterpreterKind::Python => "examples/policies/runtime/python.kdl",
-        };
-        let mut dirs: Vec<&str> = vec!["/usr/lib", "/lib", "/lib64", "/usr/local/lib", "/proc"];
-        dirs.extend(public_tls_paths("/etc/ssl"));
-        // python.kdl: zone-aware servers need the host TZDB search
-        // path — a denied lookup aborts rather than falling back.
-        if matches!(interpreter, InterpreterKind::Python) {
-            dirs.push("/usr/share/zoneinfo");
-        }
-        for dir in dirs {
-            if Path::new(dir).exists() {
-                grants.push(SeedGrant {
-                    dir: PathBuf::from(dir),
-                    mode: "read",
-                    origin: SeedOrigin::RuntimeFile(runtime_file),
-                });
-            }
-        }
-        // Interpreters open /dev/null O_RDWR (libuv stream setup,
-        // subprocess stdio) — a read grant alone cannot satisfy the
-        // write half.
-        if Path::new("/dev/null").exists() {
-            grants.push(SeedGrant {
-                dir: PathBuf::from("/dev/null"),
-                mode: "write",
-                origin: SeedOrigin::RuntimeFile(runtime_file),
-            });
-        }
-    }
-
+    let mut grants = workload.interpreter.map_or(Vec::new(), |interpreter| {
+        interpreter_seed_grants(workload, interpreter, &homes)
+    });
+    grants.extend(workload.helpers.iter().map(|program| SeedGrant {
+        dir: program.clone(),
+        mode: "read",
+        origin: SeedOrigin::Helper(program.clone()),
+    }));
     let mut seeded = false;
     let mut withheld: Vec<PathBuf> = Vec::new();
     for grant in grants {
@@ -1708,6 +1508,233 @@ fn build_runtime_seed_grants(
             escape_kdl_comment(&dir.to_string_lossy())
         ));
     }
+    if workload.helpers.is_empty() {
+        out.push_str(
+            "        // A command that the server starts, such as git, needs an `allow` for its\n\
+             \x20       // program file. Without it the server may fail to start. Add it here, or\n\
+             \x20       // regenerate with --discovery-helper <command>.\n",
+        );
+    }
+}
+
+/// What the interpreter of the launch and its payload read.
+fn interpreter_seed_grants(
+    workload: &WorkloadHashes,
+    interpreter: InterpreterKind,
+    homes: &[PathBuf],
+) -> Vec<SeedGrant> {
+    let mut grants: Vec<SeedGrant> = Vec::new();
+
+    // The executable's directory and its parent (the install prefix):
+    // shared libraries and runtime data load from under the prefix.
+    // Run it for the resolved image and again for the argv0/shebang
+    // spelling — a venv `bin/python` symlink resolves away from the
+    // tree the interpreter reads `pyvenv.cfg` and site-packages from.
+    for (exe, ctor) in [
+        (
+            workload.interpreter_path.as_deref(),
+            SeedOrigin::ResolvedExe as fn(PathBuf) -> SeedOrigin,
+        ),
+        (
+            workload.spelled_path.as_deref(),
+            SeedOrigin::SpelledExe as fn(PathBuf) -> SeedOrigin,
+        ),
+    ] {
+        let Some(exe) = exe else { continue };
+        if let Some(dir) = exe.parent() {
+            let too_broad = is_too_broad(dir, homes);
+            grants.push(SeedGrant {
+                dir: if too_broad { exe } else { dir }.to_path_buf(),
+                mode: "read",
+                origin: if too_broad {
+                    SeedOrigin::ExeFile(exe.to_path_buf())
+                } else {
+                    ctor(exe.to_path_buf())
+                },
+            });
+            let parts = dir.parent().map_or(Vec::new(), |p| prefix_parts(p, homes));
+            grants.extend(parts.into_iter().map(|dir| SeedGrant {
+                dir,
+                mode: "read",
+                origin: ctor(exe.to_path_buf()),
+            }));
+        }
+    }
+
+    // The package tree the payload's imports resolve from.
+    if let Some(payload) = workload.payload_path.as_deref() {
+        match interpreter {
+            InterpreterKind::Node | InterpreterKind::Npx => {
+                // Nearest `node_modules` the payload sits under → its
+                // parent (the package root covering `package.json` and
+                // sibling trees); otherwise the nearest ancestor holding
+                // `package.json` — a project-local entrypoint that never
+                // reached a node_modules layout.
+                // `npm install` run in a home directory leaves both there;
+                // then only `node_modules` itself belongs to the server.
+                if let Some(modules) = payload
+                    .ancestors()
+                    .find(|a| a.file_name().is_some_and(|n| n == "node_modules"))
+                {
+                    let root = modules
+                        .parent()
+                        .filter(|p| !is_too_broad(p, homes))
+                        .unwrap_or(modules);
+                    grants.push(SeedGrant {
+                        dir: root.to_path_buf(),
+                        mode: "read",
+                        origin: SeedOrigin::Payload(payload.to_path_buf()),
+                    });
+                } else if let Some(pkg) = payload
+                    .ancestors()
+                    .find(|a| a.join("package.json").is_file())
+                {
+                    let dirs = if is_too_broad(pkg, homes) {
+                        ["package.json", "node_modules"]
+                            .map(|name| pkg.join(name))
+                            .into_iter()
+                            .filter(|p| p.exists())
+                            .collect()
+                    } else {
+                        vec![pkg.to_path_buf()]
+                    };
+                    grants.extend(dirs.into_iter().map(|dir| SeedGrant {
+                        dir,
+                        mode: "read",
+                        origin: SeedOrigin::Payload(payload.to_path_buf()),
+                    }));
+                }
+            }
+            InterpreterKind::Python => {
+                // A payload inside `site-packages`/`dist-packages` —
+                // the same tree holds the server's installed
+                // dependencies, so the payload dir alone is not enough.
+                if let Some(site) = payload.ancestors().find(|a| {
+                    a.file_name()
+                        .is_some_and(|n| n == "site-packages" || n == "dist-packages")
+                }) {
+                    grants.push(SeedGrant {
+                        dir: site.to_path_buf(),
+                        mode: "read",
+                        origin: SeedOrigin::Payload(payload.to_path_buf()),
+                    });
+                }
+            }
+        }
+        // The payload's own directory — sibling modules and resources
+        // resolve relative to it.
+        if let Some(dir) = payload.parent() {
+            let too_broad = is_too_broad(dir, homes);
+            grants.push(SeedGrant {
+                dir: if too_broad { payload } else { dir }.to_path_buf(),
+                mode: "read",
+                origin: if too_broad {
+                    SeedOrigin::PayloadFile(payload.to_path_buf())
+                } else {
+                    SeedOrigin::Payload(payload.to_path_buf())
+                },
+            });
+        }
+    }
+
+    // Python: the venv / site-packages prefix — `pyvenv.cfg` above a
+    // `bin/` or `Scripts/` ancestor names the venv root, and its
+    // `home=` line names the base interpreter prefix a copied
+    // `python.exe` (a Windows venv) does not reveal.
+    if matches!(interpreter, InterpreterKind::Python) {
+        for (base, ctor) in [
+            (
+                workload.spelled_path.as_deref(),
+                SeedOrigin::SpelledExe as fn(PathBuf) -> SeedOrigin,
+            ),
+            (
+                workload.interpreter_path.as_deref(),
+                SeedOrigin::ResolvedExe as fn(PathBuf) -> SeedOrigin,
+            ),
+        ] {
+            let Some(base) = base else { continue };
+            // `pyvenv.cfg` lives in the venv root — beside the exe or
+            // one level above its `bin/`/`Scripts/` directory. Anything
+            // higher cannot be a venv root, so the lookup stays within
+            // those two directories and a stray config further up the
+            // tree is not mistaken for one.
+            let dir = base.parent();
+            for anc in [dir, dir.and_then(Path::parent)].into_iter().flatten() {
+                if !anc.join("pyvenv.cfg").is_file() {
+                    continue;
+                }
+                grants.extend(prefix_parts(anc, homes).into_iter().map(|dir| SeedGrant {
+                    dir,
+                    mode: "read",
+                    origin: ctor(base.to_path_buf()),
+                }));
+                // The `home=` line is operator-controlled config text —
+                // it seeds a grant only when it names a real base
+                // install: an absolute path with a parent whose
+                // directory holds a `python*` entry (`/`, a missing
+                // path, or an unrelated absolute dir seeds nothing).
+                // `home` lands before its parent prefix, mirroring the
+                // exe dir→prefix pair, so the line the config actually
+                // names carries the provenance comment.
+                if let Some(base_home) = pyvenv_home(anc)
+                    && base_home.is_absolute()
+                    && is_python_home(&base_home)
+                {
+                    grants.push(SeedGrant {
+                        dir: base_home.clone(),
+                        mode: "read",
+                        origin: SeedOrigin::VenvHome(base_home.clone()),
+                    });
+                    let parts = base_home
+                        .parent()
+                        .map_or(Vec::new(), |p| prefix_parts(p, homes));
+                    grants.extend(parts.into_iter().map(|dir| SeedGrant {
+                        dir,
+                        mode: "read",
+                        origin: SeedOrigin::VenvHome(base_home.clone()),
+                    }));
+                }
+                break;
+            }
+        }
+    }
+
+    // Documented host paths the runtime needs on Linux, when present —
+    // the shared baseline file's own list, not an inference.
+    #[cfg(target_os = "linux")]
+    {
+        let runtime_file = match interpreter {
+            InterpreterKind::Node | InterpreterKind::Npx => "examples/policies/runtime/node.kdl",
+            InterpreterKind::Python => "examples/policies/runtime/python.kdl",
+        };
+        let mut dirs: Vec<&str> = vec!["/usr/lib", "/lib", "/lib64", "/usr/local/lib", "/proc"];
+        dirs.extend(public_tls_paths("/etc/ssl"));
+        // python.kdl: zone-aware servers need the host TZDB search
+        // path — a denied lookup aborts rather than falling back.
+        if matches!(interpreter, InterpreterKind::Python) {
+            dirs.push("/usr/share/zoneinfo");
+        }
+        for dir in dirs {
+            if Path::new(dir).exists() {
+                grants.push(SeedGrant {
+                    dir: PathBuf::from(dir),
+                    mode: "read",
+                    origin: SeedOrigin::RuntimeFile(runtime_file),
+                });
+            }
+        }
+        // Interpreters open /dev/null O_RDWR (libuv stream setup,
+        // subprocess stdio) — a read grant alone cannot satisfy the
+        // write half.
+        if Path::new("/dev/null").exists() {
+            grants.push(SeedGrant {
+                dir: PathBuf::from("/dev/null"),
+                mode: "write",
+                origin: SeedOrigin::RuntimeFile(runtime_file),
+            });
+        }
+    }
+    grants
 }
 
 /// The `environment` draft — commented-out candidates only. The child

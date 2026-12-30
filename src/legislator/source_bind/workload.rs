@@ -68,6 +68,22 @@ pub struct WorkloadHashes {
     /// interpreter's own prefix discovery (`pyvenv.cfg`, the
     /// `site-packages` layout) starts from.
     pub spelled_path: Option<PathBuf>,
+    /// Programs that the server starts itself, as named with
+    /// `--discovery-helper`. Set by the caller, not by [`workload_hashes`].
+    pub helpers: Vec<PathBuf>,
+}
+
+/// Where the command `name` is found on `PATH`, for
+/// [`WorkloadHashes::helpers`]. macOS has to read the link to a program too,
+/// and a grant for the link covers both there.
+pub fn helper_program(name: &str) -> Result<PathBuf, String> {
+    let found =
+        crate::workload::resolve_command_path_with_selection(name).map_err(|e| e.to_string())?;
+    Ok(plain_path(if cfg!(target_os = "macos") {
+        found.selected
+    } else {
+        found.executable
+    }))
 }
 
 impl WorkloadHashes {

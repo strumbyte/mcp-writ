@@ -17,7 +17,7 @@ pub use crate::workload::{InterpreterKind, interpreter_from_command};
 
 mod workload;
 
-pub use workload::{AnalyzedDigest, HashLine, WorkloadHashes, workload_hashes};
+pub use workload::{AnalyzedDigest, HashLine, WorkloadHashes, helper_program, workload_hashes};
 
 /// How argv / an inspect path maps onto a payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
