@@ -3,6 +3,7 @@
 //! `cargo test --lib windows_profile::tests::measure -- --ignored --nocapture`
 
 use std::io::Read as _;
+use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Security::DeriveCapabilitySidsFromName;
@@ -82,8 +83,9 @@ fn derived_sid(name: &str) -> OwnedSid {
     let mut group_count = 0;
     let mut sids = std::ptr::null_mut();
     let mut sid_count = 0;
-    // SAFETY: on success both arrays and every SID in them belong to the
-    // caller, who frees each with LocalFree; the SID is copied out before.
+    // SAFETY: on success each array is null or holds as many SIDs as its
+    // count says. The arrays and the SIDs belong to the caller, who frees each
+    // with LocalFree; the SID is copied out before.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     unsafe {
         DeriveCapabilitySidsFromName(
@@ -94,13 +96,16 @@ fn derived_sid(name: &str) -> OwnedSid {
             &mut sid_count,
         )
         .unwrap();
-        assert_ne!(sid_count, 0, "no SID for {name}");
-        let buffer = owned_sid_bytes(*sids);
-        for (array, count) in [(groups, group_count), (sids, sid_count)] {
-            for index in 0..count as usize {
-                let _ = LocalFree(Some(HLOCAL((*array.add(index)).0)));
+        let lists = [(sids, sid_count), (groups, group_count)].map(|(array, count)| {
+            NonNull::new(array).map(|array| NonNull::slice_from_raw_parts(array, count as usize))
+        });
+        let first = lists[0].and_then(|list| list.as_ref().first().copied());
+        let buffer = owned_sid_bytes(first.expect("a SID for the name"));
+        for list in lists.into_iter().flatten() {
+            for sid in list.as_ref() {
+                let _ = LocalFree(Some(HLOCAL(sid.0)));
             }
-            let _ = LocalFree(Some(HLOCAL(array.cast())));
+            let _ = LocalFree(Some(HLOCAL(list.as_ptr().cast())));
         }
         OwnedSid { buffer }
     }
