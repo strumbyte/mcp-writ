@@ -1526,6 +1526,15 @@ fn a_directory_argument_does_not_open_its_parent() {
         roots(&[node, &docs, &docs.join("sub")]),
         [home.clone(), docs.join("sub")]
     );
+    // `npx` starts a package, which works on the directory, or an
+    // interpreter, which runs it.
+    let (npx, yes) = (Path::new("npx"), Path::new("-y"));
+    let package = Path::new("server-files");
+    let only_docs = std::slice::from_ref(&docs);
+    assert_eq!(roots(&[npx, yes, package, &docs]), only_docs);
+    let scoped = roots(&[npx, yes, Path::new("@scope/server-files"), &docs]);
+    assert!(scoped.contains(&docs) && !scoped.contains(&home));
+    assert_eq!(roots(&[npx, node, &docs]), std::slice::from_ref(&home));
     // What a launcher makes of its arguments is not known.
     assert_eq!(roots(&[uv, &docs]), std::slice::from_ref(&home));
     // A file's neighbors may belong to it, such as a database journal.

@@ -139,6 +139,7 @@ pub(super) fn discovery_policy(
     #[cfg(target_os = "macos")]
     let launch_links = {
         let mut links = helpers.links;
+        links.extend(helpers::directory_arg_links(command));
         if let (Some(selected), Some(resolved)) = (selected_image, resolved_image)
             && selected != resolved
         {
