@@ -1,6 +1,7 @@
 //! Version 4: rules that name one call argument.
 
 use super::super::check_request;
+use crate::execution::{ExecutionTarget, TargetOs};
 use crate::policy::Policy;
 
 struct Case {
@@ -10,8 +11,12 @@ struct Case {
 }
 
 impl Case {
-    /// `%` in `tool` stands for the root folder.
+    /// `%` stands for the root folder, and `~` for its drive on Windows.
     fn new(runtime: &str, tool: &str) -> Self {
+        Self::on(&ExecutionTarget::native(), runtime, tool)
+    }
+
+    fn on(target: &ExecutionTarget, runtime: &str, tool: &str) -> Self {
         let dir = crate::fspriv::ScratchDir::create("arguments").unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         for folder in ["in/sub", "out", "common", "private"] {
@@ -21,15 +26,13 @@ impl Case {
         let text = format!(
             "policy version=4\nruntime {{\n{runtime}\n}}\nserver \"s\" {{\ntool \"t\" input_responses=\"allow\" {{\n{tool}\n}}\n}}\n"
         )
-        .replace('%', &root_text);
+        .replace('%', &root_text)
+        .replace('~', root_text.split('/').next().unwrap());
         let file = root.join("policy.kdl");
         std::fs::write(&file, &text).unwrap();
-        let (policy, _) = crate::policy::kdl_loader::load_kdl_policy_for_target_scanned(
-            &file,
-            "default",
-            &crate::execution::ExecutionTarget::native(),
-        )
-        .unwrap_or_else(|e| panic!("{e}\n{text}"));
+        let (policy, _) =
+            crate::policy::kdl_loader::load_kdl_policy_for_target_scanned(&file, "default", target)
+                .unwrap_or_else(|e| panic!("{e}\n{text}"));
         Self {
             root,
             _dir: dir,
@@ -191,7 +194,7 @@ fn input_responses_use_the_unnamed_rules() {
 #[test]
 fn a_deny_with_a_folder_wildcard_holds_for_arguments() {
     let case = Case::new(
-        r#"filesystem { deny "/**/keys/**"; deny "/**/cert.pem"; }"#,
+        r#"filesystem { deny "~/**/keys/**"; deny "~/**/cert.pem"; }"#,
         r#"filesystem { allow "%/in/**" }"#,
     );
     case.passes(r#""path":"%/in/a""#);
@@ -202,7 +205,15 @@ fn a_deny_with_a_folder_wildcard_holds_for_arguments() {
 
 #[test]
 fn destinations_follow_the_same_rules() {
-    let case = Case::new(
+    // Not every mechanism can keep a server to destinations.
+    let linux = ExecutionTarget {
+        host_os: TargetOs::Linux,
+        substrate_os: TargetOs::Linux,
+        workload_os: TargetOs::Linux,
+        ..ExecutionTarget::native()
+    };
+    let case = Case::on(
+        &linux,
         r#"network { allow host="runtime.example"; }"#,
         r#"network {
             allow host="open.example"

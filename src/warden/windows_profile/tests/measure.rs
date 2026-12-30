@@ -110,6 +110,10 @@ fn derived_sid(name: &str) -> OwnedSid {
 fn run(sids: Vec<OwnedSid>, script: &str) -> Result<String, String> {
     let mut sandbox = AppContainerSandbox::new("measure").unwrap();
     sandbox.capability_sids = sids;
+    run_in(&mut sandbox, script)
+}
+
+fn run_in(sandbox: &mut AppContainerSandbox, script: &str) -> Result<String, String> {
     let system = std::env::var_os("SystemRoot").expect("SystemRoot");
     let cmd = PathBuf::from(system).join("System32\\cmd.exe");
     let args = ["/d", "/s", "/c", script].map(String::from);
@@ -159,6 +163,27 @@ fn capability_sids_of_our_own() {
         println!(
             "MEASURE {count} capabilities: {:?}",
             run(sids, "echo started")
+        );
+    }
+}
+
+/// Whether cmd.exe starts a batch file it may read but not execute.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn batch_files_by_access() {
+    for access in [FsAccess::Read, FsAccess::ReadWrite, FsAccess::Execute] {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let file = root.join("probe.cmd");
+        std::fs::write(&file, "@echo started\r\n").unwrap();
+        let plain = file.display().to_string().replace(r"\\?\", "");
+        let mut sandbox = AppContainerSandbox::new("measure").unwrap();
+        sandbox
+            .grant_worker_object(&root, PieceKind::Tree, None, access)
+            .unwrap();
+        println!(
+            "MEASURE batch file, {access:?}: type {:?}",
+            run_in(&mut sandbox, &format!("type {plain} & {plain}"))
         );
     }
 }

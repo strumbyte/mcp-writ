@@ -46,6 +46,16 @@ fn components(path: &str) -> impl Iterator<Item = &str> {
     path.split('/').filter(|c| !c.is_empty() && *c != ".")
 }
 
+/// The place a pattern without wildcards names, spelled as the walk and the
+/// grants spell it: canonical paths start with `\\?\` on Windows.
+pub(super) fn native_path(pattern: &str) -> std::path::PathBuf {
+    if cfg!(windows) {
+        format!(r"\\?\{}", pattern.replace('/', r"\")).into()
+    } else {
+        pattern.into()
+    }
+}
+
 impl DenyPattern {
     /// `pattern` is absolute and uses `/`.
     pub(crate) fn new(spelling: &str, pattern: &str, os: TargetOs) -> Result<Self, String> {

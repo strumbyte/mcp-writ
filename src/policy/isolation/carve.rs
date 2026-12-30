@@ -521,7 +521,7 @@ impl Scan {
             if deny.shape() != pattern::DenyShape::Literal {
                 continue;
             }
-            let path = PathBuf::from(&deny.pattern);
+            let path = pattern::native_path(&deny.pattern);
             if self.denied.iter().any(|place| place.path == path) {
                 continue;
             }

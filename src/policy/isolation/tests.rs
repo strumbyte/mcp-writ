@@ -1114,7 +1114,9 @@ fn a_servers_unix_socket_is_checked_per_worker() {
 fn only_a_deny_of_the_whole_place_silences_the_overlap() {
     let root = dir("partial");
     std::fs::create_dir_all(root.join("work/out")).unwrap();
-    let here = format!("{}/work", root.display());
+    let root = crate::pathutil::to_match_string(&root.canonicalize().unwrap());
+    let drive = root.split('/').next().unwrap();
+    let here = format!("{root}/work");
     for to in [ExecutionTarget::native(), other_os()] {
         let overlaps = |extra: &str| {
             let text = format!(
@@ -1131,7 +1133,7 @@ fn only_a_deny_of_the_whole_place_silences_the_overlap() {
         assert_eq!(overlaps(&deny(&format!("{here}/out"))), 0);
         assert_eq!(overlaps(&deny(&format!("{here}/out/**"))), 0);
         assert_eq!(overlaps(&deny(&format!("{here}/*"))), 0);
-        assert_eq!(overlaps(&deny("/**/out/**")), 0);
+        assert_eq!(overlaps(&deny(&format!("{drive}/**/out/**"))), 0);
         assert_eq!(overlaps(&deny(&format!("{here}/o?t"))), 0);
         assert_eq!(overlaps(&deny(&format!("{here}/out/*.csv"))), 1);
         // Writing to the null device is no reason to write elsewhere.

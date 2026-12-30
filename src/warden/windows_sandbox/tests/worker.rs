@@ -44,17 +44,18 @@ fn a_denied_part_stays_closed_to_the_server() {
         std::fs::write(root.join(name), text).unwrap();
     }
     let at = |name: &str| root.join(name).display().to_string().replace(r"\\?\", "");
-    // No `>nul`: a container cannot open that device on every machine.
-    let mut script = String::from("@echo off\r\n");
+    // No script file: cmd.exe did not start one that may only be read and
+    // written. No `>nul`: a container cannot open that device on every
+    // machine.
+    let mut steps = Vec::new();
     for name in [".env", "private\\key", "open\\.env", "open\\data", "data"] {
-        script.push_str(&format!("type \"{}\"\r\n", at(name)));
+        steps.push(format!("type {}", at(name)));
     }
-    script.push_str(&format!("echo after> \"{}\"\r\n", at("changed")));
+    steps.push(format!("echo after> {}", at("changed")));
     for name in [".env", "private\\new", "new"] {
-        script.push_str(&format!("echo broken> \"{}\"\r\n", at(name)));
+        steps.push(format!("echo broken> {}", at(name)));
     }
-    script.push_str("exit 0\r\n");
-    std::fs::write(root.join("probe.cmd"), script).unwrap();
+    assert!(!root.to_string_lossy().contains(' '), "cmd.exe would split");
 
     let policy = worker(
         &root,
@@ -68,7 +69,7 @@ fn a_denied_part_stays_closed_to_the_server() {
         &policy,
         None,
         "cmd.exe",
-        &["/d".to_string(), "/c".to_string(), at("probe.cmd")],
+        &["/d", "/s", "/c", &steps.join(" & ")].map(String::from),
         &SpawnOptions::default(),
         &mut grants,
     )
