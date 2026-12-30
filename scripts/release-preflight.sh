@@ -24,7 +24,7 @@ missing=0
 for workflow in ci.yml platform-tests.yml container-tests.yml go-runtime.yml \
     linux-tests.yml mcp-servers.yml; do
     url=$(gh run list --workflow "$workflow" --commit "$commit" --status success \
-        --limit 20 --json url,displayTitle \
+        --limit 1000 --json url,displayTitle \
         --jq 'map(select(.displayTitle != "Platform tests (windows-latest)"))[0].url // empty') || exit 2
     if [ -n "$url" ]; then
         printf 'ok       %-20s %s\n' "$workflow" "$url"
