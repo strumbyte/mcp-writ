@@ -87,10 +87,10 @@ mod imp {
 
     fn can_enter(path: &Path) -> io::Result<bool> {
         let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+        let (cwd, flags) = (libc::AT_FDCWD, libc::AT_EACCESS);
         // SAFETY: `path` is a valid NUL-terminated string for the call.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        let rc =
-            unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) };
+        let rc = unsafe { libc::faccessat(cwd, path.as_ptr(), libc::X_OK, flags) };
         if rc == 0 {
             return Ok(true);
         }
