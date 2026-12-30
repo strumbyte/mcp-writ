@@ -771,6 +771,13 @@ mcp-writ containerize --source-dir ./server --policy policy.kdl --tag my-server-
 | `--server <name>` | | 宣言された単一サーバー | サーバーポリシーの選択 |
 | `--output-dockerfile <path>` | | なし | ビルドせず Dockerfile を出力 |
 
+**起動コマンド:** `package.json` があれば `main`、なければ `bin`（`npx .` で起動）、それもなければ `index.js` を起動する。Python では `main.py`、`app.py`、`server.py`、`__main__.py` のうち最初に見つかったものを起動し、`requirements.txt` はなくてもよい。
+
+**依存パッケージはインストールしない。** インストールするとビルド中に第三者のコードが動くためである。`node_modules`、`venv`、`.venv` などドットで始まるディレクトリもコピーしない。パッケージが必要と思われる場合は、その旨の note を表示する。次のどちらかの方法で用意する。
+
+- 依存パッケージを含むベースイメージを作り、`--base-image <image>:<tag> --allow-mutable-tag` で指定する。レジストリへの登録は不要。Node は、ベースイメージの `/app` にある `node_modules` も読み込む。
+- ソースツリーに含める。Node のサーバーは1ファイルにバンドルする。Python のサーバーは、イメージと同じ Python のバージョンとプラットフォームで `pip install --target <ソースディレクトリ> -r requirements.txt` を実行する。
+
 ### 4.7 `plan` — 起動前診断
 
 起動が*実際に*何を行うか（対象の識別情報・ポリシーバインド・制御計画・前提条件チェック）を、**何も起動せずに**算出する。`plan` はワークロードを spawn せず、live discovery も実行せず、イメージを pull せず、ホスト・エンジン・デーモンの設定も変更しない。不足している前提は `blocked` 結果となり、黙って代替されることはない。

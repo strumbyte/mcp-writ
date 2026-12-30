@@ -889,6 +889,70 @@ pub fn get_build_subcommand(engine_name: &str) -> &'static str {
     }
 }
 
+/// The name a generated `FROM` gives the inspected base image.
+pub struct BuildBase {
+    pub from: String,
+    /// The image that `from` has to be a temporary tag of during the build.
+    tagged: Option<String>,
+}
+
+impl BuildBase {
+    /// `bound` is the immutable reference of the inspected image. Docker's
+    /// BuildKit looks an image up in a registry when `FROM` names its id, or a
+    /// digest, even if only the local store has it. It does find a local tag,
+    /// so such an image gets a random one that nothing else moves.
+    ///
+    /// A digest that differs from the image id came from a registry. With the
+    /// containerd image store the two are equal, also for a local image.
+    pub fn new(engine_name: &str, bound: String, image_id: Option<&str>) -> Self {
+        let digest = bound.split_once('@').map(|(_, digest)| digest);
+        match image_id {
+            Some(id) if engine_name == "docker" && digest.is_none_or(|d| d == id) => Self {
+                from: format!("mcp-writ-base-{}:tmp", uuid::Uuid::now_v7().simple()),
+                tagged: Some(id.to_string()),
+            },
+            _ => Self::bound(bound),
+        }
+    }
+
+    pub fn bound(reference: String) -> Self {
+        Self {
+            from: reference,
+            tagged: None,
+        }
+    }
+
+    async fn add_tag(&self, engine: &dyn ContainerEngine) -> Result<(), ContainerError> {
+        let Some(image) = &self.tagged else {
+            return Ok(());
+        };
+        let inspected = engine.inspect(image).await.map_err(|e| {
+            ContainerError::BuildFailed(format!("cannot inspect the base image '{image}': {e}"))
+        })?;
+        if !image_has_name(&inspected) {
+            return Err(ContainerError::BuildFailed(format!(
+                "the base image has no name, and removing the build's temporary one would \
+                 delete it — name it first: docker image tag {image} <name>:<tag>"
+            )));
+        }
+        engine.tag(image, &self.from).await.map_err(|e| {
+            ContainerError::BuildFailed(format!("cannot tag the base image for the build: {e}"))
+        })
+    }
+
+    async fn remove_tag(&self, engine: &dyn ContainerEngine) -> Result<(), ContainerError> {
+        if self.tagged.is_none() {
+            return Ok(());
+        }
+        engine.remove_image(&self.from).await.map_err(|e| {
+            ContainerError::BuildFailed(format!(
+                "removing the base image's temporary tag '{}' failed: {e}",
+                self.from
+            ))
+        })
+    }
+}
+
 /// Build a container image using the resolved engine, with optional `--no-cache`.
 ///
 /// The build goes through [`ContainerEngine::build`] — each engine owns
@@ -902,6 +966,7 @@ pub fn get_build_subcommand(engine_name: &str) -> &'static str {
 /// only then is it associated with the requested tag.
 pub async fn build_image(
     engine: &dyn ContainerEngine,
+    base: &BuildBase,
     dockerfile_path: &Path,
     tag: &str,
     context_dir: &Path,
@@ -912,7 +977,8 @@ pub async fn build_image(
         "mcp-writ-build-{}:tmp",
         &uuid::Uuid::now_v7().simple().to_string()[..12]
     );
-    engine
+    base.add_tag(engine).await?;
+    let built = engine
         .build(
             &dockerfile_path.display().to_string(),
             &build_tag,
@@ -928,7 +994,11 @@ pub async fn build_image(
             other => ContainerError::BuildFailed(format!(
                 "{other}\n\nTip: try '{engine_name} image prune' to free up disk space"
             )),
-        })?;
+        });
+    // Before `tag` is set: it may be the base image's only other name, and the
+    // image would be deleted with its last one.
+    let untagged = base.remove_tag(engine).await;
+    built?;
 
     // The image under the unique tag is the success fact — an exit-0
     // fake failure cannot fake a tag that never existed before. Every
@@ -989,7 +1059,7 @@ pub async fn build_image(
              '{build_tag}' failed: {e}"
         ))
     });
-    post_build.and(removed)
+    post_build.and(removed).and(untagged)
 }
 
 /// The `[0].Id`/`Id` member of an `image inspect` answer — `None` when
@@ -1010,6 +1080,25 @@ fn inspect_image_id(json_str: &str) -> Option<String> {
         .and_then(|m| m.optional())
         .and_then(|v| v.to_unquoted_string_str().ok())
         .map(|s| s.into_owned())
+}
+
+/// Whether an `image inspect` answer lists a tag or a repository digest.
+fn image_has_name(json_str: &str) -> bool {
+    let Ok(json) = nojson::RawJson::parse(json_str) else {
+        return false;
+    };
+    let Some(record) = json.value().to_array().ok().and_then(|mut a| a.next()) else {
+        return false;
+    };
+    ["RepoTags", "RepoDigests"].iter().any(|member| {
+        let names = record.to_member(member).ok().and_then(|m| m.optional());
+        names
+            .and_then(|names| names.to_array().ok())
+            .into_iter()
+            .flatten()
+            .filter_map(|name| name.to_unquoted_string_str().ok())
+            .any(|name| !name.starts_with("<none>"))
+    })
 }
 
 /// Whether an `inspect` CLI error text specifically means "the

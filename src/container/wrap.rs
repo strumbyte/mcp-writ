@@ -1,5 +1,5 @@
 use crate::container::common::{
-    BuildContext, build_image, refuse_wslc_non_linux_guest, resolve_engine_for_build,
+    BuildBase, BuildContext, build_image, refuse_wslc_non_linux_guest, resolve_engine_for_build,
     resolve_runner_checked, stage_crt_dlls, validate_policy_path, write_dockerfile_to_path,
 };
 use crate::container::dockerfile::{DockerfileTemplate, EntrypointValue};
@@ -73,6 +73,12 @@ pub async fn wrap_image(options: &WrapOptions) -> Result<BuildOutcome, Container
             options.image
         );
     }
+    let base = if options.output_dockerfile.is_some() {
+        BuildBase::bound(base_ref)
+    } else {
+        let image_id = metadata.image_id.as_deref();
+        BuildBase::new(&engine_name, base_ref, image_id)
+    };
     let layout =
         guest_layout::for_image_os(metadata.os.as_deref()).map_err(ContainerError::BuildFailed)?;
     // The wslc session VM runs Linux guests only — a non-Linux guest
@@ -107,7 +113,7 @@ pub async fn wrap_image(options: &WrapOptions) -> Result<BuildOutcome, Container
     // Launch-time capability still comes only from the host-mounted runner.
     let crt_names: Vec<String> = crt_dlls.iter().map(|a| a.file_name()).collect();
     let tmpl = DockerfileTemplate {
-        base_image: base_ref,
+        base_image: base.from.clone(),
         runner_path: layout.runner_context_name.to_string(),
         policy_path: "policy.kdl".to_string(),
         orig_entrypoint,
@@ -128,6 +134,13 @@ pub async fn wrap_image(options: &WrapOptions) -> Result<BuildOutcome, Container
             eprintln!(
                 "[wrap-image] note: --server '{server}' has no effect with \
                  --output-dockerfile (no policy is bound on the emit-only path)"
+            );
+        }
+        if engine_name == "docker" && !base.from.contains('@') {
+            eprintln!(
+                "[wrap-image] note: '{}' is in no registry, so FROM names its image id, \
+                 which BuildKit cannot find — put a tag of the image there to build",
+                options.image
             );
         }
         write_dockerfile_to_path(output_path, &dockerfile_content)?;
@@ -178,6 +191,7 @@ pub async fn wrap_image(options: &WrapOptions) -> Result<BuildOutcome, Container
     // 10. Build image
     let build_result = build_image(
         engine.as_ref(),
+        &base,
         &dockerfile_path,
         &tag,
         ctx.dir(),

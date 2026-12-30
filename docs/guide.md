@@ -1171,6 +1171,22 @@ mcp-writ containerize --source-dir ./server --policy policy.kdl --tag my-server-
 | `--server <name>` | | single declared server | Select the server policy |
 | `--output-dockerfile <path>` | | none | Write a Dockerfile instead of building |
 
+**Server command:** A `package.json` starts its `main`, else its `bin` through
+`npx .`, else `index.js`. A Python tree starts `main.py`, `app.py`, `server.py`
+or `__main__.py`, whichever is found first; it needs no `requirements.txt`.
+
+**Dependencies are not installed.** Installing them would run third-party code
+during the build, so `containerize` does not, and it does not copy
+`node_modules`, `venv` or dot-directories such as `.venv` either. A note says so
+when the server may need packages. Provide them in one of these ways:
+
+- Build a base image that has them and pass it with `--base-image <image>:<tag>
+  --allow-mutable-tag`; it need not be in a registry. Node also finds a
+  `node_modules` that the base image has in `/app`.
+- Put them into the source tree: bundle a Node server into one file, or run
+  `pip install --target <source-dir> -r requirements.txt` for a Python server,
+  with the Python version and platform of the image.
+
 ### 4.7 `plan` — Pre-launch Diagnostics
 
 Computes what a launch *would* do — target identity, policy binding, the

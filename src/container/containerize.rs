@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use crate::container::common::{
-    BuildContext, build_image, refuse_wslc_non_linux_guest, resolve_engine_for_build,
+    BuildBase, BuildContext, build_image, refuse_wslc_non_linux_guest, resolve_engine_for_build,
     resolve_runner_checked, validate_policy_path, write_dockerfile_to_path,
 };
 use crate::container::containerize_dockerfile::{ContainerizeDockerfileTemplate, CopyEntry};
@@ -79,6 +79,8 @@ pub async fn containerize(options: &ContainerizeOptions) -> Result<BuildOutcome,
         let layout = &guest_layout::LINUX;
         let runtime_info =
             detect_runtime_from_source(&options.source_dir, options.base_image.as_deref(), layout)?;
+        require_command(&runtime_info, &options.source_dir)?;
+        note_dependencies(&runtime_info, &options.source_dir);
         // The emit-only path runs no engine inspect — whatever spelling
         // lands in FROM is verbatim, so a mutable base must be flagged
         // rather than implied pinned, and inherited ONBUILD triggers go
@@ -125,7 +127,7 @@ pub async fn containerize(options: &ContainerizeOptions) -> Result<BuildOutcome,
     // runner, and bound policy are all staged readable — so an image we
     // cannot inspect is refused rather than given a default contract.
     // A tag-only base has the additional mutable-binding check below.
-    let (layout, guest_arch, bound_base) =
+    let (layout, guest_arch, build_base) =
         match crate::container::inspect::inspect_image(engine.as_ref(), &probe_base).await {
             Ok(meta) => {
                 crate::container::inspect::refuse_inherited_onbuild(&meta, &probe_base)?;
@@ -146,7 +148,9 @@ pub async fn containerize(options: &ContainerizeOptions) -> Result<BuildOutcome,
                 if bound != probe_base {
                     eprintln!("[containerize] base image '{probe_base}' resolved to '{bound}'");
                 }
-                (layout, arch, bound)
+                let image_id = meta.image_id.as_deref();
+                let base = BuildBase::new(&engine_name, bound, image_id);
+                (layout, arch, base)
             }
             Err(e) => {
                 // Fail closed: an uninspected base could carry ONBUILD
@@ -168,9 +172,11 @@ pub async fn containerize(options: &ContainerizeOptions) -> Result<BuildOutcome,
     } else {
         detect_runtime_from_source(&options.source_dir, options.base_image.as_deref(), layout)?
     };
-    // The generated FROM names the bound reference, never the mutable
+    require_command(&runtime_info, &options.source_dir)?;
+    note_dependencies(&runtime_info, &options.source_dir);
+    // The generated FROM names the inspected image, never the mutable
     // tag it was resolved from.
-    runtime_info.base_image = bound_base;
+    runtime_info.base_image = build_base.from.clone();
 
     // 5b. The wslc session VM runs Linux guests only — a Windows base
     //     has no wslc guest contract, refused at entry.
@@ -214,7 +220,12 @@ pub async fn containerize(options: &ContainerizeOptions) -> Result<BuildOutcome,
         ),
     };
 
-    let extra_copies = collect_source_copies(&options.source_dir, layout)?;
+    // The staged tree holds only what belongs in the image, so it is copied
+    // as a whole and no file name has to pass through the Dockerfile.
+    let extra_copies = vec![CopyEntry {
+        src: "source/".to_string(),
+        dst: format!("{}/", layout.app_dir),
+    }];
 
     // 8. Create build context and populate it
     let ctx = BuildContext::new("containerize")?;
@@ -253,6 +264,7 @@ pub async fn containerize(options: &ContainerizeOptions) -> Result<BuildOutcome,
     // 10. Build image
     let build_result = build_image(
         engine.as_ref(),
+        &build_base,
         &dockerfile_path,
         &tag,
         ctx.dir(),
@@ -342,9 +354,10 @@ fn detect_runtime_from_source(
         },
         RuntimeType::Unknown => {
             return Err(ContainerError::RuntimeDetect(format!(
-                "cannot detect runtime for source directory '{}'; \
-                 use --base-image to specify explicitly",
-                source_dir.display()
+                "cannot detect runtime for source directory '{}': it has {}; \
+                 a Windows binary needs --base-image with a Windows image",
+                source_dir.display(),
+                NO_SERVER_FOUND
             )));
         }
     };
@@ -354,6 +367,58 @@ fn detect_runtime_from_source(
         base_image,
         command: cmd,
     })
+}
+
+const NO_SERVER_FOUND: &str = "no package.json, no requirements.txt, pyproject.toml or \
+     setup.py, no main.py, app.py, server.py or __main__.py, and no native binary";
+
+/// Refuse a source tree in which nothing to start was found. A base image
+/// alone cannot make up for that.
+fn require_command(info: &SourceRuntimeInfo, source_dir: &Path) -> Result<(), ContainerError> {
+    if info.command.is_empty() {
+        return Err(ContainerError::RuntimeDetect(format!(
+            "cannot detect the server command for source directory '{}': it has {} \
+             the base image can run",
+            source_dir.display(),
+            NO_SERVER_FOUND
+        )));
+    }
+    Ok(())
+}
+
+/// Say that the packages the server needs have to come from the base image.
+fn note_dependencies(info: &SourceRuntimeInfo, source_dir: &Path) {
+    if may_need_packages(&info.runtime_type, source_dir) {
+        eprintln!(
+            "[containerize] note: no packages are installed, and node_modules and \
+             virtualenvs are not copied — what the server depends on must already be in \
+             base image '{}'",
+            info.base_image
+        );
+    }
+}
+
+/// Whether the server may depend on packages: `false` only where its manifest
+/// lists none, or for a native binary.
+fn may_need_packages(runtime: &RuntimeType, source_dir: &Path) -> bool {
+    match runtime {
+        RuntimeType::NodeJs => read_package_json(source_dir, |json| {
+            let dependencies = json.to_member("dependencies").ok()?.optional()?;
+            Some(dependencies.to_object().ok()?.next().is_some())
+        })
+        .unwrap_or(false),
+        RuntimeType::Python => {
+            let is_requirement = |line: &str| !line.is_empty() && !line.starts_with('#');
+            source_dir.join("pyproject.toml").exists()
+                || source_dir.join("setup.py").exists()
+                || crate::fspriv::read_text_bounded(
+                    &source_dir.join("requirements.txt"),
+                    MAX_PACKAGE_JSON_BYTES,
+                )
+                .map_or(true, |text| text.lines().map(str::trim).any(is_requirement))
+        }
+        _ => false,
+    }
 }
 
 /// Infer runtime type and default command from source directory contents.
@@ -367,6 +432,10 @@ fn infer_runtime_from_dir(source_dir: &Path, layout: &GuestLayout) -> (RuntimeTy
         let main_entry = read_package_json_main(source_dir);
         let cmd = match main_entry {
             Some(entry) => vec!["node".to_string(), format!("{app}/{entry}")],
+            // Node's default entry point. `npx .` needs a `bin`.
+            None if !package_has_bin(source_dir) && source_dir.join("index.js").exists() => {
+                vec!["node".to_string(), format!("{app}/index.js")]
+            }
             None => vec!["npx".to_string(), ".".to_string()],
         };
         return (RuntimeType::NodeJs, cmd);
@@ -395,6 +464,14 @@ fn infer_runtime_from_dir(source_dir: &Path, layout: &GuestLayout) -> (RuntimeTy
         return (RuntimeType::Native, vec![format!("{app}/{name}")]);
     }
 
+    // A script needs no manifest.
+    if let Some(module) = find_python_entry(source_dir) {
+        return (
+            RuntimeType::Python,
+            vec!["python".to_string(), format!("{app}/{module}")],
+        );
+    }
+
     (RuntimeType::Unknown, vec![])
 }
 
@@ -411,14 +488,33 @@ const MAX_PACKAGE_JSON_BYTES: u64 = 1024 * 1024;
 
 /// Try to extract the "main" field from package.json without serde.
 fn read_package_json_main(source_dir: &Path) -> Option<String> {
+    read_package_json(source_dir, |json| {
+        let main_val = json.to_member("main").ok()?.optional()?;
+        Some(main_val.as_string_str().ok()?.to_string())
+    })
+}
+
+/// Whether package.json names an executable for `npx .` to run.
+fn package_has_bin(source_dir: &Path) -> bool {
+    read_package_json(source_dir, |json| {
+        if json.to_member("bin").ok()?.optional().is_some() {
+            return Some(true);
+        }
+        let directories = json.to_member("directories").ok()?.optional()?;
+        Some(directories.to_member("bin").ok()?.optional().is_some())
+    })
+    .unwrap_or(false)
+}
+
+fn read_package_json<T>(
+    source_dir: &Path,
+    read: impl FnOnce(nojson::RawJsonValue<'_, '_>) -> Option<T>,
+) -> Option<T> {
     let content =
         crate::fspriv::read_text_bounded(&source_dir.join("package.json"), MAX_PACKAGE_JSON_BYTES)
             .ok()?;
     let json = nojson::RawJson::parse(&content).ok()?;
-    let val = json.value();
-    let main_val = val.to_member("main").ok()?.optional()?;
-    let s = main_val.as_string_str().ok()?;
-    Some(s.to_string())
+    read(json.value())
 }
 
 /// Try to find a Python entry point in the source directory.
@@ -442,9 +538,15 @@ fn find_native_binary_in_dir(source_dir: &Path, guest_os: TargetOs) -> Option<st
         if !path.is_file() {
             continue;
         }
+        // A library, such as a Python extension module, is no server.
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
         let matches = match guest_os {
-            TargetOs::Windows => crate::pe_magic::looks_like_pe(&path),
-            _ => looks_like_elf(&path),
+            TargetOs::Windows => {
+                !name.ends_with(".dll")
+                    && !name.ends_with(".pyd")
+                    && crate::pe_magic::looks_like_pe(&path)
+            }
+            _ => !name.ends_with(".so") && !name.contains(".so.") && looks_like_elf(&path),
         };
         if matches {
             return Some(path);
@@ -591,6 +693,73 @@ mod tests {
     }
 
     #[test]
+    fn a_package_without_main_starts_index_js_or_its_bin() {
+        let dir = make_temp_dir("detect_node_index");
+        fs::write(dir.join("index.js"), "").unwrap();
+        for (package, expected) in [
+            (r#"{"name":"t"}"#, ["node", "/app/index.js"]),
+            (
+                r#"{"name":"t","directories":{}}"#,
+                ["node", "/app/index.js"],
+            ),
+            (r#"{"name":"t","bin":"cli.js"}"#, ["npx", "."]),
+            (r#"{"name":"t","directories":{"bin":"b"}}"#, ["npx", "."]),
+            (r#"{"name":"t","main":"m.js"}"#, ["node", "/app/m.js"]),
+        ] {
+            fs::write(dir.join("package.json"), package).unwrap();
+            let (_, cmd) = infer_runtime_from_dir(&dir, &guest_layout::LINUX);
+            assert_eq!(cmd, expected, "{package}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_python_script_needs_no_manifest() {
+        let dir = make_temp_dir("detect_python_bare");
+        fs::write(dir.join("server.py"), "").unwrap();
+        let info = detect_runtime_from_source(&dir, None, &guest_layout::LINUX).unwrap();
+        assert_eq!(info.runtime_type, RuntimeType::Python);
+        assert_eq!(info.command, ["python", "/app/server.py"]);
+        assert!(require_command(&info, &dir).is_ok());
+
+        for library in ["_cffi_backend.cpython-312-x86_64-linux-gnu.so", "libz.so.1"] {
+            fs::write(dir.join(library), b"\x7fELF\0\0\0\0").unwrap();
+        }
+        let (rt, _) = infer_runtime_from_dir(&dir, &guest_layout::LINUX);
+        assert_eq!(rt, RuntimeType::Python);
+
+        fs::write(dir.join("native"), b"\x7fELF\0\0\0\0").unwrap();
+        let (rt, _) = infer_runtime_from_dir(&dir, &guest_layout::LINUX);
+        assert_eq!(rt, RuntimeType::Native);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn packages_are_expected_unless_the_manifest_lists_none() {
+        let dir = make_temp_dir("dependencies");
+        for (package, expected) in [
+            (r#"{"name":"t"}"#, false),
+            (r#"{"dependencies":{},"devDependencies":{"a":"1"}}"#, false),
+            (r#"{"dependencies":{"a":"1"}}"#, true),
+        ] {
+            fs::write(dir.join("package.json"), package).unwrap();
+            let found = may_need_packages(&RuntimeType::NodeJs, &dir);
+            assert_eq!(found, expected, "{package}");
+        }
+        assert!(may_need_packages(&RuntimeType::Python, &dir));
+        for (requirements, expected) in [("# none\n\n", false), ("# one\nmcp==1\n", true)] {
+            fs::write(dir.join("requirements.txt"), requirements).unwrap();
+            let found = may_need_packages(&RuntimeType::Python, &dir);
+            assert_eq!(found, expected, "{requirements}");
+        }
+        fs::write(dir.join("requirements.txt"), "").unwrap();
+        fs::write(dir.join("pyproject.toml"), "").unwrap();
+        assert!(may_need_packages(&RuntimeType::Python, &dir));
+        assert!(!may_need_packages(&RuntimeType::Native, &dir));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_detect_python_from_requirements() {
         let dir = make_temp_dir("detect_python_req");
         fs::write(dir.join("requirements.txt"), "flask\n").unwrap();
@@ -664,6 +833,8 @@ mod tests {
         assert!(result.is_ok());
         let info = result.unwrap();
         assert_eq!(info.base_image, "custom:latest");
+        let err = require_command(&info, &dir).unwrap_err().to_string();
+        assert!(err.contains("cannot detect the server command"), "{err}");
 
         let _ = fs::remove_dir_all(&dir);
     }
