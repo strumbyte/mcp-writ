@@ -809,9 +809,21 @@ impl PlanReport {
             match &report.plan {
                 Some(p) => f.member("plan", nojson::object(|f| p.write_json(f))),
                 None => f.member("plan", JsonNull),
-            }
+            }?;
+            write_worker_plan(f, report.worker_plan.as_ref())
         })
         .to_string()
+    }
+}
+
+/// The `worker_plan` member; `null` before policy version 4.
+fn write_worker_plan(
+    f: &mut nojson::JsonObjectFormatter<'_, '_, '_>,
+    plan: Option<&super::WorkerPlanRecord>,
+) -> std::fmt::Result {
+    match plan {
+        Some(p) => f.member("worker_plan", nojson::object(|f| p.write_json(f))),
+        None => f.member("worker_plan", JsonNull),
     }
 }
 
@@ -900,6 +912,7 @@ impl CheckReport {
                 Some(m) => f.member("migration", nojson::object(|f| write_migration(f, m))),
                 None => f.member("migration", JsonNull),
             }?;
+            write_worker_plan(f, report.worker_plan.as_ref())?;
             f.member(
                 "remediation",
                 nojson::array(|f| {

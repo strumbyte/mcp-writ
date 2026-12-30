@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use kdl::KdlDocument;
 
+use super::isolation::ISOLATION_VERSION;
 use super::kdl_inherit::rematerialize_inherited_defaults;
 use super::merge::PolicyLayer;
 use super::provenance::LoadedSource;
@@ -14,11 +15,15 @@ use super::{
 use crate::error::PolicyError;
 
 mod deputy;
+mod isolation;
 mod leaves;
 mod mcp_rules;
 mod servers;
 
 pub(crate) use deputy::{parse_deputy_node, reject_misplaced_deputy};
+pub(crate) use isolation::{
+    parse_runtime_process, parse_server_isolation, parse_tool_worker, startup_block,
+};
 pub(crate) use leaves::{
     parse_fs_allows, parse_network_rules, parse_process_exec_allowed, parse_syscall_allows,
     parse_tool_arguments_node, parse_tool_fs, parse_tool_network, parse_tool_syscalls,
@@ -92,7 +97,7 @@ pub fn parse_kdl_policy_with_profiles(
     let defaults = parse_defaults(&doc, version)?;
     let logging = parse_logging(&doc)?;
     let sandbox = parse_sandbox(&doc)?;
-    let defaults_layer = defaults_to_layer(&defaults);
+    let defaults_layer = defaults_to_layer(&defaults, version);
     let rules = rules.unwrap_or(version);
     let tools = parse_servers(
         &doc,
@@ -108,6 +113,8 @@ pub fn parse_kdl_policy_with_profiles(
     reject_misplaced_deputy(&doc, false)?;
     let hash_entries = parse_server_hashes(&doc)?;
     let tools_list_hashes = parse_tools_list_hashes(&doc)?;
+    let runtime_process = parse_runtime_process(&doc, version)?;
+    let isolation = parse_server_isolation(&doc, version)?;
 
     let confused_deputy_protection = if let Some(cdp_node) = doc.get("confused_deputy_protection") {
         if let Some(arg) = cdp_node.get(0) {
@@ -141,6 +148,8 @@ pub fn parse_kdl_policy_with_profiles(
         mcp_rules,
         provenance: None,
         grant_bindings: None,
+        runtime_process,
+        isolation,
     };
     crate::policy::apply_outbound_deny_precedence(&mut policy.network.outbound);
     // A bare parse keeps no provenance log — the rematerialization's
@@ -262,20 +271,19 @@ fn parse_transport(doc: &KdlDocument) -> TransportConfig {
 }
 
 fn parse_defaults(doc: &KdlDocument, version: u32) -> Result<Defaults, PolicyError> {
-    let Some(node) = unique_child(doc, "defaults", "the policy document")? else {
-        return Ok(Defaults::default());
-    };
-
-    let children = match node.children() {
-        Some(c) => c,
-        None => {
-            return Ok(Defaults::default());
-        }
-    };
+    // The filesystem and network grants of the process live in `runtime`
+    // from version 4 on; syscalls and environment stay in `defaults`.
+    let (block, startup) = startup_block(doc, version)?;
+    let empty = KdlDocument::new();
+    let startup = startup.unwrap_or(&empty);
+    let children = unique_child(doc, "defaults", "the policy document")?
+        .and_then(|n| n.children())
+        .unwrap_or(&empty);
+    let context = format!("'{block}'");
 
     let mut fs_replace = false;
-    let fs = if let Some(n) = unique_child(children, "filesystem", "'defaults'")? {
-        fs_replace = parse_replace_flag(n, "defaults.filesystem", version)?;
+    let fs = if let Some(n) = unique_child(startup, "filesystem", &context)? {
+        fs_replace = parse_replace_flag(n, &format!("{block}.filesystem"), version)?;
         if let Some(c) = n.children() {
             parse_fs_allows(c)?
         } else {
@@ -298,8 +306,8 @@ fn parse_defaults(doc: &KdlDocument, version: u32) -> Result<Defaults, PolicyErr
     };
 
     let mut network_replace = false;
-    let network = if let Some(n) = unique_child(children, "network", "'defaults'")? {
-        network_replace = parse_replace_flag(n, "defaults.network", version)?;
+    let network = if let Some(n) = unique_child(startup, "network", &context)? {
+        network_replace = parse_replace_flag(n, &format!("{block}.network"), version)?;
         if let Some(c) = n.children() {
             parse_network_rules(c, version)?
         } else {
@@ -577,7 +585,20 @@ pub(crate) fn parse_trajectory(
     Ok((enabled, rules))
 }
 
-pub(crate) fn defaults_to_layer(defaults: &Defaults) -> PolicyLayer {
+/// What `defaults` contributes to every tool. Version 4 keeps the
+/// process-wide grants out of it: `runtime` never becomes permission for
+/// a call argument.
+pub(crate) fn defaults_to_layer(defaults: &Defaults, version: u32) -> PolicyLayer {
+    if version >= ISOLATION_VERSION {
+        return defaults_to_layer(
+            &Defaults {
+                syscalls: defaults.syscalls.clone(),
+                syscalls_replace: defaults.syscalls_replace,
+                ..Defaults::default()
+            },
+            ISOLATION_VERSION - 1,
+        );
+    }
     let mut allowed_paths = Vec::new();
     let mut read_only_paths = Vec::new();
     let mut read_write_paths = Vec::new();
@@ -600,6 +621,7 @@ pub(crate) fn defaults_to_layer(defaults: &Defaults) -> PolicyLayer {
             denied_paths: defaults.fs.denied_paths.clone(),
             allow_specified,
             require_path: None,
+            scoped: Vec::new(),
         })
     } else {
         None
@@ -650,6 +672,8 @@ pub(crate) fn defaults_to_layer(defaults: &Defaults) -> PolicyLayer {
             // the destination rules they qualify.
             egress_rules: defaults.network.outbound.egress_rules(),
             allow_specified: net_allow_specified,
+            scoped: Vec::new(),
+            inbound: None,
         })
     } else {
         None
@@ -685,10 +709,10 @@ fn parse_layer_children(
     let fs = if let Some(n) = unique_child(children, "filesystem", context)? {
         fs_replace = parse_replace_flag(n, &format!("{context}.filesystem"), version)?;
         if let Some(c) = n.children() {
-            let policy = parse_tool_fs(c)?;
+            let policy = parse_tool_fs(c, version)?;
             check_none_needs_replace(
                 policy.allow_specified,
-                !policy.allowed_paths.is_empty(),
+                !policy.allowed_paths.is_empty() || policy.scoped.iter().any(|s| s.is_allow()),
                 fs_replace,
                 &format!("{context}.filesystem"),
                 version,
@@ -717,12 +741,13 @@ fn parse_layer_children(
     let network = if let Some(n) = unique_child(children, "network", context)? {
         network_replace = parse_replace_flag(n, &format!("{context}.network"), version)?;
         if let Some(c) = n.children() {
-            let policy = parse_tool_network(c)?;
+            let policy = parse_tool_network(c, version)?;
             check_none_needs_replace(
                 policy.allow_specified,
                 !policy.allowed_hosts.is_empty()
                     || !policy.allowed_cidrs.is_empty()
-                    || policy.egress_rules.iter().any(|r| r.allow),
+                    || policy.egress_rules.iter().any(|r| r.allow)
+                    || policy.has_scoped_allow(),
                 network_replace,
                 &format!("{context}.network"),
                 version,
@@ -915,6 +940,7 @@ pub(crate) fn resolve_tool_args_schema(
 pub(crate) fn validate_tool_shape_v2(
     node: &kdl::KdlNode,
     tool_name: &str,
+    version: u32,
 ) -> Result<(), PolicyError> {
     if node.entries().iter().filter(|e| e.name().is_none()).count() > 1 {
         return Err(PolicyError::KdlParse(format!(
@@ -925,6 +951,7 @@ pub(crate) fn validate_tool_shape_v2(
         if let Some(prop) = entry.name() {
             match prop.value() {
                 "deny" | "args_schema" | "side_effect" | "input_responses" | "profile" => {}
+                "worker" if version >= ISOLATION_VERSION => {}
                 other => {
                     return Err(PolicyError::KdlParse(format!(
                         "unknown property '{other}' on tool '{tool_name}'; version 2 tool entries \

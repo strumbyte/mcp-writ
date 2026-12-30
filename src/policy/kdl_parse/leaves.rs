@@ -2,11 +2,52 @@ use kdl::KdlDocument;
 
 use super::unique_child;
 use crate::error::PolicyError;
+use crate::policy::isolation::{
+    ArgumentScope, ISOLATION_VERSION, PathAccess, ScopedEgress, ScopedPath,
+};
 use crate::policy::opaque::{MAX_OPAQUE_FIELDS, OpaqueField};
 use crate::policy::{
     FsPolicy, FsToolPolicy, NetworkPolicy, OutboundPolicy, SyscallPolicy, ToolNetworkPolicy,
     ToolSyscallPolicy,
 };
+
+/// The `argument` property of a version 4 tool rule: a string names one
+/// call argument, `#false` (allow only) keeps the rule for the process.
+fn parse_argument_scope(
+    node: &kdl::KdlNode,
+    is_allow: bool,
+    version: u32,
+) -> Result<Option<ArgumentScope>, PolicyError> {
+    if version < ISOLATION_VERSION {
+        return Ok(None);
+    }
+    let Some(value) = node.get("argument") else {
+        return Ok(None);
+    };
+    match (value.as_string(), value.as_bool()) {
+        (Some(name), _) if !name.is_empty() => Ok(Some(ArgumentScope::Named(name.to_string()))),
+        (_, Some(false)) if is_allow => Ok(Some(ArgumentScope::ProcessOnly)),
+        (_, Some(false)) => Err(PolicyError::KdlParse(
+            "'argument=#false' is only valid on 'allow'; a 'deny' without 'argument' already \
+             applies to the process and to every argument"
+                .into(),
+        )),
+        _ => Err(PolicyError::KdlParse(format!(
+            "'argument' on '{}' must be a non-empty argument name{}",
+            node.name().value(),
+            if is_allow { " or #false" } else { "" }
+        ))),
+    }
+}
+
+/// `inbound allow=#bool`, the only spelling of a listener grant.
+fn parse_inbound_node(node: &kdl::KdlNode) -> Result<bool, PolicyError> {
+    node.get("allow").and_then(|v| v.as_bool()).ok_or_else(|| {
+        PolicyError::KdlParse(
+            "'inbound' node in network must have allow=#true or allow=#false".into(),
+        )
+    })
+}
 
 /// `process deny-all=#true` means no exec grant. `#false` or `allow` grants exec.
 pub(crate) fn parse_process_exec_allowed(node: &kdl::KdlNode) -> Result<bool, PolicyError> {
@@ -171,7 +212,11 @@ pub(crate) fn parse_fs_allows(doc: &KdlDocument) -> Result<FsPolicy, PolicyError
 }
 
 /// Parse filesystem allow/deny nodes into FsToolPolicy (for tools).
-pub(crate) fn parse_tool_fs(doc: &KdlDocument) -> Result<FsToolPolicy, PolicyError> {
+///
+/// `version` gates the `argument` property: a scoped rule goes to
+/// `scoped` instead of the plain lists.
+pub(crate) fn parse_tool_fs(doc: &KdlDocument, version: u32) -> Result<FsToolPolicy, PolicyError> {
+    let mut scoped = Vec::new();
     let mut allowed_paths = Vec::new();
     let mut read_only_paths = Vec::new();
     let mut read_write_paths = Vec::new();
@@ -246,6 +291,7 @@ pub(crate) fn parse_tool_fs(doc: &KdlDocument) -> Result<FsToolPolicy, PolicyErr
                 for entry in node.entries() {
                     if let Some(prop_name) = entry.name()
                         && prop_name.value() != "mode"
+                        && !(prop_name.value() == "argument" && version >= ISOLATION_VERSION)
                     {
                         return Err(PolicyError::KdlParse(format!(
                             "unknown property '{}' on 'allow' node in filesystem",
@@ -271,6 +317,18 @@ pub(crate) fn parse_tool_fs(doc: &KdlDocument) -> Result<FsToolPolicy, PolicyErr
                     "read"
                 };
 
+                if let Some(scope) = parse_argument_scope(node, true, version)? {
+                    scoped.push(ScopedPath {
+                        path: path.to_string(),
+                        access: if mode == "write" {
+                            PathAccess::Write
+                        } else {
+                            PathAccess::Read
+                        },
+                        scope,
+                    });
+                    continue;
+                }
                 allowed_paths.push(path.to_string());
                 if mode == "write" {
                     read_write_paths.push(path.to_string());
@@ -296,12 +354,22 @@ pub(crate) fn parse_tool_fs(doc: &KdlDocument) -> Result<FsToolPolicy, PolicyErr
                     ));
                 }
                 for entry in node.entries() {
-                    if let Some(prop_name) = entry.name() {
+                    if let Some(prop_name) = entry.name()
+                        && !(prop_name.value() == "argument" && version >= ISOLATION_VERSION)
+                    {
                         return Err(PolicyError::KdlParse(format!(
                             "unexpected property '{}' on 'deny' node in filesystem",
                             prop_name.value()
                         )));
                     }
+                }
+                if let Some(scope) = parse_argument_scope(node, false, version)? {
+                    scoped.push(ScopedPath {
+                        path: path.to_string(),
+                        access: PathAccess::Deny,
+                        scope,
+                    });
+                    continue;
                 }
                 denied_paths.push(path.to_string());
             }
@@ -320,6 +388,7 @@ pub(crate) fn parse_tool_fs(doc: &KdlDocument) -> Result<FsToolPolicy, PolicyErr
         denied_paths,
         allow_specified,
         require_path,
+        scoped,
     })
 }
 
@@ -387,6 +456,7 @@ fn parse_network_rule_node(
     node: &kdl::KdlNode,
     is_allow: bool,
     posture_aware: bool,
+    scopes_allowed: bool,
 ) -> Result<NetNodeParse, PolicyError> {
     let name = node.name().to_string();
     let host_prop = node.get("host");
@@ -403,7 +473,8 @@ fn parse_network_rule_node(
             if !matches!(
                 prop_name.value(),
                 "host" | "cidr" | "unix" | "proto" | "port"
-            ) {
+            ) && !(scopes_allowed && prop_name.value() == "argument")
+            {
                 return Err(PolicyError::KdlParse(format!(
                     "unexpected property '{}' on '{name}' node in network",
                     prop_name.value()
@@ -631,7 +702,16 @@ fn parse_network_rule_node(
 /// are IP-layer rules — the two never fold into one another. The
 /// `proto=`/`port=` grammar is the defaults-level one; qualifiers ride
 /// in `egress_rules` so a tool block round-trips through emit intact.
-pub(crate) fn parse_tool_network(doc: &KdlDocument) -> Result<ToolNetworkPolicy, PolicyError> {
+///
+/// Version 4 adds `inbound`, the `argument` property, and a bare
+/// `allow host="*"` that means every destination, protocol and port.
+pub(crate) fn parse_tool_network(
+    doc: &KdlDocument,
+    version: u32,
+) -> Result<ToolNetworkPolicy, PolicyError> {
+    let isolated = version >= ISOLATION_VERSION;
+    let mut scoped = Vec::new();
+    let mut inbound = None;
     let mut allowed_hosts = Vec::new();
     let mut allowed_cidrs = Vec::new();
     let mut denied_hosts = Vec::new();
@@ -676,6 +756,15 @@ pub(crate) fn parse_tool_network(doc: &KdlDocument) -> Result<ToolNetworkPolicy,
                 true
             }
             "deny" => false,
+            "inbound" if isolated => {
+                if inbound.is_some() {
+                    return Err(PolicyError::KdlParse(
+                        "duplicate 'inbound' in network block".into(),
+                    ));
+                }
+                inbound = Some(parse_inbound_node(node)?);
+                continue;
+            }
             _ => {
                 return Err(PolicyError::KdlParse(format!(
                     "unexpected node '{name}' in network block; expected 'allow' or 'deny'"
@@ -683,7 +772,25 @@ pub(crate) fn parse_tool_network(doc: &KdlDocument) -> Result<ToolNetworkPolicy,
             }
         };
 
-        let parsed = parse_network_rule_node(node, is_allow, false)?;
+        let mut parsed = parse_network_rule_node(node, is_allow, false, isolated)?;
+        if isolated
+            && is_allow
+            && node.get("proto").is_none()
+            && node.get("host").and_then(|v| v.as_string()) == Some("*")
+            && let Some(rule) = &mut parsed.rule
+            && rule.port.is_none()
+        {
+            rule.proto = crate::policy::EgressProto::Any;
+        }
+        if let Some(scope) = parse_argument_scope(node, is_allow, version)? {
+            if let Some(rule) = parsed.rule {
+                let entry = ScopedEgress { rule, scope };
+                if !scoped.contains(&entry) {
+                    scoped.push(entry);
+                }
+            }
+            continue;
+        }
         // The tool level has no posture — `host="*"` is an ordinary
         // wildcard rule here (`parse_network_rule_node` with
         // `posture_aware=false` returns it through `host`/`rule`).
@@ -721,6 +828,8 @@ pub(crate) fn parse_tool_network(doc: &KdlDocument) -> Result<ToolNetworkPolicy,
         denied_cidrs,
         egress_rules,
         allow_specified,
+        scoped,
+        inbound,
     })
 }
 
@@ -908,7 +1017,7 @@ pub(crate) fn parse_network_rules(
         match name.as_str() {
             "allow" | "deny" => {
                 let is_allow = name == "allow";
-                let parsed = parse_network_rule_node(node, is_allow, true)?;
+                let parsed = parse_network_rule_node(node, is_allow, true, false)?;
                 if let Some(deny) = parsed.posture {
                     deny_all = deny;
                     continue;
@@ -976,12 +1085,7 @@ pub(crate) fn parse_network_rules(
                     ));
                 }
                 inbound_seen = true;
-                let allow = node.get("allow").and_then(|v| v.as_bool()).ok_or_else(|| {
-                    PolicyError::KdlParse(
-                        "'inbound' node in network must have allow=#true or allow=#false".into(),
-                    )
-                })?;
-                inbound.allow_listen = allow;
+                inbound.allow_listen = parse_inbound_node(node)?;
             }
             _ => {
                 return Err(PolicyError::KdlParse(format!(

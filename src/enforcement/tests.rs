@@ -585,6 +585,7 @@ fn plan_report_serializes_status_reason_and_plan() {
         }],
         remediation: vec!["install 'missing-cmd' or pass an absolute path".to_string()],
         plan: None,
+        worker_plan: None,
     };
     let json = report.to_json();
     let parsed = nojson::RawJson::parse(&json).expect("valid json");

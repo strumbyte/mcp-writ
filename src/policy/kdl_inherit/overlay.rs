@@ -71,7 +71,7 @@ pub(crate) fn tool_key(server: Option<&str>, name: &str) -> String {
 /// declares the outbound posture; the same spelling carrying `proto=`/
 /// `port=` is a scoped rule, not a posture — mirroring the parser's
 /// posture test.
-pub(super) fn declares_network_posture(net_children: &KdlDocument) -> bool {
+pub(crate) fn declares_network_posture(net_children: &KdlDocument) -> bool {
     net_children.nodes().iter().any(|n| {
         matches!(n.name().value(), "allow" | "deny")
             && n.get("host").and_then(|v| v.as_string()) == Some("*")

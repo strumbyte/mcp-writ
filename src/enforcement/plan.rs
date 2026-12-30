@@ -6,6 +6,7 @@ use crate::execution::ExecutionTarget;
 
 use super::check::PolicyWarningRecord;
 use super::model::EnforcementPlan;
+use super::workers::WorkerPlanRecord;
 
 // ---------------------------------------------------------------------------
 // `plan` diagnostics
@@ -127,4 +128,7 @@ pub struct PlanReport {
     /// [`LaunchReport::plan`](crate::enforcement::LaunchReport::plan)
     /// serializes to.
     pub plan: Option<EnforcementPlan>,
+    /// The workers of a `policy version=4` policy, which `plan` shows in
+    /// place of the enforcement plan.
+    pub worker_plan: Option<WorkerPlanRecord>,
 }

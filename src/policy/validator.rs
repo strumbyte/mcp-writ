@@ -14,12 +14,11 @@ pub(crate) use paths::covers_or_same_for;
 pub(crate) use paths::deny_pattern_intersects_literal_recursive_grant;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 pub(crate) use paths::deny_pattern_intersects_recursive_grant;
-#[cfg(target_os = "macos")]
-pub(crate) use paths::deny_pattern_intersects_recursive_grant_for;
 #[cfg(target_os = "linux")]
 pub(crate) use paths::deny_pattern_with_literal_prefix_covers;
 pub(crate) use paths::landlock_grant_base;
 pub use paths::{covers_or_same, deny_pattern_covers, normalize_fs_pattern};
+pub(crate) use paths::{deny_pattern_intersects_recursive_grant_for, path_covers};
 #[cfg(any(target_os = "windows", test))]
 pub(crate) use psec::{
     NAME_LAYER_GUIDANCE, entry_needs_name_layer, psec_fs_path_expressible, psec_ipv4_expressible,
@@ -75,12 +74,16 @@ fn validate_policy_inner(
     validate_required_fields(policy)?;
     validate_duplicate_tools(policy)?;
     validate_paths(policy)?;
+    super::isolation::plan::validate_declarations(policy)?;
     if let Some(target) = target {
         validate_subpath_denials(policy, target.workload_os)?;
+        if policy.uses_isolation() {
+            validate_workers(policy, target)?;
+        }
     }
     validate_hash_entries(policy)?;
     validate_unix_optins(policy, target)?;
-    if let Some(target) = target {
+    if let Some(target) = target.filter(|_| !policy.uses_isolation()) {
         validate_target_network_enforcement(policy, target)?;
         validate_psec_expressibility(policy, target)?;
     }
@@ -95,6 +98,30 @@ fn validate_policy_inner(
     validate_deputy_contracts(policy)?;
     validate_opaque_declarations(policy)?;
     validate_args_schemas(policy)?;
+    Ok(())
+}
+
+/// Version 4: what a target can enforce is decided per worker, on the
+/// permissions that worker would really receive.
+fn validate_workers(policy: &Policy, target: &ExecutionTarget) -> Result<(), PolicyError> {
+    for mut worker in super::isolation::plan::plan_policy(policy, target)?.workers {
+        validate_target_network_enforcement(&worker.process_policy, target)?;
+        // PSEC takes literal paths and covers what is below them, which is
+        // what the trailing `/**` says.
+        let fs = &mut worker.process_policy.fs;
+        for path in [&mut fs.read_only, &mut fs.read_write, &mut fs.executable]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(base) = path
+                .strip_suffix("/**")
+                .or_else(|| path.strip_suffix("\\**"))
+            {
+                *path = base.to_string();
+            }
+        }
+        validate_psec_expressibility(&worker.process_policy, target)?;
+    }
     Ok(())
 }
 
@@ -231,7 +258,8 @@ fn validate_trajectory_requires_side_effect(policy: &Policy) -> Result<(), Polic
 /// Allowed values: `read_only` / `write` / `network` / `execute`.
 /// `read_only` forbids write globs (except `/dev/null`), a tool-explicit network sub-policy, and
 /// process exec. `write` combined with process exec (anything other than
-/// `process deny-all`) is an error in v1.
+/// `process deny-all`) is an error up to v3. Version 4 enforces child
+/// processes on their own, so a reader may start one (`git status`).
 fn validate_side_effect_consistency(policy: &Policy) -> Result<(), PolicyError> {
     use crate::policy::SideEffect;
 
@@ -255,7 +283,7 @@ fn validate_side_effect_consistency(policy: &Policy) -> Result<(), PolicyError> 
                         tool.name
                     )));
                 }
-                if tool.process_exec_allowed {
+                if tool.process_exec_allowed && !policy.uses_isolation() {
                     return Err(PolicyError::Validation(format!(
                         "tool '{}' has side_effect=\"read_only\" but allows process execution",
                         tool.name
@@ -263,7 +291,7 @@ fn validate_side_effect_consistency(policy: &Policy) -> Result<(), PolicyError> 
                 }
             }
             SideEffect::Write => {
-                if tool.process_exec_allowed {
+                if tool.process_exec_allowed && !policy.uses_isolation() {
                     return Err(PolicyError::Validation(format!(
                         "tool '{}' has side_effect=\"write\" combined with process execution; \
                          v1 is strict (process deny-all is the only allowed exec pairing)",
@@ -283,7 +311,7 @@ fn validate_side_effect_consistency(policy: &Policy) -> Result<(), PolicyError> 
 fn tool_has_write_glob(tool: &crate::policy::ToolPolicy) -> bool {
     tool.fs
         .as_ref()
-        .is_some_and(|fs| fs.read_write_paths.iter().any(|p| p != "/dev/null"))
+        .is_some_and(|fs| fs.process_writes().any(|p| p != "/dev/null"))
 }
 
 /// Check that the policy version is supported: v1 (open `tool` shape) and
@@ -464,13 +492,19 @@ fn validate_subpath_denials(policy: &Policy, os: TargetOs) -> Result<(), PolicyE
         }
         if let Some(ref fs) = tool.fs {
             for denied in &fs.denied_paths {
-                for allowed in &fs.allowed_paths {
+                let scoped = fs.scoped.iter().filter(|s| s.is_allow()).map(|s| &s.path);
+                for allowed in fs.allowed_paths.iter().chain(scoped) {
                     if covers_or_same_for(allowed, denied, os) {
                         return Err(PolicyError::Validation(format!(
                             "tool '{}' path '{}' is denied under allowed parent path '{}'. Landlock additive rulesets cannot carve out sub-path denials under an allowed directory",
                             tool.name, denied, allowed
                         )));
                     }
+                }
+                // Version 4 compares the denies of a tool with the
+                // grants of its own worker instead.
+                if policy.uses_isolation() {
+                    continue;
                 }
                 for global_allowed in policy
                     .fs
@@ -506,6 +540,10 @@ fn validate_subpath_denials(policy: &Policy, os: TargetOs) -> Result<(), PolicyE
                 )));
             }
         }
+    }
+
+    if policy.uses_isolation() {
+        return Ok(());
     }
 
     // 3. Writable ∩ executable is a drop-and-run channel: a directory the

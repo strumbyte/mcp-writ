@@ -295,10 +295,16 @@ impl PendingWarnings {
                         kind: LoadWarningKind::Inbound,
                         file: path.clone(),
                         line: None,
-                        message: "declares 'defaults.network' without 'inbound' — an \
-                                 inherited `inbound allow=#true` grant stays in effect; \
-                                 declare `inbound allow=#false` to refuse listeners"
-                            .to_string(),
+                        message: format!(
+                            "declares '{}.network' without 'inbound' — an \
+                             inherited `inbound allow=#true` grant stays in effect; \
+                             declare `inbound allow=#false` to refuse listeners",
+                            if policy.uses_isolation() {
+                                "runtime"
+                            } else {
+                                "defaults"
+                            }
+                        ),
                     });
                 }
             }

@@ -469,6 +469,23 @@ impl Provenance {
         });
     }
 
+    /// Version 4 spells the process-wide grants `runtime`. The merges
+    /// write one set of field names for every version, so the finished
+    /// log is where the names change.
+    pub(crate) fn rename_process_fields(&mut self) {
+        for record in &mut self.records {
+            for block in ["filesystem", "network"] {
+                if let Some(rest) = record
+                    .field
+                    .strip_prefix("defaults.")
+                    .filter(|rest| rest.starts_with(block))
+                {
+                    record.field = format!("runtime.{rest}");
+                }
+            }
+        }
+    }
+
     /// The records a finished load carries on the policy.
     pub(crate) fn finish(self) -> PolicyProvenance {
         PolicyProvenance {
@@ -502,7 +519,11 @@ pub struct LoadWarning {
     /// re-declaration skipped `inbound` while a listener grant stayed
     /// live; `posture` — a declaration weakened a fail-secure setting;
     /// `shadowed-allow` — a tool-level `network` block declared
-    /// `deny host="*"` beside allow rules the wildcard already covers.
+    /// `deny host="*"` beside allow rules the wildcard already covers;
+    /// `tool-union` — up to version 3, a grant reaches tools that do not
+    /// declare it; `write-overlap` — in version 4, a read-only argument
+    /// can name a place its worker may write; `missing-path` — in
+    /// version 4, an allowed path does not exist here.
     pub kind: LoadWarningKind,
     /// The file whose declaration the warning names.
     pub file: PathBuf,
@@ -518,6 +539,9 @@ pub enum LoadWarningKind {
     Inbound,
     Posture,
     ShadowedAllow,
+    ToolUnion,
+    WriteOverlap,
+    MissingPath,
 }
 
 impl LoadWarningKind {
@@ -528,6 +552,9 @@ impl LoadWarningKind {
             Self::Inbound => "inbound",
             Self::Posture => "posture",
             Self::ShadowedAllow => "shadowed-allow",
+            Self::ToolUnion => "tool-union",
+            Self::WriteOverlap => "write-overlap",
+            Self::MissingPath => "missing-path",
         }
     }
 }

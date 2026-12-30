@@ -209,7 +209,6 @@ pub(crate) fn deny_pattern_intersects_recursive_grant(deny: &str, grant: &str) -
     deny_pattern_intersects_recursive_grant_for(deny, grant, TargetOs::host())
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos", test))]
 pub(crate) fn deny_pattern_intersects_recursive_grant_for(
     deny: &str,
     grant: &str,
@@ -493,7 +492,7 @@ fn pattern_components_cover(pattern_parts: &[String], text_parts: &[String], os:
 /// components, including zero; components after an interior `**` still
 /// have to match. Once the whole allow pattern has matched, a denied
 /// path continuing beneath that point is covered as a descendant.
-pub(super) fn path_covers(allowed: &str, denied: &str, os: TargetOs) -> bool {
+pub(crate) fn path_covers(allowed: &str, denied: &str, os: TargetOs) -> bool {
     let allow_parts = pattern_components(allowed, os);
     let deny_parts = pattern_components(denied, os);
     if allow_parts.is_empty() {

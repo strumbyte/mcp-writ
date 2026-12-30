@@ -596,7 +596,7 @@ fn test_replace_flag_requires_v3() {
 // ── ancestor version validation ─────────────────────────────────────
 
 // Every file in a composition validates its own version: a v3 entry
-// with a v3 ancestor loads; a v4 ancestor is refused with the same
+// with a v3 ancestor loads; a v5 ancestor is refused with the same
 // "unsupported policy version" surface a v1/v2-only binary gives a v3
 // document.
 #[test]
@@ -613,7 +613,7 @@ fn test_v3_ancestor_version_still_validated() {
     .unwrap();
     load_kdl_policy(&dir.join("child.kdl")).unwrap();
 
-    std::fs::write(dir.join("future.kdl"), "policy version=4\n").unwrap();
+    std::fs::write(dir.join("future.kdl"), "policy version=5\n").unwrap();
     std::fs::write(
         dir.join("from_future.kdl"),
         r#"
@@ -624,7 +624,7 @@ fn test_v3_ancestor_version_still_validated() {
     .unwrap();
     let err = load_kdl_policy(&dir.join("from_future.kdl")).unwrap_err();
     assert!(
-        err.to_string().contains("unsupported policy version 4"),
+        err.to_string().contains("unsupported policy version 5"),
         "a version newer than supported must refuse, in any position: {err}"
     );
     assert!(

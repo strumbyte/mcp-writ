@@ -3,6 +3,7 @@ use std::path::Path;
 
 use kdl::KdlDocument;
 
+use crate::policy::isolation::ISOLATION_VERSION;
 use crate::policy::provenance::DeclOrigin;
 
 use super::{declares_network_posture, node_line, tool_key};
@@ -183,8 +184,19 @@ impl OverlayDecl {
                 );
             }
         }
-        if let Some(defaults) = doc.get("defaults").and_then(|d| d.children()) {
-            for name in ["filesystem", "syscalls", "network", "environment"] {
+        let isolated = version >= ISOLATION_VERSION;
+        for (block, names) in [
+            ("defaults", &["syscalls", "environment"][..]),
+            // One set of keys for both spellings of the process grants.
+            (
+                if isolated { "runtime" } else { "defaults" },
+                &["filesystem", "network", "process"][..],
+            ),
+        ] {
+            let Some(defaults) = doc.get(block).and_then(|d| d.children()) else {
+                continue;
+            };
+            for name in names {
                 if let Some(node) = defaults.get(name) {
                     self.origins.insert(
                         format!("defaults.{name}"),
@@ -195,7 +207,8 @@ impl OverlayDecl {
                     );
                 }
             }
-            self.defaults_filesystem |= defaults.get("filesystem").is_some();
+            self.defaults_filesystem |=
+                names.contains(&"filesystem") && defaults.get("filesystem").is_some();
             // `replace=#true` is a `policy version=3` property — under
             // earlier versions it cannot have parsed, so the flag only
             // reads when this document declared v3.

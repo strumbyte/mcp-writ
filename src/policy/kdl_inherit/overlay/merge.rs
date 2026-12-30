@@ -419,6 +419,24 @@ pub(in crate::policy::kdl_inherit) fn merge_into_policy(
         prov.set("defaults.filesystem.secret-overlay", f, l);
     }
 
+    if overlay.runtime_process.is_some() {
+        base.runtime_process = overlay.runtime_process;
+        let (f, l) = decl.origin("defaults.process", file);
+        prov.set("runtime.process", f, l);
+    }
+    crate::policy::isolation::merge_server_isolation(&mut base.isolation, &overlay.isolation, true);
+    for entry in &overlay.isolation {
+        let server = entry.server.as_deref().unwrap_or("<unnamed>");
+        let key = format!("server {server:?}");
+        let (f, l) = decl.origin(&key, file);
+        if entry.mode.is_some() {
+            prov.set(format!("{key}.workers"), f, l);
+        }
+        if entry.runtime.is_some() {
+            prov.set(format!("{key}.runtime"), f, l);
+        }
+    }
+
     // logging: overlay wins only if the overlay side declared it
     if decl.logging {
         base.logging = overlay.logging.clone();
@@ -546,6 +564,10 @@ pub(in crate::policy::kdl_inherit) fn merge_into_policy(
             if tool.deputy.is_some() {
                 existing.deputy = tool.deputy.clone();
                 prov.set(format!("{key}.deputy"), f, l);
+            }
+            if tool.worker.is_some() {
+                existing.worker = tool.worker.clone();
+                prov.set(format!("{key}.worker"), f, l);
             }
             // `arguments { opaque ... }` unions — a declaration set has
             // no way to remove a field, so an overlay can only add to

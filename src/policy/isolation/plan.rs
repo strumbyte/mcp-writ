@@ -1,0 +1,986 @@
+//! From a version 4 policy to the permissions of each worker.
+//!
+//! This is the only place that adds permissions up. Everything it decides
+//! depends on the policy and the target OS passed in, so the result for
+//! every OS can be compared on one machine.
+
+use std::collections::BTreeSet;
+
+use crate::error::PolicyError;
+use crate::execution::{ExecutionTarget, TargetOs};
+use crate::policy::{
+    EgressDest, EgressProto, EgressRule, FsPolicy, InboundPolicy, NetworkPolicy, OutboundPolicy,
+    Policy, ToolPolicy, host,
+};
+
+use super::overlap::{NULL_DEVICE, OverlapWarning, PathSpace, read_only_arguments};
+use super::{EffectiveRuntime, MAX_WORKERS, ScopedPath, WorkerMode};
+
+/// How a report spells the permission to start child processes.
+pub const CHILD_PROCESSES: &str = "start child processes";
+
+/// One worker of one server.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct WorkerId {
+    pub server: Option<String>,
+    pub name: String,
+}
+
+/// A permission of a worker and the declarations it comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantSource {
+    pub grant: String,
+    pub from: Vec<String>,
+}
+
+/// The process one or more tools run in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerPlan {
+    pub id: WorkerId,
+    /// Handles every request that is not a tool call.
+    pub control: bool,
+    pub tools: Vec<String>,
+    /// `fs`, `network` and `runtime_process` are the sum of `runtime` and
+    /// this worker's tools; there are no per-tool rules left in it.
+    pub process_policy: Policy,
+    pub origins: Vec<GrantSource>,
+}
+
+/// Every worker of a policy, with the findings that do not refuse it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IsolationPlan {
+    pub workers: Vec<WorkerPlan>,
+    pub overlaps: Vec<OverlapWarning>,
+}
+
+/// What one process may do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Authority {
+    fs: FsPolicy,
+    open_egress: bool,
+    rules: Vec<EgressRule>,
+    denied_hosts: Vec<String>,
+    denied_cidrs: Vec<String>,
+    inbound: bool,
+    process: bool,
+}
+
+/// An [`Authority`] reduced to what decides the grouping: redundant
+/// entries are gone and spellings are normalized without following links,
+/// so the same policy gives the same workers on every machine.
+type AuthorityKey = BTreeSet<String>;
+
+/// Plan every server of `policy` for `target`.
+pub fn plan_policy(
+    policy: &Policy,
+    target: &ExecutionTarget,
+) -> Result<IsolationPlan, PolicyError> {
+    let space = PathSpace::new(target);
+    let mut servers: Vec<Option<String>> = Vec::new();
+    let declared = policy
+        .tools
+        .iter()
+        .map(|t| &t.server)
+        .chain(policy.isolation.iter().map(|e| &e.server));
+    for server in declared {
+        if !servers.contains(server) {
+            servers.push(server.clone());
+        }
+    }
+    if servers.is_empty() {
+        servers.push(None);
+    }
+    let mut plan = IsolationPlan::default();
+    for server in &servers {
+        let part = plan_workers(policy, server.as_deref(), &space)?;
+        plan.workers.extend(part.workers);
+        plan.overlaps.extend(part.overlaps);
+    }
+    Ok(plan)
+}
+
+/// Plan one server, or say why its declarations cannot be kept.
+pub fn plan_workers(
+    policy: &Policy,
+    server: Option<&str>,
+    space: &PathSpace,
+) -> Result<IsolationPlan, PolicyError> {
+    let context = server_label(server);
+    let runtime = policy.effective_runtime(server);
+    let tools: Vec<&ToolPolicy> = policy
+        .tools
+        .iter()
+        .filter(|t| t.allowed && t.server.as_deref() == server)
+        .collect();
+    refuse_runtime_deny_under_allow(&context, &runtime, space)?;
+    refuse_runtime_write_over_reads(&context, &runtime, &tools, space)?;
+
+    let isolation = policy.server_isolation(server);
+    let mode = isolation.and_then(|e| e.mode);
+    let groups = group_tools(&runtime, &tools, mode, space.os());
+    if mode.is_none() && groups.len() > 1 {
+        return Err(undeclared_split(&context, &runtime, &groups, space.os()));
+    }
+    if groups.len() > MAX_WORKERS {
+        return Err(refusal(format!(
+            "{context} needs {} workers, more than the limit of {MAX_WORKERS}; put tools that may \
+             share permissions into one worker with 'worker=\"name\"'",
+            groups.len()
+        )));
+    }
+
+    let names = worker_names(mode, &groups);
+    let authorities: Vec<Authority> = groups.iter().map(|g| authority(&runtime, g)).collect();
+    let control = control_worker(
+        &context,
+        isolation.and_then(|e| e.control.as_deref()),
+        &groups,
+        &names,
+        &authorities,
+        space.os(),
+    )?;
+
+    let mut plan = IsolationPlan::default();
+    for (index, (group, authority)) in groups.iter().zip(&authorities).enumerate() {
+        let label = format!("{context}, worker '{}'", names[index]);
+        refuse_denies_covered_by_others(&label, &runtime, group, space)?;
+        refuse_writable_code(&label, authority, space)?;
+        for tool in group {
+            plan.overlaps
+                .extend(read_only_arguments(space, tool, group));
+        }
+        plan.workers.push(WorkerPlan {
+            id: WorkerId {
+                server: server.map(String::from),
+                name: names[index].clone(),
+            },
+            control: index == control,
+            tools: group.iter().map(|t| t.name.clone()).collect(),
+            process_policy: process_policy(policy, authority),
+            origins: origins(&runtime, group),
+        });
+    }
+    Ok(plan)
+}
+
+/// Checks that need no worker plan and hold for every target.
+pub fn validate_declarations(policy: &Policy) -> Result<(), PolicyError> {
+    if !policy.uses_isolation() {
+        let scoped = policy.tools.iter().any(|t| {
+            t.worker.is_some()
+                || t.fs.as_ref().is_some_and(|fs| !fs.scoped.is_empty())
+                || t.network
+                    .as_ref()
+                    .is_some_and(|n| !n.scoped.is_empty() || n.inbound.is_some())
+        });
+        if scoped || !policy.isolation.is_empty() || policy.runtime_process.is_some() {
+            return Err(refusal(
+                "'runtime', 'workers', 'worker', 'argument' and a tool's 'inbound' require \
+                 'policy version=4'"
+                    .into(),
+            ));
+        }
+        return Ok(());
+    }
+    let runtime_allows = std::iter::once(&policy.fs)
+        .chain(policy.server_runtime_fs())
+        .flat_map(|fs| {
+            fs.read_only
+                .iter()
+                .chain(&fs.read_write)
+                .chain(&fs.executable)
+        });
+    for path in runtime_allows {
+        check_allow_path(path, "'runtime'")?;
+    }
+    for tool in &policy.tools {
+        let context = format!("tool '{}'", tool.name);
+        for fs in tool.fs.iter() {
+            for path in fs.process_reads().chain(fs.process_writes()) {
+                check_allow_path(path, &context)?;
+            }
+            if let Some(empty) = fs.scoped.iter().find(|s| s.path.trim().is_empty()) {
+                return Err(refusal(format!(
+                    "{context} has an empty path with {}",
+                    empty.scope.to_kdl()
+                )));
+            }
+        }
+        if tool.worker.is_some() {
+            check_worker_name(policy, tool)?;
+        }
+    }
+    for entry in &policy.isolation {
+        let context = server_label(entry.server.as_deref());
+        if let Some(control) = &entry.control
+            && !policy
+                .tools
+                .iter()
+                .any(|t| t.allowed && t.server == entry.server && t.name == *control)
+        {
+            return Err(refusal(format!(
+                "{context}: control=\"{control}\" names no allowed tool of this server"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// A name that groups nothing is a misspelling or a leftover.
+fn check_worker_name(policy: &Policy, tool: &ToolPolicy) -> Result<(), PolicyError> {
+    let context = server_label(tool.server.as_deref());
+    let mode = policy
+        .server_isolation(tool.server.as_deref())
+        .and_then(|e| e.mode);
+    if mode != Some(WorkerMode::Split) {
+        return Err(refusal(format!(
+            "{context}: tool '{}' sets 'worker', which needs workers \"split\" on the server",
+            tool.name
+        )));
+    }
+    let used = policy
+        .tools
+        .iter()
+        .any(|t| t.allowed && t.server == tool.server && t.worker == tool.worker);
+    if !used {
+        return Err(refusal(format!(
+            "{context}: worker \"{}\" has no allowed tool",
+            tool.worker.as_deref().unwrap_or_default()
+        )));
+    }
+    Ok(())
+}
+
+/// Grants are a path and everything below it on every OS, so `dir/**` is
+/// the only wildcard an allow may use.
+fn check_allow_path(path: &str, context: &str) -> Result<(), PolicyError> {
+    let unified = path.replace('\\', "/");
+    let unified = unified.strip_prefix("//?/").unwrap_or(&unified);
+    let base = unified.strip_suffix("/**").unwrap_or(unified);
+    if base.split('/').any(|part| part.contains(['*', '?'])) {
+        return Err(refusal(format!(
+            "{context} allows '{path}', but version 4 accepts no wildcard other than a trailing \
+             '/**' in an allow; write the directory itself"
+        )));
+    }
+    Ok(())
+}
+
+fn refusal(message: String) -> PolicyError {
+    PolicyError::Validation(message)
+}
+
+fn server_label(server: Option<&str>) -> String {
+    match server {
+        Some(name) => format!("server '{name}'"),
+        None => "the unnamed server".to_string(),
+    }
+}
+
+/// A grant covers everything below it, so no mechanism can keep a deny
+/// inside it. The top-level and the server's block only meet here.
+fn refuse_runtime_deny_under_allow(
+    context: &str,
+    runtime: &EffectiveRuntime,
+    space: &PathSpace,
+) -> Result<(), PolicyError> {
+    for deny in &runtime.fs.denied_paths {
+        for allow in fs_allows(&runtime.fs) {
+            if space.covers(allow, deny) {
+                return Err(refusal(format!(
+                    "{context}: 'runtime' denies '{deny}' under '{allow}', which it allows; the \
+                     OS cannot leave out a part of an allowed directory"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Every worker receives `runtime`, so a write there would turn a tool's
+/// read permission into write permission no matter how tools are split. A
+/// named deny does not help: it never reaches the OS.
+fn refuse_runtime_write_over_reads(
+    context: &str,
+    runtime: &EffectiveRuntime,
+    tools: &[&ToolPolicy],
+    space: &PathSpace,
+) -> Result<(), PolicyError> {
+    for write in &runtime.fs.read_write {
+        for tool in tools {
+            for read in tool.fs.iter().flat_map(|fs| fs.process_reads()) {
+                if space.overlaps(write, read) {
+                    return Err(refusal(format!(
+                        "{context}: 'runtime' lets every worker write '{write}', which overlaps \
+                         '{read}' that tool '{}' may only read; move the write permission to the \
+                         tools that need it",
+                        tool.name
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A deny only reaches the OS as a missing grant, so it is void as soon as
+/// `runtime` or another tool in the same process brings the grant.
+fn refuse_denies_covered_by_others(
+    label: &str,
+    runtime: &EffectiveRuntime,
+    group: &[&ToolPolicy],
+    space: &PathSpace,
+) -> Result<(), PolicyError> {
+    let conflict = |tool: &str, deny: &str, source: &str, allow: &str| {
+        refusal(format!(
+            "{label}: tool '{tool}' denies '{deny}', but {source} allows '{allow}' in the same \
+             process, which overlaps it"
+        ))
+    };
+    for tool in group {
+        let denied = |list: Option<&Vec<String>>, inherited: &[String]| -> Vec<String> {
+            list.into_iter()
+                .flatten()
+                .filter(|d| !inherited.contains(d))
+                .cloned()
+                .collect()
+        };
+        let fs_denies = denied(
+            tool.fs.as_ref().map(|fs| &fs.denied_paths),
+            &runtime.fs.denied_paths,
+        );
+        let hosts = denied(
+            tool.network.as_ref().map(|n| &n.denied_hosts),
+            &runtime.network.outbound.denied_hosts,
+        );
+        let cidrs = denied(
+            tool.network.as_ref().map(|n| &n.denied_cidrs),
+            &runtime.network.outbound.denied_cidrs,
+        );
+        let dests: Vec<EgressDest> = hosts
+            .into_iter()
+            .map(EgressDest::Host)
+            .chain(cidrs.into_iter().map(EgressDest::Cidr))
+            .collect();
+
+        for deny in &fs_denies {
+            for allow in fs_allows(&runtime.fs) {
+                if space.deny_touches(deny, allow) {
+                    return Err(conflict(&tool.name, deny, "'runtime'", allow));
+                }
+            }
+            for other in group.iter().filter(|t| t.name != tool.name) {
+                let allows = other
+                    .fs
+                    .iter()
+                    .flat_map(|fs| fs.process_reads().chain(fs.process_writes()));
+                for allow in allows {
+                    if space.deny_touches(deny, allow) {
+                        let source = format!("tool '{}'", other.name);
+                        return Err(conflict(&tool.name, deny, &source, allow));
+                    }
+                }
+            }
+        }
+        for deny in &dests {
+            let runtime_egress = runtime_egress(runtime);
+            let from_others = group
+                .iter()
+                .filter(|t| t.name != tool.name)
+                .flat_map(|t| {
+                    let rules = t.network.iter().flat_map(|n| n.process_allows());
+                    rules.map(|r| (format!("tool '{}'", t.name), r))
+                })
+                .collect::<Vec<_>>();
+            let allows = runtime_egress
+                .into_iter()
+                .map(|r| ("'runtime'".to_string(), r))
+                .chain(from_others);
+            for (source, allow) in allows {
+                if dests_overlap(deny, &allow.dest) {
+                    return Err(conflict(
+                        &tool.name,
+                        dest_text(deny),
+                        &source,
+                        &allow.describe(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A place that can be written and executed lets the server run programs
+/// it wrote itself.
+fn refuse_writable_code(
+    label: &str,
+    authority: &Authority,
+    space: &PathSpace,
+) -> Result<(), PolicyError> {
+    for exec in &authority.fs.executable {
+        for write in &authority.fs.read_write {
+            if space.overlaps(exec, write) {
+                return Err(refusal(format!(
+                    "{label}: path '{exec}' (mode=\"exec\") overlaps writable path '{write}'; a \
+                     writable and executable directory lets the server run programs it wrote; \
+                     keep code and writable data apart"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn fs_allows(fs: &FsPolicy) -> impl Iterator<Item = &String> {
+    fs.read_only
+        .iter()
+        .chain(&fs.read_write)
+        .chain(&fs.executable)
+}
+
+fn open_rule() -> EgressRule {
+    EgressRule {
+        allow: true,
+        dest: EgressDest::Host("*".into()),
+        proto: EgressProto::Any,
+        port: None,
+    }
+}
+
+fn runtime_egress(runtime: &EffectiveRuntime) -> Vec<EgressRule> {
+    let outbound = &runtime.network.outbound;
+    let mut rules: Vec<EgressRule> = outbound
+        .egress_rules()
+        .into_iter()
+        .filter(|r| r.allow)
+        .collect();
+    if !outbound.deny_all_others {
+        rules.push(open_rule());
+    }
+    rules
+}
+
+fn dest_text(dest: &EgressDest) -> &str {
+    match dest {
+        EgressDest::Host(s) | EgressDest::Cidr(s) | EgressDest::Unix(s) => s,
+    }
+}
+
+fn dest_cidr(dest: &EgressDest) -> Option<String> {
+    match dest {
+        EgressDest::Host(h) => h
+            .parse::<std::net::IpAddr>()
+            .ok()
+            .map(host::ip_literal_cidr),
+        EgressDest::Cidr(c) => Some(c.clone()),
+        EgressDest::Unix(_) => None,
+    }
+}
+
+/// Whether two destination rules can match the same peer.
+fn dests_overlap(a: &EgressDest, b: &EgressDest) -> bool {
+    if matches!(a, EgressDest::Unix(_)) || matches!(b, EgressDest::Unix(_)) {
+        return a == b;
+    }
+    if dest_text(a) == "*" || dest_text(b) == "*" {
+        return true;
+    }
+    if let (Some(a), Some(b)) = (dest_cidr(a), dest_cidr(b)) {
+        return host::cidr_intersects(&a, &b);
+    }
+    match (a, b) {
+        (EgressDest::Host(a), EgressDest::Host(b)) => {
+            crate::policy::host_covered_by_deny(a, b) || crate::policy::host_covered_by_deny(b, a)
+        }
+        // A name and an address range are different layers.
+        _ => false,
+    }
+}
+
+/// Whether an allow of `outer` includes every peer of `inner`. Unlike a
+/// deny, `*.example.com` does not reach `example.com` itself.
+fn dest_covers(outer: &EgressDest, inner: &EgressDest) -> bool {
+    if outer == inner {
+        return true;
+    }
+    match (outer, inner) {
+        (EgressDest::Unix(o), EgressDest::Unix(_)) => o == "*",
+        (EgressDest::Unix(_), _) | (_, EgressDest::Unix(_)) => false,
+        (EgressDest::Host(o), _) if o == "*" => true,
+        (EgressDest::Host(o), EgressDest::Host(i)) => o
+            .strip_prefix("*.")
+            .is_some_and(|suffix| i.ends_with(&format!(".{suffix}"))),
+        (EgressDest::Cidr(o), _) => dest_cidr(inner).is_some_and(|i| host::cidr_covers(o, &i)),
+        _ => false,
+    }
+}
+
+fn rule_covers(outer: &EgressRule, inner: &EgressRule) -> bool {
+    outer.proto.covers(inner.proto)
+        && (outer.port.is_none() || outer.port == inner.port)
+        && dest_covers(&outer.dest, &inner.dest)
+}
+
+fn push_new<T: PartialEq + Clone>(list: &mut Vec<T>, items: impl IntoIterator<Item = T>) {
+    for item in items {
+        if !list.contains(&item) {
+            list.push(item);
+        }
+    }
+}
+
+/// `runtime` plus `tools`, spelled as declared.
+fn authority(runtime: &EffectiveRuntime, tools: &[&ToolPolicy]) -> Authority {
+    let mut out = Authority {
+        fs: runtime.fs.clone(),
+        open_egress: false,
+        rules: runtime_egress(runtime),
+        denied_hosts: runtime.network.outbound.denied_hosts.clone(),
+        denied_cidrs: runtime.network.outbound.denied_cidrs.clone(),
+        inbound: runtime.network.inbound.allow_listen,
+        process: runtime.process,
+    };
+    for tool in tools {
+        out.process |= tool.process_exec_allowed;
+        if let Some(fs) = &tool.fs {
+            push_new(&mut out.fs.read_only, fs.process_reads().cloned());
+            push_new(&mut out.fs.read_write, fs.process_writes().cloned());
+            push_new(&mut out.fs.denied_paths, fs.denied_paths.iter().cloned());
+        }
+        if let Some(network) = &tool.network {
+            out.inbound |= network.inbound == Some(true);
+            push_new(&mut out.rules, network.process_allows());
+            push_new(&mut out.denied_hosts, network.denied_hosts.iter().cloned());
+            push_new(&mut out.denied_cidrs, network.denied_cidrs.iter().cloned());
+        }
+    }
+    // Write access includes reading the same path.
+    let writes = &out.fs.read_write;
+    out.fs.read_only.retain(|p| !writes.contains(p));
+    let grants_any = fs_allows(&out.fs).next().is_some();
+    out.fs.allow_specified |= grants_any;
+    if out.rules.contains(&open_rule()) {
+        out.open_egress = true;
+        // Socket paths stay: an open network does not include them.
+        out.rules.retain(|r| matches!(r.dest, EgressDest::Unix(_)));
+    }
+    crate::policy::sort_egress_rules(&mut out.rules);
+    out
+}
+
+fn process_policy(policy: &Policy, authority: &Authority) -> Policy {
+    let mut out = policy.clone();
+    out.tools.clear();
+    out.isolation.clear();
+    out.grant_bindings = None;
+    out.runtime_process = Some(authority.process);
+    out.fs = authority.fs.clone();
+    let mut outbound = OutboundPolicy {
+        denied_hosts: authority.denied_hosts.clone(),
+        denied_cidrs: authority.denied_cidrs.clone(),
+        deny_all_others: !authority.open_egress,
+        egress_rules: authority.rules.clone(),
+        nat64_prefixes: policy.network.outbound.nat64_prefixes.clone(),
+        ..OutboundPolicy::default()
+    };
+    for rule in &authority.rules {
+        match &rule.dest {
+            // A wildcard rule has no flat form; see `parse_network_rules`.
+            EgressDest::Host(h) if h != "*" => push_new(&mut outbound.allowed, [h.clone()]),
+            EgressDest::Cidr(c) => push_new(&mut outbound.allowed_cidrs, [c.clone()]),
+            _ => {}
+        }
+    }
+    let deny = |dest| EgressRule {
+        allow: false,
+        dest,
+        proto: EgressProto::Any,
+        port: None,
+    };
+    outbound.egress_rules.extend(
+        authority
+            .denied_hosts
+            .iter()
+            .map(|h| deny(EgressDest::Host(h.clone())))
+            .chain(
+                authority
+                    .denied_cidrs
+                    .iter()
+                    .map(|c| deny(EgressDest::Cidr(c.clone()))),
+            ),
+    );
+    crate::policy::sort_egress_rules(&mut outbound.egress_rules);
+    out.network = NetworkPolicy {
+        outbound,
+        inbound: InboundPolicy {
+            allow_listen: authority.inbound,
+        },
+    };
+    out
+}
+
+/// The spelling the grouping compares. It never equates two spellings that
+/// could be different places: `..` stays, relative paths stay relative,
+/// and only Windows folds case.
+fn key_path(path: &str, os: TargetOs) -> String {
+    let mut unified = path.to_string();
+    if os.separates_backslash() {
+        unified = unified.replace('\\', "/").to_ascii_lowercase();
+    }
+    let base = match unified.strip_suffix("/**") {
+        Some("") => "/",
+        Some(base) => base,
+        None => &unified,
+    };
+    let root = if base.starts_with("//") {
+        "//"
+    } else if base.starts_with('/') {
+        "/"
+    } else {
+        "./"
+    };
+    let parts: Vec<&str> = base
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .collect();
+    format!("{root}{}", parts.join("/"))
+}
+
+fn key_covers(outer: &str, inner: &str) -> bool {
+    if outer == inner {
+        return true;
+    }
+    if inner.split('/').any(|p| p == "..") {
+        return false;
+    }
+    let prefix = if outer.ends_with('/') {
+        outer.to_string()
+    } else {
+        format!("{outer}/")
+    };
+    inner.starts_with(&prefix) && inner.starts_with("//") == outer.starts_with("//")
+}
+
+fn authority_key(authority: &Authority, os: TargetOs) -> AuthorityKey {
+    let keyed =
+        |paths: &[String]| -> BTreeSet<String> { paths.iter().map(|p| key_path(p, os)).collect() };
+    let minimal = |paths: &BTreeSet<String>| -> BTreeSet<String> {
+        let covered = |p: &String| paths.iter().any(|other| other != p && key_covers(other, p));
+        paths.iter().filter(|p| !covered(p)).cloned().collect()
+    };
+    let writes = minimal(&keyed(&authority.fs.read_write));
+    let execs = minimal(&keyed(&authority.fs.executable));
+    let mut reads = minimal(&keyed(&authority.fs.read_only));
+    // Both other modes include reading.
+    reads.retain(|p| {
+        !writes
+            .iter()
+            .chain(&execs)
+            .any(|other| key_covers(other, p))
+    });
+
+    let mut key = AuthorityKey::new();
+    key.extend(reads.iter().map(|p| format!("read {p}")));
+    key.extend(writes.iter().map(|p| format!("write {p}")));
+    key.extend(execs.iter().map(|p| format!("exec {p}")));
+    if authority.open_egress {
+        key.insert("connect to any destination".into());
+    }
+    let rules = &authority.rules;
+    for (index, rule) in rules.iter().enumerate() {
+        let covered = rules.iter().enumerate().any(|(other, outer)| {
+            other != index
+                && rule_covers(outer, rule)
+                // Of two rules that cover each other, the first stays.
+                && (!rule_covers(rule, outer) || other < index)
+        });
+        if !covered {
+            key.insert(format!("connect to {}", rule.describe()));
+        }
+    }
+    // A deny matters only where something is allowed.
+    let denies = authority
+        .denied_hosts
+        .iter()
+        .cloned()
+        .map(EgressDest::Host)
+        .chain(authority.denied_cidrs.iter().cloned().map(EgressDest::Cidr));
+    for deny in denies {
+        if authority.open_egress || rules.iter().any(|r| dests_overlap(&deny, &r.dest)) {
+            key.insert(format!("never connect to {}", dest_text(&deny)));
+        }
+    }
+    if authority.inbound {
+        key.insert("accept connections".into());
+    }
+    if authority.process {
+        key.insert(CHILD_PROCESSES.into());
+    }
+    key
+}
+
+/// Whether a process with `outer` can do everything one with `inner` can.
+fn authority_covers(outer: &Authority, inner: &Authority, os: TargetOs) -> bool {
+    let within = |path: &str, lists: &[&Vec<String>]| {
+        let path = key_path(path, os);
+        lists
+            .iter()
+            .flat_map(|l| l.iter())
+            .any(|o| key_covers(&key_path(o, os), &path))
+    };
+    let (o, i) = (&outer.fs, &inner.fs);
+    let files = i
+        .read_only
+        .iter()
+        .all(|p| within(p, &[&o.read_only, &o.read_write, &o.executable]))
+        && i.read_write.iter().all(|p| within(p, &[&o.read_write]))
+        && i.executable.iter().all(|p| within(p, &[&o.executable]));
+
+    let reaches = |rule: &EgressRule| {
+        (outer.open_egress && !matches!(rule.dest, EgressDest::Unix(_)))
+            || outer.rules.iter().any(|r| rule_covers(r, rule))
+    };
+    let inner_allows = |dest: &EgressDest| {
+        inner.open_egress || inner.rules.iter().any(|r| dests_overlap(dest, &r.dest))
+    };
+    let outer_denies = outer
+        .denied_hosts
+        .iter()
+        .filter(|h| !inner.denied_hosts.contains(h))
+        .cloned()
+        .map(EgressDest::Host)
+        .chain(
+            outer
+                .denied_cidrs
+                .iter()
+                .filter(|c| !inner.denied_cidrs.contains(c))
+                .cloned()
+                .map(EgressDest::Cidr),
+        );
+    let network = (outer.open_egress || !inner.open_egress)
+        && inner.rules.iter().all(reaches)
+        && !outer_denies.into_iter().any(|d| inner_allows(&d))
+        && (outer.inbound || !inner.inbound);
+    files && network && (outer.process || !inner.process)
+}
+
+/// The tools of each worker, in declaration order.
+fn group_tools<'a>(
+    runtime: &EffectiveRuntime,
+    tools: &[&'a ToolPolicy],
+    mode: Option<WorkerMode>,
+    os: TargetOs,
+) -> Vec<Vec<&'a ToolPolicy>> {
+    if mode == Some(WorkerMode::Shared) || tools.is_empty() {
+        return vec![tools.to_vec()];
+    }
+    let mut groups: Vec<(Option<&str>, AuthorityKey, Vec<&ToolPolicy>)> = Vec::new();
+    for tool in tools {
+        let name = tool.worker.as_deref();
+        let key = authority_key(&authority(runtime, &[tool]), os);
+        let found = groups.iter_mut().find(|(group, group_key, _)| match name {
+            Some(_) => *group == name,
+            None => group.is_none() && *group_key == key,
+        });
+        match found {
+            Some((_, _, members)) => members.push(tool),
+            None => groups.push((name, key, vec![tool])),
+        }
+    }
+    groups.into_iter().map(|(_, _, members)| members).collect()
+}
+
+fn worker_names(mode: Option<WorkerMode>, groups: &[Vec<&ToolPolicy>]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for group in groups {
+        let base = match (mode, group.first()) {
+            (Some(WorkerMode::Shared), _) => "shared".to_string(),
+            (_, Some(tool)) => tool.worker.clone().unwrap_or_else(|| tool.name.clone()),
+            (_, None) => "main".to_string(),
+        };
+        let taken = |name: &String| {
+            names.contains(name)
+                // An explicit worker name keeps its spelling.
+                || groups.iter().any(|g| {
+                    g[0].worker.as_ref() == Some(name) && !std::ptr::eq(g, group)
+                })
+        };
+        let mut name = base.clone();
+        let mut suffix = 2;
+        while !group.is_empty() && taken(&name) {
+            name = format!("{base}-{suffix}");
+            suffix += 1;
+        }
+        names.push(name);
+    }
+    names
+}
+
+fn control_worker(
+    context: &str,
+    declared: Option<&str>,
+    groups: &[Vec<&ToolPolicy>],
+    names: &[String],
+    authorities: &[Authority],
+    os: TargetOs,
+) -> Result<usize, PolicyError> {
+    if let Some(tool) = declared {
+        return groups
+            .iter()
+            .position(|g| g.iter().any(|t| t.name == tool))
+            .ok_or_else(|| {
+                refusal(format!(
+                    "{context}: control=\"{tool}\" names no allowed tool of this server"
+                ))
+            });
+    }
+    if groups.len() == 1 {
+        return Ok(0);
+    }
+    let mut smallest = (0..authorities.len()).filter(|&index| {
+        authorities
+            .iter()
+            .all(|other| authority_covers(other, &authorities[index], os))
+    });
+    match (smallest.next(), smallest.next()) {
+        (Some(index), None) => Ok(index),
+        _ => Err(refusal(format!(
+            "{context}: no single worker has only permissions that all others have too, so the \
+             one for requests other than tool calls must be chosen: add control=\"tool name\" to \
+             'workers' (workers: {})",
+            names.join(", ")
+        ))),
+    }
+}
+
+/// The refusal for tools that differ without a declared `workers`.
+fn undeclared_split(
+    context: &str,
+    runtime: &EffectiveRuntime,
+    groups: &[Vec<&ToolPolicy>],
+    os: TargetOs,
+) -> PolicyError {
+    let keys: Vec<AuthorityKey> = groups
+        .iter()
+        .map(|g| authority_key(&authority(runtime, g), os))
+        .collect();
+    let mut message = format!(
+        "{context}: its tools need different permissions, but 'workers' is not declared. Add \
+         'workers \"split\"' to run them in separate processes, or 'workers \"shared\"' to give \
+         every tool all of these permissions. Workers with \"split\":"
+    );
+    for (group, key) in groups.iter().zip(&keys) {
+        let tools: Vec<&str> = group.iter().map(|t| t.name.as_str()).collect();
+        let own: Vec<&str> = key
+            .iter()
+            .filter(|item| !keys.iter().all(|k| k.contains(*item)))
+            .map(String::as_str)
+            .collect();
+        let own = if own.is_empty() {
+            "nothing beyond the common permissions".to_string()
+        } else {
+            own.join(", ")
+        };
+        message.push_str(&format!("\n  {}: {own}", tools.join(", ")));
+    }
+    refusal(message)
+}
+
+fn origins(runtime: &EffectiveRuntime, tools: &[&ToolPolicy]) -> Vec<GrantSource> {
+    let mut out: Vec<GrantSource> = Vec::new();
+    let mut add = |grant: String, from: String| match out.iter_mut().find(|g| g.grant == grant) {
+        Some(known) => push_new(&mut known.from, [from]),
+        None => out.push(GrantSource {
+            grant,
+            from: vec![from],
+        }),
+    };
+    let modes = [
+        ("read", &runtime.fs.read_only),
+        ("write", &runtime.fs.read_write),
+        ("exec", &runtime.fs.executable),
+    ];
+    for (mode, paths) in modes {
+        for path in paths {
+            add(format!("{mode} {path}"), "runtime".into());
+        }
+    }
+    for rule in runtime_egress(runtime) {
+        add(connect_text(&rule), "runtime".into());
+    }
+    if runtime.network.inbound.allow_listen {
+        add("accept connections".into(), "runtime".into());
+    }
+    if runtime.process {
+        add(CHILD_PROCESSES.into(), "runtime".into());
+    }
+    for tool in tools {
+        let from = format!("tool '{}'", tool.name);
+        if let Some(fs) = &tool.fs {
+            for path in &fs.read_only_paths {
+                add(format!("read {path}"), from.clone());
+            }
+            for path in &fs.read_write_paths {
+                add(format!("write {path}"), from.clone());
+            }
+            for ScopedPath {
+                path,
+                access,
+                scope,
+            } in fs.scoped.iter().filter(|s| s.is_allow())
+            {
+                let mode = if *access == super::PathAccess::Write {
+                    "write"
+                } else {
+                    "read"
+                };
+                add(
+                    format!("{mode} {path}"),
+                    format!("{from} {}", scope.to_kdl()),
+                );
+            }
+        }
+        if let Some(network) = &tool.network {
+            for rule in network.egress_rule_set().iter().filter(|r| r.allow) {
+                add(connect_text(rule), from.clone());
+            }
+            for scoped in network.scoped.iter().filter(|s| s.rule.allow) {
+                add(
+                    connect_text(&scoped.rule),
+                    format!("{from} {}", scoped.scope.to_kdl()),
+                );
+            }
+            if network.inbound == Some(true) {
+                add("accept connections".into(), from.clone());
+            }
+        }
+        if tool.process_exec_allowed {
+            add(CHILD_PROCESSES.into(), from.clone());
+        }
+    }
+    out
+}
+
+fn connect_text(rule: &EgressRule) -> String {
+    if *rule == open_rule() {
+        "connect to any destination".into()
+    } else {
+        format!("connect to {}", rule.describe())
+    }
+}
+
+impl WorkerPlan {
+    /// Allowed paths that do not exist on this machine.
+    pub fn missing_paths(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for path in fs_allows(&self.process_policy.fs).filter(|p| *p != NULL_DEVICE) {
+            let missing = crate::fsoverlap::glob_base(path)
+                .is_some_and(|base| !std::path::Path::new(base).exists());
+            if missing {
+                push_new(&mut out, [path.clone()]);
+            }
+        }
+        out
+    }
+}

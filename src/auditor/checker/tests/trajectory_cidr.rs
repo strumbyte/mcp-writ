@@ -112,6 +112,8 @@ fn test_tool_cidr_allow_gates_literal_ip_arguments() {
         denied_cidrs: vec![],
         egress_rules: Vec::new(),
         allow_specified: true,
+        scoped: Vec::new(),
+        inbound: None,
     });
     policy.tools = vec![fetch];
 
@@ -142,6 +144,8 @@ fn test_tool_cidr_deny_blocks_literal_ip() {
         denied_cidrs: vec!["169.254.0.0/16".into()],
         egress_rules: Vec::new(),
         allow_specified: false,
+        scoped: Vec::new(),
+        inbound: None,
     });
     policy.tools = vec![fetch];
 
@@ -250,6 +254,8 @@ fn test_configured_nat64_applies_tool_v4_deny_to_translated_spelling() {
         denied_cidrs: vec!["203.0.113.0/24".into()],
         egress_rules: Vec::new(),
         allow_specified: false,
+        scoped: Vec::new(),
+        inbound: None,
     });
     policy.tools = vec![fetch];
 
@@ -290,6 +296,8 @@ fn test_configured_nat64_applies_qualified_tool_v4_deny_to_translated_spelling()
             },
         ],
         allow_specified: true,
+        scoped: Vec::new(),
+        inbound: None,
     });
     policy.tools = vec![fetch];
 
@@ -321,6 +329,8 @@ fn test_configured_nat64_literal_deny_binds_every_form_of_the_endpoint() {
         denied_cidrs: vec![],
         egress_rules: Vec::new(),
         allow_specified: false,
+        scoped: Vec::new(),
+        inbound: None,
     });
     policy.tools = vec![fetch];
 
@@ -355,6 +365,8 @@ fn test_bracketed_v6_argument_reaches_cidr_rules() {
         denied_cidrs: vec!["::1/128".into()],
         egress_rules: Vec::new(),
         allow_specified: false,
+        scoped: Vec::new(),
+        inbound: None,
     });
     policy.tools = vec![fetch];
 

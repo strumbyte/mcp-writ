@@ -1,0 +1,676 @@
+use std::path::PathBuf;
+
+use super::plan::{IsolationPlan, WorkerPlan, plan_policy};
+use super::*;
+use crate::execution::{TargetOs, WindowsNativeMechanism};
+use crate::policy::kdl_loader::{
+    load_kdl_policy_for_resolver, load_kdl_policy_for_target, load_kdl_policy_for_target_scanned,
+};
+use crate::policy::provenance::LoadDiagnostics;
+
+fn dir(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir() // nosemgrep: rust.lang.security.temp-dir.temp-dir
+        .join("mcp_writ_isolation")
+        .join(format!("{label}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn target(os: TargetOs) -> ExecutionTarget {
+    ExecutionTarget {
+        host_os: os,
+        substrate_os: os,
+        workload_os: os,
+        ..ExecutionTarget::native()
+    }
+}
+
+/// A target this machine cannot look at, so only spellings are compared.
+fn other_os() -> ExecutionTarget {
+    target(if TargetOs::host() == TargetOs::Linux {
+        TargetOs::MacOs
+    } else {
+        TargetOs::Linux
+    })
+}
+
+fn load_file(path: &Path, to: &ExecutionTarget) -> Result<(Policy, LoadDiagnostics), String> {
+    load_kdl_policy_for_target_scanned(path, "default", to).map_err(|e| e.to_string())
+}
+
+fn load(
+    label: &str,
+    text: &str,
+    to: &ExecutionTarget,
+) -> Result<(Policy, LoadDiagnostics), String> {
+    let path = dir(label).join("policy.kdl");
+    std::fs::write(&path, text).unwrap();
+    load_file(&path, to)
+}
+
+fn plan(label: &str, text: &str) -> IsolationPlan {
+    let to = other_os();
+    let (policy, _) = load(label, text, &to).unwrap();
+    plan_policy(&policy, &to).unwrap()
+}
+
+fn refused(label: &str, text: &str) -> String {
+    load(label, text, &other_os()).expect_err("the policy must be refused")
+}
+
+fn tools(plan: &IsolationPlan) -> Vec<Vec<&str>> {
+    plan.workers
+        .iter()
+        .map(|w| w.tools.iter().map(String::as_str).collect())
+        .collect()
+}
+
+fn messages(diagnostics: &LoadDiagnostics, kind: LoadWarningKind) -> Vec<String> {
+    diagnostics
+        .warnings
+        .iter()
+        .filter(|w| w.kind == kind)
+        .map(|w| w.message.clone())
+        .collect()
+}
+
+const EXAMPLE: &str = r#"
+policy version=4
+runtime {
+    filesystem {
+        allow "/usr/**" mode="exec"
+        allow "/opt/app/venv/**" mode="exec"
+    }
+    network { deny host="*" }
+}
+server "files" {
+    workers "split"
+    tool "read_file" side_effect="read_only" {
+        filesystem { allow "/work/in/**" }
+    }
+    tool "copy_file" side_effect="write" {
+        filesystem {
+            allow "/work/in/**" argument="source"
+            allow "/work/out/**" mode="write" argument="destination"
+        }
+    }
+    tool "convert" side_effect="write" {
+        filesystem {
+            allow "/work/in/**" argument="source"
+            allow "/work/out/**" mode="write" argument="destination"
+        }
+        process { allow }
+    }
+}
+"#;
+
+fn grants(worker: &WorkerPlan) -> (&[String], &[String], Option<bool>) {
+    let policy = &worker.process_policy;
+    (
+        &policy.fs.read_only,
+        &policy.fs.read_write,
+        policy.runtime_process,
+    )
+}
+
+#[test]
+fn design_example_becomes_three_workers() {
+    let plan = plan("example", EXAMPLE);
+    assert_eq!(
+        tools(&plan),
+        [vec!["read_file"], vec!["copy_file"], vec!["convert"]]
+    );
+    let read = ["/work/in/**".to_string()];
+    let write = ["/work/out/**".to_string()];
+    assert_eq!(grants(&plan.workers[0]), (&read[..], &[][..], Some(false)));
+    assert_eq!(
+        grants(&plan.workers[1]),
+        (&read[..], &write[..], Some(false))
+    );
+    assert_eq!(
+        grants(&plan.workers[2]),
+        (&read[..], &write[..], Some(true))
+    );
+    assert!(plan.workers[0].control, "its permissions are in all others");
+    assert!(!plan.workers[1].control && !plan.workers[2].control);
+    assert!(plan.overlaps.is_empty(), "{:?}", plan.overlaps);
+    let shared = plan.workers[1]
+        .origins
+        .iter()
+        .find(|g| g.grant == "write /work/out/**")
+        .unwrap();
+    assert_eq!(shared.from, ["tool 'copy_file' argument=\"destination\""]);
+}
+
+#[test]
+fn declared_grants_are_the_same_for_every_os() {
+    let mut plans = Vec::new();
+    for os in [TargetOs::Linux, TargetOs::MacOs, TargetOs::Windows] {
+        let to = target(os);
+        let (policy, _) = load(&format!("same_{}", os.name()), EXAMPLE, &to).unwrap();
+        plans.push(plan_policy(&policy, &to).unwrap());
+    }
+    for other in &plans[1..] {
+        assert_eq!(plans[0].overlaps, other.overlaps);
+        for (a, b) in plans[0].workers.iter().zip(&other.workers) {
+            assert_eq!((&a.id, a.control, &a.tools), (&b.id, b.control, &b.tools));
+            assert_eq!(a.origins, b.origins);
+            assert_eq!(a.process_policy.fs, b.process_policy.fs);
+            assert_eq!(a.process_policy.network, b.process_policy.network);
+        }
+    }
+}
+
+#[test]
+fn every_launch_path_refuses_version_4() {
+    let path = dir("launch").join("policy.kdl");
+    std::fs::write(&path, EXAMPLE).unwrap();
+    let native = ExecutionTarget::native();
+    let container = ExecutionTarget::linux_container(None, None);
+    for result in [
+        load_kdl_policy_for_target(&path, "default", &native),
+        load_kdl_policy_for_target(&path, "default", &container),
+        load_kdl_policy_for_resolver(&path, "default"),
+    ] {
+        let err = result.expect_err("version 4 must not start").to_string();
+        assert!(err.contains(LAUNCH_REFUSAL), "{err}");
+    }
+}
+
+/// Two tools, `extra` in the server block, `a`/`b` in the tools.
+fn two(extra: &str, a: &str, b: &str) -> String {
+    format!(
+        "policy version=4\nserver \"s\" {{\n{extra}\ntool \"a\" {{ {a} }}\ntool \"b\" {{ {b} }}\n}}\n"
+    )
+}
+
+#[test]
+fn different_permissions_need_a_declaration() {
+    let a = r#"filesystem { allow "/a/**" }"#;
+    let b = r#"filesystem { allow "/b/**" }"#;
+    let err = refused("undeclared", &two("", a, b));
+    assert!(err.contains("workers \"split\""), "{err}");
+    assert!(err.contains("a: read /a"), "{err}");
+    assert!(err.contains("b: read /b"), "{err}");
+
+    let same = plan("undeclared_same", &two("", a, a));
+    assert_eq!(tools(&same), [vec!["a", "b"]]);
+    let shared = plan("undeclared_shared", &two("workers \"shared\"", a, b));
+    assert_eq!(tools(&shared), [vec!["a", "b"]]);
+    assert_eq!(shared.workers[0].id.name, "shared");
+}
+
+#[test]
+fn network_and_process_permissions_separate_workers() {
+    let https = r#"network { allow host="api.example.com" port=443 }"#;
+    let cases = [
+        (
+            "inbound",
+            https,
+            r#"network { allow host="api.example.com" port=443; inbound allow=#true }"#,
+        ),
+        (
+            "port",
+            https,
+            r#"network { allow host="api.example.com" port=8443 }"#,
+        ),
+        (
+            "proto",
+            https,
+            r#"network { allow host="api.example.com" port=443 proto="udp" }"#,
+        ),
+        ("process", "", "process { allow }"),
+    ];
+    for (label, a, b) in cases {
+        let split = plan(
+            &format!("net_split_{label}"),
+            &two("workers \"split\" control=\"a\"", a, b),
+        );
+        assert_eq!(tools(&split), [vec!["a"], vec!["b"]], "{label}");
+        let shared = plan(
+            &format!("net_shared_{label}"),
+            &two("workers \"shared\"", a, b),
+        );
+        assert_eq!(tools(&shared), [vec!["a", "b"]], "{label}");
+        refused(&format!("net_none_{label}"), &two("", a, b));
+    }
+}
+
+#[test]
+fn worker_property_groups_only_the_named_tools() {
+    let text = r#"
+policy version=4
+server "s" {
+    workers "split" control="c"
+    tool "a" worker="state" { filesystem { allow "/a/**" } }
+    tool "b" worker="state" { filesystem { allow "/b/**" mode="write" } }
+    tool "c" { filesystem { allow "/a/**" } }
+    tool "d" { filesystem { allow "/a" } }
+}
+"#;
+    let plan = plan("worker_name", text);
+    assert_eq!(tools(&plan), [vec!["a", "b"], vec!["c", "d"]]);
+    assert_eq!(plan.workers[0].id.name, "state");
+    assert!(plan.workers[1].control);
+}
+
+#[test]
+fn argument_names_do_not_change_the_grouping() {
+    let a = r#"filesystem { allow "/a/**" argument="x"; deny "/a/k" argument="x" }"#;
+    let b = r#"filesystem { allow "/a/**" argument=#false }"#;
+    let plan = plan("arg_grouping", &two("", a, b));
+    assert_eq!(tools(&plan), [vec!["a", "b"]]);
+}
+
+#[test]
+fn control_worker_must_be_unambiguous() {
+    let a = r#"filesystem { allow "/a/**" }"#;
+    let b = r#"filesystem { allow "/b/**" }"#;
+    let err = refused("control_none", &two("workers \"split\"", a, b));
+    assert!(err.contains("control=\"tool name\""), "{err}");
+    let err = refused(
+        "control_typo",
+        &two("workers \"split\" control=\"x\"", a, b),
+    );
+    assert!(err.contains("names no allowed tool"), "{err}");
+    let plan = plan("control_b", &two("workers \"split\" control=\"b\"", a, b));
+    assert!(plan.workers[1].control);
+}
+
+#[test]
+fn worker_declarations_are_checked() {
+    let a = r#"filesystem { allow "/a/**" }"#;
+    let without_split = "policy version=4\nserver \"s\" { tool \"a\" worker=\"w\" {} }\n";
+    assert!(refused("w_no_split", without_split).contains("needs workers \"split\""));
+    let unused = r#"
+policy version=4
+server "s" { workers "split"; tool "a" {}; tool "b" deny=#true worker="w" {} }
+"#;
+    assert!(refused("w_unused", unused).contains("has no allowed tool"));
+    refused("w_mode", &two("workers \"each\"", a, a));
+    refused(
+        "w_shared_control",
+        &two("workers \"shared\" control=\"a\"", a, a),
+    );
+
+    let many = |count: usize| {
+        let tools: String = (0..count)
+            .map(|i| format!("tool \"t{i}\" {{ filesystem {{ allow \"/d{i}/**\" }} }}\n"))
+            .collect();
+        format!("policy version=4\nserver \"s\" {{ workers \"split\" control=\"t0\"\n{tools}}}\n")
+    };
+    assert_eq!(plan("w_eight", &many(8)).workers.len(), 8);
+    assert!(refused("w_nine", &many(9)).contains("limit of 8"));
+}
+
+#[test]
+fn a_deny_must_hold_in_the_whole_worker() {
+    let a = r#"filesystem { allow "/in/**"; deny "/secret" }"#;
+    let b = r#"filesystem { allow "/in/**"; allow "/secret/**" }"#;
+    plan("deny_split", &two("workers \"split\"", a, b));
+    let err = refused("deny_shared", &two("workers \"shared\"", a, b));
+    assert!(err.contains("tool 'a' denies '/secret'"), "{err}");
+    assert!(err.contains("tool 'b' allows"), "{err}");
+
+    // Either direction, and `runtime` too.
+    let parent = r#"filesystem { allow "/secret/deep/**" }"#;
+    refused("deny_child", &two("workers \"shared\"", a, parent));
+    let runtime = r#"runtime { filesystem { allow "/secret/**" } }"#;
+    let err = refused("deny_runtime", &two(runtime, a, a));
+    assert!(err.contains("'runtime' allows"), "{err}");
+
+    // An argument's own deny is no promise about the process.
+    let named = r#"filesystem { allow "/in/**"; deny "/secret" argument="x" }"#;
+    plan("deny_named", &two("workers \"shared\"", named, b));
+
+    let a = r#"network { allow host="a.test"; deny host="*.b.test" }"#;
+    let b = r#"network { allow host="x.b.test" }"#;
+    plan(
+        "deny_net_split",
+        &two("workers \"split\" control=\"a\"", a, b),
+    );
+    refused("deny_net_shared", &two("workers \"shared\"", a, b));
+}
+
+#[test]
+fn runtime_write_never_covers_a_read_permission() {
+    let runtime = r#"runtime { filesystem { allow "/work/**" mode="write" } }"#;
+    for tool in [
+        r#"filesystem { allow "/work/in/**" }"#,
+        r#"filesystem { allow "/work/in/**" argument="x"; deny "/work/**" argument="x" }"#,
+        r#"filesystem { allow "/work/in/**" argument=#false }"#,
+    ] {
+        let err = refused("runtime_write", &two(runtime, tool, tool));
+        assert!(err.contains("may only read"), "{err}");
+    }
+}
+
+#[test]
+fn read_only_arguments_that_reach_writable_places_warn() {
+    let tool = |deny: &str| {
+        format!(
+            "policy version=4\nserver \"s\" {{\n tool \"copy\" {{\n  filesystem {{\n   \
+             allow \"/work/**\" argument=\"source\"\n   \
+             allow \"/work/out/**\" mode=\"write\" argument=\"destination\"\n   {deny}\n  }}\n }}\n}}\n"
+        )
+    };
+    let to = other_os();
+    let (_, diagnostics) = load("warn_same", &tool(""), &to).unwrap();
+    let found = messages(&diagnostics, LoadWarningKind::WriteOverlap);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("argument 'source'"), "{found:?}");
+    assert!(found[0].contains("/work/out/**"), "{found:?}");
+
+    let fixed = tool("deny \"/work/out/**\" argument=\"source\"");
+    let (_, diagnostics) = load("warn_fixed", &fixed, &to).unwrap();
+    assert!(messages(&diagnostics, LoadWarningKind::WriteOverlap).is_empty());
+
+    // Another tool of the same worker; split removes the overlap.
+    let a = r#"filesystem { allow "/work/**" argument="x" }"#;
+    let b = r#"filesystem { allow "/work/out/**" mode="write" }"#;
+    let (_, shared) = load("warn_other", &two("workers \"shared\"", a, b), &to).unwrap();
+    let found = messages(&shared, LoadWarningKind::WriteOverlap);
+    assert!(
+        found[0].contains("tool 'b' in the same worker"),
+        "{found:?}"
+    );
+    let split = two("workers \"split\" control=\"a\"", a, b);
+    let (_, split) = load("warn_split", &split, &to).unwrap();
+    assert!(messages(&split, LoadWarningKind::WriteOverlap).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn links_are_followed_when_the_target_is_this_machine() {
+    let root = dir("links");
+    std::fs::create_dir_all(root.join("out")).unwrap();
+    std::os::unix::fs::symlink(root.join("out"), root.join("in")).unwrap();
+    let text = |deny: &str| {
+        format!(
+            "policy version=4\nserver \"s\" {{ tool \"copy\" {{ filesystem {{\n\
+             allow \"{0}/in/**\" argument=\"source\"\n\
+             allow \"{0}/out/**\" mode=\"write\" argument=\"destination\"\n{deny}\n}} }} }}\n",
+            root.display()
+        )
+    };
+    let native = ExecutionTarget::native();
+    let (_, found) = load("links_policy", &text(""), &native).unwrap();
+    assert_eq!(messages(&found, LoadWarningKind::WriteOverlap).len(), 1);
+    let (_, found) = load("links_policy", &text(""), &other_os()).unwrap();
+    assert!(messages(&found, LoadWarningKind::WriteOverlap).is_empty());
+
+    // The same link turns a runtime write into a write on a read path.
+    let runtime = format!(
+        "policy version=4\nruntime {{ filesystem {{ allow \"{0}/out/**\" mode=\"write\" }} }}\n\
+         server \"s\" {{ tool \"a\" {{ filesystem {{ allow \"{0}/in/**\" }} }} }}\n",
+        root.display()
+    );
+    let err = load("links_runtime", &runtime, &native).unwrap_err();
+    assert!(err.contains("may only read"), "{err}");
+}
+
+#[test]
+fn missing_paths_are_reported_and_do_not_refuse() {
+    let text =
+        two("", r#"filesystem { allow "/no/such/place/**" }"#, "").replace("tool \"b\" {  }\n", "");
+    let (_, diagnostics) = load("missing", &text, &ExecutionTarget::native()).unwrap();
+    let found = messages(&diagnostics, LoadWarningKind::MissingPath);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("/no/such/place/**"));
+}
+
+#[test]
+fn code_and_writable_data_stay_apart_in_a_worker() {
+    let runtime = r#"runtime { filesystem { allow "/opt/app/**" mode="exec" } }"#;
+    let write = r#"filesystem { allow "/opt/app/data/**" mode="write" }"#;
+    let err = refused("exec_write", &two(runtime, write, write));
+    assert!(err.contains("writable and executable"), "{err}");
+}
+
+#[test]
+fn only_a_trailing_double_star_is_a_wildcard() {
+    for path in ["/work/*", "/work/**/x", "/work/a*", "/wo?k"] {
+        let tool = format!("filesystem {{ allow \"{path}\" }}");
+        let err = refused("glob", &two("", &tool, &tool));
+        assert!(err.contains(path), "{path}: {err}");
+    }
+    let a = r#"filesystem { allow "/work" }"#;
+    let b = r#"filesystem { allow "/work/**" }"#;
+    assert_eq!(plan("glob_same", &two("", a, b)).workers.len(), 1);
+}
+
+#[test]
+fn runtime_is_not_argument_permission() {
+    let text = "policy version=4\nruntime { filesystem { allow \"/usr/**\" } }\n\
+                server \"s\" { tool \"a\" {} }\n";
+    let (policy, _) = load("runtime_arg", text, &other_os()).unwrap();
+    let fs = policy.tools[0].fs.as_ref().expect("closed, not absent");
+    assert!(fs.allow_specified && fs.allowed_paths.is_empty());
+}
+
+#[test]
+fn versions_do_not_mix() {
+    let root = dir("mix");
+    let old = "policy version=3\nserver \"s\" { tool \"a\" {} }\n";
+    let new = "policy version=4\nserver \"s\" { tool \"a\" {} }\n";
+    for (parent, child) in [(old, new), (new, old)] {
+        for link in ["extends", "include"] {
+            std::fs::write(root.join("parent.kdl"), parent).unwrap();
+            let child = format!("{link} \"parent.kdl\"\n{child}");
+            std::fs::write(root.join("child.kdl"), child).unwrap();
+            load_file(&root.join("child.kdl"), &other_os()).expect_err(link);
+        }
+    }
+    std::fs::write(root.join("parent.kdl"), new).unwrap();
+    std::fs::write(
+        root.join("child.kdl"),
+        format!("extends \"parent.kdl\"\n{new}"),
+    )
+    .unwrap();
+    load_file(&root.join("child.kdl"), &other_os()).unwrap();
+}
+
+#[test]
+fn old_versions_do_not_accept_the_new_words() {
+    for text in [
+        "policy version=3\nruntime { process { allow } }\n",
+        "policy version=3\nserver \"s\" { workers \"split\" }\n",
+        "policy version=3\nserver \"s\" { tool \"a\" worker=\"w\" {} }\n",
+        "policy version=3\nserver \"s\" { tool \"a\" { filesystem { allow \"/a\" argument=\"x\" } } }\n",
+        "policy version=3\nserver \"s\" { tool \"a\" { network { inbound allow=#true } } }\n",
+    ] {
+        refused("old_words", text);
+    }
+    for block in ["filesystem { allow \"/a\" }", "network { deny host=\"*\" }"] {
+        let err = refused(
+            "defaults",
+            &format!("policy version=4\ndefaults {{ {block} }}\n"),
+        );
+        assert!(err.contains("runtime"), "{err}");
+    }
+}
+
+#[test]
+fn readers_may_start_child_processes() {
+    let text = |version| {
+        format!(
+            "policy version={version}\nserver \"s\" {{ tool \"git\" side_effect=\"read_only\" \
+             {{ process {{ allow }} }} }}\n"
+        )
+    };
+    load("reader_v4", &text(4), &other_os()).unwrap();
+    load("reader_v3", &text(3), &other_os()).unwrap_err();
+    let writer = "policy version=4\nserver \"s\" { tool \"a\" side_effect=\"read_only\" \
+                  { filesystem { allow \"/a\" mode=\"write\" argument=\"x\" } } }\n";
+    refused("reader_write", writer);
+}
+
+#[test]
+fn composition_keeps_the_new_declarations() {
+    let root = dir("compose");
+    std::fs::write(
+        root.join("base.kdl"),
+        r#"
+policy version=4
+runtime { filesystem { allow "/usr/**" mode="exec" } }
+server "s" {
+    workers "split" control="b"
+    runtime { filesystem { allow "/opt/**" mode="exec" } }
+    tool "a" { filesystem { allow "/a/**" argument="x" } }
+    tool "b" { filesystem { allow "/b/**" } }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("child.kdl"),
+        r#"
+extends "base.kdl"
+policy version=4
+runtime { process { allow } }
+server "s" {
+    runtime { filesystem { allow "/srv/**" mode="exec" } }
+    tool "a" { filesystem { deny "/a/k" argument="x" } }
+}
+"#,
+    )
+    .unwrap();
+    let to = other_os();
+    let (policy, _) = load_file(&root.join("child.kdl"), &to).unwrap();
+    let plan = plan_policy(&policy, &to).unwrap();
+    assert_eq!(tools(&plan).len(), 2);
+    for worker in &plan.workers {
+        let policy = &worker.process_policy;
+        assert_eq!(policy.fs.executable, ["/usr/**", "/opt/**", "/srv/**"]);
+        assert_eq!(policy.runtime_process, Some(true));
+    }
+    let tool = policy.tools.iter().find(|t| t.name == "a").unwrap();
+    assert_eq!(tool.fs.as_ref().unwrap().scoped.len(), 2);
+}
+
+#[test]
+fn a_when_block_and_shared_layers_carry_the_new_rules() {
+    let text = r#"
+policy version=4
+profile "writer" { filesystem { allow "/out/**" mode="write" argument="to" } }
+server "s" {
+    server-defaults { filesystem { allow "/in/**" argument="from" } }
+    tool "a" profile="writer" {}
+}
+when environment="ci" {
+    runtime { process { allow } }
+    server "s" { tool "a" { network { inbound allow=#true } } }
+}
+"#;
+    let path = dir("when").join("policy.kdl");
+    std::fs::write(&path, text).unwrap();
+    for (env, on) in [("default", false), ("ci", true)] {
+        let to = other_os();
+        let (policy, _) = load_kdl_policy_for_target_scanned(&path, env, &to).unwrap();
+        let plan = plan_policy(&policy, &to).unwrap();
+        let policy = &plan.workers[0].process_policy;
+        assert_eq!(policy.fs.read_only, ["/in/**"], "{env}");
+        assert_eq!(policy.fs.read_write, ["/out/**"], "{env}");
+        assert_eq!(policy.runtime_process, Some(on), "{env}");
+        assert_eq!(policy.network.inbound.allow_listen, on, "{env}");
+    }
+}
+
+#[test]
+fn a_server_deny_cannot_sit_under_a_shared_allow() {
+    let text = "policy version=4\nruntime { filesystem { allow \"/usr/**\" } }\n\
+                server \"s\" { runtime { filesystem { deny \"/usr/x\" } }; tool \"a\" {} }\n";
+    let err = refused("runtime_deny", text);
+    assert!(err.contains("denies '/usr/x'"), "{err}");
+}
+
+#[test]
+fn export_round_trips() {
+    let full = r#"
+policy version=4
+runtime {
+    filesystem { allow "/usr/**" mode="exec"; deny "/etc/secret" }
+    network { deny host="*" }
+    process { deny-all #true }
+}
+defaults { environment { allow "PATH" } }
+server "s" {
+    workers "split" control="a"
+    runtime {
+        filesystem { allow "/opt/**" mode="exec" }
+        network { allow host="boot.test" port=443; deny host="*" }
+        process { allow }
+    }
+    tool "a" worker="w" {
+        filesystem {
+            allow "/a/**" argument="x"
+            allow "/a/log" mode="write" argument=#false
+            deny "/a/k" argument="x"
+        }
+        network {
+            allow host="api.test" port=443 argument="url"
+            deny host="10.0.0.1" argument="url"
+            inbound allow=#true
+        }
+    }
+    tool "b" { network { allow host="*" } }
+    tool "c" { network { allow host="*" proto="tcp" } }
+    tool "d" {}
+}
+server "idle" { runtime { process { allow } } }
+"#;
+    for (label, text) in [("example", EXAMPLE), ("full", full)] {
+        let (policy, _) = load(&format!("emit_{label}"), text, &other_os()).unwrap();
+        let kdl = crate::policy::kdl_emit::to_kdl(&policy);
+        let (again, _) = load(&format!("emit_{label}_2"), &kdl, &other_os())
+            .unwrap_or_else(|e| panic!("{e}\n{kdl}"));
+        assert!(
+            crate::policy::kdl_emit::policies_equivalent_for_export(&policy, &again),
+            "{kdl}"
+        );
+    }
+}
+
+#[test]
+fn target_limits_apply_to_each_worker() {
+    let text = "policy version=4\nserver \"s\" { workers \"split\" control=\"b\"\n\
+                tool \"a\" { network { allow host=\"192.0.2.1\" port=443 } }\ntool \"b\" {}\n}\n";
+    let windows = target(TargetOs::Windows)
+        .with_native_windows_mechanism(WindowsNativeMechanism::AppContainer);
+    let err = load("limits_ac", text, &windows).unwrap_err();
+    assert!(err.contains("per-destination"), "{err}");
+    load("limits_mac", text, &target(TargetOs::MacOs)).unwrap();
+}
+
+#[test]
+fn older_versions_name_what_tools_share() {
+    let text = r#"
+policy version=3
+defaults { filesystem { allow "/data/**" mode="write" } }
+server "s" {
+    tool "a" { filesystem { allow "/a/**"; } }
+    tool "b" { filesystem { allow "/data/in/**" } }
+}
+server "other" { tool "c" { filesystem { allow "/c/**" } } }
+"#;
+    let (_, diagnostics) = load("legacy", text, &target(TargetOs::Linux)).unwrap();
+    let found = messages(&diagnostics, LoadWarningKind::ToolUnion);
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(found[0].contains("tool 'a' allows read on '/a/**'"));
+    assert!(found[0].contains("'b'") && !found[0].contains("'c'"));
+    assert!(
+        found[1].contains("tool 'b' declares '/data/in/**'"),
+        "{found:?}"
+    );
+    // Elsewhere a tool's paths never reach the OS, only `defaults` does.
+    let (_, elsewhere) = load("legacy_mac", text, &target(TargetOs::MacOs)).unwrap();
+    assert_eq!(messages(&elsewhere, LoadWarningKind::ToolUnion), found[1..]);
+    assert!(
+        messages(
+            &load("legacy_v4", EXAMPLE, &other_os()).unwrap().1,
+            LoadWarningKind::ToolUnion
+        )
+        .is_empty()
+    );
+}

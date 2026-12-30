@@ -2418,8 +2418,9 @@ policy) exits 2, and `error` (e.g. `--report` unwritable) exits 1 —
 a hand-written note / `why` — why the marker needs an operator
 decision / `how` — a representative resolution),
 `warnings[]` (the policy load's findings — `{kind, file, line,
-message}` — including `replaced` and `schema` kinds), `migration`
-(the version-3 preview described below — `null` for a `version=3`
+message}` — including `replaced`, `schema` and `tool-union` kinds),
+`worker_plan` (the workers of a `version=4` policy, otherwise `null`),
+`migration` (the version-3 preview described below — `null` for a `version=3`
 policy), and `remediation[]`. The JSON goes to stdout unless `--report` names a
 file; the human summary and remediation go to stderr either way, so
 stdout is always safe to consume as the JSON result.
@@ -2568,7 +2569,7 @@ Policy files are written in [KDL](https://kdl.dev/). MCP Writ validates the poli
 
 | Node / property | Type | Required | Default | Description |
 |-----------------|------|----------|---------|-------------|
-| `policy version` | integer | Yes | — | Policy format version (`1`, `2`, or `3`; `2` is required for schema-v2 features such as `deputy` blocks and `mcp` rules; `3` switches composition to additive-by-default with explicit `replace=#true` — see [policy authoring](policy-authoring.md#policy-version3--additive-by-default-replace-is-explicit)) |
+| `policy version` | integer | Yes | — | Policy format version (`1` to `4`; `2` is required for schema-v2 features such as `deputy` blocks and `mcp` rules; `3` switches composition to additive-by-default with explicit `replace=#true` — see [policy authoring](policy-authoring.md#policy-version3--additive-by-default-replace-is-explicit); `4` declares per-worker permissions and can be checked and planned, but not launched yet) |
 | `transport` | node | No | stdio | `type="stdio"` (HTTP listen is parsed but not a v1 runtime path) |
 | `extends` / `include` | string path | No | — | Inherit or split KDL files (relative to the including file; cycles rejected). Declared fields override the inherited values — including values an included file's ancestors or matching `when` blocks set — and a merge that weakens a fail-secure posture (a listener grant, open egress, `secret-overlay`, audit flags, the `environment` restriction) warns at load naming the file that declared it |
 | `defaults.filesystem` | `allow` / `deny` | No | empty | Linux Landlock paths; `mode="read"` (default), `mode="write"`, or `mode="exec"`. Landlock is additive; policies that deny a child path beneath an allowed parent are rejected because the OS layer cannot express that restriction. `mode="exec"` marks a directory the workload may *map code from* — macOS emits `file-read*` + `file-map-executable` so dyld can load its dylibs; on Linux it is read-equivalent (Landlock's read rights already include `Execute`); on Windows it lands as a read-only grant (execution follows readability). Exec implies read, never write — a path overlapping a writable grant, in either direction, is rejected at load (a writable+executable dir is a drop-and-run channel). `mode="exec"` is global-only: a per-tool `filesystem` has no launch-time code mapping, so the spelling is rejected there. **Windows:** these paths become AppContainer ACL grants from the **global** lists only; matching is **case-insensitive**. POSIX roots such as `/workspace` are not rewritten to the current drive |
