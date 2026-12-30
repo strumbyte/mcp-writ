@@ -565,20 +565,25 @@ runtime {
         allow "/srv/**"
         deny "/srv/secret"
         deny "/**/.env"
+        deny "/srv/**/*.pem"
     }
 }
 ```
 
+In a `deny`, `*` as a whole name stands for one name and `**` for any number of folders. Inside a name, `*` stands for any characters and `?` for one: `/srv/*.pem` covers the files directly in `/srv`, `/srv/**/*.pem` those at any depth. What fits is denied with everything below it. A renamed file no longer fits.
+
 The OS then refuses to open the denied places. Their names can remain visible. A `deny` always wins over an `allow`, whatever their order or width, so there is no way to allow a part of a denied range. Keep in mind:
 
 - **Linux and AppContainer grant such a range entry by entry.** This concerns the folders from the start of the `allow` down to the one that holds the denied place (`/srv` and, for `/srv/app/.env`, `/srv/app`). A file that appears directly in one of them after the start is not reachable, nor is one saved by replacing it, as most editors do. With `mode="write"`, existing files can be overwritten but none created or renamed there. Keep secrets outside the allowed range, or write to a separate folder, to avoid this.
-- **A place that appears after the start** is covered on Linux when the `deny` names it literally. For a wildcard such as `/**/.env` the server may open it, and `check` and `plan` mark the `deny` as conditional. The Auditor refuses it as an argument in every case.
+- **A place that appears after the start** is covered on Linux when the `deny` names it literally. For a wildcard such as `/**/.env` or `*.pem` the server may open it, and `check` and `plan` mark the `deny` as conditional. The Auditor refuses it as an argument in every case.
 - **A second name (hard link) of a denied file** inside the allowed range stops the launch.
 - **`/proc` and `/sys`** cannot be divided. A `deny` inside them that reaches an `allow` is refused at load; for a general wildcard, `check` and `plan` say that it is not kept there.
 - **A large range costs start time.** Beyond 100,000 entries granted one by one on Linux, or 262,144 entries or 10 seconds of searching, the launch is refused with the largest folders named. `plan` shows the numbers for all four mechanisms.
 - **Only Linux has been tested.** On macOS and Windows the denial is applied, but has not been confirmed on a real machine: the launch warns, and you should not rely on it.
 
-The load refuses what no worker layout can keep: a tool's `deny` that overlaps an `allow` of `runtime` or of another tool while a tool in the same worker does not declare that `deny`, a `deny` wildcard for a part of a name (`*.pem`; `*` and `**` stand for whole names), a `runtime` write over a path a tool only reads, `exec` over `write`, an `allow` wildcard other than a trailing `/**`, and mixing version 4 with older files through `extends`/`include`. It warns when a read-only argument can name a place its worker may write (`write-overlap`) when an allowed path does not exist (`missing-path`), and when a `deny` leaves an `allow` without any effect (`cancelled-allow`, in every version, with the file and line of both).
+The load refuses what no worker layout can keep: a tool's `deny` that overlaps an `allow` of `runtime` or of another tool while a tool in the same worker does not declare that `deny`, a `deny` with `**` inside a longer name (`**.pem`; write `**/*.pem`) or `..` after a wildcard, a `runtime` write over a path a tool only reads, `exec` over `write`, an `allow` wildcard other than a trailing `/**`, and mixing version 4 with older files through `extends`/`include`. It warns when a read-only argument can name a place its worker may write (`write-overlap`), when an allowed path does not exist (`missing-path`), and when a `deny` leaves an `allow` without any effect (`cancelled-allow`, in every version, with the file and line of both).
+
+Versions 1 to 3 know `*` and `**` only as whole names. There, `deny "/srv/*.pem"` names one file called `*.pem` and leaves every other one open. The load does not change this, but warns about it (`literal-wildcard`).
 
 `check` and `plan` report the layout as `worker_plan`: the tools and permissions of each worker with the declaration behind each permission, the places and destinations it must not reach (`denies`, with the mechanisms on which a rule is `conditional` or not kept), and, for Linux, macOS, AppContainer and PSEC, why the mechanism would refuse the policy and which protections it cannot promise. `launch_refusal` says why this build would not start it. For a policy that can start, `plan` also searches the files once and fills `counts`: what each mechanism would have to write, its limit, and whether the number is `within`, `over` or `unknown`. `check` does not search the files.
 
