@@ -31,6 +31,7 @@ pub(super) struct Object {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Closed {
     /// Another user's folder this user cannot enter. Neither can the server.
+    #[cfg_attr(windows, expect(dead_code))]
     Foreign,
     /// The server could still reach what is inside: by changing the mode of
     /// its own folder, or by opening a name it knows.

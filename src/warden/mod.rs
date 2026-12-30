@@ -445,7 +445,7 @@ pub(crate) use plan::{add_tools, egress_layers_guest_plan};
 mod psec_spec;
 #[cfg(any(target_os = "macos", all(unix, test)))]
 mod sandbox_exec;
-#[cfg(any(target_os = "macos", all(unix, test)))]
+#[cfg(unix)]
 pub(crate) mod sbpl_deny;
 #[cfg(target_os = "linux")]
 mod seccomp_impl;

@@ -1355,6 +1355,7 @@ fn test_include_onto_default_base_records_no_weakening() {
             markers: &mut markers,
             warnings: &mut warnings,
             prov: &mut prov,
+            path_rules: &mut Default::default(),
             profile_files: &mut profile_files,
             rules: None,
             schema_scope: crate::policy::kdl_parse::SchemaFileScope::AllowExternal,

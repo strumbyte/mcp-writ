@@ -333,3 +333,72 @@ fn what_is_not_enforced_yet_does_not_start() {
     let (ok, text) = start(&rules, &shared, true);
     assert!(ok && text.contains("started"), "{text}");
 }
+
+/// `plan` says what each mechanism would have to write, and `check` which
+/// allow is without effect.
+#[test]
+fn the_plan_counts_what_a_launch_would_write() {
+    let dir = tempdir();
+    let d = dir.path().display().to_string();
+    for name in ["data/.env", "data/a", "data/b/c", "data/b/d"] {
+        write(dir.path().join(name), name);
+    }
+    let path = dir.path().join("policy.kdl");
+    let policy = |rest: &str| {
+        let text = format!(
+            "policy version=4\nruntime {{\n process {{ allow }}\n filesystem {{\n  \
+             allow \"{d}/data\"\n{rest}\n }}\n}}\nserver \"s\" {{ tool \"t\" }}\n"
+        );
+        std::fs::write(&path, text).unwrap();
+    };
+    let run = |command: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_mcp-writ"))
+            .args([command, "--server", "s", "--policy"])
+            .arg(&path)
+            .args(if command == "plan" {
+                &["--", "/bin/sh"][..]
+            } else {
+                &[]
+            })
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        (
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    };
+    let count = |report: &str, mechanism: &str| -> Option<(usize, String)> {
+        let start = report.find(r#""counts":["#)?;
+        let entry = &report[start..];
+        let entry = &entry[entry.find(&format!(r#""mechanism":"{mechanism}","unit""#))?..];
+        let entry = &entry[..entry.find('}')?];
+        let field = |name: &str| {
+            let rest = &entry[entry.find(&format!("\"{name}\":"))? + name.len() + 3..];
+            Some(rest[..rest.find(',').unwrap_or(rest.len())].to_string())
+        };
+        Some((field("count")?.parse().ok()?, field("status")?))
+    };
+    policy(&format!("  deny \"{d}/data/.env\""));
+    let (report, summary) = run("plan");
+    // `data` itself, `a` and `b`.
+    assert_eq!(count(&report, "linux").unwrap(), (3, r#""within""#.into()));
+    // And what is in `b`.
+    assert_eq!(count(&report, "appcontainer").unwrap().0, 5, "{report}");
+    assert_eq!(count(&report, "psec").unwrap().0, 1);
+    assert!(count(&report, "macos").unwrap().0 > 0);
+    assert!(
+        summary.contains("linux 3 of 100000 Landlock rules"),
+        "{summary}"
+    );
+    let (report, _) = run("check");
+    assert!(
+        report.contains(r#""counts":[]"#),
+        "check does not scan: {report}"
+    );
+
+    policy(&format!("  deny \"{d}/**\""));
+    let (report, _) = run("check");
+    assert!(report.contains(r#""kind":"cancelled-allow""#), "{report}");
+    assert!(report.contains("policy.kdl:6 covers it"), "{report}");
+}

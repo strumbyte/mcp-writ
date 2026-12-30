@@ -27,7 +27,9 @@ fn packages(last: u32) -> Vec<u32> {
     let mut sid = vec![1, 2, 0, 0, 0, 0, 0, 15];
     sid.extend(2u32.to_le_bytes());
     sid.extend(last.to_le_bytes());
-    sid.chunks_exact(4)
+    sid.as_chunks::<4>()
+        .0
+        .iter()
         .map(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
         .collect()
 }

@@ -1234,3 +1234,60 @@ fn a_restated_default_is_the_tools_own_read() {
     // Only a deny: the reads are the inherited ones.
     assert_eq!(warned(r#"deny "/elsewhere/**""#), 0);
 }
+
+#[test]
+fn an_allow_without_effect_is_named_with_the_deny_and_both_lines() {
+    let folder = dir("cancelled");
+    let base = folder.join("base.kdl");
+    let child = folder.join("policy.kdl");
+    std::fs::write(
+        &base,
+        "policy version=4\nruntime {\n process { allow }\n filesystem {\n  allow \"/srv/cache/**\"\n\
+         \x20 allow \"/usr/lib\"\n }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &child,
+        "policy version=4\nextends \"base.kdl\"\nruntime { filesystem {\n deny \"/srv/**\"\n} }\n\
+         server \"s\" { tool \"a\" { filesystem {\n  allow \"/data/x\"\n  allow \"/data/z\"\n\
+         \x20 deny \"/data/x/**\"\n  deny \"/data/z\" argument=\"p\"\n} } }\n",
+    )
+    .unwrap();
+    let (_, found) = load_file(&child, &other_os()).unwrap();
+    let mut found: Vec<_> = found
+        .warnings
+        .into_iter()
+        .filter(|w| w.kind == LoadWarningKind::CancelledAllow)
+        .collect();
+    found.sort_by_key(|w| w.line);
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert_eq!((&found[0].file, found[0].line), (&base, Some(5)));
+    let wanted = format!("deny \"/srv/**\" at {}:4 covers it", child.display());
+    assert!(found[0].message.contains(&wanted), "{}", found[0].message);
+    assert_eq!((&found[1].file, found[1].line), (&child, Some(7)));
+    assert!(found[1].message.contains("\"/data/x/**\""));
+}
+
+#[test]
+fn an_inherited_allow_a_tool_denies_is_named_for_that_tool() {
+    let cancelled = |version: u32, tool: &str| {
+        let text = format!(
+            "policy version={version}\ndefaults {{ filesystem {{ allow \"/srv/a\"; \
+             allow \"/other/b\"; }} }}\nserver \"s\" {{ tool \"a\" {{ filesystem {{ {tool} }} }}\n\
+             tool \"b\" }}\n"
+        );
+        let (_, found) = load("cancelled_tool", &text, &other_os()).unwrap();
+        messages(&found, LoadWarningKind::CancelledAllow)
+            .iter()
+            .map(|m| m.to_string())
+            .collect::<Vec<_>>()
+    };
+    let found = cancelled(3, r#"deny "/srv/**""#);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].contains("\"/srv/a\" has no effect for tool 'a'"),
+        "{found:?}"
+    );
+    // The tool's own list replaced the inherited one, so nothing is lost.
+    assert!(cancelled(2, r#"allow "/data"; deny "/srv/**""#).is_empty());
+}

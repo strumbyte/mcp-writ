@@ -41,6 +41,14 @@ pub(crate) fn record(
     }))
 }
 
+/// Add what each mechanism would have to write for `process`, the policy of
+/// the only worker, bound to the files of this machine.
+pub(crate) fn measure(record: &mut Option<WorkerPlanRecord>, process: &Policy) {
+    if let Some([worker]) = record.as_mut().map(|r| r.workers.as_mut_slice()) {
+        worker.counts = crate::warden::worker_files::counts(process);
+    }
+}
+
 fn notes(plan: &IsolationPlan) -> Vec<String> {
     let started_by_runtime = plan.workers.iter().any(|w| {
         w.origins
@@ -97,6 +105,7 @@ fn worker(plan: &WorkerPlan, local: bool) -> WorkerRecord {
                 not_kept_in: Vec::new(),
             }))
             .collect(),
+        counts: Vec::new(),
     }
 }
 

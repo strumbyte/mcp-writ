@@ -862,13 +862,7 @@ pub(super) fn sbpl_profile_with_egress(
     sbpl_profile_for_spawn(policy, tmpdir, egress, exec_map_dirs, None)
 }
 
-/// Largest SBPL text handed to `sandbox-exec`. The compiler stall was
-/// measured on macOS 26 at roughly 700 KB — ~716 KB of literal rules
-/// still compiles, ~740 KB hangs `sandbox-exec` forever with the child
-/// never starting. 640 KiB keeps a wide margin under the measured
-/// compile-side of that boundary; a profile this large is refused with
-/// a bounded error rather than discovered as an infinite hang.
-pub(crate) const SBPL_COMPILE_CEILING_BYTES: usize = 640 * 1024;
+pub(crate) const SBPL_COMPILE_CEILING_BYTES: usize = super::worker_files::MAX_PROFILE_BYTES;
 
 pub(super) fn sbpl_profile_for_spawn(
     policy: &Policy,

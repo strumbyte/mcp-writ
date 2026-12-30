@@ -23,7 +23,7 @@ fn ruleset() -> RulesetCreated {
         .unwrap()
         .create()
         .unwrap()
-        .set_no_new_privs(true)
+        .no_new_privs(true)
 }
 
 fn reason(grants: &[ProcessGrant]) -> &str {
@@ -38,7 +38,7 @@ fn what_was_swapped_in_after_the_scan_gets_no_rule() {
         std::fs::write(path.join(name), name).unwrap();
     }
     let text = path.display().to_string();
-    let policy = worker(&[text.clone()], &[format!("{text}/.env")]);
+    let policy = worker(std::slice::from_ref(&text), &[format!("{text}/.env")]);
     let files = worker_files::prepare(&policy, &[], ScanLimits::default()).unwrap();
     std::fs::rename(path.join(".env"), path.join("a")).unwrap();
     std::fs::remove_file(path.join("b")).unwrap();
@@ -57,7 +57,7 @@ fn too_many_rules_are_refused_with_the_folder() {
     }
     std::fs::write(path.join(".env"), "").unwrap();
     let text = path.display().to_string();
-    let policy = worker(&[text.clone()], &["/**/.env".to_string()]);
+    let policy = worker(std::slice::from_ref(&text), &["/**/.env".to_string()]);
     let files = worker_files::prepare(&policy, &[], ScanLimits::default()).unwrap();
     // The folder's own rule and one for each file.
     assert_eq!(files.landlock_rules(), 31);

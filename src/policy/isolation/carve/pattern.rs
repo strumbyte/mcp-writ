@@ -4,8 +4,6 @@
 //! `*` stands for one component and `**` for any number of them. A trailing
 //! `/**` adds nothing: denying a place denies everything below it.
 
-use std::path::Path;
-
 use crate::execution::TargetOs;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,10 +90,12 @@ impl DenyPattern {
         Self::new(spelling, &pattern, TargetOs::host())
     }
 
+    #[cfg(unix)]
     pub(crate) fn parts(&self) -> &[Part] {
         &self.parts
     }
 
+    #[cfg(unix)]
     pub(crate) fn ignores_case(&self) -> bool {
         self.ignore_case
     }
@@ -200,7 +200,8 @@ impl DenyPattern {
         false
     }
 
-    pub(crate) fn covers_path(&self, path: &Path) -> bool {
+    #[cfg(any(windows, test))]
+    pub(crate) fn covers_path(&self, path: &std::path::Path) -> bool {
         self.covers(&crate::pathutil::to_match_string(path))
     }
 

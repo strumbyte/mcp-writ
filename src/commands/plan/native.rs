@@ -78,6 +78,9 @@ pub(super) async fn diagnose_native(args: &PlanArgs) -> PlanReport {
             return finalize(report);
         }
     };
+    if policy.uses_isolation() {
+        crate::commands::worker_plan::measure(&mut report.worker_plan, &process);
+    }
     report.checks.push(enforcement_artifact_check(&policy));
 
     // command.resolve — a missing executable blocks the launch, so it

@@ -768,6 +768,7 @@ impl Scan {
 
     /// The folders granted entry by entry, with the number of grants each
     /// needs, in path order.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub(crate) fn split_folders(&self) -> BTreeMap<&Path, usize> {
         self.carved
             .iter()

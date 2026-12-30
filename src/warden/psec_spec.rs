@@ -379,6 +379,7 @@ fn explicit_deny_covering(path: &Path, deny: &[String]) -> Option<String> {
 }
 
 /// Say so where a version 4 policy is started or planned.
+#[cfg(windows)]
 pub(crate) const EXECUTE_NOT_SEPARATE: &str = "PSEC has no right of its own for running a file: \
      programs in ranges allowed with mode=\"read\" or mode=\"write\" can be started too";
 

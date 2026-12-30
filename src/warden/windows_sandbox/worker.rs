@@ -99,7 +99,9 @@ pub(in crate::warden) fn prepare(
             tmp.display()
         )));
     }
-    let writes = files.acl_writes(ScanLimits::default())?;
+    let writes = files
+        .acl_writes(ScanLimits::default())
+        .map_err(|e| WardenError::sandbox_setup(SandboxStage::Prepare, e.to_string()))?;
     if writes > MAX_ACL_WRITES {
         return Err(WardenError::sandbox_setup(
             SandboxStage::Prepare,

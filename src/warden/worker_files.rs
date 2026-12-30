@@ -7,14 +7,16 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::enforcement::{ControlState, FsAccess, GrantOrigin, GrantSubject, ProcessGrant};
+use crate::enforcement::{
+    ControlState, CountStatus, FsAccess, GrantOrigin, GrantSubject, ProcessGrant, WorkerCountRecord,
+};
 use crate::error::{SandboxStage, WardenError};
 use crate::execution::TargetOs;
 use crate::policy::Policy;
 use crate::policy::grant_binding::GrantBindings;
 use crate::policy::isolation::carve::pattern::DenyPattern;
 use crate::policy::isolation::carve::{
-    Coverage, Piece, PieceKind, Scan, ScanLimits, busiest_text, count_objects, scan,
+    Coverage, Piece, PieceKind, Scan, ScanError, ScanLimits, busiest_text, count_objects, scan,
 };
 
 pub(crate) struct WorkerFiles {
@@ -159,9 +161,18 @@ pub(crate) const MAX_LANDLOCK_RULES: usize = 100_000;
 /// of the 32,768 handles are kept for what the launch itself needs.
 pub(crate) const MAX_ACL_WRITES: usize = 31_744;
 
+/// Largest SBPL text handed to `sandbox-exec`. The compiler stall was
+/// measured on macOS 26 at roughly 700 KB — ~716 KB of literal rules
+/// still compiles, ~740 KB hangs `sandbox-exec` forever with the child
+/// never starting. 640 KiB keeps a wide margin under the measured
+/// compile-side of that boundary; a profile this large is refused with
+/// a bounded error rather than discovered as an infinite hang.
+pub(crate) const MAX_PROFILE_BYTES: usize = 640 * 1024;
+
 /// How many places of one kind a report names.
 const NAMED_PLACES: usize = 20;
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) fn pieces_reason(path: &Path, pieces: &[Piece], changed: usize) -> String {
     let folders = pieces
         .iter()
@@ -181,14 +192,54 @@ pub(crate) fn pieces_reason(path: &Path, pieces: &[Piece], changed: usize) -> St
     reason
 }
 
+/// What each mechanism would have to write for the worker `policy`. Every
+/// mechanism is counted from the same scan.
+pub(crate) fn counts(policy: &Policy) -> Vec<WorkerCountRecord> {
+    let limits = ScanLimits::default();
+    // Without the scan the launch is refused, and `plan` says why elsewhere.
+    let files = prepare(policy, &[], limits).ok();
+    let files = files.as_ref();
+    let mut acl = WorkerCountRecord::new("appcontainer", "ACL entries", None, Some(MAX_ACL_WRITES));
+    match files.map(|files| files.acl_writes(limits)) {
+        Some(Ok(count)) => {
+            acl = WorkerCountRecord::new(acl.mechanism, acl.unit, Some(count), acl.limit);
+        }
+        Some(Err(ScanError::TooMany { .. })) => acl.status = CountStatus::Over,
+        _ => {}
+    }
+    vec![
+        WorkerCountRecord::new(
+            "linux",
+            "Landlock rules",
+            files.map(WorkerFiles::landlock_rules),
+            Some(MAX_LANDLOCK_RULES),
+        ),
+        WorkerCountRecord::new(
+            "macos",
+            "bytes of path rules",
+            files.and_then(WorkerFiles::profile_bytes),
+            Some(MAX_PROFILE_BYTES),
+        ),
+        acl,
+        WorkerCountRecord::new(
+            "psec",
+            "denied places",
+            files.map(|files| files.scan.denied.len() + files.scan.excluded.len()),
+            None,
+        ),
+    ]
+}
+
 impl WorkerFiles {
     /// [`FileGrant::withheld`] of the grant with this spelling.
+    #[cfg(target_os = "macos")]
     pub(crate) fn withheld(&self, spelling: &str) -> Option<&'static str> {
         let grant = self.grants.iter().find(|g| g.spelling == spelling)?;
         grant.withheld()
     }
 
     /// The deny that covers `path`, as the policy spells it.
+    #[cfg(any(windows, test))]
     pub(crate) fn denial_of(&self, path: &Path) -> Option<&str> {
         let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         self.scan
@@ -200,17 +251,44 @@ impl WorkerFiles {
 
     /// How many ACL entries AppContainer needs: one for every file and
     /// folder that stays readable. This reads all ranges again.
-    pub(crate) fn acl_writes(&self, limits: ScanLimits) -> Result<usize, WardenError> {
+    pub(crate) fn acl_writes(&self, limits: ScanLimits) -> Result<usize, ScanError> {
         let mut count = 0;
         for grant in &self.grants {
             if let (None, Place::Found { path, .. }) = (grant.withheld(), &grant.place) {
-                count +=
-                    count_objects(&self.scan, std::slice::from_ref(path), limits).map_err(|e| {
-                        WardenError::sandbox_setup(SandboxStage::Prepare, e.to_string())
-                    })?;
+                count += count_objects(&self.scan, std::slice::from_ref(path), limits)?;
             }
         }
         Ok(count)
+    }
+
+    /// About how many bytes the rules of the paths take in a macOS profile.
+    #[cfg(unix)]
+    fn profile_bytes(&self) -> Option<usize> {
+        // `(allow file-read* file-map-executable (subpath ""))` and the like.
+        const RULE: usize = 64;
+        let found = |grant: &FileGrant| match &grant.place {
+            Place::Found { path, .. } => Some(path.clone()),
+            Place::Missing => None,
+        };
+        let writable: Vec<PathBuf> = self
+            .grants
+            .iter()
+            .filter(|grant| grant.access == FsAccess::ReadWrite)
+            .filter_map(found)
+            .collect();
+        let denied = super::sbpl_deny::deny_rules(&self.scan, &writable).ok()?;
+        let allowed: usize = self
+            .grants
+            .iter()
+            .filter_map(found)
+            .map(|path| path.as_os_str().len() + RULE)
+            .sum();
+        Some(denied.len() + allowed)
+    }
+
+    #[cfg(not(unix))]
+    fn profile_bytes(&self) -> Option<usize> {
+        None
     }
 
     /// How many rules Landlock needs. Counted without merging equal ones.
@@ -231,6 +309,7 @@ impl WorkerFiles {
             .sum()
     }
 
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub(crate) fn too_many(&self, what: &str, count: usize, limit: usize) -> String {
         let mut folders: Vec<(PathBuf, usize)> = self
             .scan
