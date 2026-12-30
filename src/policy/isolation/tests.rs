@@ -769,6 +769,42 @@ fn a_deny_by_extension_takes_an_allowed_file_away() {
     assert_eq!(plan.workers[0].process_policy.fs.read_only, ["/srv/c"]);
 }
 
+/// Before version 4 such a deny is compared as it is written, which the load
+/// points out without changing what is allowed.
+#[test]
+fn older_versions_say_that_a_partial_wildcard_is_a_name() {
+    for version in 1..=4 {
+        let text = format!(
+            "policy version={version}\ndefaults {{ {} }}\n\
+             server \"s\" {{ tool \"a\" {{ filesystem {{\n\
+             allow \"/data/a.pem\"\ndeny \"/data/*.pem\"\ndeny \"/data/**/.env\"\n\
+             deny \"/data/key?/**\"\n}} }} }}\n",
+            if version < 4 {
+                "filesystem { allow \"/usr/lib/**\" }"
+            } else {
+                ""
+            }
+        );
+        let (policy, found) = load("literal", &text, &other_os()).unwrap();
+        let found: Vec<_> = found
+            .warnings
+            .iter()
+            .filter(|w| w.kind == LoadWarningKind::LiteralWildcard)
+            .collect();
+        let allowed = &policy.tools[0].fs.as_ref().unwrap().allowed_paths;
+        let kept = allowed.iter().any(|p| p == "/data/a.pem");
+        assert_eq!(kept, version < 4, "version {version}");
+        if version == 4 {
+            assert!(found.is_empty(), "{found:?}");
+            continue;
+        }
+        let lines: Vec<_> = found.iter().map(|w| w.line).collect();
+        assert_eq!(lines, [Some(5), Some(7)], "version {version}: {found:?}");
+        assert!(found[0].message.contains("'*.pem' is one file"));
+        assert!(found[1].message.contains("'key?' is one file"));
+    }
+}
+
 #[test]
 fn export_round_trips() {
     let full = r#"

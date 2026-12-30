@@ -200,7 +200,9 @@ pub struct PolicyWarningRecord {
     /// fail-secure setting was weakened), or `shadowed-allow` (a
     /// tool-level `deny host="*"` covers every allow in its block —
     /// the list is already closed and the deny misleads),
-    /// `cancelled-allow` (a `deny` covers an allowed path whole), `tool-union`
+    /// `cancelled-allow` (a `deny` covers an allowed path whole),
+    /// `literal-wildcard` (up to version 3, a `deny` such as `*.pem` names
+    /// one file of exactly that name), `tool-union`
     /// (up to version 3, a grant reaches tools that do not declare it),
     /// `write-overlap` (version 4, a read-only argument can name a place
     /// its worker may write), or `missing-path` (version 4, an allowed
