@@ -1180,9 +1180,9 @@ during the build, so `containerize` does not, and it does not copy
 `node_modules`, `venv` or dot-directories such as `.venv` either. A note says so
 when the server may need packages. Provide them in one of these ways:
 
-- Build a base image that has them, push it to a registry, pull it, and pass it
-  with `--base-image <image>@sha256:<digest>`. Node also finds a `node_modules`
-  that the base image has in `/app`.
+- Build a base image that has them and pass it with `--base-image <image>:<tag>
+  --allow-mutable-tag`; it need not be in a registry. Node also finds a
+  `node_modules` that the base image has in `/app`.
 - Put them into the source tree: bundle a Node server into one file, or run
   `pip install --target <source-dir>` for a Python server, with the Python
   version and platform of the image.

@@ -1,8 +1,9 @@
 use std::path::Path;
 
 use crate::container::common::{
-    BuildContext, build_image, refuse_wslc_non_linux_guest, resolve_engine_for_build,
-    resolve_runner_checked, validate_policy_path, write_dockerfile_to_path,
+    BuildBase, BuildContext, build_image_from, refuse_wslc_non_linux_guest,
+    resolve_engine_for_build, resolve_runner_checked, validate_policy_path,
+    write_dockerfile_to_path,
 };
 use crate::container::containerize_dockerfile::{ContainerizeDockerfileTemplate, CopyEntry};
 use crate::container::guest_layout::{self, GuestLayout};
@@ -127,7 +128,7 @@ pub async fn containerize(options: &ContainerizeOptions) -> Result<BuildOutcome,
     // runner, and bound policy are all staged readable — so an image we
     // cannot inspect is refused rather than given a default contract.
     // A tag-only base has the additional mutable-binding check below.
-    let (layout, guest_arch, bound_base) =
+    let (layout, guest_arch, build_base) =
         match crate::container::inspect::inspect_image(engine.as_ref(), &probe_base).await {
             Ok(meta) => {
                 crate::container::inspect::refuse_inherited_onbuild(&meta, &probe_base)?;
@@ -148,7 +149,9 @@ pub async fn containerize(options: &ContainerizeOptions) -> Result<BuildOutcome,
                 if bound != probe_base {
                     eprintln!("[containerize] base image '{probe_base}' resolved to '{bound}'");
                 }
-                (layout, arch, bound)
+                let image_id = meta.image_id.as_deref();
+                let base = BuildBase::new(&engine_name, bound, image_id);
+                (layout, arch, base)
             }
             Err(e) => {
                 // Fail closed: an uninspected base could carry ONBUILD
@@ -172,9 +175,9 @@ pub async fn containerize(options: &ContainerizeOptions) -> Result<BuildOutcome,
     };
     require_command(&runtime_info, &options.source_dir)?;
     note_dependencies(&runtime_info, &options.source_dir);
-    // The generated FROM names the bound reference, never the mutable
+    // The generated FROM names the inspected image, never the mutable
     // tag it was resolved from.
-    runtime_info.base_image = bound_base;
+    runtime_info.base_image = build_base.from.clone();
 
     // 5b. The wslc session VM runs Linux guests only — a Windows base
     //     has no wslc guest contract, refused at entry.
@@ -260,8 +263,9 @@ pub async fn containerize(options: &ContainerizeOptions) -> Result<BuildOutcome,
         .unwrap_or_else(|| make_containerize_tag(&options.source_dir));
 
     // 10. Build image
-    let build_result = build_image(
+    let build_result = build_image_from(
         engine.as_ref(),
+        &build_base,
         &dockerfile_path,
         &tag,
         ctx.dir(),

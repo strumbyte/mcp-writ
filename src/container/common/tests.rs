@@ -978,3 +978,45 @@ tool "child_tool" args_schema="@schema.json"
     assert_eq!(loaded.tools.len(), 2);
     assert_eq!(loaded.fs.read_only, vec!["/base/path"]);
 }
+
+#[test]
+fn docker_builds_a_local_image_from_a_temporary_tag() {
+    let id = format!("sha256:{}", "ab".repeat(32));
+    // The classic image store records no digest for it, the containerd one
+    // the image id.
+    for bound in [id.clone(), format!("app@{id}")] {
+        let base = BuildBase::new("docker", bound.clone(), Some(&id));
+        assert!(base.from.starts_with("mcp-writ-base-"), "{}", base.from);
+        assert_eq!(base.tagged.as_deref(), Some(id.as_str()));
+        let other = BuildBase::new("docker", bound, Some(&id));
+        assert_ne!(base.from, other.from);
+    }
+
+    let registry = format!("app@sha256:{}", "cd".repeat(32));
+    for (engine, bound, image_id) in [
+        ("docker", &registry, Some(id.as_str())),
+        ("docker", &registry, None),
+        ("podman", &id, Some(id.as_str())),
+    ] {
+        let base = BuildBase::new(engine, bound.clone(), image_id);
+        assert_eq!(&base.from, bound, "{engine}");
+        assert!(base.tagged.is_none(), "{engine}");
+    }
+}
+
+#[test]
+fn an_image_name_is_a_tag_or_a_repository_digest() {
+    for (json, expected) in [
+        (r#"[{"RepoTags":["a:1"],"RepoDigests":[]}]"#, true),
+        (r#"[{"RepoTags":[],"RepoDigests":["a@sha256:0"]}]"#, true),
+        (
+            r#"[{"RepoTags":[],"RepoDigests":["<none>@sha256:0"]}]"#,
+            false,
+        ),
+        (r#"[{"RepoTags":null}]"#, false),
+        ("[]", false),
+        ("", false),
+    ] {
+        assert_eq!(image_has_name(json), expected, "{json}");
+    }
+}

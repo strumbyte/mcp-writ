@@ -568,6 +568,58 @@ fn test_wrap_image_build_full_flow() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// An image that no registry has is what most users wrap. Its temporary name
+/// goes away after the build, and the image itself stays.
+#[test]
+fn test_wrap_image_of_a_local_image() {
+    let _lock = DOCKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !common::docker_available() {
+        common::skip_container_test("Docker not available");
+        return;
+    }
+    ensure_alpine_image();
+
+    let docker = |args: &[&str]| {
+        let output = Command::new("docker").args(args).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "docker {args:?}: {stderr}");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    };
+    let dir = make_test_dir("local_base");
+    let runner = create_fake_runner(&dir);
+    let policy_path = write_policy(&dir, "policy version=1\n");
+    let context = dir.join("base");
+    fs::create_dir_all(&context).unwrap();
+    fs::write(context.join("marker"), "local base").unwrap();
+    fs::write(
+        context.join("Dockerfile"),
+        "FROM alpine:3.19\nCOPY marker /marker\n",
+    )
+    .unwrap();
+    let base = format!("mcp-writ-test-local:{}", std::process::id());
+    let tag = format!("mcp-writ-test-local-wrapped:{}", std::process::id());
+    docker(&["build", "-t", &base, context.to_str().unwrap()]);
+
+    let (_, stderr, code) = run_wrap_image(&[
+        "--runner-binary",
+        runner.to_str().unwrap(),
+        "--policy",
+        policy_path.to_str().unwrap(),
+        "--tag",
+        &tag,
+        &base,
+    ]);
+    assert_eq!(code, 0, "build should succeed: stderr={stderr}");
+    let marker = docker(&["run", "--rm", "--entrypoint", "cat", &tag, "/marker"]);
+    assert_eq!(marker, "local base");
+    docker(&["image", "inspect", &base]);
+    let left = docker(&["image", "ls", "-q", "--filter", "reference=mcp-writ-base-*"]);
+    assert_eq!(left, "", "temporary base tag left behind");
+
+    docker(&["image", "rm", &tag, &base]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn test_wrap_image_default_tag() {
     let _lock = DOCKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
