@@ -44,6 +44,8 @@ pub struct CopyEntry {
     pub src: String,
     /// Destination path inside the container.
     pub dst: String,
+    /// Set the exec bit, which the file may lack (Linux guest only).
+    pub executable: bool,
 }
 
 impl ContainerizeDockerfileTemplate {
@@ -171,7 +173,11 @@ impl ContainerizeDockerfileTemplate {
     /// disable, and the runner ENTRYPOINT.
     fn emit_tail(&self, out: &mut String) {
         for entry in &self.extra_copies {
-            out.push_str("COPY [\"");
+            out.push_str(if entry.executable {
+                "COPY --chmod=755 [\""
+            } else {
+                "COPY [\""
+            });
             out.push_str(&escape_json_string(&escape_copy_source(&entry.src)));
             out.push_str("\", \"");
             out.push_str(&escape_json_string(&escape_copy_word(&entry.dst)));
@@ -340,10 +346,12 @@ mod tests {
             CopyEntry {
                 src: "package.json".to_string(),
                 dst: "/app/package.json".to_string(),
+                executable: false,
             },
             CopyEntry {
                 src: "server.js".to_string(),
                 dst: "/app/server.js".to_string(),
+                executable: false,
             },
         ];
         let df = t.generate().unwrap();
@@ -399,6 +407,7 @@ mod tests {
         t.extra_copies = vec![CopyEntry {
             src: "server".to_string(),
             dst: "/app/server".to_string(),
+            executable: false,
         }];
         let df = t.generate().unwrap();
         let lines: Vec<&str> = df.lines().collect();
@@ -466,6 +475,7 @@ mod tests {
         t.extra_copies = vec![CopyEntry {
             src: "my file.js".to_string(),
             dst: "/app/my file.js".to_string(),
+            executable: false,
         }];
         let df = t.generate().unwrap();
 
@@ -479,6 +489,7 @@ mod tests {
         t.extra_copies = vec![CopyEntry {
             src: r#"file"name.js"#.to_string(),
             dst: r#"/app/file"name.js"#.to_string(),
+            executable: false,
         }];
         let df = t.generate().unwrap();
 

@@ -58,9 +58,8 @@ pub(super) fn resolved_command_image(
 }
 
 /// The directories the probe walk grants for a discovery command — the
-/// executable's parent plus the parent of every path-valued argument
-/// (the workload's own tree), and any interpreter install prefix the
-/// base grants do not already cover. Keep the canonical spelling so verbatim
+/// executable's parent plus [`arg_dirs`] (the workload's own tree), and any
+/// interpreter install prefix the base grants do not already cover. Keep the canonical spelling so verbatim
 /// components on Windows keep naming the same object during enforcement.
 #[cfg(test)]
 pub(in crate::legislator::tools_list) fn command_parent_dirs(command: &[String]) -> Vec<PathBuf> {
@@ -86,7 +85,7 @@ pub(super) fn command_image_and_arg_parent_dirs(
     resolved: Option<&Path>,
 ) -> Vec<PathBuf> {
     let mut dirs = command_image_parent_dirs(resolved);
-    for parent in direct_arg_parent_dirs(command) {
+    for parent in direct_arg_dirs(command, resolved) {
         push(&mut dirs, &parent);
     }
     dirs
@@ -394,35 +393,46 @@ pub(in crate::legislator::tools_list) fn preserves_probe_deny(dir: &Path) -> boo
     !probe.starts_with(&canonical)
 }
 
-/// The argument-parent carve roots alone — the self-test keeps its
+/// The argument carve roots alone — the self-test keeps its
 /// executable-parent grant untouched but must still carve the argument
 /// roots a bare argument's workspace falls under.
-pub(super) fn direct_arg_parent_dirs(command: &[String]) -> Vec<PathBuf> {
+pub(super) fn direct_arg_dirs(command: &[String], image: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    for arg in command.iter().skip(1) {
-        // Same option guard as the probe walk — a bare `--mode` never
-        // names a path, so it earns no carve root.
+    for dir in arg_dirs(command, image) {
+        push(&mut dirs, &dir);
+    }
+    dirs
+}
+
+/// The directory each path argument makes readable, as the probe policy and
+/// the carve both use it: the parent, or for a directory the server only
+/// works on, that directory. None covers WARDEN_PROBE_PATH, which would
+/// erase the OS-deny evidence.
+pub(crate) fn arg_dirs(command: &[String], image: Option<&Path>) -> Vec<PathBuf> {
+    let after_program = crate::workload::args_after_program(command, image);
+    let mut dirs = Vec::new();
+    for (index, arg) in command.iter().enumerate().skip(1) {
+        // An option token is never a filesystem path — a file spelled
+        // `-x` is reached as `./-x`.
         if arg.starts_with('-') {
             continue;
         }
         let path = Path::new(arg);
-        // The same root rule `prepare_warden_probe_policy` grants —
-        // canonical parent for an existing argument, plain parent for
-        // a missing one. Any other root leaves its `dir/**` grant
-        // outside the carve and back inside the policy.
+        let canonical = path.canonicalize().ok();
         let parent = if path.exists() {
-            path.canonicalize()
-                .ok()
-                .and_then(|c| c.parent().map(Path::to_path_buf))
-                .or_else(|| path.parent().map(Path::to_path_buf))
+            canonical
+                .as_deref()
+                .and_then(Path::parent)
+                .or_else(|| path.parent())
+                .map(Path::to_path_buf)
         } else if !crate::pathutil::selector_plausible(arg) {
-            // Parity with the probe walk: a bare literal such as
-            // `stdio` is no path and contributes no carve root.
+            // A missing argument needs path-like punctuation to earn a
+            // grant — `stdio` is a literal value, while `config.json`
+            // and `sub/file` keep their parent.
             None
         } else {
-            // A bare argument names a file beside the process — the
-            // probe grants the current directory for it, so an empty
-            // `parent()` normalizes to `.` for the same carve root.
+            // A bare argument lives in the current directory — an
+            // empty `parent()` normalizes to `.`, not to nothing.
             path.parent().map(|p| {
                 if p.as_os_str().is_empty() {
                     PathBuf::from(".")
@@ -431,20 +441,32 @@ pub(super) fn direct_arg_parent_dirs(command: &[String]) -> Vec<PathBuf> {
                 }
             })
         };
-        // Keep parity with the probe walk: a grant covering
-        // WARDEN_PROBE_PATH would erase OS-deny evidence.
-        if let Some(parent) = parent
-            && preserves_probe_deny(&parent)
-        {
-            push(&mut dirs, &parent);
-        }
+        let Some(parent) = parent.filter(|parent| preserves_probe_deny(parent)) else {
+            continue;
+        };
+        let data = after_program.is_some_and(|first| index >= first);
+        dirs.push(match canonical {
+            Some(dir) if data && dir.is_dir() && stands_alone(path, &dir) => dir,
+            _ => parent,
+        });
     }
     dirs
 }
 
+/// Whether the server can do without the parent of its directory argument.
+/// A relative one keeps the current directory, which the server starts in
+/// (see [`needs_inherited_cwd`]), readable.
+fn stands_alone(spelled: &Path, dir: &Path) -> bool {
+    spelled.is_absolute()
+        || std::env::current_dir()
+            .and_then(|cwd| cwd.canonicalize())
+            .is_ok_and(|cwd| cwd.starts_with(dir))
+}
+
 #[allow(dead_code)] // production callers are cfg-gated to Linux and the self-test
-pub(crate) fn arg_parent_dirs(command: &[String]) -> Vec<PathBuf> {
-    let mut dirs = direct_arg_parent_dirs(command);
+pub(crate) fn arg_roots(command: &[String]) -> Vec<PathBuf> {
+    let resolved = resolved_command_image(command, None, None);
+    let mut dirs = direct_arg_dirs(command, resolved.as_ref().map(|(image, _)| image.as_path()));
     for dir in node_modules_roots(command) {
         push(&mut dirs, &dir);
     }
@@ -603,7 +625,7 @@ fn runtime_grant_dirs_for_image_with_node_modules_and_path_dirs(
 
 /// Discovery scan roots split by obligation. `parents` is the complete
 /// command-derived scan surface; `payload` is the subset derived from
-/// path-valued argument parents and workload dependency roots. The latter
+/// path-valued arguments and workload dependency roots. The latter
 /// must never use the protected-runtime availability filter because omitting
 /// a required payload would let discovery succeed while the workload cannot
 /// read it.
@@ -646,7 +668,7 @@ fn command_discovery_root_sets_with_path_dirs(
     let image = resolved.as_ref().map(|(image, _)| image.as_path());
     let selection = resolved.as_ref().map(|(_, selection)| selection.as_path());
     let mut parents = command_image_parent_dirs(image);
-    let mut payload = direct_arg_parent_dirs(command);
+    let mut payload = direct_arg_dirs(command, image);
     let node_modules = node_modules_roots_for_image(command, image);
     for dir in &node_modules {
         push(&mut payload, dir);

@@ -14,7 +14,7 @@ use super::collapse::{
 #[cfg(target_os = "macos")]
 use super::cpython_framework::SharedRuntime;
 #[cfg(any(target_os = "linux", test))]
-use super::roots::arg_parent_dirs;
+use super::roots::arg_roots;
 use super::roots::grant_names_dir;
 #[cfg(target_os = "macos")]
 use super::sbpl::{
@@ -41,7 +41,7 @@ pub(crate) fn carve_arg_grants(
     command: &[String],
     deadline: Option<Instant>,
 ) -> Result<DiscoveryGrants, ToolsListError> {
-    let args = arg_parent_dirs(command);
+    let args = arg_roots(command);
     carve_roots_with_exec_map(
         policy,
         &args,
