@@ -1499,11 +1499,87 @@ fn mid_path_wildcard_beneath_secret_becomes_explicit_deny() {
     );
 }
 
-/// The probe grants a directory argument's *parent* — the carve
-/// must reach that same root or the broad `dir/**` grant survives
-/// beside the carved children, reserved siblings included.
+/// A server that works on a directory gets that directory alone. Its parent,
+/// often the home directory, is neither scanned nor readable. A directory
+/// that is the program keeps its parent.
 #[test]
-fn discovery_policy_carves_dir_arg_parent() {
+fn a_directory_argument_does_not_open_its_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().canonicalize().unwrap();
+    let docs = home.join("docs");
+    std::fs::create_dir_all(docs.join("sub")).unwrap();
+    std::fs::write(home.join("server.js"), b"").unwrap();
+    let roots = |command: &[&Path]| {
+        let command: Vec<String> = command
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let resolved = Path::new(&command[0]).to_path_buf();
+        super::arg_dirs(&command, Some(&resolved))
+    };
+    let (node, uv, native) = (Path::new("node"), Path::new("uv"), Path::new("mcp-files"));
+    let script = home.join("server.js");
+    assert_eq!(roots(&[native, &docs]), std::slice::from_ref(&docs));
+    assert_eq!(roots(&[node, &script, &docs]), [home.clone(), docs.clone()]);
+    assert_eq!(roots(&[node, &docs]), std::slice::from_ref(&home));
+    assert_eq!(
+        roots(&[node, &docs, &docs.join("sub")]),
+        [home.clone(), docs.join("sub")]
+    );
+    // `npx` starts a package, which works on the directory, or an
+    // interpreter, which runs it.
+    let (npx, yes) = (Path::new("npx"), Path::new("-y"));
+    let package = Path::new("server-files");
+    let only_docs = std::slice::from_ref(&docs);
+    assert_eq!(roots(&[npx, yes, package, &docs]), only_docs);
+    let scoped = roots(&[npx, yes, Path::new("@scope/server-files"), &docs]);
+    assert!(scoped.contains(&docs) && !scoped.contains(&home));
+    assert_eq!(roots(&[npx, node, &docs]), std::slice::from_ref(&home));
+    // What a launcher makes of its arguments is not known.
+    assert_eq!(roots(&[uv, &docs]), std::slice::from_ref(&home));
+    // A file's neighbors may belong to it, such as a database journal.
+    assert_eq!(roots(&[native, &script]), std::slice::from_ref(&home));
+    #[cfg(unix)]
+    {
+        // Links count for where they lead, and `/etc` holds the probe path.
+        std::os::unix::fs::symlink(&docs, home.join("link")).unwrap();
+        assert_eq!(
+            roots(&[native, &home.join("link")]),
+            std::slice::from_ref(&docs)
+        );
+        assert!(roots(&[native, Path::new("/etc")]).is_empty());
+    }
+}
+
+/// A directory reserved for secrets stays closed when it is the argument.
+#[test]
+fn a_secret_directory_argument_is_not_granted() {
+    let dir = tempfile::tempdir().unwrap();
+    let ssh = dir.path().canonicalize().unwrap().join(".ssh");
+    std::fs::create_dir(&ssh).unwrap();
+    let key = ssh.join("id_rsa");
+    std::fs::write(&key, b"k").unwrap();
+    let command = [
+        "definitely-not-a-resolvable-tool".to_string(),
+        ssh.to_string_lossy().into_owned(),
+    ];
+    let tmp = tempfile::tempdir().unwrap();
+    let (policy, _, _) = discovery_policy(&command, tmp.path(), false, None, None, &[]).unwrap();
+    assert!(
+        !policy
+            .fs
+            .read_only
+            .iter()
+            .any(|g| grant_covers_secret(g, &key)),
+        "{:?}",
+        policy.fs.read_only
+    );
+}
+
+/// The carve must reach the root the probe grants or the broad `dir/**`
+/// grant survives beside the carved children, reserved siblings included.
+#[test]
+fn discovery_policy_carves_dir_arg() {
     let dir = tempfile::tempdir().unwrap();
     let proj = dir.path().join("proj");
     let work = proj.join("work");
@@ -1513,7 +1589,7 @@ fn discovery_policy_carves_dir_arg_parent() {
     std::fs::write(&env, b"K=1").unwrap();
     let command = vec![
         "definitely-not-a-resolvable-tool".to_string(),
-        work.to_string_lossy().into_owned(),
+        proj.to_string_lossy().into_owned(),
     ];
     let (policy, _, _) = discovery_policy(&command, dir.path(), false, None, None, &[]).unwrap();
     let work_file = work.join("app.py").canonicalize().unwrap();

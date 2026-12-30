@@ -171,6 +171,22 @@ fn is_shared(dir: &Path) -> bool {
         || home.is_some_and(|home| home.canonicalize().unwrap_or(home).starts_with(dir))
 }
 
+/// The links that the directory arguments of a command lead through. The
+/// server opens its directory as spelled, and the grant of the real one does
+/// not cover a link to it.
+pub(super) fn directory_arg_links(command: &[String]) -> BTreeSet<PathBuf> {
+    let mut links = BTreeSet::new();
+    for arg in command.iter().skip(1) {
+        let path = Path::new(arg);
+        let mut found = BTreeSet::new();
+        if path.is_absolute() && path.is_dir() && follow(path, &mut found).is_ok() {
+            links.extend(found);
+        }
+    }
+    links.retain(|link| reserved_dir_ancestor(link).is_none());
+    links
+}
+
 /// Resolve `path` like the kernel does and record every link on the way, each
 /// under its real parent directory.
 fn follow(path: &Path, links: &mut BTreeSet<PathBuf>) -> std::io::Result<PathBuf> {
@@ -361,5 +377,26 @@ mod tests {
             let found = [(name.to_owned(), brew.at("bin").join(name))];
             assert!(helper_grants(&found, |_| Vec::new()).is_err());
         }
+    }
+
+    #[test]
+    fn links_to_a_directory_argument_are_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(home.join("docs")).unwrap();
+        fs::create_dir(home.join(".ssh")).unwrap();
+        fs::write(home.join("file"), "").unwrap();
+        symlink("docs", home.join("b")).unwrap();
+        symlink(home.join("b"), home.join("a")).unwrap();
+        symlink("file", home.join("f")).unwrap();
+        symlink("missing", home.join("m")).unwrap();
+        symlink("../docs", home.join(".ssh/d")).unwrap();
+        let links = |names: &[&str]| {
+            let mut command = vec!["server".to_string()];
+            command.extend(names.iter().map(|n| home.join(n).display().to_string()));
+            directory_arg_links(&command)
+        };
+        assert_eq!(links(&["a"]), [home.join("a"), home.join("b")].into());
+        assert_eq!(links(&["docs", "f", "m", ".ssh/d"]), BTreeSet::new());
     }
 }

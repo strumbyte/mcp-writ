@@ -24,7 +24,7 @@ use plan::carve_roots_with_exec_map;
 #[cfg(target_os = "macos")]
 use roots::discovery_exec_map_dirs;
 #[cfg(not(any(windows, target_os = "linux")))]
-use roots::{arg_parent_dirs, shared_exe_roots};
+use roots::{arg_roots, shared_exe_roots};
 use roots::{command_discovery_root_sets, push_discovery_dir_grant};
 
 #[cfg(any(target_os = "linux", test))]
@@ -38,7 +38,7 @@ pub(super) use roots::command_parent_dirs;
 #[cfg(all(test, unix))]
 pub(super) use roots::interpreter_prefix_dirs_for_image;
 pub(super) use roots::needs_inherited_cwd;
-pub(crate) use roots::runtime_grant_dirs;
+pub(crate) use roots::{arg_dirs, runtime_grant_dirs};
 #[cfg(test)]
 pub(super) use roots::{grant_names_dir, pyvenv_home};
 #[cfg(test)]
@@ -122,7 +122,7 @@ pub(super) fn discovery_policy(
     #[cfg(not(target_os = "macos"))]
     let exec_map_dirs: Vec<PathBuf> = Vec::new();
     #[cfg(not(any(windows, target_os = "linux")))]
-    let preserve = shared_exe_roots(command, &arg_parent_dirs(command), resolved_image);
+    let preserve = shared_exe_roots(command, &arg_roots(command), resolved_image);
     // The AppContainer can grant execution on the exact image, even when
     // a payload lives alongside it. A parent ACE would admit future files.
     #[cfg(any(windows, target_os = "linux"))]
@@ -139,6 +139,7 @@ pub(super) fn discovery_policy(
     #[cfg(target_os = "macos")]
     let launch_links = {
         let mut links = helpers.links;
+        links.extend(helpers::directory_arg_links(command));
         if let (Some(selected), Some(resolved)) = (selected_image, resolved_image)
             && selected != resolved
         {

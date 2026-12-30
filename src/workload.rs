@@ -1005,6 +1005,23 @@ pub(crate) fn first_payload_arg_index_with_exe(
     scan_index(argv, &command_names(argv, resolved_exe))
 }
 
+/// Index of the first argument that is sure to be input of the program and
+/// not to name it: the one after the script, module or package of a known
+/// interpreter, or the first one of a program that is no launcher. What
+/// `npx` starts may be an interpreter itself. `None` when that is not known.
+pub(crate) fn args_after_program(argv: &[String], resolved_exe: Option<&Path>) -> Option<usize> {
+    let names = command_names(argv, resolved_exe);
+    if let Some(interpreter) = names.interpreter() {
+        let program = scan_index(argv, &names)?;
+        if interpreter == InterpreterKind::Npx {
+            return args_after_program(&argv[program..], None).map(|index| program + index);
+        }
+        return Some(program + 1);
+    }
+    let launches = names.delegating_launcher().is_some() || names.any_is(is_shell_command);
+    (!launches).then_some(1)
+}
+
 fn scan_index(argv: &[String], names: &CommandNames) -> Option<usize> {
     match payload_scan(argv, names) {
         PayloadScan::Found(i) => Some(i),

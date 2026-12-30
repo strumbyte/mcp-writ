@@ -27,7 +27,7 @@ mod grants;
 
 #[cfg(any(target_os = "linux", test))]
 pub(crate) use grants::carve_arg_grants;
-pub(crate) use grants::runtime_grant_dirs;
+pub(crate) use grants::{arg_dirs, runtime_grant_dirs};
 use grants::{discovery_policy, needs_inherited_cwd};
 
 /// Default timeout for each request on the real child (5 seconds).

@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 #[cfg(target_os = "linux")]
@@ -10,7 +10,9 @@ use crate::auditor::checker;
 use crate::framing::{self, DEFAULT_MAX_FRAME_BYTES};
 #[cfg(not(target_os = "macos"))]
 use crate::legislator::policy_generator::leads_to_private_dir;
-use crate::legislator::self_test::{SpawnStatus, WARDEN_PROBE_PATH, WardenVerdict};
+#[cfg(target_os = "linux")]
+use crate::legislator::self_test::WARDEN_PROBE_PATH;
+use crate::legislator::self_test::{SpawnStatus, WardenVerdict};
 #[cfg(any(target_os = "linux", test))]
 use crate::legislator::self_test_auditor::build_tools_call;
 use crate::legislator::self_test_auditor::is_policy_jsonrpc_error;
@@ -259,55 +261,17 @@ pub fn prepare_warden_probe_policy(draft: &Policy, tmpdir: &Path, command: &[Str
         &format!("{}/**", tmpdir.display()),
     );
 
-    if let Some(argv0) = command.first()
-        && let Ok(resolved) = crate::workload::resolve_command_path(argv0)
-        && let Some(parent) = resolved.parent()
-    {
+    let image = command
+        .first()
+        .and_then(|argv0| crate::workload::resolve_command_path(argv0).ok());
+    if let Some(parent) = image.as_deref().and_then(Path::parent) {
         push_landlock_dir(
             &mut policy.fs.read_only,
             &format!("{}/**", parent.display()),
         );
     }
-    for arg in command.iter().skip(1) {
-        // An option token is never a filesystem path — a file spelled
-        // `-x` is reached as `./-x`, so even a coincidental `--mode`
-        // file contributes no grant through the bare spelling.
-        if arg.starts_with('-') {
-            continue;
-        }
-        let path = Path::new(arg);
-        let parent = if path.exists() {
-            path.canonicalize()
-                .ok()
-                .and_then(|c| c.parent().map(Path::to_path_buf))
-                .or_else(|| path.parent().map(Path::to_path_buf))
-        } else if !crate::pathutil::selector_plausible(arg) {
-            // A missing argument needs path-like punctuation to earn a
-            // grant — `stdio` is a literal value, while `config.json`
-            // and `sub/file` keep their parent.
-            None
-        } else {
-            // A bare argument lives in the current directory — an
-            // empty `parent()` normalizes to `.`, not to nothing.
-            path.parent().map(|p| {
-                if p.as_os_str().is_empty() {
-                    PathBuf::from(".")
-                } else {
-                    p.to_path_buf()
-                }
-            })
-        };
-        if let Some(parent) = parent {
-            // A grant covering WARDEN_PROBE_PATH would let the child serve
-            // the probe path and erase the OS-deny evidence.
-            let canonical_parent = parent.canonicalize().unwrap_or_else(|_| parent.clone());
-            if !Path::new(WARDEN_PROBE_PATH).starts_with(&canonical_parent) {
-                push_landlock_dir(
-                    &mut policy.fs.read_only,
-                    &format!("{}/**", parent.display()),
-                );
-            }
-        }
+    for dir in crate::legislator::tools_list::arg_dirs(command, image.as_deref()) {
+        push_landlock_dir(&mut policy.fs.read_only, &format!("{}/**", dir.display()));
     }
 
     for tool in &mut policy.tools {

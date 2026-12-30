@@ -98,7 +98,12 @@ pub async fn containerize(options: &ContainerizeOptions) -> Result<BuildOutcome,
              a base carrying ONBUILD triggers executes them when the emitted Dockerfile \
              is built; the build path refuses such bases"
         );
-        let extra_copies = collect_source_copies(&options.source_dir, layout)?;
+        let mut extra_copies = collect_source_copies(&options.source_dir, layout)?;
+        if runtime_info.runtime_type == RuntimeType::Native {
+            for copy in &mut extra_copies {
+                copy.executable = runtime_info.command.first() == Some(&copy.dst);
+            }
+        }
         let dockerfile_content =
             containerize_dockerfile(&runtime_info, extra_copies, "", layout, &[])?;
         write_dockerfile_to_path(output_path, &dockerfile_content)?;
@@ -225,6 +230,7 @@ pub async fn containerize(options: &ContainerizeOptions) -> Result<BuildOutcome,
     let extra_copies = vec![CopyEntry {
         src: "source/".to_string(),
         dst: format!("{}/", layout.app_dir),
+        executable: false,
     }];
 
     // 8. Create build context and populate it
@@ -244,6 +250,10 @@ pub async fn containerize(options: &ContainerizeOptions) -> Result<BuildOutcome,
 
     // Copy source directory contents into context
     copy_source_to_context(&options.source_dir, &ctx)?;
+    #[cfg(unix)]
+    if runtime_info.runtime_type == RuntimeType::Native {
+        make_executable(&ctx.dir().join("source"), &runtime_info.command, layout)?;
+    }
 
     let crt_names: Vec<String> = crt_dlls.iter().map(|a| a.file_name()).collect();
     let dockerfile_content = containerize_dockerfile(
@@ -436,17 +446,25 @@ fn may_need_packages(runtime: &RuntimeType, source_dir: &Path) -> bool {
 /// magic (ELF vs PE) the guest can actually execute.
 fn infer_runtime_from_dir(source_dir: &Path, layout: &GuestLayout) -> (RuntimeType, Vec<String>) {
     let app = layout.app_dir;
+    let has_python_manifest = ["pyproject.toml", "setup.py", "requirements.txt"]
+        .iter()
+        .any(|name| source_dir.join(name).exists());
     // Check for Node.js indicators
     if source_dir.join("package.json").exists() {
-        let command = node_command(source_dir, app).unwrap_or_default();
-        return (RuntimeType::NodeJs, command);
+        if let Some(command) = node_command(source_dir, app) {
+            return (RuntimeType::NodeJs, command);
+        }
+        // A Python project may have a package.json for its tools alone.
+        if (has_python_manifest || !package_names_server(source_dir))
+            && let Some(command) = python_command(source_dir, app)
+        {
+            return (RuntimeType::Python, command);
+        }
+        return (RuntimeType::NodeJs, vec![]);
     }
 
     // Check for Python indicators
-    if source_dir.join("pyproject.toml").exists()
-        || source_dir.join("setup.py").exists()
-        || source_dir.join("requirements.txt").exists()
-    {
+    if has_python_manifest {
         let command = python_command(source_dir, app).unwrap_or_default();
         return (RuntimeType::Python, command);
     }
@@ -561,6 +579,18 @@ fn npx_finds(source_dir: &Path) -> bool {
     .unwrap_or(false)
 }
 
+/// Whether package.json has a `main` or `bin`, be the file there or not.
+fn package_names_server(source_dir: &Path) -> bool {
+    let has = |json: nojson::RawJsonValue<'_, '_>, field| {
+        json.to_member(field)
+            .is_ok_and(|member| member.optional().is_some())
+    };
+    read_package_json(source_dir, |json| {
+        Some(has(json, "main") || has(json, "bin"))
+    })
+    .unwrap_or(false)
+}
+
 /// The "main" field of package.json.
 fn read_package_json_main(source_dir: &Path) -> Option<String> {
     read_package_json(source_dir, |json| {
@@ -594,28 +624,44 @@ fn python_command(source_dir: &Path, app: &str) -> Option<Vec<String>> {
 /// Try to find a native binary the guest can execute in the source
 /// directory (non-recursive): ELF for a Linux guest, PE for a Windows
 /// one — a Windows workload is never pointed at an ELF it cannot run.
+/// One with the exec bit comes first: object files and the like lack it.
 fn find_native_binary_in_dir(source_dir: &Path, guest_os: TargetOs) -> Option<std::path::PathBuf> {
-    let entries = std::fs::read_dir(source_dir).ok()?;
-    for entry in entries.flatten() {
+    let is_server = |entry: &std::fs::DirEntry| {
         let path = entry.path();
         if !is_copied_file(source_dir, &entry.file_name().to_string_lossy()) {
-            continue;
+            return false;
         }
         // A library, such as a Python extension module, is no server.
         let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        let matches = match guest_os {
+        match guest_os {
             TargetOs::Windows => {
                 !name.ends_with(".dll")
                     && !name.ends_with(".pyd")
                     && crate::pe_magic::looks_like_pe(&path)
             }
             _ => !name.ends_with(".so") && !name.contains(".so.") && looks_like_elf(&path),
-        };
-        if matches {
-            return Some(path);
         }
+    };
+    std::fs::read_dir(source_dir)
+        .ok()?
+        .flatten()
+        .filter(is_server)
+        .map(|entry| entry.path())
+        .min_by_key(|path| (!has_exec_bit(path), path.clone()))
+}
+
+fn has_exec_bit(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0)
     }
-    None
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        true
+    }
 }
 
 /// Collect files from source directory into CopyEntry list.
@@ -658,6 +704,7 @@ fn collect_source_copies(
         copies.push(CopyEntry {
             src: format!("source/{name_str}"),
             dst: format!("{}/{name_str}", layout.app_dir),
+            executable: false,
         });
     }
 
@@ -702,13 +749,55 @@ fn copy_source_to_context(source_dir: &Path, ctx: &BuildContext) -> Result<(), C
     })
 }
 
+/// Set the exec bit that the staged server binary may lack.
+#[cfg(unix)]
+fn make_executable(
+    staged: &Path,
+    command: &[String],
+    layout: &GuestLayout,
+) -> Result<(), ContainerError> {
+    use std::os::unix::fs::PermissionsExt;
+    let name = command
+        .first()
+        .and_then(|path| path.strip_prefix(layout.app_dir))
+        .map(|name| name.trim_start_matches('/'));
+    let Some(name) = name else { return Ok(()) };
+    let binary = staged.join(name);
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).map_err(|e| {
+        ContainerError::BuildFailed(format!(
+            "cannot make '{}' executable: {e}",
+            binary.display()
+        ))
+    })
+}
+
 /// Generate a default tag for containerize: `<dir-name>-secured:latest`.
+/// An image name takes only lowercase ASCII letters and digits, with single
+/// separators between them.
 fn make_containerize_tag(source_dir: &Path) -> String {
     let name = source_dir
         .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("mcp-server");
-    format!("{name}-secured:latest")
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let mut tag = String::new();
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() {
+            tag.push(c);
+        } else if tag.ends_with(|last: char| last.is_ascii_alphanumeric()) {
+            tag.push(if matches!(c, '.' | '_') { c } else { '-' });
+        } else if c == '-' && tag.ends_with('-') || c == '_' && is_one_underscore(&tag) {
+            tag.push(c);
+        }
+    }
+    let tag = match tag.trim_end_matches(['.', '_', '-']) {
+        "" => "mcp-server",
+        tag => tag,
+    };
+    format!("{tag}-secured:latest")
+}
+
+fn is_one_underscore(tag: &str) -> bool {
+    tag.ends_with('_') && !tag.ends_with("__")
 }
 
 #[cfg(test)]
@@ -860,6 +949,47 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&elsewhere);
+    }
+
+    #[test]
+    fn a_package_json_for_tools_does_not_hide_a_python_server() {
+        let dir = make_temp_dir("detect_mixed");
+        let runtime = || infer_runtime_from_dir(&dir, &guest_layout::LINUX).0;
+        let package = |json: &str| fs::write(dir.join("package.json"), json).unwrap();
+        fs::write(dir.join("server.py"), "").unwrap();
+        package(r#"{"devDependencies":{"prettier":"3"}}"#);
+        assert_eq!(runtime(), RuntimeType::Python);
+        // An unbuilt Node project with a script beside it.
+        package(r#"{"main":"dist/index.js"}"#);
+        assert_eq!(runtime(), RuntimeType::NodeJs);
+        // `npm init` writes a `main` whether the file is there or not.
+        fs::write(dir.join("requirements.txt"), "mcp").unwrap();
+        assert_eq!(runtime(), RuntimeType::Python);
+        fs::create_dir(dir.join("dist")).unwrap();
+        fs::write(dir.join("dist/index.js"), "").unwrap();
+        assert_eq!(runtime(), RuntimeType::NodeJs);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_server_binary_becomes_executable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = make_temp_dir("detect_exec_bit");
+        let mode = |name: &str| fs::metadata(dir.join(name)).unwrap().permissions().mode();
+        let set = |name: &str, mode| {
+            fs::write(dir.join(name), b"\x7fELF\0\0\0\0").unwrap();
+            fs::set_permissions(dir.join(name), fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let command = || infer_runtime_from_dir(&dir, &guest_layout::LINUX).1;
+        set("a.o", 0o644);
+        set("server", 0o755);
+        assert_eq!(command(), ["/app/server"]);
+        set("server", 0o644);
+        fs::remove_file(dir.join("a.o")).unwrap();
+        make_executable(&dir, &command(), &guest_layout::LINUX).unwrap();
+        assert_eq!(mode("server") & 0o777, 0o755);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1039,6 +1169,23 @@ mod tests {
     fn test_make_containerize_tag() {
         let tag = make_containerize_tag(Path::new("/home/user/my-mcp-server"));
         assert_eq!(tag, "my-mcp-server-secured:latest");
+    }
+
+    #[test]
+    fn a_default_tag_is_always_a_valid_image_name() {
+        for (dir, name) in [
+            ("MyServer", "myserver"),
+            ("my server", "my-server"),
+            ("a.b_c__d--e", "a.b_c__d--e"),
+            ("a..b___c._d", "a.b__c.d"),
+            ("_x (1)_", "x-1"),
+            ("日本語", "mcp-server"),
+            ("日本語app", "app"),
+            (".", "mcp-server"),
+        ] {
+            let tag = make_containerize_tag(Path::new(dir));
+            assert_eq!(tag, format!("{name}-secured:latest"), "{dir}");
+        }
     }
 
     #[test]
