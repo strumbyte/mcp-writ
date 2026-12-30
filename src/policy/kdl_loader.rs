@@ -3,7 +3,7 @@ use std::path::Path;
 
 use super::{Policy, SchemaFileAccess};
 use crate::error::PolicyError;
-use crate::execution::ExecutionTarget;
+use crate::execution::{ExecutionTarget, TargetOs};
 
 pub use super::kdl_parse::{parse_kdl_policy, parse_kdl_policy_with_profiles};
 pub use super::provenance::LoadDiagnostics;
@@ -46,6 +46,10 @@ pub fn load_kdl_policy_with_env(path: &Path, env: &str) -> Result<Policy, Policy
 /// checked under `target.workload_os` — never the build host's OS unless
 /// the target says so. Load warnings print before the mode gates run,
 /// so a refused load still shows what was refused.
+///
+/// Every launch loads its policy here, so this is also where version 4 is
+/// refused until its workers are enforced; `check` and `plan` use the
+/// scanned variants.
 pub fn load_kdl_policy_for_target(
     path: &Path,
     env: &str,
@@ -53,6 +57,7 @@ pub fn load_kdl_policy_for_target(
 ) -> Result<Policy, PolicyError> {
     let (policy, diag) = load_kdl_policy_for_target_scanned(path, env, target)?;
     enforce_load_diagnostics(&diag)?;
+    super::isolation::refuse_launch(&policy)?;
     Ok(policy)
 }
 
@@ -124,7 +129,7 @@ pub fn load_kdl_policy_for_target_scanned_rules_with_schema_access(
     schema_access: SchemaFileAccess,
 ) -> Result<(Policy, LoadDiagnostics), PolicyError> {
     let mut visited = HashSet::new();
-    let (policy, diagnostics) = super::kdl_inherit::load_kdl_policy_internal_rules(
+    let (policy, mut diagnostics) = super::kdl_inherit::load_kdl_policy_internal_rules(
         path,
         &mut visited,
         env,
@@ -132,6 +137,8 @@ pub fn load_kdl_policy_for_target_scanned_rules_with_schema_access(
         schema_access,
     )?;
     super::validator::validate_policy_for_target(&policy, target)?;
+    let found = super::isolation::load_warnings(&policy, path, target)?;
+    diagnostics.warnings.extend(found);
     Ok((policy, diagnostics))
 }
 
@@ -168,7 +175,7 @@ pub fn load_kdl_policy_document_scanned_rules_with_schema_access(
     schema_access: SchemaFileAccess,
 ) -> Result<(Policy, LoadDiagnostics), PolicyError> {
     let mut visited = HashSet::new();
-    let (policy, diagnostics) = super::kdl_inherit::load_kdl_policy_internal_rules(
+    let (policy, mut diagnostics) = super::kdl_inherit::load_kdl_policy_internal_rules(
         path,
         &mut visited,
         env,
@@ -176,6 +183,8 @@ pub fn load_kdl_policy_document_scanned_rules_with_schema_access(
         schema_access,
     )?;
     super::validator::validate_policy_document(&policy)?;
+    let found = super::isolation::legacy::union_warnings(&policy, path, TargetOs::host());
+    diagnostics.warnings.extend(found);
     Ok((policy, diagnostics))
 }
 
@@ -195,6 +204,7 @@ pub fn load_kdl_policy_for_resolver(path: &Path, env: &str) -> Result<Policy, Po
         super::kdl_inherit::load_kdl_policy_internal(path, &mut visited, env)?;
     super::validator::validate_policy_document(&policy)?;
     enforce_load_diagnostics(&diagnostics)?;
+    super::isolation::refuse_launch(&policy)?;
     Ok(policy)
 }
 

@@ -673,6 +673,9 @@ impl Warden {
     /// exist — the refusal reason for plans and spawn paths.
     #[cfg(not(target_os = "windows"))]
     fn mechanism_unavailable_reason(&self) -> Option<&'static str> {
+        if let Some(refusal) = self.isolation_refusal() {
+            return Some(refusal);
+        }
         (self.windows_mechanism != WindowsNativeMechanism::AppContainer).then_some(
             "the requested native Windows mechanism does not exist on this \
              host — the launch refuses, no fallback applies",
@@ -684,7 +687,16 @@ impl Warden {
     /// host implementation rather than silently dropping it.
     #[cfg(target_os = "windows")]
     fn mechanism_unavailable_reason(&self) -> Option<&'static str> {
-        None
+        self.isolation_refusal()
+    }
+
+    /// The loaders refuse a version 4 policy before it gets here; this
+    /// covers one built in code, whose per-worker grants no spawn path
+    /// applies yet.
+    fn isolation_refusal(&self) -> Option<&'static str> {
+        self.policy
+            .uses_isolation()
+            .then_some(crate::policy::isolation::LAUNCH_REFUSAL)
     }
 
     /// The native OS sandbox backend `spawn_child*` dispatch is bound to

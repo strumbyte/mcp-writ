@@ -41,11 +41,18 @@ fn test_version_three_accepted() {
 }
 
 #[test]
-fn test_version_four_rejected() {
+fn test_version_four_accepted() {
     let mut policy = default_policy();
     policy.version = 4;
+    validate_policy(&policy).expect("v4 is a supported schema");
+}
+
+#[test]
+fn test_version_five_rejected() {
+    let mut policy = default_policy();
+    policy.version = 5;
     let err = validate_policy(&policy).unwrap_err();
-    assert!(err.to_string().contains("unsupported policy version 4"));
+    assert!(err.to_string().contains("unsupported policy version 5"));
 }
 
 #[test]
@@ -108,6 +115,7 @@ fn test_empty_tool_name() {
         process_explicit: false,
         deputy: None,
         opaque_fields: Vec::new(),
+        worker: None,
     });
     let err = validate_policy(&policy).unwrap_err();
     assert!(err.to_string().contains("empty 'name'"));
@@ -138,6 +146,7 @@ fn test_whitespace_tool_name() {
         process_explicit: false,
         deputy: None,
         opaque_fields: Vec::new(),
+        worker: None,
     });
     let err = validate_policy(&policy).unwrap_err();
     assert!(err.to_string().contains("empty 'name'"));
@@ -170,6 +179,7 @@ fn test_duplicate_tool_names() {
         process_explicit: false,
         deputy: None,
         opaque_fields: Vec::new(),
+        worker: None,
     });
     policy.tools.push(ToolPolicy {
         name: "read_file".to_string(),
@@ -193,6 +203,7 @@ fn test_duplicate_tool_names() {
         process_explicit: false,
         deputy: None,
         opaque_fields: Vec::new(),
+        worker: None,
     });
     let err = validate_policy(&policy).unwrap_err();
     assert!(err.to_string().contains("duplicate tool name 'read_file'"));
@@ -223,6 +234,7 @@ fn test_duplicate_tool_names_after_trimming() {
         process_explicit: false,
         deputy: None,
         opaque_fields: Vec::new(),
+        worker: None,
     });
     policy.tools.push(ToolPolicy {
         name: " read_file ".to_string(),
@@ -246,6 +258,7 @@ fn test_duplicate_tool_names_after_trimming() {
         process_explicit: false,
         deputy: None,
         opaque_fields: Vec::new(),
+        worker: None,
     });
     let err = validate_policy(&policy).unwrap_err();
     assert!(err.to_string().contains("duplicate tool name 'read_file'"));
@@ -276,6 +289,7 @@ fn test_unique_tool_names_pass() {
         process_explicit: false,
         deputy: None,
         opaque_fields: Vec::new(),
+        worker: None,
     });
     policy.tools.push(ToolPolicy {
         name: "write_file".to_string(),
@@ -299,6 +313,7 @@ fn test_unique_tool_names_pass() {
         process_explicit: false,
         deputy: None,
         opaque_fields: Vec::new(),
+        worker: None,
     });
     assert!(validate_policy(&policy).is_ok());
 }
@@ -330,6 +345,7 @@ fn test_empty_allowed_path_in_tool() {
         process_explicit: false,
         deputy: None,
         opaque_fields: Vec::new(),
+        worker: None,
     });
     let err = validate_policy(&policy).unwrap_err();
     let msg = err.to_string();
@@ -365,6 +381,7 @@ fn test_whitespace_denied_path_in_tool() {
         process_explicit: false,
         deputy: None,
         opaque_fields: Vec::new(),
+        worker: None,
     });
     let err = validate_policy(&policy).unwrap_err();
     let msg = err.to_string();
@@ -420,6 +437,7 @@ fn test_valid_paths_pass() {
         process_explicit: false,
         deputy: None,
         opaque_fields: Vec::new(),
+        worker: None,
     });
     policy.fs.read_only = vec!["/usr/lib/**".to_string()];
     policy.fs.read_write = vec!["/workspace/**".to_string()];
@@ -984,6 +1002,7 @@ fn test_r06_parent_allow_child_deny_rejected() {
         process_explicit: false,
         deputy: None,
         opaque_fields: Vec::new(),
+        worker: None,
     });
     let err = validate_policy(&policy).unwrap_err();
     assert!(
@@ -1020,6 +1039,7 @@ fn test_per_tool_syscalls_are_rejected() {
         process_explicit: false,
         deputy: None,
         opaque_fields: Vec::new(),
+        worker: None,
     });
     let err = validate_policy(&policy).unwrap_err();
     assert!(err.to_string().contains("per-tool syscalls"), "got: {err}");
@@ -1509,6 +1529,7 @@ fn policy_with_schema(version: u32, schema: &str) -> Policy {
         process_explicit: false,
         deputy: None,
         opaque_fields: Vec::new(),
+        worker: None,
     });
     policy
 }

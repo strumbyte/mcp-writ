@@ -141,6 +141,7 @@ fn test_fs_denied_takes_priority_over_allowed() {
             process_explicit: false,
             deputy: None,
             opaque_fields: Vec::new(),
+            worker: None,
         }],
         ..Default::default()
     };
@@ -170,6 +171,8 @@ fn test_network_wildcard_denied_host() {
                 denied_cidrs: Vec::new(),
                 egress_rules: Vec::new(),
                 allow_specified: false,
+                scoped: Vec::new(),
+                inbound: None,
             }),
             input_responses: InputResponsesMode::Auto,
             input_responses_specified: false,
@@ -184,6 +187,7 @@ fn test_network_wildcard_denied_host() {
             process_explicit: false,
             deputy: None,
             opaque_fields: Vec::new(),
+            worker: None,
         }],
         ..Default::default()
     };

@@ -512,6 +512,49 @@ Under v3 a tool's layers compose additively in order: `defaults → profile(s) �
 
 Migrating a v2 document: bump `policy version` to `3`, then run `mcp-writ policy resolve --policy <file> --version-diff` — it resolves the same documents under both rules versions and lists every effective field that moves, so the allowances v2's implicit replacement used to drop are visible before they change behavior. Add `replace=#true` where the diff shows a narrowing you meant to keep, and add `deny` entries where an inherited syscall must be removed.
 
+#### `policy version=4` — per-worker permissions (inspection only)
+
+Up to version 3 all tools of a server run in one process, so the OS grants every tool the sum of all tools' permissions. A load now warns (`tool-union`) with the tool and path whenever such a grant reaches a tool that does not declare it (on Linux; the other systems do not pass tool paths to the OS), or when `defaults.filesystem` may write where a tool only reads. The warning changes no decision.
+
+Version 4 declares which tools may share a process (a *worker*). **This build can check and plan a version 4 policy but refuses to launch it:** `run`, the container commands and the proof-of-concept launchers all stop with an explanation until the per-worker enforcement exists.
+
+```kdl
+policy version=4
+
+runtime {
+    filesystem { allow "/usr/**" mode="exec" }
+    network { deny host="*" }
+}
+
+server "files" {
+    workers "split"
+
+    tool "read_file" side_effect="read_only" {
+        filesystem { allow "/work/in/**" }
+    }
+    tool "copy_file" side_effect="write" {
+        filesystem {
+            allow "/work/in/**" argument="source"
+            allow "/work/out/**" mode="write" argument="destination"
+        }
+    }
+}
+```
+
+| Declaration | Meaning |
+|---|---|
+| `runtime { filesystem; network; process }` | What every worker needs to start, at the top level or in a `server`. It replaces `defaults.filesystem`/`defaults.network`, which version 4 refuses, and never permits a tool argument |
+| `filesystem replace=#true` / `network replace=#true` in a server's `runtime` | The server's workers get only that block's allows: those of the top-level `runtime` and of earlier layers are dropped. Denies stay |
+| `workers "split"` / `workers "shared"` | One worker per distinct set of permissions, or one worker for all tools. Required as soon as tools differ in file, network or child-process permissions. `control="tool"` chooses the worker for requests other than tool calls |
+| `tool "x" worker="name"` | With `"split"`: tools with the same name share a worker |
+| `argument="source"` on a tool's `allow`/`deny` | The rule applies to that argument only. An argument with its own `allow` uses no unnamed `allow` |
+| `argument=#false` on a tool's `allow` | The process needs it, no argument may name it |
+| tool `network { inbound allow=#true }`, `process { allow }` | Accepting connections and starting child processes, both refused unless declared |
+
+The load refuses what no worker layout can keep: a `runtime` `deny` that reaches into a `runtime` `allow` (`/**/.env` with `/srv/**`), a tool's `deny` that overlaps an `allow` of `runtime`, or of another tool in the same worker that does not declare the same `deny`, a `runtime` write over a path a tool only reads, `exec` over `write`, an `allow` wildcard other than a trailing `/**`, and mixing version 4 with older files through `extends`/`include`. It warns when a read-only argument can name a place its worker may write (`write-overlap`) and when an allowed path does not exist (`missing-path`).
+
+`check` and `plan` report the layout as `worker_plan`: the tools and permissions of each worker with the declaration behind each permission, the destinations it must not reach (`denies`), and, for Linux, macOS, AppContainer and PSEC, why the mechanism would refuse the policy and which protections it cannot promise.
+
 #### Trusted NAT64 translation prefixes
 
 On a network that routes site-specific NAT64, declare each trusted translation prefix under `defaults.network` so policy is applied to the IPv4 endpoint a synthesized IPv6 spelling actually reaches:

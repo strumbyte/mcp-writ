@@ -4,7 +4,9 @@ use crate::policy::Policy;
 use crate::policy::provenance::Provenance;
 
 use super::tool::{merge_tool_fs, merge_tool_network, merge_tool_syscalls, seed_tool_fields};
-use super::{OverlayDecl, fs_deny_covers, prune_covered, tool_key};
+use super::{
+    OverlayDecl, apply_server_isolation, fs_deny_covers, prune_covered, server_key, tool_key,
+};
 
 /// Merge `overlay` policy on top of `base` (in place).
 ///
@@ -419,6 +421,19 @@ pub(in crate::policy::kdl_inherit) fn merge_into_policy(
         prov.set("defaults.filesystem.secret-overlay", f, l);
     }
 
+    if overlay.runtime_process.is_some() {
+        base.runtime_process = overlay.runtime_process;
+        let (f, l) = decl.origin("defaults.process", file);
+        prov.set("runtime.process", f, l);
+    }
+    apply_server_isolation(
+        &mut base.isolation,
+        &overlay.isolation,
+        true,
+        prov,
+        |server| decl.origin(&server_key(server), file),
+    );
+
     // logging: overlay wins only if the overlay side declared it
     if decl.logging {
         base.logging = overlay.logging.clone();
@@ -546,6 +561,10 @@ pub(in crate::policy::kdl_inherit) fn merge_into_policy(
             if tool.deputy.is_some() {
                 existing.deputy = tool.deputy.clone();
                 prov.set(format!("{key}.deputy"), f, l);
+            }
+            if tool.worker.is_some() {
+                existing.worker = tool.worker.clone();
+                prov.set(format!("{key}.worker"), f, l);
             }
             // `arguments { opaque ... }` unions — a declaration set has
             // no way to remove a field, so an overlay can only add to

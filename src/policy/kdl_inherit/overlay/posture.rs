@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::policy::provenance::{LoadWarning, LoadWarningKind};
-use crate::policy::{Policy, TrajectoryRule};
+use crate::policy::{Policy, ToolPolicy, TrajectoryRule};
 
 /// The fail-secure settings an overlay application can move in the
 /// weakening direction — captured before each merge so the merge can
@@ -35,6 +35,152 @@ pub(in crate::policy::kdl_inherit) struct SecurityPosture {
     allow_listen: bool,
     environment_restrict: bool,
     environment_allowed: Vec<String>,
+    isolation: Openings,
+}
+
+/// What opens a process beyond file access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::policy::kdl_inherit) enum Opening {
+    AnyDestination,
+    Listen,
+    ChildProcesses,
+}
+
+impl Opening {
+    const ALL: [Self; 3] = [Self::AnyDestination, Self::Listen, Self::ChildProcesses];
+
+    /// Whether every worker of `server` has it from `runtime`.
+    fn in_runtime(self, policy: &Policy, server: Option<&str>) -> bool {
+        let runtime = policy.effective_runtime(server);
+        match self {
+            Self::AnyDestination => !runtime.network.outbound.deny_all_others,
+            Self::Listen => runtime.network.inbound.allow_listen,
+            Self::ChildProcesses => runtime.process,
+        }
+    }
+
+    /// Whether the server's own `runtime` block declares it, as opposed
+    /// to receiving it from the top level.
+    fn in_own_block(self, policy: &Policy, server: Option<&str>) -> bool {
+        policy
+            .server_isolation(server)
+            .and_then(|e| e.runtime.as_ref())
+            .is_some_and(|own| match self {
+                Self::AnyDestination => own.open_egress == Some(true),
+                Self::Listen => own.inbound == Some(true),
+                Self::ChildProcesses => own.process == Some(true),
+            })
+    }
+
+    /// Whether the tool asks for it itself.
+    fn in_tool(self, tool: &ToolPolicy) -> bool {
+        tool.allowed
+            && match self {
+                // A tool's `host="*"` is one of its rules, not a posture.
+                Self::AnyDestination => false,
+                Self::Listen => tool
+                    .network
+                    .as_ref()
+                    .is_some_and(|n| n.inbound == Some(true)),
+                Self::ChildProcesses => tool.process_exec_allowed,
+            }
+    }
+
+    fn describe(self) -> &'static str {
+        match self {
+            Self::AnyDestination => "connect to any destination",
+            Self::Listen => "accept connections",
+            Self::ChildProcesses => "start child processes",
+        }
+    }
+}
+
+/// The version 4 openings a policy already has. The outbound and listener
+/// posture of the top-level `runtime` is in [`SecurityPosture`].
+#[derive(Debug, Default)]
+struct Openings {
+    /// Per declared server; `None` in the first place of the pair is an
+    /// unnamed one.
+    servers: Vec<(Option<String>, Vec<Opening>)>,
+    /// What a server without declarations of its own gets.
+    top_level: Vec<Opening>,
+    tools: Vec<(Option<String>, String, Vec<Opening>)>,
+}
+
+impl Openings {
+    fn capture(policy: &Policy) -> Self {
+        if !policy.uses_isolation() {
+            return Self::default();
+        }
+        let have = |test: &dyn Fn(Opening) -> bool| -> Vec<Opening> {
+            Opening::ALL.into_iter().filter(|o| test(*o)).collect()
+        };
+        Self {
+            servers: policy
+                .isolation
+                .iter()
+                .map(|e| {
+                    let server = e.server.as_deref();
+                    (e.server.clone(), have(&|o| o.in_runtime(policy, server)))
+                })
+                .collect(),
+            top_level: have(&|o| match o {
+                Opening::AnyDestination => !policy.network.outbound.deny_all_others,
+                Opening::Listen => policy.network.inbound.allow_listen,
+                Opening::ChildProcesses => policy.runtime_process == Some(true),
+            }),
+            tools: policy
+                .tools
+                .iter()
+                .map(|t| (t.server.clone(), t.name.clone(), have(&|o| o.in_tool(t))))
+                .collect(),
+        }
+    }
+
+    fn weakened(&self, after: &Policy) -> Vec<WeakenedPosture> {
+        let mut out = Vec::new();
+        if !after.uses_isolation() {
+            return out;
+        }
+        if after.runtime_process == Some(true) && !self.top_level.contains(&Opening::ChildProcesses)
+        {
+            out.push(WeakenedPosture::RuntimeProcess);
+        }
+        for entry in &after.isolation {
+            let server = entry.server.as_deref();
+            let before = self
+                .servers
+                .iter()
+                .find(|(s, _)| *s == entry.server)
+                .map_or(&self.top_level, |(_, openings)| openings);
+            for opening in Opening::ALL {
+                if !before.contains(&opening) && opening.in_own_block(after, server) {
+                    out.push(WeakenedPosture::ServerRuntime(
+                        entry.server.clone(),
+                        opening,
+                    ));
+                }
+            }
+        }
+        for (server, name, before) in &self.tools {
+            let Some(tool) = find_tool(after, server.as_deref(), name) else {
+                continue;
+            };
+            for opening in Opening::ALL {
+                if !before.contains(&opening) && opening.in_tool(tool) {
+                    out.push(WeakenedPosture::Tool(server.clone(), name.clone(), opening));
+                }
+            }
+        }
+        out
+    }
+}
+
+fn find_tool<'a>(policy: &'a Policy, server: Option<&str>, name: &str) -> Option<&'a ToolPolicy> {
+    policy
+        .tools
+        .iter()
+        .find(|t| t.server.as_deref() == server && t.name == name)
 }
 
 impl SecurityPosture {
@@ -52,6 +198,7 @@ impl SecurityPosture {
             allow_listen: policy.network.inbound.allow_listen,
             environment_restrict: policy.environment.restrict,
             environment_allowed: policy.environment.allowed.clone(),
+            isolation: Openings::capture(policy),
         }
     }
 
@@ -116,6 +263,7 @@ impl SecurityPosture {
                 self.environment_allowed.clone(),
             ));
         }
+        weakened.extend(self.isolation.weakened(after));
         weakened
     }
 }
@@ -150,6 +298,13 @@ pub(in crate::policy::kdl_inherit) enum WeakenedPosture {
     /// `environment` allow list widened — the payload is the previous
     /// list, so the message names the variables still gained.
     EnvironmentAllowed(Vec<String>),
+    /// The top-level `runtime` (version 4) now lets every worker start
+    /// child processes.
+    RuntimeProcess,
+    /// A server's own `runtime` (version 4) opened up.
+    ServerRuntime(Option<String>, Opening),
+    /// An inherited tool (version 4) opened up.
+    Tool(Option<String>, String, Opening),
 }
 
 impl WeakenedPosture {
@@ -218,6 +373,20 @@ impl WeakenedPosture {
                     )
                 })
             }
+            Self::RuntimeProcess => (policy.runtime_process == Some(true))
+                .then(|| format!("lets every worker {}", Opening::ChildProcesses.describe())),
+            Self::ServerRuntime(server, opening) => {
+                opening.in_own_block(policy, server.as_deref()).then(|| {
+                    format!(
+                        "lets every worker of server '{}' {}",
+                        server.as_deref().unwrap_or("<unnamed>"),
+                        opening.describe()
+                    )
+                })
+            }
+            Self::Tool(server, name, opening) => find_tool(policy, server.as_deref(), name)
+                .is_some_and(|tool| opening.in_tool(tool))
+                .then(|| format!("lets tool '{name}' {}", opening.describe())),
         }
     }
 }
@@ -295,10 +464,16 @@ impl PendingWarnings {
                         kind: LoadWarningKind::Inbound,
                         file: path.clone(),
                         line: None,
-                        message: "declares 'defaults.network' without 'inbound' — an \
-                                 inherited `inbound allow=#true` grant stays in effect; \
-                                 declare `inbound allow=#false` to refuse listeners"
-                            .to_string(),
+                        message: format!(
+                            "declares '{}.network' without 'inbound' — an \
+                             inherited `inbound allow=#true` grant stays in effect; \
+                             declare `inbound allow=#false` to refuse listeners",
+                            if policy.uses_isolation() {
+                                "runtime"
+                            } else {
+                                "defaults"
+                            }
+                        ),
                     });
                 }
             }

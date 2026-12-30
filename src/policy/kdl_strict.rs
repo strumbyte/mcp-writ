@@ -22,6 +22,7 @@ use std::path::Path;
 use kdl::{KdlDocument, KdlNode};
 
 use crate::error::PolicyError;
+use crate::policy::isolation::ISOLATION_VERSION;
 use crate::policy::kdl_inherit::node_line;
 use crate::policy::provenance::{LoadWarning, LoadWarningKind};
 
@@ -97,6 +98,9 @@ const TOOL_PROPS: &[&str] = &[
     "profile",
 ];
 
+/// Children of `runtime` (version 4), at the top level and in `server`.
+const RUNTIME_CHILD_NODES: &[&str] = &["filesystem", "network", "process"];
+
 struct Check<'a> {
     file: &'a Path,
     content: &'a str,
@@ -109,6 +113,11 @@ struct Check<'a> {
 }
 
 impl Check<'_> {
+    /// Whether the document uses the version 4 grammar.
+    fn isolated(&self) -> bool {
+        self.version >= ISOLATION_VERSION
+    }
+
     fn line(&self, node: &KdlNode) -> Option<u32> {
         node_line(self.content, node)
     }
@@ -153,6 +162,10 @@ pub(crate) fn check_doc_schema(
     let mut profile_names: HashMap<String, ()> = HashMap::new();
     for node in doc.nodes() {
         let name = node.name().value().to_string();
+        if cx.isolated() && name == "runtime" {
+            check_runtime_node(&mut cx, node)?;
+            continue;
+        }
         if !TOP_LEVEL_NODES.contains(&name.as_str()) {
             cx.finding(
                 node,
@@ -357,6 +370,10 @@ fn check_when_node(cx: &mut Check<'_>, node: &KdlNode) -> Result<(), PolicyError
     let mut seen: HashMap<String, ()> = HashMap::new();
     for child in children.nodes() {
         let name = child.name().value().to_string();
+        if cx.isolated() && name == "runtime" {
+            check_runtime_node(cx, child)?;
+            continue;
+        }
         if !WHEN_CHILD_NODES.contains(&name.as_str()) {
             cx.finding(child, format!("node '{name}' inside 'when' is ignored"))?;
             continue;
@@ -427,6 +444,24 @@ fn check_defaults_node(cx: &mut Check<'_>, node: &KdlNode) -> Result<(), PolicyE
     Ok(())
 }
 
+/// `runtime` — the parser refuses unknown and duplicate children, so
+/// only the entries inside each block are left to check.
+fn check_runtime_node(cx: &mut Check<'_>, node: &KdlNode) -> Result<(), PolicyError> {
+    check_props(cx, node, &[], "runtime", 0, true)?;
+    for child in node.children().into_iter().flat_map(|c| c.nodes()) {
+        match child.name().value() {
+            "filesystem" => check_fs_entries(cx, child)?,
+            "network" => check_network_entries(cx, child)?,
+            name if RUNTIME_CHILD_NODES.contains(&name) => {}
+            name => cx.finding(
+                child,
+                format!("unknown node '{name}' under 'runtime' — it is ignored"),
+            )?,
+        }
+    }
+    Ok(())
+}
+
 /// A `replace` property on a `filesystem`/`syscalls`/`network` block is
 /// a `policy version=3` declaration — under v2 it is an unknown member
 /// (a strict error), under v1 a warning. Other properties on these
@@ -459,7 +494,14 @@ fn check_fs_entries(cx: &mut Check<'_>, node: &KdlNode) -> Result<(), PolicyErro
             child
                 .entries()
                 .iter()
-                .map(|e| format!("{:?}", e.value()))
+                .map(|e| match e.name() {
+                    // `argument` scopes the rule: the same path under
+                    // another name is another rule.
+                    Some(name) if name.value() == "argument" => {
+                        format!("argument={:?}", e.value())
+                    }
+                    _ => format!("{:?}", e.value()),
+                })
                 .collect::<Vec<_>>()
                 .join(" ")
         );
@@ -641,6 +683,9 @@ fn check_server_node(
                 }
                 check_tool_node(cx, child)?;
             }
+            "runtime" if cx.isolated() => check_runtime_node(cx, child)?,
+            // `parse_server_isolation` validates its shape.
+            "workers" if cx.isolated() => {}
             "server-defaults" => check_layer_children(cx, child, "server-defaults")?,
             // Read by the hash / `mcp` rule parsers, which validate
             // their own shape with hard errors.
@@ -707,6 +752,7 @@ fn check_tool_node(cx: &mut Check<'_>, node: &KdlNode) -> Result<(), PolicyError
     for entry in node.entries() {
         if let Some(prop) = entry.name()
             && !TOOL_PROPS.contains(&prop.value())
+            && !(cx.isolated() && prop.value() == "worker")
         {
             cx.finding(
                 node,
@@ -792,7 +838,10 @@ fn check_tool_network_entries(
     for child in children.nodes() {
         match child.name().value() {
             "deny" => {
+                // A deny with `argument` narrows that argument only; one
+                // without it also removes the allows that name one.
                 if wildcard_deny.is_none()
+                    && child.get("argument").is_none()
                     && child
                         .get("host")
                         .and_then(|v| v.as_string())

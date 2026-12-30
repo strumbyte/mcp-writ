@@ -28,6 +28,7 @@ fn test_policy() -> Policy {
                 process_explicit: false,
                 deputy: None,
                 opaque_fields: Vec::new(),
+                worker: None,
             },
             ToolPolicy {
                 name: "exec_shell".to_string(),
@@ -51,6 +52,7 @@ fn test_policy() -> Policy {
                 process_explicit: false,
                 deputy: None,
                 opaque_fields: Vec::new(),
+                worker: None,
             },
         ],
         ..Default::default()
@@ -229,6 +231,7 @@ fn sub_policy_policy() -> Policy {
                 process_explicit: false,
                 deputy: None,
                 opaque_fields: Vec::new(),
+                worker: None,
             },
             // Tool with network sub-policy
             ToolPolicy {
@@ -246,6 +249,8 @@ fn sub_policy_policy() -> Policy {
                     denied_cidrs: Vec::new(),
                     egress_rules: Vec::new(),
                     allow_specified: true,
+                    scoped: Vec::new(),
+                    inbound: None,
                 }),
                 input_responses: InputResponsesMode::Auto,
                 input_responses_specified: false,
@@ -260,6 +265,7 @@ fn sub_policy_policy() -> Policy {
                 process_explicit: false,
                 deputy: None,
                 opaque_fields: Vec::new(),
+                worker: None,
             },
             // Tool with no sub-policy (global defaults only)
             ToolPolicy {
@@ -284,6 +290,7 @@ fn sub_policy_policy() -> Policy {
                 process_explicit: false,
                 deputy: None,
                 opaque_fields: Vec::new(),
+                worker: None,
             },
             // Tool with syscall sub-policy (metadata only, no request-level check)
             ToolPolicy {
@@ -311,6 +318,7 @@ fn sub_policy_policy() -> Policy {
                 process_explicit: false,
                 deputy: None,
                 opaque_fields: Vec::new(),
+                worker: None,
             },
         ],
         // The global default is `deny_all_others` — these tests exercise
@@ -364,7 +372,8 @@ fn schema_policy() -> Policy {
                 process_explicit: false,
                 deputy: None,
                 opaque_fields: Vec::new(),
-            },
+worker: None,
+},
             ToolPolicy {
                 name: "optional_args".to_string(),
                 allowed: true,
@@ -389,7 +398,8 @@ fn schema_policy() -> Policy {
                 process_explicit: false,
                 deputy: None,
                 opaque_fields: Vec::new(),
-            },
+worker: None,
+},
             ToolPolicy {
                 name: "no_schema".to_string(),
                 allowed: true,
@@ -412,7 +422,8 @@ fn schema_policy() -> Policy {
                 process_explicit: false,
                 deputy: None,
                 opaque_fields: Vec::new(),
-            },
+worker: None,
+},
         ],
         ..Default::default()
     }

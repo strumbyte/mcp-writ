@@ -1,0 +1,364 @@
+//! Builds the `worker_plan` member of `check` and `plan` reports from a
+//! `policy version=4` policy.
+
+use crate::enforcement::{
+    MechanismOutlook, OutlookItem, OutlookStatus, WorkerDenyRecord, WorkerGrantRecord,
+    WorkerPlanRecord, WorkerRecord,
+};
+use crate::error::PolicyError;
+use crate::execution::{ExecutionTarget, TargetOs, WindowsNativeMechanism};
+use crate::policy::isolation::LAUNCH_REFUSAL;
+use crate::policy::isolation::overlap::PathSpace;
+use crate::policy::isolation::plan::{CHILD_PROCESSES, IsolationPlan, WorkerPlan, plan_policy};
+use crate::policy::validator::validate_policy_for_target;
+use crate::policy::{EgressDest, Policy};
+
+/// `None` for a policy before version 4: it has no workers to show.
+pub(crate) fn record(
+    policy: &Policy,
+    target: &ExecutionTarget,
+) -> Result<Option<WorkerPlanRecord>, PolicyError> {
+    if !policy.uses_isolation() {
+        return Ok(None);
+    }
+    let plan = plan_policy(policy, target)?;
+    let local = PathSpace::new(target).resolves();
+    Ok(Some(WorkerPlanRecord {
+        launch_refusal: LAUNCH_REFUSAL,
+        links_compared: local,
+        notes: notes(&plan),
+        workers: plan.workers.iter().map(|w| worker(w, local)).collect(),
+        mechanisms: [
+            Mechanism::Linux,
+            Mechanism::Macos,
+            Mechanism::AppContainer,
+            Mechanism::Psec,
+        ]
+        .into_iter()
+        .map(|m| outlook(m, policy, &plan))
+        .collect(),
+    }))
+}
+
+fn notes(plan: &IsolationPlan) -> Vec<String> {
+    let started_by_runtime = plan.workers.iter().any(|w| {
+        w.origins
+            .iter()
+            .any(|g| g.grant == CHILD_PROCESSES && g.from.iter().any(|f| f == "runtime"))
+    });
+    let mut out = Vec::new();
+    if started_by_runtime {
+        out.push(
+            "'runtime' lets every tool start child processes; if only the start command needs \
+             it (npx, uv run), launch the server program directly and allow it per tool"
+                .to_string(),
+        );
+    }
+    out
+}
+
+fn worker(plan: &WorkerPlan, local: bool) -> WorkerRecord {
+    let missing = if local {
+        plan.missing_paths()
+    } else {
+        Vec::new()
+    };
+    WorkerRecord {
+        server: plan.id.server.clone(),
+        name: plan.id.name.clone(),
+        control: plan.control,
+        tools: plan.tools.clone(),
+        grants: plan
+            .origins
+            .iter()
+            .map(|g| WorkerGrantRecord {
+                grant: g.grant.clone(),
+                from: g.from.clone(),
+                skipped: ["read ", "write ", "exec "]
+                    .iter()
+                    .filter_map(|mode| g.grant.strip_prefix(mode))
+                    .any(|path| missing.iter().any(|m| m == path)),
+            })
+            .collect(),
+        denies: plan
+            .denials
+            .iter()
+            .map(|d| WorkerDenyRecord {
+                deny: d.grant.clone(),
+                from: d.from.clone(),
+            })
+            .collect(),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mechanism {
+    Linux,
+    Macos,
+    AppContainer,
+    Psec,
+}
+
+impl Mechanism {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Linux => "linux",
+            Self::Macos => "macos",
+            Self::AppContainer => "appcontainer",
+            Self::Psec => "psec",
+        }
+    }
+
+    fn target(self) -> ExecutionTarget {
+        let os = match self {
+            Self::Linux => TargetOs::Linux,
+            Self::Macos => TargetOs::MacOs,
+            Self::AppContainer | Self::Psec => TargetOs::Windows,
+        };
+        let target = ExecutionTarget {
+            host_os: os,
+            substrate_os: os,
+            workload_os: os,
+            ..ExecutionTarget::native()
+        };
+        match self {
+            Self::AppContainer => {
+                target.with_native_windows_mechanism(WindowsNativeMechanism::AppContainer)
+            }
+            Self::Psec => target.with_native_windows_mechanism(WindowsNativeMechanism::Psec),
+            _ => target,
+        }
+    }
+
+    /// What the mechanism grants without being asked.
+    fn adds(self) -> &'static [&'static str] {
+        match self {
+            Self::Linux => &[
+                "a private temporary directory",
+                "reading and running the launched program",
+            ],
+            Self::Macos => &[
+                "a private temporary directory",
+                "system libraries, devices and services of the fixed profile",
+                "reading the folder the server's code lies in; data kept there is readable too",
+                "running programs from any place",
+            ],
+            Self::AppContainer => &[
+                "a private temporary directory",
+                "every place whose existing ACL already admits all application packages",
+            ],
+            Self::Psec => &["places Windows itself opens to the environment"],
+        }
+    }
+}
+
+fn outlook(mechanism: Mechanism, policy: &Policy, plan: &IsolationPlan) -> MechanismOutlook {
+    let split = plan.workers.len() > policy_servers(plan);
+    let network = |test: fn(&WorkerPlan) -> bool| plan.workers.iter().any(test);
+    let inbound = network(|w| w.process_policy.network.inbound.allow_listen);
+    let limited = network(|w| {
+        !w.denials.is_empty()
+            || w.process_policy
+                .network
+                .outbound
+                .egress_rules
+                .iter()
+                .any(|r| r.allow && !matches!(r.dest, EgressDest::Unix(_)))
+    });
+    let no_children = network(|w| w.process_policy.runtime_process != Some(true));
+    let syscalls = !policy.syscalls.allowed.is_empty() || !policy.syscalls.denied.is_empty();
+    let data_paths = network(|w| {
+        !w.process_policy.fs.read_only.is_empty() || !w.process_policy.fs.read_write.is_empty()
+    });
+
+    use OutlookStatus::{Conditional, Indistinguishable, Planned, Unsupported, Unverified};
+    // One row per property: Linux, macOS, AppContainer, PSEC.
+    let column = |row: [(OutlookStatus, &'static str); 4]| row[mechanism as usize];
+    let unconfirmed = (
+        Unverified,
+        "applied, but not confirmed on a real machine, so it is no guarantee",
+    );
+    let after_tests = (
+        Unsupported,
+        "refused until the tests on a real machine have passed",
+    );
+    let item = |id, used, row| {
+        let (status, note) = column(row);
+        OutlookItem {
+            id,
+            status,
+            used,
+            note,
+        }
+    };
+    let items = vec![
+        item(
+            "child_process_denial",
+            no_children,
+            [
+                (Planned, "new processes are refused, threads work"),
+                unconfirmed,
+                unconfirmed,
+                unconfirmed,
+            ],
+        ),
+        item(
+            "destination_limits",
+            limited,
+            [
+                (
+                    Conditional,
+                    "needs the namespaced mechanism: host names, addresses and ports",
+                ),
+                (
+                    Conditional,
+                    "TCP through a proxy: host names, addresses and ports",
+                ),
+                (Unsupported, "all destinations or none"),
+                (Conditional, "IPv4 addresses only"),
+            ],
+        ),
+        item(
+            "split",
+            split,
+            [
+                (
+                    Conditional,
+                    "native needs Landlock ABI 6 and no CAP_PERFMON or CAP_SYS_PTRACE; \
+                     namespaced needs its own PID namespace",
+                ),
+                after_tests,
+                after_tests,
+                after_tests,
+            ],
+        ),
+        item(
+            "program_launch_from_data_paths",
+            data_paths,
+            [
+                (Planned, "refused outside mode=\"exec\""),
+                (
+                    Indistinguishable,
+                    "a program placed in a read or write path may start",
+                ),
+                (Planned, "refused outside mode=\"exec\""),
+                (
+                    Indistinguishable,
+                    "a program placed in a read or write path may start",
+                ),
+            ],
+        ),
+        item(
+            "library_load_from_data_paths",
+            data_paths,
+            [
+                (Unsupported, "a library in a readable path can be loaded"),
+                (Planned, "refused outside mode=\"exec\""),
+                (Unverified, "expected to be refused, not confirmed"),
+                (
+                    Indistinguishable,
+                    "a library in a readable path may be loaded",
+                ),
+            ],
+        ),
+        item(
+            "inbound",
+            inbound,
+            [
+                (
+                    Unsupported,
+                    "a worker cannot be allowed to accept connections",
+                ),
+                (Conditional, "only together with unlimited outbound access"),
+                (Conditional, "only together with unlimited outbound access"),
+                (
+                    Unsupported,
+                    "a worker cannot be allowed to accept connections",
+                ),
+            ],
+        ),
+        item(
+            "syscalls",
+            syscalls,
+            [
+                (Planned, "enforced"),
+                (Unsupported, "'defaults.syscalls' has no effect"),
+                (Unsupported, "'defaults.syscalls' has no effect"),
+                (Unsupported, "'defaults.syscalls' has no effect"),
+            ],
+        ),
+        item(
+            "descendant_termination",
+            true,
+            [
+                (Planned, "confirmed at shutdown"),
+                (
+                    Conditional,
+                    "a process that leaves the process group can remain",
+                ),
+                (Planned, "confirmed through the Job Object"),
+                (Planned, "confirmed through the Job Object"),
+            ],
+        ),
+    ];
+
+    let mut refusals = Vec::new();
+    if let Err(e) = validate_policy_for_target(policy, &mechanism.target()) {
+        refusals.push(e.to_string());
+    }
+    if split && mechanism != Mechanism::Linux {
+        refusals.push(format!(
+            "workers \"split\" on {} is {}",
+            mechanism.name(),
+            after_tests.1
+        ));
+    }
+    for worker in &plan.workers {
+        let network = &worker.process_policy.network;
+        // One denied destination is enough to need a filter.
+        let limited = network.outbound.deny_all_others || !worker.denials.is_empty();
+        let reason = match (mechanism, network.inbound.allow_listen, limited) {
+            (Mechanism::Linux | Mechanism::Psec, true, _) => {
+                "cannot be allowed to accept connections"
+            }
+            (Mechanism::Macos | Mechanism::AppContainer, true, true) => {
+                "may accept connections only if it may also connect to any destination, without \
+                 exceptions"
+            }
+            // Without a listener nothing above says that the exception is lost.
+            (Mechanism::AppContainer, false, true) if !worker.denials.is_empty() => {
+                "cannot be kept from single destinations: all of them or none"
+            }
+            (Mechanism::AppContainer, false, false) => {
+                "may connect to any destination only if it may also accept connections"
+            }
+            _ => continue,
+        };
+        refusals.push(format!("worker '{}' {reason}", worker.id.name));
+    }
+    MechanismOutlook {
+        mechanism: mechanism.name(),
+        refusals,
+        items,
+        adds: mechanism.adds(),
+    }
+}
+
+/// Servers run apart in every version, so only more workers than servers
+/// is a split.
+fn policy_servers(plan: &IsolationPlan) -> usize {
+    let mut servers: Vec<_> = plan.workers.iter().map(|w| &w.id.server).collect();
+    servers.dedup();
+    servers.len()
+}
+
+/// Print the human summary on stderr.
+pub(crate) fn print_summary(record: Option<&WorkerPlanRecord>) {
+    let Some(record) = record else {
+        return;
+    };
+    for line in record.summary_lines() {
+        eprintln!("  {}", crate::termutil::sanitize_for_terminal(&line));
+    }
+    eprintln!("  launch: refused — {}", record.launch_refusal);
+}

@@ -1,5 +1,6 @@
 use super::deputy::DeputyRule;
 use super::kdl_inherit::{tool_fs_base, tool_network_base};
+use crate::policy::isolation::PathAccess;
 use crate::policy::mcp::{McpRule, RuleEffect};
 use crate::policy::{InputResponsesMode, Policy, ToolPolicy, TransportType};
 
@@ -53,6 +54,156 @@ fn emit_network_rule(rule: &crate::policy::EgressRule, indent: &str, tool_level:
     line
 }
 
+/// The `filesystem` block of `defaults`/`runtime`. `top_level` is false
+/// for a server's own `runtime`, which has no launch-wide settings;
+/// `replace` is its `replace=#true`.
+fn emit_startup_filesystem(
+    out: &mut String,
+    fs: &crate::policy::FsPolicy,
+    top_level: bool,
+    replace: bool,
+    indent: &str,
+) {
+    let escape_kdl = crate::termutil::escape_kdl_string;
+    let has_fs = !fs.read_only.is_empty()
+        || !fs.read_write.is_empty()
+        || !fs.executable.is_empty()
+        || !fs.denied_paths.is_empty();
+    if has_fs || replace || (top_level && !fs.secret_overlay) {
+        let replace = if replace { " replace=#true" } else { "" };
+        out.push_str(&format!("{indent}filesystem{replace} {{\n"));
+        // Overlay beats explicit allow. TOCTOU after this check is Warden's job.
+        if !top_level {
+            // Only the whole launch has this setting.
+        } else if fs.secret_overlay {
+            out.push_str(&format!("{indent}    secret-overlay #true\n"));
+        } else {
+            out.push_str(&format!("{indent}    secret-overlay #false\n"));
+        }
+        for p in &fs.read_only {
+            out.push_str(&format!(
+                "{indent}    allow \"{}\" mode=\"read\"\n",
+                escape_kdl(p)
+            ));
+        }
+        for p in &fs.read_write {
+            out.push_str(&format!(
+                "{indent}    allow \"{}\" mode=\"write\"\n",
+                escape_kdl(p)
+            ));
+        }
+        for p in &fs.executable {
+            out.push_str(&format!(
+                "{indent}    allow \"{}\" mode=\"exec\"\n",
+                escape_kdl(p)
+            ));
+        }
+        for p in &fs.denied_paths {
+            out.push_str(&format!("{indent}    deny \"{}\"\n", escape_kdl(p)));
+        }
+        out.push_str(&format!("{indent}}}\n"));
+    }
+}
+
+fn emit_startup_network(out: &mut String, network: &crate::policy::NetworkPolicy, indent: &str) {
+    let escape_kdl = crate::termutil::escape_kdl_string;
+    let has_net = !network.outbound.allowed.is_empty()
+        || !network.outbound.allowed_cidrs.is_empty()
+        || !network.outbound.denied_hosts.is_empty()
+        || !network.outbound.denied_cidrs.is_empty()
+        || !network.outbound.deny_all_others
+        || !network.outbound.egress_rules.is_empty()
+        || !network.outbound.nat64_prefixes.is_empty()
+        || network.inbound.allow_listen;
+    if has_net {
+        out.push_str(&format!("{indent}network {{\n"));
+        for prefix in &network.outbound.nat64_prefixes {
+            // Parsed policies already carry the canonical spelling;
+            // canonicalize here too so a programmatically assembled
+            // policy emits the same enforcement-visible form it means.
+            let canonical = crate::policy::host::Nat64Prefix::parse(prefix)
+                .map(|p| p.canonical())
+                .unwrap_or_else(|_| prefix.clone());
+            out.push_str(&format!(
+                "{indent}    nat64 \"{}\"\n",
+                escape_kdl(&canonical)
+            ));
+        }
+        // Every declared rule with its proto/port qualifiers — ports
+        // ride the `port=` attribute (the wildcard bare-port spelling
+        // is the one exception; see `emit_network_rule`).
+        let mut rules = network.outbound.egress_rules();
+        crate::policy::sort_egress_rules(&mut rules);
+        for r in &rules {
+            out.push_str(&emit_network_rule(r, &format!("{indent}    "), false));
+        }
+        if network.outbound.deny_all_others {
+            out.push_str(&format!("{indent}    deny host=\"*\"\n"));
+        } else {
+            out.push_str(&format!("{indent}    allow host=\"*\"\n"));
+        }
+        if network.inbound.allow_listen {
+            out.push_str(&format!("{indent}    inbound allow=#true\n"));
+        }
+        out.push_str(&format!("{indent}}}\n"));
+    }
+}
+
+fn emit_startup_process(out: &mut String, process: Option<bool>, indent: &str) {
+    if let Some(allowed) = process {
+        out.push_str(&format!(
+            "{indent}process {{\n{indent}    deny-all #{}\n{indent}}}\n",
+            !allowed
+        ));
+    }
+}
+
+/// A server's `workers` and `runtime` declarations.
+fn emit_server_isolation(out: &mut String, entry: &crate::policy::isolation::ServerIsolation) {
+    if let Some(mode) = entry.mode {
+        out.push_str(&format!("    workers \"{}\"", mode.as_str()));
+        if let Some(control) = &entry.control {
+            out.push_str(&format!(
+                " control=\"{}\"",
+                crate::termutil::escape_kdl_string(control)
+            ));
+        }
+        out.push('\n');
+    }
+    let Some(runtime) = &entry.runtime else {
+        return;
+    };
+    out.push_str("    runtime {\n");
+    emit_startup_filesystem(out, &runtime.fs, false, runtime.fs_alone, "        ");
+    let mut rules = runtime.outbound.egress_rules();
+    if !rules.is_empty()
+        || runtime.network_alone
+        || runtime.open_egress.is_some()
+        || runtime.inbound.is_some()
+    {
+        crate::policy::sort_egress_rules(&mut rules);
+        let replace = if runtime.network_alone {
+            " replace=#true"
+        } else {
+            ""
+        };
+        out.push_str(&format!("        network{replace} {{\n"));
+        for rule in &rules {
+            out.push_str(&emit_network_rule(rule, "            ", false));
+        }
+        if let Some(open) = runtime.open_egress {
+            let effect = if open { "allow" } else { "deny" };
+            out.push_str(&format!("            {effect} host=\"*\"\n"));
+        }
+        if let Some(listen) = runtime.inbound {
+            out.push_str(&format!("            inbound allow=#{listen}\n"));
+        }
+        out.push_str("        }\n");
+    }
+    emit_startup_process(out, runtime.process, "        ");
+    out.push_str("    }\n");
+}
+
 /// Serialize the effective policy into a self-contained KDL string.
 ///
 /// The resulting KDL has all inheritance (extends), includes, profiles,
@@ -92,42 +243,20 @@ pub(crate) fn to_kdl(policy: &Policy) -> String {
         }
     }
 
+    // Version 4 keeps the process-wide grants in `runtime`; before that
+    // they are part of `defaults`.
+    if policy.uses_isolation() {
+        out.push_str("runtime {\n");
+        emit_startup_filesystem(&mut out, &policy.fs, true, false, "    ");
+        emit_startup_network(&mut out, &policy.network, "    ");
+        emit_startup_process(&mut out, policy.runtime_process, "    ");
+        out.push_str("}\n\n");
+    }
+
     // Defaults
     out.push_str("defaults {\n");
-    let has_fs = !policy.fs.read_only.is_empty()
-        || !policy.fs.read_write.is_empty()
-        || !policy.fs.executable.is_empty()
-        || !policy.fs.denied_paths.is_empty();
-    if has_fs || !policy.fs.secret_overlay {
-        out.push_str("    filesystem {\n");
-        // Overlay beats explicit allow. TOCTOU after this check is Warden's job.
-        if policy.fs.secret_overlay {
-            out.push_str("        secret-overlay #true\n");
-        } else {
-            out.push_str("        secret-overlay #false\n");
-        }
-        for p in &policy.fs.read_only {
-            out.push_str(&format!(
-                "        allow \"{}\" mode=\"read\"\n",
-                escape_kdl(p)
-            ));
-        }
-        for p in &policy.fs.read_write {
-            out.push_str(&format!(
-                "        allow \"{}\" mode=\"write\"\n",
-                escape_kdl(p)
-            ));
-        }
-        for p in &policy.fs.executable {
-            out.push_str(&format!(
-                "        allow \"{}\" mode=\"exec\"\n",
-                escape_kdl(p)
-            ));
-        }
-        for p in &policy.fs.denied_paths {
-            out.push_str(&format!("        deny \"{}\"\n", escape_kdl(p)));
-        }
-        out.push_str("    }\n");
+    if !policy.uses_isolation() {
+        emit_startup_filesystem(&mut out, &policy.fs, true, false, "    ");
     }
 
     if !policy.syscalls.allowed.is_empty() || !policy.syscalls.denied.is_empty() {
@@ -152,42 +281,8 @@ pub(crate) fn to_kdl(policy: &Policy) -> String {
         out.push_str("    }\n");
     }
 
-    let has_net = !policy.network.outbound.allowed.is_empty()
-        || !policy.network.outbound.allowed_cidrs.is_empty()
-        || !policy.network.outbound.denied_hosts.is_empty()
-        || !policy.network.outbound.denied_cidrs.is_empty()
-        || !policy.network.outbound.deny_all_others
-        || !policy.network.outbound.egress_rules.is_empty()
-        || !policy.network.outbound.nat64_prefixes.is_empty()
-        || policy.network.inbound.allow_listen;
-    if has_net {
-        out.push_str("    network {\n");
-        for prefix in &policy.network.outbound.nat64_prefixes {
-            // Parsed policies already carry the canonical spelling;
-            // canonicalize here too so a programmatically assembled
-            // policy emits the same enforcement-visible form it means.
-            let canonical = crate::policy::host::Nat64Prefix::parse(prefix)
-                .map(|p| p.canonical())
-                .unwrap_or_else(|_| prefix.clone());
-            out.push_str(&format!("        nat64 \"{}\"\n", escape_kdl(&canonical)));
-        }
-        // Every declared rule with its proto/port qualifiers — ports
-        // ride the `port=` attribute (the wildcard bare-port spelling
-        // is the one exception; see `emit_network_rule`).
-        let mut rules = policy.network.outbound.egress_rules();
-        crate::policy::sort_egress_rules(&mut rules);
-        for r in &rules {
-            out.push_str(&emit_network_rule(r, "        ", false));
-        }
-        if policy.network.outbound.deny_all_others {
-            out.push_str("        deny host=\"*\"\n");
-        } else {
-            out.push_str("        allow host=\"*\"\n");
-        }
-        if policy.network.inbound.allow_listen {
-            out.push_str("        inbound allow=#true\n");
-        }
-        out.push_str("    }\n");
+    if !policy.uses_isolation() {
+        emit_startup_network(&mut out, &policy.network, "    ");
     }
 
     // `environment` is emitted only when declared; an empty block still
@@ -297,15 +392,33 @@ pub(crate) fn to_kdl(policy: &Policy) -> String {
             .or_default();
     }
 
-    // Inheritance baselines for the per-tool emit decisions inside the loop:
-    // the values a tool would re-derive from the current defaults if it
-    // declared no filesystem/network block of its own.
-    let inherited_fs = tool_fs_base(&policy.fs, None);
-    let mut inherited_net = tool_network_base(&policy.network, None);
-    inherited_net.allow_specified |= policy.network.outbound.deny_all_others;
+    for entry in &policy.isolation {
+        let server = entry.server.clone().unwrap_or_else(|| "default".into());
+        server_tools.entry(server).or_default();
+    }
 
     for (sname, tools) in server_tools {
         out.push_str(&format!("server \"{}\" {{\n", escape_kdl(&sname)));
+        let isolation = policy
+            .isolation
+            .iter()
+            .find(|e| e.server.as_deref().unwrap_or("default") == sname);
+        if let Some(entry) = isolation {
+            emit_server_isolation(&mut out, entry);
+        }
+
+        // Inheritance baselines for the per-tool emit decisions below: the
+        // values a tool would re-derive if it declared no
+        // filesystem/network block of its own.
+        let server = match (isolation, tools.first()) {
+            (Some(entry), _) => entry.server.as_deref(),
+            (None, Some(tool)) => tool.server.as_deref(),
+            (None, None) => None,
+        };
+        let (base_fs, base_net) = policy.tool_baseline(server);
+        let inherited_fs = tool_fs_base(&base_fs, None);
+        let mut inherited_net = tool_network_base(&base_net, None);
+        inherited_net.allow_specified |= base_net.outbound.deny_all_others;
 
         // Hashes for this server
         for h in &policy.hash_entries {
@@ -352,6 +465,10 @@ pub(crate) fn to_kdl(policy: &Policy) -> String {
                 ));
             }
 
+            if let Some(ref worker) = tool.worker {
+                tool_line.push_str(&format!(" worker=\"{}\"", escape_kdl(worker)));
+            }
+
             // Per-tool syscalls are emitted only when the tool declared its
             // own block (syscalls_explicit). Values inherited from global
             // defaults are re-materialized on load and must not be written
@@ -395,7 +512,8 @@ pub(crate) fn to_kdl(policy: &Policy) -> String {
                     // be reloaded.
                     let fs_allow_none = fs.allow_specified
                         && fs.read_only_paths.is_empty()
-                        && fs.read_write_paths.is_empty();
+                        && fs.read_write_paths.is_empty()
+                        && !fs.scoped.iter().any(|s| s.is_allow());
                     if fs_allow_none && policy.version >= 3 {
                         tool_line.push_str("        filesystem replace=#true {\n");
                     } else {
@@ -421,6 +539,18 @@ pub(crate) fn to_kdl(policy: &Policy) -> String {
                     }
                     for p in &fs.denied_paths {
                         tool_line.push_str(&format!("            deny \"{}\"\n", escape_kdl(p)));
+                    }
+                    for rule in &fs.scoped {
+                        let (effect, mode) = match rule.access {
+                            PathAccess::Read => ("allow", " mode=\"read\""),
+                            PathAccess::Write => ("allow", " mode=\"write\""),
+                            PathAccess::Deny => ("deny", ""),
+                        };
+                        tool_line.push_str(&format!(
+                            "            {effect} \"{}\"{mode} {}\n",
+                            escape_kdl(&rule.path),
+                            rule.scope.to_kdl()
+                        ));
                     }
                     tool_line.push_str("        }\n");
                 }
@@ -448,7 +578,8 @@ pub(crate) fn to_kdl(policy: &Policy) -> String {
                     let net_allow_none = net.allow_specified
                         && net.allowed_hosts.is_empty()
                         && net.allowed_cidrs.is_empty()
-                        && !net.egress_rule_set().iter().any(|r| r.allow);
+                        && !net.egress_rule_set().iter().any(|r| r.allow)
+                        && !net.has_scoped_allow();
                     if net_allow_none && policy.version >= 3 {
                         tool_line.push_str("        network replace=#true {\n");
                     } else {
@@ -459,8 +590,22 @@ pub(crate) fn to_kdl(policy: &Policy) -> String {
                     }
                     let mut rules = net.egress_rule_set();
                     crate::policy::sort_egress_rules(&mut rules);
+                    // In version 4 a bare `allow host="*"` opens every
+                    // protocol here too, so wildcards spell theirs out.
+                    let bare_wildcard = !policy.uses_isolation();
                     for r in &rules {
-                        tool_line.push_str(&emit_network_rule(r, "            ", true));
+                        tool_line.push_str(&emit_network_rule(r, "            ", bare_wildcard));
+                    }
+                    for scoped in &net.scoped {
+                        let line = emit_network_rule(&scoped.rule, "            ", false);
+                        tool_line.push_str(&format!(
+                            "{} {}\n",
+                            line.trim_end(),
+                            scoped.scope.to_kdl()
+                        ));
+                    }
+                    if let Some(listen) = net.inbound {
+                        tool_line.push_str(&format!("            inbound allow=#{listen}\n"));
                     }
                     tool_line.push_str("        }\n");
                 }
@@ -600,6 +745,7 @@ fn normalized_for_export(policy: &Policy) -> Policy {
             && fs.denied_paths.is_empty()
             && !fs.allow_specified
             && fs.require_path.is_none()
+            && fs.scoped.is_empty()
     }
     fn normalize_net_lists(
         allowed: &mut Vec<String>,
@@ -665,7 +811,41 @@ fn normalized_for_export(policy: &Policy) -> Policy {
             &mut out.egress_rules,
         );
     }
+    for entry in &mut p.isolation {
+        if entry.server.as_deref() == Some("default") {
+            entry.server = None;
+        }
+        if let Some(runtime) = &mut entry.runtime {
+            // Spent once the policy is composed; `*_alone` carries on.
+            runtime.fs_replace = false;
+            runtime.network_replace = false;
+            // A deny may have taken the last allow; the text cannot tell.
+            let fs = &mut runtime.fs;
+            fs.allow_specified =
+                !(fs.read_only.is_empty() && fs.read_write.is_empty() && fs.executable.is_empty());
+            let out = &mut runtime.outbound;
+            out.egress_rules = out.egress_rules();
+            normalize_net_lists(
+                &mut out.allowed,
+                &mut out.allowed_cidrs,
+                &mut out.denied_hosts,
+                &mut out.denied_cidrs,
+                Some((
+                    &mut out.allowed_port_qualified,
+                    &mut out.allowed_cidrs_port_qualified,
+                )),
+                &mut out.egress_rules,
+            );
+        }
+    }
+    p.isolation.sort_by(|a, b| a.server.cmp(&b.server));
     for tool in &mut p.tools {
+        if let Some(fs) = &mut tool.fs {
+            fs.scoped.sort();
+        }
+        if let Some(net) = &mut tool.network {
+            net.scoped.sort_by_key(|s| s.describe());
+        }
         if tool.server.as_deref() == Some("default") {
             tool.server = None;
         }
@@ -716,6 +896,8 @@ fn normalized_for_export(policy: &Policy) -> Policy {
                 && net.denied_cidrs.is_empty()
                 && net.egress_rules.is_empty()
                 && !net.allow_specified
+                && net.scoped.is_empty()
+                && net.inbound.is_none()
             {
                 tool.network = None;
             }

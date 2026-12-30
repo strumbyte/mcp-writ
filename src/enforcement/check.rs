@@ -5,6 +5,8 @@
 use crate::audit_log::PolicyAuditContext;
 use crate::execution::ExecutionTarget;
 
+use super::workers::WorkerPlanRecord;
+
 /// Schema version of the JSON produced by [`CheckReport::to_json`].
 pub const CHECK_REPORT_SCHEMA_VERSION: &str = "1";
 
@@ -197,7 +199,11 @@ pub struct PolicyWarningRecord {
     /// re-declaration kept a live listener grant), `posture` (a
     /// fail-secure setting was weakened), or `shadowed-allow` (a
     /// tool-level `deny host="*"` covers every allow in its block —
-    /// the list is already closed and the deny misleads).
+    /// the list is already closed and the deny misleads), `tool-union`
+    /// (up to version 3, a grant reaches tools that do not declare it),
+    /// `write-overlap` (version 4, a read-only argument can name a place
+    /// its worker may write), or `missing-path` (version 4, an allowed
+    /// path does not exist).
     pub kind: String,
     /// The file whose declaration the warning names.
     pub file: String,
@@ -261,6 +267,8 @@ pub struct CheckReport {
     /// declares `version < 3`. Informational like `warnings`: it never
     /// moves `status`.
     pub migration: Option<MigrationRecord>,
+    /// The workers of a `policy version=4` policy.
+    pub worker_plan: Option<WorkerPlanRecord>,
     /// Ordered human next-steps for non-clean results.
     pub remediation: Vec<String>,
 }

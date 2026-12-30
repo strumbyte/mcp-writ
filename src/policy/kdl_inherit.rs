@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use kdl::KdlDocument;
 
+use super::isolation::ISOLATION_VERSION;
 use super::kdl_parse::{
     SchemaFileScope, parse_kdl_policy_with_profiles, parse_profiles, parse_version,
 };
@@ -122,6 +123,9 @@ pub(crate) fn load_kdl_policy_internal_rules(
     // Deferred warnings fire once, against the merged policy the whole
     // load produced — not against each file's intermediate state.
     pending.collect(&policy, &mut diagnostics.warnings);
+    if policy.uses_isolation() {
+        prov.rename_process_fields();
+    }
     let provenance = std::sync::Arc::new(prov.finish());
     // Replacements are read off the final write log — a restore or a
     // deny-prune between the replace and the end of the load does not
@@ -226,6 +230,7 @@ fn load_kdl_policy_subtree(
     // The base subtree's declarations carry through: an `include` of
     // this file must see what its ancestors declared, not just this
     // file's own nodes.
+    let mut parents: Vec<(PathBuf, u32)> = Vec::new();
     let (mut policy, mut decl, base_pending) = if let Some(extends_node) = doc.get("extends") {
         let base_name = extends_node
             .get(0)
@@ -234,7 +239,10 @@ fn load_kdl_policy_subtree(
                 PolicyError::KdlParse("extends node must have a file path argument".into())
             })?;
         let base_path = base_dir.join(base_name);
-        load_kdl_policy_recursive_with_decl(&base_path, visited, env, cx, budget, depth + 1)?
+        let base =
+            load_kdl_policy_recursive_with_decl(&base_path, visited, env, cx, budget, depth + 1)?;
+        parents.push((base_path, base.0.version));
+        base
     } else {
         (
             Policy::default(),
@@ -269,6 +277,7 @@ fn load_kdl_policy_subtree(
         let (included, inc_decl, inc_pending) =
             load_kdl_policy_recursive_with_decl(&inc_path, visited, env, cx, budget, depth + 1)?;
         pending.absorb(inc_pending);
+        parents.push((inc_path.clone(), included.version));
         let posture = base_established.then(|| SecurityPosture::capture(&policy));
         let had_listen = policy.network.inbound.allow_listen;
         // The incoming document's own declared version selects how its
@@ -355,6 +364,19 @@ fn load_kdl_policy_subtree(
             path.display(),
         )));
     }
+    // Version 4 moved the process grants out of `defaults`, so a value
+    // composed across that line would change meaning on the way.
+    for (parent, version) in &parents {
+        if (*version >= ISOLATION_VERSION) != this_policy.uses_isolation() {
+            return Err(PolicyError::Validation(format!(
+                "'{}' declares policy version {version} but '{}' declares version {}; version 4 \
+                 cannot be combined with an earlier version through 'extends' or 'include'",
+                parent.display(),
+                path.display(),
+                this_policy.version,
+            )));
+        }
+    }
     // Schema strictness: v2 refuses declarations the grammar would drop
     // silently; v1 keeps the lax parse but warns for each one.
     crate::policy::kdl_strict::check_doc_schema(
@@ -439,7 +461,7 @@ fn load_kdl_policy_subtree(
 fn layer_entry_count(layer: &PolicyLayer) -> usize {
     let mut n = 0;
     if let Some(fs) = &layer.fs {
-        n += fs.allowed_paths.len() + fs.denied_paths.len();
+        n += fs.allowed_paths.len() + fs.denied_paths.len() + fs.scoped.len();
     }
     if let Some(sc) = &layer.syscalls {
         n += sc.allowed.len() + sc.denied.len();
@@ -449,7 +471,8 @@ fn layer_entry_count(layer: &PolicyLayer) -> usize {
             + net.allowed_cidrs.len()
             + net.denied_hosts.len()
             + net.denied_cidrs.len()
-            + net.egress_rules.len();
+            + net.egress_rules.len()
+            + net.scoped.len();
     }
     n
 }
@@ -460,7 +483,8 @@ use overlay::{
     OverlayDecl, PendingWarnings, SecurityPosture, apply_when_overrides, merge_into_policy,
 };
 pub(crate) use overlay::{
-    node_line, rematerialize_inherited_defaults, tool_fs_base, tool_network_base,
+    declares_network_posture, node_line, rematerialize_inherited_defaults, tool_fs_base, tool_key,
+    tool_network_base,
 };
 
 #[cfg(test)]

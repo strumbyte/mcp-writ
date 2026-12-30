@@ -194,13 +194,40 @@ pub fn policy_loaded(
     } else {
         " secret_overlay=false"
     };
+    let union = tool_union_token(policy);
     event.details = Some(format!(
-        "version={} hash={hash} fail_on={fail_on}{degraded}{boundary}{overlay} session_id={} source={}",
+        "version={} hash={hash} fail_on={fail_on}{degraded}{boundary}{overlay}{union} session_id={} source={}",
         policy.version,
         logger.session_id(),
         encode_audit_field_value(source)
     ));
     logger.log(event);
+}
+
+/// Names the tools and paths whose grant reaches other tools of the
+/// process (`tool_union=<tool>:<path>,…`), empty when there are none.
+fn tool_union_token(policy: &Policy) -> String {
+    const NAMED: usize = 8;
+    let os = crate::execution::TargetOs::host();
+    let findings = crate::policy::isolation::legacy::union_findings(policy, os);
+    if findings.is_empty() {
+        return String::new();
+    }
+    let mut named: Vec<String> = findings
+        .iter()
+        .take(NAMED)
+        .map(|f| {
+            format!(
+                "{}:{}",
+                encode_audit_field_value(&f.tool.name),
+                encode_audit_field_value(f.path)
+            )
+        })
+        .collect();
+    if findings.len() > NAMED {
+        named.push(format!("+{}", findings.len() - NAMED));
+    }
+    format!(" tool_union={}", named.join(","))
 }
 
 /// `policy.error`: policy load/validate/bind failed and the launch is
@@ -591,6 +618,22 @@ mod tests {
         );
         assert!(!content.contains("secret_overlay"), "got: {content}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tool_union_token_names_tools_and_paths() {
+        let policy = crate::policy::kdl_loader::parse_kdl_policy(
+            r#"policy version=3
+            server "s" {
+                tool "a b" { filesystem { allow "/data/**" } }
+                tool "c" {}
+            }"#,
+        )
+        .unwrap();
+        let token = tool_union_token(&policy);
+        assert_eq!(token, " tool_union=a%20b:%2Fdata%2F%2A%2A");
+        assert_eq!(tool_union_token(&Policy::default()), "");
     }
 
     /// `sandbox.require_lifetime_boundary=#false` waives the

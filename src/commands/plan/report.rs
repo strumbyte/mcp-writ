@@ -11,6 +11,7 @@ use crate::enforcement::{
 use crate::error::PolicyError;
 use crate::execution::ExecutionTarget;
 use crate::policy::Policy;
+use crate::policy::isolation::LAUNCH_REFUSAL;
 use crate::policy::loader::load_policy_or_default_for_target_scanned;
 
 /// Human summary + remediation on stderr. `reason`/`remediation` carry
@@ -31,6 +32,7 @@ fn print_summary(report: &PlanReport) {
             );
         }
     }
+    crate::commands::worker_plan::print_summary(report.worker_plan.as_ref());
     for (i, step) in report.remediation.iter().enumerate() {
         eprintln!(
             "  {}. {}",
@@ -81,6 +83,7 @@ pub(super) fn emit_and_exit(report: &PlanReport, report_path: Option<&Path>) -> 
                     path.display()
                 )],
                 plan: report.plan.clone(),
+                worker_plan: report.worker_plan.clone(),
             };
             // The requested destination failed; stdout remains as the
             // fallback machine channel.
@@ -130,6 +133,7 @@ pub(super) fn base_report(target: ExecutionTarget) -> PlanReport {
         warnings: Vec::new(),
         remediation: Vec::new(),
         plan: None,
+        worker_plan: None,
     }
 }
 
@@ -178,6 +182,7 @@ fn reason_code_for(check_id: &str) -> &'static str {
         "input.cli" => "invalid_input",
         "policy.load" => "policy_not_found",
         "policy.bind" => "policy_bind_failed",
+        "policy.isolation" => "policy_not_launchable",
         "command.resolve" => "command_not_found",
         "sandbox.mechanism" | "windows.policy" => "sandbox_plan_failed",
         "engine.resolve" => "engine_not_found",
@@ -197,7 +202,9 @@ fn reason_code_for(check_id: &str) -> &'static str {
 
 /// Load + bind the policy for `target`, recording the outcome in
 /// `report.checks`. `None` means no policy could be bound: `report` is
-/// already set to `blocked`/`invalid` accordingly.
+/// already set to `blocked`/`invalid` accordingly. A version 4 policy
+/// binds but does not launch yet, so it reports its workers and ends
+/// there: the other checks judge one process for all tools.
 pub(super) fn load_policy_check(
     report: &mut PlanReport,
     policy_path: Option<&Path>,
@@ -306,5 +313,21 @@ pub(super) fn load_policy_check(
         Some(format!("policy version {} bound", bound.version)),
     ));
     report.policy = bound.audit_context().ok();
+    if bound.uses_isolation() {
+        match crate::commands::worker_plan::record(&bound, target) {
+            Ok(plan) => report.worker_plan = plan,
+            Err(e) => {
+                report.status = PlanStatus::Invalid;
+                report.reason_code = Some("policy_invalid");
+                report.reason = Some(e.to_string());
+            }
+        }
+        report.checks.push(failing_check(
+            "policy.isolation",
+            LAUNCH_REFUSAL.to_string(),
+            "review 'worker_plan'; run the server with a version 1-3 policy".to_string(),
+        ));
+        return None;
+    }
     Some(bound)
 }

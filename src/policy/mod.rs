@@ -2,6 +2,7 @@ pub mod authority;
 pub mod deputy;
 pub mod grant_binding;
 pub(crate) mod host;
+pub mod isolation;
 pub mod kdl_canon;
 pub(crate) mod kdl_emit;
 mod kdl_inherit;
@@ -75,6 +76,12 @@ pub struct Policy {
     /// of tool allow/deny: these rules govern MCP method passage, not
     /// tool execution.
     pub mcp_rules: Vec<mcp::ServerMcpRules>,
+    /// `runtime { process }` (version 4): whether every worker may start
+    /// child processes. `None` when no document declared it.
+    pub runtime_process: Option<bool>,
+    /// Per-server `workers` and `runtime` declarations (version 4). The
+    /// top-level `runtime` block lives in `fs` and `network`.
+    pub isolation: Vec<isolation::ServerIsolation>,
     /// The write log the KDL load left behind — which file set, unioned
     /// into, replaced, or pruned each effective field (`extends`,
     /// `include`, `when` composition). `None` for policies built
@@ -392,6 +399,9 @@ pub struct ToolPolicy {
     /// them. Secret-path and resource-shape classification still does
     /// — see `opaque.rs`.
     pub opaque_fields: Vec<opaque::OpaqueField>,
+    /// `worker="name"` (version 4): tools naming the same worker share
+    /// one process.
+    pub worker: Option<String>,
 }
 
 impl ToolPolicy {
@@ -419,6 +429,7 @@ impl ToolPolicy {
             process_explicit: false,
             deputy: None,
             opaque_fields: Vec::new(),
+            worker: None,
         }
     }
 
@@ -431,6 +442,7 @@ impl ToolPolicy {
                     || fs.require_path.is_some()
                     || !fs.allowed_paths.is_empty()
                     || !fs.denied_paths.is_empty()
+                    || !fs.scoped.is_empty()
             })
             || self.network.as_ref().is_some_and(|net| {
                 net.allow_specified
@@ -439,6 +451,7 @@ impl ToolPolicy {
                     || !net.allowed_cidrs.is_empty()
                     || !net.denied_cidrs.is_empty()
                     || !net.egress_rules.is_empty()
+                    || !net.scoped.is_empty()
             })
             || self
                 .syscalls
@@ -482,6 +495,12 @@ pub struct ToolNetworkPolicy {
     /// qualifiers matter to launch mechanisms only.
     pub egress_rules: Vec<EgressRule>,
     pub allow_specified: bool,
+    /// Rules with an `argument` property (version 4). Kept apart from
+    /// the lists above so a reader that ignores scopes stays closed.
+    pub scoped: Vec<isolation::ScopedEgress>,
+    /// `inbound allow=` (version 4): whether this tool's work may accept
+    /// connections. `None` when undeclared, which means no.
+    pub inbound: Option<bool>,
 }
 
 impl ToolNetworkPolicy {
@@ -550,6 +569,9 @@ pub struct FsToolPolicy {
     /// Tool/profile-only opt-in. None preserves the mandatory-path default.
     /// False is valid only with an explicitly empty filesystem allow-list.
     pub require_path: Option<bool>,
+    /// Rules with an `argument` property (version 4). Kept apart from
+    /// the lists above so a reader that ignores scopes stays closed.
+    pub scoped: Vec<isolation::ScopedPath>,
 }
 
 impl FsToolPolicy {
@@ -562,6 +584,7 @@ impl FsToolPolicy {
             denied_paths,
             allow_specified,
             require_path: None,
+            scoped: Vec::new(),
         }
     }
 
@@ -573,6 +596,7 @@ impl FsToolPolicy {
             && self.allowed_paths.is_empty()
             && self.read_only_paths.is_empty()
             && self.read_write_paths.is_empty()
+            && !self.has_named_allow()
     }
 }
 
@@ -699,9 +723,11 @@ pub fn tracing_level_from_policy(level: &str) -> tracing::Level {
 /// but changes merge semantics: allow lists union across composition
 /// layers by default, an allow side is replaced only by an explicit
 /// `replace=#true`, `defaults.syscalls` gains `deny`, and a tool may
-/// name multiple profiles (their layers union).
+/// name multiple profiles (their layers union). v4 replaces the
+/// filesystem and network defaults with `runtime`, scopes tool rules to
+/// call arguments, and splits a server's tools into workers.
 const MIN_SUPPORTED_VERSION: u32 = 1;
-const MAX_SUPPORTED_VERSION: u32 = 3;
+const MAX_SUPPORTED_VERSION: u32 = 4;
 
 impl Default for Policy {
     fn default() -> Self {
@@ -785,6 +811,7 @@ impl Policy {
             .fs
             .read_write
             .iter()
+            .chain(self.server_runtime_fs().flat_map(|fs| &fs.read_write))
             .filter(|p| !covered(p))
             .cloned()
             .collect();
@@ -796,8 +823,7 @@ impl Policy {
                 continue;
             };
             v.extend(
-                fs.read_write_paths
-                    .iter()
+                fs.process_writes()
                     .filter(|p| {
                         !fs.denied_paths
                             .iter()
@@ -838,6 +864,11 @@ impl Policy {
         }
         for rules in &self.mcp_rules {
             if let Some(ref name) = rules.server_name {
+                names.insert(name.clone());
+            }
+        }
+        for entry in &self.isolation {
+            if let Some(ref name) = entry.server {
                 names.insert(name.clone());
             }
         }
@@ -902,6 +933,9 @@ impl Policy {
         bound
             .mcp_rules
             .retain(|r| r.server_name.as_deref() == Some(selected.as_str()));
+        bound
+            .isolation
+            .retain(|e| e.server.as_deref() == Some(selected.as_str()));
         Ok(bound)
     }
 
@@ -1005,6 +1039,8 @@ pub fn default_policy() -> Policy {
         mcp_rules: Vec::new(),
         provenance: None,
         grant_bindings: None,
+        runtime_process: None,
+        isolation: Vec::new(),
     }
 }
 

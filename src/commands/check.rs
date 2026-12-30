@@ -86,6 +86,7 @@ fn base_report() -> CheckReport {
         opaque_arguments: Vec::new(),
         warnings: Vec::new(),
         migration: None,
+        worker_plan: None,
         remediation: Vec::new(),
     }
 }
@@ -221,6 +222,17 @@ async fn evaluate(args: CheckArgs) -> CheckReport {
         &bound,
         schema_access,
     );
+
+    report.worker_plan = match super::worker_plan::record(&bound, &ExecutionTarget::native()) {
+        Ok(plan) => plan,
+        // The load already planned the whole policy.
+        Err(e) => {
+            report.status = CheckStatus::Invalid;
+            report.reason_code = Some("policy_invalid");
+            report.reason = Some(e.to_string());
+            return report;
+        }
+    };
 
     check_hash_pins(&bound, args.engine, &mut report.pins).await;
     check_launch_binding(&bound, &args.command, &mut report.pins);
@@ -941,6 +953,7 @@ fn print_summary(report: &CheckReport) {
                 .join(" ")
         );
     }
+    super::worker_plan::print_summary(report.worker_plan.as_ref());
     for (i, step) in report.remediation.iter().enumerate() {
         eprintln!("  {}. {}", i + 1, sanitize_for_terminal(step));
     }
@@ -1005,6 +1018,7 @@ fn emit_and_exit(report: &CheckReport, report_path: Option<&Path>) -> ! {
                 opaque_arguments: report.opaque_arguments.clone(),
                 warnings: report.warnings.clone(),
                 migration: report.migration.clone(),
+                worker_plan: report.worker_plan.clone(),
                 remediation: vec![format!(
                     "fix the --report destination '{}': {e}",
                     path.display()

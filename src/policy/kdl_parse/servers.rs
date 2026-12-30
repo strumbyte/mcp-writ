@@ -6,8 +6,8 @@ use kdl::KdlDocument;
 use super::{
     SchemaFileScope, check_none_needs_replace, parse_deputy_node, parse_layer_children,
     parse_process_exec_allowed, parse_replace_flag, parse_tool_arguments_node, parse_tool_fs,
-    parse_tool_network, parse_tool_syscalls, resolve_tool_args_schema, unique_child,
-    validate_tool_shape_v2,
+    parse_tool_network, parse_tool_syscalls, parse_tool_worker, resolve_tool_args_schema,
+    unique_child, validate_tool_shape_v2,
 };
 use crate::error::PolicyError;
 use crate::policy::merge::{PolicyLayer, merge_policy, validate_merged};
@@ -82,7 +82,7 @@ pub(crate) fn parse_servers(
                 .to_string();
 
             if version >= 2 {
-                validate_tool_shape_v2(child, &tool_name)?;
+                validate_tool_shape_v2(child, &tool_name, version)?;
             }
 
             let tool_children = child.children();
@@ -191,10 +191,11 @@ pub(crate) fn parse_servers(
                     tool_fs_replace =
                         parse_replace_flag(fs_node, &format!("{tool_ctx}.filesystem"), version)?;
                     if let Some(c) = fs_node.children() {
-                        let policy = parse_tool_fs(c)?;
+                        let policy = parse_tool_fs(c, version)?;
                         check_none_needs_replace(
                             policy.allow_specified,
-                            !policy.allowed_paths.is_empty(),
+                            !policy.allowed_paths.is_empty()
+                                || policy.scoped.iter().any(|s| s.is_allow()),
                             tool_fs_replace,
                             &format!("{tool_ctx}.filesystem"),
                             version,
@@ -233,12 +234,13 @@ pub(crate) fn parse_servers(
                     tool_network_replace =
                         parse_replace_flag(net_node, &format!("{tool_ctx}.network"), version)?;
                     if let Some(c) = net_node.children() {
-                        let policy = parse_tool_network(c)?;
+                        let policy = parse_tool_network(c, version)?;
                         check_none_needs_replace(
                             policy.allow_specified,
                             !policy.allowed_hosts.is_empty()
                                 || !policy.allowed_cidrs.is_empty()
-                                || policy.egress_rules.iter().any(|r| r.allow),
+                                || policy.egress_rules.iter().any(|r| r.allow)
+                                || policy.has_scoped_allow(),
                             tool_network_replace,
                             &format!("{tool_ctx}.network"),
                             version,
@@ -298,7 +300,7 @@ pub(crate) fn parse_servers(
 
             let (process_exec_allowed, process_explicit) = if let Some(tc) = tool_children {
                 if let Some(proc_node) = unique_child(tc, "process", &tool_ctx)? {
-                    (parse_process_exec_allowed(proc_node)?, true)
+                    (parse_process_exec_allowed(proc_node, version)?, true)
                 } else {
                     (false, false)
                 }
@@ -306,6 +308,7 @@ pub(crate) fn parse_servers(
                 (false, false)
             };
 
+            let worker = parse_tool_worker(child, &tool_name, version)?;
             let tool_layer = PolicyLayer {
                 allowed: explicit_deny.map(|d| !d),
                 fs: tool_fs,
@@ -396,6 +399,7 @@ pub(crate) fn parse_servers(
                 process_explicit,
                 deputy,
                 opaque_fields,
+                worker,
             });
         }
     }
@@ -537,7 +541,8 @@ pub(crate) fn parse_server_hashes(doc: &KdlDocument) -> Result<Vec<HashEntry>, P
                 "entrypoint-hash" => HashType::Entrypoint,
                 "docker-manifest-hash" => HashType::DockerManifest,
                 "tools-list-hash" | "tool" | "server-defaults" | "defaults" | "filesystem"
-                | "syscalls" | "network" | "profile" | "profiles" | "mcp" => continue,
+                | "syscalls" | "network" | "profile" | "profiles" | "mcp" | "runtime"
+                | "workers" => continue,
                 "environment" => {
                     return Err(PolicyError::KdlParse(format!(
                         "'environment' in server '{server_name}' is not supported; \

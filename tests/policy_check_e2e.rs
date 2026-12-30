@@ -1649,3 +1649,186 @@ async fn resolve_prints_tool_level_deny_wildcard_warning_on_load() {
 fn stderr_text(out: &std::process::Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
+
+// ── policy version 4: shown, never launched ─────────────────────────
+
+const V4_POLICY: &str = r#"
+policy version=4
+runtime { filesystem { allow "/usr/**" mode="exec" } }
+defaults { syscalls { allow "execve" "read" "write" } }
+server "files" {
+    workers "split"
+    tool "read_file" side_effect="read_only" {
+        filesystem { allow "/work/**" }
+    }
+    tool "copy_file" side_effect="write" {
+        filesystem {
+            allow "/work/**" argument="source"
+            allow "/work/out/**" mode="write" argument="destination"
+        }
+    }
+}
+"#;
+
+#[tokio::test]
+async fn check_and_plan_show_the_workers_of_a_v4_policy() {
+    let dir = TempDir::new().unwrap();
+    let policy = dir.path().join("policy.kdl");
+    std::fs::write(&policy, V4_POLICY).unwrap();
+
+    let check = run_check(&["--policy".into(), policy_arg(&policy)]).await;
+    let plan = Command::new(bin())
+        .args(["plan", "--policy", &policy_arg(&policy), "--", "server"])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(plan.status.code(), Some(1), "a launch is refused");
+    let plan_json = check_json(&plan.stdout);
+    assert_eq!(status_of(&plan_json), "blocked");
+    assert_eq!(
+        reason_code_of(&plan_json).as_deref(),
+        Some("policy_not_launchable")
+    );
+
+    for json in [check_json(&check.stdout), plan_json] {
+        let record = member(json.value(), "worker_plan");
+        let workers: Vec<_> = member(record, "workers").to_array().unwrap().collect();
+        let names: Vec<String> = workers
+            .iter()
+            .map(|w| member(*w, "name").to_unquoted_string_str().unwrap().into())
+            .collect();
+        assert_eq!(names, ["read_file", "copy_file"]);
+        assert_eq!(member(workers[0], "control").as_raw_str(), "true");
+        let mechanisms: Vec<String> = member(record, "mechanisms")
+            .to_array()
+            .unwrap()
+            .map(|m| {
+                member(m, "mechanism")
+                    .to_unquoted_string_str()
+                    .unwrap()
+                    .into()
+            })
+            .collect();
+        assert_eq!(mechanisms, ["linux", "macos", "appcontainer", "psec"]);
+        let kinds: Vec<String> = member(json.value(), "warnings")
+            .to_array()
+            .unwrap()
+            .map(|w| member(w, "kind").to_unquoted_string_str().unwrap().into())
+            .collect();
+        assert!(kinds.iter().any(|k| k == "write-overlap"), "{kinds:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_denied_destination_is_shown_with_what_enforces_it() {
+    let dir = TempDir::new().unwrap();
+    let policy = dir.path().join("policy.kdl");
+    std::fs::write(
+        &policy,
+        r#"
+policy version=4
+runtime { network { allow host="*"; deny host="evil.example.com"; inbound allow=#true } }
+server "s" { tool "a" {} }
+"#,
+    )
+    .unwrap();
+    let out = run_check(&["--policy".into(), policy_arg(&policy)]).await;
+    assert!(
+        stderr_text(&out).contains("never connect to evil.example.com (runtime)"),
+        "{}",
+        stderr_text(&out)
+    );
+    let json = check_json(&out.stdout);
+    let record = member(json.value(), "worker_plan");
+    let worker = member(record, "workers")
+        .to_array()
+        .unwrap()
+        .next()
+        .unwrap();
+    let denies = member(worker, "denies").as_raw_str().to_string();
+    assert_eq!(
+        denies,
+        r#"[{"deny":"never connect to evil.example.com","from":["runtime"]}]"#
+    );
+    for mechanism in member(record, "mechanisms").to_array().unwrap() {
+        assert!(
+            mechanism.as_raw_str().contains("destination_limits"),
+            "{}",
+            mechanism.as_raw_str()
+        );
+        // None can listen and keep the exception.
+        let refusals = member(mechanism, "refusals").as_raw_str();
+        assert!(refusals.contains("accept connections"), "{refusals}");
+    }
+}
+
+#[tokio::test]
+async fn appcontainer_refuses_a_destination_it_cannot_leave_out() {
+    for (network, refused) in [
+        (r#"allow host="*"; deny host="evil.example.com""#, true),
+        (r#"allow host="*"; deny cidr="10.0.0.0/8""#, true),
+        // Nothing can be reached, so there is nothing to leave out.
+        (r#"deny host="evil.example.com""#, false),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let policy = dir.path().join("policy.kdl");
+        let text = format!(
+            "policy version=4\nserver \"s\" {{ tool \"a\" {{ network {{ {network} }} }} }}\n"
+        );
+        std::fs::write(&policy, text).unwrap();
+        let out = run_check(&["--policy".into(), policy_arg(&policy)]).await;
+        let json = check_json(&out.stdout);
+        let appcontainer = member(member(json.value(), "worker_plan"), "mechanisms")
+            .to_array()
+            .unwrap()
+            .find(|m| m.as_raw_str().contains(r#""appcontainer""#))
+            .unwrap();
+        let refusals = member(appcontainer, "refusals").as_raw_str();
+        assert_eq!(
+            refusals.contains("cannot be kept from single destinations"),
+            refused,
+            "{network}: {refusals}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn commands_that_launch_refuse_a_v4_policy() {
+    let dir = TempDir::new().unwrap();
+    let policy = dir.path().join("policy.kdl");
+    std::fs::write(&policy, V4_POLICY).unwrap();
+    let marker = dir.path().join("started");
+    let mut commands = vec!["run"];
+    if cfg!(target_os = "linux") {
+        commands.extend(["unotify-run", "namespaced-run", "ebpf-run"]);
+    }
+    if cfg!(target_os = "macos") {
+        commands.push("macos-proxy-run");
+    }
+    for command in commands {
+        let out = timeout(
+            Duration::from_secs(TIMEOUT_SECS),
+            Command::new(bin())
+                .args([command, "--policy", &policy_arg(&policy)])
+                .args(if command == "namespaced-run" {
+                    &["--upstream", "127.0.0.1", "--"][..]
+                } else {
+                    &["--"]
+                })
+                .args(["touch", &policy_arg(&marker)])
+                .stdin(Stdio::null())
+                .output(),
+        )
+        .await
+        .expect("must not hang")
+        .unwrap();
+        assert!(!out.status.success(), "{command}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("policy version 4 cannot be launched"),
+            "{command}: {stderr}"
+        );
+        assert!(!marker.exists(), "{command} started the server");
+    }
+}

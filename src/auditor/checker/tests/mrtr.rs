@@ -575,6 +575,8 @@ fn test_url_userinfo_and_wildcards() {
         denied_cidrs: Vec::new(),
         egress_rules: Vec::new(),
         allow_specified: true,
+        scoped: Vec::new(),
+        inbound: None,
     });
     policy.tools = vec![fetch];
 
@@ -594,6 +596,8 @@ fn test_url_userinfo_and_wildcards() {
         denied_cidrs: Vec::new(),
         egress_rules: Vec::new(),
         allow_specified: false,
+        scoped: Vec::new(),
+        inbound: None,
     });
     let r3 = r#"{"method":"tools/call","params":{"name":"fetch","arguments":{"url":"https://evil.test/file"}}}"#;
     assert!(check_request(r3, &policy).is_err());

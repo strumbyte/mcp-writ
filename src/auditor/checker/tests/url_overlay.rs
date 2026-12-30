@@ -51,6 +51,7 @@ fn test_r02_empty_allow_after_deny_blocks_other_resources() {
         denied_paths: vec![ws_at("allowed/**")],
         allow_specified: true, // Specified but emptied by deny
         require_path: None,
+        scoped: Vec::new(),
     });
     policy.tools = vec![read];
 
@@ -78,6 +79,8 @@ fn test_r05_url_backslash_host_spoofing() {
         denied_cidrs: Vec::new(),
         egress_rules: Vec::new(),
         allow_specified: true,
+        scoped: Vec::new(),
+        inbound: None,
     });
     policy.tools = vec![fetch];
 
@@ -110,6 +113,8 @@ fn test_s08_url_percent_encoding_and_control_characters() {
         denied_cidrs: Vec::new(),
         egress_rules: Vec::new(),
         allow_specified: false,
+        scoped: Vec::new(),
+        inbound: None,
     });
     policy.tools = vec![fetch];
 

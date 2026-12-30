@@ -33,6 +33,7 @@ mod json;
 mod model;
 mod plan;
 mod summary;
+mod workers;
 
 pub use capability::{
     CAPABILITY_MATRIX_SCHEMA_VERSION, MechanismCapability, UnmetRequirement,
@@ -55,6 +56,10 @@ pub use plan::{PLAN_REPORT_SCHEMA_VERSION, PlanCheck, PlanCheckStatus, PlanRepor
 pub use summary::{
     ControlOutcome, EnforcementSummary, GrantStateCounts, PSEC_SPEC_SCHEMA_VERSION, PsecSummary,
     SKIPPED_GRANT_SUMMARY_CAP, SandboxBackend,
+};
+pub use workers::{
+    MechanismOutlook, OutlookItem, OutlookStatus, WorkerDenyRecord, WorkerGrantRecord,
+    WorkerPlanRecord, WorkerRecord,
 };
 
 #[cfg(test)]

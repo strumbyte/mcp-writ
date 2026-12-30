@@ -13,3 +13,4 @@ pub mod plan;
 pub mod policy_resolve;
 pub mod tracing_init;
 pub mod unotify_run;
+pub(crate) mod worker_plan;

@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::execution::ExecutionTarget;
+use crate::policy::isolation::ISOLATION_VERSION;
 use crate::policy::kdl_loader::{
     load_kdl_policy_document_scanned_rules_with_schema_access,
     load_kdl_policy_for_target_scanned_rules_with_schema_access,
@@ -154,6 +155,15 @@ fn compute_version_diff_inner(
 ) -> VersionDiff {
     let declared_version = declared.version;
     let sim_version = if declared_version >= 3 { 2 } else { 3 };
+    if declared.uses_isolation() {
+        return VersionDiff::SimFailed {
+            declared: declared_version,
+            simulated: ISOLATION_VERSION - 1,
+            reason: "version 4 separates startup permissions from tool permissions; earlier \
+                     rules have no equivalent to compare with"
+                .into(),
+        };
+    }
     let simulated_load = match target {
         Some(t) => load_kdl_policy_for_target_scanned_rules_with_schema_access(
             policy_path,

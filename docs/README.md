@@ -15,6 +15,7 @@ Start with the [project overview and quick start](../README.md), or the
 | Development and verification / 開発・検証手順 | [Development](development.md) |
 | Test workflow ownership and evidence format / テスト実行担当と証跡様式 | [Test matrix](test-matrix.md) |
 | Cross-platform discovery permissions (planned) / discovery 権限モデルの共通化（将来対応） | [設計案](discovery-permission-model.ja.md) / [移行手順書](discovery-permission-model-instructions.ja.md) |
+| Per-tool OS permissions and cross-platform parity (planned) / ツール権限の分離と OS 間の統一（将来対応） | [設計書](tool-permission-isolation.ja.md) |
 | Refactoring scope, priorities, and acceptance / リファクタリングの対象・優先順位・採否 | [リファクタリング計画](refactoring-plan-2026-11.ja.md) |
 | Refactoring tasks, verification, and handoff / リファクタリングの実装・検証・引継ぎ手順 | [PR別実装手順書](refactoring-pr-guide-2026-11.ja.md) |
 | stdio hardening after public review (archived) / 公開後レビューを受けた stdio 運用強化（保管） | [作業計画](archive/stdio-hardening-plan.ja.md) / [作業手順書](archive/stdio-hardening-runbook.ja.md) / [作業記録](archive/stdio-hardening-results.ja.md) |

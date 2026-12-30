@@ -6,7 +6,7 @@ use crate::policy::{
     FsPolicy, FsToolPolicy, NetworkPolicy, Policy, ToolNetworkPolicy, ToolPolicy, ToolSyscallPolicy,
 };
 
-use super::{fs_deny_covers, prune_covered, tool_key};
+use super::{fs_deny_covers, prune_covered, record_list, tool_key};
 
 /// The allow-side spellings a tool `network` block carries — one
 /// `describe`d item per declared allow rule. The rules already project
@@ -109,6 +109,12 @@ pub(super) fn seed_tool_fields(
             &["defaults.filesystem.denied"],
             |_| false,
         );
+        prov.union(
+            format!("{key}.filesystem.argument"),
+            origin.0,
+            origin.1,
+            scoped_path_items(fs),
+        );
     }
     if tool.syscalls_explicit
         && let Some(sc) = &tool.syscalls
@@ -147,6 +153,12 @@ pub(super) fn seed_tool_fields(
             &["defaults.network.deny"],
             |_| false,
         );
+        prov.union(
+            format!("{key}.network.argument"),
+            origin.0,
+            origin.1,
+            scoped_egress_items(net),
+        );
     }
     // `arguments { opaque ... }` has no defaults source — declared
     // fields attribute to the declaration site.
@@ -162,6 +174,15 @@ pub(super) fn seed_tool_fields(
             |_| false,
         );
     }
+}
+
+/// The rules with an `argument` property, spelled for the write log.
+fn scoped_path_items(fs: &FsToolPolicy) -> Vec<String> {
+    fs.scoped.iter().map(|s| s.describe()).collect()
+}
+
+fn scoped_egress_items(net: &ToolNetworkPolicy) -> Vec<String> {
+    net.scoped.iter().map(|s| s.describe()).collect()
 }
 
 /// Merge an overlay tool's declared `filesystem` block onto the base
@@ -191,6 +212,7 @@ pub(super) fn merge_tool_fs(
     let Some(over_fs) = over else { return };
     let allow_key = format!("{key}.filesystem.allowed");
     let deny_key = format!("{key}.filesystem.denied");
+    let argument_key = format!("{key}.filesystem.argument");
     let Some(base_fs) = base.as_mut() else {
         *base = Some(over_fs.clone());
         prov.set(format!("{key}.filesystem"), file, line);
@@ -201,20 +223,22 @@ pub(super) fn merge_tool_fs(
             over_fs.allowed_paths.iter().cloned(),
         );
         prov.union(&deny_key, file, line, over_fs.denied_paths.iter().cloned());
+        prov.union(&argument_key, file, line, scoped_path_items(over_fs));
         return;
     };
     if over_fs.require_path.is_some() {
         base_fs.require_path = over_fs.require_path;
         prov.set(format!("{key}.filesystem.require-path"), file, line);
     }
-    let replaces_allow = over_fs.allow_specified && !(union_allows && !over_replace);
+    let over_has_allow = over_fs.allow_specified || over_fs.scoped.iter().any(|s| s.is_allow());
+    let replaces_allow = over_has_allow && !(union_allows && !over_replace);
     if replaces_allow {
         prov.replace(&allow_key, file, line, over_fs.allowed_paths.clone());
         base_fs.allowed_paths = over_fs.allowed_paths.clone();
         base_fs.read_only_paths = over_fs.read_only_paths.clone();
         base_fs.read_write_paths = over_fs.read_write_paths.clone();
         base_fs.allow_specified = true;
-    } else if over_fs.allow_specified {
+    } else if over_has_allow {
         prov.union(
             &allow_key,
             file,
@@ -253,6 +277,25 @@ pub(super) fn merge_tool_fs(
             base_fs.denied_paths.push(denied.clone());
         }
     }
+    let replaces_scoped = replaces_allow || (union_allows && over_replace);
+    let scoped_before = scoped_path_items(base_fs);
+    let mut scoped_over = scoped_path_items(over_fs);
+    if replaces_scoped {
+        // Denies survive a replacement.
+        let denies = base_fs.scoped.iter().filter(|s| !s.is_allow());
+        scoped_over.extend(denies.map(|s| s.describe()));
+    }
+    base_fs.merge_scoped(&over_fs.scoped, replaces_scoped);
+    record_list(
+        prov,
+        &argument_key,
+        file,
+        line,
+        scoped_before,
+        scoped_over,
+        &scoped_path_items(base_fs),
+        replaces_scoped,
+    );
     for list in [
         &mut base_fs.allowed_paths,
         &mut base_fs.read_only_paths,
@@ -344,6 +387,7 @@ pub(super) fn merge_tool_network(
     let Some(over_net) = over else { return };
     let allow_key = format!("{key}.network.allow");
     let deny_key = format!("{key}.network.deny");
+    let argument_key = format!("{key}.network.argument");
     let allow_items = tool_net_allow_items;
     let deny_items = tool_net_deny_items;
     let Some(base_net) = base.as_mut() else {
@@ -351,12 +395,15 @@ pub(super) fn merge_tool_network(
         prov.set(format!("{key}.network"), file, line);
         prov.union(&allow_key, file, line, allow_items(over_net));
         prov.union(&deny_key, file, line, deny_items(over_net));
+        prov.union(&argument_key, file, line, scoped_egress_items(over_net));
         return;
     };
     // Materialize so the allow-side replacement covers rules only the
     // accessor could see.
     base_net.egress_rules = base_net.egress_rule_set();
-    let over_has_allow = over_net.allow_specified || over_net.egress_rules.iter().any(|r| r.allow);
+    let over_has_allow = over_net.allow_specified
+        || over_net.egress_rules.iter().any(|r| r.allow)
+        || over_net.has_scoped_allow();
     if over_has_allow && !(union_allows && !over_replace) {
         prov.replace(&allow_key, file, line, allow_items(over_net));
         base_net.allowed_hosts = over_net.allowed_hosts.clone();
@@ -397,6 +444,10 @@ pub(super) fn merge_tool_network(
         base_net.egress_rules.retain(|r| !r.allow);
     }
     prov.union(&deny_key, file, line, deny_items(over_net));
+    if over_net.inbound.is_some() {
+        base_net.inbound = over_net.inbound;
+        prov.set(format!("{key}.network.inbound"), file, line);
+    }
     for denied in &over_net.denied_hosts {
         if !base_net.denied_hosts.contains(denied) {
             base_net.denied_hosts.push(denied.clone());
@@ -418,6 +469,24 @@ pub(super) fn merge_tool_network(
         .retain(|h| !base_net.denied_hosts.contains(h));
     crate::policy::sort_egress_rules(&mut base_net.egress_rules);
     crate::policy::apply_tool_network_deny_precedence(base_net);
+    let replaces_scoped = over_replace || (over_has_allow && !union_allows);
+    let scoped_before = scoped_egress_items(base_net);
+    let mut scoped_over = scoped_egress_items(over_net);
+    if replaces_scoped {
+        let denies = base_net.scoped.iter().filter(|s| !s.rule.allow);
+        scoped_over.extend(denies.map(|s| s.describe()));
+    }
+    base_net.merge_scoped(&over_net.scoped, replaces_scoped);
+    record_list(
+        prov,
+        &argument_key,
+        file,
+        line,
+        scoped_before,
+        scoped_over,
+        &scoped_egress_items(base_net),
+        replaces_scoped,
+    );
     let dropped: Vec<String> = before
         .iter()
         .filter(|i| !allow_items(base_net).contains(i))
@@ -451,7 +520,9 @@ pub(crate) fn tool_fs_base(global_fs: &FsPolicy, existing: Option<&FsToolPolicy>
         denied_paths: denied,
         allow_specified: global_fs.allow_specified,
         require_path: None,
+        scoped: existing.map(|cur| cur.scoped.clone()).unwrap_or_default(),
     };
+    fs.prune_scoped();
     fs.allowed_paths
         .retain(|p| !fs_deny_covers(&fs.denied_paths, p));
     fs.read_only_paths
@@ -508,6 +579,8 @@ pub(crate) fn tool_network_base(
         egress_rules,
         allow_specified: !global_net.outbound.allowed.is_empty()
             || !global_net.outbound.allowed_cidrs.is_empty(),
+        scoped: Vec::new(),
+        inbound: None,
     };
     crate::policy::apply_tool_network_deny_precedence(&mut network);
     network
@@ -541,14 +614,25 @@ pub(crate) fn rematerialize_inherited_defaults(
     const SC_SOURCES: &[&str] = &["defaults.syscalls"];
 
     crate::policy::apply_outbound_deny_precedence(&mut policy.network.outbound);
-    let global_fs = policy.fs.clone();
-    let global_net = policy.network.clone();
+    let isolated = policy.uses_isolation();
     let global_sc = policy.syscalls.clone();
+    let mut tools = std::mem::take(&mut policy.tools);
+    // One baseline per server; before version 4 they are all `defaults`.
+    let mut baselines: Vec<(Option<String>, (FsPolicy, NetworkPolicy))> = Vec::new();
 
-    for tool in &mut policy.tools {
+    for tool in &mut tools {
+        let index = match baselines.iter().position(|(s, _)| *s == tool.server) {
+            Some(index) => index,
+            None => {
+                let base = policy.tool_baseline(tool.server.as_deref());
+                baselines.push((tool.server.clone(), base));
+                baselines.len() - 1
+            }
+        };
+        let (global_fs, global_net) = &baselines[index].1;
         let key = tool_key(tool.server.as_deref(), &tool.name);
         if !tool.fs_explicit {
-            let fs = tool_fs_base(&global_fs, tool.fs.as_ref());
+            let fs = tool_fs_base(global_fs, tool.fs.as_ref());
             let keep = fs.allow_specified
                 || !fs.allowed_paths.is_empty()
                 || !fs.denied_paths.is_empty()
@@ -626,7 +710,7 @@ pub(crate) fn rematerialize_inherited_defaults(
         }
 
         if !tool.network_explicit {
-            let mut network = tool_network_base(&global_net, tool.network.as_ref());
+            let mut network = tool_network_base(global_net, tool.network.as_ref());
             // deny_all_others with an empty allow list is still a closed
             // allow-list: every host must be rejected.
             network.allow_specified |= global_net.outbound.deny_all_others;
@@ -760,5 +844,9 @@ pub(crate) fn rematerialize_inherited_defaults(
                 );
             }
         }
+        if isolated {
+            crate::policy::isolation::close_tool(tool);
+        }
     }
+    policy.tools = tools;
 }

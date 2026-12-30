@@ -77,6 +77,7 @@ pub fn merge_policy(layers: &[&PolicyLayer], version: u32) -> MergedToolPolicy {
             denied_paths: Vec::new(),
             allow_specified: false,
             require_path: None,
+            scoped: Vec::new(),
         },
         syscalls: ToolSyscallPolicy {
             allowed: Vec::new(),
@@ -108,7 +109,8 @@ pub fn merge_policy(layers: &[&PolicyLayer], version: u32) -> MergedToolPolicy {
             let has_allow_rules = fs.allow_specified
                 || !fs.allowed_paths.is_empty()
                 || !fs.read_only_paths.is_empty()
-                || !fs.read_write_paths.is_empty();
+                || !fs.read_write_paths.is_empty()
+                || fs.scoped.iter().any(|s| s.is_allow());
 
             let replaces = if union_allows {
                 layer.fs_replace
@@ -138,6 +140,8 @@ pub fn merge_policy(layers: &[&PolicyLayer], version: u32) -> MergedToolPolicy {
                 }
                 result.fs.allow_specified |= has_allow_rules;
             }
+
+            result.fs.merge_scoped(&fs.scoped, replaces);
 
             // Denied paths accumulate (deny-sticky)
             for path in &fs.denied_paths {
@@ -180,7 +184,8 @@ pub fn merge_policy(layers: &[&PolicyLayer], version: u32) -> MergedToolPolicy {
             let has_allow_rules = net.allow_specified
                 || !net.allowed_hosts.is_empty()
                 || !net.allowed_cidrs.is_empty()
-                || net.egress_rules.iter().any(|r| r.allow);
+                || net.egress_rules.iter().any(|r| r.allow)
+                || net.has_scoped_allow();
             let replaces = if union_allows {
                 layer.network_replace
             } else {
@@ -214,6 +219,8 @@ pub fn merge_policy(layers: &[&PolicyLayer], version: u32) -> MergedToolPolicy {
                 }
                 result.network.allow_specified |= has_allow_rules;
             }
+            result.network.merge_scoped(&net.scoped, replaces);
+            result.network.inbound = net.inbound.or(result.network.inbound);
             for host in &net.denied_hosts {
                 if !result.network.denied_hosts.contains(host) {
                     result.network.denied_hosts.push(host.clone());
@@ -285,6 +292,9 @@ pub fn merge_policy(layers: &[&PolicyLayer], version: u32) -> MergedToolPolicy {
                 .map(super::host::ip_literal_cidr)
         }))
         .collect();
+    // Denies of later layers cover scoped allows of earlier ones too.
+    result.fs.prune_scoped();
+    result.network.prune_scoped();
     let deny_all_ip = result.network.denied_hosts.iter().any(|d| d == "*");
     result.network.allowed_cidrs.retain(|cidr| {
         !deny_all_ip && !denied_ip.iter().any(|d| super::host::cidr_covers(d, cidr))
@@ -395,6 +405,8 @@ mod tests {
                 denied_cidrs: Vec::new(),
                 egress_rules: Vec::new(),
                 allow_specified: !allowed.is_empty(),
+                scoped: Vec::new(),
+                inbound: None,
             }),
             ..Default::default()
         }
@@ -926,6 +938,7 @@ mod tests {
                 denied_paths: Vec::new(),
                 allow_specified: true,
                 require_path: None,
+                scoped: Vec::new(),
             }),
             ..Default::default()
         };
@@ -938,6 +951,7 @@ mod tests {
                 denied_paths: Vec::new(),
                 allow_specified: true,
                 require_path: None,
+                scoped: Vec::new(),
             }),
             ..Default::default()
         };

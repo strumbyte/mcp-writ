@@ -68,6 +68,13 @@ fn spellings(policy: &super::Policy) -> impl Iterator<Item = &String> {
         .chain(&fs.read_write)
         .chain(&fs.executable)
         .chain(&fs.denied_paths)
+        .chain(policy.server_runtime_fs().flat_map(|fs| {
+            fs.read_only
+                .iter()
+                .chain(&fs.read_write)
+                .chain(&fs.executable)
+                .chain(&fs.denied_paths)
+        }))
         .chain(
             policy
                 .tools
@@ -80,6 +87,7 @@ fn spellings(policy: &super::Policy) -> impl Iterator<Item = &String> {
                         .chain(&fs.read_only_paths)
                         .chain(&fs.read_write_paths)
                         .chain(&fs.denied_paths)
+                        .chain(fs.scoped.iter().map(|s| &s.path))
                 }),
         )
 }

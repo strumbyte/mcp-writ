@@ -7,10 +7,11 @@ use crate::error::PolicyError;
 use crate::policy::kdl_parse::{
     Defaults, SchemaFileScope, check_none_needs_replace, defaults_to_layer, parse_deputy_node,
     parse_environment_node, parse_fs_allows, parse_logging_fail_closed, parse_network_rules,
-    parse_process_exec_allowed, parse_replace_flag, parse_server_hashes, parse_server_mcp_rules,
-    parse_servers, parse_syscall_allows, parse_tool_arguments_node, parse_tool_fs,
-    parse_tool_network, parse_tool_syscalls, parse_tools_list_hashes, parse_trajectory,
-    resolve_tool_args_schema, resolve_tool_profile_names, unique_child, validate_logging_level,
+    parse_process_exec_allowed, parse_replace_flag, parse_runtime_process, parse_server_hashes,
+    parse_server_isolation, parse_server_mcp_rules, parse_servers, parse_syscall_allows,
+    parse_tool_arguments_node, parse_tool_fs, parse_tool_network, parse_tool_syscalls,
+    parse_tool_worker, parse_tools_list_hashes, parse_trajectory, resolve_tool_args_schema,
+    resolve_tool_profile_names, startup_block, unique_child, validate_logging_level,
     validate_tool_shape_v2,
 };
 use crate::policy::merge::PolicyLayer;
@@ -22,8 +23,8 @@ use super::tool::{
     tool_network_base,
 };
 use super::{
-    OverlayDecl, PendingWarnings, declares_network_posture, fs_deny_covers, node_line,
-    prune_covered, tool_key,
+    OverlayDecl, PendingWarnings, apply_server_isolation, declares_network_posture, fs_deny_covers,
+    node_line, prune_covered, tool_key,
 };
 
 /// The line the `server "name"` node starts on — attribution for the
@@ -119,15 +120,21 @@ fn apply_overrides_from_doc(
     prov: &mut Provenance,
     rules: u32,
 ) -> Result<(), PolicyError> {
-    // defaults overrides
-    if let Some(defaults_node) = unique_child(doc, "defaults", "the override document")?
-        && let Some(children) = defaults_node.children()
+    // defaults overrides (`runtime` holds the process grants in v4)
+    let (block, startup) = startup_block(doc, policy.version)?;
+    let empty = KdlDocument::new();
+    let startup = startup.unwrap_or(&empty);
+    let children = unique_child(doc, "defaults", "the override document")?
+        .and_then(|n| n.children())
+        .unwrap_or(&empty);
+    let context = format!("'{block}'");
     {
-        if let Some(fs_node) = unique_child(children, "filesystem", "'defaults'")? {
+        if let Some(fs_node) = unique_child(startup, "filesystem", &context)? {
             let line = node_line(content, fs_node);
             // `secret-overlay` rides the declared block; omitted stays
             // default-on (fail-secure), same as the inheritance merge.
-            let fs_replace = parse_replace_flag(fs_node, "defaults.filesystem", policy.version)?;
+            let fs_replace =
+                parse_replace_flag(fs_node, &format!("{block}.filesystem"), policy.version)?;
             let fs = match fs_node.children() {
                 Some(fs_children) => parse_fs_allows(fs_children)?,
                 None => FsPolicy::default(),
@@ -299,10 +306,11 @@ fn apply_overrides_from_doc(
             policy.environment.declared = true;
             policy.environment.allowed = env.allowed;
         }
-        if let Some(net_node) = unique_child(children, "network", "'defaults'")?
+        if let Some(net_node) = unique_child(startup, "network", &context)?
             && let Some(net_children) = net_node.children()
         {
-            let net_replace = parse_replace_flag(net_node, "defaults.network", policy.version)?;
+            let net_replace =
+                parse_replace_flag(net_node, &format!("{block}.network"), policy.version)?;
             let net = parse_network_rules(net_children, policy.version)?;
             let line = node_line(content, net_node);
             // Same allow-replaces / deny-accumulates semantics as the
@@ -452,6 +460,16 @@ fn apply_overrides_from_doc(
         }
     }
 
+    if let Some(process) = parse_runtime_process(doc, policy.version)? {
+        policy.runtime_process = Some(process);
+        let line = doc.get(block).and_then(|n| node_line(content, n));
+        prov.set("runtime.process", path, line);
+    }
+    let isolation = parse_server_isolation(doc, policy.version)?;
+    apply_server_isolation(&mut policy.isolation, &isolation, false, prov, |server| {
+        (path, server_node_line(doc, content, server))
+    });
+
     // logging override (level and fail_closed are independent)
     if let Some(logging_node) = doc.get("logging") {
         let line = node_line(content, logging_node);
@@ -572,9 +590,10 @@ fn apply_overrides_from_doc(
             // inline declarations; unknown members must not pass silently
             // here either (a misspelt `deputy` included).
             if policy.version >= 2 {
-                validate_tool_shape_v2(child, &tool_name)?;
+                validate_tool_shape_v2(child, &tool_name, policy.version)?;
             }
 
+            let (base_fs, base_network) = policy.tool_baseline(server_name.as_deref());
             if let Some(existing) = policy
                 .tools
                 .iter_mut()
@@ -592,6 +611,10 @@ fn apply_overrides_from_doc(
                         existing.allowed = false;
                         prov.set(format!("{tkey}.deny"), path, tline);
                     }
+                }
+                if let Some(worker) = parse_tool_worker(child, &tool_name, policy.version)? {
+                    existing.worker = Some(worker);
+                    prov.set(format!("{tkey}.worker"), path, tline);
                 }
                 if let Some(val) = child.get("side_effect") {
                     let se = val.as_string().ok_or_else(|| {
@@ -648,7 +671,7 @@ fn apply_overrides_from_doc(
                     prov.set(format!("{tkey}.profile"), path, tline);
                     if profile_layer.fs.is_some() {
                         if !existing.fs_explicit {
-                            existing.fs = Some(tool_fs_base(&policy.fs, existing.fs.as_ref()));
+                            existing.fs = Some(tool_fs_base(&base_fs, existing.fs.as_ref()));
                         }
                         existing.fs_explicit = true;
                         merge_tool_fs(
@@ -677,10 +700,8 @@ fn apply_overrides_from_doc(
                     }
                     if profile_layer.network.is_some() {
                         if !existing.network_explicit {
-                            existing.network = Some(tool_network_base(
-                                &policy.network,
-                                existing.network.as_ref(),
-                            ));
+                            existing.network =
+                                Some(tool_network_base(&base_network, existing.network.as_ref()));
                         }
                         existing.network_explicit = true;
                         merge_tool_network(
@@ -704,10 +725,11 @@ fn apply_overrides_from_doc(
                             &format!("{tool_ctx}.filesystem"),
                             policy.version,
                         )?;
-                        let over_fs = parse_tool_fs(fs_children)?;
+                        let over_fs = parse_tool_fs(fs_children, policy.version)?;
                         check_none_needs_replace(
                             over_fs.allow_specified,
-                            !over_fs.allowed_paths.is_empty(),
+                            !over_fs.allowed_paths.is_empty()
+                                || over_fs.scoped.iter().any(|s| s.is_allow()),
                             fs_replace,
                             &format!("{tool_ctx}.filesystem"),
                             policy.version,
@@ -716,7 +738,7 @@ fn apply_overrides_from_doc(
                             // Re-base inherited grants on the current
                             // (post-`when`) defaults so the override folds the
                             // same way as an inline tool block.
-                            existing.fs = Some(tool_fs_base(&policy.fs, existing.fs.as_ref()));
+                            existing.fs = Some(tool_fs_base(&base_fs, existing.fs.as_ref()));
                         }
                         existing.fs_explicit = true;
                         existing.fs_replace |= fs_replace;
@@ -764,21 +786,20 @@ fn apply_overrides_from_doc(
                             &format!("{tool_ctx}.network"),
                             policy.version,
                         )?;
-                        let over_net = parse_tool_network(net_children)?;
+                        let over_net = parse_tool_network(net_children, policy.version)?;
                         check_none_needs_replace(
                             over_net.allow_specified,
                             !over_net.allowed_hosts.is_empty()
                                 || !over_net.allowed_cidrs.is_empty()
-                                || over_net.egress_rules.iter().any(|r| r.allow),
+                                || over_net.egress_rules.iter().any(|r| r.allow)
+                                || over_net.has_scoped_allow(),
                             net_replace,
                             &format!("{tool_ctx}.network"),
                             policy.version,
                         )?;
                         if !existing.network_explicit {
-                            existing.network = Some(tool_network_base(
-                                &policy.network,
-                                existing.network.as_ref(),
-                            ));
+                            existing.network =
+                                Some(tool_network_base(&base_network, existing.network.as_ref()));
                         }
                         existing.network_explicit = true;
                         existing.network_replace |= net_replace;
@@ -794,7 +815,8 @@ fn apply_overrides_from_doc(
                         );
                     }
                     if let Some(proc_node) = unique_child(tc, "process", &tool_ctx)? {
-                        existing.process_exec_allowed = parse_process_exec_allowed(proc_node)?;
+                        existing.process_exec_allowed =
+                            parse_process_exec_allowed(proc_node, policy.version)?;
                         existing.process_explicit = true;
                         prov.set(format!("{tkey}.process"), path, tline);
                     }
@@ -849,13 +871,16 @@ fn apply_overrides_from_doc(
                     }
                 }
             } else {
-                let defaults_layer = defaults_to_layer(&Defaults {
-                    fs: policy.fs.clone(),
-                    syscalls: policy.syscalls.clone(),
-                    network: policy.network.clone(),
-                    environment: EnvironmentPolicy::default(),
-                    ..Defaults::default()
-                });
+                let defaults_layer = defaults_to_layer(
+                    &Defaults {
+                        fs: policy.fs.clone(),
+                        syscalls: policy.syscalls.clone(),
+                        network: policy.network.clone(),
+                        environment: EnvironmentPolicy::default(),
+                        ..Defaults::default()
+                    },
+                    policy.version,
+                );
                 let mut dummy_doc = KdlDocument::new();
                 let mut s_node = kdl::KdlNode::new("server");
                 if let Some(ref s) = server_name {
