@@ -1174,8 +1174,9 @@ mcp-writ containerize --source-dir ./server --policy policy.kdl --tag my-server-
 **Server command:** A `package.json` starts its `main`, else its `bin` through
 `npx .`, else `index.js`. A Python tree starts `main.py`, `app.py`, `server.py`,
 `__main__.py` or the package `app` (`app/__main__.py`), whichever is found first;
-it needs no `requirements.txt`. The file has to be there: without one,
-`containerize` stops with an error, so build a TypeScript project first.
+it needs no `requirements.txt`. The file has to be there, and not as a symbolic
+link, because links are not copied. Without one, `containerize` stops with an
+error, so build a TypeScript project first.
 
 **Dependencies are not installed.** Installing them would run third-party code
 during the build, so `containerize` does not, and it does not copy

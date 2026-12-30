@@ -380,8 +380,9 @@ fn require_command(info: &SourceRuntimeInfo, source_dir: &Path) -> Result<(), Co
     }
     let reason = match info.runtime_type {
         RuntimeType::NodeJs => {
-            "package.json has no `main` or `bin` that names a file of the image, and there is \
-             no index.js — build the project first, or add one of them"
+            "package.json has no `main` that names a file of the image and no `bin` that \
+             `npx .` can start, and there is no index.js — build the project first, or add \
+             one of them"
                 .to_string()
         }
         RuntimeType::Python => "it has no main.py, app.py, server.py or __main__.py, and no \
@@ -485,7 +486,7 @@ fn node_command(source_dir: &Path, app: &str) -> Option<Vec<String>> {
     if let Some(main) = main.filter(|main| node_finds(source_dir, main)) {
         return Some(vec!["node".to_string(), format!("{app}/{main}")]);
     }
-    if package_has_bin(source_dir) {
+    if npx_finds(source_dir) {
         return Some(vec!["npx".to_string(), ".".to_string()]);
     }
     node_finds(source_dir, "index.js").then(|| vec!["node".to_string(), format!("{app}/index.js")])
@@ -494,39 +495,68 @@ fn node_command(source_dir: &Path, app: &str) -> Option<Vec<String>> {
 /// Whether `node <path>` finds a file in the image: the path itself, with an
 /// extension that Node adds, or a directory with an entry of its own.
 fn node_finds(source_dir: &Path, path: &str) -> bool {
-    let is_file = |path: &str| copied_path(source_dir, path).is_some_and(|p| p.is_file());
+    let is_file = |path: &str| is_copied_file(source_dir, path);
+    let path = path.trim_end_matches('/');
     is_file(path)
         || ["js", "json", "node"]
             .iter()
             .any(|extension| is_file(&format!("{path}.{extension}")))
-        || ["index.js", "package.json"]
-            .iter()
-            .any(|entry| is_file(&format!("{path}/{entry}")))
+        || is_file(&format!("{path}/index.js"))
+        || !matches!(path, "" | ".") && is_file(&format!("{path}/package.json"))
 }
 
-/// `path` in the source tree, unless it lies where nothing is copied from.
-fn copied_path(source_dir: &Path, path: &str) -> Option<std::path::PathBuf> {
-    let skipped = path
-        .split('/')
-        .any(|name| name != "." && crate::fspriv::should_skip_build_entry(name));
-    (!skipped).then(|| source_dir.join(path.trim_start_matches('/')))
-}
-
-/// Whether package.json names an executable for `npx .` to run.
-fn package_has_bin(source_dir: &Path) -> bool {
-    let exists = |value: nojson::RawJsonValue<'_, '_>| {
-        let path = value.as_string_str().ok()?;
-        copied_path(source_dir, path).filter(|path| path.exists())
-    };
-    read_package_json(source_dir, |json| {
-        if let Some(bin) = json.to_member("bin").ok()?.optional() {
-            return Some(match bin.to_object() {
-                Ok(mut commands) => commands.any(|(_, path)| exists(path).is_some()),
-                Err(_) => exists(bin).is_some(),
-            });
+/// Whether `path` in the source tree is a file that the image gets. Symbolic
+/// links and some names are not copied. `..` is resolved as Node does it,
+/// without a look at the file system.
+fn is_copied_file(source_dir: &Path, path: &str) -> bool {
+    let mut names = Vec::new();
+    for name in path.split('/') {
+        match name {
+            "" | "." => {}
+            ".." if names.pop().is_none() => return false,
+            ".." => {}
+            name => names.push(name),
         }
-        let directories = json.to_member("directories").ok()?.optional()?;
-        exists(directories.to_member("bin").ok()?.optional()?).map(|_| true)
+    }
+    let mut file = source_dir.to_path_buf();
+    for name in names {
+        file.push(name);
+        if crate::fspriv::should_skip_build_entry(name) || file.is_symlink() {
+            return false;
+        }
+    }
+    file.is_file()
+}
+
+/// Whether `npx .` finds an executable. npm needs a package name, and starts
+/// the `bin` that all commands share or else the one with that name. It does
+/// not look into `directories.bin`.
+fn npx_finds(source_dir: &Path) -> bool {
+    read_package_json(source_dir, |json| {
+        let name = json.to_member("name").ok()?.optional()?;
+        let name = name.to_unquoted_string_str().ok()?;
+        let command = name.rsplit('/').next()?;
+        let bin = json.to_member("bin").ok()?.optional()?;
+        let Ok(commands) = bin.to_object() else {
+            let path = bin.to_unquoted_string_str().ok()?;
+            return Some(is_copied_file(source_dir, &path));
+        };
+        let mut shared: Option<String> = None;
+        let mut named = None;
+        let mut differ = false;
+        for (key, path) in commands {
+            let Ok(path) = path.to_unquoted_string_str() else {
+                continue;
+            };
+            let path = path.trim_start_matches("./").to_string();
+            if key.to_unquoted_string_str().is_ok_and(|key| key == command) {
+                named = Some(path.clone());
+            }
+            differ |= shared.as_ref().is_some_and(|shared| *shared != path);
+            shared = Some(path);
+        }
+        let started = if differ { named } else { shared };
+        Some(is_copied_file(source_dir, &started?))
     })
     .unwrap_or(false)
 }
@@ -535,7 +565,7 @@ fn package_has_bin(source_dir: &Path) -> bool {
 fn read_package_json_main(source_dir: &Path) -> Option<String> {
     read_package_json(source_dir, |json| {
         let main = json.to_member("main").ok()?.optional()?;
-        Some(main.as_string_str().ok()?.to_string())
+        Some(main.to_unquoted_string_str().ok()?.into_owned())
     })
 }
 
@@ -553,11 +583,11 @@ fn read_package_json<T>(
 /// The command for a Python script with a common name, or an `app` package.
 fn python_command(source_dir: &Path, app: &str) -> Option<Vec<String>> {
     for name in ["main.py", "app.py", "server.py", "__main__.py"] {
-        if source_dir.join(name).exists() {
+        if is_copied_file(source_dir, name) {
             return Some(vec!["python".to_string(), format!("{app}/{name}")]);
         }
     }
-    let package = source_dir.join("app").join("__main__.py").exists();
+    let package = is_copied_file(source_dir, "app/__main__.py");
     package.then(|| ["python", "-m", "app"].map(str::to_string).to_vec())
 }
 
@@ -568,7 +598,7 @@ fn find_native_binary_in_dir(source_dir: &Path, guest_os: TargetOs) -> Option<st
     let entries = std::fs::read_dir(source_dir).ok()?;
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_file() {
+        if !is_copied_file(source_dir, &entry.file_name().to_string_lossy()) {
             continue;
         }
         // A library, such as a Python extension module, is no server.
@@ -745,21 +775,34 @@ mod tests {
             r#"{"main":"dist/index.js"}"#,
             r#"{"main":"node_modules/x/x.js"}"#,
             r#"{"main":"../m.js"}"#,
-            r#"{"bin":"dist/cli.js"}"#,
-            r#"{"bin":{"a":"dist/cli.js"}}"#,
-            r#"{"directories":{"bin":"dist"}}"#,
+            r#"{"name":"t","bin":"dist/cli.js"}"#,
+            r#"{"name":"t","bin":{"a":"dist/cli.js"}}"#,
+            // `npx .` cannot start these.
+            r#"{"bin":"cli.js"}"#,
+            r#"{"name":"t","bin":{"a":"dist/cli.js","b":"./cli.js"}}"#,
+            r#"{"name":"t","directories":{"bin":"lib"}}"#,
         ];
         for package in nothing_there {
             assert_eq!(command(package), (false, String::new()), "{package}");
         }
+        assert_eq!(command(r#"{"main":"."}"#), (false, String::new()));
         for (package, expected) in [
             (r#"{"main":"m.js","bin":"cli.js"}"#, "node /app/m.js"),
             (r#"{"main":"./m.js"}"#, "node /app/./m.js"),
             (r#"{"main":"m"}"#, "node /app/m"),
             (r#"{"main":"lib"}"#, "node /app/lib"),
-            (r#"{"main":"dist/index.js","bin":"cli.js"}"#, "npx ."),
-            (r#"{"bin":{"a":"dist/cli.js","b":"./cli.js"}}"#, "npx ."),
-            (r#"{"directories":{"bin":"lib"}}"#, "npx ."),
+            (r#"{"main":"m.js/"}"#, "node /app/m.js/"),
+            (r#"{"main":"dist/../m.js"}"#, "node /app/dist/../m.js"),
+            (r#"{"name":"t","main":"dist/a.js","bin":"cli.js"}"#, "npx ."),
+            (r#"{"name":"t","bin":{"a":"cli.js"}}"#, "npx ."),
+            (
+                r#"{"name":"t","bin":{"a":"cli.js","b":"./cli.js"}}"#,
+                "npx .",
+            ),
+            (
+                r#"{"name":"@s/t","bin":{"a":"dist/a.js","t":"cli.js"}}"#,
+                "npx .",
+            ),
         ] {
             assert_eq!(command(package), (true, expected.into()), "{package}");
         }
@@ -789,6 +832,34 @@ mod tests {
             assert_eq!(info.command, ["python", "-m", "app"]);
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symbolic_link_is_not_copied_and_so_not_started() {
+        use std::os::unix::fs::symlink;
+        let dir = make_temp_dir("detect_symlink");
+        let elsewhere = make_temp_dir("detect_symlink_target");
+        for file in ["__main__.py", "index.js"] {
+            fs::write(elsewhere.join(file), "").unwrap();
+        }
+        fs::write(elsewhere.join("native"), b"\x7fELF\0\0\0\0").unwrap();
+        symlink(&elsewhere, dir.join("app")).unwrap();
+        for link in ["native", "server.py", "index.js"] {
+            let target = if link == "native" { link } else { "index.js" };
+            symlink(elsewhere.join(target), dir.join(link)).unwrap();
+        }
+        assert_eq!(
+            infer_runtime_from_dir(&dir, &guest_layout::LINUX),
+            (RuntimeType::Unknown, vec![])
+        );
+        for package in ["{}", r#"{"main":"index.js"}"#, r#"{"main":"app"}"#] {
+            fs::write(dir.join("package.json"), package).unwrap();
+            let (_, cmd) = infer_runtime_from_dir(&dir, &guest_layout::LINUX);
+            assert!(cmd.is_empty(), "{package}: {cmd:?}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&elsewhere);
     }
 
     #[test]
