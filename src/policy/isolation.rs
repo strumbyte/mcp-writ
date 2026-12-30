@@ -19,6 +19,8 @@ use crate::error::PolicyError;
 use crate::execution::ExecutionTarget;
 use crate::policy::validator::deny_pattern_covers;
 
+pub(crate) mod carve;
+pub mod launch;
 pub mod legacy;
 pub mod overlap;
 pub mod plan;
@@ -578,20 +580,6 @@ fn tool_origin(
         .map(|(file, line)| (file.to_path_buf(), line))
         .unwrap_or((file.to_path_buf(), None))
 }
-
-/// Why a version 4 policy does not start yet. Every loader that leads to
-/// a launch calls this, so the unfinished enforcement cannot be reached
-/// through a side door.
-pub fn refuse_launch(policy: &Policy) -> Result<(), PolicyError> {
-    if !policy.uses_isolation() {
-        return Ok(());
-    }
-    Err(PolicyError::Validation(LAUNCH_REFUSAL.into()))
-}
-
-pub const LAUNCH_REFUSAL: &str = "policy version 4 cannot be launched by this build: its per-worker \
-     permissions are not enforced yet. Use 'check' or 'plan' to inspect the policy, or a \
-     version 1-3 policy to run the server";
 
 #[cfg(test)]
 mod tests;

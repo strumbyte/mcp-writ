@@ -29,6 +29,7 @@ pub(crate) mod windows;
 pub struct GrantBindings {
     pub(crate) cwd: BoundGrant,
     pub(crate) entries: BTreeMap<String, BoundGrant>,
+    pub(crate) scans: super::isolation::carve::ScanCache,
 }
 
 #[derive(Debug)]
@@ -106,7 +107,11 @@ impl GrantBindings {
                 entries.insert(spelling.clone(), grant);
             }
         }
-        let result = Self { cwd, entries };
+        let result = Self {
+            cwd,
+            entries,
+            scans: Default::default(),
+        };
         result.check_overlaps(policy)?;
         Ok(Some(Arc::new(result)))
     }

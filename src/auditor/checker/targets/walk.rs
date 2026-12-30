@@ -312,7 +312,7 @@ impl KeyAttrs {
         host_named: false,
     };
 
-    fn of(key: &str) -> Self {
+    pub(super) fn of(key: &str) -> Self {
         // One lowercase serves every vocabulary test — per value each
         // test re-lowercased the same key.
         let key_l = key.to_ascii_lowercase();

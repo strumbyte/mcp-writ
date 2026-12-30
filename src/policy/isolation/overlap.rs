@@ -145,6 +145,19 @@ impl PathSpace {
             })
     }
 
+    /// The kernel folder a deny names something in, such as `/proc` for
+    /// `/proc/*/environ`. The folder as a whole can be denied.
+    pub(super) fn names_inside_kernel_dir(&self, deny: &str) -> Option<&'static str> {
+        self.deny_forms(deny).iter().find_map(|form| {
+            let mut place = form.as_str();
+            while let Some(shorter) = place.strip_suffix("/**") {
+                place = shorter;
+            }
+            let dir = super::carve::kernel_dir(place, self.os)?;
+            (place.trim_end_matches('/') != dir).then_some(dir)
+        })
+    }
+
     /// Whether `denies` remove everything `read` and `write` share: the
     /// place itself, and with it everything below.
     fn removed(&self, read: &str, write: &str, denies: &[&str]) -> bool {

@@ -359,6 +359,19 @@ async fn real_main(output: CliOutput) {
             std::process::exit(1);
         }
     };
+    if let Err(e) = mcp_writ::policy::isolation::launch::check_launch(&policy, &target) {
+        let detail = format!("refusing launch: {e}");
+        eprintln!("Error: {detail}");
+        write_prelaunch_failure(detail.clone(), None);
+        lifecycle::prelaunch_abort(
+            args.audit_log.as_deref(),
+            &session_audit,
+            Some("load"),
+            &detail,
+        )
+        .await;
+        std::process::exit(1);
+    }
     // Binding selects the exact server ruleset the launch will enforce;
     // only then can the operator-approved effective digest mean the same
     // bytes. The gate also proves replacement-resistant sources and, on

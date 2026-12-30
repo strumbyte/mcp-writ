@@ -1,0 +1,266 @@
+//! The file grants of a version 4 worker, resolved on this machine.
+//!
+//! Every launch mechanism starts from this one list, so what a policy
+//! allows and leaves out does not depend on the OS. Only the way a denied
+//! part is kept out differs: see [`crate::policy::isolation::carve`].
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::enforcement::{ControlState, FsAccess, GrantOrigin, GrantSubject, ProcessGrant};
+use crate::error::{SandboxStage, WardenError};
+use crate::execution::TargetOs;
+use crate::policy::Policy;
+use crate::policy::grant_binding::GrantBindings;
+use crate::policy::isolation::carve::pattern::DenyPattern;
+use crate::policy::isolation::carve::{
+    Coverage, Piece, PieceKind, Scan, ScanLimits, busiest_text, scan,
+};
+
+pub(crate) struct WorkerFiles {
+    pub(crate) grants: Vec<FileGrant>,
+    pub(crate) scan: Arc<Scan>,
+}
+
+pub(crate) struct FileGrant {
+    /// As the policy spells it.
+    pub(crate) spelling: String,
+    pub(crate) access: FsAccess,
+    pub(crate) place: Place,
+}
+
+pub(crate) enum Place {
+    /// Nothing is there, so no mechanism adds a rule.
+    Missing,
+    Found {
+        /// Links resolved.
+        path: PathBuf,
+        coverage: Coverage,
+    },
+}
+
+/// The denies of a worker, resolved like its grants.
+pub(crate) fn denies(policy: &Policy) -> Result<Vec<DenyPattern>, String> {
+    let bindings = policy.grant_bindings.as_deref();
+    policy
+        .fs
+        .denied_paths
+        .iter()
+        .map(
+            |spelling| match bindings.and_then(|bindings| bindings.get(spelling)) {
+                Some(bound) => {
+                    DenyPattern::new(spelling, &bound.resolved_pattern(), TargetOs::host())
+                }
+                None => DenyPattern::resolve(spelling),
+            },
+        )
+        .collect()
+}
+
+/// Where a grant leads, or `None` when nothing is there.
+fn locate(bindings: Option<&GrantBindings>, spelling: &str) -> Option<PathBuf> {
+    if let Some(bound) = bindings.and_then(|bindings| bindings.get(spelling)) {
+        return bound.identity.is_some().then(|| bound.resolved.clone());
+    }
+    let path = crate::fsoverlap::resolve_grant_spelling(spelling)?;
+    std::fs::symlink_metadata(&path).is_ok().then_some(path)
+}
+
+/// Resolve the grants of `policy`, a worker's own, and scan them for denied
+/// places. `added` are the ranges the mechanism lets the worker read without
+/// a rule; a deny holds in them too.
+pub(crate) fn prepare(
+    policy: &Policy,
+    added: &[PathBuf],
+    limits: ScanLimits,
+) -> Result<WorkerFiles, WardenError> {
+    let refuse = |stage, detail: String| WardenError::sandbox_setup(stage, detail);
+    let bindings = policy.grant_bindings.as_deref();
+    let verify = || match bindings {
+        Some(bindings) => bindings
+            .verify()
+            .map_err(|e| refuse(SandboxStage::Policy, e)),
+        None => Ok(()),
+    };
+    verify()?;
+    let fs = &policy.fs;
+    let listed = fs
+        .read_only
+        .iter()
+        .map(|p| (p, FsAccess::Read))
+        .chain(fs.executable.iter().map(|p| (p, FsAccess::Execute)))
+        .chain(fs.read_write.iter().map(|p| (p, FsAccess::ReadWrite)));
+    let located: Vec<(&String, FsAccess, Option<PathBuf>)> = listed
+        .map(|(spelling, access)| (spelling, access, locate(bindings, spelling)))
+        .collect();
+    let mut ranges: Vec<PathBuf> = located
+        .iter()
+        .filter_map(|(_, _, path)| path.clone())
+        .collect();
+    ranges.extend_from_slice(added);
+    let denies = denies(policy).map_err(|e| refuse(SandboxStage::Policy, e))?;
+    let scan = match bindings {
+        Some(bindings) => bindings.scans.scan(&ranges, denies, limits),
+        None => scan(&ranges, denies, limits).map(Arc::new),
+    }
+    .map_err(|e| refuse(SandboxStage::Prepare, e.to_string()))?;
+    // The names must still lead where they led before the scan.
+    verify()?;
+    let grants = located
+        .into_iter()
+        .map(|(spelling, access, path)| FileGrant {
+            spelling: spelling.clone(),
+            access,
+            place: match path {
+                None => Place::Missing,
+                Some(path) => Place::Found {
+                    coverage: scan.coverage(&path),
+                    path,
+                },
+            },
+        })
+        .collect();
+    let files = WorkerFiles { grants, scan };
+    files.warn();
+    Ok(files)
+}
+
+/// How many Landlock rules one worker may have. The kernel takes more, but
+/// each costs start time.
+pub(crate) const MAX_LANDLOCK_RULES: usize = 100_000;
+
+/// How many places of one kind a report names.
+const NAMED_PLACES: usize = 20;
+
+pub(crate) fn pieces_reason(path: &Path, pieces: &[Piece], changed: usize) -> String {
+    let folders = pieces
+        .iter()
+        .filter(|piece| piece.kind == PieceKind::List)
+        .count();
+    let mut reason = format!(
+        "a deny reaches into '{}': {folders} folder(s) are granted entry by entry, {} grants; \
+         entries that appear directly in them later are not reachable",
+        path.display(),
+        pieces.len()
+    );
+    if changed > 0 {
+        reason.push_str(&format!(
+            "; {changed} entries changed since the scan and got no grant"
+        ));
+    }
+    reason
+}
+
+impl WorkerFiles {
+    /// How many rules Landlock needs. Counted without merging equal ones.
+    pub(crate) fn landlock_rules(&self) -> usize {
+        self.grants
+            .iter()
+            .map(|grant| match &grant.place {
+                Place::Found {
+                    coverage: Coverage::Whole,
+                    ..
+                } => 1,
+                Place::Found {
+                    coverage: Coverage::Pieces(pieces),
+                    ..
+                } => pieces.len(),
+                _ => 0,
+            })
+            .sum()
+    }
+
+    pub(crate) fn too_many(&self, what: &str, count: usize, limit: usize) -> String {
+        let mut folders: Vec<(PathBuf, usize)> = self
+            .scan
+            .split_folders()
+            .into_iter()
+            .map(|(path, count)| (path.to_path_buf(), count))
+            .collect();
+        folders.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        folders.truncate(3);
+        format!(
+            "the worker needs {count} {what}, more than the limit of {limit}; allow a smaller \
+             range, or move what is denied out of the folders with the most entries: {}",
+            busiest_text(&folders)
+        )
+    }
+
+    /// What the scan left out or could not look at.
+    pub(crate) fn notes(&self) -> Vec<ProcessGrant> {
+        let mut out = Vec::new();
+        let mut note = |kind, places: Vec<String>, state, reason: &str| {
+            let rest = places.len().saturating_sub(NAMED_PLACES);
+            for (index, name) in places.into_iter().take(NAMED_PLACES).enumerate() {
+                let mut reason = reason.to_string();
+                if rest > 0 && index + 1 == NAMED_PLACES {
+                    reason.push_str(&format!("; {rest} more like it"));
+                }
+                out.push(ProcessGrant {
+                    subject: GrantSubject::Rule { kind, name },
+                    origin: GrantOrigin::Runtime,
+                    state,
+                    reason: Some(reason),
+                });
+            }
+        };
+        let names = |paths: &std::collections::BTreeSet<PathBuf>| {
+            paths.iter().map(|p| p.display().to_string()).collect()
+        };
+        let scan = &self.scan;
+        note(
+            "fs_excluded",
+            names(&scan.excluded),
+            ControlState::Skipped,
+            "left out of the allowed range: the folder cannot be listed, but the server could \
+             still open files in it",
+        );
+        note(
+            "fs_foreign",
+            names(&scan.foreign),
+            ControlState::Planned,
+            "not inspected: another user's folder this user cannot enter; if its mode changes, \
+             a denied place in it becomes readable",
+        );
+        note(
+            "fs_unverified",
+            names(&scan.unverified),
+            ControlState::Skipped,
+            "a denied folder that cannot be read: hard links to files in it are not detected",
+        );
+        note(
+            "fs_kernel",
+            names(&scan.kernel),
+            ControlState::Planned,
+            "a wildcard deny is not kept in this kernel folder",
+        );
+        note(
+            "fs_denied_target",
+            scan.link_targets
+                .iter()
+                .map(|(link, target)| format!("{} -> {}", link.display(), target.display()))
+                .collect(),
+            ControlState::Skipped,
+            "the target of a denied link is denied too",
+        );
+        out
+    }
+
+    /// Tell the operator what the scan could not check.
+    pub(crate) fn warn(&self) {
+        for (paths, what) in [
+            (
+                &self.scan.excluded,
+                "cannot be listed and is left out of the allowed range",
+            ),
+            (
+                &self.scan.unverified,
+                "is denied but cannot be read, so hard links into it are not detected",
+            ),
+        ] {
+            for path in paths.iter().take(NAMED_PLACES) {
+                tracing::warn!("'{}' {what}", path.display());
+            }
+        }
+    }
+}

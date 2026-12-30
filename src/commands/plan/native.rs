@@ -66,6 +66,18 @@ pub(super) async fn diagnose_native(args: &PlanArgs) -> PlanReport {
         }
     }
     report.checks.push(policy_placement_check(&policy));
+    // The load has checked that there is one process to describe.
+    let process = match crate::policy::isolation::launch::process_policy(&policy, &target) {
+        Ok(process) => process.into_owned(),
+        Err(e) => {
+            report.checks.push(failing_check(
+                "policy.isolation",
+                e.to_string(),
+                "review 'worker_plan', and change the policy as described".to_string(),
+            ));
+            return finalize(report);
+        }
+    };
     report.checks.push(enforcement_artifact_check(&policy));
 
     // command.resolve — a missing executable blocks the launch, so it
@@ -323,12 +335,12 @@ pub(super) async fn diagnose_native(args: &PlanArgs) -> PlanReport {
         && args.windows_mechanism.unwrap_or_default()
             == crate::execution::WindowsNativeMechanism::AppContainer
     {
-        if let Some(reason) = crate::warden::appcontainer_policy_refusal(&policy) {
-            let deny_all_egress = policy.network.outbound.deny_all_others;
-            let inbound_listen = policy.network.inbound.allow_listen;
+        if let Some(reason) = crate::warden::appcontainer_policy_refusal(&process) {
+            let deny_all_egress = process.network.outbound.deny_all_others;
+            let inbound_listen = process.network.inbound.allow_listen;
             let http_transport =
-                matches!(&policy.transport.type_, crate::policy::TransportType::Http);
-            let remediation = if crate::warden::unenforceable_deny(&policy).is_some() {
+                matches!(&process.transport.type_, crate::policy::TransportType::Http);
+            let remediation = if crate::warden::unenforceable_deny(&process).is_some() {
                 "remove the denied path, use LPAC with no deny/grant overlap, or select \
                  psec"
                     .to_string()
@@ -362,8 +374,10 @@ pub(super) async fn diagnose_native(args: &PlanArgs) -> PlanReport {
                      an isolation backend with verified inbound loopback support"
                         .to_string()
                 }
-            } else if matches!(&policy.transport.type_, crate::policy::TransportType::Stdio)
-                && deny_all_egress
+            } else if matches!(
+                &process.transport.type_,
+                crate::policy::TransportType::Stdio
+            ) && deny_all_egress
                 && inbound_listen
             {
                 "set inbound allow=#false to retain AppContainer with deny-all egress, or \
@@ -420,7 +434,7 @@ pub(super) async fn diagnose_native(args: &PlanArgs) -> PlanReport {
             .unwrap_or_default();
         Some(crate::warden::select::select_linux_mechanism(
             args.linux_mechanism.unwrap_or_default(),
-            &policy,
+            &process,
             args.dns_upstream,
             visibility,
         ))
@@ -485,7 +499,7 @@ pub(super) async fn diagnose_native(args: &PlanArgs) -> PlanReport {
     // on. Nothing is applied and no process is spawned.
     #[allow(unused_mut)] // only the Linux selection stamp below mutates it
     let mut warden = crate::warden::Warden::with_windows_mechanism(
-        policy.clone(),
+        process.clone(),
         args.windows_mechanism.unwrap_or_default(),
     );
     #[cfg(target_os = "linux")]
@@ -509,8 +523,9 @@ pub(super) async fn diagnose_native(args: &PlanArgs) -> PlanReport {
         }
         opts
     };
-    let plan =
+    let mut plan =
         warden.enforcement_plan(resolved.as_deref(), &argv0, &spawn_opts, skip_reason, false);
+    crate::warden::add_tools(&mut plan, &policy);
 
     // sandbox.mechanism — the OS controls' build outcome.
     let failed_os: Vec<&PlannedControl> = plan

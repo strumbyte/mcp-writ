@@ -47,9 +47,9 @@ pub fn load_kdl_policy_with_env(path: &Path, env: &str) -> Result<Policy, Policy
 /// the target says so. Load warnings print before the mode gates run,
 /// so a refused load still shows what was refused.
 ///
-/// Every launch loads its policy here, so this is also where version 4 is
-/// refused until its workers are enforced; `check` and `plan` use the
-/// scanned variants.
+/// Not every version 4 policy that loads can be started:
+/// [`super::isolation::launch::check_launch`] decides once the policy is
+/// bound to a server.
 pub fn load_kdl_policy_for_target(
     path: &Path,
     env: &str,
@@ -57,7 +57,6 @@ pub fn load_kdl_policy_for_target(
 ) -> Result<Policy, PolicyError> {
     let (policy, diag) = load_kdl_policy_for_target_scanned(path, env, target)?;
     enforce_load_diagnostics(&diag)?;
-    super::isolation::refuse_launch(&policy)?;
     Ok(policy)
 }
 
@@ -204,7 +203,7 @@ pub fn load_kdl_policy_for_resolver(path: &Path, env: &str) -> Result<Policy, Po
         super::kdl_inherit::load_kdl_policy_internal(path, &mut visited, env)?;
     super::validator::validate_policy_document(&policy)?;
     enforce_load_diagnostics(&diagnostics)?;
-    super::isolation::refuse_launch(&policy)?;
+    super::isolation::launch::refuse_version_4(&policy, "dns-gate")?;
     Ok(policy)
 }
 

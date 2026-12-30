@@ -279,7 +279,7 @@ pub async fn run_self_test(
         &crate::execution::ExecutionTarget::native(),
     )
     .map_err(|e| SelfTestError::Parse(e.to_string()))?;
-    crate::policy::isolation::refuse_launch(&policy)
+    crate::policy::isolation::launch::refuse_version_4(&policy, "self-test")
         .map_err(|e| SelfTestError::Parse(e.to_string()))?;
     let policy = policy
         .bind_to_server(None)

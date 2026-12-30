@@ -662,10 +662,16 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    if let Err(e) =
+    let prepared = mcp_writ::policy::isolation::launch::check_launch(
+        &policy,
+        &mcp_writ::execution::ExecutionTarget::native(),
+    )
+    .map_err(|e| format!("refusing launch: {e}"))
+    .and_then(|()| {
         mcp_writ::policy::grant_binding::bind_guest(&mut policy, Path::new(GUEST.app_dir))
-    {
-        let detail = format!("refusing guest filesystem grants: {e}");
+            .map_err(|e| format!("refusing guest filesystem grants: {e}"))
+    });
+    if let Err(detail) = prepared {
         eprintln!("mcp-secure-runner: {detail}");
         write_early_failure_report(
             report_dir.as_deref(),

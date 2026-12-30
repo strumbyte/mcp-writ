@@ -7,7 +7,8 @@ use crate::enforcement::{
 };
 use crate::error::PolicyError;
 use crate::execution::{ExecutionTarget, TargetOs, WindowsNativeMechanism};
-use crate::policy::isolation::LAUNCH_REFUSAL;
+use crate::policy::isolation::carve::pattern::{DenyPattern, DenyShape};
+use crate::policy::isolation::launch::check_launch;
 use crate::policy::isolation::overlap::PathSpace;
 use crate::policy::isolation::plan::{CHILD_PROCESSES, IsolationPlan, WorkerPlan, plan_policy};
 use crate::policy::validator::validate_policy_for_target;
@@ -24,7 +25,7 @@ pub(crate) fn record(
     let plan = plan_policy(policy, target)?;
     let local = PathSpace::new(target).resolves();
     Ok(Some(WorkerPlanRecord {
-        launch_refusal: LAUNCH_REFUSAL,
+        launch_refusal: check_launch(policy, target).err().map(|e| e.to_string()),
         links_compared: local,
         notes: notes(&plan),
         workers: plan.workers.iter().map(|w| worker(w, local)).collect(),
@@ -81,13 +82,31 @@ fn worker(plan: &WorkerPlan, local: bool) -> WorkerRecord {
             })
             .collect(),
         denies: plan
-            .denials
+            .path_denials
             .iter()
             .map(|d| WorkerDenyRecord {
+                deny: format!("no access to {}", d.path),
+                from: d.from.clone(),
+                conditional: conditional(&d.path).to_vec(),
+                not_kept_in: d.not_kept_in.clone(),
+            })
+            .chain(plan.denials.iter().map(|d| WorkerDenyRecord {
                 deny: d.grant.clone(),
                 from: d.from.clone(),
-            })
+                conditional: Vec::new(),
+                not_kept_in: Vec::new(),
+            }))
             .collect(),
+    }
+}
+
+/// The mechanisms that keep a deny only for what existed at launch.
+fn conditional(deny: &str) -> &'static [&'static str] {
+    let unified = deny.replace('\\', "/");
+    match DenyPattern::new(deny, &unified, TargetOs::Linux).map(|d| d.shape()) {
+        Ok(DenyShape::Literal) => &["appcontainer", "psec"],
+        Ok(DenyShape::LastName) => &["linux", "appcontainer", "psec"],
+        Ok(DenyShape::MiddleName) | Err(_) => &["linux", "macos", "appcontainer", "psec"],
     }
 }
 
@@ -165,6 +184,7 @@ fn outlook(mechanism: Mechanism, policy: &Policy, plan: &IsolationPlan) -> Mecha
                 .iter()
                 .any(|r| r.allow && !matches!(r.dest, EgressDest::Unix(_)))
     });
+    let partial_denial = plan.workers.iter().any(|w| !w.path_denials.is_empty());
     let no_children = network(|w| w.process_policy.runtime_process != Some(true));
     let syscalls = !policy.syscalls.allowed.is_empty() || !policy.syscalls.denied.is_empty();
     let data_paths = network(|w| {
@@ -192,6 +212,20 @@ fn outlook(mechanism: Mechanism, policy: &Policy, plan: &IsolationPlan) -> Mecha
         }
     };
     let items = vec![
+        item(
+            "partial_denial",
+            partial_denial,
+            [
+                (
+                    Planned,
+                    "folders on the way to a denied place are granted entry by entry; what \
+                     appears directly in them later is not reachable",
+                ),
+                unconfirmed,
+                unconfirmed,
+                unconfirmed,
+            ],
+        ),
         item(
             "child_process_denial",
             no_children,
@@ -360,5 +394,10 @@ pub(crate) fn print_summary(record: Option<&WorkerPlanRecord>) {
     for line in record.summary_lines() {
         eprintln!("  {}", crate::termutil::sanitize_for_terminal(&line));
     }
-    eprintln!("  launch: refused — {}", record.launch_refusal);
+    if let Some(refusal) = &record.launch_refusal {
+        eprintln!(
+            "  launch: refused — {}",
+            crate::termutil::sanitize_for_terminal(refusal)
+        );
+    }
 }

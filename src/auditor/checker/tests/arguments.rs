@@ -1,0 +1,242 @@
+//! Version 4: rules that name one call argument.
+
+use super::super::check_request;
+use crate::policy::Policy;
+
+struct Case {
+    root: std::path::PathBuf,
+    _dir: crate::fspriv::ScratchDir,
+    policy: Policy,
+}
+
+impl Case {
+    /// `%` in `tool` stands for the root folder.
+    fn new(runtime: &str, tool: &str) -> Self {
+        let dir = crate::fspriv::ScratchDir::create("arguments").unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        for folder in ["in/sub", "out", "common", "private"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        let root_text = crate::pathutil::to_match_string(&root);
+        let text = format!(
+            "policy version=4\nruntime {{\n{runtime}\n}}\nserver \"s\" {{\ntool \"t\" input_responses=\"allow\" {{\n{tool}\n}}\n}}\n"
+        )
+        .replace('%', &root_text);
+        let file = root.join("policy.kdl");
+        std::fs::write(&file, &text).unwrap();
+        let (policy, _) = crate::policy::kdl_loader::load_kdl_policy_for_target_scanned(
+            &file,
+            "default",
+            &crate::execution::ExecutionTarget::native(),
+        )
+        .unwrap_or_else(|e| panic!("{e}\n{text}"));
+        Self {
+            root,
+            _dir: dir,
+            policy,
+        }
+    }
+
+    fn params(&self, params: &str) -> Result<(), String> {
+        let root = crate::pathutil::to_match_string(&self.root);
+        let line = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"t",{}}}}}"#,
+            params.replace('%', &root)
+        );
+        check_request(&line, &self.policy)
+            .map(|_| ())
+            .map_err(|e| e.reason)
+    }
+
+    fn call(&self, arguments: &str) -> Result<(), String> {
+        self.params(&format!(r#""arguments":{{{arguments}}}"#))
+    }
+
+    #[track_caller]
+    fn passes(&self, arguments: &str) {
+        if let Err(e) = self.call(arguments) {
+            panic!("{arguments}: {e}");
+        }
+    }
+
+    #[track_caller]
+    fn refuses(&self, arguments: &str, reason: &str) {
+        let e = self.call(arguments).expect_err(arguments);
+        assert!(e.contains(reason), "{arguments}: {e}");
+    }
+}
+
+const NOT_ALLOWED: &str = "not in tool fs allowed paths";
+const DENIED: &str = "denied by tool fs sub-policy";
+
+#[test]
+fn a_named_allow_is_for_that_argument_only() {
+    let case = Case::new(
+        "",
+        r#"filesystem {
+            allow "%/common/**"
+            allow "%/in/**" argument="source"
+            allow "%/out/**" mode="write" argument="destination"
+        }"#,
+    );
+    case.passes(r#""source":"%/in/a","destination":"%/out/b""#);
+    case.refuses(r#""source":"%/out/b""#, NOT_ALLOWED);
+    case.refuses(r#""destination":"%/in/a""#, NOT_ALLOWED);
+    // A named allow replaces the unnamed ones for its argument.
+    case.refuses(r#""source":"%/common/a""#, NOT_ALLOWED);
+    case.passes(r#""path":"%/common/a""#);
+    case.refuses(r#""path":"%/in/a""#, NOT_ALLOWED);
+    // Nested values and arrays belong to the member they are in.
+    case.passes(r#""source":[{"path":"%/in/a"},{"path":"%/in/sub/b"}]"#);
+    case.refuses(
+        r#""source":[{"path":"%/in/a"},{"path":"%/out/b"}]"#,
+        NOT_ALLOWED,
+    );
+    case.refuses(r#""options":{"source":"%/in/a"}"#, NOT_ALLOWED);
+    // Some argument may name a path, so a call without one is refused.
+    case.refuses(r#""source":7,"note":"x""#, "missing a path target");
+}
+
+#[test]
+fn a_named_deny_narrows_its_argument() {
+    let case = Case::new(
+        "",
+        r#"filesystem {
+            allow "%/common/**"
+            allow "%/in/**" argument="source"
+            deny "%/in/sub/**" argument="source"
+            deny "%/common/keep" argument="other"
+        }"#,
+    );
+    case.passes(r#""source":"%/in/a""#);
+    case.refuses(r#""source":"%/in/sub/a""#, DENIED);
+    // With a deny alone, the unnamed allows still apply.
+    case.passes(r#""other":"%/common/a""#);
+    case.refuses(r#""other":"%/common/keep""#, DENIED);
+    case.passes(r#""path":"%/common/keep""#);
+}
+
+#[test]
+fn names_that_only_look_like_a_ruled_one_are_refused() {
+    let case = Case::new(
+        "",
+        r#"filesystem {
+            allow "%/common/**"
+            allow "%/in/**" argument="source_path"
+        }"#,
+    );
+    for name in ["Source_Path", "sourcePath", "source-path", "SOURCE PATH"] {
+        case.refuses(
+            &format!(r#""{name}":"%/common/a""#),
+            "differs from 'source_path'",
+        );
+        // Whatever the value is.
+        case.refuses(
+            &format!(r#""path":"%/common/a","{name}":1"#),
+            "differs from 'source_path'",
+        );
+    }
+    case.passes(r#""source_paths":"%/common/a""#);
+}
+
+#[test]
+fn both_spellings_may_have_rules() {
+    let case = Case::new(
+        "",
+        r#"filesystem {
+            allow "%/in/**" argument="file"
+            allow "%/out/**" argument="File"
+        }"#,
+    );
+    case.passes(r#""file":"%/in/a","File":"%/out/a""#);
+    case.refuses(r#""file":"%/out/a""#, NOT_ALLOWED);
+}
+
+#[test]
+fn startup_grants_are_not_argument_permission() {
+    let case = Case::new(
+        r#"filesystem { allow "%/in/**" }"#,
+        r#"filesystem { allow "%/private/**" argument=#false }"#,
+    );
+    case.refuses(r#""path":"%/in/a""#, NOT_ALLOWED);
+    case.refuses(r#""path":"%/private/a""#, NOT_ALLOWED);
+    // No argument may name a path, so a call without one is complete.
+    case.passes(r#""text":"hello""#);
+    case.passes("");
+    let strict = Case::new("", "filesystem { require-path #true }");
+    strict.refuses(r#""text":"hello""#, "missing a path target");
+    let bare = Case::new("", "");
+    bare.refuses(r#""path":"%/in/a""#, NOT_ALLOWED);
+    bare.passes(r#""text":"hello""#);
+}
+
+#[test]
+fn input_responses_use_the_unnamed_rules() {
+    let case = Case::new(
+        "",
+        r#"filesystem {
+            allow "%/common/**"
+            allow "%/in/**" argument="source"
+        }"#,
+    );
+    let call = |path: &str| {
+        case.params(&format!(
+            r#""arguments":{{"source":"%/in/a"}},"inputResponses":{{"source":{{"action":"accept","content":{{"path":"%/{path}"}}}}}}"#
+        ))
+    };
+    call("common/a").unwrap();
+    assert!(call("in/a").unwrap_err().contains(NOT_ALLOWED));
+}
+
+#[test]
+fn a_deny_with_a_folder_wildcard_holds_for_arguments() {
+    let case = Case::new(
+        r#"filesystem { deny "/**/keys/**"; deny "/**/cert.pem"; }"#,
+        r#"filesystem { allow "%/in/**" }"#,
+    );
+    case.passes(r#""path":"%/in/a""#);
+    case.refuses(r#""path":"%/in/keys""#, DENIED);
+    case.refuses(r#""path":"%/in/later/keys/a/b""#, DENIED);
+    case.refuses(r#""path":"%/in/later/cert.pem""#, DENIED);
+}
+
+#[test]
+fn destinations_follow_the_same_rules() {
+    let case = Case::new(
+        r#"network { allow host="runtime.example"; }"#,
+        r#"network {
+            allow host="open.example"
+            allow host="api.example" port=443 argument="endpoint"
+            deny host="old.open.example" argument="mirror"
+            deny host="gone.example"
+        }"#,
+    );
+    let denied = "destination";
+    case.passes(r#""endpoint":"https://api.example/v1""#);
+    case.refuses(r#""endpoint":"http://api.example/v1""#, denied);
+    case.refuses(r#""endpoint":"https://open.example""#, denied);
+    case.refuses(r#""url":"https://api.example""#, denied);
+    case.passes(r#""url":"https://open.example""#);
+    case.passes(r#""mirror":"https://open.example""#);
+    case.refuses(r#""mirror":"https://old.open.example""#, "denied");
+    case.refuses(r#""url":"https://gone.example""#, "denied");
+    // A startup grant is not a permission for arguments.
+    case.refuses(r#""url":"https://runtime.example""#, denied);
+    case.refuses(
+        r#""Endpoint":"https://open.example""#,
+        "differs from 'endpoint'",
+    );
+}
+
+#[test]
+fn a_tool_without_destinations_needs_none() {
+    let case = Case::new(
+        r#"network { deny host="gone.example"; }"#,
+        r#"filesystem { allow "%/in/**" }"#,
+    );
+    case.passes(r#""path":"%/in/a""#);
+    assert!(
+        case.call(r#""path":"%/in/a","url":"https://x.example""#)
+            .is_err()
+    );
+}

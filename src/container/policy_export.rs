@@ -93,6 +93,8 @@ pub fn load_and_bind_policy(
     let bound = effective_policy
         .bind_to_server(server)
         .map_err(|e| PolicyBindError::Bind(e.to_string()))?;
+    crate::policy::isolation::launch::check_launch(&bound, target)
+        .map_err(|e| PolicyBindError::Load(e.to_string()))?;
     crate::policy::authority::require_host_side_policy_authority(&bound)
         .map_err(|e| PolicyBindError::Load(e.to_string()))?;
     Ok(bound)

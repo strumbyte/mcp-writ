@@ -142,7 +142,11 @@ mod imp {
         let policy = match crate::policy::loader::load_policy_or_default_for_target(
             args.policy.as_deref(),
             &crate::execution::ExecutionTarget::native(),
-        ) {
+        )
+        .and_then(|p| {
+            crate::policy::isolation::launch::refuse_version_4(&p, "macos-proxy-run")?;
+            Ok(p)
+        }) {
             Ok(p) => p,
             Err(e) => {
                 let detail = format!("failed to load policy: {e}");

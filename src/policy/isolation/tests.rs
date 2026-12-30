@@ -163,19 +163,17 @@ fn declared_grants_are_the_same_for_every_os() {
 }
 
 #[test]
-fn every_launch_path_refuses_version_4() {
+fn a_split_policy_does_not_start_yet() {
     let path = dir("launch").join("policy.kdl");
     std::fs::write(&path, EXAMPLE).unwrap();
     let native = ExecutionTarget::native();
-    let container = ExecutionTarget::linux_container(None, None);
-    for result in [
-        load_kdl_policy_for_target(&path, "default", &native),
-        load_kdl_policy_for_target(&path, "default", &container),
-        load_kdl_policy_for_resolver(&path, "default"),
-    ] {
-        let err = result.expect_err("version 4 must not start").to_string();
-        assert!(err.contains(LAUNCH_REFUSAL), "{err}");
-    }
+    let policy = load_kdl_policy_for_target(&path, "default", &native).unwrap();
+    let err = launch::check_launch(&policy, &native)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("needs 3"), "{err}");
+    let err = load_kdl_policy_for_resolver(&path, "default").unwrap_err();
+    assert!(err.to_string().contains("'dns-gate'"), "{err}");
 }
 
 /// Two tools, `extra` in the server block, `a`/`b` in the tools.
@@ -316,9 +314,12 @@ fn a_deny_must_hold_in_the_whole_worker() {
     // Either direction, and `runtime` too.
     let parent = r#"filesystem { allow "/secret/deep/**" }"#;
     refused("deny_child", &two("workers \"shared\"", a, parent));
-    let runtime = r#"runtime { filesystem { allow "/secret/**" } }"#;
-    let err = refused("deny_runtime", &two(runtime, a, a));
+    let runtime = r#"workers "shared"; runtime { filesystem { allow "/secret/**" } }"#;
+    let err = refused("deny_runtime", &two(runtime, a, ""));
     assert!(err.contains("'runtime' allows"), "{err}");
+    assert!(err.contains("tool 'b' does not have that deny"), "{err}");
+    // Nobody loses anything if all have it.
+    plan("deny_runtime_all", &two(runtime, a, a));
 
     // An argument's own deny is no promise about the process.
     let named = r#"filesystem { allow "/in/**"; deny "/secret" argument="x" }"#;
@@ -578,11 +579,122 @@ when environment="ci" {
 }
 
 #[test]
-fn a_server_deny_cannot_sit_under_a_shared_allow() {
-    let text = "policy version=4\nruntime { filesystem { allow \"/usr/**\" } }\n\
-                server \"s\" { runtime { filesystem { deny \"/usr/x\" } }; tool \"a\" {} }\n";
-    let err = refused("runtime_deny", text);
-    assert!(err.contains("denies '/usr/x'"), "{err}");
+fn a_part_of_an_allowed_range_can_be_denied() {
+    let text = |allow: &str, deny: &str| {
+        format!(
+            "policy version=4\nruntime {{ filesystem {{ allow \"{allow}\" }} }}\n\
+             server \"s\" {{ runtime {{ filesystem {{ deny \"{deny}\" }} }}; tool \"a\" {{}} }}\n"
+        )
+    };
+    for (deny, not_kept_in) in [
+        ("/usr/x", &[][..]),
+        ("/usr/**/.env", &[]),
+        ("/**/.env", &["/proc", "/sys"]),
+    ] {
+        let allow = if not_kept_in.is_empty() {
+            "/usr/**"
+        } else {
+            "/**"
+        };
+        let to = target(TargetOs::Linux);
+        let (policy, _) = load("part", &text(allow, deny), &to).unwrap();
+        let plan = plan_policy(&policy, &to).unwrap();
+        let worker = &plan.workers[0];
+        assert_eq!(worker.process_policy.fs.read_only, [allow]);
+        assert_eq!(worker.process_policy.fs.denied_paths, [deny]);
+        assert_eq!(worker.path_denials.len(), 1, "{deny}");
+        assert_eq!(worker.path_denials[0].from, ["runtime"]);
+        assert_eq!(worker.path_denials[0].not_kept_in, not_kept_in, "{deny}");
+    }
+    // Out of reach, so there is nothing to leave out.
+    let plan = plan("part_other", &text("/srv", "/home/**/.env"));
+    assert!(plan.workers[0].path_denials.is_empty());
+}
+
+#[test]
+fn a_deny_of_one_tool_makes_its_own_worker() {
+    let runtime = r#"workers "split"; runtime { filesystem { allow "/srv/**" } }"#;
+    let deny = r#"filesystem { deny "/srv/keys" }"#;
+    let plan = plan("own_deny", &two(runtime, deny, ""));
+    assert_eq!(tools(&plan), [vec!["a"], vec!["b"]]);
+    let denied = |w: &WorkerPlan| w.process_policy.fs.denied_paths.clone();
+    assert_eq!(denied(&plan.workers[0]), ["/srv/keys"]);
+    assert!(denied(&plan.workers[1]).is_empty());
+    assert!(plan.workers[0].control, "it can do less");
+    assert_eq!(plan.workers[0].path_denials[0].from, ["tool 'a'"]);
+
+    // A deny nobody can reach does not take part in the grouping.
+    let far = r#"filesystem { deny "/home/keys" }"#;
+    assert_eq!(
+        tools(&self::plan("far_deny", &two(runtime, far, ""))).len(),
+        1
+    );
+
+    // One that takes the whole allow away leaves no grant behind.
+    let all = r#"filesystem { deny "/srv" }"#;
+    let plan = self::plan("all_denied", &two(runtime, all, ""));
+    assert!(plan.workers[0].process_policy.fs.read_only.is_empty());
+    assert!(
+        plan.workers[0].origins.is_empty(),
+        "{:?}",
+        plan.workers[0].origins
+    );
+}
+
+#[test]
+fn a_deny_cannot_name_a_part_of_a_kernel_folder() {
+    let text = |allow: &str, deny: &str| {
+        format!(
+            "policy version=4\nserver \"s\" {{\n runtime {{ filesystem {{ allow \"{allow}\"\n\
+             deny \"{deny}\" }} }}\n tool \"a\" {{}} }}\n"
+        )
+    };
+    let to = target(TargetOs::Linux);
+    for (allow, deny) in [
+        ("/proc", "/proc/*/environ"),
+        ("/**", "/proc/1/**"),
+        ("/sys/kernel", "/sys/kernel/security/x"),
+    ] {
+        let err = load("kernel", &text(allow, deny), &to).unwrap_err();
+        assert!(err.contains("cannot be left out"), "{allow} {deny}: {err}");
+    }
+    for (allow, deny) in [
+        ("/**", "/proc/**"),
+        ("/proc/cpuinfo", "/proc/1/environ"),
+        ("/srv", "/proc/1/environ"),
+        ("/procs", "/procs/x"),
+    ] {
+        load("kernel_ok", &text(allow, deny), &to).unwrap();
+    }
+    // Only Linux has them.
+    load(
+        "kernel_mac",
+        &text("/proc", "/proc/x"),
+        &target(TargetOs::MacOs),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_deny_wildcard_stands_for_whole_names() {
+    for (block, pattern) in [
+        ("runtime", "/srv/*.pem"),
+        ("runtime", "/**/key?"),
+        ("tool \"a\"", "/srv/**/id_*/x"),
+        ("tool \"a\"", "/srv/a**"),
+    ] {
+        for name in ["", " argument=\"path\""] {
+            if block == "runtime" && !name.is_empty() {
+                continue;
+            }
+            let text = format!(
+                "policy version=4\nserver \"s\" {{ {block} {{ filesystem {{ \
+                 deny \"{pattern}\"{name} }} }} }}\n"
+            );
+            let err = refused("partial", &text);
+            assert!(err.contains("would deny nothing"), "{pattern}: {err}");
+        }
+    }
 }
 
 #[test]
@@ -1007,22 +1119,9 @@ fn a_limit_that_would_be_ignored_is_refused() {
     load("process_v3", old, &other_os()).unwrap();
 }
 
-#[test]
-fn a_wildcard_deny_cannot_reach_into_a_shared_allow() {
-    let text = |deny: &str| {
-        format!(
-            "policy version=4\nruntime {{ filesystem {{ deny \"{deny}\" }} }}\n\
-             server \"s\" {{ runtime {{ filesystem {{ allow \"/srv\" }} }}; tool \"a\" {{}} }}\n"
-        )
-    };
-    let err = refused("runtime_glob", &text("/**/.env"));
-    assert!(err.contains("denies '/**/.env'"), "{err}");
-    load("runtime_glob_ok", &text("/home/**/.env"), &other_os()).unwrap();
-}
-
 #[cfg(unix)]
 #[test]
-fn a_link_cannot_lead_a_tool_into_a_denied_place() {
+fn a_denied_part_is_found_behind_a_link() {
     let root = dir("deny_link");
     std::fs::create_dir_all(root.join("srv/secret")).unwrap();
     std::os::unix::fs::symlink(root.join("srv"), root.join("alias")).unwrap();
@@ -1037,9 +1136,11 @@ fn a_link_cannot_lead_a_tool_into_a_denied_place() {
         "policy version=4\nserver \"s\" {{ tool \"a\" {{ filesystem {{\n\
          {allow}\ndeny \"{root}/srv/secret\"\n}} }} }}\n"
     );
+    let to = ExecutionTarget::native();
     for text in [from_runtime, own] {
-        let err = load("deny_link_policy", &text, &ExecutionTarget::native()).unwrap_err();
-        assert!(err.contains("the same tool allows"), "{err}");
+        let (policy, _) = load("deny_link_policy", &text, &to).unwrap();
+        let plan = plan_policy(&policy, &to).unwrap();
+        assert_eq!(plan.workers[0].path_denials.len(), 1);
     }
 }
 

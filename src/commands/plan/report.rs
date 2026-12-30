@@ -11,7 +11,6 @@ use crate::enforcement::{
 use crate::error::PolicyError;
 use crate::execution::ExecutionTarget;
 use crate::policy::Policy;
-use crate::policy::isolation::LAUNCH_REFUSAL;
 use crate::policy::loader::load_policy_or_default_for_target_scanned;
 
 /// Human summary + remediation on stderr. `reason`/`remediation` carry
@@ -313,21 +312,29 @@ pub(super) fn load_policy_check(
         Some(format!("policy version {} bound", bound.version)),
     ));
     report.policy = bound.audit_context().ok();
-    if bound.uses_isolation() {
-        match crate::commands::worker_plan::record(&bound, target) {
-            Ok(plan) => report.worker_plan = plan,
-            Err(e) => {
-                report.status = PlanStatus::Invalid;
-                report.reason_code = Some("policy_invalid");
-                report.reason = Some(e.to_string());
-            }
+    match crate::commands::worker_plan::record(&bound, target) {
+        Ok(plan) => report.worker_plan = plan,
+        Err(e) => {
+            report.status = PlanStatus::Invalid;
+            report.reason_code = Some("policy_invalid");
+            report.reason = Some(e.to_string());
+            return None;
         }
-        report.checks.push(failing_check(
+    }
+    if let Some(plan) = &report.worker_plan {
+        if let Some(refusal) = &plan.launch_refusal {
+            report.checks.push(failing_check(
+                "policy.isolation",
+                refusal.clone(),
+                "review 'worker_plan', and change the policy as described".to_string(),
+            ));
+            return None;
+        }
+        report.checks.push(check(
             "policy.isolation",
-            LAUNCH_REFUSAL.to_string(),
-            "review 'worker_plan'; run the server with a version 1-3 policy".to_string(),
+            PlanCheckStatus::Pass,
+            Some("all tools of the server run in one process".to_string()),
         ));
-        return None;
     }
     Some(bound)
 }
