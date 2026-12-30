@@ -240,3 +240,16 @@ fn a_tool_without_destinations_needs_none() {
             .is_err()
     );
 }
+
+#[test]
+fn a_startup_deny_holds_for_arguments_too() {
+    let case = Case::new(
+        r#"filesystem { deny "/**/.env"; deny "%/in/private" }"#,
+        r#"filesystem { allow "%/in/**" }"#,
+    );
+    case.passes(r#""path":"%/in/a""#);
+    // Also for what appears after the launch.
+    for path in ["%/in/.env", "%/in/later/.env", "%/in/private/key"] {
+        assert!(case.call(&format!(r#""path":"{path}""#)).is_err(), "{path}");
+    }
+}

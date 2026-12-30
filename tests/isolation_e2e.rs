@@ -66,6 +66,11 @@ server "s" {{
 }
 
 fn launch(dir: &Path, policy: &Path, mechanism: &str, script: &str) -> Child {
+    launch_after("", dir, policy, mechanism, script)
+}
+
+/// `first` runs in the shell that then becomes mcp-writ.
+fn launch_after(first: &str, dir: &Path, policy: &Path, mechanism: &str, script: &str) -> Child {
     write(dir.join("server.sh"), script);
     // A policy without a digest is one the launch refuses anyway.
     let digest = mcp_writ::policy::loader::load_policy(policy)
@@ -73,7 +78,9 @@ fn launch(dir: &Path, policy: &Path, mechanism: &str, script: &str) -> Child {
         .and_then(|p| p.bind_to_server(Some("s")).ok())
         .and_then(|p| mcp_writ::policy::authority::effective_hash_for_approval(&p).ok())
         .unwrap_or_default();
-    Command::new(env!("CARGO_BIN_EXE_mcp-writ"))
+    Command::new("/bin/sh")
+        .args(["-c", &format!("{first}\nexec \"$@\""), "sh"])
+        .arg(env!("CARGO_BIN_EXE_mcp-writ"))
         .args(["run", "--server", "s", "--linux-mechanism", mechanism])
         .arg("--policy")
         .arg(policy)
@@ -401,4 +408,96 @@ fn the_plan_counts_what_a_launch_would_write() {
     let (report, _) = run("check");
     assert!(report.contains(r#""kind":"cancelled-allow""#), "{report}");
     assert!(report.contains("policy.kdl:6 covers it"), "{report}");
+}
+
+/// More entries than the launcher may hold open, and `plan` names the
+/// number that the launch then uses.
+#[test]
+fn a_launch_grants_what_the_plan_counted() {
+    let dir = tempdir();
+    let d = dir.path().display().to_string();
+    for index in 0..400 {
+        write(dir.path().join(format!("data/f{index}")), "x");
+    }
+    write(dir.path().join("data/.env"), "x");
+    let rules = format!("allow \"{d}/data\"\ndeny \"{d}/data/.env\"\nallow \"{d}/server.sh\"");
+    let policy = policy(dir.path(), &rules, r#"tool "t""#);
+    let script = probes(&[
+        ("first", &format!("cat {d}/data/f0")),
+        ("last", &format!("cat {d}/data/f399")),
+        ("env", &format!("cat {d}/data/.env")),
+    ]);
+    let child = launch_after("ulimit -n 200", dir.path(), &policy, "native", &script);
+    let (ok, text) = finish(child);
+    assert!(ok, "{text}");
+    expect(&text, &[("first", true), ("last", true), ("env", false)]);
+    let report = std::fs::read_to_string(dir.path().join("report.json")).unwrap();
+    // The folder's own rule and one for each file.
+    assert!(report.contains("entry by entry, 401 grants"), "{report}");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_mcp-writ"))
+        .args(["plan", "--server", "s", "--policy"])
+        .arg(&policy)
+        .args(["--", "/bin/sh"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    let summary = String::from_utf8(output.stderr).unwrap();
+    // `/dev/null`, `/etc`, the script and those programs folders that exist
+    // under their own name.
+    let whole = ["/bin", "/usr", "/lib", "/lib64", "/etc", "/dev/null"]
+        .iter()
+        .filter(|path| Path::new(path).exists())
+        .count()
+        + 1;
+    let expected = format!("linux {} of 100000 Landlock rules", 401 + whole);
+    assert!(summary.contains(&expected), "{expected}: {summary}");
+}
+
+#[test]
+fn folders_the_scan_cannot_enter_stay_closed() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempdir();
+    let d = dir.path().display().to_string();
+    write(dir.path().join("data/shut/.env"), "k");
+    write(dir.path().join("data/blind/.env"), "k");
+    write(dir.path().join("data/ok"), "ok");
+    let mode = |name: &str, mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(dir.path().join(name), mode).unwrap();
+    };
+    mode("data/shut", 0o000);
+    mode("data/blind", 0o100);
+    // The kernel's own folder is part of the range and is not scanned.
+    let rules =
+        format!("allow \"{d}/data\"\nallow \"/proc\"\ndeny \"/**/.env\"\nallow \"{d}/server.sh\"");
+    let policy = policy(dir.path(), &rules, r#"tool "t""#);
+    let script = probes(&[
+        ("read", &format!("cat {d}/data/ok")),
+        ("proc", "cat /proc/self/status"),
+        (
+            "shut",
+            &format!("chmod 700 {d}/data/shut; cat {d}/data/shut/.env"),
+        ),
+        ("blind", &format!("cat {d}/data/blind/.env")),
+    ]);
+    let started = finish(launch(dir.path(), &policy, "native", &script));
+    mode("data/shut", 0o700);
+    mode("data/blind", 0o700);
+    let (ok, text) = started;
+    assert!(ok, "{text}");
+    expect(
+        &text,
+        &[
+            ("read", true),
+            ("proc", true),
+            ("shut", false),
+            ("blind", false),
+        ],
+    );
+    let report = std::fs::read_to_string(dir.path().join("report.json")).unwrap();
+    assert!(
+        report.contains("not kept in this kernel folder"),
+        "{report}"
+    );
 }
