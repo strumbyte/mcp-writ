@@ -67,24 +67,15 @@ pub(super) fn add_prepared(
         let record = |state, reason: Option<String>| {
             fs_grant(spelling, grant.access, GrantOrigin::Policy, state, reason)
         };
-        let (path, coverage) = match &grant.place {
-            Place::Missing => {
-                tracing::warn!("Landlock: skipping '{spelling}': it does not exist");
-                grants.push(record(
-                    ControlState::Skipped,
-                    Some("does not exist".to_string()),
-                ));
-                continue;
-            }
-            Place::Found { path, coverage } => (path, coverage),
+        if let Some(reason) = grant.withheld() {
+            grants.push(record(ControlState::Skipped, Some(reason.to_string())));
+            continue;
+        }
+        let Place::Found { path, coverage } = &grant.place else {
+            continue;
         };
         match coverage {
-            Coverage::Nothing => {
-                grants.push(record(
-                    ControlState::Skipped,
-                    Some("denied, or its content cannot be inspected".to_string()),
-                ));
-            }
+            Coverage::Nothing => {}
             Coverage::Whole => {
                 let (fd, resolved) =
                     open_landlock_path(bindings, spelling).map_err(|e| failed(spelling, e))?;

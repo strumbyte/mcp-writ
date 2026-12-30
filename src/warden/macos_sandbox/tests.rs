@@ -530,6 +530,70 @@ fn approved_sbpl_keeps_missing_tails_system_aliases_and_inner_globs() {
     assert!(!sbpl.contains(&sbpl_read_write_subpath_rule(root.to_str().unwrap())));
 }
 
+fn worker(read: &[String], write: &[String], denied: &[String]) -> Policy {
+    let mut policy = default_policy();
+    policy.version = 4;
+    policy.fs.read_only = read.to_vec();
+    policy.fs.read_write = write.to_vec();
+    policy.fs.denied_paths = denied.to_vec();
+    policy
+}
+
+#[test]
+fn a_worker_may_be_denied_a_part_of_what_it_is_allowed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("private")).unwrap();
+    let text = root.display().to_string();
+    let policy = worker(
+        &[],
+        std::slice::from_ref(&text),
+        &[format!("{text}/private"), "/**/.env".to_string()],
+    );
+    let sbpl = generate_sbpl(&policy).unwrap();
+    let allow = sbpl.find(&sbpl_read_write_subpath_rule(&text)).unwrap();
+    let deny = sbpl.find(&format!("(subpath \"{text}/private\")")).unwrap();
+    assert!(allow < deny, "the last matching rule wins:\n{sbpl}");
+    assert!(sbpl[allow..].contains("\\\\.[eE][nN][vV]"), "{sbpl}");
+    // Nothing may be allowed again after the denies.
+    let after = &sbpl[deny..];
+    assert!(!after.contains("(allow file"), "{after}");
+}
+
+#[test]
+fn a_worker_gets_no_rule_for_a_path_that_is_denied_or_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("closed")).unwrap();
+    let closed = format!("{}/closed", root.display());
+    let absent = format!("{}/absent", root.display());
+    let policy = worker(
+        &[closed.clone(), absent.clone()],
+        &[],
+        std::slice::from_ref(&closed),
+    );
+    let sbpl = generate_sbpl(&policy).unwrap();
+    for path in [closed, absent] {
+        assert!(!sbpl.contains(&sbpl_read_subpath_rule(&path)), "{sbpl}");
+    }
+}
+
+#[test]
+fn a_file_with_a_second_name_in_the_range_stops_a_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::write(root.join("secret"), "x").unwrap();
+    std::fs::hard_link(root.join("secret"), root.join("other")).unwrap();
+    let text = root.display().to_string();
+    let policy = worker(
+        std::slice::from_ref(&text),
+        &[],
+        &[format!("{text}/secret")],
+    );
+    let err = generate_sbpl(&policy).expect_err("the other name would stay readable");
+    assert!(err.to_string().contains("hard link"), "{err}");
+}
+
 #[test]
 fn test_grant_records_canonical_path_with_spelled_reason() {
     // The recorded grant must name the path the SBPL line actually

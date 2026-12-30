@@ -96,6 +96,10 @@ impl DenyPattern {
         &self.parts
     }
 
+    pub(crate) fn ignores_case(&self) -> bool {
+        self.ignore_case
+    }
+
     pub(crate) fn shape(&self) -> DenyShape {
         match self
             .parts

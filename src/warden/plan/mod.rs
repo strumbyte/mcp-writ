@@ -398,6 +398,12 @@ pub(super) fn base_limitations(policy: &Policy) -> Vec<String> {
     v
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn unconfirmed_denies(policy: &Policy) -> Option<String> {
+    let any = policy.uses_isolation() && !policy.fs.denied_paths.is_empty();
+    super::worker_files::unconfirmed_denies(any).map(str::to_string)
+}
+
 fn opaque_limitation(policy: &Policy) -> Option<String> {
     let mut tools = policy.tools.iter();
     tools

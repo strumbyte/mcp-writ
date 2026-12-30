@@ -14,7 +14,7 @@ use crate::policy::Policy;
 
 use super::super::SpawnOptions;
 use super::super::macos_sandbox::SpawnLiveness;
-use super::{control, fail_os_controls, observation, planned};
+use super::{control, fail_os_controls, observation, planned, unconfirmed_denies};
 
 pub(crate) fn os_controls(
     policy: &Policy,
@@ -248,10 +248,11 @@ pub(crate) fn os_plan_grants(
 }
 
 pub(crate) fn os_limitations(
-    _policy: &Policy,
+    policy: &Policy,
     out: &mut Vec<String>,
     _mechanism: WindowsNativeMechanism,
 ) {
+    out.extend(unconfirmed_denies(policy));
     out.push(
         "sandbox-exec does not expose whether the kernel accepted the SBPL \
          profile; the report records profile generation, the spawn result, \

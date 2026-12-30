@@ -17,11 +17,14 @@ use crate::enforcement::{ControlState, FsAccess, GrantOrigin, GrantSubject, Proc
 use crate::error::{SandboxStage, WardenError};
 use crate::execution::TargetOs;
 use crate::policy::Policy;
+use crate::policy::isolation::carve::ScanLimits;
 use crate::policy::validator::{
     covers_or_same_for, deny_pattern_covers, deny_pattern_intersects_recursive_grant_for,
 };
 use crate::warden::SpawnOptions;
 use crate::warden::env::DYLD_FALLBACK_DIRS;
+pub(crate) use crate::warden::sbpl_deny::escape_sbpl_path;
+use crate::warden::{sbpl_deny, worker_files};
 
 fn is_local_hostname(name: &str) -> bool {
     name == "localhost" || name == "*" || name == "127.0.0.1" || name == "[::1]" || name == "::1"
@@ -118,38 +121,6 @@ fn extract_local_port(host: &str) -> Result<Option<u16>, WardenError> {
             }),
         None => Ok(None),
     }
-}
-
-/// Escape a path for embedding in an SBPL string literal.
-///
-/// Only produces escapes that SBPL (TinyScheme) actually supports:
-/// `\\`, `\"`, `\n`, `\r`, `\t`. Returns an error if the path contains
-/// control characters that SBPL cannot represent (NUL or 0x01–0x1F
-/// other than `\n`, `\r`, `\t`), since emitting unsupported escapes
-/// would cause the sandbox rule to match a different path than intended.
-pub(crate) fn escape_sbpl_path(path: &str) -> Result<String, WardenError> {
-    let mut result = String::with_capacity(path.len());
-    for ch in path.chars() {
-        match ch {
-            '\\' => result.push_str("\\\\"),
-            '"' => result.push_str("\\\""),
-            '\n' => result.push_str("\\n"),
-            '\r' => result.push_str("\\r"),
-            '\t' => result.push_str("\\t"),
-            c if (c as u32) <= 0x1F || (c as u32) == 0x7F => {
-                return Err(WardenError::sandbox_setup(
-                    crate::error::SandboxStage::Policy,
-                    format!(
-                        "escape_sbpl_path: path contains control character U+{:04X} \
-                         which SBPL cannot represent",
-                        c as u32
-                    ),
-                ));
-            }
-            c => result.push(c),
-        }
-    }
-    Ok(result)
 }
 
 // ---------------------------------------------------------------------------
@@ -1234,6 +1205,43 @@ pub(super) fn sbpl_profile_for_spawn(
             (path.into_owned(), canon)
         })
         .collect();
+    // A version 4 worker may be denied a part of what it is allowed: the
+    // denies follow every allow below. Up to version 3 such a policy is
+    // refused.
+    let worker = if policy.uses_isolation() {
+        let code: Vec<PathBuf> = map_dirs.values().map(PathBuf::from).collect();
+        let files = worker_files::prepare(policy, &code, ScanLimits::default())?;
+        for (path, what) in std::iter::once((Path::new(tmpdir), "private temporary folder")).chain(
+            code.iter()
+                .map(|path| (path.as_path(), "code of the server")),
+        ) {
+            let path = canonical_grant_path(&path.to_string_lossy());
+            if let Some(deny) = files.scan.denies().iter().find(|deny| deny.covers(&path)) {
+                return Err(WardenError::sandbox_setup(
+                    SandboxStage::Policy,
+                    format!("the deny '{}' covers '{path}', the {what}", deny.spelling),
+                ));
+            }
+        }
+        Some(files)
+    } else {
+        None
+    };
+    // What a version 4 grant gets no rule for, and why.
+    let withheld = |spelling: &str| worker.as_ref().and_then(|files| files.withheld(spelling));
+    let refuse_overlap = |spelled: &str, canon: &str, subtree: bool| match worker {
+        Some(_) => Ok(()),
+        None => reject_denied_grant(spelled, canon, &denied_canon, subtree),
+    };
+    let skipped = |path: &str, access: FsAccess, reason: &str| ProcessGrant {
+        subject: GrantSubject::FsPath {
+            path: path.to_string(),
+            access,
+        },
+        origin: GrantOrigin::Policy,
+        state: ControlState::Skipped,
+        reason: Some(reason.to_string()),
+    };
     let mut carved_roots: Vec<PathBuf> = Vec::new();
     if let Some(scopes) = discovery {
         for dir in &scopes.directories {
@@ -1250,6 +1258,10 @@ pub(super) fn sbpl_profile_for_spawn(
 
     // --- Policy: read-only paths ---
     for path in &policy.fs.read_only {
+        if let Some(reason) = withheld(path) {
+            grants.push(skipped(path, FsAccess::Read, reason));
+            continue;
+        }
         let exact = discovery.is_some_and(|g| g.files.contains(Path::new(path)));
         let collapsed = discovery.is_some_and(|g| g.collapsed.contains(Path::new(path)));
         // Carved paths already name the scanned canonical tree. Re-resolving
@@ -1259,7 +1271,7 @@ pub(super) fn sbpl_profile_for_spawn(
         } else {
             grant_path(path)
         };
-        reject_denied_grant(path, &canon, &denied_canon, !exact)?;
+        refuse_overlap(path, &canon, !exact)?;
         let escaped = escape_sbpl_path(&canon)?;
         let map = if exact {
             map_dirs.values().any(|d| Path::new(&canon).starts_with(d))
@@ -1467,8 +1479,12 @@ pub(super) fn sbpl_profile_for_spawn(
 
     // --- Policy: read-write paths ---
     for path in &policy.fs.read_write {
+        if let Some(reason) = withheld(path) {
+            grants.push(skipped(path, FsAccess::ReadWrite, reason));
+            continue;
+        }
         let canon = grant_path(path);
-        reject_denied_grant(path, &canon, &denied_canon, true)?;
+        refuse_overlap(path, &canon, true)?;
         let escaped = escape_sbpl_path(&canon)?;
         p.push_str(&sbpl_read_write_subpath_rule(&escaped));
         let reason = (canon != *path).then(|| format!("canonicalized from {path}"));
@@ -1488,8 +1504,12 @@ pub(super) fn sbpl_profile_for_spawn(
     // keeps exec disjoint from mode="write" so the profile's
     // writable-never-executable invariant cannot be escaped by policy.
     for path in &policy.fs.executable {
+        if let Some(reason) = withheld(path) {
+            grants.push(skipped(path, FsAccess::Execute, reason));
+            continue;
+        }
         let canon = grant_path(path);
-        reject_denied_grant(path, &canon, &denied_canon, true)?;
+        refuse_overlap(path, &canon, true)?;
         reject_exec_in_writable(path, &canon, &writable_canon, &mut writable_carves)?;
         let escaped = escape_sbpl_path(&canon)?;
         p.push_str(&sbpl_exec_read_rule(&escaped, &[]));
@@ -1511,7 +1531,7 @@ pub(super) fn sbpl_profile_for_spawn(
     //     no write — the child can never turn one into a drop-and-run
     //     channel, matching the private-TMPDIR posture.
     for (staged, canon) in map_dirs {
-        reject_denied_grant(&staged, &canon, &denied_canon, true)?;
+        refuse_overlap(&staged, &canon, true)?;
         reject_exec_in_writable(&staged, &canon, &writable_canon, &mut writable_carves)?;
         // Runtime-derived code roots can overlap a carved payload. Keep the
         // original mapping permission on its listed files only.
@@ -1644,6 +1664,16 @@ pub(super) fn sbpl_profile_for_spawn(
             GrantOrigin::Runtime,
             Some("ancestor of a granted path"),
         );
+    }
+
+    // --- Denied parts of the allowed ranges ---
+    if let Some(files) = &worker {
+        let writable: Vec<PathBuf> = writable_canon.iter().map(PathBuf::from).collect();
+        p.push_str(&sbpl_deny::deny_rules(&files.scan, &writable)?);
+        for deny in files.scan.denies() {
+            rule_grant(&mut grants, "fs_deny", &deny.spelling, GrantOrigin::Policy);
+        }
+        grants.extend(files.notes());
     }
 
     // --- Network rules ---

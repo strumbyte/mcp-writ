@@ -382,19 +382,20 @@ struct CachedScan {
 }
 
 impl ScanCache {
+    /// The flag tells whether the scan is a new one.
     pub(crate) fn scan(
         &self,
         grants: &[PathBuf],
         denies: Vec<DenyPattern>,
         limits: ScanLimits,
-    ) -> Result<Arc<Scan>, ScanError> {
+    ) -> Result<(Arc<Scan>, bool), ScanError> {
         let mut last = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(known) = last.as_ref()
             && known.finished.elapsed() < SHARED_FOR
             && known.grants == grants
             && known.denies == denies
         {
-            return Ok(known.scan.clone());
+            return Ok((known.scan.clone(), false));
         }
         let found = Arc::new(scan(grants, denies.clone(), limits)?);
         *last = Some(CachedScan {
@@ -403,7 +404,7 @@ impl ScanCache {
             finished: Instant::now(),
             scan: found.clone(),
         });
-        Ok(found)
+        Ok((found, true))
     }
 }
 

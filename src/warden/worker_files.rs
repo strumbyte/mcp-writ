@@ -39,6 +39,20 @@ pub(crate) enum Place {
     },
 }
 
+impl FileGrant {
+    /// Why nothing is granted for it.
+    pub(crate) fn withheld(&self) -> Option<&'static str> {
+        match self.place {
+            Place::Missing => Some("does not exist"),
+            Place::Found {
+                coverage: Coverage::Nothing,
+                ..
+            } => Some("denied, or its content cannot be inspected"),
+            Place::Found { .. } => None,
+        }
+    }
+}
+
 /// The denies of a worker, resolved like its grants.
 pub(crate) fn denies(policy: &Policy) -> Result<Vec<DenyPattern>, String> {
     let bindings = policy.grant_bindings.as_deref();
@@ -101,9 +115,10 @@ pub(crate) fn prepare(
     let denies = denies(policy).map_err(|e| refuse(SandboxStage::Policy, e))?;
     let scan = match bindings {
         Some(bindings) => bindings.scans.scan(&ranges, denies, limits),
-        None => scan(&ranges, denies, limits).map(Arc::new),
+        None => scan(&ranges, denies, limits).map(|scan| (Arc::new(scan), true)),
     }
     .map_err(|e| refuse(SandboxStage::Prepare, e.to_string()))?;
+    let (scan, first) = scan;
     // The names must still lead where they led before the scan.
     verify()?;
     let grants = located
@@ -121,8 +136,18 @@ pub(crate) fn prepare(
         })
         .collect();
     let files = WorkerFiles { grants, scan };
-    files.warn();
+    if first {
+        files.warn();
+    }
     Ok(files)
+}
+
+/// Only Linux has shown that a denied part of an allowed range stays closed.
+pub(crate) fn unconfirmed_denies(any: bool) -> Option<&'static str> {
+    (any && !cfg!(target_os = "linux")).then_some(
+        "'deny' inside an allowed range is applied, but has not been confirmed on a real machine \
+         with this mechanism, so do not rely on it",
+    )
 }
 
 /// How many Landlock rules one worker may have. The kernel takes more, but
@@ -152,6 +177,12 @@ pub(crate) fn pieces_reason(path: &Path, pieces: &[Piece], changed: usize) -> St
 }
 
 impl WorkerFiles {
+    /// [`FileGrant::withheld`] of the grant with this spelling.
+    pub(crate) fn withheld(&self, spelling: &str) -> Option<&'static str> {
+        let grant = self.grants.iter().find(|g| g.spelling == spelling)?;
+        grant.withheld()
+    }
+
     /// How many rules Landlock needs. Counted without merging equal ones.
     pub(crate) fn landlock_rules(&self) -> usize {
         self.grants
@@ -247,7 +278,15 @@ impl WorkerFiles {
     }
 
     /// Tell the operator what the scan could not check.
-    pub(crate) fn warn(&self) {
+    fn warn(&self) {
+        for grant in &self.grants {
+            if let Some(reason) = grant.withheld() {
+                tracing::warn!("no access to '{}': {reason}", grant.spelling);
+            }
+        }
+        if let Some(text) = unconfirmed_denies(!self.scan.denies().is_empty()) {
+            tracing::warn!("{text}");
+        }
         for (paths, what) in [
             (
                 &self.scan.excluded,
