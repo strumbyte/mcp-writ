@@ -825,6 +825,9 @@ pub(crate) fn os_limitations(
 ) {
     out.extend(unconfirmed_denies(policy));
     if mechanism == WindowsNativeMechanism::Psec {
+        if policy.uses_isolation() {
+            out.push(super::super::psec_spec::EXECUTE_NOT_SEPARATE.to_string());
+        }
         out.push(
             "PSEC is a conditional mechanism (contract validated on a \
              measured build; the capability probe runs per launch and a \

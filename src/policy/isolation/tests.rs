@@ -1196,6 +1196,30 @@ fn a_drive_root_stays_absolute_for_psec() {
 }
 
 #[test]
+fn psec_takes_wildcard_denies_below_an_absolute_path() {
+    let psec =
+        target(TargetOs::Windows).with_native_windows_mechanism(WindowsNativeMechanism::Psec);
+    let load = |deny: &str| {
+        let text = two(
+            &format!("runtime {{ filesystem {{ allow \"C:/work\"; deny \"{deny}\" }} }}"),
+            "",
+            "",
+        );
+        load("psec_deny", &text, &psec)
+    };
+    for deny in [
+        "C:/**/.env",
+        "C:/work/*/key",
+        "C:\\\\work\\\\**\\\\.env",
+        "C:/work/key",
+    ] {
+        load(deny).unwrap_or_else(|e| panic!("{deny}: {e}"));
+    }
+    let err = load("work/**/.env").unwrap_err().to_string();
+    assert!(err.contains("absolute"), "{err}");
+}
+
+#[test]
 fn a_restated_default_is_the_tools_own_read() {
     let warned = |tool: &str| {
         let text = format!(

@@ -491,6 +491,17 @@ pub(super) fn spawn_sandboxed(
             });
         }
     }
+    if let Err(reason) = pins.pin_folders(&build.guarded_folders) {
+        skip_unapplied_grants(&mut grants);
+        grants_out.append(&mut grants);
+        return Err(WinSpawnError {
+            stage: WinStage::PolicyCheck,
+            source: WardenError::sandbox_setup(SandboxStage::Prepare, reason),
+        });
+    }
+    if policy.uses_isolation() {
+        tracing::warn!("{}", psec_spec::EXECUTE_NOT_SEPARATE);
+    }
     for path in &build.fs_paths {
         warm_path(path);
     }

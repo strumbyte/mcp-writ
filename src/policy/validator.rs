@@ -127,6 +127,18 @@ fn validate_workers(policy: &Policy, target: &ExecutionTarget) -> Result<(), Pol
                 };
             }
         }
+        // Wildcard denies become the places they match at launch. What is
+        // above the wildcard is still resolved as a path.
+        for path in &mut fs.denied_paths {
+            let mut end = 0;
+            for name in path.split(['/', '\\']) {
+                if matches!(name, "*" | "**") {
+                    path.truncate(end);
+                    break;
+                }
+                end += name.len() + 1;
+            }
+        }
         validate_psec_expressibility(&worker.process_policy, target)?;
     }
     Ok(())
