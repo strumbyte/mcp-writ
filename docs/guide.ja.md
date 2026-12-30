@@ -771,7 +771,7 @@ mcp-writ containerize --source-dir ./server --policy policy.kdl --tag my-server-
 | `--server <name>` | | 宣言された単一サーバー | サーバーポリシーの選択 |
 | `--output-dockerfile <path>` | | なし | ビルドせず Dockerfile を出力 |
 
-**起動コマンド:** `package.json` があれば `main`、なければ `bin`（`npx .` で起動）、それもなければ `index.js` を起動する。Python では `main.py`、`app.py`、`server.py`、`__main__.py` のうち最初に見つかったものを起動し、`requirements.txt` はなくてもよい。
+**起動コマンド:** `package.json` があれば `main`、なければ `bin`（`npx .` で起動）、それもなければ `index.js` を起動する。Python では `main.py`、`app.py`、`server.py`、`__main__.py`、`app` パッケージ（`app/__main__.py`）のうち最初に見つかったものを起動し、`requirements.txt` はなくてもよい。起動するファイルがなければ、エラーで止まる。TypeScript のプロジェクトは先にビルドしておく。
 
 **依存パッケージはインストールしない。** インストールするとビルド中に第三者のコードが動くためである。`node_modules`、`venv`、`.venv` などドットで始まるディレクトリもコピーしない。パッケージが必要と思われる場合は、その旨の note を表示する。次のどちらかの方法で用意する。
 
