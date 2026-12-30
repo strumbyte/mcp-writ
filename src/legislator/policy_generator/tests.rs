@@ -3726,6 +3726,16 @@ fn a_tool_without_a_name_does_not_break_the_draft() {
 }
 
 #[test]
+fn a_key_file_name_stays_in_its_comment() {
+    for readable in [true, false] {
+        let note = key_note("/etc/ssl/certs/a\nallow \"b\" //.key", readable);
+        assert_eq!(note.lines().count(), 1, "{note}");
+        let parsed: kdl::KdlDocument = note.parse().unwrap();
+        assert!(parsed.nodes().is_empty(), "{note}");
+    }
+}
+
+#[test]
 fn key_files_are_found_by_name() {
     let dir = tempfile::tempdir().unwrap();
     for name in ["ca.pem", "server.key", ".KEY", "keys"] {

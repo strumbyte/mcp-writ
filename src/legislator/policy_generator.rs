@@ -979,15 +979,7 @@ fn build_fs_section(
         let path = Path::new(&key);
         let readable = granted.iter().any(|(dir, _)| path.starts_with(dir))
             || grant_covered(path, &granted, "read");
-        let note = if readable {
-            MarkerKind::ReadableKey.comment(&format!("a grant above covers this file: {key}"))
-        } else {
-            format!(
-                "// not granted, it may be a private key: {}",
-                escape_kdl_comment(&key)
-            )
-        };
-        out.push_str(&format!("        {note}\n"));
+        out.push_str(&format!("        {}\n", key_note(&key, readable)));
     }
 
     let has_fs = result
@@ -1091,6 +1083,15 @@ fn may_be_tls_key(path: &str) -> bool {
 
 fn has_key_name(path: &str) -> bool {
     path.to_ascii_lowercase().ends_with(".key")
+}
+
+fn key_note(key: &str, readable: bool) -> String {
+    let key = escape_kdl_comment(key);
+    if readable {
+        MarkerKind::ReadableKey.comment(&format!("a grant above covers this file: {key}"))
+    } else {
+        format!("// not granted, it may be a private key: {key}")
+    }
 }
 
 /// The files directly in `dir` that are named like a private key.
