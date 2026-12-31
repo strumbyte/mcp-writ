@@ -483,6 +483,13 @@ fn scan_audit_line(
             scan.server_error += 1;
             scan.server_error_line = Some(line_number);
         }
+        // A policy that needs several processes is refused before a
+        // container starts.
+        "worker.started" | "worker.stopped" | "worker.error" => {
+            return Err(format!(
+                "audit line {line_number} is about a worker, but this host started one process"
+            ));
+        }
         _ => {}
     }
 
@@ -807,6 +814,21 @@ mod tests {
             GuestAuditLogScope::DedicatedLaunch,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn an_event_about_another_process_fails() {
+        for kind in ["worker.started", "worker.stopped", "worker.error"] {
+            let mut rows: Vec<_> = consistent_audit().lines().map(str::to_string).collect();
+            rows.insert(4, audit_line(kind, Some("session_id=session-1"), None));
+            let err = validate_guest_audit_report(
+                (rows.join("\n") + "\n").as_bytes(),
+                &report_json("exited", Some(0)),
+                GuestAuditLogScope::DedicatedLaunch,
+            )
+            .unwrap_err();
+            assert!(err.contains("is about a worker"), "{err}");
+        }
     }
 
     #[test]

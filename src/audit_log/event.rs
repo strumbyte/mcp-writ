@@ -45,6 +45,9 @@ pub enum EventType {
     ServerConnected,
     ServerDisconnected,
     ServerError,
+    WorkerStarted,
+    WorkerStopped,
+    WorkerError,
     // supply_chain
     HashVerified,
     HashMismatch,
@@ -82,6 +85,9 @@ impl EventType {
             Self::ServerConnected => "server.connected",
             Self::ServerDisconnected => "server.disconnected",
             Self::ServerError => "server.error",
+            Self::WorkerStarted => "worker.started",
+            Self::WorkerStopped => "worker.stopped",
+            Self::WorkerError => "worker.error",
             Self::HashVerified => "hash.verified",
             Self::HashMismatch => "hash.mismatch",
             Self::ToolsListChanged => "tools_list.changed",
@@ -109,7 +115,12 @@ impl EventType {
             Self::GuardStarted | Self::GuardStopped | Self::AuditReopened => "system",
             Self::PolicyLoaded | Self::PolicyReloaded | Self::PolicyError => "configuration",
             Self::SessionStarted | Self::SessionEnded => "session",
-            Self::ServerConnected | Self::ServerDisconnected | Self::ServerError => "server",
+            Self::ServerConnected
+            | Self::ServerDisconnected
+            | Self::ServerError
+            | Self::WorkerStarted
+            | Self::WorkerStopped
+            | Self::WorkerError => "server",
             Self::HashVerified
             | Self::HashMismatch
             | Self::ToolsListChanged
@@ -295,6 +306,8 @@ pub struct AuditEvent {
     pub action: Action,
     pub target_server: Option<String>,
     pub target_tool: Option<String>,
+    /// The process of the server the event is about, on `worker.*` records.
+    pub worker: Option<String>,
     /// Raw JSON-RPC `id` of the client request this event answers, when the
     /// event is tied to a specific request. Lets a `tool_call.denied`
     /// record be correlated with the request it responded to. The stored
@@ -337,6 +350,7 @@ impl AuditEvent {
             action,
             target_server: None,
             target_tool: None,
+            worker: None,
             request_id: None,
             policy_context: None,
             details: None,
@@ -356,6 +370,7 @@ impl AuditEvent {
         for field in [
             self.target_server.as_mut(),
             self.target_tool.as_mut(),
+            self.worker.as_mut(),
             self.request_id.as_mut(),
             self.details.as_mut(),
         ]
@@ -389,6 +404,7 @@ impl AuditEvent {
         for field in [
             self.target_server.as_deref(),
             self.target_tool.as_deref(),
+            self.worker.as_deref(),
             self.request_id.as_deref(),
             self.details.as_deref(),
         ]

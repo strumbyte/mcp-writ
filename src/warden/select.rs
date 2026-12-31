@@ -141,7 +141,7 @@ pub(crate) struct MaskedWorkloadPath {
 /// `command.resolve` check already failed: the masked screen stays
 /// silent for it and the launch's own resolve step reports that
 /// error.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct WorkloadVisibility {
     /// The resolved executable image — `resolve_launch`'s `exe`
     /// (canonicalized; the shebang-expanded interpreter on a pinned

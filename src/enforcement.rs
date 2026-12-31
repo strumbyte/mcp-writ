@@ -50,7 +50,7 @@ pub use model::{
     FsAccess, GrantOrigin, GrantSubject, GuestReportLink, GuestReportState, GuestRunnerIdentity,
     IdentityKind, IdentityPin, IsolationRecord, LAUNCH_REPORT_SCHEMA_VERSION, LaunchOutcome,
     LaunchReport, ObservationBasis, PinCheck, PinRole, PlannedControl, ProcessGrant,
-    RestrictionLevel, ToolDisposition,
+    RestrictionLevel, ToolDisposition, WorkerEnforcement, WorkerReport, WorkerStatus,
 };
 pub use plan::{PLAN_REPORT_SCHEMA_VERSION, PlanCheck, PlanCheckStatus, PlanReport, PlanStatus};
 pub use summary::{

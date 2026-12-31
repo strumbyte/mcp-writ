@@ -13,6 +13,7 @@ mod prepared;
 mod session;
 mod spawn;
 mod verify;
+mod workers;
 
 #[doc(hidden)]
 pub use cleanup::{wait_for_deferred_cleanups, wait_for_retained_pins};
@@ -167,10 +168,30 @@ pub struct SessionKeeps {
     /// plan rides the session like `_spawn_pin`. Linux needs nothing:
     /// its inherited descriptor names the snapshot, not a path.
     #[cfg(all(unix, not(target_os = "linux")))]
-    _exec_staging: Option<crate::verifier::hash::FdExecPlan>,
+    _exec_staging: Option<std::sync::Arc<crate::verifier::hash::FdExecPlan>>,
+    /// The processes beside the control worker's.
+    workers: Option<std::sync::Arc<workers::LateWorkers>>,
 }
 
 impl SessionKeeps {
+    /// End every process beside the control worker's, and complete their
+    /// part of `report`. `settle` gives them a moment to end by themselves.
+    pub(crate) async fn stop_workers(
+        &self,
+        settle: bool,
+        report: Option<&mut LaunchReport>,
+    ) -> Result<(), String> {
+        let Some(workers) = &self.workers else {
+            return Ok(());
+        };
+        let stopped = workers.stop(settle).await;
+        if let Some(report) = report {
+            report.workers.truncate(1);
+            report.workers.extend(workers.reports());
+        }
+        stopped
+    }
+
     /// Whether any held object makes post-exec path stability load-bearing.
     /// If no pin/staging object exists, descendant termination is a
     /// best-effort cleanliness property rather than a requirement for safely
@@ -210,8 +231,10 @@ impl Launched {
         let audit_logger = audit_logger.clone();
         let cleanup_registration = register_cleanup();
         let teardown = tokio::spawn(async move {
+            let stopped = self.keeps.stop_workers(false, None).await;
             let (reaped, released) =
                 finish_or_defer(Box::new(self.child), Box::new(self.keeps)).await;
+            let released = stopped.and(released);
             self.auditor_handle.abort();
             // Await the aborted task — `abort()` only schedules the stop,
             // and the audit bracket below must not close while the relay

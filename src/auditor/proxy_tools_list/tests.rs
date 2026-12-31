@@ -848,3 +848,26 @@ async fn held_client_list_is_errored_by_a_residual_release() {
     assert!(shared.held_client_list.lock().await.is_none());
     assert!(!shared.list_busy.load(Ordering::SeqCst));
 }
+
+/// A client that stopped reading must not keep a failed session open.
+#[tokio::test]
+async fn the_error_of_a_listing_does_not_wait_for_a_client_that_stopped_reading() {
+    let (mut shared, _abort_rx) = shared_for_test(false);
+    let (output, _unread) = tokio::io::duplex(8);
+    shared.client_out = Arc::new(Mutex::new(Box::new(output)));
+    tokio::time::timeout(
+        LIST_ERROR_WRITE_LIMIT * 5,
+        tell_list_client(&shared, Some("1")),
+    )
+    .await
+    .expect("the write is given up");
+
+    // Nor for one that another write is waiting for.
+    let _held = shared.client_out.lock().await;
+    tokio::time::timeout(
+        LIST_ERROR_WRITE_LIMIT * 5,
+        tell_list_client(&shared, Some("1")),
+    )
+    .await
+    .expect("the lock is given up");
+}

@@ -150,6 +150,7 @@ fn sample_report() -> LaunchReport {
             detail: None,
         }),
         correction_candidates: None,
+        workers: Vec::new(),
     }
 }
 
@@ -219,7 +220,7 @@ fn launch_report_serializes_all_sections() {
     let json = sample_report().to_json();
     let parsed = nojson::RawJson::parse(&json).expect("valid json");
     let root = parsed.value();
-    assert_eq!(member(root, "schema_version").as_string_str().unwrap(), "1");
+    assert_eq!(member(root, "schema_version").as_string_str().unwrap(), "2");
     assert_eq!(
         member(root, "launch_id").as_string_str().unwrap(),
         Uuid::nil().to_string()
@@ -1089,4 +1090,42 @@ fn allow_replaceable_paths_serializes_false_and_true() {
     report.allow_replaceable_paths = true;
     let json = report.to_json();
     assert!(json.contains(r#""allow_replaceable_paths":true"#));
+}
+
+/// A session that fails after its start does not make the control worker one
+/// that could not be started.
+#[test]
+fn a_failed_session_is_not_a_failed_control_worker() {
+    let outcome = |status, exit_code| LaunchOutcome {
+        status,
+        detail: None,
+        exit_code,
+    };
+    let started = |end, code| {
+        let mut report = sample_report();
+        report.workers = vec![WorkerReport {
+            control: true,
+            ..WorkerReport::new("a".to_string(), Vec::new())
+        }];
+        report.finish(outcome("running", None), None);
+        report.finish(end, code);
+        (report.workers[0].status, report.workers[0].exit_code)
+    };
+    assert_eq!(
+        started(outcome("failed", Some(1)), Some(0)),
+        (WorkerStatus::Exited, Some(0))
+    );
+    assert_eq!(
+        started(outcome("exited", Some(3)), Some(3)),
+        (WorkerStatus::Exited, Some(3))
+    );
+
+    let mut report = sample_report();
+    report.workers = vec![WorkerReport {
+        control: true,
+        ..WorkerReport::new("a".to_string(), Vec::new())
+    }];
+    report.finish(outcome("failed", Some(1)), None);
+    assert_eq!(report.workers[0].status, WorkerStatus::Failed);
+    assert_eq!(report.workers[0].exit_code, Some(1));
 }

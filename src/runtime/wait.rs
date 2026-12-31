@@ -66,9 +66,9 @@ impl ReportTarget {
     // `set_permissions`) and a constant `Ok` elsewhere — the lint only
     // sees the local cfg.
     #[cfg_attr(not(unix), allow(clippy::bind_instead_of_map))]
-    pub fn finish(mut self, outcome: LaunchOutcome, code: i32) -> i32 {
+    pub fn finish(mut self, outcome: LaunchOutcome, code: i32, control_code: Option<i32>) -> i32 {
         let status = outcome.status;
-        self.report.result = Some(outcome);
+        self.report.finish(outcome, control_code);
         if let Some(source) = &self.audit_snapshot_source {
             let report_dir = self
                 .path
@@ -138,16 +138,9 @@ fn finalize_report(
     code: i32,
     child: &mut RunningChild,
 ) -> i32 {
-    #[cfg(target_os = "linux")]
-    if let (Some(t), Some(src)) = (target.as_mut(), child.namespaced_report_source())
-        && let Some(mech) = t.report.plan.mechanism.as_mut()
-    {
-        let sess = mech.namespaced.get_or_insert_with(Default::default);
-        sess.sandbox_applied = src.sandbox_applied;
-        sess.proxy_lost = src.proxy_lost.load(std::sync::atomic::Ordering::Relaxed);
-        sess.stats = Some(src.stats.snapshot());
+    if let Some(t) = target.as_mut() {
+        child.record_proxy(&mut t.report.plan);
     }
-    let _ = child;
     if let Some(t) = target.as_mut()
         && let Some(tally) = t.call_tally.clone()
     {
@@ -198,7 +191,10 @@ fn finalize_report(
         });
     }
     match target {
-        Some(t) => t.finish(outcome, code),
+        Some(t) => {
+            let ended = child.try_wait().ok().flatten();
+            t.finish(outcome, code, ended.as_ref().map(observed_exit_code))
+        }
         None => code,
     }
 }
@@ -413,18 +409,41 @@ struct ShutdownSession {
     keeps: crate::runtime::launch::SessionKeeps,
 }
 
+fn with_failure(outcome: LaunchOutcome, code: i32, error: String) -> (LaunchOutcome, i32) {
+    let detail = match outcome.detail {
+        Some(detail) => format!("{detail}; {error}"),
+        None if outcome.status == "exited" => {
+            format!("workload exited with code {code}; {error}")
+        }
+        None => error,
+    };
+    eprintln!("{detail}");
+    let outcome = LaunchOutcome {
+        status: "failed",
+        detail: Some(detail),
+        exit_code: Some(1),
+    };
+    (outcome, 1)
+}
+
 /// Finalize the session while its child and resource owners are still live.
 async fn finish_session(
     mut child: RunningChild,
     audit_logger: &AuditLogger,
     session: ShutdownSession,
     reason: &'static str,
-    report: Option<ReportTarget>,
+    mut report: Option<ReportTarget>,
     outcome: LaunchOutcome,
     code: i32,
 ) -> i32 {
     #[cfg(unix)]
     crate::stop_signal::discard_dead_stderr();
+    // A session that ended in order has closed their input too.
+    let settle = outcome.status == "exited";
+    let stopped = session
+        .keeps
+        .stop_workers(settle, report.as_mut().map(|target| &mut target.report))
+        .await;
     #[cfg(target_os = "linux")]
     let cleanup = child
         .finish_linux_descendants()
@@ -442,24 +461,11 @@ async fn finish_session(
     #[cfg(any(target_os = "linux", windows))]
     let (outcome, code) = match cleanup {
         Ok(()) => (outcome, code),
-        Err(error) => {
-            let detail = match outcome.detail {
-                Some(detail) => format!("{detail}; {error}"),
-                None if outcome.status == "exited" => {
-                    format!("workload exited with code {code}; {error}")
-                }
-                None => error,
-            };
-            eprintln!("{detail}");
-            (
-                LaunchOutcome {
-                    status: "failed",
-                    detail: Some(detail),
-                    exit_code: Some(1),
-                },
-                1,
-            )
-        }
+        Err(error) => with_failure(outcome, code, error),
+    };
+    let (outcome, code) = match stopped {
+        Ok(()) => (outcome, code),
+        Err(error) => with_failure(outcome, code, error),
     };
     let audit = lifecycle::teardown(audit_logger, &session.audit, reason, &outcome).await;
     let (code, outcome) = fold_audit_shutdown(outcome, code, audit);
@@ -1221,7 +1227,7 @@ async fn signal_forward_exit(
 /// child. A signal death reports `128 + signal` instead of a bare `1` so a
 /// seccomp/Landlock kill (SIGSYS/SIGKILL) is not mistaken for an ordinary
 /// application error.
-fn observed_exit_code(status: &std::process::ExitStatus) -> i32 {
+pub(crate) fn observed_exit_code(status: &std::process::ExitStatus) -> i32 {
     if let Some(code) = status.code() {
         return code;
     }
@@ -1340,6 +1346,7 @@ mod tests {
             guest: None,
             isolation: None,
             correction_candidates: None,
+            workers: Vec::new(),
         };
         let dir = tempfile::tempdir().unwrap();
         let audit_dir = dir.path().join("logs");
@@ -1370,6 +1377,7 @@ mod tests {
                 exit_code: Some(0),
             },
             0,
+            None,
         );
         assert_eq!(code, 0);
         let text = std::fs::read_to_string(&path).unwrap();

@@ -1,9 +1,7 @@
 //! Which version 4 policies this build can start, and with what.
 
-use std::borrow::Cow;
-
 use crate::error::PolicyError;
-use crate::execution::ExecutionTarget;
+use crate::execution::{ExecutionSubstrate, ExecutionTarget, TargetOs};
 use crate::policy::Policy;
 
 use super::plan::plan_policy;
@@ -12,29 +10,42 @@ fn refusal(message: impl Into<String>) -> PolicyError {
     PolicyError::Validation(message.into())
 }
 
-/// The policy of the process a launch of `policy` starts: the policy itself
-/// up to version 3, and in version 4 the permissions of its only worker.
-/// `policy` is bound to one server.
-pub(crate) fn process_policy<'a>(
-    policy: &'a Policy,
+/// One process of a launch.
+pub(crate) struct ProcessPlan {
+    /// `None` up to version 3, which knows no workers.
+    pub(crate) worker: Option<String>,
+    /// The tools it runs, in version 4.
+    pub(crate) tools: Vec<String>,
+    /// What the OS sandbox enforces: the policy itself up to version 3, and
+    /// in version 4 the permissions of this worker.
+    pub(crate) policy: Policy,
+}
+
+/// The processes a launch of `policy` starts, the one that answers
+/// everything but tool calls first. `policy` is bound to one server.
+pub(crate) fn processes(
+    policy: &Policy,
     target: &ExecutionTarget,
-) -> Result<Cow<'a, Policy>, PolicyError> {
+) -> Result<Vec<ProcessPlan>, PolicyError> {
     if !policy.uses_isolation() {
-        return Ok(Cow::Borrowed(policy));
+        return Ok(vec![ProcessPlan {
+            worker: None,
+            tools: Vec::new(),
+            policy: policy.clone(),
+        }]);
     }
     let mut workers = plan_policy(policy, target)?.workers;
-    let worker = match workers.len() {
-        1 => workers.remove(0),
-        count => {
-            let names: Vec<&str> = workers.iter().map(|w| w.id.name.as_str()).collect();
-            return Err(refusal(format!(
-                "this build cannot run the tools of one server in separate processes yet, and \
-                 the policy needs {count} ({}); use 'workers \"shared\"' if every tool may have \
-                 all of these permissions",
-                names.join(", ")
-            )));
-        }
-    };
+    if workers.len() > 1
+        && let Some(reason) = split_refusal(target)
+    {
+        let names: Vec<&str> = workers.iter().map(|w| w.id.name.as_str()).collect();
+        return Err(refusal(format!(
+            "the policy needs {} processes for one server ({}), and {reason}; use 'workers \
+             \"shared\"' if every tool may have all of these permissions",
+            workers.len(),
+            names.join(", ")
+        )));
+    }
     for tool in policy.tools.iter().filter(|t| t.allowed) {
         let Some(network) = &tool.network else {
             continue;
@@ -47,14 +58,58 @@ pub(crate) fn process_policy<'a>(
             )));
         }
     }
-    let mut out = worker.process_policy;
-    out.grant_bindings = policy.grant_bindings.clone();
-    Ok(Cow::Owned(out))
+    workers.sort_by_key(|worker| !worker.control);
+    Ok(workers
+        .into_iter()
+        .map(|worker| {
+            let mut own = worker.process_policy;
+            own.grant_bindings = policy
+                .grant_bindings
+                .as_deref()
+                .and_then(|bindings| bindings.only_for(&own));
+            ProcessPlan {
+                worker: Some(worker.id.name),
+                tools: worker.tools,
+                policy: own,
+            }
+        })
+        .collect())
 }
 
-/// Refuse a policy that `process_policy` cannot turn into one process.
+/// Why this build does not run the tools of one server in several processes
+/// on `target`. Linux has more conditions, which depend on the machine.
+fn split_refusal(target: &ExecutionTarget) -> Option<&'static str> {
+    if target.substrate != ExecutionSubstrate::Native {
+        return Some("this build cannot run them apart inside a container or virtual machine yet");
+    }
+    match target.workload_os {
+        TargetOs::Linux => None,
+        TargetOs::Other(_) => Some("this build cannot run them apart on this system"),
+        TargetOs::MacOs => Some(
+            "on macOS it has not been confirmed on a real machine yet that the processes cannot \
+             reach each other",
+        ),
+        TargetOs::Windows => Some(
+            "on Windows it has not been confirmed on a real machine yet that the processes \
+             cannot reach each other",
+        ),
+    }
+}
+
+/// Refuse a policy that this build cannot start on `target`.
 pub fn check_launch(policy: &Policy, target: &ExecutionTarget) -> Result<(), PolicyError> {
-    process_policy(policy, target).map(drop)
+    processes(policy, target).map(drop)
+}
+
+/// [`check_launch`] for the runner inside a container, which sees a native
+/// target.
+pub fn check_guest_launch(policy: &Policy) -> Result<(), PolicyError> {
+    if processes(policy, &ExecutionTarget::native())?.len() > 1 {
+        return Err(refusal(
+            "this runner cannot run the tools of one server in separate processes",
+        ));
+    }
+    Ok(())
 }
 
 /// For components that read the rules of older versions only.
@@ -68,7 +123,7 @@ pub fn refuse_version_4(policy: &Policy, component: &str) -> Result<(), PolicyEr
 }
 
 /// Whether `policy` is one the OS sandbox can apply: anything up to version
-/// 3, and in version 4 what [`process_policy`] returned.
+/// 3, and in version 4 what [`processes`] returned.
 pub(crate) fn is_process_policy(policy: &Policy) -> bool {
     !policy.uses_isolation()
         || (policy.tools.is_empty()

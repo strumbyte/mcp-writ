@@ -6,7 +6,7 @@ use crate::audit_log::{
 };
 use crate::enforcement::{
     CodeIdentity, EnforcementObservation, EnforcementPlan, EnforcementSummary,
-    LAUNCH_REPORT_SCHEMA_VERSION, LaunchOutcome, LaunchReport, SandboxBackend,
+    LAUNCH_REPORT_SCHEMA_VERSION, LaunchOutcome, LaunchReport, SandboxBackend, WorkerReport,
 };
 use crate::error::WardenError;
 use crate::execution::ExecutionTarget;
@@ -265,9 +265,19 @@ pub(super) struct FailCtx<'a> {
     pub(super) dry_run: bool,
     pub(super) backend: SandboxBackend,
     pub(super) component: Emitter,
+    /// The processes the session would have, for its report.
+    pub(super) workers: Vec<WorkerReport>,
 }
 
 impl FailCtx<'_> {
+    pub(super) fn session(&self) -> crate::runtime::lifecycle::SessionAuditContext {
+        crate::runtime::lifecycle::SessionAuditContext {
+            launch_id: self.launch_id,
+            policy: self.policy_context.clone(),
+            component: self.component.as_str(),
+        }
+    }
+
     /// A report for a launch that never reached a running session — the
     /// plan the launch was built on plus whatever observations the
     /// failed stage produced, and `result = failed` so a `--report`
@@ -282,7 +292,7 @@ impl FailCtx<'_> {
         code_identity: CodeIdentity,
         detail: String,
     ) -> Box<LaunchReport> {
-        Box::new(LaunchReport {
+        let mut report = Box::new(LaunchReport {
             schema_version: LAUNCH_REPORT_SCHEMA_VERSION,
             launch_id: self.launch_id,
             created_at: now_iso8601_millis(),
@@ -292,17 +302,23 @@ impl FailCtx<'_> {
             allow_replaceable_paths: crate::fspriv::replaceable_paths_permitted(),
             plan,
             observations,
-            result: Some(LaunchOutcome {
-                status: "failed",
-                detail: Some(detail),
-                exit_code: Some(1),
-            }),
+            result: None,
             code_identity: Some(code_identity),
             guest_runner: None,
             guest: None,
             isolation: None,
             correction_candidates: None,
-        })
+            workers: self.workers.clone(),
+        });
+        report.finish(
+            LaunchOutcome {
+                status: "failed",
+                detail: Some(detail),
+                exit_code: Some(1),
+            },
+            None,
+        );
+        report
     }
 
     pub(super) fn failure_audit(&self) -> FailureAudit {

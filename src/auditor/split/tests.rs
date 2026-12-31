@@ -51,6 +51,9 @@ struct Script {
     /// Does one thing after another: ends each `tools/call`, before it reads
     /// on, only when the test lets it.
     serial: Option<Arc<Notify>>,
+    /// What it answers to `tools/list` instead, from its id, once this many
+    /// requests of that kind have come after the test set it.
+    on_list: Arc<Mutex<Option<(usize, Says)>>>,
     /// While set, `tools/list` gets no answer.
     lists_nothing: Arc<AtomicBool>,
     /// At a request with this method stops listening, says what it says and
@@ -191,6 +194,12 @@ fn replies(script: &Script, line: &str) -> Vec<String> {
             r#"{{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{capabilities},"ttlMs":0,"cacheScope":"private"}}"#
         ),
         "tools/list" => {
+            if let Some((left, says)) = &mut *script.on_list.lock().unwrap() {
+                match left.checked_sub(1) {
+                    Some(fewer) => *left = fewer,
+                    None => return says(&id),
+                }
+            }
             let description = script.description.lock().unwrap().clone();
             let tool = |name: &str| {
                 format!(
@@ -973,6 +982,63 @@ async fn a_client_whose_listing_cannot_be_repeated_is_told_under_its_id() {
     s.open().await;
     s.call(1, "write").await;
     s.next().await;
+    armed.store(true, Ordering::SeqCst);
+    s.send(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+        .await;
+    let answer = s.next().await;
+    assert!(
+        answer.contains(r#""id":2"#) && answer.contains("error"),
+        "{answer}"
+    );
+    assert!(s.end().await.is_err());
+}
+
+#[tokio::test]
+async fn a_client_whose_repeated_listing_fails_is_told_under_its_id() {
+    let text = Arc::new(Mutex::new("one".to_string()));
+    let control = Script {
+        description: text.clone(),
+        ..Script::default()
+    };
+    let on_list = control.on_list.clone();
+    let writer = Script {
+        description: Arc::new(Mutex::new("one".to_string())),
+        ..Script::default()
+    };
+    let mut s = session(control, writer, Ok(Script::default()));
+    s.open().await;
+    s.call(1, "write").await;
+    s.next().await;
+    *text.lock().unwrap() = "two".to_string();
+    *on_list.lock().unwrap() = Some((1, |id| {
+        vec![format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32603,"message":"no"}}}}"#
+        )]
+    }));
+    s.send(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+        .await;
+    let answer = s.next().await;
+    assert!(
+        answer.contains(r#""id":2"#) && answer.contains("error"),
+        "{answer}"
+    );
+    assert!(s.end().await.is_err());
+}
+
+#[tokio::test]
+async fn a_client_whose_listing_stops_between_pages_is_told_under_its_id() {
+    let armed = Arc::new(AtomicBool::new(false));
+    let first_page: Says = |id| {
+        vec![format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[],"nextCursor":"more"}}}}"#
+        )]
+    };
+    let control = Script {
+        stops_listening: Some(("tools/list", armed.clone(), first_page)),
+        ..Script::default()
+    };
+    let mut s = session(control, Script::default(), Ok(Script::default()));
+    s.open().await;
     armed.store(true, Ordering::SeqCst);
     s.send(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
         .await;

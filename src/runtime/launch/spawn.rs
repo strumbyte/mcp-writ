@@ -27,21 +27,6 @@ impl<'a> PreparedLaunch<'a> {
         exec: &ExecSpelling,
         code_identity: &CodeIdentity,
     ) -> Result<Spawned, LaunchError> {
-        // PR-16 — the namespaced route's session context (audit sink,
-        // correlation id, resolved upstream). `Some` only when the Linux
-        // selection resolved `namespaced`; the Warden dispatch routes on
-        // its stored selection, so this block only feeds the context.
-        #[cfg(target_os = "linux")]
-        let ns_ctx = (self.warden.linux_selected_mechanism()
-            == Some(crate::execution::LinuxNativeMechanism::Namespaced))
-        .then(|| crate::warden::NamespacedLaunchCtx {
-            launch_id: self.fail.launch_id,
-            upstream: self.warden.linux_selection().and_then(|s| s.dns_upstream),
-            audit: self.fail.audit_logger.clone(),
-            policy_ctx: self.fail.policy_context.clone(),
-        });
-        #[cfg(not(target_os = "linux"))]
-        let ns_ctx = None;
         // The allowlist diagnosis for this launch — `Some` only when the
         // environment restriction consults a list — is a names-only
         // snapshot of this process's parent environment, re-read through
@@ -60,6 +45,11 @@ impl<'a> PreparedLaunch<'a> {
         // options diverged would re-read rather than misreport.
         self.warden
             .set_env_contract(&self.spawn_opts, env_contract.clone());
+        for worker in &mut self.workers {
+            worker
+                .warden
+                .set_env_contract(&self.spawn_opts, env_contract.clone());
+        }
         // The last identity check before the spawn — run after the exec
         // plan/argv are built *and* after the env contract is bound, so
         // nothing remains between it and the dispatch: a retarget while
@@ -90,27 +80,20 @@ impl<'a> PreparedLaunch<'a> {
             if self.warden.guest_entrypoint {
                 self.warden.guest_spawn_pin = self.spawn_pin.clone();
             }
-        }
-        let attempt = match self.sandbox_skip_reason {
-            Some(reason) => self.warden.spawn_unsandboxed_async_exe_with_report(
-                &exec.exe,
-                &exec.argv,
-                &self.spawn_opts,
-                reason,
-                self.fail.dry_run,
-            ),
-            None => {
-                self.warden
-                    .spawn_child_async_exe_with_report_ctx(
-                        &exec.exe,
-                        &exec.argv,
-                        &self.spawn_opts,
-                        self.fail.dry_run,
-                        ns_ctx,
-                    )
-                    .await
+            for worker in &mut self.workers {
+                worker.warden.pinned_launch = self.spawn_pin.is_some();
             }
-        };
+        }
+        let attempt = super::workers::spawn(
+            &self.warden,
+            exec,
+            &self.spawn_opts,
+            self.sandbox_skip_reason,
+            self.fail.dry_run,
+            self.fail.audit_logger,
+            &self.fail.session(),
+        )
+        .await;
         let WardenReport {
             mut plan,
             mut observations,

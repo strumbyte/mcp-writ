@@ -16,6 +16,7 @@ use crate::error::AuditorError;
 use super::error::{LaunchError, LaunchErrorKind};
 use super::observations::{identity_observation, weakened_os_tokens};
 use super::prepared::{ExecSpelling, PreparedLaunch, Spawned};
+use super::workers::{LateWorkers, Program};
 use super::{Launched, SessionKeeps};
 
 #[cfg(test)]
@@ -116,6 +117,7 @@ impl<'a> PreparedLaunch<'a> {
                             require_lifetime_boundary,
                             #[cfg(all(unix, not(target_os = "linux")))]
                             _exec_staging: exec.fd_exec,
+                            workers: None,
                         }),
                     },
                     report,
@@ -143,6 +145,30 @@ impl<'a> PreparedLaunch<'a> {
         } else {
             None
         };
+        let session_audit = self.fail.session();
+        let workers = (!self.workers.is_empty()).then(|| {
+            LateWorkers::new(
+                self.workers,
+                Program {
+                    exec: std::sync::Arc::new(ExecSpelling {
+                        exe: exec.exe.clone(),
+                        argv: exec.argv.clone(),
+                        #[cfg(unix)]
+                        fd_exec: exec.fd_exec.clone(),
+                    }),
+                    resolved: resolved_exe.to_path_buf(),
+                    pin: self.spawn_pin.clone(),
+                    options: self.spawn_opts.clone(),
+                    skip_sandbox: self.sandbox_skip_reason,
+                    dry_run: self.fail.dry_run,
+                    #[cfg(target_os = "linux")]
+                    require_lifetime_boundary,
+                },
+                self.fail.audit_logger.clone(),
+                session_audit.clone(),
+            )
+        });
+        let split = workers.as_ref().map(LateWorkers::plan);
         let auditor = Auditor::new(self.policy, self.fail.audit_logger.clone())
             .with_dry_run(self.fail.dry_run)
             .with_fail_on(self.fail_on)
@@ -174,7 +200,7 @@ impl<'a> PreparedLaunch<'a> {
             }
         }
 
-        let report = LaunchReport {
+        let mut report = LaunchReport {
             schema_version: LAUNCH_REPORT_SCHEMA_VERSION,
             launch_id: self.fail.launch_id,
             created_at: now_iso8601_millis(),
@@ -184,13 +210,7 @@ impl<'a> PreparedLaunch<'a> {
             allow_replaceable_paths: crate::fspriv::replaceable_paths_permitted(),
             plan,
             observations,
-            // The session is now running; the caller rewrites this with the
-            // observed outcome at exit.
-            result: Some(LaunchOutcome {
-                status: "running",
-                detail: None,
-                exit_code: None,
-            }),
+            result: None,
             code_identity: Some(code_identity),
             // `mcp-secure-runner` fills this in when it re-emits the report
             // as its own guest-side record.
@@ -199,14 +219,20 @@ impl<'a> PreparedLaunch<'a> {
             // A native launch involves no isolation backend.
             isolation: None,
             correction_candidates: None,
+            workers: self.fail.workers.clone(),
         };
+        // The session is now running; the caller rewrites this with the
+        // observed outcome at exit.
+        report.finish(
+            LaunchOutcome {
+                status: "running",
+                detail: None,
+                exit_code: None,
+            },
+            None,
+        );
         tracing::debug!("launch report: {}", report.to_json());
 
-        let session_audit = crate::runtime::lifecycle::SessionAuditContext {
-            launch_id: self.fail.launch_id,
-            policy: self.fail.policy_context.clone(),
-            component: self.fail.component.as_str(),
-        };
         // The audited session opens: `session.started` brackets the relay's
         // lifetime, `server.connected` records the spawn inside it. Both
         // share the launch_id correlation the report carries.
@@ -367,7 +393,7 @@ impl<'a> PreparedLaunch<'a> {
                         "injected auditor relay first-poll failure",
                     )));
                 }
-                auditor.run(child_stdin, child_stdout).await
+                auditor.run_split(child_stdin, child_stdout, split).await
             })
         };
 
@@ -382,6 +408,7 @@ impl<'a> PreparedLaunch<'a> {
                 require_lifetime_boundary,
                 #[cfg(all(unix, not(target_os = "linux")))]
                 _exec_staging: exec.fd_exec,
+                workers,
             },
             stop_signals,
             call_tally,

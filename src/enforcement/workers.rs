@@ -229,14 +229,15 @@ impl WorkerPlanRecord {
                 }
             }
         }
-        let sizes: Vec<String> = self
-            .workers
-            .iter()
-            .flat_map(|w| w.counts.iter().map(|c| c.describe()))
-            .collect();
-        if !sizes.is_empty() {
+        for worker in self.workers.iter().filter(|w| !w.counts.is_empty()) {
+            let sizes: Vec<String> = worker.counts.iter().map(|c| c.describe()).collect();
+            let whose = if self.workers.len() > 1 {
+                format!(" for worker '{}'", worker.name)
+            } else {
+                String::new()
+            };
             out.push(format!(
-                "with the files on this machine: {}",
+                "with the files on this machine{whose}: {}",
                 sizes.join("; ")
             ));
         }
