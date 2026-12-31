@@ -14,7 +14,7 @@ use crate::policy::Policy;
 
 use super::super::SpawnOptions;
 use super::super::macos_sandbox::SpawnLiveness;
-use super::{control, fail_os_controls, observation, planned, unconfirmed_denies};
+use super::{control, fail_os_controls, observation, planned, unconfirmed};
 
 pub(crate) fn os_controls(
     policy: &Policy,
@@ -58,7 +58,14 @@ pub(crate) fn os_controls(
             ControlLayer::Os,
             "sbpl",
             ControlState::Planned,
-            Some("fixed baseline (fork/exec/signal/sysctl/mach services)".to_string()),
+            Some(
+                if policy.denies_child_processes() {
+                    "fixed baseline (exec/signal/sysctl/mach services); fork is not allowed"
+                } else {
+                    "fixed baseline (fork/exec/signal/sysctl/mach services)"
+                }
+                .to_string(),
+            ),
         ),
         control(
             "os.syscalls",
@@ -250,9 +257,9 @@ pub(crate) fn os_plan_grants(
 pub(crate) fn os_limitations(
     policy: &Policy,
     out: &mut Vec<String>,
-    _mechanism: WindowsNativeMechanism,
+    mechanism: WindowsNativeMechanism,
 ) {
-    out.extend(unconfirmed_denies(policy));
+    out.extend(unconfirmed(policy, mechanism));
     out.push(
         "sandbox-exec does not expose whether the kernel accepted the SBPL \
          profile; the report records profile generation, the spawn result, \

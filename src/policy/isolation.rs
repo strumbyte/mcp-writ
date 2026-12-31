@@ -450,6 +450,12 @@ impl Policy {
         self.version >= ISOLATION_VERSION
     }
 
+    /// Whether the process this policy describes must not start others. Up to
+    /// version 3 no policy says so.
+    pub fn denies_child_processes(&self) -> bool {
+        self.uses_isolation() && self.runtime_process != Some(true)
+    }
+
     pub fn server_isolation(&self, server: Option<&str>) -> Option<&ServerIsolation> {
         self.isolation
             .iter()

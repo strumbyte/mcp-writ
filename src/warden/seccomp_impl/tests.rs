@@ -207,6 +207,78 @@ fn fork_vfork_expand_to_flag_constrained_clone() {
     }
 }
 
+/// The names `syscalls.allowed` lists for a server that may start threads
+/// and processes, in a policy that allows no child processes.
+fn without_children() -> Policy {
+    let names = [
+        "fork", "vfork", "clone", "clone3", "execve", "read", "write",
+    ];
+    Policy {
+        version: 4,
+        runtime_process: Some(false),
+        syscalls: crate::policy::SyscallPolicy {
+            allowed: names.map(String::from).to_vec(),
+            ..Default::default()
+        },
+        ..Policy::default()
+    }
+}
+
+#[test]
+fn a_policy_without_child_processes_leaves_only_threads() {
+    let mut policy = without_children();
+    let numbers = |policy: &Policy| {
+        let names = allowed_syscall_names(policy, false);
+        collect_syscall_rules(policy, &names, false).unwrap()
+    };
+    let rules = numbers(&policy);
+    assert_eq!(rules.get(&libc::SYS_clone).map(Vec::len), Some(1));
+    assert!(!rules.contains_key(&libc::SYS_clone3));
+    #[cfg(target_arch = "x86_64")]
+    for nr in [libc::SYS_fork, libc::SYS_vfork] {
+        assert!(!rules.contains_key(&nr));
+    }
+    assert!(rules.contains_key(&libc::SYS_execve));
+
+    // "fork" alone reaches SYS_clone on some architectures; it gives no
+    // threads.
+    policy.syscalls.allowed = vec!["fork".into(), "vfork".into()];
+    assert!(numbers(&policy).is_empty());
+
+    policy.syscalls.allowed = vec!["clone".into()];
+    policy.syscalls.denied = vec!["clone".into()];
+    assert!(numbers(&policy).is_empty(), "a deny still wins");
+
+    policy = without_children();
+    policy.runtime_process = Some(true);
+    assert!(numbers(&policy)[&libc::SYS_clone].is_empty());
+    policy.runtime_process = None;
+    policy.version = 3;
+    assert!(numbers(&policy)[&libc::SYS_clone].is_empty());
+}
+
+#[test]
+fn the_report_says_that_child_processes_are_refused() {
+    let grants = syscall_grant_intents(&without_children(), false, false);
+    let grant = |wanted: &str| {
+        let found = grants
+            .iter()
+            .find(|g| matches!(&g.subject, GrantSubject::Syscall { name } if name == wanted));
+        let found = found.unwrap();
+        (found.state, found.reason.clone().unwrap_or_default())
+    };
+    for (name, state, text) in [
+        ("fork", ControlState::Skipped, "does not allow"),
+        ("vfork", ControlState::Skipped, "does not allow"),
+        ("clone", ControlState::Planned, "threads only"),
+        ("clone3", ControlState::Planned, "not implemented"),
+    ] {
+        let (found, reason) = grant(name);
+        assert_eq!(found, state, "{name}");
+        assert!(reason.contains(text), "{name}: {reason}");
+    }
+}
+
 #[test]
 fn fork_pinned_reason_matches_clone_allowance() {
     let fork_grant = |names: &[&str]| {

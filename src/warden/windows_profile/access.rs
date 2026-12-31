@@ -516,6 +516,7 @@ impl AppContainerSandbox {
 
         Ok(AppContainerSandbox {
             launch_pins: Default::default(),
+            no_children: false,
             profile_name,
             profile_deleted: false,
             container_sid,

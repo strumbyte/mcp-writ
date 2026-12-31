@@ -1662,6 +1662,32 @@ fn run_descendant_probe(
     (verdict, net_verdict, control_verdict)
 }
 
+/// The part of the ban that every mechanism uses: a Job of one process.
+#[test]
+fn a_job_of_one_process_leaves_threads_and_refuses_children() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("server.exe");
+    crate::testutil::compile_windows_fixture("windows_isolation/child_process_fixture.rs", &image);
+    for no_children in [true, false] {
+        let mut child = spawn::spawn_inner(
+            None,
+            None,
+            Some(&image),
+            &image.to_string_lossy(),
+            &[],
+            Some(&SpawnOptions::default()),
+            no_children,
+        )
+        .map_err(WinSpawnError::into_warden_error)
+        .expect("start the server");
+        drop(child.stdin.take());
+        let text = std::io::read_to_string(child.stdout.take().unwrap()).unwrap();
+        assert!(text.contains("thread=ok"), "{no_children}: {text}");
+        assert!(!no_children || text.contains("child=fail:"), "{text}");
+        assert!(no_children || text.contains("child=ok"), "{text}");
+    }
+}
+
 /// A process the workload spawns is contained exactly like the workload:
 /// same AppContainer token, same Job, no write outside the policy, and no
 /// outbound connection without the network capability.

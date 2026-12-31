@@ -590,6 +590,15 @@ impl Warden {
         Self::with_windows_mechanism(policy, WindowsNativeMechanism::default())
     }
 
+    /// Whether the sandbox keeps the launched process from starting others.
+    pub(crate) fn denies_child_processes(&self) -> bool {
+        self.policy.denies_child_processes()
+    }
+
+    pub(crate) fn unconfirmed_child_ban(&self) -> Option<&'static str> {
+        worker_files::unconfirmed_child_ban(&self.policy, self.windows_mechanism)
+    }
+
     /// [`Self::new`] with an explicit native Windows sandbox mechanism.
     /// The selection is fail-closed: `Psec` on a host whose capability
     /// probe fails — or on a non-Windows host — refuses the launch, it

@@ -47,15 +47,6 @@ pub(crate) fn process_policy<'a>(
             )));
         }
     }
-    if !policy
-        .effective_runtime(worker.id.server.as_deref())
-        .process
-    {
-        return Err(refusal(
-            "this build cannot keep a version 4 server from starting child processes yet; \
-             declare 'runtime { process { allow } }' to accept that",
-        ));
-    }
     let mut out = worker.process_policy;
     out.grant_bindings = policy.grant_bindings.clone();
     Ok(Cow::Owned(out))
@@ -82,5 +73,5 @@ pub(crate) fn is_process_policy(policy: &Policy) -> bool {
     !policy.uses_isolation()
         || (policy.tools.is_empty()
             && policy.isolation.is_empty()
-            && policy.runtime_process == Some(true))
+            && policy.runtime_process.is_some())
 }

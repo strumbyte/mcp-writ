@@ -565,7 +565,13 @@ pub(super) fn spawn_sandboxed(
     }
     grants_out.extend(grants);
 
-    let child = match super::windows_proc::spawn_inner_psec(env, program, command, args) {
+    let child = match super::windows_proc::spawn_inner_psec(
+        env,
+        program,
+        command,
+        args,
+        policy.denies_child_processes(),
+    ) {
         Ok(child) => child,
         Err(e) => {
             tracing::warn!(

@@ -14,6 +14,20 @@ use super::prepared::{ExecSpelling, PreparedLaunch};
 // report inline avoids obscuring ownership for an allocation-sensitive hot path.
 #[allow(clippy::result_large_err)]
 impl<'a> PreparedLaunch<'a> {
+    /// Where the policy allows no child processes: a server that cannot start
+    /// without one only exits, so say why beforehand.
+    pub(super) fn warn_of_refused_children(&self, exe: &Path) {
+        if self.sandbox_skip_reason.is_some() || !self.warden.denies_child_processes() {
+            return;
+        }
+        if let Some(text) = self.warden.unconfirmed_child_ban() {
+            tracing::warn!("{text}");
+        }
+        if let Some(note) = crate::workload::needs_child_processes(&self.argv0, exe) {
+            tracing::warn!("{note}");
+        }
+    }
+
     /// Resolve `argv[0]` to the exec image. When the policy pins
     /// workload identity (`has_hashes`), a `#!` script expands to the
     /// interpreter-plus-script launch the kernel would perform: the

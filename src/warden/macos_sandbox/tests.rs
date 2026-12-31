@@ -540,6 +540,18 @@ fn worker(read: &[String], write: &[String], denied: &[String]) -> Policy {
 }
 
 #[test]
+fn child_processes_are_allowed_only_by_declaration() {
+    let mut policy = worker(&[], &[], &[]);
+    for (declared, expected) in [(None, false), (Some(false), false), (Some(true), true)] {
+        policy.runtime_process = declared;
+        let sbpl = generate_sbpl(&policy).unwrap();
+        assert_eq!(sbpl.contains("process-fork"), expected, "{declared:?}");
+        // The launch itself needs this one.
+        assert!(sbpl.contains("(allow process-exec)"), "{sbpl}");
+    }
+}
+
+#[test]
 fn a_worker_may_be_denied_a_part_of_what_it_is_allowed() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();

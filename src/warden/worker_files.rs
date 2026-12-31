@@ -11,7 +11,7 @@ use crate::enforcement::{
     ControlState, CountStatus, FsAccess, GrantOrigin, GrantSubject, ProcessGrant, WorkerCountRecord,
 };
 use crate::error::{SandboxStage, WardenError};
-use crate::execution::TargetOs;
+use crate::execution::{TargetOs, WindowsNativeMechanism};
 use crate::policy::Policy;
 use crate::policy::grant_binding::GrantBindings;
 use crate::policy::isolation::carve::pattern::DenyPattern;
@@ -139,16 +139,31 @@ pub(crate) fn prepare(
         .collect();
     let files = WorkerFiles { grants, scan };
     if first {
-        files.warn();
+        files.warn(policy);
     }
     Ok(files)
 }
 
 /// Only Linux has shown that a denied part of an allowed range stays closed.
-pub(crate) fn unconfirmed_denies(any: bool) -> Option<&'static str> {
+pub(crate) fn unconfirmed_denies(policy: &Policy) -> Option<&'static str> {
+    let any = policy.uses_isolation() && !policy.fs.denied_paths.is_empty();
     (any && !cfg!(target_os = "linux")).then_some(
         "'deny' inside an allowed range is applied, but has not been confirmed on a real machine \
          with this mechanism, so do not rely on it",
+    )
+}
+
+/// Linux and AppContainer have shown that a server without the permission
+/// cannot start child processes.
+pub(crate) fn unconfirmed_child_ban(
+    policy: &Policy,
+    windows: WindowsNativeMechanism,
+) -> Option<&'static str> {
+    let confirmed = cfg!(target_os = "linux")
+        || (cfg!(windows) && windows == WindowsNativeMechanism::AppContainer);
+    (policy.denies_child_processes() && !confirmed).then_some(
+        "child processes are refused, but this has not been confirmed on a real machine with this \
+         mechanism, so do not rely on it",
     )
 }
 
@@ -387,13 +402,13 @@ impl WorkerFiles {
     }
 
     /// Tell the operator what the scan could not check.
-    fn warn(&self) {
+    fn warn(&self, policy: &Policy) {
         for grant in &self.grants {
             if let Some(reason) = grant.withheld() {
                 tracing::warn!("no access to '{}': {reason}", grant.spelling);
             }
         }
-        if let Some(text) = unconfirmed_denies(!self.scan.denies().is_empty()) {
+        if let Some(text) = unconfirmed_denies(policy) {
             tracing::warn!("{text}");
         }
         for (paths, what) in [

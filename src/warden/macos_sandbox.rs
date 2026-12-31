@@ -964,8 +964,17 @@ pub(super) fn sbpl_profile_for_spawn(
     p.push_str("(version 1)\n(deny default)\n");
 
     // --- Essential process operations ---
+    if !policy.denies_child_processes() {
+        emit_rule(
+            &mut p,
+            &mut grants,
+            "process-fork",
+            "operation",
+            "process-fork",
+            GrantOrigin::OsImplementation,
+        );
+    }
     for op in [
-        "process-fork",
         "process-exec",
         "signal (target self)",
         "process-info* (target same-sandbox)",

@@ -1151,3 +1151,27 @@ fn test_resolve_launch_nonblank_separator_stays_in_token() {
         "unexpected refusal reason: {err}"
     );
 }
+
+#[test]
+fn launchers_that_need_child_processes_are_named() {
+    let note = |argv0: &str, exe: &str| needs_child_processes(argv0, Path::new(exe));
+    for (argv0, exe) in [
+        ("npx", "/usr/lib/node_modules/npm/bin/npx-cli.js"),
+        ("uv", "/usr/bin/uv"),
+        ("server", "/usr/bin/timeout"),
+        ("env", "/usr/bin/timeout"),
+        ("cmd.exe", "C:/Windows/System32/cmd.exe"),
+    ] {
+        let text = note(argv0, exe).unwrap_or_else(|| panic!("{argv0}"));
+        assert!(text.contains("process { allow }"), "{text}");
+    }
+    for (argv0, exe) in [
+        ("python3", "/usr/bin/python3.12"),
+        ("node", "/usr/bin/node"),
+        ("env", "/usr/bin/env"),
+        ("deno", "/usr/bin/deno"),
+        ("server", "/opt/server"),
+    ] {
+        assert_eq!(note(argv0, exe), None, "{argv0}");
+    }
+}

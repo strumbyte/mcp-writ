@@ -99,6 +99,42 @@ fn a_denied_part_stays_closed_to_the_server() {
 }
 
 #[test]
+fn child_processes_start_only_where_allowed() {
+    if !require_appcontainer() {
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let image = root.join("server.exe");
+    crate::testutil::compile_windows_fixture("windows_isolation/child_process_fixture.rs", &image);
+    for allowed in [None, Some(false), Some(true)] {
+        let mut policy = worker(&root, &[]);
+        policy.fs.executable = std::mem::take(&mut policy.fs.read_write);
+        policy.runtime_process = allowed;
+        let mut grants = Vec::new();
+        let mut child = spawn_sandboxed(
+            &policy,
+            Some(&image),
+            &image.to_string_lossy(),
+            &[],
+            &SpawnOptions::default(),
+            &mut grants,
+        )
+        .map_err(WinSpawnError::into_warden_error)
+        .expect("start the worker");
+        drop(child.stdin.take());
+        let text = std::io::read_to_string(child.stdout.take().unwrap()).unwrap();
+        assert!(text.contains("thread=ok"), "{allowed:?}: {text}");
+        let expected = if allowed == Some(true) {
+            "child=ok"
+        } else {
+            "child=fail:"
+        };
+        assert!(text.contains(expected), "{allowed:?}: {text}\n{grants:?}");
+    }
+}
+
+#[test]
 fn a_denied_place_open_to_every_package_stops_the_launch() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().canonicalize().unwrap();

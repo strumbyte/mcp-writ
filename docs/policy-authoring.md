@@ -518,8 +518,7 @@ Up to version 3 all tools of a server run in one process, so the OS grants every
 
 Version 4 declares which tools may share a process (a *worker*). **This build starts a version 4 policy only when all of the following hold;** otherwise `run` and the container commands stop with an explanation, and `check` and `plan` still show the layout:
 
-- one worker is enough: every tool has the same permissions, or `workers "shared"` accepts the sum;
-- `runtime { process { allow } }` accepts that the server may start child processes, which this build cannot prevent yet;
+- one worker is enough: every tool has the same permissions, or `workers "shared"` accepts the sum; and
 - no tool has a `network` `allow` or `inbound`. What the whole server may reach goes into `runtime`.
 
 `self-test`, `dns-gate` and the proof-of-concept launchers accept versions 1–3 only. On Linux, `defaults.syscalls` must include `execve`, as before. The example below needs two workers, so it can be checked but not started.
@@ -556,6 +555,12 @@ server "files" {
 | `argument="source"` on a tool's `allow`/`deny` | The rule applies to that argument only. An argument with its own `allow` uses no unnamed `allow` |
 | `argument=#false` on a tool's `allow` | The process needs it, no argument may name it |
 | tool `network { inbound allow=#true }`, `process { allow }` | Accepting connections and starting child processes, both refused unless declared |
+
+Without `process { allow }` in `runtime` or in a tool of the same worker, the server cannot start child processes. Threads work. Where they are allowed, child processes have the same limits as the server. Keep in mind:
+
+- `npx`, `uvx`, `uv run`, `npm` and the like start the server as another process. Launch the server itself, as in `node server.js`, or declare `runtime { process { allow } }`. The `python.exe` of a venv on Windows starts the Python it was made from as another process. Launching that Python directly needs no permission, but it does not find packages installed only in the venv; declare the permission in that case. `run` and `plan` say so when the name shows it.
+- On Linux the server can still replace itself with another program (`execve`). That adds no process and lifts no limit.
+- The ban has been tested on Linux and with AppContainer on Windows. PSEC and macOS apply it without a test on a real machine. They warn at launch, and you should not rely on it there.
 
 A `deny` may take a part out of a wider `allow`:
 

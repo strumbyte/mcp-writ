@@ -26,6 +26,13 @@ const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
 /// absent on this path).
 const PROC_THREAD_ATTRIBUTE_SECURITY_ENVIRONMENT: usize = 0x0002_0023;
 
+/// PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY
+/// = ProcThreadAttributeValue(14, FALSE, TRUE, FALSE) = 14 | 0x20000 = 0x2000E
+const PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY: usize = 0x0002_000E;
+
+/// The process may not create others.
+const PROCESS_CREATION_CHILD_PROCESS_RESTRICTED: u32 = 0x0000_0001;
+
 /// Closes pipe handles and an initialized attribute list unless ownership
 /// has been transferred to a successful `WindowsChild`.
 struct SpawnCleanup {
@@ -120,7 +127,16 @@ impl AppContainerSandbox {
             });
         }
         self.spawn_attempted = true;
-        spawn_inner(Some(self), None, program, command, args, Some(opts))
+        let no_children = self.no_children;
+        spawn_inner(
+            Some(self),
+            None,
+            program,
+            command,
+            args,
+            Some(opts),
+            no_children,
+        )
     }
 }
 
@@ -292,8 +308,9 @@ pub(in crate::warden) fn spawn_inner_psec(
     program: Option<&Path>,
     command: &str,
     args: &[String],
+    no_children: bool,
 ) -> Result<WindowsChild, WinSpawnError> {
-    spawn_inner(None, Some(env), program, command, args, None)
+    spawn_inner(None, Some(env), program, command, args, None, no_children)
 }
 
 /// Spawn a process without an AppContainer profile, keeping the sandboxed
@@ -306,7 +323,8 @@ pub(in crate::warden) fn spawn_unsandboxed(
     args: &[String],
     opts: &SpawnOptions,
 ) -> Result<WindowsChild, WardenError> {
-    spawn_inner(None, None, program, command, args, Some(opts)).map_err(|e| e.into_warden_error())
+    spawn_inner(None, None, program, command, args, Some(opts), false)
+        .map_err(|e| e.into_warden_error())
 }
 
 /// Shared `CreateProcessW` pipeline. `sandbox` adds the
@@ -317,6 +335,9 @@ pub(in crate::warden) fn spawn_unsandboxed(
 /// `lpEnvironment = NULL` (the PSEC contract); `Some(opts)` encodes
 /// the caller's environment block.
 ///
+/// `no_children` limits the Job to the one process, and restricts an
+/// AppContainer process itself as well.
+///
 /// Errors carry the [`WinStage`] they occurred at so the launch report
 /// can name exactly which of pipes/attributes, `CreateProcessW`, Job
 /// setup, Job assignment, or execution start failed. When the termination
@@ -324,13 +345,14 @@ pub(in crate::warden) fn spawn_unsandboxed(
 /// Job and pipes are torn down before `Err` returns; when that wait fails,
 /// the deferred cleanup owner retains the process and Job until termination
 /// is confirmed rather than closing them early.
-fn spawn_inner(
+pub(super) fn spawn_inner(
     mut sandbox: Option<&mut AppContainerSandbox>,
     mut security_env: Option<super::super::windows_psec::PsecEnvironment>,
     program: Option<&Path>,
     command: &str,
     args: &[String],
     opts: Option<&SpawnOptions>,
+    no_children: bool,
 ) -> Result<WindowsChild, WinSpawnError> {
     /// Tag a setup-stage error with the pipeline stage it came from.
     fn at(stage: WinStage) -> impl FnOnce(WardenError) -> WinSpawnError {
@@ -422,6 +444,7 @@ fn spawn_inner(
     // Proc thread attributes: security caps + optional LPAC when a
     // sandbox profile exists; the PSEC environment when requested; the
     // handle list is always present.
+    let restrict_children = no_children && sandbox.is_some();
     let attr_count =
         1u32 + if sandbox.is_none() {
             0
@@ -429,12 +452,14 @@ fn spawn_inner(
             2
         } else {
             1
-        } + u32::from(has_security_env);
+        } + u32::from(has_security_env)
+            + u32::from(restrict_children);
 
     // Every payload installed into the attribute list is declared before
     // the list guard below. The guard therefore drops first on every error
     // path, deleting the list while these backing values are still alive.
     let lpac_policy = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
+    let child_policy = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
     let inherit_handles: Vec<HANDLE> = vec![stdin_read, stdout_write, stderr_write];
 
     // Initialize proc thread attribute list
@@ -527,6 +552,26 @@ fn spawn_inner(
         }
     }
 
+    if restrict_children {
+        // SAFETY: child_policy is valid for the duration of this function.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let restricted = unsafe {
+            UpdateProcThreadAttribute(
+                attr_list,
+                0,
+                PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
+                Some((&raw const child_policy).cast()),
+                size_of::<u32>(),
+                None,
+                None,
+            )
+        };
+        // The limit of the Job is enough without it.
+        if let Err(e) = restricted {
+            tracing::debug!("child process restriction is not available: {e}");
+        }
+    }
+
     // SECURITY_ENVIRONMENT attribute (PSEC children only) — the env
     // handle supplies the child's security context; `env_handle` is the
     // function-scope binding the attribute list points into.
@@ -598,6 +643,13 @@ fn spawn_inner(
     let mut create_flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED;
     if env_block.is_some() {
         create_flags |= CREATE_UNICODE_ENVIRONMENT;
+    }
+    // SAFETY: a query without arguments; 0 means that there is no console.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    if no_children && unsafe { GetConsoleCP() } == 0 {
+        // A console program without one to inherit has Windows start a
+        // console host, which would be the second process of the Job.
+        create_flags |= DETACHED_PROCESS;
     }
 
     // Create the child process
@@ -698,7 +750,7 @@ fn spawn_inner(
         profile.park_propagated_pins();
     }
 
-    let (job, events) = match create_kill_on_close_job() {
+    let (job, events) = match create_kill_on_close_job(no_children) {
         Ok(parts) => parts,
         Err(source) => {
             let cleanup = terminate_failed_spawn_process(
@@ -837,7 +889,7 @@ fn create_pipe() -> Result<(HANDLE, HANDLE), WardenError> {
     Ok((read_handle, write_handle))
 }
 
-fn create_kill_on_close_job() -> Result<(HANDLE, OwnedHandle), WardenError> {
+fn create_kill_on_close_job(no_children: bool) -> Result<(HANDLE, OwnedHandle), WardenError> {
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let job = unsafe {
         CreateJobObjectW(None, None).map_err(|e| {
@@ -849,6 +901,10 @@ fn create_kill_on_close_job() -> Result<(HANDLE, OwnedHandle), WardenError> {
     };
     let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
     info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if no_children {
+        info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+        info.BasicLimitInformation.ActiveProcessLimit = 1;
+    }
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     unsafe {
         SetInformationJobObject(

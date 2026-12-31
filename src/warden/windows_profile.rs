@@ -100,6 +100,8 @@ pub(crate) const WINDOWS_DISCOVERY_SETUP_GRANT_RESERVE: usize = 1_024;
 pub(in crate::warden) type RecordGap = std::sync::Arc<std::sync::OnceLock<String>>;
 
 pub struct AppContainerSandbox {
+    /// Whether the launched process must not start others.
+    pub(in crate::warden) no_children: bool,
     /// Approved canonical policy targets and their traverse-only parents.
     /// Held through the launch-time ACL writes.
     pub(in crate::warden) launch_pins: crate::policy::grant_binding::windows::LaunchPins,

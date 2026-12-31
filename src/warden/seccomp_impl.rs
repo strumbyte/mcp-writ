@@ -127,7 +127,26 @@ pub fn syscall_grant_intents(
             });
             continue;
         }
+        let no_children = policy.denies_child_processes();
+        if no_children && matches!(name.as_str(), "fork" | "vfork") {
+            grants.push(ProcessGrant {
+                subject: GrantSubject::Syscall { name },
+                origin,
+                state: ControlState::Skipped,
+                reason: Some(NO_CHILDREN.to_string()),
+            });
+            continue;
+        }
         let mut reason: Vec<String> = Vec::new();
+        if no_children && name == "clone" {
+            reason.push(format!("creates threads only: {NO_CHILDREN}"));
+        }
+        if no_children && name == "clone3" {
+            reason.push(format!(
+                "answered as not implemented, so that the C library creates threads with \
+                 clone: {NO_CHILDREN}"
+            ));
+        }
         if injected {
             reason.push(
                 "execve/execveat injected for startup; remains allowed for the \
@@ -251,6 +270,37 @@ pub fn syscall_grant_intents(
     grants
 }
 
+const NO_CHILDREN: &str = "the policy does not allow child processes";
+
+/// `program`, answering `clone3` with `ENOSYS`. Its flags are behind a
+/// pointer, which a filter cannot follow; the C library then uses `clone`,
+/// whose flags it can read. The jumps in `program` are relative, so
+/// instructions may go before it.
+fn without_clone3(program: BpfProgram) -> BpfProgram {
+    let instruction = |code: u32, jf: u8, k: u32| seccompiler::sock_filter {
+        code: code as u16,
+        jt: 0,
+        jf,
+        k,
+    };
+    let number = std::mem::offset_of!(libc::seccomp_data, nr) as u32;
+    let mut out = vec![
+        instruction(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, number),
+        instruction(
+            libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+            1,
+            libc::SYS_clone3 as u32,
+        ),
+        instruction(
+            libc::BPF_RET | libc::BPF_K,
+            0,
+            libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32,
+        ),
+    ];
+    out.extend(program);
+    out
+}
+
 fn compile_seccomp_inner(
     policy: &Policy,
     allow_startup_exec: bool,
@@ -288,6 +338,9 @@ fn compile_seccomp_inner(
         )
     })?;
 
+    if policy.denies_child_processes() {
+        return Ok(without_clone3(program));
+    }
     Ok(program)
 }
 
@@ -334,6 +387,18 @@ fn collect_syscall_rules(
             // through an allowed alias as well (`deny "fork"` closes
             // the SYS_clone an `allow "clone"` would grant).
             if denied_nrs.contains(&nr) {
+                continue;
+            }
+            if policy.denies_child_processes()
+                && linux_syscalls::PROCESS.contains(&name.as_str())
+                && !matches!(name.as_str(), "execve" | "execveat")
+            {
+                // `clone` is the only way left to create a thread, and the
+                // kernel shares the process with a new task only for this
+                // flag. `without_clone3` answers `clone3`.
+                if name == "clone" {
+                    rules.insert(nr, vec![thread_only()?]);
+                }
                 continue;
             }
             // socket() carries the AF_UNIX/deny-all boundary on the
@@ -581,6 +646,24 @@ fn collect_syscall_rules(
     }
 
     Ok(rules)
+}
+
+/// Matches a `clone` that adds a thread to the calling process.
+fn thread_only() -> Result<SeccompRule, WardenError> {
+    let thread = libc::CLONE_THREAD as u64;
+    SeccompCondition::new(
+        0,
+        SeccompCmpArgLen::Qword,
+        SeccompCmpOp::MaskedEq(thread),
+        thread,
+    )
+    .and_then(|condition| SeccompRule::new(vec![condition]))
+    .map_err(|e| {
+        WardenError::sandbox_setup(
+            crate::error::SandboxStage::Prepare,
+            format!("seccomp clone rule: {e}"),
+        )
+    })
 }
 
 pub fn policy_allows_execve(policy: &Policy) -> bool {
