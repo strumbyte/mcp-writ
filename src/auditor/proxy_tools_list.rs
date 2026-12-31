@@ -205,6 +205,17 @@ async fn failure_emit_id<W>(
     emit
 }
 
+/// Tell the client whose request this listing answers, `id`, that it failed.
+/// The abort drain knows only the requests held behind a listing, not this
+/// one. Returns what the drain is told: whether anyone got an answer.
+async fn tell_list_client<W>(shared: &ProxyShared<W>, id: Option<&str>) -> bool {
+    let Some(id) = id else { return false };
+    let response = build_tools_list_error_response(id);
+    // The session ends either way.
+    let _ = write_client_frame(&shared.client_out, &response).await;
+    true
+}
+
 /// Start a re-list without releasing the shared busy flag or held
 /// notification. Also used to emit the initial internal `tools/list`
 /// right after `initialize` when verification is enforced — the caller
@@ -507,7 +518,9 @@ where
             // A client listing held behind this revalidation — or
             // still in transit in the C2S pipe — is answered by the
             // abort drain.
-            *shared.internal_list_failure.lock().await = Some((block_reason.clone(), false));
+            let client = client_facing_id(st.client_id(), raw_id, answered_internal);
+            let replied = tell_list_client(shared, client).await;
+            *shared.internal_list_failure.lock().await = Some((block_reason.clone(), replied));
             shared.abort_tx.send(true).ok();
             return Err(AuditorError::VerificationFailed(block_reason));
         }
@@ -646,7 +659,8 @@ where
             // A client listing held behind this internal one — or still
             // in transit in the C2S pipe — is answered by the abort
             // drain.
-            *shared.internal_list_failure.lock().await = Some((block_reason.clone(), false));
+            let replied = tell_list_client(shared, st.client_id()).await;
+            *shared.internal_list_failure.lock().await = Some((block_reason.clone(), replied));
             shared.abort_tx.send(true).ok();
             return Err(AuditorError::VerificationFailed(block_reason));
         }
@@ -654,9 +668,14 @@ where
             // Same settlement rule as `begin_revalidation`: the
             // failure aborts the session, so record the reason and
             // signal the drain rather than let a held client listing
-            // die on teardown. No client reply was emitted here.
-            if shared.internal_list_failure.lock().await.is_none() {
-                *shared.internal_list_failure.lock().await = Some((e.to_string(), false));
+            // die on teardown.
+            let replied = tell_list_client(shared, st.client_id()).await;
+            {
+                let mut failure = shared.internal_list_failure.lock().await;
+                match &mut *failure {
+                    Some((_, prior_replied)) => *prior_replied |= replied,
+                    None => *failure = Some((e.to_string(), replied)),
+                }
             }
             shared.abort_tx.send(true).ok();
             return Err(e);
@@ -807,10 +826,7 @@ where
                 st.take_queued_revalidation();
                 if let Err(e) = begin_revalidation(shared, st, client.is_some()).await {
                     // Nothing else knows this request any more.
-                    if let Some(id) = client {
-                        let response = build_tools_list_error_response(&id);
-                        let _ = write_client_frame(&shared.client_out, &response).await;
-                    }
+                    tell_list_client(shared, client.as_deref()).await;
                     return Err(e);
                 }
                 st.workers_differed(client);
