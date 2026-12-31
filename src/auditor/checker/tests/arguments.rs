@@ -192,6 +192,39 @@ fn a_link_is_denied_by_its_own_name_too() {
     case.refuses(r#""path":"%/way/a.blocked""#, DENIED);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_link_on_the_way_is_denied_by_its_own_name() {
+    let case = Case::new(
+        "",
+        r#"filesystem {
+            allow "%/in/**" argument="source"
+            deny "%/in/data/*secret" argument="source"
+        }"#,
+    );
+    let at = |name: &str| case.root.join("in").join(name);
+    std::fs::create_dir_all(at("data")).unwrap();
+    std::fs::create_dir(at("real")).unwrap();
+    std::fs::write(at("real/file"), "").unwrap();
+    for (link, to) in [
+        ("data/mysecret", "../real"),
+        ("alias", "data"),
+        ("second", "./alias/../data"),
+        ("third", "./data"),
+        ("loop", "loop"),
+    ] {
+        std::os::unix::fs::symlink(to, at(link)).unwrap();
+    }
+    case.passes(r#""source":"%/in/real/file""#);
+    for way in ["data", "alias", "second", "third"] {
+        for name in ["file", "new"] {
+            case.refuses(&format!(r#""source":"%/in/{way}/mysecret/{name}""#), DENIED);
+        }
+    }
+    case.passes(r#""source":"%/in/alias/other""#);
+    case.refuses(r#""source":"%/in/loop/file""#, "could not be resolved");
+}
+
 #[test]
 fn a_named_deny_narrows_its_argument() {
     let case = Case::new(

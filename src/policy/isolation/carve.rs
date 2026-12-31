@@ -884,6 +884,16 @@ impl Scan {
         Ok(())
     }
 
+    /// The denied file that `path` is a second name of.
+    #[cfg(any(windows, test))]
+    pub(crate) fn denied_name_of(&self, path: &Path) -> Option<&Path> {
+        if self.linked.is_empty() {
+            return None;
+        }
+        let object = fsops::object(&path.canonicalize().ok()?).ok()?;
+        self.linked.get(&object.identity).map(PathBuf::as_path)
+    }
+
     /// Visit every denied file and folder, and all that lies below one.
     /// Returns the folders that could not be listed.
     fn walk_denied(

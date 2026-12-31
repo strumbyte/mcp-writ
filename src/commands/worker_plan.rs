@@ -63,6 +63,20 @@ fn notes(plan: &IsolationPlan) -> Vec<String> {
                 .to_string(),
         );
     }
+    for worker in &plan.workers {
+        let kept = |deny: &String| worker.path_denials.iter().any(|d| d.path == *deny);
+        for deny in &worker.process_policy.fs.denied_paths {
+            if !kept(deny) && shape(deny) != Some(DenyShape::Literal) {
+                let note = format!(
+                    "'{deny}' is denied but lies outside the allowed ranges, so its files are not \
+                     looked up: a hard link to one of them inside an allowed range goes unnoticed"
+                );
+                if !out.contains(&note) {
+                    out.push(note);
+                }
+            }
+        }
+    }
     out
 }
 
@@ -109,14 +123,19 @@ fn worker(plan: &WorkerPlan, local: bool) -> WorkerRecord {
     }
 }
 
-/// The mechanisms that keep a deny only for what existed at launch.
-fn conditional(deny: &str) -> &'static [&'static str] {
+fn shape(deny: &str) -> Option<DenyShape> {
     // The two mechanisms that differ by shape read a backslash as a part of
     // the name.
-    match DenyPattern::new(deny, deny, TargetOs::Linux).map(|d| d.shape()) {
-        Ok(DenyShape::Literal) => &["appcontainer", "psec"],
-        Ok(DenyShape::LastName) => &["linux", "appcontainer", "psec"],
-        Ok(DenyShape::MiddleName) | Err(_) => &["linux", "macos", "appcontainer", "psec"],
+    let pattern = DenyPattern::new(deny, deny, TargetOs::Linux).ok()?;
+    Some(pattern.shape())
+}
+
+/// The mechanisms that keep a deny only for what existed at launch.
+fn conditional(deny: &str) -> &'static [&'static str] {
+    match shape(deny) {
+        Some(DenyShape::Literal) => &["appcontainer", "psec"],
+        Some(DenyShape::LastName) => &["linux", "appcontainer", "psec"],
+        Some(DenyShape::MiddleName) | None => &["linux", "macos", "appcontainer", "psec"],
     }
 }
 
@@ -407,6 +426,38 @@ fn a_backslash_does_not_hide_a_condition() {
     ] {
         assert_eq!(conditional(deny), expected, "{deny}");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_wildcard_deny_out_of_reach_is_noted() {
+    let mut policy = crate::policy::default_policy();
+    policy.fs.denied_paths = ["/srv/*.pem", "/home/*.pem", "/home/key"]
+        .map(String::from)
+        .to_vec();
+    let kept = crate::policy::isolation::plan::PathDenial {
+        path: "/srv/*.pem".into(),
+        from: Vec::new(),
+        not_kept_in: Vec::new(),
+    };
+    let worker = WorkerPlan {
+        id: crate::policy::isolation::plan::WorkerId {
+            server: None,
+            name: "all".into(),
+        },
+        control: true,
+        tools: Vec::new(),
+        process_policy: policy,
+        origins: Vec::new(),
+        path_denials: vec![kept],
+        denials: Vec::new(),
+    };
+    let notes = notes(&IsolationPlan {
+        workers: vec![worker.clone(), worker],
+        overlaps: Vec::new(),
+    });
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("'/home/*.pem'"), "{notes:?}");
 }
 
 /// Print the human summary on stderr.

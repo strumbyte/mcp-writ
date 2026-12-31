@@ -739,8 +739,10 @@ fn grant_intents_detailed(
                 FsAccess::Read
             },
         };
-        if worker.is_some_and(|files| files.denial_of(&exe).is_some())
-            || deny_covered_image_spelling(policy, &exe.to_string_lossy())
+        // The entry would open a denied file by its other name too.
+        if worker.is_some_and(|files| {
+            files.denial_of(&exe).is_some() || files.scan.denied_name_of(&exe).is_some()
+        }) || deny_covered_image_spelling(policy, &exe.to_string_lossy())
             || deny_covered_image_spelling(policy, &selected_image_spelling)
             || exe_canonical
                 .as_ref()

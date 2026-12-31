@@ -8,6 +8,7 @@ use crate::enforcement::{ControlState, GrantSubject};
 use crate::policy::{Policy, default_policy};
 use crate::warden::SpawnOptions;
 
+use super::super::grants::grant_intents_for_spawn_with_selected;
 use super::super::{WinApply, WinSpawnError, planned_intents, prepare_worker, spawn_sandboxed};
 use super::require_appcontainer;
 
@@ -163,6 +164,33 @@ fn a_folder_without_a_listing_below_a_denied_one_stops_the_launch() {
     assert!(text.contains("private\\closed"), "{text}");
     assert!(text.contains("cannot be listed"), "{text}");
     assert!(reported.expect("the deny is outside the allowed range"));
+}
+
+#[test]
+fn a_program_that_is_a_second_name_of_a_denied_file_is_not_granted() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("work")).unwrap();
+    let (server, private) = (root.join("server.exe"), root.join("private.exe"));
+    std::fs::write(&server, "inert").unwrap();
+    std::fs::hard_link(&server, &private).unwrap();
+    for (denied, expected) in [
+        (root.join("other.exe"), ControlState::Planned),
+        (private, ControlState::Skipped),
+    ] {
+        let policy = worker(&root.join("work"), &[deny(&denied)]);
+        let files = prepare_worker(&policy, None).unwrap_or_else(|e| panic!("{e}"));
+        let (intents, image) = grant_intents_for_spawn_with_selected(
+            &policy,
+            Some(&server),
+            "server.exe",
+            &SpawnOptions::default(),
+            None,
+            Some(&files),
+        );
+        let (grant, _) = &intents[image.expect("the plan has a launch image")];
+        assert_eq!(grant.state, expected, "{grant:?}");
+    }
 }
 
 #[test]

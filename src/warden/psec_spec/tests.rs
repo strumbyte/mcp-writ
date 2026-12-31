@@ -1148,16 +1148,23 @@ fn a_worker_whose_program_is_denied_is_refused() {
     let root = fixture.path().canonicalize().unwrap();
     let exe = root.join("server.exe");
     std::fs::write(&exe, b"x").unwrap();
-    let mut policy = base_policy();
-    policy.version = 4;
-    policy.fs.denied_paths = vec![format!("{}/**/server.exe", root.display())];
-    let refused = build_launch_spec(&policy, Some(&exe), "", &SpawnOptions::default());
-    let Err(refused) = refused else {
-        panic!("no range reaches the file, but the deny covers it");
-    };
-    assert!(
-        refused.problems.iter().any(|p| p.contains("launch image")),
-        "{:?}",
-        refused.problems
-    );
+    let second = root.join("private.exe");
+    std::fs::hard_link(&exe, &second).unwrap();
+    for denied in [
+        format!("{}/**/server.exe", root.display()),
+        second.to_str().unwrap().to_string(),
+    ] {
+        let mut policy = base_policy();
+        policy.version = 4;
+        policy.fs.denied_paths = vec![denied.clone()];
+        let refused = build_launch_spec(&policy, Some(&exe), "", &SpawnOptions::default());
+        let Err(refused) = refused else {
+            panic!("no range reaches the file, but '{denied}' covers it");
+        };
+        assert!(
+            refused.problems.iter().any(|p| p.contains("launch image")),
+            "{:?}",
+            refused.problems
+        );
+    }
 }

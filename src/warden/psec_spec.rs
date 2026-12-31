@@ -980,7 +980,11 @@ pub(crate) fn build_launch_spec(
         Some(exe) if exe.is_file() => {
             let exe_host_s = exe.to_string_lossy().into_owned();
             let exe_spec_s = spec_fs_spelling(&exe_host_s);
-            if let Some(denied) = covering(&exe, &deny) {
+            let second_name = || {
+                let denied = worker.as_ref()?.scan.denied_name_of(&exe)?;
+                Some(denied.display().to_string())
+            };
+            if let Some(denied) = covering(&exe, &deny).or_else(second_name) {
                 // The measured initial-image load does not consume the fs
                 // grant at all, so encoding a conflicting ro/deny pair would
                 // not make the operator's deny enforceable. Refuse instead.

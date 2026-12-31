@@ -2,6 +2,9 @@
 //! lists, the `read_only` side-effect guard, and the secret-path overlay
 //! applied to extracted argument targets.
 
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
 use crate::policy::grant_binding::GrantBindings;
 use crate::policy::host::extract_host_from_url;
 use crate::policy::opaque::OpaqueMatcher;
@@ -666,22 +669,56 @@ fn resolve_fs_patterns(
     })
 }
 
-/// The names `path` goes by before a link in it is followed: as written, and
-/// with only the folder it lies in resolved. Those equal to `resolved` are
-/// left out.
+/// The names `path` goes by until every link in it is followed: as written,
+/// and at each link the link's own name with what is still to come. Those
+/// equal to `resolved` are left out.
 fn link_spellings(path: &str, resolved: &str) -> Vec<String> {
     let Ok(written) = std::path::absolute(path) else {
         return Vec::new();
     };
     let written = crate::pathutil::lexical_normalize_str(&written.to_string_lossy());
-    let in_folder = written.rsplit_once('/').and_then(|(folder, name)| {
-        let folder = crate::pathutil::resolve_for_authorization(&format!("{folder}/")).ok()?;
-        Some(format!("{}/{name}", folder.trim_end_matches('/')))
-    });
+    // The next name last. `place` holds no link.
+    let mut ahead = names_reversed(Path::new(&written));
+    let mut place = PathBuf::new();
     let mut names = vec![written];
-    names.extend(in_folder);
+    while let Some(name) = ahead.pop() {
+        if name == ".." {
+            place.pop();
+            continue;
+        }
+        if name == "." {
+            continue;
+        }
+        let next = place.join(&name);
+        // A drive or the root.
+        if next.file_name().is_none() {
+            place = next;
+            continue;
+        }
+        match std::fs::read_link(&next) {
+            // More than any system follows.
+            Ok(_) if names.len() > MAX_LINKS => break,
+            Ok(target) => {
+                // Windows may know the folder by a short name too.
+                let mut spelled = place.canonicalize().unwrap_or_else(|_| place.clone());
+                spelled.push(&name);
+                spelled.extend(ahead.iter().rev());
+                names.push(crate::pathutil::to_match_string(&spelled));
+                ahead.extend(names_reversed(&target));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(_) => place = next,
+        }
+    }
     names.retain(|name| name != resolved);
     names
+}
+
+const MAX_LINKS: usize = 64;
+
+fn names_reversed(path: &Path) -> Vec<OsString> {
+    let names = path.components().rev();
+    names.map(|name| name.as_os_str().to_owned()).collect()
 }
 
 fn authorize_one_path_prepared(
