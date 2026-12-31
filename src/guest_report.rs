@@ -735,12 +735,26 @@ pub fn validate_guest_report_text(
         return Err("guest report is not a JSON object".to_string());
     }
     match string_member(&root, "schema_version").as_deref() {
-        Some(crate::enforcement::LAUNCH_REPORT_SCHEMA_VERSION) => {}
+        // Version 2 adds the workers. An older runner knows of none, and a
+        // session of several is refused before a container starts.
+        Some("1" | crate::enforcement::LAUNCH_REPORT_SCHEMA_VERSION) => {}
         other => {
             return Err(format!(
-                "guest report schema_version is {other:?}, expected \"1\""
+                "guest report schema_version is {other:?}, expected \"1\" or \"{}\"",
+                crate::enforcement::LAUNCH_REPORT_SCHEMA_VERSION
             ));
         }
+    }
+    let workers = root
+        .to_member("workers")
+        .ok()
+        .and_then(|member| member.optional())
+        .and_then(|workers| workers.to_array().ok())
+        .map_or(0, Iterator::count);
+    if workers > 1 {
+        return Err(format!(
+            "guest report names {workers} workers, but this host started one"
+        ));
     }
     match string_member(&root, "launch_id") {
         Some(id) if id == launch_id.to_string() => {}
@@ -1143,10 +1157,28 @@ mod tests {
     }
 
     #[test]
+    fn a_report_of_version_2_may_name_one_worker() {
+        let id = uuid::Uuid::now_v7();
+        let with = |workers: &str| {
+            guest_report_json(&id.to_string(), "0.5.0").replacen(
+                "\"schema_version\":\"1\"",
+                &format!("\"schema_version\":\"2\",\"workers\":{workers}"),
+                1,
+            )
+        };
+        let check = |text: &str| validate_guest_report_text(text, id, &expected_identity("0.5.0"));
+        for one in ["[]", "[{}]"] {
+            check(&with(one)).unwrap();
+        }
+        let error = check(&with("[{},{}]")).unwrap_err();
+        assert!(error.contains("2 workers"), "{error}");
+    }
+
+    #[test]
     fn validate_rejects_bad_schema_and_format() {
         let id = uuid::Uuid::now_v7();
         let bad_schema = guest_report_json(&id.to_string(), "0.5.0")
-            .replace("\"schema_version\":\"1\"", "\"schema_version\":\"2\"");
+            .replace("\"schema_version\":\"1\"", "\"schema_version\":\"3\"");
         assert!(validate_guest_report_text(&bad_schema, id, &expected_identity("0.5.0")).is_err());
         assert!(validate_guest_report_text("[1,2]", id, &expected_identity("0.5.0")).is_err());
         assert!(validate_guest_report_text("not json", id, &expected_identity("0.5.0")).is_err());

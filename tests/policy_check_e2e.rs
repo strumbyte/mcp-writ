@@ -1688,7 +1688,12 @@ async fn check_and_plan_show_the_workers_of_a_v4_policy() {
     assert_eq!(status_of(&plan_json), "blocked");
     assert_eq!(
         reason_code_of(&plan_json).as_deref(),
-        Some("policy_not_launchable")
+        // Linux can run the tools apart, and then looks for the command.
+        Some(if cfg!(target_os = "linux") {
+            "command_not_found"
+        } else {
+            "policy_not_launchable"
+        })
     );
 
     for json in [check_json(&check.stdout), plan_json] {
@@ -1799,10 +1804,12 @@ async fn commands_that_launch_refuse_a_v4_policy() {
     let policy = dir.path().join("policy.kdl");
     std::fs::write(&policy, V4_POLICY).unwrap();
     let marker = dir.path().join("started");
-    let mut commands = vec!["run"];
-    if cfg!(target_os = "linux") {
-        commands.extend(["unotify-run", "namespaced-run", "ebpf-run"]);
-    }
+    // Linux can start it with `run`; see `workers_e2e`.
+    let mut commands = if cfg!(target_os = "linux") {
+        vec!["unotify-run", "namespaced-run", "ebpf-run"]
+    } else {
+        vec!["run"]
+    };
     if cfg!(target_os = "macos") {
         commands.push("macos-proxy-run");
     }

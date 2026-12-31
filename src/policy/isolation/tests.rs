@@ -163,15 +163,29 @@ fn declared_grants_are_the_same_for_every_os() {
 }
 
 #[test]
-fn a_split_policy_does_not_start_yet() {
+fn a_split_policy_starts_only_where_the_processes_stay_apart() {
     let path = dir("launch").join("policy.kdl");
     std::fs::write(&path, EXAMPLE).unwrap();
     let native = ExecutionTarget::native();
     let policy = load_kdl_policy_for_target(&path, "default", &native).unwrap();
-    let err = launch::check_launch(&policy, &native)
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("needs 3"), "{err}");
+    let linux = target(TargetOs::Linux);
+    let processes = launch::processes(&policy, &linux).unwrap();
+    let names: Vec<_> = processes
+        .iter()
+        .map(|p| p.worker.as_deref().unwrap())
+        .collect();
+    assert_eq!(names, ["read_file", "copy_file", "convert"]);
+    assert!(
+        processes
+            .iter()
+            .all(|p| launch::is_process_policy(&p.policy))
+    );
+    for os in [TargetOs::MacOs, TargetOs::Windows] {
+        let err = launch::check_launch(&policy, &target(os)).unwrap_err();
+        assert!(err.to_string().contains("needs 3"), "{err}");
+    }
+    let err = launch::check_guest_launch(&policy).unwrap_err();
+    assert!(err.to_string().contains("separate processes"), "{err}");
     let err = load_kdl_policy_for_resolver(&path, "default").unwrap_err();
     assert!(err.to_string().contains("'dns-gate'"), "{err}");
 }

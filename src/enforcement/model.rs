@@ -6,7 +6,7 @@ use crate::execution::{ExecutionTarget, MechanismSelection};
 use uuid::Uuid;
 
 /// Schema version of the JSON produced by [`LaunchReport::to_json`].
-pub const LAUNCH_REPORT_SCHEMA_VERSION: &str = "1";
+pub const LAUNCH_REPORT_SCHEMA_VERSION: &str = "2";
 
 // ---------------------------------------------------------------------------
 // Enumerations
@@ -746,6 +746,85 @@ pub struct LaunchReport {
     /// Session-end correction candidates (native launch path only;
     /// `None` where no Auditor tally exists).
     pub correction_candidates: Option<CorrectionCandidates>,
+    /// The processes of a version 4 policy, the control worker first. Empty
+    /// for an older policy, which has no workers.
+    pub workers: Vec<WorkerReport>,
+}
+
+impl LaunchReport {
+    /// Set the final result, which is the control worker's too.
+    pub fn finish(&mut self, outcome: LaunchOutcome) {
+        if let Some(control) = self.workers.iter_mut().find(|w| w.control) {
+            control.status = match outcome.status {
+                "failed" => WorkerStatus::Failed,
+                "running" => WorkerStatus::Running,
+                _ => WorkerStatus::Exited,
+            };
+            control.exit_code = outcome.exit_code;
+            control.detail.clone_from(&outcome.detail);
+        }
+        self.result = Some(outcome);
+    }
+}
+
+/// One process of a version 4 policy.
+#[derive(Debug, Clone)]
+pub struct WorkerReport {
+    pub name: String,
+    /// Answers everything but tool calls. The plan and the observations of
+    /// the report are its own.
+    pub control: bool,
+    pub tools: Vec<String>,
+    pub status: WorkerStatus,
+    pub detail: Option<String>,
+    pub exit_code: Option<i32>,
+    /// `None` for the control worker, and for one that was not started.
+    pub enforcement: Option<WorkerEnforcement>,
+}
+
+impl WorkerReport {
+    /// A worker that no call has needed yet.
+    pub fn new(name: String, tools: Vec<String>) -> Self {
+        Self {
+            name,
+            control: false,
+            tools,
+            status: WorkerStatus::NotStarted,
+            detail: None,
+            exit_code: None,
+            enforcement: None,
+        }
+    }
+}
+
+/// What applying the sandbox to one worker did.
+#[derive(Debug, Clone)]
+pub struct WorkerEnforcement {
+    pub backend: super::SandboxBackend,
+    pub plan: EnforcementPlan,
+    pub observations: Vec<EnforcementObservation>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerStatus {
+    /// None of its tools was called.
+    NotStarted,
+    Running,
+    /// It was used, and is gone.
+    Exited,
+    /// It could not be started, or was not let into the session.
+    Failed,
+}
+
+impl WorkerStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotStarted => "not_started",
+            Self::Running => "running",
+            Self::Exited => "exited",
+            Self::Failed => "failed",
+        }
+    }
 }
 
 /// One widening candidate: a tools/call the session's gates denied

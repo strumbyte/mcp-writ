@@ -85,7 +85,7 @@ async fn run_report_records_result_and_correlates_audit() {
         member(json.value(), "schema_version")
             .as_string_str()
             .unwrap(),
-        "1"
+        "2"
     );
     let result = member(json.value(), "result");
     assert_eq!(member(result, "status").as_string_str().unwrap(), "exited");

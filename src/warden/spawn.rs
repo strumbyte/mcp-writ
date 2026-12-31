@@ -1256,6 +1256,7 @@ impl Warden {
                 }
                 _ => None,
             };
+            sandbox_bits.apart = self.apart;
             let grants = std::mem::take(&mut sandbox_bits.grants);
             let mut cmd = match program {
                 Some(p) => {

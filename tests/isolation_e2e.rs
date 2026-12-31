@@ -348,17 +348,10 @@ fn what_is_not_enforced_yet_does_not_start() {
         let path = policy(dir.path(), rules, server);
         finish(launch(dir.path(), &path, "native", "echo started >&2\n"))
     };
-    for (server, reason) in [
-        (split.as_str(), "separate processes"),
-        (
-            r#"tool "t" { network { allow host="a.test" } }"#,
-            "network access",
-        ),
-    ] {
-        let (ok, text) = start(&rules, server);
-        assert!(!ok && !text.contains("started"), "{text}");
-        assert!(text.contains(reason), "{reason}: {text}");
-    }
+    let network = r#"tool "t" { network { allow host="a.test" } }"#;
+    let (ok, text) = start(&rules, network);
+    assert!(!ok && !text.contains("started"), "{text}");
+    assert!(text.contains("network access"), "{text}");
     let (ok, text) = start(&rules, &shared);
     assert!(ok && text.contains("started"), "{text}");
 }

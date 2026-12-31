@@ -3,12 +3,12 @@
 use std::path::{Path, PathBuf};
 
 use crate::audit_log::AuditLogger;
-use crate::enforcement::{EnforcementObservation, EnforcementPlan, SandboxBackend};
+use crate::enforcement::{EnforcementObservation, EnforcementPlan, SandboxBackend, WorkerReport};
 #[cfg(target_os = "linux")]
 use crate::error::{SandboxStage, WardenError};
 use crate::execution::ExecutionTarget;
 use crate::policy::Policy;
-use crate::policy::isolation::launch::process_policy;
+use crate::policy::isolation::launch::{ProcessPlan, processes};
 use crate::verifier::fail_on::FailOn;
 use crate::verifier::hash;
 #[cfg(target_os = "linux")]
@@ -19,6 +19,7 @@ use super::LaunchConfig;
 use super::error::FailCtx;
 #[cfg(target_os = "linux")]
 use super::error::{LaunchError, LaunchErrorKind};
+use super::workers::PreparedWorker;
 
 /// What the spawn execs and the argv it sees — `exec_spelling`'s output.
 /// The fd-exec plan (Unix) stays alive through spawn and, where its
@@ -36,7 +37,7 @@ pub(super) struct ExecSpelling {
     /// copy's path, which must resolve at execve, so the plan moves
     /// into the session keeps.
     #[cfg(unix)]
-    pub(super) fd_exec: Option<hash::FdExecPlan>,
+    pub(super) fd_exec: Option<std::sync::Arc<hash::FdExecPlan>>,
 }
 
 /// The spawn stage's output: the running child plus the report inputs
@@ -70,13 +71,11 @@ pub(super) struct PreparedLaunch<'a> {
     pub(super) has_hashes: bool,
     /// The bound policy, moved into the Auditor at session start.
     pub(super) policy: Policy,
-    /// What the Warden enforces: [`Self::policy`], or in version 4 the
-    /// permissions of its worker.
-    #[cfg(target_os = "linux")]
-    pub(super) process_policy: Policy,
     /// The bound Warden — owns the mechanism selection, the env
     /// contract, and the sandbox dispatch.
     pub(super) warden: Warden,
+    /// The processes beside this one, which start when a tool needs them.
+    pub(super) workers: Vec<PreparedWorker>,
     /// The spawn contract — env restriction plus the exec grants the
     /// `exec_spelling` stage fills in.
     pub(super) spawn_opts: crate::warden::SpawnOptions,
@@ -102,6 +101,9 @@ pub(super) struct PreparedLaunch<'a> {
     /// turns it into the launch refusal.
     #[cfg(target_os = "linux")]
     pub(super) linux_refusal: Option<String>,
+    /// Why the processes of the server cannot be kept apart here.
+    #[cfg(target_os = "linux")]
+    pub(super) split_refusal: Option<String>,
     /// The argv resolution the Linux route selection screened. Reusing it
     /// for dispatch closes the race where a second PATH/shebang resolution
     /// could select a different executable after the namespaced route was
@@ -146,108 +148,148 @@ impl<'a> PreparedLaunch<'a> {
         let has_hashes = !policy.hash_entries.is_empty();
         let argv0 = argv.first().cloned().unwrap_or_default();
 
-        // The sandbox gets the permissions of the process, the Auditor the
-        // rules of the tools. Both callers have checked that there is one
-        // process; the Warden refuses a policy that is not planned.
-        let process_policy = match process_policy(&policy, &target) {
-            Ok(planned) => planned.into_owned(),
-            Err(e) => {
-                tracing::error!("{e}");
-                policy.clone()
-            }
-        };
-
-        // The selected mechanism is fail-closed in the Warden: an explicit
-        // non-default mechanism that cannot run refuses — it never silently
-        // becomes AppContainer.
-        #[allow(unused_mut)] // only the Linux `set_linux_selection` below mutates it
-        let mut warden = Warden::with_windows_mechanism(
-            process_policy.clone(),
-            windows_mechanism.unwrap_or_default(),
-        );
-        #[cfg(target_os = "linux")]
-        {
-            warden.guest_entrypoint = matches!(component, super::Emitter::Guest);
-        }
+        // The sandbox gets the permissions of a process, the Auditor the
+        // rules of the tools. Both callers have checked that the policy can
+        // be started; the Warden refuses one that is not planned.
+        let planned = processes(&policy, &target).unwrap_or_else(|e| {
+            tracing::error!("{e}");
+            vec![ProcessPlan {
+                worker: None,
+                tools: Vec::new(),
+                policy: policy.clone(),
+            }]
+        });
         let sandbox_skip_reason: Option<&'static str> = if skip_sandbox {
             Some(skip_reason.unwrap_or("unspecified"))
         } else {
             None
         };
 
-        // PR-16 — resolve the Linux egress selection once, before any
-        // launch work, so the dispatch, the plan, and the audit digest all
-        // read the same evidence. A deliberately unsandboxed launch
-        // (`--dry-run`/`MCP_WRIT_SKIP_SANDBOX`) applies no OS mechanism, so
-        // no selection runs and the mechanism member stays absent. A `None`
-        // request keeps the legacy dispatch with no selection at all — the
-        // in-guest runner's contract; the host `run`/`plan` path always
-        // passes an explicit request (`auto` by default).
+        // The masked-tree screen judges the same paths the launch resolves
+        // below: the resolved executable and the first payload arg must
+        // still resolve inside init's mount namespace. A payload-bound
+        // entrypoint pin needs no separate input — its path is the same
+        // normalized spelling the payload arg screens, and an exe-bound pin
+        // execs through `/proc/self/fd/N`. Best-effort: an unresolvable
+        // argv[0] carries no visibility and the launch's own resolve step
+        // reports that error instead. The successful resolution is retained
+        // and dispatch reuses it verbatim: a second lookup could otherwise
+        // select a different executable after the route was chosen.
         #[cfg(target_os = "linux")]
-        let mut route_resolution = None;
+        let route_resolution = (sandbox_skip_reason.is_none() && linux_mechanism.is_some())
+            .then(|| crate::workload::resolve_launch(&argv0, has_hashes).ok())
+            .flatten();
         #[cfg(target_os = "linux")]
-        let linux_selection = if sandbox_skip_reason.is_some() {
-            None
-        } else {
-            linux_mechanism.map(|request| {
-                // PR-05 — the masked-tree screen judges the same paths the
-                // launch resolves below: the resolved executable and the
-                // first payload arg must still resolve inside init's mount
-                // namespace. A payload-bound entrypoint pin needs no
-                // separate input — its path is the same normalized
-                // spelling the payload arg screens, and an exe-bound pin
-                // execs through `/proc/self/fd/N`. Best-effort: an
-                // unresolvable argv[0] carries no visibility and the
-                // launch's own resolve step reports that error instead.
-                // The successful resolution is retained and dispatch reuses
-                // it verbatim: a second lookup could otherwise select a
-                // different executable after the route was chosen.
-                route_resolution = crate::workload::resolve_launch(&argv0, has_hashes).ok();
-                let visibility = route_resolution
-                    .as_ref()
-                    .map(|resolution| {
-                        let eff_argv = resolution.into_argv(&argv);
-                        // An exe a hash entry pins execs the verified
-                        // snapshot through `/proc/self/fd/N` inside the
-                        // namespace — its *path* is never what init opens,
-                        // so the masked screen must not count it.
-                        crate::warden::select::workload_visibility(
-                            &eff_argv,
-                            &resolution.exe,
-                            None,
-                            crate::warden::select::exe_pin_fd_exec(
-                                &policy.hash_entries,
-                                &resolution.exe,
-                            ),
-                        )
-                    })
-                    .unwrap_or_default();
-                crate::warden::select::select_linux_mechanism(
-                    request,
-                    &process_policy,
-                    dns_upstream,
-                    visibility,
+        let visibility = route_resolution
+            .as_ref()
+            .map(|resolution| {
+                let eff_argv = resolution.into_argv(&argv);
+                // An exe a hash entry pins execs the verified snapshot
+                // through `/proc/self/fd` inside the namespace — its *path*
+                // is never what init opens, so the masked screen must not
+                // count it.
+                crate::warden::select::workload_visibility(
+                    &eff_argv,
+                    &resolution.exe,
+                    None,
+                    crate::warden::select::exe_pin_fd_exec(&policy.hash_entries, &resolution.exe),
                 )
             })
-        };
+            .unwrap_or_default();
+
+        #[cfg(target_os = "linux")]
+        let apart = planned.len() > 1;
+        #[cfg(target_os = "linux")]
+        let mut linux_refusal: Option<String> = None;
+        #[cfg(target_os = "linux")]
+        let mut split_refusal: Option<String> = None;
+        // One Warden per process, all of them before anything is started: a
+        // session whose later processes could not run never begins.
+        let mut wardens: Vec<PreparedWorker> = planned
+            .into_iter()
+            .map(|process| {
+                // The selected mechanism is fail-closed in the Warden: an
+                // explicit non-default mechanism that cannot run refuses —
+                // it never silently becomes AppContainer.
+                #[allow(unused_mut)] // only the Linux arm below mutates it
+                let mut warden = Warden::with_windows_mechanism(
+                    process.policy,
+                    windows_mechanism.unwrap_or_default(),
+                );
+                let name = process.worker.unwrap_or_default();
+                #[cfg(target_os = "linux")]
+                {
+                    warden.guest_entrypoint = matches!(component, super::Emitter::Guest);
+                    warden.apart = apart;
+                    let named = |reason: String| {
+                        if apart {
+                            format!("worker '{name}': {reason}")
+                        } else {
+                            reason
+                        }
+                    };
+                    // PR-16 — resolve the Linux egress selection once,
+                    // before any launch work, so the dispatch, the plan, and
+                    // the audit digest all read the same evidence. A
+                    // deliberately unsandboxed launch applies no OS
+                    // mechanism, so no selection runs and the mechanism
+                    // member stays absent. A `None` request keeps the legacy
+                    // dispatch with no selection at all — the in-guest
+                    // runner's contract; the host `run`/`plan` path always
+                    // passes an explicit request (`auto` by default).
+                    if sandbox_skip_reason.is_none()
+                        && let Some(request) = linux_mechanism
+                    {
+                        let selection = crate::warden::select::select_linux_mechanism(
+                            request,
+                            warden.policy(),
+                            dns_upstream,
+                            visibility.clone(),
+                        );
+                        if selection.selected.is_none() {
+                            linux_refusal.get_or_insert_with(|| named(selection.reason.clone()));
+                        }
+                        warden.set_linux_selection(selection);
+                    }
+                    if apart
+                        && sandbox_skip_reason.is_none()
+                        && warden.linux_selected_mechanism()
+                            != Some(crate::execution::LinuxNativeMechanism::Namespaced)
+                        && let Some(reason) =
+                            crate::warden::siblings::native_refusal(warden.policy())
+                    {
+                        split_refusal.get_or_insert_with(|| named(reason));
+                    }
+                }
+                PreparedWorker {
+                    name,
+                    tools: process.tools,
+                    warden,
+                }
+            })
+            .collect();
+        let control = wardens.remove(0);
+        let mut worker_reports = Vec::new();
+        if policy.uses_isolation() {
+            let mut own = WorkerReport::new(control.name, control.tools);
+            own.control = true;
+            worker_reports.push(own);
+            worker_reports.extend(
+                wardens
+                    .iter()
+                    .map(|w| WorkerReport::new(w.name.clone(), w.tools.clone())),
+            );
+        }
+        let warden = control.warden;
         // `target` records the bound mechanism — or, on a refused
         // selection, the refused marker so `sandbox_mechanism` reports
         // null rather than claiming a mechanism that never ran.
         #[cfg(target_os = "linux")]
-        if let Some(sel) = &linux_selection {
+        if let Some(sel) = warden.linux_selection() {
             target = match sel.selected {
                 Some(m) => target.with_native_linux_mechanism(m),
                 None => target.with_linux_selection_refused(),
             };
-        }
-        #[cfg(target_os = "linux")]
-        let linux_refusal: Option<String> = linux_selection
-            .as_ref()
-            .filter(|s| s.selected.is_none())
-            .map(|s| s.reason.clone());
-        #[cfg(target_os = "linux")]
-        if let Some(sel) = linux_selection {
-            warden.set_linux_selection(sel);
         }
         #[cfg(not(target_os = "linux"))]
         let _ = (linux_mechanism, dns_upstream);
@@ -285,14 +327,14 @@ impl<'a> PreparedLaunch<'a> {
                 dry_run,
                 backend,
                 component,
+                workers: worker_reports,
             },
             argv,
             argv0,
             has_hashes,
             policy,
-            #[cfg(target_os = "linux")]
-            process_policy,
             warden,
+            workers: wardens,
             spawn_opts,
             sandbox_skip_reason,
             env_inherit_parent,
@@ -304,6 +346,8 @@ impl<'a> PreparedLaunch<'a> {
             linux_mechanism,
             #[cfg(target_os = "linux")]
             linux_refusal,
+            #[cfg(target_os = "linux")]
+            split_refusal,
             #[cfg(target_os = "linux")]
             route_resolution,
         }
@@ -358,15 +402,30 @@ impl<'a> PreparedLaunch<'a> {
                 report,
             ));
         }
+        if let Some(reason) = &self.split_refusal {
+            let report = self.fail.fail(
+                self.launch_plan(None),
+                Vec::new(),
+                LaunchIdentity::for_launch(&self.argv, &self.policy.hash_entries).finish(),
+                format!("the tools cannot run in separate processes here: {reason}"),
+            );
+            return Err(self.fail.err(
+                LaunchErrorKind::Spawn {
+                    argv: self.argv.clone(),
+                    source: WardenError::sandbox_setup(SandboxStage::Policy, reason.clone()),
+                },
+                report,
+            ));
+        }
         if self.linux_mechanism.is_none() && self.sandbox_skip_reason.is_none() {
             let mut dead =
-                crate::warden::select::dead_udp_allows_without_selection(&self.process_policy);
+                crate::warden::select::dead_udp_allows_without_selection(self.warden.policy());
             dead.extend(crate::warden::select::dead_fs_grants_without_selection(
-                &self.process_policy,
+                self.warden.policy(),
             ));
             dead.extend(
                 crate::warden::select::dropped_landlock_controls_without_selection(
-                    &self.process_policy,
+                    self.warden.policy(),
                 ),
             );
             if !dead.is_empty() {
