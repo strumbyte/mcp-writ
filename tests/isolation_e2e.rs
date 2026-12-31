@@ -4,7 +4,9 @@
 
 mod common;
 
+use std::ffi::OsString;
 use std::io::Read as _;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -19,7 +21,7 @@ const SYSCALLS: &str = r#""read" "write" "close" "openat" "open"
     "arch_prctl" "set_tid_address" "set_robust_list" "sched_getaffinity" "madvise" "prlimit64"
     "getrlimit" "rseq" "getdents64" "access" "faccessat" "faccessat2" "readlink" "readlinkat"
     "fadvise64" "copy_file_range" "sendfile" "rename" "renameat" "renameat2" "unlink" "unlinkat"
-    "symlink" "symlinkat" "link" "linkat" "mkdir" "umask" "uname" "sysinfo" "sched_yield""#;
+    "symlink" "symlinkat" "link" "linkat" "mkdir" "umask" "uname" "sysinfo" "sched_yield" "poll""#;
 
 /// Outside `/tmp` and `/run`, which the namespaced route covers.
 fn tempdir() -> tempfile::TempDir {
@@ -37,6 +39,10 @@ fn write(path: impl AsRef<Path>, text: &str) {
 
 /// `filesystem` goes into `runtime`, next to what a shell needs.
 fn policy(dir: &Path, filesystem: &str, server: &str) -> PathBuf {
+    policy_for(dir, "process { allow }", filesystem, server)
+}
+
+fn policy_for(dir: &Path, process: &str, filesystem: &str, server: &str) -> PathBuf {
     let path = dir.join("policy.kdl");
     let syscalls = SYSCALLS.split_whitespace().collect::<Vec<_>>().join(" ");
     let text = format!(
@@ -45,7 +51,7 @@ defaults {{ syscalls {{ allow {syscalls}; }} }}
 logging fail_closed=#false
 sandbox require_lifetime_boundary=#false
 runtime {{
-    process {{ allow }}
+    {process}
     filesystem {{
         allow "/bin" mode="exec"
         allow "/usr" mode="exec"
@@ -72,6 +78,17 @@ fn launch(dir: &Path, policy: &Path, mechanism: &str, script: &str) -> Child {
 /// `first` runs in the shell that then becomes mcp-writ.
 fn launch_after(first: &str, dir: &Path, policy: &Path, mechanism: &str, script: &str) -> Child {
     write(dir.join("server.sh"), script);
+    let server = ["/bin/sh".into(), dir.join("server.sh").into()];
+    launch_server(first, dir, policy, mechanism, &server)
+}
+
+fn launch_server(
+    first: &str,
+    dir: &Path,
+    policy: &Path,
+    mechanism: &str,
+    server: &[OsString],
+) -> Child {
     // A policy without a digest is one the launch refuses anyway.
     let digest = mcp_writ::policy::loader::load_policy(policy)
         .ok()
@@ -86,8 +103,8 @@ fn launch_after(first: &str, dir: &Path, policy: &Path, mechanism: &str, script:
         .arg(policy)
         .arg("--report")
         .arg(dir.join("report.json"))
-        .args(["--", "/bin/sh"])
-        .arg(dir.join("server.sh"))
+        .arg("--")
+        .args(server)
         .current_dir(dir)
         .env_remove("MCP_WRIT_SKIP_SANDBOX")
         .env_remove("MCP_WRIT_ALLOW_REPLACEABLE_PATHS")
@@ -327,29 +344,121 @@ fn what_is_not_enforced_yet_does_not_start() {
          tool \"b\" {{ filesystem {{ allow \"{d}/b\" }} }}"
     );
     let shared = split.replace("\"split\" control=\"a\"", "\"shared\"");
-    let start = |rules: &str, server: &str, process: bool| {
+    let start = |rules: &str, server: &str| {
         let path = policy(dir.path(), rules, server);
-        if !process {
-            let text = std::fs::read_to_string(&path).unwrap();
-            std::fs::write(&path, text.replace("process { allow }", "")).unwrap();
-        }
         finish(launch(dir.path(), &path, "native", "echo started >&2\n"))
     };
-    for (server, process, reason) in [
-        (split.as_str(), true, "separate processes"),
+    for (server, reason) in [
+        (split.as_str(), "separate processes"),
         (
             r#"tool "t" { network { allow host="a.test" } }"#,
-            true,
             "network access",
         ),
-        (r#"tool "t""#, false, "child processes"),
     ] {
-        let (ok, text) = start(&rules, server, process);
+        let (ok, text) = start(&rules, server);
         assert!(!ok && !text.contains("started"), "{text}");
         assert!(text.contains(reason), "{reason}: {text}");
     }
-    let (ok, text) = start(&rules, &shared, true);
+    let (ok, text) = start(&rules, &shared);
     assert!(ok && text.contains("started"), "{text}");
+}
+
+/// The file whose presence turns the test below into the server it starts.
+const SERVER_MARK: &str = "act-as-server";
+
+#[test]
+fn child_processes_start_only_where_allowed() {
+    if Path::new(SERVER_MARK).exists() {
+        return try_to_start_processes();
+    }
+    let dir = tempdir();
+    let exe = std::env::current_exe().unwrap();
+    let rules = format!("allow \"{}\" mode=\"exec\"", exe.display());
+    let name = "child_processes_start_only_where_allowed";
+    let server: Vec<OsString> = vec![
+        exe.into(),
+        "--exact".into(),
+        name.into(),
+        "--nocapture".into(),
+    ];
+    let start =
+        |mechanism, path: &Path| finish(launch_server("", dir.path(), path, mechanism, &server));
+    let script = format!("allow \"{}\"", dir.path().join("server.sh").display());
+    let probe = policy(dir.path(), &script, r#"tool "t""#);
+    let mechanisms = mechanisms(dir.path(), &probe);
+    std::fs::write(dir.path().join(SERVER_MARK), "").unwrap();
+    for mechanism in mechanisms {
+        for (process, tool, allowed) in [
+            ("", r#"tool "t""#, false),
+            ("process { allow }", r#"tool "t""#, true),
+            ("", r#"tool "t" { process { allow } }"#, true),
+        ] {
+            let path = policy_for(dir.path(), process, &rules, tool);
+            let (_, text) = start(mechanism, &path);
+            eprintln!("--- {mechanism} {process:?} {tool:?}\n{text}");
+            expect(
+                &text,
+                &[
+                    ("thread", true),
+                    ("fork", allowed),
+                    ("clone", allowed),
+                    ("spawn", allowed),
+                    ("clone3", allowed),
+                    ("replace", true),
+                    ("spawn_after_replace", allowed),
+                ],
+            );
+        }
+    }
+}
+
+/// Runs inside the sandbox, on a thread of the test harness.
+fn try_to_start_processes() {
+    let report = |name: &str, ok: bool| eprintln!("{name} {}", if ok { "yes" } else { "no" });
+    // The result of a call that returns twice where it succeeds.
+    let twice = |name: &str, pid: libc::c_long| {
+        let error = std::io::Error::last_os_error().raw_os_error();
+        if pid == 0 {
+            // SAFETY: nothing of the copied process is used.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            unsafe { libc::_exit(0) };
+        }
+        report(name, pid > 0);
+        if pid > 0 {
+            // SAFETY: waits for the child just created.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            unsafe { libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), 0) };
+        }
+        error
+    };
+    report("thread", std::thread::spawn(|| 7).join().unwrap() == 7);
+    // SAFETY: the child only calls `_exit`.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    twice("fork", libc::c_long::from(unsafe { libc::fork() }));
+    // SAFETY: a clone without a stack of its own is a fork.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    twice("clone", unsafe {
+        libc::syscall(libc::SYS_clone, libc::SIGCHLD, 0, 0, 0, 0)
+    });
+    // SAFETY: `clone_args` is a structure of integers.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let mut args: libc::clone_args = unsafe { std::mem::zeroed() };
+    args.exit_signal = libc::SIGCHLD as u64;
+    // SAFETY: as above; the size is that of the structure passed.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let pid = unsafe { libc::syscall(libc::SYS_clone3, &raw const args, size_of_val(&args)) };
+    let error = twice("clone3", pid);
+    assert!(pid > 0 || error == Some(libc::ENOSYS), "{error:?}");
+    report("spawn", Command::new("/bin/true").status().is_ok());
+    // The right to run a program stays: it was needed for the launch.
+    let error = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "echo replace yes >&2; trap 'echo spawn_after_replace no >&2' EXIT; \
+             /bin/true && trap - EXIT && echo spawn_after_replace yes >&2",
+        ])
+        .exec();
+    eprintln!("replace no: {error}");
 }
 
 /// `plan` says what each mechanism would have to write, and `check` which

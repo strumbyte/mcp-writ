@@ -15,7 +15,7 @@ use crate::policy::{Policy, TransportType};
 
 use super::super::SpawnOptions;
 use super::super::windows_sandbox::{WinSpawnError, WinStage};
-use super::{control, fail_os_controls, observation, planned, unconfirmed_denies};
+use super::{control, fail_os_controls, observation, planned, unconfirmed};
 
 pub(crate) fn os_controls(
     policy: &Policy,
@@ -83,15 +83,15 @@ pub(crate) fn os_controls(
             ControlLayer::Os,
             "appcontainer + job",
             ControlState::Planned,
-            Some(
+            Some(format!(
+                "AppContainer profile + kill-on-close Job Object{}{}",
                 if lpac {
-                    "AppContainer profile + kill-on-close Job Object (LPAC mode via \
-                 MCP_WRIT_WINDOWS_LPAC)"
+                    " (LPAC mode via MCP_WRIT_WINDOWS_LPAC)"
                 } else {
-                    "AppContainer profile + kill-on-close Job Object"
-                }
-                .to_string(),
-            ),
+                    ""
+                },
+                one_process(policy),
+            )),
         ),
         fs_control,
         if policy.network.outbound.deny_all_others {
@@ -220,6 +220,14 @@ pub(crate) fn os_controls(
     v
 }
 
+fn one_process(policy: &Policy) -> &'static str {
+    if policy.denies_child_processes() {
+        ", limited to one process"
+    } else {
+        ""
+    }
+}
+
 /// OS controls for the `--windows-mechanism psec` path — a PSEC v1.0
 /// security environment supplies the token, the fs lists and the egress
 /// posture; the Job and pipes are the shared pipeline's. Controls that
@@ -233,13 +241,13 @@ fn psec_controls(policy: &Policy) -> Vec<PlannedControl> {
             ControlLayer::Os,
             "psec security-environment + job",
             ControlState::Planned,
-            Some(
+            Some(format!(
                 "PSEC environment (schema v1.0) attached via \
                  PROC_THREAD_ATTRIBUTE_SECURITY_ENVIRONMENT; kill-on-close \
-                 Job Object — conditional status, see \
-                 docs/validation/windows-isolation.md"
-                    .to_string(),
-            ),
+                 Job Object{} — conditional status, see \
+                 docs/validation/windows-isolation.md",
+                one_process(policy),
+            )),
         ),
         planned("os.fs", ControlLayer::Os, "psec fs rules"),
         if policy.network.outbound.deny_all_others {
@@ -823,7 +831,7 @@ pub(crate) fn os_limitations(
     out: &mut Vec<String>,
     mechanism: WindowsNativeMechanism,
 ) {
-    out.extend(unconfirmed_denies(policy));
+    out.extend(unconfirmed(policy));
     if mechanism == WindowsNativeMechanism::Psec {
         if policy.uses_isolation() {
             out.push(super::super::psec_spec::EXECUTE_NOT_SEPARATE.to_string());

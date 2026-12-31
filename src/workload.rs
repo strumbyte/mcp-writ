@@ -1564,6 +1564,42 @@ pub(crate) fn delegating_launcher(argv0: &str) -> Option<(DelegatingLauncher, St
     Some((kind, stem.to_string()))
 }
 
+/// Why the server that `argv0`, resolved to `exe`, starts would not run where
+/// child processes are refused, if the name shows it.
+pub(crate) fn needs_child_processes(argv0: &str, exe: &Path) -> Option<String> {
+    let launcher = [argv0, &exe.to_string_lossy()]
+        .into_iter()
+        .find_map(delegating_launcher)
+        .filter(|(kind, stem)| match kind {
+            DelegatingLauncher::ExecsArgv => stem.contains("timeout"),
+            // These run a script themselves.
+            DelegatingLauncher::WorkloadResolver => !matches!(stem.as_str(), "bun" | "deno"),
+            _ => true,
+        })
+        .map(|(_, stem)| format!("'{stem}' usually starts the server as another process"));
+    let reason = launcher.or_else(|| {
+        // On Windows the Python of a venv only starts the one it was made
+        // from.
+        let venv = cfg!(windows)
+            && interpreter_from_command(&exe.to_string_lossy()) == Some(InterpreterKind::Python)
+            && exe
+                .parent()
+                .and_then(Path::parent)
+                .is_some_and(|root| root.join("pyvenv.cfg").is_file());
+        venv.then(|| {
+            format!(
+                "'{}' belongs to a venv and starts the Python the venv was made from as another \
+                 process",
+                exe.display()
+            )
+        })
+    })?;
+    Some(format!(
+        "{reason}, and this policy does not allow child processes: launch the server program \
+         directly, or declare 'runtime {{ process {{ allow }} }}'"
+    ))
+}
+
 /// The content of `path`'s shebang line without the `#!` prefix
 /// (`#!/usr/bin/env python3` → `/usr/bin/env python3`), when present.
 pub(crate) fn shebang_line(path: &Path) -> Option<String> {

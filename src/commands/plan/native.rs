@@ -115,6 +115,13 @@ pub(super) async fn diagnose_native(args: &PlanArgs) -> PlanReport {
         }
     };
     let resolved = launch.as_ref().map(|(_, exe)| exe.clone());
+    if process.denies_child_processes()
+        && let Some(exe) = &resolved
+        && let Some(note) = crate::workload::needs_child_processes(&argv0, exe)
+        && let Some(plan) = &mut report.worker_plan
+    {
+        plan.notes.push(note);
+    }
 
     // env.skip_sandbox — the same env var `run` honors.
     let skip_reason = if env_skip_sandbox() {

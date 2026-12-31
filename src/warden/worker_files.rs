@@ -139,17 +139,31 @@ pub(crate) fn prepare(
         .collect();
     let files = WorkerFiles { grants, scan };
     if first {
-        files.warn();
+        files.warn(policy);
     }
     Ok(files)
 }
 
-/// Only Linux has shown that a denied part of an allowed range stays closed.
-pub(crate) fn unconfirmed_denies(any: bool) -> Option<&'static str> {
-    (any && !cfg!(target_os = "linux")).then_some(
-        "'deny' inside an allowed range is applied, but has not been confirmed on a real machine \
-         with this mechanism, so do not rely on it",
-    )
+/// What is applied for the worker `policy` describes, but only Linux has
+/// shown to hold.
+pub(crate) fn unconfirmed(policy: &Policy) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if cfg!(target_os = "linux") || !policy.uses_isolation() {
+        return out;
+    }
+    if !policy.fs.denied_paths.is_empty() {
+        out.push(
+            "'deny' inside an allowed range is applied, but has not been confirmed on a real \
+             machine with this mechanism, so do not rely on it",
+        );
+    }
+    if policy.denies_child_processes() {
+        out.push(
+            "child processes are refused, but this has not been confirmed on a real machine with \
+             this mechanism, so do not rely on it",
+        );
+    }
+    out
 }
 
 /// How many Landlock rules one worker may have. The kernel takes more, but
@@ -387,13 +401,13 @@ impl WorkerFiles {
     }
 
     /// Tell the operator what the scan could not check.
-    fn warn(&self) {
+    fn warn(&self, policy: &Policy) {
         for grant in &self.grants {
             if let Some(reason) = grant.withheld() {
                 tracing::warn!("no access to '{}': {reason}", grant.spelling);
             }
         }
-        if let Some(text) = unconfirmed_denies(!self.scan.denies().is_empty()) {
+        for text in unconfirmed(policy) {
             tracing::warn!("{text}");
         }
         for (paths, what) in [

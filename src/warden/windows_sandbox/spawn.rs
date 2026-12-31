@@ -281,6 +281,7 @@ pub(in crate::warden) fn spawn_sandboxed_noting_gap(
         err
     })?;
     sandbox.launch_pins = pins;
+    sandbox.no_children = policy.denies_child_processes();
     *record_gap = RecordGap::clone(&sandbox.record_gap);
     // Check the approved deny targets even if a mutable alias changes
     // while ACLs are being applied. Keep the original spellings too.
