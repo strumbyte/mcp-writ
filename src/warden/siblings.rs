@@ -74,12 +74,10 @@ fn in_bounding_set(cap: i32) -> bool {
 /// only. `no_new_privs` keeps the program from getting them back.
 pub(super) fn drop_reaching_caps() -> std::io::Result<()> {
     if is_root() {
-        for cap in REACHING {
+        for cap in REACHING.into_iter().filter(|cap| in_bounding_set(*cap)) {
             // Safety: a prctl without pointers.
             // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-            if in_bounding_set(cap)
-                && unsafe { libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0) } != 0
-            {
+            if unsafe { libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0) } != 0 {
                 return Err(std::io::Error::last_os_error());
             }
         }
