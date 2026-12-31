@@ -21,7 +21,7 @@ const SYSCALLS: &str = r#""read" "write" "close" "openat" "open"
     "getrandom" "prctl" "arch_prctl" "set_tid_address" "set_robust_list" "sched_getaffinity"
     "madvise" "prlimit64" "getrlimit" "rseq" "getdents64" "access" "faccessat" "faccessat2"
     "readlink" "readlinkat" "fadvise64" "uname" "sysinfo" "poll" "memfd_create" "ftruncate"
-    "socket" "bind" "listen" "connect" "getsockname" "setsockopt" "getsockopt""#;
+    "link" "linkat" "rename" "renameat" "renameat2" "socket" "bind" "listen" "connect" "getsockname" "setsockopt" "getsockopt""#;
 
 /// `a` is the control worker's tool; `b` and `c` have a process each.
 const TOOLS: &str = r#"workers "split" control="a"
@@ -111,6 +111,11 @@ fn choose(mechanism: &str) -> Vec<&str> {
         "" => Vec::new(),
         option => vec![option, mechanism],
     }
+}
+
+/// Shown for a test that passes too, unlike what `eprintln!` writes.
+fn record(text: &str) {
+    let _ = writeln!(std::io::stderr(), "RECORD: {text}");
 }
 
 impl Setup {
@@ -233,6 +238,7 @@ impl Setup {
             let mut session = self.start(mechanism, &[]);
             if session.handshake().is_some() {
                 assert!(session.finish().success);
+                record(&format!("{mechanism} starts the server"));
                 out.push(mechanism);
                 continue;
             }
@@ -243,7 +249,7 @@ impl Setup {
                     "{}",
                     end.stderr
                 );
-                eprintln!("RECORD: this Windows has no PSEC: {}", end.stderr);
+                record(&format!("this Windows has no PSEC: {}", end.stderr));
                 continue;
             }
             assert!(end.stderr.contains("launch refused"), "{}", end.stderr);
@@ -604,7 +610,7 @@ fn a_process_does_not_see_the_arguments_of_another() {
 fn another_spelling_of_a_folder_keeps_it_apart() {
     let setup = Setup::new(&TOOLS.replace("DIR/b\"", "DIR/B\""));
     if !setup.root.join("B/file").exists() {
-        eprintln!("RECORD: this volume tells upper from lower case");
+        record("this volume tells upper from lower case");
         return;
     }
     for mechanism in setup.mechanisms() {
@@ -622,7 +628,6 @@ fn another_spelling_of_a_folder_keeps_it_apart() {
 
 /// The argument of a tool that is a path. The Auditor reads no path in it, so
 /// only the process decides.
-#[cfg(any(target_os = "macos", windows))]
 fn on_path(op: &str, path: &Path) -> String {
     let bytes = path.to_str().unwrap().bytes();
     let hex: String = bytes.map(|byte| format!("{byte:02x}")).collect();
@@ -631,13 +636,12 @@ fn on_path(op: &str, path: &Path) -> String {
 
 /// The part of an allowed folder that is denied stays closed, whatever the
 /// server does with the names around it.
-#[cfg(any(target_os = "macos", windows))]
 #[test]
 fn a_denied_part_stays_closed_in_a_folder_the_server_may_write() {
     let setup = Setup::new(
         r#"workers "split" control="a"
     tool "a" { filesystem { allow "DIR/a" argument=#false } }
-    tool "b" { filesystem { allow "DIR/b" mode="write" argument=#false; deny "DIR/b/in/private"; deny "DIR/b/k\u{e4}se"; deny "/**/.env" } }
+    tool "b" { filesystem { allow "DIR/b" mode="write" argument=#false; deny "DIR/b/in/private"; deny "DIR/b/k\u{e4}se"; deny "DIR/b/**/.env" } }
     tool "c" { filesystem { allow "DIR/c" argument=#false } }"#,
     );
     let at = |name: &str| setup.root.join("b").join(name);
@@ -660,7 +664,7 @@ fn a_denied_part_stays_closed_in_a_folder_the_server_may_write() {
             "in/.env",
             "in/.ENV",
         ] {
-            // On Windows the launch settles which files are open.
+            // Elsewhere the launch settles which files are open.
             if mechanism != "sandbox-exec" && name.to_lowercase().ends_with(".env") {
                 continue;
             }

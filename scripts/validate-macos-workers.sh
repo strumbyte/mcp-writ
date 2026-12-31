@@ -24,7 +24,8 @@ record="$run_dir/result.txt"
 export MCP_WRIT_REQUIRE_E2E_TESTS=1
 listed=$(cargo test --locked --test workers_e2e -- --list | sed -n 's/: test$//p')
 [ -n "$listed" ] || { echo "the tests could not be built or listed" >&2; exit 1; }
-cargo test --locked --no-fail-fast --test workers_e2e -- --test-threads=1 2>&1 | tee "$log"
+# With one thread a test's name and its result would not share a line.
+cargo test --locked --no-fail-fast --test workers_e2e -- --test-threads=4 2>&1 | tee "$log"
 
 # A test counts only with the result `ok` in the output.
 passed() { grep -Eq "^test $1 \.\.\. ok$" "$log"; }
