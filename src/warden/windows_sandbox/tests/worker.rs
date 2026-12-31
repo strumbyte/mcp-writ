@@ -167,6 +167,40 @@ fn a_folder_without_a_listing_below_a_denied_one_stops_the_launch() {
 }
 
 #[test]
+fn a_denied_file_with_unreadable_permissions_stops_the_launch_if_usable() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    // The folder does not let its owner delete what it holds.
+    let held = root.join("held");
+    std::fs::create_dir(&held).unwrap();
+    std::fs::create_dir(root.join("work")).unwrap();
+    // Read the attributes, and in the second case delete. Neither may read
+    // the permissions, which let every container read the file.
+    let files = [("0x100080", false), ("0x110080", true)].map(|(mask, usable)| {
+        let path = held.join(mask);
+        std::fs::write(&path, "x").unwrap();
+        crate::testutil::set_dacl_from_sddl(&path, &format!("D:P(A;;{mask};;;OW)(A;;FR;;;AC)"));
+        (path, usable)
+    });
+    crate::testutil::set_dacl_from_sddl(&held, "D:P(A;;0x1600A9;;;OW)");
+    let results = files.map(|(path, usable)| {
+        let policy = worker(&root.join("work"), &[deny(&path)]);
+        let result = prepare_worker(&policy, None).map(|_| ());
+        (result.map_err(|e| e.to_string()), usable)
+    });
+    crate::testutil::set_dacl_from_sddl(&held, "D:P(A;OICI;FA;;;OW)");
+    for (result, usable) in results {
+        match result {
+            Ok(()) => assert!(!usable, "the server could delete the file"),
+            Err(text) => {
+                assert!(usable, "no server can use the file: {text}");
+                assert!(text.contains("permissions cannot be read"), "{text}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_program_that_is_a_second_name_of_a_denied_file_is_not_granted() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().canonicalize().unwrap();
