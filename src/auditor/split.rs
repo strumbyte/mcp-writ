@@ -195,6 +195,14 @@ impl<W> Split<W> {
         self.state().initialize = Some(frame.to_string());
     }
 
+    /// Keeps what the control worker answered to it. Workers started later are
+    /// compared with this, so it is noted before the client has the answer.
+    pub(crate) fn note_initialized(&self, answer: &str) {
+        if let Ok(identity) = Identity::initialized(answer) {
+            self.state().identity = Some(identity.text);
+        }
+    }
+
     pub(crate) fn is_waiting(&self, id: &RpcId) -> bool {
         self.state().waiting.iter().any(|(kept, _)| kept == id)
     }

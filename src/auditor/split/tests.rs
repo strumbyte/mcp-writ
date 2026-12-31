@@ -20,6 +20,8 @@ use crate::policy::mcp::{McpRule, RuleEffect, ServerMcpRules};
 
 const LIMIT: Duration = Duration::from_secs(10);
 
+const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":"i","method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{"sampling":{},"roots":{"listChanged":true}},"clientInfo":{"name":"c","version":"1"}}}"#;
+
 /// How a scripted server departs from a correct one.
 #[derive(Clone, Default)]
 struct Script {
@@ -38,6 +40,9 @@ struct Script {
     lingers: Duration,
     /// What it does with `subscriptions/listen`, from its id.
     on_listen: Option<fn(&str) -> Vec<String>>,
+    /// Answers the client's `initialize` before it has read all of it, and so
+    /// before the Auditor knows that the request was sent.
+    answers_early: bool,
     /// How long the Auditor waits for an answer, if not as in production.
     answer_budget: Option<Duration>,
 }
@@ -78,7 +83,8 @@ impl Handle {
 }
 
 fn serve_script(script: Script) -> (DuplexStream, DuplexStream, oneshot::Receiver<()>, Handle) {
-    let (input, theirs_in) = tokio::io::duplex(64 * 1024);
+    let room = if script.answers_early { 16 } else { 64 * 1024 };
+    let (input, theirs_in) = tokio::io::duplex(room);
     let (mut theirs_out, output) = tokio::io::duplex(64 * 1024);
     let (end, ended) = oneshot::channel();
     let (say, mut said) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -89,7 +95,18 @@ fn serve_script(script: Script) -> (DuplexStream, DuplexStream, oneshot::Receive
     };
     tokio::spawn(async move {
         let _end = end;
-        let mut lines = BufReader::new(theirs_in).lines();
+        let mut theirs_in = BufReader::new(theirs_in);
+        let mut answered = false;
+        if script.answers_early {
+            // The rest of the request does not fit until this is read.
+            theirs_in.fill_buf().await.unwrap();
+            for reply in replies(&script, INITIALIZE) {
+                let _ = theirs_out.write_all(format!("{reply}\n").as_bytes()).await;
+            }
+            answered = true;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let mut lines = theirs_in.lines();
         loop {
             let line = tokio::select! {
                 line = lines.next_line() => line,
@@ -100,6 +117,9 @@ fn serve_script(script: Script) -> (DuplexStream, DuplexStream, oneshot::Receive
             };
             let Ok(Some(line)) = line else { return };
             seen.lock().unwrap().push(line.clone());
+            if std::mem::take(&mut answered) {
+                continue;
+            }
             if let Some(hold) = &script.hold {
                 hold.notified().await;
                 hold.notify_one();
@@ -340,7 +360,7 @@ impl Session {
 
     /// The 2025-11-25 start, until the tools are verified.
     async fn open(&mut self) {
-        self.send(r#"{"jsonrpc":"2.0","id":"i","method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{"sampling":{},"roots":{"listChanged":true}},"clientInfo":{"name":"c","version":"1"}}}"#).await;
+        self.send(INITIALIZE).await;
         assert!(self.next().await.contains("protocolVersion"));
         self.send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
             .await;
@@ -503,6 +523,21 @@ async fn a_worker_that_cannot_start_or_differs_fails_alone() {
         assert!(s.log().contains(&"reject 2: no such file".to_string()));
         assert_eq!(s.worker(WRITER).count("tools/call"), 0);
     }
+}
+
+/// A worker is compared with what the control worker answered, however early
+/// that answer came.
+#[tokio::test]
+async fn a_worker_starts_when_the_control_worker_answered_early() {
+    let control = Script {
+        answers_early: true,
+        ..Script::default()
+    };
+    let mut s = session(control, Script::default(), Ok(Script::default()));
+    s.open().await;
+    s.call(1, "write").await;
+    let answer = s.next().await;
+    assert!(answer.contains("result"), "{answer}: {:?}", s.log());
 }
 
 #[tokio::test]

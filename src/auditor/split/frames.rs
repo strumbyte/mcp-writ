@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use tokio::io::AsyncWrite;
 
-use super::{C2S, Identity, LIST_CHANGED, S2C, Split, V26, announce_change, note};
+use super::{C2S, LIST_CHANGED, S2C, Split, V26, announce_change, note};
 use crate::auditor::proxy_rpc::{self, WireFrame};
 use crate::auditor::proxy_state::ProxyShared;
 use crate::auditor::proxy_wire::build_jsonrpc_error;
@@ -114,12 +114,6 @@ async fn answer<W>(
         )?;
         // The relay aborts on the error itself, and so keeps its reason.
         return Err(AuditorError::VerificationFailed(reason));
-    }
-    if worker == WorkerId::CONTROL
-        && method.as_deref() == Some("initialize")
-        && let Ok(identity) = Identity::initialized(line)
-    {
-        split.state().identity = Some(identity.text);
     }
     Ok(Seen::Pass)
 }

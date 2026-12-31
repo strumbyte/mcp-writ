@@ -310,6 +310,9 @@ where
                 return result;
             }
             apply_response_session_updates(shared, value, id, entry.as_ref()).await;
+            if initialize_result && let Some(split) = &shared.split {
+                split.note_initialized(line);
+            }
             match write_client_frame(&shared.client_out, line).await {
                 Ok(()) => {
                     if let Some(split) = &shared.split
