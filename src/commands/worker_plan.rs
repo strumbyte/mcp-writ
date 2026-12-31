@@ -7,12 +7,13 @@ use crate::enforcement::{
 };
 use crate::error::PolicyError;
 use crate::execution::{ExecutionTarget, TargetOs, WindowsNativeMechanism};
+use crate::pathutil::first_wildcard_name;
 use crate::policy::isolation::carve::pattern::{DenyPattern, DenyShape};
 use crate::policy::isolation::launch::check_launch;
 use crate::policy::isolation::overlap::PathSpace;
 use crate::policy::isolation::plan::{CHILD_PROCESSES, IsolationPlan, WorkerPlan, plan_policy};
 use crate::policy::validator::validate_policy_for_target;
-use crate::policy::{EgressDest, Policy};
+use crate::policy::{EgressDest, FsPolicy, Policy};
 
 /// `None` for a policy before version 4: it has no workers to show.
 pub(crate) fn record(
@@ -23,11 +24,12 @@ pub(crate) fn record(
         return Ok(None);
     }
     let plan = plan_policy(policy, target)?;
-    let local = PathSpace::new(target).resolves();
+    let space = PathSpace::new(target);
+    let local = space.resolves();
     Ok(Some(WorkerPlanRecord {
         launch_refusal: check_launch(policy, target).err().map(|e| e.to_string()),
         links_compared: local,
-        notes: notes(&plan),
+        notes: notes(&plan, &space),
         workers: plan.workers.iter().map(|w| worker(w, local)).collect(),
         mechanisms: [
             Mechanism::Linux,
@@ -49,7 +51,7 @@ pub(crate) fn measure(record: &mut Option<WorkerPlanRecord>, process: &Policy) {
     }
 }
 
-fn notes(plan: &IsolationPlan) -> Vec<String> {
+fn notes(plan: &IsolationPlan, space: &PathSpace) -> Vec<String> {
     let started_by_runtime = plan.workers.iter().any(|w| {
         w.origins
             .iter()
@@ -63,21 +65,43 @@ fn notes(plan: &IsolationPlan) -> Vec<String> {
                 .to_string(),
         );
     }
+    let mut beyond = Vec::new();
     for worker in &plan.workers {
-        let kept = |deny: &String| worker.path_denials.iter().any(|d| d.path == *deny);
-        for deny in &worker.process_policy.fs.denied_paths {
-            if !kept(deny) && shape(deny) != Some(DenyShape::Literal) {
-                let note = format!(
-                    "'{deny}' is denied but lies outside the allowed ranges, so its files are not \
-                     looked up: a hard link to one of them inside an allowed range goes unnoticed"
-                );
-                if !out.contains(&note) {
-                    out.push(note);
-                }
+        let fs = &worker.process_policy.fs;
+        for deny in &fs.denied_paths {
+            if reaches_beyond(deny, fs, space) && !beyond.contains(&deny) {
+                beyond.push(deny);
             }
         }
     }
+    if !beyond.is_empty() {
+        let denies: Vec<_> = beyond.iter().map(|deny| format!("'{deny}'")).collect();
+        out.push(format!(
+            "outside the allowed ranges, the files that a wildcard deny names are not looked up, \
+             so a hard link to one of them inside an allowed range goes unnoticed: {}",
+            denies.join(", ")
+        ));
+    }
     out
+}
+
+/// Whether the wildcard `deny` can name something outside every allowed range.
+fn reaches_beyond(deny: &str, fs: &FsPolicy, space: &PathSpace) -> bool {
+    // One without a wildcard, or with only a final `/**`, is looked up.
+    if shape(deny) == Some(DenyShape::Literal) {
+        return false;
+    }
+    let backslash = space.os().separates_backslash();
+    let Some(start) = first_wildcard_name(deny, backslash) else {
+        return false;
+    };
+    let folder = &deny[..start];
+    let mut allows = fs
+        .read_only
+        .iter()
+        .chain(&fs.read_write)
+        .chain(&fs.executable);
+    folder.is_empty() || !allows.any(|allow| space.covers(allow, folder))
 }
 
 fn worker(plan: &WorkerPlan, local: bool) -> WorkerRecord {
@@ -430,34 +454,25 @@ fn a_backslash_does_not_hide_a_condition() {
 
 #[cfg(test)]
 #[test]
-fn a_wildcard_deny_out_of_reach_is_noted() {
-    let mut policy = crate::policy::default_policy();
-    policy.fs.denied_paths = ["/srv/*.pem", "/home/*.pem", "/home/key"]
-        .map(String::from)
-        .to_vec();
-    let kept = crate::policy::isolation::plan::PathDenial {
-        path: "/srv/*.pem".into(),
-        from: Vec::new(),
-        not_kept_in: Vec::new(),
-    };
-    let worker = WorkerPlan {
-        id: crate::policy::isolation::plan::WorkerId {
-            server: None,
-            name: "all".into(),
-        },
-        control: true,
-        tools: Vec::new(),
-        process_policy: policy,
-        origins: Vec::new(),
-        path_denials: vec![kept],
-        denials: Vec::new(),
-    };
-    let notes = notes(&IsolationPlan {
-        workers: vec![worker.clone(), worker],
-        overlaps: Vec::new(),
-    });
-    assert_eq!(notes.len(), 1, "{notes:?}");
-    assert!(notes[0].contains("'/home/*.pem'"), "{notes:?}");
+fn a_wildcard_deny_that_reaches_beyond_the_ranges_is_noted() {
+    let space = PathSpace::lexical(TargetOs::Linux);
+    let mut fs = crate::policy::default_policy().fs;
+    fs.read_only = vec!["/app".into(), "/srv/a/**".into()];
+    fs.read_write.clear();
+    fs.executable.clear();
+    for (deny, expected) in [
+        ("/home/*.pem", true),
+        ("/**/.env", true),
+        ("**/.env", true),
+        ("/srv/*/key", true),
+        ("/app/*.pem", false),
+        ("/app/sub/**/.env", false),
+        ("/srv/a/*.pem", false),
+        ("/home/key", false),
+        ("/home/keys/**", false),
+    ] {
+        assert_eq!(reaches_beyond(deny, &fs, &space), expected, "{deny}");
+    }
 }
 
 /// Print the human summary on stderr.
