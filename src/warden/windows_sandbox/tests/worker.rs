@@ -150,6 +150,24 @@ fn a_denied_place_open_to_every_package_stops_the_launch() {
     assert!(text.contains("ALL APPLICATION PACKAGES"), "{text}");
 }
 
+/// A file named in `allow` that a wildcard deny covers is a denied place too.
+#[test]
+fn an_open_file_both_allowed_and_denied_stops_the_launch() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let secret = root.join("x.env");
+    std::fs::write(&secret, "x").unwrap();
+    let policy = worker(&secret, &[deny(&root.join("**\\*.env"))]);
+    prepare_worker(&policy, None).expect("nothing else can open it");
+    crate::testutil::set_dacl_from_sddl(&secret, "D:P(A;;FA;;;OW)(A;;FR;;;AC)");
+    let text = match prepare_worker(&policy, None) {
+        Ok(_) => panic!("a deny cannot take this access away"),
+        Err(e) => e.to_string(),
+    };
+    assert!(text.contains("ALL APPLICATION PACKAGES"), "{text}");
+    assert!(text.contains("x.env"), "{text}");
+}
+
 #[test]
 fn an_open_file_below_a_denied_folder_stops_the_launch() {
     let fixture = tempfile::tempdir().unwrap();

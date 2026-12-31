@@ -257,6 +257,28 @@ fn a_part_of_a_name_selects_the_entries() {
     );
 }
 
+/// An allowed path that a deny covers gets no grant, but is still a denied
+/// place: its other names and its own permissions count.
+#[test]
+fn an_allowed_path_that_a_deny_covers_is_a_denied_place() {
+    let tree = Tree::new(&["a/x.env", "a/keys.env/k", "b/y"]);
+    let grants = &["a/x.env", "a/keys.env", "a/gone.env", "b"];
+    let scan = tree.scan_from(grants, &["**/*.env"]).unwrap();
+    let denied: Vec<_> = scan.denied.iter().map(|p| (&p.path, p.is_dir)).collect();
+    let (file, folder) = (tree.at("a/x.env"), tree.at("a/keys.env"));
+    assert_eq!(denied, [(&folder, true), (&file, false)]);
+    for grant in ["a/x.env", "a/keys.env"] {
+        let coverage = scan.coverage(&tree.at(grant));
+        assert!(matches!(coverage, Coverage::Nothing), "{grant}");
+    }
+    for name in ["a/x.env", "a/keys.env/k"] {
+        std::fs::hard_link(tree.at(name), tree.at("b/alias")).unwrap();
+        let error = tree.scan_from(grants, &["**/*.env"]).unwrap_err();
+        assert!(matches!(error, ScanError::HardLink { .. }), "{error}");
+        std::fs::remove_file(tree.at("b/alias")).unwrap();
+    }
+}
+
 /// The folder is found through its link, and an entry that is really called
 /// `*.pem` does not turn the pattern into that one name.
 #[cfg(unix)]

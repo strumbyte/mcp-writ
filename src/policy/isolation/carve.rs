@@ -543,6 +543,12 @@ impl Scan {
             }
             scanned.push(grant);
             let Ok(live) = self.live_at(grant) else {
+                // It gets no grant, but may be open by its own permissions
+                // or have a second name, as any other denied place.
+                let text = crate::pathutil::to_match_string(grant);
+                if let Some(deny) = self.denies.iter().position(|deny| deny.covers(&text)) {
+                    self.note_denied(grant.clone(), deny)?;
+                }
                 continue;
             };
             if live.is_empty() {
@@ -563,23 +569,30 @@ impl Scan {
             if self.denied.iter().any(|place| place.path == path) {
                 continue;
             }
-            match fsops::object(&path) {
-                Ok(object) if object.kind != Kind::Link => self.denied.push(DeniedPlace {
-                    path,
-                    is_dir: object.kind == Kind::Dir,
-                    deny: index,
-                }),
-                Ok(_) => {}
-                Err(e) if fsops::is_absent(&e) => {}
-                // Whatever hides it from this process hides it from the
-                // server, or it is reported as unverified below.
-                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                    self.unverified.insert(path);
-                }
-                Err(error) => return Err(ScanError::Read { path, error }),
-            }
+            self.note_denied(path, index)?;
         }
         Ok(links)
+    }
+
+    /// Record the place at `path`, which the deny at `deny` covers, if there
+    /// is one.
+    fn note_denied(&mut self, path: PathBuf, deny: usize) -> Result<(), ScanError> {
+        match fsops::object(&path) {
+            Ok(object) if object.kind != Kind::Link => self.denied.push(DeniedPlace {
+                path,
+                is_dir: object.kind == Kind::Dir,
+                deny,
+            }),
+            Ok(_) => {}
+            Err(e) if fsops::is_absent(&e) => {}
+            // Whatever hides it from this process hides it from the server,
+            // or it is reported as unverified below.
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                self.unverified.insert(path);
+            }
+            Err(error) => return Err(ScanError::Read { path, error }),
+        }
+        Ok(())
     }
 
     fn scan_tree(
