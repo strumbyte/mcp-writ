@@ -205,8 +205,13 @@ where
             Ok(None) => {
                 // Calls that wait for their worker were made in time.
                 if let Some(split) = &shared.split {
+                    let deadline = tokio::time::Instant::now() + split.drain_budget();
                     while split.has_waiting() {
-                        split.wake.notified().await;
+                        let woken = tokio::time::timeout_at(deadline, split.wake.notified());
+                        if woken.await.is_err() {
+                            refuse_waiting_calls(&shared, split).await?;
+                            break;
+                        }
                         resume_waiting_calls(&shared).await?;
                     }
                     split.close();
@@ -247,6 +252,25 @@ where
         if let Some(raw_id) = extract_raw_id_json(view.json()) {
             c2s_request(shared, &view, "tools/call", &id, &raw_id).await?;
         }
+    }
+    Ok(())
+}
+
+/// The client is gone and the calls it left could not be sent in time.
+async fn refuse_waiting_calls<W>(
+    shared: &ProxyShared<W>,
+    split: &split::Split<W>,
+) -> Result<(), AuditorError>
+where
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    for (id, frame) in split.take_waiting() {
+        let raw_id = split::raw_id_of(&id);
+        let tool = nojson::RawJson::parse(&frame)
+            .ok()
+            .and_then(|json| extract_tool_name_from_json(&json));
+        let reason = "the session ended before the call could be sent";
+        deny_busy_tools_call(shared, &raw_id, tool.as_deref(), reason, None, false).await?;
     }
     Ok(())
 }
@@ -1184,7 +1208,28 @@ where
         && method == "tools/call"
         && would_forward(shared, view, method, &verdict)
     {
+        // A call that is kept has to have an id that is free now, not only
+        // when it is sent.
+        let eligibility = shared.wire.lock().await.can_register(C2S, id);
+        if let Err(reason) = eligibility {
+            return deny_request(
+                shared,
+                view,
+                method,
+                id,
+                raw_id,
+                version,
+                &ext,
+                McpVerdict::Deny(DenyReason::Shape),
+                &format!("request denied ({reason})"),
+            )
+            .await;
+        }
         let tool = extract_tool_name_from_json(view.json());
+        if let Some(tool) = tool.as_deref() {
+            // Also a call whose worker does not start was made.
+            shared.tally.lock().unwrap().record_call(tool);
+        }
         match split::admit(shared, split, tool.as_deref(), id, view.frame()).await {
             Admission::Send => {}
             Admission::Kept => return Ok(()),

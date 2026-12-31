@@ -7,7 +7,7 @@ use std::sync::Arc;
 use tokio::io::AsyncWrite;
 use tokio::sync::Mutex;
 
-use super::proxy_wire::{write_child_frame, write_child_frame_epoch};
+use super::proxy_wire::{write_child_frame, write_child_frame_epoch, write_child_frame_within};
 use crate::error::AuditorError;
 
 /// One server process of the session.
@@ -127,6 +127,16 @@ impl<W: AsyncWrite + Unpin> Workers<W> {
     ) -> Result<(), AuditorError> {
         write_child_frame_epoch(self.input(to)?, frame).await
     }
+
+    /// [`Workers::send_in_epoch`] that waits at most `wait` for its turn.
+    pub(crate) async fn send_within(
+        &self,
+        to: WorkerId,
+        frame: &str,
+        wait: std::time::Duration,
+    ) -> Result<(), AuditorError> {
+        write_child_frame_within(self.input(to)?, frame, wait).await
+    }
 }
 
 #[cfg(test)]
@@ -164,5 +174,20 @@ mod tests {
         let workers = Workers::single(input);
         assert!(workers.send(WorkerId::SECOND, "{}").await.is_err());
         assert!(workers.send(WorkerId::CONTROL, "{}").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_write_that_does_not_end_keeps_no_one_waiting() {
+        let (_out, input) = tokio::io::duplex(4);
+        let workers = Workers::single(input);
+        let clone = workers.clone();
+        let stuck =
+            tokio::spawn(async move { clone.send(WorkerId::CONTROL, "does not fit").await });
+        tokio::task::yield_now().await;
+        let wait = std::time::Duration::from_millis(50);
+        let sent = workers.send_within(WorkerId::CONTROL, "{}", wait).await;
+        assert!(sent.unwrap_err().to_string().contains("does not end"));
+        assert!(!stuck.is_finished());
+        stuck.abort();
     }
 }

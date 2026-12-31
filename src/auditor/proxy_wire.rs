@@ -1182,9 +1182,31 @@ pub(crate) async fn write_child_frame_epoch<W: tokio::io::AsyncWrite + Unpin>(
     out: &tokio::sync::Mutex<Option<W>>,
     line: &str,
 ) -> Result<(), AuditorError> {
-    let mut guard = out.lock().await;
+    write_locked_epoch(&mut out.lock().await, line).await
+}
+
+/// [`write_child_frame_epoch`] that also bounds the wait for the writer.
+/// Nothing was written when that wait runs out, so the writer stays usable.
+pub(crate) async fn write_child_frame_within<W: tokio::io::AsyncWrite + Unpin>(
+    out: &tokio::sync::Mutex<Option<W>>,
+    line: &str,
+    wait: std::time::Duration,
+) -> Result<(), AuditorError> {
+    let Ok(mut guard) = tokio::time::timeout(wait, out.lock()).await else {
+        return Err(io_err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "child stdin is held by a write that does not end",
+        )));
+    };
+    write_locked_epoch(&mut guard, line).await
+}
+
+async fn write_locked_epoch<W: tokio::io::AsyncWrite + Unpin>(
+    guard: &mut tokio::sync::MutexGuard<'_, Option<W>>,
+    line: &str,
+) -> Result<(), AuditorError> {
     let result = {
-        let writer = locked_child_writer(&mut guard)?;
+        let writer = locked_child_writer(guard)?;
         tokio::time::timeout(EPOCH_CHILD_WRITE_BUDGET, write_frame_bytes(writer, line)).await
     };
     match result {

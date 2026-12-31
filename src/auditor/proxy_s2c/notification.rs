@@ -1,7 +1,7 @@
 //! The server→client notification path: capability / subscription /
 //! correlation gates, then forward or drop.
 
-use super::S2C;
+use super::{C2S, S2C, V26};
 use crate::auditor::proxy_list_state::S2cListState;
 use crate::auditor::proxy_rpc;
 use crate::auditor::proxy_state::ProxyShared;
@@ -25,13 +25,21 @@ where
     let mut ext = proxy_rpc::extract_notification(value, method);
     let mut wire = shared.wire.lock().await;
     let version = wire.passive_version();
-    // The client knows a worker's request under another id.
+    // A worker cancels only what is its own: a request it made, which the
+    // client knows under another id, or a subscription it answers (2026-07-28).
+    let own = shared.split.is_none() || method != "notifications/cancelled";
     let renamed = match &ext.cancel_id {
-        Some(id) if shared.split.is_some() && method == "notifications/cancelled" => {
-            wire.client_id_of(st.worker(), id).cloned()
-        }
+        Some(id) if !own && version != V26 => wire.client_id_of(st.worker(), id).cloned(),
         _ => None,
     };
+    let own = own
+        || renamed.is_some()
+        || version == V26
+            && ext
+                .cancel_id
+                .as_ref()
+                .and_then(|id| wire.get(C2S, id))
+                .is_some_and(|entry| entry.worker == st.worker());
     let rewritten = renamed.and_then(|id| {
         let line = split::with_request_id(line, &split::raw_id_of(&id))?;
         ext.cancel_id = Some(id);
@@ -42,6 +50,7 @@ where
         let cancel_target = ext
             .cancel_id
             .as_ref()
+            .filter(|_| own)
             .map(|id| wire.cancel_facts(S2C, id, version))
             .unwrap_or_default();
         let progress = ext

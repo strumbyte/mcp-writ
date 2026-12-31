@@ -88,7 +88,12 @@ async fn answer<W>(
             }
             return Ok(Seen::Done);
         }
+        // Neither was this worker's, or it would have been taken above.
         state.asked.keys().any(|(_, asked)| *asked == id)
+            || state
+                .slots
+                .iter()
+                .any(|slot| slot.subscription.as_ref().is_some_and(|s| s.id == id))
     };
     let (asked_worker, method) = {
         let wire = shared.wire.lock().await;
@@ -193,7 +198,7 @@ async fn notification<W>(
 }
 
 impl<W> Split<W> {
-    fn is_ready(&self, worker: WorkerId) -> bool {
+    pub(super) fn is_ready(&self, worker: WorkerId) -> bool {
         self.state().slots[worker.index()].phase == super::Phase::Ready
     }
 }

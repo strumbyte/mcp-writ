@@ -22,6 +22,9 @@ const LIMIT: Duration = Duration::from_secs(10);
 
 const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":"i","method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{"sampling":{},"roots":{"listChanged":true}},"clientInfo":{"name":"c","version":"1"}}}"#;
 
+/// What a scripted server says to a request, from its id.
+type Says = fn(&str) -> Vec<String>;
+
 /// How a scripted server departs from a correct one.
 #[derive(Clone, Default)]
 struct Script {
@@ -33,16 +36,24 @@ struct Script {
     /// Refuses `logging/setLevel`.
     no_log_level: bool,
     /// Does with `tools/call` what the line says, instead of answering.
-    on_call: Option<fn(&str) -> Vec<String>>,
+    on_call: Option<Says>,
     /// Ends when it is called.
     dies_on_call: bool,
     /// Its process ends after its output, by this much.
     lingers: Duration,
     /// What it does with `subscriptions/listen`, from its id.
-    on_listen: Option<fn(&str) -> Vec<String>>,
+    on_listen: Option<Says>,
     /// Answers the client's `initialize` before it has read all of it, and so
     /// before the Auditor knows that the request was sent.
     answers_early: bool,
+    /// Does one thing after another: ends each `tools/call`, before it reads
+    /// on, only when the test lets it.
+    serial: Option<Arc<Notify>>,
+    /// While set, `tools/list` gets no answer.
+    lists_nothing: Arc<AtomicBool>,
+    /// At a request with this method stops listening, says what it says and
+    /// stays up.
+    stops_listening: Option<(&'static str, Arc<AtomicBool>, Says)>,
     /// How long the Auditor waits for an answer, if not as in production.
     answer_budget: Option<Duration>,
 }
@@ -123,6 +134,27 @@ fn serve_script(script: Script) -> (DuplexStream, DuplexStream, oneshot::Receive
             if let Some(hold) = &script.hold {
                 hold.notified().await;
                 hold.notify_one();
+            }
+            let method = extract_method(&line);
+            if let Some((at, armed, says)) = &script.stops_listening
+                && armed.load(Ordering::SeqCst)
+                && method.as_deref() == Some(at)
+            {
+                drop(lines);
+                for text in says(&extract_raw_id(&line).unwrap()) {
+                    let _ = theirs_out.write_all(format!("{text}\n").as_bytes()).await;
+                }
+                return std::future::pending().await;
+            }
+            if let Some(serial) = &script.serial
+                && method.as_deref() == Some("tools/call")
+            {
+                serial.notified().await;
+            }
+            if script.lists_nothing.load(Ordering::SeqCst)
+                && method.as_deref() == Some("tools/list")
+            {
+                continue;
             }
             for reply in replies(&script, &line) {
                 let _ = theirs_out.write_all(format!("{reply}\n").as_bytes()).await;
@@ -276,6 +308,7 @@ struct Session {
     control: Handle,
     handles: Arc<Mutex<HashMap<WorkerId, Handle>>>,
     log: Arc<Mutex<Vec<String>>>,
+    tally: crate::auditor::proxy_state::SharedCallTally,
     relay: JoinHandle<Result<(), AuditorError>>,
 }
 
@@ -284,10 +317,18 @@ const WRITER: WorkerId = WorkerId::SECOND;
 /// `read` belongs to the control worker, `write` and `send` to one of their
 /// own each.
 fn session(control: Script, writer: Script, sender: Result<Script, String>) -> Session {
+    session_under(policy(), control, writer, sender)
+}
+
+fn session_under(
+    policy: Policy,
+    control: Script,
+    writer: Script,
+    sender: Result<Script, String>,
+) -> Session {
     let audit = AuditLogger::to_tracing_with_fail_closed(false);
     let (mut shared, _, answers, _) = shared_for_test(audit);
     let (input, output, _ended, handle) = serve_script(control);
-    let policy = policy();
     shared.set_policy(policy);
     shared.max_frame_bytes = 64 * 1024;
     let handles = Arc::new(Mutex::new(HashMap::new()));
@@ -311,6 +352,7 @@ fn session(control: Script, writer: Script, sender: Result<Script, String>) -> S
     shared.split = Some(split);
     let (abort_tx, abort_rx) = watch::channel(false);
     shared.abort_tx = abort_tx;
+    let tally = shared.tally.clone();
     let (client, client_input) = tokio::io::duplex(64 * 1024);
     Session {
         client: Some(client),
@@ -318,6 +360,7 @@ fn session(control: Script, writer: Script, sender: Result<Script, String>) -> S
         control: handle,
         handles,
         log,
+        tally,
         relay: tokio::spawn(relay(shared, Some(starts), abort_rx, client_input, output)),
     }
 }
@@ -746,8 +789,266 @@ async fn a_lagging_worker_gets_time_and_the_client_its_list() {
     assert!(s.next().await.contains(r#""id":3"#));
 }
 
+const SHORT: Duration = Duration::from_millis(200);
+
+/// A session whose writer does one call after another, at one now.
+async fn with_a_busy_writer(description: &Arc<Mutex<String>>) -> (Session, Arc<Notify>) {
+    let go = Arc::new(Notify::new());
+    let writer = Script {
+        serial: Some(go.clone()),
+        description: description.clone(),
+        answer_budget: Some(SHORT),
+        ..Script::default()
+    };
+    let mut s = session(Script::default(), writer, Ok(Script::default()));
+    s.open().await;
+    s.call(1, "write").await;
+    s.started(WRITER).await.saw("tools/call").await;
+    s.send(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+        .await;
+    let list = s.next().await;
+    assert!(
+        list.contains(r#""id":2"#) && list.contains("write"),
+        "{list}"
+    );
+    (s, go)
+}
+
+#[tokio::test]
+async fn a_busy_worker_is_compared_after_its_call_and_the_others_go_on() {
+    let (mut s, go) = with_a_busy_writer(&Arc::default()).await;
+    s.call(3, "read").await;
+    assert!(s.next().await.contains(r#""id":3"#));
+    s.call(4, "write").await;
+    // Much longer than an answer may take.
+    tokio::time::sleep(3 * SHORT).await;
+    assert_eq!(s.worker(WRITER).count("tools/call"), 1);
+    go.notify_one();
+    assert!(s.next().await.contains(r#""id":1"#));
+    go.notify_one();
+    let next = s.next().await;
+    assert!(
+        next.contains(r#""id":4"#) && next.contains("result"),
+        "{next}"
+    );
+    s.silent().await;
+}
+
+#[tokio::test]
+async fn a_busy_worker_that_then_differs_ends_the_session() {
+    let text = Arc::new(Mutex::new(String::new()));
+    let (mut s, go) = with_a_busy_writer(&text).await;
+    s.call(3, "write").await;
+    *text.lock().unwrap() = "two".to_string();
+    go.notify_one();
+    let writer = s.worker(WRITER);
+    let error = s.end().await.unwrap_err().to_string();
+    assert!(error.contains("differently"), "{error}");
+    assert_eq!(writer.count("tools/call"), 1);
+}
+
+#[tokio::test]
+async fn calls_that_cannot_be_sent_do_not_keep_a_session_without_a_client() {
+    let quiet = Arc::new(AtomicBool::new(false));
+    let control = Script {
+        lists_nothing: quiet.clone(),
+        ..Script::default()
+    };
+    let writer = Script {
+        answer_budget: Some(SHORT),
+        ..Script::default()
+    };
+    let mut s = session(control, writer, Ok(Script::default()));
+    s.open().await;
+    quiet.store(true, Ordering::SeqCst);
+    s.send(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+        .await;
+    s.call(3, "write").await;
+    s.client.take();
+    let next = s.next().await;
+    assert!(
+        next.contains(r#""id":3"#) && next.contains("session ended"),
+        "{next}"
+    );
+    let _ = s.end().await;
+}
+
+#[tokio::test]
+async fn a_worker_that_stops_listening_while_it_starts_fails_alone() {
+    fn pings(_: &str) -> Vec<String> {
+        vec![r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#.into()]
+    }
+    let writer = Script {
+        stops_listening: Some(("initialize", Arc::new(AtomicBool::new(true)), pings)),
+        ..Script::default()
+    };
+    let mut s = session(Script::default(), writer, Ok(Script::default()));
+    s.open().await;
+    s.call(1, "write").await;
+    let answer = s.next().await;
+    assert!(
+        answer.contains(r#""id":1"#) && answer.contains("does not listen"),
+        "{answer}"
+    );
+    s.call(2, "read").await;
+    assert!(s.next().await.contains("result"), "the others go on");
+}
+
+#[tokio::test]
+async fn changed_roots_do_not_end_the_session_over_a_worker_that_still_starts() {
+    let writer = Script {
+        stops_listening: Some(("tools/list", Arc::new(AtomicBool::new(true)), |_| {
+            Vec::new()
+        })),
+        answer_budget: Some(SHORT),
+        ..Script::default()
+    };
+    let mut s = session(Script::default(), writer, Ok(Script::default()));
+    s.open().await;
+    s.call(1, "write").await;
+    s.started(WRITER).await.saw("tools/list").await;
+    s.send(r#"{"jsonrpc":"2.0","method":"notifications/roots/list_changed"}"#)
+        .await;
+    let answer = s.next().await;
+    assert!(
+        answer.contains(r#""id":1"#) && answer.contains("error"),
+        "{answer}"
+    );
+    s.call(2, "read").await;
+    assert!(s.next().await.contains("result"), "the others go on");
+}
+
+#[tokio::test]
+async fn a_client_whose_listing_cannot_be_repeated_is_told_under_its_id() {
+    fn lists(id: &str) -> Vec<String> {
+        let tool = |name: &str| {
+            format!(r#"{{"name":"{name}","description":"two","inputSchema":{{"type":"object"}}}}"#)
+        };
+        vec![format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[{},{},{}]}}}}"#,
+            tool("read"),
+            tool("write"),
+            tool("send")
+        )]
+    }
+    let armed = Arc::new(AtomicBool::new(false));
+    let control = Script {
+        stops_listening: Some(("tools/list", armed.clone(), lists)),
+        ..Script::default()
+    };
+    let mut s = session(control, Script::default(), Ok(Script::default()));
+    s.open().await;
+    s.call(1, "write").await;
+    s.next().await;
+    armed.store(true, Ordering::SeqCst);
+    s.send(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+        .await;
+    let answer = s.next().await;
+    assert!(
+        answer.contains(r#""id":2"#) && answer.contains("error"),
+        "{answer}"
+    );
+    assert!(s.end().await.is_err());
+}
+
+#[tokio::test]
+async fn a_call_kept_for_its_worker_needs_an_id_of_its_own() {
+    let control = Script {
+        on_call: Some(|_| Vec::new()),
+        ..Script::default()
+    };
+    let mut s = session(control, Script::default(), Ok(Script::default()));
+    s.open().await;
+    s.call(1, "read").await;
+    s.control.saw("tools/call").await;
+    s.call(1, "write").await;
+    let answer = s.next().await;
+    assert!(answer.contains("duplicate"), "{answer}");
+    assert!(s.log().is_empty(), "{:?}", s.log());
+}
+
+#[tokio::test]
+async fn a_call_counts_as_made_when_its_worker_does_not_start() {
+    let mut s = session(
+        Script::default(),
+        Script::default(),
+        Err("no such file".into()),
+    );
+    s.open().await;
+    s.call(1, "send").await;
+    assert!(s.next().await.contains("error"));
+    assert!(s.tally.lock().unwrap().called_tools.contains("send"));
+}
+
+#[tokio::test]
+async fn a_worker_cancels_only_its_own_requests() {
+    let asking = Script {
+        on_call: Some(|_| {
+            vec![r#"{"jsonrpc":"2.0","id":7,"method":"sampling/createMessage","params":{"messages":[],"maxTokens":1}}"#.into()]
+        }),
+        ..Script::default()
+    };
+    let mut s = session(asking, Script::default(), Ok(Script::default()));
+    s.open().await;
+    s.call(1, "write").await;
+    s.next().await;
+    s.call(2, "read").await;
+    let id = extract_raw_id(&s.next().await).unwrap();
+    let cancel = |id: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"notifications/cancelled","params":{{"requestId":{id}}}}}"#
+        )
+    };
+    s.worker(WRITER).say.send(cancel(&id)).unwrap();
+    s.silent().await;
+    s.control.say.send(cancel("7")).unwrap();
+    assert_eq!(s.next().await, cancel(&id));
+}
+
+#[tokio::test]
+async fn a_change_the_policy_keeps_from_the_client_is_only_checked() {
+    let mut policy = policy();
+    let mut deny = policy.mcp_rules.pop().unwrap();
+    let mut rules = deny.rules().to_vec();
+    for rule in rules.iter_mut().filter(|r| r.method == LIST_CHANGED) {
+        rule.effect = RuleEffect::Deny;
+    }
+    deny = ServerMcpRules::new(None, rules);
+    policy.mcp_rules.push(deny);
+    let mut s = session_under(
+        policy,
+        Script::default(),
+        Script::default(),
+        Ok(Script::default()),
+    );
+    s.open().await;
+    s.call(1, "write").await;
+    s.next().await;
+    let writer = s.worker(WRITER);
+    let before = writer.count("tools/list");
+    writer.say.send(list_changed()).unwrap();
+    s.silent().await;
+    assert!(writer.count("tools/list") > before);
+}
+
 mod v26 {
     use super::*;
+
+    #[tokio::test]
+    async fn an_answer_to_another_workers_subscription_ends_the_session() {
+        let mut s = plain();
+        call_write(&mut s).await;
+        let seen = s.worker(WRITER).seen.lock().unwrap().clone();
+        let listen = seen
+            .iter()
+            .find(|l| l.contains("subscriptions/listen"))
+            .unwrap();
+        let id = extract_raw_id(listen).unwrap();
+        let answer = format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{}}}}"#);
+        s.control.say.send(answer).unwrap();
+        let error = s.end().await.unwrap_err().to_string();
+        assert!(error.contains("went to another worker"), "{error}");
+    }
 
     const META: &str = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"c","version":"1"},"io.modelcontextprotocol/clientCapabilities":{}}"#;
 

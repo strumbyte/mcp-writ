@@ -31,7 +31,7 @@ use super::schema_validator::canonical_key;
 use super::session::{RpcId, internal_id_str};
 use super::workers::WorkerId;
 use crate::error::AuditorError;
-use crate::policy::mcp::{AllowReason, DropReason, McpVerdict};
+use crate::policy::mcp::{DropReason, McpVerdict};
 use crate::protocol::fields::{META_SUBSCRIPTION_ID, SubscriptionFilter};
 use crate::protocol::{MessageDirection, SupportedProtocolVersion};
 use crate::tool_def::ToolDefinition;
@@ -118,8 +118,13 @@ struct Slot {
     initialized: bool,
     log_level: Option<String>,
     subscription: Option<Subscription>,
-    /// It announced a change of its tools before it was ready.
+    /// It announced a change of its tools since its check began.
     changed: bool,
+    /// It was too busy to answer the last check. It gets no further calls
+    /// until it has; see [`settle`].
+    unchecked: bool,
+    /// Held while a log level is passed on, so that the last one stays.
+    log_turn: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Default)]
@@ -280,6 +285,22 @@ impl<W> Split<W> {
         self.closed.notify_one();
     }
 
+    /// How long calls that wait may outlive the client: as long as a worker
+    /// may take to start and to answer.
+    pub(crate) fn drain_budget(&self) -> Duration {
+        3 * self.answer_budget
+    }
+
+    /// The workers to compare now. What they announce from here on is new.
+    fn begin_checks(&self) -> Vec<WorkerId> {
+        let workers = self.workers_where(|slot| slot.phase == Phase::Ready && !slot.unchecked);
+        let mut state = self.state();
+        for worker in &workers {
+            state.slots[worker.index()].changed = false;
+        }
+        workers
+    }
+
     /// Takes the announcement of a change that no check has covered yet.
     pub(crate) fn take_change(&self) -> bool {
         self.changed.swap(false, Ordering::SeqCst)
@@ -319,8 +340,13 @@ pub(crate) async fn admit<W>(
     if worker == WorkerId::CONTROL {
         return Admission::Send;
     }
-    let phase = split.state().slots[worker.index()].phase.clone();
+    let (phase, unchecked) = {
+        let state = split.state();
+        let slot = &state.slots[worker.index()];
+        (slot.phase.clone(), slot.unchecked)
+    };
     match phase {
+        Phase::Ready if unchecked => split.keep(id, frame, in_flight),
         Phase::Ready => Admission::Send,
         Phase::Failed(reason) => Admission::Refuse(format!(
             "the process for this tool could not be started: {reason}"
@@ -392,11 +418,17 @@ where
     tokio::pin!(relay);
     let mut ended = started.ended;
     let prepared = tokio::select! {
-        relayed = &mut relay => {
-            relayed?;
-            let _ = tokio::time::timeout(EXIT_BUDGET, &mut ended).await;
-            Err("the process ended before it was ready".to_string())
-        }
+        relayed = &mut relay => match relayed {
+            Ok(()) => {
+                let _ = tokio::time::timeout(EXIT_BUDGET, &mut ended).await;
+                Err("the process ended before it was ready".to_string())
+            }
+            // Its pipes failed. Only this worker is lost.
+            Err(AuditorError::Io(e) | AuditorError::DeliveryUncertain(e)) => {
+                Err(format!("the process does not listen: {e}"))
+            }
+            Err(e) => return Err(e),
+        },
         prepared = tokio::time::timeout_at(deadline, prepare(&shared, &split, worker)) => {
             prepared.unwrap_or_else(|_| Err(timed_out()))
         }
@@ -460,7 +492,8 @@ async fn reject<W>(
     Ok(())
 }
 
-/// Sends a request of the Auditor's own and waits for the answer.
+/// Sends a request of the Auditor's own and waits for the answer. The time a
+/// worker spends on calls does not count: it may do one thing after another.
 async fn ask<W>(
     shared: &ProxyShared<W>,
     split: &Split<W>,
@@ -473,18 +506,22 @@ where
     let number = shared.next_internal_id.fetch_add(1, Ordering::Relaxed);
     let key = (worker, RpcId::internal(number));
     let frame = frame(number)?;
-    let (answer, answered) = oneshot::channel();
+    let (answer, mut answered) = oneshot::channel();
     split.state().asked.insert(key.clone(), answer);
     let result = async {
         shared
             .workers
-            .send(worker, &frame)
+            .send_within(worker, &frame, split.answer_budget)
             .await
             .map_err(|e| e.to_string())?;
-        match tokio::time::timeout(split.answer_budget, answered).await {
-            Ok(Ok(line)) => Ok(line),
-            Ok(Err(_)) => Err("the process is gone".to_string()),
-            Err(_) => Err("no answer in time".to_string()),
+        loop {
+            let busy = shared.wire.lock().await.is_busy(worker);
+            match tokio::time::timeout(split.answer_budget, &mut answered).await {
+                Ok(Ok(line)) => return Ok(line),
+                Ok(Err(_)) => return Err("the process is gone".to_string()),
+                Err(_) if busy && !split.closing.load(Ordering::SeqCst) => {}
+                Err(_) => return Err("no answer in time".to_string()),
+            }
         }
     }
     .await;
@@ -619,8 +656,10 @@ where
         1,
     );
     let send = |frame: String| async move {
-        let sent = shared.workers.send(worker, &frame).await;
-        sent.map_err(|e| e.to_string())
+        let sent = shared
+            .workers
+            .send_within(worker, &frame, split.answer_budget);
+        sent.await.map_err(|e| e.to_string())
     };
     send(frame).await?;
     let granted = match tokio::time::timeout(split.answer_budget, answered).await {
@@ -722,6 +761,9 @@ pub(crate) enum Recheck {
 
 /// Compares every worker in use with the control worker's new definitions.
 /// `round` counts the comparisons since the last one that agreed.
+///
+/// A worker that is at a call and does not answer meanwhile is left out: the
+/// others go on, and it gets no further calls until it was compared.
 pub(crate) async fn recheck<W>(
     shared: &ProxyShared<W>,
     split: &Arc<Split<W>>,
@@ -731,24 +773,33 @@ pub(crate) async fn recheck<W>(
 where
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let mut checks = JoinSet::new();
-    for worker in split.workers_where(|slot| slot.phase == Phase::Ready) {
-        let expected = split.definitions_of(worker, tools);
+    let mut checks = Vec::new();
+    for worker in split.begin_checks() {
         let (shared, split) = (shared.clone(), split.clone());
-        checks.spawn(async move {
-            let found = definitions(&shared, &split, worker)
-                .await
-                .map_err(|e| format!("worker {worker}: {e}"))?;
-            Ok::<_, String>((expected? == found).then_some(()).ok_or(worker))
-        });
+        let check = async move { definitions(&shared, &split, worker).await };
+        checks.push((worker, tokio::spawn(check)));
     }
+    let deadline = tokio::time::Instant::now() + split.answer_budget;
     let mut differs = None;
-    while let Some(check) = checks.join_next().await {
-        match check {
-            Ok(Ok(Ok(()))) => {}
-            Ok(Ok(Err(worker))) => differs = Some(worker),
-            Ok(Err(reason)) => return Recheck::Failed(reason),
-            Err(e) => return Recheck::Failed(e.to_string()),
+    for (worker, mut check) in checks {
+        let found = match tokio::time::timeout_at(deadline, &mut check).await {
+            Ok(found) => found,
+            Err(_) if shared.wire.lock().await.is_busy(worker) => {
+                split.state().slots[worker.index()].unchecked = true;
+                tokio::spawn(settle(shared.clone(), split.clone(), worker, check));
+                continue;
+            }
+            // It has no call to wait for, so the check ends by itself.
+            Err(_) => check.await,
+        };
+        let expected = split.definitions_of(worker, tools);
+        match (found, expected) {
+            (Ok(Ok(found)), Ok(expected)) if found == expected => {}
+            (Ok(Ok(_)), Ok(_)) => differs = Some(worker),
+            (Ok(Err(reason)), _) | (_, Err(reason)) => {
+                return Recheck::Failed(format!("worker {worker}: {reason}"));
+            }
+            (Err(e), _) => return Recheck::Failed(e.to_string()),
         }
     }
     match differs {
@@ -760,14 +811,43 @@ where
     }
 }
 
-/// A tool worker announced a change: hold the calls and let the control
-/// worker's half check everyone.
-async fn announce_change<W>(shared: &ProxyShared<W>, split: &Split<W>) {
-    {
-        let _epoch = shared.list_epoch.lock().await;
-        split.changed.store(true, Ordering::SeqCst);
-        shared.list_busy.store(true, Ordering::SeqCst);
+/// Ends the check of a worker that was too busy for [`recheck`]. If it defines
+/// its tools as published, its calls go on. Otherwise everyone is checked once
+/// more, which also finds out what is wrong with it.
+async fn settle<W>(
+    shared: ProxyShared<W>,
+    split: Arc<Split<W>>,
+    worker: WorkerId,
+    check: tokio::task::JoinHandle<Result<String, String>>,
+) {
+    let found = check.await.ok().and_then(Result::ok);
+    let _epoch = shared.list_epoch.lock().await;
+    let agrees = {
+        let mut state = split.state();
+        let published = state.definitions.get(&worker).cloned();
+        let slot = &mut state.slots[worker.index()];
+        slot.unchecked = false;
+        found.is_some() && found == published && !slot.changed
+    };
+    // A listing under way may already have left it out.
+    if agrees && !shared.list_busy.load(Ordering::SeqCst) {
+        split.wake.notify_one();
+    } else {
+        check_everyone(&shared, &split);
     }
+}
+
+/// A tool worker announced a change.
+async fn announce_change<W>(shared: &ProxyShared<W>, split: &Split<W>) {
+    let _epoch = shared.list_epoch.lock().await;
+    check_everyone(shared, split);
+}
+
+/// Holds the calls and lets the control worker's half check every worker. The
+/// caller holds the list epoch.
+fn check_everyone<W>(shared: &ProxyShared<W>, split: &Split<W>) {
+    split.changed.store(true, Ordering::SeqCst);
+    shared.list_busy.store(true, Ordering::SeqCst);
     shared.list_kick.notify_one();
 }
 
@@ -777,6 +857,8 @@ async fn sync_log_level<W>(shared: &ProxyShared<W>, split: &Split<W>, worker: Wo
 where
     W: AsyncWrite + Unpin,
 {
+    let turn = split.state().slots[worker.index()].log_turn.clone();
+    let _turn = turn.lock().await;
     let confirmed = shared.wire.lock().await.log_level().map(str::to_string);
     let Some(level) = confirmed else { return };
     {
@@ -823,7 +905,8 @@ where
     }
 }
 
-/// Sends a client notification to every tool worker that is up.
+/// Sends a client notification to every tool worker that is up. One that
+/// cannot take it while it still starts fails its own start.
 pub(crate) async fn broadcast<W>(
     shared: &ProxyShared<W>,
     split: &Split<W>,
@@ -833,7 +916,14 @@ where
     W: AsyncWrite + Unpin,
 {
     for worker in split.workers_where(|slot| slot.initialized) {
-        shared.workers.send(worker, frame).await?;
+        let sent = shared
+            .workers
+            .send_within(worker, frame, split.answer_budget);
+        if let Err(e) = sent.await
+            && split.is_ready(worker)
+        {
+            return Err(e);
+        }
     }
     Ok(())
 }
@@ -877,7 +967,24 @@ where
     } else {
         vec![format!(r#"{{"jsonrpc":"2.0","method":"{LIST_CHANGED}"}}"#)]
     };
+    let checked = || Some("all workers checked".to_string());
     for frame in frames {
+        let verdict = verdict_on(shared, version, &frame).await;
+        if !matches!(verdict, McpVerdict::Allow(_)) {
+            proxy_rpc::audit_decision(
+                &shared.audit,
+                S2C,
+                "notification",
+                Some(LIST_CHANGED),
+                None,
+                version,
+                verdict,
+                false,
+                shared.dry_run,
+                checked(),
+            )?;
+            continue;
+        }
         proxy_rpc::audit_forwarded_decision(
             &shared.audit,
             S2C,
@@ -885,14 +992,39 @@ where
             Some(LIST_CHANGED),
             None,
             version,
-            McpVerdict::Allow(AllowReason::ProtocolPass),
+            verdict,
             shared.dry_run,
-            Some("all workers checked".to_string()),
+            checked(),
         )
         .await?;
         write_client_frame(&shared.client_out, &frame).await?;
     }
     Ok(())
+}
+
+/// What the policy says to the announcement, as to one of the server's own.
+async fn verdict_on<W>(
+    shared: &ProxyShared<W>,
+    version: SupportedProtocolVersion,
+    frame: &str,
+) -> McpVerdict {
+    let Ok(json) = nojson::RawJson::parse(frame) else {
+        return McpVerdict::Drop(DropReason::Shape);
+    };
+    let ext = proxy_rpc::extract_notification(json.value(), LIST_CHANGED);
+    let wire = shared.wire.lock().await;
+    let subscription = ext.subscription_id.as_ref();
+    let message = proxy_rpc::notification_message(
+        version,
+        S2C,
+        LIST_CHANGED,
+        &ext,
+        Default::default(),
+        Default::default(),
+        None,
+        subscription.and_then(|id| wire.subscription_facts(id)),
+    );
+    shared.policy.decide_mcp(&message, &wire.session_facts())
 }
 
 #[cfg(test)]

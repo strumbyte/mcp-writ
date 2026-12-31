@@ -805,7 +805,14 @@ where
                 let client = client_emit_id.or(own);
                 // It covers whatever was announced meanwhile.
                 st.take_queued_revalidation();
-                begin_revalidation(shared, st, false).await?;
+                if let Err(e) = begin_revalidation(shared, st, client.is_some()).await {
+                    // Nothing else knows this request any more.
+                    if let Some(id) = client {
+                        let response = build_tools_list_error_response(&id);
+                        let _ = write_client_frame(&shared.client_out, &response).await;
+                    }
+                    return Err(e);
+                }
                 st.workers_differed(client);
                 return Ok(ListFlow::Handled);
             }

@@ -456,6 +456,15 @@ impl WireState {
         self.requests.len()
     }
 
+    /// Whether a client request to `worker` has no answer yet. A cancelled one
+    /// counts: the worker may still be at it.
+    pub(crate) fn is_busy(&self, worker: WorkerId) -> bool {
+        let asked = |((d, _), e): (&(MessageDirection, RpcId), &TrackedRequest)| {
+            *d == C2S && e.worker == worker && e.dispatched
+        };
+        self.requests.iter().any(asked)
+    }
+
     pub(crate) fn log_level(&self) -> Option<&str> {
         self.log_level.as_deref()
     }
