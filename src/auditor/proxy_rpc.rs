@@ -504,6 +504,9 @@ pub(crate) struct TrackedRequest {
     pub method: String,
     /// The worker the request was sent to, or came from.
     pub worker: WorkerId,
+    /// The id a worker gave its own request, as JSON text, where the client
+    /// sees another one: several workers may choose the same.
+    pub server_id: Option<String>,
     pub version: SupportedProtocolVersion,
     /// The request was policy-allowed when forwarded. Dry-run forwards of
     /// denied requests keep `allowed: false` so downstream checks (MRTR
@@ -580,6 +583,7 @@ impl TrackedRequest {
         Self {
             method: method.to_string(),
             worker: WorkerId::CONTROL,
+            server_id: None,
             version,
             allowed,
             dry_run,
@@ -625,6 +629,7 @@ impl TrackedRequest {
         Self {
             method: method.to_string(),
             worker: WorkerId::CONTROL,
+            server_id: None,
             version,
             allowed,
             dry_run,
@@ -656,6 +661,7 @@ impl TrackedRequest {
         Self {
             method: "tools/list".to_string(),
             worker: WorkerId::CONTROL,
+            server_id: None,
             version,
             allowed: true,
             dry_run: false,

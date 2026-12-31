@@ -9,7 +9,8 @@ use tokio::sync::{Mutex, watch};
 
 use super::proxy_rpc::WireState;
 use super::session::{RpcId, SessionState};
-use super::workers::Workers;
+use super::split::Split;
+use super::workers::{WorkerId, Workers};
 use crate::audit_log::AuditLogger;
 use crate::policy::Policy;
 use crate::policy::prepared::PreparedPolicy;
@@ -211,6 +212,8 @@ pub(crate) struct ProxyShared<W> {
     /// Where frames to the server go. Both relay directions write
     /// (internal tools/list requests use S2C).
     pub(crate) workers: Workers<W>,
+    /// Present when the tools run in more than one process.
+    pub(crate) split: Option<Arc<Split<W>>>,
     /// Retained `tools/list` request frames keyed by the request's
     /// canonical [`RpcId`] — a canonically-equal-but-differently-spelled
     /// response/cancel (`1` vs `1.0`) resolves the same entry, so no
@@ -328,6 +331,36 @@ impl<W> ProxyShared<W> {
         self.list_busy.swap(true, Ordering::SeqCst)
     }
 
+    /// Lets calls through again. A change a tool worker announced meanwhile
+    /// keeps the gate up; its kick brings the next check.
+    pub(crate) async fn lower_list_gate(&self) {
+        let Some(split) = &self.split else {
+            self.list_busy.store(false, Ordering::SeqCst);
+            return;
+        };
+        let _epoch = self.list_epoch.lock().await;
+        if !split.has_change() {
+            self.list_busy.store(false, Ordering::SeqCst);
+            split.wake.notify_one();
+        }
+    }
+
+    /// True when `tools/call` waits for a verified `tools/list`. Tools in
+    /// several processes always do: a new process is compared with it.
+    pub(crate) fn needs_verified_list(&self) -> bool {
+        self.split.is_some() || list_verification_required(&self.policy, self.fail_on)
+    }
+
+    /// The worker a client request goes to.
+    pub(crate) fn worker_for(&self, method: &str, json: &nojson::RawJson<'_>) -> WorkerId {
+        match &self.split {
+            Some(split) if method == "tools/call" => {
+                split.worker_of(super::proxy_wire::extract_tool_name_from_json(json).as_deref())
+            }
+            _ => WorkerId::CONTROL,
+        }
+    }
+
     /// Replace the session's bound policy — the only policy-swap path:
     /// re-running `PreparedPolicy::new` here is what keeps a stale
     /// index from ever being consulted against a newer document. The
@@ -362,6 +395,7 @@ impl<W> Clone for ProxyShared<W> {
             pending_tools_list: self.pending_tools_list.clone(),
             client_out: self.client_out.clone(),
             workers: self.workers.clone(),
+            split: self.split.clone(),
             original_tools_list: self.original_tools_list.clone(),
             list_busy: self.list_busy.clone(),
             list_kick: self.list_kick.clone(),

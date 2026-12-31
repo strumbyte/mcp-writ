@@ -210,10 +210,7 @@ where
         // advertised-name membership check runs on the allowed arm
         // below, after the richer policy/session denials keep their
         // own reasons.
-        let expected_list_gen = if crate::auditor::proxy_state::list_verification_required(
-            &shared.policy,
-            shared.fail_on,
-        ) {
+        let expected_list_gen = if shared.needs_verified_list() {
             let generation = shared.verified_tools.lock().unwrap().generation;
             if generation == 0 {
                 deny_busy_tools_call(

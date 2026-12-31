@@ -23,6 +23,7 @@ use super::proxy_wire::{
     build_jsonrpc_error, extract_raw_id_json, read_proxy_frame, write_client_frame,
 };
 use super::session::RpcId;
+use super::split::{self, Seen};
 use super::workers::WorkerId;
 use crate::error::AuditorError;
 use crate::framing::BoundedFrame;
@@ -84,7 +85,7 @@ where
                 }
                 continue;
             }
-            _ = shared.list_kick.notified() => {
+            _ = shared.list_kick.notified(), if worker == WorkerId::CONTROL => {
                 proxy_tools_list::resume_queued_revalidation(&shared, &mut st).await?;
                 continue;
             }
@@ -136,7 +137,9 @@ where
                 oversize::s2c_oversize(&shared, &mut st, &frame).await?;
             }
             Ok(None) => {
-                if st.has_incomplete_listing() || shared.list_busy.load(Ordering::SeqCst) {
+                if worker == WorkerId::CONTROL
+                    && (st.has_incomplete_listing() || shared.list_busy.load(Ordering::SeqCst))
+                {
                     let block_reason =
                         "server closed stdout before tools/list verification completed".to_string();
                     // A client listing coalesced behind the dead one —
@@ -191,6 +194,11 @@ where
         return Ok(());
     }
     let value = json.value();
+    if let Some(split) = &shared.split
+        && let Seen::Done = split::look_at(shared, split, st.worker(), value, line).await?
+    {
+        return Ok(());
+    }
     match proxy_rpc::classify_frame(value) {
         // A malformed frame cannot carry a usable correlation id — it is
         // dropped and audited; a pending listing keeps waiting for a real

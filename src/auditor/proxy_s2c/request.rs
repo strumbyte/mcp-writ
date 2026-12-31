@@ -2,11 +2,14 @@
 //! server→client requests). Allowed requests register in the wire table
 //! and forward; denied ones get a JSON-RPC error back to the server.
 
+use std::sync::atomic::Ordering;
+
 use super::{S2C, V26};
 use crate::auditor::proxy_rpc::{self, TrackedRequest};
 use crate::auditor::proxy_state::ProxyShared;
 use crate::auditor::proxy_wire::{build_jsonrpc_error, deny_explanation, write_client_frame};
 use crate::auditor::session::RpcId;
+use crate::auditor::split;
 use crate::auditor::workers::WorkerId;
 use crate::error::AuditorError;
 use crate::policy::mcp::{DenyReason, McpVerdict};
@@ -40,6 +43,15 @@ where
         let msg = proxy_rpc::request_message(version, S2C, method, &ext, &params);
         shared.policy.decide_mcp(&msg, &wire.session_facts())
     };
+    // Two workers may give their requests the same id: the client gets one
+    // of the Auditor's, and its answer goes back under the worker's.
+    let renamed = shared.split.as_ref().and_then(|_| {
+        let number = shared.next_internal_id.fetch_add(1, Ordering::Relaxed);
+        let id = RpcId::internal(number);
+        let line = split::with_id(line, &split::raw_id_of(&id))?;
+        Some((id, line))
+    });
+    let clash = wire.clash(worker, id, &ext);
     match verdict {
         McpVerdict::Allow(_) => {
             // Commit the forward side effect (a URL-mode `elicitationId`
@@ -52,8 +64,15 @@ where
             let tracked =
                 TrackedRequest::take_extracted(method, version, true, shared.dry_run, &mut ext)
                     .with_worker(worker);
-            let registered = wire
-                .register(S2C, id.clone(), tracked)
+            let clash = renamed.as_ref().and(clash);
+            let tracked = TrackedRequest {
+                server_id: renamed.as_ref().map(|_| raw_id.to_string()),
+                ..tracked
+            };
+            let (id, line) = renamed.as_ref().map_or((id, line), |(id, line)| (id, line));
+            let registered = clash
+                .map_or(Ok(()), Err)
+                .and_then(|()| wire.register(S2C, id.clone(), tracked))
                 .map(|()| wire.on_request_forwarded(S2C, id, method, version, &ext));
             drop(wire);
             match registered {
@@ -177,9 +196,7 @@ where
                     ),
                 };
                 if matches!(verdict, McpVerdict::Deny(DenyReason::InitOrder))
-                    && !shared
-                        .init_order_warned
-                        .swap(true, std::sync::atomic::Ordering::SeqCst)
+                    && !shared.init_order_warned.swap(true, Ordering::SeqCst)
                 {
                     // Same once-per-session rule as the C2S deny path —
                     // the server's error reply repeats on every denial.

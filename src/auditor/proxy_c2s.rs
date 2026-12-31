@@ -20,6 +20,7 @@ use super::proxy_wire::{
     recover_response_shape, response_shape_unknown, rpc_id_from_raw_id, write_client_frame,
 };
 use super::session::RpcId;
+use super::split::{self, Admission};
 use super::workers::WorkerId;
 use crate::error::AuditorError;
 use crate::framing::{BoundedFrame, OversizeFrame};
@@ -93,6 +94,10 @@ where
                     answer_inflight_client_list(&shared, &mut reader, frame_scratch.accumulated()).await?;
                     return Err(AuditorError::VerificationFailed("session aborted on server→client verification".to_string()));
                 }
+                continue;
+            }
+            () = split_wake(&shared) => {
+                resume_waiting_calls(&shared).await?;
                 continue;
             }
             avail = reader.fill_buf() => match avail {
@@ -198,6 +203,19 @@ where
                 c2s_oversize(&shared, &frame).await?;
             }
             Ok(None) => {
+                // Calls that wait for their worker were made in time.
+                if let Some(split) = &shared.split {
+                    let deadline = tokio::time::Instant::now() + split.drain_budget();
+                    while split.has_waiting() {
+                        let woken = tokio::time::timeout_at(deadline, split.wake.notified());
+                        if woken.await.is_err() {
+                            refuse_waiting_calls(&shared, split).await?;
+                            break;
+                        }
+                        resume_waiting_calls(&shared).await?;
+                    }
+                    split.close();
+                }
                 // AsyncWrite::shutdown is only a flush for tokio::fs::File
                 // (Windows pipes). Drop the writer to deliver EOF instead.
                 shared.workers.close().await;
@@ -205,6 +223,54 @@ where
             }
             Err(e) => return Err(e),
         }
+    }
+    Ok(())
+}
+
+/// Resolves when a call kept for later may be sendable.
+async fn split_wake<W>(shared: &ProxyShared<W>) {
+    match &shared.split {
+        Some(split) => split.wake.notified().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Takes the kept calls through every check again. Those that still have to
+/// wait are kept once more, in the same order.
+async fn resume_waiting_calls<W>(shared: &ProxyShared<W>) -> Result<(), AuditorError>
+where
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let Some(split) = &shared.split else {
+        return Ok(());
+    };
+    for (id, frame) in split.take_waiting() {
+        // It parsed when it was kept.
+        let Ok(view) = checker::VerifiedFrame::parse_and_verify(&frame) else {
+            continue;
+        };
+        if let Some(raw_id) = extract_raw_id_json(view.json()) {
+            c2s_request(shared, &view, "tools/call", &id, &raw_id).await?;
+        }
+    }
+    Ok(())
+}
+
+/// The client is gone and the calls it left could not be sent in time.
+async fn refuse_waiting_calls<W>(
+    shared: &ProxyShared<W>,
+    split: &split::Split<W>,
+) -> Result<(), AuditorError>
+where
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    for (id, frame) in split.take_waiting() {
+        let raw_id = split::raw_id_of(&id);
+        let tool = nojson::RawJson::parse(&frame)
+            .ok()
+            .and_then(|json| extract_tool_name_from_json(&json));
+        let reason = "the session ended before the call could be sent";
+        deny_busy_tools_call(shared, &raw_id, tool.as_deref(), reason, None, false).await?;
     }
     Ok(())
 }
@@ -624,6 +690,28 @@ where
     let ext = proxy_rpc::extract_notification(view.value(), method);
     let mut wire = shared.wire.lock().await;
     let version = wire.passive_version();
+    if method == "notifications/cancelled"
+        && let Some(split) = &shared.split
+        && ext
+            .cancel_id
+            .as_ref()
+            .is_some_and(|id| split.cancel_waiting(id))
+    {
+        // No worker has seen the call, so none is told.
+        drop(wire);
+        return proxy_rpc::audit_decision(
+            &shared.audit,
+            C2S,
+            "notification",
+            Some(method),
+            None,
+            version,
+            McpVerdict::Drop(DropReason::Shape),
+            false,
+            shared.dry_run,
+            Some("the call was cancelled before it was sent".to_string()),
+        );
+    }
     // A `notifications/cancelled` naming the reserved internal-request
     // namespace is consumed here — audited, never forwarded: the client
     // cannot legitimately name an id only the auditor mints, and letting
@@ -720,7 +808,12 @@ where
             )
             .await?;
             match shared.workers.send(worker, view.frame()).await {
-                Ok(()) => Ok(()),
+                Ok(()) => match &shared.split {
+                    Some(split) if method == "notifications/roots/list_changed" => {
+                        split::broadcast(shared, split, view.frame()).await
+                    }
+                    _ => Ok(()),
+                },
                 Err(e) => {
                     // Skipped for `DeliveryUncertain` — the complete
                     // frame may still have crossed, so "not forwarded"
@@ -939,7 +1032,11 @@ where
                 None,
             )
             .await?;
-            match shared.workers.send(worker, view.frame()).await {
+            let restored = entry
+                .as_ref()
+                .and_then(|e| split::with_id(view.frame(), e.server_id.as_deref()?));
+            let frame = restored.as_deref().unwrap_or(view.frame());
+            match shared.workers.send(worker, frame).await {
                 Ok(()) => Ok(()),
                 Err(e) => {
                     // Skipped for `DeliveryUncertain` — the complete
@@ -1000,7 +1097,10 @@ where
                 );
                 shared
                     .workers
-                    .send(entry.worker, &build_jsonrpc_error(raw_id, &msg))
+                    .send(
+                        entry.worker,
+                        &build_jsonrpc_error(entry.server_id.as_deref().unwrap_or(raw_id), &msg),
+                    )
                     .await?;
             }
             Ok(())
@@ -1070,6 +1170,22 @@ where
         .await;
     }
 
+    // A kept call holds its id like one in flight.
+    if shared.split.as_ref().is_some_and(|s| s.is_waiting(id)) {
+        return deny_request(
+            shared,
+            view,
+            method,
+            id,
+            raw_id,
+            wire_version_or_default(shared).await,
+            &ext,
+            McpVerdict::Deny(DenyReason::Shape),
+            "request denied (duplicate in-flight request id)",
+        )
+        .await;
+    }
+
     let params = ext.params();
     let (version, verdict) = {
         let wire = shared.wire.lock().await;
@@ -1087,6 +1203,42 @@ where
         };
         (version, verdict)
     };
+
+    if let Some(split) = &shared.split
+        && method == "tools/call"
+        && would_forward(shared, view, method, &verdict)
+    {
+        // A call that is kept has to have an id that is free now, not only
+        // when it is sent.
+        let eligibility = shared.wire.lock().await.can_register(C2S, id);
+        if let Err(reason) = eligibility {
+            return deny_request(
+                shared,
+                view,
+                method,
+                id,
+                raw_id,
+                version,
+                &ext,
+                McpVerdict::Deny(DenyReason::Shape),
+                &format!("request denied ({reason})"),
+            )
+            .await;
+        }
+        let tool = extract_tool_name_from_json(view.json());
+        if let Some(tool) = tool.as_deref() {
+            // Also a call whose worker does not start was made.
+            shared.tally.lock().unwrap().record_call(tool);
+        }
+        match split::admit(shared, split, tool.as_deref(), id, view.frame()).await {
+            Admission::Send => {}
+            Admission::Kept => return Ok(()),
+            Admission::Refuse(reason) => {
+                return deny_busy_tools_call(shared, raw_id, tool.as_deref(), &reason, None, false)
+                    .await;
+            }
+        }
+    }
 
     match verdict {
         McpVerdict::Allow(_) => {
@@ -1122,7 +1274,25 @@ where
     }
 }
 
-/// The wire revision for audit of frames denied before classification.
+/// Whether a call gets past the checks that need no session state. One that
+/// does not must neither start a worker nor wait for one.
+fn would_forward<W>(
+    shared: &ProxyShared<W>,
+    view: &checker::VerifiedFrame<'_>,
+    method: &str,
+    verdict: &McpVerdict,
+) -> bool {
+    match verdict {
+        McpVerdict::Allow(_) => {
+            shared.dry_run || checker::check_request_verified(view, &shared.policy).is_ok()
+        }
+        denied => shared.dry_run && dry_run_observable(method, denied),
+    }
+}
+
 mod forward;
 
-use forward::{deny_request, forward_allowed, request_extra, wire_version_or_default};
+use forward::{
+    deny_busy_tools_call, deny_request, dry_run_observable, forward_allowed, request_extra,
+    wire_version_or_default,
+};

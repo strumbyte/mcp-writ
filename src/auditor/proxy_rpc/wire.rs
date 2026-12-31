@@ -105,6 +105,7 @@ impl WireState {
         if let Some(uri) = &entry.uri {
             n += uri.len();
         }
+        n += entry.server_id.as_ref().map_or(0, String::len);
         if let Some(level) = &entry.level {
             n += level.len();
         }
@@ -449,6 +450,79 @@ impl WireState {
                 && e.dispatched
                 && !e.responded
         })
+    }
+
+    pub(crate) fn in_flight(&self) -> usize {
+        self.requests.len()
+    }
+
+    /// Whether a client request to `worker` has no answer yet. A cancelled one
+    /// counts: the worker may still be at it.
+    pub(crate) fn is_busy(&self, worker: WorkerId) -> bool {
+        let asked = |((d, _), e): (&(MessageDirection, RpcId), &TrackedRequest)| {
+            *d == C2S && e.worker == worker && e.dispatched
+        };
+        self.requests.iter().any(asked)
+    }
+
+    pub(crate) fn log_level(&self) -> Option<&str> {
+        self.log_level.as_deref()
+    }
+
+    /// The worker that handles the client request with this progress token.
+    pub(crate) fn progress_worker(
+        &self,
+        token: &RpcId, // nosemgrep: codacy.yaml.security.hard-coded-tokens
+    ) -> Option<WorkerId> {
+        self.progress_request(C2S, token).map(|e| e.worker)
+    }
+
+    /// The client's active subscriptions to changes of the tools.
+    pub(crate) fn tool_change_subscriptions(&self) -> Vec<RpcId> {
+        let covers = |entry: &TrackedRequest| {
+            entry.subscription.as_ref().is_some_and(|s| {
+                s.state == SubscriptionState::Active
+                    && s.acked.contains(&SubscriptionFilter::ToolsListChanged)
+            })
+        };
+        self.requests
+            .iter()
+            .filter(|((d, _), entry)| *d == C2S && covers(entry))
+            .map(|((_, id), _)| id.clone())
+            .collect()
+    }
+
+    /// The id under which the client knows a worker's request.
+    pub(crate) fn client_id_of(&self, worker: WorkerId, server_id: &RpcId) -> Option<&RpcId> {
+        self.requests
+            .iter()
+            .find(|((d, _), e)| {
+                *d == S2C
+                    && e.worker == worker
+                    && e.server_id
+                        .as_deref()
+                        .and_then(crate::auditor::proxy_wire::rpc_id_from_raw_id)
+                        .as_ref()
+                        == Some(server_id)
+            })
+            .map(|((_, id), _)| id)
+    }
+
+    /// Why a request of `worker` cannot be put beside those of the others.
+    pub(crate) fn clash(
+        &self,
+        worker: WorkerId,
+        server_id: &RpcId,
+        ext: &ExtractedRequest,
+    ) -> Option<&'static str> {
+        if self.client_id_of(worker, server_id).is_some() {
+            return Some("duplicate in-flight request id");
+        }
+        ext.progress_token
+            .as_ref()
+            .and_then(|token| self.progress_request(S2C, token))
+            .is_some_and(|other| other.worker != worker)
+            .then_some("progress token in use by another process")
     }
 
     /// The worker a client notification is for: the one that handles the

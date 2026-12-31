@@ -11,7 +11,8 @@ pub(crate) mod proxy_tools_list;
 pub(crate) mod proxy_wire;
 pub mod schema_validator;
 pub mod session;
-mod workers;
+pub(crate) mod split;
+pub(crate) mod workers;
 
 use std::sync::Arc;
 
@@ -76,6 +77,21 @@ impl Auditor {
         W: tokio::io::AsyncWrite + Unpin + Send + 'static,
         R: tokio::io::AsyncRead + Unpin + Send + 'static,
     {
+        self.run_split(child_stdin, child_stdout, None).await
+    }
+
+    /// [`Auditor::run`] with the control worker's pipes, for a session that
+    /// may start further workers.
+    pub(crate) async fn run_split<W, R>(
+        &self,
+        child_stdin: W,
+        child_stdout: R,
+        split: Option<split::SplitPlan<W>>,
+    ) -> Result<(), AuditorError>
+    where
+        W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+        R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    {
         proxy::run_proxy(
             self.policy.clone(),
             self.dry_run,
@@ -85,6 +101,7 @@ impl Auditor {
             self.tally.clone(),
             child_stdin,
             child_stdout,
+            split,
         )
         .await
     }
