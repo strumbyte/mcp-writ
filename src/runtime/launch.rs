@@ -257,7 +257,7 @@ impl Launched {
 /// Shared sequence — each stage a `PreparedLaunch` method, in order:
 /// `new` (Warden, mechanism selection, spawn options) →
 /// `refuse_unenforceable_linux` (Linux only: refused selection or dead
-/// legacy policy) → `resolve_command` → `verify_and_bind` (verify →
+/// legacy policy) → `refuse_split` → `resolve_command` → `verify_and_bind` (verify →
 /// bind → reverify, minting the spawn pin) → `exec_spelling` (the
 /// fd/staged exec plan and the spawn's exe/argv) → `spawn` (env
 /// contract, the pin's last path re-check, the Warden dispatch) →
@@ -314,6 +314,7 @@ pub async fn launch(
     let mut launch = PreparedLaunch::new(config, audit_logger);
     #[cfg(target_os = "linux")]
     launch.refuse_unenforceable_linux()?;
+    launch.refuse_split()?;
     let (argv, resolved_exe) = launch.resolve_command()?;
     launch.warn_of_refused_children(&resolved_exe);
     let code_identity = launch.verify_and_bind(&argv, &resolved_exe)?;

@@ -43,6 +43,7 @@ use crate::policy::Policy;
 use crate::policy::validator::DenyNames;
 
 mod recovery;
+mod shared;
 pub use recovery::recover_host_appcontainers;
 pub(crate) use recovery::{active_store as active_recovery_store, is_recovery_store};
 
@@ -63,16 +64,19 @@ pub(in crate::warden) use access::scan_identity_for_path;
 pub(crate) use access::{
     set_collapsed_grant_prewrite_hook, set_late_collapsed_reconciliation_hook,
 };
-pub(in crate::warden) use ambient::{open_to_packages, usable_by_user};
+pub(in crate::warden) use ambient::{PackageAccess, package_access, usable_by_user};
 #[cfg(test)]
 pub(super) use capabilities::capability_sid_string;
 pub(super) use capabilities::{capabilities_for_policy, lpac_enabled};
+pub(crate) use shared::SharedGrants;
+pub(in crate::warden) use shared::{GrantKey, GrantNote};
 pub(crate) use tree::requires_execute_for_native_image;
 
 use access::{CollapsedAccess, ExistingAccess};
 use acl::GrantedObject;
 use capabilities::OwnedSid;
 use lifecycle::{DeferredProfile, delete_owned_profile, revoke_objects_reusing_completed_work};
+use shared::SharedGrant;
 use tree::acl_object_identity;
 
 /// Windows AppContainer sandbox (regular AppContainer by default; LPAC when
@@ -108,8 +112,15 @@ pub struct AppContainerSandbox {
     /// Unique profile name (used for identification and cleanup).
     pub(in crate::warden) profile_name: String,
     profile_deleted: bool,
-    /// Container SID allocated by Windows. Must be freed with `FreeSid`.
+    /// Whom the entries give access: the container SID allocated by Windows,
+    /// to be freed with `FreeSid`, or `grant_sid`.
     container_sid: PSID,
+    /// Set where this stands for a [`SharedGrant`] and no profile exists.
+    grant_sid: Option<OwnedSid>,
+    /// The grants this container uses together with others.
+    shared: Vec<std::sync::Arc<SharedGrant>>,
+    /// Where the containers of one server find each other's grants.
+    pub(in crate::warden) siblings: Option<std::sync::Arc<SharedGrants>>,
     /// Capability SIDs (owned memory, freed on drop).
     capability_sids: Vec<OwnedSid>,
     /// Whether LPAC is enabled (opt out of ALL_APPLICATION_PACKAGES;

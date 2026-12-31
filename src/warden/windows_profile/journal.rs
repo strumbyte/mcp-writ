@@ -8,12 +8,12 @@
 //! The journal survives the end of the process, not a power failure: appends
 //! are not flushed to the device.
 //!
-//! The first frame holds a random key and the profile name under DPAPI. Each
+//! The first frame holds a random key and whom the entries name under DPAPI. Each
 //! later frame carries a MAC made with that key, because a DPAPI call per
 //! object costs a launch that grants thousands of files several seconds.
 
 use super::acl::PropagatedObject;
-use super::recovery::{self, GrantId};
+use super::recovery::{self, GrantId, Grantee};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -33,7 +33,7 @@ const MAC_LEN: usize = 32;
 
 type Secret = [u8; SECRET_LEN];
 
-fn new_secret() -> io::Result<Secret> {
+pub(super) fn random_bytes() -> io::Result<Secret> {
     let mut secret = [0; SECRET_LEN];
     // SAFETY: the generator only writes within the given buffer.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
@@ -87,7 +87,7 @@ impl GrantJournal {
     }
 
     fn try_open() -> io::Result<Self> {
-        let secret = new_secret()?;
+        let secret = random_bytes()?;
         let path = recovery::store_directory()?
             .join(uuid::Uuid::new_v4().to_string())
             .with_extension(EXTENSION);
@@ -119,9 +119,9 @@ impl GrantJournal {
         Ok(journal)
     }
 
-    /// Name the profile this launch created.
-    pub(super) fn begin(&mut self, profile: &str) -> io::Result<()> {
-        let header = recovery::payload_header(profile)?;
+    /// Name whom the entries will give access.
+    pub(super) fn begin(&mut self, grantee: &Grantee) -> io::Result<()> {
+        let header = recovery::payload_header(grantee)?;
         let blob = recovery::protect(&[&self.secret[..], &header].concat(), true)?;
         self.append(&blob)
     }
@@ -206,7 +206,7 @@ impl GrantJournal {
     }
 }
 
-/// Rewrite a journal as one recovery payload. `None` when it names no profile.
+/// Rewrite a journal as one recovery payload. `None` when it names nobody.
 pub(super) fn payload(bytes: &[u8]) -> io::Result<Option<Vec<u8>>> {
     if MAGIC.starts_with(bytes) {
         // Its owner ended while creating it.
@@ -324,7 +324,7 @@ mod tests {
 
     #[test]
     fn merges_each_root_with_every_descendant_before_it() {
-        let header = recovery::payload_header("mcp-writ-fixture").unwrap();
+        let header = recovery::payload_header(&Grantee::Profile("mcp-writ-fixture")).unwrap();
         let mut journal = start(&header);
         for group in [
             &[entry(1, 0)][..],
@@ -380,7 +380,7 @@ mod tests {
 
     #[test]
     fn a_torn_tail_is_ignored_but_a_changed_frame_is_not() {
-        let header = recovery::payload_header("mcp-writ-fixture").unwrap();
+        let header = recovery::payload_header(&Grantee::Profile("mcp-writ-fixture")).unwrap();
         for cut in 0..=MAGIC.len() {
             assert_eq!(payload(&MAGIC[..cut]).unwrap(), None);
         }

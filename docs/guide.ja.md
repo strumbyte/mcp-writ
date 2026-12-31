@@ -841,13 +841,13 @@ mcp-writ plan --report ./plan.json --policy policy.kdl -- node my-mcp-server.js
 
 ### 4.8 起動レポートと plan レポート
 
-`run --report`、`run-image --report`、`plan --report` は同一スキーマ族の機械可読 JSON レポートを出す（`schema_version` — 現在はいずれも `"1"`）。互換性はスキーマ版で扱う: 同一バージョン内ではフィールド追加があり得るため、読み手は未知フィールドを許容すること。`schema_version` の繰り上げは破壊的な形状変更を意味し、[移行ガイド](archive/migration.ja.md)に記録する。
+`run --report`、`run-image --report`、`plan --report` は同一スキーマ族の機械可読 JSON レポートを出す（`schema_version` — 現在は起動レポートが `"2"`、計画レポートが `"1"`）。互換性はスキーマ版で扱う: 同一バージョン内ではフィールド追加があり得るため、読み手は未知フィールドを許容すること。`schema_version` の繰り上げは破壊的な形状変更を意味し、[移行ガイド](archive/migration.ja.md)に記録する。
 
 起動レポートの構成:
 
 | フィールド | 内容 |
 |---|---|
-| `schema_version` | `"1"` |
+| `schema_version` | `"2"` |
 | `launch_id` | UUIDv7 — その起動の監査イベント（`correlation_id`）に同じ値が入るため、レポート↔監査の結合が一発で引ける |
 | `created_at` | UTC ISO-8601（ミリ秒） |
 | `target` | `host_os`、`substrate_os`、`workload_os`、`workload_arch`、`substrate`、`engine` |
@@ -858,6 +858,7 @@ mcp-writ plan --report ./plan.json --policy policy.kdl -- node my-mcp-server.js
 | `observations` | コントロール単位の観測 `state`（`verified`/`partially_applied`/`skipped`/`unknown`/`failed` 等）と `basis`・`phase` |
 | `code_identity` | 起動のハッシュ pin が固定した範囲: `kind`（`native_file` / `interpreted_script` / `launcher_or_module` / `inline_eval` / `image_digest` / `image_tag`）、解決済みの `resolved` 実行ファイルまたはイメージ参照、`pins`（エントリごとの `type`・`target`・`hash`・`role`・`checks`）、`pinned` / `mutable` の範囲注記。起動パイプラインが走らなかった場合（起動前の CLI/ポリシー失敗）は `null` |
 | `result` | 最終結果 `{status, detail, exit_code}` — `running`、`exited`、`failed`、`interrupted` |
+| `workers` | `policy version=4` では、サーバーのツールを動かすプロセスごとに1件。バージョン 1〜3 では空: `name`、`control`（ツール呼び出し以外の要求に応答するプロセス。上の `plan` と `observations` はこのプロセスのもの）、`tools`、`status`（ツールが一度も呼ばれなければ `not_started`、ほかに `running`・`exited`・`failed`）、`detail`、`exit_code`、`enforcement`（そのプロセスの `backend`・`plan`・`observations`。制御ワーカーと、起動していないものは `null`）。[`policy version=4`](policy-authoring.ja.md#policy-version4--ワーカーごとの権限先行版) を参照 |
 | `isolation` | `run-image` 起動の隔離レコード: `configured`（要求された方式、`--isolation` 由来）、`verified`（バックエンドが実際に適用を確認した方式 — 確認前に拒否された起動では `null`）、`unit`（境界の粒度 — `container` または `vm`）、`unit_id`（基盤が割り当てた単位識別子、例: コンテナ ID）、`detail`。隔離バックエンドが介在しない場合（ネイティブ `run`）は `null` |
 
 `code_identity` 内の各 pin の `checks` は、そのチェックが実行され通過した時点を起動順に列挙する: `initial`（束縛前に設定ターゲットをハッシュ）、`bind_path` + `bind_content`（ワークロード束縛時のパス一致と保持 pin の内容証明）、`pre_spawn_path` + `pre_spawn_content`（spawn 直前の同一チェック再実行）、`image_inspect`（inspect 時にイメージ manifest ダイジェストが一致）。リストにない時点は未実行または未通過であり、失敗は `result` と `launch.identity` 観測が示す。`role` はエントリ種別を正確に区別する: `exec_image`（`binary-hash`）と `payload_file`（`entrypoint-hash`）は起動プロセスを束縛する。`dependency_list`（`lockfile-hash`）はマニフェストファイル自身の内容を検証するだけでプロセスは束縛しない。`image_manifest`（`docker-manifest-hash`）はイメージダイジェストを pin する。`pinned` / `mutable` の注記は残存範囲を記録する: ワークロードが後から名前で開くファイルは依然としてライブに解決される（pin が担保するのは exec されたスナップショットであり、後続の open ではない）、実行時にロードされるコード（import・preload・プラグイン・ダウンロード）、ランチャーやモジュール解決が選ぶペイロード、`#!` 行が選ぶインタプリタ、コンテナ起動ではマウント・書き込み層・ゲストカーネル・エンジン。なお `pinned` は設定された pin が*意図する*範囲の記述であり、検証成功を意味しない — 束縛前または束縛時に拒否された起動でも意図範囲は記録される。実際に通過したかは各 pin の `checks` と `result`、`launch.identity` 観測を見ること。
@@ -1739,11 +1740,12 @@ logging level="info"
 | `outcome` | string | `success` / `failure` / `unknown`（値域は下記） |
 | `action` | string | `allowed` / `denied` / `observed` / `modified` |
 | `target_server` | string または `null` | イベントが参照する MCP サーバー名 |
+| `worker` | string | イベントが対象とするサーバープロセスの名前。`worker.*` イベントにだけ付く |
 | `target_tool` | string または `null` | `tool_call.*` イベントではツール名、`mcp_message.*` イベントでは MCP メソッド名 |
 | `request_id` | string または `null` | イベントが応答する要求のクライアント側 JSON-RPC `id` — そのまま保持される（文字列 id は引用符付き、数値 id は裸のまま。格納された文字列を JSON 値としてパースすること）。内部の request id は echo されない |
 | `policy_id` / `policy_version` / `policy_hash` | string または `null` | バインド済みポリシーの識別コンテキスト |
 | `details` | string または `null` | 自由形式の理由（例: 隠されたツール名） |
-| `enforcement` | object または `null` | `server.connected` / `server.error` では、その起動の enforcement plan + observations の構造化ダイジェスト（形状は下記）。その他のイベントでは `null` |
+| `enforcement` | object または `null` | `server.connected` / `server.error` と `worker.started` / `worker.error` では、その起動の enforcement plan + observations の構造化ダイジェスト（形状は下記）。その他のイベントでは `null` |
 | `guard_version` | string | mcp-writ のパッケージバージョン |
 
 `outcome` は要求された操作が完了したかどうかを表す — 執行の判定そのものではない:
@@ -1764,8 +1766,10 @@ logging level="info"
 - `system`: `guard.started`、`guard.stopped`、`audit.reopened`
 - `configuration`: `policy.loaded`、`policy.reloaded`、`policy.error`
 - `session`: `session.started`、`session.ended`
-- `server`: `server.connected`、`server.disconnected`、`server.error`
+- `server`: `server.connected`、`server.disconnected`、`server.error`、`worker.started`、`worker.stopped`、`worker.error`
 - `supply_chain`: `hash.verified`、`hash.mismatch`、`tools_list.changed`、`tools_list.verified`、`manifest.finding`
+
+`worker.*` は、サーバーのツールを複数のプロセスで動かすとき（`workers "split"` を書いた `policy version=4`）だけ、制御ワーカー以外のプロセスについて出る。`worker.started` は以後そのプロセスに呼び出しを渡すこと、`worker.stopped` はプロセスがなくなったことを表す。`worker.error` は、起動できなかったか、ツールやプロトコル版が制御ワーカーと違ったことを表す。そのツールの呼び出しは失敗し、セッションの残りは続く。`session.*` と `server.*` は、プロセスの数によらずセッションに1組だけ出る。
 
 `mcp_message.*` は `tools/call` 以外の MCP トラフィック — メソッド台帳の要求・応答・通知 — のフレーム単位の判定を記録する。各判定行は `dir=<c2s|s2c>`・`kind=<request|response|notification>`・`revision=<判定に使ったワイヤ版>` で始まる — `revision=` は判定時点のワイヤ版であり、ピアが名乗った `protocolVersion` ではない。サーバーが交渉した版は `server_protocol_version=` 拡張のみに載る — `initialize` 結果ごとに許可・拒否の別なく記録され（結果が版を持たない場合は `<absent>`。値は非予約バイトを percent-encode するため、サーバー制御の値が `k=v` フィールドを偽造できない）、別の拒否理由が先に立っても交渉版が失われることはない。`mcp_message.denied`（`severity: "high"`、`outcome: "failure"`）は `details` に拒否コードを持つ（`verdict=deny reason=<code>`。例: 一致する `mcp` 規則の無い要求は `no-rule`、分類に失敗したフレームは `shape`、`--max-frame-bytes` 超過のフレームは `frame-too-large` — この場合 `details` に `frame_bytes=<n>` と `frame_limit=<n>` も載る — そして mcp-writ が実装しない版を `initialize` 結果が交渉した場合は `unsupported-version` — この場合 `details` に `server_protocol_version=<v>` と `supported=<list>` も載る）。メソッド名は `target_tool` に、クライアントの JSON-RPC id は `request_id` に入る。クライアントへ返る `-32001` エラーにコードが含まれるのは分類前の拒否だけで、ポリシー拒否は `request '<method>' denied by MCP policy` を返し内部理由は含めない。応答側の例外として、拒否された `initialize` 応答では、待機中のクライアントへ `response rejected (unsupported-version): server negotiated unsupported protocol version "<v>" (supported: <list>)` が返り、同じ1行の原因が stderr にも1回だけ出る。セッションは開いたまま — 拒否された結果は版を確立しないため、再送した `initialize` は再交渉できる。`--dry-run` で拒否後も転送された要求は `forwarded=true` の `action: "observed"` として記録される — ただし上限超過フレームは例外で、一切転送されず（ドレイン後に残るのは有界な先頭/末尾ウィンドウのみ）、dry-run でも `forwarded=false` のままである。拒否された応答も同様に一切転送されない — 拒否された応答は待機中のピアへの JSON-RPC エラーに置き換わるため、`unsupported-version` の拒否も `--dry-run` では `forwarded=false` のまま監査される。
 

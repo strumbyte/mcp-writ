@@ -8,7 +8,7 @@ use crate::warden::SpawnOptions;
 use super::super::{WinSpawnError, WinStage, spawn_sandboxed};
 use super::require_appcontainer;
 
-fn stored_dacl_sddl(path: &std::path::Path) -> String {
+pub(super) fn stored_dacl_sddl(path: &std::path::Path) -> String {
     use std::ffi::c_void;
     use windows::Win32::Foundation::{HLOCAL, LocalFree};
     use windows::Win32::Security::Authorization::{

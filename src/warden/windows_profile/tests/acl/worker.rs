@@ -127,19 +127,22 @@ fn access_every_package_has_is_found() {
     let folder = root.join("folder");
     std::fs::write(&file, b"").unwrap();
     std::fs::create_dir(&folder).unwrap();
+    use PackageAccess::{None, Read, Write};
     // AC: all application packages; WD: everyone, which no container is.
     for (path, sddl, open) in [
-        (&file, "D:P(A;;FA;;;OW)(A;;FR;;;WD)", false),
-        (&file, "D:P(A;;FA;;;OW)(A;;FR;;;AC)", true),
-        (&file, "D:P(A;;FA;;;OW)(A;;0x80;;;AC)", false),
-        (&file, "D:P(A;;FA;;;OW)(A;;FX;;;AC)", true),
-        (&file, "D:P(A;;FA;;;OW)(A;;SD;;;AC)", true),
-        (&folder, "D:P(A;OICI;FA;;;OW)(A;;0x20;;;AC)", false),
-        (&folder, "D:P(A;OICI;FA;;;OW)(A;OICIIO;FR;;;AC)", true),
+        (&file, "D:P(A;;FA;;;OW)(A;;FR;;;WD)", None),
+        (&file, "D:P(A;;FA;;;OW)(A;;FR;;;AC)", Read),
+        (&file, "D:P(A;;FA;;;OW)(A;;0x80;;;AC)", None),
+        (&file, "D:P(A;;FA;;;OW)(A;;FX;;;AC)", Read),
+        (&file, "D:P(A;;FA;;;OW)(A;;SD;;;AC)", Write),
+        (&file, "D:P(A;;FA;;;OW)(A;;FR;;;AC)(A;;WD;;;AC)", Write),
+        (&folder, "D:P(A;OICI;FA;;;OW)(A;;0x20;;;AC)", None),
+        (&folder, "D:P(A;OICI;FA;;;OW)(A;OICIIO;FR;;;AC)", Read),
+        (&folder, "D:P(A;OICI;FA;;;OW)(A;;0x2;;;AC)", Write),
     ] {
         crate::testutil::set_dacl_from_sddl(path, sddl);
-        assert_eq!(open_to_packages(path, false).unwrap(), open, "{sddl}");
-        assert!(!open_to_packages(path, true).unwrap(), "{sddl}");
+        assert_eq!(package_access(path, false).unwrap(), open, "{sddl}");
+        assert_eq!(package_access(path, true).unwrap(), None, "{sddl}");
         assert!(usable_by_user(path), "{sddl}");
     }
 }

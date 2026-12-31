@@ -2851,3 +2851,293 @@ async fn fetch_stages() {
     )
     .await;
 }
+
+/// The servers with `policy version=4` and `workers "split"`: reading and
+/// writing tools in a process each. One tool that writes is only allowed to
+/// read, which nothing but the system can notice.
+#[cfg(target_os = "linux")]
+mod split {
+    use super::*;
+
+    /// `tools` are in the server block, `shared` is for every tool.
+    fn policy(spec: &ServerSpec, argv0: &str, shared: &str, tools: &str) -> String {
+        let runtime = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("examples/policies/runtime")
+                .join(format!("{}.kdl", spec.runtime)),
+        )
+        .expect("runtime policy");
+        let open = common::kdl_block_open(&runtime, "syscalls", 0).expect("syscalls");
+        let syscalls = &runtime[open..=common::kdl_matching_brace(&runtime, open)];
+        let host = common::host_defaults_kdl(argv0);
+        let open = common::kdl_block_open(&host, "filesystem", 0).expect("filesystem");
+        // Reading does not include running a program in this version.
+        let grants = host[open + 1..common::kdl_matching_brace(&host, open)]
+            .replace("mode=\"read\"", "mode=\"exec\"")
+            .replace("\"/dev\" mode=\"exec\"", "\"/dev\" mode=\"read\"");
+        format!(
+            "policy version=4\ndefaults {{\n    syscalls {syscalls}\n}}\n\
+             logging level=\"info\" fail_closed=#false\n{}\
+             runtime {{\n    filesystem {{{grants}}}\n    {shared}\n}}\n\
+             server \"{}\" {{\n    workers \"split\"\n    tools-list-hash \"{}\"\n{tools}}}\n",
+            common::sandbox_waiver_node(""),
+            spec.name,
+            spec.expected_hash,
+        )
+    }
+
+    fn tool(name: &str, body: &str) -> String {
+        format!("    tool \"{name}\" {{ {body} }}\n")
+    }
+
+    struct Call<'a> {
+        tool: &'a str,
+        args: String,
+        /// In the answer, or `None` for a refusal by the system.
+        says: Option<&'a str>,
+    }
+
+    async fn run(
+        spec: &ServerSpec,
+        policy: &Path,
+        argv: &[String],
+        env: &[(&str, &str)],
+        cwd: &Path,
+        calls: &[Call<'_>],
+    ) {
+        let (mut session, audit) = stage3_spawn(spec, policy, argv, env, Some(cwd)).await;
+        for Call { tool, args, says } in calls {
+            let Some(answer) = session.call(tool, args).await else {
+                panic!(
+                    "{} {tool}: no answer; {}",
+                    spec.name,
+                    session.shutdown_stderr().await
+                );
+            };
+            let what = format!("{} {tool} {args}: {answer}", spec.name);
+            assert!(
+                !json_has_error(&answer),
+                "refused before the server: {what}"
+            );
+            match says {
+                Some(text) => {
+                    assert!(!is_error_result(&answer) && answer.contains(text), "{what}")
+                }
+                None => assert!(is_error_result(&answer), "{what}"),
+            }
+        }
+        let audit = session.finish_audit(&audit).await;
+        assert!(audit_denied_line(&audit).is_none(), "{audit}");
+        for event in ["worker.started", "worker.stopped"] {
+            let wanted = format!("\"event_type\":\"{event}\"");
+            let count = audit.lines().filter(|l| l.contains(&wanted)).count();
+            assert_eq!(count, 1, "{} {event}: {audit}", spec.name);
+        }
+    }
+
+    #[tokio::test]
+    async fn filesystem() {
+        let _stage_lock = STAGE_LOCK.lock().await;
+        let (_t, root) = temp_root("mcp_writ_rs_split_fs_");
+        let (input, output) = (root.join("in"), root.join("out"));
+        for dir in [&input, &output] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        std::fs::write(input.join("a.txt"), "MARKER-IN").unwrap();
+        let (i, o) = (kdl_path(&input), kdl_path(&output));
+        let Some(argv) = server_argv(&FILESYSTEM, &[i.clone(), o.clone()]) else {
+            return;
+        };
+        let read = format!("filesystem {{ allow \"{i}\"; allow \"{o}\"; }}");
+        let write = format!("filesystem {{ allow \"{i}\"; allow \"{o}\" mode=\"write\"; }}");
+        let tools = [
+            tool("read_text_file", &read),
+            tool("edit_file", &read),
+            tool("write_file", &write),
+        ]
+        .concat();
+        let policy = write_policy(
+            &root,
+            "split.kdl",
+            &policy(&FILESYSTEM, &argv[0], "", &tools),
+        );
+        let file =
+            |dir: &str, name: &str, rest: &str| format!(r#"{{"path":"{dir}/{name}"{rest}}}"#);
+        run(
+            &FILESYSTEM,
+            &policy,
+            &argv,
+            &[],
+            &input,
+            &[
+                Call {
+                    tool: "read_text_file",
+                    args: file(&i, "a.txt", ""),
+                    says: Some("MARKER-IN"),
+                },
+                Call {
+                    tool: "write_file",
+                    args: file(&o, "b.txt", r#","content":"MARKER-OUT""#),
+                    says: Some("Successfully"),
+                },
+                Call {
+                    tool: "read_text_file",
+                    args: file(&o, "b.txt", ""),
+                    says: Some("MARKER-OUT"),
+                },
+                Call {
+                    tool: "edit_file",
+                    args: file(
+                        &o,
+                        "b.txt",
+                        r#","edits":[{"oldText":"MARKER","newText":"BROKEN"}]"#,
+                    ),
+                    says: None,
+                },
+            ],
+        )
+        .await;
+        let text = std::fs::read_to_string(output.join("b.txt")).unwrap();
+        assert_eq!(text, "MARKER-OUT");
+    }
+
+    #[tokio::test]
+    async fn memory() {
+        let _stage_lock = STAGE_LOCK.lock().await;
+        let (_t, root) = temp_root("mcp_writ_rs_split_mem_");
+        let data = root.join("data");
+        std::fs::create_dir(&data).unwrap();
+        let file = data.join("memory.json");
+        std::fs::write(&file, "").unwrap();
+        let Some(argv) = server_argv(&MEMORY, &[]) else {
+            return;
+        };
+        let grant = |mode| {
+            format!(
+                "filesystem {{ allow \"{}\" mode=\"{mode}\" argument=#false; require-path #false; }}",
+                kdl_path(&data)
+            )
+        };
+        let tools = [
+            tool("read_graph", &grant("read")),
+            tool("create_relations", &grant("read")),
+            tool("create_entities", &grant("write")),
+        ]
+        .concat();
+        let mut text = policy(&MEMORY, &argv[0], "", &tools);
+        inject_environment(&mut text, &["MEMORY_FILE_PATH"]);
+        let policy = write_policy(&root, "split.kdl", &text);
+        let entity = r#"{"entities":[{"name":"MARKER-1","entityType":"t","observations":["o"]}]}"#;
+        let relation =
+            r#"{"relations":[{"from":"MARKER-1","to":"MARKER-1","relationType":"BROKEN"}]}"#;
+        run(
+            &MEMORY,
+            &policy,
+            &argv,
+            &[("MEMORY_FILE_PATH", file.to_str().unwrap())],
+            &data,
+            &[
+                Call {
+                    tool: "create_entities",
+                    args: entity.into(),
+                    says: Some("MARKER-1"),
+                },
+                Call {
+                    tool: "read_graph",
+                    args: "{}".into(),
+                    says: Some("MARKER-1"),
+                },
+                Call {
+                    tool: "create_relations",
+                    args: relation.into(),
+                    says: None,
+                },
+            ],
+        )
+        .await;
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            text.contains("MARKER-1") && !text.contains("BROKEN"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn git() {
+        let _stage_lock = STAGE_LOCK.lock().await;
+        let (_t, root) = temp_root("mcp_writ_rs_split_git_");
+        let repo = root.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let Ok(git) = mcp_writ::workload::resolve_command_path("git") else {
+            common::skip_server_test("git not on PATH");
+            return;
+        };
+        git_init(&repo, &git);
+        std::fs::write(repo.join("new.txt"), "MARKER-NEW").unwrap();
+        let r = kdl_path(&repo);
+        let Some(argv) = server_argv(&GIT, &["--repository".into(), r.clone()]) else {
+            return;
+        };
+        let grant = |mode| format!("filesystem {{ allow \"{r}\" mode=\"{mode}\"; }}");
+        let tools = [
+            tool("git_status", &grant("read")),
+            tool("git_log", &grant("read")),
+            tool("git_reset", &grant("read")),
+            tool(
+                "git_add",
+                &format!("arguments {{ opaque \"files\"; }}; {}", grant("write")),
+            ),
+            tool("git_commit", &grant("write")),
+        ]
+        .concat();
+        // The server runs `git` for most of its tools.
+        let mut text = policy(&GIT, &argv[0], "process { allow }", &tools);
+        // `git_commit` sets the mode of the objects it writes.
+        text = text.replacen(
+            "syscalls {",
+            "syscalls {\n        allow \"chmod\" \"fchmod\" \"fchmodat\"",
+            1,
+        );
+        inject_environment(&mut text, &["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"]);
+        let policy = write_policy(&root, "split.kdl", &text);
+        let args = |rest: &str| format!(r#"{{"repo_path":"{r}"{rest}}}"#);
+        run(
+            &GIT,
+            &policy,
+            &argv,
+            &[
+                ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+            ],
+            &repo,
+            &[
+                Call {
+                    tool: "git_status",
+                    args: args(""),
+                    says: Some("new.txt"),
+                },
+                Call {
+                    tool: "git_add",
+                    args: args(r#","files":["new.txt"]"#),
+                    says: Some("staged"),
+                },
+                Call {
+                    tool: "git_reset",
+                    args: args(""),
+                    says: None,
+                },
+                Call {
+                    tool: "git_commit",
+                    args: args(r#","message":"MARKER-COMMIT""#),
+                    says: Some("committed"),
+                },
+                Call {
+                    tool: "git_log",
+                    args: args(""),
+                    says: Some("MARKER-COMMIT"),
+                },
+            ],
+        )
+        .await;
+    }
+}

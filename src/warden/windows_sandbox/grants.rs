@@ -579,7 +579,7 @@ fn grant_intents_detailed(
                 ControlState::Planned,
                 Some("private TMPDIR".to_string()),
                 Some(match worker {
-                    Some(_) => WinApply::Worker(WorkerGrant::whole(
+                    Some(_) => WinApply::Worker(WorkerGrant::own(
                         tmp.canonicalize().unwrap_or_else(|_| tmp.to_path_buf()),
                         FsAccess::ReadWrite,
                     )),

@@ -180,16 +180,19 @@ fn a_split_policy_starts_only_where_the_processes_stay_apart() {
             .iter()
             .all(|p| launch::is_process_policy(&p.policy))
     );
-    for os in [TargetOs::MacOs, TargetOs::Windows] {
-        let err = launch::check_launch(&policy, &target(os)).unwrap_err();
+    let windows = target(TargetOs::Windows);
+    launch::check_launch(&policy, &windows).unwrap();
+    let psec = windows.with_native_windows_mechanism(WindowsNativeMechanism::Psec);
+    for target in [target(TargetOs::MacOs), psec] {
+        let err = launch::check_launch(&policy, &target).unwrap_err();
         assert!(err.to_string().contains("needs 3"), "{err}");
     }
     let err = launch::check_guest_launch(&policy).unwrap_err();
-    // Elsewhere the system itself is refused first.
-    let reason = if cfg!(target_os = "linux") {
-        "separate processes"
+    // There the system is the first reason.
+    let reason = if cfg!(target_os = "macos") {
+        "needs 3"
     } else {
-        "needs 3 processes"
+        "separate processes"
     };
     assert!(err.to_string().contains(reason), "{err}");
     let err = load_kdl_policy_for_resolver(&path, "default").unwrap_err();

@@ -4,20 +4,17 @@ use std::path::{Path, PathBuf};
 
 use crate::audit_log::AuditLogger;
 use crate::enforcement::{EnforcementObservation, EnforcementPlan, SandboxBackend, WorkerReport};
-#[cfg(target_os = "linux")]
 use crate::error::{SandboxStage, WardenError};
 use crate::execution::ExecutionTarget;
 use crate::policy::Policy;
 use crate::policy::isolation::launch::{ProcessPlan, processes};
 use crate::verifier::fail_on::FailOn;
 use crate::verifier::hash;
-#[cfg(target_os = "linux")]
 use crate::verifier::identity::LaunchIdentity;
 use crate::warden::{RunningChild, Warden};
 
 use super::LaunchConfig;
 use super::error::FailCtx;
-#[cfg(target_os = "linux")]
 use super::error::{LaunchError, LaunchErrorKind};
 use super::workers::PreparedWorker;
 
@@ -102,7 +99,6 @@ pub(super) struct PreparedLaunch<'a> {
     #[cfg(target_os = "linux")]
     pub(super) linux_refusal: Option<String>,
     /// Why the processes of the server cannot be kept apart here.
-    #[cfg(target_os = "linux")]
     pub(super) split_refusal: Option<String>,
     /// The argv resolution the Linux route selection screened. Reusing it
     /// for dispatch closes the race where a second PATH/shebang resolution
@@ -197,11 +193,13 @@ impl<'a> PreparedLaunch<'a> {
             })
             .unwrap_or_default();
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let apart = planned.len() > 1;
+        #[cfg(windows)]
+        let shared_grants = std::sync::Arc::new(crate::warden::SharedGrants::default());
         #[cfg(target_os = "linux")]
         let mut linux_refusal: Option<String> = None;
-        #[cfg(target_os = "linux")]
+        #[allow(unused_mut)] // macOS does not start several processes yet
         let mut split_refusal: Option<String> = None;
         // One Warden per process, all of them before anything is started: a
         // session whose later processes could not run never begins.
@@ -211,12 +209,16 @@ impl<'a> PreparedLaunch<'a> {
                 // The selected mechanism is fail-closed in the Warden: an
                 // explicit non-default mechanism that cannot run refuses —
                 // it never silently becomes AppContainer.
-                #[allow(unused_mut)] // only the Linux arm below mutates it
+                #[allow(unused_mut)] // only the arms below mutate it
                 let mut warden = Warden::with_windows_mechanism(
                     process.policy,
                     windows_mechanism.unwrap_or_default(),
                 );
                 let name = process.worker.unwrap_or_default();
+                #[cfg(windows)]
+                if apart {
+                    warden.shared_grants = Some(shared_grants.clone());
+                }
                 #[cfg(target_os = "linux")]
                 {
                     warden.guest_entrypoint = matches!(component, super::Emitter::Guest);
@@ -268,6 +270,14 @@ impl<'a> PreparedLaunch<'a> {
                 }
             })
             .collect();
+        #[cfg(windows)]
+        if apart && sandbox_skip_reason.is_none() {
+            let processes: Vec<_> = wardens
+                .iter()
+                .map(|w| (w.name.as_str(), w.warden.policy()))
+                .collect();
+            split_refusal = crate::warden::appcontainer_siblings_refusal(&processes);
+        }
         let control = wardens.remove(0);
         let mut worker_reports = Vec::new();
         if policy.uses_isolation() {
@@ -346,7 +356,6 @@ impl<'a> PreparedLaunch<'a> {
             linux_mechanism,
             #[cfg(target_os = "linux")]
             linux_refusal,
-            #[cfg(target_os = "linux")]
             split_refusal,
             #[cfg(target_os = "linux")]
             route_resolution,
@@ -366,6 +375,27 @@ impl<'a> PreparedLaunch<'a> {
         );
         crate::warden::add_tools(&mut plan, &self.policy);
         plan
+    }
+
+    /// Refuse before anything is started where the processes of the server
+    /// could reach what is only allowed to another one of them.
+    pub(super) fn refuse_split(&self) -> Result<(), LaunchError> {
+        if let Some(reason) = &self.split_refusal {
+            let report = self.fail.fail(
+                self.launch_plan(None),
+                Vec::new(),
+                LaunchIdentity::for_launch(&self.argv, &self.policy.hash_entries).finish(),
+                format!("the tools cannot run in separate processes here: {reason}"),
+            );
+            return Err(self.fail.err(
+                LaunchErrorKind::Spawn {
+                    argv: self.argv.clone(),
+                    source: WardenError::sandbox_setup(SandboxStage::Policy, reason.clone()),
+                },
+                report,
+            ));
+        }
+        Ok(())
     }
 
     /// Linux only — the two pre-resolve refusals. A refused egress
@@ -393,21 +423,6 @@ impl<'a> PreparedLaunch<'a> {
                 Vec::new(),
                 LaunchIdentity::for_launch(&self.argv, &self.policy.hash_entries).finish(),
                 detail,
-            );
-            return Err(self.fail.err(
-                LaunchErrorKind::Spawn {
-                    argv: self.argv.clone(),
-                    source: WardenError::sandbox_setup(SandboxStage::Policy, reason.clone()),
-                },
-                report,
-            ));
-        }
-        if let Some(reason) = &self.split_refusal {
-            let report = self.fail.fail(
-                self.launch_plan(None),
-                Vec::new(),
-                LaunchIdentity::for_launch(&self.argv, &self.policy.hash_entries).finish(),
-                format!("the tools cannot run in separate processes here: {reason}"),
             );
             return Err(self.fail.err(
                 LaunchErrorKind::Spawn {

@@ -55,8 +55,8 @@ mod worker;
 pub(super) use grants::grant_intents;
 pub(super) use grants::planned_intents;
 pub use spawn::spawn_sandboxed;
-pub(super) use spawn::spawn_sandboxed_noting_gap;
-pub(super) use worker::prepare as prepare_worker;
+pub(super) use spawn::{Session, spawn_sandboxed_in};
+pub(super) use worker::{prepare as prepare_worker, siblings_refusal};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Pipeline stages and abort error
