@@ -177,8 +177,10 @@ The report of a launch (`run --report`, `run-image --report`) has
 version 1 to 3. For version 4 it has one entry for each process that runs
 tools of the server, and `workers "split"` can start several. `plan` and
 `observations` describe the control worker only, so a reader that judges a
-launch by them must also read `workers[].enforcement`. No other field changed. Plan reports stay at
-`"1"`, and audit events at `"2.0"`.
+launch by them must also read `workers[].enforcement`. In the host's report of
+`run-image`, `workers` is empty and both describe the host; look at
+`guest.report` instead. No other field changed. Plan reports stay at `"1"`,
+and audit events at `"2.0"`.
 
 `run-image` also accepts a report of schema `"1"`, in case the runner it finds
 on the host (`runners/` or `--runner-binary`) is an older one. It mounts that

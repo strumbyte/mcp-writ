@@ -142,10 +142,20 @@ fn access_every_package_has_is_found() {
         (&file, "D:P(A;;FA;;;OW)(A;;0x1200A9;;;AC)", both(READ)),
         (&file, "D:P(A;;FA;;;OW)(A;;FA;;;AC)", PackageAccess::ALL),
         (&file, "D:P(A;;FA;;;OW)(A;;SD;;;AC)", WRITE),
+        (&file, "D:P(A;;FA;;;OW)(A;;0x2;;;AC)", WRITE),
+        // Whoever may change the permissions or the owner can take the rest.
+        (&file, "D:P(A;;FA;;;OW)(A;;WD;;;AC)", PackageAccess::ALL),
+        (&file, "D:P(A;;FA;;;OW)(A;;WO;;;AC)", PackageAccess::ALL),
+        // A condition is taken as met.
         (
             &file,
-            "D:P(A;;FA;;;OW)(A;;FR;;;AC)(A;;WD;;;AC)",
-            READ.and(WRITE),
+            "D:P(A;;FA;;;OW)(XA;;FR;;;AC;(Member_of {SID(BA)}))",
+            READ,
+        ),
+        (
+            &file,
+            "D:P(A;;FA;;;OW)(XA;;FR;;;WD;(Member_of {SID(BA)}))",
+            NONE,
         ),
         (&folder, "D:P(A;OICI;FA;;;OW)(A;;0x20;;;AC)", NONE),
         (&folder, "D:P(A;OICI;FA;;;OW)(A;OICIIO;FR;;;AC)", READ),
@@ -164,6 +174,38 @@ fn access_every_package_has_is_found() {
         assert_eq!(package_access(&file, &sids).unwrap(), open, "{capability}");
     }
     assert!(ContainerSids::new(false, &["unknown"]).is_err());
+}
+
+#[test]
+fn only_entries_that_allow_a_container_something_count() {
+    let sids = ContainerSids::new(false, &["internetClient"]).unwrap();
+    let capability = OwnedSid::from_well_known(lookup_capability("internetClient").unwrap());
+    let everyone: [u32; 3] = [0x0000_0101, 0x0100_0000, 0];
+    let others = PSID(everyone.as_ptr() as *mut c_void);
+    let entry = |sid: PSID, kind: u8, cut: usize| {
+        let mut bytes = access_allowed_ace_bytes(sid, 1, 0).unwrap();
+        bytes[0] = kind;
+        let size = (bytes.len() - cut) as u16;
+        bytes[2..4].copy_from_slice(&size.to_le_bytes());
+        let words = bytes.as_chunks::<4>().0.iter();
+        let mut words: Vec<u32> = words.map(|word| u32::from_ne_bytes(*word)).collect();
+        sids.may_be_allowed_by(std::ptr::NonNull::new(words.as_mut_ptr().cast()).unwrap())
+    };
+    let ours = capability.unwrap();
+    // The simple form and the one with a condition say whom they name.
+    for kind in [0x0, 0x9] {
+        assert!(entry(ours.as_psid(), kind, 0), "{kind:#x}");
+        assert!(!entry(ours.as_psid(), kind, 4), "{kind:#x}");
+        assert!(!entry(others, kind, 0), "{kind:#x}");
+    }
+    // The others that allow something are not read further.
+    for kind in [0x4, 0x5, 0xb] {
+        assert!(entry(others, kind, 0), "{kind:#x}");
+    }
+    // Entries that deny or audit.
+    for kind in [0x1, 0x2, 0x6, 0xa, 0xc, 0xd] {
+        assert!(!entry(ours.as_psid(), kind, 0), "{kind:#x}");
+    }
 }
 
 #[test]

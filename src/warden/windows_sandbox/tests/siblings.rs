@@ -337,6 +337,13 @@ fn what_every_container_may_use_cannot_belong_to_one() {
             [true, true, false, true],
         ),
         ("D:P(A;;FA;;;OW)(A;;FA;;;AC)", [true; 4]),
+        // Read it and change its permissions, and so all the rest.
+        ("D:P(A;;FA;;;OW)(A;;FR;;;AC)(A;;WD;;;AC)", [true; 4]),
+        // Read it if a condition is met.
+        (
+            "D:P(A;;FA;;;OW)(XA;;FR;;;AC;(Member_of {SID(BA)}))",
+            [true, true, false, false],
+        ),
     ] {
         crate::testutil::set_dacl_from_sddl(&file, sddl);
         assert_eq!(refused(&read, &none), read_none, "{sddl}");

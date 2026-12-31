@@ -89,7 +89,7 @@ server "docs" {
 
 ## 起動レポート: スキーマ `"2"` で `workers` を追加
 
-起動レポート（`run --report`、`run-image --report`）の `schema_version` は `"2"` になった。`workers` が加わった。バージョン 1〜3 のポリシーでは空になる。バージョン 4 では、サーバーのツールを動かすプロセスごとに1件を持ち、`workers "split"` を書くと複数になり得る。`plan` と `observations` は制御ワーカーだけを表すため、これらで起動を判定する読み手は `workers[].enforcement` も読む必要がある。他のフィールドは変わらない。計画レポートは `"1"`、監査イベントは `"2.0"` のままである。
+起動レポート（`run --report`、`run-image --report`）の `schema_version` は `"2"` になった。`workers` が加わった。バージョン 1〜3 のポリシーでは空になる。バージョン 4 では、サーバーのツールを動かすプロセスごとに1件を持ち、`workers "split"` を書くと複数になり得る。`plan` と `observations` は制御ワーカーだけを表すため、これらで起動を判定する読み手は `workers[].enforcement` も読む必要がある。`run-image` のホストのレポートでは、`workers` は空で、`plan` と `observations` はホストのものなので、代わりに `guest.report` を読む。他のフィールドは変わらない。計画レポートは `"1"`、監査イベントは `"2.0"` のままである。
 
 `run-image` は、スキーマ `"1"` のレポートも受け付ける。ホストで見つけたランナー（`runners/` か `--runner-binary`）が古い場合のためである。イメージ内のランナーは使わず、その場所にホストのランナーを重ねてマウントする。ホストにランナーがなければ起動しない。`--report` を付けるときは、ランナーに `guest-report-1` と `guest-report-auth-1` の両方の機能が必要で、どちらかがなければ起動を断る。
 
