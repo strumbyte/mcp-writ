@@ -1,7 +1,7 @@
 //! Which version 4 policies this build can start, and with what.
 
 use crate::error::PolicyError;
-use crate::execution::{ExecutionSubstrate, ExecutionTarget, TargetOs, WindowsNativeMechanism};
+use crate::execution::{ExecutionSubstrate, ExecutionTarget, TargetOs};
 use crate::policy::Policy;
 
 use super::plan::plan_policy;
@@ -59,47 +59,39 @@ pub(crate) fn processes(
         }
     }
     workers.sort_by_key(|worker| !worker.control);
+    let bindings: Vec<_> = (0..workers.len())
+        .map(|at| {
+            let others = workers.iter().enumerate().filter(|(other, _)| *other != at);
+            policy.grant_bindings.as_deref()?.only_for(
+                &workers[at].process_policy,
+                others.map(|(_, worker)| &worker.process_policy),
+            )
+        })
+        .collect();
     Ok(workers
         .into_iter()
-        .map(|worker| {
-            let mut own = worker.process_policy;
-            own.grant_bindings = policy
-                .grant_bindings
-                .as_deref()
-                .and_then(|bindings| bindings.only_for(&own));
-            ProcessPlan {
-                worker: Some(worker.id.name),
-                tools: worker.tools,
-                policy: own,
-            }
+        .zip(bindings)
+        .map(|(worker, bindings)| ProcessPlan {
+            worker: Some(worker.id.name),
+            tools: worker.tools,
+            policy: Policy {
+                grant_bindings: bindings,
+                ..worker.process_policy
+            },
         })
         .collect())
 }
 
 /// Why this build does not run the tools of one server in several processes
-/// on `target`. Linux and Windows have more conditions, which depend on the
+/// on `target`. Each mechanism has more conditions, which depend on the
 /// machine.
 fn split_refusal(target: &ExecutionTarget) -> Option<&'static str> {
     if target.substrate != ExecutionSubstrate::Native {
         return Some("this build cannot run them apart inside a container or virtual machine yet");
     }
     match target.workload_os {
-        TargetOs::Linux => None,
-        TargetOs::Windows
-            if target.effective_windows_mechanism()
-                == Some(WindowsNativeMechanism::AppContainer) =>
-        {
-            None
-        }
+        TargetOs::Linux | TargetOs::MacOs | TargetOs::Windows => None,
         TargetOs::Other(_) => Some("this build cannot run them apart on this system"),
-        TargetOs::MacOs => Some(
-            "on macOS it has not been confirmed on a real machine yet that the processes cannot \
-             reach each other",
-        ),
-        TargetOs::Windows => Some(
-            "with '--windows-mechanism psec' it has not been confirmed on a real machine yet \
-             that the processes cannot reach each other",
-        ),
     }
 }
 

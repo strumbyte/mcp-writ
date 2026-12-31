@@ -153,15 +153,24 @@ pub(crate) fn unconfirmed_denies(policy: &Policy) -> Option<&'static str> {
     )
 }
 
-/// Linux and AppContainer have shown that a server without the permission
-/// cannot start child processes.
+/// Linux and AppContainer have shown that the processes of a server stay
+/// apart, and that one without the permission cannot start others.
+fn confirmed(windows: WindowsNativeMechanism) -> bool {
+    cfg!(target_os = "linux") || (cfg!(windows) && windows == WindowsNativeMechanism::AppContainer)
+}
+
+pub(crate) fn unconfirmed_split(windows: WindowsNativeMechanism) -> Option<&'static str> {
+    (!confirmed(windows)).then_some(
+        "the tools run in separate processes, but it has not been confirmed on a real machine \
+         with this mechanism that these cannot reach each other, so do not rely on it",
+    )
+}
+
 pub(crate) fn unconfirmed_child_ban(
     policy: &Policy,
     windows: WindowsNativeMechanism,
 ) -> Option<&'static str> {
-    let confirmed = cfg!(target_os = "linux")
-        || (cfg!(windows) && windows == WindowsNativeMechanism::AppContainer);
-    (policy.denies_child_processes() && !confirmed).then_some(
+    (policy.denies_child_processes() && !confirmed(windows)).then_some(
         "child processes are refused, but this has not been confirmed on a real machine with this \
          mechanism, so do not rely on it",
     )
@@ -247,7 +256,7 @@ pub(crate) fn counts(policy: &Policy) -> Vec<WorkerCountRecord> {
 
 impl WorkerFiles {
     /// [`FileGrant::withheld`] of the grant with this spelling.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
     pub(crate) fn withheld(&self, spelling: &str) -> Option<&'static str> {
         let grant = self.grants.iter().find(|g| g.spelling == spelling)?;
         grant.withheld()

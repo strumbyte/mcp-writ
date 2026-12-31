@@ -24,7 +24,7 @@ use crate::policy::validator::{
 use crate::warden::SpawnOptions;
 use crate::warden::env::DYLD_FALLBACK_DIRS;
 pub(crate) use crate::warden::sbpl_deny::escape_sbpl_path;
-use crate::warden::{sbpl_deny, worker_files};
+use crate::warden::{sbpl_deny, sbpl_elsewhere, worker_files};
 
 fn is_local_hostname(name: &str) -> bool {
     name == "localhost" || name == "*" || name == "127.0.0.1" || name == "[::1]" || name == "::1"
@@ -244,6 +244,12 @@ pub(crate) fn sbpl_exec_read_rule(escaped: &str, exclusions: &[String]) -> Strin
         format!("(require-all (subpath \"{escaped}\"){carved})")
     };
     format!("(allow file-read* file-map-executable {filter})\n")
+}
+
+/// Starting programs from a place, which the base of the profile allows
+/// everywhere and a later deny may have taken away.
+pub(crate) fn sbpl_exec_rule(escaped: &str) -> String {
+    format!("(allow process-exec (subpath \"{escaped}\"))\n")
 }
 
 /// `(allow file-map-executable (subpath "<escaped>"))` — the executable-map
@@ -598,6 +604,21 @@ pub(crate) fn apply_exec_a_wrapper(
     }
 }
 
+/// The script an interpreted launch runs.
+fn payload_script(exe: &Path, argv: &[String]) -> Option<PathBuf> {
+    crate::workload::interpreter_from_command(exe.file_name()?.to_str()?)?;
+    let at = crate::workload::first_payload_arg_index_with_exe(argv, Some(exe))?;
+    Some(PathBuf::from(&argv[at]))
+}
+
+/// [`SpawnOptions::server_code`], with `code_dirs` from [`code_map_dirs`].
+pub(crate) fn server_code(exe: &Path, argv: &[String], code_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = vec![exe.to_path_buf()];
+    out.extend(payload_script(exe, argv));
+    out.extend_from_slice(code_dirs);
+    out
+}
+
 /// The directories the workload legitimately maps code from — every
 /// entry lands as `file-read* + file-map-executable` in the profile.
 ///
@@ -637,15 +658,7 @@ pub(crate) fn code_map_dirs(exe: &Path, argv: &[String]) -> Vec<PathBuf> {
     // package root), canonical exe (drives the dep walk), and — for an
     // interpreted launch — the payload script.
     let mut seeds = vec![(exe.to_path_buf(), false), (canon_exe.clone(), false)];
-    if exe
-        .file_name()
-        .and_then(|n| n.to_str())
-        .and_then(crate::workload::interpreter_from_command)
-        .is_some()
-        && let Some(i) = crate::workload::first_payload_arg_index_with_exe(argv, Some(exe))
-    {
-        seeds.push((PathBuf::from(&argv[i]), true));
-    }
+    seeds.extend(payload_script(exe, argv).map(|script| (script, true)));
     for (seed, payload) in seeds {
         queue.push_back((seed, 0, payload));
     }
@@ -804,6 +817,7 @@ pub fn generate_sbpl_for_spawn(
         tmpdir,
         EgressProfile::Native,
         exec_map_dirs,
+        &[],
         discovery,
     )?
     .0)
@@ -859,16 +873,57 @@ pub(super) fn sbpl_profile_with_egress(
     egress: EgressProfile,
     exec_map_dirs: &[PathBuf],
 ) -> Result<(String, Vec<ProcessGrant>), WardenError> {
-    sbpl_profile_for_spawn(policy, tmpdir, egress, exec_map_dirs, None)
+    sbpl_profile_for_spawn(policy, tmpdir, egress, exec_map_dirs, &[], None)
 }
 
 pub(crate) const SBPL_COMPILE_CEILING_BYTES: usize = super::worker_files::MAX_PROFILE_BYTES;
+
+/// What only other processes of the server may use, but lies in `added` or in
+/// the folders of the system. An error where the process of `policy` could
+/// not run the server without it.
+pub(crate) fn places_of_others(
+    policy: &Policy,
+    added: &[String],
+    server_code: &[PathBuf],
+) -> Result<Vec<sbpl_elsewhere::ClosedPlace>, WardenError> {
+    let Some(bindings) = policy.grant_bindings.as_deref() else {
+        return Ok(Vec::new());
+    };
+    let elsewhere = bindings
+        .elsewhere
+        .iter()
+        .map(|(spelling, place)| (spelling.clone(), grant_subtree(place.clone())))
+        .collect();
+    let own: Vec<String> = policy
+        .fs
+        .allows()
+        .map(|path| match bindings.get(path) {
+            Some(bound) => bound.resolved_pattern(),
+            None => canonical_grant_path(path),
+        })
+        .map(grant_subtree)
+        .collect();
+    // A link has a place of its own beside what it leads to.
+    let server: Vec<String> = server_code
+        .iter()
+        .map(|path| path.to_string_lossy())
+        .flat_map(|path| [canonical_grant_path(&path), path.into_owned()])
+        .collect();
+    let ranges = sbpl_elsewhere::Ranges {
+        own: &own,
+        system: BASE_READ_ROOTS,
+        added,
+        server: &server,
+    };
+    sbpl_elsewhere::closed_places(&elsewhere, &ranges)
+}
 
 pub(super) fn sbpl_profile_for_spawn(
     policy: &Policy,
     tmpdir: &str,
     egress: EgressProfile,
     exec_map_dirs: &[PathBuf],
+    server_code: &[PathBuf],
     discovery: Option<&super::DiscoveryGrants>,
 ) -> Result<(String, Vec<ProcessGrant>), WardenError> {
     let bindings = policy.grant_bindings.as_deref();
@@ -1111,9 +1166,14 @@ pub(super) fn sbpl_profile_for_spawn(
         );
     }
 
+    // Every rule for a place of this process alone, with that place.
+    let mut allowed: Vec<(String, String)> = Vec::new();
+
     // --- Private TMPDIR only (no shared /tmp or /private/tmp) ---
     let escaped_tmp = escape_sbpl_path(tmpdir)?;
-    p.push_str(&sbpl_read_write_subpath_rule(&escaped_tmp));
+    let rule = sbpl_read_write_subpath_rule(&escaped_tmp);
+    p.push_str(&rule);
+    allowed.push((canonical_grant_path(tmpdir), rule));
     grants.push(ProcessGrant {
         subject: GrantSubject::PrivateTmpdir,
         origin: GrantOrigin::Runtime,
@@ -1306,7 +1366,9 @@ pub(super) fn sbpl_profile_for_spawn(
         } else if collapsed {
             p.push_str(&sbpl_collapsed_read_rules(&escaped));
         } else {
-            p.push_str(&sbpl_read_subpath_rule(&escaped));
+            let rule = sbpl_read_subpath_rule(&escaped);
+            p.push_str(&rule);
+            allowed.push((canon.clone(), rule));
         }
         for intersection in &exec_intersections {
             reject_exec_in_writable(
@@ -1489,7 +1551,9 @@ pub(super) fn sbpl_profile_for_spawn(
         let canon = grant_path(path);
         refuse_overlap(path, &canon, true)?;
         let escaped = escape_sbpl_path(&canon)?;
-        p.push_str(&sbpl_read_write_subpath_rule(&escaped));
+        let rule = sbpl_read_write_subpath_rule(&escaped);
+        p.push_str(&rule);
+        allowed.push((canon.clone(), rule));
         let reason = (canon != *path).then(|| format!("canonicalized from {path}"));
         fs_grant(
             &mut grants,
@@ -1515,7 +1579,9 @@ pub(super) fn sbpl_profile_for_spawn(
         refuse_overlap(path, &canon, true)?;
         reject_exec_in_writable(path, &canon, &writable_canon, &mut writable_carves)?;
         let escaped = escape_sbpl_path(&canon)?;
-        p.push_str(&sbpl_exec_read_rule(&escaped, &[]));
+        let rule = sbpl_exec_read_rule(&escaped, &[]);
+        p.push_str(&rule);
+        allowed.push((canon.clone(), rule + &sbpl_exec_rule(&escaped)));
         let reason = (canon != *path).then(|| format!("canonicalized from {path}"));
         fs_grant(
             &mut grants,
@@ -1533,6 +1599,7 @@ pub(super) fn sbpl_profile_for_spawn(
     //     dylib package dirs, payload dirs). Read + executable-map but
     //     no write — the child can never turn one into a drop-and-run
     //     channel, matching the private-TMPDIR posture.
+    let added: Vec<String> = map_dirs.values().cloned().collect();
     for (staged, canon) in map_dirs {
         refuse_overlap(&staged, &canon, true)?;
         reject_exec_in_writable(&staged, &canon, &writable_canon, &mut writable_carves)?;
@@ -1555,7 +1622,9 @@ pub(super) fn sbpl_profile_for_spawn(
             })?;
             exclusions.push(escape_sbpl_path(root)?);
         }
-        p.push_str(&sbpl_exec_read_rule(&escaped, &exclusions));
+        let rule = sbpl_exec_read_rule(&escaped, &exclusions);
+        p.push_str(&rule);
+        allowed.push((canon.clone(), rule + &sbpl_exec_rule(&escaped)));
         fs_grant(
             &mut grants,
             &canon,
@@ -1564,6 +1633,25 @@ pub(super) fn sbpl_profile_for_spawn(
             (!exclusions.is_empty()).then_some("excludes carved discovery trees"),
         );
         walk_inputs.push(staged);
+    }
+
+    // --- Places of other processes in the ranges added above ---
+    let closed = places_of_others(policy, &added, server_code)?;
+    p.push_str(&sbpl_elsewhere::rules(&closed, &allowed)?);
+    for place in closed {
+        grants.push(ProcessGrant {
+            subject: GrantSubject::Rule {
+                kind: "fs_other_worker",
+                name: place.spelling,
+            },
+            origin: GrantOrigin::Runtime,
+            state: ControlState::Planned,
+            reason: Some(format!(
+                "'{}' is allowed to other processes of the server only, so it is taken out of \
+                 what this one reads automatically",
+                place.path
+            )),
+        });
     }
 
     // --- Exec-map carve-outs: a writable path nested inside an exec

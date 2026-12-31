@@ -316,7 +316,7 @@ try {
     }
 
     # ── cargo e2e (golden contract + live legs under REQUIRE) ──────
-    $wiCargoArgs = @('test', '--locked', '--test', 'windows_isolation_e2e', '--', '--nocapture')
+    $wiCargoArgs = @('test', '--locked', '--test', 'windows_isolation_e2e', '--test', 'workers_e2e', '--', '--nocapture')
     Write-Host ('cargo ' + ($wiCargoArgs -join ' '))
     [IO.File]::AppendAllText($wiLog, 'cargo ' + ($wiCargoArgs -join ' ') + "`n", $wiUtf8)
     $wiSavedPreference = $ErrorActionPreference
@@ -329,16 +329,16 @@ try {
         }
         $wiCode = $LASTEXITCODE
     } finally { $ErrorActionPreference = $wiSavedPreference }
-    if ($wiCode -ne 0) { throw "cargo test windows_isolation_e2e failed (exit $wiCode); see $wiLog" }
+    if ($wiCode -ne 0) { throw "cargo test failed (exit $wiCode); see $wiLog" }
 
     # ── Test inventory — the count gate compares the run against the
-    #    binary's own `--list`, never a hardcoded number that silently
+    #    binaries' own `--list`, never a hardcoded number that silently
     #    rots when a leg is added ──────────────────────────────────
     $wiListOutput = $null
     $wiSavedPreference = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        $wiListOutput = & cargo test --locked --test windows_isolation_e2e -- --list 2>&1
+        $wiListOutput = & cargo test --locked --test windows_isolation_e2e --test workers_e2e -- --list 2>&1
         $wiListCode = $LASTEXITCODE
     } finally { $ErrorActionPreference = $wiSavedPreference }
     foreach ($wiLine in $wiListOutput) {

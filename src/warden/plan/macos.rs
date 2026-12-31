@@ -241,10 +241,14 @@ pub(crate) fn os_plan_grants(
         .tmpdir
         .clone()
         .unwrap_or_else(|| std::env::temp_dir().join("mcp-writ-sbx-<launch>")); // nosemgrep: rust.lang.security.temp-dir.temp-dir
-    match super::super::macos_sandbox::sbpl_profile(
+    use super::super::macos_sandbox::{EgressProfile, sbpl_profile_for_spawn};
+    match sbpl_profile_for_spawn(
         policy,
         &tmp.to_string_lossy(),
+        EgressProfile::Native,
         &opts.exec_map_dirs,
+        &opts.server_code,
+        None,
     ) {
         Ok((_text, grants)) => grants,
         Err(e) => {

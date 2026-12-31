@@ -354,6 +354,7 @@ fn test_sbpl_read_only_paths() {
     assert!(sbpl.contains("(allow file-read* (subpath \"/usr/local/share\"))"));
 }
 
+#[cfg(target_os = "macos")] // the names of a Mac file system
 #[test]
 fn test_sbpl_read_write_paths() {
     let mut policy = default_policy();
@@ -365,6 +366,7 @@ fn test_sbpl_read_write_paths() {
     assert!(sbpl.contains("(allow file-read* file-write* (subpath \"/private/var/data\"))"));
 }
 
+#[cfg(target_os = "macos")] // the names of a Mac file system
 #[test]
 fn test_grant_overlapping_denied_path_rejected() {
     // `/etc` canonicalizes to `/private/etc` on macOS, so a spelled
@@ -463,6 +465,7 @@ fn test_exact_file_grant_uses_terminal_wildcard_deny_coverage() {
     );
 }
 
+#[cfg(target_os = "macos")] // the names of a Mac file system
 #[test]
 fn test_sbpl_canonicalizes_symlinked_grant_prefix() {
     // A policy path under /tmp (a symlink to /private/tmp) must emit
@@ -506,6 +509,7 @@ fn approved_sbpl_uses_the_reviewed_target_and_rejects_a_link_swap() {
     assert!(err.to_string().contains("changed after approval"), "{err}");
 }
 
+#[cfg(target_os = "macos")] // the names of a Mac file system
 #[test]
 fn approved_sbpl_keeps_missing_tails_system_aliases_and_inner_globs() {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
@@ -551,6 +555,7 @@ fn child_processes_are_allowed_only_by_declaration() {
     }
 }
 
+#[cfg(target_os = "macos")] // the names of a Mac file system
 #[test]
 fn a_worker_may_be_denied_a_part_of_what_it_is_allowed() {
     let dir = tempfile::tempdir().unwrap();
@@ -570,6 +575,166 @@ fn a_worker_may_be_denied_a_part_of_what_it_is_allowed() {
     // Nothing may be allowed again after the denies.
     let after = &sbpl[deny..];
     assert!(!after.contains("(allow file"), "{after}");
+}
+
+/// What the last rule for `op` on `path` says. Regular expressions only
+/// repeat a path in another case here.
+fn allowed(sbpl: &str, op: &str, path: &str) -> bool {
+    let mut out = false;
+    for line in sbpl.lines() {
+        let Some((verdict, rest)) = line.trim_start_matches('(').split_once(' ') else {
+            continue;
+        };
+        let ops = rest.split(['(', ')']).next().unwrap();
+        let named = ops.split(' ').any(|name| match name.strip_suffix('*') {
+            Some(start) if !start.is_empty() => op.starts_with(start),
+            _ => name == op,
+        });
+        let quoted = |filter: &str| {
+            let all = rest.match_indices(filter);
+            let ends: Vec<_> = all
+                .map(|(at, _)| rest[at + filter.len()..].split('"').next().unwrap())
+                .collect();
+            ends
+        };
+        let everywhere = !rest.contains('(');
+        let hit = everywhere
+            || quoted("(literal \"").contains(&path)
+            || quoted("(subpath \"")
+                .iter()
+                .any(|root| Path::new(path).starts_with(root));
+        if named && hit {
+            out = verdict == "allow";
+        }
+    }
+    out
+}
+
+/// The processes of a server whose code and data lie in one folder, on macOS.
+fn processes_in(root: &Path, tools: &str) -> Vec<Policy> {
+    use crate::policy::isolation::launch::processes;
+    let root = root.display().to_string();
+    let text = format!(
+        "policy version=4\nserver \"s\" {{\nworkers \"split\" control=\"a\"\n{}\n}}\n",
+        tools.replace("DIR", &root)
+    );
+    let file = Path::new(&root).join("policy.kdl");
+    std::fs::write(&file, text).unwrap();
+    let target = crate::execution::ExecutionTarget {
+        host_os: TargetOs::MacOs,
+        substrate_os: TargetOs::MacOs,
+        workload_os: TargetOs::MacOs,
+        ..crate::execution::ExecutionTarget::native()
+    };
+    let mut policy =
+        crate::policy::kdl_loader::load_kdl_policy_for_target(&file, "default", &target).unwrap();
+    policy.grant_bindings = crate::policy::grant_binding::GrantBindings::capture(&policy).unwrap();
+    let processes = processes(&policy, &target).unwrap();
+    processes
+        .into_iter()
+        .map(|process| process.policy)
+        .collect()
+}
+
+fn project() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for name in ["dist", "a", "b/both", "b/tools"] {
+        std::fs::create_dir_all(root.join(name)).unwrap();
+    }
+    std::fs::write(root.join("dist/index.js"), "").unwrap();
+    (dir, root)
+}
+
+#[test]
+fn the_folder_of_the_code_does_not_open_the_places_of_other_tools() {
+    let (_dir, root) = project();
+    let processes = processes_in(
+        &root,
+        r#"tool "a" { filesystem { allow "DIR/a" argument=#false; allow "DIR/b/both" argument=#false } }
+           tool "b" { filesystem { allow "DIR/b" mode="write" argument=#false } }"#,
+    );
+    let place = |name: &str| root.join(name).display().to_string();
+    let maps = [root.clone()];
+    let server = [root.join("dist/index.js"), root.clone()];
+    let profile = |policy: &Policy| {
+        let tmpdir = "/private/tmp/mcp-writ-unused";
+        let egress = EgressProfile::Native;
+        sbpl_profile_for_spawn(policy, tmpdir, egress, &maps, &server, None).unwrap()
+    };
+    let (a, grants) = profile(&processes[0]);
+    for (path, expected) in [
+        ("dist/index.js", true),
+        ("a/x", true),
+        ("b/both/x", true),
+        ("b/x", false),
+        ("b", false),
+        ("c", true),
+    ] {
+        assert_eq!(
+            allowed(&a, "file-read-data", &place(path)),
+            expected,
+            "{path}\n{a}"
+        );
+    }
+    assert!(!allowed(&a, "process-exec", &place("b/x")), "{a}");
+    assert!(!allowed(&a, "file-map-executable", &place("b/x")), "{a}");
+    assert!(!allowed(&a, "file-write-data", &place("b/both/x")), "{a}");
+    let named = grants.iter().find(|grant| {
+        matches!(&grant.subject, GrantSubject::Rule { kind: "fs_other_worker", name }
+            if *name == place("b"))
+    });
+    assert!(named.unwrap().reason.is_some());
+
+    let (b, _) = profile(&processes[1]);
+    assert!(allowed(&b, "file-write-data", &place("b/x")), "{b}");
+    assert!(allowed(&b, "file-read-data", &place("b/both/x")), "{b}");
+    assert!(!allowed(&b, "file-read-data", &place("a/x")), "{b}");
+}
+
+#[test]
+fn a_private_temporary_folder_and_shared_code_stay_usable_in_a_closed_place() {
+    let (_dir, root) = project();
+    let processes = processes_in(
+        &root,
+        r#"runtime { filesystem { allow "DIR/b/tools" mode="exec" } }
+           tool "a" { filesystem { allow "DIR/a" argument=#false } }
+           tool "b" { filesystem { allow "DIR/b" argument=#false } }"#,
+    );
+    let place = |name: &str| root.join(name).display().to_string();
+    let (a, _) = sbpl_profile_for_spawn(
+        &processes[0],
+        &place("b/tmp"),
+        EgressProfile::Native,
+        std::slice::from_ref(&root),
+        &[root.join("b/tools/run"), root.join("b/tools")],
+        None,
+    )
+    .unwrap();
+    assert!(!allowed(&a, "file-read-data", &place("b/x")), "{a}");
+    assert!(allowed(&a, "file-write-data", &place("b/tmp/x")), "{a}");
+    for op in ["file-read-data", "file-map-executable", "process-exec"] {
+        assert!(allowed(&a, op, &place("b/tools/run")), "{op}\n{a}");
+    }
+}
+
+#[test]
+fn a_tool_that_alone_has_the_code_of_the_server_stops_the_launch() {
+    let (_dir, root) = project();
+    let tools = r#"tool "a" { filesystem { allow "DIR/a" argument=#false } }
+        tool "b" { filesystem { allow "DIR/**" argument=#false } }"#;
+    let code = [root.join("dist/index.js"), root.clone()];
+    let processes = processes_in(&root, tools);
+    let err = places_of_others(&processes[0], &[], &code).unwrap_err();
+    assert!(err.to_string().contains("mode=\"exec\""), "{err}");
+    places_of_others(&processes[1], &[], &code).unwrap();
+
+    let runtime = r#"runtime { filesystem { allow "DIR/dist" mode="exec" } }"#;
+    let processes = processes_in(&root, &format!("{runtime}\n{tools}"));
+    let code = [root.join("dist/index.js"), root.join("dist")];
+    for policy in &processes {
+        places_of_others(policy, &[], &code).unwrap();
+    }
 }
 
 #[test]
@@ -606,6 +771,7 @@ fn a_file_with_a_second_name_in_the_range_stops_a_worker() {
     assert!(err.to_string().contains("hard link"), "{err}");
 }
 
+#[cfg(target_os = "macos")] // the names of a Mac file system
 #[test]
 fn test_grant_records_canonical_path_with_spelled_reason() {
     // The recorded grant must name the path the SBPL line actually
@@ -679,6 +845,7 @@ fn test_sbpl_exec_policy_paths_map_executable() {
     assert_eq!(grant.origin, GrantOrigin::Policy);
 }
 
+#[cfg(target_os = "macos")] // the names of a Mac file system
 #[test]
 fn test_sbpl_exec_policy_path_denied_overlap_rejected() {
     let mut policy = default_policy();
@@ -738,6 +905,7 @@ fn test_collapsed_tree_exec_maps_only_the_code_root_intersection() {
         "/private/tmp/mcp-writ-unused",
         EgressProfile::Native,
         &maps,
+        &[],
         Some(&discovery),
     )
     .unwrap();
@@ -801,6 +969,7 @@ fn test_collapsed_tree_exec_maps_only_the_code_root_intersection() {
         "/private/tmp/mcp-writ-unused",
         EgressProfile::Native,
         &maps,
+        &[],
         Some(&discovery),
     )
     .unwrap();
@@ -847,6 +1016,7 @@ fn test_unscanned_discovery_evidence_narrows_derived_exec_roots() {
         "/private/tmp/mcp-writ-unused",
         EgressProfile::Native,
         &maps,
+        &[],
         Some(&discovery),
     )
     .unwrap();
@@ -877,6 +1047,7 @@ fn test_unscanned_discovery_evidence_narrows_derived_exec_roots() {
         "/private/tmp/mcp-writ-unused",
         EgressProfile::Native,
         &maps,
+        &[],
         Some(&discovery),
     )
     .unwrap();
@@ -1825,6 +1996,7 @@ fn discovery_profile_remains_owner_readable_with_a_restrictive_umask() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), profile);
 }
 
+#[cfg(target_os = "macos")] // the names of a Mac file system
 #[test]
 fn discovery_lists_only_scanned_directories_and_transports_large_profiles_by_file() {
     use std::os::unix::fs::PermissionsExt;
@@ -1863,6 +2035,7 @@ fn discovery_lists_only_scanned_directories_and_transports_large_profiles_by_fil
         render_tmpdir,
         EgressProfile::Native,
         &maps,
+        &[],
         Some(&discovery),
     )
     .unwrap();
@@ -1921,6 +2094,7 @@ fn discovery_lists_only_scanned_directories_and_transports_large_profiles_by_fil
     assert!(!Path::new(&file).exists());
 }
 
+#[cfg(target_os = "macos")] // the names of a Mac file system
 #[test]
 fn only_the_developer_tool_stubs_count_as_shims() {
     assert!(is_apple_developer_shim(Path::new("/usr/bin/git")));

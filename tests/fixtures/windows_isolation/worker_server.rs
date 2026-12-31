@@ -4,15 +4,25 @@
 //! `b/file`.
 //!
 //! A line is `<op> [<value>]`, answered with the result, or an MCP message
-//! whose tool calls carry both as `op` and `name` or `pid`:
+//! whose tool calls carry both as `op` and `name`, `pid` or `hex`. The last
+//! is a value in hexadecimal digits, as is a path in an answer:
 //!   read, write  open `<dir>/<value>/file`
 //!   list         list `<dir>/<value>`
 //!   open         read the file with this full path
+//!   make         write a file with this full path
+//!   rename, link give the first of two paths, one per line, the other name
 //!   temp         create a file in the temporary folder; answers its path
 //!   move         move a new file from there to `<dir>/<value>/moved`
 //!   start        start `<dir>/<value>/program.exe`
 //!   load         load it as a library
-//!   kill         open the process with this ID for ending or reading it
+//!   kill         open the process with this ID for ending or reading it, or
+//!                ask whether a signal could be sent to it
+//!   arguments    read the arguments and environment of this process (macOS)
+//!   fork         start a process that ends at once (macOS)
+//!   thread       start a thread
+//!   bounding     whether this capability can still be gained (Linux)
+//!   bind, connect
+//!                an abstract UNIX socket (Linux)
 //!   pid          the ID of this process
 //!   exit         end at once
 
@@ -26,6 +36,8 @@ fn said<T>(result: std::io::Result<T>) -> String {
         // As Python says it, for the tests of both servers.
         Err(e) if e.kind() == PermissionDenied => "PermissionError".into(),
         Err(e) if e.kind() == NotFound => "FileNotFoundError".into(),
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(3) => "ProcessLookupError".into(),
         Err(e) => format!("error {:?}", e.raw_os_error()),
     }
 }
@@ -46,6 +58,23 @@ fn run(dir: &Path, op: &str, value: &str) -> String {
         ),
         "list" => said(std::fs::read_dir(place)),
         "open" => said(std::fs::read(value)),
+        "make" => said(std::fs::write(value, "made")),
+        "rename" | "link" => {
+            let (from, to) = value.split_once('\n').expect("two paths");
+            said(match op {
+                "link" => std::fs::hard_link(from, to),
+                _ => std::fs::rename(from, to),
+            })
+        }
+        "thread" => said(std::thread::Builder::new().spawn(|| ()).map(|t| t.join())),
+        #[cfg(target_os = "macos")]
+        "arguments" => arguments(value.parse().expect("a process ID")),
+        #[cfg(target_os = "macos")]
+        "fork" => start_copy(),
+        #[cfg(target_os = "linux")]
+        "bounding" => bounding(value.parse().expect("a capability")),
+        #[cfg(target_os = "linux")]
+        "bind" | "connect" => abstract_socket(op, value),
         "temp" => match temporary("private") {
             Ok(path) => path.display().to_string(),
             Err(e) => said::<()>(Err(e)),
@@ -95,9 +124,87 @@ fn reach(pid: u32) -> String {
     last
 }
 
-#[cfg(not(windows))]
-fn reach(_: u32) -> String {
-    "unsupported".into()
+#[cfg(unix)]
+extern "C" {
+    fn kill(pid: i32, signal: i32) -> i32;
+}
+
+#[cfg(unix)]
+fn reach(pid: u32) -> String {
+    // SAFETY: scalar arguments; signal 0 only asks.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    result(unsafe { kill(pid as i32, 0) })
+}
+
+#[cfg(unix)]
+fn result(returned: i32) -> String {
+    said(if returned < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn arguments(pid: i32) -> String {
+    extern "C" {
+        fn sysctl(
+            name: *const i32,
+            length: u32,
+            old: *mut u8,
+            old_size: *mut usize,
+            new: *const u8,
+            new_size: usize,
+        ) -> i32;
+    }
+    // CTL_KERN, KERN_PROCARGS2
+    let name = [1, 49, pid];
+    let mut buffer = vec![0u8; 1 << 20];
+    let mut size = buffer.len();
+    let old = buffer.as_mut_ptr();
+    // SAFETY: three names, and a buffer with its size.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    result(unsafe { sysctl(name.as_ptr(), 3, old, &mut size, std::ptr::null(), 0) })
+}
+
+#[cfg(target_os = "macos")]
+fn start_copy() -> String {
+    extern "C" {
+        fn fork() -> i32;
+        fn _exit(code: i32) -> !;
+        fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+    }
+    // SAFETY: the new process does nothing but end.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        match fork() {
+            0 => _exit(0),
+            -1 => result(-1),
+            pid => result(waitpid(pid, std::ptr::null_mut(), 0)),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn bounding(capability: u64) -> String {
+    extern "C" {
+        fn prctl(option: i32, a: u64, b: u64, c: u64, d: u64) -> i32;
+    }
+    // SAFETY: PR_CAPBSET_READ takes scalars.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe { prctl(23, capability, 0, 0, 0) }.to_string()
+}
+
+/// What it opens stays open.
+#[cfg(target_os = "linux")]
+fn abstract_socket(op: &str, name: &str) -> String {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
+    let address = SocketAddr::from_abstract_name(name).expect("a name");
+    said(match op {
+        "bind" => UnixListener::bind_addr(&address).map(std::mem::forget),
+        _ => UnixStream::connect_addr(&address).map(std::mem::forget),
+    })
 }
 
 /// The system maps any image this way; it runs none of a program's code.
@@ -122,6 +229,15 @@ fn load(path: &Path) -> String {
 #[cfg(not(windows))]
 fn load(_: &Path) -> String {
     "unsupported".into()
+}
+
+fn from_hex(text: &str) -> String {
+    let byte = |at| u8::from_str_radix(&text[at..at + 2], 16).expect("hexadecimal digits");
+    String::from_utf8((0..text.len()).step_by(2).map(byte).collect()).expect("a path")
+}
+
+fn to_hex(text: &str) -> String {
+    text.bytes().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// The value of `name` in `json`: a number, or a string with its quotes.
@@ -153,7 +269,7 @@ fn answer(dir: &Path, mismatch: bool, message: &str) -> Option<String> {
             };
             let tools = ["a", "b", "c"].map(|name| {
                 format!(
-                    r#"{{"name":"{name}","description":"{text}","inputSchema":{{"type":"object","properties":{{"op":{{"type":"string"}},"name":{{"type":"string"}},"pid":{{"type":"integer"}}}}}}}}"#
+                    r#"{{"name":"{name}","description":"{text}","inputSchema":{{"type":"object","properties":{{"op":{{"type":"string"}},"name":{{"type":"string"}},"hex":{{"type":"string"}},"pid":{{"type":"integer"}}}}}}}}"#
                 )
             });
             format!(r#"{{"tools":[{}]}}"#, tools.join(","))
@@ -164,8 +280,15 @@ fn answer(dir: &Path, mismatch: bool, message: &str) -> Option<String> {
                 .map_or("", |(_, rest)| rest);
             let given = given.split_once('}').map_or("", |(given, _)| given);
             let given = format!("{given}}}");
-            let value = member(&given, "name").or_else(|| member(&given, "pid"));
-            let text = run(dir, &bare(member(&given, "op")), &bare(value));
+            let value = match member(&given, "hex") {
+                Some(text) => from_hex(&bare(Some(text))),
+                None => bare(member(&given, "name").or_else(|| member(&given, "pid"))),
+            };
+            let op = bare(member(&given, "op"));
+            let mut text = run(dir, &op, &value);
+            if op == "temp" && Path::new(&text).is_absolute() {
+                text = to_hex(&text);
+            }
             format!(
                 r#"{{"content":[{{"type":"text","text":"{} {text}"}}]}}"#,
                 std::process::id()

@@ -195,11 +195,17 @@ impl<'a> PreparedLaunch<'a> {
 
         #[cfg(any(target_os = "linux", windows))]
         let apart = planned.len() > 1;
+        // PSEC gives each process an environment of its own and leaves the
+        // ACLs of the files alone.
+        #[cfg(windows)]
+        let apart = apart
+            && target.effective_windows_mechanism()
+                == Some(crate::execution::WindowsNativeMechanism::AppContainer);
         #[cfg(windows)]
         let shared_grants = std::sync::Arc::new(crate::warden::SharedGrants::default());
         #[cfg(target_os = "linux")]
         let mut linux_refusal: Option<String> = None;
-        #[allow(unused_mut)] // macOS does not start several processes yet
+        #[allow(unused_mut)] // macOS learns it with the program
         let mut split_refusal: Option<String> = None;
         // One Warden per process, all of them before anything is started: a
         // session whose later processes could not run never begins.
