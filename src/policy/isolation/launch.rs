@@ -1,7 +1,7 @@
 //! Which version 4 policies this build can start, and with what.
 
 use crate::error::PolicyError;
-use crate::execution::{ExecutionSubstrate, ExecutionTarget, TargetOs};
+use crate::execution::{ExecutionSubstrate, ExecutionTarget, TargetOs, WindowsNativeMechanism};
 use crate::policy::Policy;
 
 use super::plan::plan_policy;
@@ -89,11 +89,23 @@ fn split_refusal(target: &ExecutionTarget) -> Option<&'static str> {
             "on macOS it has not been confirmed on a real machine yet that the processes cannot \
              reach each other",
         ),
+        TargetOs::Windows if split_under_test(target) => None,
         TargetOs::Windows => Some(
             "on Windows it has not been confirmed on a real machine yet that the processes \
              cannot reach each other",
         ),
     }
+}
+
+/// Lets a debug build run the tools of a server in several AppContainers, so
+/// that tests on a real machine can show whether they stay apart.
+pub(crate) const WINDOWS_SPLIT_ENV: &str = "MCP_WRIT_TEST_WINDOWS_SPLIT";
+
+/// Whether a test asks for what is still to be confirmed.
+fn split_under_test(target: &ExecutionTarget) -> bool {
+    cfg!(all(windows, debug_assertions))
+        && target.effective_windows_mechanism() == Some(WindowsNativeMechanism::AppContainer)
+        && std::env::var_os(WINDOWS_SPLIT_ENV).is_some_and(|v| v == "1")
 }
 
 /// Refuse a policy that this build cannot start on `target`.

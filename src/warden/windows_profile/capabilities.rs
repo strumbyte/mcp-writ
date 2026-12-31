@@ -111,9 +111,12 @@ pub(in crate::warden) fn capabilities_for_policy(policy: &Policy) -> Vec<&'stati
     caps
 }
 
+/// Revision 1, ten sub-authorities, authority 15, then 3 and 1024.
+const GRANT_SID_HEAD: [u8; 16] = [1, 10, 0, 0, 0, 0, 0, 15, 3, 0, 0, 0, 0, 4, 0, 0];
+
 /// A heap-allocated SID buffer whose lifetime is managed by Rust.
 ///
-/// Used for capability SIDs created via `CreateWellKnownSid`.
+/// Used for capability SIDs.
 /// The backing `Vec<u8>` owns the memory; `as_psid()` returns a borrowed pointer.
 pub(super) struct OwnedSid {
     pub(super) buffer: Vec<u8>,
@@ -145,6 +148,23 @@ impl OwnedSid {
 
         buffer.truncate(size as usize);
         Ok(OwnedSid { buffer })
+    }
+
+    /// A capability no other launch has: `S-1-15-3-1024-` and 256 random
+    /// bits. Windows derives the ones it makes from names in this form.
+    pub(super) fn of_our_own() -> std::io::Result<Self> {
+        let random = journal::random_bytes()?;
+        Ok(OwnedSid {
+            buffer: [&GRANT_SID_HEAD[..], &random].concat(),
+        })
+    }
+
+    /// The SID [`Self::of_our_own`] made, read back from a record.
+    pub(super) fn recorded(bytes: &[u8]) -> Option<Self> {
+        let ours = bytes.len() == GRANT_SID_HEAD.len() + 32 && bytes.starts_with(&GRANT_SID_HEAD);
+        ours.then(|| OwnedSid {
+            buffer: bytes.to_vec(),
+        })
     }
 
     /// The `S-1-…` form.

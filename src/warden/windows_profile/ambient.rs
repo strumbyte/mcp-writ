@@ -14,6 +14,8 @@ const GENERIC_ALL: u32 = 0x1000_0000;
 /// Read, write and append data; for a folder list, add a file and add a
 /// folder.
 const DATA: u32 = 0x1 | 0x2 | 0x4;
+/// The first of them.
+const READ: u32 = 0x1;
 /// Run a file, or pass through a folder.
 const EXECUTE: u32 = 0x20;
 /// Delete what is in a folder.
@@ -56,10 +58,20 @@ pub(in crate::warden) fn usable_by_user(path: &Path) -> bool {
         })
 }
 
-/// Whether the permissions of `path` let any AppContainer use its content.
-/// Entries that take access away are not counted, so the answer may be too
-/// careful. For a folder, what files in it inherit counts too.
-pub(in crate::warden) fn open_to_packages(path: &Path, lpac: bool) -> std::io::Result<bool> {
+/// How the permissions of a path let any AppContainer use its content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::warden) enum PackageAccess {
+    None,
+    /// Read or run it.
+    Read,
+    /// Change it as well, or its permissions.
+    Write,
+}
+
+/// What `path` lets every AppContainer do. Entries that take access away are
+/// not counted, so the answer may be too careful. For a folder, what files in
+/// it inherit counts too.
+pub(in crate::warden) fn package_access(path: &Path, lpac: bool) -> std::io::Result<PackageAccess> {
     let file = std::fs::OpenOptions::new()
         .access_mode(READ_CONTROL | capabilities::FILE_READ_ATTRIBUTES)
         .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
@@ -72,8 +84,9 @@ pub(in crate::warden) fn open_to_packages(path: &Path, lpac: bool) -> std::io::R
     let stored =
         read_stored_dacl(HANDLE(file.as_raw_handle() as _)).map_err(std::io::Error::other)?;
     if stored.dacl.is_null() {
-        return Ok(true);
+        return Ok(PackageAccess::Write);
     }
+    let mut access = PackageAccess::None;
     let sids = if lpac {
         vec![packages(2)]
     } else {
@@ -109,9 +122,13 @@ pub(in crate::warden) fn open_to_packages(path: &Path, lpac: bool) -> std::io::R
         if !is_dir || for_files {
             content |= EXECUTE;
         }
-        if mask & GENERIC_ALL != 0 || file_stored_access_mask(mask) & content != 0 {
-            return Ok(true);
-        }
+        let given = file_stored_access_mask(mask) & content;
+        access = access.max(match given & !(READ | EXECUTE) {
+            _ if mask & GENERIC_ALL != 0 => PackageAccess::Write,
+            0 if given == 0 => PackageAccess::None,
+            0 => PackageAccess::Read,
+            _ => PackageAccess::Write,
+        });
     }
-    Ok(false)
+    Ok(access)
 }

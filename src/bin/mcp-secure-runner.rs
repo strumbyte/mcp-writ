@@ -489,6 +489,7 @@ async fn main() {
             "MCP_WRIT_WINDOWS_LPAC",
             "MCP_WRIT_TEST_WINDOWS_GRANT_BARRIER",
             "MCP_WRIT_TEST_WINDOWS_GRANT_BARRIER_TIMEOUT_MS",
+            "MCP_WRIT_TEST_WINDOWS_SPLIT",
             "MCP_WRIT_WSL_EXE",
             "MCP_WRIT_WSLC_EXE",
             "MCP_WRIT_REG_EXE",

@@ -14,6 +14,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
 use super::SpawnOptions;
+use crate::policy::isolation::launch::WINDOWS_SPLIT_ENV;
 
 pub(crate) const WINDOWS_GRANT_BARRIER_ENV: &str = "MCP_WRIT_TEST_WINDOWS_GRANT_BARRIER";
 pub(crate) const WINDOWS_GRANT_BARRIER_TIMEOUT_ENV: &str =
@@ -68,6 +69,7 @@ pub(super) const GUARD_ENV_VARS: &[&str] = &[
     // stall a nested launch after ACL mutation.
     WINDOWS_GRANT_BARRIER_ENV,
     WINDOWS_GRANT_BARRIER_TIMEOUT_ENV,
+    WINDOWS_SPLIT_ENV,
     // Driver/engine binary overrides — a nested launch resolves its
     // container engine and host utilities through these.
     "MCP_WRIT_WSL_EXE",
@@ -637,12 +639,17 @@ mod tests {
 
     #[test]
     fn windows_grant_barrier_is_never_forwarded() {
-        let names = [WINDOWS_GRANT_BARRIER_ENV, WINDOWS_GRANT_BARRIER_TIMEOUT_ENV];
+        let names = [
+            WINDOWS_GRANT_BARRIER_ENV,
+            WINDOWS_GRANT_BARRIER_TIMEOUT_ENV,
+            WINDOWS_SPLIT_ENV,
+        ];
         if crate::testutil::run_in_isolated_test_process_with_env(
             "warden::env::tests::windows_grant_barrier_is_never_forwarded",
             &[
                 (WINDOWS_GRANT_BARRIER_ENV, OsStr::new("release-file")),
                 (WINDOWS_GRANT_BARRIER_TIMEOUT_ENV, OsStr::new("30000")),
+                (WINDOWS_SPLIT_ENV, OsStr::new("1")),
             ],
         ) {
             return;

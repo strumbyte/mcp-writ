@@ -4,6 +4,7 @@
 //! gets no entry its content inherits: each thing found in it does, and the
 //! folder itself may only be listed.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::enforcement::{ControlState, FsAccess, GrantOrigin, GrantSubject, ProcessGrant};
@@ -12,7 +13,9 @@ use crate::policy::Policy;
 use crate::policy::isolation::carve::{Coverage, Piece, PieceKind, ScanLimits};
 use crate::warden::worker_files::{self, MAX_ACL_WRITES, Place, WorkerFiles};
 
-use super::super::windows_profile::{lpac_enabled, open_to_packages, usable_by_user};
+use super::super::windows_profile::{
+    GrantKey, GrantNote, PackageAccess, lpac_enabled, package_access, usable_by_user,
+};
 use super::{AppContainerSandbox, WinApply};
 
 /// One path of the policy, or the private temporary folder.
@@ -21,14 +24,19 @@ pub(in crate::warden) struct WorkerGrant {
     access: FsAccess,
     /// `None` grants the whole range.
     pieces: Option<Vec<Piece>>,
+    /// What the policy keeps closed in it. `None` for a place that only one
+    /// process uses.
+    left_out: Option<BTreeSet<PathBuf>>,
 }
 
 impl WorkerGrant {
-    pub(super) fn whole(path: PathBuf, access: FsAccess) -> Self {
+    /// A folder of one process.
+    pub(super) fn own(path: PathBuf, access: FsAccess) -> Self {
         Self {
             path,
             access,
             pieces: None,
+            left_out: None,
         }
     }
 
@@ -42,7 +50,19 @@ impl WorkerGrant {
     pub(super) fn apply(
         &self,
         sandbox: &mut AppContainerSandbox,
-    ) -> Result<Option<(String, bool)>, WardenError> {
+    ) -> Result<GrantNote, WardenError> {
+        let (Some(siblings), Some(left_out)) = (sandbox.siblings.clone(), &self.left_out) else {
+            return self.write(sandbox);
+        };
+        let key = GrantKey {
+            path: self.path.clone(),
+            access: self.access,
+            left_out: left_out.clone(),
+        };
+        sandbox.use_shared_grant(&siblings, key, |entries| self.write(entries))
+    }
+
+    fn write(&self, sandbox: &mut AppContainerSandbox) -> Result<GrantNote, WardenError> {
         let Some(pieces) = &self.pieces else {
             let kind = if self.path.is_dir() {
                 PieceKind::Tree
@@ -84,11 +104,12 @@ impl WorkerGrant {
     }
 }
 
-/// Why the denied `path` would not stay closed, if so.
-fn open_place(path: &Path) -> Option<String> {
-    match open_to_packages(path, lpac_enabled()) {
-        Ok(false) => None,
-        Ok(true) => Some(
+/// Why `path` would not stay closed to a process that must not have
+/// `closed` or more, if so.
+fn open_place(path: &Path, closed: PackageAccess) -> Option<String> {
+    match package_access(path, lpac_enabled()) {
+        Ok(access) if access < closed => None,
+        Ok(_) => Some(
             "is open to every AppContainer by its own permissions (ALL APPLICATION PACKAGES), \
              which a policy cannot take away; change its permissions, or use \
              --windows-mechanism psec"
@@ -133,7 +154,8 @@ pub(in crate::warden) fn prepare(
         .scan
         .each_denied(ScanLimits::default(), |path| {
             if open.is_none() {
-                open = open_place(path).map(|problem| (path.to_path_buf(), problem));
+                open = open_place(path, PackageAccess::Read)
+                    .map(|problem| (path.to_path_buf(), problem));
             }
         })
         .map_err(|e| WardenError::sandbox_setup(SandboxStage::Prepare, e.to_string()))?;
@@ -158,6 +180,86 @@ pub(in crate::warden) fn prepare(
         )));
     }
     Ok(files)
+}
+
+/// Check every process of a server before the first one starts, and refuse
+/// what one of them could use although the policy allows it only to another.
+pub(in crate::warden) fn siblings_refusal(workers: &[(&str, &Policy)]) -> Option<String> {
+    let named = |name: &str, detail: String| format!("worker '{name}': {detail}");
+    let mut all = Vec::new();
+    for (name, policy) in workers {
+        match prepare(policy, None) {
+            Ok(files) => all.push((*name, files)),
+            Err(e) => return Some(named(name, e.to_string())),
+        }
+    }
+    let may = |files: &WorkerFiles, path: &Path| {
+        let access = files.grants.iter().filter_map(|grant| match &grant.place {
+            Place::Found { path: root, .. } if path.starts_with(root) => Some(needed(grant.access)),
+            _ => None,
+        });
+        access.max().unwrap_or(PackageAccess::None)
+    };
+    // The first access to `path` that some process other than `at` must not
+    // have, among those that `at` gets.
+    let closed = |at: usize, given: PackageAccess, path: &Path| {
+        let others = all.iter().enumerate().filter(|(other, _)| *other != at);
+        match others.map(|(_, (_, files))| may(files, path)).min()? {
+            PackageAccess::None => Some(PackageAccess::Read),
+            PackageAccess::Read if given == PackageAccess::Write => Some(given),
+            _ => None,
+        }
+    };
+    for (at, (name, files)) in all.iter().enumerate() {
+        for grant in files.grants.iter().filter(|g| g.withheld().is_none()) {
+            let Place::Found { path, .. } = &grant.place else {
+                continue;
+            };
+            let closed = |path: &Path| closed(at, needed(grant.access), path);
+            // What holds here holds below it.
+            if closed(path).is_none() {
+                continue;
+            }
+            let mut open = None;
+            let unlisted = files
+                .scan
+                .each_allowed(path, ScanLimits::default(), |path| {
+                    if open.is_none()
+                        && let Some(closed) = closed(path)
+                    {
+                        open = open_place(path, closed).map(|problem| (path.to_owned(), problem));
+                    }
+                });
+            let hidden = match unlisted {
+                Ok(folders) => folders.into_iter().find(|folder| closed(folder).is_some()),
+                Err(e) => return Some(named(name, e.to_string())),
+            };
+            let hidden = hidden.map(|folder| {
+                let problem = "cannot be listed, so it may hold a file that is open to every \
+                               AppContainer by its own permissions";
+                (folder, problem.to_string())
+            });
+            if let Some((place, problem)) = open.or(hidden) {
+                return Some(named(
+                    name,
+                    format!(
+                        "'{}', which not every process of the server may use this way, {problem}; \
+                         allowing it in 'runtime' or using 'workers \"shared\"' also avoids this",
+                        place.display()
+                    ),
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn needed(access: FsAccess) -> PackageAccess {
+    if access == FsAccess::ReadWrite {
+        PackageAccess::Write
+    } else {
+        PackageAccess::Read
+    }
 }
 
 pub(super) fn intents(files: &WorkerFiles) -> Vec<(ProcessGrant, Option<WinApply>)> {
@@ -198,6 +300,7 @@ pub(super) fn intents(files: &WorkerFiles) -> Vec<(ProcessGrant, Option<WinApply
                 path: path.clone(),
                 access: grant.access,
                 pieces,
+                left_out: Some(files.scan.closed_in(path)),
             })),
         );
     }

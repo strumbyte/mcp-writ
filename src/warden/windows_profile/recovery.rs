@@ -2,7 +2,7 @@
 //! its volume GUID and file reference. Recovery reopens by those identifiers
 //! and checks the identity again before changing an ACL. Guest shares have no such proof.
 use super::{
-    DeferredProfile, GrantedObject, acl_object_identity, delete_owned_profile, journal,
+    DeferredProfile, GrantedObject, OwnedSid, acl_object_identity, delete_owned_profile, journal,
     revoke_objects_reusing_completed_work,
 };
 use std::fs::{File, OpenOptions};
@@ -32,7 +32,19 @@ const MAX_RECORD: usize = 16 * 1024 * 1024;
 // batches instead of letting a large record exceed the launch-wide retained
 // resource budget before cleanup even starts reserving descendant pins.
 const RECOVERY_WRITABLE_BATCH: usize = 1_024;
-const MAGIC: &[u8] = b"mcp-writ ACL recovery 1\n";
+const MAGIC: &[u8] = b"mcp-writ ACL recovery 2\n";
+/// The form up to 0.5.3. It only knew profiles, so it does not say which kind
+/// of name follows.
+const MAGIC_1: &[u8] = b"mcp-writ ACL recovery 1\n";
+
+/// Whom the entries of a record give access.
+pub(super) enum Grantee<'a> {
+    /// The AppContainer of this name, which goes with the entries.
+    Profile(&'a str),
+    /// The holders of a SID made with [`OwnedSid::of_our_own`]. Nothing else
+    /// leads back to it.
+    Sid(&'a [u8]),
+}
 
 pub(super) fn host_cli() -> bool {
     HOST.load(Ordering::Relaxed)
@@ -477,12 +489,17 @@ pub(super) fn unpark_propagated(grant: &mut GrantedObject, sid: PSID) -> Result<
     }
 }
 
-/// The start of a recovery payload: its version and the profile's name.
-pub(super) fn payload_header(profile: &str) -> io::Result<Vec<u8>> {
+/// The start of a recovery payload: its version and whom its entries name.
+pub(super) fn payload_header(grantee: &Grantee) -> io::Result<Vec<u8>> {
+    let (kind, name) = match grantee {
+        Grantee::Profile(name) => (0, name.as_bytes()),
+        Grantee::Sid(sid) => (1, *sid),
+    };
     let mut data = MAGIC.to_vec();
-    let len = u16::try_from(profile.len()).map_err(io::Error::other)?;
+    data.push(kind);
+    let len = u16::try_from(name.len()).map_err(io::Error::other)?;
     data.extend_from_slice(&len.to_le_bytes());
-    data.extend_from_slice(profile.as_bytes());
+    data.extend_from_slice(name);
     Ok(data)
 }
 
@@ -491,19 +508,26 @@ pub(super) fn payload_header(profile: &str) -> io::Result<Vec<u8>> {
 /// carries propagated copies.
 pub(super) const ENTRY_LEN: usize = 33;
 
-fn split_payload(data: &[u8]) -> io::Result<(&str, &[u8])> {
-    let mut data = data
-        .strip_prefix(MAGIC)
-        .ok_or_else(|| io::Error::other("invalid recovery record version"))?;
+fn split_payload(data: &[u8]) -> io::Result<(Grantee<'_>, &[u8])> {
+    let (kind, mut data) = match data.strip_prefix(MAGIC_1) {
+        Some(rest) => (0, rest),
+        None => data
+            .strip_prefix(MAGIC)
+            .and_then(|rest| rest.split_first())
+            .map(|(kind, rest)| (*kind, rest))
+            .ok_or_else(|| io::Error::other("invalid recovery record version"))?,
+    };
     let mut n = [0; 2];
     data.read_exact(&mut n)?;
     let (name, entries) = data
         .split_at_checked(usize::from(u16::from_le_bytes(n)))
-        .ok_or_else(|| io::Error::other("truncated recovery profile"))?;
-    Ok((
-        std::str::from_utf8(name).map_err(io::Error::other)?,
-        entries,
-    ))
+        .ok_or_else(|| io::Error::other("truncated recovery record"))?;
+    let grantee = match kind {
+        0 => Grantee::Profile(std::str::from_utf8(name).map_err(io::Error::other)?),
+        1 => Grantee::Sid(name),
+        _ => return Err(io::Error::other("invalid recovery record kind")),
+    };
+    Ok((grantee, entries))
 }
 
 /// The entries that follow a payload's header.
@@ -512,7 +536,7 @@ pub(super) fn payload_entries(data: &[u8]) -> io::Result<&[u8]> {
 }
 
 pub(super) fn record(profile: &DeferredProfile) -> io::Result<PathBuf> {
-    let mut data = payload_header(&profile.name)?;
+    let mut data = payload_header(&profile.grantee())?;
     for grant in &profile.grants {
         let root_id = GrantId::from_pin(grant)?;
         // Propagated descendants are pinned by handle in this process; across
@@ -571,27 +595,49 @@ pub(super) fn record(profile: &DeferredProfile) -> io::Result<PathBuf> {
 }
 
 fn restore(data: &[u8]) -> io::Result<()> {
-    let (name, grants) = split_payload(data)?;
-    let (grant_ids, trailing) = grants.as_chunks::<ENTRY_LEN>();
-    if !name.starts_with("mcp-writ-")
-        || name.contains('\0')
-        || name.chars().count() > 50
-        || !trailing.is_empty()
-    {
-        return Err(io::Error::other("invalid AppContainer recovery payload"));
+    let invalid = || io::Error::other("invalid AppContainer recovery payload");
+    let (grantee, grants) = split_payload(data)?;
+    let name = match grantee {
+        Grantee::Profile(name) => name,
+        Grantee::Sid(bytes) => {
+            let sid = OwnedSid::recorded(bytes).ok_or_else(invalid)?;
+            return revoke_recorded(sid.as_psid(), grants).map_err(io::Error::other);
+        }
+    };
+    if !name.starts_with("mcp-writ-") || name.contains('\0') || name.chars().count() > 50 {
+        return Err(invalid());
     }
     // SAFETY: this uniquely allocated SID is released after the attempt;
     // the authenticated record retains the name for any subsequent retry.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let sid = unsafe { DeriveAppContainerSidFromAppContainerName(&HSTRING::from(name)) }
         .map_err(|e| io::Error::other(format!("derive AppContainer SID: {e}")))?;
+    // Do not delete the profile while reopen-blocked ACE work remains.
+    // The next host invocation replays the same authenticated record;
+    // entries that were already cleaned or deleted are idempotently
+    // skipped, while the previously blocked object can then finish.
+    let result = revoke_recorded(sid, grants).and_then(|()| delete_owned_profile(name));
+    // SAFETY: derivation succeeded and this function is the sole owner.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe {
+        let _ = FreeSid(sid);
+    }
+    result.map_err(io::Error::other)
+}
+
+/// Take what `sid` was given back from every object the `grants` name.
+fn revoke_recorded(sid: PSID, grants: &[u8]) -> Result<(), String> {
+    let (grant_ids, trailing) = grants.as_chunks::<ENTRY_LEN>();
+    if !trailing.is_empty() {
+        return Err("truncated AppContainer recovery entry".to_string());
+    }
     let mut entries = Vec::new();
     for raw in grant_ids {
-        let volume = uuid::Uuid::from_slice(&raw[..16]).map_err(io::Error::other)?;
+        let volume = uuid::Uuid::from_slice(&raw[..16]).map_err(|e| e.to_string())?;
         let serial = u64::from_le_bytes(raw[16..24].try_into().unwrap());
         let index = u64::from_le_bytes(raw[24..32].try_into().unwrap());
         if raw[32] > 2 {
-            return Err(io::Error::other("invalid ACL inheritance flag"));
+            return Err("invalid ACL inheritance flag".to_string());
         }
         let entry_kind = raw[32];
         entries.push((
@@ -758,21 +804,11 @@ fn restore(data: &[u8]) -> io::Result<()> {
         // that still need work remain represented by the authenticated record;
         // successful entries are idempotently skipped on any later replay.
     }
-    let result = if errors.is_empty() {
-        delete_owned_profile(name)
+    if errors.is_empty() {
+        Ok(())
     } else {
-        // Do not delete the profile while reopen-blocked ACE work remains.
-        // The next host invocation replays the same authenticated record;
-        // entries that were already cleaned or deleted are idempotently
-        // skipped, while the previously blocked object can then finish.
         Err(errors.join(", "))
-    };
-    // SAFETY: derivation succeeded and this function is the sole owner.
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    unsafe {
-        let _ = FreeSid(sid);
     }
-    result.map_err(io::Error::other)
 }
 
 fn recover_one(path: &Path) -> io::Result<()> {
@@ -945,5 +981,45 @@ mod tests {
         let last = record.last_mut().unwrap();
         *last ^= 1;
         assert!(protect(&record, false).is_err());
+    }
+
+    /// A record as 0.5.3 and earlier wrote it is still cleaned up.
+    #[test]
+    fn a_record_of_the_first_form_is_restored() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let mut sandbox = super::super::AppContainerSandbox::new("first-form").unwrap();
+        let name = sandbox.profile_name.clone();
+        sandbox.grant_path(&root, true).unwrap();
+        let owner = sandbox.take_profile_owner();
+        let mut data = MAGIC_1.to_vec();
+        data.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        data.extend_from_slice(name.as_bytes());
+        GrantId::from_pin(&owner.grants[0])
+            .unwrap()
+            .push_root(&mut data);
+        let clean = || {
+            let file = OpenOptions::new()
+                .access_mode(READ_CONTROL.0)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+                .open(&root)
+                .unwrap();
+            let stored = super::super::acl::read_stored_dacl(HANDLE(file.as_raw_handle())).unwrap();
+            !super::super::tree::stored_dacl_names_sid(&stored, owner.sid).unwrap()
+        };
+        assert!(!clean());
+        restore(&data).unwrap();
+        assert!(clean());
+    }
+
+    #[test]
+    fn a_record_revokes_no_sid_but_those_made_for_grants() {
+        let made = OwnedSid::of_our_own().unwrap();
+        restore(&payload_header(&Grantee::Sid(&made.buffer)).unwrap()).unwrap();
+        // Everyone.
+        let foreign = [1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+        for sid in [&foreign[..], &made.buffer[..47], &[]] {
+            assert!(restore(&payload_header(&Grantee::Sid(sid)).unwrap()).is_err());
+        }
     }
 }
