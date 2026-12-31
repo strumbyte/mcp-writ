@@ -831,7 +831,7 @@ pub(crate) fn os_limitations(
     out: &mut Vec<String>,
     mechanism: WindowsNativeMechanism,
 ) {
-    out.extend(unconfirmed(policy));
+    out.extend(unconfirmed(policy, mechanism));
     if mechanism == WindowsNativeMechanism::Psec {
         if policy.uses_isolation() {
             out.push(super::super::psec_spec::EXECUTE_NOT_SEPARATE.to_string());

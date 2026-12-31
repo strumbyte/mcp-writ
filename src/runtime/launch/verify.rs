@@ -14,13 +14,16 @@ use super::prepared::{ExecSpelling, PreparedLaunch};
 // report inline avoids obscuring ownership for an allocation-sensitive hot path.
 #[allow(clippy::result_large_err)]
 impl<'a> PreparedLaunch<'a> {
-    /// A server that cannot start without a second process only exits; say why
-    /// beforehand.
+    /// Where the policy allows no child processes: a server that cannot start
+    /// without one only exits, so say why beforehand.
     pub(super) fn warn_of_refused_children(&self, exe: &Path) {
-        if self.sandbox_skip_reason.is_none()
-            && self.warden.denies_child_processes()
-            && let Some(note) = crate::workload::needs_child_processes(&self.argv0, exe)
-        {
+        if self.sandbox_skip_reason.is_some() || !self.warden.denies_child_processes() {
+            return;
+        }
+        if let Some(text) = self.warden.unconfirmed_child_ban() {
+            tracing::warn!("{text}");
+        }
+        if let Some(note) = crate::workload::needs_child_processes(&self.argv0, exe) {
             tracing::warn!("{note}");
         }
     }

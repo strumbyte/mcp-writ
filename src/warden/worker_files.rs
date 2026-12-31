@@ -11,7 +11,7 @@ use crate::enforcement::{
     ControlState, CountStatus, FsAccess, GrantOrigin, GrantSubject, ProcessGrant, WorkerCountRecord,
 };
 use crate::error::{SandboxStage, WardenError};
-use crate::execution::TargetOs;
+use crate::execution::{TargetOs, WindowsNativeMechanism};
 use crate::policy::Policy;
 use crate::policy::grant_binding::GrantBindings;
 use crate::policy::isolation::carve::pattern::DenyPattern;
@@ -144,26 +144,27 @@ pub(crate) fn prepare(
     Ok(files)
 }
 
-/// What is applied for the worker `policy` describes, but only Linux has
-/// shown to hold.
-pub(crate) fn unconfirmed(policy: &Policy) -> Vec<&'static str> {
-    let mut out = Vec::new();
-    if cfg!(target_os = "linux") || !policy.uses_isolation() {
-        return out;
-    }
-    if !policy.fs.denied_paths.is_empty() {
-        out.push(
-            "'deny' inside an allowed range is applied, but has not been confirmed on a real \
-             machine with this mechanism, so do not rely on it",
-        );
-    }
-    if policy.denies_child_processes() {
-        out.push(
-            "child processes are refused, but this has not been confirmed on a real machine with \
-             this mechanism, so do not rely on it",
-        );
-    }
-    out
+/// Only Linux has shown that a denied part of an allowed range stays closed.
+pub(crate) fn unconfirmed_denies(policy: &Policy) -> Option<&'static str> {
+    let any = policy.uses_isolation() && !policy.fs.denied_paths.is_empty();
+    (any && !cfg!(target_os = "linux")).then_some(
+        "'deny' inside an allowed range is applied, but has not been confirmed on a real machine \
+         with this mechanism, so do not rely on it",
+    )
+}
+
+/// Linux and AppContainer have shown that a server without the permission
+/// cannot start child processes.
+pub(crate) fn unconfirmed_child_ban(
+    policy: &Policy,
+    windows: WindowsNativeMechanism,
+) -> Option<&'static str> {
+    let confirmed = cfg!(target_os = "linux")
+        || (cfg!(windows) && windows == WindowsNativeMechanism::AppContainer);
+    (policy.denies_child_processes() && !confirmed).then_some(
+        "child processes are refused, but this has not been confirmed on a real machine with this \
+         mechanism, so do not rely on it",
+    )
 }
 
 /// How many Landlock rules one worker may have. The kernel takes more, but
@@ -407,7 +408,7 @@ impl WorkerFiles {
                 tracing::warn!("no access to '{}': {reason}", grant.spelling);
             }
         }
-        for text in unconfirmed(policy) {
+        if let Some(text) = unconfirmed_denies(policy) {
             tracing::warn!("{text}");
         }
         for (paths, what) in [

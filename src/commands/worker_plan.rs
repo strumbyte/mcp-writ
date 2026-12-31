@@ -285,7 +285,7 @@ fn outlook(mechanism: Mechanism, policy: &Policy, plan: &IsolationPlan) -> Mecha
             [
                 (Planned, "new processes are refused, threads work"),
                 unconfirmed,
-                unconfirmed,
+                (Planned, "new processes are refused, threads work"),
                 unconfirmed,
             ],
         ),

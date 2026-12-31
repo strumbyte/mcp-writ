@@ -460,7 +460,7 @@ server "files" {
 
 - `npx`、`uvx`、`uv run`、`npm` などは、サーバーを別のプロセスとして起動します。`node server.js` のようにサーバー本体を直接起動するか、`runtime { process { allow } }` を書いてください。Windows の venv の `python.exe` も同じで、元の Python を直接起動すれば許可は要りません。`run` と `plan` は、名前から分かる場合に知らせます。
 - Linux では、サーバーが自分自身を別のプログラムに置き換えること（`execve`）はできます。プロセスは増えず、制限も同じです。
-- Windows と macOS でも禁止を適用しますが、実機では確かめていません。起動時に警告が出るので、当てにしないでください。
+- Linux と Windows の AppContainer で動作を確かめました。PSEC と macOS でも禁止を適用しますが、実機では確かめていません。起動時に警告が出るので、当てにしないでください。
 
 広く許可した範囲の一部を、`deny` で除けます。
 

@@ -595,6 +595,10 @@ impl Warden {
         self.policy.denies_child_processes()
     }
 
+    pub(crate) fn unconfirmed_child_ban(&self) -> Option<&'static str> {
+        worker_files::unconfirmed_child_ban(&self.policy, self.windows_mechanism)
+    }
+
     /// [`Self::new`] with an explicit native Windows sandbox mechanism.
     /// The selection is fail-closed: `Psec` on a host whose capability
     /// probe fails — or on a non-Windows host — refuses the launch, it

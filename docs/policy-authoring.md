@@ -560,7 +560,7 @@ Without `process { allow }` in `runtime` or in a tool of the same worker, the se
 
 - `npx`, `uvx`, `uv run`, `npm` and the like start the server as another process. Launch the server itself, as in `node server.js`, or declare `runtime { process { allow } }`. The `python.exe` of a venv on Windows does the same; launching the Python it was made from needs no permission. `run` and `plan` say so when the name shows it.
 - On Linux the server can still replace itself with another program (`execve`). That adds no process and lifts no limit.
-- Windows and macOS apply the ban without a test on a real machine. They warn at launch, and you should not rely on it there.
+- The ban has been tested on Linux and with AppContainer on Windows. PSEC and macOS apply it without a test on a real machine. They warn at launch, and you should not rely on it there.
 
 A `deny` may take a part out of a wider `allow`:
 
