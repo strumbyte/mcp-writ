@@ -758,7 +758,7 @@ Linux を先に完成させず、機能ごとに3 OS の実装をそろえてか
 | 8 | v4 の草案生成、v4 の同梱例、日英ガイド、移行ガイド | 同梱例が v4 で動き、文書検査が通る |
 
 - 各段階は、Linux と Windows の試験が通り、macOS の実装と設定内容の検査が済んだ時点で完了とする。macOS の実機の項目は「未実行」と記録し、そこで止めない。ただし、段階の完了は保証を意味しない。保証に加えるのは、9章の該当する試験に合格した項目だけである。
-- 段階2の Linux の試験は `tests/isolation_e2e.rs` にあり、root と一般ユーザーの両方で通った。Windows の試験は、`e0c11b8`（[実行記録](https://github.com/strumbyte/mcp-writ/actions/runs/52822306948)）と、拒否したフォルダーの配下の検査を加えた `0518312`（[実行記録](https://github.com/strumbyte/mcp-writ/actions/runs/52896123526)）で通った（どちらも `windows-latest`）。macOS は実機で動かしていない。
+- 段階2の Linux の試験は `tests/isolation_e2e.rs` にあり、root と一般ユーザーの両方で通った。Windows の試験は、`e0c11b8`（[実行記録](https://github.com/strumbyte/mcp-writ/actions/runs/52822306948)）と、拒否したフォルダーの配下の検査を加えた `0518312`（[実行記録](https://github.com/strumbyte/mcp-writ/actions/runs/52896123526)）と、起動するプログラムの別名の検査を加えた `316d2f6`（[実行記録](https://github.com/strumbyte/mcp-writ/actions/runs/52899931039)）で通った（どれも `windows-latest`）。macOS は実機で動かしていない。
   - 最初の実行（`c22aa84`、[実行記録](https://github.com/strumbyte/mcp-writ/actions/runs/52816295491)）では7件が失敗した。3件は実装の不具合で、綴りどおりの `deny` の場所を `C:/…` の綴りで持ち、走査で見つけた `\\?\C:\…` と別の場所とみなしていた。残りは試験の側の問題だった。
   - AppContainer では、サーバーが拒否した場所を読み書きできず、隣のファイルは使え、個別付与のフォルダーの直下に新しいファイルを作れないことを確かめた。9 章の合格の条件のうち、ホスト側で置き換えた後と、サーバーが別名のハードリンクを作る場合は、まだ試験がない。PSEC は設定の内容だけを検査し、起動はしていない。そのため、`plan` の「未確認」と起動時の警告は残す。
   - AppContainer の中の `cmd.exe` は、許可した場所のバッチファイルを起動できなかった（`Access is denied.`）。読み取り、読み書き、`exec` のどの許可でも同じで、`type` で中身を読むことはできた。原因は調べていない。
