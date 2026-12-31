@@ -45,6 +45,22 @@ pub(crate) fn run_in_isolated_test_process_with_env(
     true
 }
 
+/// For a test of rules on paths, not of who may replace them: on a Windows
+/// machine other accounts may be able to write to the drive or the temporary
+/// folder, and every path there is then refused. Runs the test in a process
+/// that accepts this, like [`run_in_isolated_test_process`]. Elsewhere the
+/// test runs as it is.
+pub(crate) fn accept_replaceable_paths_on_windows(name: &str) -> bool {
+    cfg!(windows)
+        && run_in_isolated_test_process_with_env(
+            name,
+            &[(
+                ISOLATED_TEST_REPLACEABLE_PATHS_ENV,
+                std::ffi::OsStr::new("1"),
+            )],
+        )
+}
+
 /// Strip the verbatim `\\?\`/`\\?\UNC\` prefix Windows `canonicalize`
 /// adds — device-namespace spellings break `current_dir` and policy
 /// authorization.

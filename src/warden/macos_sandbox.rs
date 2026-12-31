@@ -612,10 +612,31 @@ fn payload_script(exe: &Path, argv: &[String]) -> Option<PathBuf> {
 }
 
 /// [`SpawnOptions::server_code`], with `code_dirs` from [`code_map_dirs`].
+///
+/// Of a project whose script lies in `dist/` or the like, only that folder
+/// counts: the project around it may hold the data of single tools.
 pub(crate) fn server_code(exe: &Path, argv: &[String], code_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let spellings = |path: PathBuf| [path.canonicalize().ok(), Some(path)];
+    let script = payload_script(exe, argv);
+    let scripts: Vec<PathBuf> = script
+        .clone()
+        .map(spellings)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .collect();
+    // What the program needs itself stays whole.
+    let own = spellings(exe.to_path_buf()).map(|exe| code_root_for(&exe?, false));
+    let narrowed = |dir: &PathBuf| {
+        let mut folders = scripts.iter().filter_map(|script| script.parent());
+        folders.find(|folder| folder.parent() == Some(dir) && !own.contains(&Some(dir.clone())))
+    };
     let mut out = vec![exe.to_path_buf()];
-    out.extend(payload_script(exe, argv));
-    out.extend_from_slice(code_dirs);
+    out.extend(script);
+    out.extend(code_dirs.iter().map(|dir| match narrowed(dir) {
+        Some(folder) => folder.to_path_buf(),
+        None => dir.clone(),
+    }));
     out
 }
 
@@ -877,6 +898,32 @@ pub(super) fn sbpl_profile_with_egress(
 }
 
 pub(crate) const SBPL_COMPILE_CEILING_BYTES: usize = super::worker_files::MAX_PROFILE_BYTES;
+
+/// Whether `dir`, a folder derived for code, is the project around the
+/// server's code (see [`server_code`]) and lies in a place that only other
+/// processes of the server may use. The process then gets the code alone.
+fn project_of_others(policy: &Policy, dir: &str, server_code: &[PathBuf]) -> bool {
+    let Some(bindings) = policy.grant_bindings.as_deref() else {
+        return false;
+    };
+    let within = |outer: &str, inner: &str| covers_or_same_for(outer, inner, TargetOs::MacOs);
+    let mut around = false;
+    for code in server_code {
+        let code = canonical_grant_path(&code.to_string_lossy());
+        if within(&code, dir) {
+            return false;
+        }
+        around |= within(dir, &code);
+    }
+    let mut others = bindings.elsewhere.values().cloned();
+    let mut own = policy.fs.allows().map(|path| match bindings.get(path) {
+        Some(bound) => bound.resolved_pattern(),
+        None => canonical_grant_path(path),
+    });
+    around
+        && others.any(|place| within(&grant_subtree(place), dir))
+        && !own.any(|place| within(&grant_subtree(place), dir))
+}
 
 /// What only other processes of the server may use, but lies in `added` or in
 /// the folders of the system. An error where the process of `policy` could
@@ -1267,6 +1314,7 @@ pub(super) fn sbpl_profile_for_spawn(
             let canon = grant_path(&path);
             (path.into_owned(), canon)
         })
+        .filter(|(_, canon)| !project_of_others(policy, canon, server_code))
         .collect();
     // A version 4 worker may be denied a part of what it is allowed: the
     // denies follow every allow below. Up to version 3 such a policy is

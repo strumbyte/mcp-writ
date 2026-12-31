@@ -387,6 +387,17 @@ fn refusal_error(problems: &[String]) -> WardenError {
     )
 }
 
+/// Why no environment can be made for `policy`, found without making one.
+pub(super) fn policy_refusal(
+    policy: &Policy,
+    program: Option<&Path>,
+    command: &str,
+    opts: &SpawnOptions,
+) -> Option<WardenError> {
+    let refused = psec_spec::build_launch_spec(policy, program, command, opts).err()?;
+    Some(refusal_error(&refused.problems))
+}
+
 /// Warm a filesystem path for the name cache — the measured host
 /// intermittently answers `PATH_NOT_FOUND` at env creation for a path
 /// the server has never resolved in this process's namespace. A

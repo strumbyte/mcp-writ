@@ -627,6 +627,11 @@ mod tests {
 
     #[test]
     fn inherited_runtime_grants_fail_the_self_test() {
+        if crate::testutil::accept_replaceable_paths_on_windows(
+            "legislator::self_test_auditor::tests::inherited_runtime_grants_fail_the_self_test",
+        ) {
+            return;
+        }
         let kdl = tools_that_inherit_runtime_grants();
         for name in ["runtime-path", "sample-call"] {
             let p = probe(&kdl, name);
@@ -640,6 +645,11 @@ mod tests {
     /// replacing them closes nothing.
     #[test]
     fn server_defaults_that_keep_the_grants_fail_the_runtime_probe() {
+        if crate::testutil::accept_replaceable_paths_on_windows(
+            "legislator::self_test_auditor::tests::server_defaults_that_keep_the_grants_fail_the_runtime_probe",
+        ) {
+            return;
+        }
         let kdl = tools_that_inherit_runtime_grants()
             .replace("policy version=2", "policy version=3")
             .replace(
@@ -653,6 +663,11 @@ mod tests {
 
     #[test]
     fn closed_tools_pass_every_probe() {
+        if crate::testutil::accept_replaceable_paths_on_windows(
+            "legislator::self_test_auditor::tests::closed_tools_pass_every_probe",
+        ) {
+            return;
+        }
         let kdl = tools_that_inherit_runtime_grants()
             .replace(
                 "server \"t\" {",
@@ -689,6 +704,11 @@ mod tests {
     /// belongs to the server process was not.
     #[test]
     fn a_refused_destination_does_not_hide_an_accepted_runtime_path() {
+        if crate::testutil::accept_replaceable_paths_on_windows(
+            "legislator::self_test_auditor::tests::a_refused_destination_does_not_hide_an_accepted_runtime_path",
+        ) {
+            return;
+        }
         let schema = r#"args_schema="{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}},\"required\":[\"url\"]}""#;
         for tool in [
             format!("side_effect=\"network\" {schema}"),
@@ -715,6 +735,11 @@ mod tests {
     /// that a pass is not read as covering it.
     #[test]
     fn a_tool_the_path_probes_cannot_call_is_named() {
+        if crate::testutil::accept_replaceable_paths_on_windows(
+            "legislator::self_test_auditor::tests::a_tool_the_path_probes_cannot_call_is_named",
+        ) {
+            return;
+        }
         let nested = r#"{\"type\":\"object\",\"properties\":{\"opts\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}},\"additionalProperties\":false}"#;
         let closed = r#"{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"#;
         let kdl = format!(

@@ -1069,8 +1069,18 @@ fn expressible_policy_encodes_ipv4_allow_rules() {
     policy.network.outbound.allowed = vec!["10.0.0.1".to_string()];
     let build =
         build_launch_spec(&policy, None, "child", &SpawnOptions::default()).expect("expressible");
-    // spec carries the egress allow rule (verified structurally above).
-    assert!(!build.spec.is_empty());
+    // The rule has no effect without the capability, and what may connect
+    // nowhere must not have it.
+    let capabilities = |spec: &[u8]| field_at(spec, u32at(spec, 0) as usize, 1);
+    let at = capabilities(&build.spec);
+    assert_ne!(at, 0);
+    assert_eq!(
+        string_at(&build.spec, follow(&build.spec, at)),
+        "internetClient"
+    );
+    let closed = build_launch_spec(&base_policy(), None, "child", &SpawnOptions::default())
+        .expect("expressible");
+    assert_eq!(capabilities(&closed.spec), 0);
     // fs_paths is the create-time warm list — read it so the field
     // is exercised even when every fs entry was skipped.
     let _ = &build.fs_paths;

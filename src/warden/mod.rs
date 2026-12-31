@@ -140,8 +140,8 @@ pub struct SpawnOptions {
     /// drop-and-run channel.
     pub exec_map_dirs: Vec<PathBuf>,
     /// The program, the script it runs and the folders of its code: what a
-    /// process of the server cannot do without. Those folders are among
-    /// `exec_map_dirs`; only macOS needs to know them.
+    /// process of the server cannot do without. Those folders are, or lie
+    /// in, `exec_map_dirs`; only macOS needs to know them.
     pub server_code: Vec<PathBuf>,
     /// Linux namespaced handoff: the pinned entrypoint's
     /// `(CLOEXEC-dup fd, resolved real path, sha256)` — init re-reads
@@ -620,11 +620,25 @@ impl Warden {
     }
 
     pub(crate) fn unconfirmed_split(&self) -> Option<&'static str> {
-        worker_files::unconfirmed_split(self.windows_mechanism)
+        worker_files::unconfirmed_split()
     }
 
     pub(crate) fn unconfirmed_child_ban(&self) -> Option<&'static str> {
-        worker_files::unconfirmed_child_ban(&self.policy, self.windows_mechanism)
+        worker_files::unconfirmed_child_ban(&self.policy)
+    }
+
+    /// Why PSEC, if it is the mechanism, would refuse to start this program.
+    /// Nothing is started or changed.
+    #[cfg(windows)]
+    pub(crate) fn psec_refusal(
+        &self,
+        program: Option<&Path>,
+        command: &str,
+        opts: &SpawnOptions,
+    ) -> Option<WardenError> {
+        (self.windows_mechanism == WindowsNativeMechanism::Psec)
+            .then(|| windows_psec::policy_refusal(&self.policy, program, command, opts))
+            .flatten()
     }
 
     /// [`Self::new`] with an explicit native Windows sandbox mechanism.

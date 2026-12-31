@@ -261,9 +261,9 @@ pub(crate) fn os_plan_grants(
 pub(crate) fn os_limitations(
     policy: &Policy,
     out: &mut Vec<String>,
-    mechanism: WindowsNativeMechanism,
+    _mechanism: WindowsNativeMechanism,
 ) {
-    out.extend(unconfirmed(policy, mechanism));
+    out.extend(unconfirmed(policy));
     out.push(
         "sandbox-exec does not expose whether the kernel accepted the SBPL \
          profile; the report records profile generation, the spawn result, \

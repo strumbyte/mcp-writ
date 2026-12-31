@@ -399,15 +399,12 @@ pub(super) fn base_limitations(policy: &Policy) -> Vec<String> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-fn unconfirmed(policy: &Policy, windows: WindowsNativeMechanism) -> impl Iterator<Item = String> {
+fn unconfirmed(policy: &Policy) -> impl Iterator<Item = String> {
     use super::worker_files::{unconfirmed_child_ban, unconfirmed_denies};
-    [
-        unconfirmed_denies(policy),
-        unconfirmed_child_ban(policy, windows),
-    ]
-    .into_iter()
-    .flatten()
-    .map(str::to_string)
+    [unconfirmed_denies(policy), unconfirmed_child_ban(policy)]
+        .into_iter()
+        .flatten()
+        .map(str::to_string)
 }
 
 fn opaque_limitation(policy: &Policy) -> Option<String> {

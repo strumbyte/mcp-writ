@@ -36,7 +36,7 @@ $wiWork = Join-Path $wiRun 'work'
 $wiEvidence = Join-Path $wiRun 'evidence'
 $wiSandbox = Join-Path $wiWork 'sandbox-dirs'
 $wiLog = Join-Path $wiRun 'test-output.txt'
-$wiVars = @('TEMP', 'TMP', 'MCP_WRIT_REQUIRE_WINISO_TESTS', 'MCP_WRIT_WINISO_TEST_ROOT', 'MCP_WRIT_WINISO_EVIDENCE_DIR', 'WINISO_RO_DIR', 'WINISO_RW_DIR', 'WINISO_DENY_DIR', 'WINISO_UNGRANTED_DIR', 'WINISO_NET_ADDR')
+$wiVars = @('TEMP', 'TMP', 'MCP_WRIT_REQUIRE_WINISO_TESTS', 'MCP_WRIT_REQUIRE_E2E_TESTS', 'MCP_WRIT_WINISO_TEST_ROOT', 'MCP_WRIT_WINISO_EVIDENCE_DIR', 'WINISO_RO_DIR', 'WINISO_RW_DIR', 'WINISO_DENY_DIR', 'WINISO_UNGRANTED_DIR', 'WINISO_NET_ADDR')
 $wiOldEnv = @{}
 foreach ($wiVar in $wiVars) { $wiOldEnv[$wiVar] = [Environment]::GetEnvironmentVariable($wiVar, 'Process') }
 New-Item -ItemType Directory -Path $wiWork, $wiEvidence, $wiSandbox -Force | Out-Null
@@ -152,6 +152,8 @@ try {
     $env:TEMP = $wiWork
     $env:TMP = $wiWork
     $env:MCP_WRIT_REQUIRE_WINISO_TESTS = '1'
+    # workers_e2e skips through skip_e2e_test, which only this one stops.
+    $env:MCP_WRIT_REQUIRE_E2E_TESTS = '1'
     $env:MCP_WRIT_WINISO_TEST_ROOT = $wiWork
     $env:MCP_WRIT_WINISO_EVIDENCE_DIR = Join-Path $wiEvidence 'e2e'
 

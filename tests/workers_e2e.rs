@@ -531,7 +531,8 @@ fn capabilities_and_abstract_sockets(mechanism: &str, session: &mut Session) {
         );
     }
     let name = format!(r#""name":"writ-{}""#, std::process::id());
-    session.call("b", &format!(r#""op":"bind",{name}"#));
+    let (_, bound) = session.call("b", &format!(r#""op":"bind",{name}"#));
+    assert_ne!(bound, "ok", "{mechanism}: the policy allows no such socket");
     let (_, joined) = session.call("a", &format!(r#""op":"connect",{name}"#));
     assert_ne!(
         joined, "ok",
@@ -539,20 +540,31 @@ fn capabilities_and_abstract_sockets(mechanism: &str, session: &mut Session) {
     );
 }
 
-/// Without a rule on the network a process may have such a socket, and only
-/// its own Landlock domain keeps the others away from it.
+/// A server that names a socket it needs may create such sockets, and only
+/// the Landlock domain of each process keeps the others away from them.
+/// Before Landlock ABI 9 (Linux 7.1) no policy that starts allows any.
 #[cfg(target_os = "linux")]
 #[test]
 fn an_abstract_socket_stays_within_its_process() {
     let setup = Setup::new(&format!(
-        "runtime {{ network {{ allow host=\"*\" }} }}\n{TOOLS}"
+        "runtime {{ network {{ allow unix=\"DIR/service.sock\" }} }}\n{TOOLS}"
     ));
-    if !setup.mechanisms().contains(&"native") {
+    // The rule is bound to the socket that exists at the start.
+    let service = setup.root.join("service.sock");
+    let _service = std::os::unix::net::UnixListener::bind(service).unwrap();
+    let mut session = setup.start("native", &[]);
+    if session.handshake().is_none() {
+        let end = session.finish();
+        assert!(end.stderr.contains("launch refused"), "{}", end.stderr);
+        assert!(
+            end.stderr.contains("needs Landlock ABI v9"),
+            "{}",
+            end.stderr
+        );
+        record("native refuses a named socket on this kernel");
         return;
     }
-    let mut session = setup.start("native", &[]);
-    session.handshake().unwrap();
-    let name = format!(r#""name":"writ-open-{}""#, std::process::id());
+    let name = format!(r#""name":"writ-named-{}""#, std::process::id());
     let (_, said) = session.call("b", &format!(r#""op":"bind",{name}"#));
     assert_eq!(said, "ok");
     let (_, said) = session.call("b", &format!(r#""op":"connect",{name}"#));
@@ -561,6 +573,7 @@ fn an_abstract_socket_stays_within_its_process() {
     assert_eq!(said, "PermissionError");
     let end = session.finish();
     assert!(end.success, "{}", end.stderr);
+    record("native keeps an abstract socket within its process");
 }
 
 #[cfg(target_os = "linux")]
@@ -669,8 +682,10 @@ fn a_denied_part_stays_closed_in_a_folder_the_server_may_write() {
     tool "c" { filesystem { allow "DIR/c" argument=#false } }"#,
     );
     let at = |name: &str| setup.root.join("b").join(name);
-    std::fs::create_dir_all(at("in/private")).unwrap();
-    for name in ["in/private/file", "in/open", "k\u{e4}se"] {
+    for folder in ["in/private", "old"] {
+        std::fs::create_dir_all(at(folder)).unwrap();
+    }
+    for name in ["in/private/file", "in/open", "k\u{e4}se", "old/.env"] {
         std::fs::write(at(name), "text").unwrap();
     }
     for mechanism in setup.mechanisms() {
@@ -693,6 +708,25 @@ fn a_denied_part_stays_closed_in_a_folder_the_server_may_write() {
                 continue;
             }
             assert_ne!(said("open", &at(name)), "ok", "{mechanism}: {name}");
+        }
+        // Another file takes the name, as when the user saves it again. The
+        // tests for Linux are in `isolation_e2e`.
+        if cfg!(not(target_os = "linux")) {
+            for name in ["in/private/file", "k\u{e4}se", "old/.env"] {
+                let new = at("new");
+                std::fs::write(&new, "new").unwrap();
+                let replaced = std::fs::rename(&new, at(name)).is_ok();
+                // With PSEC the guard holds a file that is denied by name.
+                let held = mechanism == "psec" && name == "k\u{e4}se";
+                assert_eq!(replaced, !held, "{mechanism}: {name}");
+                assert_eq!(
+                    said("open", &at(name)),
+                    "PermissionError",
+                    "{mechanism}: {name}"
+                );
+                assert_ne!(said("make", &at(name)), "ok", "{mechanism}: {name}");
+            }
+            assert_eq!(said("open", &at("in/open")), "ok", "{mechanism}");
         }
         let link = |from: &str, to: &str| {
             PathBuf::from(format!("{}\n{}", at(from).display(), at(to).display()))
@@ -852,6 +886,54 @@ fn a_process_that_does_not_fit_gets_no_calls() {
             end.stderr
         );
         assert_eq!(end.events("b"), ["worker.error"]);
+    }
+}
+
+/// Two processes may use one folder, each in its own way, and the end of one
+/// takes nothing from the other.
+#[test]
+fn a_shared_folder_stays_open_when_one_process_ends() {
+    let setup = Setup::new(
+        r#"workers "split" control="a"
+    tool "a" { filesystem { allow "DIR/a" argument=#false; allow "DIR/c" mode="write" argument=#false } }
+    tool "b" { filesystem { allow "DIR/a" argument=#false; allow "DIR/b" argument=#false; allow "DIR/c" argument=#false } }
+    tool "c" { filesystem { allow "DIR/c" argument=#false } }"#,
+    );
+    let (read, write) = (r#""op":"read","name":"c""#, r#""op":"write","name":"c""#);
+    for mechanism in setup.mechanisms() {
+        let mut session = setup.start(mechanism, &[]);
+        session.handshake().unwrap();
+        for (tool, arguments, expected) in [
+            ("a", write, "ok"),
+            ("b", read, "ok"),
+            ("b", write, "PermissionError"),
+            ("c", write, "PermissionError"),
+        ] {
+            let (_, said) = session.call(tool, arguments);
+            assert_eq!(said, expected, "{mechanism}: {tool} {arguments}");
+        }
+        assert!(session.finish().success);
+
+        // Here 'b' is started, does not fit and is ended again.
+        let mut session = setup.start(mechanism, &["mismatch"]);
+        session.handshake().unwrap();
+        assert_eq!(session.call("c", read).1, "ok", "{mechanism}");
+        assert!(session.ask("b", "").unwrap().contains("\"error\""));
+        let limit = Instant::now() + LIMIT;
+        while setup.servers() > 2 {
+            assert!(Instant::now() < limit, "'b' did not end");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        for (tool, arguments) in [
+            ("a", write),
+            ("a", r#""op":"read","name":"a""#),
+            ("c", read),
+        ] {
+            let (_, said) = session.call(tool, arguments);
+            assert_eq!(said, "ok", "{mechanism}: {tool} {arguments}");
+        }
+        let end = session.finish();
+        assert_eq!(end.statuses(), ["a exited", "b failed", "c exited"]);
     }
 }
 

@@ -287,8 +287,25 @@ golden contract layer anywhere; the live legs run on Windows when rustc
 is available and turn prerequisite skips into failures under
 `MCP_WRIT_REQUIRE_WINISO_TESTS=1` (the validate script sets it). The
 script also runs `workers_e2e`: a `policy version=4` server with several
-processes, under AppContainer and PSEC. No run of it with PSEC is recorded yet:
-the GitHub Actions image `windows-latest` has no `processmodel.dll`.
+processes, under AppContainer and PSEC. The GitHub Actions image
+`windows-latest` has no `processmodel.dll`, so PSEC needs a real machine. On
+2027-01-01 `workers_e2e` and `windows_isolation_e2e` ran directly, not through
+the script, on Windows 11 Pro 26H2 (26300.10251, x86-64, non-elevated). All
+PSEC cases passed after one fix: a worker that PSEC could not start is now
+refused before the first worker starts, not at its first call. Later that day
+the script itself ran on the same machine, with uncommitted changes: 29 of 29
+tests passed. It now also sets `MCP_WRIT_REQUIRE_E2E_TESTS=1`, without which a
+skipped worker test would have counted as passed.
+
+On the same machine an allowed IPv4 destination was tried with a peer outside
+the machine for the first time. Every connection was refused (`10013`): the
+spec had no `capabilities`, and the runs above had only used the loopback
+address, where a connection that passes the rules times out anyway. With
+`internetClient` the allowed address was reached over TCP, another one was
+still refused, and UDP got no answer. Names could then be looked up without
+limit. The capability is now passed when there is an allowed destination. The
+separator of several capabilities is a comma; with `;` or a space none of
+them took effect.
 
 ## Unverified axes (recorded, not claimed)
 

@@ -3,6 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use crate::enforcement::CodeIdentity;
+#[cfg(windows)]
+use crate::error::{SandboxStage, WardenError};
 use crate::verifier::hash;
 use crate::verifier::identity::LaunchIdentity;
 
@@ -351,6 +353,45 @@ impl<'a> PreparedLaunch<'a> {
             #[cfg(unix)]
             fd_exec: fd_exec_plan,
         })
+    }
+
+    /// Refuse before anything is started where PSEC could not start one of the
+    /// processes of the server, one that starts later too. For AppContainer
+    /// `refuse_split` has done so.
+    #[cfg(windows)]
+    pub(super) fn refuse_psec_workers(
+        &self,
+        argv: &[String],
+        exec: &ExecSpelling,
+        code_identity: &CodeIdentity,
+    ) -> Result<(), LaunchError> {
+        // The start of a single process checks the same.
+        if self.sandbox_skip_reason.is_some() || self.workers.is_empty() {
+            return Ok(());
+        }
+        let control = self.fail.workers.first().map_or("", |w| w.name.as_str());
+        let others = self.workers.iter().map(|w| (w.name.as_str(), &w.warden));
+        for (name, warden) in std::iter::once((control, &self.warden)).chain(others) {
+            let command = exec.argv.first().map_or("", String::as_str);
+            let refused = warden.psec_refusal(Some(&exec.exe), command, &self.spawn_opts);
+            if let Some(refused) = refused {
+                let source = WardenError::sandbox_setup(
+                    SandboxStage::Policy,
+                    format!("worker '{name}': {refused}"),
+                );
+                let report = self.fail.fail(
+                    self.launch_plan(Some(&exec.exe)),
+                    Vec::new(),
+                    code_identity.clone(),
+                    format!("the tools cannot run in separate processes here: {source}"),
+                );
+                let argv = argv.to_vec();
+                return Err(self
+                    .fail
+                    .err(LaunchErrorKind::Spawn { argv, source }, report));
+            }
+        }
+        Ok(())
     }
 
     /// Refuse before anything is started where a process of the server, one

@@ -728,13 +728,88 @@ fn a_tool_that_alone_has_the_code_of_the_server_stops_the_launch() {
     let err = places_of_others(&processes[0], &[], &code).unwrap_err();
     assert!(err.to_string().contains("mode=\"exec\""), "{err}");
     places_of_others(&processes[1], &[], &code).unwrap();
+}
 
-    let runtime = r#"runtime { filesystem { allow "DIR/dist" mode="exec" } }"#;
-    let processes = processes_in(&root, &format!("{runtime}\n{tools}"));
-    let code = [root.join("dist/index.js"), root.join("dist")];
-    for policy in &processes {
-        places_of_others(policy, &[], &code).unwrap();
+/// With the folders a launch derives: the project around `dist` is not needed,
+/// and stays closed where it belongs to another tool.
+#[test]
+fn shared_code_is_enough_in_a_project_of_another_tool() {
+    let (_dir, root) = project();
+    std::fs::create_dir_all(root.join("app/dist")).unwrap();
+    std::fs::write(root.join("app/dist/index.js"), "").unwrap();
+    let exe = root.join("venv/bin/python3");
+    write_fake_macho(&exe, &[], &[]);
+    let tools = r#"tool "a" { filesystem { allow "DIR/a" argument=#false } }
+        tool "b" { filesystem { allow "DIR/**" argument=#false } }"#;
+    let place = |name: &str| root.join(name).display().to_string();
+    // The project is all that the other tool has, or a part of it.
+    for (project, dist) in [(root.clone(), "dist"), (root.join("app"), "app/dist")] {
+        let script = place(&format!("{dist}/index.js"));
+        let argv = [place("venv/bin/python3"), script.clone()];
+        let maps = code_map_dirs(&exe, &argv);
+        assert!(maps.contains(&project), "{maps:?}");
+        let code = server_code(&exe, &argv, &maps);
+        places_of_others(&processes_in(&root, tools)[0], &[], &code).unwrap_err();
+
+        let runtime = format!(
+            r#"runtime {{ filesystem {{ allow "DIR/{dist}" mode="exec"; allow "DIR/venv" mode="exec" }} }}"#
+        );
+        let processes = processes_in(&root, &format!("{runtime}\n{tools}"));
+        for (policy, others) in processes.iter().zip([false, true]) {
+            let tmpdir = "/private/tmp/mcp-writ-unused";
+            let egress = EgressProfile::Native;
+            let (text, _) =
+                sbpl_profile_for_spawn(policy, tmpdir, egress, &maps, &code, None).unwrap();
+            for (path, expected) in [
+                (script.clone(), true),
+                (place("venv/bin/python3"), true),
+                (place("a/x"), true),
+                (place("b/x"), others),
+                (place("app/x"), others),
+            ] {
+                let read = allowed(&text, "file-read-data", &path);
+                assert_eq!(read, expected, "{path}\n{text}");
+            }
+            assert!(allowed(&text, "file-map-executable", &script), "{text}");
+        }
     }
+}
+
+/// A process that may read the project itself keeps loading code from it.
+#[test]
+fn a_tool_with_the_project_keeps_its_code() {
+    let (_dir, root) = project();
+    let exe = root.join("venv/bin/python3");
+    write_fake_macho(&exe, &[], &[]);
+    let script = root.join("app/dist/index.js");
+    std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+    std::fs::write(&script, "").unwrap();
+    let argv = [&exe, &script].map(|path| path.display().to_string());
+    let maps = code_map_dirs(&exe, &argv);
+    let code = server_code(&exe, &argv, &maps);
+    let processes = processes_in(
+        &root,
+        r#"runtime { filesystem { allow "DIR/venv" mode="exec" } }
+           tool "a" { filesystem { allow "DIR/app" argument=#false } }
+           tool "b" { filesystem { allow "DIR/**" argument=#false } }"#,
+    );
+    let tmpdir = "/private/tmp/mcp-writ-unused";
+    let egress = EgressProfile::Native;
+    let (text, _) =
+        sbpl_profile_for_spawn(&processes[0], tmpdir, egress, &maps, &code, None).unwrap();
+    let addon = root.join("app/addon.node").display().to_string();
+    assert!(allowed(&text, "file-map-executable", &addon), "{text}");
+}
+
+/// The program's own folder stays whole, also where the script is below it.
+#[test]
+fn only_the_project_around_the_script_is_narrowed() {
+    let (_dir, root) = project();
+    let exe = root.join("bin/python3");
+    write_fake_macho(&exe, &[], &[]);
+    let argv = [exe.clone(), root.join("dist/index.js")].map(|path| path.display().to_string());
+    let code = server_code(&exe, &argv, &code_map_dirs(&exe, &argv));
+    assert!(code.contains(&root), "{code:?}");
 }
 
 #[test]

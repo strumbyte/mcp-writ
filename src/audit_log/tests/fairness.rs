@@ -858,16 +858,20 @@ async fn test_parked_reopen_resolves_false_at_shutdown() {
     let first = tokio::spawn(async move { l.reopen(marker_seq(1)).await });
     gate_entered(entered_rx).await;
     // Three more requests fill the rest of the control reserve.
+    let free = queue_free(&logger);
     let mut pending = Vec::new();
     for id in 2..=4usize {
         let l = logger.clone();
         pending.push(tokio::spawn(async move { l.reopen(marker_seq(id)).await }));
     }
+    // A request takes its permit before it enters the queue. One that the
+    // shutdown overtakes in between is not accepted, so wait for the queue.
     wait_until(
-        || logger.inner.control_slots.available_permits() == 0,
-        "the three queued control requests to hold the reserve",
+        || queue_free(&logger) == free - 3,
+        "the three control requests to enter the queue",
     )
     .await;
+    assert_eq!(logger.inner.control_slots.available_permits(), 0);
     // The fifth parks on the permit wait — the parked signal fires
     // only after the request's first poll suspended, which can only
     // be the exhausted `control_slots` acquire.

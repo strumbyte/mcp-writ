@@ -251,6 +251,10 @@ fn outlook(mechanism: Mechanism, policy: &Policy, plan: &IsolationPlan) -> Mecha
         Unverified,
         "applied, but not confirmed on a real machine, so it is no guarantee",
     );
+    let names_at_launch = (
+        Conditional,
+        "what a 'deny' matches at launch stays closed; what gets such a name later may be open",
+    );
     let item = |id, used, row| {
         let (status, note) = column(row);
         OutlookItem {
@@ -271,8 +275,8 @@ fn outlook(mechanism: Mechanism, policy: &Policy, plan: &IsolationPlan) -> Mecha
                      appears directly in them later is not reachable",
                 ),
                 unconfirmed,
-                unconfirmed,
-                unconfirmed,
+                names_at_launch,
+                names_at_launch,
             ],
         ),
         item(
@@ -282,7 +286,7 @@ fn outlook(mechanism: Mechanism, policy: &Policy, plan: &IsolationPlan) -> Mecha
                 (Planned, "new processes are refused, threads work"),
                 unconfirmed,
                 (Planned, "new processes are refused, threads work"),
-                unconfirmed,
+                (Planned, "new processes are refused, threads work"),
             ],
         ),
         item(
@@ -322,9 +326,8 @@ fn outlook(mechanism: Mechanism, policy: &Policy, plan: &IsolationPlan) -> Mecha
                      admits all application packages",
                 ),
                 (
-                    Unverified,
-                    "each process gets a security environment of its own; not confirmed on a \
-                     real machine, so it is no guarantee",
+                    Planned,
+                    "each process gets a security environment of its own",
                 ),
             ],
         ),
