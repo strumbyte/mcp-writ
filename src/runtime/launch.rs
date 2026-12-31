@@ -316,7 +316,7 @@ pub async fn launch(
     launch.refuse_unenforceable_linux()?;
     launch.refuse_split()?;
     let (argv, resolved_exe) = launch.resolve_command()?;
-    launch.warn_of_refused_children(&resolved_exe);
+    launch.warn_of_limits(&resolved_exe);
     let code_identity = launch.verify_and_bind(&argv, &resolved_exe)?;
     let exec = launch.exec_spelling(&argv, &resolved_exe, &code_identity)?;
     let stop_signals = match component {

@@ -47,7 +47,7 @@ pub struct DiscoveryGrants {
     /// evidence — the scanner correctly never follows or grants links — but
     /// exec'ing a venv interpreter through its selected spelling requires
     /// reading this one leaf. The target still needs its own grant.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
     pub(crate) launch_links: std::collections::BTreeSet<PathBuf>,
     /// Scanned directories the carve collapsed into recursive grants
     /// under budget pressure — each one was proven secret-free down to
@@ -139,6 +139,10 @@ pub struct SpawnOptions {
     /// grant these dirs write — a writable+executable dir is a
     /// drop-and-run channel.
     pub exec_map_dirs: Vec<PathBuf>,
+    /// The program, the script it runs and the folders of its code: what a
+    /// process of the server cannot do without. Those folders are among
+    /// `exec_map_dirs`; only macOS needs to know them.
+    pub server_code: Vec<PathBuf>,
     /// Linux namespaced handoff: the pinned entrypoint's
     /// `(CLOEXEC-dup fd, resolved real path, sha256)` — init re-reads
     /// the pinned object through the descriptor, re-hashes it against
@@ -390,7 +394,8 @@ mod landlock_impl;
 pub(crate) use landlock_impl::unmediatable_grant_dir_fs;
 #[cfg(target_os = "linux")]
 mod linux_spawn;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+#[cfg_attr(target_os = "linux", allow(dead_code))] // its tests need only the profile
 pub(crate) mod macos_sandbox;
 mod plan;
 /// PR-07 PoC — seccomp user-notification supervision of `connect(2)`
@@ -447,6 +452,8 @@ mod psec_spec;
 mod sandbox_exec;
 #[cfg(unix)]
 pub(crate) mod sbpl_deny;
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+mod sbpl_elsewhere;
 #[cfg(target_os = "linux")]
 mod seccomp_impl;
 #[cfg(target_os = "linux")]
@@ -610,6 +617,10 @@ impl Warden {
     /// Whether the sandbox keeps the launched process from starting others.
     pub(crate) fn denies_child_processes(&self) -> bool {
         self.policy.denies_child_processes()
+    }
+
+    pub(crate) fn unconfirmed_split(&self) -> Option<&'static str> {
+        worker_files::unconfirmed_split(self.windows_mechanism)
     }
 
     pub(crate) fn unconfirmed_child_ban(&self) -> Option<&'static str> {

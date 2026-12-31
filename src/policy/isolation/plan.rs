@@ -405,7 +405,10 @@ fn refuse_denies_covered_by_others(
                     .fs
                     .iter()
                     .flat_map(|fs| fs.process_reads().chain(fs.process_writes()));
-                let shared = fs_allows(&runtime.fs).map(|allow| ("'runtime'".to_string(), allow));
+                let shared = runtime
+                    .fs
+                    .allows()
+                    .map(|allow| ("'runtime'".to_string(), allow));
                 let mut allows = own
                     .map(|allow| (format!("tool '{}'", other.name), allow))
                     .chain(shared);
@@ -487,7 +490,7 @@ fn refuse_kernel_denies(
         let Some(dir) = space.names_inside_kernel_dir(deny) else {
             continue;
         };
-        if let Some(allow) = fs_allows(&authority.fs).find(|a| space.deny_touches(deny, a)) {
+        if let Some(allow) = authority.fs.allows().find(|a| space.deny_touches(deny, a)) {
             return Err(refusal(format!(
                 "{label}: '{deny}' is denied and lies in '{dir}', which '{allow}' includes; a part \
                  of '{dir}' cannot be left out, so allow only the paths in it that are needed"
@@ -504,14 +507,7 @@ fn partial_denies<'a>(
 ) -> impl Iterator<Item = &'a String> + 'a {
     fs.denied_paths
         .iter()
-        .filter(move |deny| fs_allows(fs).any(|allow| space.deny_touches(deny, allow)))
-}
-
-fn fs_allows(fs: &FsPolicy) -> impl Iterator<Item = &String> {
-    fs.read_only
-        .iter()
-        .chain(&fs.read_write)
-        .chain(&fs.executable)
+        .filter(move |deny| fs.allows().any(|allow| space.deny_touches(deny, allow)))
 }
 
 fn open_rule() -> EgressRule {
@@ -634,7 +630,7 @@ fn authority(runtime: &EffectiveRuntime, tools: &[&ToolPolicy]) -> Authority {
     let writes = &out.fs.read_write;
     out.fs.read_only.retain(|p| !writes.contains(p));
     super::prune_fs(&mut out.fs);
-    let grants_any = fs_allows(&out.fs).next().is_some();
+    let grants_any = out.fs.allows().next().is_some();
     out.fs.allow_specified |= grants_any;
     if out.rules.contains(&open_rule()) {
         out.open_egress = true;
@@ -834,7 +830,7 @@ fn authority_covers(outer: &Authority, inner: &Authority, os: TargetOs) -> bool 
             let space = PathSpace::lexical(os);
             o.denied_paths.iter().all(|deny| {
                 i.denied_paths.iter().any(|d| rule_denied_by(deny, d, os))
-                    || !fs_allows(i).any(|allow| space.deny_touches(deny, allow))
+                    || !i.allows().any(|allow| space.deny_touches(deny, allow))
             })
         };
 
@@ -1092,7 +1088,10 @@ fn path_denials(
                 .filter(|dir| {
                     floating
                         && space.deny_touches(deny, dir)
-                        && fs_allows(&authority.fs).any(|allow| space.overlaps(allow, dir))
+                        && authority
+                            .fs
+                            .allows()
+                            .any(|allow| space.overlaps(allow, dir))
                 })
                 .collect();
             PathDenial {
@@ -1158,7 +1157,12 @@ impl WorkerPlan {
     /// Allowed paths that do not exist on this machine.
     pub fn missing_paths(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
-        for path in fs_allows(&self.process_policy.fs).filter(|p| *p != NULL_DEVICE) {
+        for path in self
+            .process_policy
+            .fs
+            .allows()
+            .filter(|p| *p != NULL_DEVICE)
+        {
             let missing = crate::fsoverlap::glob_base(path)
                 .is_some_and(|base| !std::path::Path::new(base).exists());
             if missing {

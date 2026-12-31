@@ -1,6 +1,6 @@
-//! A server whose tools run in several processes, on Linux and Windows: what
-//! one process can reach of another, and how they start and end together.
-#![cfg(any(target_os = "linux", windows))]
+//! A server whose tools run in several processes: what one process can reach
+//! of another, and how they start and end together.
+#![cfg(any(target_os = "linux", target_os = "macos", windows))]
 
 mod common;
 
@@ -16,7 +16,7 @@ const LIMIT: Duration = Duration::from_secs(60);
 const SYSCALLS: &str = r#""read" "write" "close" "openat" "open"
     "newfstatat" "stat" "fstat" "lstat" "statx" "lseek" "mmap" "mprotect" "munmap" "mremap" "brk"
     "rt_sigaction" "rt_sigprocmask" "rt_sigreturn" "ioctl" "pread64" "readv" "writev" "getcwd"
-    "fcntl" "dup" "dup2" "dup3" "pipe2" "execve" "exit" "exit_group" "kill" "getpid" "getppid"
+    "fcntl" "dup" "dup2" "dup3" "pipe2" "execve" "exit" "exit_group" "kill" "clone" "clone3" "getpid" "getppid"
     "getuid" "getgid" "geteuid" "getegid" "gettid" "sigaltstack" "futex" "clock_gettime"
     "getrandom" "prctl" "arch_prctl" "set_tid_address" "set_robust_list" "sched_getaffinity"
     "madvise" "prlimit64" "getrlimit" "rseq" "getdents64" "access" "faccessat" "faccessat2"
@@ -33,27 +33,14 @@ struct Setup {
     /// The folder, spelled as programs expect it.
     root: PathBuf,
     policy: PathBuf,
-    /// The program, and its arguments before the folder.
-    server: Vec<PathBuf>,
+    server: PathBuf,
     #[cfg(windows)]
     inherited: Vec<String>,
     _dir: tempfile::TempDir,
 }
 
-#[cfg(target_os = "linux")]
-fn install_server(root: &Path) -> Vec<PathBuf> {
-    let script = root.join("server.py");
-    let source = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/mcp_servers/workers.py"
-    );
-    std::fs::copy(source, &script).unwrap();
-    vec!["python3".into(), script]
-}
-
 /// Under a name of its own, by which its processes are found.
-#[cfg(windows)]
-fn install_server(root: &Path) -> Vec<PathBuf> {
+fn install_server(root: &Path) -> PathBuf {
     static IMAGE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
     let image = root.join(format!("w{}.exe", uuid::Uuid::new_v4().simple()));
     let bytes = IMAGE.get_or_init(|| {
@@ -71,12 +58,17 @@ fn install_server(root: &Path) -> Vec<PathBuf> {
         std::fs::read(&image).unwrap()
     });
     std::fs::write(&image, bytes).unwrap();
-    vec![image]
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    image
 }
 
 /// What the server needs beside its tools.
 #[cfg(target_os = "linux")]
-fn base_policy(server: &[PathBuf]) -> String {
+fn base_policy(server: &Path) -> String {
     let syscalls = SYSCALLS.split_whitespace().collect::<Vec<_>>().join(" ");
     format!(
         r#"defaults {{ syscalls {{ allow {syscalls}; }} }}
@@ -88,23 +80,38 @@ runtime {{
         allow "/lib" mode="exec"
         allow "/lib64" mode="exec"
         allow "/etc"
-        allow "{}"
+        allow "{}" mode="exec"
     }}
 }}"#,
-        server[1].display()
+        server.display()
     )
 }
 
-#[cfg(windows)]
-fn base_policy(server: &[PathBuf]) -> String {
-    let image = server[0].display().to_string().replace('\\', "/");
-    format!(r#"runtime {{ filesystem {{ allow "{image}" mode="exec"; }} }}"#)
+#[cfg(not(target_os = "linux"))]
+fn base_policy(server: &Path) -> String {
+    let image = server.display().to_string().replace('\\', "/");
+    let runtime = format!(r#"runtime {{ filesystem {{ allow "{image}" mode="exec"; }} }}"#);
+    if cfg!(target_os = "macos") {
+        format!("sandbox require_lifetime_boundary=#false\n{runtime}")
+    } else {
+        runtime
+    }
 }
 
 #[cfg(target_os = "linux")]
 const MECHANISMS: (&str, &[&str]) = ("--linux-mechanism", &["native", "namespaced"]);
 #[cfg(windows)]
-const MECHANISMS: (&str, &[&str]) = ("--windows-mechanism", &["appcontainer"]);
+const MECHANISMS: (&str, &[&str]) = ("--windows-mechanism", &["appcontainer", "psec"]);
+/// There is no other to choose.
+#[cfg(target_os = "macos")]
+const MECHANISMS: (&str, &[&str]) = ("", &["sandbox-exec"]);
+
+fn choose(mechanism: &str) -> Vec<&str> {
+    match MECHANISMS.0 {
+        "" => Vec::new(),
+        option => vec![option, mechanism],
+    }
+}
 
 impl Setup {
     fn new(server: &str) -> Self {
@@ -113,7 +120,7 @@ impl Setup {
         // Outside `/tmp` and `/run`, which the namespaced route covers.
         #[cfg(target_os = "linux")]
         let dir = dir.tempdir_in("/var/tmp").unwrap();
-        #[cfg(windows)]
+        #[cfg(not(target_os = "linux"))]
         let dir = dir.tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let root = PathBuf::from(root.to_str().unwrap().trim_start_matches(r"\\?\"));
@@ -162,7 +169,7 @@ impl Setup {
             .arg("--policy")
             .arg(&self.policy)
             .arg("--")
-            .args(&self.server)
+            .arg(&self.server)
             .arg(&self.root)
             .args(server)
             .current_dir(&self.root)
@@ -183,14 +190,9 @@ impl Setup {
         for old in [&report, &audit] {
             let _ = std::fs::remove_file(old);
         }
-        let options = [
-            MECHANISMS.0,
-            mechanism,
-            "--report",
-            report.to_str().unwrap(),
-            "--audit-log",
-            audit.to_str().unwrap(),
-        ];
+        let mut options = choose(mechanism);
+        options.extend(["--report", report.to_str().unwrap()]);
+        options.extend(["--audit-log", audit.to_str().unwrap()]);
         let mut child = self
             .command("run", &options, server)
             .stdin(Stdio::piped())
@@ -235,21 +237,24 @@ impl Setup {
                 continue;
             }
             let end = session.finish();
+            if mechanism == "psec" && end.stderr.contains("capability-probe") {
+                assert!(
+                    std::env::var("MCP_WRIT_REQUIRE_WINISO_TESTS").as_deref() != Ok("1"),
+                    "{}",
+                    end.stderr
+                );
+                eprintln!("RECORD: this Windows has no PSEC: {}", end.stderr);
+                continue;
+            }
             assert!(end.stderr.contains("launch refused"), "{}", end.stderr);
             common::skip_e2e_test(&format!("{mechanism}: {}", end.stderr));
         }
         out
     }
 
-    /// How many processes run the server itself.
-    #[cfg(windows)]
-    fn servers(&self) -> usize {
-        self.processes().len()
-    }
-
     #[cfg(windows)]
     fn processes(&self) -> Vec<String> {
-        let name = self.server[0].file_name().unwrap().to_str().unwrap();
+        let name = self.server.file_name().unwrap().to_str().unwrap();
         let output = Command::new("tasklist")
             .args(["/fo", "csv", "/nh", "/fi", &format!("imagename eq {name}")])
             .output()
@@ -282,9 +287,9 @@ impl Setup {
     }
 
     /// How many processes run the server itself.
-    #[cfg(target_os = "linux")]
     fn servers(&self) -> usize {
-        let is_server = |line: &&String| line.split(' ').next().unwrap().contains("python3");
+        let name = self.server.file_name().unwrap().to_str().unwrap();
+        let is_server = |line: &&String| line.split([' ', ',']).next().unwrap().contains(name);
         self.processes().iter().filter(is_server).count()
     }
 
@@ -292,13 +297,30 @@ impl Setup {
     /// set up or watch a sandbox.
     #[cfg(target_os = "linux")]
     fn processes(&self) -> Vec<String> {
-        let script = self.server[1].display().to_string();
-        std::fs::read_dir("/proc")
+        let lines = std::fs::read_dir("/proc")
             .unwrap()
             .flatten()
             .filter_map(|entry| std::fs::read(entry.path().join("cmdline")).ok())
-            .map(|line| String::from_utf8_lossy(&line).replace('\0', " "))
-            .filter(|line| line.contains(&script) && !line.contains("--policy"))
+            .map(|line| String::from_utf8_lossy(&line).replace('\0', " "));
+        self.of_server(lines)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn processes(&self) -> Vec<String> {
+        let output = Command::new("/bin/ps")
+            .args(["-axww", "-o", "command="])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        self.of_server(text.lines().map(str::to_owned))
+    }
+
+    #[cfg(unix)]
+    fn of_server(&self, lines: impl Iterator<Item = String>) -> Vec<String> {
+        let image = self.server.display().to_string();
+        lines
+            .filter(|line| line.contains(&image) && !line.contains("--policy"))
             .collect()
     }
 }
@@ -496,7 +518,7 @@ fn each_process_reaches_only_what_its_tool_may() {
 fn capabilities_and_abstract_sockets(mechanism: &str, session: &mut Session) {
     // CAP_SYS_PTRACE and CAP_PERFMON.
     for (tool, cap) in [("a", 19), ("a", 38), ("b", 19), ("b", 38)] {
-        let (_, held) = session.call(tool, &format!(r#""op":"bounding","cap":{cap}"#));
+        let (_, held) = session.call(tool, &format!(r#""op":"bounding","pid":{cap}"#));
         assert!(
             held == "0" || mechanism == "namespaced" || !is_root(),
             "{tool} holds {cap}"
@@ -516,6 +538,150 @@ fn is_root() -> bool {
     // Safety: cannot fail and touches no memory.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     unsafe { libc::geteuid() == 0 }
+}
+
+#[test]
+fn a_process_writes_only_to_its_own_temporary_folder() {
+    let setup = Setup::new(TOOLS);
+    for mechanism in setup.mechanisms() {
+        let mut session = setup.start(mechanism, &[]);
+        session.handshake().unwrap();
+        let (_, private) = session.call("a", r#""op":"temp""#);
+        // An error where a process gets no folder.
+        if private.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let open = format!(r#""op":"open","hex":"{private}""#);
+            assert_eq!(session.call("a", &open).1, "ok", "{mechanism}");
+            assert_ne!(session.call("b", &open).1, "ok", "{mechanism}: {private}");
+        } else if cfg!(target_os = "macos") {
+            panic!("no temporary folder: {private}");
+        }
+        for (tool, folder) in [("a", "b"), ("b", "a"), ("b", "b")] {
+            let (_, said) = session.call(tool, &format!(r#""op":"write","name":"{folder}""#));
+            assert_eq!(said, "PermissionError", "{mechanism}: {tool} in {folder}");
+        }
+        let end = session.finish();
+        assert!(end.success, "{mechanism}: {}", end.stderr);
+    }
+}
+
+#[test]
+fn a_process_without_the_permission_starts_no_other() {
+    let setup = Setup::new(TOOLS);
+    let program = setup.root.join("a/program.exe");
+    std::fs::copy(&setup.server, program).unwrap();
+    for mechanism in setup.mechanisms() {
+        let mut session = setup.start(mechanism, &[]);
+        session.handshake().unwrap();
+        assert_eq!(session.call("a", r#""op":"thread""#).1, "ok");
+        // The first is not allowed to run a program from there either.
+        let (_, started) = session.call("a", r#""op":"start","name":"a""#);
+        assert_ne!(started, "ok", "{mechanism}");
+        #[cfg(target_os = "macos")]
+        assert_ne!(session.call("a", r#""op":"fork""#).1, "ok");
+        let end = session.finish();
+        assert!(end.success, "{mechanism}: {}", end.stderr);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_process_does_not_see_the_arguments_of_another() {
+    let setup = Setup::new(TOOLS);
+    let mut session = setup.start(MECHANISMS.1[0], &[]);
+    session.handshake().unwrap();
+    let (a, _) = session.call("a", "");
+    let (b, _) = session.call("b", "");
+    for (tool, other) in [("a", b), ("b", a)] {
+        let (_, read) = session.call(tool, &format!(r#""op":"arguments","pid":{other}"#));
+        assert_ne!(read, "ok", "'{tool}' reads the arguments of the other");
+    }
+    assert!(session.finish().success);
+}
+
+/// A folder is the same under every spelling that opens it.
+#[cfg(any(target_os = "macos", windows))]
+#[test]
+fn another_spelling_of_a_folder_keeps_it_apart() {
+    let setup = Setup::new(&TOOLS.replace("DIR/b\"", "DIR/B\""));
+    if !setup.root.join("B/file").exists() {
+        eprintln!("RECORD: this volume tells upper from lower case");
+        return;
+    }
+    for mechanism in setup.mechanisms() {
+        let mut session = setup.start(mechanism, &[]);
+        session.handshake().unwrap();
+        for name in ["b", "B"] {
+            let read = format!(r#""op":"read","name":"{name}""#);
+            assert_eq!(session.call("b", &read).1, "ok", "{mechanism}: {name}");
+            let (_, said) = session.call("a", &read);
+            assert_eq!(said, "PermissionError", "{mechanism}: {name}");
+        }
+        assert!(session.finish().success);
+    }
+}
+
+/// The argument of a tool that is a path. The Auditor reads no path in it, so
+/// only the process decides.
+#[cfg(any(target_os = "macos", windows))]
+fn on_path(op: &str, path: &Path) -> String {
+    let bytes = path.to_str().unwrap().bytes();
+    let hex: String = bytes.map(|byte| format!("{byte:02x}")).collect();
+    format!(r#""op":"{op}","hex":"{hex}""#)
+}
+
+/// The part of an allowed folder that is denied stays closed, whatever the
+/// server does with the names around it.
+#[cfg(any(target_os = "macos", windows))]
+#[test]
+fn a_denied_part_stays_closed_in_a_folder_the_server_may_write() {
+    let setup = Setup::new(
+        r#"workers "split" control="a"
+    tool "a" { filesystem { allow "DIR/a" argument=#false } }
+    tool "b" { filesystem { allow "DIR/b" mode="write" argument=#false; deny "DIR/b/in/private"; deny "DIR/b/k\u{e4}se"; deny "/**/.env" } }
+    tool "c" { filesystem { allow "DIR/c" argument=#false } }"#,
+    );
+    let at = |name: &str| setup.root.join("b").join(name);
+    std::fs::create_dir_all(at("in/private")).unwrap();
+    for name in ["in/private/file", "in/open", "k\u{e4}se"] {
+        std::fs::write(at(name), "text").unwrap();
+    }
+    for mechanism in setup.mechanisms() {
+        let mut session = setup.start(mechanism, &[]);
+        session.handshake().unwrap();
+        let mut said = |op: &str, path: &Path| session.call("b", &on_path(op, path)).1;
+        assert_eq!(said("open", &at("in/open")), "ok", "{mechanism}");
+        // The same place in other spellings, and with another name.
+        std::fs::write(at("in/.env"), "made after the launch").unwrap();
+        for name in [
+            "in/private/file",
+            "IN/Private/FILE",
+            "k\u{e4}se",
+            "ka\u{308}se",
+            "in/.env",
+            "in/.ENV",
+        ] {
+            // On Windows the launch settles which files are open.
+            if mechanism != "sandbox-exec" && name.to_lowercase().ends_with(".env") {
+                continue;
+            }
+            assert_ne!(said("open", &at(name)), "ok", "{mechanism}: {name}");
+        }
+        let link = |from: &str, to: &str| {
+            PathBuf::from(format!("{}\n{}", at(from).display(), at(to).display()))
+        };
+        said("link", &link("in/private/file", "link"));
+        assert_ne!(said("open", &at("link")), "ok", "{mechanism}: a link");
+        let moved = said("rename", &link("in", "moved"));
+        assert_ne!(
+            said("open", &at("moved/private/file")),
+            "ok",
+            "{mechanism}: moved: {moved}"
+        );
+        assert!(session.finish().success);
+        let _ = std::fs::rename(at("moved"), at("in"));
+        let _ = std::fs::remove_file(at("link"));
+        std::fs::remove_file(at("in/.env")).unwrap();
+    }
 }
 
 #[test]
@@ -564,7 +730,6 @@ fn a_process_that_ends_takes_the_session_with_it() {
 }
 
 /// Nothing is left of a launch that was killed, once another one has run.
-#[cfg(windows)]
 #[test]
 fn a_killed_launch_leaves_neither_processes_nor_permissions() {
     let setup = Setup::new(TOOLS);
@@ -573,11 +738,14 @@ fn a_killed_launch_leaves_neither_processes_nor_permissions() {
         session.handshake().unwrap();
         session.call("b", "");
         assert_eq!(setup.servers(), 2);
-        assert!(!setup.container_entries("a").is_empty());
-        assert!(!setup.container_entries("b").is_empty());
+        #[cfg(windows)]
+        for name in ["a", "b"] {
+            let none = setup.container_entries(name).is_empty();
+            assert_eq!(none, mechanism == "psec", "{mechanism}: {name}");
+        }
         session.child.kill().unwrap();
         let input = session.input.take();
-        // Their job ends the processes, a moment after its last handle.
+        // The system or the cleanup owner ends the processes a moment later.
         let limit = Instant::now() + LIMIT;
         while setup.servers() > 0 {
             assert!(Instant::now() < limit, "the processes did not end");
@@ -590,6 +758,7 @@ fn a_killed_launch_leaves_neither_processes_nor_permissions() {
         session.handshake().unwrap();
         let end = session.finish();
         assert!(end.success, "{}", end.stderr);
+        #[cfg(windows)]
         for name in ["", "a", "b", "c"] {
             assert_eq!(setup.container_entries(name), [""; 0], "{name}");
         }
@@ -597,7 +766,7 @@ fn a_killed_launch_leaves_neither_processes_nor_permissions() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn a_stop_signal_ends_every_process() {
     let setup = Setup::new(TOOLS);
@@ -662,7 +831,7 @@ fn a_process_that_cannot_start_stops_the_launch() {
     let setup = Setup::new(TOOLS);
     let plan = |mechanism| {
         let output = setup
-            .command("plan", &[MECHANISMS.0, mechanism], &[])
+            .command("plan", &choose(mechanism), &[])
             .output()
             .unwrap();
         String::from_utf8(output.stdout).unwrap()

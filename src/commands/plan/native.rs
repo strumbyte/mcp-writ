@@ -526,7 +526,11 @@ pub(super) async fn diagnose_native(args: &PlanArgs) -> PlanReport {
     }
 
     #[cfg(windows)]
-    if processes.len() > 1 && skip_reason.is_none() {
+    if processes.len() > 1
+        && skip_reason.is_none()
+        && args.windows_mechanism.unwrap_or_default()
+            == crate::execution::WindowsNativeMechanism::AppContainer
+    {
         let processes: Vec<_> = processes
             .iter()
             .map(|p| (p.worker.as_deref().unwrap_or_default(), &p.policy))
@@ -564,7 +568,9 @@ pub(super) async fn diagnose_native(args: &PlanArgs) -> PlanReport {
     let spawn_opts = {
         let mut opts = spawn_opts;
         if let Some((argv, exe)) = launch.as_ref() {
-            opts.exec_map_dirs = crate::warden::macos_sandbox::code_map_dirs(exe, argv);
+            use crate::warden::macos_sandbox::{code_map_dirs, server_code};
+            opts.exec_map_dirs = code_map_dirs(exe, argv);
+            opts.server_code = server_code(exe, argv, &opts.exec_map_dirs);
         }
         opts
     };

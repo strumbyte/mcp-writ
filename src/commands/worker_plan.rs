@@ -100,11 +100,7 @@ fn reaches_beyond(deny: &str, fs: &FsPolicy, space: &PathSpace) -> bool {
         return false;
     };
     let folder = &deny[..start];
-    let mut allows = fs
-        .read_only
-        .iter()
-        .chain(&fs.read_write)
-        .chain(&fs.executable);
+    let mut allows = fs.allows();
     folder.is_empty() || !allows.any(|allow| space.covers(allow, folder))
 }
 
@@ -255,10 +251,6 @@ fn outlook(mechanism: Mechanism, policy: &Policy, plan: &IsolationPlan) -> Mecha
         Unverified,
         "applied, but not confirmed on a real machine, so it is no guarantee",
     );
-    let after_tests = (
-        Unsupported,
-        "refused until the tests on a real machine have passed",
-    );
     let item = |id, used, row| {
         let (status, note) = column(row);
         OutlookItem {
@@ -319,9 +311,21 @@ fn outlook(mechanism: Mechanism, policy: &Policy, plan: &IsolationPlan) -> Mecha
                      what reaches into other processes; namespaced gives each process a \
                      PID namespace",
                 ),
-                after_tests,
-                after_tests,
-                after_tests,
+                (
+                    Unverified,
+                    "a place that only other processes may use is taken out of what is read \
+                     automatically; not confirmed on a real machine, so it is no guarantee",
+                ),
+                (
+                    Conditional,
+                    "refused where the existing ACL of a place that only some processes may use \
+                     admits all application packages",
+                ),
+                (
+                    Unverified,
+                    "each process gets a security environment of its own; not confirmed on a \
+                     real machine, so it is no guarantee",
+                ),
             ],
         ),
         item(
@@ -397,13 +401,6 @@ fn outlook(mechanism: Mechanism, policy: &Policy, plan: &IsolationPlan) -> Mecha
     let mut refusals = Vec::new();
     if let Err(e) = validate_policy_for_target(policy, &mechanism.target()) {
         refusals.push(e.to_string());
-    }
-    if split && mechanism != Mechanism::Linux {
-        refusals.push(format!(
-            "workers \"split\" on {} is {}",
-            mechanism.name(),
-            after_tests.1
-        ));
     }
     for worker in &plan.workers {
         let network = &worker.process_policy.network;

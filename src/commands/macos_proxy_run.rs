@@ -646,6 +646,8 @@ mod imp {
                 .as_ref()
                 .map(|p| p.staged_dirs().to_vec())
                 .unwrap_or_default(),
+            // Only version 4 policies, refused here, need to know it.
+            server_code: Vec::new(),
             // The bind-mount handoff exists only on Linux.
             exec_entry_pin: None,
             exec_entry_pin_owner: None,

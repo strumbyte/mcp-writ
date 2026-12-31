@@ -285,7 +285,9 @@ rustc --edition 2021 -O -o winiso_probe.exe tests\fixtures\windows_isolation\win
 The e2e (`cargo test --locked --test windows_isolation_e2e`) runs the
 golden contract layer anywhere; the live legs run on Windows when rustc
 is available and turn prerequisite skips into failures under
-`MCP_WRIT_REQUIRE_WINISO_TESTS=1` (the validate script sets it).
+`MCP_WRIT_REQUIRE_WINISO_TESTS=1` (the validate script sets it). The
+script also runs `workers_e2e`: a `policy version=4` server with several
+processes, under AppContainer and PSEC. No run of it with PSEC is recorded yet.
 
 ## Unverified axes (recorded, not claimed)
 

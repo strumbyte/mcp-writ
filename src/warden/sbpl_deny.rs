@@ -12,7 +12,7 @@ use crate::error::{SandboxStage, WardenError};
 use crate::policy::isolation::carve::Scan;
 use crate::policy::isolation::carve::pattern::{DenyPattern, DenyShape, Part};
 
-const CLOSED: &str = "file-read* file-write* file-map-executable process-exec";
+pub(crate) const CLOSED: &str = "file-read* file-write* file-map-executable process-exec";
 
 /// Escape a path for embedding in an SBPL string literal.
 ///
@@ -124,22 +124,25 @@ fn text(path: &Path) -> Result<String, WardenError> {
     escape_sbpl_path(&path.to_string_lossy())
 }
 
+/// What a rule for `deny` applies to.
+pub(crate) fn place_filter(deny: &DenyPattern) -> Result<String, WardenError> {
+    let filter = format!("(regex \"{}\")", escape_sbpl_path(&regex(deny))?);
+    if deny.shape() != DenyShape::Literal {
+        return Ok(filter);
+    }
+    // The resolved spelling as it is, beside the one that ignores the case
+    // of its letters.
+    let path = escape_sbpl_path(&deny.pattern)?;
+    Ok(format!("(subpath \"{path}\") {filter}"))
+}
+
 /// The rules for what `scan` found denied. `writable` are the ranges the
 /// worker may write to, links resolved.
 pub(crate) fn deny_rules(scan: &Scan, writable: &[PathBuf]) -> Result<String, WardenError> {
     let mut out = String::new();
     let mut fixed: BTreeSet<PathBuf> = BTreeSet::new();
     for deny in scan.denies() {
-        let mut filter = format!("(regex \"{}\")", escape_sbpl_path(&regex(deny))?);
-        if deny.shape() == DenyShape::Literal {
-            // The resolved spelling as it is, beside the one that ignores
-            // the case of its letters.
-            filter = format!(
-                "(subpath \"{}\") {filter}",
-                escape_sbpl_path(&deny.pattern)?
-            );
-        }
-        out.push_str(&format!("(deny {CLOSED} {filter})\n"));
+        out.push_str(&format!("(deny {CLOSED} {})\n", place_filter(deny)?));
         fixed.extend(named_folders(deny));
     }
     for folder in &scan.excluded {

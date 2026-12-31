@@ -31,6 +31,9 @@ pub struct GrantBindings {
     /// Whether a wildcard can stand for a part of a name (version 4).
     partial_names: bool,
     pub(crate) entries: BTreeMap<String, BoundGrant>,
+    /// What only other processes of the server may use, as the policy spells
+    /// it and links resolved. No grant of the policy these belong to.
+    pub(crate) elsewhere: BTreeMap<String, String>,
     pub(crate) scans: super::isolation::carve::ScanCache,
 }
 
@@ -114,6 +117,7 @@ impl GrantBindings {
             cwd,
             partial_names,
             entries,
+            elsewhere: BTreeMap::new(),
             scans: Default::default(),
         };
         result.check_overlaps(policy)?;
@@ -122,17 +126,29 @@ impl GrantBindings {
 
     /// The part of the snapshot that `policy` names, for one of the processes
     /// of the policy it was taken of. A name that is not in it stays unbound.
-    pub(crate) fn only_for(&self, policy: &super::Policy) -> Option<Arc<Self>> {
+    /// `others` are the policies of the processes beside it.
+    pub(crate) fn only_for<'a>(
+        &self,
+        policy: &super::Policy,
+        others: impl Iterator<Item = &'a super::Policy>,
+    ) -> Option<Arc<Self>> {
         let entries: BTreeMap<_, _> = spellings(policy)
             .filter_map(|spelling| Some((spelling.clone(), self.get(spelling)?.clone())))
             .collect();
-        if entries.is_empty() {
+        let own: Vec<_> = policy.fs.allows().collect();
+        let elsewhere: BTreeMap<_, _> = others
+            .flat_map(|other| other.fs.allows())
+            .filter(|spelling| !own.contains(spelling))
+            .filter_map(|spelling| Some((spelling.clone(), self.get(spelling)?.resolved_pattern())))
+            .collect();
+        if entries.is_empty() && elsewhere.is_empty() {
             return None;
         }
         Some(Arc::new(Self {
             cwd: self.cwd.clone(),
             partial_names: self.partial_names,
             entries,
+            elsewhere,
             scans: Default::default(),
         }))
     }

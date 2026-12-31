@@ -1686,14 +1686,10 @@ async fn check_and_plan_show_the_workers_of_a_v4_policy() {
     assert_eq!(plan.status.code(), Some(1), "a launch is refused");
     let plan_json = check_json(&plan.stdout);
     assert_eq!(status_of(&plan_json), "blocked");
+    // The tools can run apart, so only the command is missing.
     assert_eq!(
         reason_code_of(&plan_json).as_deref(),
-        // The others can run the tools apart, and then look for the command.
-        Some(if cfg!(target_os = "macos") {
-            "policy_not_launchable"
-        } else {
-            "command_not_found"
-        })
+        Some("command_not_found")
     );
 
     for json in [check_json(&check.stdout), plan_json] {
@@ -1804,11 +1800,11 @@ async fn commands_that_launch_refuse_a_v4_policy() {
     let policy = dir.path().join("policy.kdl");
     std::fs::write(&policy, V4_POLICY).unwrap();
     let marker = dir.path().join("started");
-    // Linux and Windows can start it with `run`; see `workers_e2e`.
+    // `run` can start it; see `workers_e2e`.
     let commands: &[&str] = if cfg!(target_os = "linux") {
         &["unotify-run", "namespaced-run", "ebpf-run"]
     } else if cfg!(target_os = "macos") {
-        &["run", "macos-proxy-run"]
+        &["macos-proxy-run"]
     } else {
         &[]
     };
@@ -1831,12 +1827,10 @@ async fn commands_that_launch_refuse_a_v4_policy() {
         .unwrap();
         assert!(!out.status.success(), "{command}");
         let stderr = String::from_utf8_lossy(&out.stderr);
-        let reason = if command == "run" {
-            "needs 2 processes for one server"
-        } else {
-            "does not support policy version 4"
-        };
-        assert!(stderr.contains(reason), "{command}: {stderr}");
+        assert!(
+            stderr.contains("does not support policy version 4"),
+            "{command}: {stderr}"
+        );
         assert!(!marker.exists(), "{command} started the server");
     }
 }

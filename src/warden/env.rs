@@ -171,7 +171,7 @@ pub(crate) const DYLD_FALLBACK_DIRS: &[&str] = &["/usr/local/lib", "/usr/lib"];
 /// quote it inside its `-c` string. Empty when the launch carries no
 /// relocation fallback. macOS-only — its sole consumer is the
 /// `sandbox-exec` wrapper construction.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
 pub(crate) fn spawn_dyld_fallback_dirs(opts: &SpawnOptions) -> Vec<PathBuf> {
     if opts.exec_dyld_fallback.is_empty() {
         return Vec::new();
