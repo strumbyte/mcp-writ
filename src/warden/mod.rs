@@ -491,7 +491,16 @@ mod windows_psec;
 mod windows_sandbox;
 pub(crate) mod worker_files;
 #[cfg(target_os = "windows")]
+pub(crate) use windows_profile::SharedGrants;
+#[cfg(target_os = "windows")]
 pub(crate) use windows_sandbox::{appcontainer_policy_refusal, unenforceable_deny};
+
+/// Why the processes of a server, each with its policy, cannot be kept apart
+/// in AppContainers here.
+#[cfg(windows)]
+pub(crate) fn appcontainer_siblings_refusal(workers: &[(&str, &Policy)]) -> Option<String> {
+    windows_sandbox::siblings_refusal(workers)
+}
 
 pub use child::{
     ChildProcess, ChildStdin, ChildStdout, ExitObserved, NamespacedLaunchCtx, NaturalExit,
@@ -565,6 +574,9 @@ pub struct Warden {
     /// The process is one of several of a server.
     #[cfg(target_os = "linux")]
     pub(crate) apart: bool,
+    /// The file grants it shares with the other processes of its server.
+    #[cfg(windows)]
+    pub(crate) shared_grants: Option<std::sync::Arc<SharedGrants>>,
     #[cfg(target_os = "linux")]
     pub(crate) guest_spawn_pin: Option<std::sync::Arc<crate::verifier::hash::SpawnPin>>,
     /// PR-33 — the allowlist snapshot the launch bound via
@@ -621,6 +633,8 @@ impl Warden {
             pinned_launch: false,
             #[cfg(target_os = "linux")]
             apart: false,
+            #[cfg(windows)]
+            shared_grants: None,
             #[cfg(target_os = "linux")]
             guest_spawn_pin: None,
             env_contract: None,

@@ -51,6 +51,33 @@ fn warn_unrecorded(gap: &RecordGap, error: &std::io::Error) {
     );
 }
 
+/// A journal for a launch to come, where launches keep one.
+fn opened_journal(gap: &RecordGap) -> Option<journal::GrantJournal> {
+    if !recovery::host_cli() {
+        return None;
+    }
+    journal::GrantJournal::open()
+        .map_err(|e| warn_unrecorded(gap, &e))
+        .ok()
+}
+
+/// `journal` once it names whom the entries will give access.
+fn begun(
+    journal: Option<journal::GrantJournal>,
+    grantee: &recovery::Grantee,
+    gap: &RecordGap,
+) -> Option<journal::GrantJournal> {
+    let mut journal = journal?;
+    match journal.begin(grantee) {
+        Ok(()) => Some(journal),
+        Err(e) => {
+            warn_unrecorded(gap, &e);
+            journal.discard();
+            None
+        }
+    }
+}
+
 /// Threads that share the pre-resume access check of one launch.
 const MAX_ACCESS_CHECK_THREADS: usize = 8;
 /// Below this many targets another thread costs more than it saves.
@@ -447,13 +474,7 @@ impl AppContainerSandbox {
         const MAX_CREATE_ATTEMPTS: usize = 4;
         recovery::wait_before_launch();
         let record_gap = RecordGap::default();
-        let mut journal = if recovery::host_cli() {
-            journal::GrantJournal::open()
-                .map_err(|e| warn_unrecorded(&record_gap, &e))
-                .ok()
-        } else {
-            None
-        };
+        let journal = opened_journal(&record_gap);
         let description = "Sandboxed MCP server process";
         let mut attempts = 0;
         let (profile_name, container_sid) = loop {
@@ -507,19 +528,57 @@ impl AppContainerSandbox {
             }
         };
 
-        if let Some(Err(e)) = journal.as_mut().map(|j| j.begin(&profile_name)) {
-            warn_unrecorded(&record_gap, &e);
-            if let Some(journal) = journal.take() {
-                journal.discard();
-            }
-        }
+        let grantee = recovery::Grantee::Profile(&profile_name);
+        let journal = begun(journal, &grantee, &record_gap);
+        Ok(Self::with(
+            profile_name,
+            container_sid,
+            None,
+            journal,
+            record_gap,
+        ))
+    }
 
-        Ok(AppContainerSandbox {
+    /// The entries of a [`SharedGrant`]. There is no profile, so no process
+    /// can be started in it.
+    pub(super) fn for_shared_grant() -> Result<Self, WardenError> {
+        let failed = |what: &str, e| {
+            WardenError::sandbox_setup(SandboxStage::Prepare, format!("{what}: {e}"))
+        };
+        super::super::cleanup_executor::prepare()
+            .map_err(|e| failed("prepare Windows cleanup", e))?;
+        recovery::wait_before_launch();
+        let sid = OwnedSid::of_our_own().map_err(|e| failed("make a capability SID", e))?;
+        let record_gap = RecordGap::default();
+        let journal = opened_journal(&record_gap);
+        let journal = begun(journal, &recovery::Grantee::Sid(&sid.buffer), &record_gap);
+        // The SID stays where it is when its owner moves.
+        let psid = sid.as_psid();
+        Ok(Self::with(
+            String::new(),
+            psid,
+            Some(sid),
+            journal,
+            record_gap,
+        ))
+    }
+
+    fn with(
+        profile_name: String,
+        container_sid: PSID,
+        grant_sid: Option<OwnedSid>,
+        journal: Option<journal::GrantJournal>,
+        record_gap: RecordGap,
+    ) -> Self {
+        AppContainerSandbox {
             launch_pins: Default::default(),
             no_children: false,
             profile_name,
-            profile_deleted: false,
+            profile_deleted: grant_sid.is_some(),
             container_sid,
+            grant_sid,
+            shared: Vec::new(),
+            siblings: None,
             capability_sids: Vec::new(),
             // Regular AppContainer by default. LPAC (opting out of
             // ALL_APPLICATION_PACKAGES) is stronger but unusable for real
@@ -551,7 +610,7 @@ impl AppContainerSandbox {
             owned_existing_access_count: 0,
             last_collapsed_grant_mutated: false,
             spawn_attempted: false,
-        })
+        }
     }
 
     /// Add a well-known network capability to the sandbox.
@@ -635,6 +694,35 @@ impl AppContainerSandbox {
             executable,
         };
         self.grant_access(path, mask, target).map(|_| ())
+    }
+
+    /// Use the grant for `key` together with the other containers of the
+    /// server. The first one that asks adds the entries with `write`.
+    pub(in crate::warden) fn use_shared_grant(
+        &mut self,
+        siblings: &SharedGrants,
+        key: GrantKey,
+        write: impl FnOnce(&mut AppContainerSandbox) -> Result<GrantNote, WardenError>,
+    ) -> Result<GrantNote, WardenError> {
+        let pins = &mut self.launch_pins;
+        let (grant, note) = siblings.obtain(key, |entries| {
+            // They tell whether a path is still the approved one.
+            std::mem::swap(&mut entries.launch_pins, pins);
+            let result = write(entries);
+            std::mem::swap(&mut entries.launch_pins, pins);
+            result
+        })?;
+        if let Some(reason) = grant.record_gap() {
+            let _ = self.record_gap.set(reason);
+        }
+        if !self
+            .shared
+            .iter()
+            .any(|held| std::sync::Arc::ptr_eq(held, &grant))
+        {
+            self.shared.push(grant);
+        }
+        note.map_err(|e| WardenError::sandbox_setup(SandboxStage::Apply, e))
     }
 
     /// Grant traverse-only access on a directory: the AppContainer can
@@ -1454,6 +1542,7 @@ impl AppContainerSandbox {
     /// can make progress between grants. Failed and unvisited objects stay
     /// pinned for a retry, including when the mutex wait expires.
     pub(in crate::warden) fn revoke_filesystem_grants(&mut self) -> Result<(), String> {
+        let shared = shared::release(std::mem::take(&mut self.shared));
         let result = self.revoke_filesystem_grants_with_timeout(ACL_REVOKE_LOCK_TIMEOUT_MS);
         // Retired grants drop their descendant pins with them; resync the
         // maintained subtotal so later admissions are not charged for pins
@@ -1463,7 +1552,10 @@ impl AppContainerSandbox {
             .iter()
             .map(|grant| grant.propagated.len() + grant.parked.len())
             .sum();
-        result
+        match (shared, result) {
+            (Err(shared), Err(own)) => Err(format!("{shared}, {own}")),
+            (shared, own) => shared.and(own),
+        }
     }
 
     /// Release the descendant pins once every pre-resume check has used
@@ -1841,6 +1933,8 @@ impl AppContainerSandbox {
         DeferredProfile {
             name: std::mem::take(&mut self.profile_name),
             sid: std::mem::take(&mut self.container_sid),
+            grant_sid: self.grant_sid.take(),
+            shared: std::mem::take(&mut self.shared),
             grants: std::mem::take(&mut self.granted_objects),
             journal: self.journal.take(),
         }
@@ -1887,7 +1981,8 @@ impl AppContainerSandbox {
         cap_attrs: &'a mut Vec<SID_AND_ATTRIBUTES>,
     ) -> SECURITY_CAPABILITIES {
         cap_attrs.clear();
-        for owned_sid in &self.capability_sids {
+        let shared = self.shared.iter().map(|grant| grant.sid());
+        for owned_sid in self.capability_sids.iter().chain(shared) {
             cap_attrs.push(SID_AND_ATTRIBUTES {
                 Sid: owned_sid.as_psid(),
                 Attributes: SE_GROUP_ENABLED,

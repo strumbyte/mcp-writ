@@ -1,7 +1,7 @@
 //! Which version 4 policies this build can start, and with what.
 
 use crate::error::PolicyError;
-use crate::execution::{ExecutionSubstrate, ExecutionTarget, TargetOs};
+use crate::execution::{ExecutionSubstrate, ExecutionTarget, TargetOs, WindowsNativeMechanism};
 use crate::policy::Policy;
 
 use super::plan::plan_policy;
@@ -77,21 +77,28 @@ pub(crate) fn processes(
 }
 
 /// Why this build does not run the tools of one server in several processes
-/// on `target`. Linux has more conditions, which depend on the machine.
+/// on `target`. Linux and Windows have more conditions, which depend on the
+/// machine.
 fn split_refusal(target: &ExecutionTarget) -> Option<&'static str> {
     if target.substrate != ExecutionSubstrate::Native {
         return Some("this build cannot run them apart inside a container or virtual machine yet");
     }
     match target.workload_os {
         TargetOs::Linux => None,
+        TargetOs::Windows
+            if target.effective_windows_mechanism()
+                == Some(WindowsNativeMechanism::AppContainer) =>
+        {
+            None
+        }
         TargetOs::Other(_) => Some("this build cannot run them apart on this system"),
         TargetOs::MacOs => Some(
             "on macOS it has not been confirmed on a real machine yet that the processes cannot \
              reach each other",
         ),
         TargetOs::Windows => Some(
-            "on Windows it has not been confirmed on a real machine yet that the processes \
-             cannot reach each other",
+            "with '--windows-mechanism psec' it has not been confirmed on a real machine yet \
+             that the processes cannot reach each other",
         ),
     }
 }

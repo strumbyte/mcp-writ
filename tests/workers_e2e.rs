@@ -1,17 +1,18 @@
-//! A server whose tools run in several processes, on Linux: what one process
-//! can reach of another, and how they start and end together.
-#![cfg(target_os = "linux")]
+//! A server whose tools run in several processes, on Linux and Windows: what
+//! one process can reach of another, and how they start and end together.
+#![cfg(any(target_os = "linux", windows))]
 
 mod common;
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 const LIMIT: Duration = Duration::from_secs(60);
 
+#[cfg(target_os = "linux")]
 const SYSCALLS: &str = r#""read" "write" "close" "openat" "open"
     "newfstatat" "stat" "fstat" "lstat" "statx" "lseek" "mmap" "mprotect" "munmap" "mremap" "brk"
     "rt_sigaction" "rt_sigprocmask" "rt_sigreturn" "ioctl" "pread64" "readv" "writev" "getcwd"
@@ -29,36 +30,56 @@ const TOOLS: &str = r#"workers "split" control="a"
     tool "c" { filesystem { allow "DIR/c" argument=#false } }"#;
 
 struct Setup {
-    dir: tempfile::TempDir,
+    /// The folder, spelled as programs expect it.
+    root: PathBuf,
     policy: PathBuf,
+    /// The program, and its arguments before the folder.
+    server: Vec<PathBuf>,
+    #[cfg(windows)]
+    inherited: Vec<String>,
+    _dir: tempfile::TempDir,
 }
 
-impl Setup {
-    fn new(server: &str) -> Self {
-        // Outside `/tmp` and `/run`, which the namespaced route covers.
-        let dir = tempfile::Builder::new()
-            .prefix("writ-workers-")
-            .tempdir_in("/var/tmp")
-            .unwrap();
-        for name in ["a", "b", "c"] {
-            std::fs::create_dir(dir.path().join(name)).unwrap();
-            std::fs::write(dir.path().join(name).join("file"), name).unwrap();
-        }
-        std::fs::write(dir.path().join("b/secret"), "secret").unwrap();
-        std::fs::copy(
-            concat!(
+#[cfg(target_os = "linux")]
+fn install_server(root: &Path) -> Vec<PathBuf> {
+    let script = root.join("server.py");
+    let source = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/mcp_servers/workers.py"
+    );
+    std::fs::copy(source, &script).unwrap();
+    vec!["python3".into(), script]
+}
+
+/// Under a name of its own, by which its processes are found.
+#[cfg(windows)]
+fn install_server(root: &Path) -> Vec<PathBuf> {
+    static IMAGE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let image = root.join(format!("w{}.exe", uuid::Uuid::new_v4().simple()));
+    let bytes = IMAGE.get_or_init(|| {
+        let built = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+            .args(["--edition=2021", "-o"])
+            .arg(&image)
+            .arg(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/tests/fixtures/mcp_servers/workers.py"
-            ),
-            dir.path().join("server.py"),
-        )
-        .unwrap();
-        let d = dir.path().display().to_string();
-        let syscalls = SYSCALLS.split_whitespace().collect::<Vec<_>>().join(" ");
-        let text = format!(
-            r#"policy version=4
-defaults {{ syscalls {{ allow {syscalls}; }} }}
-logging fail_closed=#false
+                "/tests/fixtures/windows_isolation/worker_server.rs"
+            ))
+            .output()
+            .expect("run rustc");
+        let errors = String::from_utf8_lossy(&built.stderr);
+        assert!(built.status.success(), "{errors}");
+        std::fs::read(&image).unwrap()
+    });
+    std::fs::write(&image, bytes).unwrap();
+    vec![image]
+}
+
+/// What the server needs beside its tools.
+#[cfg(target_os = "linux")]
+fn base_policy(server: &[PathBuf]) -> String {
+    let syscalls = SYSCALLS.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!(
+        r#"defaults {{ syscalls {{ allow {syscalls}; }} }}
 sandbox require_lifetime_boundary=#false
 runtime {{
     filesystem {{
@@ -67,18 +88,66 @@ runtime {{
         allow "/lib" mode="exec"
         allow "/lib64" mode="exec"
         allow "/etc"
-        allow "{d}/server.py"
+        allow "{}"
     }}
-}}
-server "s" {{
-    {server}
-}}
-"#,
-            server = server.replace("DIR", &d),
+}}"#,
+        server[1].display()
+    )
+}
+
+#[cfg(windows)]
+fn base_policy(server: &[PathBuf]) -> String {
+    let image = server[0].display().to_string().replace('\\', "/");
+    format!(r#"runtime {{ filesystem {{ allow "{image}" mode="exec"; }} }}"#)
+}
+
+#[cfg(target_os = "linux")]
+const MECHANISMS: (&str, &[&str]) = ("--linux-mechanism", &["native", "namespaced"]);
+#[cfg(windows)]
+const MECHANISMS: (&str, &[&str]) = ("--windows-mechanism", &["appcontainer"]);
+
+impl Setup {
+    fn new(server: &str) -> Self {
+        let mut dir = tempfile::Builder::new();
+        dir.prefix("writ-workers-");
+        // Outside `/tmp` and `/run`, which the namespaced route covers.
+        #[cfg(target_os = "linux")]
+        let dir = dir.tempdir_in("/var/tmp").unwrap();
+        #[cfg(windows)]
+        let dir = dir.tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let root = PathBuf::from(root.to_str().unwrap().trim_start_matches(r"\\?\"));
+        for name in ["a", "b", "c"] {
+            std::fs::create_dir(root.join(name)).unwrap();
+            std::fs::write(root.join(name).join("file"), name).unwrap();
+        }
+        std::fs::write(root.join("b/secret"), "secret").unwrap();
+        let program = install_server(&root);
+        let text = format!(
+            "policy version=4\nlogging fail_closed=#false\n{}\nserver \"s\" {{\n{}\n}}\n",
+            base_policy(&program),
+            server.replace("DIR", &root.display().to_string().replace('\\', "/")),
         );
-        let policy = dir.path().join("policy.kdl");
+        let policy = root.join("policy.kdl");
         std::fs::write(&policy, text).unwrap();
-        Self { dir, policy }
+        #[allow(unused_mut)] // only Windows adds to it
+        let mut setup = Self {
+            root,
+            policy,
+            server: program,
+            #[cfg(windows)]
+            inherited: Vec::new(),
+            _dir: dir,
+        };
+        #[cfg(windows)]
+        {
+            setup.inherited = setup.all_container_entries("");
+            // icacls puts the path before the first and flags after each.
+            for sid in &mut setup.inherited {
+                *sid = sid.split(':').next().unwrap().to_string();
+            }
+        }
+        setup
     }
 
     fn command(&self, command: &str, options: &[&str], server: &[&str]) -> Command {
@@ -92,27 +161,30 @@ server "s" {{
             .args(options)
             .arg("--policy")
             .arg(&self.policy)
-            .args(["--", "python3"])
-            .arg(self.dir.path().join("server.py"))
-            .arg(self.dir.path())
+            .arg("--")
+            .args(&self.server)
+            .arg(&self.root)
             .args(server)
-            .current_dir(self.dir.path())
+            .current_dir(&self.root)
             .env_remove("MCP_WRIT_SKIP_SANDBOX")
             .env(
                 mcp_writ::policy::authority::POLICY_APPROVAL_SHA256_ENV,
                 digest,
             );
+        #[cfg(windows)]
+        cmd.env("MCP_WRIT_ACL_RECOVERY_DIR", self.root.join("recovery"))
+            .env("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1");
         cmd
     }
 
     fn start(&self, mechanism: &str, server: &[&str]) -> Session<'_> {
-        let report = self.dir.path().join("report.json");
-        let audit = self.dir.path().join("audit.jsonl");
+        let report = self.root.join("report.json");
+        let audit = self.root.join("audit.jsonl");
         for old in [&report, &audit] {
             let _ = std::fs::remove_file(old);
         }
         let options = [
-            "--linux-mechanism",
+            MECHANISMS.0,
             mechanism,
             "--report",
             report.to_str().unwrap(),
@@ -155,7 +227,7 @@ server "s" {{
     /// The mechanisms this machine can keep the processes apart with.
     fn mechanisms(&self) -> Vec<&'static str> {
         let mut out = Vec::new();
-        for mechanism in ["native", "namespaced"] {
+        for mechanism in MECHANISMS.1.iter().copied() {
             let mut session = self.start(mechanism, &[]);
             if session.handshake().is_some() {
                 assert!(session.finish().success);
@@ -170,6 +242,47 @@ server "s" {{
     }
 
     /// How many processes run the server itself.
+    #[cfg(windows)]
+    fn servers(&self) -> usize {
+        self.processes().len()
+    }
+
+    #[cfg(windows)]
+    fn processes(&self) -> Vec<String> {
+        let name = self.server[0].file_name().unwrap().to_str().unwrap();
+        let output = Command::new("tasklist")
+            .args(["/fo", "csv", "/nh", "/fi", &format!("imagename eq {name}")])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        let lines = text.lines().filter(|line| line.contains(name));
+        lines.map(str::to_owned).collect()
+    }
+
+    /// Which SIDs of containers and grants the permissions of a folder name.
+    #[cfg(windows)]
+    fn container_entries(&self, name: &str) -> Vec<String> {
+        let mut sids = self.all_container_entries(name);
+        // Those that the temporary folder had before.
+        sids.retain(|sid| !self.inherited.iter().any(|old| sid.starts_with(old)));
+        sids
+    }
+
+    #[cfg(windows)]
+    fn all_container_entries(&self, name: &str) -> Vec<String> {
+        let output = Command::new("icacls")
+            .arg(self.root.join(name))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        let sids = text.split_whitespace().filter(|w| w.contains("S-1-15-"));
+        sids.map(str::to_owned).collect()
+    }
+
+    /// How many processes run the server itself.
+    #[cfg(target_os = "linux")]
     fn servers(&self) -> usize {
         let is_server = |line: &&String| line.split(' ').next().unwrap().contains("python3");
         self.processes().iter().filter(is_server).count()
@@ -177,8 +290,9 @@ server "s" {{
 
     /// The command lines of the server's processes, with those that only
     /// set up or watch a sandbox.
+    #[cfg(target_os = "linux")]
     fn processes(&self) -> Vec<String> {
-        let script = self.dir.path().join("server.py").display().to_string();
+        let script = self.server[1].display().to_string();
         std::fs::read_dir("/proc")
             .unwrap()
             .flatten()
@@ -274,7 +388,7 @@ impl Session<'_> {
             std::thread::sleep(Duration::from_millis(20));
         };
         assert_eq!(self.setup.processes(), [""; 0], "a process was left behind");
-        let read = |name| std::fs::read_to_string(self.setup.dir.path().join(name));
+        let read = |name| std::fs::read_to_string(self.setup.root.join(name));
         End {
             success: status.success(),
             stderr: self.errors.recv_timeout(LIMIT).unwrap(),
@@ -351,7 +465,7 @@ fn each_process_reaches_only_what_its_tool_may() {
         assert_eq!(setup.servers(), 2, "{mechanism}: 'c' was not called");
 
         let (b, reached) = session.call("b", &format!(r#""op":"kill","pid":{a}"#));
-        if mechanism == "native" {
+        if mechanism != "namespaced" {
             assert_ne!(a, b);
             assert_eq!(reached, "PermissionError");
             let (_, reached) = session.call("a", &format!(r#""op":"kill","pid":{b}"#));
@@ -360,21 +474,8 @@ fn each_process_reaches_only_what_its_tool_may() {
             // A PID namespace of its own.
             assert_eq!(reached, "ProcessLookupError");
         }
-        // CAP_SYS_PTRACE and CAP_PERFMON.
-        for (tool, cap) in [("a", 19), ("a", 38), ("b", 19), ("b", 38)] {
-            let (_, held) = session.call(tool, &format!(r#""op":"bounding","cap":{cap}"#));
-            assert!(
-                held == "0" || mechanism == "namespaced" || !is_root(),
-                "{tool} holds {cap}"
-            );
-        }
-        let name = format!(r#""name":"writ-{}""#, std::process::id());
-        session.call("b", &format!(r#""op":"bind",{name}"#));
-        let (_, joined) = session.call("a", &format!(r#""op":"connect",{name}"#));
-        assert_ne!(
-            joined, "ok",
-            "{mechanism}: an abstract socket connects them"
-        );
+        #[cfg(target_os = "linux")]
+        capabilities_and_abstract_sockets(mechanism, &mut session);
 
         let end = session.finish();
         assert!(end.success, "{mechanism}: {}", end.stderr);
@@ -384,11 +485,35 @@ fn each_process_reaches_only_what_its_tool_may() {
         for once in ["session.started", "server.connected", "session.ended"] {
             assert_eq!(end.count(once), 1, "{once}: {}", end.audit);
         }
+        #[cfg(windows)]
+        for name in ["", "a", "b", "c"] {
+            assert_eq!(setup.container_entries(name), [""; 0], "{name}");
+        }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn capabilities_and_abstract_sockets(mechanism: &str, session: &mut Session) {
+    // CAP_SYS_PTRACE and CAP_PERFMON.
+    for (tool, cap) in [("a", 19), ("a", 38), ("b", 19), ("b", 38)] {
+        let (_, held) = session.call(tool, &format!(r#""op":"bounding","cap":{cap}"#));
+        assert!(
+            held == "0" || mechanism == "namespaced" || !is_root(),
+            "{tool} holds {cap}"
+        );
+    }
+    let name = format!(r#""name":"writ-{}""#, std::process::id());
+    session.call("b", &format!(r#""op":"bind",{name}"#));
+    let (_, joined) = session.call("a", &format!(r#""op":"connect",{name}"#));
+    assert_ne!(
+        joined, "ok",
+        "{mechanism}: an abstract socket connects them"
+    );
 }
 
 /// Without a rule on the network a process may have such a socket, and only
 /// its own Landlock domain keeps the others away from it.
+#[cfg(target_os = "linux")]
 #[test]
 fn an_abstract_socket_stays_within_its_process() {
     let setup = Setup::new(&format!(
@@ -410,6 +535,7 @@ fn an_abstract_socket_stays_within_its_process() {
     assert!(end.success, "{}", end.stderr);
 }
 
+#[cfg(target_os = "linux")]
 fn is_root() -> bool {
     // Safety: cannot fail and touches no memory.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
@@ -420,7 +546,7 @@ fn is_root() -> bool {
 fn shared_tools_have_one_process_with_all_permissions() {
     let shared = TOOLS.replace(r#""split" control="a""#, r#""shared""#);
     let setup = Setup::new(&shared);
-    let mut session = setup.start("native", &[]);
+    let mut session = setup.start(MECHANISMS.1[0], &[]);
     session.handshake().unwrap();
     for file in ["a", "b", "c"] {
         let (_, said) = session.call("a", &format!(r#""op":"read","name":"{file}""#));
@@ -463,6 +589,41 @@ fn a_process_that_ends_takes_the_session_with_it() {
     }
 }
 
+/// Nothing is left of a launch that was killed, once another one has run.
+#[cfg(windows)]
+#[test]
+fn a_killed_launch_leaves_neither_processes_nor_permissions() {
+    let setup = Setup::new(TOOLS);
+    for mechanism in setup.mechanisms() {
+        let mut session = setup.start(mechanism, &[]);
+        session.handshake().unwrap();
+        session.call("b", "");
+        assert_eq!(setup.servers(), 2);
+        assert!(!setup.container_entries("a").is_empty());
+        assert!(!setup.container_entries("b").is_empty());
+        session.child.kill().unwrap();
+        let input = session.input.take();
+        // Their job ends the processes, a moment after its last handle.
+        let limit = Instant::now() + LIMIT;
+        while setup.servers() > 0 {
+            assert!(Instant::now() < limit, "the processes did not end");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        session.wait();
+        drop(input);
+
+        let mut session = setup.start(mechanism, &[]);
+        session.handshake().unwrap();
+        let end = session.finish();
+        assert!(end.success, "{}", end.stderr);
+        for name in ["", "a", "b", "c"] {
+            assert_eq!(setup.container_entries(name), [""; 0], "{name}");
+        }
+        assert!(!setup.root.join("recovery").exists(), "a record is left");
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn a_stop_signal_ends_every_process() {
     let setup = Setup::new(TOOLS);
@@ -502,8 +663,8 @@ fn a_process_that_does_not_fit_gets_no_calls() {
         // A denied file got another name after the launch.
         let mut session = setup.start(mechanism, &[]);
         session.handshake().unwrap();
-        let link = setup.dir.path().join("b/link");
-        std::fs::hard_link(setup.dir.path().join("b/secret"), &link).unwrap();
+        let link = setup.root.join("b/link");
+        std::fs::hard_link(setup.root.join("b/secret"), &link).unwrap();
         let refused = session.ask("b", "");
         std::fs::remove_file(&link).unwrap();
         let refused = refused.unwrap();
@@ -527,7 +688,7 @@ fn a_process_that_cannot_start_stops_the_launch() {
     let setup = Setup::new(TOOLS);
     let plan = |mechanism| {
         let output = setup
-            .command("plan", &["--linux-mechanism", mechanism], &[])
+            .command("plan", &[MECHANISMS.0, mechanism], &[])
             .output()
             .unwrap();
         String::from_utf8(output.stdout).unwrap()
@@ -536,8 +697,8 @@ fn a_process_that_cannot_start_stops_the_launch() {
         let report = plan(mechanism);
         assert!(report.contains(r#""status":"ready""#), "{report}");
 
-        let link = setup.dir.path().join("b/link");
-        std::fs::hard_link(setup.dir.path().join("b/secret"), &link).unwrap();
+        let link = setup.root.join("b/link");
+        std::fs::hard_link(setup.root.join("b/secret"), &link).unwrap();
         let mut session = setup.start(mechanism, &[]);
         assert!(session.handshake().is_none());
         let end = session.finish();

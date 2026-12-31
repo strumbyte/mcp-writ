@@ -1336,7 +1336,8 @@ WSL: no `wsl.exe` probe runs unless the selected target asks for it.
 
 `run --report`, `run-image --report`, and `plan --report` produce
 machine-readable JSON reports that share one schema family
-(`schema_version` — currently `"1"` for both). Compatibility is handled by
+(`schema_version` — currently `"2"` for launch reports and `"1"` for plan
+reports). Compatibility is handled by
 schema version: additive fields may appear within a version; a reader must
 tolerate unknown fields. A bump of `schema_version` signals a breaking
 shape change and is recorded in the
@@ -1346,7 +1347,7 @@ A launch report carries:
 
 | Field | Content |
 |---|---|
-| `schema_version` | `"1"` |
+| `schema_version` | `"2"` |
 | `launch_id` | UUIDv7 — the same value stamped on this launch's audit events (`correlation_id`) so report ↔ audit join is one lookup |
 | `created_at` | UTC ISO-8601 with milliseconds |
 | `target` | `host_os`, `substrate_os`, `workload_os`, `workload_arch`, `substrate`, `engine` |
@@ -1357,6 +1358,7 @@ A launch report carries:
 | `observations` | Per-control observed `state` (`verified` / `partially_applied` / `skipped` / `unknown` / `failed` / …) with `basis` and `phase` |
 | `code_identity` | What the launch's hash pins fixed: `kind` (`native_file` / `interpreted_script` / `launcher_or_module` / `inline_eval` / `image_digest` / `image_tag`), the `resolved` executable or image reference, `pins` (per entry: `type`, `target`, `hash`, `role`, `checks`), and the `pinned` / `mutable` scope notes. `null` when no launch pipeline ran (pre-launch CLI/policy failures) |
 | `result` | Final outcome `{status, detail, exit_code}` — `running`, `exited`, `failed`, or `interrupted` |
+| `workers` | For a `policy version=4`, one entry for each process that runs tools of the server; empty for versions 1 to 3: `name`, `control` (it answers everything but tool calls, and runs its own `tools`; `plan` and `observations` above are its own), `tools`, `status` (`running`, `exited`, `failed`, or `not_started` when none of its tools was called; the control worker starts with the session, so it is `running` before any call), `detail`, `exit_code`, and `enforcement` (`backend`, `plan` and `observations` of that process; `null` for the control worker and for one that was not started). While the session runs, the file has the state at its start: a process that starts later stays `not_started` in it until the session ends. In the host's report of a container or VM launch, `workers` is empty and `plan` and `observations` are those of the host; the processes are in the guest's report, at `guest.report`. See [`policy version=4`](policy-authoring.md#policy-version4--per-worker-permissions-early) |
 | `isolation` | The isolation record for a `run-image` launch: `configured` (the requested method, from `--isolation`), `verified` (what the backend confirmed it applied — `null` when the launch was refused before confirmation), `unit` (the boundary granularity — `container` or `vm`), `unit_id` (the substrate-assigned unit identifier, e.g. the container id), and `detail`. `null` when no isolation backend was involved (native `run`) |
 
 Inside `code_identity`, each pin's `checks` lists the points where its
@@ -2570,7 +2572,7 @@ Policy files are written in [KDL](https://kdl.dev/). MCP Writ validates the poli
 
 | Node / property | Type | Required | Default | Description |
 |-----------------|------|----------|---------|-------------|
-| `policy version` | integer | Yes | — | Policy format version (`1` to `4`; `2` is required for schema-v2 features such as `deputy` blocks and `mcp` rules; `3` switches composition to additive-by-default with explicit `replace=#true` — see [policy authoring](policy-authoring.md#policy-version3--additive-by-default-replace-is-explicit); `4` declares per-worker permissions and can be checked and planned, but not launched yet) |
+| `policy version` | integer | Yes | — | Policy format version (`1` to `4`; `2` is required for schema-v2 features such as `deputy` blocks and `mcp` rules; `3` switches composition to additive-by-default with explicit `replace=#true` — see [policy authoring](policy-authoring.md#policy-version3--additive-by-default-replace-is-explicit); `4` declares per-worker permissions and starts where the platform can enforce it — see [policy authoring](policy-authoring.md#policy-version4--per-worker-permissions-early)) |
 | `transport` | node | No | stdio | `type="stdio"` (HTTP listen is parsed but not a v1 runtime path) |
 | `extends` / `include` | string path | No | — | Inherit or split KDL files (relative to the including file; cycles rejected). Declared fields override the inherited values — including values an included file's ancestors or matching `when` blocks set — and a merge that weakens a fail-secure posture (a listener grant, open egress, `secret-overlay`, audit flags, the `environment` restriction) warns at load naming the file that declared it |
 | `defaults.filesystem` | `allow` / `deny` | No | empty | Linux Landlock paths; `mode="read"` (default), `mode="write"`, or `mode="exec"`. Landlock is additive; policies that deny a child path beneath an allowed parent are rejected because the OS layer cannot express that restriction. `mode="exec"` marks a directory the workload may *map code from* — macOS emits `file-read*` + `file-map-executable` so dyld can load its dylibs; on Linux it is read-equivalent (Landlock's read rights already include `Execute`); on Windows it lands as a read-only grant (execution follows readability). Exec implies read, never write — a path overlapping a writable grant, in either direction, is rejected at load (a writable+executable dir is a drop-and-run channel). `mode="exec"` is global-only: a per-tool `filesystem` has no launch-time code mapping, so the spelling is rejected there. **Windows:** these paths become AppContainer ACL grants from the **global** lists only; matching is **case-insensitive**. POSIX roots such as `/workspace` are not rewritten to the current drive |
@@ -3222,11 +3224,12 @@ Each line carries:
 | `outcome` | string | `success` / `failure` / `unknown` (vocabulary below) |
 | `action` | string | `allowed` / `denied` / `observed` / `modified` |
 | `target_server` | string or `null` | MCP server name the event refers to |
+| `worker` | string | Name of the server process the event is about. Present on `worker.*` events only |
 | `target_tool` | string or `null` | Tool name for `tool_call.*` events; the MCP method name for `mcp_message.*` events |
 | `request_id` | string or `null` | The client's own JSON-RPC `id` of the request the event answers — kept verbatim (a string id keeps its quotes, a numeric id stays bare; parse the stored string as a JSON value). Internal request ids are never echoed |
 | `policy_id` / `policy_version` / `policy_hash` | string or `null` | Bound policy identity context |
 | `details` | string or `null` | Free-form reason (for example the hidden tool names) |
-| `enforcement` | object or `null` | On `server.connected`/`server.error`, the structured digest of the launch's enforcement plan + observations (shape below); `null` on every other event |
+| `enforcement` | object or `null` | On `server.connected`/`server.error` and `worker.started`/`worker.error`, the structured digest of the launch's enforcement plan + observations (shape below); `null` on every other event, and on a `worker.error` whose process was refused before its sandbox was set up, for example because the server program had changed |
 | `guard_version` | string | mcp-writ package version |
 
 `outcome` reports whether the requested operation completed — it is not
@@ -3256,9 +3259,18 @@ indicator.
 - `system`: `guard.started`, `guard.stopped`, `audit.reopened`
 - `configuration`: `policy.loaded`, `policy.reloaded`, `policy.error`
 - `session`: `session.started`, `session.ended`
-- `server`: `server.connected`, `server.disconnected`, `server.error`
+- `server`: `server.connected`, `server.disconnected`, `server.error`,
+  `worker.started`, `worker.stopped`, `worker.error`
 - `supply_chain`: `hash.verified`, `hash.mismatch`, `tools_list.changed`,
   `tools_list.verified`, `manifest.finding`
+
+`worker.*` appears only when the tools of a server run in several processes
+(`policy version=4` with `workers "split"`), and only for those beside the
+control worker. `worker.started` means that the process gets calls from then
+on, `worker.stopped` that it is gone. `worker.error` means that it could not
+be started, or that its tools or its protocol version differ from the control
+worker's; its calls fail, and the rest of the session goes on. The session has
+one set of `session.*` and `server.*` events, however many processes run.
 
 `mcp_message.*` records the per-frame verdict on MCP traffic that is not a
 `tools/call` — method-ledger requests, responses, and notifications in both

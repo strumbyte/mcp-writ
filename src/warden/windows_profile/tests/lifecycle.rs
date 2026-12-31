@@ -1235,6 +1235,8 @@ struct GrantHolder {
     stop: PathBuf,
     package: PathBuf,
     sid: Vec<u8>,
+    /// Of its grant on the folder `shared` beside `root`, if there is one.
+    shared: Vec<u8>,
 }
 
 impl GrantHolder {
@@ -1254,6 +1256,7 @@ impl GrantHolder {
             stop: exchange.join("stop"),
             package: PathBuf::new(),
             sid: Vec::new(),
+            shared: Vec::new(),
         };
         let ready = exchange.join("ready");
         wait_until("the grant holder is ready", || {
@@ -1261,6 +1264,7 @@ impl GrantHolder {
             ready.exists()
         });
         holder.sid = std::fs::read(exchange.join("sid")).unwrap();
+        holder.shared = std::fs::read(exchange.join("shared")).unwrap_or_default();
         holder.package = std::fs::read_to_string(exchange.join("package"))
             .unwrap()
             .into();
@@ -1277,6 +1281,21 @@ impl GrantHolder {
         let mut sandbox = AppContainerSandbox::new("grant-holder").unwrap();
         sandbox.grant_path(Path::new(&root), true).unwrap();
         sandbox.park_propagated_pins();
+        let shared = Path::new(&root).with_file_name("shared");
+        if shared.is_dir() {
+            let key = GrantKey {
+                path: shared.clone(),
+                access: crate::enforcement::FsAccess::Read,
+                pieces: None,
+            };
+            sandbox
+                .use_shared_grant(&SharedGrants::default(), key, |entries| {
+                    entries.grant_path(&shared, true).map(|()| None)
+                })
+                .unwrap();
+            let sid = &sandbox.shared[0].sid().buffer;
+            std::fs::write(exchange.join("shared"), sid).unwrap();
+        }
         let package = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
             .join("Packages")
             .join(&sandbox.profile_name);
@@ -1338,6 +1357,9 @@ fn next_launch_recovers_a_killed_launch_and_leaves_a_live_one() {
     let leaving = nested.join("leaving.txt");
     std::fs::write(&inside, b"fixture").unwrap();
     std::fs::write(&leaving, b"fixture").unwrap();
+    let shared = base.join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::write(shared.join("file"), b"fixture").unwrap();
 
     let mut live = GrantHolder::start(NAME, &root);
     let mut killed = GrantHolder::start(NAME, &root);
@@ -1361,6 +1383,11 @@ fn next_launch_recovers_a_killed_launch_and_leaves_a_live_one() {
     killed.child.kill().unwrap();
     killed.child.wait().unwrap();
     assert!(acl_has_sid_bytes(&root, &killed.sid));
+    let shared = [shared.clone(), shared.join("file")];
+    for object in &shared {
+        assert!(acl_has_sid_bytes(object, &killed.shared));
+        assert!(!acl_has_sid_bytes(object, &killed.sid));
+    }
     recover_host_appcontainers();
     wait_until("the killed launch's profile is deleted", || {
         !killed.package.exists()
@@ -1369,14 +1396,22 @@ fn next_launch_recovers_a_killed_launch_and_leaves_a_live_one() {
         assert!(!acl_has_sid_bytes(object, &killed.sid), "{object:?}");
         assert!(acl_has_sid_bytes(object, &live.sid), "{object:?}");
     }
+    for object in &shared {
+        assert!(!acl_has_sid_bytes(object, &killed.shared), "{object:?}");
+        assert!(acl_has_sid_bytes(object, &live.shared), "{object:?}");
+    }
     assert!(live.package.is_dir());
-    wait_until("only the live launch's journal is left", || {
-        std::fs::read_dir(&store).unwrap().count() == 1
+    // One for its container, one for the grant.
+    wait_until("only the live launch's journals are left", || {
+        std::fs::read_dir(&store).unwrap().count() == 2
     });
 
     live.stop();
     for object in objects {
         assert!(!acl_has_sid_bytes(object, &live.sid), "{object:?}");
+    }
+    for object in &shared {
+        assert!(!acl_has_sid_bytes(object, &live.shared), "{object:?}");
     }
     assert!(!live.package.exists());
     assert!(!store.exists(), "an orderly exit leaves no record behind");

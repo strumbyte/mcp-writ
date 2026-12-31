@@ -11,6 +11,17 @@ use crate::workload::resolve_launch;
 use super::host::{env_fail_on_check, host_os_check};
 use super::report::{base_report, check, failing_check, finalize, load_policy_check};
 
+#[cfg(any(target_os = "linux", windows))]
+fn split_check(reason: String) -> PlanCheck {
+    failing_check(
+        "workers.split",
+        reason,
+        "change what the reason names, or use 'workers \"shared\"' if every tool may have all \
+         of these permissions"
+            .to_string(),
+    )
+}
+
 /// Native mode: `mcp-writ plan --policy <path> -- <command>`.
 pub(super) async fn diagnose_native(args: &PlanArgs) -> PlanReport {
     let target = match args.windows_mechanism {
@@ -479,13 +490,7 @@ pub(super) async fn diagnose_native(args: &PlanArgs) -> PlanReport {
                     && let Some(reason) =
                         crate::warden::siblings::native_refusal(&processes[at].policy)
                 {
-                    report.checks.push(failing_check(
-                        "workers.split",
-                        named(at, reason),
-                        "change what the reason names, or use 'workers \"shared\"' if every \
-                         tool may have all of these permissions"
-                            .to_string(),
-                    ));
+                    report.checks.push(split_check(named(at, reason)));
                 }
             }
             None => {
@@ -517,6 +522,17 @@ pub(super) async fn diagnose_native(args: &PlanArgs) -> PlanReport {
                     remediation,
                 ));
             }
+        }
+    }
+
+    #[cfg(windows)]
+    if processes.len() > 1 && skip_reason.is_none() {
+        let processes: Vec<_> = processes
+            .iter()
+            .map(|p| (p.worker.as_deref().unwrap_or_default(), &p.policy))
+            .collect();
+        if let Some(reason) = crate::warden::appcontainer_siblings_refusal(&processes) {
+            report.checks.push(split_check(reason));
         }
     }
 

@@ -803,6 +803,17 @@ impl Scan {
         Coverage::Pieces(pieces)
     }
 
+    /// Whether the grant for `root` reaches `path`, unless a deny covers it.
+    /// It does not reach what lies in a folder that had to be taken out.
+    #[cfg(any(windows, test))]
+    pub(crate) fn reaches(&self, root: &Path, path: &Path) -> bool {
+        path.starts_with(root)
+            && !path
+                .ancestors()
+                .take_while(|folder| folder.starts_with(root))
+                .any(|folder| self.excluded.contains(folder))
+    }
+
     /// The folders granted entry by entry, with the number of grants each
     /// needs, in path order.
     #[cfg_attr(target_os = "macos", allow(dead_code))]
@@ -954,6 +965,30 @@ impl Scan {
             }
             budget.note(&folder, count);
         }
+        Ok(unlisted)
+    }
+
+    /// Visit what the grant for `path` reaches. Returns the folders in it that
+    /// cannot be listed, though the server could open files in them by name.
+    #[cfg(windows)]
+    pub(crate) fn each_allowed(
+        &self,
+        path: &Path,
+        limits: ScanLimits,
+        mut each: impl FnMut(&Path),
+    ) -> Result<Vec<PathBuf>, ScanError> {
+        let mut unlisted = Vec::new();
+        self.walk_allowed(
+            &[path.to_path_buf()],
+            &mut Budget::new(limits),
+            &mut |seen| {
+                match seen {
+                    Seen::Object(path) => each(path),
+                    Seen::Unlisted(folder) => unlisted.push(folder.to_path_buf()),
+                }
+                Ok(())
+            },
+        )?;
         Ok(unlisted)
     }
 

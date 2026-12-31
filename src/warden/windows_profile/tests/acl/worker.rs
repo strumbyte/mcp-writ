@@ -127,20 +127,84 @@ fn access_every_package_has_is_found() {
     let folder = root.join("folder");
     std::fs::write(&file, b"").unwrap();
     std::fs::create_dir(&folder).unwrap();
+    const NONE: PackageAccess = PackageAccess::NONE;
+    const READ: PackageAccess = PackageAccess::READ;
+    const WRITE: PackageAccess = PackageAccess::WRITE;
+    let both = |access: PackageAccess| access.and(PackageAccess::EXECUTE);
+    let sids = |lpac, capabilities: &[&str]| ContainerSids::new(lpac, capabilities).unwrap();
+    let (all, few) = (sids(false, &[]), sids(true, &[]));
     // AC: all application packages; WD: everyone, which no container is.
     for (path, sddl, open) in [
-        (&file, "D:P(A;;FA;;;OW)(A;;FR;;;WD)", false),
-        (&file, "D:P(A;;FA;;;OW)(A;;FR;;;AC)", true),
-        (&file, "D:P(A;;FA;;;OW)(A;;0x80;;;AC)", false),
-        (&file, "D:P(A;;FA;;;OW)(A;;FX;;;AC)", true),
-        (&file, "D:P(A;;FA;;;OW)(A;;SD;;;AC)", true),
-        (&folder, "D:P(A;OICI;FA;;;OW)(A;;0x20;;;AC)", false),
-        (&folder, "D:P(A;OICI;FA;;;OW)(A;OICIIO;FR;;;AC)", true),
+        (&file, "D:P(A;;FA;;;OW)(A;;FR;;;WD)", NONE),
+        (&file, "D:P(A;;FA;;;OW)(A;;FR;;;AC)", READ),
+        (&file, "D:P(A;;FA;;;OW)(A;;0x80;;;AC)", NONE),
+        (&file, "D:P(A;;FA;;;OW)(A;;FX;;;AC)", both(NONE)),
+        (&file, "D:P(A;;FA;;;OW)(A;;0x1200A9;;;AC)", both(READ)),
+        (&file, "D:P(A;;FA;;;OW)(A;;FA;;;AC)", PackageAccess::ALL),
+        (&file, "D:P(A;;FA;;;OW)(A;;SD;;;AC)", WRITE),
+        (&file, "D:P(A;;FA;;;OW)(A;;0x2;;;AC)", WRITE),
+        // Whoever may change the permissions or the owner can take the rest.
+        (&file, "D:P(A;;FA;;;OW)(A;;WD;;;AC)", PackageAccess::ALL),
+        (&file, "D:P(A;;FA;;;OW)(A;;WO;;;AC)", PackageAccess::ALL),
+        // A condition is taken as met.
+        (
+            &file,
+            "D:P(A;;FA;;;OW)(XA;;FR;;;AC;(Member_of {SID(BA)}))",
+            READ,
+        ),
+        (
+            &file,
+            "D:P(A;;FA;;;OW)(XA;;FR;;;WD;(Member_of {SID(BA)}))",
+            NONE,
+        ),
+        (&folder, "D:P(A;OICI;FA;;;OW)(A;;0x20;;;AC)", NONE),
+        (&folder, "D:P(A;OICI;FA;;;OW)(A;OICIIO;FR;;;AC)", READ),
+        (&folder, "D:P(A;OICI;FA;;;OW)(A;;0x2;;;AC)", WRITE),
     ] {
         crate::testutil::set_dacl_from_sddl(path, sddl);
-        assert_eq!(open_to_packages(path, false).unwrap(), open, "{sddl}");
-        assert!(!open_to_packages(path, true).unwrap(), "{sddl}");
+        assert_eq!(package_access(path, &all).unwrap(), open, "{sddl}");
+        assert_eq!(package_access(path, &few).unwrap(), NONE, "{sddl}");
         assert!(usable_by_user(path), "{sddl}");
+    }
+    let named = capabilities::capability_sid_string("internetClient").unwrap();
+    crate::testutil::set_dacl_from_sddl(&file, &format!("D:P(A;;FA;;;OW)(A;;FR;;;{named})"));
+    assert_eq!(package_access(&file, &all).unwrap(), NONE);
+    for (capability, open) in [("internetClient", READ), ("internetClientServer", NONE)] {
+        let sids = sids(true, &[capability]);
+        assert_eq!(package_access(&file, &sids).unwrap(), open, "{capability}");
+    }
+    assert!(ContainerSids::new(false, &["unknown"]).is_err());
+}
+
+#[test]
+fn only_entries_that_allow_a_container_something_count() {
+    let sids = ContainerSids::new(false, &["internetClient"]).unwrap();
+    let capability = OwnedSid::from_well_known(lookup_capability("internetClient").unwrap());
+    let everyone: [u32; 3] = [0x0000_0101, 0x0100_0000, 0];
+    let others = PSID(everyone.as_ptr() as *mut c_void);
+    let entry = |sid: PSID, kind: u8, cut: usize| {
+        let mut bytes = access_allowed_ace_bytes(sid, 1, 0).unwrap();
+        bytes[0] = kind;
+        let size = (bytes.len() - cut) as u16;
+        bytes[2..4].copy_from_slice(&size.to_le_bytes());
+        let words = bytes.as_chunks::<4>().0.iter();
+        let mut words: Vec<u32> = words.map(|word| u32::from_ne_bytes(*word)).collect();
+        sids.may_be_allowed_by(std::ptr::NonNull::new(words.as_mut_ptr().cast()).unwrap())
+    };
+    let ours = capability.unwrap();
+    // The simple form and the one with a condition say whom they name.
+    for kind in [0x0, 0x9] {
+        assert!(entry(ours.as_psid(), kind, 0), "{kind:#x}");
+        assert!(!entry(ours.as_psid(), kind, 4), "{kind:#x}");
+        assert!(!entry(others, kind, 0), "{kind:#x}");
+    }
+    // The others that allow something are not read further.
+    for kind in [0x4, 0x5, 0xb] {
+        assert!(entry(others, kind, 0), "{kind:#x}");
+    }
+    // Entries that deny or audit.
+    for kind in [0x1, 0x2, 0x6, 0xa, 0xc, 0xd] {
+        assert!(!entry(ours.as_psid(), kind, 0), "{kind:#x}");
     }
 }
 

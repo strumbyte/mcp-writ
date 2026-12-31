@@ -676,7 +676,10 @@ impl Warden {
             let mut limitations = plan::base_limitations(&self.policy);
             plan::os_limitations(&self.policy, &mut limitations, self.windows_mechanism);
             let mut grants = Vec::new();
-            let mut record_gap = Default::default();
+            let mut session = windows_sandbox::Session {
+                siblings: self.shared_grants.clone(),
+                ..Default::default()
+            };
             // Observations are taken from the spawn path alone: it owns
             // the whole OS-control pipeline (capability probe, policy
             // translation, environment/profile, CreateProcessW), so its
@@ -684,17 +687,15 @@ impl Warden {
             // capture below is not part of OS enforcement and must not
             // mark controls Failed.
             let spawned = match self.windows_mechanism {
-                WindowsNativeMechanism::AppContainer => {
-                    windows_sandbox::spawn_sandboxed_noting_gap(
-                        &self.policy,
-                        program,
-                        command,
-                        args,
-                        opts,
-                        &mut grants,
-                        &mut record_gap,
-                    )
-                }
+                WindowsNativeMechanism::AppContainer => windows_sandbox::spawn_sandboxed_in(
+                    &self.policy,
+                    program,
+                    command,
+                    args,
+                    opts,
+                    &mut grants,
+                    &mut session,
+                ),
                 WindowsNativeMechanism::Psec => windows_psec::spawn_sandboxed(
                     &self.policy,
                     program,
@@ -704,7 +705,7 @@ impl Warden {
                     &mut grants,
                 ),
             };
-            if let Some(reason) = record_gap.get() {
+            if let Some(reason) = session.record_gap.get() {
                 limitations.push(plan::unrecorded_grants_limitation(reason));
             }
             let spawn_err = spawned.as_ref().err().map(|e| e.to_string());

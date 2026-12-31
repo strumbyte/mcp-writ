@@ -1,6 +1,7 @@
 //! Side-effecting Windows AppContainer spawn pipeline.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::enforcement::{ControlState, FsAccess, GrantOrigin, GrantSubject, ProcessGrant};
 use crate::error::{SandboxStage, WardenError};
@@ -8,7 +9,7 @@ use crate::policy::Policy;
 use crate::policy::validator::DenyNames;
 
 use super::super::SpawnOptions;
-use super::super::windows_profile::RecordGap;
+use super::super::windows_profile::{RecordGap, SharedGrants};
 use super::super::worker_files::WorkerFiles;
 use super::grants::{
     grant_intents_for_spawn_with_selected, grant_intents_with_resolution_failure,
@@ -211,21 +212,38 @@ pub fn spawn_sandboxed(
     opts: &SpawnOptions,
     grants_out: &mut Vec<ProcessGrant>,
 ) -> Result<WindowsChild, WinSpawnError> {
-    let mut gap = RecordGap::default();
-    spawn_sandboxed_noting_gap(policy, program, command, args, opts, grants_out, &mut gap)
+    let mut session = Session::default();
+    spawn_sandboxed_in(
+        policy,
+        program,
+        command,
+        args,
+        opts,
+        grants_out,
+        &mut session,
+    )
 }
 
-/// [`spawn_sandboxed`] that also hands out why crash recovery could not
-/// record this launch's grants. It is filled on failed launches too: their
-/// grants stay in place until the cleanup owner has revoked them.
-pub(in crate::warden) fn spawn_sandboxed_noting_gap(
+/// What a launch shares with the session it belongs to.
+#[derive(Default)]
+pub(in crate::warden) struct Session {
+    /// Set where the server runs in several processes.
+    pub(in crate::warden) siblings: Option<Arc<SharedGrants>>,
+    /// Handed out: why crash recovery could not record this launch's grants.
+    /// It is filled on failed launches too: their grants stay in place until
+    /// the cleanup owner has revoked them.
+    pub(in crate::warden) record_gap: RecordGap,
+}
+
+/// [`spawn_sandboxed`] as a part of `session`.
+pub(in crate::warden) fn spawn_sandboxed_in(
     policy: &Policy,
     program: Option<&Path>,
     command: &str,
     args: &[String],
     opts: &SpawnOptions,
     grants_out: &mut Vec<ProcessGrant>,
-    record_gap: &mut RecordGap,
+    session: &mut Session,
 ) -> Result<WindowsChild, WinSpawnError> {
     // A policy shape the grant/capability model cannot deliver must
     // refuse the launch before creating the profile.
@@ -282,7 +300,8 @@ pub(in crate::warden) fn spawn_sandboxed_noting_gap(
     })?;
     sandbox.launch_pins = pins;
     sandbox.no_children = policy.denies_child_processes();
-    *record_gap = RecordGap::clone(&sandbox.record_gap);
+    session.record_gap = RecordGap::clone(&sandbox.record_gap);
+    sandbox.siblings = session.siblings.clone();
     // Check the approved deny targets even if a mutable alias changes
     // while ACLs are being applied. Keep the original spellings too.
     let mut denies = policy.fs.denied_paths.clone();

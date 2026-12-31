@@ -207,6 +207,10 @@ fn revoke_objects_impl(
 pub(super) struct DeferredProfile {
     pub(super) name: String,
     pub(super) sid: PSID,
+    /// Holds `sid` where that is not a profile's.
+    pub(super) grant_sid: Option<OwnedSid>,
+    /// What this profile uses together with others. Let go of last.
+    pub(super) shared: Vec<std::sync::Arc<SharedGrant>>,
     pub(super) grants: Vec<GrantedObject>,
     pub(super) journal: Option<journal::GrantJournal>,
 }
@@ -241,6 +245,13 @@ fn deferred_lock_wait(first: bool, left: std::time::Duration) -> u32 {
 }
 
 impl DeferredProfile {
+    pub(super) fn grantee(&self) -> recovery::Grantee<'_> {
+        match &self.grant_sid {
+            Some(sid) => recovery::Grantee::Sid(&sid.buffer),
+            None => recovery::Grantee::Profile(&self.name),
+        }
+    }
+
     pub(super) fn release_or_defer(self, foreground_wait: std::time::Duration) {
         let label = self.name.clone();
         let (first, observed) = std::sync::mpsc::channel();
@@ -280,8 +291,12 @@ impl DeferredProfile {
         loop {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             let lock_wait = deferred_lock_wait(previous.is_none(), left);
-            let result = revoke_objects(&mut self.grants, self.sid, lock_wait)
-                .and_then(|()| delete_owned_profile(&self.name));
+            let result = revoke_objects(&mut self.grants, self.sid, lock_wait).and_then(|()| {
+                match self.grant_sid {
+                    Some(_) => Ok(()),
+                    None => delete_owned_profile(&self.name),
+                }
+            });
             let Err(error) = result else {
                 self.discard_journal();
                 completed = true;
@@ -319,10 +334,14 @@ impl DeferredProfile {
             }
             std::thread::sleep(std::time::Duration::from_secs(1));
         }
-        // SAFETY: the creator transferred its unique profile name and SID.
-        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        unsafe {
-            let _ = FreeSid(self.sid);
+        // The last user of a shared grant defers its cleanup in turn.
+        drop(std::mem::take(&mut self.shared));
+        if self.grant_sid.is_none() {
+            // SAFETY: the creator transferred its unique profile name and SID.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            unsafe {
+                let _ = FreeSid(self.sid);
+            }
         }
         completed
     }
@@ -333,7 +352,7 @@ impl Drop for AppContainerSandbox {
         if self.container_sid.0.is_null() {
             return;
         }
-        if !self.profile_deleted || !self.granted_objects.is_empty() {
+        if !self.profile_deleted || !self.granted_objects.is_empty() || self.journal.is_some() {
             self.take_profile_owner()
                 .release_or_defer(std::time::Duration::from_secs(5));
             return;
@@ -342,7 +361,7 @@ impl Drop for AppContainerSandbox {
         // Safety: FreeSid releases the SID allocated by CreateAppContainerProfile.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe {
-            if !self.container_sid.0.is_null() {
+            if self.grant_sid.is_none() {
                 let _ = FreeSid(self.container_sid);
             }
         }
