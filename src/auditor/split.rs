@@ -123,6 +123,8 @@ struct Slot {
     /// It was too busy to answer the last check. It gets no further calls
     /// until it has; see [`settle`].
     unchecked: bool,
+    /// Why it did not get a notification of the client while it started.
+    missed: Option<String>,
     /// Held while a log level is passed on, so that the last one stays.
     log_turn: Arc<tokio::sync::Mutex<()>>,
 }
@@ -501,7 +503,7 @@ async fn ask<W>(
     frame: impl FnOnce(u64) -> Result<String, String>,
 ) -> Result<String, String>
 where
-    W: AsyncWrite + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
 {
     let number = shared.next_internal_id.fetch_add(1, Ordering::Relaxed);
     let key = (worker, RpcId::internal(number));
@@ -509,10 +511,12 @@ where
     let (answer, mut answered) = oneshot::channel();
     split.state().asked.insert(key.clone(), answer);
     let result = async {
-        shared
-            .workers
-            .send_within(worker, &frame, split.answer_budget)
-            .await
+        // On its own: whoever asks may be given up at any point, but a frame
+        // that was begun has to be ended before the next one.
+        let (workers, wait) = (shared.workers.clone(), split.answer_budget);
+        let sent =
+            tokio::spawn(async move { workers.send_within(worker, &frame, wait).await }).await;
+        sent.map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
         loop {
             let busy = shared.wire.lock().await.is_busy(worker);
@@ -687,7 +691,7 @@ async fn compare_definitions<W>(
     worker: WorkerId,
 ) -> Result<(), String>
 where
-    W: AsyncWrite + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
 {
     loop {
         // The caller's deadline bounds the wait.
@@ -704,6 +708,9 @@ where
         // is either ready before the next one or compared after it.
         let _epoch = shared.list_epoch.lock().await;
         let mut state = split.state();
+        if let Some(reason) = &state.slots[worker.index()].missed {
+            return Err(format!("it did not take a notification: {reason}"));
+        }
         let moved = shared.list_busy.load(Ordering::SeqCst)
             || state.generation != generation
             || state.slots[worker.index()].changed;
@@ -725,7 +732,7 @@ async fn definitions<W>(
     worker: WorkerId,
 ) -> Result<String, String>
 where
-    W: AsyncWrite + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
 {
     let template = shared.last_list_template.lock().await.clone();
     let mut pages = S2cListState::for_worker(worker);
@@ -855,7 +862,7 @@ fn check_everyone<W>(shared: &ProxyShared<W>, split: &Split<W>) {
 /// costs surplus messages, which the Auditor drops, so it is only recorded.
 async fn sync_log_level<W>(shared: &ProxyShared<W>, split: &Split<W>, worker: WorkerId)
 where
-    W: AsyncWrite + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
 {
     let turn = split.state().slots[worker.index()].log_turn.clone();
     let _turn = turn.lock().await;
@@ -906,7 +913,7 @@ where
 }
 
 /// Sends a client notification to every tool worker that is up. One that
-/// cannot take it while it still starts fails its own start.
+/// cannot take it while it still starts is not used.
 pub(crate) async fn broadcast<W>(
     shared: &ProxyShared<W>,
     split: &Split<W>,
@@ -919,10 +926,14 @@ where
         let sent = shared
             .workers
             .send_within(worker, frame, split.answer_budget);
-        if let Err(e) = sent.await
-            && split.is_ready(worker)
-        {
-            return Err(e);
+        if let Err(e) = sent.await {
+            let mut state = split.state();
+            let slot = &mut state.slots[worker.index()];
+            match slot.phase {
+                Phase::Ready => return Err(e),
+                Phase::Starting => slot.missed = Some(e.to_string()),
+                Phase::NotStarted | Phase::Failed(_) => {}
+            }
         }
     }
     Ok(())

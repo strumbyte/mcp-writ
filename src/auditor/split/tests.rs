@@ -46,13 +46,15 @@ struct Script {
     /// Answers the client's `initialize` before it has read all of it, and so
     /// before the Auditor knows that the request was sent.
     answers_early: bool,
+    /// How much it can be sent before it reads.
+    room: Option<usize>,
     /// Does one thing after another: ends each `tools/call`, before it reads
     /// on, only when the test lets it.
     serial: Option<Arc<Notify>>,
     /// While set, `tools/list` gets no answer.
     lists_nothing: Arc<AtomicBool>,
     /// At a request with this method stops listening, says what it says and
-    /// stays up.
+    /// from then on only what the test makes it say.
     stops_listening: Option<(&'static str, Arc<AtomicBool>, Says)>,
     /// How long the Auditor waits for an answer, if not as in production.
     answer_budget: Option<Duration>,
@@ -94,7 +96,8 @@ impl Handle {
 }
 
 fn serve_script(script: Script) -> (DuplexStream, DuplexStream, oneshot::Receiver<()>, Handle) {
-    let room = if script.answers_early { 16 } else { 64 * 1024 };
+    let ample = if script.answers_early { 16 } else { 64 * 1024 };
+    let room = script.room.unwrap_or(ample);
     let (input, theirs_in) = tokio::io::duplex(room);
     let (mut theirs_out, output) = tokio::io::duplex(64 * 1024);
     let (end, ended) = oneshot::channel();
@@ -142,6 +145,9 @@ fn serve_script(script: Script) -> (DuplexStream, DuplexStream, oneshot::Receive
             {
                 drop(lines);
                 for text in says(&extract_raw_id(&line).unwrap()) {
+                    let _ = theirs_out.write_all(format!("{text}\n").as_bytes()).await;
+                }
+                while let Some(text) = said.recv().await {
                     let _ = theirs_out.write_all(format!("{text}\n").as_bytes()).await;
                 }
                 return std::future::pending().await;
@@ -919,6 +925,33 @@ async fn changed_roots_do_not_end_the_session_over_a_worker_that_still_starts() 
 }
 
 #[tokio::test]
+async fn a_worker_that_missed_the_changed_roots_is_not_used() {
+    let writer = Script {
+        stops_listening: Some(("tools/list", Arc::new(AtomicBool::new(true)), |_| {
+            Vec::new()
+        })),
+        ..Script::default()
+    };
+    let mut s = session(Script::default(), writer, Ok(Script::default()));
+    s.open().await;
+    s.call(1, "write").await;
+    let writer = s.started(WRITER).await;
+    writer.saw("tools/list").await;
+    s.send(r#"{"jsonrpc":"2.0","method":"notifications/roots/list_changed"}"#)
+        .await;
+    // Its answer shows that the notification was dealt with.
+    s.call(2, "read").await;
+    assert!(s.next().await.contains(r#""id":2"#));
+    let list = replies(&Script::default(), &writer.last()).remove(0);
+    writer.say.send(list).unwrap();
+    let answer = s.next().await;
+    assert!(
+        answer.contains(r#""id":1"#) && answer.contains("did not take a notification"),
+        "{answer}"
+    );
+}
+
+#[tokio::test]
 async fn a_client_whose_listing_cannot_be_repeated_is_told_under_its_id() {
     fn lists(id: &str) -> Vec<String> {
         let tool = |name: &str| {
@@ -1066,6 +1099,65 @@ mod v26 {
         s.next().await
     }
 
+    #[tokio::test]
+    async fn a_failed_start_leaves_no_half_frame_in_the_control_workers_input() {
+        fn pings(_: &str) -> Vec<String> {
+            vec![r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#.into()]
+        }
+        let go = Arc::new(Notify::new());
+        let control = Script {
+            room: Some(100),
+            serial: Some(go.clone()),
+            ..Script::default()
+        };
+        let writer = Script {
+            stops_listening: Some(("server/discover", Arc::new(AtomicBool::new(true)), pings)),
+            ..Script::default()
+        };
+        let mut s = session(control, writer, Ok(Script::default()));
+        request(&mut s, "1", "tools/list", "").await;
+        assert!(s.next().await.contains("write"));
+        // From here on the control worker reads nothing.
+        request(
+            &mut s,
+            "2",
+            "tools/call",
+            r#","name":"read","arguments":{}"#,
+        )
+        .await;
+        s.control.saw("tools/call").await;
+        request(
+            &mut s,
+            "3",
+            "tools/call",
+            r#","name":"write","arguments":{}"#,
+        )
+        .await;
+        let answer = s.next().await;
+        assert!(
+            answer.contains(r#""id":3"#) && answer.contains("does not listen"),
+            "{answer}"
+        );
+        go.notify_one();
+        assert!(s.next().await.contains(r#""id":2"#));
+        request(
+            &mut s,
+            "4",
+            "tools/call",
+            r#","name":"read","arguments":{}"#,
+        )
+        .await;
+        go.notify_one();
+        let answer = s.next().await;
+        assert!(
+            answer.contains(r#""id":4"#) && answer.contains("result"),
+            "{answer}"
+        );
+        for line in s.control.seen.lock().unwrap().iter() {
+            assert!(nojson::RawJson::parse(line).is_ok(), "{line}");
+        }
+    }
+
     fn with_listen(on_listen: fn(&str) -> Vec<String>) -> Session {
         let writer = Script {
             on_listen: Some(on_listen),
@@ -1176,6 +1268,21 @@ mod v26 {
         )
         .await;
         assert!(s.next().await.contains(r#""id":3"#));
+    }
+
+    #[tokio::test]
+    async fn a_worker_ends_only_the_client_subscriptions_it_answers() {
+        let mut s = plain();
+        call_write(&mut s).await;
+        let filter = r#","notifications":{"toolsListChanged":true}"#;
+        request(&mut s, r#""a""#, "subscriptions/listen", filter).await;
+        assert!(s.next().await.contains("acknowledged"));
+        let cancel =
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"a"}}"#;
+        s.worker(WRITER).say.send(cancel.to_string()).unwrap();
+        s.silent().await;
+        s.control.say.send(cancel.to_string()).unwrap();
+        assert_eq!(s.next().await, cancel);
     }
 
     #[tokio::test]

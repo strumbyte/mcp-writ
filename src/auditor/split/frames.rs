@@ -198,7 +198,7 @@ async fn notification<W>(
 }
 
 impl<W> Split<W> {
-    pub(super) fn is_ready(&self, worker: WorkerId) -> bool {
+    fn is_ready(&self, worker: WorkerId) -> bool {
         self.state().slots[worker.index()].phase == super::Phase::Ready
     }
 }
