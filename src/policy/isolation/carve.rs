@@ -948,12 +948,11 @@ impl Scan {
         &self,
         limits: ScanLimits,
         mut each: impl FnMut(&Path),
-    ) -> Result<(), ScanError> {
+    ) -> Result<BTreeSet<PathBuf>, ScanError> {
         self.walk_denied(&mut Budget::new(limits), &mut |path| {
             each(path);
             Ok(())
         })
-        .map(|_| ())
     }
 
     /// Refuse when a denied file has another name in the allowed ranges.

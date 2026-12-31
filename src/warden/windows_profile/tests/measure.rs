@@ -117,7 +117,7 @@ fn run(sids: Vec<OwnedSid>, script: &str) -> Result<String, String> {
     sandbox.capability_sids = sids;
     let system = std::env::var_os("SystemRoot").expect("SystemRoot");
     let cmd = PathBuf::from(system).join("System32\\cmd.exe");
-    let args = ["/d", "/s", "/c", script].map(String::from);
+    let args = ["/d", "/v:on", "/s", "/c", script].map(String::from);
     let mut child = sandbox
         .spawn(Some(&cmd), "cmd.exe", &args, &SpawnOptions::default())
         .map_err(|e| e.into_warden_error().to_string())?;
@@ -164,6 +164,37 @@ fn capability_sids_of_our_own() {
         println!(
             "MEASURE {count} capabilities: {:?}",
             run(sids, "echo started")
+        );
+    }
+}
+
+/// Whether a container opens a file that every package may read, by its
+/// path, in a folder that gives the container less and less.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn a_known_file_in_a_closed_folder() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let plain = root.display().to_string().replace(r"\\?\", "");
+    for (name, sddl) in [
+        ("listed", "D:P(A;;FA;;;WD)(A;;0x1200a9;;;AC)"),
+        ("passed", "D:P(D;;0x1;;;WD)(A;;FA;;;WD)(A;;0x20;;;AC)"),
+        ("closed", "D:P(D;;0x1;;;WD)(A;;FA;;;WD)"),
+    ] {
+        let folder = root.join(name);
+        std::fs::create_dir(&folder).unwrap();
+        let file = folder.join("data");
+        std::fs::write(&file, "readable\r\n").unwrap();
+        crate::testutil::set_dacl_from_sddl(&file, "D:P(A;;FA;;;WD)(A;;FR;;;AC)");
+        crate::testutil::set_dacl_from_sddl(&folder, sddl);
+        let by_user = std::fs::read_to_string(&file).is_ok();
+        // `type` may list the folder first; this only opens the file.
+        let script = format!("set /p text=<{plain}\\{name}\\data& echo got !text!");
+        let shown = run(Vec::new(), &script);
+        crate::testutil::set_dacl_from_sddl(&folder, "D:P(A;OICI;FA;;;WD)");
+        println!(
+            "MEASURE folder {name}: user read {by_user}, container read {}, {shown:?}",
+            shown.as_ref().is_ok_and(|text| text.contains("readable"))
         );
     }
 }

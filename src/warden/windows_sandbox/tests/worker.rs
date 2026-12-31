@@ -132,6 +132,40 @@ fn an_open_file_below_a_denied_folder_stops_the_launch() {
 }
 
 #[test]
+fn a_folder_without_a_listing_below_a_denied_one_stops_the_launch() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let closed = root.join("private\\closed");
+    std::fs::create_dir_all(&closed).unwrap();
+    std::fs::create_dir(root.join("work")).unwrap();
+    let policy = worker(&root, &[deny(&root.join("private"))]);
+    prepare_worker(&policy, None).expect("everything can be inspected");
+    // Everything but listing it.
+    crate::testutil::set_dacl_from_sddl(&closed, "D:P(D;;0x1;;;WD)(A;;FA;;;WD)");
+    let result = prepare_worker(&policy, None).map(|_| ());
+    let outside = worker(&root.join("work"), &[deny(&root.join("private"))]);
+    let reported = prepare_worker(&outside, None).map(|files| {
+        planned_intents(
+            &outside,
+            None,
+            "cmd.exe",
+            &SpawnOptions::default(),
+            Some(&files),
+        )
+        .into_iter()
+        .filter_map(|(grant, _)| grant.reason)
+        .any(|reason| reason.contains("their own permissions open"))
+    });
+    crate::testutil::set_dacl_from_sddl(&closed, "D:P(A;OICI;FA;;;WD)");
+    let text = result
+        .expect_err("what the folder holds is unknown")
+        .to_string();
+    assert!(text.contains("private\\closed"), "{text}");
+    assert!(text.contains("cannot be listed"), "{text}");
+    assert!(reported.expect("the deny is outside the allowed range"));
+}
+
+#[test]
 fn the_private_folder_is_granted_beside_wildcard_denies() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().canonicalize().unwrap();

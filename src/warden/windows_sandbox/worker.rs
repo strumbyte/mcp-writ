@@ -129,7 +129,7 @@ pub(in crate::warden) fn prepare(
     }
     // Below a denied folder too: a file there can have permissions of its own.
     let mut open = None;
-    files
+    let unlisted = files
         .scan
         .each_denied(ScanLimits::default(), |path| {
             if open.is_none() {
@@ -137,7 +137,20 @@ pub(in crate::warden) fn prepare(
             }
         })
         .map_err(|e| WardenError::sandbox_setup(SandboxStage::Prepare, e.to_string()))?;
-    if let Some((path, problem)) = open {
+    // Outside the allowed ranges this is reported, see `intents`: a deny
+    // written there as a precaution should not stop every launch.
+    let hidden = || {
+        let folder = unlisted.into_iter().find(|folder| {
+            files.grants.iter().any(|grant| {
+                matches!(&grant.place, Place::Found { path, .. } if folder.starts_with(path))
+            })
+        })?;
+        let problem = "cannot be listed, so it may hold a file that is open to every AppContainer \
+                       by its own permissions; allow a range without it, make it readable, or use \
+                       --windows-mechanism psec";
+        Some((folder, problem.to_string()))
+    };
+    if let Some((path, problem)) = open.or_else(hidden) {
         return Err(refuse(format!(
             "'{}', denied by '{}', {problem}",
             path.display(),
@@ -188,6 +201,18 @@ pub(super) fn intents(files: &WorkerFiles) -> Vec<(ProcessGrant, Option<WinApply
             })),
         );
     }
-    out.extend(files.notes().into_iter().map(|note| (note, None)));
+    out.extend(files.notes().into_iter().map(|mut note| {
+        if let (
+            GrantSubject::Rule {
+                kind: "fs_unverified",
+                ..
+            },
+            Some(reason),
+        ) = (&note.subject, &mut note.reason)
+        {
+            reason.push_str(", nor files that their own permissions open to every AppContainer");
+        }
+        (note, None)
+    }));
     out
 }
