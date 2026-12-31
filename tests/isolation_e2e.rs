@@ -388,6 +388,8 @@ fn child_processes_start_only_where_allowed() {
     let script = format!("allow \"{}\"", dir.path().join("server.sh").display());
     let probe = policy(dir.path(), &script, r#"tool "t""#);
     let mechanisms = mechanisms(dir.path(), &probe);
+    // An old kernel or a filter around the test may not offer it.
+    let has_clone3 = end_child(clone3());
     std::fs::write(dir.path().join(SERVER_MARK), "").unwrap();
     for mechanism in mechanisms {
         for (process, tool, allowed) in [
@@ -405,7 +407,7 @@ fn child_processes_start_only_where_allowed() {
                     ("fork", allowed),
                     ("clone", allowed),
                     ("spawn", allowed),
-                    ("clone3", allowed),
+                    ("clone3", allowed && has_clone3),
                     ("replace", true),
                     ("spawn_after_replace", allowed),
                 ],
@@ -414,23 +416,39 @@ fn child_processes_start_only_where_allowed() {
     }
 }
 
+/// A fork through `clone3`.
+fn clone3() -> libc::c_long {
+    // SAFETY: `clone_args` is a structure of integers.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let mut args: libc::clone_args = unsafe { std::mem::zeroed() };
+    args.exit_signal = libc::SIGCHLD as u64;
+    // SAFETY: the size is that of the structure passed.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe { libc::syscall(libc::SYS_clone3, &raw const args, size_of_val(&args)) }
+}
+
+/// Ends the child of a call that returned twice, and waits for it in the
+/// parent. Returns whether there was one.
+fn end_child(pid: libc::c_long) -> bool {
+    if pid == 0 {
+        // SAFETY: nothing of the copied process is used.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe { libc::_exit(0) };
+    }
+    if pid > 0 {
+        // SAFETY: waits for the child just created.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe { libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), 0) };
+    }
+    pid > 0
+}
+
 /// Runs inside the sandbox, on a thread of the test harness.
 fn try_to_start_processes() {
     let report = |name: &str, ok: bool| eprintln!("{name} {}", if ok { "yes" } else { "no" });
-    // The result of a call that returns twice where it succeeds.
     let twice = |name: &str, pid: libc::c_long| {
         let error = std::io::Error::last_os_error().raw_os_error();
-        if pid == 0 {
-            // SAFETY: nothing of the copied process is used.
-            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-            unsafe { libc::_exit(0) };
-        }
-        report(name, pid > 0);
-        if pid > 0 {
-            // SAFETY: waits for the child just created.
-            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-            unsafe { libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), 0) };
-        }
+        report(name, end_child(pid));
         error
     };
     report("thread", std::thread::spawn(|| 7).join().unwrap() == 7);
@@ -442,13 +460,7 @@ fn try_to_start_processes() {
     twice("clone", unsafe {
         libc::syscall(libc::SYS_clone, libc::SIGCHLD, 0, 0, 0, 0)
     });
-    // SAFETY: `clone_args` is a structure of integers.
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    let mut args: libc::clone_args = unsafe { std::mem::zeroed() };
-    args.exit_signal = libc::SIGCHLD as u64;
-    // SAFETY: as above; the size is that of the structure passed.
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    let pid = unsafe { libc::syscall(libc::SYS_clone3, &raw const args, size_of_val(&args)) };
+    let pid = clone3();
     let error = twice("clone3", pid);
     assert!(pid > 0 || error == Some(libc::ENOSYS), "{error:?}");
     report("spawn", Command::new("/bin/true").status().is_ok());

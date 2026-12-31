@@ -1569,8 +1569,8 @@ pub(crate) fn delegating_launcher(argv0: &str) -> Option<(DelegatingLauncher, St
 pub(crate) fn needs_child_processes(argv0: &str, exe: &Path) -> Option<String> {
     let launcher = [argv0, &exe.to_string_lossy()]
         .into_iter()
-        .find_map(delegating_launcher)
-        .filter(|(kind, stem)| match kind {
+        .filter_map(delegating_launcher)
+        .find(|(kind, stem)| match kind {
             DelegatingLauncher::ExecsArgv => stem.contains("timeout"),
             // These run a script themselves.
             DelegatingLauncher::WorkloadResolver => !matches!(stem.as_str(), "bun" | "deno"),

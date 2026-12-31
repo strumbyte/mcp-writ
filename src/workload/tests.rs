@@ -1159,6 +1159,7 @@ fn launchers_that_need_child_processes_are_named() {
         ("npx", "/usr/lib/node_modules/npm/bin/npx-cli.js"),
         ("uv", "/usr/bin/uv"),
         ("server", "/usr/bin/timeout"),
+        ("env", "/usr/bin/timeout"),
         ("cmd.exe", "C:/Windows/System32/cmd.exe"),
     ] {
         let text = note(argv0, exe).unwrap_or_else(|| panic!("{argv0}"));

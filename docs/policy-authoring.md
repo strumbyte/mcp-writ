@@ -558,7 +558,7 @@ server "files" {
 
 Without `process { allow }` in `runtime` or in a tool of the same worker, the server cannot start child processes. Threads work. Where they are allowed, child processes have the same limits as the server. Keep in mind:
 
-- `npx`, `uvx`, `uv run`, `npm` and the like start the server as another process. Launch the server itself, as in `node server.js`, or declare `runtime { process { allow } }`. The `python.exe` of a venv on Windows does the same; launching the Python it was made from needs no permission. `run` and `plan` say so when the name shows it.
+- `npx`, `uvx`, `uv run`, `npm` and the like start the server as another process. Launch the server itself, as in `node server.js`, or declare `runtime { process { allow } }`. The `python.exe` of a venv on Windows starts the Python it was made from as another process. Launching that Python directly needs no permission, but it does not find packages installed only in the venv; declare the permission in that case. `run` and `plan` say so when the name shows it.
 - On Linux the server can still replace itself with another program (`execve`). That adds no process and lifts no limit.
 - The ban has been tested on Linux and with AppContainer on Windows. PSEC and macOS apply it without a test on a real machine. They warn at launch, and you should not rely on it there.
 
