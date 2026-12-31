@@ -77,6 +77,9 @@ pub fn write_event_jsonl(session_id: &str, event: &AuditEvent) -> String {
             Some(s) => f.member("target_tool", s.as_str())?,
             None => f.member("target_tool", &JsonNull)?,
         };
+        if let Some(worker) = &event.worker {
+            f.member("worker", worker.as_str())?;
+        }
         match &event.request_id {
             Some(s) => f.member("request_id", s.as_str())?,
             None => f.member("request_id", &JsonNull)?,

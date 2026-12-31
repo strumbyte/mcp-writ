@@ -396,6 +396,11 @@ struct CachedScan {
 }
 
 impl ScanCache {
+    /// The next user scans again: the last scan belongs to an earlier step.
+    pub(crate) fn forget(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     /// The flag tells whether the scan is a new one.
     pub(crate) fn scan(
         &self,

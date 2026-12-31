@@ -315,6 +315,9 @@ pub(super) struct LinuxSandboxBits {
     /// only on routes whose setup needs privilege the untrusted image
     /// must never inherit (`ebpf-run`).
     pub(super) demote: Option<CredDrop>,
+    /// The process is one of several of a server: see
+    /// [`siblings`](super::siblings).
+    pub(super) apart: bool,
 }
 
 /// Workload credential plan for the DEMOTE stage. Setup stages run
@@ -423,6 +426,7 @@ pub(super) fn prepare_linux_child_sandbox_for_launch(
         cgroup_procs: None,
         exec_uncloak_fds: Vec::new(),
         demote: None,
+        apart: false,
     })
 }
 
@@ -494,41 +498,12 @@ fn apply_cred_drop(drop: &CredDrop) -> std::io::Result<()> {
         }
         // Inheritable only — permitted/effective stay populated so the
         // remaining demote syscalls still pass their capability checks;
-        // the `setuid` below clears both for real. (libc does not export
-        // the capget/capset payload types — they are stable uapi.)
-        const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
-        #[repr(C)]
-        struct CapUserHeader {
-            version: u32,
-            pid: i32,
-        }
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct CapUserData {
-            effective: u32,
-            permitted: u32,
-            inheritable: u32,
-        }
-        // Safety: zeroed is a valid all-zero capability payload.
-        let header = CapUserHeader {
-            version: LINUX_CAPABILITY_VERSION_3,
-            pid: 0,
-        };
-        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        let mut data: [CapUserData; 2] = unsafe { std::mem::zeroed() };
-        // Safety: valid stack pointers; SYS_capget fills `data`.
-        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        if unsafe { libc::syscall(libc::SYS_capget, &header, data.as_mut_ptr()) } != 0 {
-            return Err(last_error());
-        }
+        // the `setuid` below clears both for real.
+        let mut data = super::siblings::caps()?;
         for d in &mut data {
             d.inheritable = 0;
         }
-        // Safety: valid stack pointers; SYS_capset semantics.
-        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        if unsafe { libc::syscall(libc::SYS_capset, &header, data.as_ptr()) } != 0 {
-            return Err(last_error());
-        }
+        super::siblings::set_caps(&data)?;
         // Supplementary groups — needs CAP_SETGID, still held.
         // Safety: null list + 0 count is the documented clear call.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
@@ -617,6 +592,7 @@ pub(super) fn prepare_linux_child_sandbox_ebpf(
         cgroup_procs: None,
         exec_uncloak_fds: Vec::new(),
         demote: None,
+        apart: false,
     })
 }
 
@@ -661,6 +637,7 @@ pub(super) fn prepare_linux_child_sandbox_namespaced(
         cgroup_procs: None,
         exec_uncloak_fds: Vec::new(),
         demote: None,
+        apart: false,
     })
 }
 
@@ -802,6 +779,12 @@ impl LinuxSandboxBits {
         // the spawn, never a degrade.
         if let Some(demote) = &self.demote
             && let Err(e) = apply_cred_drop(demote)
+        {
+            record_fail(rec, stage::DEMOTE, &e);
+            return Err(e);
+        }
+        if self.apart
+            && let Err(e) = super::siblings::drop_reaching_caps()
         {
             record_fail(rec, stage::DEMOTE, &e);
             return Err(e);

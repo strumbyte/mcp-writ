@@ -583,6 +583,7 @@ pub async fn run(options: &SandboxRunOptions) -> Result<i32, Box<dyn std::error:
             detail: None,
         }),
         correction_candidates: None,
+        workers: Vec::new(),
     };
     if let Some(path) = &options.report {
         // Check report storage before any VM or workload is started.
@@ -994,6 +995,7 @@ mod tests {
             guest: None,
             isolation: None,
             correction_candidates: None,
+            workers: Vec::new(),
         };
 
         let err = collect(&mut report, rw.path(), &identity, &key, false, false)

@@ -456,6 +456,22 @@ impl RunningChild {
         self.unotify_listener.take()
     }
 
+    /// Completes `plan` with what the namespaced route counted. The last
+    /// point at which its numbers move is the end of the child.
+    pub(crate) fn record_proxy(&mut self, plan: &mut crate::enforcement::EnforcementPlan) {
+        #[cfg(target_os = "linux")]
+        if let Some(source) = self.namespaced_report_source()
+            && let Some(mechanism) = plan.mechanism.as_mut()
+        {
+            let session = mechanism.namespaced.get_or_insert_with(Default::default);
+            session.sandbox_applied = source.sandbox_applied;
+            session.proxy_lost = source.proxy_lost.load(std::sync::atomic::Ordering::Relaxed);
+            session.stats = Some(source.stats.snapshot());
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = plan;
+    }
+
     /// The namespaced session's report source (`Some` only for a
     /// `linux-namespaced` spawn) — cloned Arcs, so the caller's handle
     /// reads the live counters until the proxy exits. Refreshes the

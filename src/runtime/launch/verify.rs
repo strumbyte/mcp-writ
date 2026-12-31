@@ -240,7 +240,7 @@ impl<'a> PreparedLaunch<'a> {
         #[cfg(unix)]
         let fd_exec_plan = match &self.spawn_pin {
             Some(pin) => match pin.fd_exec_plan(argv, resolved_exe) {
-                Ok(plan) => Some(plan),
+                Ok(plan) => Some(std::sync::Arc::new(plan)),
                 Err(source) => {
                     let detail = format!("supply chain verification failed at spawn: {source}");
                     let report = self.fail.fail(

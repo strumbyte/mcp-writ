@@ -449,6 +449,8 @@ mod sandbox_exec;
 pub(crate) mod sbpl_deny;
 #[cfg(target_os = "linux")]
 mod seccomp_impl;
+#[cfg(target_os = "linux")]
+pub(crate) mod siblings;
 /// The `spawn_*` family — unsandboxed launch, sandboxed spawn, and the
 /// async spawn/report pipeline — kept beside the `Warden` core so this
 /// module stays the type-and-selection surface.
@@ -560,6 +562,9 @@ pub struct Warden {
     /// confirm descendant exit. It must acquire a lifetime handle before exec.
     #[cfg(target_os = "linux")]
     pub(crate) pinned_launch: bool,
+    /// The process is one of several of a server.
+    #[cfg(target_os = "linux")]
+    pub(crate) apart: bool,
     #[cfg(target_os = "linux")]
     pub(crate) guest_spawn_pin: Option<std::sync::Arc<crate::verifier::hash::SpawnPin>>,
     /// PR-33 — the allowlist snapshot the launch bound via
@@ -614,6 +619,8 @@ impl Warden {
             guest_entrypoint: false,
             #[cfg(target_os = "linux")]
             pinned_launch: false,
+            #[cfg(target_os = "linux")]
+            apart: false,
             #[cfg(target_os = "linux")]
             guest_spawn_pin: None,
             env_contract: None,

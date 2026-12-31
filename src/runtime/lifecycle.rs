@@ -17,10 +17,10 @@ use std::path::Path;
 use uuid::Uuid;
 
 use crate::audit_log::{
-    Action, AuditEvent, AuditLogger, EventType, Outcome, PolicyAuditContext, Severity,
-    encode_audit_field_value,
+    Action, AuditEvent, AuditLogger, EmbeddedJson, EventType, Outcome, PolicyAuditContext,
+    Severity, encode_audit_field_value,
 };
-use crate::enforcement::{LaunchOutcome, LaunchReport};
+use crate::enforcement::{LaunchOutcome, LaunchReport, WorkerReport};
 use crate::policy::Policy;
 
 /// Identity shared by every audit record of one launch.
@@ -334,6 +334,66 @@ pub fn server_disconnected(
         details.push_str(&format!(" exit_code={code}"));
     }
     event.details = Some(details);
+    logger.log(event);
+}
+
+fn worker_event(
+    ctx: &SessionAuditContext,
+    event_type: EventType,
+    outcome: Outcome,
+    worker: &WorkerReport,
+) -> AuditEvent {
+    let mut event = lifecycle_event(ctx, event_type, outcome);
+    event.worker = Some(worker.name.clone());
+    event
+}
+
+/// `worker.started`: a process beside the control worker's gets calls from
+/// now on. `extra` names what its sandbox lacks.
+pub(crate) fn worker_started(
+    logger: &AuditLogger,
+    ctx: &SessionAuditContext,
+    worker: &WorkerReport,
+    extra: &str,
+    enforcement: Option<EmbeddedJson>,
+) {
+    let mut event = worker_event(ctx, EventType::WorkerStarted, Outcome::Success, worker);
+    event.details = Some(format!("session_id={}{extra}", logger.session_id()));
+    event.enforcement = enforcement;
+    logger.log(event);
+}
+
+/// `worker.stopped`: the counterpart, after its process is gone.
+pub(crate) fn worker_stopped(
+    logger: &AuditLogger,
+    ctx: &SessionAuditContext,
+    worker: &WorkerReport,
+) {
+    let mut event = worker_event(ctx, EventType::WorkerStopped, Outcome::Success, worker);
+    let mut details = format!("session_id={}", logger.session_id());
+    if let Some(code) = worker.exit_code {
+        details.push_str(&format!(" exit_code={code}"));
+    }
+    if let Some(detail) = &worker.detail {
+        details.push_str(&format!(" {detail}"));
+    }
+    event.details = Some(details);
+    logger.log(event);
+}
+
+/// `worker.error`: a process could not be started, or was not let into the
+/// session.
+pub(crate) fn worker_error(
+    logger: &AuditLogger,
+    ctx: &SessionAuditContext,
+    worker: &WorkerReport,
+    enforcement: Option<EmbeddedJson>,
+) {
+    let mut event = worker_event(ctx, EventType::WorkerError, Outcome::Failure, worker);
+    event.severity = Severity::High;
+    let detail = worker.detail.as_deref().unwrap_or_default();
+    event.details = Some(format!("session_id={} {detail}", logger.session_id()));
+    event.enforcement = enforcement;
     logger.log(event);
 }
 

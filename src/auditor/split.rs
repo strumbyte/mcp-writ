@@ -52,8 +52,6 @@ pub(crate) const LIST_CHANGED: &str = "notifications/tools/list_changed";
 /// From the start of a worker's process to its first call.
 const START_BUDGET: Duration = Duration::from_secs(60);
 /// One answer to a request of the Auditor's own.
-// For the launch of a session with several processes, which comes next.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) const ANSWER_BUDGET: Duration = Duration::from_secs(30);
 /// From the end of a process's output to the end of the process.
 const EXIT_BUDGET: Duration = Duration::from_millis(250);

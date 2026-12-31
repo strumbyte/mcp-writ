@@ -287,6 +287,7 @@ async fn real_main(output: CliOutput) {
                 guest: None,
                 isolation: None,
                 correction_candidates: None,
+                workers: Vec::new(),
             };
             if let Err(e) = report.write_to(path) {
                 eprintln!(

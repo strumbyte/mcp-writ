@@ -302,6 +302,7 @@ impl HostRunRec {
             }),
             isolation: Some(self.isolation),
             correction_candidates: None,
+            workers: Vec::new(),
         }
     }
 }

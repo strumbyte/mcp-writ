@@ -66,9 +66,8 @@ pub(super) async fn diagnose_native(args: &PlanArgs) -> PlanReport {
         }
     }
     report.checks.push(policy_placement_check(&policy));
-    // The load has checked that there is one process to describe.
-    let process = match crate::policy::isolation::launch::process_policy(&policy, &target) {
-        Ok(process) => process.into_owned(),
+    let processes = match crate::policy::isolation::launch::processes(&policy, &target) {
+        Ok(processes) => processes,
         Err(e) => {
             report.checks.push(failing_check(
                 "policy.isolation",
@@ -79,8 +78,15 @@ pub(super) async fn diagnose_native(args: &PlanArgs) -> PlanReport {
         }
     };
     if policy.uses_isolation() {
-        crate::commands::worker_plan::measure(&mut report.worker_plan, &process);
+        crate::commands::worker_plan::measure(&mut report.worker_plan, &processes);
     }
+    // The one that starts first, and answers everything but tool calls.
+    let process = &processes[0].policy;
+    // Each other process is judged like it, under its name.
+    let named = |at: usize, detail: String| match &processes[at].worker {
+        Some(worker) if processes.len() > 1 => format!("worker '{worker}': {detail}"),
+        _ => detail,
+    };
     report.checks.push(enforcement_artifact_check(&policy));
 
     // command.resolve — a missing executable blocks the launch, so it
@@ -345,12 +351,12 @@ pub(super) async fn diagnose_native(args: &PlanArgs) -> PlanReport {
         && args.windows_mechanism.unwrap_or_default()
             == crate::execution::WindowsNativeMechanism::AppContainer
     {
-        if let Some(reason) = crate::warden::appcontainer_policy_refusal(&process) {
+        if let Some(reason) = crate::warden::appcontainer_policy_refusal(process) {
             let deny_all_egress = process.network.outbound.deny_all_others;
             let inbound_listen = process.network.inbound.allow_listen;
             let http_transport =
                 matches!(&process.transport.type_, crate::policy::TransportType::Http);
-            let remediation = if crate::warden::unenforceable_deny(&process).is_some() {
+            let remediation = if crate::warden::unenforceable_deny(process).is_some() {
                 "remove the denied path, use LPAC with no deny/grant overlap, or select \
                  psec"
                     .to_string()
@@ -417,13 +423,13 @@ pub(super) async fn diagnose_native(args: &PlanArgs) -> PlanReport {
     // mechanism before it runs. A skipped sandbox binds no mechanism
     // — the check records that rather than a phantom selection.
     #[cfg(target_os = "linux")]
-    let linux_selection = if skip_reason.is_some() {
+    let linux_selections = if skip_reason.is_some() {
         report.checks.push(check(
             "linux.mechanism",
             PlanCheckStatus::Pass,
             Some("sandbox skipped — no egress mechanism binds".to_string()),
         ));
-        None
+        Vec::new()
     } else {
         // PR-05 — the same workload visibility `run` screens: the
         // resolved exe and payload arg rooted under a tree init masks
@@ -442,31 +448,53 @@ pub(super) async fn diagnose_native(args: &PlanArgs) -> PlanReport {
                 )
             })
             .unwrap_or_default();
-        Some(crate::warden::select::select_linux_mechanism(
-            args.linux_mechanism.unwrap_or_default(),
-            &process,
-            args.dns_upstream,
-            visibility,
-        ))
+        processes
+            .iter()
+            .map(|process| {
+                crate::warden::select::select_linux_mechanism(
+                    args.linux_mechanism.unwrap_or_default(),
+                    &process.policy,
+                    args.dns_upstream,
+                    visibility.clone(),
+                )
+            })
+            .collect()
     };
     #[cfg(target_os = "linux")]
-    if let Some(sel) = &linux_selection {
+    for (at, sel) in linux_selections.iter().enumerate() {
         match sel.selected {
             Some(m) => {
                 // The plan report's target names the bound mechanism —
                 // the same value `run`'s launch target carries.
-                report.target = report.target.clone().with_native_linux_mechanism(m);
+                if at == 0 {
+                    report.target = report.target.clone().with_native_linux_mechanism(m);
+                }
                 report.checks.push(check(
                     "linux.mechanism",
                     PlanCheckStatus::Pass,
-                    Some(sel.reason.clone()),
+                    Some(named(at, sel.reason.clone())),
                 ));
+                if processes.len() > 1
+                    && m == crate::execution::LinuxNativeMechanism::Native
+                    && let Some(reason) =
+                        crate::warden::siblings::native_refusal(&processes[at].policy)
+                {
+                    report.checks.push(failing_check(
+                        "workers.split",
+                        named(at, reason),
+                        "change what the reason names, or use 'workers \"shared\"' if every \
+                         tool may have all of these permissions"
+                            .to_string(),
+                    ));
+                }
             }
             None => {
                 // A refused selection binds no mechanism — the target
                 // marks the refusal so `sandbox_mechanism` reports null
                 // (matching `run`) instead of the native default.
-                report.target = report.target.clone().with_linux_selection_refused();
+                if at == 0 {
+                    report.target = report.target.clone().with_linux_selection_refused();
+                }
                 let remediation = if sel
                     .missing
                     .iter()
@@ -485,7 +513,7 @@ pub(super) async fn diagnose_native(args: &PlanArgs) -> PlanReport {
                 };
                 report.checks.push(failing_check(
                     "linux.mechanism",
-                    sel.reason.clone(),
+                    named(at, sel.reason.clone()),
                     remediation,
                 ));
             }
@@ -507,15 +535,6 @@ pub(super) async fn diagnose_native(args: &PlanArgs) -> PlanReport {
     // Compute the enforcement plan — the same builders the spawn path
     // uses, so its Failed controls are exactly what a launch would fail
     // on. Nothing is applied and no process is spawned.
-    #[allow(unused_mut)] // only the Linux selection stamp below mutates it
-    let mut warden = crate::warden::Warden::with_windows_mechanism(
-        process.clone(),
-        args.windows_mechanism.unwrap_or_default(),
-    );
-    #[cfg(target_os = "linux")]
-    if let Some(sel) = linux_selection {
-        warden.set_linux_selection(sel);
-    }
     let spawn_opts = crate::warden::SpawnOptions {
         restrict_environment: policy.environment.restrict,
         allowed_names: policy.environment.allowed.clone(),
@@ -533,22 +552,40 @@ pub(super) async fn diagnose_native(args: &PlanArgs) -> PlanReport {
         }
         opts
     };
-    let mut plan =
-        warden.enforcement_plan(resolved.as_deref(), &argv0, &spawn_opts, skip_reason, false);
+    #[cfg(target_os = "linux")]
+    let mut linux_selections = linux_selections.into_iter();
+    let mut plans = processes.iter().map(|process| {
+        #[allow(unused_mut)] // only the Linux selection stamp below mutates it
+        let mut warden = crate::warden::Warden::with_windows_mechanism(
+            process.policy.clone(),
+            args.windows_mechanism.unwrap_or_default(),
+        );
+        #[cfg(target_os = "linux")]
+        if let Some(sel) = linux_selections.next() {
+            warden.set_linux_selection(sel);
+        }
+        warden.enforcement_plan(resolved.as_deref(), &argv0, &spawn_opts, skip_reason, false)
+    });
+    let mut plan = plans.next().expect("a launch has a process");
     crate::warden::add_tools(&mut plan, &policy);
 
     // sandbox.mechanism — the OS controls' build outcome.
-    let failed_os: Vec<&PlannedControl> = plan
-        .controls
-        .iter()
-        .filter(|c| c.layer == ControlLayer::Os && c.state == ControlState::Failed)
+    let failed_os: Vec<String> = std::iter::once(plan.clone())
+        .chain(plans)
+        .enumerate()
+        .flat_map(|(at, plan)| {
+            let failed =
+                |c: &PlannedControl| c.layer == ControlLayer::Os && c.state == ControlState::Failed;
+            plan.controls
+                .into_iter()
+                .filter(failed)
+                .map(|c| format!("{}: {}", c.id, c.reason.as_deref().unwrap_or("(no detail)")))
+                .map(|detail| named(at, detail))
+                .collect::<Vec<_>>()
+        })
         .collect();
     if !failed_os.is_empty() {
-        let detail = failed_os
-            .iter()
-            .map(|c| format!("{}: {}", c.id, c.reason.as_deref().unwrap_or("(no detail)")))
-            .collect::<Vec<_>>()
-            .join("; ");
+        let detail = failed_os.join("; ");
         report.checks.push(failing_check(
             "sandbox.mechanism",
             detail.clone(),

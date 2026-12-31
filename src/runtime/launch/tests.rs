@@ -403,6 +403,7 @@ async fn into_report_reaps_the_take_io_child() {
 
     let logger = AuditLogger::to_tracing();
     let fail = FailCtx {
+        workers: Vec::new(),
         audit_logger: &logger,
         launch_id: uuid::Uuid::new_v4(),
         target: ExecutionTarget::native(),

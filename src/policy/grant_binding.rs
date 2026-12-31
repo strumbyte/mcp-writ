@@ -34,7 +34,7 @@ pub struct GrantBindings {
     pub(crate) scans: super::isolation::carve::ScanCache,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct BoundGrant {
     /// Canonical literal prefix, including any not-yet-created tail.
     pub(crate) resolved: PathBuf,
@@ -118,6 +118,23 @@ impl GrantBindings {
         };
         result.check_overlaps(policy)?;
         Ok(Some(Arc::new(result)))
+    }
+
+    /// The part of the snapshot that `policy` names, for one of the processes
+    /// of the policy it was taken of. A name that is not in it stays unbound.
+    pub(crate) fn only_for(&self, policy: &super::Policy) -> Option<Arc<Self>> {
+        let entries: BTreeMap<_, _> = spellings(policy)
+            .filter_map(|spelling| Some((spelling.clone(), self.get(spelling)?.clone())))
+            .collect();
+        if entries.is_empty() {
+            return None;
+        }
+        Some(Arc::new(Self {
+            cwd: self.cwd.clone(),
+            partial_names: self.partial_names,
+            entries,
+            scans: Default::default(),
+        }))
     }
 
     pub(crate) fn get(&self, spelling: &str) -> Option<&BoundGrant> {

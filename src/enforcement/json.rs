@@ -616,7 +616,16 @@ impl LaunchReport {
                     nojson::object(|f| write_correction_candidates(f, c)),
                 ),
                 None => f.member("correction_candidates", JsonNull),
-            }
+            }?;
+            f.member(
+                "workers",
+                nojson::array(|f| {
+                    for w in &report.workers {
+                        f.element(nojson::object(|f| write_worker(f, w)))?;
+                    }
+                    Ok(())
+                }),
+            )
         })
         .to_string()
     }
@@ -632,6 +641,37 @@ impl LaunchReport {
     pub fn write_to(&self, path: &std::path::Path) -> std::io::Result<()> {
         crate::fspriv::write_file_atomic(path, self.to_json().as_bytes())
     }
+}
+
+fn write_worker(
+    f: &mut nojson::JsonObjectFormatter<'_, '_, '_>,
+    w: &WorkerReport,
+) -> std::fmt::Result {
+    f.member("name", w.name.as_str())?;
+    f.member("control", w.control)?;
+    f.member("tools", &w.tools)?;
+    f.member("status", w.status.as_str())?;
+    f.member("detail", w.detail.as_deref())?;
+    f.member("exit_code", w.exit_code)?;
+    let Some(e) = &w.enforcement else {
+        return f.member("enforcement", JsonNull);
+    };
+    f.member(
+        "enforcement",
+        nojson::object(|f| {
+            f.member("backend", e.backend.as_str())?;
+            f.member("plan", nojson::object(|f| e.plan.write_json(f)))?;
+            f.member(
+                "observations",
+                nojson::array(|f| {
+                    for o in &e.observations {
+                        f.element(nojson::object(|f| write_observation(f, o)))?;
+                    }
+                    Ok(())
+                }),
+            )
+        }),
+    )
 }
 
 fn write_pin(f: &mut nojson::JsonObjectFormatter<'_, '_, '_>, p: &PinResult) -> std::fmt::Result {

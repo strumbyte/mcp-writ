@@ -9,7 +9,7 @@ use crate::error::PolicyError;
 use crate::execution::{ExecutionTarget, TargetOs, WindowsNativeMechanism};
 use crate::pathutil::first_wildcard_name;
 use crate::policy::isolation::carve::pattern::{DenyPattern, DenyShape};
-use crate::policy::isolation::launch::check_launch;
+use crate::policy::isolation::launch::{ProcessPlan, check_launch};
 use crate::policy::isolation::overlap::PathSpace;
 use crate::policy::isolation::plan::{CHILD_PROCESSES, IsolationPlan, WorkerPlan, plan_policy};
 use crate::policy::validator::validate_policy_for_target;
@@ -43,11 +43,15 @@ pub(crate) fn record(
     }))
 }
 
-/// Add what each mechanism would have to write for `process`, the policy of
-/// the only worker, bound to the files of this machine.
-pub(crate) fn measure(record: &mut Option<WorkerPlanRecord>, process: &Policy) {
-    if let Some([worker]) = record.as_mut().map(|r| r.workers.as_mut_slice()) {
-        worker.counts = crate::warden::worker_files::counts(process);
+/// Add what each mechanism would have to write for each of `processes`,
+/// bound to the files of this machine.
+pub(crate) fn measure(record: &mut Option<WorkerPlanRecord>, processes: &[ProcessPlan]) {
+    let Some(record) = record else { return };
+    for process in processes {
+        let mut workers = record.workers.iter_mut();
+        if let Some(worker) = workers.find(|w| Some(&w.name) == process.worker.as_ref()) {
+            worker.counts = crate::warden::worker_files::counts(&process.policy);
+        }
     }
 }
 
@@ -311,8 +315,9 @@ fn outlook(mechanism: Mechanism, policy: &Policy, plan: &IsolationPlan) -> Mecha
             [
                 (
                     Conditional,
-                    "native needs Landlock ABI 6 and no CAP_PERFMON or CAP_SYS_PTRACE; \
-                     namespaced needs its own PID namespace",
+                    "native needs Landlock ABI 6, and as root CAP_SETPCAP, to take away \
+                     what reaches into other processes; namespaced gives each process a \
+                     PID namespace",
                 ),
                 after_tests,
                 after_tests,

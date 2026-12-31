@@ -309,6 +309,7 @@ fn write_early_failure_report(
         // report does not re-assert it.
         isolation: None,
         correction_candidates: None,
+        workers: Vec::new(),
     };
     write_guest_report(report_dir, report_key, &report);
 }
@@ -662,15 +663,12 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    let prepared = mcp_writ::policy::isolation::launch::check_launch(
-        &policy,
-        &mcp_writ::execution::ExecutionTarget::native(),
-    )
-    .map_err(|e| format!("refusing launch: {e}"))
-    .and_then(|()| {
-        mcp_writ::policy::grant_binding::bind_guest(&mut policy, Path::new(GUEST.app_dir))
-            .map_err(|e| format!("refusing guest filesystem grants: {e}"))
-    });
+    let prepared = mcp_writ::policy::isolation::launch::check_guest_launch(&policy)
+        .map_err(|e| format!("refusing launch: {e}"))
+        .and_then(|()| {
+            mcp_writ::policy::grant_binding::bind_guest(&mut policy, Path::new(GUEST.app_dir))
+                .map_err(|e| format!("refusing guest filesystem grants: {e}"))
+        });
     if let Err(detail) = prepared {
         eprintln!("mcp-secure-runner: {detail}");
         write_early_failure_report(

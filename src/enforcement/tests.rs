@@ -150,6 +150,7 @@ fn sample_report() -> LaunchReport {
             detail: None,
         }),
         correction_candidates: None,
+        workers: Vec::new(),
     }
 }
 
@@ -219,7 +220,7 @@ fn launch_report_serializes_all_sections() {
     let json = sample_report().to_json();
     let parsed = nojson::RawJson::parse(&json).expect("valid json");
     let root = parsed.value();
-    assert_eq!(member(root, "schema_version").as_string_str().unwrap(), "1");
+    assert_eq!(member(root, "schema_version").as_string_str().unwrap(), "2");
     assert_eq!(
         member(root, "launch_id").as_string_str().unwrap(),
         Uuid::nil().to_string()
