@@ -5,6 +5,7 @@ use super::proxy_c2s;
 use super::proxy_s2c;
 use super::proxy_state::{PendingToolsList, ProxyShared};
 use super::session::SessionState;
+use super::split::{Split, SplitPlan};
 use super::workers::{WorkerId, Workers};
 use crate::audit_log::AuditLogger;
 use crate::error::AuditorError;
@@ -25,7 +26,7 @@ use crate::verifier::fail_on::FailOn;
 ///
 /// All tools/call requests are recorded in the audit log.
 #[expect(clippy::too_many_arguments)]
-pub async fn run_proxy<W, R>(
+pub(crate) async fn run_proxy<W, R>(
     policy: Arc<PreparedPolicy>,
     dry_run: bool,
     fail_on: FailOn,
@@ -34,6 +35,7 @@ pub async fn run_proxy<W, R>(
     tally: super::proxy_state::SharedCallTally,
     child_stdin: W,
     child_stdout: R,
+    split: Option<SplitPlan<W>>,
 ) -> Result<(), AuditorError>
 where
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -53,6 +55,8 @@ where
     } else {
         None
     };
+    let workers = split.as_ref().map_or(1, |plan| plan.workers);
+    let (split, starts) = split.map(Split::new).unzip();
     let shared = ProxyShared {
         policy,
         dry_run,
@@ -66,7 +70,8 @@ where
         client_out: Arc::new(tokio::sync::Mutex::new(
             Box::new(tokio::io::stdout()) as Box<dyn tokio::io::AsyncWrite + Unpin + Send>
         )),
-        workers: Workers::single(child_stdin),
+        workers: Workers::starting_with(child_stdin, workers),
+        split,
         original_tools_list: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         list_busy: Arc::new(AtomicBool::new(false)),
         list_kick: Arc::new(tokio::sync::Notify::new()),
@@ -82,17 +87,56 @@ where
         last_list_template: Arc::new(tokio::sync::Mutex::new(String::new())),
         next_internal_id: Arc::new(AtomicU64::new(910_001)),
         init_order_warned: Arc::new(AtomicBool::new(false)),
-        abort_tx: abort_tx.clone(),
+        abort_tx,
     };
 
+    relay(shared, starts, abort_rx, tokio::io::stdin(), child_stdout).await
+}
+
+/// Runs both directions of a session until one of them ends it.
+pub(super) async fn relay<W, C, R>(
+    shared: ProxyShared<W>,
+    starts: Option<tokio::sync::mpsc::UnboundedReceiver<WorkerId>>,
+    abort_rx: tokio::sync::watch::Receiver<bool>,
+    client_input: C,
+    child_stdout: R,
+) -> Result<(), AuditorError>
+where
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+    C: tokio::io::AsyncRead + Unpin,
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    let abort_tx = shared.abort_tx.clone();
     let shared_c2s = shared.clone();
     let shared_s2c = shared;
 
     // Client → Server direction
-    let client_to_server = proxy_c2s::c2s_loop(shared_c2s, abort_rx, tokio::io::stdin());
+    let client_to_server = proxy_c2s::c2s_loop(shared_c2s, abort_rx, client_input);
 
     // Server → Client direction
-    let server_to_client = proxy_s2c::s2c_loop(shared_s2c, WorkerId::CONTROL, child_stdout);
+    let server_to_client = async {
+        let control = proxy_s2c::s2c_loop(shared_s2c.clone(), WorkerId::CONTROL, child_stdout);
+        let Some((split, starts)) = shared_s2c.split.clone().zip(starts) else {
+            return control.await;
+        };
+        let others = super::split::run(shared_s2c.clone(), split, starts);
+        tokio::pin!(control, others);
+        // The control worker's end is the session's, except that the others
+        // may still be answering when the client has closed its side.
+        tokio::select! {
+            ended = &mut control => {
+                ended?;
+                if !shared_s2c.workers.is_closed().await {
+                    return Ok(());
+                }
+                others.await
+            }
+            ended = &mut others => {
+                ended?;
+                control.await
+            }
+        }
+    };
 
     tokio::pin!(client_to_server);
     tokio::pin!(server_to_client);

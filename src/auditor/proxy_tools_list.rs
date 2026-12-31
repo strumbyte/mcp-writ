@@ -21,6 +21,7 @@ use super::proxy_wire::{
     rpc_id_from_raw_id, write_client_frame,
 };
 use super::session::RpcId;
+use super::split::{self, Recheck};
 use crate::audit_log::{Action, AuditEvent, EventType, Outcome, Severity};
 use crate::error::AuditorError;
 use crate::protocol::MessageDirection;
@@ -111,6 +112,13 @@ pub(crate) async fn resume_queued_revalidation<W>(
 where
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    if shared.split.as_ref().is_some_and(|s| s.take_change()) {
+        // The gate is already up. A listing under way finishes first.
+        let listing = !st.idle() || !shared.pending_tools_list.lock().await.is_empty();
+        if !st.hold_list_changed(split::LIST_CHANGED, listing) {
+            return begin_revalidation(shared, st, false).await;
+        }
+    }
     if let Some(cancelled) = shared.cancelled_list_id.lock().await.take()
         && let Some(internal) = st.release_collection_for(&cancelled)
     {
@@ -138,7 +146,7 @@ where
     if st.take_queued_revalidation() {
         return begin_revalidation(shared, st, false).await;
     }
-    shared.list_busy.store(false, Ordering::SeqCst);
+    shared.lower_list_gate().await;
     // A request held behind the just-released gate has nothing in flight
     // that could produce a verified set — answer it with an error so the
     // client retries instead of hanging.
@@ -506,7 +514,7 @@ where
         if initial_internal {
             st.finish_verification();
         }
-        shared.list_busy.store(false, Ordering::SeqCst);
+        shared.lower_list_gate().await;
         // A held client listing must not be orphaned — its internal
         // owner just failed, so answer it with the same error shape.
         answer_held_client_list_with_error(shared).await?;
@@ -785,6 +793,29 @@ where
         }
     };
 
+    // Every worker in use has to define its tools like the control worker.
+    // One that lags behind a change gets a moment, during which the calls
+    // and the client's own request wait.
+    if !blocked && let Some(split) = &shared.split {
+        match split::recheck(shared, split, &tools_to_verify, st.worker_rounds()).await {
+            Recheck::Same => st.workers_agreed(),
+            Recheck::Again => {
+                tokio::time::sleep(split::RECHECK_PAUSE).await;
+                let own = raw_id.filter(|_| !answered_internal).map(str::to_string);
+                let client = client_emit_id.or(own);
+                // It covers whatever was announced meanwhile.
+                st.take_queued_revalidation();
+                begin_revalidation(shared, st, false).await?;
+                st.workers_differed(client);
+                return Ok(ListFlow::Handled);
+            }
+            Recheck::Failed(reason) => {
+                blocked = true;
+                block_reason = crate::termutil::sanitize_for_terminal(&reason);
+            }
+        }
+    }
+
     // The authoritative verification record must be durable before any
     // verified state transition — `record_verified_digest`,
     // `finish_verification`, the busy-gate release, and the client emit
@@ -918,6 +949,9 @@ where
             vt.generation
         };
         shared.list_generation.store(next, Ordering::SeqCst);
+        if let Some(split) = &shared.split {
+            split.publish(next, &tools_to_verify);
+        }
         if changed {
             tracing::debug!(hash = verified_digest, "tools/list last_verified updated");
         }
@@ -1013,13 +1047,16 @@ where
         None
     };
 
+    if shared.split.as_ref().is_some_and(|s| s.take_change()) {
+        st.hold_list_changed(split::LIST_CHANGED, true);
+    }
     let revalidate = st.take_queued_revalidation();
     if !revalidate {
         // Verification is complete. Publish that state before the response
         // or notification can reach a client that immediately calls a tool.
         // Never clear it after I/O: C2S may already have started a new list.
         st.finish_verification();
-        shared.list_busy.store(false, Ordering::SeqCst);
+        shared.lower_list_gate().await;
     }
 
     // Whether this response's own reply committed to the client —
@@ -1082,7 +1119,11 @@ where
 
     if let Some(notif) = st.take_verified_notification() {
         shared.audit.ensure_available()?;
-        write_client_frame(&shared.client_out, &notif).await?;
+        if shared.split.is_some() {
+            split::announce_to_client(shared).await?;
+        } else {
+            write_client_frame(&shared.client_out, &notif).await?;
+        }
     }
     Ok(ListFlow::Handled)
 }

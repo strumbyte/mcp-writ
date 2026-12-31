@@ -49,7 +49,8 @@ where
     // move into the wire entry — after that move `ext` is only a shape
     // view used for forward-time side effects.
     let audit_extra = request_extra(ext);
-    let tracked = TrackedRequest::take_extracted(method, version, true, shared.dry_run, ext);
+    let tracked = TrackedRequest::take_extracted(method, version, true, shared.dry_run, ext)
+        .with_worker(shared.worker_for(method, view.json()));
     register_and_forward_impl(
         shared,
         view,
@@ -98,7 +99,8 @@ where
         raw_id,
         version,
         ext,
-        TrackedRequest::from_extracted(method, version, false, shared.dry_run, ext),
+        TrackedRequest::from_extracted(method, version, false, shared.dry_run, ext)
+            .with_worker(shared.worker_for(method, view.json())),
         request_extra(ext),
         None,
         expected_list_gen,
@@ -267,6 +269,11 @@ where
                     // refused or unwritten request still cannot seed it.
                     if method == "tools/list" && allowed {
                         *shared.last_list_template.lock().await = view.frame().to_string();
+                    }
+                    if method == "initialize"
+                        && let Some(split) = &shared.split
+                    {
+                        split.note_initialize(view.frame());
                     }
                     // The bytes crossed — the request is now answerable.
                     // Marking inside the epoch keeps the invisible

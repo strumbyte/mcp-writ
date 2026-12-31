@@ -145,7 +145,7 @@ async fn trip_audit_failure(audit: &AuditLogger) {
 /// Returns the abort sender, the client-side read half (kept alive so
 /// a client-facing write never hits a broken pipe), and the shared
 /// state itself.
-fn shared_for_test(
+pub(super) fn shared_for_test(
     audit: AuditLogger,
 ) -> (
     ProxyShared<tokio::io::DuplexStream>,
@@ -174,6 +174,7 @@ fn shared_for_test(
                 Box::new(client_write) as Box<dyn tokio::io::AsyncWrite + Unpin + Send>
             )),
             workers: crate::auditor::workers::Workers::single(child_write),
+            split: None,
             original_tools_list: Arc::new(Mutex::new(
                 std::collections::HashMap::<RpcId, String>::new(),
             )),

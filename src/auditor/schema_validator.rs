@@ -848,7 +848,7 @@ fn validate_array(
 /// [`json_values_equal`] uses: `-0.0` equals `0`). Length prefixes keep
 /// the encoding injective; nodes deeper than the schema depth cap fall
 /// back to their raw text (still deterministic).
-fn canonical_key(v: RawJsonValue<'_, '_>, depth: u32) -> String {
+pub(super) fn canonical_key(v: RawJsonValue<'_, '_>, depth: u32) -> String {
     if depth > MAX_SCHEMA_DEPTH {
         return format!("r{}", v.as_raw_str());
     }
