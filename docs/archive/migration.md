@@ -182,6 +182,8 @@ launch by them must also read `workers[].enforcement`. No other field changed. P
 
 `run-image` also accepts a report of schema `"1"`, in case the runner it finds
 on the host (`runners/` or `--runner-binary`) is an older one. It mounts that
-runner over the one in the image and does not start without it.
+runner over the one in the image and does not start without it. With `--report`
+the runner must also have both the `guest-report-1` and `guest-report-auth-1`
+capabilities; otherwise `run-image` refuses to start.
 
 The original MIT license and copyright notice are retained.
