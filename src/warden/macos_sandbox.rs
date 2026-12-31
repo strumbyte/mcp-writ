@@ -264,6 +264,16 @@ pub(crate) fn sbpl_deny_exec_map_rule(escaped: &str) -> String {
     format!("(deny file-map-executable (subpath \"{escaped}\"))\n")
 }
 
+/// Cloning a folder copies all of it and asks only for the folder itself, so
+/// what is closed inside could be read in the copy. Files can be cloned.
+const NO_FOLDER_CLONES: &str = "(deny file-clone (vnode-type DIRECTORY))\n";
+
+/// The profile allows `process-exec` everywhere. Say so where a version 4
+/// policy is started or planned.
+#[cfg(target_os = "macos")]
+pub(crate) const EXECUTE_NOT_SEPARATE: &str = "macOS does not keep programs in ranges allowed \
+     with mode=\"read\" or mode=\"write\" from being started";
+
 // ---------------------------------------------------------------------------
 // Workload code-map derivation
 //
@@ -928,7 +938,7 @@ fn project_of_others(policy: &Policy, dir: &str, server_code: &[PathBuf]) -> boo
 /// What only other processes of the server may use, but lies in `added` or in
 /// the folders of the system. An error where the process of `policy` could
 /// not run the server without it.
-pub(crate) fn places_of_others(
+fn places_of_others(
     policy: &Policy,
     added: &[String],
     server_code: &[PathBuf],
@@ -963,6 +973,27 @@ pub(crate) fn places_of_others(
         server: &server,
     };
     sbpl_elsewhere::closed_places(&elsewhere, &ranges)
+}
+
+/// The private temporary folder of a launch that is only looked at.
+pub(super) fn planned_tmpdir(opts: &SpawnOptions) -> PathBuf {
+    // The real parent, so that what leads to it resolves as at a launch.
+    opts.tmpdir
+        .clone()
+        .unwrap_or_else(|| std::env::temp_dir().join("mcp-writ-sbx-<launch>")) // nosemgrep: rust.lang.security.temp-dir.temp-dir
+}
+
+/// Why no profile can be made for `policy`, found without starting anything.
+pub(super) fn policy_refusal(policy: &Policy, opts: &SpawnOptions) -> Option<WardenError> {
+    sbpl_profile_for_spawn(
+        policy,
+        &planned_tmpdir(opts).to_string_lossy(),
+        EgressProfile::Native,
+        &opts.exec_map_dirs,
+        &opts.server_code,
+        opts.discovery_grants.as_ref(),
+    )
+    .err()
 }
 
 pub(super) fn sbpl_profile_for_spawn(
@@ -1076,11 +1107,16 @@ pub(super) fn sbpl_profile_for_spawn(
             GrantOrigin::OsImplementation,
         );
     }
+    // Other processes must not be seen from here: the arguments of one come
+    // with its environment. `(deny default)` leaves `process-info*` open, and
+    // the arguments stay open until both are denied. A process still reads
+    // its own.
+    p.push_str("(deny process-info*)\n");
     for op in [
         "process-exec",
         "signal (target self)",
         "process-info* (target same-sandbox)",
-        "sysctl-read",
+        "sysctl-read (require-not (sysctl-name-prefix \"kern.procargs\"))",
     ] {
         emit_rule(
             &mut p,
@@ -1686,6 +1722,24 @@ pub(super) fn sbpl_profile_for_spawn(
     // --- Places of other processes in the ranges added above ---
     let closed = places_of_others(policy, &added, server_code)?;
     p.push_str(&sbpl_elsewhere::rules(&closed, &allowed)?);
+    if let Some(files) = &worker {
+        let limits = ScanLimits::default();
+        for folder in sbpl_elsewhere::refuse_second_names(&files.scan, &closed, &allowed, limits)? {
+            grants.push(ProcessGrant {
+                subject: GrantSubject::Rule {
+                    kind: "fs_unverified",
+                    name: folder.display().to_string(),
+                },
+                origin: GrantOrigin::Runtime,
+                state: ControlState::Skipped,
+                reason: Some(
+                    "allowed to other processes of the server only, but cannot be read: hard \
+                     links to files in it are not detected"
+                        .to_string(),
+                ),
+            });
+        }
+    }
     for place in closed {
         grants.push(ProcessGrant {
             subject: GrantSubject::Rule {
@@ -1804,6 +1858,9 @@ pub(super) fn sbpl_profile_for_spawn(
             Some("ancestor of a granted path"),
         );
     }
+
+    // After every rule that allows files: the last one that fits decides.
+    p.push_str(NO_FOLDER_CLONES);
 
     // --- Denied parts of the allowed ranges ---
     if let Some(files) = &worker {

@@ -247,10 +247,6 @@ fn outlook(mechanism: Mechanism, policy: &Policy, plan: &IsolationPlan) -> Mecha
     use OutlookStatus::{Conditional, Indistinguishable, Planned, Unsupported, Unverified};
     // One row per property: Linux, macOS, AppContainer, PSEC.
     let column = |row: [(OutlookStatus, &'static str); 4]| row[mechanism as usize];
-    let unconfirmed = (
-        Unverified,
-        "applied, but not confirmed on a real machine, so it is no guarantee",
-    );
     let names_at_launch = (
         Conditional,
         "what a 'deny' matches at launch stays closed; what gets such a name later may be open",
@@ -274,7 +270,11 @@ fn outlook(mechanism: Mechanism, policy: &Policy, plan: &IsolationPlan) -> Mecha
                     "folders on the way to a denied place are granted entry by entry; what \
                      appears directly in them later is not reachable",
                 ),
-                unconfirmed,
+                (
+                    Planned,
+                    "a wildcard that also fixes the name of a folder on the way covers only what \
+                     exists at launch",
+                ),
                 names_at_launch,
                 names_at_launch,
             ],
@@ -284,7 +284,7 @@ fn outlook(mechanism: Mechanism, policy: &Policy, plan: &IsolationPlan) -> Mecha
             no_children,
             [
                 (Planned, "new processes are refused, threads work"),
-                unconfirmed,
+                (Planned, "new processes are refused, threads work"),
                 (Planned, "new processes are refused, threads work"),
                 (Planned, "new processes are refused, threads work"),
             ],
@@ -316,9 +316,9 @@ fn outlook(mechanism: Mechanism, policy: &Policy, plan: &IsolationPlan) -> Mecha
                      PID namespace",
                 ),
                 (
-                    Unverified,
+                    Conditional,
                     "a place that only other processes may use is taken out of what is read \
-                     automatically; not confirmed on a real machine, so it is no guarantee",
+                     automatically; refused where it holds the server's code",
                 ),
                 (
                     Conditional,

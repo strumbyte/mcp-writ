@@ -368,7 +368,19 @@ impl GuardSession {
         dry_run: bool,
         cwd: Option<&Path>,
     ) -> Self {
-        let mut child = common::spawn_guard(policy_path, audit_log, argv, env, dry_run, cwd);
+        #[allow(unused_mut)] // only macOS adds to it
+        let mut env = env.to_vec();
+        // A venv of Homebrew's Python leads through the link
+        // `/opt/homebrew/opt/python@3.x`. A launch takes a grant on a link
+        // that can change only with the digest of the reviewed policy.
+        #[cfg(target_os = "macos")]
+        let digest = common::fixture_approval_digest(policy_path, None);
+        #[cfg(target_os = "macos")]
+        env.push((
+            mcp_writ::policy::authority::POLICY_APPROVAL_SHA256_ENV,
+            &digest,
+        ));
+        let mut child = common::spawn_guard(policy_path, audit_log, argv, &env, dry_run, cwd);
         let stdin = child.stdin.take().expect("guard stdin");
         let stdout = child.stdout.take().expect("guard stdout");
         let mut stderr = child.stderr.take().expect("guard stderr");
@@ -636,7 +648,7 @@ fn stage1_live_discovery(spec: &ServerSpec, argv: &[String], work: &Path) {
     // discovery is read-only and idempotent, so one retry exercises the
     // same live path with a warm module cache.
     let mut stderr = String::new();
-    let mut succeeded = false;
+    let mut status = None;
     for attempt in 0..2 {
         // Fixture discovery waives the descendant-lifetime boundary so
         // hosts without a writable cgroup v2 hierarchy (or macOS) still
@@ -657,8 +669,8 @@ fn stage1_live_discovery(spec: &ServerSpec, argv: &[String], work: &Path) {
             .stderr(Stdio::piped())
             .output()
             .expect("spawn generate-policy");
+        status = Some(output.status);
         if output.status.success() {
-            succeeded = true;
             break;
         }
         stderr = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -668,8 +680,8 @@ fn stage1_live_discovery(spec: &ServerSpec, argv: &[String], work: &Path) {
         eprintln!("stage1 {}: discovery timed out — retrying once", spec.name);
     }
     assert!(
-        succeeded,
-        "stage1 {}: generate-policy --live-discovery failed: {stderr}",
+        status.is_some_and(|status| status.success()),
+        "stage1 {}: generate-policy --live-discovery failed ({status:?}): {stderr}",
         spec.name
     );
     let text = std::fs::read_to_string(&out).expect("generated policy readable");
@@ -2855,7 +2867,7 @@ async fn fetch_stages() {
 /// The servers with `policy version=4` and `workers "split"`: reading and
 /// writing tools in a process each. One tool that writes is only allowed to
 /// read, which nothing but the system can notice.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod split {
     use super::*;
 

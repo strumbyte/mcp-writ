@@ -139,36 +139,9 @@ pub(crate) fn prepare(
         .collect();
     let files = WorkerFiles { grants, scan };
     if first {
-        files.warn(policy);
+        files.warn();
     }
     Ok(files)
-}
-
-/// Linux and both mechanisms of Windows have shown that a denied part of an
-/// allowed range stays closed, that the processes of a server stay apart, and
-/// that one without the permission cannot start others.
-const CONFIRMED: bool = !cfg!(target_os = "macos");
-
-pub(crate) fn unconfirmed_denies(policy: &Policy) -> Option<&'static str> {
-    let any = policy.uses_isolation() && !policy.fs.denied_paths.is_empty();
-    (any && !CONFIRMED).then_some(
-        "'deny' inside an allowed range is applied, but has not been confirmed on a real machine \
-         with this mechanism, so do not rely on it",
-    )
-}
-
-pub(crate) fn unconfirmed_split() -> Option<&'static str> {
-    (!CONFIRMED).then_some(
-        "the tools run in separate processes, but it has not been confirmed on a real machine \
-         with this mechanism that these cannot reach each other, so do not rely on it",
-    )
-}
-
-pub(crate) fn unconfirmed_child_ban(policy: &Policy) -> Option<&'static str> {
-    (policy.denies_child_processes() && !CONFIRMED).then_some(
-        "child processes are refused, but this has not been confirmed on a real machine with this \
-         mechanism, so do not rely on it",
-    )
 }
 
 /// How many Landlock rules one worker may have. The kernel takes more, but
@@ -406,14 +379,11 @@ impl WorkerFiles {
     }
 
     /// Tell the operator what the scan could not check.
-    fn warn(&self, policy: &Policy) {
+    fn warn(&self) {
         for grant in &self.grants {
             if let Some(reason) = grant.withheld() {
                 tracing::warn!("no access to '{}': {reason}", grant.spelling);
             }
-        }
-        if let Some(text) = unconfirmed_denies(policy) {
-            tracing::warn!("{text}");
         }
         for (paths, what) in [
             (

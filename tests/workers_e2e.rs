@@ -190,12 +190,17 @@ impl Setup {
     }
 
     fn start(&self, mechanism: &str, server: &[&str]) -> Session<'_> {
+        self.start_with(mechanism, &[], server)
+    }
+
+    fn start_with(&self, mechanism: &str, more: &[&str], server: &[&str]) -> Session<'_> {
         let report = self.root.join("report.json");
         let audit = self.root.join("audit.jsonl");
         for old in [&report, &audit] {
             let _ = std::fs::remove_file(old);
         }
         let mut options = choose(mechanism);
+        options.extend(more);
         options.extend(["--report", report.to_str().unwrap()]);
         options.extend(["--audit-log", audit.to_str().unwrap()]);
         let mut child = self
@@ -622,6 +627,12 @@ fn a_process_without_the_permission_starts_no_other() {
         #[cfg(target_os = "macos")]
         assert_ne!(session.call("a", r#""op":"fork""#).1, "ok");
         let end = session.finish();
+        #[cfg(target_os = "macos")]
+        assert!(
+            end.stderr.contains("macOS does not keep programs"),
+            "{}",
+            end.stderr
+        );
         assert!(end.success, "{mechanism}: {}", end.stderr);
     }
 }
@@ -638,6 +649,80 @@ fn a_process_does_not_see_the_arguments_of_another() {
         let (_, read) = session.call(tool, &format!(r#""op":"arguments","pid":{other}"#));
         assert_ne!(read, "ok", "'{tool}' reads the arguments of the other");
     }
+    assert!(session.finish().success);
+}
+
+/// A copy of a folder has other paths than the ones that are closed.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_folder_with_a_closed_place_is_not_copied_at_once() {
+    let setup = Setup::new(TOOLS);
+    let mut session = setup.start(MECHANISMS.1[0], &[]);
+    session.handshake().unwrap();
+    // The folder of the server's code holds those of the tools; that of 'b'
+    // holds a denied file.
+    for (tool, from, open, closed) in [
+        ("a", setup.root.clone(), "a/file", "b/file"),
+        ("b", setup.root.join("b"), "file", "secret"),
+    ] {
+        let (_, private) = session.call(tool, r#""op":"temp""#);
+        let bytes: Vec<u8> = (0..private.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&private[at..at + 2], 16).unwrap())
+            .collect();
+        let private = PathBuf::from(String::from_utf8(bytes).unwrap());
+        let copy = |from: &Path, name: &str| {
+            let to = private.with_file_name(name);
+            let both = PathBuf::from(format!("{}\n{}", from.display(), to.display()));
+            (on_path("clone", &both), to)
+        };
+        let (clone, to) = copy(&from, "all");
+        assert_eq!(session.call(tool, &clone).1, "PermissionError", "{tool}");
+        let (_, said) = session.call(tool, &on_path("open", &to.join(closed)));
+        assert_ne!(said, "ok", "{tool} reads {closed} in a copy");
+        // One file can still be copied so, unless it is closed.
+        let (clone, _) = copy(&from.join(open), "one");
+        assert_eq!(session.call(tool, &clone).1, "ok", "{tool}");
+        let (clone, _) = copy(&from.join(closed), "two");
+        assert_eq!(session.call(tool, &clone).1, "PermissionError", "{tool}");
+    }
+    assert!(session.finish().success);
+}
+
+/// A server of an older version has one process, but the user has others.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_older_version_sees_no_other_process_and_copies_no_folder() {
+    let setup = Setup::new(TOOLS);
+    let dir = setup.root.display();
+    let policy = format!(
+        r#"policy version=3
+logging fail_closed=#false
+sandbox require_lifetime_boundary=#false
+defaults {{ filesystem {{ allow "{dir}/a"; allow "{dir}/c" mode="write" }} }}
+server "s" {{
+    tool "a" {{
+        filesystem replace=#true {{ allow none=#true; require-path #false }}
+        arguments {{ opaque "path" }}
+    }}
+}}
+"#
+    );
+    std::fs::write(&setup.policy, policy).unwrap();
+    let mut session = setup.start(MECHANISMS.1[0], &[]);
+    session.handshake().unwrap();
+    let (own, _) = session.call("a", "");
+    for (process, open) in [(own, true), (std::process::id(), false)] {
+        let (_, read) = session.call("a", &format!(r#""op":"arguments","pid":{process}"#));
+        assert_eq!(read == "ok", open, "the arguments of {process}: {read}");
+    }
+    let mut copy = |from: &str, to: &str| {
+        let [from, to] = [from, to].map(|name| setup.root.join(name));
+        let both = PathBuf::from(format!("{}\n{}", from.display(), to.display()));
+        session.call("a", &on_path("clone", &both)).1
+    };
+    assert_eq!(copy("a", "c/all"), "PermissionError");
+    assert_eq!(copy("a/file", "c/one"), "ok");
     assert!(session.finish().success);
 }
 
@@ -968,4 +1053,74 @@ fn a_process_that_cannot_start_stops_the_launch() {
         assert!(report.contains(r#""status":"blocked""#), "{report}");
         assert!(report.contains("worker 'b'"), "{report}");
     }
+}
+
+/// The folder of the server's code is open to every process. A file of one
+/// tool must not be readable there by another name.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_second_name_in_the_folder_of_the_code_stops_the_launch() {
+    let setup = Setup::new(TOOLS);
+    let alias = setup.root.join("alias");
+    std::fs::hard_link(setup.root.join("c/file"), &alias).unwrap();
+    let mut session = setup.start(MECHANISMS.1[0], &[]);
+    assert!(session.handshake().is_none());
+    let end = session.finish();
+    assert!(end.stderr.contains("a hard link that"), "{}", end.stderr);
+    std::fs::remove_file(&alias).unwrap();
+
+    // Made after the launch, it stops the process that starts then.
+    let mut session = setup.start(MECHANISMS.1[0], &[]);
+    session.handshake().unwrap();
+    std::fs::hard_link(setup.root.join("c/file"), &alias).unwrap();
+    let refused = session.ask("b", "").unwrap();
+    assert!(refused.contains("could not be started"), "{refused}");
+    session.finish();
+}
+
+/// The server leaves a mark as soon as it runs.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_later_process_that_cannot_start_keeps_the_first_from_starting() {
+    let setup = Setup::new(&TOOLS.replace(r#""DIR/a""#, r#""DIR/a" mode="write""#));
+    let mark = setup.root.join("a/started");
+    let link = setup.root.join("b/link");
+    std::fs::hard_link(setup.root.join("b/secret"), &link).unwrap();
+    let mut session = setup.start(MECHANISMS.1[0], &["mark"]);
+    assert!(session.handshake().is_none());
+    let end = session.finish();
+    assert!(end.stderr.contains("worker 'b'"), "{}", end.stderr);
+    assert!(!mark.exists(), "a process ran: {}", end.stderr);
+
+    std::fs::remove_file(&link).unwrap();
+    let mut session = setup.start(MECHANISMS.1[0], &["mark"]);
+    session.handshake().unwrap();
+    assert!(mark.exists(), "the mark shows that a process ran");
+    assert!(session.finish().success);
+}
+
+/// Without a sandbox there is nothing the boundary would be needed for.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_dry_run_needs_no_boundary() {
+    let setup = Setup::new(TOOLS);
+    let text = std::fs::read_to_string(&setup.policy).unwrap();
+    let text = text.replace("sandbox require_lifetime_boundary=#false\n", "");
+    std::fs::write(&setup.policy, text).unwrap();
+    let mut session = setup.start(MECHANISMS.1[0], &[]);
+    assert!(session.handshake().is_none());
+    let end = session.finish();
+    assert!(
+        end.stderr.contains("require_lifetime_boundary"),
+        "{}",
+        end.stderr
+    );
+
+    let mut session = setup.start_with(MECHANISMS.1[0], &["--dry-run"], &[]);
+    session.handshake().unwrap();
+    let (a, _) = session.call("a", "");
+    let (b, said) = session.call("b", r#""op":"read","name":"a""#);
+    assert_ne!(a, b);
+    assert_eq!(said, "ok", "'b' runs without a sandbox");
+    assert!(session.finish().success);
 }

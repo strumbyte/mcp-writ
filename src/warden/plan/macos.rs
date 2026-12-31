@@ -14,7 +14,7 @@ use crate::policy::Policy;
 
 use super::super::SpawnOptions;
 use super::super::macos_sandbox::SpawnLiveness;
-use super::{control, fail_os_controls, observation, planned, unconfirmed};
+use super::{control, fail_os_controls, observation, planned};
 
 pub(crate) fn os_controls(
     policy: &Policy,
@@ -234,17 +234,10 @@ pub(crate) fn os_plan_grants(
     controls: &mut [PlannedControl],
     _mechanism: WindowsNativeMechanism,
 ) -> Vec<ProcessGrant> {
-    // A private TMPDIR is always created at spawn; use the caller's
-    // override when present, else the real temp dir so ancestor
-    // traversal grants resolve against the launch-time location.
-    let tmp = opts
-        .tmpdir
-        .clone()
-        .unwrap_or_else(|| std::env::temp_dir().join("mcp-writ-sbx-<launch>")); // nosemgrep: rust.lang.security.temp-dir.temp-dir
-    use super::super::macos_sandbox::{EgressProfile, sbpl_profile_for_spawn};
+    use super::super::macos_sandbox::{EgressProfile, planned_tmpdir, sbpl_profile_for_spawn};
     match sbpl_profile_for_spawn(
         policy,
-        &tmp.to_string_lossy(),
+        &planned_tmpdir(opts).to_string_lossy(),
         EgressProfile::Native,
         &opts.exec_map_dirs,
         &opts.server_code,
@@ -263,7 +256,6 @@ pub(crate) fn os_limitations(
     out: &mut Vec<String>,
     _mechanism: WindowsNativeMechanism,
 ) {
-    out.extend(unconfirmed(policy));
     out.push(
         "sandbox-exec does not expose whether the kernel accepted the SBPL \
          profile; the report records profile generation, the spawn result, \
@@ -271,6 +263,9 @@ pub(crate) fn os_limitations(
          unobserved."
             .to_string(),
     );
+    if policy.uses_isolation() {
+        out.push(super::super::macos_sandbox::EXECUTE_NOT_SEPARATE.to_string());
+    }
 }
 
 /// Per-layer egress disposition under sandbox-exec — the strings live

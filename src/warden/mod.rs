@@ -619,18 +619,22 @@ impl Warden {
         self.policy.denies_child_processes()
     }
 
-    pub(crate) fn unconfirmed_split(&self) -> Option<&'static str> {
-        worker_files::unconfirmed_split()
-    }
-
-    pub(crate) fn unconfirmed_child_ban(&self) -> Option<&'static str> {
-        worker_files::unconfirmed_child_ban(&self.policy)
+    /// Why the sandbox of this process could not be set up. Nothing is started
+    /// or changed.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn start_refusal(
+        &self,
+        _program: Option<&Path>,
+        _command: &str,
+        opts: &SpawnOptions,
+    ) -> Option<WardenError> {
+        macos_sandbox::policy_refusal(&self.policy, opts)
     }
 
     /// Why PSEC, if it is the mechanism, would refuse to start this program.
     /// Nothing is started or changed.
     #[cfg(windows)]
-    pub(crate) fn psec_refusal(
+    pub(crate) fn start_refusal(
         &self,
         program: Option<&Path>,
         command: &str,

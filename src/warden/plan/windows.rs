@@ -15,7 +15,7 @@ use crate::policy::{Policy, TransportType};
 
 use super::super::SpawnOptions;
 use super::super::windows_sandbox::{WinSpawnError, WinStage};
-use super::{control, fail_os_controls, observation, planned, unconfirmed};
+use super::{control, fail_os_controls, observation, planned};
 
 pub(crate) fn os_controls(
     policy: &Policy,
@@ -831,7 +831,6 @@ pub(crate) fn os_limitations(
     out: &mut Vec<String>,
     mechanism: WindowsNativeMechanism,
 ) {
-    out.extend(unconfirmed(policy));
     if mechanism == WindowsNativeMechanism::Psec {
         if policy.uses_isolation() {
             out.push(super::super::psec_spec::EXECUTE_NOT_SEPARATE.to_string());

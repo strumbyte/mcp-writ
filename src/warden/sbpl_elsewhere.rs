@@ -6,12 +6,14 @@
 //! so only a place inside one needs a rule. Everything else stays closed by
 //! default.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use super::sbpl_deny::{CLOSED, place_filter};
 use crate::error::{SandboxStage, WardenError};
 use crate::execution::TargetOs;
 use crate::policy::isolation::carve::pattern::DenyPattern;
+use crate::policy::isolation::carve::{Scan, ScanError, ScanLimits};
 use crate::policy::validator::covers_or_same_for;
 
 /// The ranges of a process, links resolved.
@@ -93,6 +95,52 @@ pub(crate) fn rules(
         }
     }
     Ok(out)
+}
+
+/// Refuse when a file in one of `places` has another name, a hard link, that
+/// the process can read in what it is `allowed`, each with its rule. Returns
+/// the folders in `places` that could not be searched. The folders of the
+/// system are left out: only the administrator can put a name there.
+pub(crate) fn refuse_second_names(
+    scan: &Scan,
+    places: &[ClosedPlace],
+    allowed: &[(String, String)],
+    limits: ScanLimits,
+) -> Result<BTreeSet<PathBuf>, WardenError> {
+    if places.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let in_place = |path: &str| places.iter().any(|place| covers(&place.path, path));
+    // What `rules` allows again.
+    let again: Vec<&str> = allowed
+        .iter()
+        .map(|(path, _)| path.as_str())
+        .filter(|path| in_place(path))
+        .collect();
+    // A folder that holds such a place is not closed as a whole.
+    let closed = |path: &Path| {
+        let path = crate::pathutil::to_match_string(path);
+        in_place(&path)
+            && !again
+                .iter()
+                .any(|open| covers(open, &path) || covers(&path, open))
+    };
+    let ranges: Vec<PathBuf> = allowed.iter().map(|(path, _)| path.into()).collect();
+    let files = places.iter().map(|place| PathBuf::from(&place.path));
+    scan.refuse_names_outside(files, &ranges, &closed, limits)
+        .map_err(|e| {
+            let what = match e {
+                ScanError::HardLink { denied, alias } => format!(
+                    "'{}' is allowed to another process of the server only, but can also be read \
+                     as '{}', a hard link that this process reaches; remove the link, or deny \
+                     that name to the tools of this process",
+                    denied.display(),
+                    alias.display()
+                ),
+                e => format!("looking for hard links to what only other processes may use: {e}"),
+            };
+            WardenError::sandbox_setup(SandboxStage::Policy, what)
+        })
 }
 
 #[cfg(test)]

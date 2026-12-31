@@ -1,27 +1,67 @@
 use super::*;
 use crate::policy::default_policy;
 
-fn rule_grants_op_on_path(sbpl: &str, op: &str, path: &str) -> bool {
-    fn unescape_sbpl(escaped: &str) -> String {
-        let mut out = String::new();
-        let mut chars = escaped.chars();
-        while let Some(ch) = chars.next() {
-            if ch != '\\' {
-                out.push(ch);
-                continue;
-            }
-            match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some('t') => out.push('\t'),
-                Some(other) => out.push(other),
-                None => out.push('\\'),
-            }
+fn unescape_sbpl(escaped: &str) -> String {
+    let mut out = String::new();
+    let mut chars = escaped.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
         }
-        out
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some(other) => out.push(other),
+            None => out.push('\\'),
+        }
     }
+    out
+}
 
+/// Whether the `subpath` and `literal` selectors of one rule choose `path`.
+fn rule_selects_path(line: &str, path: &str) -> bool {
     let target = std::path::Path::new(path);
+    let mut positive = false;
+    let mut excluded = false;
+    for (start, _) in line.match_indices("(subpath \"") {
+        let escaped = &line[start + "(subpath \"".len()..];
+        let Some(end) = escaped.find("\")") else {
+            continue;
+        };
+        let selector = unescape_sbpl(&escaped[..end]);
+        if !target.starts_with(std::path::Path::new(&selector)) {
+            continue;
+        }
+        // `(require-not (subpath ...))` narrows only the rule containing
+        // it. Independent `(allow ...)` lines are separate grants, so
+        // their positive selectors are evaluated on their own line.
+        if line[..start].trim_end().ends_with("(require-not") {
+            excluded = true;
+        } else {
+            positive = true;
+        }
+    }
+    for (start, _) in line.match_indices("(literal \"") {
+        let escaped = &line[start + "(literal \"".len()..];
+        let Some(end) = escaped.find("\")") else {
+            continue;
+        };
+        let selector = unescape_sbpl(&escaped[..end]);
+        if target != std::path::Path::new(&selector) {
+            continue;
+        }
+        if line[..start].trim_end().ends_with("(require-not") {
+            excluded = true;
+        } else {
+            positive = true;
+        }
+    }
+    positive && !excluded
+}
+
+fn rule_grants_op_on_path(sbpl: &str, op: &str, path: &str) -> bool {
     sbpl.lines().any(|line| {
         let Some(rest) = line.strip_prefix("(allow ") else {
             return false;
@@ -34,45 +74,7 @@ fn rule_grants_op_on_path(sbpl: &str, op: &str, path: &str) -> bool {
                 candidate == op
             }
         });
-        if !op_matches {
-            return false;
-        }
-        let mut positive = false;
-        let mut excluded = false;
-        for (start, _) in line.match_indices("(subpath \"") {
-            let escaped = &line[start + "(subpath \"".len()..];
-            let Some(end) = escaped.find("\")") else {
-                continue;
-            };
-            let selector = unescape_sbpl(&escaped[..end]);
-            if !target.starts_with(std::path::Path::new(&selector)) {
-                continue;
-            }
-            // `(require-not (subpath ...))` narrows only the rule containing
-            // it. Independent `(allow ...)` lines are separate grants, so
-            // their positive selectors are evaluated on their own line.
-            if line[..start].trim_end().ends_with("(require-not") {
-                excluded = true;
-            } else {
-                positive = true;
-            }
-        }
-        for (start, _) in line.match_indices("(literal \"") {
-            let escaped = &line[start + "(literal \"".len()..];
-            let Some(end) = escaped.find("\")") else {
-                continue;
-            };
-            let selector = unescape_sbpl(&escaped[..end]);
-            if target != std::path::Path::new(&selector) {
-                continue;
-            }
-            if line[..start].trim_end().ends_with("(require-not") {
-                excluded = true;
-            } else {
-                positive = true;
-            }
-        }
-        positive && !excluded
+        op_matches && rule_selects_path(line, path)
     })
 }
 
@@ -285,8 +287,6 @@ fn test_sbpl_contains_essential_operations() {
     assert!(sbpl.contains("(allow process-fork)"));
     assert!(sbpl.contains("(allow process-exec)"));
     assert!(sbpl.contains("(allow signal (target self))"));
-    assert!(sbpl.contains("(allow sysctl-read)"));
-    assert!(sbpl.contains("(allow process-info* (target same-sandbox))"));
 }
 
 #[test]
@@ -555,6 +555,27 @@ fn child_processes_are_allowed_only_by_declaration() {
     }
 }
 
+/// `(deny default)` alone leaves the information about other processes open,
+/// and a clone of a folder asks for the folder alone.
+#[test]
+fn no_version_sees_other_processes_or_clones_folders() {
+    for policy in [default_policy(), worker(&[], &[], &[])] {
+        let sbpl = generate_sbpl(&policy).unwrap();
+        for rule in [
+            "(deny process-info*)\n",
+            "(allow process-info* (target same-sandbox))",
+            "(allow sysctl-read (require-not (sysctl-name-prefix \"kern.procargs\")))",
+            "(deny file-clone (vnode-type DIRECTORY))",
+        ] {
+            assert!(sbpl.contains(rule), "{rule}\n{sbpl}");
+        }
+        assert!(!sbpl.contains("(allow sysctl-read)"));
+        let at = |rule: &str| sbpl.find(rule).unwrap();
+        assert!(at("(deny process-info*)") < at("(allow process-info*"));
+        assert!(sbpl.rfind("(allow file").unwrap() < at("(deny file-clone"));
+    }
+}
+
 #[cfg(target_os = "macos")] // the names of a Mac file system
 #[test]
 fn a_worker_may_be_denied_a_part_of_what_it_is_allowed() {
@@ -577,8 +598,27 @@ fn a_worker_may_be_denied_a_part_of_what_it_is_allowed() {
     assert!(!after.contains("(allow file"), "{after}");
 }
 
-/// What the last rule for `op` on `path` says. Regular expressions only
-/// repeat a path in another case here.
+/// The filters [`allowed`] can judge: selectors of which one is enough, or
+/// one selector with exclusions. Anything else would be a guess.
+fn is_judged(filters: &str) -> bool {
+    // Every second piece is a quoted path.
+    let shape: String = filters.split('"').step_by(2).collect();
+    let shape = shape
+        .replace("(subpath )", "P")
+        .replace("(literal )", "P")
+        .replace("(regex )", "R")
+        .replace("(require-not P)", "N")
+        .replace(' ', "");
+    let narrowed = shape
+        .strip_prefix("(require-allP")
+        .and_then(|rest| rest.strip_suffix(')'));
+    match narrowed {
+        Some(exclusions) => exclusions.chars().all(|c| c == 'N'),
+        None => shape.chars().all(|c| matches!(c, 'P' | 'R')),
+    }
+}
+
+/// What the last rule for `op` on `path` says.
 fn allowed(sbpl: &str, op: &str, path: &str) -> bool {
     let mut out = false;
     for line in sbpl.lines() {
@@ -590,24 +630,58 @@ fn allowed(sbpl: &str, op: &str, path: &str) -> bool {
             Some(start) if !start.is_empty() => op.starts_with(start),
             _ => name == op,
         });
-        let quoted = |filter: &str| {
-            let all = rest.match_indices(filter);
-            let ends: Vec<_> = all
-                .map(|(at, _)| rest[at + filter.len()..].split('"').next().unwrap())
-                .collect();
-            ends
-        };
-        let everywhere = !rest.contains('(');
-        let hit = everywhere
-            || quoted("(literal \"").contains(&path)
-            || quoted("(subpath \"")
-                .iter()
-                .any(|root| Path::new(path).starts_with(root));
-        if named && hit {
+        if !named {
+            continue;
+        }
+        let filters = rest[ops.len()..].strip_suffix(')').unwrap();
+        assert!(
+            is_judged(filters),
+            "a filter this test cannot judge: {line}"
+        );
+        let by_regex = filters.split("(regex \"").skip(1).any(|rest| {
+            let pattern = unescape_sbpl(rest.split('"').next().unwrap());
+            regex_lite::Regex::new(&pattern).unwrap().is_match(path)
+        });
+        if filters.is_empty() || by_regex || rule_selects_path(line, path) {
             out = verdict == "allow";
         }
     }
     out
+}
+
+#[test]
+fn an_excluded_path_is_not_allowed() {
+    let rule = |filter: &str| format!("(allow file-read* {filter})\n");
+    let read = |text: &str, path: &str| allowed(text, "file-read-data", path);
+    let narrowed = rule(
+        "(require-all (subpath \"/p\") (require-not (subpath \"/p/b\")) (require-not (literal \"/p/c\")))",
+    );
+    for (path, expected) in [
+        ("/p/a", true),
+        ("/p/b/x", false),
+        ("/p/c", false),
+        ("/q", false),
+    ] {
+        assert_eq!(read(&narrowed, path), expected, "{path}");
+    }
+    // An exclusion takes nothing from another rule.
+    let both = rule("(subpath \"/p/b\")") + &narrowed;
+    assert!(read(&both, "/p/b/x"));
+    let denied = rule("(subpath \"/p\")") + "(deny file-read* (regex \"^/p/[bB](/.*)?$\"))\n";
+    assert!(read(&denied, "/p/a") && !read(&denied, "/p/B/x"));
+}
+
+#[test]
+fn a_filter_that_cannot_be_judged_is_not_guessed() {
+    for filter in [
+        "(require-any (subpath \"/p\") (subpath \"/q\"))",
+        "(require-all (subpath \"/p\") (literal \"/p/a\"))",
+        "(require-all (subpath \"/p\") (vnode-type DIRECTORY))",
+        "(require-not (subpath \"/p\"))",
+        "(require-all (subpath \"/p\") (require-not (require-any (subpath \"/p/a\"))))",
+    ] {
+        assert!(!is_judged(filter), "{filter}");
+    }
 }
 
 /// The processes of a server whose code and data lie in one folder, on macOS.
@@ -690,6 +764,56 @@ fn the_folder_of_the_code_does_not_open_the_places_of_other_tools() {
     assert!(allowed(&b, "file-write-data", &place("b/x")), "{b}");
     assert!(allowed(&b, "file-read-data", &place("b/both/x")), "{b}");
     assert!(!allowed(&b, "file-read-data", &place("a/x")), "{b}");
+}
+
+/// A file of another tool can be read by any name that stays open.
+#[test]
+fn a_second_name_of_a_closed_file_stops_the_launch() {
+    let (_dir, root) = project();
+    let outside = tempfile::tempdir().unwrap();
+    let processes = processes_in(
+        &root,
+        r#"tool "a" { filesystem { allow "DIR/a" argument=#false; allow "DIR/b/both" argument=#false } }
+           tool "b" { filesystem { allow "DIR/b" argument=#false } }"#,
+    );
+    let secret = root.join("b/secret");
+    std::fs::write(&secret, "x").unwrap();
+    let maps = [root.clone()];
+    let code = [root.join("dist/index.js"), root.clone()];
+    let profile = |policy: &Policy| {
+        let tmpdir = "/private/tmp/mcp-writ-unused";
+        let egress = EgressProfile::Native;
+        sbpl_profile_for_spawn(policy, tmpdir, egress, &maps, &code, None).map(drop)
+    };
+    for (alias, open) in [
+        // In the folder of the code, and in what the tool itself is allowed.
+        (root.join("alias"), true),
+        (root.join("a/alias"), true),
+        (root.join("b/both/alias"), true),
+        // Closed under both names, or in no range of the process.
+        (root.join("b/alias"), false),
+        (outside.path().join("alias"), false),
+    ] {
+        std::fs::hard_link(&secret, &alias).unwrap();
+        let result = profile(&processes[0]);
+        let other = profile(&processes[1]);
+        std::fs::remove_file(&alias).unwrap();
+        // What lies in 'a' is closed to the other tool, which reads `secret`.
+        assert_eq!(other.is_err(), alias.starts_with(root.join("a")));
+        match result {
+            Ok(()) => assert!(!open, "{} stays readable", alias.display()),
+            Err(e) => {
+                let e = e.to_string();
+                assert!(open, "{}: {e}", alias.display());
+                assert!(e.contains("a hard link that this process reaches"), "{e}");
+                assert!(e.contains(&alias.display().to_string()), "{e}");
+            }
+        }
+    }
+    // Both names in a place that both tools share.
+    std::fs::write(root.join("b/both/x"), "x").unwrap();
+    std::fs::hard_link(root.join("b/both/x"), root.join("b/both/y")).unwrap();
+    profile(&processes[0]).unwrap();
 }
 
 #[test]

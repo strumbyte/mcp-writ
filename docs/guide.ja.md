@@ -1292,6 +1292,8 @@ macOS の Warden は Landlock/seccomp ではなく、動的に生成した Seatb
 | アウトバウンド（OS） | deny-all モード（`deny host="*"`）: 表現できるのは **loopback** の TCP ポートのみ。ローカルポートへ解決できるエントリ — `"443"`、`localhost:8080`、`*:443`、`127.0.0.1:80` — は `(remote tcp "localhost:PORT")` 規則になる。`api.example.com` のようなリモートホスト名は、localhost へ黙って写像せず spawn を **失敗** させる。ポートなしの `localhost` 単体は OS 規則を生成しない。TCP をカバーしない規則（`proto="udp"`）は `remote tcp` 規則を emit しない — SBPL は proto 修飾を表現できず、emit は拡大を拒否してスキップする。無制限モード（`allow host="*"` / `deny_all_others=false`）は包括的な `network-outbound` 許可を出力し、`inbound allow=#true` のとき `network-bind` を追加する。 |
 | ツール単位の `network` / `filesystem` | Auditor のみ（Linux では許可ツールの `filesystem` パスが Landlock ルールセットへ合成されるのと異なる）。Auditor を通過しても OS 層でアクセスが許可されるとは限らない。 |
 | システムコールポリシー | **未適用。** SBPL には seccomp 相当の許可リストがなく、`defaults.syscalls` は macOS では OS 効果を持たない。 |
+| 他のプロセス | 起動したサーバーとその子プロセス以外について、引数、環境変数、プログラムのパスを読めない。自分自身と自分が起動したプロセスの情報は読める。ポリシーでは変えられない。 |
+| フォルダーの複製 | フォルダーを1回の `clonefile` で丸ごと複製することを拒否する。ポリシーが閉じた場所を、複製先で読めてしまうためである。ファイル1つずつの複製はでき、`cp -R` や `ditto` などでのフォルダーのコピーも普段どおり使える。 |
 
 **SBPL のサポート状況。** `sandbox-exec` と SBPL プロファイル言語はレガシー機構であり、Apple は SBPL をサードパーティー向けの安定したサポート対象契約として文書化していない（[Apple DTS の説明](https://developer.apple.com/forums/thread/661939)を参照）。macOS での保護を Linux の Landlock/seccomp と同等の保証として扱わないこと。SBPL の挙動は macOS リリース間で変わり得る。生成プロファイルは CI の `macos-latest` ランナー上の `warden::` テストで検証されており、実際の `sandbox-exec` spawn（書き込み拒否、専用 `TMPDIR`、loopback 拒否）と起動レポートの検証を含む。mcp-writ を実行するホストで macOS をアップグレードしたあとは、そのホストで `cargo test --locked --lib warden::` を再実行し、サンドボックスを最後に検証した OS 版を記録すること。
 

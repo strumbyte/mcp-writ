@@ -1,7 +1,7 @@
 //! A server that tells what its own process can reach. Only `std`, built with
 //! `rustc`. The argument is the directory of the test, a second one,
 //! `mismatch`, gives the tools another description in a process that can read
-//! `b/file`.
+//! `b/file`; `mark` writes `a/started` as soon as the process runs.
 //!
 //! A line is `<op> [<value>]`, answered with the result, or an MCP message
 //! whose tool calls carry both as `op` and `name`, `pid` or `hex`. The last
@@ -11,6 +11,7 @@
 //!   open         read the file with this full path
 //!   make         write a file with this full path
 //!   rename, link give the first of two paths, one per line, the other name
+//!   clone        copy the first of two paths to the other at once (macOS)
 //!   temp         create a file in the temporary folder; answers its path
 //!   move         move a new file from there to `<dir>/<value>/moved`
 //!   start        start `<dir>/<value>/program.exe`
@@ -66,6 +67,8 @@ fn run(dir: &Path, op: &str, value: &str) -> String {
                 _ => std::fs::rename(from, to),
             })
         }
+        #[cfg(target_os = "macos")]
+        "clone" => clone(value),
         "thread" => said(std::thread::Builder::new().spawn(|| ()).map(|t| t.join())),
         #[cfg(target_os = "macos")]
         "arguments" => arguments(value.parse().expect("a process ID")),
@@ -165,6 +168,18 @@ fn arguments(pid: i32) -> String {
     // SAFETY: three names, and a buffer with its size.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     result(unsafe { sysctl(name.as_ptr(), 3, old, &mut size, std::ptr::null(), 0) })
+}
+
+#[cfg(target_os = "macos")]
+fn clone(paths: &str) -> String {
+    extern "C" {
+        fn clonefile(from: *const i8, to: *const i8, flags: u32) -> i32;
+    }
+    let (from, to) = paths.split_once('\n').expect("two paths");
+    let [from, to] = [from, to].map(|path| std::ffi::CString::new(path).expect("a path"));
+    // SAFETY: both end with a zero and outlive the call.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    result(unsafe { clonefile(from.as_ptr().cast(), to.as_ptr().cast(), 0) })
 }
 
 #[cfg(target_os = "macos")]
@@ -304,7 +319,11 @@ fn answer(dir: &Path, mismatch: bool, message: &str) -> Option<String> {
 fn main() {
     let mut arguments = std::env::args().skip(1);
     let dir = PathBuf::from(arguments.next().expect("the directory of the test"));
-    let mismatch = arguments.next().as_deref() == Some("mismatch");
+    let mode = arguments.next();
+    let mismatch = mode.as_deref() == Some("mismatch");
+    if mode.as_deref() == Some("mark") {
+        std::fs::write(dir.join("a/started"), "").expect("leave a mark");
+    }
     if dir.as_os_str() == "ends-at-once" {
         return;
     }

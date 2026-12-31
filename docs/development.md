@@ -438,7 +438,8 @@ scripts/validate-wslc.ps1             # Windows x86-64 interactive + WSL >= 2.9.
 ```
 
 `scripts/validate-macos-workers.sh` needs only a Mac with Rust. It tests what
-`policy version=4` does there with several processes, and no VM is involved.
+`policy version=4` does there with several processes, and that a server of an
+older version sees no other process. No VM is involved.
 
 The Windows native-mechanism job is not a VM method — it evaluates the
 AppContainer baseline and the opt-in PSEC path (plus Insider-lab
