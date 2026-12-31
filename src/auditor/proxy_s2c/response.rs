@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use super::{C2S, S2C, audit_malformed, route_tools_list};
 use crate::auditor::checker;
 use crate::auditor::proxy_list_state::S2cListState;
-use crate::auditor::proxy_rpc::{self, TrackedRequest, WireState};
+use crate::auditor::proxy_rpc::{self, Responder, TrackedRequest, WireState};
 use crate::auditor::proxy_state::{self, ProxyShared};
 use crate::auditor::proxy_tools_list;
 use crate::auditor::proxy_wire::{
@@ -40,8 +40,9 @@ where
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let mut ext = proxy_rpc::extract_response(value);
+    let responder = Responder::Worker(st.worker());
     let mut wire = shared.wire.lock().await;
-    let mut answered = wire.answered(S2C, id);
+    let mut answered = wire.answered(responder, id);
     // A response can race its own request's dispatch: registration
     // precedes the forward write and `mark_dispatched` follows it, so a
     // fast answer can arrive while the entry still reads undispatched.
@@ -60,6 +61,7 @@ where
     while answered.is_none()
         && let Some(entry) = wire.get(C2S, id)
         && !entry.dispatched
+        && entry.worker == st.worker()
         && waited_seq.is_none_or(|seq| seq == entry.seq)
     {
         waited_seq = Some(entry.seq);
@@ -70,7 +72,9 @@ where
         drop(wire);
         notified.await;
         wire = shared.wire.lock().await;
-        answered = wire.answered(S2C, id).filter(|a| Some(a.seq) == waited_seq);
+        answered = wire
+            .answered(responder, id)
+            .filter(|a| Some(a.seq) == waited_seq);
     }
     let version = wire
         .get(C2S, id)

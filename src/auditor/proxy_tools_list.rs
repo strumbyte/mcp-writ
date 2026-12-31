@@ -18,7 +18,7 @@ use super::proxy_state::ProxyShared;
 use super::proxy_wire::{
     build_internal_tools_list_request, build_pagination_request, build_tools_list_error_response,
     build_verified_tools_list_response, client_facing_id, response_result_has_tools_field,
-    rpc_id_from_raw_id, write_child_frame, write_client_frame,
+    rpc_id_from_raw_id, write_client_frame,
 };
 use super::session::RpcId;
 use crate::audit_log::{Action, AuditEvent, EventType, Outcome, Severity};
@@ -232,7 +232,7 @@ where
         wire.register(
             MessageDirection::ClientToServer,
             RpcId::internal(internal_id),
-            proxy_rpc::TrackedRequest::internal_list(version),
+            proxy_rpc::TrackedRequest::internal_list(version).with_worker(st.worker()),
         )
     };
     if let Err(reason) = registered {
@@ -252,7 +252,7 @@ where
         shared.abort_tx.send(true).ok();
         return Err(AuditorError::VerificationFailed(block_reason));
     }
-    if let Err(e) = write_child_frame(&shared.child_stdin, &follow).await {
+    if let Err(e) = shared.workers.send(st.worker(), &follow).await {
         // The write failure aborts the session — record the reason
         // and signal the drain so a client listing held behind this
         // internal one, or still in transit in the C2S pipe, is
@@ -629,7 +629,7 @@ where
             wire.register(
                 MessageDirection::ClientToServer,
                 RpcId::internal(internal_id),
-                proxy_rpc::TrackedRequest::internal_list(version),
+                proxy_rpc::TrackedRequest::internal_list(version).with_worker(st.worker()),
             )
         };
         if let Err(reason) = registered {
@@ -642,7 +642,7 @@ where
             shared.abort_tx.send(true).ok();
             return Err(AuditorError::VerificationFailed(block_reason));
         }
-        if let Err(e) = write_child_frame(&shared.child_stdin, &follow).await {
+        if let Err(e) = shared.workers.send(st.worker(), &follow).await {
             // Same settlement rule as `begin_revalidation`: the
             // failure aborts the session, so record the reason and
             // signal the drain rather than let a held client listing

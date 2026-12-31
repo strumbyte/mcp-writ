@@ -417,17 +417,15 @@ impl WireState {
     /// Entries whose response already correlated (`responded` — the
     /// 2026 `subscriptions/listen` case) cannot be answered twice, and
     /// entries whose request is still queued on the outbound pipe
-    /// (`dispatched` false) cannot be answered at all.
-    pub(crate) fn answered(
-        &self,
-        response_direction: MessageDirection,
-        id: &RpcId,
-    ) -> Option<AnsweredRequest> {
+    /// (`dispatched` false) cannot be answered at all. Nor can a worker
+    /// answer a request that went to another one.
+    pub(crate) fn answered(&self, responder: Responder, id: &RpcId) -> Option<AnsweredRequest> {
+        let request_direction = responder.request_direction();
         self.requests
-            .get(&(opposite(response_direction), id.clone()))
-            .filter(|e| e.dispatched && !e.responded)
+            .get(&(request_direction, id.clone()))
+            .filter(|e| e.dispatched && !e.responded && responder.was_asked(e))
             .map(|e| AnsweredRequest {
-                request_direction: opposite(response_direction),
+                request_direction,
                 method: e.method.clone(),
                 // Correlation asks "did this request genuinely reach the
                 // peer": a dry-run forward did, even when policy denied
@@ -439,15 +437,32 @@ impl WireState {
             })
     }
 
-    /// Any registered request in `direction` still answerable — its
+    /// Any request put to `responder` still answerable — its
     /// bytes crossed (`dispatched`) and no response consumed it
     /// (`responded`). An oversized response that provably consumed a
     /// response slot while attributing to nothing may have stranded one
     /// of these — the caller decides whether the session survives it.
-    pub(crate) fn has_unanswered(&self, direction: MessageDirection) -> bool {
-        self.requests
-            .iter()
-            .any(|((d, _), e)| *d == direction && e.dispatched && !e.responded)
+    pub(crate) fn has_unanswered(&self, responder: Responder) -> bool {
+        self.requests.iter().any(|((d, _), e)| {
+            *d == responder.request_direction()
+                && responder.was_asked(e)
+                && e.dispatched
+                && !e.responded
+        })
+    }
+
+    /// The worker a client notification is for: the one that handles the
+    /// request it cancels, or that made the request it reports progress on.
+    pub(crate) fn notified_worker(&self, method: &str, ext: &ExtractedNotification) -> WorkerId {
+        let request = match method {
+            "notifications/cancelled" => ext.cancel_id.as_ref().and_then(|id| self.get(C2S, id)),
+            "notifications/progress" => ext
+                .progress_token
+                .as_ref()
+                .and_then(|token| self.progress_request(S2C, token)),
+            _ => None,
+        };
+        request.map_or(WorkerId::CONTROL, |e| e.worker)
     }
 
     /// `notifications/cancelled` correlation: in-flight request travelling
@@ -485,16 +500,22 @@ impl WireState {
         direction: MessageDirection,
         token: &RpcId,
     ) -> ProgressCorrelation {
-        let requester = opposite(direction);
-        let matched = self
-            .requests
-            .iter()
-            .any(|((d, _), e)| *d == requester && e.progress_token.as_ref() == Some(token));
-        if matched {
-            ProgressCorrelation::Matched
-        } else {
-            ProgressCorrelation::Unmatched
+        match self.progress_request(opposite(direction), token) {
+            Some(_) => ProgressCorrelation::Matched,
+            None => ProgressCorrelation::Unmatched,
         }
+    }
+
+    /// The in-flight request in `direction` that declared the progress token.
+    fn progress_request(
+        &self,
+        direction: MessageDirection,
+        token: &RpcId, // nosemgrep: codacy.yaml.security.hard-coded-tokens
+    ) -> Option<&TrackedRequest> {
+        self.requests
+            .iter()
+            .find(|((d, _), e)| *d == direction && e.progress_token.as_ref() == Some(token))
+            .map(|(_, e)| e)
     }
 
     /// 2026 `notifications/message` correlation. stdio has no response
@@ -516,11 +537,7 @@ impl WireState {
             });
         }
         if let Some(token) = progress_token
-            && let Some(entry) = self
-                .requests
-                .iter()
-                .find(|((d, _), e)| *d == C2S && e.progress_token.as_ref() == Some(token))
-                .map(|(_, e)| e)
+            && let Some(entry) = self.progress_request(C2S, token)
         {
             return Some(MessageCorrelation {
                 log_level: entry.log_level.as_deref(),

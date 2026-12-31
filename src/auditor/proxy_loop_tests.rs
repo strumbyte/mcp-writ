@@ -15,6 +15,7 @@ use uuid::Uuid;
 use super::proxy_rpc;
 use super::proxy_state::{CallTally, PendingToolsList, ProxyShared, VerifiedToolSet};
 use super::session::RpcId;
+use super::workers::WorkerId;
 use crate::audit_log::{Action, AuditEvent, AuditLogger, EventType, Outcome, Severity};
 use crate::error::AuditorError;
 use crate::policy::Policy;
@@ -172,7 +173,7 @@ fn shared_for_test(
             client_out: Arc::new(Mutex::new(
                 Box::new(client_write) as Box<dyn tokio::io::AsyncWrite + Unpin + Send>
             )),
-            child_stdin: Arc::new(Mutex::new(Some(child_write))),
+            workers: crate::auditor::workers::Workers::single(child_write),
             original_tools_list: Arc::new(Mutex::new(
                 std::collections::HashMap::<RpcId, String>::new(),
             )),
@@ -252,7 +253,11 @@ async fn s2c_audit_failure_cancels_in_progress_frame_read() {
     let audit_trip = audit.clone();
     let (shared, _abort_tx, _client_read, _child_read) = shared_for_test(audit);
     let (child_stdout, parked) = StallAfterPrefix::new(oversize_fragment());
-    let pump = tokio::spawn(super::proxy_s2c::s2c_loop(shared, child_stdout));
+    let pump = tokio::spawn(super::proxy_s2c::s2c_loop(
+        shared,
+        WorkerId::CONTROL,
+        child_stdout,
+    ));
     tokio::time::timeout(std::time::Duration::from_secs(2), parked.notified())
         .await
         .expect("the loop must park inside the frame read");
@@ -505,7 +510,11 @@ async fn s2c_nonfatal_audit_failure_does_not_preempt_frame_read() {
     .await;
     let split = frame.len() / 2;
     let (child_stdout, mut pipe_write, parked) = MemoryThenPipe::new(frame[..split].to_vec());
-    let pump = tokio::spawn(super::proxy_s2c::s2c_loop(shared.clone(), child_stdout));
+    let pump = tokio::spawn(super::proxy_s2c::s2c_loop(
+        shared.clone(),
+        WorkerId::CONTROL,
+        child_stdout,
+    ));
     tokio::time::timeout(std::time::Duration::from_secs(2), parked.notified())
         .await
         .expect("the loop must consume the fragment and park inside the read");
@@ -538,4 +547,110 @@ async fn s2c_nonfatal_audit_failure_does_not_preempt_frame_read() {
         outcome.is_ok(),
         "a nonfatal audit fault must leave the session alive: {outcome:?}"
     );
+}
+
+/// Gives the session a second worker; returns what each of the two is sent.
+fn with_second_worker(
+    shared: &mut ProxyShared<tokio::io::DuplexStream>,
+) -> (tokio::io::DuplexStream, tokio::io::DuplexStream) {
+    let (control_read, control) = tokio::io::duplex(4096);
+    let (second_read, second) = tokio::io::duplex(4096);
+    shared.workers = super::workers::Workers::pair(control, second);
+    (control_read, second_read)
+}
+
+async fn read_all(mut reader: tokio::io::DuplexStream) -> String {
+    let mut text = String::new();
+    let read = tokio::io::AsyncReadExt::read_to_string(&mut reader, &mut text);
+    tokio::time::timeout(std::time::Duration::from_secs(2), read)
+        .await
+        .expect("the writer must be closed")
+        .expect("the test endpoint must stay readable");
+    text
+}
+
+async fn register_for_second(
+    shared: &ProxyShared<tokio::io::DuplexStream>,
+    direction: crate::protocol::MessageDirection,
+    id: u64,
+    method: &str,
+) {
+    let entry = proxy_rpc::TrackedRequest::from_extracted(
+        method,
+        crate::protocol::SupportedProtocolVersion::Mcp2025November25,
+        true,
+        false,
+        &proxy_rpc::ExtractedRequest::default(),
+    );
+    let id = RpcId::from_u64(id);
+    let mut wire = shared.wire.lock().await;
+    wire.register(direction, id.clone(), entry.with_worker(WorkerId::SECOND))
+        .unwrap();
+    wire.mark_dispatched(direction, &id);
+}
+
+#[tokio::test]
+async fn client_frames_about_a_request_reach_the_worker_that_has_it() {
+    use crate::protocol::MessageDirection::{ClientToServer, ServerToClient};
+
+    let audit = AuditLogger::to_tracing_with_fail_closed(false);
+    let (mut shared, abort_tx, _client_read, _child_read) = shared_for_test(audit);
+    let (control, second) = with_second_worker(&mut shared);
+    register_for_second(&shared, ServerToClient, 9, "sampling/createMessage").await;
+    register_for_second(&shared, ClientToServer, 3, "ping").await;
+
+    let answer = r#"{"jsonrpc":"2.0","id":9,"result":{}}"#;
+    let cancel = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":3}}"#;
+    let input = std::io::Cursor::new(format!("{answer}\n{cancel}\n").into_bytes());
+    super::proxy_c2s::c2s_loop(shared.clone(), abort_tx.subscribe(), input)
+        .await
+        .unwrap();
+
+    assert_eq!(read_all(second).await, format!("{answer}\n{cancel}\n"));
+    assert_eq!(read_all(control).await, "");
+}
+
+#[tokio::test]
+async fn an_answer_counts_only_from_the_worker_that_was_asked() {
+    let c2s = crate::protocol::MessageDirection::ClientToServer;
+    let audit = AuditLogger::to_tracing_with_fail_closed(false);
+    let (mut shared, _abort_tx, mut client_read, _child_read) = shared_for_test(audit);
+    let (_control, _second) = with_second_worker(&mut shared);
+    register_for_second(&shared, c2s, 7, "ping").await;
+    let says = |marker: &str| {
+        format!("{{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{{\"from\":\"{marker}\"}}}}\n")
+    };
+
+    for (worker, marker) in [(WorkerId::CONTROL, "other"), (WorkerId::SECOND, "asked")] {
+        let output = std::io::Cursor::new(says(marker).into_bytes());
+        super::proxy_s2c::s2c_loop(shared.clone(), worker, output)
+            .await
+            .unwrap();
+    }
+
+    // The first frame the client sees is the real answer.
+    read_exact_or_panic(&mut client_read, says("asked").as_bytes(), "the answer").await;
+}
+
+#[tokio::test]
+async fn a_refused_server_request_is_answered_to_the_worker_that_made_it() {
+    let audit = AuditLogger::to_tracing_with_fail_closed(false);
+    let (mut shared, _abort_tx, _client_read, _child_read) = shared_for_test(audit);
+    let (control, second) = with_second_worker(&mut shared);
+
+    let request = br#"{"jsonrpc":"2.0","id":4,"method":"no/such","params":{}}"#;
+    let mut output = request.to_vec();
+    output.push(b'\n');
+    super::proxy_s2c::s2c_loop(
+        shared.clone(),
+        WorkerId::SECOND,
+        std::io::Cursor::new(output),
+    )
+    .await
+    .unwrap();
+    shared.workers.close().await;
+
+    let refusal = read_all(second).await;
+    assert!(refusal.contains("\"id\":4") && refusal.contains("\"error\""));
+    assert_eq!(read_all(control).await, "");
 }

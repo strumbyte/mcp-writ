@@ -5,6 +5,7 @@ use super::proxy_c2s;
 use super::proxy_s2c;
 use super::proxy_state::{PendingToolsList, ProxyShared};
 use super::session::SessionState;
+use super::workers::{WorkerId, Workers};
 use crate::audit_log::AuditLogger;
 use crate::error::AuditorError;
 use crate::policy::prepared::PreparedPolicy;
@@ -65,9 +66,7 @@ where
         client_out: Arc::new(tokio::sync::Mutex::new(
             Box::new(tokio::io::stdout()) as Box<dyn tokio::io::AsyncWrite + Unpin + Send>
         )),
-        // Both relay directions can write (internal tools/list requests use S2C).
-        // Option lets client EOF close the actual pipe even while S2C holds an Arc.
-        child_stdin: Arc::new(tokio::sync::Mutex::new(Some(child_stdin))),
+        workers: Workers::single(child_stdin),
         original_tools_list: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         list_busy: Arc::new(AtomicBool::new(false)),
         list_kick: Arc::new(tokio::sync::Notify::new()),
@@ -93,7 +92,7 @@ where
     let client_to_server = proxy_c2s::c2s_loop(shared_c2s, abort_rx, tokio::io::stdin());
 
     // Server → Client direction
-    let server_to_client = proxy_s2c::s2c_loop(shared_s2c, child_stdout);
+    let server_to_client = proxy_s2c::s2c_loop(shared_s2c, WorkerId::CONTROL, child_stdout);
 
     tokio::pin!(client_to_server);
     tokio::pin!(server_to_client);

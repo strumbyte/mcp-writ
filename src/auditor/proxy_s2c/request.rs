@@ -5,10 +5,9 @@
 use super::{S2C, V26};
 use crate::auditor::proxy_rpc::{self, TrackedRequest};
 use crate::auditor::proxy_state::ProxyShared;
-use crate::auditor::proxy_wire::{
-    build_jsonrpc_error, deny_explanation, write_child_frame, write_client_frame,
-};
+use crate::auditor::proxy_wire::{build_jsonrpc_error, deny_explanation, write_client_frame};
 use crate::auditor::session::RpcId;
+use crate::auditor::workers::WorkerId;
 use crate::error::AuditorError;
 use crate::policy::mcp::{DenyReason, McpVerdict};
 /// One server→client request (2025 only — 2026 forbids them). Allowed
@@ -16,6 +15,7 @@ use crate::policy::mcp::{DenyReason, McpVerdict};
 /// error back to the server (never generated on a 2026 wire).
 pub(super) async fn s2c_request<W>(
     shared: &ProxyShared<W>,
+    worker: WorkerId,
     value: nojson::RawJsonValue<'_, '_>,
     line: &str,
     method: &str,
@@ -50,7 +50,8 @@ where
             // `take` until the client write completes, so a response
             // frame cannot retire a request the client never saw.
             let tracked =
-                TrackedRequest::take_extracted(method, version, true, shared.dry_run, &mut ext);
+                TrackedRequest::take_extracted(method, version, true, shared.dry_run, &mut ext)
+                    .with_worker(worker);
             let registered = wire
                 .register(S2C, id.clone(), tracked)
                 .map(|()| wire.on_request_forwarded(S2C, id, method, version, &ext));
@@ -126,14 +127,16 @@ where
                     // Registration refused — the request cannot be
                     // tracked; answer the server with an error (2025).
                     if version != V26 {
-                        write_child_frame(
-                            &shared.child_stdin,
-                            &build_jsonrpc_error(
-                                raw_id,
-                                &format!("mcp-writ: request refused ({register_reason})"),
-                            ),
-                        )
-                        .await?;
+                        shared
+                            .workers
+                            .send(
+                                worker,
+                                &build_jsonrpc_error(
+                                    raw_id,
+                                    &format!("mcp-writ: request refused ({register_reason})"),
+                                ),
+                            )
+                            .await?;
                     }
                     Ok(())
                 }
@@ -182,7 +185,10 @@ where
                     // the server's error reply repeats on every denial.
                     tracing::warn!("server→client: {msg}");
                 }
-                write_child_frame(&shared.child_stdin, &build_jsonrpc_error(raw_id, &msg)).await?;
+                shared
+                    .workers
+                    .send(worker, &build_jsonrpc_error(raw_id, &msg))
+                    .await?;
             }
             Ok(())
         }

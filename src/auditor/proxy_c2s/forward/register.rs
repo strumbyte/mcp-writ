@@ -13,9 +13,7 @@ use super::request_extra;
 use crate::auditor::checker;
 use crate::auditor::proxy_rpc::{self, ExtractedRequest, TrackedRequest};
 use crate::auditor::proxy_state::ProxyShared;
-use crate::auditor::proxy_wire::{
-    build_jsonrpc_error, write_child_frame_epoch, write_client_frame,
-};
+use crate::auditor::proxy_wire::{build_jsonrpc_error, write_client_frame};
 use crate::auditor::session::RpcId;
 use crate::error::AuditorError;
 use crate::policy::mcp::{DenyReason, McpVerdict};
@@ -136,6 +134,7 @@ where
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let allowed = tracked.allowed;
+    let worker = tracked.worker;
     let undo = {
         let mut wire = shared.wire.lock().await;
         // Born undispatched: the entry exists for rollback ahead of the
@@ -257,7 +256,7 @@ where
             // the denial work below.
             None
         } else {
-            match write_child_frame_epoch(&shared.child_stdin, view.frame()).await {
+            match shared.workers.send_in_epoch(worker, view.frame()).await {
                 Ok(()) => {
                     // A tools/list about to become answerable publishes
                     // its request params first: a response that lands at

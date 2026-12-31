@@ -10,17 +10,17 @@
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 use super::checker;
-use super::proxy_rpc::{self, WireFrame, WireState};
+use super::proxy_rpc::{self, Responder, WireFrame, WireState};
 use super::proxy_state::ProxyShared;
 use super::proxy_wire::{
     FrameRoot, build_jsonrpc_error, build_tools_list_error_response, envelope_ids_exhaustive,
     extract_raw_id_json, extract_tool_name_from_json, frame_too_large_message, oversize_extra,
     read_proxy_frame, read_proxy_frame_tracked, recover_id_candidates,
     recover_id_candidates_proven, recover_last_root_id_candidates, recover_method,
-    recover_response_shape, response_shape_unknown, rpc_id_from_raw_id, write_child_frame,
-    write_client_frame,
+    recover_response_shape, response_shape_unknown, rpc_id_from_raw_id, write_client_frame,
 };
 use super::session::RpcId;
+use super::workers::WorkerId;
 use crate::error::AuditorError;
 use crate::framing::{BoundedFrame, OversizeFrame};
 use crate::policy::mcp::{DenyReason, DropReason, McpVerdict};
@@ -200,7 +200,7 @@ where
             Ok(None) => {
                 // AsyncWrite::shutdown is only a flush for tokio::fs::File
                 // (Windows pipes). Drop the writer to deliver EOF instead.
-                shared.child_stdin.lock().await.take();
+                shared.workers.close().await;
                 break;
             }
             Err(e) => return Err(e),
@@ -454,7 +454,8 @@ where
             // ordinary response path does: a cancel retiring it
             // mid-wait, or a same-id replacement following, can never
             // be handed this frame.
-            if let Some(entry) = proxy_rpc::take_after_dispatch(&shared.wire, S2C, &id, None).await
+            if let Some(entry) =
+                proxy_rpc::take_after_dispatch(&shared.wire, Responder::Client, &id, None).await
             {
                 released = Some((raw, entry));
                 break;
@@ -479,7 +480,10 @@ where
                     entry.method,
                     DenyReason::FrameTooLarge.as_str(),
                 );
-                write_child_frame(&shared.child_stdin, &build_jsonrpc_error(&raw, &msg)).await?;
+                shared
+                    .workers
+                    .send(entry.worker, &build_jsonrpc_error(&raw, &msg))
+                    .await?;
             }
             return Ok(());
         }
@@ -541,7 +545,7 @@ where
     if kind == "response"
         && !matches!(version, V26)
         && (response_shape || response_shape_unknown(frame))
-        && shared.wire.lock().await.has_unanswered(S2C)
+        && shared.wire.lock().await.has_unanswered(Responder::Client)
     {
         let orphan = envelope_ids_exhaustive(frame)
             && recover_id_candidates_proven(frame)
@@ -685,6 +689,8 @@ where
             } else {
                 None
             };
+            // Before the forward retires the request the notification names.
+            let worker = wire.notified_worker(method, &ext);
             wire.on_notification_forwarded(C2S, version, method, &ext);
             drop(wire);
             if let Some((cancel_id, release)) = cancelled {
@@ -713,7 +719,7 @@ where
                 None,
             )
             .await?;
-            match write_child_frame(&shared.child_stdin, view.frame()).await {
+            match shared.workers.send(worker, view.frame()).await {
                 Ok(()) => Ok(()),
                 Err(e) => {
                     // Skipped for `DeliveryUncertain` — the complete
@@ -883,7 +889,8 @@ where
     // request re-registering it undispatched must neither keep this
     // waiter parked nor resolve through `answered` — the frame answers
     // the removed registration, never the replacement.
-    let answered = proxy_rpc::answered_after_dispatch(&shared.wire, S2C, id, None).await;
+    let answered =
+        proxy_rpc::answered_after_dispatch(&shared.wire, Responder::Client, id, None).await;
     let mut wire = shared.wire.lock().await;
     // The probe ran outside this guard — re-confirm the registration
     // under the id is still the one that resolved before consuming it:
@@ -919,6 +926,7 @@ where
                 wire.on_response_forwarded(C2S, e, &mut ext, is_result);
             }
             drop(wire);
+            let worker = entry.as_ref().map_or(WorkerId::CONTROL, |e| e.worker);
             proxy_rpc::audit_forwarded_decision(
                 &shared.audit,
                 C2S,
@@ -931,7 +939,7 @@ where
                 None,
             )
             .await?;
-            match write_child_frame(&shared.child_stdin, view.frame()).await {
+            match shared.workers.send(worker, view.frame()).await {
                 Ok(()) => Ok(()),
                 Err(e) => {
                     // Skipped for `DeliveryUncertain` — the complete
@@ -965,7 +973,6 @@ where
             } else {
                 None
             };
-            let had_entry = entry.is_some();
             let version_v26 = matches!(version, V26);
             drop(wire);
             // A denied response never crosses to the server — not even
@@ -983,16 +990,18 @@ where
                 shared.dry_run,
                 None,
             )?;
-            if had_entry && !version_v26 {
+            if let Some(entry) = entry
+                && !version_v26
+            {
                 let msg = format!(
                     "mcp-writ: response to '{}' rejected ({})",
-                    entry
-                        .as_ref()
-                        .map(|e| e.method.as_str())
-                        .unwrap_or("request"),
+                    entry.method,
                     verdict.reason_code()
                 );
-                write_child_frame(&shared.child_stdin, &build_jsonrpc_error(raw_id, &msg)).await?;
+                shared
+                    .workers
+                    .send(entry.worker, &build_jsonrpc_error(raw_id, &msg))
+                    .await?;
             }
             Ok(())
         }
