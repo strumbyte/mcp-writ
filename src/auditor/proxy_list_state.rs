@@ -47,6 +47,8 @@ pub(crate) struct S2cListState {
     pending_revalidate: bool,
     internal_revalidation: bool,
     last_verified: Option<String>,
+    /// Listings in a row after which a worker disagreed.
+    worker_rounds: u8,
 }
 
 impl S2cListState {
@@ -248,6 +250,21 @@ impl S2cListState {
         self.collecting_client_id = None;
         self.discard_pages();
         internal
+    }
+
+    pub(super) fn worker_rounds(&self) -> u8 {
+        self.worker_rounds
+    }
+
+    pub(super) fn workers_agreed(&mut self) {
+        self.worker_rounds = 0;
+    }
+
+    /// A new listing has begun in place of the one a worker disagreed with;
+    /// it answers the same client request.
+    pub(super) fn workers_differed(&mut self, client: Option<String>) {
+        self.worker_rounds += 1;
+        self.collecting_client_id = client;
     }
 
     pub(super) fn is_revalidating(&self) -> bool {

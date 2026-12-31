@@ -9,13 +9,14 @@ use super::{C2S, S2C, audit_malformed, route_tools_list};
 use crate::auditor::checker;
 use crate::auditor::proxy_list_state::S2cListState;
 use crate::auditor::proxy_rpc::{self, Responder, TrackedRequest, WireState};
-use crate::auditor::proxy_state::{self, ProxyShared};
+use crate::auditor::proxy_state::ProxyShared;
 use crate::auditor::proxy_tools_list;
 use crate::auditor::proxy_wire::{
     build_jsonrpc_error, negotiated_version_value, rpc_id_from_raw_id, tools_call_result_succeeded,
     unsupported_version_message, write_client_frame,
 };
 use crate::auditor::session::{self, RpcId};
+use crate::auditor::split;
 use crate::error::AuditorError;
 use crate::policy::Policy;
 use crate::policy::mcp::{
@@ -311,6 +312,12 @@ where
             apply_response_session_updates(shared, value, id, entry.as_ref()).await;
             match write_client_frame(&shared.client_out, line).await {
                 Ok(()) => {
+                    if let Some(split) = &shared.split
+                        && is_result
+                        && method_label.as_deref() == Some("logging/setLevel")
+                    {
+                        split::pass_on_log_level(shared, split);
+                    }
                     // When verification is enforced, open the initial
                     // internal tools/list right after `initialize`
                     // completes — `tools/call` stays fail closed until a
@@ -322,7 +329,7 @@ where
                     // session over a listing nobody needed.
                     if initialize_result_advertises_tools
                         && entry.as_ref().is_some_and(|e| e.method == "initialize")
-                        && proxy_state::list_verification_required(&shared.policy, shared.fail_on)
+                        && shared.needs_verified_list()
                         && shared.list_generation.load(Ordering::SeqCst) == 0
                         && st.idle()
                         && !shared.raise_list_gate().await
@@ -504,7 +511,7 @@ where
                     return Err(AuditorError::VerificationFailed(block_reason));
                 }
                 if rejected_owned_gate {
-                    shared.list_busy.store(false, Ordering::SeqCst);
+                    shared.lower_list_gate().await;
                 }
                 write_client_frame(
                     &shared.client_out,

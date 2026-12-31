@@ -43,6 +43,7 @@ fn shared_for_test() -> (
                 Box::new(client_write) as Box<dyn tokio::io::AsyncWrite + Unpin + Send>
             )),
             workers: crate::auditor::workers::Workers::single(child_write),
+            split: None,
             original_tools_list: Arc::new(Mutex::new(
                 std::collections::HashMap::<RpcId, String>::new(),
             )),

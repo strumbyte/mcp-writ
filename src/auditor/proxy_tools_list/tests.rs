@@ -34,6 +34,7 @@ fn shared_for_test_with(
             Box::new(tokio::io::stdout()) as Box<dyn tokio::io::AsyncWrite + Unpin + Send>
         )),
         workers: crate::auditor::workers::Workers::single(child_write),
+        split: None,
         original_tools_list: Arc::new(Mutex::new(std::collections::HashMap::new())),
         list_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         list_kick: Arc::new(tokio::sync::Notify::new()),

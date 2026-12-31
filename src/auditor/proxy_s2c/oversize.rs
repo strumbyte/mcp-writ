@@ -3,8 +3,6 @@
 //! `method`/`id` literals drive the drop, the server-side error, or the
 //! correlated client error.
 
-use std::sync::atomic::Ordering;
-
 use super::{C2S, S2C, V26};
 use crate::auditor::proxy_list_state::S2cListState;
 use crate::auditor::proxy_rpc::{self, Responder};
@@ -537,7 +535,7 @@ where
         )));
     }
     if rejected_owned_gate {
-        shared.list_busy.store(false, Ordering::SeqCst);
+        shared.lower_list_gate().await;
     }
     write_client_frame(
         &shared.client_out,

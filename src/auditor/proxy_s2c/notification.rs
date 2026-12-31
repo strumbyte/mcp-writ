@@ -7,6 +7,7 @@ use crate::auditor::proxy_rpc;
 use crate::auditor::proxy_state::ProxyShared;
 use crate::auditor::proxy_tools_list;
 use crate::auditor::proxy_wire::write_client_frame;
+use crate::auditor::split;
 use crate::error::AuditorError;
 use crate::policy::mcp::McpVerdict;
 /// One server→client notification: decide (capability / subscription /
@@ -21,9 +22,22 @@ pub(super) async fn s2c_notification<W>(
 where
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let ext = proxy_rpc::extract_notification(value, method);
+    let mut ext = proxy_rpc::extract_notification(value, method);
     let mut wire = shared.wire.lock().await;
     let version = wire.passive_version();
+    // The client knows a worker's request under another id.
+    let renamed = match &ext.cancel_id {
+        Some(id) if shared.split.is_some() && method == "notifications/cancelled" => {
+            wire.client_id_of(st.worker(), id).cloned()
+        }
+        _ => None,
+    };
+    let rewritten = renamed.and_then(|id| {
+        let line = split::with_request_id(line, &split::raw_id_of(&id))?;
+        ext.cancel_id = Some(id);
+        Some(line)
+    });
+    let line = rewritten.as_deref().unwrap_or(line);
     let verdict = {
         let cancel_target = ext
             .cancel_id
