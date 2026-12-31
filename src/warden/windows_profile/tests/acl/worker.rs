@@ -127,24 +127,43 @@ fn access_every_package_has_is_found() {
     let folder = root.join("folder");
     std::fs::write(&file, b"").unwrap();
     std::fs::create_dir(&folder).unwrap();
-    use PackageAccess::{None, Read, Write};
+    const NONE: PackageAccess = PackageAccess::NONE;
+    const READ: PackageAccess = PackageAccess::READ;
+    const WRITE: PackageAccess = PackageAccess::WRITE;
+    let both = |access: PackageAccess| access.and(PackageAccess::EXECUTE);
+    let sids = |lpac, capabilities: &[&str]| ContainerSids::new(lpac, capabilities).unwrap();
+    let (all, few) = (sids(false, &[]), sids(true, &[]));
     // AC: all application packages; WD: everyone, which no container is.
     for (path, sddl, open) in [
-        (&file, "D:P(A;;FA;;;OW)(A;;FR;;;WD)", None),
-        (&file, "D:P(A;;FA;;;OW)(A;;FR;;;AC)", Read),
-        (&file, "D:P(A;;FA;;;OW)(A;;0x80;;;AC)", None),
-        (&file, "D:P(A;;FA;;;OW)(A;;FX;;;AC)", Read),
-        (&file, "D:P(A;;FA;;;OW)(A;;SD;;;AC)", Write),
-        (&file, "D:P(A;;FA;;;OW)(A;;FR;;;AC)(A;;WD;;;AC)", Write),
-        (&folder, "D:P(A;OICI;FA;;;OW)(A;;0x20;;;AC)", None),
-        (&folder, "D:P(A;OICI;FA;;;OW)(A;OICIIO;FR;;;AC)", Read),
-        (&folder, "D:P(A;OICI;FA;;;OW)(A;;0x2;;;AC)", Write),
+        (&file, "D:P(A;;FA;;;OW)(A;;FR;;;WD)", NONE),
+        (&file, "D:P(A;;FA;;;OW)(A;;FR;;;AC)", READ),
+        (&file, "D:P(A;;FA;;;OW)(A;;0x80;;;AC)", NONE),
+        (&file, "D:P(A;;FA;;;OW)(A;;FX;;;AC)", both(NONE)),
+        (&file, "D:P(A;;FA;;;OW)(A;;0x1200A9;;;AC)", both(READ)),
+        (&file, "D:P(A;;FA;;;OW)(A;;FA;;;AC)", PackageAccess::ALL),
+        (&file, "D:P(A;;FA;;;OW)(A;;SD;;;AC)", WRITE),
+        (
+            &file,
+            "D:P(A;;FA;;;OW)(A;;FR;;;AC)(A;;WD;;;AC)",
+            READ.and(WRITE),
+        ),
+        (&folder, "D:P(A;OICI;FA;;;OW)(A;;0x20;;;AC)", NONE),
+        (&folder, "D:P(A;OICI;FA;;;OW)(A;OICIIO;FR;;;AC)", READ),
+        (&folder, "D:P(A;OICI;FA;;;OW)(A;;0x2;;;AC)", WRITE),
     ] {
         crate::testutil::set_dacl_from_sddl(path, sddl);
-        assert_eq!(package_access(path, false).unwrap(), open, "{sddl}");
-        assert_eq!(package_access(path, true).unwrap(), None, "{sddl}");
+        assert_eq!(package_access(path, &all).unwrap(), open, "{sddl}");
+        assert_eq!(package_access(path, &few).unwrap(), NONE, "{sddl}");
         assert!(usable_by_user(path), "{sddl}");
     }
+    let named = capabilities::capability_sid_string("internetClient").unwrap();
+    crate::testutil::set_dacl_from_sddl(&file, &format!("D:P(A;;FA;;;OW)(A;;FR;;;{named})"));
+    assert_eq!(package_access(&file, &all).unwrap(), NONE);
+    for (capability, open) in [("internetClient", READ), ("internetClientServer", NONE)] {
+        let sids = sids(true, &[capability]);
+        assert_eq!(package_access(&file, &sids).unwrap(), open, "{capability}");
+    }
+    assert!(ContainerSids::new(false, &["unknown"]).is_err());
 }
 
 #[test]

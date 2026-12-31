@@ -1,4 +1,5 @@
-//! Access an object's own permissions already give to every AppContainer.
+//! Access an object's own permissions already give to every AppContainer, or
+//! to every one with some capability.
 //!
 //! Grants only add access. A denied place that is open to "all application
 //! packages" stays open whatever the policy says.
@@ -36,6 +37,44 @@ fn packages(last: u32) -> Vec<u32> {
         .collect()
 }
 
+/// The SIDs in the token of a container that permissions on this machine may
+/// name. Its own, and those made for grants, are new with each launch.
+pub(in crate::warden) struct ContainerSids {
+    packages: Vec<Vec<u32>>,
+    capabilities: Vec<OwnedSid>,
+}
+
+impl ContainerSids {
+    pub(in crate::warden) fn new(lpac: bool, capabilities: &[&str]) -> Result<Self, WardenError> {
+        let known = |name: &&str| {
+            let kind = capabilities::lookup_capability(name).ok_or_else(|| {
+                WardenError::sandbox_setup(
+                    SandboxStage::Prepare,
+                    format!("unknown capability '{name}'"),
+                )
+            })?;
+            OwnedSid::from_well_known(kind)
+        };
+        Ok(Self {
+            packages: if lpac {
+                vec![packages(2)]
+            } else {
+                vec![packages(1), packages(2)]
+            },
+            capabilities: capabilities.iter().map(known).collect::<Result<_, _>>()?,
+        })
+    }
+
+    fn named_by(&self, ace: std::ptr::NonNull<c_void>) -> bool {
+        let mut packages = self.packages.iter();
+        packages.any(|sid| ace_names_sid(ace, PSID(sid.as_ptr() as *mut c_void)))
+            || self
+                .capabilities
+                .iter()
+                .any(|sid| ace_names_sid(ace, sid.as_psid()))
+    }
+}
+
 /// Whether this user may use the content of `path`. An AppContainer gets
 /// nothing its user does not have, so if not, no server can either.
 pub(in crate::warden) fn usable_by_user(path: &Path) -> bool {
@@ -58,20 +97,40 @@ pub(in crate::warden) fn usable_by_user(path: &Path) -> bool {
         })
 }
 
-/// How the permissions of a path let any AppContainer use its content.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(in crate::warden) enum PackageAccess {
-    None,
-    /// Read or run it.
-    Read,
-    /// Change it as well, or its permissions.
-    Write,
+/// How a container may use the content of a path. A set: none of the three
+/// includes another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::warden) struct PackageAccess(u8);
+
+impl PackageAccess {
+    pub(in crate::warden) const NONE: Self = Self(0);
+    pub(in crate::warden) const READ: Self = Self(1);
+    /// Run it, or load it as a library.
+    pub(in crate::warden) const EXECUTE: Self = Self(2);
+    /// Change it or its permissions.
+    pub(in crate::warden) const WRITE: Self = Self(4);
+    pub(in crate::warden) const ALL: Self = Self(7);
+
+    pub(in crate::warden) fn and(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub(in crate::warden) fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    pub(in crate::warden) fn overlaps(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
 }
 
-/// What `path` lets every AppContainer do. Entries that take access away are
-/// not counted, so the answer may be too careful. For a folder, what files in
-/// it inherit counts too.
-pub(in crate::warden) fn package_access(path: &Path, lpac: bool) -> std::io::Result<PackageAccess> {
+/// What the permissions of `path` let a container with these SIDs do. Entries
+/// that take access away are not counted, so the answer may be too careful.
+/// For a folder, what files in it inherit counts too.
+pub(in crate::warden) fn package_access(
+    path: &Path,
+    sids: &ContainerSids,
+) -> std::io::Result<PackageAccess> {
     let file = std::fs::OpenOptions::new()
         .access_mode(READ_CONTROL | capabilities::FILE_READ_ATTRIBUTES)
         .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
@@ -84,24 +143,16 @@ pub(in crate::warden) fn package_access(path: &Path, lpac: bool) -> std::io::Res
     let stored =
         read_stored_dacl(HANDLE(file.as_raw_handle() as _)).map_err(std::io::Error::other)?;
     if stored.dacl.is_null() {
-        return Ok(PackageAccess::Write);
+        return Ok(PackageAccess::ALL);
     }
-    let mut access = PackageAccess::None;
-    let sids = if lpac {
-        vec![packages(2)]
-    } else {
-        vec![packages(1), packages(2)]
-    };
+    let mut access = PackageAccess::NONE;
     let acl = validate_acl(stored.dacl).map_err(std::io::Error::other)?;
     for index in 0..acl.count() {
         let ace = acl.ace(index).map_err(std::io::Error::other)?;
-        if !sids
-            .iter()
-            .any(|sid| ace_names_sid(ace, PSID(sid.as_ptr() as *mut c_void)))
-        {
+        if !sids.named_by(ace) {
             continue;
         }
-        // SAFETY: ace_names_sid accepted the simple ACCESS_ALLOWED layout.
+        // SAFETY: ace_names_sid, in named_by, accepted the simple ACCESS_ALLOWED layout.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let (flags, mask) = unsafe {
             let header = ace.as_ptr() as *const ACE_HEADER;
@@ -123,12 +174,18 @@ pub(in crate::warden) fn package_access(path: &Path, lpac: bool) -> std::io::Res
             content |= EXECUTE;
         }
         let given = file_stored_access_mask(mask) & content;
-        access = access.max(match given & !(READ | EXECUTE) {
-            _ if mask & GENERIC_ALL != 0 => PackageAccess::Write,
-            0 if given == 0 => PackageAccess::None,
-            0 => PackageAccess::Read,
-            _ => PackageAccess::Write,
-        });
+        if mask & GENERIC_ALL != 0 {
+            return Ok(PackageAccess::ALL);
+        }
+        for (right, open) in [
+            (READ, PackageAccess::READ),
+            (EXECUTE, PackageAccess::EXECUTE),
+            (!(READ | EXECUTE), PackageAccess::WRITE),
+        ] {
+            if given & right != 0 {
+                access = access.and(open);
+            }
+        }
     }
     Ok(access)
 }

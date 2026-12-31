@@ -313,6 +313,13 @@ fn closed_folders_leave_the_range() {
     let scan = scan.unwrap();
     assert_eq!(tree.pieces(&scan, ""), ["L", "T open"]);
     assert_eq!(scan.excluded.len(), 2);
+    // Nor does the grant count as one for what lies in them.
+    let root = tree.at("");
+    for (path, reached) in [("open/a", true), ("shut/a", false), ("blind", false)] {
+        assert_eq!(scan.reaches(&root, &tree.at(path)), reached, "{path}");
+    }
+    assert!(scan.reaches(&tree.at("blind/a"), &tree.at("blind/a/b")));
+    assert!(!scan.reaches(&tree.at("open"), &root));
 }
 
 #[cfg(unix)]

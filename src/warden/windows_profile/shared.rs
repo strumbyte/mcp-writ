@@ -4,12 +4,12 @@
 //! in the token of the containers that have the grant and of no other. So a
 //! folder gets its entries once, however many processes use it.
 
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 
 use super::*;
 use crate::enforcement::FsAccess;
+use crate::policy::isolation::carve::Piece;
 
 /// What a grant gives. Grants that agree in all of it are one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,8 +17,9 @@ pub(in crate::warden) struct GrantKey {
     /// Links resolved.
     pub(in crate::warden) path: PathBuf,
     pub(in crate::warden) access: FsAccess,
-    /// The places in it that stay closed.
-    pub(in crate::warden) left_out: BTreeSet<PathBuf>,
+    /// What gets an entry, if not the whole range. A process that scans later
+    /// may find more, and one with another deny may want less.
+    pub(in crate::warden) pieces: Option<Vec<Piece>>,
 }
 
 /// What the report should say, and whether every entry was written.

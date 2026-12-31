@@ -803,15 +803,15 @@ impl Scan {
         Coverage::Pieces(pieces)
     }
 
-    /// The places in the allowed `path` that get no grant because of a deny.
-    #[cfg(windows)]
-    pub(crate) fn closed_in(&self, path: &Path) -> BTreeSet<PathBuf> {
-        let denied = self.denied.iter().map(|place| &place.path);
-        denied
-            .chain(&self.excluded)
-            .filter(|place| place.starts_with(path))
-            .cloned()
-            .collect()
+    /// Whether the grant for `root` reaches `path`, unless a deny covers it.
+    /// It does not reach what lies in a folder that had to be taken out.
+    #[cfg(any(windows, test))]
+    pub(crate) fn reaches(&self, root: &Path, path: &Path) -> bool {
+        path.starts_with(root)
+            && !path
+                .ancestors()
+                .take_while(|folder| folder.starts_with(root))
+                .any(|folder| self.excluded.contains(folder))
     }
 
     /// The folders granted entry by entry, with the number of grants each

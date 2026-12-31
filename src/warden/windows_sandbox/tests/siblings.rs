@@ -8,7 +8,7 @@ use std::sync::Arc;
 use crate::policy::{Policy, default_policy};
 use crate::warden::SpawnOptions;
 
-use super::super::super::windows_profile::SharedGrants;
+use super::super::super::windows_profile::{SharedGrants, capability_sid_string};
 use super::super::{Session, WinSpawnError, WindowsChild, siblings_refusal, spawn_sandboxed_in};
 use super::launch::stored_dacl_sddl;
 use super::require_appcontainer;
@@ -48,6 +48,10 @@ impl Files {
         policy.fs.read_only = paths(read_only);
         policy.fs.executable = paths(&["server.exe"]);
         policy
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.root.join(name).to_string_lossy().into_owned()
     }
 
     fn server(&self) -> PathBuf {
@@ -229,6 +233,54 @@ fn each_container_reaches_only_what_its_own_policy_allows() {
     }
 }
 
+/// Processes share a grant only while it gives exactly the same.
+#[test]
+fn a_grant_is_not_reused_for_another_range() {
+    if !require_appcontainer() {
+        return;
+    }
+    for all_first in [true, false] {
+        let files = Files::new(&["shared"]);
+        files.server();
+        let all = files.policy(&["shared"], &[]);
+        let mut some = all.clone();
+        // It does not exist yet, so nothing in the folder tells them apart.
+        some.fs.denied_paths = vec![files.path("shared\\later")];
+        assert_eq!(siblings_refusal(&[("a", &all), ("b", &some)]), None);
+        let grants = Arc::new(SharedGrants::default());
+        let start = |policy: &Policy| Server::start(&files, policy, &grants);
+        let (mut with_all, mut with_some);
+        if all_first {
+            with_all = start(&all);
+            with_some = start(&some);
+        } else {
+            with_some = start(&some);
+            with_all = start(&all);
+        }
+        for name in ["later", "new"] {
+            let folder = files.root.join("shared").join(name);
+            std::fs::create_dir(&folder).unwrap();
+            std::fs::write(folder.join("file"), name).unwrap();
+        }
+        let mut late = start(&some);
+        for (server, [later, new]) in [
+            (&mut with_all, ["ok", "ok"]),
+            (&mut with_some, [REFUSED, REFUSED]),
+            // It looked into the folder later.
+            (&mut late, [REFUSED, "ok"]),
+        ] {
+            assert_eq!(server.ask("read shared"), "ok", "{all_first}");
+            assert_eq!(server.ask("read shared\\later"), later, "{all_first}");
+            assert_eq!(server.ask("read shared\\new"), new, "{all_first}");
+        }
+        for server in [with_all, with_some, late] {
+            server.end();
+        }
+        let left = files.sids("shared").0;
+        assert!(left.is_empty(), "{all_first}: {left:?}");
+    }
+}
+
 #[test]
 fn a_program_without_exec_neither_starts_nor_loads() {
     if !require_appcontainer() {
@@ -263,6 +315,8 @@ fn what_every_container_may_use_cannot_belong_to_one() {
     let write = files.policy(&["work"], &[]);
     let read = files.policy(&[], &["work"]);
     let none = files.policy(&["other"], &[]);
+    let mut run = none.clone();
+    run.fs.executable.push(files.path("work"));
     let refused = |a: &Policy, b: &Policy| {
         let one = siblings_refusal(&[("one", a), ("two", b)]);
         let other = siblings_refusal(&[("two", b), ("one", a)]);
@@ -274,15 +328,61 @@ fn what_every_container_may_use_cannot_belong_to_one() {
         one.is_some()
     };
     let file = files.root.join("work\\file");
-    for (sddl, [read_none, write_none, write_read]) in [
-        ("D:P(A;;FA;;;OW)", [false, false, false]),
-        ("D:P(A;;FA;;;OW)(A;;FR;;;AC)", [true, true, false]),
-        ("D:P(A;;FA;;;OW)(A;;FA;;;AC)", [true, true, true]),
+    for (sddl, [read_none, write_none, write_read, run_read]) in [
+        ("D:P(A;;FA;;;OW)", [false; 4]),
+        ("D:P(A;;FA;;;OW)(A;;FR;;;AC)", [true, true, false, false]),
+        // Read and run it, as programs usually allow.
+        (
+            "D:P(A;;FA;;;OW)(A;;0x1200A9;;;AC)",
+            [true, true, false, true],
+        ),
+        ("D:P(A;;FA;;;OW)(A;;FA;;;AC)", [true; 4]),
     ] {
         crate::testutil::set_dacl_from_sddl(&file, sddl);
         assert_eq!(refused(&read, &none), read_none, "{sddl}");
         assert_eq!(refused(&write, &none), write_none, "{sddl}");
         assert_eq!(refused(&write, &read), write_read, "{sddl}");
+        assert_eq!(refused(&run, &read), run_read, "{sddl}");
         assert!(!refused(&write, &write), "{sddl}");
+    }
+
+    // Open to whoever may use the network.
+    let sid = capability_sid_string("internetClient").unwrap();
+    crate::testutil::set_dacl_from_sddl(&file, &format!("D:P(A;;FA;;;OW)(A;;FR;;;{sid})"));
+    for online in [false, true] {
+        let [read, none] = [&read, &none].map(|policy| {
+            let mut policy = policy.clone();
+            policy.network.outbound.deny_all_others = !online;
+            policy
+        });
+        assert_eq!(refused(&read, &none), online);
+    }
+}
+
+/// A folder that one process gets nothing in, as it cannot be searched for
+/// what is denied to it, is not one that it may use.
+#[test]
+fn a_folder_left_out_for_one_process_does_not_hide_an_open_file() {
+    let files = Files::new(&["held"]);
+    std::fs::write(files.root.join("server.exe"), "inert").unwrap();
+    let one = files.policy(&[], &["held\\file"]);
+    let mut two = files.policy(&[], &["held"]);
+    two.fs.denied_paths = vec![files.path("held\\f*")];
+    let held = files.root.join("held");
+    let results = [("", false), ("(A;;FR;;;AC)", true)].map(|(open, refused)| {
+        let sddl = format!("D:P(A;;FA;;;OW){open}");
+        crate::testutil::set_dacl_from_sddl(&held.join("file"), &sddl);
+        // Everything but listing it.
+        crate::testutil::set_dacl_from_sddl(&held, "D:P(D;;0x1;;;WD)(A;;FA;;;WD)");
+        let found = siblings_refusal(&[("one", &one), ("two", &two)]);
+        crate::testutil::set_dacl_from_sddl(&held, "D:P(A;OICI;FA;;;WD)");
+        (found, refused)
+    });
+    for (found, refused) in results {
+        let named = found.as_deref().is_some_and(|text| {
+            text.contains("worker 'one'") && text.contains("ALL APPLICATION PACKAGES")
+        });
+        assert_eq!(named, refused, "{found:?}");
+        assert_eq!(found.is_some(), refused, "{found:?}");
     }
 }

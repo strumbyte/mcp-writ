@@ -1286,7 +1286,7 @@ impl GrantHolder {
             let key = GrantKey {
                 path: shared.clone(),
                 access: crate::enforcement::FsAccess::Read,
-                left_out: Default::default(),
+                pieces: None,
             };
             sandbox
                 .use_shared_grant(&SharedGrants::default(), key, |entries| {

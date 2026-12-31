@@ -64,7 +64,7 @@ pub(in crate::warden) use access::scan_identity_for_path;
 pub(crate) use access::{
     set_collapsed_grant_prewrite_hook, set_late_collapsed_reconciliation_hook,
 };
-pub(in crate::warden) use ambient::{PackageAccess, package_access, usable_by_user};
+pub(in crate::warden) use ambient::{ContainerSids, PackageAccess, package_access, usable_by_user};
 #[cfg(test)]
 pub(super) use capabilities::capability_sid_string;
 pub(super) use capabilities::{capabilities_for_policy, lpac_enabled};

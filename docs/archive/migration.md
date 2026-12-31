@@ -180,7 +180,8 @@ tools of the server, and `workers "split"` can start several. `plan` and
 launch by them must also read `workers[].enforcement`. No other field changed. Plan reports stay at
 `"1"`, and audit events at `"2.0"`.
 
-`run-image` accepts a report of schema `"1"` from an older runner in the
-image.
+`run-image` also accepts a report of schema `"1"`, in case the runner it finds
+on the host (`runners/` or `--runner-binary`) is an older one. It mounts that
+runner over the one in the image and does not start without it.
 
 The original MIT license and copyright notice are retained.

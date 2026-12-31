@@ -4,7 +4,6 @@
 //! gets no entry its content inherits: each thing found in it does, and the
 //! folder itself may only be listed.
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::enforcement::{ControlState, FsAccess, GrantOrigin, GrantSubject, ProcessGrant};
@@ -14,7 +13,8 @@ use crate::policy::isolation::carve::{Coverage, Piece, PieceKind, ScanLimits};
 use crate::warden::worker_files::{self, MAX_ACL_WRITES, Place, WorkerFiles};
 
 use super::super::windows_profile::{
-    GrantKey, GrantNote, PackageAccess, lpac_enabled, package_access, usable_by_user,
+    ContainerSids, GrantKey, GrantNote, PackageAccess, capabilities_for_policy, lpac_enabled,
+    package_access, usable_by_user,
 };
 use super::{AppContainerSandbox, WinApply};
 
@@ -24,9 +24,8 @@ pub(in crate::warden) struct WorkerGrant {
     access: FsAccess,
     /// `None` grants the whole range.
     pieces: Option<Vec<Piece>>,
-    /// What the policy keeps closed in it. `None` for a place that only one
-    /// process uses.
-    left_out: Option<BTreeSet<PathBuf>>,
+    /// Only one process may use the place.
+    own: bool,
 }
 
 impl WorkerGrant {
@@ -36,7 +35,7 @@ impl WorkerGrant {
             path,
             access,
             pieces: None,
-            left_out: None,
+            own: true,
         }
     }
 
@@ -51,13 +50,14 @@ impl WorkerGrant {
         &self,
         sandbox: &mut AppContainerSandbox,
     ) -> Result<GrantNote, WardenError> {
-        let (Some(siblings), Some(left_out)) = (sandbox.siblings.clone(), &self.left_out) else {
-            return self.write(sandbox);
+        let siblings = match sandbox.siblings.clone() {
+            Some(siblings) if !self.own => siblings,
+            _ => return self.write(sandbox),
         };
         let key = GrantKey {
             path: self.path.clone(),
             access: self.access,
-            left_out: left_out.clone(),
+            pieces: self.pieces.clone(),
         };
         sandbox.use_shared_grant(&siblings, key, |entries| self.write(entries))
     }
@@ -104,15 +104,15 @@ impl WorkerGrant {
     }
 }
 
-/// Why `path` would not stay closed to a process that must not have
-/// `closed` or more, if so.
-fn open_place(path: &Path, closed: PackageAccess) -> Option<String> {
-    match package_access(path, lpac_enabled()) {
-        Ok(access) if access < closed => None,
+/// Why `path` would not stay closed to a process with these SIDs that must
+/// not have any of `closed`, if so.
+fn open_place(path: &Path, sids: &ContainerSids, closed: PackageAccess) -> Option<String> {
+    match package_access(path, sids) {
+        Ok(access) if !access.overlaps(closed) => None,
         Ok(_) => Some(
-            "is open to every AppContainer by its own permissions (ALL APPLICATION PACKAGES), \
-             which a policy cannot take away; change its permissions, or use \
-             --windows-mechanism psec"
+            "is open to every AppContainer by its own permissions (ALL APPLICATION PACKAGES), or \
+             to every one that may use the network, which a policy cannot take away; change its \
+             permissions, or use --windows-mechanism psec"
                 .to_string(),
         ),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -148,13 +148,14 @@ pub(in crate::warden) fn prepare(
             files.too_many("ACL entries", writes, MAX_ACL_WRITES),
         ));
     }
+    let sids = ContainerSids::new(lpac_enabled(), &capabilities_for_policy(policy))?;
     // Below a denied folder too: a file there can have permissions of its own.
     let mut open = None;
     let unlisted = files
         .scan
         .each_denied(ScanLimits::default(), |path| {
             if open.is_none() {
-                open = open_place(path, PackageAccess::Read)
+                open = open_place(path, &sids, PackageAccess::ALL)
                     .map(|problem| (path.to_path_buf(), problem));
             }
         })
@@ -193,45 +194,71 @@ pub(in crate::warden) fn siblings_refusal(workers: &[(&str, &Policy)]) -> Option
             Err(e) => return Some(named(name, e.to_string())),
         }
     }
+    // Of the capabilities of all of them, though each could have fewer.
+    let mut capabilities: Vec<_> = workers
+        .iter()
+        .flat_map(|(_, policy)| capabilities_for_policy(policy))
+        .collect();
+    capabilities.sort_unstable();
+    capabilities.dedup();
+    let sids = match ContainerSids::new(lpac_enabled(), &capabilities) {
+        Ok(sids) => sids,
+        Err(e) => return Some(e.to_string()),
+    };
     let may = |files: &WorkerFiles, path: &Path| {
-        let access = files.grants.iter().filter_map(|grant| match &grant.place {
-            Place::Found { path: root, .. } if path.starts_with(root) => Some(needed(grant.access)),
+        let given = files.grants.iter().filter(|g| g.withheld().is_none());
+        let access = given.filter_map(|grant| match &grant.place {
+            Place::Found { path: root, .. } if files.scan.reaches(root, path) => {
+                Some(needed(grant.access))
+            }
             _ => None,
         });
-        access.max().unwrap_or(PackageAccess::None)
+        access.fold(PackageAccess::NONE, PackageAccess::and)
     };
-    // The first access to `path` that some process other than `at` must not
-    // have, among those that `at` gets.
+    let others = |at: usize| {
+        let others = all
+            .iter()
+            .enumerate()
+            .filter(move |(other, _)| *other != at);
+        others.map(|(_, (_, files))| files)
+    };
+    // The access to `path` that some process other than `at` must not have:
+    // any, or what only `at` gets.
     let closed = |at: usize, given: PackageAccess, path: &Path| {
-        let others = all.iter().enumerate().filter(|(other, _)| *other != at);
-        match others.map(|(_, (_, files))| may(files, path)).min()? {
-            PackageAccess::None => Some(PackageAccess::Read),
-            PackageAccess::Read if given == PackageAccess::Write => Some(given),
-            _ => None,
-        }
+        let closed = others(at).map(|files| match may(files, path) {
+            PackageAccess::NONE => PackageAccess::ALL,
+            access => given.without(access),
+        });
+        closed.fold(PackageAccess::NONE, PackageAccess::and)
     };
+    let nothing = |access: PackageAccess| access == PackageAccess::NONE;
     for (at, (name, files)) in all.iter().enumerate() {
         for grant in files.grants.iter().filter(|g| g.withheld().is_none()) {
             let Place::Found { path, .. } = &grant.place else {
                 continue;
             };
             let closed = |path: &Path| closed(at, needed(grant.access), path);
-            // What holds here holds below it.
-            if closed(path).is_none() {
+            // What holds here holds below it, except in what was taken out of
+            // the range of another process.
+            let taken_out = |files: &WorkerFiles| {
+                let mut folders = files.scan.excluded.iter();
+                folders.any(|folder| folder.starts_with(path))
+            };
+            if nothing(closed(path)) && !others(at).any(taken_out) {
                 continue;
             }
             let mut open = None;
             let unlisted = files
                 .scan
                 .each_allowed(path, ScanLimits::default(), |path| {
-                    if open.is_none()
-                        && let Some(closed) = closed(path)
-                    {
-                        open = open_place(path, closed).map(|problem| (path.to_owned(), problem));
+                    let closed = closed(path);
+                    if open.is_none() && !nothing(closed) {
+                        open = open_place(path, &sids, closed)
+                            .map(|problem| (path.to_owned(), problem));
                     }
                 });
             let hidden = match unlisted {
-                Ok(folders) => folders.into_iter().find(|folder| closed(folder).is_some()),
+                Ok(folders) => folders.into_iter().find(|folder| !nothing(closed(folder))),
                 Err(e) => return Some(named(name, e.to_string())),
             };
             let hidden = hidden.map(|folder| {
@@ -255,11 +282,11 @@ pub(in crate::warden) fn siblings_refusal(workers: &[(&str, &Policy)]) -> Option
 }
 
 fn needed(access: FsAccess) -> PackageAccess {
-    if access == FsAccess::ReadWrite {
-        PackageAccess::Write
-    } else {
-        PackageAccess::Read
-    }
+    PackageAccess::READ.and(match access {
+        FsAccess::ReadWrite => PackageAccess::WRITE,
+        FsAccess::Execute => PackageAccess::EXECUTE,
+        FsAccess::Read | FsAccess::Traverse => PackageAccess::NONE,
+    })
 }
 
 pub(super) fn intents(files: &WorkerFiles) -> Vec<(ProcessGrant, Option<WinApply>)> {
@@ -300,7 +327,7 @@ pub(super) fn intents(files: &WorkerFiles) -> Vec<(ProcessGrant, Option<WinApply
                 path: path.clone(),
                 access: grant.access,
                 pieces,
-                left_out: Some(files.scan.closed_in(path)),
+                own: false,
             })),
         );
     }
