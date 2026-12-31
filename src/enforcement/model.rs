@@ -752,15 +752,18 @@ pub struct LaunchReport {
 }
 
 impl LaunchReport {
-    /// Set the final result, which is the control worker's too.
-    pub fn finish(&mut self, outcome: LaunchOutcome) {
+    /// Set the final result, which is the control worker's too. When a
+    /// session fails that had started, its control worker is only gone, with
+    /// `control_code`, the code its process ended with.
+    pub fn finish(&mut self, outcome: LaunchOutcome, control_code: Option<i32>) {
         if let Some(control) = self.workers.iter_mut().find(|w| w.control) {
-            control.status = match outcome.status {
-                "failed" => WorkerStatus::Failed,
-                "running" => WorkerStatus::Running,
-                _ => WorkerStatus::Exited,
+            let had_started = control.status == WorkerStatus::Running;
+            (control.status, control.exit_code) = match outcome.status {
+                "failed" if had_started => (WorkerStatus::Exited, control_code),
+                "failed" => (WorkerStatus::Failed, outcome.exit_code),
+                "running" => (WorkerStatus::Running, outcome.exit_code),
+                _ => (WorkerStatus::Exited, outcome.exit_code),
             };
-            control.exit_code = outcome.exit_code;
             control.detail.clone_from(&outcome.detail);
         }
         self.result = Some(outcome);

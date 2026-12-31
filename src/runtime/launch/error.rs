@@ -310,11 +310,14 @@ impl FailCtx<'_> {
             correction_candidates: None,
             workers: self.workers.clone(),
         });
-        report.finish(LaunchOutcome {
-            status: "failed",
-            detail: Some(detail),
-            exit_code: Some(1),
-        });
+        report.finish(
+            LaunchOutcome {
+                status: "failed",
+                detail: Some(detail),
+                exit_code: Some(1),
+            },
+            None,
+        );
         report
     }
 

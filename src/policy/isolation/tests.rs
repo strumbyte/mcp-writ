@@ -185,7 +185,13 @@ fn a_split_policy_starts_only_where_the_processes_stay_apart() {
         assert!(err.to_string().contains("needs 3"), "{err}");
     }
     let err = launch::check_guest_launch(&policy).unwrap_err();
-    assert!(err.to_string().contains("separate processes"), "{err}");
+    // Elsewhere the system itself is refused first.
+    let reason = if cfg!(target_os = "linux") {
+        "separate processes"
+    } else {
+        "needs 3 processes"
+    };
+    assert!(err.to_string().contains(reason), "{err}");
     let err = load_kdl_policy_for_resolver(&path, "default").unwrap_err();
     assert!(err.to_string().contains("'dns-gate'"), "{err}");
 }

@@ -205,14 +205,19 @@ async fn failure_emit_id<W>(
     emit
 }
 
+/// How long a client may take to accept the error of a failed listing. The
+/// session cannot end before.
+const LIST_ERROR_WRITE_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Tell the client whose request this listing answers, `id`, that it failed.
 /// The abort drain knows only the requests held behind a listing, not this
-/// one. Returns what the drain is told: whether anyone got an answer.
+/// one. Returns what the drain is told: whether there was someone to tell.
 async fn tell_list_client<W>(shared: &ProxyShared<W>, id: Option<&str>) -> bool {
     let Some(id) = id else { return false };
     let response = build_tools_list_error_response(id);
     // The session ends either way.
-    let _ = write_client_frame(&shared.client_out, &response).await;
+    let write = write_client_frame(&shared.client_out, &response);
+    let _ = tokio::time::timeout(LIST_ERROR_WRITE_LIMIT, write).await;
     true
 }
 

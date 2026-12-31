@@ -223,11 +223,14 @@ impl<'a> PreparedLaunch<'a> {
         };
         // The session is now running; the caller rewrites this with the
         // observed outcome at exit.
-        report.finish(LaunchOutcome {
-            status: "running",
-            detail: None,
-            exit_code: None,
-        });
+        report.finish(
+            LaunchOutcome {
+                status: "running",
+                detail: None,
+                exit_code: None,
+            },
+            None,
+        );
         tracing::debug!("launch report: {}", report.to_json());
 
         // The audited session opens: `session.started` brackets the relay's

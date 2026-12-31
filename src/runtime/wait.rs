@@ -66,9 +66,9 @@ impl ReportTarget {
     // `set_permissions`) and a constant `Ok` elsewhere — the lint only
     // sees the local cfg.
     #[cfg_attr(not(unix), allow(clippy::bind_instead_of_map))]
-    pub fn finish(mut self, outcome: LaunchOutcome, code: i32) -> i32 {
+    pub fn finish(mut self, outcome: LaunchOutcome, code: i32, control_code: Option<i32>) -> i32 {
         let status = outcome.status;
-        self.report.finish(outcome);
+        self.report.finish(outcome, control_code);
         if let Some(source) = &self.audit_snapshot_source {
             let report_dir = self
                 .path
@@ -191,7 +191,10 @@ fn finalize_report(
         });
     }
     match target {
-        Some(t) => t.finish(outcome, code),
+        Some(t) => {
+            let ended = child.try_wait().ok().flatten();
+            t.finish(outcome, code, ended.as_ref().map(observed_exit_code))
+        }
         None => code,
     }
 }
@@ -1374,6 +1377,7 @@ mod tests {
                 exit_code: Some(0),
             },
             0,
+            None,
         );
         assert_eq!(code, 0);
         let text = std::fs::read_to_string(&path).unwrap();

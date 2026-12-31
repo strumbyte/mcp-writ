@@ -387,6 +387,29 @@ fn each_process_reaches_only_what_its_tool_may() {
     }
 }
 
+/// Without a rule on the network a process may have such a socket, and only
+/// its own Landlock domain keeps the others away from it.
+#[test]
+fn an_abstract_socket_stays_within_its_process() {
+    let setup = Setup::new(&format!(
+        "runtime {{ network {{ allow host=\"*\" }} }}\n{TOOLS}"
+    ));
+    if !setup.mechanisms().contains(&"native") {
+        return;
+    }
+    let mut session = setup.start("native", &[]);
+    session.handshake().unwrap();
+    let name = format!(r#""name":"writ-open-{}""#, std::process::id());
+    let (_, said) = session.call("b", &format!(r#""op":"bind",{name}"#));
+    assert_eq!(said, "ok");
+    let (_, said) = session.call("b", &format!(r#""op":"connect",{name}"#));
+    assert_eq!(said, "ok", "its own process reaches it");
+    let (_, said) = session.call("a", &format!(r#""op":"connect",{name}"#));
+    assert_eq!(said, "PermissionError");
+    let end = session.finish();
+    assert!(end.success, "{}", end.stderr);
+}
+
 fn is_root() -> bool {
     // Safety: cannot fail and touches no memory.
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
@@ -429,6 +452,8 @@ fn a_process_that_ends_takes_the_session_with_it() {
             if gone == "b" {
                 assert!(!end.success, "{mechanism}: {}", end.stderr);
                 assert_eq!(end.workers()[1].2, "3", "{}", end.report);
+                // The session failed; this one had been started.
+                assert_eq!(end.statuses()[0], "a exited", "{}", end.report);
             }
             assert_eq!(end.count("session.ended"), 1);
             for worker in ["b", "c"] {

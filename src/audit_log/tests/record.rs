@@ -524,6 +524,22 @@ fn test_bound_audit_field_contract() {
     assert!(bound.starts_with('é'));
 }
 
+#[test]
+fn a_long_worker_name_is_cut_and_counted() {
+    let mut event = AuditEvent::new(
+        Uuid::now_v7(),
+        EventType::WorkerStarted,
+        Severity::Info,
+        Outcome::Success,
+        Action::Observed,
+    );
+    let without = event.wire_size();
+    event.worker = Some("w".repeat(4096));
+    assert_eq!(event.wire_size(), without + 4096);
+    event.bound_wire_fields();
+    assert!(event.worker.unwrap().len() < 4096);
+}
+
 /// `encode_audit_field_value` keeps benign `k=v` values verbatim — the
 /// flat `details` field stays greppable — and percent-encodes every
 /// byte that could delimit the field or sigil an escape.

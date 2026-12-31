@@ -311,6 +311,11 @@ impl LateWorkers {
         } else {
             None
         };
+        // Its numbers move until the proxy is stopped, and stopping it is not
+        // a loss of the proxy.
+        #[cfg(target_os = "linux")]
+        child.refresh_proxy_state();
+        child.quiesce_namespaced_proxy().await;
         self.slot(worker, |slot| {
             if let Some(enforcement) = &mut slot.report.enforcement {
                 child.record_proxy(&mut enforcement.plan);
@@ -373,6 +378,10 @@ impl LateWorkers {
 
     fn accept(&self, worker: WorkerId) {
         self.slot(worker, |slot| {
+            // The session may have ended it while the Auditor was deciding.
+            if slot.report.status != WorkerStatus::NotStarted {
+                return;
+            }
             slot.accepted = true;
             slot.report.status = WorkerStatus::Running;
             let mut details = String::new();
@@ -484,5 +493,40 @@ impl WorkerLauncher<Input> for Launcher {
             workers.end(worker, Order::Kill).await;
             workers.fail(worker, &reason);
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_worker_that_was_given_up_is_not_let_in_later() {
+        let program = Program {
+            exec: Arc::new(ExecSpelling {
+                exe: PathBuf::from("server"),
+                argv: Vec::new(),
+                #[cfg(unix)]
+                fd_exec: None,
+            }),
+            resolved: PathBuf::from("server"),
+            pin: None,
+            options: SpawnOptions::default(),
+            skip_sandbox: None,
+            dry_run: false,
+            #[cfg(target_os = "linux")]
+            require_lifetime_boundary: false,
+        };
+        let worker = PreparedWorker {
+            name: "b".to_string(),
+            tools: Vec::new(),
+            warden: Warden::new(crate::policy::Policy::default()),
+        };
+        let session = SessionAuditContext::pre_policy(uuid::Uuid::now_v7(), "test");
+        let workers = LateWorkers::new(vec![worker], program, AuditLogger::to_tracing(), session);
+        workers.fail(WorkerId::SECOND, "the session ended");
+        workers.accept(WorkerId::SECOND);
+        assert_eq!(workers.reports()[0].status, WorkerStatus::Failed);
+        assert!(!workers.slot(WorkerId::SECOND, |slot| slot.accepted));
     }
 }

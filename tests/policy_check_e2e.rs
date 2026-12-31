@@ -1833,7 +1833,7 @@ async fn commands_that_launch_refuse_a_v4_policy() {
         assert!(!out.status.success(), "{command}");
         let stderr = String::from_utf8_lossy(&out.stderr);
         let reason = if command == "run" {
-            "cannot run the tools of one server in separate processes yet"
+            "the policy needs 2 processes for one server"
         } else {
             "does not support policy version 4"
         };

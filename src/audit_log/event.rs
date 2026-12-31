@@ -370,6 +370,7 @@ impl AuditEvent {
         for field in [
             self.target_server.as_mut(),
             self.target_tool.as_mut(),
+            self.worker.as_mut(),
             self.request_id.as_mut(),
             self.details.as_mut(),
         ]
@@ -403,6 +404,7 @@ impl AuditEvent {
         for field in [
             self.target_server.as_deref(),
             self.target_tool.as_deref(),
+            self.worker.as_deref(),
             self.request_id.as_deref(),
             self.details.as_deref(),
         ]
