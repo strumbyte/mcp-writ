@@ -52,7 +52,7 @@ pub(crate) const LIST_CHANGED: &str = "notifications/tools/list_changed";
 /// From the start of a worker's process to its first call.
 const START_BUDGET: Duration = Duration::from_secs(60);
 /// One answer to a request of the Auditor's own.
-const ANSWER_BUDGET: Duration = Duration::from_secs(30);
+pub(crate) const ANSWER_BUDGET: Duration = Duration::from_secs(30);
 /// Frames kept for later, in total.
 const MAX_WAITING_BYTES: usize = 8 * 1024 * 1024;
 /// How often the workers' definitions are compared before a difference
@@ -86,6 +86,8 @@ pub(crate) struct SplitPlan<W> {
     /// With the control worker.
     pub(crate) workers: usize,
     pub(crate) launcher: Arc<dyn WorkerLauncher<W>>,
+    /// [`ANSWER_BUDGET`] outside of tests.
+    pub(crate) answer_budget: Duration,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -135,6 +137,7 @@ struct State {
 pub(crate) struct Split<W> {
     routes: HashMap<String, WorkerId>,
     launcher: Arc<dyn WorkerLauncher<W>>,
+    answer_budget: Duration,
     start: mpsc::UnboundedSender<WorkerId>,
     state: Mutex<State>,
     /// Wakes the client half: a call it kept may be sendable now.
@@ -161,6 +164,7 @@ impl<W> Split<W> {
         let split = Arc::new(Self {
             routes: plan.routes,
             launcher: plan.launcher,
+            answer_budget: plan.answer_budget,
             start,
             state: Mutex::new(State {
                 slots,
@@ -459,7 +463,7 @@ where
             .send(worker, &frame)
             .await
             .map_err(|e| e.to_string())?;
-        match tokio::time::timeout(ANSWER_BUDGET, answered).await {
+        match tokio::time::timeout(split.answer_budget, answered).await {
             Ok(Ok(line)) => Ok(line),
             Ok(Err(_)) => Err("the process is gone".to_string()),
             Err(_) => Err("no answer in time".to_string()),
@@ -601,7 +605,7 @@ where
         sent.map_err(|e| e.to_string())
     };
     send(frame).await?;
-    let granted = match tokio::time::timeout(ANSWER_BUDGET, answered).await {
+    let granted = match tokio::time::timeout(split.answer_budget, answered).await {
         Ok(Ok(Ok(granted))) => granted,
         Ok(Ok(Err(reason))) => return Err(format!("subscriptions/listen: {reason}")),
         Ok(Err(_)) => return Err("the process is gone".to_string()),

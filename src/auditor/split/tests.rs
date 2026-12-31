@@ -36,6 +36,8 @@ struct Script {
     dies_on_call: bool,
     /// What it does with `subscriptions/listen`, from its id.
     on_listen: Option<fn(&str) -> Vec<String>>,
+    /// How long the Auditor waits for an answer, if not as in production.
+    answer_budget: Option<Duration>,
 }
 
 /// What a server received, and a way to make it say something.
@@ -266,6 +268,7 @@ fn session(control: Script, writer: Script, sender: Result<Script, String>) -> S
     let handles = Arc::new(Mutex::new(HashMap::new()));
     let log = Arc::new(Mutex::new(Vec::new()));
     let sender_id = WorkerId::at(2);
+    let answer_budget = writer.answer_budget.unwrap_or(ANSWER_BUDGET);
     let (split, starts) = Split::new(SplitPlan {
         routes: HashMap::from([
             ("write".to_string(), WRITER),
@@ -277,6 +280,7 @@ fn session(control: Script, writer: Script, sender: Result<Script, String>) -> S
             handles: handles.clone(),
             log: log.clone(),
         }),
+        answer_budget,
     });
     shared.workers = Workers::starting_with(input, 3);
     shared.split = Some(split);
@@ -788,6 +792,25 @@ mod v26 {
     }
 
     #[tokio::test]
+    async fn no_acknowledgement_in_time_is_a_failed_start() {
+        let writer = Script {
+            on_listen: Some(|_| Vec::new()),
+            answer_budget: Some(Duration::from_secs(1)),
+            ..Script::default()
+        };
+        let mut s = session(Script::default(), writer, Ok(Script::default()));
+        assert!(call_write(&mut s).await.contains("error"));
+        let writer = s.worker(WRITER);
+        assert_eq!(writer.count("subscriptions/listen"), 1);
+        assert_eq!(writer.count("tools/call"), 0);
+        assert!(
+            s.log()[1].contains("not acknowledged in time"),
+            "{:?}",
+            s.log()
+        );
+    }
+
+    #[tokio::test]
     async fn a_subscription_that_ends_leaves_the_worker_in_use() {
         let mut s = plain();
         call_write(&mut s).await;
@@ -811,20 +834,24 @@ mod v26 {
     }
 
     #[tokio::test]
-    async fn each_client_subscription_that_covers_tools_hears_of_a_change() {
+    async fn only_live_client_subscriptions_that_cover_tools_hear_of_a_change() {
         let text = Arc::new(Mutex::new("one".to_string()));
         let script = Script {
             description: text.clone(),
             ..Script::default()
         };
-        let mut s = session(script.clone(), script, Ok(Script::default()));
+        let control = Script {
+            on_listen: Some(|id| {
+                let tools = id != r#""other""#;
+                vec![acknowledged(
+                    id,
+                    &format!(r#"{{"toolsListChanged":{tools}}}"#),
+                )]
+            }),
+            ..script.clone()
+        };
+        let mut s = session(control, script, Ok(Script::default()));
         call_write(&mut s).await;
-        for id in [r#""a""#, r#""b""#] {
-            let filter = r#","notifications":{"toolsListChanged":true}"#;
-            request(&mut s, id, "subscriptions/listen", filter).await;
-            assert!(s.next().await.contains("acknowledged"));
-        }
-        *text.lock().unwrap() = "two".to_string();
         let seen = s.worker(WRITER).seen.lock().unwrap().clone();
         let listen = seen
             .iter()
@@ -836,6 +863,23 @@ mod v26 {
                 r#"{{"jsonrpc":"2.0","method":"{LIST_CHANGED}","params":{{"_meta":{{"{META_SUBSCRIPTION_ID}":{id}}}}}}}"#
             )
         };
+        // Nobody has asked yet.
+        *text.lock().unwrap() = "two".to_string();
+        s.worker(WRITER).say.send(change(&own)).unwrap();
+        s.silent().await;
+
+        for id in ["a", "b", "other", "gone"] {
+            let filter = r#","notifications":{"toolsListChanged":true}"#;
+            let id = format!(r#""{id}""#);
+            request(&mut s, &id, "subscriptions/listen", filter).await;
+            assert!(s.next().await.contains("acknowledged"));
+        }
+        s.send(
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"gone"}}"#,
+        )
+        .await;
+        s.control.saw("notifications/cancelled").await;
+        *text.lock().unwrap() = "three".to_string();
         s.worker(WRITER).say.send(change(&own)).unwrap();
         let mut told = vec![s.next().await, s.next().await];
         told.sort();

@@ -170,4 +170,17 @@ contains `%`; values without `%` are unchanged by the encoding. The
 top-level `policy_id` / `policy_version` / `policy_hash` members are
 untouched — only the `source=` token inside `details` respelled.
 
+## Launch reports: schema `"2"` adds `workers`
+
+The report of a launch (`run --report`, `run-image --report`) has
+`schema_version` `"2"`. It adds `workers`, which is empty for policies of
+version 1 to 3. For version 4 it has one entry for each process that runs
+tools of the server, and `workers "split"` can start several. `plan` and
+`observations` describe the control worker only, so a reader that judges a
+launch by them must also read `workers[].enforcement`. No other field changed. Plan reports stay at
+`"1"`, and audit events at `"2.0"`.
+
+`run-image` accepts a report of schema `"1"` from an older runner in the
+image.
+
 The original MIT license and copyright notice are retained.

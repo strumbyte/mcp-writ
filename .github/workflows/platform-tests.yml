@@ -98,7 +98,7 @@ jobs:
               --test denial_classification --test policy_provenance_e2e `
               --test windows_policy_provenance_e2e `
               --test filesystem_approval_e2e --test guest_runner_report_channel `
-              --test macos_proxy_e2e
+              --test macos_proxy_e2e --test workers_e2e
             if ($LASTEXITCODE -ne 0) { throw "Integration tests failed ($LASTEXITCODE)" }
           }
           if ($IsWindows) { & ./scripts/with-windows-null-device.ps1 -Command $tests } else { & $tests }

@@ -13,7 +13,7 @@ use tokio::io::AsyncWrite;
 use tokio::sync::{oneshot, watch};
 
 use crate::audit_log::{AuditLogger, EmbeddedJson};
-use crate::auditor::split::{Pending, SplitPlan, StartedWorker, WorkerLauncher};
+use crate::auditor::split::{ANSWER_BUDGET, Pending, SplitPlan, StartedWorker, WorkerLauncher};
 use crate::auditor::workers::WorkerId;
 use crate::enforcement::{
     EnforcementSummary, SandboxBackend, WorkerEnforcement, WorkerReport, WorkerStatus,
@@ -172,6 +172,7 @@ impl LateWorkers {
             routes,
             workers: slots.slots.len() + 1,
             launcher: Arc::new(Launcher(self.clone())),
+            answer_budget: ANSWER_BUDGET,
         }
     }
 
