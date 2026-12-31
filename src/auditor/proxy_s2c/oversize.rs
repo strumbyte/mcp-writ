@@ -7,13 +7,13 @@ use std::sync::atomic::Ordering;
 
 use super::{C2S, S2C, V26};
 use crate::auditor::proxy_list_state::S2cListState;
-use crate::auditor::proxy_rpc;
+use crate::auditor::proxy_rpc::{self, Responder};
 use crate::auditor::proxy_state::ProxyShared;
 use crate::auditor::proxy_wire::{
     FrameRoot, build_jsonrpc_error, envelope_ids_exhaustive, frame_too_large_message,
     oversize_extra, recover_id_candidates_proven, recover_last_root_id_candidates, recover_method,
     recover_response_evidence, recover_response_shape, response_shape_unknown, rpc_id_from_raw_id,
-    write_child_frame, write_client_frame,
+    write_client_frame,
 };
 use crate::auditor::session::RpcId;
 use crate::error::AuditorError;
@@ -64,6 +64,7 @@ pub(super) async fn s2c_oversize<W>(
 where
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    let responder = Responder::Worker(st.worker());
     let version = shared.wire.lock().await.passive_version();
     let extra = || Some(oversize_extra(frame, shared.max_frame_bytes));
 
@@ -123,11 +124,13 @@ where
             "mcp-writ: request '{method}' denied ({})",
             DenyReason::FrameTooLarge.as_str(),
         );
-        return write_child_frame(
-            &shared.child_stdin,
-            &build_jsonrpc_error(raw_id.as_deref().unwrap_or("null"), &msg),
-        )
-        .await;
+        return shared
+            .workers
+            .send(
+                st.worker(),
+                &build_jsonrpc_error(raw_id.as_deref().unwrap_or("null"), &msg),
+            )
+            .await;
     }
 
     // Response-shaped — but a request's `method` can sit in the omitted
@@ -160,7 +163,8 @@ where
             if matches!(id, RpcId::Null) || !probed.insert(id.clone()) {
                 continue;
             }
-            if let Some(entry) = proxy_rpc::take_after_dispatch(&shared.wire, C2S, &id, None).await
+            if let Some(entry) =
+                proxy_rpc::take_after_dispatch(&shared.wire, responder, &id, None).await
             {
                 resolved = Some((raw, id, entry));
                 break;
@@ -187,7 +191,7 @@ where
                 // matching — the frame can never be handed a
                 // replacement's slot.
                 if let Some(answered) =
-                    proxy_rpc::answered_after_dispatch(&shared.wire, C2S, &sid, None).await
+                    proxy_rpc::answered_after_dispatch(&shared.wire, responder, &sid, None).await
                 {
                     stranded.push((raw, sid, answered));
                 }
@@ -267,9 +271,14 @@ where
                     // take: the frame stranded nothing this unwind
                     // owns, so it must neither send the listing error
                     // nor alter a newer listing's state.
-                    if proxy_rpc::take_after_dispatch(&shared.wire, C2S, &sid, Some(answered.seq))
-                        .await
-                        .is_some()
+                    if proxy_rpc::take_after_dispatch(
+                        &shared.wire,
+                        responder,
+                        &sid,
+                        Some(answered.seq),
+                    )
+                    .await
+                    .is_some()
                     {
                         return unwind_oversized_listing(shared, st, &sid, &raw).await;
                     }
@@ -280,9 +289,13 @@ where
                     // its bookkeeping is already gone; nothing is owed.
                     continue;
                 }
-                let Some(entry) =
-                    proxy_rpc::take_after_dispatch(&shared.wire, C2S, &sid, Some(answered.seq))
-                        .await
+                let Some(entry) = proxy_rpc::take_after_dispatch(
+                    &shared.wire,
+                    responder,
+                    &sid,
+                    Some(answered.seq),
+                )
+                .await
                 else {
                     continue;
                 };
@@ -319,14 +332,16 @@ where
             // nothing, so only attribution itself discharges the abort.
             if !consumed_any
                 && (no_usable_id || !ids_exhaustive)
-                && shared.wire.lock().await.has_unanswered(C2S)
+                && shared.wire.lock().await.has_unanswered(responder)
             {
                 return Err(AuditorError::VerificationFailed(
                     "oversized response could not be attributed to an in-flight request"
                         .to_string(),
                 ));
             }
-        } else if response_shape_unknown(frame) && shared.wire.lock().await.has_unanswered(C2S) {
+        } else if response_shape_unknown(frame)
+            && shared.wire.lock().await.has_unanswered(responder)
+        {
             // It may have answered one of them, which would then wait forever.
             return Err(AuditorError::VerificationFailed(
                 "oversized message could not be ruled out as the answer to an in-flight request"

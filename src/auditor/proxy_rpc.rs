@@ -18,6 +18,7 @@ use std::mem::size_of;
 use uuid::Uuid;
 
 use super::session::{MAX_RPC_ID_BYTES, RpcId, rpc_id_bytes};
+use super::workers::WorkerId;
 use crate::audit_log::{Action, AuditEvent, AuditLogger, EventType, Outcome, Severity};
 use crate::policy::mcp::{
     AnsweredFacts, CancelFacts, DenyReason, InitStage, McpVerdict, MessageCorrelation,
@@ -111,6 +112,33 @@ fn opposite(direction: MessageDirection) -> MessageDirection {
     match direction {
         C2S => S2C,
         S2C => C2S,
+    }
+}
+
+/// Who sent a response. Only the side that was asked may answer, and of the
+/// workers only the one that was asked.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Responder {
+    Client,
+    Worker(WorkerId),
+}
+
+impl Responder {
+    /// The direction the requests answered by this side travelled.
+    fn request_direction(self) -> MessageDirection {
+        match self {
+            Self::Client => S2C,
+            Self::Worker(_) => C2S,
+        }
+    }
+
+    /// Whether `entry`, a request in [`Self::request_direction`], was put to
+    /// this side.
+    fn was_asked(self, entry: &TrackedRequest) -> bool {
+        match self {
+            Self::Client => true,
+            Self::Worker(worker) => entry.worker == worker,
+        }
     }
 }
 
@@ -474,6 +502,8 @@ pub(crate) struct SubTracker {
 #[derive(Debug)]
 pub(crate) struct TrackedRequest {
     pub method: String,
+    /// The worker the request was sent to, or came from.
+    pub worker: WorkerId,
     pub version: SupportedProtocolVersion,
     /// The request was policy-allowed when forwarded. Dry-run forwards of
     /// denied requests keep `allowed: false` so downstream checks (MRTR
@@ -549,6 +579,7 @@ impl TrackedRequest {
         });
         Self {
             method: method.to_string(),
+            worker: WorkerId::CONTROL,
             version,
             allowed,
             dry_run,
@@ -593,6 +624,7 @@ impl TrackedRequest {
         });
         Self {
             method: method.to_string(),
+            worker: WorkerId::CONTROL,
             version,
             allowed,
             dry_run,
@@ -623,6 +655,7 @@ impl TrackedRequest {
     pub(crate) fn internal_list(version: SupportedProtocolVersion) -> Self {
         Self {
             method: "tools/list".to_string(),
+            worker: WorkerId::CONTROL,
             version,
             allowed: true,
             dry_run: false,
@@ -639,6 +672,11 @@ impl TrackedRequest {
             seq: 0,
             subscription: None,
         }
+    }
+
+    /// The constructors assume the control worker; this names another.
+    pub(crate) fn with_worker(self, worker: WorkerId) -> Self {
+        Self { worker, ..self }
     }
 }
 
@@ -679,16 +717,16 @@ pub(crate) use wire::WireState;
 /// the mark.
 pub(crate) async fn take_after_dispatch(
     wire_state: &std::sync::Arc<tokio::sync::Mutex<WireState>>,
-    request_dir: MessageDirection,
+    responder: Responder,
     id: &RpcId,
     bound_seq: Option<u64>,
 ) -> Option<TrackedRequest> {
-    let response_dir = opposite(request_dir);
+    let request_dir = responder.request_direction();
     let mut bound = bound_seq;
     let mut wire = wire_state.lock().await;
     loop {
         let answered = wire
-            .answered(response_dir, id)
+            .answered(responder, id)
             .filter(|a| bound.is_none_or(|seq| a.seq == seq));
         if answered.is_some() {
             // `answered` and `take` share this guard — the consumed
@@ -697,7 +735,9 @@ pub(crate) async fn take_after_dispatch(
         }
         let waiting = wire
             .get(request_dir, id)
-            .filter(|e| !e.dispatched && bound.is_none_or(|seq| e.seq == seq))
+            .filter(|e| {
+                !e.dispatched && responder.was_asked(e) && bound.is_none_or(|seq| e.seq == seq)
+            })
             .map(|e| e.seq);
         let seq = waiting?;
         let notify = wire.dispatch_changed();
@@ -723,23 +763,25 @@ pub(crate) async fn take_after_dispatch(
 /// the consume decision stays theirs.
 pub(crate) async fn answered_after_dispatch(
     wire_state: &std::sync::Arc<tokio::sync::Mutex<WireState>>,
-    request_dir: MessageDirection,
+    responder: Responder,
     id: &RpcId,
     bound_seq: Option<u64>,
 ) -> Option<AnsweredRequest> {
-    let response_dir = opposite(request_dir);
+    let request_dir = responder.request_direction();
     let mut bound = bound_seq;
     let mut wire = wire_state.lock().await;
     loop {
         let answered = wire
-            .answered(response_dir, id)
+            .answered(responder, id)
             .filter(|a| bound.is_none_or(|seq| a.seq == seq));
         if answered.is_some() {
             return answered;
         }
         let waiting = wire
             .get(request_dir, id)
-            .filter(|e| !e.dispatched && bound.is_none_or(|seq| e.seq == seq))
+            .filter(|e| {
+                !e.dispatched && responder.was_asked(e) && bound.is_none_or(|seq| e.seq == seq)
+            })
             .map(|e| e.seq);
         let seq = waiting?;
         let notify = wire.dispatch_changed();

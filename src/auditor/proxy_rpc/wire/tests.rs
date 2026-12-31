@@ -60,10 +60,16 @@ fn undispatched_entries_cannot_be_answered_or_taken() {
     let mut entry = req("tools/list");
     entry.dispatched = false;
     wire.register(C2S, num(7), entry).unwrap();
-    assert!(wire.answered(S2C, &num(7)).is_none());
+    assert!(
+        wire.answered(Responder::Worker(WorkerId::CONTROL), &num(7))
+            .is_none()
+    );
     assert!(wire.take(C2S, &num(7)).is_none());
     wire.mark_dispatched(C2S, &num(7));
-    assert!(wire.answered(S2C, &num(7)).is_some());
+    assert!(
+        wire.answered(Responder::Worker(WorkerId::CONTROL), &num(7))
+            .is_some()
+    );
     assert!(wire.take(C2S, &num(7)).is_some());
 }
 
@@ -112,7 +118,10 @@ fn capacity_reclaim_retires_cancelled_id() {
     // The reclaimed id is refused for reuse in its direction, and a
     // late response to it no longer correlates.
     assert!(wire.register(C2S, num(7), req("ping")).is_err());
-    assert!(wire.answered(S2C, &num(7)).is_none());
+    assert!(
+        wire.answered(Responder::Worker(WorkerId::CONTROL), &num(7))
+            .is_none()
+    );
     // The evicted entry is gone from the live table.
     assert!(!wire.requests.contains_key(&(C2S, num(7))));
 }
@@ -603,5 +612,48 @@ fn can_register_mirrors_register() {
     assert_eq!(
         wire.can_register(C2S, &num(5)),
         Err("request id retired after cancelled-entry reclaim")
+    );
+}
+
+#[test]
+fn only_the_worker_that_was_asked_can_answer() {
+    let control = Responder::Worker(WorkerId::CONTROL);
+    let second = Responder::Worker(WorkerId::SECOND);
+    let mut wire = WireState::new();
+    wire.register(C2S, num(1), req("ping").with_worker(WorkerId::SECOND))
+        .unwrap();
+
+    assert!(wire.answered(control, &num(1)).is_none());
+    assert!(!wire.has_unanswered(control));
+    assert!(wire.answered(second, &num(1)).is_some());
+    assert!(wire.has_unanswered(second));
+}
+
+#[test]
+fn a_client_notification_goes_to_the_worker_of_the_request_it_names() {
+    let mut wire = WireState::new();
+    wire.register(C2S, num(1), req("ping").with_worker(WorkerId::SECOND))
+        .unwrap();
+    let mut sampling = req("sampling/createMessage").with_worker(WorkerId::SECOND);
+    sampling.progress_token = Some(num(5));
+    wire.register(S2C, num(2), sampling).unwrap();
+    let ext = |cancel_id, progress_token| ExtractedNotification {
+        cancel_id,
+        progress_token,
+        ..Default::default()
+    };
+
+    let cancelled = "notifications/cancelled";
+    let progress = "notifications/progress";
+    let to = |method, ext| wire.notified_worker(method, &ext);
+    assert_eq!(to(cancelled, ext(Some(num(1)), None)), WorkerId::SECOND);
+    assert_eq!(to(progress, ext(None, Some(num(5)))), WorkerId::SECOND);
+    // A server's own request id, an unknown one, and a member the method
+    // does not define name nothing.
+    assert_eq!(to(cancelled, ext(Some(num(2)), None)), WorkerId::CONTROL);
+    assert_eq!(to(progress, ext(Some(num(1)), None)), WorkerId::CONTROL);
+    assert_eq!(
+        to("notifications/initialized", ext(None, None)),
+        WorkerId::CONTROL
     );
 }

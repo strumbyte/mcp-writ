@@ -6,6 +6,7 @@
 use std::collections::HashSet;
 
 use crate::auditor::session::RpcId;
+use crate::auditor::workers::WorkerId;
 use crate::protocol::tools_list::{MAX_PAGES, MAX_TOTAL_PAGE_BYTES, MAX_TOTAL_TOOLS};
 use crate::tool_def::ToolDefinition;
 
@@ -24,6 +25,8 @@ pub(super) const MAX_LIST_PAGE_BYTES: usize = MAX_TOTAL_PAGE_BYTES;
 
 #[derive(Default)]
 pub(crate) struct S2cListState {
+    /// The worker this relay half reads from, and lists the tools of.
+    worker: WorkerId,
     accumulated_tools: Vec<ToolDefinition>,
     result_extras: Vec<(String, String)>,
     collecting_client_id: Option<String>,
@@ -47,8 +50,20 @@ pub(crate) struct S2cListState {
 }
 
 impl S2cListState {
+    #[cfg(test)]
     pub(super) fn new() -> Self {
         Self::default()
+    }
+
+    pub(super) fn for_worker(worker: WorkerId) -> Self {
+        Self {
+            worker,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn worker(&self) -> WorkerId {
+        self.worker
     }
 
     /// Hold the latest notification and report whether a listing already

@@ -16,13 +16,14 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 
 use super::checker;
 use super::proxy_list_state::S2cListState;
-use super::proxy_rpc::{self, WireFrame};
+use super::proxy_rpc::{self, Responder, WireFrame};
 use super::proxy_state::ProxyShared;
 use super::proxy_tools_list::{self, ListFlow, S2cFrame};
 use super::proxy_wire::{
     build_jsonrpc_error, extract_raw_id_json, read_proxy_frame, write_client_frame,
 };
 use super::session::RpcId;
+use super::workers::WorkerId;
 use crate::error::AuditorError;
 use crate::framing::BoundedFrame;
 use crate::policy::mcp::{DenyReason, McpVerdict};
@@ -40,7 +41,7 @@ const S2C: MessageDirection = MessageDirection::ServerToClient;
 const V25: SupportedProtocolVersion = SupportedProtocolVersion::Mcp2025November25;
 const V26: SupportedProtocolVersion = SupportedProtocolVersion::Mcp2026July28;
 
-/// Server → Client direction.
+/// Server → Client direction, for the output of one worker.
 ///
 /// Lines are classified and decided, then forwarded to the client,
 /// dropped, or answered with an error to the server. tools/list traffic
@@ -49,6 +50,7 @@ const V26: SupportedProtocolVersion = SupportedProtocolVersion::Mcp2026July28;
 /// they carry ([`resolve_input_required`](response::resolve_input_required)).
 pub(crate) async fn s2c_loop<W, R>(
     shared: ProxyShared<W>,
+    worker: WorkerId,
     child_stdout: R,
 ) -> Result<(), AuditorError>
 where
@@ -56,7 +58,7 @@ where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
     let mut reader = BufReader::new(child_stdout);
-    let mut st = S2cListState::new();
+    let mut st = S2cListState::for_worker(worker);
     let mut fail_watch = shared.audit.failure_watch();
 
     loop {
@@ -198,6 +200,7 @@ where
         // hung until EOF.
         WireFrame::Malformed { reason, raw_id } => {
             if proxy_rpc::has_response_members(value) {
+                let responder = Responder::Worker(st.worker());
                 let rpc_id = value
                     .to_member("id")
                     .ok()
@@ -217,7 +220,7 @@ where
                                     .wire
                                     .lock()
                                     .await
-                                    .answered(S2C, id)
+                                    .answered(responder, id)
                                     .is_some_and(|a| a.method == "tools/list")
                         }
                         None => false,
@@ -239,7 +242,9 @@ where
                     // a same-id replacement must neither keep the wait
                     // parked nor be consumed by a frame addressed to
                     // the removed registration.
-                    match proxy_rpc::answered_after_dispatch(&shared.wire, C2S, id, None).await {
+                    match proxy_rpc::answered_after_dispatch(&shared.wire, responder, id, None)
+                        .await
+                    {
                         // `answered` proves the listing genuinely
                         // crossed — the frame belongs to the list
                         // pipeline's malformed handling. Route without
@@ -274,7 +279,8 @@ where
                         // removal plus a same-id replacement, which
                         // this frame must not retire.
                         Some(a) => {
-                            proxy_rpc::take_after_dispatch(&shared.wire, C2S, id, Some(a.seq)).await
+                            proxy_rpc::take_after_dispatch(&shared.wire, responder, id, Some(a.seq))
+                                .await
                         }
                         // The observed registration vanished, or a
                         // same-id replacement sits under the id now —
@@ -317,7 +323,7 @@ where
             response::s2c_response(shared, st, value, line, &parsed, &id, raw_id).await
         }
         WireFrame::Request { method, id, raw_id } => {
-            request::s2c_request(shared, value, line, &method, &id, raw_id).await
+            request::s2c_request(shared, st.worker(), value, line, &method, &id, raw_id).await
         }
     }
 }

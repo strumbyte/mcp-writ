@@ -9,6 +9,7 @@ use tokio::sync::{Mutex, watch};
 
 use super::proxy_rpc::WireState;
 use super::session::{RpcId, SessionState};
+use super::workers::Workers;
 use crate::audit_log::AuditLogger;
 use crate::policy::Policy;
 use crate::policy::prepared::PreparedPolicy;
@@ -207,10 +208,9 @@ pub(crate) struct ProxyShared<W> {
     pub(crate) pending_tools_list: Arc<Mutex<PendingToolsList>>,
     /// Client-facing writer, boxed so tests can capture emitted frames.
     pub(crate) client_out: Arc<Mutex<Box<dyn tokio::io::AsyncWrite + Unpin + Send>>>,
-    /// Both relay directions can write (internal tools/list requests use S2C).
-    /// `Option` lets client EOF close the actual pipe even while the other
-    /// direction holds an `Arc`.
-    pub(crate) child_stdin: Arc<Mutex<Option<W>>>,
+    /// Where frames to the server go. Both relay directions write
+    /// (internal tools/list requests use S2C).
+    pub(crate) workers: Workers<W>,
     /// Retained `tools/list` request frames keyed by the request's
     /// canonical [`RpcId`] — a canonically-equal-but-differently-spelled
     /// response/cancel (`1` vs `1.0`) resolves the same entry, so no
@@ -279,7 +279,7 @@ pub(crate) struct ProxyShared<W> {
     ///
     /// It is a `tokio::sync::Mutex` because the dispatch side holds it
     /// across an `await`; a raise site only runs the atomic swap inside
-    /// it, so no lock-order cycle exists (epoch → child_stdin → wire on
+    /// it, so no lock-order cycle exists (epoch → worker input → wire on
     /// the dispatch side, and nothing holds wire while acquiring the
     /// epoch; epoch alone on the raise side). The epoch-held
     /// write is bounded by `EPOCH_CHILD_WRITE_BUDGET`: the raise side
@@ -346,7 +346,7 @@ impl<W> ProxyShared<W> {
     }
 }
 
-// Manual impl: `W` lives behind `Arc<Mutex<Option<W>>>`, so cloning a
+// Manual impl: `W` lives behind the `Arc` of `Workers`, so cloning a
 // direction handle must not require `W: Clone`.
 impl<W> Clone for ProxyShared<W> {
     fn clone(&self) -> Self {
@@ -361,7 +361,7 @@ impl<W> Clone for ProxyShared<W> {
             wire: self.wire.clone(),
             pending_tools_list: self.pending_tools_list.clone(),
             client_out: self.client_out.clone(),
-            child_stdin: self.child_stdin.clone(),
+            workers: self.workers.clone(),
             original_tools_list: self.original_tools_list.clone(),
             list_busy: self.list_busy.clone(),
             list_kick: self.list_kick.clone(),

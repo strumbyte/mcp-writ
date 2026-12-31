@@ -11,6 +11,7 @@ pub(crate) mod proxy_tools_list;
 pub(crate) mod proxy_wire;
 pub mod schema_validator;
 pub mod session;
+mod workers;
 
 use std::sync::Arc;
 

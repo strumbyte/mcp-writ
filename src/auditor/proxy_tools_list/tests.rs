@@ -33,7 +33,7 @@ fn shared_for_test_with(
         client_out: Arc::new(Mutex::new(
             Box::new(tokio::io::stdout()) as Box<dyn tokio::io::AsyncWrite + Unpin + Send>
         )),
-        child_stdin: Arc::new(Mutex::new(Some(child_write))),
+        workers: crate::auditor::workers::Workers::single(child_write),
         original_tools_list: Arc::new(Mutex::new(std::collections::HashMap::new())),
         list_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         list_kick: Arc::new(tokio::sync::Notify::new()),
@@ -706,7 +706,7 @@ async fn blocked_listing_on_dead_sink_still_aborts() {
 
 #[tokio::test]
 async fn cancelled_list_kick_drives_queued_revalidation() {
-    let (shared, _abort_rx) = shared_for_test(false);
+    let (mut shared, _abort_rx) = shared_for_test(false);
     let mut st = S2cListState::new();
     // A client listing that already collected a page, cancelled while
     // a list_changed waited behind it.
@@ -716,9 +716,9 @@ async fn cancelled_list_kick_drives_queued_revalidation() {
     shared.list_busy.store(true, Ordering::SeqCst);
     *shared.cancelled_list_id.lock().await = Some(RpcId::from_line(r#"{"id":7}"#).unwrap());
     // The resumed revalidation emits an internal tools/list request —
-    // keep a live read half so the child_stdin write succeeds.
+    // keep a live read half so the write succeeds.
     let (_child_read, child_write) = tokio::io::duplex(4096);
-    *shared.child_stdin.lock().await = Some(child_write);
+    shared.workers = crate::auditor::workers::Workers::single(child_write);
 
     resume_queued_revalidation(&shared, &mut st).await.unwrap();
 
@@ -772,7 +772,7 @@ async fn cancelled_list_kick_leaves_a_live_collection_alone() {
 /// completion to drain.
 #[tokio::test]
 async fn cancelled_list_kick_keeps_the_gate_for_a_pending_listing() {
-    let (shared, _abort_rx) = shared_for_test(false);
+    let (mut shared, _abort_rx) = shared_for_test(false);
     let mut st = S2cListState::new();
     assert!(st.hold_list_changed("{}", true));
     shared.list_busy.store(true, Ordering::SeqCst);
@@ -797,7 +797,7 @@ async fn cancelled_list_kick_keeps_the_gate_for_a_pending_listing() {
     // completed), the same kick path re-drives the queued
     // revalidation instead of dropping the gate.
     let (_child_read, child_write) = tokio::io::duplex(4096);
-    *shared.child_stdin.lock().await = Some(child_write);
+    shared.workers = crate::auditor::workers::Workers::single(child_write);
     shared
         .pending_tools_list
         .lock()

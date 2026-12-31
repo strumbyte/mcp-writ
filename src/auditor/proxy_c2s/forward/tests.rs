@@ -42,7 +42,7 @@ fn shared_for_test_with_writer<W>(child_write: W) -> (ProxyShared<W>, watch::Rec
             client_out: Arc::new(Mutex::new(
                 Box::new(tokio::io::stdout()) as Box<dyn tokio::io::AsyncWrite + Unpin + Send>
             )),
-            child_stdin: Arc::new(Mutex::new(Some(child_write))),
+            workers: crate::auditor::workers::Workers::single(child_write),
             original_tools_list: Arc::new(Mutex::new(std::collections::HashMap::new())),
             list_busy: Arc::new(AtomicBool::new(false)),
             list_kick: Arc::new(tokio::sync::Notify::new()),
@@ -636,7 +636,10 @@ async fn matching_list_generation_forwards() {
     .await
     .unwrap();
     assert!(forwarded);
-    let answered = shared.wire.lock().await.answered(super::super::S2C, &id);
+    let answered = shared.wire.lock().await.answered(
+        proxy_rpc::Responder::Worker(crate::auditor::workers::WorkerId::CONTROL),
+        &id,
+    );
     assert!(
         answered.is_some_and(|a| a.method == "tools/call"),
         "the forwarded request must be dispatched and correlate a response"
