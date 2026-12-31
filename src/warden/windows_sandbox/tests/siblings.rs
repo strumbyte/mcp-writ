@@ -230,18 +230,26 @@ fn each_container_reaches_only_what_its_own_policy_allows() {
 }
 
 #[test]
-fn a_program_in_a_writable_folder_does_not_start() {
+fn a_program_without_exec_neither_starts_nor_loads() {
     if !require_appcontainer() {
         return;
     }
-    let files = Files::new(&["work", "work\\nested"]);
+    let files = Files::new(&["work", "work\\nested", "read", "tools"]);
     let image = files.server();
-    std::fs::copy(&image, files.root.join("work\\program.exe")).unwrap();
-    let mut policy = files.policy(&["work"], &[]);
+    for name in ["work", "read", "tools"] {
+        std::fs::copy(&image, files.root.join(name).join("program.exe")).unwrap();
+    }
+    let mut policy = files.policy(&["work"], &["read"]);
+    let tools = files.root.join("tools").to_string_lossy().into_owned();
+    policy.fs.executable.push(tools);
     // Child processes as such are allowed.
     policy.runtime_process = Some(true);
     let mut server = Server::start(&files, &policy, &Default::default());
-    assert_eq!(server.ask("start work"), REFUSED);
+    for op in ["start", "load"] {
+        for (name, expected) in [("work", REFUSED), ("read", REFUSED), ("tools", "ok")] {
+            assert_eq!(server.ask(&format!("{op} {name}")), expected, "{op} {name}");
+        }
+    }
     for line in ["read work\\nested", "list work\\nested", "read work"] {
         assert_eq!(server.ask(line), "ok", "{line}");
     }

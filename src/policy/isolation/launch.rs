@@ -77,35 +77,30 @@ pub(crate) fn processes(
 }
 
 /// Why this build does not run the tools of one server in several processes
-/// on `target`. Linux has more conditions, which depend on the machine.
+/// on `target`. Linux and Windows have more conditions, which depend on the
+/// machine.
 fn split_refusal(target: &ExecutionTarget) -> Option<&'static str> {
     if target.substrate != ExecutionSubstrate::Native {
         return Some("this build cannot run them apart inside a container or virtual machine yet");
     }
     match target.workload_os {
         TargetOs::Linux => None,
+        TargetOs::Windows
+            if target.effective_windows_mechanism()
+                == Some(WindowsNativeMechanism::AppContainer) =>
+        {
+            None
+        }
         TargetOs::Other(_) => Some("this build cannot run them apart on this system"),
         TargetOs::MacOs => Some(
             "on macOS it has not been confirmed on a real machine yet that the processes cannot \
              reach each other",
         ),
-        TargetOs::Windows if split_under_test(target) => None,
         TargetOs::Windows => Some(
-            "on Windows it has not been confirmed on a real machine yet that the processes \
-             cannot reach each other",
+            "with '--windows-mechanism psec' it has not been confirmed on a real machine yet \
+             that the processes cannot reach each other",
         ),
     }
-}
-
-/// Lets a debug build run the tools of a server in several AppContainers, so
-/// that tests on a real machine can show whether they stay apart.
-pub(crate) const WINDOWS_SPLIT_ENV: &str = "MCP_WRIT_TEST_WINDOWS_SPLIT";
-
-/// Whether a test asks for what is still to be confirmed.
-fn split_under_test(target: &ExecutionTarget) -> bool {
-    cfg!(all(windows, debug_assertions))
-        && target.effective_windows_mechanism() == Some(WindowsNativeMechanism::AppContainer)
-        && std::env::var_os(WINDOWS_SPLIT_ENV).is_some_and(|v| v == "1")
 }
 
 /// Refuse a policy that this build cannot start on `target`.

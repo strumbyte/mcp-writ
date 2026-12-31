@@ -34,6 +34,8 @@ struct Script {
     on_call: Option<fn(&str) -> Vec<String>>,
     /// Ends when it is called.
     dies_on_call: bool,
+    /// Its process ends after its output, by this much.
+    lingers: Duration,
     /// What it does with `subscriptions/listen`, from its id.
     on_listen: Option<fn(&str) -> Vec<String>>,
     /// How long the Auditor waits for an answer, if not as in production.
@@ -106,6 +108,9 @@ fn serve_script(script: Script) -> (DuplexStream, DuplexStream, oneshot::Receive
                 let _ = theirs_out.write_all(format!("{reply}\n").as_bytes()).await;
             }
             if script.dies_on_call && extract_method(&line).as_deref() == Some("tools/call") {
+                drop(theirs_out);
+                tokio::time::sleep(script.lingers).await;
+                seen.lock().unwrap().push("the process ended".to_string());
                 return;
             }
         }
@@ -527,14 +532,18 @@ async fn a_worker_that_ends_by_itself_ends_the_session() {
         Script::default(),
         Script {
             dies_on_call: true,
+            lingers: Duration::from_millis(50),
             ..Script::default()
         },
         Ok(Script::default()),
     );
     s.open().await;
     s.call(1, "write").await;
+    let writer = s.started(WRITER).await;
     let error = s.end().await.unwrap_err().to_string();
     assert!(error.contains("worker 1 ended"), "{error}");
+    // The session waited for it, so its exit code can be told.
+    assert_eq!(writer.last(), "the process ended");
 }
 
 #[tokio::test]

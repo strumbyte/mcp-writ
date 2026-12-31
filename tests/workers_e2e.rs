@@ -1,6 +1,6 @@
 //! A server whose tools run in several processes, on Linux and Windows: what
 //! one process can reach of another, and how they start and end together.
-#![cfg(any(target_os = "linux", all(windows, debug_assertions)))]
+#![cfg(any(target_os = "linux", windows))]
 
 mod common;
 
@@ -172,8 +172,7 @@ impl Setup {
                 digest,
             );
         #[cfg(windows)]
-        cmd.env("MCP_WRIT_TEST_WINDOWS_SPLIT", "1")
-            .env("MCP_WRIT_ACL_RECOVERY_DIR", self.root.join("recovery"))
+        cmd.env("MCP_WRIT_ACL_RECOVERY_DIR", self.root.join("recovery"))
             .env("MCP_WRIT_ALLOW_REPLACEABLE_PATHS", "1");
         cmd
     }

@@ -518,10 +518,10 @@ Up to version 3 all tools of a server run in one process, so the OS grants every
 
 Version 4 declares which tools may share a process (a *worker*). **This build starts a version 4 policy only when all of the following hold;** otherwise `run` and the container commands stop with an explanation, and `check` and `plan` still show the layout:
 
-- one worker is enough (every tool has the same permissions, or `workers "shared"` accepts the sum), or it runs on Linux without a container and the workers can be kept apart (below); and
+- one worker is enough (every tool has the same permissions, or `workers "shared"` accepts the sum), or it runs without a container on Linux or on Windows with AppContainer, and the workers can be kept apart (below); and
 - no tool has a `network` `allow` or `inbound`. What the whole server may reach goes into `runtime`.
 
-`self-test`, `dns-gate` and the proof-of-concept launchers accept versions 1–3 only. On Linux, `defaults.syscalls` must include `execve`, as before. The example below needs two workers. It starts on Linux once `defaults` has the syscalls of your server.
+`self-test`, `dns-gate` and the proof-of-concept launchers accept versions 1–3 only. On Linux, `defaults.syscalls` must include `execve`, as before. The example below needs two workers. On Linux it starts once `defaults` has the syscalls of your server.
 
 ```kdl
 policy version=4
@@ -567,7 +567,8 @@ With several workers, the client still sees one server. The control worker start
 - **Each worker is a process of its own.** What a server keeps in memory is not shared; files are. If tools depend on such a state, give them the same `worker` name or use `"shared"`.
 - **When a worker ends unexpectedly, the whole session ends.** One that cannot be started only fails the calls of its tools.
 - **On the native Linux route, the workers need Landlock ABI 6** (Linux 6.12), which keeps them from signalling each other. A `network` rule `unix "*"` is refused, because the workers could connect to each other. When mcp-writ runs as root, the workers lose the capabilities that reach into other processes, such as `CAP_SYS_PTRACE` and `CAP_SYS_ADMIN`; without `CAP_SETPCAP` the launch is refused. The namespaced route gives each worker a process namespace instead.
-- **macOS, Windows and containers refuse a policy that needs several workers.** It has not been confirmed there yet that they stay apart.
+- **On Windows, each worker gets an AppContainer of its own.** The launch is refused if a path that only some workers may use is open to every AppContainer by its own permissions, as folders under `C:\Windows` and `C:\Program Files` are. A file that a worker moves from another folder, such as its temporary one, keeps the permissions of that folder, so other workers cannot read it. Copy such a file instead, or put the tools in one worker.
+- **macOS, PSEC and containers refuse a policy that needs several workers.** It has not been confirmed there yet that they stay apart.
 
 A `deny` may take a part out of a wider `allow`:
 

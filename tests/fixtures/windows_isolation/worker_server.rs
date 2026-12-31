@@ -11,6 +11,7 @@
 //!   temp         create a file in the temporary folder; answers its path
 //!   move         move a new file from there to `<dir>/<value>/moved`
 //!   start        start `<dir>/<value>/program.exe`
+//!   load         load it as a library
 //!   kill         open the process with this ID for ending or reading it
 //!   pid          the ID of this process
 //!   exit         end at once
@@ -61,6 +62,7 @@ fn run(dir: &Path, op: &str, value: &str) -> String {
                 .stderr(std::process::Stdio::piped())
                 .output(),
         ),
+        "load" => load(&place.join("program.exe")),
         "kill" => reach(value.parse().expect("a process ID")),
         "pid" => std::process::id().to_string(),
         "exit" => std::process::exit(3),
@@ -95,6 +97,30 @@ fn reach(pid: u32) -> String {
 
 #[cfg(not(windows))]
 fn reach(_: u32) -> String {
+    "unsupported".into()
+}
+
+/// The system maps any image this way; it runs none of a program's code.
+#[cfg(windows)]
+fn load(path: &Path) -> String {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryW(name: *const u16) -> *mut std::ffi::c_void;
+    }
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: a path that ends with a zero and outlives the call.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let module = unsafe { LoadLibraryW(name.as_ptr()) };
+    said(if module.is_null() {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    })
+}
+
+#[cfg(not(windows))]
+fn load(_: &Path) -> String {
     "unsupported".into()
 }
 

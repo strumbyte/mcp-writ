@@ -53,6 +53,8 @@ pub(crate) const LIST_CHANGED: &str = "notifications/tools/list_changed";
 const START_BUDGET: Duration = Duration::from_secs(60);
 /// One answer to a request of the Auditor's own.
 pub(crate) const ANSWER_BUDGET: Duration = Duration::from_secs(30);
+/// From the end of a process's output to the end of the process.
+const EXIT_BUDGET: Duration = Duration::from_millis(250);
 /// Frames kept for later, in total.
 const MAX_WAITING_BYTES: usize = 8 * 1024 * 1024;
 /// How often the workers' definitions are compared before a difference
@@ -378,9 +380,11 @@ where
     }
     let relay = super::proxy_s2c::s2c_loop(shared.clone(), worker, started.output);
     tokio::pin!(relay);
+    let mut ended = started.ended;
     let prepared = tokio::select! {
         relayed = &mut relay => {
             relayed?;
+            let _ = tokio::time::timeout(EXIT_BUDGET, &mut ended).await;
             Err("the process ended before it was ready".to_string())
         }
         prepared = tokio::time::timeout_at(deadline, prepare(&shared, &split, worker)) => {
@@ -393,9 +397,13 @@ where
     split.launcher.accepted(worker);
     split.wake.notify_one();
 
-    let mut ended = started.ended;
     tokio::select! {
-        relayed = &mut relay => relayed?,
+        relayed = &mut relay => {
+            relayed?;
+            // Its output may close first. What follows stops every process,
+            // which would hide that this one ended by itself, and how.
+            let _ = tokio::time::timeout(EXIT_BUDGET, &mut ended).await;
+        }
         _ = &mut ended => {
             // What it wrote before it ended is still in the pipe.
             if let Ok(relayed) = tokio::time::timeout(Duration::from_secs(1), &mut relay).await {
