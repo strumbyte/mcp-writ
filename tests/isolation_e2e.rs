@@ -372,6 +372,8 @@ fn child_processes_start_only_where_allowed() {
         return try_to_start_processes();
     }
     let dir = tempdir();
+    // This only starts the test binary again; it decides nothing about trust.
+    // nosemgrep: rust.lang.security.current-exe.current-exe
     let exe = std::env::current_exe().unwrap();
     let rules = format!("allow \"{}\" mode=\"exec\"", exe.display());
     let name = "child_processes_start_only_where_allowed";
