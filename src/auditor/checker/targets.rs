@@ -493,6 +493,58 @@ fn collect_argument_targets_as<S: TargetString>(
     out
 }
 
+/// The targets of `params.arguments`, one set for each direct member that
+/// `names` lists and one, under `None`, for everything else. Only the
+/// members' own names count; a nested value belongs to the member it is in.
+pub(super) fn collect_argument_groups<'n>(
+    json: &nojson::RawJson<'_>,
+    opaque: Option<&OpaqueMatcher>,
+    names: &[&'n str],
+) -> Vec<(Option<&'n str>, ExtractedTargets)> {
+    let mut groups: Vec<(Option<&str>, ExtractedTargets)> = names
+        .iter()
+        .map(|name| (Some(*name), ExtractedTargets::new()))
+        .chain(std::iter::once((None, ExtractedTargets::new())))
+        .collect();
+    let rest = names.len();
+    let mut walk = LeafWalk::default();
+    let mut visit = |value: nojson::RawJsonValue<'_, '_>,
+                     attrs: &KeyAttrs,
+                     opaque: Option<&OpaqueMatcher>,
+                     group: usize| {
+        let out = &mut groups[group].1;
+        walk_json_scalars(value, attrs, opaque, 0, &mut walk, &mut |attrs, s, leaf| {
+            classify_target_string(attrs, &s, leaf, out);
+            !out.truncated
+        });
+    };
+    if let Some(args) = params_member(json, "arguments") {
+        match args.to_object() {
+            Ok(members) => {
+                for (key, value) in members {
+                    let key = key.to_unquoted_string_str().unwrap_or_default();
+                    let attrs = if value.kind() == nojson::JsonValueKind::Object {
+                        KeyAttrs::NONE
+                    } else {
+                        KeyAttrs::of(&key)
+                    };
+                    let group = names.iter().position(|n| *n == key).unwrap_or(rest);
+                    visit(value, &attrs, opaque.and_then(|o| o.child(&key)), group);
+                }
+            }
+            Err(_) => visit(args, &KeyAttrs::NONE, opaque, rest),
+        }
+    }
+    if let Some(responses) = params_member(json, "inputResponses") {
+        visit(responses, &KeyAttrs::NONE, None, rest);
+    }
+    let truncated = walk.truncated || groups.iter().any(|(_, targets)| targets.truncated);
+    for (_, targets) in &mut groups {
+        targets.truncated = truncated;
+    }
+    groups
+}
+
 /// First combined classify pays for the walk; later consumers replay
 /// the collected leaf prefix. `opaque` matters only on the collect —
 /// the stored leaves already carry the flag it produced.

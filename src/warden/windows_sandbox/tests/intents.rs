@@ -272,6 +272,7 @@ fn relative_path_selected_image_deny_refuses_before_process_creation() {
         "unrelated-argv0",
         &SpawnOptions::default(),
         Some(&relative_selected),
+        None,
     );
     let image_index = launch_image_index.expect("the planner records one launch image");
     let (image, apply) = &intents[image_index];
@@ -350,6 +351,7 @@ fn deny_check_includes_a_selected_spelling_distinct_from_the_resolved_image() {
         "selected.exe",
         &SpawnOptions::default(),
         Some(&selected),
+        None,
     );
     let image_index = launch_image_index.expect("the planner records one launch image");
     let (image, apply) = &intents[image_index];

@@ -112,9 +112,10 @@ impl<'a> PreparedLaunch<'a> {
             }
         };
         let WardenReport {
-            plan,
+            mut plan,
             mut observations,
         } = attempt.report;
+        crate::warden::add_tools(&mut plan, &self.policy);
         let child = match attempt.outcome {
             Ok(child) => child,
             Err(source) => {

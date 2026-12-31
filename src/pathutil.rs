@@ -350,15 +350,90 @@ pub fn path_matches(path: &str, pattern: &str) -> bool {
     segment_prefix_match(&normalized, &match_pattern)
 }
 
+/// Where the first name with a `*` or `?` starts, the way a version 4 deny
+/// reads them. The `?` of a Windows `\\\\?\\` prefix is none.
+pub(crate) fn first_wildcard_name(path: &str, separates_backslash: bool) -> Option<usize> {
+    let separator = |c: char| c == '/' || (c == '\\' && separates_backslash);
+    let mut start = 0;
+    if separates_backslash && (path.starts_with(r"\\?\") || path.starts_with("//?/")) {
+        start = 4;
+    }
+    for name in path[start..].split(separator) {
+        if name.contains(['*', '?']) {
+            return Some(start);
+        }
+        start += name.len() + 1;
+    }
+    None
+}
+
+/// Whether `name` fits `pattern`, in which `*` stands for any characters
+/// and `?` for one. `of_rule` says that `name` is itself written with
+/// wildcards: a `?` then does not include a `*`.
+pub(crate) fn wildcard_name_matches(
+    pattern: &str,
+    name: &str,
+    ignore_case: bool,
+    of_rule: bool,
+) -> bool {
+    let (mut wanted, mut found) = (pattern.chars(), name.chars());
+    // Where to go on when the last `*` has to take one more character.
+    let mut retry = None;
+    loop {
+        let fits = match (wanted.next(), found.clone().next()) {
+            (Some('*'), _) => {
+                retry = Some((wanted.clone(), found.clone()));
+                continue;
+            }
+            (Some('?'), Some(have)) => !(of_rule && have == '*'),
+            (Some(want), Some(have)) => {
+                want == have || (ignore_case && want.eq_ignore_ascii_case(&have))
+            }
+            (None, None) => return true,
+            _ => false,
+        };
+        if fits {
+            found.next();
+            continue;
+        }
+        let Some((after, from)) = &mut retry else {
+            return false;
+        };
+        if from.next().is_none() {
+            return false;
+        }
+        (wanted, found) = (after.clone(), from.clone());
+    }
+}
+
 /// Resolve the fixed prefix of a policy pattern to the same filesystem
 /// identity as request paths, preserving every component after a wildcard.
 /// In particular, do not follow symlinks beneath a wildcard grant.
 pub fn resolve_policy_pattern(pattern: &str) -> Result<String, String> {
+    resolve_pattern_before(pattern, |unified| unified.find('*'))
+}
+
+/// [`resolve_policy_pattern`] for a deny of version 4, where `?` is a
+/// wildcard too.
+pub(crate) fn resolve_deny_names(pattern: &str) -> Result<String, String> {
+    let first = |path: &str| first_wildcard_name(path, cfg!(windows));
+    if first(pattern) == Some(0) {
+        // `*.pem` and `**/.env` stand for places in the working directory.
+        return resolve_pattern_before(&format!("./{pattern}"), first);
+    }
+    resolve_pattern_before(pattern, first)
+}
+
+/// `wildcard` finds the first one, or the start of the name that holds it.
+fn resolve_pattern_before(
+    pattern: &str,
+    wildcard: impl Fn(&str) -> Option<usize>,
+) -> Result<String, String> {
     if pattern.is_empty() || pattern.contains('\0') {
         return Err("empty or NUL-containing policy path".to_string());
     }
     let unified = unify_separators(pattern);
-    let resolved = if let Some(wildcard) = unified.find('*') {
+    let resolved = if let Some(wildcard) = wildcard(&unified) {
         let Some(separator) = unified[..wildcard].rfind('/') else {
             return Ok(normalize_pattern(&unified));
         };

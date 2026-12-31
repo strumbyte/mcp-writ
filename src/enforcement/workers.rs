@@ -14,13 +14,90 @@ pub struct WorkerGrantRecord {
     pub skipped: bool,
 }
 
-/// A destination refused although a rule of the worker reaches it.
+/// A path or destination refused although a rule of the worker reaches it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerDenyRecord {
-    /// `never connect to <host or range>`.
+    /// `no access to <path>` or `never connect to <host or range>`.
     pub deny: String,
     /// `runtime`, or the tool that declares it.
     pub from: Vec<String>,
+    /// Mechanisms under which the server may still open a matching place
+    /// that appears after the launch.
+    pub conditional: Vec<&'static str>,
+    /// Kernel folders in the allowed range where Linux does not keep it.
+    pub not_kept_in: Vec<&'static str>,
+}
+
+/// How much one mechanism has to write to start a worker here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerCountRecord {
+    /// As [`MechanismOutlook::mechanism`].
+    pub mechanism: &'static str,
+    /// What is counted.
+    pub unit: &'static str,
+    /// `None` when the counting stopped; `status` says why.
+    pub count: Option<usize>,
+    /// `None` while no limit is known.
+    pub limit: Option<usize>,
+    pub status: CountStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CountStatus {
+    Within,
+    /// More than the limit: a launch with this mechanism is refused.
+    Over,
+    /// The files could not be looked at, or are not here.
+    Unknown,
+}
+
+impl CountStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Within => "within",
+            Self::Over => "over",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl WorkerCountRecord {
+    pub fn new(
+        mechanism: &'static str,
+        unit: &'static str,
+        count: Option<usize>,
+        limit: Option<usize>,
+    ) -> Self {
+        let status = match (count, limit) {
+            (None, _) => CountStatus::Unknown,
+            (Some(count), Some(limit)) if count > limit => CountStatus::Over,
+            _ => CountStatus::Within,
+        };
+        Self {
+            mechanism,
+            unit,
+            count,
+            limit,
+            status,
+        }
+    }
+
+    fn describe(&self) -> String {
+        let limit = self.limit.map(|l| format!(" of {l}")).unwrap_or_default();
+        match (self.count, self.status) {
+            (Some(n), CountStatus::Over) => {
+                format!(
+                    "{} {n}{limit} {}, OVER THE LIMIT",
+                    self.mechanism, self.unit
+                )
+            }
+            (Some(n), _) => format!("{} {n}{limit} {}", self.mechanism, self.unit),
+            (None, CountStatus::Over) => {
+                format!("{} OVER THE LIMIT{limit} {}", self.mechanism, self.unit)
+            }
+            (None, _) => format!("{} {} not counted", self.mechanism, self.unit),
+        }
+    }
 }
 
 /// One process of a server.
@@ -33,6 +110,9 @@ pub struct WorkerRecord {
     pub tools: Vec<String>,
     pub grants: Vec<WorkerGrantRecord>,
     pub denies: Vec<WorkerDenyRecord>,
+    /// Only `plan` counts, and only for a policy it could start. Another
+    /// machine with other files gives other numbers.
+    pub counts: Vec<WorkerCountRecord>,
 }
 
 /// How far a mechanism goes for one property.
@@ -89,8 +169,8 @@ pub struct MechanismOutlook {
 /// The `worker_plan` member of a `check` or `plan` report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerPlanRecord {
-    /// Why no launch happens, whatever the mechanism.
-    pub launch_refusal: &'static str,
+    /// Why this build does not start the policy, whatever the mechanism.
+    pub launch_refusal: Option<String>,
     /// Whether overlaps were also looked for behind links. False for a
     /// target other than this machine.
     pub links_compared: bool,
@@ -134,7 +214,31 @@ impl WorkerPlanRecord {
             }
             for deny in &worker.denies {
                 out.push(format!("  {} ({})", deny.deny, deny.from.join("; ")));
+                if !deny.conditional.is_empty() {
+                    out.push(format!(
+                        "    conditional on {}: the server may open a matching place that \
+                         appears after the launch",
+                        deny.conditional.join(", ")
+                    ));
+                }
+                if !deny.not_kept_in.is_empty() {
+                    out.push(format!(
+                        "    not kept in {} on Linux: the kernel makes up what is there",
+                        deny.not_kept_in.join(" and ")
+                    ));
+                }
             }
+        }
+        let sizes: Vec<String> = self
+            .workers
+            .iter()
+            .flat_map(|w| w.counts.iter().map(|c| c.describe()))
+            .collect();
+        if !sizes.is_empty() {
+            out.push(format!(
+                "with the files on this machine: {}",
+                sizes.join("; ")
+            ));
         }
         if !self.links_compared {
             out.push(
@@ -167,7 +271,7 @@ impl WorkerPlanRecord {
         &self,
         f: &mut nojson::JsonObjectFormatter<'_, '_, '_>,
     ) -> std::fmt::Result {
-        f.member("launch_refusal", self.launch_refusal)?;
+        f.member("launch_refusal", self.launch_refusal.as_deref())?;
         f.member("links_compared", self.links_compared)?;
         f.member("notes", &self.notes)?;
         f.member(
@@ -198,7 +302,24 @@ impl WorkerPlanRecord {
                                 for d in &w.denies {
                                     f.element(nojson::object(|f| {
                                         f.member("deny", d.deny.as_str())?;
-                                        f.member("from", &d.from)
+                                        f.member("from", &d.from)?;
+                                        f.member("conditional", &d.conditional)?;
+                                        f.member("not_kept_in", &d.not_kept_in)
+                                    }))?;
+                                }
+                                Ok(())
+                            }),
+                        )?;
+                        f.member(
+                            "counts",
+                            nojson::array(|f| {
+                                for c in &w.counts {
+                                    f.element(nojson::object(|f| {
+                                        f.member("mechanism", c.mechanism)?;
+                                        f.member("unit", c.unit)?;
+                                        f.member("count", c.count)?;
+                                        f.member("limit", c.limit)?;
+                                        f.member("status", c.status.as_str())
                                     }))?;
                                 }
                                 Ok(())

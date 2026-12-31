@@ -8,6 +8,7 @@ use crate::enforcement::{EnforcementObservation, EnforcementPlan, SandboxBackend
 use crate::error::{SandboxStage, WardenError};
 use crate::execution::ExecutionTarget;
 use crate::policy::Policy;
+use crate::policy::isolation::launch::process_policy;
 use crate::verifier::fail_on::FailOn;
 use crate::verifier::hash;
 #[cfg(target_os = "linux")]
@@ -67,9 +68,12 @@ pub(super) struct PreparedLaunch<'a> {
     pub(super) argv0: String,
     /// `!policy.hash_entries.is_empty()` — whether identity pinning runs.
     pub(super) has_hashes: bool,
-    /// The bound policy — cloned into the Warden; moved into the Auditor
-    /// at session start.
+    /// The bound policy, moved into the Auditor at session start.
     pub(super) policy: Policy,
+    /// What the Warden enforces: [`Self::policy`], or in version 4 the
+    /// permissions of its worker.
+    #[cfg(target_os = "linux")]
+    pub(super) process_policy: Policy,
     /// The bound Warden — owns the mechanism selection, the env
     /// contract, and the sandbox dispatch.
     pub(super) warden: Warden,
@@ -142,12 +146,25 @@ impl<'a> PreparedLaunch<'a> {
         let has_hashes = !policy.hash_entries.is_empty();
         let argv0 = argv.first().cloned().unwrap_or_default();
 
+        // The sandbox gets the permissions of the process, the Auditor the
+        // rules of the tools. Both callers have checked that there is one
+        // process; the Warden refuses a policy that is not planned.
+        let process_policy = match process_policy(&policy, &target) {
+            Ok(planned) => planned.into_owned(),
+            Err(e) => {
+                tracing::error!("{e}");
+                policy.clone()
+            }
+        };
+
         // The selected mechanism is fail-closed in the Warden: an explicit
         // non-default mechanism that cannot run refuses — it never silently
         // becomes AppContainer.
         #[allow(unused_mut)] // only the Linux `set_linux_selection` below mutates it
-        let mut warden =
-            Warden::with_windows_mechanism(policy.clone(), windows_mechanism.unwrap_or_default());
+        let mut warden = Warden::with_windows_mechanism(
+            process_policy.clone(),
+            windows_mechanism.unwrap_or_default(),
+        );
         #[cfg(target_os = "linux")]
         {
             warden.guest_entrypoint = matches!(component, super::Emitter::Guest);
@@ -207,7 +224,7 @@ impl<'a> PreparedLaunch<'a> {
                     .unwrap_or_default();
                 crate::warden::select::select_linux_mechanism(
                     request,
-                    &policy,
+                    &process_policy,
                     dns_upstream,
                     visibility,
                 )
@@ -273,6 +290,8 @@ impl<'a> PreparedLaunch<'a> {
             argv0,
             has_hashes,
             policy,
+            #[cfg(target_os = "linux")]
+            process_policy,
             warden,
             spawn_opts,
             sandbox_skip_reason,
@@ -294,13 +313,15 @@ impl<'a> PreparedLaunch<'a> {
     /// still run (nothing is applied), so the report shows what the launch
     /// intended to enforce, not an empty result.
     pub(super) fn launch_plan(&self, program: Option<&Path>) -> EnforcementPlan {
-        self.warden.enforcement_plan(
+        let mut plan = self.warden.enforcement_plan(
             program,
             &self.argv0,
             &self.spawn_opts,
             self.sandbox_skip_reason,
             self.fail.dry_run,
-        )
+        );
+        crate::warden::add_tools(&mut plan, &self.policy);
+        plan
     }
 
     /// Linux only — the two pre-resolve refusals. A refused egress
@@ -338,12 +359,15 @@ impl<'a> PreparedLaunch<'a> {
             ));
         }
         if self.linux_mechanism.is_none() && self.sandbox_skip_reason.is_none() {
-            let mut dead = crate::warden::select::dead_udp_allows_without_selection(&self.policy);
+            let mut dead =
+                crate::warden::select::dead_udp_allows_without_selection(&self.process_policy);
             dead.extend(crate::warden::select::dead_fs_grants_without_selection(
-                &self.policy,
+                &self.process_policy,
             ));
             dead.extend(
-                crate::warden::select::dropped_landlock_controls_without_selection(&self.policy),
+                crate::warden::select::dropped_landlock_controls_without_selection(
+                    &self.process_policy,
+                ),
             );
             if !dead.is_empty() {
                 let reason = dead.join("; ");

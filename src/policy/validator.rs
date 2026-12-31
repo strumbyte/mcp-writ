@@ -14,11 +14,13 @@ pub(crate) use paths::covers_or_same_for;
 pub(crate) use paths::deny_pattern_intersects_literal_recursive_grant;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 pub(crate) use paths::deny_pattern_intersects_recursive_grant;
+#[cfg(target_os = "macos")]
+pub(crate) use paths::deny_pattern_intersects_recursive_grant_for;
 #[cfg(target_os = "linux")]
 pub(crate) use paths::deny_pattern_with_literal_prefix_covers;
 pub(crate) use paths::landlock_grant_base;
+pub(crate) use paths::{DenyNames, deny_can_match_below, deny_covers};
 pub use paths::{covers_or_same, deny_pattern_covers, normalize_fs_pattern};
-pub(crate) use paths::{deny_pattern_intersects_recursive_grant_for, path_covers};
 #[cfg(any(target_os = "windows", test))]
 pub(crate) use psec::{
     NAME_LAYER_GUIDANCE, entry_needs_name_layer, psec_fs_path_expressible, psec_ipv4_expressible,
@@ -127,6 +129,18 @@ fn validate_workers(policy: &Policy, target: &ExecutionTarget) -> Result<(), Pol
                 };
             }
         }
+        // Wildcard denies become the places they match at launch. What is
+        // above the wildcard is still resolved as a path.
+        let backslash = target.workload_os.separates_backslash();
+        fs.denied_paths.retain_mut(|path| {
+            let Some(start) = crate::pathutil::first_wildcard_name(path, backslash) else {
+                return true;
+            };
+            path.truncate(start);
+            // `/**/.env` holds for the drive the server starts on, which only
+            // the launch knows.
+            !matches!(path.as_str(), "/" | "\\")
+        });
         validate_psec_expressibility(&worker.process_policy, target)?;
     }
     Ok(())
@@ -492,6 +506,11 @@ fn grant_overlap_covers_for(covering: &str, covered: &str, os: TargetOs) -> bool
 }
 
 fn validate_subpath_denials(policy: &Policy, os: TargetOs) -> Result<(), PolicyError> {
+    // Version 4 leaves the denied part out of a grant instead, and
+    // compares the grants of each worker on its own.
+    if policy.uses_isolation() {
+        return Ok(());
+    }
     // 1. Tool-level: allowed_paths vs denied_paths
     for tool in &policy.tools {
         if !tool.allowed {
@@ -499,19 +518,13 @@ fn validate_subpath_denials(policy: &Policy, os: TargetOs) -> Result<(), PolicyE
         }
         if let Some(ref fs) = tool.fs {
             for denied in &fs.denied_paths {
-                let scoped = fs.scoped.iter().filter(|s| s.is_allow()).map(|s| &s.path);
-                for allowed in fs.allowed_paths.iter().chain(scoped) {
+                for allowed in &fs.allowed_paths {
                     if covers_or_same_for(allowed, denied, os) {
                         return Err(PolicyError::Validation(format!(
                             "tool '{}' path '{}' is denied under allowed parent path '{}'. Landlock additive rulesets cannot carve out sub-path denials under an allowed directory",
                             tool.name, denied, allowed
                         )));
                     }
-                }
-                // Version 4 compares the denies of a tool with the
-                // grants of its own worker instead.
-                if policy.uses_isolation() {
-                    continue;
                 }
                 for global_allowed in policy
                     .fs
@@ -547,10 +560,6 @@ fn validate_subpath_denials(policy: &Policy, os: TargetOs) -> Result<(), PolicyE
                 )));
             }
         }
-    }
-
-    if policy.uses_isolation() {
-        return Ok(());
     }
 
     // 3. Writable ∩ executable is a drop-and-run channel: a directory the

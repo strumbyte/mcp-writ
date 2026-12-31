@@ -429,9 +429,14 @@ fn ordinary_relative_and_absolute_grants_agree_but_verbatim_dot_is_literal() {
     let literal = cwd.join("report.txt.");
     fs::write(&plain, "ordinary").unwrap();
     fs::write(&literal, "verbatim").unwrap();
-    let relative = bind("report.txt.", &cwd).unwrap();
-    let absolute = bind(root.path().join("report.txt.").to_str().unwrap(), &cwd).unwrap();
-    let verbatim = bind(literal.to_str().unwrap(), &cwd).unwrap();
+    let relative = bind("report.txt.", &cwd, false).unwrap();
+    let absolute = bind(
+        root.path().join("report.txt.").to_str().unwrap(),
+        &cwd,
+        false,
+    )
+    .unwrap();
+    let verbatim = bind(literal.to_str().unwrap(), &cwd, false).unwrap();
     assert_eq!(relative.resolved, plain.canonicalize().unwrap());
     assert_eq!(absolute.identity, relative.identity);
     assert_eq!(verbatim.resolved, literal);
@@ -450,6 +455,24 @@ fn ordinary_relative_and_absolute_grants_agree_but_verbatim_dot_is_literal() {
         &dotted,
         &relative.resolved_pattern()
     ));
+}
+
+/// Version 4 resolves the folder of `*.pem`; before it, that is a file name.
+#[cfg(unix)]
+#[test]
+fn a_part_of_a_name_is_a_pattern_from_version_4_on() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().canonicalize().unwrap();
+    fs::create_dir(cwd.join("real")).unwrap();
+    std::os::unix::fs::symlink("real", cwd.join("alias")).unwrap();
+    for (spelling, suffix) in [("alias/*.pem", "*.pem"), ("alias/k?/x", "k?/x")] {
+        let pattern = bind(spelling, &cwd, true).unwrap();
+        assert_eq!(pattern.resolved, cwd.join("real"));
+        assert_eq!(pattern.suffix.as_deref(), Some(suffix));
+        let name = bind(spelling, &cwd, false).unwrap();
+        assert_eq!(name.resolved, cwd.join("real").join(suffix));
+        assert_eq!(name.suffix, None);
+    }
 }
 
 #[test]

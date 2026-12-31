@@ -379,6 +379,13 @@ impl LaunchPins {
         Ok(())
     }
 
+    /// Keep folders from being renamed while the pins live.
+    pub(crate) fn pin_folders(&mut self, folders: &[PathBuf]) -> Result<(), String> {
+        folders
+            .iter()
+            .try_for_each(|folder| self.pin_chain(folder, "folder above a denied place"))
+    }
+
     pub(crate) fn acquire(policy: &Policy) -> Result<Self, String> {
         let mut pins = Self::default();
         let Some(bindings) = policy.grant_bindings.as_deref() else {
@@ -399,7 +406,12 @@ impl LaunchPins {
             };
             // Neither Windows backend expands wildcards or grants missing
             // targets. Never turn their fixed prefix into a recursive grant.
-            let Some(expected) = grant.identity.filter(|_| grant.suffix.is_none()) else {
+            // In version 4 `dir/**` is `dir` with what is below it.
+            let whole = match grant.suffix.as_deref() {
+                None => true,
+                Some(suffix) => policy.uses_isolation() && suffix == "**",
+            };
+            let Some(expected) = grant.identity.filter(|_| whole) else {
                 continue;
             };
             let path = &grant.resolved;

@@ -1749,7 +1749,7 @@ server "s" { tool "a" {} }
     let denies = member(worker, "denies").as_raw_str().to_string();
     assert_eq!(
         denies,
-        r#"[{"deny":"never connect to evil.example.com","from":["runtime"]}]"#
+        r#"[{"deny":"never connect to evil.example.com","from":["runtime"],"conditional":[],"not_kept_in":[]}]"#
     );
     for mechanism in member(record, "mechanisms").to_array().unwrap() {
         assert!(
@@ -1825,10 +1825,12 @@ async fn commands_that_launch_refuse_a_v4_policy() {
         .unwrap();
         assert!(!out.status.success(), "{command}");
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            stderr.contains("policy version 4 cannot be launched"),
-            "{command}: {stderr}"
-        );
+        let reason = if command == "run" {
+            "cannot run the tools of one server in separate processes yet"
+        } else {
+            "does not support policy version 4"
+        };
+        assert!(stderr.contains(reason), "{command}: {stderr}");
         assert!(!marker.exists(), "{command} started the server");
     }
 }

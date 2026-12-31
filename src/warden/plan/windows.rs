@@ -15,7 +15,7 @@ use crate::policy::{Policy, TransportType};
 
 use super::super::SpawnOptions;
 use super::super::windows_sandbox::{WinSpawnError, WinStage};
-use super::{control, fail_os_controls, observation, planned};
+use super::{control, fail_os_controls, observation, planned, unconfirmed_denies};
 
 pub(crate) fn os_controls(
     policy: &Policy,
@@ -792,7 +792,18 @@ pub(crate) fn os_plan_grants(
         };
     }
     // Intents only — no profile is created and nothing is applied.
-    super::super::windows_sandbox::grant_intents(policy, program, command, opts)
+    let worker = policy
+        .uses_isolation()
+        .then(|| super::super::windows_sandbox::prepare_worker(policy, opts.tmpdir.as_deref()))
+        .transpose();
+    let worker = match worker {
+        Ok(worker) => worker,
+        Err(e) => {
+            fail_os_controls(controls, "file permissions cannot be granted", &e);
+            return Vec::new();
+        }
+    };
+    super::super::windows_sandbox::planned_intents(policy, program, command, opts, worker.as_ref())
         .into_iter()
         .map(|(grant, _)| grant)
         .collect()
@@ -808,11 +819,15 @@ pub(in crate::warden) fn unrecorded_grants_limitation(reason: &str) -> String {
 }
 
 pub(crate) fn os_limitations(
-    _policy: &Policy,
+    policy: &Policy,
     out: &mut Vec<String>,
     mechanism: WindowsNativeMechanism,
 ) {
+    out.extend(unconfirmed_denies(policy));
     if mechanism == WindowsNativeMechanism::Psec {
+        if policy.uses_isolation() {
+            out.push(super::super::psec_spec::EXECUTE_NOT_SEPARATE.to_string());
+        }
         out.push(
             "PSEC is a conditional mechanism (contract validated on a \
              measured build; the capability probe runs per launch and a \

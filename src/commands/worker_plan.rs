@@ -7,11 +7,13 @@ use crate::enforcement::{
 };
 use crate::error::PolicyError;
 use crate::execution::{ExecutionTarget, TargetOs, WindowsNativeMechanism};
-use crate::policy::isolation::LAUNCH_REFUSAL;
+use crate::pathutil::first_wildcard_name;
+use crate::policy::isolation::carve::pattern::{DenyPattern, DenyShape};
+use crate::policy::isolation::launch::check_launch;
 use crate::policy::isolation::overlap::PathSpace;
 use crate::policy::isolation::plan::{CHILD_PROCESSES, IsolationPlan, WorkerPlan, plan_policy};
 use crate::policy::validator::validate_policy_for_target;
-use crate::policy::{EgressDest, Policy};
+use crate::policy::{EgressDest, FsPolicy, Policy};
 
 /// `None` for a policy before version 4: it has no workers to show.
 pub(crate) fn record(
@@ -22,11 +24,12 @@ pub(crate) fn record(
         return Ok(None);
     }
     let plan = plan_policy(policy, target)?;
-    let local = PathSpace::new(target).resolves();
+    let space = PathSpace::new(target);
+    let local = space.resolves();
     Ok(Some(WorkerPlanRecord {
-        launch_refusal: LAUNCH_REFUSAL,
+        launch_refusal: check_launch(policy, target).err().map(|e| e.to_string()),
         links_compared: local,
-        notes: notes(&plan),
+        notes: notes(&plan, &space),
         workers: plan.workers.iter().map(|w| worker(w, local)).collect(),
         mechanisms: [
             Mechanism::Linux,
@@ -40,7 +43,15 @@ pub(crate) fn record(
     }))
 }
 
-fn notes(plan: &IsolationPlan) -> Vec<String> {
+/// Add what each mechanism would have to write for `process`, the policy of
+/// the only worker, bound to the files of this machine.
+pub(crate) fn measure(record: &mut Option<WorkerPlanRecord>, process: &Policy) {
+    if let Some([worker]) = record.as_mut().map(|r| r.workers.as_mut_slice()) {
+        worker.counts = crate::warden::worker_files::counts(process);
+    }
+}
+
+fn notes(plan: &IsolationPlan, space: &PathSpace) -> Vec<String> {
     let started_by_runtime = plan.workers.iter().any(|w| {
         w.origins
             .iter()
@@ -54,7 +65,43 @@ fn notes(plan: &IsolationPlan) -> Vec<String> {
                 .to_string(),
         );
     }
+    let mut beyond = Vec::new();
+    for worker in &plan.workers {
+        let fs = &worker.process_policy.fs;
+        for deny in &fs.denied_paths {
+            if reaches_beyond(deny, fs, space) && !beyond.contains(&deny) {
+                beyond.push(deny);
+            }
+        }
+    }
+    if !beyond.is_empty() {
+        let denies: Vec<_> = beyond.iter().map(|deny| format!("'{deny}'")).collect();
+        out.push(format!(
+            "outside the allowed ranges, the files that a wildcard deny names are not looked up, \
+             so a hard link to one of them inside an allowed range goes unnoticed: {}",
+            denies.join(", ")
+        ));
+    }
     out
+}
+
+/// Whether the wildcard `deny` can name something outside every allowed range.
+fn reaches_beyond(deny: &str, fs: &FsPolicy, space: &PathSpace) -> bool {
+    // One without a wildcard, or with only a final `/**`, is looked up.
+    if shape(deny) == Some(DenyShape::Literal) {
+        return false;
+    }
+    let backslash = space.os().separates_backslash();
+    let Some(start) = first_wildcard_name(deny, backslash) else {
+        return false;
+    };
+    let folder = &deny[..start];
+    let mut allows = fs
+        .read_only
+        .iter()
+        .chain(&fs.read_write)
+        .chain(&fs.executable);
+    folder.is_empty() || !allows.any(|allow| space.covers(allow, folder))
 }
 
 fn worker(plan: &WorkerPlan, local: bool) -> WorkerRecord {
@@ -81,13 +128,38 @@ fn worker(plan: &WorkerPlan, local: bool) -> WorkerRecord {
             })
             .collect(),
         denies: plan
-            .denials
+            .path_denials
             .iter()
             .map(|d| WorkerDenyRecord {
+                deny: format!("no access to {}", d.path),
+                from: d.from.clone(),
+                conditional: conditional(&d.path).to_vec(),
+                not_kept_in: d.not_kept_in.clone(),
+            })
+            .chain(plan.denials.iter().map(|d| WorkerDenyRecord {
                 deny: d.grant.clone(),
                 from: d.from.clone(),
-            })
+                conditional: Vec::new(),
+                not_kept_in: Vec::new(),
+            }))
             .collect(),
+        counts: Vec::new(),
+    }
+}
+
+fn shape(deny: &str) -> Option<DenyShape> {
+    // The two mechanisms that differ by shape read a backslash as a part of
+    // the name.
+    let pattern = DenyPattern::new(deny, deny, TargetOs::Linux).ok()?;
+    Some(pattern.shape())
+}
+
+/// The mechanisms that keep a deny only for what existed at launch.
+fn conditional(deny: &str) -> &'static [&'static str] {
+    match shape(deny) {
+        Some(DenyShape::Literal) => &["appcontainer", "psec"],
+        Some(DenyShape::LastName) => &["linux", "appcontainer", "psec"],
+        Some(DenyShape::MiddleName) | None => &["linux", "macos", "appcontainer", "psec"],
     }
 }
 
@@ -165,6 +237,7 @@ fn outlook(mechanism: Mechanism, policy: &Policy, plan: &IsolationPlan) -> Mecha
                 .iter()
                 .any(|r| r.allow && !matches!(r.dest, EgressDest::Unix(_)))
     });
+    let partial_denial = plan.workers.iter().any(|w| !w.path_denials.is_empty());
     let no_children = network(|w| w.process_policy.runtime_process != Some(true));
     let syscalls = !policy.syscalls.allowed.is_empty() || !policy.syscalls.denied.is_empty();
     let data_paths = network(|w| {
@@ -192,6 +265,20 @@ fn outlook(mechanism: Mechanism, policy: &Policy, plan: &IsolationPlan) -> Mecha
         }
     };
     let items = vec![
+        item(
+            "partial_denial",
+            partial_denial,
+            [
+                (
+                    Planned,
+                    "folders on the way to a denied place are granted entry by entry; what \
+                     appears directly in them later is not reachable",
+                ),
+                unconfirmed,
+                unconfirmed,
+                unconfirmed,
+            ],
+        ),
         item(
             "child_process_denial",
             no_children,
@@ -352,6 +439,42 @@ fn policy_servers(plan: &IsolationPlan) -> usize {
     servers.len()
 }
 
+#[cfg(test)]
+#[test]
+fn a_backslash_does_not_hide_a_condition() {
+    for (deny, expected) in [
+        (r"/data/key\**", &["linux", "appcontainer", "psec"][..]),
+        ("/data/key", &["appcontainer", "psec"]),
+        (r"C:\work\key", &["appcontainer", "psec"]),
+        ("/data/*/key", &["linux", "macos", "appcontainer", "psec"]),
+    ] {
+        assert_eq!(conditional(deny), expected, "{deny}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_wildcard_deny_that_reaches_beyond_the_ranges_is_noted() {
+    let space = PathSpace::lexical(TargetOs::Linux);
+    let mut fs = crate::policy::default_policy().fs;
+    fs.read_only = vec!["/app".into(), "/srv/a/**".into()];
+    fs.read_write.clear();
+    fs.executable.clear();
+    for (deny, expected) in [
+        ("/home/*.pem", true),
+        ("/**/.env", true),
+        ("**/.env", true),
+        ("/srv/*/key", true),
+        ("/app/*.pem", false),
+        ("/app/sub/**/.env", false),
+        ("/srv/a/*.pem", false),
+        ("/home/key", false),
+        ("/home/keys/**", false),
+    ] {
+        assert_eq!(reaches_beyond(deny, &fs, &space), expected, "{deny}");
+    }
+}
+
 /// Print the human summary on stderr.
 pub(crate) fn print_summary(record: Option<&WorkerPlanRecord>) {
     let Some(record) = record else {
@@ -360,5 +483,10 @@ pub(crate) fn print_summary(record: Option<&WorkerPlanRecord>) {
     for line in record.summary_lines() {
         eprintln!("  {}", crate::termutil::sanitize_for_terminal(&line));
     }
-    eprintln!("  launch: refused — {}", record.launch_refusal);
+    if let Some(refusal) = &record.launch_refusal {
+        eprintln!(
+            "  launch: refused — {}",
+            crate::termutil::sanitize_for_terminal(refusal)
+        );
+    }
 }

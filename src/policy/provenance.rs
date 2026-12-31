@@ -520,6 +520,9 @@ pub struct LoadWarning {
     /// live; `posture` — a declaration weakened a fail-secure setting;
     /// `shadowed-allow` — a tool-level `network` block declared
     /// `deny host="*"` beside allow rules the wildcard already covers;
+    /// `cancelled-allow` — a `deny` covers an allowed path whole;
+    /// `literal-wildcard` — up to version 3, a `deny` such as `*.pem` names
+    /// one file of exactly that name;
     /// `tool-union` — up to version 3, a grant reaches tools that do not
     /// declare it; `write-overlap` — in version 4, a read-only argument
     /// can name a place its worker may write; `missing-path` — in
@@ -539,6 +542,8 @@ pub enum LoadWarningKind {
     Inbound,
     Posture,
     ShadowedAllow,
+    CancelledAllow,
+    LiteralWildcard,
     ToolUnion,
     WriteOverlap,
     MissingPath,
@@ -552,6 +557,8 @@ impl LoadWarningKind {
             Self::Inbound => "inbound",
             Self::Posture => "posture",
             Self::ShadowedAllow => "shadowed-allow",
+            Self::CancelledAllow => "cancelled-allow",
+            Self::LiteralWildcard => "literal-wildcard",
             Self::ToolUnion => "tool-union",
             Self::WriteOverlap => "write-overlap",
             Self::MissingPath => "missing-path",

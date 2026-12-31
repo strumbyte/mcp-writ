@@ -12,6 +12,9 @@ use crate::error::{SandboxStage, WardenError};
 use crate::policy::Policy;
 use crate::policy::grant_binding::GrantBindings;
 
+mod worker;
+pub(in crate::warden) use worker::check_file_rules;
+
 /// The ruleset built for a policy together with the process-wide grant
 /// entries it produced — the launch report describes exactly this data.
 pub struct LandlockBuild {
@@ -282,8 +285,6 @@ fn create_landlock_ruleset_inner(
     }
     let mut grants = Vec::new();
     let read_access = AccessFs::from_read(ABI::V3);
-    // Narrower access mask for read-write paths: read + write + truncate (V3)
-    let read_write_access = AccessFs::from_read(ABI::V3) | AccessFs::from_write(ABI::V3);
 
     // Namespaced netport plan: add `ConnectTcp` handling only when the
     // collected ports are exactly the policy's TCP allow surface —
@@ -427,12 +428,483 @@ fn create_landlock_ruleset_inner(
     } else {
         ruleset
     };
-    let mut ruleset = ruleset.create().map_err(|e| {
+    let ruleset = ruleset.create().map_err(|e| {
         WardenError::sandbox_setup(
             SandboxStage::Prepare,
             format!("Landlock: failed to create ruleset: {e}"),
         )
     })?;
+
+    let mut ruleset = if policy.uses_isolation() {
+        worker::add_file_rules(ruleset, policy, &mut grants)?
+    } else {
+        add_file_rules(ruleset, policy, discovery, &mut grants)?
+    };
+
+    // PR-18: the `restrict_self` status cannot tell which pieces of the
+    // request landed — report the request itself.
+    let requested_rights = {
+        let fs = if handle_resolve_unix {
+            "v1..v3+resolve_unix"
+        } else {
+            "v1..v3"
+        };
+        let mut net = Vec::new();
+        if handle_net.contains(AccessNet::ConnectTcp) {
+            net.push("connect_tcp");
+        }
+        if handle_net.contains(AccessNet::BindTcp) {
+            net.push("bind_tcp");
+        }
+        let net = if net.is_empty() {
+            "-".to_string()
+        } else {
+            net.join("+")
+        };
+        let mut scope = Vec::new();
+        if scope_flags.contains(Scope::AbstractUnixSocket) {
+            scope.push("abstract_unix_socket");
+        }
+        if scope_flags.contains(Scope::Signal) {
+            scope.push("signal");
+        }
+        let scope = if scope.is_empty() {
+            "-".to_string()
+        } else {
+            scope.join("+")
+        };
+        format!("fs={fs} net={net} scope={scope}")
+    };
+
+    // PR-18: scoped-restriction grant records — the implementation's
+    // own containment baseline. On ABI<6 kernels nothing was requested;
+    // the controls that depend on the scope report `not_applied`.
+    if abi >= 6 {
+        grants.push(ProcessGrant {
+            subject: GrantSubject::Rule {
+                kind: "landlock_scope",
+                name: "abstract-unix-socket".to_string(),
+            },
+            origin: GrantOrigin::OsImplementation,
+            state: if unix_family_open && unix_expressible {
+                ControlState::Skipped
+            } else {
+                ControlState::Planned
+            },
+            reason: Some(if unix_family_open && unix_expressible {
+                "'allow unix=\"*\"' opts the whole AF_UNIX family in — \
+                 abstract-socket scoping is deliberately not requested"
+                    .to_string()
+            } else {
+                "Landlock scope (ABI v6): connects to abstract AF_UNIX sockets \
+                 outside the sandbox are denied"
+                    .to_string()
+            }),
+        });
+        grants.push(ProcessGrant {
+            subject: GrantSubject::Rule {
+                kind: "landlock_scope",
+                name: "signal".to_string(),
+            },
+            origin: GrantOrigin::OsImplementation,
+            state: ControlState::Planned,
+            reason: Some(
+                "Landlock scope (ABI v6): kill/tgkill/pidfd_send_signal to \
+                 processes outside the sandbox are denied"
+                    .to_string(),
+            ),
+        });
+    } else {
+        for name in ["abstract-unix-socket", "signal"] {
+            grants.push(ProcessGrant {
+                subject: GrantSubject::Rule {
+                    kind: "landlock_scope",
+                    name: name.to_string(),
+                },
+                origin: GrantOrigin::OsImplementation,
+                state: ControlState::NotApplied,
+                reason: Some(format!(
+                    "kernel Landlock ABI v{abi} predates scoped restrictions \
+                     (v6, kernel 6.12) — the scope was not requested"
+                )),
+            });
+        }
+    }
+
+    // PR-18 (D-2): `allow unix=` grant records + ResolveUnix rules.
+    // On the namespaced route and under an open posture the opt-in is
+    // recorded but never expressed — selection refuses the former and
+    // the family is unrestricted under the latter.
+    for u in &unix_allows {
+        if net_mode == NetMode::Namespaced {
+            grants.push(ProcessGrant {
+                subject: GrantSubject::Rule {
+                    kind: "unix_connect",
+                    name: format!("unix={u}"),
+                },
+                origin: GrantOrigin::Policy,
+                state: ControlState::Skipped,
+                reason: Some(
+                    "the namespaced route pins socket() families to \
+                     AF_INET/AF_INET6 — AF_UNIX opt-ins are refused at \
+                     selection"
+                        .to_string(),
+                ),
+            });
+            continue;
+        }
+        if !policy.network.outbound.deny_all_others {
+            grants.push(ProcessGrant {
+                subject: GrantSubject::Rule {
+                    kind: "unix_connect",
+                    name: format!("unix={u}"),
+                },
+                origin: GrantOrigin::Policy,
+                state: ControlState::Skipped,
+                reason: Some(
+                    "the open posture already leaves AF_UNIX unrestricted — \
+                     the opt-in has no effect (abstract-socket scoping still \
+                     applies on Landlock ABI v6+)"
+                        .to_string(),
+                ),
+            });
+            continue;
+        }
+        if *u == "*" {
+            grants.push(ProcessGrant {
+                subject: GrantSubject::Rule {
+                    kind: "unix_family",
+                    name: "unix=*".to_string(),
+                },
+                origin: GrantOrigin::Policy,
+                state: ControlState::Planned,
+                reason: Some(format!(
+                    "AF_UNIX opened by 'allow unix=\"*\"': the seccomp socket() \
+                     pin admits the family and abstract-socket scoping is \
+                     lifted{}",
+                    if abi >= 9 {
+                        ""
+                    } else {
+                        " — ResolveUnix path scoping is unavailable below \
+                         Landlock ABI v9, so the family is path-unscoped"
+                    }
+                )),
+            });
+            continue;
+        }
+        // A declared `"*"` supersedes every path-bound opt-in beside it:
+        // the family is already open and `ResolveUnix` was deliberately
+        // left unhandled — a path rule here would fail `UnhandledAccess`.
+        if unix_family_open {
+            grants.push(ProcessGrant {
+                subject: GrantSubject::Rule {
+                    kind: "unix_connect",
+                    name: format!("unix={u}"),
+                },
+                origin: GrantOrigin::Policy,
+                state: ControlState::Skipped,
+                reason: Some(
+                    "superseded by 'allow unix=\"*\"' — the whole AF_UNIX \
+                     family is already open; no ResolveUnix rule is added"
+                        .to_string(),
+                ),
+            });
+            continue;
+        }
+        // `ResolveUnix` is file-compatible: anchoring the rule at the
+        // socket inode itself grants exactly that object rather than its
+        // parent directory. Resolve the spelling first and disclose the
+        // object actually carrying the grant (the same resolution
+        // `open_landlock_path` applies to fs grants).
+        match open_unix_grant_object(u) {
+            Ok((fd, resolved)) => {
+                ruleset = ruleset
+                    .add_rule(path_beneath(fd, BitFlags::from(AccessFs::ResolveUnix))?)
+                    .map_err(|e| {
+                        WardenError::sandbox_setup(
+                            SandboxStage::Prepare,
+                            format!("Landlock: failed to add ResolveUnix rule for '{u}': {e}"),
+                        )
+                    })?;
+                let resolved_s = resolved.to_string_lossy().to_string();
+                let mut reason = format!(
+                    "Landlock ResolveUnix grants AF_UNIX connect/sendto to \
+                     the socket object '{u}' — for server sockets created \
+                     outside the sandboxed Landlock domain the rule is \
+                     pinned to the socket inode present at launch, so \
+                     replacement sockets at the same path stay denied; \
+                     server sockets created in the same or a more deeply \
+                     nested domain remain reachable without that path check"
+                );
+                if resolved.as_path() != std::path::Path::new(u) {
+                    reason.push_str(&format!("; bound to resolved object '{resolved_s}'"));
+                }
+                grants.push(ProcessGrant {
+                    subject: GrantSubject::Rule {
+                        kind: "unix_connect",
+                        name: format!("unix={u}"),
+                    },
+                    origin: GrantOrigin::Policy,
+                    state: ControlState::Planned,
+                    reason: Some(reason),
+                });
+            }
+            Err(e) => {
+                grants.push(ProcessGrant {
+                    subject: GrantSubject::Rule {
+                        kind: "unix_connect",
+                        name: format!("unix={u}"),
+                    },
+                    origin: GrantOrigin::Policy,
+                    state: ControlState::Skipped,
+                    reason: Some(format!(
+                        "cannot pin the exact socket object '{u}' for a \
+                         Landlock rule: {e} — the opt-in is not applied, so \
+                         connects to server sockets created outside the \
+                         sandboxed Landlock domain stay denied; server \
+                         sockets created in the same or a more deeply nested \
+                         domain remain reachable without needing this path rule"
+                    )),
+                });
+            }
+        }
+    }
+
+    // Add TCP connect rules for the port-only allow rules —
+    // `allow host="443"` / `allow host="*" port=443` spellings are the
+    // only egress shape a `ConnectTcp` netport rule can express (a port
+    // with no destination bound). BindTcp is NOT whitelisted: all TCP
+    // bind is denied by default. Every other allow rule is reported as
+    // skipped rather than silently widened.
+    //
+    // In namespaced mode the kernel port narrowing is only a
+    // defense-in-depth layer — the TUN proxy is the destination-aware
+    // enforcement point — so the collected port set is the union of
+    // *every* TCP-covering allow's port qualifier. When it is not
+    // exactly expressible (an unqualified TCP allow exists, including
+    // an open posture) the `ConnectTcp` handling was dropped above and
+    // every TCP rule is recorded as delegated instead.
+    // PR-10: on the cgroup-eBPF route `ConnectTcp` is delegated to the
+    // kernel-side connect programs — every egress allow is recorded as
+    // delegated rather than silently dropped. `BindTcp` remains
+    // handled-with-no-rules above, so `bind(2)`/`listen(2)` stay
+    // denied exactly as on the default route.
+    if net_mode == NetMode::Ebpf {
+        for rule in policy.network.outbound.egress_rules() {
+            if !rule.allow || matches!(rule.dest, crate::policy::EgressDest::Unix(_)) {
+                continue;
+            }
+            grants.push(ProcessGrant {
+                subject: GrantSubject::Rule {
+                    kind: match rule.dest {
+                        crate::policy::EgressDest::Host(_) => "tcp_host",
+                        crate::policy::EgressDest::Cidr(_) => "net_destination_cidr",
+                        crate::policy::EgressDest::Unix(_) => unreachable!("filtered above"),
+                    },
+                    name: rule.describe(),
+                },
+                origin: GrantOrigin::Policy,
+                state: ControlState::Skipped,
+                reason: Some(
+                    "destination/protocol narrowing delegated to the cgroup-eBPF \
+                     connect hooks; TCP bind stays denied by the ruleset default"
+                        .to_string(),
+                ),
+            });
+        }
+        return Ok(LandlockBuild {
+            ruleset,
+            grants,
+            requested_rights,
+        });
+    }
+
+    if net_mode == NetMode::Namespaced {
+        for rule in policy.network.outbound.egress_rules() {
+            if !rule.allow
+                || !rule.proto.covers(crate::policy::EgressProto::Tcp)
+                || matches!(rule.dest, crate::policy::EgressDest::Unix(_))
+            {
+                continue;
+            }
+            if namespaced_netports.is_some() && rule.port.is_some() {
+                // Port is covered by the netport set below; the
+                // destination narrowing still happens in the proxy.
+                continue;
+            }
+            grants.push(ProcessGrant {
+                subject: GrantSubject::Rule {
+                    kind: match rule.dest {
+                        crate::policy::EgressDest::Host(_) => "tcp_host",
+                        crate::policy::EgressDest::Cidr(_) => "net_destination_cidr",
+                        crate::policy::EgressDest::Unix(_) => unreachable!("filtered above"),
+                    },
+                    name: rule.describe(),
+                },
+                origin: GrantOrigin::Policy,
+                state: ControlState::Skipped,
+                reason: Some(
+                    "destination/protocol narrowing delegated to the namespace \
+                     egress proxy; Landlock netport rules bind a port only"
+                        .to_string(),
+                ),
+            });
+        }
+        if let Some(ports) = &namespaced_netports {
+            for &port in ports {
+                ruleset = ruleset
+                    .add_rule(NetPort::new(port, AccessNet::ConnectTcp))
+                    .map_err(|e| {
+                        WardenError::sandbox_setup(
+                            SandboxStage::Prepare,
+                            format!("Landlock: failed to add connect rule for port {port}: {e}"),
+                        )
+                    })?;
+                grants.push(ProcessGrant {
+                    subject: GrantSubject::TcpConnect { port },
+                    origin: GrantOrigin::Policy,
+                    state: ControlState::Planned,
+                    reason: Some(
+                        "namespaced: grants connect to any destination on this port; \
+                         per-destination rules are enforced at the TUN proxy"
+                            .to_string(),
+                    ),
+                });
+            }
+        }
+        // Plumbing grant: init replaces the workload's
+        // `/etc/resolv.conf` with an injected file living on a private
+        // tmpfs (or a tmpfs path under the new `/run`), so libc
+        // resolvers find the proxy's nameserver spelling. Landlock
+        // rules bind the filesystem of the PathFd they were built
+        // from — a policy grant on the host's `/etc` can never cover
+        // the injected inode — and this process is already inside the
+        // child's mountns when the namespaced ruleset is built, so
+        // opening the path here lands on the injected file itself.
+        // The grant reaches exactly that one object; when the file is
+        // absent or the redirect failed, no rule is added and
+        // resolution stays broken (fail-closed either way).
+        match PathFd::new("/etc/resolv.conf") {
+            Ok(fd) => {
+                ruleset = ruleset
+                    .add_rule(path_beneath(fd, read_access)?)
+                    .map_err(|e| {
+                        WardenError::sandbox_setup(
+                            SandboxStage::Prepare,
+                            format!("Landlock: failed to add resolv.conf plumbing rule: {e}"),
+                        )
+                    })?;
+                grants.push(ProcessGrant {
+                    subject: GrantSubject::Rule {
+                        kind: "resolv-conf",
+                        name: "/etc/resolv.conf".to_string(),
+                    },
+                    origin: GrantOrigin::Runtime,
+                    state: ControlState::Planned,
+                    reason: Some(
+                        "namespaced init injects this resolv.conf on a private tmpfs the \
+                         policy's fs grants cannot cover; the grant reaches only the \
+                         injected file — the port-53 DNS gate is its only upstream"
+                            .to_string(),
+                    ),
+                });
+            }
+            Err(e) => {
+                grants.push(ProcessGrant {
+                    subject: GrantSubject::Rule {
+                        kind: "resolv-conf",
+                        name: "/etc/resolv.conf".to_string(),
+                    },
+                    origin: GrantOrigin::Runtime,
+                    state: ControlState::Skipped,
+                    reason: Some(format!("cannot open for a Landlock rule: {e}")),
+                });
+            }
+        }
+        return Ok(LandlockBuild {
+            ruleset,
+            grants,
+            requested_rights,
+        });
+    }
+
+    let mut seen_ports: Vec<u16> = Vec::new();
+    for rule in policy.network.outbound.egress_rules() {
+        if !rule.allow || matches!(rule.dest, crate::policy::EgressDest::Unix(_)) {
+            continue;
+        }
+        let bare_port = rule.port.filter(|_| {
+            matches!(rule.dest, crate::policy::EgressDest::Host(ref h) if h == "*")
+                && rule.proto.covers(crate::policy::EgressProto::Tcp)
+        });
+        let Some(port) = bare_port else {
+            tracing::warn!(
+                "Landlock: skipping egress rule '{}' (netport rules bind a port only)",
+                rule.describe()
+            );
+            grants.push(ProcessGrant {
+                subject: GrantSubject::Rule {
+                    kind: match rule.dest {
+                        crate::policy::EgressDest::Host(_) => "tcp_host",
+                        crate::policy::EgressDest::Cidr(_) => "net_destination_cidr",
+                        crate::policy::EgressDest::Unix(_) => unreachable!("filtered above"),
+                    },
+                    name: rule.describe(),
+                },
+                origin: GrantOrigin::Policy,
+                state: ControlState::Skipped,
+                reason: Some(
+                    "Landlock netport rules cannot bind a destination or protocol — \
+                     this rule is enforced at the RPC layer and by any launch \
+                     mechanism that expresses it"
+                        .to_string(),
+                ),
+            });
+            continue;
+        };
+        if seen_ports.contains(&port) {
+            continue;
+        }
+        seen_ports.push(port);
+        ruleset = ruleset
+            .add_rule(NetPort::new(port, AccessNet::ConnectTcp))
+            .map_err(|e| {
+                WardenError::sandbox_setup(
+                    SandboxStage::Prepare,
+                    format!("Landlock: failed to add connect rule for port {port}: {e}"),
+                )
+            })?;
+        grants.push(ProcessGrant {
+            subject: GrantSubject::TcpConnect { port },
+            origin: GrantOrigin::Policy,
+            state: ControlState::Planned,
+            reason: Some(
+                "grants connect to any destination on this port; per-destination \
+                 rules are enforced at the RPC layer"
+                    .to_string(),
+            ),
+        });
+    }
+
+    Ok(LandlockBuild {
+        ruleset,
+        grants,
+        requested_rights,
+    })
+}
+
+/// The filesystem rules of policy versions 1 to 3: `defaults` plus the
+/// paths of every allowed tool.
+fn add_file_rules(
+    mut ruleset: RulesetCreated,
+    policy: &Policy,
+    discovery: Option<&super::DiscoveryGrants>,
+    grants: &mut Vec<ProcessGrant>,
+) -> Result<RulesetCreated, WardenError> {
+    let bindings = policy.grant_bindings.as_deref();
+    let read_access = AccessFs::from_read(ABI::V3);
+    // Narrower access mask for read-write paths: read + write + truncate (V3)
+    let read_write_access = AccessFs::from_read(ABI::V3) | AccessFs::from_write(ABI::V3);
 
     // Check for parent allow + child deny in global fs rules — on the
     // spelling *and* on the resolved base the rule builder opens. An
@@ -954,456 +1426,7 @@ fn create_landlock_ruleset_inner(
         }
     }
 
-    // PR-18: the `restrict_self` status cannot tell which pieces of the
-    // request landed — report the request itself.
-    let requested_rights = {
-        let fs = if handle_resolve_unix {
-            "v1..v3+resolve_unix"
-        } else {
-            "v1..v3"
-        };
-        let mut net = Vec::new();
-        if handle_net.contains(AccessNet::ConnectTcp) {
-            net.push("connect_tcp");
-        }
-        if handle_net.contains(AccessNet::BindTcp) {
-            net.push("bind_tcp");
-        }
-        let net = if net.is_empty() {
-            "-".to_string()
-        } else {
-            net.join("+")
-        };
-        let mut scope = Vec::new();
-        if scope_flags.contains(Scope::AbstractUnixSocket) {
-            scope.push("abstract_unix_socket");
-        }
-        if scope_flags.contains(Scope::Signal) {
-            scope.push("signal");
-        }
-        let scope = if scope.is_empty() {
-            "-".to_string()
-        } else {
-            scope.join("+")
-        };
-        format!("fs={fs} net={net} scope={scope}")
-    };
-
-    // PR-18: scoped-restriction grant records — the implementation's
-    // own containment baseline. On ABI<6 kernels nothing was requested;
-    // the controls that depend on the scope report `not_applied`.
-    if abi >= 6 {
-        grants.push(ProcessGrant {
-            subject: GrantSubject::Rule {
-                kind: "landlock_scope",
-                name: "abstract-unix-socket".to_string(),
-            },
-            origin: GrantOrigin::OsImplementation,
-            state: if unix_family_open && unix_expressible {
-                ControlState::Skipped
-            } else {
-                ControlState::Planned
-            },
-            reason: Some(if unix_family_open && unix_expressible {
-                "'allow unix=\"*\"' opts the whole AF_UNIX family in — \
-                 abstract-socket scoping is deliberately not requested"
-                    .to_string()
-            } else {
-                "Landlock scope (ABI v6): connects to abstract AF_UNIX sockets \
-                 outside the sandbox are denied"
-                    .to_string()
-            }),
-        });
-        grants.push(ProcessGrant {
-            subject: GrantSubject::Rule {
-                kind: "landlock_scope",
-                name: "signal".to_string(),
-            },
-            origin: GrantOrigin::OsImplementation,
-            state: ControlState::Planned,
-            reason: Some(
-                "Landlock scope (ABI v6): kill/tgkill/pidfd_send_signal to \
-                 processes outside the sandbox are denied"
-                    .to_string(),
-            ),
-        });
-    } else {
-        for name in ["abstract-unix-socket", "signal"] {
-            grants.push(ProcessGrant {
-                subject: GrantSubject::Rule {
-                    kind: "landlock_scope",
-                    name: name.to_string(),
-                },
-                origin: GrantOrigin::OsImplementation,
-                state: ControlState::NotApplied,
-                reason: Some(format!(
-                    "kernel Landlock ABI v{abi} predates scoped restrictions \
-                     (v6, kernel 6.12) — the scope was not requested"
-                )),
-            });
-        }
-    }
-
-    // PR-18 (D-2): `allow unix=` grant records + ResolveUnix rules.
-    // On the namespaced route and under an open posture the opt-in is
-    // recorded but never expressed — selection refuses the former and
-    // the family is unrestricted under the latter.
-    for u in &unix_allows {
-        if net_mode == NetMode::Namespaced {
-            grants.push(ProcessGrant {
-                subject: GrantSubject::Rule {
-                    kind: "unix_connect",
-                    name: format!("unix={u}"),
-                },
-                origin: GrantOrigin::Policy,
-                state: ControlState::Skipped,
-                reason: Some(
-                    "the namespaced route pins socket() families to \
-                     AF_INET/AF_INET6 — AF_UNIX opt-ins are refused at \
-                     selection"
-                        .to_string(),
-                ),
-            });
-            continue;
-        }
-        if !policy.network.outbound.deny_all_others {
-            grants.push(ProcessGrant {
-                subject: GrantSubject::Rule {
-                    kind: "unix_connect",
-                    name: format!("unix={u}"),
-                },
-                origin: GrantOrigin::Policy,
-                state: ControlState::Skipped,
-                reason: Some(
-                    "the open posture already leaves AF_UNIX unrestricted — \
-                     the opt-in has no effect (abstract-socket scoping still \
-                     applies on Landlock ABI v6+)"
-                        .to_string(),
-                ),
-            });
-            continue;
-        }
-        if *u == "*" {
-            grants.push(ProcessGrant {
-                subject: GrantSubject::Rule {
-                    kind: "unix_family",
-                    name: "unix=*".to_string(),
-                },
-                origin: GrantOrigin::Policy,
-                state: ControlState::Planned,
-                reason: Some(format!(
-                    "AF_UNIX opened by 'allow unix=\"*\"': the seccomp socket() \
-                     pin admits the family and abstract-socket scoping is \
-                     lifted{}",
-                    if abi >= 9 {
-                        ""
-                    } else {
-                        " — ResolveUnix path scoping is unavailable below \
-                         Landlock ABI v9, so the family is path-unscoped"
-                    }
-                )),
-            });
-            continue;
-        }
-        // A declared `"*"` supersedes every path-bound opt-in beside it:
-        // the family is already open and `ResolveUnix` was deliberately
-        // left unhandled — a path rule here would fail `UnhandledAccess`.
-        if unix_family_open {
-            grants.push(ProcessGrant {
-                subject: GrantSubject::Rule {
-                    kind: "unix_connect",
-                    name: format!("unix={u}"),
-                },
-                origin: GrantOrigin::Policy,
-                state: ControlState::Skipped,
-                reason: Some(
-                    "superseded by 'allow unix=\"*\"' — the whole AF_UNIX \
-                     family is already open; no ResolveUnix rule is added"
-                        .to_string(),
-                ),
-            });
-            continue;
-        }
-        // `ResolveUnix` is file-compatible: anchoring the rule at the
-        // socket inode itself grants exactly that object rather than its
-        // parent directory. Resolve the spelling first and disclose the
-        // object actually carrying the grant (the same resolution
-        // `open_landlock_path` applies to fs grants).
-        match open_unix_grant_object(u) {
-            Ok((fd, resolved)) => {
-                ruleset = ruleset
-                    .add_rule(path_beneath(fd, BitFlags::from(AccessFs::ResolveUnix))?)
-                    .map_err(|e| {
-                        WardenError::sandbox_setup(
-                            SandboxStage::Prepare,
-                            format!("Landlock: failed to add ResolveUnix rule for '{u}': {e}"),
-                        )
-                    })?;
-                let resolved_s = resolved.to_string_lossy().to_string();
-                let mut reason = format!(
-                    "Landlock ResolveUnix grants AF_UNIX connect/sendto to \
-                     the socket object '{u}' — for server sockets created \
-                     outside the sandboxed Landlock domain the rule is \
-                     pinned to the socket inode present at launch, so \
-                     replacement sockets at the same path stay denied; \
-                     server sockets created in the same or a more deeply \
-                     nested domain remain reachable without that path check"
-                );
-                if resolved.as_path() != std::path::Path::new(u) {
-                    reason.push_str(&format!("; bound to resolved object '{resolved_s}'"));
-                }
-                grants.push(ProcessGrant {
-                    subject: GrantSubject::Rule {
-                        kind: "unix_connect",
-                        name: format!("unix={u}"),
-                    },
-                    origin: GrantOrigin::Policy,
-                    state: ControlState::Planned,
-                    reason: Some(reason),
-                });
-            }
-            Err(e) => {
-                grants.push(ProcessGrant {
-                    subject: GrantSubject::Rule {
-                        kind: "unix_connect",
-                        name: format!("unix={u}"),
-                    },
-                    origin: GrantOrigin::Policy,
-                    state: ControlState::Skipped,
-                    reason: Some(format!(
-                        "cannot pin the exact socket object '{u}' for a \
-                         Landlock rule: {e} — the opt-in is not applied, so \
-                         connects to server sockets created outside the \
-                         sandboxed Landlock domain stay denied; server \
-                         sockets created in the same or a more deeply nested \
-                         domain remain reachable without needing this path rule"
-                    )),
-                });
-            }
-        }
-    }
-
-    // Add TCP connect rules for the port-only allow rules —
-    // `allow host="443"` / `allow host="*" port=443` spellings are the
-    // only egress shape a `ConnectTcp` netport rule can express (a port
-    // with no destination bound). BindTcp is NOT whitelisted: all TCP
-    // bind is denied by default. Every other allow rule is reported as
-    // skipped rather than silently widened.
-    //
-    // In namespaced mode the kernel port narrowing is only a
-    // defense-in-depth layer — the TUN proxy is the destination-aware
-    // enforcement point — so the collected port set is the union of
-    // *every* TCP-covering allow's port qualifier. When it is not
-    // exactly expressible (an unqualified TCP allow exists, including
-    // an open posture) the `ConnectTcp` handling was dropped above and
-    // every TCP rule is recorded as delegated instead.
-    // PR-10: on the cgroup-eBPF route `ConnectTcp` is delegated to the
-    // kernel-side connect programs — every egress allow is recorded as
-    // delegated rather than silently dropped. `BindTcp` remains
-    // handled-with-no-rules above, so `bind(2)`/`listen(2)` stay
-    // denied exactly as on the default route.
-    if net_mode == NetMode::Ebpf {
-        for rule in policy.network.outbound.egress_rules() {
-            if !rule.allow || matches!(rule.dest, crate::policy::EgressDest::Unix(_)) {
-                continue;
-            }
-            grants.push(ProcessGrant {
-                subject: GrantSubject::Rule {
-                    kind: match rule.dest {
-                        crate::policy::EgressDest::Host(_) => "tcp_host",
-                        crate::policy::EgressDest::Cidr(_) => "net_destination_cidr",
-                        crate::policy::EgressDest::Unix(_) => unreachable!("filtered above"),
-                    },
-                    name: rule.describe(),
-                },
-                origin: GrantOrigin::Policy,
-                state: ControlState::Skipped,
-                reason: Some(
-                    "destination/protocol narrowing delegated to the cgroup-eBPF \
-                     connect hooks; TCP bind stays denied by the ruleset default"
-                        .to_string(),
-                ),
-            });
-        }
-        return Ok(LandlockBuild {
-            ruleset,
-            grants,
-            requested_rights,
-        });
-    }
-
-    if net_mode == NetMode::Namespaced {
-        for rule in policy.network.outbound.egress_rules() {
-            if !rule.allow
-                || !rule.proto.covers(crate::policy::EgressProto::Tcp)
-                || matches!(rule.dest, crate::policy::EgressDest::Unix(_))
-            {
-                continue;
-            }
-            if namespaced_netports.is_some() && rule.port.is_some() {
-                // Port is covered by the netport set below; the
-                // destination narrowing still happens in the proxy.
-                continue;
-            }
-            grants.push(ProcessGrant {
-                subject: GrantSubject::Rule {
-                    kind: match rule.dest {
-                        crate::policy::EgressDest::Host(_) => "tcp_host",
-                        crate::policy::EgressDest::Cidr(_) => "net_destination_cidr",
-                        crate::policy::EgressDest::Unix(_) => unreachable!("filtered above"),
-                    },
-                    name: rule.describe(),
-                },
-                origin: GrantOrigin::Policy,
-                state: ControlState::Skipped,
-                reason: Some(
-                    "destination/protocol narrowing delegated to the namespace \
-                     egress proxy; Landlock netport rules bind a port only"
-                        .to_string(),
-                ),
-            });
-        }
-        if let Some(ports) = &namespaced_netports {
-            for &port in ports {
-                ruleset = ruleset
-                    .add_rule(NetPort::new(port, AccessNet::ConnectTcp))
-                    .map_err(|e| {
-                        WardenError::sandbox_setup(
-                            SandboxStage::Prepare,
-                            format!("Landlock: failed to add connect rule for port {port}: {e}"),
-                        )
-                    })?;
-                grants.push(ProcessGrant {
-                    subject: GrantSubject::TcpConnect { port },
-                    origin: GrantOrigin::Policy,
-                    state: ControlState::Planned,
-                    reason: Some(
-                        "namespaced: grants connect to any destination on this port; \
-                         per-destination rules are enforced at the TUN proxy"
-                            .to_string(),
-                    ),
-                });
-            }
-        }
-        // Plumbing grant: init replaces the workload's
-        // `/etc/resolv.conf` with an injected file living on a private
-        // tmpfs (or a tmpfs path under the new `/run`), so libc
-        // resolvers find the proxy's nameserver spelling. Landlock
-        // rules bind the filesystem of the PathFd they were built
-        // from — a policy grant on the host's `/etc` can never cover
-        // the injected inode — and this process is already inside the
-        // child's mountns when the namespaced ruleset is built, so
-        // opening the path here lands on the injected file itself.
-        // The grant reaches exactly that one object; when the file is
-        // absent or the redirect failed, no rule is added and
-        // resolution stays broken (fail-closed either way).
-        match PathFd::new("/etc/resolv.conf") {
-            Ok(fd) => {
-                ruleset = ruleset
-                    .add_rule(path_beneath(fd, read_access)?)
-                    .map_err(|e| {
-                        WardenError::sandbox_setup(
-                            SandboxStage::Prepare,
-                            format!("Landlock: failed to add resolv.conf plumbing rule: {e}"),
-                        )
-                    })?;
-                grants.push(ProcessGrant {
-                    subject: GrantSubject::Rule {
-                        kind: "resolv-conf",
-                        name: "/etc/resolv.conf".to_string(),
-                    },
-                    origin: GrantOrigin::Runtime,
-                    state: ControlState::Planned,
-                    reason: Some(
-                        "namespaced init injects this resolv.conf on a private tmpfs the \
-                         policy's fs grants cannot cover; the grant reaches only the \
-                         injected file — the port-53 DNS gate is its only upstream"
-                            .to_string(),
-                    ),
-                });
-            }
-            Err(e) => {
-                grants.push(ProcessGrant {
-                    subject: GrantSubject::Rule {
-                        kind: "resolv-conf",
-                        name: "/etc/resolv.conf".to_string(),
-                    },
-                    origin: GrantOrigin::Runtime,
-                    state: ControlState::Skipped,
-                    reason: Some(format!("cannot open for a Landlock rule: {e}")),
-                });
-            }
-        }
-        return Ok(LandlockBuild {
-            ruleset,
-            grants,
-            requested_rights,
-        });
-    }
-
-    let mut seen_ports: Vec<u16> = Vec::new();
-    for rule in policy.network.outbound.egress_rules() {
-        if !rule.allow || matches!(rule.dest, crate::policy::EgressDest::Unix(_)) {
-            continue;
-        }
-        let bare_port = rule.port.filter(|_| {
-            matches!(rule.dest, crate::policy::EgressDest::Host(ref h) if h == "*")
-                && rule.proto.covers(crate::policy::EgressProto::Tcp)
-        });
-        let Some(port) = bare_port else {
-            tracing::warn!(
-                "Landlock: skipping egress rule '{}' (netport rules bind a port only)",
-                rule.describe()
-            );
-            grants.push(ProcessGrant {
-                subject: GrantSubject::Rule {
-                    kind: match rule.dest {
-                        crate::policy::EgressDest::Host(_) => "tcp_host",
-                        crate::policy::EgressDest::Cidr(_) => "net_destination_cidr",
-                        crate::policy::EgressDest::Unix(_) => unreachable!("filtered above"),
-                    },
-                    name: rule.describe(),
-                },
-                origin: GrantOrigin::Policy,
-                state: ControlState::Skipped,
-                reason: Some(
-                    "Landlock netport rules cannot bind a destination or protocol — \
-                     this rule is enforced at the RPC layer and by any launch \
-                     mechanism that expresses it"
-                        .to_string(),
-                ),
-            });
-            continue;
-        };
-        if seen_ports.contains(&port) {
-            continue;
-        }
-        seen_ports.push(port);
-        ruleset = ruleset
-            .add_rule(NetPort::new(port, AccessNet::ConnectTcp))
-            .map_err(|e| {
-                WardenError::sandbox_setup(
-                    SandboxStage::Prepare,
-                    format!("Landlock: failed to add connect rule for port {port}: {e}"),
-                )
-            })?;
-        grants.push(ProcessGrant {
-            subject: GrantSubject::TcpConnect { port },
-            origin: GrantOrigin::Policy,
-            state: ControlState::Planned,
-            reason: Some(
-                "grants connect to any destination on this port; per-destination \
-                 rules are enforced at the RPC layer"
-                    .to_string(),
-            ),
-        });
-    }
-
-    Ok(LandlockBuild {
-        ruleset,
-        grants,
-        requested_rights,
-    })
+    Ok(ruleset)
 }
 
 /// Apply a created ruleset in a `pre_exec` hook, returning the raw
@@ -1711,7 +1734,7 @@ fn open_discovery_object(
     expected_identity: Option<crate::fspriv::FileIdentity>,
 ) -> Result<std::fs::File, WardenError> {
     use std::io::ErrorKind;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let changed = |detail: String| WardenError::ScannedPathChanged {
         path: path.to_path_buf(),
         detail,
@@ -1732,13 +1755,16 @@ fn open_discovery_object(
         .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
         .open(path)
         .map_err(error)?;
-    let kind = fd.metadata().map_err(error)?.file_type();
+    let meta = fd.metadata().map_err(error)?;
+    let kind = meta.file_type();
+    let identity = crate::fspriv::FileIdentity {
+        device: meta.dev(),
+        index: meta.ino(),
+    };
     if kind.is_symlink()
         || kind.is_dir() != directory
         || crate::fspriv::real_path_of(&fd).map_err(error)? != path
-        || expected_identity.is_some_and(|expected| {
-            crate::fspriv::file_identity(&fd).map_err(error).ok() != Some(expected)
-        })
+        || expected_identity.is_some_and(|expected| identity != expected)
     {
         return Err(changed("it is another object now".to_string()));
     }

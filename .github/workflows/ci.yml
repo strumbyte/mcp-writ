@@ -163,4 +163,4 @@ jobs:
           test -c /dev/net/tun
 
       - name: Namespaced mechanism e2e (x86_64)
-        run: cargo test --locked --test linux_mechanism_e2e
+        run: cargo test --locked --no-fail-fast --test linux_mechanism_e2e --test isolation_e2e

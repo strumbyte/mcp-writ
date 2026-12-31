@@ -58,8 +58,8 @@ pub use summary::{
     SKIPPED_GRANT_SUMMARY_CAP, SandboxBackend,
 };
 pub use workers::{
-    MechanismOutlook, OutlookItem, OutlookStatus, WorkerDenyRecord, WorkerGrantRecord,
-    WorkerPlanRecord, WorkerRecord,
+    CountStatus, MechanismOutlook, OutlookItem, OutlookStatus, WorkerCountRecord, WorkerDenyRecord,
+    WorkerGrantRecord, WorkerPlanRecord, WorkerRecord,
 };
 
 #[cfg(test)]

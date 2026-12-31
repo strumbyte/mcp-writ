@@ -26,8 +26,12 @@
 //! This module is pure data transformation — no Win32 — so the encoder and
 //! the translation refusals are testable on every platform.
 
+use std::path::{Path, PathBuf};
+
 use crate::enforcement::{ControlState, FsAccess, GrantOrigin, GrantSubject, ProcessGrant};
 use crate::policy::Policy;
+use crate::policy::isolation::carve::ScanLimits;
+use crate::warden::worker_files::{self, Place, WorkerFiles};
 
 // ---------------------------------------------------------------------------
 // Policy → spec translation
@@ -49,7 +53,7 @@ pub(crate) struct PsecRefusal {
 /// pins and rechecks that identity before accepting the spec.
 #[derive(Debug, Clone)]
 pub(crate) struct RuntimePeDependency {
-    pub path: std::path::PathBuf,
+    pub path: PathBuf,
     pub identity: crate::fspriv::FileIdentity,
 }
 
@@ -62,6 +66,10 @@ pub(crate) struct PsecBuild {
     /// reports them on failure.
     pub fs_paths: Vec<String>,
     pub grants: Vec<ProcessGrant>,
+    /// Folders above the denied places of a version 4 worker that the
+    /// worker could rename. The spec carries names, so a renamed folder
+    /// would open what is denied in it.
+    pub guarded_folders: Vec<PathBuf>,
     pub runtime_pe_dependencies: Vec<RuntimePeDependency>,
 }
 
@@ -88,9 +96,7 @@ fn spec_path(policy: &Policy, spelling: &str) -> Result<Option<String>, String> 
         .as_deref()
         .and_then(|b| b.get(spelling))
     else {
-        return Ok(std::path::Path::new(&spec_spelling)
-            .exists()
-            .then_some(spec_spelling));
+        return Ok(Path::new(&spec_spelling).exists().then_some(spec_spelling));
     };
     if grant.suffix.is_some() {
         return Err("PSEC cannot expand a bound filesystem pattern".to_string());
@@ -112,7 +118,7 @@ fn spec_path(policy: &Policy, spelling: &str) -> Result<Option<String>, String> 
 /// this; a hostile import table cannot make spec construction unbounded.
 const MAX_APP_LOCAL_PE_DEPENDENCIES: usize = 128;
 
-fn path_key(path: &std::path::Path) -> String {
+fn path_key(path: &Path) -> String {
     path.to_string_lossy().to_lowercase()
 }
 
@@ -270,7 +276,7 @@ fn host_known_dll_names() -> Option<std::collections::HashSet<String>> {
 /// Anything else — plugins, delay-loaded libraries, configuration and
 /// data resources — requires an explicit policy grant, exactly as any
 /// other sensitive file does.
-fn app_local_pe_dependencies(exe: &std::path::Path) -> Result<Vec<RuntimePeDependency>, String> {
+fn app_local_pe_dependencies(exe: &Path) -> Result<Vec<RuntimePeDependency>, String> {
     // Without the host's KnownDLL list the loader's app-local selection
     // cannot be modelled exactly; omit automatic dependency grants rather
     // than risk granting a sibling the loader would never select.
@@ -281,7 +287,7 @@ fn app_local_pe_dependencies(exe: &std::path::Path) -> Result<Vec<RuntimePeDepen
 }
 
 fn app_local_pe_dependencies_with_known(
-    exe: &std::path::Path,
+    exe: &Path,
     known_dlls: &std::collections::HashSet<String>,
 ) -> Result<Vec<RuntimePeDependency>, String> {
     let Some(root) = exe.parent().filter(|p| p.is_dir()) else {
@@ -360,7 +366,7 @@ fn app_local_pe_dependencies_with_known(
 /// The existing deny-list entry covering `path`, whether it names the
 /// file exactly or a directory ancestor. Runtime dependency discovery
 /// must never turn into a route around an operator's explicit deny.
-fn explicit_deny_covering(path: &std::path::Path, deny: &[String]) -> Option<String> {
+fn explicit_deny_covering(path: &Path, deny: &[String]) -> Option<String> {
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     deny.iter().find_map(|entry| {
         let base = std::fs::canonicalize(entry).ok()?;
@@ -370,6 +376,93 @@ fn explicit_deny_covering(path: &std::path::Path, deny: &[String]) -> Option<Str
             None
         }
     })
+}
+
+/// Say so where a version 4 policy is started or planned.
+#[cfg(windows)]
+pub(crate) const EXECUTE_NOT_SEPARATE: &str = "PSEC has no right of its own for running a file: \
+     programs in ranges allowed with mode=\"read\" or mode=\"write\" can be started too";
+
+fn worker_path(path: &Path) -> Result<String, String> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| format!("'{}' is not valid Unicode", path.display()))?;
+    let text = spec_fs_spelling(text);
+    psec_fs_path_expressible(&text).map_err(|e| format!("fs path '{}': {e}", path.display()))?;
+    Ok(text)
+}
+
+/// The fs lists of a version 4 worker. An allowed folder covers what is
+/// below it. The spec takes no wildcards, so a deny becomes the places it
+/// matches now.
+fn worker_files(
+    policy: &Policy,
+    [ro, rw, deny]: [&mut Vec<String>; 3],
+    guarded: &mut Vec<PathBuf>,
+    push: &mut impl FnMut(GrantSubject, GrantOrigin, ControlState, Option<String>),
+) -> Result<WorkerFiles, String> {
+    let files =
+        worker_files::prepare(policy, &[], ScanLimits::default()).map_err(|e| e.to_string())?;
+    let mut writable = Vec::new();
+    for grant in &files.grants {
+        let subject = GrantSubject::FsPath {
+            path: grant.spelling.clone(),
+            access: grant.access,
+        };
+        let (Place::Found { path, .. }, None) = (&grant.place, grant.withheld()) else {
+            let reason = grant.withheld().map(str::to_string);
+            push(subject, GrantOrigin::Policy, ControlState::Skipped, reason);
+            continue;
+        };
+        let text = worker_path(path)?;
+        if grant.access == FsAccess::ReadWrite {
+            rw.push(text);
+            writable.push(path);
+        } else {
+            ro.push(text);
+        }
+        push(subject, GrantOrigin::Policy, ControlState::Planned, None);
+    }
+    let scan = &files.scan;
+    let denied = || scan.denied.iter().map(|place| &place.path);
+    for path in denied().chain(&scan.excluded) {
+        deny.push(worker_path(path)?);
+        guarded.extend(
+            path.ancestors()
+                .skip(1)
+                .filter(|folder| writable.iter().any(|range| folder.starts_with(range)))
+                .map(Path::to_path_buf),
+        );
+    }
+    for list in [&mut *ro, &mut *rw, &mut *deny] {
+        list.sort();
+        list.dedup();
+    }
+    guarded.sort();
+    guarded.dedup();
+    for (index, rule) in scan.denies().iter().enumerate() {
+        let places = scan.denied.iter().filter(|p| p.deny == index).count();
+        let state = if places > 0 {
+            ControlState::Planned
+        } else {
+            ControlState::Skipped
+        };
+        push(
+            GrantSubject::Rule {
+                kind: "fs_deny",
+                name: rule.spelling.clone(),
+            },
+            GrantOrigin::Policy,
+            state,
+            Some(format!(
+                "{places} existing place(s) denied; one that appears later is not"
+            )),
+        );
+    }
+    for note in files.notes() {
+        push(note.subject, note.origin, note.state, note.reason);
+    }
+    Ok(files)
 }
 
 /// Translate the policy into a PSEC v1.0 spec plus grant records —
@@ -384,8 +477,9 @@ fn explicit_deny_covering(path: &std::path::Path, deny: &[String]) -> Option<Str
 ///   the launch image and its validated app-local PE dependencies are
 ///   appended as exact read-only files. The image's parent directory is
 ///   never appended implicitly — a directory entry is recursive and
-///   would expose siblings the policy did not grant. Globs and relative
-///   paths refuse; a path that does not exist is a `Skipped` grant
+///   would expose siblings the policy did not grant. Globs (up to policy
+///   version 3; see [`worker_files`] for version 4) and relative paths
+///   refuse; a path that does not exist is a `Skipped` grant
 ///   (nothing to protect yet — same convention as the DACL path).
 /// - **Egress**: `deny_all_others` is the only default action the
 ///   mechanism enforces — an unrestricted-egress policy refuses
@@ -404,7 +498,7 @@ fn explicit_deny_covering(path: &std::path::Path, deny: &[String]) -> Option<Str
 ///   (`environment.allowed`) and a `tmpdir` override refuse.
 pub(crate) fn build_launch_spec(
     policy: &Policy,
-    program: Option<&std::path::Path>,
+    program: Option<&Path>,
     command: &str,
     opts: &super::SpawnOptions,
 ) -> Result<PsecBuild, PsecRefusal> {
@@ -802,58 +896,74 @@ pub(crate) fn build_launch_spec(
     let mut ro: Vec<String> = Vec::new();
     let mut rw: Vec<String> = Vec::new();
     let mut deny: Vec<String> = Vec::new();
-    let mut fs_path_grant =
-        |subject: GrantSubject, path_str: &str, bucket: &mut Vec<String>| match spec_path(
-            policy, path_str,
-        ) {
-            Err(reason) => {
-                problems.push(format!("fs path '{path_str}': {reason}"));
-                push(
-                    subject,
-                    GrantOrigin::Policy,
-                    ControlState::NotApplied,
-                    Some(reason),
-                );
-            }
-            Ok(Some(path)) => {
-                bucket.push(path);
-                push(subject, GrantOrigin::Policy, ControlState::Planned, None);
-            }
-            Ok(None) => {
-                push(
-                    subject,
-                    GrantOrigin::Policy,
-                    ControlState::Skipped,
-                    Some("path does not exist; no spec entry is emitted".to_string()),
-                );
-            }
-        };
-    for (list, access, writable) in [
-        (&policy.fs.read_only, FsAccess::Read, false),
-        (&policy.fs.read_write, FsAccess::ReadWrite, true),
-        // exec-mode paths are read-grants on the PSEC wire (Windows
-        // gates exec by readability) but report Execute access.
-        (&policy.fs.executable, FsAccess::Execute, false),
-    ] {
-        let bucket = if writable { &mut rw } else { &mut ro };
-        for path_str in list {
-            let subject = GrantSubject::FsPath {
-                path: path_str.clone(),
-                access,
+    let mut guarded_folders = Vec::new();
+    let mut worker = None;
+    if policy.uses_isolation() {
+        let lists = [&mut ro, &mut rw, &mut deny];
+        match worker_files(policy, lists, &mut guarded_folders, &mut push) {
+            Ok(files) => worker = Some(files),
+            Err(reason) => problems.push(reason),
+        }
+    } else {
+        let mut fs_path_grant =
+            |subject: GrantSubject, path_str: &str, bucket: &mut Vec<String>| match spec_path(
+                policy, path_str,
+            ) {
+                Err(reason) => {
+                    problems.push(format!("fs path '{path_str}': {reason}"));
+                    push(
+                        subject,
+                        GrantOrigin::Policy,
+                        ControlState::NotApplied,
+                        Some(reason),
+                    );
+                }
+                Ok(Some(path)) => {
+                    bucket.push(path);
+                    push(subject, GrantOrigin::Policy, ControlState::Planned, None);
+                }
+                Ok(None) => {
+                    push(
+                        subject,
+                        GrantOrigin::Policy,
+                        ControlState::Skipped,
+                        Some("path does not exist; no spec entry is emitted".to_string()),
+                    );
+                }
             };
-            fs_path_grant(subject, path_str, bucket);
+        for (list, access, writable) in [
+            (&policy.fs.read_only, FsAccess::Read, false),
+            (&policy.fs.read_write, FsAccess::ReadWrite, true),
+            // exec-mode paths are read-grants on the PSEC wire (Windows
+            // gates exec by readability) but report Execute access.
+            (&policy.fs.executable, FsAccess::Execute, false),
+        ] {
+            let bucket = if writable { &mut rw } else { &mut ro };
+            for path_str in list {
+                let subject = GrantSubject::FsPath {
+                    path: path_str.clone(),
+                    access,
+                };
+                fs_path_grant(subject, path_str, bucket);
+            }
+        }
+        // Deny entries are deny rules, not access grants — recorded under a
+        // `fs_deny` rule kind so the report never reads a denial as a
+        // traverse grant.
+        for path_str in &policy.fs.denied_paths {
+            let subject = GrantSubject::Rule {
+                kind: "fs_deny",
+                name: path_str.clone(),
+            };
+            fs_path_grant(subject, path_str, &mut deny);
         }
     }
-    // Deny entries are deny rules, not access grants — recorded under a
-    // `fs_deny` rule kind so the report never reads a denial as a
-    // traverse grant.
-    for path_str in &policy.fs.denied_paths {
-        let subject = GrantSubject::Rule {
-            kind: "fs_deny",
-            name: path_str.clone(),
-        };
-        fs_path_grant(subject, path_str, &mut deny);
-    }
+    let covering = |path: &Path, deny: &[String]| {
+        worker
+            .as_ref()
+            .and_then(|files| files.denial_of(path).map(str::to_string))
+            .or_else(|| explicit_deny_covering(path, deny))
+    };
 
     // The launch image itself is an exact file entry. Its parent
     // directory is never added: PSEC v1.0 has no traverse-only entry, and
@@ -870,7 +980,11 @@ pub(crate) fn build_launch_spec(
         Some(exe) if exe.is_file() => {
             let exe_host_s = exe.to_string_lossy().into_owned();
             let exe_spec_s = spec_fs_spelling(&exe_host_s);
-            if let Some(denied) = explicit_deny_covering(&exe, &deny) {
+            let second_name = || {
+                let denied = worker.as_ref()?.scan.denied_name_of(&exe)?;
+                Some(denied.display().to_string())
+            };
+            if let Some(denied) = covering(&exe, &deny).or_else(second_name) {
                 // The measured initial-image load does not consume the fs
                 // grant at all, so encoding a conflicting ro/deny pair would
                 // not make the operator's deny enforceable. Refuse instead.
@@ -907,7 +1021,12 @@ pub(crate) fn build_launch_spec(
                     for dep in deps {
                         let dep_host_s = dep.path.to_string_lossy().into_owned();
                         let dep_spec_s = spec_fs_spelling(&dep_host_s);
-                        if let Some(denied) = explicit_deny_covering(&dep.path, &deny) {
+                        // A second name of a denied file is no way to it.
+                        let linked = || {
+                            let linked = &worker.as_ref()?.scan.linked;
+                            Some(linked.get(&dep.identity)?.display().to_string())
+                        };
+                        if let Some(denied) = covering(&dep.path, &deny).or_else(linked) {
                             push(
                                 GrantSubject::FsPath {
                                     path: dep_host_s,
@@ -996,6 +1115,7 @@ pub(crate) fn build_launch_spec(
         spec,
         fs_paths,
         grants,
+        guarded_folders,
         runtime_pe_dependencies,
     })
 }

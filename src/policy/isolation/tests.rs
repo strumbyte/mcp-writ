@@ -163,19 +163,17 @@ fn declared_grants_are_the_same_for_every_os() {
 }
 
 #[test]
-fn every_launch_path_refuses_version_4() {
+fn a_split_policy_does_not_start_yet() {
     let path = dir("launch").join("policy.kdl");
     std::fs::write(&path, EXAMPLE).unwrap();
     let native = ExecutionTarget::native();
-    let container = ExecutionTarget::linux_container(None, None);
-    for result in [
-        load_kdl_policy_for_target(&path, "default", &native),
-        load_kdl_policy_for_target(&path, "default", &container),
-        load_kdl_policy_for_resolver(&path, "default"),
-    ] {
-        let err = result.expect_err("version 4 must not start").to_string();
-        assert!(err.contains(LAUNCH_REFUSAL), "{err}");
-    }
+    let policy = load_kdl_policy_for_target(&path, "default", &native).unwrap();
+    let err = launch::check_launch(&policy, &native)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("needs 3"), "{err}");
+    let err = load_kdl_policy_for_resolver(&path, "default").unwrap_err();
+    assert!(err.to_string().contains("'dns-gate'"), "{err}");
 }
 
 /// Two tools, `extra` in the server block, `a`/`b` in the tools.
@@ -316,9 +314,12 @@ fn a_deny_must_hold_in_the_whole_worker() {
     // Either direction, and `runtime` too.
     let parent = r#"filesystem { allow "/secret/deep/**" }"#;
     refused("deny_child", &two("workers \"shared\"", a, parent));
-    let runtime = r#"runtime { filesystem { allow "/secret/**" } }"#;
-    let err = refused("deny_runtime", &two(runtime, a, a));
+    let runtime = r#"workers "shared"; runtime { filesystem { allow "/secret/**" } }"#;
+    let err = refused("deny_runtime", &two(runtime, a, ""));
     assert!(err.contains("'runtime' allows"), "{err}");
+    assert!(err.contains("tool 'b' does not have that deny"), "{err}");
+    // Nobody loses anything if all have it.
+    plan("deny_runtime_all", &two(runtime, a, a));
 
     // An argument's own deny is no promise about the process.
     let named = r#"filesystem { allow "/in/**"; deny "/secret" argument="x" }"#;
@@ -578,11 +579,238 @@ when environment="ci" {
 }
 
 #[test]
-fn a_server_deny_cannot_sit_under_a_shared_allow() {
-    let text = "policy version=4\nruntime { filesystem { allow \"/usr/**\" } }\n\
-                server \"s\" { runtime { filesystem { deny \"/usr/x\" } }; tool \"a\" {} }\n";
-    let err = refused("runtime_deny", text);
-    assert!(err.contains("denies '/usr/x'"), "{err}");
+fn a_part_of_an_allowed_range_can_be_denied() {
+    let text = |allow: &str, deny: &str| {
+        format!(
+            "policy version=4\nruntime {{ filesystem {{ allow \"{allow}\" }} }}\n\
+             server \"s\" {{ runtime {{ filesystem {{ deny \"{deny}\" }} }}; tool \"a\" {{}} }}\n"
+        )
+    };
+    for (deny, not_kept_in) in [
+        ("/usr/x", &[][..]),
+        ("/usr/**/.env", &[]),
+        ("/**/.env", &["/proc", "/sys"]),
+    ] {
+        let allow = if not_kept_in.is_empty() {
+            "/usr/**"
+        } else {
+            "/**"
+        };
+        let to = target(TargetOs::Linux);
+        let (policy, _) = load("part", &text(allow, deny), &to).unwrap();
+        let plan = plan_policy(&policy, &to).unwrap();
+        let worker = &plan.workers[0];
+        assert_eq!(worker.process_policy.fs.read_only, [allow]);
+        assert_eq!(worker.process_policy.fs.denied_paths, [deny]);
+        assert_eq!(worker.path_denials.len(), 1, "{deny}");
+        assert_eq!(worker.path_denials[0].from, ["runtime"]);
+        assert_eq!(worker.path_denials[0].not_kept_in, not_kept_in, "{deny}");
+    }
+    // Out of reach, so there is nothing to leave out.
+    let plan = plan("part_other", &text("/srv", "/home/**/.env"));
+    assert!(plan.workers[0].path_denials.is_empty());
+}
+
+#[test]
+fn a_deny_of_one_tool_makes_its_own_worker() {
+    let runtime = r#"workers "split"; runtime { filesystem { allow "/srv/**" } }"#;
+    let deny = r#"filesystem { deny "/srv/keys" }"#;
+    let plan = plan("own_deny", &two(runtime, deny, ""));
+    assert_eq!(tools(&plan), [vec!["a"], vec!["b"]]);
+    let denied = |w: &WorkerPlan| w.process_policy.fs.denied_paths.clone();
+    assert_eq!(denied(&plan.workers[0]), ["/srv/keys"]);
+    assert!(denied(&plan.workers[1]).is_empty());
+    assert!(plan.workers[0].control, "it can do less");
+    assert_eq!(plan.workers[0].path_denials[0].from, ["tool 'a'"]);
+
+    // A deny nobody can reach does not take part in the grouping.
+    let far = r#"filesystem { deny "/home/keys" }"#;
+    assert_eq!(
+        tools(&self::plan("far_deny", &two(runtime, far, ""))).len(),
+        1
+    );
+
+    // One that takes the whole allow away leaves no grant behind.
+    let all = r#"filesystem { deny "/srv" }"#;
+    let plan = self::plan("all_denied", &two(runtime, all, ""));
+    assert!(plan.workers[0].process_policy.fs.read_only.is_empty());
+    assert!(
+        plan.workers[0].origins.is_empty(),
+        "{:?}",
+        plan.workers[0].origins
+    );
+}
+
+#[test]
+fn a_deny_cannot_name_a_part_of_a_kernel_folder() {
+    let text = |allow: &str, deny: &str| {
+        format!(
+            "policy version=4\nserver \"s\" {{\n runtime {{ filesystem {{ allow \"{allow}\"\n\
+             deny \"{deny}\" }} }}\n tool \"a\" {{}} }}\n"
+        )
+    };
+    let to = target(TargetOs::Linux);
+    for (allow, deny) in [
+        ("/proc", "/proc/*/environ"),
+        ("/**", "/proc/1/**"),
+        ("/sys/kernel", "/sys/kernel/security/x"),
+    ] {
+        let err = load("kernel", &text(allow, deny), &to).unwrap_err();
+        assert!(err.contains("cannot be left out"), "{allow} {deny}: {err}");
+    }
+    for (allow, deny) in [
+        ("/**", "/proc/**"),
+        ("/proc/cpuinfo", "/proc/1/environ"),
+        ("/srv", "/proc/1/environ"),
+        ("/procs", "/procs/x"),
+    ] {
+        load("kernel_ok", &text(allow, deny), &to).unwrap();
+    }
+    // Only Linux has them.
+    load(
+        "kernel_mac",
+        &text("/proc", "/proc/x"),
+        &target(TargetOs::MacOs),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_deny_wildcard_may_stand_for_a_part_of_a_name() {
+    let text = |block: &str, pattern: &str, name: &str| {
+        format!(
+            "policy version=4\nserver \"s\" {{ {block} {{ filesystem {{ \
+             deny \"{pattern}\"{name} }} }} }}\n"
+        )
+    };
+    let blocks = [
+        ("runtime", ""),
+        ("tool \"a\"", ""),
+        ("tool \"a\"", " argument=\"path\""),
+    ];
+    for (block, name) in blocks {
+        for pattern in ["/srv/*.pem", "/**/key?", "/srv/**/id_*/x"] {
+            load("partial_ok", &text(block, pattern, name), &other_os())
+                .unwrap_or_else(|e| panic!("{pattern}: {e}"));
+        }
+        for (pattern, reason) in [
+            ("/srv/a**", "a name of its own"),
+            ("/srv/**.pem", "a name of its own"),
+            ("/srv/id_*/../x", "cannot follow a wildcard"),
+        ] {
+            let err = refused("partial_bad", &text(block, pattern, name));
+            assert!(err.contains(reason), "{pattern}: {err}");
+        }
+    }
+}
+
+#[test]
+fn a_deny_by_extension_is_kept_like_any_other() {
+    // It leaves out a part of the range.
+    let to = target(TargetOs::Linux);
+    let runtime = |allow: &str, deny: &str| {
+        format!("runtime {{ filesystem {{ allow \"{allow}\"; deny \"{deny}\" }} }}")
+    };
+    for (allow, deny, not_kept_in) in [
+        ("/srv/**", "/srv/*.pem", &[][..]),
+        ("/srv/**", "/**/*.pem", &[]),
+        ("/**", "/**/*.pem", &["/proc", "/sys"]),
+    ] {
+        let (policy, _) = load("ext", &two(&runtime(allow, deny), "", ""), &to).unwrap();
+        let worker = &plan_policy(&policy, &to).unwrap().workers[0];
+        assert_eq!(worker.process_policy.fs.read_only, [allow], "{deny}");
+        assert_eq!(worker.path_denials.len(), 1, "{deny}");
+        assert_eq!(worker.path_denials[0].not_kept_in, not_kept_in, "{deny}");
+    }
+    // Out of reach of what is allowed.
+    let far = plan("ext_far", &two(&runtime("/srv/**", "/srv?/*.pem"), "", ""));
+    assert!(far.workers[0].path_denials.is_empty());
+    // The kernel's folders take no part of a name either.
+    let err = load(
+        "ext_kernel",
+        &two(&runtime("/proc/**", "/proc/key*"), "", ""),
+        &to,
+    )
+    .unwrap_err();
+    assert!(err.contains("cannot be left out"), "{err}");
+
+    // One tool's deny separates it, unless the other has one as wide.
+    let shared = r#"runtime { filesystem { allow "/srv/**" } }"#;
+    let deny = |pattern: &str| format!("filesystem {{ deny \"{pattern}\" }}");
+    let err = refused("ext_shared", &two(shared, &deny("/srv/*.pem"), ""));
+    assert!(err.contains("/srv/*.pem"), "{err}");
+    let split = format!("workers \"split\"; {shared}");
+    for (other, workers) in [("/srv/*.pem", 1), ("/srv/*.key", 2)] {
+        let named = split.replace("\"split\"", "\"split\" control=\"a\"");
+        let text = two(&named, &deny("/srv/*.pem"), &deny(other));
+        assert_eq!(tools(&plan("ext_split", &text)).len(), workers, "{other}");
+    }
+
+    // `*` is one folder, `**` also none: the denies differ on `/srv/key`.
+    let one = format!("workers \"shared\"; {shared}");
+    let text = two(&one, &deny("/srv/**/key"), &deny("/srv/*/key"));
+    let err = refused("ext_depth", &text);
+    assert!(err.contains("denies '/srv/**/key'"), "{err}");
+
+    // A deny that covers the other makes the smaller worker.
+    let text = two(&split, &deny("/srv/k*.pem"), &deny("/srv/*.pem"));
+    let plan = plan("ext_wider", &text);
+    let control: Vec<_> = plan.workers.iter().filter(|w| w.control).collect();
+    assert_eq!(control[0].tools, ["b"]);
+}
+
+#[test]
+fn a_deny_by_extension_takes_an_allowed_file_away() {
+    let text = "policy version=4\nserver \"s\" {\n\
+                runtime { filesystem { allow \"/etc/app.pem\"; deny \"/etc/*.pem\" } }\n\
+                tool \"a\" { filesystem {\n\
+                allow \"/srv/a.pem\"\nallow \"/srv/b.pem\" argument=\"p\"\nallow \"/srv/c\"\n\
+                deny \"/srv/?.pem\"\n} }\n}\n";
+    let (policy, found) = load("ext_file", text, &other_os()).unwrap();
+    assert_eq!(messages(&found, LoadWarningKind::CancelledAllow).len(), 3);
+    let fs = policy.tools[0].fs.as_ref().unwrap();
+    assert_eq!(fs.allowed_paths, ["/srv/c"]);
+    // The allow of `p` stays known, or `p` could name what the others may.
+    assert!(fs.scoped.iter().any(|s| s.is_allow()));
+    assert_eq!(fs.process_reads().collect::<Vec<_>>(), ["/srv/c"]);
+    let plan = plan_policy(&policy, &other_os()).unwrap();
+    assert_eq!(plan.workers[0].process_policy.fs.read_only, ["/srv/c"]);
+}
+
+/// Before version 4 such a deny is compared as it is written, which the load
+/// points out without changing what is allowed.
+#[test]
+fn older_versions_say_that_a_partial_wildcard_is_a_name() {
+    for version in 1..=4 {
+        let text = format!(
+            "policy version={version}\ndefaults {{ {} }}\n\
+             server \"s\" {{ tool \"a\" {{ filesystem {{\n\
+             allow \"/data/a.pem\"\ndeny \"/data/*.pem\"\ndeny \"/data/**/.env\"\n\
+             deny \"/data/key?/**\"\n}} }} }}\n",
+            if version < 4 {
+                "filesystem { allow \"/usr/lib/**\" }"
+            } else {
+                ""
+            }
+        );
+        let (policy, found) = load("literal", &text, &other_os()).unwrap();
+        let found: Vec<_> = found
+            .warnings
+            .iter()
+            .filter(|w| w.kind == LoadWarningKind::LiteralWildcard)
+            .collect();
+        let allowed = &policy.tools[0].fs.as_ref().unwrap().allowed_paths;
+        let kept = allowed.iter().any(|p| p == "/data/a.pem");
+        assert_eq!(kept, version < 4, "version {version}");
+        if version == 4 {
+            assert!(found.is_empty(), "{found:?}");
+            continue;
+        }
+        let lines: Vec<_> = found.iter().map(|w| w.line).collect();
+        assert_eq!(lines, [Some(5), Some(7)], "version {version}: {found:?}");
+        assert!(found[0].message.contains("'*.pem' is one file"));
+        assert!(found[1].message.contains("'key?' is one file"));
+    }
 }
 
 #[test]
@@ -894,7 +1122,9 @@ fn a_servers_unix_socket_is_checked_per_worker() {
 fn only_a_deny_of_the_whole_place_silences_the_overlap() {
     let root = dir("partial");
     std::fs::create_dir_all(root.join("work/out")).unwrap();
-    let here = format!("{}/work", root.display());
+    let root = crate::pathutil::to_match_string(&root.canonicalize().unwrap());
+    let drive = root.split('/').next().unwrap();
+    let here = format!("{root}/work");
     for to in [ExecutionTarget::native(), other_os()] {
         let overlaps = |extra: &str| {
             let text = format!(
@@ -911,7 +1141,9 @@ fn only_a_deny_of_the_whole_place_silences_the_overlap() {
         assert_eq!(overlaps(&deny(&format!("{here}/out"))), 0);
         assert_eq!(overlaps(&deny(&format!("{here}/out/**"))), 0);
         assert_eq!(overlaps(&deny(&format!("{here}/*"))), 0);
-        assert_eq!(overlaps(&deny("/**/out/**")), 0);
+        assert_eq!(overlaps(&deny(&format!("{drive}/**/out/**"))), 0);
+        assert_eq!(overlaps(&deny(&format!("{here}/o?t"))), 0);
+        assert_eq!(overlaps(&deny(&format!("{here}/out/*.csv"))), 1);
         // Writing to the null device is no reason to write elsewhere.
         let null = "allow \"/dev/null\" mode=\"write\" argument=\"source\"";
         assert_eq!(overlaps(null), 1);
@@ -1007,22 +1239,9 @@ fn a_limit_that_would_be_ignored_is_refused() {
     load("process_v3", old, &other_os()).unwrap();
 }
 
-#[test]
-fn a_wildcard_deny_cannot_reach_into_a_shared_allow() {
-    let text = |deny: &str| {
-        format!(
-            "policy version=4\nruntime {{ filesystem {{ deny \"{deny}\" }} }}\n\
-             server \"s\" {{ runtime {{ filesystem {{ allow \"/srv\" }} }}; tool \"a\" {{}} }}\n"
-        )
-    };
-    let err = refused("runtime_glob", &text("/**/.env"));
-    assert!(err.contains("denies '/**/.env'"), "{err}");
-    load("runtime_glob_ok", &text("/home/**/.env"), &other_os()).unwrap();
-}
-
 #[cfg(unix)]
 #[test]
-fn a_link_cannot_lead_a_tool_into_a_denied_place() {
+fn a_denied_part_is_found_behind_a_link() {
     let root = dir("deny_link");
     std::fs::create_dir_all(root.join("srv/secret")).unwrap();
     std::os::unix::fs::symlink(root.join("srv"), root.join("alias")).unwrap();
@@ -1037,9 +1256,11 @@ fn a_link_cannot_lead_a_tool_into_a_denied_place() {
         "policy version=4\nserver \"s\" {{ tool \"a\" {{ filesystem {{\n\
          {allow}\ndeny \"{root}/srv/secret\"\n}} }} }}\n"
     );
+    let to = ExecutionTarget::native();
     for text in [from_runtime, own] {
-        let err = load("deny_link_policy", &text, &ExecutionTarget::native()).unwrap_err();
-        assert!(err.contains("the same tool allows"), "{err}");
+        let (policy, _) = load("deny_link_policy", &text, &to).unwrap();
+        let plan = plan_policy(&policy, &to).unwrap();
+        assert_eq!(plan.workers[0].path_denials.len(), 1);
     }
 }
 
@@ -1095,6 +1316,33 @@ fn a_drive_root_stays_absolute_for_psec() {
 }
 
 #[test]
+fn psec_takes_wildcard_denies_below_an_absolute_path() {
+    let psec =
+        target(TargetOs::Windows).with_native_windows_mechanism(WindowsNativeMechanism::Psec);
+    let load = |deny: &str| {
+        let text = two(
+            &format!("runtime {{ filesystem {{ allow \"C:/work\"; deny \"{deny}\" }} }}"),
+            "",
+            "",
+        );
+        load("psec_deny", &text, &psec)
+    };
+    for deny in [
+        "C:/**/.env",
+        "C:/work/*/key",
+        "C:/work/*.pem",
+        "C:/**/id_?/key",
+        "C:\\\\work\\\\**\\\\.env",
+        "C:/work/key",
+        "/**/.env",
+    ] {
+        load(deny).unwrap_or_else(|e| panic!("{deny}: {e}"));
+    }
+    let err = load("work/**/.env").unwrap_err().to_string();
+    assert!(err.contains("absolute"), "{err}");
+}
+
+#[test]
 fn a_restated_default_is_the_tools_own_read() {
     let warned = |tool: &str| {
         let text = format!(
@@ -1108,4 +1356,61 @@ fn a_restated_default_is_the_tools_own_read() {
     assert_eq!(warned(r#"allow "/data/in/**""#), 1);
     // Only a deny: the reads are the inherited ones.
     assert_eq!(warned(r#"deny "/elsewhere/**""#), 0);
+}
+
+#[test]
+fn an_allow_without_effect_is_named_with_the_deny_and_both_lines() {
+    let folder = dir("cancelled");
+    let base = folder.join("base.kdl");
+    let child = folder.join("policy.kdl");
+    std::fs::write(
+        &base,
+        "policy version=4\nruntime {\n process { allow }\n filesystem {\n  allow \"/srv/cache/**\"\n\
+         \x20 allow \"/usr/lib\"\n }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &child,
+        "policy version=4\nextends \"base.kdl\"\nruntime { filesystem {\n deny \"/srv/**\"\n} }\n\
+         server \"s\" { tool \"a\" { filesystem {\n  allow \"/data/x\"\n  allow \"/data/z\"\n\
+         \x20 deny \"/data/x/**\"\n  deny \"/data/z\" argument=\"p\"\n} } }\n",
+    )
+    .unwrap();
+    let (_, found) = load_file(&child, &other_os()).unwrap();
+    let mut found: Vec<_> = found
+        .warnings
+        .into_iter()
+        .filter(|w| w.kind == LoadWarningKind::CancelledAllow)
+        .collect();
+    found.sort_by_key(|w| w.line);
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert_eq!((&found[0].file, found[0].line), (&base, Some(5)));
+    let wanted = format!("deny \"/srv/**\" at {}:4 covers it", child.display());
+    assert!(found[0].message.contains(&wanted), "{}", found[0].message);
+    assert_eq!((&found[1].file, found[1].line), (&child, Some(7)));
+    assert!(found[1].message.contains("\"/data/x/**\""));
+}
+
+#[test]
+fn an_inherited_allow_a_tool_denies_is_named_for_that_tool() {
+    let cancelled = |version: u32, tool: &str| {
+        let text = format!(
+            "policy version={version}\ndefaults {{ filesystem {{ allow \"/srv/a\"; \
+             allow \"/other/b\"; }} }}\nserver \"s\" {{ tool \"a\" {{ filesystem {{ {tool} }} }}\n\
+             tool \"b\" }}\n"
+        );
+        let (_, found) = load("cancelled_tool", &text, &other_os()).unwrap();
+        messages(&found, LoadWarningKind::CancelledAllow)
+            .iter()
+            .map(|m| m.to_string())
+            .collect::<Vec<_>>()
+    };
+    let found = cancelled(3, r#"deny "/srv/**""#);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].contains("\"/srv/a\" has no effect for tool 'a'"),
+        "{found:?}"
+    );
+    // The tool's own list replaced the inherited one, so nothing is lost.
+    assert!(cancelled(2, r#"allow "/data"; deny "/srv/**""#).is_empty());
 }

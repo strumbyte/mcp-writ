@@ -17,8 +17,9 @@ use super::{
 };
 use crate::error::PolicyError;
 use crate::execution::ExecutionTarget;
-use crate::policy::validator::deny_pattern_covers;
 
+pub(crate) mod carve;
+pub mod launch;
 pub mod legacy;
 pub mod overlap;
 pub mod plan;
@@ -204,10 +205,18 @@ fn union_fs(base: &mut FsPolicy, over: &FsPolicy, replace: bool) {
     prune_fs(base);
 }
 
+/// Whether one of `denies` takes the whole allow away.
+fn is_denied(allow: &str, denies: &[String]) -> bool {
+    let os = crate::execution::TargetOs::host();
+    denies
+        .iter()
+        .any(|deny| overlap::rule_denied_by(allow, deny, os))
+}
+
 /// Deny wins: a covered allow never reaches the additive OS rulesets.
 fn prune_fs(fs: &mut FsPolicy) {
     let denied = &fs.denied_paths;
-    let kept = |p: &String| !denied.iter().any(|d| deny_pattern_covers(d, p));
+    let kept = |p: &String| !is_denied(p, denied);
     fs.read_only.retain(kept);
     fs.read_write.retain(kept);
     fs.executable.retain(kept);
@@ -319,23 +328,30 @@ impl FsToolPolicy {
     fn scoped_paths(&self, access: PathAccess) -> impl Iterator<Item = &String> {
         self.scoped
             .iter()
-            .filter(move |s| s.access == access)
+            .filter(move |s| s.access == access && !self.cancels(s))
             .map(|s| &s.path)
+    }
+
+    /// Whether an unnamed deny takes the whole allow away.
+    fn cancels(&self, rule: &ScopedPath) -> bool {
+        rule.is_allow() && is_denied(&rule.path, &self.denied_paths)
     }
 
     /// Whether a rule lets some argument name a path.
     pub fn has_named_allow(&self) -> bool {
         self.scoped
             .iter()
-            .any(|s| s.is_allow() && s.scope.name().is_some())
+            .any(|s| s.is_allow() && s.scope.name().is_some() && !self.cancels(s))
     }
 
     /// Drop scoped allows an unnamed deny covers. A named deny only
-    /// narrows its argument, so it never removes an OS grant.
+    /// narrows its argument, so it never removes an OS grant. An allow for a
+    /// named argument stays: without it, the argument would fall back to the
+    /// unnamed allows.
     pub(crate) fn prune_scoped(&mut self) {
         let denied = &self.denied_paths;
         self.scoped
-            .retain(|s| !s.is_allow() || !denied.iter().any(|d| deny_pattern_covers(d, &s.path)));
+            .retain(|s| !s.is_allow() || s.scope.name().is_some() || !is_denied(&s.path, denied));
     }
 
     pub(crate) fn merge_scoped(&mut self, over: &[ScopedPath], replace_allows: bool) {
@@ -355,7 +371,7 @@ impl ToolNetworkPolicy {
             .into_iter()
             .filter(|r| r.allow)
             .collect();
-        for scoped in self.scoped.iter().filter(|s| s.rule.allow) {
+        for scoped in self.scoped_allows() {
             if !rules.contains(&scoped.rule) {
                 rules.push(scoped.rule.clone());
             }
@@ -363,15 +379,29 @@ impl ToolNetworkPolicy {
         rules
     }
 
+    /// The allows with a scope that no unnamed deny takes away.
+    pub(crate) fn scoped_allows(&self) -> impl Iterator<Item = &ScopedEgress> {
+        let covered = |s: &ScopedEgress| {
+            dest_covered_by_deny(&s.rule.dest, &self.denied_hosts, &self.denied_cidrs)
+        };
+        self.scoped
+            .iter()
+            .filter(move |s| s.rule.allow && !covered(s))
+    }
+
     pub(crate) fn has_scoped_allow(&self) -> bool {
         self.scoped.iter().any(|s| s.rule.allow)
     }
 
+    /// As [`FsToolPolicy::prune_scoped`].
     pub(crate) fn prune_scoped(&mut self) {
         let hosts = &self.denied_hosts;
         let cidrs = &self.denied_cidrs;
-        self.scoped
-            .retain(|s| !s.rule.allow || !dest_covered_by_deny(&s.rule.dest, hosts, cidrs));
+        self.scoped.retain(|s| {
+            !s.rule.allow
+                || s.scope.name().is_some()
+                || !dest_covered_by_deny(&s.rule.dest, hosts, cidrs)
+        });
     }
 
     pub(crate) fn merge_scoped(&mut self, over: &[ScopedEgress], replace_allows: bool) {
@@ -512,6 +542,15 @@ pub(crate) fn close_tool(tool: &mut ToolPolicy) {
     let fs = tool.fs.get_or_insert_default();
     fs.allow_specified = true;
     fs.prune_scoped();
+    // The merge compares whole names, as the older versions do.
+    let denied = &fs.denied_paths;
+    for list in [
+        &mut fs.allowed_paths,
+        &mut fs.read_only_paths,
+        &mut fs.read_write_paths,
+    ] {
+        list.retain(|path| !is_denied(path, denied));
+    }
     let network = tool.network.get_or_insert_default();
     network.allow_specified = true;
     network.prune_scoped();
@@ -578,20 +617,6 @@ fn tool_origin(
         .map(|(file, line)| (file.to_path_buf(), line))
         .unwrap_or((file.to_path_buf(), None))
 }
-
-/// Why a version 4 policy does not start yet. Every loader that leads to
-/// a launch calls this, so the unfinished enforcement cannot be reached
-/// through a side door.
-pub fn refuse_launch(policy: &Policy) -> Result<(), PolicyError> {
-    if !policy.uses_isolation() {
-        return Ok(());
-    }
-    Err(PolicyError::Validation(LAUNCH_REFUSAL.into()))
-}
-
-pub const LAUNCH_REFUSAL: &str = "policy version 4 cannot be launched by this build: its per-worker \
-     permissions are not enforced yet. Use 'check' or 'plan' to inspect the policy, or a \
-     version 1-3 policy to run the server";
 
 #[cfg(test)]
 mod tests;

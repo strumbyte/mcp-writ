@@ -40,6 +40,7 @@ use windows::core::HSTRING;
 
 use crate::error::{SandboxStage, WardenError};
 use crate::policy::Policy;
+use crate::policy::validator::DenyNames;
 
 mod recovery;
 pub use recovery::recover_host_appcontainers;
@@ -51,6 +52,7 @@ pub(crate) use recovery::{active_store as active_recovery_store, is_recovery_sto
 
 mod access;
 mod acl;
+mod ambient;
 mod capabilities;
 mod journal;
 mod lifecycle;
@@ -61,6 +63,7 @@ pub(in crate::warden) use access::scan_identity_for_path;
 pub(crate) use access::{
     set_collapsed_grant_prewrite_hook, set_late_collapsed_reconciliation_hook,
 };
+pub(in crate::warden) use ambient::{open_to_packages, usable_by_user};
 #[cfg(test)]
 pub(super) use capabilities::capability_sid_string;
 pub(super) use capabilities::{capabilities_for_policy, lpac_enabled};
@@ -144,6 +147,7 @@ pub struct AppContainerSandbox {
     /// targets are planned after policy merging, so the sandbox carries the
     /// list for their carved, collapsed, and listing ACE writes.
     discovery_denied_paths: Vec<String>,
+    deny_names: DenyNames,
     collapsed_identity_validation: bool,
     carved_identity_validation: bool,
     directory_identity_validation: bool,

@@ -2418,7 +2418,8 @@ policy) exits 2, and `error` (e.g. `--report` unwritable) exits 1 —
 a hand-written note / `why` — why the marker needs an operator
 decision / `how` — a representative resolution),
 `warnings[]` (the policy load's findings — `{kind, file, line,
-message}` — including `replaced`, `schema` and `tool-union` kinds),
+message}` — including `replaced`, `schema`, `tool-union`,
+`cancelled-allow` and `literal-wildcard` kinds),
 `worker_plan` (the workers of a `version=4` policy, otherwise `null`),
 `migration` (the version-3 preview described below — `null` for a `version=3`
 policy), and `remediation[]`. The JSON goes to stdout unless `--report` names a

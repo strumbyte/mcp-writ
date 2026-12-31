@@ -49,10 +49,14 @@ pub use super::windows_profile::AppContainerSandbox;
 
 mod grants;
 mod spawn;
+mod worker;
 
+#[cfg(test)]
 pub(super) use grants::grant_intents;
+pub(super) use grants::planned_intents;
 pub use spawn::spawn_sandboxed;
 pub(super) use spawn::spawn_sandboxed_noting_gap;
+pub(super) use worker::prepare as prepare_worker;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Pipeline stages and abort error
@@ -168,11 +172,16 @@ impl WinSpawnError {
 /// record-only entry (skipped at intent time — nothing to apply).
 pub(super) enum WinApply {
     Capability(&'static str),
-    GrantPath { path: PathBuf, read_only: bool },
+    GrantPath {
+        path: PathBuf,
+        read_only: bool,
+    },
     CarvedFile(PathBuf),
     ListDirectory(PathBuf),
     CollapsedDirectory(PathBuf),
     Traverse(PathBuf),
+    /// A path of a version 4 worker.
+    Worker(worker::WorkerGrant),
 }
 
 /// Whether the regular-AppContainer grant model can deliver the policy's
@@ -191,10 +200,13 @@ pub(super) enum WinApply {
 ///   deny-wins trimming so the covered grant is recorded `Skipped`
 ///   and produces no ACE.
 ///
+/// A version 4 worker is granted around its denies; [`prepare_worker`]
+/// refuses the places that are open anyway.
+///
 /// Returns the deny spelling that makes the launch dishonest, or `None`
 /// when every deny provably holds.
 pub(crate) fn unenforceable_deny(policy: &Policy) -> Option<&str> {
-    if policy.fs.denied_paths.is_empty() {
+    if policy.fs.denied_paths.is_empty() || policy.uses_isolation() {
         return None;
     }
     if !lpac_enabled() {

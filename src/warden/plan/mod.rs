@@ -394,24 +394,40 @@ pub(super) fn base_limitations(policy: &Policy) -> Vec<String> {
     ];
     #[cfg(target_os = "linux")]
     v.push("Pinned Linux launches require confirmed descendant teardown, including dry-run and sandbox-skip launches.".into());
-    if policy
-        .tools
-        .iter()
+    v.extend(opaque_limitation(policy));
+    v
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn unconfirmed_denies(policy: &Policy) -> Option<String> {
+    let any = policy.uses_isolation() && !policy.fs.denied_paths.is_empty();
+    super::worker_files::unconfirmed_denies(any).map(str::to_string)
+}
+
+fn opaque_limitation(policy: &Policy) -> Option<String> {
+    let mut tools = policy.tools.iter();
+    tools
         .any(|t| t.allowed && !t.opaque_fields.is_empty())
-    {
         // The declared fields forward even strings that *look*
         // selector-plausible — the operator must see that the
         // unrecognized-argument refusal is waived for exactly those
         // members, and that the other classification gates still run.
-        v.push(
+        .then(|| {
             "arguments { opaque } declarations: the named argument members forward \
              free-form strings for that tool — the unrecognized-argument refusal is \
              waived for them, while secret-path and resource-shape rules still \
              evaluate their values."
-                .to_string(),
-        );
+                .to_string()
+        })
+}
+
+/// Complete a plan the Warden built from the permissions of one worker:
+/// those name no tools, `rules` does.
+pub(crate) fn add_tools(plan: &mut EnforcementPlan, rules: &Policy) {
+    if rules.uses_isolation() {
+        plan.tools = tools_table(rules);
+        plan.limitations.extend(opaque_limitation(rules));
     }
-    v
 }
 
 /// The `launch.env` observation: the env contract is applied as part of

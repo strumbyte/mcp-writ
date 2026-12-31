@@ -40,6 +40,7 @@ struct LoadCx<'a> {
     markers: &'a mut Vec<super::review::ReviewMarker>,
     warnings: &'a mut Vec<super::provenance::LoadWarning>,
     prov: &'a mut Provenance,
+    path_rules: &'a mut cancelled::PathRules,
     profile_files: &'a mut HashMap<String, PathBuf>,
     /// Composition-semantics override — `policy resolve --version-diff`
     /// simulates the same documents under another rules version. `None`
@@ -108,12 +109,14 @@ pub(crate) fn load_kdl_policy_internal_rules(
     let mut budget = InheritBudget::default();
     let mut diagnostics = LoadDiagnostics::default();
     let mut prov = Provenance::default();
+    let mut path_rules = cancelled::PathRules::default();
     let (mut policy, _decl, pending) = {
         let mut cx = LoadCx {
             profiles: &mut profiles,
             markers: &mut diagnostics.review_markers,
             warnings: &mut diagnostics.warnings,
             prov: &mut prov,
+            path_rules: &mut path_rules,
             profile_files: &mut profile_files,
             rules,
             schema_scope,
@@ -123,6 +126,7 @@ pub(crate) fn load_kdl_policy_internal_rules(
     // Deferred warnings fire once, against the merged policy the whole
     // load produced — not against each file's intermediate state.
     pending.collect(&policy, &mut diagnostics.warnings);
+    diagnostics.warnings.extend(path_rules.warnings());
     if policy.uses_isolation() {
         prov.rename_process_fields();
     }
@@ -424,6 +428,8 @@ fn load_kdl_policy_subtree(
         policy = this_policy;
     }
     decl.merge(&doc_decl);
+    let rules = cx.rules.unwrap_or(policy.version);
+    cx.path_rules.read(&doc, env, path, content, rules);
 
     // ── Step 4: Process `when environment="xxx" { ... }` ──────────
     let posture = SecurityPosture::capture(&policy);
@@ -477,6 +483,7 @@ fn layer_entry_count(layer: &PolicyLayer) -> usize {
     n
 }
 
+mod cancelled;
 mod overlay;
 
 use overlay::{

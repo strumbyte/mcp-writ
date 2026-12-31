@@ -2,14 +2,20 @@
 //! lists, the `read_only` side-effect guard, and the secret-path overlay
 //! applied to extracted argument targets.
 
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
 use crate::policy::grant_binding::GrantBindings;
 use crate::policy::host::extract_host_from_url;
 use crate::policy::opaque::OpaqueMatcher;
 use crate::policy::prepared::ToolHit;
-use crate::policy::{EgressDest, EgressProto, Policy, ToolPolicy};
+use crate::policy::{EgressDest, EgressProto, Policy, ToolNetworkPolicy, ToolPolicy};
 
-use super::targets::{ExtractedTargets, collect_argument_targets_opaque};
+use super::targets::{ExtractedTargets, collect_argument_groups, collect_argument_targets_opaque};
 use super::{DenialKind, PolicyViolation};
+use argument_rules::PathRules;
+
+mod argument_rules;
 
 /// A request-side network destination: the canonical host plus the
 /// `port=`/`proto=` qualifiers the argument spelling pinned. Bare host
@@ -149,6 +155,56 @@ fn secret_overlay_applies_to_url(url: &str) -> bool {
         || !crate::pathutil::looks_like_network_target(url)
 }
 
+/// The destinations a request names.
+fn net_targets(
+    tool: &ToolPolicy,
+    policy: &Policy,
+    extracted: &ExtractedTargets,
+) -> Result<Vec<NetTarget>, PolicyViolation> {
+    // Build qualified destinations: bare host/socket arguments carry the
+    // pre-schema `tcp` convention with whatever `:port` they spelled;
+    // URLs add their scheme's transport and default port so a `port=443`
+    // qualifier verifies `https://` even without an explicit `:443`.
+    let mut targets: Vec<NetTarget> = Vec::new();
+    for raw in &extracted.hosts {
+        let (host, port, _) = crate::policy::host::analyze_policy_host(raw);
+        targets.push(NetTarget {
+            host,
+            port,
+            proto: EgressProto::Tcp,
+        });
+    }
+    for url in &extracted.urls {
+        match extract_host_from_url(url) {
+            Some(h) => {
+                let (_, port, _) = crate::policy::host::analyze_policy_host(url);
+                let scheme = url.split("://").next().unwrap_or_default();
+                targets.push(NetTarget {
+                    host: h,
+                    port: port.or_else(|| scheme_default_port(scheme)),
+                    proto: scheme_proto(scheme),
+                });
+            }
+            None => {
+                if tool.network.is_some()
+                    || !policy.network.outbound.denied_hosts.is_empty()
+                    || !policy.network.outbound.denied_cidrs.is_empty()
+                    || policy.network.outbound.deny_all_others
+                    || !policy.network.outbound.allowed.is_empty()
+                    || !policy.network.outbound.allowed_cidrs.is_empty()
+                {
+                    return Err(PolicyViolation::new(
+                        tool.name.clone(),
+                        DenialKind::Other,
+                        format!("invalid or unparseable URL '{url}' in network-restricted tool"),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(targets)
+}
+
 /// The pieces of a `check_tool_sub_policy` pass the caller reports on:
 /// `sub_policy` is the "any sub-policy ran" bit; `opaque_fields` counts
 /// the tool's `arguments { opaque }` declared fields that exempted at
@@ -195,6 +251,35 @@ pub(super) fn check_tool_sub_policy(
         }
     };
     let extracted = collect_argument_targets_opaque(json, opaque);
+    let isolated = policy.uses_isolation();
+    // Version 4 rules can name an argument. Such a tool's targets are
+    // sorted by argument; the checks that do not depend on the argument
+    // keep using the whole set.
+    let names = if isolated {
+        argument_rules::ruled_names(tool)
+    } else {
+        Vec::new()
+    };
+    let grouped;
+    let whole;
+    let by_argument: Vec<(Option<&str>, &ExtractedTargets)>;
+    let groups: &[(Option<&str>, &ExtractedTargets)] = if names.is_empty() {
+        whole = [(None, &extracted)];
+        &whole
+    } else {
+        argument_rules::refuse_lookalikes(tool, json, &names)?;
+        let sorted = collect_argument_groups(json, opaque, &names);
+        if sorted.iter().any(|(_, targets)| targets.truncated) {
+            return Err(PolicyViolation::new(
+                tool.name.clone(),
+                DenialKind::Other,
+                "argument target extraction exceeded the work budget",
+            ));
+        }
+        grouped = sorted;
+        by_argument = grouped.iter().map(|(name, t)| (*name, t)).collect();
+        &by_argument
+    };
     let fs_restricted = tool.fs.as_ref().is_some_and(|fs_policy| {
         fs_policy.allow_specified
             || fs_policy.require_path.is_some()
@@ -259,20 +344,29 @@ pub(super) fn check_tool_sub_policy(
     if let Some(ref fs_policy) = tool.fs {
         has_sub = true;
         if fs_restricted {
-            if extracted.paths.is_empty() && !fs_policy.allows_pathless_call() {
+            let pathless = if isolated {
+                fs_policy.require_path != Some(true) && !argument_rules::has_path_allow(fs_policy)
+            } else {
+                fs_policy.allows_pathless_call()
+            };
+            if extracted.paths.is_empty() && !pathless {
                 return Err(PolicyViolation::new(
                     tool.name.clone(),
                     DenialKind::Other,
                     super::REASON_MISSING_PATH,
                 ));
             }
-            // The policy side is fixed for the whole request — resolve
-            // its patterns once instead of canonicalizing per target.
-            if !extracted.paths.is_empty() {
+            for (argument, targets) in groups {
+                if targets.paths.is_empty() {
+                    continue;
+                }
+                // The policy side is fixed for the whole request — resolve
+                // its patterns once instead of canonicalizing per target.
+                let rules = PathRules::of(fs_policy, *argument);
                 let patterns =
-                    resolve_fs_patterns(tool, fs_policy, policy.grant_bindings.as_deref())?;
-                for path in &extracted.paths {
-                    authorize_one_path_prepared(tool, fs_policy, &patterns, path)?;
+                    resolve_fs_patterns(tool, &rules, policy.grant_bindings.as_deref(), isolated)?;
+                for path in &targets.paths {
+                    authorize_one_path_prepared(tool, fs_policy, &patterns, path, isolated)?;
                 }
             }
         }
@@ -307,47 +401,7 @@ pub(super) fn check_tool_sub_policy(
         ));
     }
 
-    // Build qualified destinations: bare host/socket arguments carry the
-    // pre-schema `tcp` convention with whatever `:port` they spelled;
-    // URLs add their scheme's transport and default port so a `port=443`
-    // qualifier verifies `https://` even without an explicit `:443`.
-    let mut targets: Vec<NetTarget> = Vec::new();
-    for raw in &extracted.hosts {
-        let (host, port, _) = crate::policy::host::analyze_policy_host(raw);
-        targets.push(NetTarget {
-            host,
-            port,
-            proto: EgressProto::Tcp,
-        });
-    }
-    for url in &extracted.urls {
-        match extract_host_from_url(url) {
-            Some(h) => {
-                let (_, port, _) = crate::policy::host::analyze_policy_host(url);
-                let scheme = url.split("://").next().unwrap_or_default();
-                targets.push(NetTarget {
-                    host: h,
-                    port: port.or_else(|| scheme_default_port(scheme)),
-                    proto: scheme_proto(scheme),
-                });
-            }
-            None => {
-                if tool.network.is_some()
-                    || !policy.network.outbound.denied_hosts.is_empty()
-                    || !policy.network.outbound.denied_cidrs.is_empty()
-                    || policy.network.outbound.deny_all_others
-                    || !policy.network.outbound.allowed.is_empty()
-                    || !policy.network.outbound.allowed_cidrs.is_empty()
-                {
-                    return Err(PolicyViolation::new(
-                        tool.name.clone(),
-                        DenialKind::Other,
-                        format!("invalid or unparseable URL '{url}' in network-restricted tool"),
-                    ));
-                }
-            }
-        }
-    }
+    let targets = net_targets(tool, policy, &extracted)?;
     let hosts: Vec<String> = targets.iter().map(|t| t.host.clone()).collect();
 
     for target in &targets {
@@ -382,8 +436,9 @@ pub(super) fn check_tool_sub_policy(
         // `deny_all_others` is a closed posture, not an allow-list gate:
         // with no allow rules at all it still denies every extracted
         // host — an empty allow-list is the default deny, not the
-        // absence of one.
-        if policy.network.outbound.deny_all_others {
+        // absence of one. In version 4 the block is a startup grant, and a
+        // tool's own rules alone decide what an argument may name.
+        if policy.network.outbound.deny_all_others && !isolated {
             let allowed = policy.network.outbound.allowed.iter().any(|a| {
                 crate::policy::host::allow_host_matches_endpoint(host, a, &nat64_prefixes)
             }) || endpoint.is_some_and(|ip| {
@@ -412,11 +467,15 @@ pub(super) fn check_tool_sub_policy(
         // destinations that appear, it does not require the call to name
         // one — the unclassified-argument deny above is what refuses a
         // hidden selector under it.
-        let requires_host_target = !net_policy.allowed_hosts.is_empty()
-            || !net_policy.denied_hosts.is_empty()
-            || !net_policy.allowed_cidrs.is_empty()
-            || !net_policy.denied_cidrs.is_empty()
-            || !net_policy.egress_rules.is_empty();
+        let requires_host_target = if isolated {
+            argument_rules::has_destination_allow(net_policy)
+        } else {
+            !net_policy.allowed_hosts.is_empty()
+                || !net_policy.denied_hosts.is_empty()
+                || !net_policy.allowed_cidrs.is_empty()
+                || !net_policy.denied_cidrs.is_empty()
+                || !net_policy.egress_rules.is_empty()
+        };
         if requires_host_target && targets.is_empty() {
             return Err(PolicyViolation::new(
                 tool.name.clone(),
@@ -425,96 +484,13 @@ pub(super) fn check_tool_sub_policy(
                  (checked url/host/uri and nested string fields)",
             ));
         }
-        // Declared `proto=`/`port=` qualifiers are part of the contract:
-        // when the block carried structured egress rules, destination
-        // authorization runs against the qualified rule set, deny-first —
-        // a `port=443` allow must not authorize `host:444`, and a target
-        // whose qualifiers cannot be determined is not covered. The
-        // borrowed rule set is `egress_rule_set()` verbatim under
-        // `has_qualified` (the empty-rules projection was computed and
-        // discarded here per request before).
-        let qualified = &net_policy.egress_rules;
-        let has_qualified = !net_policy.egress_rules.is_empty();
-        for target in &targets {
-            let host = &target.host;
-            for denied in &net_policy.denied_hosts {
-                if crate::policy::host::deny_host_matches_written_or_endpoint(
-                    host,
-                    denied,
-                    &nat64_prefixes,
-                ) {
-                    return Err(PolicyViolation::new(
-                        tool.name.clone(),
-                        DenialKind::DeniedTarget,
-                        format!("host '{host}' denied by tool network sub-policy"),
-                    ));
-                }
-            }
-            let endpoint = translated_target_ip(host, &nat64_prefixes);
-            for denied in &net_policy.denied_cidrs {
-                if crate::policy::host::cidr_matches_written_or_endpoint(
-                    denied,
-                    host,
-                    &nat64_prefixes,
-                ) {
-                    return Err(PolicyViolation::new(
-                        tool.name.clone(),
-                        DenialKind::DeniedTarget,
-                        format!("host '{host}' denied by tool network cidr rule '{denied}'"),
-                    ));
-                }
-            }
-            if has_qualified {
-                // Deny rules overlap a flow whose qualifiers are unknown —
-                // an unpinned port cannot prove it is not the denied one.
-                let denied_qualified = qualified.iter().filter(|r| !r.allow).any(|rule| {
-                    egress_dest_matches_written_or_endpoint(&rule.dest, target, &nat64_prefixes)
-                        && rule.proto.covers(target.proto)
-                        && (rule.port.is_none()
-                            || target.port.is_none()
-                            || rule.port == target.port)
-                });
-                if denied_qualified {
-                    return Err(PolicyViolation::new(
-                        tool.name.clone(),
-                        DenialKind::DeniedTarget,
-                        format!("destination '{host}' denied by qualified tool egress rule"),
-                    ));
-                }
-                let allowed_qualified = qualified.iter().filter(|r| r.allow).any(|rule| {
-                    egress_dest_matches(&rule.dest, target, &nat64_prefixes)
-                        && rule.proto.covers(target.proto)
-                        && rule.port.is_none_or(|p| target.port == Some(p))
-                });
-                if !allowed_qualified {
-                    return Err(PolicyViolation::new(
-                        tool.name.clone(),
-                        DenialKind::DeniedTarget,
-                        format!(
-                            "destination '{host}' not covered by tool egress rules \
-                             (proto/port qualifiers apply)"
-                        ),
-                    ));
-                }
-            } else if net_policy.allow_specified
-                || !net_policy.allowed_hosts.is_empty()
-                || !net_policy.allowed_cidrs.is_empty()
-            {
-                let allowed = net_policy.allowed_hosts.iter().any(|a| {
-                    crate::policy::host::allow_host_matches_endpoint(host, a, &nat64_prefixes)
-                }) || endpoint.is_some_and(|ip| {
-                    net_policy
-                        .allowed_cidrs
-                        .iter()
-                        .any(|c| crate::policy::host::cidr_contains(c, &ip))
-                });
-                if !allowed {
-                    return Err(PolicyViolation::new(
-                        tool.name.clone(),
-                        DenialKind::DeniedTarget,
-                        format!("host '{host}' not in tool network allowed hosts"),
-                    ));
-                }
+        if names.is_empty() {
+            authorize_destinations(tool, net_policy, &targets, &nat64_prefixes)?;
+        } else {
+            for (argument, extracted) in groups {
+                let rules = argument_rules::network_rules(net_policy, *argument);
+                let targets = net_targets(tool, policy, extracted)?;
+                authorize_destinations(tool, &rules, &targets, &nat64_prefixes)?;
             }
         }
     } else if !hosts.is_empty()
@@ -534,6 +510,103 @@ pub(super) fn check_tool_sub_policy(
     })
 }
 
+/// Check each destination against one set of tool rules.
+fn authorize_destinations(
+    tool: &ToolPolicy,
+    net_policy: &ToolNetworkPolicy,
+    targets: &[NetTarget],
+    nat64_prefixes: &[crate::policy::host::Nat64Prefix],
+) -> Result<(), PolicyViolation> {
+    // Declared `proto=`/`port=` qualifiers are part of the contract:
+    // when the block carried structured egress rules, destination
+    // authorization runs against the qualified rule set, deny-first —
+    // a `port=443` allow must not authorize `host:444`, and a target
+    // whose qualifiers cannot be determined is not covered. The
+    // borrowed rule set is `egress_rule_set()` verbatim under
+    // `has_qualified` (the empty-rules projection was computed and
+    // discarded here per request before).
+    let qualified = &net_policy.egress_rules;
+    let has_qualified = !net_policy.egress_rules.is_empty();
+    for target in targets {
+        let host = &target.host;
+        for denied in &net_policy.denied_hosts {
+            if crate::policy::host::deny_host_matches_written_or_endpoint(
+                host,
+                denied,
+                nat64_prefixes,
+            ) {
+                return Err(PolicyViolation::new(
+                    tool.name.clone(),
+                    DenialKind::DeniedTarget,
+                    format!("host '{host}' denied by tool network sub-policy"),
+                ));
+            }
+        }
+        let endpoint = translated_target_ip(host, nat64_prefixes);
+        for denied in &net_policy.denied_cidrs {
+            if crate::policy::host::cidr_matches_written_or_endpoint(denied, host, nat64_prefixes) {
+                return Err(PolicyViolation::new(
+                    tool.name.clone(),
+                    DenialKind::DeniedTarget,
+                    format!("host '{host}' denied by tool network cidr rule '{denied}'"),
+                ));
+            }
+        }
+        if has_qualified {
+            // Deny rules overlap a flow whose qualifiers are unknown —
+            // an unpinned port cannot prove it is not the denied one.
+            let denied_qualified = qualified.iter().filter(|r| !r.allow).any(|rule| {
+                egress_dest_matches_written_or_endpoint(&rule.dest, target, nat64_prefixes)
+                    && rule.proto.covers(target.proto)
+                    && (rule.port.is_none() || target.port.is_none() || rule.port == target.port)
+            });
+            if denied_qualified {
+                return Err(PolicyViolation::new(
+                    tool.name.clone(),
+                    DenialKind::DeniedTarget,
+                    format!("destination '{host}' denied by qualified tool egress rule"),
+                ));
+            }
+            let allowed_qualified = qualified.iter().filter(|r| r.allow).any(|rule| {
+                egress_dest_matches(&rule.dest, target, nat64_prefixes)
+                    && rule.proto.covers(target.proto)
+                    && rule.port.is_none_or(|p| target.port == Some(p))
+            });
+            if !allowed_qualified {
+                return Err(PolicyViolation::new(
+                    tool.name.clone(),
+                    DenialKind::DeniedTarget,
+                    format!(
+                        "destination '{host}' not covered by tool egress rules \
+                         (proto/port qualifiers apply)"
+                    ),
+                ));
+            }
+        } else if net_policy.allow_specified
+            || !net_policy.allowed_hosts.is_empty()
+            || !net_policy.allowed_cidrs.is_empty()
+        {
+            let allowed =
+                net_policy.allowed_hosts.iter().any(|a| {
+                    crate::policy::host::allow_host_matches_endpoint(host, a, nat64_prefixes)
+                }) || endpoint.is_some_and(|ip| {
+                    net_policy
+                        .allowed_cidrs
+                        .iter()
+                        .any(|c| crate::policy::host::cidr_contains(c, &ip))
+                });
+            if !allowed {
+                return Err(PolicyViolation::new(
+                    tool.name.clone(),
+                    DenialKind::DeniedTarget,
+                    format!("host '{host}' not in tool network allowed hosts"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Tool fs allow/deny patterns resolved once per request — the policy
 /// side is fixed, so canonicalizing it inside the per-target loop would
 /// multiply filesystem work by the extracted target count.
@@ -544,19 +617,16 @@ pub(super) struct ResolvedFsPatterns {
 
 fn resolve_fs_patterns(
     tool: &ToolPolicy,
-    fs_policy: &crate::policy::FsToolPolicy,
+    rules: &PathRules<'_>,
     bindings: Option<&GrantBindings>,
+    isolated: bool,
 ) -> Result<ResolvedFsPatterns, PolicyViolation> {
     if let Some(bindings) = bindings {
         bindings
             .verify_cwd()
             .map_err(|reason| PolicyViolation::new(tool.name.clone(), DenialKind::Other, reason))?;
     }
-    let resolve = |pattern: &str, bindings: Option<&GrantBindings>| {
-        let result = match bindings {
-            Some(snapshot) => snapshot.approved_pattern(pattern),
-            None => crate::pathutil::resolve_policy_pattern(pattern),
-        };
+    let or_refuse = |pattern: &str, result: Result<String, String>| {
         result.map_err(|e| {
             PolicyViolation::new(
                 tool.name.clone(),
@@ -565,29 +635,90 @@ fn resolve_fs_patterns(
             )
         })
     };
+    let unrooted =
+        |pattern: &str| or_refuse(pattern, crate::pathutil::resolve_policy_pattern(pattern));
+    let resolve = |pattern: &str| match bindings {
+        Some(snapshot) => or_refuse(pattern, snapshot.approved_pattern(pattern)),
+        // An allow of version 4 has no wildcard that differs.
+        None if isolated => or_refuse(pattern, crate::pathutil::resolve_deny_names(pattern)),
+        None => unrooted(pattern),
+    };
     let mut denied = Vec::new();
-    for pattern in &fs_policy.denied_paths {
-        denied.push(resolve(pattern, bindings)?);
+    for pattern in &rules.denied {
+        denied.push(resolve(pattern)?);
         // resolve_policy_pattern leaves any first component containing
         // '*' unrooted. Preserve its absolute-path denial as well, even
-        // for a literal Unix name such as "reports*".
-        if bindings.is_some()
+        // for a literal Unix name such as "reports*". In version 4 that is
+        // a pattern in the working directory.
+        if (bindings.is_some() || isolated)
             && pattern
                 .split(std::path::is_separator)
                 .next()
-                .is_some_and(|name| name.contains('*'))
+                .is_some_and(|name| matches!(name, "*" | "**") || (!isolated && name.contains('*')))
         {
-            denied.push(resolve(pattern, None)?);
+            denied.push(unrooted(pattern)?);
         }
     }
     Ok(ResolvedFsPatterns {
         denied,
-        allowed: fs_policy
-            .allowed_paths
+        allowed: rules
+            .allowed
             .iter()
-            .map(|pattern| resolve(pattern, bindings))
+            .map(|pattern| resolve(pattern))
             .collect::<Result<_, _>>()?,
     })
+}
+
+/// The names `path` goes by until every link in it is followed: as written,
+/// and at each link the link's own name with what is still to come. Those
+/// equal to `resolved` are left out.
+fn link_spellings(path: &str, resolved: &str) -> Vec<String> {
+    let Ok(written) = std::path::absolute(path) else {
+        return Vec::new();
+    };
+    let written = crate::pathutil::lexical_normalize_str(&written.to_string_lossy());
+    // The next name last. `place` holds no link.
+    let mut ahead = names_reversed(Path::new(&written));
+    let mut place = PathBuf::new();
+    let mut names = vec![written];
+    while let Some(name) = ahead.pop() {
+        if name == ".." {
+            place.pop();
+            continue;
+        }
+        if name == "." {
+            continue;
+        }
+        let next = place.join(&name);
+        // A drive or the root.
+        if next.file_name().is_none() {
+            place = next;
+            continue;
+        }
+        match std::fs::read_link(&next) {
+            // More than any system follows.
+            Ok(_) if names.len() > MAX_LINKS => break,
+            Ok(target) => {
+                // Windows may know the folder by a short name too.
+                let mut spelled = place.canonicalize().unwrap_or_else(|_| place.clone());
+                spelled.push(&name);
+                spelled.extend(ahead.iter().rev());
+                names.push(crate::pathutil::to_match_string(&spelled));
+                ahead.extend(names_reversed(&target));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(_) => place = next,
+        }
+    }
+    names.retain(|name| name != resolved);
+    names
+}
+
+const MAX_LINKS: usize = 64;
+
+fn names_reversed(path: &Path) -> Vec<OsString> {
+    let names = path.components().rev();
+    names.map(|name| name.as_os_str().to_owned()).collect()
 }
 
 fn authorize_one_path_prepared(
@@ -595,6 +726,7 @@ fn authorize_one_path_prepared(
     fs_policy: &crate::policy::FsToolPolicy,
     patterns: &ResolvedFsPatterns,
     path: &str,
+    isolated: bool,
 ) -> Result<(), PolicyViolation> {
     let effective = match crate::pathutil::normalize_fs_argument(path) {
         Ok(normalized) => normalized,
@@ -615,9 +747,27 @@ fn authorize_one_path_prepared(
     })?;
 
     let matches_pattern = |pattern: &str| crate::pathutil::path_matches_lexical(&resolved, pattern);
+    // Version 4 denies a link by its own name too, as the OS rules do.
+    let names = if isolated {
+        link_spellings(&effective, &resolved)
+    } else {
+        Vec::new()
+    };
 
     for denied in &patterns.denied {
-        if matches_pattern(denied) {
+        // Version 4 reads `**` as any number of folders wherever it stands,
+        // and `*.pem` as a pattern, like the OS rules made from the same
+        // deny. The older versions know `**` only at the end.
+        let covers = |path: &str| {
+            crate::policy::validator::deny_covers(
+                denied,
+                path,
+                crate::execution::TargetOs::host(),
+                crate::policy::validator::DenyNames::Partial,
+            )
+        };
+        let covered = isolated && (covers(&resolved) || names.iter().any(|name| covers(name)));
+        if covered || matches_pattern(denied) {
             return Err(PolicyViolation::new(
                 tool.name.clone(),
                 DenialKind::DeniedTarget,
@@ -652,8 +802,8 @@ pub(super) fn authorize_one_path(
     fs_policy: &crate::policy::FsToolPolicy,
     path: &str,
 ) -> Result<(), PolicyViolation> {
-    let patterns = resolve_fs_patterns(tool, fs_policy, None)?;
-    authorize_one_path_prepared(tool, fs_policy, &patterns, path)
+    let patterns = resolve_fs_patterns(tool, &PathRules::of(fs_policy, None), None, false)?;
+    authorize_one_path_prepared(tool, fs_policy, &patterns, path, false)
 }
 
 /// Normalize a path string by resolving `.` and `..` segments.

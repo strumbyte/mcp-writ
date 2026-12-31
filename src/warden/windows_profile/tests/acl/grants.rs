@@ -148,7 +148,7 @@ fn discovery_grant_blocks_target_rename_through_the_acl_write() {
     let worker = std::thread::spawn(move || {
         let mut sandbox = AppContainerSandbox::new("discovery-rename-pin").unwrap();
         let sid = owned_sid_bytes(sandbox.container_sid);
-        sandbox.set_discovery_denied_paths(std::slice::from_ref(&denied));
+        sandbox.set_discovery_denied_paths(std::slice::from_ref(&denied), DenyNames::Whole);
         let result = sandbox
             .grant_carved_file(&worker_target, false)
             .map_err(|e| e.to_string());

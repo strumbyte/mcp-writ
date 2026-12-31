@@ -403,15 +403,30 @@ pub fn select_linux_mechanism(
     let landlock_abi = crate::warden::landlock_impl::kernel_abi();
     // Both candidates' rule builds run now: a build failure is a
     // refusal reason, and building twice (here and at spawn) keeps the
-    // judgment identical to what the launch would apply.
-    let native_build_err = super::linux_spawn::prepare_linux_child_sandbox(policy)
-        .map(|_| ())
+    // judgment identical to what the launch would apply. The file rules
+    // of a version 4 worker are the same on both routes and can be many,
+    // so they are checked once, without adding them all.
+    let mut without_files = None;
+    let mut files_err = None;
+    if policy.uses_isolation() {
+        files_err = crate::warden::landlock_impl::check_file_rules(policy)
+            .err()
+            .map(|e| e.to_string());
+        without_files = Some(Policy {
+            fs: Default::default(),
+            grant_bindings: None,
+            ..policy.clone()
+        });
+    }
+    let built = without_files.as_ref().unwrap_or(policy);
+    let native_build_err = super::linux_spawn::prepare_linux_child_sandbox(built)
         .err()
-        .map(|e| e.to_string());
-    let namespaced_build_err = super::linux_spawn::prepare_linux_child_sandbox_namespaced(policy)
-        .map(|_| ())
+        .map(|e| e.to_string())
+        .or_else(|| files_err.clone());
+    let namespaced_build_err = super::linux_spawn::prepare_linux_child_sandbox_namespaced(built)
         .err()
-        .map(|e| e.to_string());
+        .map(|e| e.to_string())
+        .or(files_err);
     // PR-05: the resolved exe, payload argument, and pinned
     // entrypoint must still resolve inside init's mount namespace —
     // a path rooted under a tree init masks makes the route

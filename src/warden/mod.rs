@@ -434,7 +434,7 @@ pub(crate) use ip_eval::IpLayerEvaluator;
 
 /// `plan --image` records the egress correspondence table from the host
 /// side — the guest mechanism is the guest report's concern.
-pub(crate) use plan::egress_layers_guest_plan;
+pub(crate) use plan::{add_tools, egress_layers_guest_plan};
 // `sandbox-exec` helper resolution — built for macOS launches and for
 // the unit tests that exercise its validation on any Unix host.
 /// The PSEC spec encoder — pure data transformation; compiled on
@@ -445,6 +445,8 @@ pub(crate) use plan::egress_layers_guest_plan;
 mod psec_spec;
 #[cfg(any(target_os = "macos", all(unix, test)))]
 mod sandbox_exec;
+#[cfg(unix)]
+pub(crate) mod sbpl_deny;
 #[cfg(target_os = "linux")]
 mod seccomp_impl;
 /// The `spawn_*` family — unsandboxed launch, sandboxed spawn, and the
@@ -485,6 +487,7 @@ pub(crate) use windows_profile::{
 mod windows_psec;
 #[cfg(target_os = "windows")]
 mod windows_sandbox;
+pub(crate) mod worker_files;
 #[cfg(target_os = "windows")]
 pub(crate) use windows_sandbox::{appcontainer_policy_refusal, unenforceable_deny};
 
@@ -690,13 +693,12 @@ impl Warden {
         self.isolation_refusal()
     }
 
-    /// The loaders refuse a version 4 policy before it gets here; this
-    /// covers one built in code, whose per-worker grants no spawn path
-    /// applies yet.
+    /// The launch path passes the permissions of one worker. A version 4
+    /// policy that still has tools in it says nothing about a process.
     fn isolation_refusal(&self) -> Option<&'static str> {
-        self.policy
-            .uses_isolation()
-            .then_some(crate::policy::isolation::LAUNCH_REFUSAL)
+        (!crate::policy::isolation::launch::is_process_policy(&self.policy)).then_some(
+            "a version 4 policy was passed to the sandbox without being planned into a worker",
+        )
     }
 
     /// The native OS sandbox backend `spawn_child*` dispatch is bound to

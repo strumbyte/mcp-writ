@@ -512,11 +512,17 @@ Under v3 a tool's layers compose additively in order: `defaults → profile(s) �
 
 Migrating a v2 document: bump `policy version` to `3`, then run `mcp-writ policy resolve --policy <file> --version-diff` — it resolves the same documents under both rules versions and lists every effective field that moves, so the allowances v2's implicit replacement used to drop are visible before they change behavior. Add `replace=#true` where the diff shows a narrowing you meant to keep, and add `deny` entries where an inherited syscall must be removed.
 
-#### `policy version=4` — per-worker permissions (inspection only)
+#### `policy version=4` — per-worker permissions (early)
 
 Up to version 3 all tools of a server run in one process, so the OS grants every tool the sum of all tools' permissions. A load now warns (`tool-union`) with the tool and path whenever such a grant reaches a tool that does not declare it (on Linux; the other systems do not pass tool paths to the OS), or when `defaults.filesystem` may write where a tool only reads. The warning changes no decision.
 
-Version 4 declares which tools may share a process (a *worker*). **This build can check and plan a version 4 policy but refuses to launch it:** `run`, the container commands and the proof-of-concept launchers all stop with an explanation until the per-worker enforcement exists.
+Version 4 declares which tools may share a process (a *worker*). **This build starts a version 4 policy only when all of the following hold;** otherwise `run` and the container commands stop with an explanation, and `check` and `plan` still show the layout:
+
+- one worker is enough: every tool has the same permissions, or `workers "shared"` accepts the sum;
+- `runtime { process { allow } }` accepts that the server may start child processes, which this build cannot prevent yet;
+- no tool has a `network` `allow` or `inbound`. What the whole server may reach goes into `runtime`.
+
+`self-test`, `dns-gate` and the proof-of-concept launchers accept versions 1–3 only. On Linux, `defaults.syscalls` must include `execve`, as before. The example below needs two workers, so it can be checked but not started.
 
 ```kdl
 policy version=4
@@ -551,9 +557,36 @@ server "files" {
 | `argument=#false` on a tool's `allow` | The process needs it, no argument may name it |
 | tool `network { inbound allow=#true }`, `process { allow }` | Accepting connections and starting child processes, both refused unless declared |
 
-The load refuses what no worker layout can keep: a `runtime` `deny` that reaches into a `runtime` `allow` (`/**/.env` with `/srv/**`), a tool's `deny` that overlaps an `allow` of `runtime`, or of another tool in the same worker that does not declare the same `deny`, a `runtime` write over a path a tool only reads, `exec` over `write`, an `allow` wildcard other than a trailing `/**`, and mixing version 4 with older files through `extends`/`include`. It warns when a read-only argument can name a place its worker may write (`write-overlap`) and when an allowed path does not exist (`missing-path`).
+A `deny` may take a part out of a wider `allow`:
 
-`check` and `plan` report the layout as `worker_plan`: the tools and permissions of each worker with the declaration behind each permission, the destinations it must not reach (`denies`), and, for Linux, macOS, AppContainer and PSEC, why the mechanism would refuse the policy and which protections it cannot promise.
+```kdl
+runtime {
+    filesystem {
+        allow "/srv/**"
+        deny "/srv/secret"
+        deny "/**/.env"
+        deny "/srv/**/*.pem"
+    }
+}
+```
+
+In a `deny`, `*` as a whole name stands for one name and `**` for any number of folders. Inside a name, `*` stands for any characters and `?` for one (on macOS, `?` also takes characters outside ASCII that follow it): `/srv/*.pem` covers the files directly in `/srv`, `/srv/**/*.pem` those at any depth. What fits is denied with everything below it. A renamed file no longer fits. On Windows, `/**/.env` covers only the drive of the working directory; write `C:/**/.env` for each drive you allow something on.
+
+The OS then refuses to open the denied places. Their names can remain visible. A `deny` always wins over an `allow`, whatever their order or width, so there is no way to allow a part of a denied range. Keep in mind:
+
+- **Linux and AppContainer grant such a range entry by entry.** This concerns the folders from the start of the `allow` down to the one that holds the denied place (`/srv` and, for `/srv/app/.env`, `/srv/app`). A file that appears directly in one of them after the start is not reachable, nor is one saved by replacing it, as most editors do. With `mode="write"`, existing files can be overwritten but none created or renamed there. Keep secrets outside the allowed range, or write to a separate folder, to avoid this.
+- **A place that appears after the start** is covered on Linux when the `deny` names it literally. For a wildcard such as `/**/.env` or `*.pem` the server may open it, and `check` and `plan` mark the `deny` as conditional. The Auditor refuses it as an argument in every case.
+- **A second name (hard link) of a denied file** inside the allowed range stops the launch. So does an allowed folder that cannot be listed, if a denied file has a second name that may be in it.
+- **`/proc` and `/sys`** cannot be divided. A `deny` inside them that reaches an `allow` is refused at load; for a general wildcard, `check` and `plan` say that it is not kept there.
+- **A large range costs start time.** Beyond 100,000 entries granted one by one on Linux, or 262,144 entries or 10 seconds of searching, the launch is refused with the largest folders named. `plan` shows the numbers for all four mechanisms.
+- **AppContainer cannot take away access that a file's own permissions give to every AppContainer** (ALL APPLICATION PACKAGES). If a denied place, or anything below a denied folder, is open that way, the launch is refused. It is also refused if mcp-writ cannot look into a denied folder, or one below it, inside an allowed range, such as a folder for administrators only; outside the allowed ranges this is only a warning. Where a link inside a denied folder leads is not covered by the `deny` and not checked; deny that place itself.
+- **Only Linux has been fully tested.** With AppContainer on Windows, a server could not open the denied places in a first test, but some cases are still untested. PSEC and macOS apply the denial without a test on a real machine. All three warn at launch, and you should not rely on them.
+
+The load refuses what no worker layout can keep: a tool's `deny` that overlaps an `allow` of `runtime` or of another tool while a tool in the same worker does not declare that `deny`, a `deny` with `**` inside a longer name (`**.pem`; write `**/*.pem`) or `..` after a wildcard, a `runtime` write over a path a tool only reads, `exec` over `write`, an `allow` wildcard other than a trailing `/**`, and mixing version 4 with older files through `extends`/`include`. It warns when a read-only argument can name a place its worker may write (`write-overlap`), when an allowed path does not exist (`missing-path`), and when a `deny` leaves an `allow` without any effect (`cancelled-allow`, in every version, with the file and line of both).
+
+Versions 1 to 3 know `*` and `**` only as whole names. There, `deny "/srv/*.pem"` names one file called `*.pem` and leaves every other one open. The load does not change this, but warns about it (`literal-wildcard`).
+
+`check` and `plan` report the layout as `worker_plan`: the tools and permissions of each worker with the declaration behind each permission, the places and destinations it must not reach (`denies`, with the mechanisms on which a rule is `conditional` or not kept), and, for Linux, macOS, AppContainer and PSEC, why the mechanism would refuse the policy and which protections it cannot promise. `launch_refusal` says why this build would not start it. For a policy that can start, `plan` also searches the files once and fills `counts`: what each mechanism would have to write, its limit, and whether the number is `within`, `over` or `unknown`. `check` does not search the files.
 
 #### Trusted NAT64 translation prefixes
 

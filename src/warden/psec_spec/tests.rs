@@ -1083,3 +1083,88 @@ fn expressible_policy_encodes_ipv4_allow_rules() {
                 && g.state == ControlState::Planned)
     );
 }
+
+#[test]
+fn a_worker_is_denied_the_places_its_denies_match_now() {
+    let fixture = crate::testutil::real_tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    for dir in ["work/deep", "work/private", "read"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    for file in ["work/deep/.env", "work/private/key", "read/.env", "read/a"] {
+        std::fs::write(root.join(file), b"x").unwrap();
+    }
+    let at = |name: &str| root.join(name).to_str().unwrap().to_string();
+    let mut policy = base_policy();
+    policy.version = 4;
+    policy.fs.read_only = vec![format!("{}/**", at("read")), at("missing")];
+    policy.fs.read_write = vec![at("work")];
+    policy.fs.denied_paths = vec![
+        format!("{}/**/.env", at("")),
+        at("work/private"),
+        at("work/later"),
+    ];
+    let build = build_launch_spec(&policy, None, "", &SpawnOptions::default())
+        .unwrap_or_else(|e| panic!("{:?}", e.problems));
+    let table = u32at(&build.spec, 0) as usize;
+    let list = |field| {
+        strvec_at(
+            &build.spec,
+            follow(&build.spec, field_at(&build.spec, table, field)),
+        )
+    };
+    let spec = |name: &str| spec_string(&root.join(name));
+    assert_eq!(list(4), [spec("work")]);
+    assert_eq!(list(5), [spec("read")]);
+    assert_eq!(
+        list(6),
+        [
+            spec("read/.env"),
+            spec("work/deep/.env"),
+            spec("work/private")
+        ]
+    );
+    // The worker cannot rename what it may only read.
+    assert_eq!(
+        build.guarded_folders,
+        [root.join("work"), root.join("work/deep")]
+    );
+    let state = |wanted: &str| {
+        let grant = build.grants.iter().find(|g| match &g.subject {
+            GrantSubject::FsPath { path, .. } => path == wanted,
+            GrantSubject::Rule { name, .. } => name == wanted,
+            _ => false,
+        });
+        grant.unwrap_or_else(|| panic!("{wanted}")).state
+    };
+    assert_eq!(state(&at("missing")), ControlState::Skipped);
+    assert_eq!(state(&at("work/private")), ControlState::Planned);
+    assert_eq!(state(&at("work/later")), ControlState::Skipped);
+}
+
+#[test]
+fn a_worker_whose_program_is_denied_is_refused() {
+    let fixture = crate::testutil::real_tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let exe = root.join("server.exe");
+    std::fs::write(&exe, b"x").unwrap();
+    let second = root.join("private.exe");
+    std::fs::hard_link(&exe, &second).unwrap();
+    for denied in [
+        format!("{}/**/server.exe", root.display()),
+        second.to_str().unwrap().to_string(),
+    ] {
+        let mut policy = base_policy();
+        policy.version = 4;
+        policy.fs.denied_paths = vec![denied.clone()];
+        let refused = build_launch_spec(&policy, Some(&exe), "", &SpawnOptions::default());
+        let Err(refused) = refused else {
+            panic!("no range reaches the file, but '{denied}' covers it");
+        };
+        assert!(
+            refused.problems.iter().any(|p| p.contains("launch image")),
+            "{:?}",
+            refused.problems
+        );
+    }
+}

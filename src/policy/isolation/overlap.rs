@@ -5,15 +5,19 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use crate::execution::{ExecutionSubstrate, ExecutionTarget, TargetOs};
-use crate::policy::validator::{
-    covers_or_same_for, deny_pattern_intersects_recursive_grant_for, path_covers,
-};
+use crate::policy::validator::{DenyNames, covers_or_same_for, deny_can_match_below, deny_covers};
 use crate::policy::{FsToolPolicy, ToolPolicy};
 
 use super::{ArgumentScope, PathAccess};
 
 /// A write to `/dev/null` changes nothing, so it is never an overlap.
 pub(super) const NULL_DEVICE: &str = "/dev/null";
+
+/// Whether the version 4 deny `deny` includes all that `rule`, an allow or
+/// another deny, spells.
+pub(super) fn rule_denied_by(rule: &str, deny: &str, os: TargetOs) -> bool {
+    deny_covers(deny, rule, os, DenyNames::PartialOfRule)
+}
 
 /// Compares grant spellings for one target.
 ///
@@ -78,17 +82,11 @@ impl PathSpace {
         if !self.resolves {
             return vec![deny.to_string()];
         }
-        let separator = |c: char| c == '/' || (c == '\\' && self.os.separates_backslash());
-        let mut start = 0;
-        for part in deny.split(separator) {
-            if part == "*" || part == "**" {
-                break;
-            }
-            start += part.len() + 1;
-        }
-        if start >= deny.len() {
+        let backslash = self.os.separates_backslash();
+        let separator = |c: char| c == '/' || (c == '\\' && backslash);
+        let Some(start) = crate::pathutil::first_wildcard_name(deny, backslash) else {
             return self.forms(deny);
-        }
+        };
         let (place, pattern) = deny.split_at(start);
         if place.is_empty() {
             // Not tied to a place: the spelling stands for both.
@@ -140,9 +138,23 @@ impl PathSpace {
             .iter()
             .zip(self.forms(grant))
             .any(|(deny, grant)| {
-                path_covers(deny, &grant, self.os)
-                    || deny_pattern_intersects_recursive_grant_for(deny, &grant, self.os)
+                let names = DenyNames::PartialOfRule;
+                deny_covers(deny, &grant, self.os, names)
+                    || deny_can_match_below(deny, &grant, self.os, names)
             })
+    }
+
+    /// The kernel folder a deny names something in, such as `/proc` for
+    /// `/proc/*/environ`. The folder as a whole can be denied.
+    pub(super) fn names_inside_kernel_dir(&self, deny: &str) -> Option<&'static str> {
+        self.deny_forms(deny).iter().find_map(|form| {
+            let mut place = form.as_str();
+            while let Some(shorter) = place.strip_suffix("/**") {
+                place = shorter;
+            }
+            let dir = super::carve::kernel_dir(place, self.os)?;
+            (place.trim_end_matches('/') != dir).then_some(dir)
+        })
     }
 
     /// Whether `denies` remove everything `read` and `write` share: the
@@ -156,7 +168,7 @@ impl PathSpace {
             denies.iter().any(|deny| {
                 self.deny_forms(deny)
                     .iter()
-                    .any(|deny| path_covers(deny, shared, self.os))
+                    .any(|deny| rule_denied_by(shared, deny, self.os))
             })
         })
     }

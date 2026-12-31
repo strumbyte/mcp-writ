@@ -510,9 +510,36 @@ fn check_fs_entries(cx: &mut Check<'_>, node: &KdlNode) -> Result<(), PolicyErro
                 child,
                 format!("duplicate '{name}' entry in 'filesystem' — {key}"),
             )?;
+        } else if name == "deny" {
+            check_literal_wildcard(cx, child);
         }
     }
     Ok(())
+}
+
+/// Up to version 3 a wildcard is a whole name. `deny "/dir/*.pem"` loads and
+/// leaves every `.pem` file open.
+fn check_literal_wildcard(cx: &mut Check<'_>, deny: &KdlNode) {
+    if cx.isolated() {
+        return;
+    }
+    let Some(path) = deny.get(0).and_then(|v| v.as_string()) else {
+        return;
+    };
+    let mut names = path.trim_start_matches(r"\\?\").split(['/', '\\']);
+    let Some(name) = names.find(|n| !matches!(*n, "*" | "**") && n.contains(['*', '?'])) else {
+        return;
+    };
+    cx.warnings.push(LoadWarning {
+        kind: LoadWarningKind::LiteralWildcard,
+        file: cx.file.to_path_buf(),
+        line: cx.line(deny),
+        message: format!(
+            "deny \"{path}\" does not deny the files that fit '{name}': up to policy version=3 \
+             '*' and '**' are wildcards only as whole names, so '{name}' is one file of exactly \
+             that name. Deny the folder or each file, or use policy version=4"
+        ),
+    });
 }
 
 /// Duplicate entries in a `syscalls`/`environment`-style `allow`

@@ -13,7 +13,8 @@
 # since ten days earlier. This check is read-only: each required workflow
 # must have a successful run whose head commit is the commit to be tagged
 # (the pre-release checklist in docs/test-matrix.md). Runs on a branch head
-# do not count for the merge commit that lands it.
+# do not count for the merge commit that lands it, nor does a Platform tests
+# run of Windows alone.
 #
 # Requires: git, and gh authenticated for the repository.
 set -u
@@ -23,7 +24,8 @@ missing=0
 for workflow in ci.yml platform-tests.yml container-tests.yml go-runtime.yml \
     linux-tests.yml mcp-servers.yml; do
     url=$(gh run list --workflow "$workflow" --commit "$commit" --status success \
-        --limit 1 --json url --jq '.[0].url // empty') || exit 2
+        --limit 1000 --json url,displayTitle \
+        --jq 'map(select(.displayTitle != "Platform tests (windows-latest)"))[0].url // empty') || exit 2
     if [ -n "$url" ]; then
         printf 'ok       %-20s %s\n' "$workflow" "$url"
     else

@@ -37,6 +37,8 @@ pub use file_io::{
 pub(crate) use pinned::MACOS_ADMIN_GID;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use pinned::fd_on_fuse_fs;
+#[cfg(windows)]
+pub(crate) use pinned::link_count;
 #[cfg(all(target_os = "linux", test))]
 pub(crate) use pinned::path_on_fuse_fs;
 #[cfg(any(target_os = "macos", all(test, unix)))]

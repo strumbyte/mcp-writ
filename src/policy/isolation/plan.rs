@@ -13,7 +13,7 @@ use crate::policy::{
     Policy, ToolPolicy, host,
 };
 
-use super::overlap::{NULL_DEVICE, OverlapWarning, PathSpace, read_only_arguments};
+use super::overlap::{NULL_DEVICE, OverlapWarning, PathSpace, read_only_arguments, rule_denied_by};
 use super::{EffectiveRuntime, MAX_WORKERS, ScopedPath, WorkerMode};
 
 /// How a report spells the permission to start child processes.
@@ -33,6 +33,15 @@ pub struct GrantSource {
     pub from: Vec<String>,
 }
 
+/// A deny that leaves out a part of an allowed path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathDenial {
+    pub path: String,
+    pub from: Vec<String>,
+    /// Kernel folders in the allowed range the deny is not kept in.
+    pub not_kept_in: Vec<&'static str>,
+}
+
 /// The process one or more tools run in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerPlan {
@@ -44,6 +53,8 @@ pub struct WorkerPlan {
     /// this worker's tools; there are no per-tool rules left in it.
     pub process_policy: Policy,
     pub origins: Vec<GrantSource>,
+    /// Denies that leave out a part of an allowed path.
+    pub path_denials: Vec<PathDenial>,
     /// Destinations refused although a rule of this worker reaches them.
     pub denials: Vec<GrantSource>,
 }
@@ -114,7 +125,6 @@ pub fn plan_workers(
         .iter()
         .filter(|t| t.allowed && t.server.as_deref() == server)
         .collect();
-    refuse_runtime_deny_under_allow(&context, &runtime, space)?;
     refuse_runtime_write_over_reads(&context, &runtime, &tools, space)?;
 
     let isolation = policy.server_isolation(server);
@@ -147,6 +157,7 @@ pub fn plan_workers(
         let label = format!("{context}, worker '{}'", names[index]);
         refuse_denies_covered_by_others(&label, &runtime, group, space)?;
         refuse_writable_code(&label, authority, space)?;
+        refuse_kernel_denies(&label, authority, space)?;
         for tool in group {
             plan.overlaps
                 .extend(read_only_arguments(space, tool, group));
@@ -159,7 +170,8 @@ pub fn plan_workers(
             control: index == control,
             tools: group.iter().map(|t| t.name.clone()).collect(),
             process_policy: process_policy(policy, authority),
-            origins: origins(&runtime, group),
+            origins: origins(&runtime, group, authority),
+            path_denials: path_denials(&runtime, group, authority, space),
             denials: denials(&runtime, group, authority),
         });
     }
@@ -196,11 +208,21 @@ pub fn validate_declarations(policy: &Policy) -> Result<(), PolicyError> {
     for path in runtime_allows {
         check_allow_path(path, "'runtime'")?;
     }
+    let runtime_denies = std::iter::once(&policy.fs)
+        .chain(policy.server_runtime_fs())
+        .flat_map(|fs| &fs.denied_paths);
+    for path in runtime_denies {
+        check_deny_path(path, "'runtime'")?;
+    }
     for tool in &policy.tools {
         let context = format!("tool '{}'", tool.name);
         for fs in tool.fs.iter() {
             for path in fs.process_reads().chain(fs.process_writes()) {
                 check_allow_path(path, &context)?;
+            }
+            let named = fs.scoped.iter().filter(|s| !s.is_allow());
+            for path in fs.denied_paths.iter().chain(named.map(|s| &s.path)) {
+                check_deny_path(path, &context)?;
             }
             if let Some(empty) = fs.scoped.iter().find(|s| s.path.trim().is_empty()) {
                 return Err(refusal(format!(
@@ -269,6 +291,29 @@ fn check_allow_path(path: &str, context: &str) -> Result<(), PolicyError> {
     Ok(())
 }
 
+/// Two spellings of a deny that would leave out less than they seem to.
+fn check_deny_path(path: &str, context: &str) -> Result<(), PolicyError> {
+    let unified = path.replace('\\', "/");
+    let unified = unified.strip_prefix("//?/").unwrap_or(&unified);
+    let mut after_wildcard = false;
+    for part in unified.split('/') {
+        if part != "**" && part.contains("**") {
+            return Err(refusal(format!(
+                "{context} denies '{path}', but '**' stands for folders and cannot be a part of \
+                 the name '{part}'; write '**' as a name of its own, as in '/dir/**/*.pem'"
+            )));
+        }
+        if part == ".." && after_wildcard {
+            return Err(refusal(format!(
+                "{context} denies '{path}', but '..' cannot follow a wildcard; write the path \
+                 without it"
+            )));
+        }
+        after_wildcard |= part.contains(['*', '?']);
+    }
+    Ok(())
+}
+
 fn refusal(message: String) -> PolicyError {
     PolicyError::Validation(message)
 }
@@ -278,27 +323,6 @@ fn server_label(server: Option<&str>) -> String {
         Some(name) => format!("server '{name}'"),
         None => "the unnamed server".to_string(),
     }
-}
-
-/// A grant covers everything below it, so no mechanism can keep a deny
-/// that reaches into it. The top-level and the server's block only meet
-/// here.
-fn refuse_runtime_deny_under_allow(
-    context: &str,
-    runtime: &EffectiveRuntime,
-    space: &PathSpace,
-) -> Result<(), PolicyError> {
-    for deny in &runtime.fs.denied_paths {
-        for allow in fs_allows(&runtime.fs) {
-            if space.deny_touches(deny, allow) {
-                return Err(refusal(format!(
-                    "{context}: 'runtime' denies '{deny}' under '{allow}', which it allows; the \
-                     OS cannot leave out a part of an allowed directory"
-                )));
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Every worker receives `runtime`, so a write there would turn a tool's
@@ -327,9 +351,9 @@ fn refuse_runtime_write_over_reads(
     Ok(())
 }
 
-/// A deny only holds in the whole process, so it is void as soon as
-/// `runtime` or another tool in the same process brings the grant. A tool
-/// that declares the same deny does not: it allows only the rest.
+/// A deny holds in the whole process. A tool in it without the deny would
+/// lose what it may use there, whether it allows that itself or `runtime`
+/// does for every tool.
 fn refuse_denies_covered_by_others(
     label: &str,
     runtime: &EffectiveRuntime,
@@ -343,16 +367,6 @@ fn refuse_denies_covered_by_others(
         ))
     };
     for tool in group {
-        // The loader compares spellings only; a link can still lead a
-        // grant of the tool to a place it denies, or `runtime` does.
-        if let Some(fs) = &tool.fs {
-            for deny in &fs.denied_paths {
-                let mut allows = fs.process_reads().chain(fs.process_writes());
-                if let Some(allow) = allows.find(|allow| space.covers(allow, deny)) {
-                    return Err(conflict(&tool.name, deny, "the same tool", allow));
-                }
-            }
-        }
         let denied = |list: Option<&Vec<String>>, inherited: &[String]| -> Vec<String> {
             list.into_iter()
                 .flatten()
@@ -379,28 +393,31 @@ fn refuse_denies_covered_by_others(
             .collect();
 
         for deny in &fs_denies {
-            for allow in fs_allows(&runtime.fs) {
-                if space.deny_touches(deny, allow) {
-                    return Err(conflict(&tool.name, deny, "'runtime'", allow));
-                }
-            }
             let without_it = group.iter().filter(|t| {
                 t.name != tool.name
-                    && !t
-                        .fs
-                        .as_ref()
-                        .is_some_and(|fs| fs.denied_paths.contains(deny))
+                    && !t.fs.as_ref().is_some_and(|fs| {
+                        let mut denies = fs.denied_paths.iter();
+                        denies.any(|d| d == deny || rule_denied_by(deny, d, space.os()))
+                    })
             });
             for other in without_it {
-                let allows = other
+                let own = other
                     .fs
                     .iter()
                     .flat_map(|fs| fs.process_reads().chain(fs.process_writes()));
-                for allow in allows {
-                    if space.deny_touches(deny, allow) {
-                        let source = format!("tool '{}'", other.name);
-                        return Err(conflict(&tool.name, deny, &source, allow));
-                    }
+                let shared = fs_allows(&runtime.fs).map(|allow| ("'runtime'".to_string(), allow));
+                let mut allows = own
+                    .map(|allow| (format!("tool '{}'", other.name), allow))
+                    .chain(shared);
+                if let Some((source, allow)) =
+                    allows.find(|(_, allow)| space.deny_touches(deny, allow))
+                {
+                    return Err(refusal(format!(
+                        "{label}: tool '{}' denies '{deny}', but {source} allows '{allow}' in the \
+                         same process, which overlaps it, and tool '{}' does not have that deny; \
+                         run the two in different workers, or give both the deny",
+                        tool.name, other.name
+                    )));
                 }
             }
         }
@@ -457,6 +474,37 @@ fn refuse_writable_code(
         }
     }
     Ok(())
+}
+
+/// The kernel makes up what is in `/proc` and `/sys`, so their entries
+/// cannot be granted one by one.
+fn refuse_kernel_denies(
+    label: &str,
+    authority: &Authority,
+    space: &PathSpace,
+) -> Result<(), PolicyError> {
+    for deny in &authority.fs.denied_paths {
+        let Some(dir) = space.names_inside_kernel_dir(deny) else {
+            continue;
+        };
+        if let Some(allow) = fs_allows(&authority.fs).find(|a| space.deny_touches(deny, a)) {
+            return Err(refusal(format!(
+                "{label}: '{deny}' is denied and lies in '{dir}', which '{allow}' includes; a part \
+                 of '{dir}' cannot be left out, so allow only the paths in it that are needed"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The denies that leave out a part of an allowed range.
+fn partial_denies<'a>(
+    fs: &'a FsPolicy,
+    space: &'a PathSpace,
+) -> impl Iterator<Item = &'a String> + 'a {
+    fs.denied_paths
+        .iter()
+        .filter(move |deny| fs_allows(fs).any(|allow| space.deny_touches(deny, allow)))
 }
 
 fn fs_allows(fs: &FsPolicy) -> impl Iterator<Item = &String> {
@@ -585,6 +633,7 @@ fn authority(runtime: &EffectiveRuntime, tools: &[&ToolPolicy]) -> Authority {
     // Write access includes reading the same path.
     let writes = &out.fs.read_write;
     out.fs.read_only.retain(|p| !writes.contains(p));
+    super::prune_fs(&mut out.fs);
     let grants_any = fs_allows(&out.fs).next().is_some();
     out.fs.allow_specified |= grants_any;
     if out.rules.contains(&open_rule()) {
@@ -731,6 +780,9 @@ fn authority_key(authority: &Authority, os: TargetOs) -> AuthorityKey {
             key.insert(deny_text(&deny));
         }
     }
+    let space = PathSpace::lexical(os);
+    let denies = partial_denies(&authority.fs, &space).map(|deny| key_path(deny, os));
+    key.extend(minimal(&denies.collect()).iter().map(|d| no_access(d)));
     if authority.inbound {
         key.insert("accept connections".into());
     }
@@ -754,6 +806,10 @@ fn deny_matters(authority: &Authority, deny: &EgressDest) -> bool {
     authority.open_egress || rules.any(|r| dests_overlap(deny, &r.dest))
 }
 
+fn no_access(deny: &str) -> String {
+    format!("no access to {deny}")
+}
+
 fn deny_text(deny: &EgressDest) -> String {
     format!("never connect to {}", dest_text(deny))
 }
@@ -773,7 +829,14 @@ fn authority_covers(outer: &Authority, inner: &Authority, os: TargetOs) -> bool 
         .iter()
         .all(|p| within(p, &[&o.read_only, &o.read_write, &o.executable]))
         && i.read_write.iter().all(|p| within(p, &[&o.read_write]))
-        && i.executable.iter().all(|p| within(p, &[&o.executable]));
+        && i.executable.iter().all(|p| within(p, &[&o.executable]))
+        && {
+            let space = PathSpace::lexical(os);
+            o.denied_paths.iter().all(|deny| {
+                i.denied_paths.iter().any(|d| rule_denied_by(deny, d, os))
+                    || !fs_allows(i).any(|allow| space.deny_touches(deny, allow))
+            })
+        };
 
     let reaches = |rule: &EgressRule| {
         (outer.open_egress && !matches!(rule.dest, EgressDest::Unix(_)))
@@ -915,7 +978,19 @@ fn undeclared_split(
     refusal(message)
 }
 
-fn origins(runtime: &EffectiveRuntime, tools: &[&ToolPolicy]) -> Vec<GrantSource> {
+fn origins(
+    runtime: &EffectiveRuntime,
+    tools: &[&ToolPolicy],
+    authority: &Authority,
+) -> Vec<GrantSource> {
+    // A deny of the worker can take a whole allow away.
+    let kept = |path: &String| {
+        !authority
+            .fs
+            .denied_paths
+            .iter()
+            .any(|deny| rule_denied_by(path, deny, TargetOs::host()))
+    };
     let mut out: Vec<GrantSource> = Vec::new();
     let mut add = |grant: String, from: String| match out.iter_mut().find(|g| g.grant == grant) {
         Some(known) => push_new(&mut known.from, [from]),
@@ -930,7 +1005,7 @@ fn origins(runtime: &EffectiveRuntime, tools: &[&ToolPolicy]) -> Vec<GrantSource
         ("exec", &runtime.fs.executable),
     ];
     for (mode, paths) in modes {
-        for path in paths {
+        for path in paths.iter().filter(|p| kept(p)) {
             add(format!("{mode} {path}"), "runtime".into());
         }
     }
@@ -946,17 +1021,17 @@ fn origins(runtime: &EffectiveRuntime, tools: &[&ToolPolicy]) -> Vec<GrantSource
     for tool in tools {
         let from = format!("tool '{}'", tool.name);
         if let Some(fs) = &tool.fs {
-            for path in &fs.read_only_paths {
+            for path in fs.read_only_paths.iter().filter(|p| kept(p)) {
                 add(format!("read {path}"), from.clone());
             }
-            for path in &fs.read_write_paths {
+            for path in fs.read_write_paths.iter().filter(|p| kept(p)) {
                 add(format!("write {path}"), from.clone());
             }
             for ScopedPath {
                 path,
                 access,
                 scope,
-            } in fs.scoped.iter().filter(|s| s.is_allow())
+            } in fs.scoped.iter().filter(|s| s.is_allow() && kept(&s.path))
             {
                 let mode = if *access == super::PathAccess::Write {
                     "write"
@@ -973,7 +1048,7 @@ fn origins(runtime: &EffectiveRuntime, tools: &[&ToolPolicy]) -> Vec<GrantSource
             for rule in network.egress_rule_set().iter().filter(|r| r.allow) {
                 add(connect_text(rule), from.clone());
             }
-            for scoped in network.scoped.iter().filter(|s| s.rule.allow) {
+            for scoped in network.scoped_allows() {
                 add(
                     connect_text(&scoped.rule),
                     format!("{from} {}", scoped.scope.to_kdl()),
@@ -988,6 +1063,45 @@ fn origins(runtime: &EffectiveRuntime, tools: &[&ToolPolicy]) -> Vec<GrantSource
         }
     }
     out
+}
+
+fn path_denials(
+    runtime: &EffectiveRuntime,
+    tools: &[&ToolPolicy],
+    authority: &Authority,
+    space: &PathSpace,
+) -> Vec<PathDenial> {
+    partial_denies(&authority.fs, space)
+        .map(|deny| {
+            let carriers = tools.iter().filter(|t| {
+                let mut denies = t.fs.iter().flat_map(|fs| &fs.denied_paths);
+                denies.any(|d| d == deny)
+            });
+            let from = if runtime.fs.denied_paths.contains(deny) {
+                vec!["runtime".to_string()]
+            } else {
+                carriers.map(|t| format!("tool '{}'", t.name)).collect()
+            };
+            // One that names a place in there was refused.
+            let backslash = space.os().separates_backslash();
+            let floating = crate::pathutil::first_wildcard_name(deny, backslash).is_some()
+                && space.names_inside_kernel_dir(deny).is_none();
+            let not_kept_in = super::carve::kernel_dirs(space.os())
+                .iter()
+                .copied()
+                .filter(|dir| {
+                    floating
+                        && space.deny_touches(deny, dir)
+                        && fs_allows(&authority.fs).any(|allow| space.overlaps(allow, dir))
+                })
+                .collect();
+            PathDenial {
+                path: deny.clone(),
+                from,
+                not_kept_in,
+            }
+        })
+        .collect()
 }
 
 fn denials(
