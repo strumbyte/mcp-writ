@@ -784,7 +784,8 @@ Linux を先に完成させず、機能ごとに3 OS の実装をそろえてか
     - macOS　他のワーカーだけに許した場所を、自動の読み取り範囲から外す。生成した SBPL で、コードの置き場所のフォルダーは読めても、その中の他のツールの場所は読み取り・実行・コードの読み込みのどれもできないことを、Linux 上の試験で確かめた。サーバーのコードを含む場所が一部のワーカーだけに許されていれば、最初のワーカーを起動する前に、理由を示して拒否する。
     - 実機の試験は次のように動かす。macOS は `scripts/validate-macos-workers.sh` で、9.2 の区分のうち `split`、子プロセスの禁止、一部の拒否を別々に判定する。PSEC は `scripts/validate-windows-isolation.ps1` に加えた。GitHub Actions の Windows でも `tests/workers_e2e.rs` が PSEC を試し、使えなければその理由を記録する。
     - Windows の試験は `7c05811`（[実行記録](https://github.com/strumbyte/mcp-writ/actions/runs/52943807777)、`windows-latest`）で動かした。AppContainer では `workers_e2e` の10件のうち9件が通った。一部の拒否の1件は、試験の `/**/.env` が作業フォルダーのドライブに依存し、承認の値が合わずに起動しなかった。PSEC の有無は、この実行の記録に残らなかった。
-    - 試験を直した `a4fcd03`（[実行記録](https://github.com/strumbyte/mcp-writ/actions/runs/52945701436)、`windows-latest`）でも、AppContainer の10件のうち9件が通った。残る1件は同じ試験だが、原因は本体の競合だった。最初のワーカーの `initialize` の答えが、Auditor が送信を記録し終える前に届くと、その内容を記録しなかった。すると、後から起動したワーカーを「版か機能が違う」と誤って拒否し、そのツールは使えなくなる。権限が広がることはない。OS によらず起こり、Linux の試験で再現させて直した。直した後の Windows の試験は**未実行**である。
+    - 試験を直した `a4fcd03`（[実行記録](https://github.com/strumbyte/mcp-writ/actions/runs/52945701436)、`windows-latest`）でも、AppContainer の10件のうち9件が通った。残る1件は同じ試験だが、原因は本体の競合だった。最初のワーカーの `initialize` の答えが、Auditor が送信を記録し終える前に届くと、その内容を記録しなかった。すると、後から起動したワーカーを「版か機能が違う」と誤って拒否し、そのツールは使えなくなる。権限が広がることはない。OS によらず起こり、Linux の試験で再現させて直した。
+    - 直した `8a10b11`（[実行記録](https://github.com/strumbyte/mcp-writ/actions/runs/52948801732)、`windows-latest`）では、AppContainer の10件を含め、すべての試験が通った。
     - この Windows には PSEC がない（`processmodel.dll` を読み込めない）。PSEC の `split` は GitHub Actions では確かめられず、PSEC のある実機が要る。
   - コンテナの中のランナーは、段階7まで `split` を拒否する。
 - 段階1で読み込み時に拒否していた一部の拒否は、4方式の変換がそろってから受理する。受理した後に実現できない場合（走査の上限など）は、起動を拒否する。
