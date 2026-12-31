@@ -60,8 +60,8 @@ pub(crate) fn closed_places(
                 SandboxStage::Policy,
                 format!(
                     "'{spelling}' is allowed to another process of the server only, but every \
-                     process needs '{code}' in it to run the server; allow the folder of the \
-                     server's code in 'runtime' with mode=\"exec\", or keep the data elsewhere"
+                     process needs '{code}' to run the server; allow it, or the folder it \
+                     lies in, in 'runtime' with mode=\"exec\", or keep the data elsewhere"
                 ),
             ));
         }

@@ -936,6 +936,66 @@ fn only_the_project_around_the_script_is_narrowed() {
     assert!(code.contains(&root), "{code:?}");
 }
 
+/// A library of the project that the program links is needed like the script.
+#[test]
+fn a_linked_library_of_the_project_is_code_of_the_server() {
+    let (_dir, root) = project();
+    let exe = root.join("venv/bin/python3");
+    let library = root.join("app/lib/libfoo.dylib");
+    write_fake_macho(&library, &[], &[]);
+    write_fake_macho(&exe, &[&library.display().to_string()], &[]);
+    let script = root.join("app/dist/index.js");
+    std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+    std::fs::write(&script, "").unwrap();
+    let argv = [&exe, &script].map(|path| path.display().to_string());
+    let maps = code_map_dirs(&exe, &argv);
+    let code = server_code(&exe, &argv, &maps);
+    assert!(code.contains(&library), "{code:?}");
+    assert!(!code.contains(&root.join("app")), "{code:?}");
+    let profile = |shared: &str| {
+        let policy = format!(
+            r#"runtime {{ filesystem {{ allow "DIR/venv" mode="exec"; allow "DIR/app/dist" mode="exec"{shared} }} }}
+               tool "a" {{ filesystem {{ allow "DIR/a" argument=#false }} }}
+               tool "b" {{ filesystem {{ allow "DIR/app" argument=#false }} }}"#
+        );
+        let tmpdir = "/private/tmp/mcp-writ-unused";
+        let egress = EgressProfile::Native;
+        let process = &processes_in(&root, &policy)[0];
+        sbpl_profile_for_spawn(process, tmpdir, egress, &maps, &code, None)
+    };
+    let err = profile("").unwrap_err().to_string();
+    assert!(err.contains("libfoo.dylib"), "{err}");
+    let (text, _) = profile(r#"; allow "DIR/app/lib" mode="exec""#).unwrap();
+    let library = library.display().to_string();
+    assert!(allowed(&text, "file-map-executable", &library), "{text}");
+    let data = root.join("app/x").display().to_string();
+    assert!(!allowed(&text, "file-read-data", &data), "{text}");
+}
+
+/// The shell that starts the server is needed by every process.
+#[cfg(unix)]
+#[test]
+fn a_tool_that_alone_has_the_shell_of_the_launch_stops_it() {
+    assert!(launched_by_shell(Path::new("/opt/x/bin/node"), "node"));
+    assert!(!launched_by_shell(
+        Path::new("/opt/x/bin/node"),
+        "/opt/x/bin/node"
+    ));
+    let (_dir, root) = project();
+    let tools = r#"tool "a" { filesystem { allow "DIR/a" argument=#false } }
+        tool "b" { filesystem { allow "/bin/bash" argument=#false } }"#;
+    let shell = [PathBuf::from(LAUNCH_SHELL)];
+    let processes = processes_in(&root, tools);
+    let err = places_of_others(&processes[0], &[], &shell).unwrap_err();
+    assert!(err.to_string().contains(LAUNCH_SHELL), "{err}");
+    places_of_others(&processes[1], &[], &shell).unwrap();
+    // Not needed where the program runs under its own name.
+    places_of_others(&processes[0], &[], &[]).unwrap();
+    let shared = r#"runtime { filesystem { allow "/bin/bash" mode="exec" } }"#;
+    let processes = processes_in(&root, &format!("{shared}\n{tools}"));
+    places_of_others(&processes[0], &[], &shell).unwrap();
+}
+
 #[test]
 fn a_worker_gets_no_rule_for_a_path_that_is_denied_or_missing() {
     let dir = tempfile::tempdir().unwrap();

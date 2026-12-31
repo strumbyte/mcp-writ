@@ -295,9 +295,14 @@ impl<'a> PreparedLaunch<'a> {
         // pinning: an unpinned Homebrew interpreter needs the same grants.
         #[cfg(target_os = "macos")]
         {
-            use crate::warden::macos_sandbox::{code_map_dirs, server_code};
+            use crate::warden::macos_sandbox::{
+                LAUNCH_SHELL, code_map_dirs, launched_by_shell, server_code,
+            };
             let code = code_map_dirs(resolved_exe, argv);
             self.spawn_opts.server_code = server_code(resolved_exe, argv, &code);
+            if launched_by_shell(&exe, spawn_argv.first().map_or("", String::as_str)) {
+                self.spawn_opts.server_code.push(LAUNCH_SHELL.into());
+            }
             self.spawn_opts.exec_map_dirs.extend(code);
             // The staged exe relocates `@executable_path`-relative rpaths
             // to the staging dir; the derived dirs restore the real install

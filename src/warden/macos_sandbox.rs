@@ -565,6 +565,14 @@ pub(crate) fn exec_a_command(fallback_dirs: &[PathBuf]) -> String {
     format!("export DYLD_FALLBACK_LIBRARY_PATH='{quoted}'; {EXEC_A}")
 }
 
+/// Starts the server inside the sandbox where [`launched_by_shell`] says so.
+pub(crate) const LAUNCH_SHELL: &str = "/bin/bash";
+
+/// Whether `program` needs [`LAUNCH_SHELL`] to run under the name `command`.
+pub(crate) fn launched_by_shell(program: &Path, command: &str) -> bool {
+    program != Path::new(command)
+}
+
 /// Append the workload launch args to a `sandbox-exec` command —
 /// `command args…` directly, or through `bash -p -c "exec -a"` when a
 /// distinct verified executable must run under the caller's argv[0].
@@ -597,8 +605,8 @@ pub(crate) fn apply_exec_a_wrapper(
     opts: &SpawnOptions,
 ) {
     match program {
-        Some(p) if p != Path::new(command) => {
-            cmd.arg("/bin/bash")
+        Some(p) if launched_by_shell(p, command) => {
+            cmd.arg(LAUNCH_SHELL)
                 .arg("-p")
                 .arg("-c")
                 .arg(exec_a_command(
@@ -624,7 +632,8 @@ fn payload_script(exe: &Path, argv: &[String]) -> Option<PathBuf> {
 /// [`SpawnOptions::server_code`], with `code_dirs` from [`code_map_dirs`].
 ///
 /// Of a project whose script lies in `dist/` or the like, only that folder
-/// counts: the project around it may hold the data of single tools.
+/// counts, with the libraries of the project that the program links: the rest
+/// of the project may hold the data of single tools.
 pub(crate) fn server_code(exe: &Path, argv: &[String], code_dirs: &[PathBuf]) -> Vec<PathBuf> {
     let spellings = |path: PathBuf| [path.canonicalize().ok(), Some(path)];
     let script = payload_script(exe, argv);
@@ -643,10 +652,23 @@ pub(crate) fn server_code(exe: &Path, argv: &[String], code_dirs: &[PathBuf]) ->
     };
     let mut out = vec![exe.to_path_buf()];
     out.extend(script);
-    out.extend(code_dirs.iter().map(|dir| match narrowed(dir) {
-        Some(folder) => folder.to_path_buf(),
-        None => dir.clone(),
-    }));
+    let mut projects = Vec::new();
+    for dir in code_dirs {
+        match narrowed(dir) {
+            Some(folder) => {
+                out.push(folder.to_path_buf());
+                projects.push(dir);
+            }
+            None => out.push(dir.clone()),
+        }
+    }
+    if !projects.is_empty() {
+        let real = exe.canonicalize().unwrap_or_else(|_| exe.to_path_buf());
+        out.extend(linked_libraries(&real).into_iter().filter(|library| {
+            let mut names = spellings(library.clone()).into_iter().flatten();
+            names.any(|name| projects.iter().any(|project| name.starts_with(project)))
+        }));
+    }
     out
 }
 
