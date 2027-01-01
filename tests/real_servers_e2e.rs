@@ -2463,6 +2463,15 @@ fn serve_http_conn(mut stream: std::net::TcpStream) {
         .next()
         .and_then(|l| l.split_whitespace().nth(1))
         .unwrap_or("/");
+    // `/to/<port>` leads to another port of the same address.
+    if let Some(port) = path.strip_prefix("/to/") {
+        let ip = stream.local_addr().expect("local addr").ip();
+        let _ = write!(
+            stream,
+            "HTTP/1.1 302 Found\r\nLocation: http://{ip}:{port}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        return;
+    }
     let (status, ctype, body) = match path {
         "/" => (200, "text/plain", "MARKER-FSERVE-OK\n".to_string()),
         "/big" => (200, "text/plain", fetch_big_body()),
@@ -2489,7 +2498,6 @@ fn serve_http_conn(mut stream: std::net::TcpStream) {
 /// `connect` picks the source address without sending anything. A host
 /// with no non-loopback interface cannot run the fetch stages at all —
 /// every other route to the child is the restricted one.
-#[cfg(not(target_os = "macos"))]
 fn lan_ipv4() -> Option<String> {
     let sock = std::net::UdpSocket::bind(("0.0.0.0", 0)).ok()?;
     sock.connect(("192.0.2.1", 80)).ok()?;
@@ -3011,6 +3019,58 @@ mod split {
         .await;
         let text = std::fs::read_to_string(output.join("b.txt")).unwrap();
         assert_eq!(text, "MARKER-OUT");
+    }
+
+    /// The server follows a redirect without asking anyone, so only the proxy
+    /// of its process can notice where it leads.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn fetch() {
+        let _stage_lock = STAGE_LOCK.lock().await;
+        let (_t, root) = temp_root("mcp_writ_rs_split_fetch_");
+        let Some(argv) = server_argv(&FETCH, &[]) else {
+            return;
+        };
+        let Some(ip) = lan_ipv4() else {
+            common::skip_server_test("no IPv4 address outside loopback");
+            return;
+        };
+        let [open, closed] = [(); 2].map(|()| LocalHttp::start(&ip).port);
+        let tools = tool(
+            "fetch",
+            &format!(r#"network {{ allow host="{ip}" port={open}; }}"#),
+        );
+        let policy = write_policy(&root, "split.kdl", &policy(&FETCH, &argv[0], "", &tools));
+        let (mut session, audit) = stage3_spawn(&FETCH, &policy, &argv, &[], Some(&root)).await;
+        let url = |path: &str| format!(r#"{{"url":"http://{ip}:{open}/{path}"}}"#);
+        let answer = session.call("fetch", &url("")).await.expect("an answer");
+        assert!(
+            !is_error_result(&answer) && answer.contains("MARKER-FSERVE-OK"),
+            "{answer}"
+        );
+        let led_away = url(&format!("to/{closed}"));
+        let answer = session.call("fetch", &led_away).await.expect("an answer");
+        assert!(
+            is_error_result(&answer) && answer.contains("403"),
+            "{answer}"
+        );
+        let audit = session.finish_audit(&audit).await;
+        assert!(audit_denied_line(&audit).is_none(), "{audit}");
+        for (event, port) in [
+            ("sandbox.network_allowed", open),
+            ("sandbox.network_denied", closed),
+        ] {
+            let parts = [
+                format!("\"event_type\":\"{event}\""),
+                format!("dest={ip} port={port}"),
+            ];
+            assert!(
+                audit
+                    .lines()
+                    .any(|line| parts.iter().all(|part| line.contains(part))),
+                "{event} {port}: {audit}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::task::AbortHandle;
 
 use super::{
@@ -20,6 +20,7 @@ use crate::warden::{EgressLaunchCtx, FlowGate, IpLayerEvaluator};
 /// Ends with its owner.
 pub(crate) struct ConnectProxyRuntime {
     task: AbortHandle,
+    stop: Arc<Notify>,
     /// Closed when the proxy is gone, for whatever reason.
     ended: watch::Receiver<()>,
     stopped: bool,
@@ -72,14 +73,17 @@ pub(crate) fn start(
         stats: stats.clone(),
     }));
     let (running, ended) = watch::channel(());
+    let stop = Arc::new(Notify::new());
+    let asked = stop.clone();
     let task = tokio::spawn(async move {
         let _running = running;
-        proxy.run().await;
+        proxy.run_until(asked.notified()).await;
     });
     Ok((
         endpoint,
         ConnectProxyRuntime {
             task: task.abort_handle(),
+            stop,
             ended,
             stopped: false,
             lost: AtomicBool::new(false),
@@ -121,10 +125,11 @@ impl ConnectProxyRuntime {
         self.task.abort();
     }
 
-    /// Nothing is judged or connected after this.
+    /// Nothing is judged, connected or passed on after this. Open connections
+    /// are cut off, whatever their ends do.
     pub(crate) async fn stop(&mut self) {
         self.stopped = true;
-        self.task.abort();
+        self.stop.notify_one();
         while self.ended.changed().await.is_ok() {}
     }
 
@@ -370,6 +375,130 @@ mod tests {
             (stats.accepted, stats.denied, stats.rejected_requests),
             (1, 1, 3)
         );
+    }
+
+    /// Only one request goes to the destination. What the program sends after
+    /// it, at once or later, has the credential of the proxy in it and may be
+    /// for another destination.
+    #[tokio::test]
+    async fn nothing_after_a_plain_request_is_passed_on() {
+        let Some(ip) = own_address() else {
+            return;
+        };
+        let listener = TcpListener::bind((ip, 0)).await.unwrap();
+        let dest = listener.local_addr().unwrap();
+        let audit = AuditLogger::to_tracing();
+        let (proxy, _runtime) = start(&only_to(ip, dest.port()), ctx(&audit, "b")).unwrap();
+        let auth = format!("Proxy-Authorization: {}", expected_auth(&proxy.token));
+        let next = format!("GET http://a.test/ HTTP/1.1\r\n{auth}\r\n\r\n");
+        for (framing, body) in [
+            ("", ""),
+            ("Content-Length: 4\r\n", "body"),
+            (
+                "Transfer-Encoding: chunked\r\n",
+                "4\r\nbody\r\na;x=y\r\n0123456789\r\n0\r\n\r\n",
+            ),
+        ] {
+            let mut client = TcpStream::connect(proxy.addr).await.unwrap();
+            let sent =
+                format!("POST http://{dest}/ HTTP/1.1\r\n{auth}\r\n{framing}\r\n{body}{next}");
+            client.write_all(sent.as_bytes()).await.unwrap();
+            let (mut server, _) = listener.accept().await.unwrap();
+            let expected = format!(
+                "POST / HTTP/1.1\r\nHost: {dest}\r\n{framing}Connection: close\r\n\r\n{body}"
+            );
+            let mut got = vec![0; expected.len()];
+            server.read_exact(&mut got).await.unwrap();
+            assert_eq!(String::from_utf8(got).unwrap(), expected);
+            client.write_all(next.as_bytes()).await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut more = String::new();
+            server.read_to_string(&mut more).await.unwrap();
+            assert_eq!(more, "", "{framing}");
+            // The answer still arrives.
+            server.write_all(b"HTTP/1.1 200 OK\r\n\r\n!").await.unwrap();
+            drop(server);
+            let mut said = String::new();
+            client.read_to_string(&mut said).await.unwrap();
+            assert!(said.ends_with('!'), "{said}");
+        }
+    }
+
+    /// A program may keep its connections until it is stopped. What went
+    /// through them is counted all the same.
+    #[tokio::test]
+    async fn the_bytes_of_an_open_connection_are_counted() {
+        let Some(ip) = own_address() else {
+            return;
+        };
+        let listener = TcpListener::bind((ip, 0)).await.unwrap();
+        let dest = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut got = [0; 9];
+            stream.read_exact(&mut got).await.unwrap();
+            stream.write_all(b"pong").await.unwrap();
+            // Stays open.
+            let _ = stream.read(&mut got).await;
+        });
+        let audit = AuditLogger::to_tracing();
+        let (proxy, mut runtime) = start(&only_to(ip, dest.port()), ctx(&audit, "b")).unwrap();
+        let mut stream = TcpStream::connect(proxy.addr).await.unwrap();
+        // The first bytes come along with the request.
+        let head = format!(
+            "CONNECT {dest} HTTP/1.1\r\nProxy-Authorization: {}\r\n\r\nearly",
+            expected_auth(&proxy.token)
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        let mut answer = vec![0; b"HTTP/1.1 200 Connection Established\r\n\r\n".len()];
+        stream.read_exact(&mut answer).await.unwrap();
+        stream.write_all(b"ping").await.unwrap();
+        let mut pong = [0; 4];
+        stream.read_exact(&mut pong).await.unwrap();
+        runtime.stop().await;
+        let stats = runtime.session().stats;
+        assert_eq!((stats.bytes_from_workload, stats.bytes_to_workload), (9, 4));
+    }
+
+    /// The process is signalled only after its proxy was stopped, so that must
+    /// not wait for either end of a connection. No task of a connection is left
+    /// then, not even one that was busy on another thread.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stop_ends_busy_connections_and_leaves_no_task() {
+        let Some(ip) = own_address() else {
+            return;
+        };
+        let listener = TcpListener::bind((ip, 0)).await.unwrap();
+        let dest = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move { while stream.write_all(&[0; 4096]).await.is_ok() {} });
+            }
+        });
+        let audit = AuditLogger::to_tracing();
+        for _ in 0..20 {
+            let (proxy, mut runtime) = start(&only_to(ip, dest.port()), ctx(&audit, "b")).unwrap();
+            let head = format!(
+                "CONNECT {dest} HTTP/1.1\r\nProxy-Authorization: {}\r\n\r\n",
+                expected_auth(&proxy.token)
+            );
+            let mut readers = Vec::new();
+            for _ in 0..8 {
+                let mut stream = TcpStream::connect(proxy.addr).await.unwrap();
+                stream.write_all(head.as_bytes()).await.unwrap();
+                let mut some = vec![0; 4096];
+                stream.read_exact(&mut some).await.unwrap();
+                readers.push(tokio::spawn(async move {
+                    while stream.read(&mut some).await.is_ok_and(|n| n > 0) {}
+                }));
+            }
+            let limit = std::time::Duration::from_secs(10);
+            tokio::time::timeout(limit, runtime.stop()).await.unwrap();
+            assert_eq!(Arc::strong_count(&runtime.stats), 1);
+            for reader in readers {
+                reader.await.unwrap();
+            }
+        }
     }
 
     /// A proxy that ends by itself is noticed; one that is stopped is not

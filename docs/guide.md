@@ -2233,9 +2233,11 @@ rather than substituting the `sandbox-exec`-only path.
 
 The ordinary `run` uses the same proxy for a worker of a
 `policy version=4` server whose destinations are limited (see
-[policy authoring](policy-authoring.md)): `plan` and `--report` show it
-as `mechanism.selected: "macos-connect-proxy"`, and `--report` has the
-proxy's counters in `mechanism.connect_proxy`. Up to version 3, `run` is
+[policy authoring](policy-authoring.md)): `--report` shows it for each
+worker as `mechanism.selected: "macos-connect-proxy"`, with the proxy's
+counters in `mechanism.connect_proxy`. `plan` shows the mechanism of the
+worker that starts first, and the limits for all of them under
+`destination_limits` in `worker_plan.mechanisms`. Up to version 3, `run` is
 unchanged, and `plan` keeps reporting the macOS layers as Auditor-only.
 This command's own `--report` output shows the mechanism as follows
 (`capability.mechanism: "sbpl-loopback-connect-proxy"`, egress layer

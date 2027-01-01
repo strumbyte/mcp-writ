@@ -565,9 +565,11 @@ pub const MACOS_CONNECT_PROXY: MechanismCapability = MechanismCapability {
         "the pin relies on deprecated sandbox-exec — same kernel-observability \
          gap as the native path",
     ],
-    select: "`run` picks it for each process of a version 4 policy whose allowed \
-             destinations go beyond ports of this machine, and the opt-in \
-             `macos-proxy-run` for every policy before version 4",
+    select: "`run` picks it for each process of a version 4 policy that may reach \
+             only some destinations beyond ports of this machine, or all but those \
+             of a host or CIDR `deny` — not for one with `allow host=\"*\"` for \
+             every port and no `deny`; the opt-in `macos-proxy-run` uses it for \
+             every policy before version 4",
     refuse: &[
         "the proxy cannot bind/listen or the SBPL build fails — refused; never \
          silently substitutes the native-only path",

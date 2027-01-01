@@ -402,42 +402,44 @@ pub(crate) fn analyze_policy_cidr(value: &str) -> Result<(String, Option<u16>, b
 /// router or client-mapped v4 — never the dialed endpoint — so they
 /// are guarded as the v6 they are.
 pub(crate) fn is_protected_dest(ip: &IpAddr) -> bool {
-    match dialed_endpoint(*ip) {
-        IpAddr::V4(v4) => {
-            v4.is_loopback()
-                // 0.0.0.0/8 — "this host on this network" (RFC 1122);
-                // some stacks route it to local services.
-                || v4.octets()[0] == 0
-                || v4.is_link_local()
-                || v4.is_multicast()
-                || v4.is_broadcast()
-        }
-        IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (v6.segments()[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
-        }
-    }
+    let endpoint = dialed_endpoint(*ip);
+    PROTECTED_RANGES
+        .iter()
+        .any(|range| cidr_contains(range, &endpoint))
 }
 
+/// What [`is_protected_dest`] refuses. No two of them make up a larger range.
+const PROTECTED_RANGES: [&str; 8] = [
+    "127.0.0.0/8",
+    // "This host on this network" (RFC 1122); some stacks route it to local
+    // services.
+    "0.0.0.0/8",
+    // Link-local.
+    "169.254.0.0/16",
+    "fe80::/10",
+    // Multicast, and broadcast.
+    "224.0.0.0/4",
+    "ff00::/8",
+    "255.255.255.255/32",
+    // Unspecified and loopback.
+    "::/127",
+];
+
 /// Whether [`is_protected_dest`] holds for every address of the canonical
-/// rule `range`. A range shorter than `/8` always has others.
+/// rule `range`.
 pub(crate) fn cidr_is_protected(range: &str) -> bool {
     let Some((first, prefix)) = parse_policy_cidr(range) else {
         return false;
     };
-    let last = match first {
-        IpAddr::V4(v4) => {
-            let rest = u32::MAX.checked_shr(u32::from(prefix)).unwrap_or(0);
-            IpAddr::V4((u32::from(v4) | rest).into())
-        }
-        IpAddr::V6(v6) => {
-            let rest = u128::MAX.checked_shr(u32::from(prefix)).unwrap_or(0);
-            IpAddr::V6((u128::from(v6) | rest).into())
-        }
+    // A range within the well-known NAT64 prefix is dialed as the IPv4 range
+    // that it embeds.
+    let dialed = match dialed_endpoint(first) {
+        IpAddr::V4(v4) if first.is_ipv6() && prefix >= 96 => format!("{v4}/{}", prefix - 96),
+        _ => range.to_string(),
     };
-    prefix >= 8 && is_protected_dest(&first) && is_protected_dest(&last)
+    PROTECTED_RANGES
+        .iter()
+        .any(|protected| cidr_covers(protected, &dialed))
 }
 
 /// Mask `addr` to `prefix` bits — the canonical network address of a
@@ -1144,10 +1146,21 @@ mod tests {
             ("169.254.0.0/16", true),
             ("169.254.169.254/32", true),
             ("224.0.0.0/8", true),
+            ("224.0.0.0/4", true),
+            ("255.255.255.255/32", true),
             ("::1/128", true),
+            ("::/127", true),
             ("fe80::/10", true),
             ("ff00::/8", true),
+            // Dialed as the IPv4 range inside.
+            ("64:ff9b::7f00:0/104", true),
+            ("64:ff9b::e000:0/100", true),
+            // Both ends are protected, 8.8.8.8 between them is not.
+            ("64:ff9b::/96", false),
+            ("64:ff9b::/97", false),
+            ("64:ff9b::/95", false),
             ("169.254.0.0/15", false),
+            ("224.0.0.0/3", false),
             ("0.0.0.0/0", false),
             ("::/0", false),
             ("10.0.0.0/8", false),

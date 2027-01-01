@@ -246,6 +246,11 @@ fn each_mechanism_names_the_network_rules_it_cannot_keep() {
             [None, Some(NO_PORT), load, None],
         ),
         (
+            r#"allow cidr="224.0.0.0/4""#,
+            [None, Some(NO_PORT), load, load],
+        ),
+        (r#"allow cidr="64:ff9b::/96""#, [None, None, load, load]),
+        (
             r#"allow host="localhost" port=8080"#,
             [None, None, load, load],
         ),

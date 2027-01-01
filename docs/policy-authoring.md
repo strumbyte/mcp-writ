@@ -598,11 +598,13 @@ How narrow the limit can be depends on the mechanism:
 - Where destinations cannot be limited, write `allow host="*"` on the one tool that needs the network. AppContainer also needs `inbound allow=#true` on that tool. The destination is then not limited, but the other workers still cannot connect.
 - Linux and PSEC refuse `inbound allow=#true`. Use `when environment="…"` to write it for other systems only.
 - On macOS, mcp-writ runs a proxy of its own for each worker with limited destinations. The proxy judges the destination and connects in the worker's place, and `sandbox-exec` stops the worker from connecting by itself. This has limits:
-  - Only programs that follow the proxy settings in the environment (`HTTPS_PROXY` and the like) can connect; the connections of others fail. Node.js follows them in 22.x from 22.21, and from 24.5 on (`NODE_USE_ENV_PROXY=1` is set too).
+  - Only programs that follow the proxy settings in the environment (`HTTPS_PROXY` and the like) can connect; the connections of others fail. Node.js follows them in 22.x from 22.21.0. From 24.0.0 on, `fetch()` follows them, and `node:http` and `node:https` from 24.5.0 on (`NODE_USE_ENV_PROXY=1` is set too).
   - It carries only TCP, for `https://` and plain `http://` alike. UDP does not work, and an `allow` with `proto="udp"` or `proto="any"` is refused at launch.
   - The proxy looks up host names. The worker itself cannot.
   - This machine can be reached only at a port that the policy names, as in `allow host="localhost" port=8080`, and then without the proxy. The port is open on all loopback addresses, so a `deny` for one of them or for `localhost` beside it is refused at launch.
-  - A worker with `allow host="*"` and a `deny` uses the proxy too, with the same limits. It cannot reach this machine, not even at a port that the policy names.
+  - Node.js sends a `fetch` of `http://[::1]:8080` to the proxy, which refuses it. Write `localhost` or `127.0.0.1` in the URL.
+  - A private address (such as `10.0.0.0/8`, `172.16.0.0/12` or `192.168.0.0/16`) can be reached only if the policy names it or its range, as in `allow cidr="192.168.1.0/24"`. An `allow` for a host name or `*` does not open it, not even if the name leads there. Link-local addresses are never reached.
+  - A worker with `allow host="*"` and a `deny` uses the proxy too, with the same limits. It cannot reach the loopback addresses of this machine, not even at a port that the policy names, nor private addresses, not even named ones. To name some, limit the ports: `allow host="*" port=443` beside `allow cidr="192.168.1.0/24"`.
 - Tools put together by `"shared"` or by the same `worker` name can all reach what one of them may.
 - With PSEC, a worker that may reach any address can also send DNS queries, whatever its destinations are.
 

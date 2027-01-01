@@ -1691,6 +1691,8 @@ async fn check_and_plan_show_the_workers_of_a_v4_policy() {
         reason_code_of(&plan_json).as_deref(),
         Some("command_not_found")
     );
+    let checks = member(plan_json.value(), "checks").as_raw_str();
+    assert!(checks.contains("in 2 separate processes"), "{checks}");
 
     for json in [check_json(&check.stdout), plan_json] {
         let record = member(json.value(), "worker_plan");

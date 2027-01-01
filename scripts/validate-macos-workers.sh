@@ -21,6 +21,7 @@ network=(
     one_process_for_all_tools_connects_only_to_where_they_may
     a_process_with_a_proxy_still_reaches_the_ports_of_this_machine_it_may
     a_deny_for_this_machine_is_not_lost_beside_its_port
+    a_private_address_is_reached_only_where_a_rule_names_it
 )
 older="an_older_version_sees_no_other_process_and_copies_no_folder"
 

@@ -376,25 +376,25 @@ impl IpLayerEvaluator {
             }
         }
         let protected = host::endpoint_is_protected_with_prefixes(&endpoint, &self.nat64_prefixes);
-        if let Some(rule) = self.allows.iter().find(|r| {
-            r.dest.matches(&endpoint) && r.proto.covers(proto) && r.port.is_none_or(|p| p == port)
-        }) {
-            // A CONNECT-proxy flow into protected space (RFC1918, ULA,
-            // CGNAT, link-local, ...) needs an *enumerated* address
-            // opt-in — a literal or CIDR `allow`. A bare `allow
-            // host="*"` does not name the LAN, so the wildcard cannot
-            // carry a name-allowed flow into private space (an
-            // allowed name must never resolve into the LAN unless the
-            // operator spelled the range).
-            if matches!(self.ctx, Context::ConnectProxy)
+        // A CONNECT-proxy flow into protected space (RFC1918, ULA,
+        // CGNAT, link-local, ...) needs an *enumerated* address opt-in —
+        // a literal or CIDR `allow`. A bare `allow host="*"` does not name
+        // the LAN, so the wildcard cannot carry a name-allowed flow into
+        // private space (an allowed name must never resolve into the LAN
+        // unless the operator spelled the range). It is passed over rather
+        // than refused here, so that it hides no rule that names the
+        // address; without one, the flow is refused below.
+        let names_too_little = |r: &AllowRule| {
+            matches!(self.ctx, Context::ConnectProxy)
                 && protected
-                && matches!(rule.dest, AllowDest::Any)
-            {
-                return IpVerdict::Deny {
-                    decision: "protected-endpoint",
-                    rule: None,
-                };
-            }
+                && matches!(r.dest, AllowDest::Any)
+        };
+        if let Some(rule) = self.allows.iter().find(|r| {
+            r.dest.matches(&endpoint)
+                && r.proto.covers(proto)
+                && r.port.is_none_or(|p| p == port)
+                && !names_too_little(r)
+        }) {
             return IpVerdict::Allow {
                 basis: rule.dest.basis(),
                 rule: Some(rule.text.clone()),
@@ -456,6 +456,7 @@ impl IpLayerEvaluator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::policy::EgressRule;
     use crate::policy::host::{dialed_endpoint, socket_endpoint};
 
     #[test]
@@ -1198,6 +1199,62 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// What a rule names by address stays reachable through the CONNECT
+    /// proxy beside a `*`, which does not name it, in either order. Another
+    /// port, or another address of the same network, does not.
+    #[test]
+    fn a_wildcard_does_not_hide_an_address_that_a_rule_names() {
+        let allow = |dest, port| EgressRule {
+            allow: true,
+            dest,
+            proto: EgressProto::Tcp,
+            port,
+        };
+        let any = || allow(EgressDest::Host("*".to_string()), Some(443));
+        let named = [
+            EgressDest::Cidr("10.9.0.0/16".to_string()),
+            EgressDest::Host("10.9.9.9".to_string()),
+        ];
+        for named in named.map(|dest| allow(dest, Some(443))) {
+            for egress_rules in [vec![any(), named.clone()], vec![named.clone(), any()]] {
+                for deny_all_others in [true, false] {
+                    let outbound = OutboundPolicy {
+                        deny_all_others,
+                        egress_rules: egress_rules.clone(),
+                        ..OutboundPolicy::default()
+                    };
+                    let ev = IpLayerEvaluator::build(&outbound, Context::ConnectProxy).unwrap();
+                    let verdict = |ip: &str, port, granted| {
+                        let names = ["svc.example".to_string()];
+                        let names = if granted { &names[..] } else { &[] };
+                        ev.evaluate(&ip.parse().unwrap(), EgressProto::Tcp, port, names, granted)
+                    };
+                    for granted in [false, true] {
+                        assert!(
+                            matches!(
+                                verdict("10.9.9.9", 443, granted),
+                                IpVerdict::Allow { rule: Some(rule), .. } if rule.contains("10.9.")
+                            ),
+                            "{egress_rules:?}"
+                        );
+                        for (ip, port) in [("10.9.9.9", 80), ("10.8.0.1", 443)] {
+                            assert!(
+                                matches!(
+                                    verdict(ip, port, granted),
+                                    IpVerdict::Deny {
+                                        decision: "protected-endpoint",
+                                        ..
+                                    }
+                                ),
+                                "{egress_rules:?}: {ip} {port}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

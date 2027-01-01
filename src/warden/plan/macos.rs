@@ -257,7 +257,9 @@ const CONNECT_PROXY_LIMITS: &str = "the allowed destinations are reached through
      this process, named in HTTPS_PROXY and ALL_PROXY: a program that does not use these \
      variables and UDP do not get out, and host names are not \
      resolved inside the sandbox. Loopback, link-local and multicast addresses are refused, \
-     except for the ports of this machine that the policy names.";
+     except for the ports of this machine that the policy names. A private address is refused \
+     unless a rule names it or its range; a host name or '*' does not, and beside an \
+     'allow host=\"*\"' for every port no rule does.";
 
 pub(crate) fn os_limitations(
     policy: &Policy,

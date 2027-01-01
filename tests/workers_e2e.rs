@@ -1247,6 +1247,47 @@ fn a_process_with_a_proxy_still_reaches_the_ports_of_this_machine_it_may() {
     assert!(end.success, "{}", end.stderr);
 }
 
+/// `*` and host names do not stand for a private address, which may be a
+/// service of the local network that nobody thought of. A rule that names the
+/// address opens it, also beside a `*` with a port. A `*` for every port takes
+/// the place of all other rules, so beside it the address stays closed.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_private_address_is_reached_only_where_a_rule_names_it() {
+    let ip = outer_socket().map(|probe| probe.local_addr().unwrap().ip());
+    let Some(std::net::IpAddr::V4(ip)) = ip.filter(|ip| match ip {
+        std::net::IpAddr::V4(ip) => ip.is_private(),
+        std::net::IpAddr::V6(_) => false,
+    }) else {
+        return common::skip_e2e_test("no private IPv4 address");
+    };
+    let port = answering_port(ip.into());
+    let address = dial(std::net::SocketAddr::new(ip.into(), port));
+    for (everything, named) in [
+        (
+            format!(r#"allow host="*" port={port} argument=#false"#),
+            "ok",
+        ),
+        (
+            r#"allow host="*" argument=#false; deny host="a.test""#.to_string(),
+            "status 403",
+        ),
+    ] {
+        let setup = Setup::new(&format!(
+            r#"workers "split" control="a"
+    tool "a" {{}}
+    tool "b" {{ network {{ {everything} }} }}
+    tool "c" {{ network {{ {everything}; allow cidr="{ip}/32" argument=#false }} }}"#
+        ));
+        let mut session = setup.start(MECHANISMS.1[0], &[]);
+        session.handshake().unwrap();
+        assert_eq!(session.call("b", &address).1, "status 403", "{everything}");
+        assert_eq!(session.call("c", &address).1, named, "{everything}");
+        let end = session.finish();
+        assert!(end.success, "{}", end.stderr);
+    }
+}
+
 /// A port of this machine is open on all loopback addresses, and the proxy is
 /// not asked, so a `deny` for one of them stops the launch. Where every
 /// destination is allowed but for the `deny`, the port stays closed.
