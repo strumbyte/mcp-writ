@@ -918,8 +918,13 @@ impl Warden {
                         .and_then(|ctx| super::macos_proxy::start(&self.policy, ctx))
                         .map_err(|e| ("the CONNECT proxy could not be started", e))?;
                     let proxy_port = started.0.addr.port();
-                    connect_proxy = Some(started);
-                    macos_sandbox::EgressProfile::ConnectProxy { proxy_port }
+                    let library = &mut connect_proxy.insert(started).1.library;
+                    *library = super::macos_proxy::library::Library::write()
+                        .map_err(|e| ("the library for the CONNECT proxy is missing", e))?;
+                    macos_sandbox::EgressProfile::ConnectProxy {
+                        proxy_port,
+                        library: library.as_ref().map(|library| library.path()),
+                    }
                 } else {
                     macos_sandbox::EgressProfile::Native
                 };
@@ -977,17 +982,35 @@ impl Warden {
             // bash `exec -a` — `apply_exec_a_wrapper` keeps the wrapper
             // args, ordering, and DYLD fallback re-export identical on
             // every `sandbox-exec` route.
-            macos_sandbox::apply_exec_a_wrapper(&mut cmd, program, command, args, opts);
+            let mut env_opts = opts.clone();
+            if env_opts.tmpdir.is_none() {
+                env_opts.tmpdir = Some(tmpdir.path().to_path_buf());
+            }
+            let library = connect_proxy.as_ref().and_then(|(_, p)| p.library.as_ref());
+            match library.zip(program) {
+                Some((library, program)) => {
+                    let library = library.path();
+                    let env = crate::warden::env::spawn_env_pairs(&env_opts)
+                        .unwrap_or_else(|| std::env::vars_os().collect());
+                    let (launch, named) = super::macos_proxy::library::launch_with(
+                        &library,
+                        program,
+                        command,
+                        args,
+                        &env,
+                        opts.cwd.is_none(),
+                    );
+                    let library = named.then_some(&*library);
+                    macos_sandbox::apply_library_wrapper(&mut cmd, &launch, library, opts);
+                }
+                None => macos_sandbox::apply_exec_a_wrapper(&mut cmd, program, command, args, opts),
+            }
             cmd.stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 // The sandbox-exec helper shares the workload's stderr
                 // — attacker-controlled bytes must cross sanitized,
                 // never raw to the terminal.
                 .stderr(std::process::Stdio::piped());
-            let mut env_opts = opts.clone();
-            if env_opts.tmpdir.is_none() {
-                env_opts.tmpdir = Some(tmpdir.path().to_path_buf());
-            }
             apply_spawn_env(&mut cmd, &env_opts);
             let connect_proxy = connect_proxy.map(|(endpoint, runtime)| {
                 let rules = self.policy.network.outbound.egress_rules();

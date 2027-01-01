@@ -570,7 +570,7 @@ pub(super) async fn diagnose_native(args: &PlanArgs) -> PlanReport {
         if let Some((argv, exe)) = launch.as_ref() {
             use crate::policy::HashType::{Binary, Entrypoint};
             use crate::warden::macos_sandbox::{
-                LAUNCH_SHELL, code_map_dirs, launched_by_shell, server_code,
+                EgressProfile, LAUNCH_SHELL, code_map_dirs, launched_by_shell, server_code,
             };
             opts.exec_map_dirs = code_map_dirs(exe, argv);
             opts.server_code = server_code(exe, argv, &opts.exec_map_dirs);
@@ -579,7 +579,11 @@ pub(super) async fn diagnose_native(args: &PlanArgs) -> PlanReport {
                 matches!(entry.hash_type, Binary | Entrypoint)
                     && crate::workload::same_file(std::path::Path::new(&entry.target), exe)
             });
-            if pinned || launched_by_shell(exe, argv.first().map_or("", String::as_str)) {
+            let library = processes
+                .iter()
+                .any(|process| EgressProfile::loads_library(&process.policy));
+            let renamed = launched_by_shell(exe, argv.first().map_or("", String::as_str));
+            if pinned || library || renamed {
                 opts.server_code.push(LAUNCH_SHELL.into());
             }
         }

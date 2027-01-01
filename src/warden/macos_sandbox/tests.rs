@@ -1708,10 +1708,41 @@ fn test_dyld_fallback_dirs_skip_absolute_and_missing() {
 #[test]
 fn test_exec_a_command_plain_without_fallback() {
     assert_eq!(
-        exec_a_command(&[]),
+        exec_a_command(&[], None),
         "builtin exec -a \"$0\" \"$@\"",
         "no fallback dirs must keep the historical wrapper string"
     );
+}
+
+#[test]
+fn a_library_is_named_after_the_shell_has_started() {
+    let library = Path::new("/private/x/lib.dylib");
+    assert_eq!(
+        exec_a_command(&["/opt/lib".into()], Some(library)),
+        "export DYLD_FALLBACK_LIBRARY_PATH='/opt/lib'; \
+         export DYLD_INSERT_LIBRARIES='/private/x/lib.dylib'; \
+         builtin exec -a \"$0\" \"$@\""
+    );
+}
+
+/// The process loads its library and cannot write to it, whatever else it may.
+#[test]
+fn a_library_is_closed_to_writing_after_every_allow() {
+    let policy = Policy::default();
+    let egress = EgressProfile::ConnectProxy {
+        proxy_port: 18099,
+        library: Some("/private/x/lib/a.dylib".into()),
+    };
+    let (profile, grants) = sbpl_profile_with_egress(&policy, "/private/x", egress, &[]).unwrap();
+    let open = "(allow file-read* file-map-executable (literal \"/private/x/lib/a.dylib\"))";
+    let closed = "(deny file-write* (subpath \"/private/x/lib\"))";
+    assert!(profile.contains(open), "{profile}");
+    let after = profile.split_once(closed).expect("closed").1;
+    assert!(!after.contains("file-write"), "{after}");
+    assert!(grants.iter().any(|grant| matches!(
+        &grant.subject,
+        GrantSubject::FsPath { path, access: FsAccess::Execute } if path.ends_with("a.dylib")
+    )));
 }
 
 #[test]
@@ -1720,7 +1751,7 @@ fn test_exec_a_command_exports_fallback() {
         PathBuf::from("/opt/hostedtoolcache/node/22.23.3/arm64/lib"),
         PathBuf::from("/Users/o'brien/sdk/lib"),
     ];
-    let cmd = exec_a_command(&dirs);
+    let cmd = exec_a_command(&dirs, None);
     assert!(
         cmd.starts_with("export DYLD_FALLBACK_LIBRARY_PATH='"),
         "fallback dirs must be re-exported inside the wrapper; got {cmd}"
@@ -1921,7 +1952,10 @@ fn proxy_sbpl(policy: &Policy) -> (String, Vec<ProcessGrant>) {
     sbpl_profile_with_egress(
         policy,
         "/private/tmp/mcp-writ-proxy-test",
-        EgressProfile::ConnectProxy { proxy_port: 18099 },
+        EgressProfile::ConnectProxy {
+            proxy_port: 18099,
+            library: None,
+        },
         &[],
     )
     .expect("proxy-mode profile should build")
