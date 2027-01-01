@@ -4,7 +4,8 @@
 pub(crate) mod handoff;
 
 use std::ffi::{OsStr, OsString};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::error::{SandboxStage, WardenError};
@@ -18,40 +19,131 @@ const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dialer.dylib"));
 #[cfg(not(target_os = "macos"))]
 const IMAGE: &[u8] = b"a library";
 
-/// The file of the library for one process, which must not write to it. Gone
-/// when this is dropped.
+/// The file of the library for one process, and the relays to the programs on
+/// its `PATH` (see [`handoff`]). The process must not write to them. Gone when
+/// this is dropped.
 pub(crate) struct Library {
     folder: PrivateTmpDir,
+    search_path: Option<OsString>,
 }
 
 impl Library {
-    /// `None` if this build carries none.
-    pub(crate) fn write() -> Result<Option<Self>, WardenError> {
+    /// `None` if this build carries none. `path` is the `PATH` of the process,
+    /// if it may start others.
+    pub(crate) fn write(path: Option<&OsStr>) -> Result<Option<Self>, WardenError> {
         if IMAGE.is_empty() {
             tracing::warn!("this build cannot take programs that know no proxy to theirs");
             return Ok(None);
         }
-        let library = Self {
+        let mut library = Self {
             folder: PrivateTmpDir::create("lib")?,
+            search_path: None,
         };
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o400)
-            .open(library.path())
-            .and_then(|mut file| std::io::Write::write_all(&mut file, IMAGE))
-            .map_err(|e| {
-                WardenError::sandbox_setup(
-                    SandboxStage::Prepare,
-                    format!("writing the library for the CONNECT proxy: {e}"),
-                )
-            })?;
+        let failed = |e| {
+            WardenError::sandbox_setup(
+                SandboxStage::Prepare,
+                format!("writing the library for the CONNECT proxy: {e}"),
+            )
+        };
+        write_new(&library.path(), 0o400, IMAGE).map_err(failed)?;
+        if let Some(path) = path {
+            let programs = programs_on(path, |program| {
+                handoff::fit_of_program(program) == Fit::Loads
+            });
+            library.search_path = write_relays(&library.path(), path, &programs).map_err(failed)?;
+        }
         Ok(Some(library))
+    }
+
+    /// The `PATH` with the relays, if there are any.
+    pub(crate) fn search_path(&self) -> Option<&OsStr> {
+        self.search_path.as_deref()
     }
 
     pub(crate) fn path(&self) -> PathBuf {
         self.folder.path().join(handoff::FILE)
     }
+}
+
+fn write_new(path: &Path, mode: u32, text: &[u8]) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true).mode(mode);
+    std::io::Write::write_all(&mut options.open(path)?, text)
+}
+
+/// The programs that a name alone finds on `path` and that load the library,
+/// each with its name.
+fn programs_on(path: &OsStr, loads: impl Fn(&Path) -> bool) -> Vec<(OsString, PathBuf)> {
+    let mut found = Vec::new();
+    let mut names = std::collections::HashSet::new();
+    let mut of_macos: Vec<&Path> = Vec::new();
+    for folder in path.as_bytes().split(|b| *b == b':') {
+        let folder = Path::new(OsStr::from_bytes(folder));
+        // What is found there depends on the folder of the process, and comes
+        // before all that follows.
+        if !folder.is_absolute() {
+            break;
+        }
+        if handoff::is_system(folder) {
+            of_macos.push(folder);
+            let python = Path::new(handoff::PYTHON);
+            let name = python.file_name().expect("a name");
+            if folder.join(name) == python
+                && let Some(real) = handoff::real_python()
+                && names.insert(name.to_owned())
+            {
+                found.push((name.to_owned(), real.to_path_buf()));
+            }
+            continue;
+        }
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let (name, program) = (entry.file_name(), entry.path());
+            if names.contains(&name)
+                || !handoff::can_start(&program)
+                || of_macos.iter().any(|folder| folder.join(&name).exists())
+            {
+                continue;
+            }
+            if loads(&program) {
+                found.push((name.clone(), program));
+            }
+            names.insert(name);
+        }
+    }
+    found
+}
+
+/// Scripts that start `programs` with `library`, and the `PATH` on which they
+/// come first. `None` if there is nothing to relay to.
+fn write_relays(
+    library: &Path,
+    path: &OsStr,
+    programs: &[(OsString, PathBuf)],
+) -> std::io::Result<Option<OsString>> {
+    let folder = library.with_file_name(handoff::RELAYS);
+    if programs.is_empty() || folder.as_os_str().as_bytes().contains(&b':') {
+        return Ok(None);
+    }
+    std::fs::DirBuilder::new().mode(0o700).create(&folder)?;
+    // With `-p` it reads no file of the user first.
+    let mut start = b"#!/bin/bash -p\n".to_vec();
+    start.extend(handoff::export(library.as_os_str()));
+    for (name, program) in programs {
+        let mut text = start.clone();
+        text.extend(b"\nexec ");
+        text.extend(handoff::quoted(program.as_os_str().as_bytes()));
+        text.extend(b" \"$@\"\n");
+        match write_new(&folder.join(name), 0o500, &text) {
+            // To a disk that ignores case, two names can be one. The program
+            // that comes first is the one to be found.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            written => written?,
+        }
+    }
+    let mut all = folder.into_os_string().into_vec();
+    all.push(b':');
+    all.extend(path.as_bytes());
+    Ok(Some(OsString::from_vec(all)))
 }
 
 /// The library of a launch that is only looked at.

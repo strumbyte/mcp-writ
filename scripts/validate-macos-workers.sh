@@ -83,7 +83,7 @@ judge "a denied part of an allowed folder" "$partial_deny" >>"$record" || failed
 judge "destinations of each process" "${network[@]}" >>"$record" || failed_all=1
 judge "versions 1 to 3" "$older" >>"$record" || failed_all=1
 # Which of the programs on this Mac were tried.
-grep -E '^RECORD: (node|like npx|python3): ' "$log" >>"$record"
+grep -E '^RECORD: (node|like npx|python3)[^:]*: ' "$log" >>"$record"
 
 echo
 cat "$record"

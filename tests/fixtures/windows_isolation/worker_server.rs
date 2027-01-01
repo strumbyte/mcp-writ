@@ -31,7 +31,8 @@
 //!   dial_plain   the same as a program does that knows no proxy
 //!   dial_by      do the second word in a program that is started in the way
 //!                that the first one names, and may be all that a shell does,
-//!                a part of it, or a script (macOS)
+//!                a part of it, a program that `env` finds as a part of it, or
+//!                a script (macOS)
 //!   proxy        the address and port of that proxy (macOS)
 //!   datagram     send a byte over UDP to this address and port (macOS)
 //!   pid          the ID of this process
@@ -187,20 +188,22 @@ fn dial_by(dir: &Path, value: &str) -> String {
     use std::process::{Command, Stdio};
     let (way, address) = value.split_once(' ').expect("a way and an address");
     let program = std::env::current_exe().expect("this program"); // nosemgrep: rust.lang.security.current-exe.current-exe
+    let name = program.file_name().and_then(|name| name.to_str());
+    let name = name.expect("a name");
     let start = format!("'{}' '{}'", program.display(), dir.display());
     let mut command = match way {
-        "shell" | "part" => {
+        "shell" | "part" | "found" => {
             let mut shell = Command::new("sh");
             shell.arg("-c").arg(match way {
                 "shell" => start,
+                "found" => format!("cd / && env {name} '{}'", dir.display()),
                 _ => format!("cd / && {start}"),
             });
             shell
         }
         _ => {
             // `env` looks for this program on the PATH.
-            let name = program.file_name().and_then(|name| name.to_str());
-            let first = format!("#!/usr/bin/env {}\n", name.expect("a name"));
+            let first = format!("#!/usr/bin/env {name}\n");
             let script = std::env::temp_dir().join("script"); // nosemgrep: rust.lang.security.temp-dir.temp-dir
             std::fs::write(&script, first).expect("write a script");
             let mode = std::fs::Permissions::from_mode(0o700);

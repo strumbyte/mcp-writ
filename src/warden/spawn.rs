@@ -919,7 +919,13 @@ impl Warden {
                         .map_err(|e| ("the CONNECT proxy could not be started", e))?;
                     let proxy_port = started.0.addr.port();
                     let library = &mut connect_proxy.insert(started).1.library;
-                    *library = super::macos_proxy::library::Library::write()
+                    // A process that may start no other needs no relays.
+                    let env = crate::warden::env::spawn_env_pairs(opts)
+                        .unwrap_or_else(|| std::env::vars_os().collect());
+                    let path = env.iter().find(|(name, _)| name == "PATH");
+                    let path = path.filter(|_| !self.policy.denies_child_processes());
+                    let path = path.map(|(_, path)| path.as_os_str());
+                    *library = super::macos_proxy::library::Library::write(path)
                         .map_err(|e| ("the library for the CONNECT proxy is missing", e))?;
                     macos_sandbox::EgressProfile::ConnectProxy {
                         proxy_port,
@@ -1012,6 +1018,9 @@ impl Warden {
                 // never raw to the terminal.
                 .stderr(std::process::Stdio::piped());
             apply_spawn_env(&mut cmd, &env_opts);
+            if let Some(path) = library.and_then(|library| library.search_path()) {
+                cmd.env("PATH", path);
+            }
             let connect_proxy = connect_proxy.map(|(endpoint, runtime)| {
                 let rules = self.policy.network.outbound.egress_rules();
                 let direct_loopback = rules

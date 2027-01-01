@@ -7,6 +7,10 @@
 //! script, and from `/bin/sh`, through which `npx` and others start a server.
 //! [`keep_library`] goes past `env`, goes past the shell where it has only to
 //! start one program, and else has the shell set the variable again.
+//!
+//! Where a program of macOS looks for another on the `PATH`, as `env` does in
+//! such a shell, it finds a relay first: a script of mcp-writ that sets the
+//! variable and starts the real one. Here the real one is taken at once.
 
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Seek, SeekFrom};
@@ -24,6 +28,13 @@ pub(crate) const VARIABLE: &str = if cfg!(target_os = "macos") {
 } else {
     "LD_PRELOAD"
 };
+
+/// The folder of the relays, beside the library.
+pub(crate) const RELAYS: &str = "bin";
+
+/// What macOS has here only finds the real Python and starts it.
+pub(crate) const PYTHON: &str = "/usr/bin/python3";
+const REAL_PYTHON: &str = "/Library/Developer/CommandLineTools/usr/bin/python3";
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Launch {
@@ -45,13 +56,25 @@ pub(crate) struct Around<'a> {
     pub same_folder: bool,
 }
 
+impl Around<'_> {
+    fn relays(&self) -> Option<PathBuf> {
+        let mut libraries = self.libraries.as_bytes().split(|b| *b == b':');
+        let ours = libraries.find(|library| library.ends_with(FILE.as_bytes()))?;
+        Some(Path::new(OsStr::from_bytes(ours)).with_file_name(RELAYS))
+    }
+}
+
 /// How `launch` has to be changed for the library to stay, if it has to be and
 /// can be. What is not understood stays as it is.
 pub(crate) fn keep_library(launch: &Launch, around: &Around) -> Option<Launch> {
     let mut now = launch.clone();
     // A script may start a shell that starts a script.
     for _ in 0..8 {
-        let (next, last) = if is_env(&now.program) {
+        let (next, last) = if now.program.parent() == around.relays().as_deref() {
+            (behind_relay(&now, around), false)
+        } else if now.program == Path::new(PYTHON) {
+            (behind_python(&now), false)
+        } else if is_env(&now.program) {
             (behind_env(&now, around), false)
         } else if is_shell(&now.program) {
             match behind_shell(&now, around) {
@@ -73,7 +96,7 @@ pub(crate) fn keep_library(launch: &Launch, around: &Around) -> Option<Launch> {
 }
 
 /// Programs from here never load the library.
-fn is_system(program: &Path) -> bool {
+pub(crate) fn is_system(program: &Path) -> bool {
     [
         "/bin",
         "/sbin",
@@ -88,6 +111,11 @@ fn is_system(program: &Path) -> bool {
 
 fn is_env(program: &Path) -> bool {
     is_system(program) && program.ends_with("env")
+}
+
+/// A program of macOS that only starts another.
+fn leads_on(program: &Path) -> bool {
+    is_env(program) || is_shell(program) || program == Path::new(PYTHON)
 }
 
 pub(crate) fn is_shell(program: &Path) -> bool {
@@ -123,12 +151,36 @@ fn plain_words(text: &[u8]) -> Option<Vec<OsString>> {
 fn by_interpreter(launch: &Launch) -> Option<Launch> {
     let mut args = first_line(&launch.program)?;
     let program = PathBuf::from(&args[0]);
-    if !is_env(&program) && !is_shell(&program) {
+    if !leads_on(&program) {
         return None;
     }
     args.push(launch.program.clone().into());
     args.extend(launch.args.iter().skip(1).cloned());
     Some(Launch { program, args })
+}
+
+/// The program that the relay would start.
+fn behind_relay(launch: &Launch, around: &Around) -> Option<Launch> {
+    Some(Launch {
+        program: find(launch.program.file_name()?, around)?,
+        args: launch.args.clone(),
+    })
+}
+
+/// The real Python, if the library helps there. It goes by its own name.
+fn behind_python(launch: &Launch) -> Option<Launch> {
+    let program = real_python()?;
+    let mut args = launch.args.clone();
+    *args.first_mut()? = program.into();
+    Some(Launch {
+        program: program.into(),
+        args,
+    })
+}
+
+pub(crate) fn real_python() -> Option<&'static Path> {
+    let python = Path::new(REAL_PYTHON);
+    (fit_of_program(python) == Fit::Loads).then_some(python)
 }
 
 /// The program that `env` would start.
@@ -160,7 +212,7 @@ fn behind_shell(launch: &Launch, around: &Around) -> Option<Launch> {
     }
     let args = one_command(command.as_bytes())?;
     let program = find(&args[0], around)?;
-    let gains = !is_system(&program) || is_shell(&program) || is_env(&program);
+    let gains = !is_system(&program) || leads_on(&program);
     gains.then_some(Launch { program, args })
 }
 
@@ -176,8 +228,7 @@ fn with_export(launch: &Launch, around: &Around) -> Option<Launch> {
     while plain(launch.args.get(at)?, b"") {
         at += 1;
     }
-    let mut export = format!("export {VARIABLE}=").into_bytes();
-    export.extend(quoted(around.libraries.as_bytes()));
+    let mut export = export(around.libraries);
     export.extend(b"; ");
     let mut args = launch.args.clone();
     if plain(&args[at], b"c") {
@@ -203,7 +254,14 @@ fn with_export(launch: &Launch, around: &Around) -> Option<Launch> {
     })
 }
 
-fn quoted(text: &[u8]) -> Vec<u8> {
+/// Has a shell set [`VARIABLE`].
+pub(crate) fn export(libraries: &OsStr) -> Vec<u8> {
+    let mut out = format!("export {VARIABLE}=").into_bytes();
+    out.extend(quoted(libraries.as_bytes()));
+    out
+}
+
+pub(crate) fn quoted(text: &[u8]) -> Vec<u8> {
     let mut out = vec![b'\''];
     for byte in text {
         match byte {
@@ -268,28 +326,33 @@ fn one_command(command: &[u8]) -> Option<Vec<OsString>> {
     (!own && !name.is_empty() && !name.as_bytes().starts_with(b"-")).then_some(words)
 }
 
-/// Where the program `name` is, as `execvp` looks for it.
+pub(crate) fn can_start(path: &Path) -> bool {
+    let found = std::fs::metadata(path);
+    found.is_ok_and(|found| found.is_file() && found.permissions().mode() & 0o111 != 0)
+}
+
+/// Where the program `name` is, as `execvp` looks for it, and never a relay.
 pub(crate) fn find(name: &OsStr, around: &Around) -> Option<PathBuf> {
-    let starts = |path: &Path| {
-        let found = std::fs::metadata(path);
-        found.is_ok_and(|found| found.is_file() && found.permissions().mode() & 0o111 != 0)
-    };
+    let relays = around.relays();
     let knows = |path: &Path| path.is_absolute() || around.same_folder;
     if name.as_bytes().contains(&b'/') {
         let path = PathBuf::from(name);
-        return (knows(&path) && starts(&path)).then_some(path);
+        return (knows(&path) && can_start(&path)).then_some(path);
     }
     for folder in around.path?.as_bytes().split(|b| *b == b':') {
         let folder = Path::new(OsStr::from_bytes(match folder {
             b"" => b".",
             folder => folder,
         }));
+        if Some(folder) == relays.as_deref() {
+            continue;
+        }
         // The program may be in a folder that cannot be looked at from here.
         if !knows(folder) {
             return None;
         }
         let path = folder.join(name);
-        if starts(&path) {
+        if can_start(&path) {
             return Some(path);
         }
     }
@@ -307,8 +370,12 @@ pub(crate) enum Fit {
 }
 
 pub(crate) fn fit(launch: &Launch) -> Fit {
-    let interpreter = first_line(&launch.program).map(|words| PathBuf::from(&words[0]));
-    let image = interpreter.as_ref().unwrap_or(&launch.program);
+    fit_of_program(&launch.program)
+}
+
+pub(crate) fn fit_of_program(program: &Path) -> Fit {
+    let interpreter = first_line(program).map(|words| PathBuf::from(&words[0]));
+    let image = interpreter.as_deref().unwrap_or(program);
     if is_system(image) {
         return Fit::Ignores;
     }
@@ -369,20 +436,36 @@ pub(crate) fn fit_of(image: &mut (impl Read + Seek), own: u32) -> Option<Fit> {
         }
         _ => vec![0],
     };
+    let mut apples = None;
     for start in parts {
         let head = image.part(start, 32)?;
         if little(&head, 0)? != 0xfeed_facf {
             return None;
         }
-        // Kind 2 of ARM64 is for the programs of the system.
-        if little(&head, 4)? == own && !(own == ARM64 && little(&head, 8)? & 0xff_ffff == 2) {
-            return fit_of_part(image, start, &head);
+        if little(&head, 4)? != own {
+            continue;
+        }
+        // Kind 2 of ARM64 (arm64e) is for the programs of Apple.
+        if own == ARM64 && little(&head, 8)? & 0xff_ffff == 2 {
+            apples = Some((start, head));
+        } else {
+            return fit_of_part(image, start, &head, false);
         }
     }
-    Some(Fit::Dies)
+    match apples {
+        Some((start, head)) => fit_of_part(image, start, &head, true),
+        None => Some(Fit::Dies),
+    }
 }
 
-fn fit_of_part(image: &mut impl Image, start: u64, head: &[u8]) -> Option<Fit> {
+/// `signs_pointers` is for arm64e: such a process takes a library without
+/// signed pointers only if it may load those of others.
+fn fit_of_part(
+    image: &mut impl Image,
+    start: u64,
+    head: &[u8],
+    signs_pointers: bool,
+) -> Option<Fit> {
     let size = little(head, 20)?.min(1 << 20);
     let commands = image.part(start + 32, size.into())?;
     let mut at = 0;
@@ -390,6 +473,7 @@ fn fit_of_part(image: &mut impl Image, start: u64, head: &[u8]) -> Option<Fit> {
         match (little(&commands, at), little(&commands, at + 4)) {
             (Some(0x1d), _) => break start + u64::from(little(&commands, at + 8)?),
             (Some(_), Some(size)) if size >= 8 => at += size as usize,
+            _ if signs_pointers => return Some(Fit::Dies),
             _ => return Some(Fit::Loads),
         }
     };
@@ -423,7 +507,9 @@ fn fit_of_part(image: &mut impl Image, start: u64, head: &[u8]) -> Option<Fit> {
     let asks = may("cs.allow-dyld-environment-variables") || may("get-task-allow");
     Some(if flags & (RESTRICT | HARDENED) != 0 && !asks {
         Fit::Ignores
-    } else if flags & (ONLY_SAME_SIGNER | HARDENED) != 0 && !may("cs.disable-library-validation") {
+    } else if (signs_pointers || flags & (ONLY_SAME_SIGNER | HARDENED) != 0)
+        && !may("cs.disable-library-validation")
+    {
         Fit::Dies
     } else {
         Fit::Loads

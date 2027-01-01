@@ -256,7 +256,7 @@ pub(crate) fn os_plan_grants(
 const CONNECT_PROXY_LIMITS: &str = "the allowed destinations are reached through a proxy of \
      this process, named in HTTPS_PROXY and ALL_PROXY: a program that does not use these \
      variables is taken to it by a library that mcp-writ loads into it. One that loads no \
-     library, as those of macOS itself, and UDP do not get out. Host names are not \
+     library, as most of macOS itself, and UDP do not get out. Host names are not \
      resolved inside the sandbox. Loopback, link-local and multicast addresses are refused, \
      except for the ports of this machine that the policy names. A private address is refused \
      unless a rule names it or its range; a host name or '*' does not, and beside an \

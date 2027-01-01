@@ -187,7 +187,12 @@ impl Setup {
             .arg(&self.policy)
             .arg("--");
         #[cfg(target_os = "macos")]
-        cmd.args(&self.interpreter);
+        {
+            let mut path = vec![self.root.clone()];
+            path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+            cmd.env("PATH", std::env::join_paths(path).unwrap());
+            cmd.args(&self.interpreter);
+        }
         cmd.arg(&self.server)
             .arg(&self.root)
             .args(server)
@@ -1266,7 +1271,7 @@ fn a_program_started_by_a_shell_connects_only_to_where_its_tool_may() {
     ));
     let mut session = setup.start(MECHANISMS.1[0], &[]);
     session.handshake().unwrap();
-    for way in ["shell", "part", "script"] {
+    for way in ["shell", "part", "found", "script"] {
         for (address, expected) in [(open, "ok"), (closed, "PermissionError")] {
             let asked = dial(format!("{way} {address}")).replace("dial", "dial_by");
             assert_eq!(session.call("b", &asked).1, expected, "{way} {address}");
@@ -1349,17 +1354,28 @@ fn servers_that_know_no_proxy_connect_only_to_where_they_may() {
     };
     let ip = probe.local_addr().unwrap().ip();
     let [open, closed] = [(); 2].map(|()| answering_port(ip));
+    let in_a_shell = LIKE_NPX.replace("\"-c\", name", "\"-c\", \"cd . && \" + name");
+    assert_ne!(in_a_shell, LIKE_NPX);
+    let of_macos = Path::new("/usr/bin/python3");
     for (what, interpreter, text) in [
         ("node", "node", IN_NODE),
         ("like npx", "node", LIKE_NPX),
+        ("like npx with two commands", "node", &in_a_shell),
         ("python3", "python3", IN_PYTHON),
+        ("python3 of macOS", "", IN_PYTHON),
     ] {
-        let found = std::env::split_paths(&std::env::var_os("PATH").unwrap())
-            .map(|folder| folder.join(interpreter))
-            .find(|path| path.is_file());
-        // macOS loads no library into its own programs.
-        let Some(interpreter) = found.filter(|path| !path.starts_with("/usr/bin")) else {
-            record(&format!("{what}: not tried, no {interpreter} of its own"));
+        let found = if interpreter.is_empty() {
+            // What is there only starts this one.
+            let real = Path::new("/Library/Developer/CommandLineTools/usr/bin/python3");
+            real.exists().then(|| of_macos.to_path_buf())
+        } else {
+            std::env::split_paths(&std::env::var_os("PATH").unwrap())
+                .map(|folder| folder.join(interpreter))
+                .find(|path| path.is_file())
+                .filter(|path| !path.starts_with("/usr/bin"))
+        };
+        let Some(interpreter) = found else {
+            record(&format!("{what}: not tried, because it is not installed"));
             continue;
         };
         let tool = format!(
@@ -1389,22 +1405,25 @@ fn servers_that_know_no_proxy_connect_only_to_where_they_may() {
         if session.handshake().is_none() {
             panic!("{what}: {}", session.finish().stderr);
         }
-        for (host, port, expected) in [
-            (ip.to_string(), open, "ok"),
-            (ip.to_string(), closed, "refused"),
-            ("name.invalid".into(), open, "refused"),
-        ] {
+        let said = [
+            (ip.to_string(), open),
+            (ip.to_string(), closed),
+            ("name.invalid".into(), open),
+        ]
+        .map(|(host, port)| {
             let asked = dial(format!("{host} {port}")).replace(r#""op":"dial","#, "");
-            let (_, said) = session.call("b", &asked);
-            assert_eq!(
-                said,
-                expected,
-                "{what} {}: {host} {port}",
-                interpreter.display()
-            );
-        }
+            session.call("b", &asked).1
+        });
         let end = session.finish();
         assert!(end.success, "{what}: {}", end.stderr);
+        // Whether it loads the library depends on how Apple signed it.
+        if interpreter == of_macos && end.stderr.contains("only those that follow the proxy") {
+            assert_eq!(said, ["refused"; 3], "{what}: {}", end.stderr);
+            record(&format!("{what}: loads no library and reached nothing"));
+            continue;
+        }
+        let expected = ["ok", "refused", "refused"];
+        assert_eq!(said, expected, "{what}: {}", end.stderr);
         // The name reached the proxy, which judged it.
         assert!(end.audit.contains("name.invalid"), "{what}: {}", end.audit);
         record(&format!(

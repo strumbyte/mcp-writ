@@ -2263,16 +2263,16 @@ pub(super) fn sbpl_profile_for_spawn(
     Ok((p, grants))
 }
 
-/// The library is loaded and never written, also where the policy lets the
-/// process write around it. The folders above it are those of the private
-/// temporary folder, and open like them.
+/// The library is loaded, the relays beside it are started, and neither is
+/// written, also where the policy lets the process write around them. The
+/// folders above are those of the private temporary folder, and open like them.
 fn library_rules(library: &Path) -> Result<String, WardenError> {
     let folder = library.parent().unwrap_or(library);
     let file = escape_sbpl_path(&library.to_string_lossy())?;
     let folder = escape_sbpl_path(&folder.to_string_lossy())?;
     Ok(format!(
-        "(allow file-read* file-map-executable (literal \"{file}\"))\n\
-         (allow file-read-metadata (literal \"{folder}\"))\n\
+        "(allow file-read* process-exec (subpath \"{folder}\"))\n\
+         (allow file-map-executable (literal \"{file}\"))\n\
          (deny file-write* (subpath \"{folder}\"))\n"
     ))
 }

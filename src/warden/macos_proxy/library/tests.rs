@@ -251,6 +251,104 @@ fn a_changed_shell_does_the_same() {
     }
 }
 
+fn a_program(path: &Path, text: &str) {
+    std::fs::write(path, text).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A name leads to the program that it led to before.
+#[test]
+fn a_relay_stands_for_the_first_program_of_its_name() {
+    let dir = crate::testutil::real_tempdir().unwrap();
+    let place = |name: &str| dir.path().join(name);
+    for folder in ["a", "b", "c"] {
+        std::fs::create_dir(place(folder)).unwrap();
+    }
+    for name in [
+        "a/one", "b/one", "b/two", "b/sh", "b/other", "c/other", "c/x",
+    ] {
+        a_program(&place(name), "");
+    }
+    std::fs::write(place("a/two"), "no program").unwrap();
+    let on = |path: &str| {
+        let path = path.replace("DIR", dir.path().to_str().unwrap());
+        let loads = |program: &Path| !program.ends_with("b/other");
+        let mut found = programs_on(path.as_ref(), loads);
+        found.retain(|(name, _)| name != "python3");
+        found.sort();
+        found
+    };
+    let named = |name: &str, program: &str| (OsString::from(name), place(program));
+    assert_eq!(
+        on("DIR/a:/bin:/nowhere:DIR/b:DIR/c"),
+        [
+            named("one", "a/one"),
+            named("two", "b/two"),
+            named("x", "c/x")
+        ]
+    );
+    // What comes after a relative folder may be found in that one first.
+    assert_eq!(on("DIR/a::DIR/b"), [named("one", "a/one")]);
+    assert_eq!(on("DIR/c:b:DIR/b").len(), 2);
+}
+
+/// As in a shell with several commands, where `env` has lost the library and
+/// looks for the program of a script.
+#[test]
+fn a_relay_hands_the_library_on() {
+    let dir = crate::testutil::real_tempdir().unwrap();
+    let place = |name: &str| dir.path().join(name);
+    for folder in ["real", "it's"] {
+        std::fs::create_dir(place(folder)).unwrap();
+    }
+    let program = place("real/says");
+    a_program(
+        &program,
+        &format!("#!/bin/sh\necho \"${VARIABLE}|$0|$#|$1|$2\"\nexit 3\n"),
+    );
+    let path = format!("{}:/usr/bin:/bin", place("real").display());
+    let mut programs = programs_on(path.as_ref(), |program| program.ends_with("says"));
+    // As on a disk that ignores case, with another program of that name.
+    programs.push(("says".into(), "/nowhere".into()));
+    // The system would try to load it.
+    let library = place("it's").join(FILE);
+    let search = write_relays(&library, path.as_ref(), &programs).unwrap();
+    let search = search.unwrap();
+    let output = std::process::Command::new("/usr/bin/env")
+        .args(["says", "a b", "'c"])
+        .env("PATH", &search)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!("{}|{}|2|a b|'c\n", library.display(), program.display())
+    );
+
+    // The library goes to the program at once.
+    let around = Around {
+        libraries: library.as_os_str(),
+        path: Some(&search),
+        shell_file: false,
+        same_folder: false,
+    };
+    assert_eq!(
+        handoff::find("says".as_ref(), &around),
+        Some(program.clone())
+    );
+    let launch = Launch {
+        program: place("it's/bin/says"),
+        args: vec!["says".into(), "a".into()],
+    };
+    let kept = keep_library(&launch, &around).unwrap();
+    // This one is itself a script for the shell.
+    assert_eq!(kept.program, Path::new("/bin/sh"));
+    assert!(kept.args.contains(&program.into()), "{kept:?}");
+
+    assert_eq!(write_relays(&library, path.as_ref(), &[]).unwrap(), None);
+}
+
 const ARM64: u32 = 0x0100_000c;
 const X86_64: u32 = 0x0100_0007;
 
@@ -338,6 +436,19 @@ fn only_a_program_that_can_load_the_library_is_given_it() {
         assert_eq!(fit(image.clone()), Some(expected), "{signed:?}");
         let both = several(&[program(X86_64, None), image]);
         assert_eq!(fit(both), Some(expected), "{signed:?}");
+    }
+    // One of Apple's own kind, as the Python of its developer tools.
+    for (signed, expected) in [
+        (None, Fit::Dies),
+        (Some((0, &[][..])), Fit::Dies),
+        (Some((0, &[ANY_SIGNER])), Fit::Loads),
+        (Some((HARDENED, &[ANY_SIGNER])), Fit::Ignores),
+    ] {
+        let mut image = program(ARM64, signed);
+        image[8..12].copy_from_slice(&0x8000_0002_u32.to_le_bytes());
+        assert_eq!(fit(image.clone()), Some(expected), "{signed:?}");
+        let both = several(&[image, program(ARM64, None)]);
+        assert_eq!(fit(both), Some(Fit::Loads));
     }
     assert_eq!(fit(program(X86_64, None)), Some(Fit::Dies));
     assert_eq!(fit(several(&[program(X86_64, None)])), Some(Fit::Dies));

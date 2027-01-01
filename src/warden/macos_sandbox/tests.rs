@@ -1734,7 +1734,7 @@ fn a_library_is_closed_to_writing_after_every_allow() {
         library: Some("/private/x/lib/a.dylib".into()),
     };
     let (profile, grants) = sbpl_profile_with_egress(&policy, "/private/x", egress, &[]).unwrap();
-    let open = "(allow file-read* file-map-executable (literal \"/private/x/lib/a.dylib\"))";
+    let open = "(allow file-map-executable (literal \"/private/x/lib/a.dylib\"))";
     let closed = "(deny file-write* (subpath \"/private/x/lib\"))";
     assert!(profile.contains(open), "{profile}");
     let after = profile.split_once(closed).expect("closed").1;
