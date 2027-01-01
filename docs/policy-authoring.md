@@ -589,7 +589,7 @@ How narrow the limit can be depends on the mechanism:
 | Mechanism | Destinations a worker can be limited to | `inbound allow=#true` on a tool |
 |---|---|---|
 | Linux namespaced | host names, IP addresses, CIDR ranges and ports, TCP and UDP | refused |
-| Linux native | TCP ports only (`allow host="*" port=443`) | refused |
+| Linux native | TCP ports only (`allow host="*" port=443`), with no `deny` beside them | refused |
 | macOS | host names, IP addresses, CIDR ranges and ports, TCP only (see below) | only with every destination allowed and no `deny` |
 | Windows AppContainer | none: every destination or nothing | only with every destination allowed and no `deny` |
 | Windows PSEC | IPv4 addresses, on every TCP port | refused |
@@ -601,8 +601,8 @@ How narrow the limit can be depends on the mechanism:
   - Only programs that follow the proxy settings in the environment (`HTTPS_PROXY` and the like) can connect; the connections of others fail. Node.js follows them in 22.x from 22.21, and from 24.5 on (`NODE_USE_ENV_PROXY=1` is set too).
   - It carries only TCP, for `https://` and plain `http://` alike. UDP does not work, and an `allow` with `proto="udp"` or `proto="any"` is refused at launch.
   - The proxy looks up host names. The worker itself cannot.
-  - This machine can be reached only at a port that the policy names, as in `allow host="localhost" port=8080`, and then without the proxy.
-  - A worker with `allow host="*"` and a `deny` uses the proxy too, with the same limits.
+  - This machine can be reached only at a port that the policy names, as in `allow host="localhost" port=8080`, and then without the proxy. The port is open on all loopback addresses, so a `deny` for one of them or for `localhost` beside it is refused at launch.
+  - A worker with `allow host="*"` and a `deny` uses the proxy too, with the same limits. It cannot reach this machine, not even at a port that the policy names.
 - Tools put together by `"shared"` or by the same `worker` name can all reach what one of them may.
 - With PSEC, a worker that may reach any address can also send DNS queries, whatever its destinations are.
 

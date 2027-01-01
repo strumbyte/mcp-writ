@@ -205,6 +205,7 @@ fn each_mechanism_names_the_network_rules_it_cannot_keep() {
     const UDP: &str = "only for TCP";
     const NO_PORT: &str = "only a port of this machine";
     const LISTEN: &str = "accept connections";
+    const LOCAL: &str = "on all loopback addresses";
     const EXCEPT: &str = "cannot be kept from single destinations";
     let windows = target(TargetOs::Windows);
     let targets = [
@@ -252,10 +253,44 @@ fn each_mechanism_names_the_network_rules_it_cannot_keep() {
             r#"allow host="localhost" port=8080 proto="any""#,
             [None, Some(UDP), load, load],
         ),
+        (
+            r#"allow host="localhost" port=8080; deny host="192.0.2.1"; deny host="a.test""#,
+            [None, None, load, load],
+        ),
+        (
+            r#"allow host="localhost" port=8080; deny cidr="127.0.0.0/8""#,
+            [None, Some(LOCAL), load, load],
+        ),
+        (
+            r#"allow host="localhost" port=8080; deny cidr="0.0.0.0/0""#,
+            [None, Some(LOCAL), load, load],
+        ),
+        (
+            r#"allow host="localhost" port=8080; deny host="::1""#,
+            [None, Some(LOCAL), load, load],
+        ),
+        (
+            r#"allow host="localhost" port=8080; deny cidr="::ffff:127.0.0.1/128""#,
+            [None, Some(LOCAL), load, load],
+        ),
+        (
+            r#"allow host="127.0.0.1" port=8080; deny host="localhost""#,
+            [None, Some(LOCAL), load, load],
+        ),
+        // So it is beside what the proxy reaches.
+        (
+            r#"allow host="192.0.2.1"; allow host="localhost" port=8080; deny host="127.0.0.1""#,
+            [None, Some(LOCAL), load, load],
+        ),
         (r#"allow host="*" port=443"#, [None, None, load, load]),
         (r#"allow host="*""#, [None, None, Some(LISTEN), load]),
         (
             r#"allow host="*"; deny host="a.test""#,
+            [None, None, Some(EXCEPT), load],
+        ),
+        // The port is not opened: the proxy judges every connection.
+        (
+            r#"allow host="*"; allow host="127.0.0.1" port=8080; deny cidr="127.0.0.0/8""#,
             [None, None, Some(EXCEPT), load],
         ),
         (
@@ -360,6 +395,15 @@ fn a_container_does_not_limit_the_network_of_a_tool() {
             "{reason}"
         );
     }
+}
+
+#[test]
+fn a_container_still_starts_older_versions_with_network_rules() {
+    let text =
+        "policy version=3\nserver \"s\" { tool \"a\" { network { allow host=\"a.test\" } } }\n";
+    let policy = load_case("container_v3", text, &target(TargetOs::Linux)).unwrap();
+    assert!(policy.tools[0].network.is_some());
+    launch::check_guest_launch(&policy).unwrap();
 }
 
 /// Two tools, `extra` in the server block, `a`/`b` in the tools.

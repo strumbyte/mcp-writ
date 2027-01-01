@@ -297,6 +297,17 @@ the script itself ran on the same machine, with uncommitted changes: 29 of 29
 tests passed. It now also sets `MCP_WRIT_REQUIRE_E2E_TESTS=1`, without which a
 skipped worker test would have counted as passed.
 
+The script also needs two IPv4 peers outside the computer, for
+`an_allowed_connection_carries_data`. A container reaches none of the
+computer's own addresses, allowed or not. By default it takes two that answer
+of `github.com:22`, `ssh.github.com:443` and `altssh.gitlab.com:443`, which
+send a line first. It reads one byte and sends nothing. Others can be named
+with `MCP_WRIT_TEST_PEERS=<IPv4:port>,<IPv4:port>`: two different addresses,
+each of which sends at least one byte before it receives any. With fewer than
+two the result is `environment-unavailable`; `result.json` records the `peers`. On
+2027-01-01 the script ran this way on the same machine: 34 of 34 tests passed,
+and each process connected only to where its own tool may.
+
 On the same machine an allowed IPv4 destination was tried with a peer outside
 the machine for the first time. Every connection was refused (`10013`): the
 spec had no `capabilities`, and the runs above had only used the loopback
@@ -318,8 +329,9 @@ them took effect.
   remain unprobed. Exact-file launch-image behavior is now measured as
   above; delay-loaded/plugin DLL selection and data-resource behavior
   remain workload-dependent rather than platform-unknown.
-- AC: external (non-loopback) egress policy — `internetClient` leg was
-  loopback-only on this host.
+- AC: external (non-loopback) egress policy — the `internetClient` leg of
+  the probe was loopback-only. `workers_e2e` covers it for `mcp-writ run`
+  since 2027-01-01 (26300.10251): all destinations or none.
 - IsolationSession: everything past activation is unverified by design
   (lab-gated).
 - The `detail` strings in leg JSON are OS-localized (JP host) —

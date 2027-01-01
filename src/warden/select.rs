@@ -1453,6 +1453,19 @@ fn native_policy_violations(input: &SelectionInput<'_>) -> Vec<String> {
         }
     }
 
+    // Up to version 3 the Auditor alone keeps such a deny, for arguments.
+    if policy.uses_isolation()
+        && !out.tcp_port_rules().is_empty()
+        && let Some(deny) = out.egress_rules().iter().find(|r| !r.allow)
+    {
+        v.push(format!(
+            "egress rule '{}' cannot be kept — a port allowed by 'allow \
+             host=\"*\" port=<port>' is open to every destination on this path; \
+             an exception needs the namespaced route",
+            deny.describe()
+        ));
+    }
+
     if policy.network.inbound.allow_listen {
         v.push(
             "inbound listen cannot be granted — Landlock BindTcp is not used \

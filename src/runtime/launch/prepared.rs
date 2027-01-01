@@ -268,7 +268,13 @@ impl<'a> PreparedLaunch<'a> {
                             visibility.clone(),
                         );
                         if selection.selected.is_none() {
-                            linux_refusal.get_or_insert_with(|| named(selection.reason.clone()));
+                            linux_refusal.get_or_insert_with(|| {
+                                let reason = selection.reason.clone();
+                                named(match selection.violations.first() {
+                                    Some(first) => format!("{reason}: {first}"),
+                                    None => reason,
+                                })
+                            });
                         }
                         warden.set_linux_selection(selection);
                     }
