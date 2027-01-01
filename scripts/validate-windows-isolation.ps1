@@ -14,11 +14,14 @@
 #     probe creates only AppContainer profiles named mcp-writ-pr30-*
 #     and dirs under this run's work dir, and restores ACLs it touched
 #   - no `wsl --update`, no image pulls, no elevation
+#   - nothing sent to the two peers of the connection test: it reads the
+#     first byte of public SSH servers, or of those that
+#     MCP_WRIT_TEST_PEERS=<IPv4:port>,<IPv4:port> names
 #
 # Result outcomes recorded in result.json:
 #   'winiso-tests-passed'      — every leg ran and asserted on this host
 #   'environment-unavailable'  — a documented prerequisite is absent
-#                                (rustc, AMD64, …); distinct from a test
+#                                (rustc, AMD64, two peers, …); distinct from a test
 #                                failure
 #   'failed'                   — a leg failed, evidence is kept
 [CmdletBinding()]
@@ -36,7 +39,7 @@ $wiWork = Join-Path $wiRun 'work'
 $wiEvidence = Join-Path $wiRun 'evidence'
 $wiSandbox = Join-Path $wiWork 'sandbox-dirs'
 $wiLog = Join-Path $wiRun 'test-output.txt'
-$wiVars = @('TEMP', 'TMP', 'MCP_WRIT_REQUIRE_WINISO_TESTS', 'MCP_WRIT_REQUIRE_E2E_TESTS', 'MCP_WRIT_WINISO_TEST_ROOT', 'MCP_WRIT_WINISO_EVIDENCE_DIR', 'WINISO_RO_DIR', 'WINISO_RW_DIR', 'WINISO_DENY_DIR', 'WINISO_UNGRANTED_DIR', 'WINISO_NET_ADDR')
+$wiVars = @('TEMP', 'TMP', 'MCP_WRIT_REQUIRE_WINISO_TESTS', 'MCP_WRIT_REQUIRE_E2E_TESTS', 'MCP_WRIT_WINISO_TEST_ROOT', 'MCP_WRIT_WINISO_EVIDENCE_DIR', 'WINISO_RO_DIR', 'WINISO_RW_DIR', 'WINISO_DENY_DIR', 'WINISO_UNGRANTED_DIR', 'WINISO_NET_ADDR', 'MCP_WRIT_TEST_PEERS')
 $wiOldEnv = @{}
 foreach ($wiVar in $wiVars) { $wiOldEnv[$wiVar] = [Environment]::GetEnvironmentVariable($wiVar, 'Process') }
 New-Item -ItemType Directory -Path $wiWork, $wiEvidence, $wiSandbox -Force | Out-Null
@@ -113,6 +116,28 @@ function Get-WiJson([string]$Path) {
     return ($wiText | ConvertFrom-Json)
 }
 
+# Two IPv4 peers that send something first, each checked from here, so
+# that a dead peer is not taken for a fault of the sandbox. This
+# computer's own addresses do not do: a container reaches none of them.
+function Get-WiPeers {
+    $wiNamed = $env:MCP_WRIT_TEST_PEERS
+    $wiCandidates = if ($wiNamed) { $wiNamed -split ',' } else { 'github.com:22', 'ssh.github.com:443', 'altssh.gitlab.com:443' }
+    $wiFound = [ordered]@{}
+    foreach ($wiCandidate in $wiCandidates) {
+        $wiClient = [Net.Sockets.TcpClient]::new([Net.Sockets.AddressFamily]::InterNetwork)
+        try {
+            $wiName, $wiPort = $wiCandidate.Trim() -split ':'
+            $wiIp = [Net.Dns]::GetHostAddresses($wiName) | Where-Object AddressFamily -eq 'InterNetwork' | Select-Object -First 1
+            if (-not $wiClient.ConnectAsync($wiIp, [int]$wiPort).Wait(5000)) { throw 'no connection within 5 seconds' }
+            $wiClient.ReceiveTimeout = 5000
+            if ($wiClient.GetStream().ReadByte() -lt 0) { throw 'closed without sending anything' }
+            if (-not $wiFound.Contains("$wiIp")) { $wiFound["$wiIp"] = "${wiIp}:$wiPort" }
+        } catch { Write-Warning "peer ${wiCandidate}: $_" } finally { $wiClient.Dispose() }
+        if ($wiFound.Count -eq 2) { break }
+    }
+    return @($wiFound.Values)
+}
+
 try {
     # ── Host identity — recorded before any gate ──────────────────
     $wiResult.commit = try { (& git rev-parse HEAD).Trim() } catch { 'unknown' }
@@ -143,6 +168,10 @@ try {
             }
         }
     }
+    if (-not $wiEnvFail) {
+        $wiResult.peers = @(Get-WiPeers)
+        if ($wiResult.peers.Count -lt 2) { $wiEnvFail = 'fewer than two peers answer - the connection test needs the internet or MCP_WRIT_TEST_PEERS' }
+    }
     if ($wiEnvFail) {
         $wiResult.result = 'environment-unavailable'
         $wiResult.environment_failure = $wiEnvFail
@@ -154,6 +183,7 @@ try {
     $env:MCP_WRIT_REQUIRE_WINISO_TESTS = '1'
     # workers_e2e skips through skip_e2e_test, which only this one stops.
     $env:MCP_WRIT_REQUIRE_E2E_TESTS = '1'
+    $env:MCP_WRIT_TEST_PEERS = $wiResult.peers -join ','
     $env:MCP_WRIT_WINISO_TEST_ROOT = $wiWork
     $env:MCP_WRIT_WINISO_EVIDENCE_DIR = Join-Path $wiEvidence 'e2e'
 
@@ -318,7 +348,7 @@ try {
     }
 
     # ── cargo e2e (golden contract + live legs under REQUIRE) ──────
-    $wiCargoArgs = @('test', '--locked', '--test', 'windows_isolation_e2e', '--test', 'workers_e2e', '--', '--nocapture')
+    $wiCargoArgs = @('test', '--locked', '--test', 'windows_isolation_e2e', '--test', 'workers_e2e', '--', '--include-ignored', '--nocapture')
     Write-Host ('cargo ' + ($wiCargoArgs -join ' '))
     [IO.File]::AppendAllText($wiLog, 'cargo ' + ($wiCargoArgs -join ' ') + "`n", $wiUtf8)
     $wiSavedPreference = $ErrorActionPreference
