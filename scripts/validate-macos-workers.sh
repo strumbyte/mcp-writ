@@ -20,6 +20,7 @@ network=(
     each_process_connects_only_to_where_its_tool_may
     one_process_for_all_tools_connects_only_to_where_they_may
     a_process_with_a_proxy_still_reaches_the_ports_of_this_machine_it_may
+    a_deny_for_this_machine_is_not_lost_beside_its_port
 )
 older="an_older_version_sees_no_other_process_and_copies_no_folder"
 
@@ -60,9 +61,8 @@ judge() {
 
 split=()
 for test in $listed; do
-    case "$test" in
-        "$child_ban" | "$partial_deny" | "$older") ;;
-        "${network[0]}" | "${network[1]}" | "${network[2]}") ;;
+    case " $child_ban $partial_deny $older ${network[*]} " in
+        *" $test "*) ;;
         *) split+=("$test") ;;
     esac
 done

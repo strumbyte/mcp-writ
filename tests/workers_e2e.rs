@@ -1247,6 +1247,47 @@ fn a_process_with_a_proxy_still_reaches_the_ports_of_this_machine_it_may() {
     assert!(end.success, "{}", end.stderr);
 }
 
+/// A port of this machine is open on all loopback addresses, and the proxy is
+/// not asked, so a `deny` for one of them stops the launch. Where every
+/// destination is allowed but for the `deny`, the port stays closed.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_deny_for_this_machine_is_not_lost_beside_its_port() {
+    let ip = std::net::Ipv4Addr::LOCALHOST.into();
+    let port = answering_port(ip);
+    let with = |network: &str| {
+        Setup::new(&format!(
+            r#"workers "split" control="a"
+    tool "a" {{ filesystem {{ allow "DIR/a" mode="write" argument=#false }} }}
+    tool "b" {{ network {{
+        {network}
+        allow host="localhost" port={port} argument=#false
+        deny cidr="127.0.0.0/8"
+    }} }}"#
+        ))
+    };
+    for network in ["", r#"allow host="192.0.2.1" argument=#false"#] {
+        let setup = with(network);
+        let mut session = setup.start(MECHANISMS.1[0], &["mark"]);
+        assert!(session.handshake().is_none(), "{network}");
+        let end = session.finish();
+        assert!(!end.success);
+        for part in ["worker 'b' ", "127.0.0.0/8", "all loopback addresses"] {
+            assert!(end.stderr.contains(part), "{network}: {}", end.stderr);
+        }
+        assert!(!setup.root.join("a/started").exists(), "{network}");
+    }
+    let setup = with(r#"allow host="*" argument=#false"#);
+    let mut session = setup.start(MECHANISMS.1[0], &[]);
+    session.handshake().unwrap();
+    let address = std::net::SocketAddr::new(ip, port);
+    let past = dial(address).replace("dial", "dial_past");
+    assert_eq!(session.call("b", &past).1, "PermissionError");
+    assert_eq!(session.call("b", &dial(address)).1, "status 403");
+    let end = session.finish();
+    assert!(end.success, "{}", end.stderr);
+}
+
 /// Nothing answers at the address, so a process that may connect waits in
 /// vain, and one that may not is refused at once.
 #[cfg(windows)]
