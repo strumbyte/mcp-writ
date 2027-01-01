@@ -1,0 +1,28 @@
+// Example policy for mcp-server-time 2026.10.10, for `policy version=4`.
+//
+// The tools use no files and no network, so they need nothing of their own. A
+// policy that extends this file only adds what the server needs to start:
+//
+//   policy version=4
+//   extends "<repo>/examples/policies/v4/time.kdl"
+//   runtime {
+//       filesystem {
+//           allow "/path/to/python/prefix" mode="exec"
+//           allow "/srv/mcp/.venv" mode="exec"
+//           // …and the system's own, see runtime/python.kdl
+//       }
+//   }
+extends "runtime/python.kdl"
+policy version=4
+
+server "time" {
+    // Pinned against mcp-server-time 2026.10.10 launched with
+    // `--local-timezone UTC` (negotiated MCP 2025-11-25, 2 tools,
+    // mcp-guard-tools-list-v4). The flag is required: the server embeds
+    // the detected local timezone in its tool schemas, so without it the
+    // advertised tools/list — and this hash — is host-dependent.
+    tools-list-hash "sha256:194aba9e881fd6f061b6c80175838c4d82a30ad2f8a53a68e68585f39422bb7c"
+
+    tool "get_current_time" side_effect="read_only"
+    tool "convert_time" side_effect="read_only"
+}

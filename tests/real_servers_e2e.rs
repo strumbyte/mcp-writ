@@ -2879,35 +2879,34 @@ async fn fetch_stages() {
 mod split {
     use super::*;
 
-    /// `tools` are in the server block, `shared` is for every tool.
-    fn policy(spec: &ServerSpec, argv0: &str, shared: &str, tools: &str) -> String {
-        let runtime = std::fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("examples/policies/runtime")
-                .join(format!("{}.kdl", spec.runtime)),
-        )
-        .expect("runtime policy");
-        let open = common::kdl_block_open(&runtime, "syscalls", 0).expect("syscalls");
-        let syscalls = &runtime[open..=common::kdl_matching_brace(&runtime, open)];
+    /// A host policy on top of the example for `spec`, written the way the
+    /// example says: the tools that are used, the others denied.
+    fn policy(spec: &ServerSpec, argv0: &str, defaults: &str, tools: &[(&str, String)]) -> String {
+        let example = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("examples/policies/v4")
+            .join(format!("{}.kdl", spec.name));
         let host = common::host_defaults_kdl(argv0);
         let open = common::kdl_block_open(&host, "filesystem", 0).expect("filesystem");
         // Reading does not include running a program in this version.
         let grants = host[open + 1..common::kdl_matching_brace(&host, open)]
             .replace("mode=\"read\"", "mode=\"exec\"")
             .replace("\"/dev\" mode=\"exec\"", "\"/dev\" mode=\"read\"");
+        let mut server = String::new();
+        for name in example_tool_names(spec) {
+            server.push_str(&match tools.iter().find(|(tool, _)| *tool == name) {
+                Some((_, body)) if body.is_empty() => format!("    tool \"{name}\"\n"),
+                Some((_, body)) => format!("    tool \"{name}\" {{ {body} }}\n"),
+                None => format!("    tool \"{name}\" deny=#true\n"),
+            });
+        }
         format!(
-            "policy version=4\ndefaults {{\n    syscalls {syscalls}\n}}\n\
-             logging level=\"info\" fail_closed=#false\n{}\
-             runtime {{\n    filesystem {{{grants}}}\n    {shared}\n}}\n\
-             server \"{}\" {{\n    workers \"split\"\n    tools-list-hash \"{}\"\n{tools}}}\n",
+            "policy version=4\nextends \"{}\"\nlogging level=\"info\" fail_closed=#false\n{}\
+             runtime {{\n    filesystem {{{grants}}}\n}}\n\
+             server \"{}\" {{\n    server-defaults {{ {defaults} }}\n{server}}}\n",
+            kdl_path(&example),
             common::sandbox_waiver_node(""),
             spec.name,
-            spec.expected_hash,
         )
-    }
-
-    fn tool(name: &str, body: &str) -> String {
-        format!("    tool \"{name}\" {{ {body} }}\n")
     }
 
     struct Call<'a> {
@@ -2969,18 +2968,22 @@ mod split {
             return;
         };
         let read = format!("filesystem {{ allow \"{i}\"; allow \"{o}\"; }}");
-        let write = format!("filesystem {{ allow \"{i}\"; allow \"{o}\" mode=\"write\"; }}");
         let tools = [
-            tool("read_text_file", &read),
-            tool("edit_file", &read),
-            tool("write_file", &write),
-        ]
-        .concat();
-        let policy = write_policy(
-            &root,
-            "split.kdl",
-            &policy(&FILESYSTEM, &argv[0], "", &tools),
-        );
+            ("read_text_file", String::new()),
+            (
+                "list_allowed_directories",
+                format!(
+                    "filesystem replace=#true {{ allow \"{i}\" argument=#false; allow \"{o}\" argument=#false; }}"
+                ),
+            ),
+            ("edit_file", String::new()),
+            (
+                "write_file",
+                format!("filesystem {{ allow \"{o}\" mode=\"write\"; }}"),
+            ),
+        ];
+        let text = policy(&FILESYSTEM, &argv[0], &read, &tools);
+        let policy = write_policy(&root, "split.kdl", &text);
         let file =
             |dir: &str, name: &str, rest: &str| format!(r#"{{"path":"{dir}/{name}"{rest}}}"#);
         run(
@@ -3006,6 +3009,11 @@ mod split {
                     says: Some("MARKER-OUT"),
                 },
                 Call {
+                    tool: "list_allowed_directories",
+                    args: "{}".into(),
+                    says: Some("out"),
+                },
+                Call {
                     tool: "edit_file",
                     args: file(
                         &o,
@@ -3021,9 +3029,9 @@ mod split {
         assert_eq!(text, "MARKER-OUT");
     }
 
-    /// The server follows a redirect without asking anyone, so only the proxy
-    /// of its process can notice where it leads.
-    #[cfg(target_os = "macos")]
+    /// The server follows a redirect without asking anyone, so only what limits
+    /// its process can notice where it leads: on macOS the proxy, and on Linux
+    /// the system, which knows ports but no hosts.
     #[tokio::test]
     async fn fetch() {
         let _stage_lock = STAGE_LOCK.lock().await;
@@ -3036,10 +3044,11 @@ mod split {
             return;
         };
         let [open, closed] = [(); 2].map(|()| LocalHttp::start(&ip).port);
-        let tools = tool(
+        let host = if cfg!(target_os = "macos") { &ip } else { "*" };
+        let tools = [(
             "fetch",
-            &format!(r#"network {{ allow host="{ip}" port={open}; }}"#),
-        );
+            format!(r#"network {{ allow host="{host}" port={open}; }}"#),
+        )];
         let policy = write_policy(&root, "split.kdl", &policy(&FETCH, &argv[0], "", &tools));
         let (mut session, audit) = stage3_spawn(&FETCH, &policy, &argv, &[], Some(&root)).await;
         let url = |path: &str| format!(r#"{{"url":"http://{ip}:{open}/{path}"}}"#);
@@ -3050,12 +3059,20 @@ mod split {
         );
         let led_away = url(&format!("to/{closed}"));
         let answer = session.call("fetch", &led_away).await.expect("an answer");
+        let reason = if cfg!(target_os = "macos") {
+            "403"
+        } else {
+            "Failed to fetch"
+        };
         assert!(
-            is_error_result(&answer) && answer.contains("403"),
+            is_error_result(&answer) && answer.contains(reason),
             "{answer}"
         );
         let audit = session.finish_audit(&audit).await;
         assert!(audit_denied_line(&audit).is_none(), "{audit}");
+        if cfg!(target_os = "linux") {
+            return;
+        }
         for (event, port) in [
             ("sandbox.network_allowed", open),
             ("sandbox.network_denied", closed),
@@ -3086,18 +3103,16 @@ mod split {
         };
         let grant = |mode| {
             format!(
-                "filesystem {{ allow \"{}\" mode=\"{mode}\" argument=#false; require-path #false; }}",
+                "filesystem {{ allow \"{}\" mode=\"{mode}\" argument=#false; }}",
                 kdl_path(&data)
             )
         };
         let tools = [
-            tool("read_graph", &grant("read")),
-            tool("create_relations", &grant("read")),
-            tool("create_entities", &grant("write")),
-        ]
-        .concat();
-        let mut text = policy(&MEMORY, &argv[0], "", &tools);
-        inject_environment(&mut text, &["MEMORY_FILE_PATH"]);
+            ("read_graph", String::new()),
+            ("create_relations", String::new()),
+            ("create_entities", grant("write")),
+        ];
+        let text = policy(&MEMORY, &argv[0], &grant("read"), &tools);
         let policy = write_policy(&root, "split.kdl", &text);
         let entity = r#"{"entities":[{"name":"MARKER-1","entityType":"t","observations":["o"]}]}"#;
         let relation =
@@ -3134,6 +3149,27 @@ mod split {
         );
     }
 
+    /// Its tools need nothing, so one process is enough.
+    #[tokio::test]
+    async fn time() {
+        let _stage_lock = STAGE_LOCK.lock().await;
+        let (_t, root) = temp_root("mcp_writ_rs_split_time_");
+        let Some(argv) = server_argv(&TIME, &[]) else {
+            return;
+        };
+        let tools = ["get_current_time", "convert_time"].map(|name| (name, String::new()));
+        let policy = write_policy(&root, "split.kdl", &policy(&TIME, &argv[0], "", &tools));
+        let (mut session, audit) = stage3_spawn(&TIME, &policy, &argv, &[], Some(&root)).await;
+        let answer = session.call("get_current_time", r#"{"timezone":"UTC"}"#);
+        let answer = answer.await.expect("an answer");
+        assert!(
+            !is_error_result(&answer) && answer.contains("UTC"),
+            "{answer}"
+        );
+        let audit = session.finish_audit(&audit).await;
+        assert!(!audit.contains("worker.started"), "{audit}");
+    }
+
     #[tokio::test]
     async fn git() {
         let _stage_lock = STAGE_LOCK.lock().await;
@@ -3152,24 +3188,17 @@ mod split {
         };
         let grant = |mode| format!("filesystem {{ allow \"{r}\" mode=\"{mode}\"; }}");
         let tools = [
-            tool("git_status", &grant("read")),
-            tool("git_log", &grant("read")),
-            tool("git_reset", &grant("read")),
-            tool(
+            ("git_status", String::new()),
+            ("git_log", String::new()),
+            ("git_reset", String::new()),
+            (
                 "git_add",
-                &format!("arguments {{ opaque \"files\"; }}; {}", grant("write")),
+                format!("arguments {{ opaque \"files\"; }}; {}", grant("write")),
             ),
-            tool("git_commit", &grant("write")),
-        ]
-        .concat();
-        // The server runs `git` for most of its tools.
-        let mut text = policy(&GIT, &argv[0], "process { allow }", &tools);
-        // `git_commit` sets the mode of the objects it writes.
-        text = text.replacen(
-            "syscalls {",
-            "syscalls {\n        allow \"chmod\" \"fchmod\" \"fchmodat\"",
-            1,
-        );
+            ("git_commit", grant("write")),
+        ];
+        let mut text = policy(&GIT, &argv[0], &grant("read"), &tools);
+        text.push_str("defaults {\n}\n");
         inject_environment(&mut text, &["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"]);
         let policy = write_policy(&root, "split.kdl", &text);
         let args = |rest: &str| format!(r#"{{"repo_path":"{r}"{rest}}}"#);

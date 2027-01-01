@@ -1,0 +1,86 @@
+// Runtime defaults for Python MCP servers, for `policy version=4`.
+//
+// The OS-sandbox baseline that the policies in `examples/policies/v4/`
+// extend. Version 4 policies cannot extend older ones, so this file stands
+// beside `examples/policies/runtime/python.kdl` with the same syscalls.
+//
+// Paths depend on the host, so the host policy adds them to `runtime`.
+// `mcp-writ generate-policy --policy-version 4 -- <command>` writes a
+// `runtime` block for the host it runs on, which you can copy:
+//   - mode="exec" for programs and the libraries they load: the folder of the
+//     interpreter and its parent, the venv and `site-packages`. On Linux
+//     also /usr/lib, /lib, /lib64 and /usr/local/lib, where they exist.
+//   - mode="read" for what is only read: the folder of the server and, on
+//     Linux, /proc, /etc/ssl/certs, /etc/ssl/openssl.cnf and
+//     /usr/share/zoneinfo.
+//   - mode="write" for /dev/null on Linux, which the runtime opens that way.
+// `exec` includes reading. It may not overlap a place that a tool may write.
+//
+// The server's data does not belong here: `runtime` is for every tool. Allow
+// it in the tools that use it.
+//
+// `syscalls` is the Linux seccomp allowlist observed for CPython; it is not
+// used on macOS and Windows. An `allow` in a policy that extends this file
+// adds to the list.
+policy version=4
+
+runtime {
+    filesystem {
+        secret-overlay #true
+    }
+}
+
+defaults {
+    syscalls {
+        // Loader + basic I/O
+        allow "read" "write" "openat" "open" "close" "newfstatat" "stat"
+        allow "fstat" "lstat" "lseek" "pread64" "pwrite64" "readv" "writev"
+        allow "getcwd" "chdir" "fcntl" "flock" "fsync" "getdents64" "access" "readlink"
+        allow "dup" "dup2" "dup3" "statx"
+        // Write-path ops — only usable where a filesystem grant is mode="write"
+        // (Landlock still confines them); harmless under read-only grants.
+        allow "rename" "renameat" "renameat2" "mkdir" "mkdirat" "unlink" "unlinkat"
+        allow "rmdir" "truncate" "ftruncate" "symlink" "symlinkat" "link" "linkat"
+        allow "mknod" "mknodat" "utimensat"
+        // Memory
+        allow "mmap" "mprotect" "munmap" "brk" "madvise"
+        // Threads, signals, futex
+        allow "clone" "clone3" "futex" "set_tid_address" "set_robust_list" "rseq"
+        allow "rt_sigaction" "rt_sigprocmask" "rt_sigreturn" "sigaltstack"
+        // Event loop (asyncio / anyio). `socketpair` is required: asyncio's
+        // self-pipe wakeup is a socketpair(), not pipe(); without it every
+        // asyncio server dies in BaseEventLoop init.
+        allow "epoll_create1" "epoll_ctl" "epoll_pwait" "epoll_wait"
+        allow "poll" "select" "pipe" "pipe2" "eventfd2" "timerfd_create"
+        allow "timerfd_settime" "timerfd_gettime"
+        allow "socketpair" "getsockname" "getpeername" "getsockopt" "setsockopt"
+        // Self-pipe wakeup is sendto()/recv() on the AF_UNIX pair, not
+        // write()/read(): without these the reader thread wakes no one and
+        // the event loop hangs in epoll_wait forever. These sends cannot
+        // carry an unsupervised destination on the restricted native
+        // route either: the socket() pin admits only connection-oriented
+        // types, so no unconnected INET datagram socket exists to sendto
+        // through, and the seccomp filter pins MSG_FASTOPEN clear in the
+        // flags word, closing the connect-less TCP-setup path unotify
+        // cannot see. (On the namespaced route every flow crosses the
+        // TUN gate regardless.)
+        allow "sendto" "recvfrom" "sendmsg" "recvmsg" "shutdown"
+        // Outbound networking — servers that fetch (mcp-server-fetch via
+        // httpx) create sockets and connect(). The syscall pair only opens
+        // the channel: destinations stay confined by the egress rules —
+        // the namespaced TUN proxy evaluates each flow per address+port
+        // (native unotify supervises connect(2) the same way), and the
+        // socket-family pin admits AF_INET/AF_INET6 only, so AF_UNIX
+        // daemon sockets stay unreachable.
+        allow "socket" "connect"
+        // Process identity + misc (`uname` — os.uname via platform/uuid;
+        // ioctl/statx cover TTY probes and statx fallbacks)
+        allow "getpid" "getppid" "getuid" "getgid" "geteuid" "getegid" "gettid"
+        allow "uname" "ioctl" "sched_getparam" "sched_getscheduler"
+        allow "setsid" "prctl" "arch_prctl" "sched_getaffinity" "sched_yield" "prlimit64"
+        allow "getrandom" "nanosleep" "clock_gettime" "clock_nanosleep"
+        // Startup + subprocesses (git server execs `git`): execve stays in the
+        // child's filter; do not confuse with the exec_shell tool.
+        allow "execve" "execveat" "wait4" "kill" "exit" "exit_group"
+    }
+}

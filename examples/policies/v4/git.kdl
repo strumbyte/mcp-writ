@@ -1,0 +1,65 @@
+// Example policy for mcp-server-git 2026.10.10, for `policy version=4`: the
+// tools that change a repository run in another process than those that only
+// read it.
+//
+// It contains no host paths. Every tool takes `repo_path`, and refuses it until
+// a policy extends this file and allows the repositories:
+//
+//   policy version=4
+//   extends "<repo>/examples/policies/v4/git.kdl"
+//   runtime {
+//       filesystem {
+//           allow "/path/to/python/prefix" mode="exec"
+//           allow "/srv/mcp/.venv" mode="exec"
+//           allow "/usr/bin" mode="exec"        // git
+//           allow "/usr/lib/git-core" mode="exec"
+//           // …and the system's own, see runtime/python.kdl
+//       }
+//   }
+//   server "git" {
+//       server-defaults { filesystem { allow "/srv/repos/app/**" } }
+//       tool "git_status"
+//       tool "git_log"
+//       tool "git_commit" {
+//           filesystem { allow "/srv/repos/app/**" mode="write" }
+//       }
+//   }
+//
+// `git_status` in a process that cannot write still works: git only skips
+// refreshing its index. Pass `repo_path` as an absolute path: a relative one is
+// taken from the server's working directory.
+extends "runtime/python.kdl"
+policy version=4
+
+runtime {
+    // The server runs `git` when it starts and for most of its tools.
+    process { allow }
+}
+
+defaults {
+    syscalls {
+        // git sets the mode of the objects that it writes.
+        allow "chmod" "fchmod" "fchmodat"
+    }
+}
+
+server "git" {
+    // Pinned against mcp-server-git 2026.10.10
+    // (negotiated MCP 2025-11-25, 12 tools, mcp-guard-tools-list-v4).
+    tools-list-hash "sha256:185000d12e4a14677cc13bda254c6f2b54c4d583e908c7896751bd13913506fc"
+
+    workers "split"
+
+    tool "git_status" side_effect="read_only"
+    tool "git_diff_unstaged" side_effect="read_only"
+    tool "git_diff_staged" side_effect="read_only"
+    tool "git_diff" side_effect="read_only"
+    tool "git_log" side_effect="read_only"
+    tool "git_show" side_effect="read_only"
+    tool "git_branch" side_effect="read_only"
+    tool "git_commit" side_effect="write"
+    tool "git_add" side_effect="write"
+    tool "git_reset" side_effect="write"
+    tool "git_create_branch" side_effect="write"
+    tool "git_checkout" side_effect="write"
+}

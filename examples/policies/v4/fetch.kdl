@@ -1,0 +1,44 @@
+// Example policy for mcp-server-fetch 2026.10.10, for `policy version=4`.
+//
+// It contains no host paths and no destinations. The process of a tool reaches
+// only what the tool allows, so `fetch` reaches nothing until a policy extends
+// this file:
+//
+//   policy version=4
+//   extends "<repo>/examples/policies/v4/fetch.kdl"
+//   runtime {
+//       filesystem {
+//           allow "/path/to/python/prefix" mode="exec"
+//           allow "/srv/mcp/.venv" mode="exec"
+//           // …and the system's own, see runtime/python.kdl
+//       }
+//   }
+//   server "fetch" {
+//       tool "fetch" {
+//           network { allow host="docs.example.com" port=443 }
+//       }
+//   }
+//
+// The rule holds for the `url` of the call and for every connection of the
+// process, also where the server follows a redirect. Not every mechanism can
+// limit a process to host names: Linux needs `--linux-mechanism namespaced` or
+// `auto`, macOS can, and Windows cannot. See the table under
+// "policy version=4" in docs/policy-authoring.md. Where it cannot, mcp-writ
+// does not start the server, and `plan` names what to write instead.
+//
+// The server itself refuses loopback and private addresses unless it is
+// launched with `--allow-private-ips`.
+extends "runtime/python.kdl"
+policy version=4
+
+server "fetch" {
+    // Pinned against mcp-server-fetch 2026.10.10 launched with
+    // `--allow-private-ips` (negotiated MCP 2025-11-25, 1 tool,
+    // mcp-guard-tools-list-v4). The flag does not change tools/list, but
+    // it is required for the server to reach loopback/RFC1918 endpoints.
+    tools-list-hash "sha256:ce464f2ab20921047330f580117eb0d5d9c04640021ee2c1e7d26a3acef78eaa"
+
+    workers "split"
+
+    tool "fetch" side_effect="network"
+}

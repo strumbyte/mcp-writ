@@ -1,0 +1,79 @@
+// Runtime defaults for Node.js MCP servers, for `policy version=4`.
+//
+// The OS-sandbox baseline that the policies in `examples/policies/v4/`
+// extend. Version 4 policies cannot extend older ones, so this file stands
+// beside `examples/policies/runtime/node.kdl` with the same syscalls.
+//
+// Paths depend on the host, so the host policy adds them to `runtime`.
+// `mcp-writ generate-policy --policy-version 4 -- <command>` writes a
+// `runtime` block for the host it runs on, which you can copy:
+//   - mode="exec" for programs and the libraries they load: the folder of the
+//     interpreter and its parent, and `node_modules`. On Linux
+//     also /usr/lib, /lib, /lib64 and /usr/local/lib, where they exist.
+//   - mode="read" for what is only read: the folder of the server and, on
+//     Linux, /proc, /etc/ssl/certs, /etc/ssl/openssl.cnf.
+//   - mode="write" for /dev/null on Linux, which the runtime opens that way.
+// `exec` includes reading. It may not overlap a place that a tool may write.
+//
+// The server's data does not belong here: `runtime` is for every tool. Allow
+// it in the tools that use it.
+//
+// `syscalls` is the Linux seccomp allowlist observed for Node.js; it is not
+// used on macOS and Windows. An `allow` in a policy that extends this file
+// adds to the list.
+policy version=4
+
+runtime {
+    filesystem {
+        secret-overlay #true
+    }
+}
+
+defaults {
+    syscalls {
+        // Loader + basic I/O
+        allow "read" "write" "openat" "open" "close" "newfstatat" "stat"
+        allow "fstat" "lstat" "lseek" "pread64" "pwrite64" "readv" "writev"
+        allow "getcwd" "fcntl" "getdents64" "access" "readlink" "dup" "dup2" "dup3"
+        // Write-path ops — only usable where a filesystem grant is mode="write"
+        // (Landlock still confines them); harmless under read-only grants.
+        allow "rename" "renameat" "renameat2" "mkdir" "mkdirat" "unlink" "unlinkat"
+        allow "rmdir" "truncate" "ftruncate" "fsync" "symlink" "symlinkat" "link" "linkat"
+        allow "mknod" "mknodat" "utimensat"
+        // Mode changes — servers that persist state atomically chmod the
+        // temp file before rename (e.g. the memory server's durable
+        // store). Landlock has no access right for inode attribute
+        // changes, so — unlike the write-path ops above — filesystem
+        // grants do NOT confine chmod targets. The residual control is
+        // ordinary DAC: chmod requires euid == file owner (or
+        // CAP_FOWNER, which on the namespaced route the uid_map scopes
+        // to files the launcher's euid owns). `fchmod` additionally
+        // reaches only fds the Landlock-checked `open` handed out.
+        allow "chmod" "fchmod" "fchmodat"
+        // Memory + V8 JIT (mprotect is required by V8)
+        allow "mmap" "mprotect" "munmap" "brk" "madvise"
+        // Threads, signals, futex
+        allow "clone" "clone3" "futex" "set_tid_address" "set_robust_list" "rseq"
+        allow "rt_sigaction" "rt_sigprocmask" "rt_sigreturn" "sigaltstack"
+        // Event loop (libuv). io_uring is deliberately not in the shared
+        // default: work submitted through a ring executes without
+        // re-entering this seccomp filter — allow it per host only when the
+        // server actually needs libuv's fast path (Landlock still confines
+        // the filesystem side).
+        allow "epoll_create1" "epoll_ctl" "epoll_pwait" "epoll_wait"
+        allow "poll" "select" "pipe" "pipe2" "eventfd2" "timerfd_create"
+        allow "timerfd_settime" "timerfd_gettime"
+        // Process identity + misc (`uname` — node:os reads it at bootstrap;
+        // capget/sysinfo/statx/ioctl are libuv+V8 probes that tolerate EPERM
+        // but are cheap to allow; ioctl is required for FIONBIO on stdio fds)
+        allow "getpid" "getppid" "getuid" "getgid" "geteuid" "getegid" "gettid"
+        allow "uname" "capget" "sysinfo" "statx" "ioctl" "socketpair"
+        allow "getsockname" "getsockopt" "setsockopt" "getpeername"
+        allow "prctl" "arch_prctl" "sched_getaffinity" "sched_yield" "prlimit64"
+        allow "sched_getparam" "sched_getscheduler"
+        allow "getrandom" "nanosleep" "clock_gettime" "clock_nanosleep" "membarrier"
+        // Startup: execve is required to exec the server image. The inherited
+        // filter keeps it in the child; do not confuse with the exec_shell tool.
+        allow "execve" "execveat" "wait4" "exit" "exit_group"
+    }
+}
