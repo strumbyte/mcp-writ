@@ -51,7 +51,7 @@ pub(crate) fn start(
         .map_err(|e| failed("its address is unknown", e.to_string()))?;
     let endpoint = ProxyEndpoint {
         addr,
-        token: new_proxy_token(),
+        token: new_proxy_token(), // nosemgrep: codacy.yaml.security.hard-coded-tokens
     };
     let grants = Arc::new(DynamicAllowList::new(
         crate::dnsgate::server::DEFAULT_MAX_GRANTS,
@@ -169,25 +169,31 @@ impl Drop for ConnectProxyRuntime {
     }
 }
 
-/// Tells the process where its proxy is. With `direct_loopback` it is told to
-/// connect to this machine by itself, which the proxy never does; the sandbox
-/// opens only the ports that the policy names.
-pub(crate) fn apply_proxy_env(
-    cmd: &mut tokio::process::Command,
-    endpoint: &ProxyEndpoint,
-    direct_loopback: bool,
-) {
+/// Tells the process where its proxy is, and to use it for everything.
+pub(crate) fn apply_proxy_env(cmd: &mut tokio::process::Command, endpoint: &ProxyEndpoint) {
     let url = format!("http://{PROXY_USER}:{}@{}", endpoint.token, endpoint.addr);
     for key in PROXY_ENV_VARS {
         cmd.env(key, &url);
     }
-    // Without it Node.js does not read the variables above.
+    cmd.env_remove("no_proxy").env_remove("NO_PROXY");
+}
+
+/// The same for the process of a worker, also if it runs on Node.js. With
+/// `direct_loopback` it is told to connect to this machine by itself, which the
+/// proxy never does; the sandbox opens only the ports that the policy names.
+pub(crate) fn apply_worker_proxy_env(
+    cmd: &mut tokio::process::Command,
+    endpoint: &ProxyEndpoint,
+    direct_loopback: bool,
+) {
+    apply_proxy_env(cmd, endpoint);
+    // Without it Node.js does not read the variables. `macos-proxy-run` leaves
+    // it out: with no exception for this machine, Node.js would no longer
+    // reach the local ports that it may use there.
     cmd.env("NODE_USE_ENV_PROXY", "1");
-    for key in ["no_proxy", "NO_PROXY"] {
-        if direct_loopback {
+    if direct_loopback {
+        for key in ["no_proxy", "NO_PROXY"] {
             cmd.env(key, "localhost,127.0.0.1,::1");
-        } else {
-            cmd.env_remove(key);
         }
     }
 }
@@ -524,11 +530,14 @@ mod tests {
     fn a_process_learns_the_proxy_and_which_addresses_go_around_it() {
         let endpoint = ProxyEndpoint {
             addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 18099)),
-            token: "t0ken".into(),
+            token: "t0ken".into(), // nosemgrep: codacy.yaml.security.hard-coded-tokens
         };
-        for direct in [false, true] {
+        for worker in [None, Some(false), Some(true)] {
             let mut cmd = tokio::process::Command::new("server");
-            apply_proxy_env(&mut cmd, &endpoint, direct);
+            match worker {
+                Some(direct) => apply_worker_proxy_env(&mut cmd, &endpoint, direct),
+                None => apply_proxy_env(&mut cmd, &endpoint),
+            }
             let env: std::collections::HashMap<_, _> = cmd
                 .as_std()
                 .get_envs()
@@ -537,7 +546,9 @@ mod tests {
             for key in PROXY_ENV_VARS {
                 assert_eq!(env[key], Some("http://mcpwrit:t0ken@127.0.0.1:18099"));
             }
-            assert_eq!(env["NODE_USE_ENV_PROXY"], Some("1"));
+            let node = env.get("NODE_USE_ENV_PROXY").copied().flatten();
+            assert_eq!(node, worker.map(|_| "1"));
+            let direct = worker == Some(true);
             for key in ["no_proxy", "NO_PROXY"] {
                 assert_eq!(env[key], direct.then_some("localhost,127.0.0.1,::1"));
             }

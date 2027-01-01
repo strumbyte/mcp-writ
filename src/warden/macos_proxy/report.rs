@@ -205,7 +205,10 @@ pub fn report_json(
                         Ok(())
                     }),
                 )?;
-                p.member("protocol", "CONNECT host:port (RFC 7231), Basic proxy-auth")?;
+                p.member(
+                    "protocol",
+                    "CONNECT host:port (RFC 7231) or plain http:// requests, Basic proxy-auth",
+                )?;
                 Ok(())
             }),
         )?;

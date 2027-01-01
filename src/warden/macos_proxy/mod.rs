@@ -66,7 +66,9 @@ pub(crate) use crate::warden::macos_sandbox::SpawnLiveness;
 pub(crate) use proxy::{ConnectProxy, ConnectProxyConfig, ProxyStats};
 #[cfg(target_os = "macos")]
 pub(crate) use report::report_json;
-pub(crate) use runtime::{ConnectProxyRuntime, apply_proxy_env, start};
+#[cfg(target_os = "macos")]
+pub(crate) use runtime::apply_proxy_env;
+pub(crate) use runtime::{ConnectProxyRuntime, apply_worker_proxy_env, start};
 #[cfg(target_os = "macos")]
 pub(crate) use spawn::spawn_proxy_child;
 

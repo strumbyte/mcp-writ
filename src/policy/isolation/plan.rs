@@ -13,6 +13,7 @@ use crate::policy::{
     Policy, ToolPolicy, host,
 };
 
+use super::network::is_local_port;
 use super::overlap::{NULL_DEVICE, OverlapWarning, PathSpace, read_only_arguments, rule_denied_by};
 use super::{EffectiveRuntime, MAX_WORKERS, ScopedPath, WorkerMode};
 
@@ -587,10 +588,21 @@ fn dest_covers(outer: &EgressDest, inner: &EgressDest) -> bool {
     }
 }
 
-fn rule_covers(outer: &EgressRule, inner: &EgressRule) -> bool {
+fn rule_covers(outer: &EgressRule, inner: &EgressRule, os: TargetOs) -> bool {
     outer.proto.covers(inner.proto)
         && (outer.port.is_none() || outer.port == inner.port)
         && dest_covers(&outer.dest, &inner.dest)
+        && !(os == TargetOs::MacOs && opens_more_by_name(outer, inner))
+}
+
+/// Whether `inner` can open on macOS what `outer` leaves closed, although that
+/// includes its destination. The proxy reaches a private address only if a
+/// rule names it or its range, which `*` does not, and the sandbox opens a
+/// port of this machine only for the rule that names it. An address that is
+/// not private counts too: a process more does no harm.
+fn opens_more_by_name(outer: &EgressRule, inner: &EgressRule) -> bool {
+    let any = matches!(&outer.dest, EgressDest::Host(host) if host == "*");
+    (any && dest_cidr(&inner.dest).is_some()) || (is_local_port(inner) && !is_local_port(outer))
 }
 
 fn push_new<T: PartialEq + Clone>(list: &mut Vec<T>, items: impl IntoIterator<Item = T>) {
@@ -763,9 +775,9 @@ fn authority_key(authority: &Authority, os: TargetOs) -> AuthorityKey {
     for (index, rule) in rules.iter().enumerate() {
         let covered = rules.iter().enumerate().any(|(other, outer)| {
             other != index
-                && rule_covers(outer, rule)
+                && rule_covers(outer, rule, os)
                 // Of two rules that cover each other, the first stays.
-                && (!rule_covers(rule, outer) || other < index)
+                && (!rule_covers(rule, outer, os) || other < index)
         });
         if !covered {
             key.insert(format!("connect to {}", rule.describe()));
@@ -834,9 +846,16 @@ fn authority_covers(outer: &Authority, inner: &Authority, os: TargetOs) -> bool 
             })
         };
 
+    let open = outer.open_egress.then(open_rule);
+    // Without a deny, macOS opens the network as a whole.
+    let whole = outer.denied_hosts.is_empty() && outer.denied_cidrs.is_empty();
     let reaches = |rule: &EgressRule| {
-        (outer.open_egress && !matches!(rule.dest, EgressDest::Unix(_)))
-            || outer.rules.iter().any(|r| rule_covers(r, rule))
+        (outer.open_egress && whole && !matches!(rule.dest, EgressDest::Unix(_)))
+            || outer
+                .rules
+                .iter()
+                .chain(&open)
+                .any(|r| rule_covers(r, rule, os))
     };
     let inner_allows = |dest: &EgressDest| {
         inner.open_egress || inner.rules.iter().any(|r| dests_overlap(dest, &r.dest))

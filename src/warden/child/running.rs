@@ -675,8 +675,13 @@ impl RunningChild {
         // workload's egress device dies with the kill rather than at
         // report-write time. The abort is awaited so the task cannot
         // still be mid-commit when the audit sink's teardown runs.
+        // A proxy that ended before this is a loss, and no longer
+        // recognizable as one after it.
         #[cfg(unix)]
-        self.quiesce_proxy().await;
+        {
+            self.refresh_proxy_state();
+            self.quiesce_proxy().await;
+        }
         #[cfg(target_os = "linux")]
         if let Some(lifetime) = &self.namespaced_lifetime_boundary {
             lifetime.terminate();

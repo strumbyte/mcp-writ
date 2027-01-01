@@ -470,6 +470,53 @@ fn network_and_process_permissions_separate_workers() {
     }
 }
 
+/// On macOS a `*` does not open private addresses, and no range opens a port
+/// of this machine. A tool that may go there must not share a process with one
+/// that may not, and its process is not the smaller one. Elsewhere the wider
+/// rule includes the address.
+#[test]
+fn an_address_that_a_wider_rule_does_not_open_makes_its_own_worker() {
+    let any = r#"allow host="*" port=8080"#;
+    let most = r#"allow host="*"; deny host="a.test""#;
+    let range = r#"allow cidr="0.0.0.0/0" port=8080"#;
+    let named = |rule: &str| format!("{rule} port=8080");
+    for (wide, more, apart) in [
+        (any, named(r#"allow cidr="10.0.0.0/8""#), true),
+        (any, named(r#"allow host="10.9.9.9""#), true),
+        (any, named(r#"allow host="localhost""#), true),
+        (range, named(r#"allow host="127.0.0.1""#), true),
+        (range, named(r#"allow cidr="10.0.0.0/8""#), false),
+        (any, named(r#"allow host="b.test""#), false),
+        // A `*` for every port takes the place of all other rules.
+        (most, named(r#"allow cidr="10.0.0.0/8""#), false),
+    ] {
+        let text = two(
+            r#"workers "split""#,
+            &format!("network {{ {wide} }}"),
+            &format!("network {{ {wide}; {more} }}"),
+        );
+        for os in [TargetOs::MacOs, TargetOs::Linux] {
+            let to = target(os);
+            let (policy, _) = load("wider_rule", &text, &to).unwrap();
+            let plan = plan_policy(&policy, &to).unwrap();
+            if apart && os == TargetOs::MacOs {
+                assert_eq!(tools(&plan), [vec!["a"], vec!["b"]], "{wide}; {more}");
+                assert!(plan.workers[0].control, "{wide}; {more}");
+            } else {
+                assert_eq!(tools(&plan), [vec!["a", "b"]], "{wide}; {more}");
+            }
+        }
+    }
+    // All but one host is not all: the address is not open there either.
+    let text = two(
+        r#"workers "split""#,
+        &format!("network {{ {most} }}"),
+        r#"network { allow cidr="10.0.0.0/8" port=8080 }"#,
+    );
+    let err = load("open_but", &text, &target(TargetOs::MacOs)).unwrap_err();
+    assert!(err.contains("control=\"tool name\""), "{err}");
+}
+
 #[test]
 fn worker_property_groups_only_the_named_tools() {
     let text = r#"

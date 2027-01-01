@@ -377,10 +377,55 @@ async fn the_end_of_the_connect_proxy_is_a_loss_only_while_the_process_runs() {
     assert!(child.egress_proxy_lost());
     child.kill().await.unwrap();
 
+    // Nor does a kill hide that it had ended before.
+    let mut child = start("exec sleep 30");
+    child.connect_proxy.as_ref().unwrap().fail();
+    while !child.connect_proxy.as_ref().unwrap().has_ended() {
+        tokio::task::yield_now().await;
+    }
+    child.kill().await.unwrap();
+    assert!(child.egress_proxy_lost());
+
+    let mut child = start("exec sleep 30");
+    child.kill().await.unwrap();
+    assert!(!child.egress_proxy_lost());
+
     let mut child = start("exit 3");
     assert_eq!(natural_exit(&mut child).await.code(), Some(3));
     child.quiesce_proxy().await;
     assert!(!child.egress_proxy_lost());
+}
+
+/// A kill ends the proxy too, and must not hide that it had ended before.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_kill_keeps_an_earlier_loss_of_the_namespaced_proxy() {
+    let warden = crate::warden::Warden::new(crate::policy::Policy::default());
+    for lost in [true, false] {
+        let argv = ["/bin/sh".into(), "-c".into(), "exec sleep 30".into()];
+        let mut child = warden.spawn_unsandboxed_async(&argv).unwrap();
+        let proxy = tokio::spawn(std::future::pending::<()>());
+        if lost {
+            proxy.abort();
+            while !proxy.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        }
+        let proxy_lost = std::sync::Arc::default();
+        child.namespaced_report = Some(NamespacedReportSource {
+            stats: Default::default(),
+            sandbox_applied: None,
+            proxy_lost: std::sync::Arc::clone(&proxy_lost),
+        });
+        child.namespaced = Some(Box::new(NamespacedRuntime {
+            proxy,
+            tun: std::fs::File::open("/dev/null").unwrap(),
+            proxy_lost,
+            proxy_finished: false,
+        }));
+        child.kill().await.unwrap();
+        assert_eq!(child.egress_proxy_lost(), lost);
+    }
 }
 
 /// A reaped leader frees its pid — the recorded pgid could belong

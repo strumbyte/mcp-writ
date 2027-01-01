@@ -79,7 +79,7 @@ async fn build_proxy_command(
     crate::warden::env::apply_spawn_env(&mut cmd, &env_opts);
     // Proxy env lands on top of the policy's env so restriction-mode
     // handling stays identical; no_proxy is scrubbed rather than set.
-    apply_proxy_env(&mut cmd, endpoint, false);
+    apply_proxy_env(&mut cmd, endpoint);
     // Same Python-venv fix the native path applies — the profile lets
     // the symlink target execute while blocking the wrapper.
     if let Some(exe) = super::super::python_executable_override(command, program) {

@@ -994,7 +994,7 @@ impl Warden {
                 let direct_loopback = rules
                     .iter()
                     .any(|r| r.allow && crate::policy::isolation::network::is_local_port(r));
-                super::macos_proxy::apply_proxy_env(&mut cmd, &endpoint, direct_loopback);
+                super::macos_proxy::apply_worker_proxy_env(&mut cmd, &endpoint, direct_loopback);
                 runtime
             });
             if let Some(dir) = &opts.cwd {

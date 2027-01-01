@@ -1277,7 +1277,7 @@ fn a_private_address_is_reached_only_where_a_rule_names_it() {
             r#"workers "split" control="a"
     tool "a" {{}}
     tool "b" {{ network {{ {everything} }} }}
-    tool "c" {{ network {{ {everything}; allow cidr="{ip}/32" argument=#false }} }}"#
+    tool "c" {{ network {{ {everything}; allow cidr="{ip}/32" port={port} argument=#false }} }}"#
         ));
         let mut session = setup.start(MECHANISMS.1[0], &[]);
         session.handshake().unwrap();

@@ -535,9 +535,11 @@ pub const MACOS_CONNECT_PROXY: MechanismCapability = MechanismCapability {
             os: Some("connect-proxy + sbpl loopback pin"),
             granularity: &["cidr", "literal-ip", "port"],
             transports: &["tcp"],
-            note: "SBPL pins every outbound TCP connect to the loopback proxy; \
-                   the proxy enforces cidr/IP-literal rules, deny rules, and \
-                   minted grants per flow before dialing outward",
+            note: "SBPL pins outbound TCP connects to the loopback proxy, except \
+                   for a port of this machine that the policy names, which is \
+                   reached directly and not counted by the proxy; the proxy \
+                   enforces cidr/IP-literal rules, deny rules, and minted \
+                   grants per flow before dialing outward",
         },
     ],
     transports: &["tcp"],
