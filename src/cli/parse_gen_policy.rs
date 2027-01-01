@@ -40,24 +40,28 @@ pub(super) fn parse_gen_policy_args(
         None
     };
 
-    // --policy-version <2|3> (optional; default 2 — 3 declares
-    // `policy version=3`. The draft also writes `replace=#true` beside
-    // `allow none=#true` then, which v3 requires and v2 refuses)
+    // --policy-version <2|3|4> (optional; default 2). A v3 draft writes
+    // `replace=#true` beside `allow none=#true`, which v3 requires and v2
+    // refuses. A v4 draft runs tools with different permissions in separate
+    // processes.
     let policy_version_taken = noargs::opt("policy-version")
-        .doc("Policy schema version to declare in the draft: 2 (default) or 3")
+        .doc(
+            "Policy schema version to declare in the draft: 2 (default), 3, or 4 (a process \
+             for each set of tool permissions)",
+        )
         .take(&mut raw);
     let policy_version = if policy_version_taken.is_value_present() {
         match policy_version_taken.value().parse::<u32>() {
-            Ok(v @ (2 | 3)) => v,
+            Ok(v @ 2..=4) => v,
             _ => {
                 return Err(CliError::Parse(
-                    "--policy-version must be 2 or 3".to_string(),
+                    "--policy-version must be 2, 3 or 4".to_string(),
                 ));
             }
         }
     } else if policy_version_taken.is_present() {
         return Err(CliError::Parse(
-            "--policy-version requires a value: 2 or 3".to_string(),
+            "--policy-version requires a value: 2, 3 or 4".to_string(),
         ));
     } else {
         2

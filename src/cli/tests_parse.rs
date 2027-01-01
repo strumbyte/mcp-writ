@@ -512,8 +512,16 @@ fn test_parse_generate_policy_policy_version_3() {
 }
 
 #[test]
+fn test_parse_generate_policy_policy_version_4() {
+    let a = unwrap_gen_policy(parse_from(args(
+        "mcp-writ generate-policy --policy-version 4 -- echo hello",
+    )));
+    assert_eq!(a.policy_version, 4);
+}
+
+#[test]
 fn test_parse_generate_policy_policy_version_rejects_other_values() {
-    for value in ["0", "1", "4", "three"] {
+    for value in ["0", "1", "5", "three"] {
         let result = parse_from(args(&format!(
             "mcp-writ generate-policy --policy-version {value} -- echo hello"
         )));
