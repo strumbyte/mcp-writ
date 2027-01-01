@@ -1040,29 +1040,37 @@ fn dial(address: impl std::fmt::Display) -> String {
     format!(r#""op":"dial","hex":"{hex}""#)
 }
 
+/// Something outside the loopback device that sends a byte, for programs of
+/// this machine. `None` without an address for it.
+#[cfg(target_os = "linux")]
+fn peer() -> Option<std::net::SocketAddr> {
+    use std::net::{Ipv4Addr, TcpListener, UdpSocket};
+    // No packet is sent to find the address.
+    let probe = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+    if probe.connect((Ipv4Addr::new(203, 0, 113, 1), 53)).is_err() {
+        common::skip_e2e_test("no route for an IPv4 address");
+        return None;
+    }
+    let listener = TcpListener::bind((probe.local_addr().unwrap().ip(), 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let _ = stream.write_all(b"!");
+        }
+    });
+    Some(address)
+}
+
 /// Only the process of a tool that may connect can, and only to where that
 /// tool may.
 #[cfg(target_os = "linux")]
 #[test]
 fn each_process_connects_only_to_where_its_tool_may() {
-    use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
-    // An address of this machine that is reached without a loopback device.
-    // No packet is sent for it.
-    let probe = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
-    if probe.connect((Ipv4Addr::new(203, 0, 113, 1), 53)).is_err() {
-        return common::skip_e2e_test("no route for an IPv4 address");
-    }
-    let ip = probe.local_addr().unwrap().ip();
-    let [first, second] = [(); 2].map(|()| {
-        let listener = TcpListener::bind((ip, 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        std::thread::spawn(move || {
-            for mut stream in listener.incoming().flatten() {
-                let _ = stream.write_all(b"!");
-            }
-        });
-        port
-    });
+    use std::net::SocketAddr;
+    let (Some(first), Some(second)) = (peer(), peer()) else {
+        return;
+    };
+    let (ip, first, second) = (first.ip(), first.port(), second.port());
     // The native route limits ports, the other one destinations too.
     for (mechanism, host) in [("native", "*".to_string()), ("namespaced", ip.to_string())] {
         let setup = Setup::new(&format!(
@@ -1293,23 +1301,26 @@ fn a_network_rule_that_cannot_be_kept_stops_the_launch() {
     }
 }
 
-/// A `deny` that the mechanism would lose stops the launch.
+/// A `deny` that the mechanism would lose stops the launch. One that it
+/// keeps holds for its own tool only.
 #[test]
 #[cfg(target_os = "linux")]
 fn a_deny_beside_an_open_port_is_kept_or_stops_the_launch() {
-    let peer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = peer.local_addr().unwrap();
+    let Some(peer) = peer() else {
+        return;
+    };
+    let (ip, port) = (peer.ip(), peer.port());
     let setup = Setup::new(&format!(
         r#"workers "split" control="a"
     tool "a" {{ filesystem {{ allow "DIR/a" mode="write" argument=#false }} }}
-    tool "b" {{ network {{ allow host="*" port={} argument=#false; deny cidr="127.0.0.0/8" }} }}"#,
-        address.port()
+    tool "b" {{ network {{ allow host="*" port={port} argument=#false; deny cidr="{ip}/32" }} }}
+    tool "c" {{ network {{ allow host="*" port={port} argument=#false }} }}"#
     ));
     let mut session = setup.start("native", &["mark"]);
     assert!(session.handshake().is_none());
     let end = session.finish();
     assert!(!end.success);
-    assert!(end.stderr.contains("127.0.0.0/8"), "{}", end.stderr);
+    assert!(end.stderr.contains(&format!("{ip}/32")), "{}", end.stderr);
     assert!(!setup.root.join("a/started").exists());
 
     if setup.mechanisms_of(&["namespaced"]).is_empty() {
@@ -1317,10 +1328,16 @@ fn a_deny_beside_an_open_port_is_kept_or_stops_the_launch() {
     }
     let mut session = setup.start("namespaced", &[]);
     session.handshake().unwrap();
-    let (_, said) = session.call("b", &dial(address));
-    assert_ne!(said, "ok");
+    assert_eq!(session.call("c", &dial(peer)).1, "ok");
+    assert_ne!(session.call("b", &dial(peer)).1, "ok");
     let end = session.finish();
     assert!(end.success, "{}", end.stderr);
+    let denied = |line: &&str| {
+        line.contains(r#""event_type":"sandbox.network_denied""#)
+            && line.contains(r#""worker":"b""#)
+    };
+    let audit = std::fs::read_to_string(setup.root.join("audit.jsonl")).unwrap();
+    assert!(audit.lines().any(|line| denied(&line)), "{audit}");
 }
 
 /// Two tools may connect anywhere and only one of them may accept
